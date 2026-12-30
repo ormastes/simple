@@ -80,9 +80,9 @@ and `not tail_has_bare_return_prefix_v1(...)`):
   concrete non-Unit type (including call/method arms), while `if` without
   `else`, Unit callees/mutators, disagreeing arms, and bodies with any early
   bare `return` remain `Unit`.
+- An untyped `main` stays Unit: it is the program entry, and the type of its tail
+  call would turn that call's value into the exit code.
 
 Held at `verification_pending`: verified on `rust_seed` (`--mode=interpreter`)
 across HIR+MIR specs (`66/66 PASS`); native stage-2 end-to-end verification is
 pending a fresh stage-2 binary built from this change.
-- An untyped `main` stays Unit: it is the program entry, and the type of its tail
-  call would turn that call's value into the exit code.
