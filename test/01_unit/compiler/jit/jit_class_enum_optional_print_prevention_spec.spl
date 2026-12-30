@@ -1,0 +1,120 @@
+"""Prevention spec for jit_class_with_enum_or_optional_field_prints_invalid_heap_2026-12-25."""
+use std.spec.*
+
+class PrevInner:
+    n: i64
+
+class PrevOptHolder:
+    n: i64
+    source: PrevInner?
+
+class CycleNode:
+    id: i64
+    next: CycleNode?
+
+trait NamedTag:
+    fn tag() -> i64
+
+class VtableBox:
+    code: i64
+    extra: i64?
+
+impl NamedTag for VtableBox:
+    fn tag() -> i64:
+        self.code
+
+class EmptyBox:
+    pass
+
+trait AliasTag:
+    fn tag() -> i64
+
+class RealAliasBox:
+    code: i64
+    extra: i64?
+
+type BoxAlias = RealAliasBox
+
+impl AliasTag for BoxAlias:
+    fn tag() -> i64:
+        self.code
+
+class CharBox:
+    ch: char
+    tag: i64
+
+struct CharStruct:
+    ch: char
+
+class ExplicitGenericOpt:
+    g1: Option<PrevInner>
+    g2: Option<i64>
+
+describe "jit_class_with_enum_or_optional_field_prints_invalid_heap_2026-12-25 (prevention)":
+    it "keeps reference identity equality for classes while rendering erased and container values":
+        val a = PrevOptHolder(n: 1, source: None)
+        val b = PrevOptHolder(n: 1, source: None)
+        expect(a == a).to_equal(true)
+        expect(a == b).to_equal(false)
+        expect(a != b).to_equal(true)
+
+        val ea: any = a
+        val eb: any = b
+        val ea_same: any = a
+        expect(ea == ea_same).to_equal(true)
+        expect(ea == eb).to_equal(false)
+        val s_erased = "{ea}"
+        expect(s_erased.contains("invalid-heap")).to_equal(false)
+        expect(s_erased).to_contain("source: Option::None")
+
+        val arr = [PrevInner(n: 7), PrevInner(n: 8)]
+        expect("{arr}").to_equal("[PrevInner(n: 7), PrevInner(n: 8)]")
+        expect("{EmptyBox()}").to_equal("EmptyBox()")
+
+    it "breaks cycles in self-referential optional class fields and respects vtable shift":
+        var node = CycleNode(id: 5, next: None)
+        node.next = Some(node)
+        val s_node = "{node}"
+        expect(s_node.contains("invalid-heap")).to_equal(false)
+        expect(s_node).to_start_with("CycleNode(")
+        expect(s_node).to_contain("id: 5")
+        expect(s_node).to_contain("next: Option::Some(CycleNode(...))")
+
+        val vbox = VtableBox(code: 17, extra: Some(33))
+        val s_vbox = "{vbox}"
+        expect(s_vbox.contains("invalid-heap")).to_equal(false)
+        expect(s_vbox).to_start_with("VtableBox(")
+        expect(s_vbox).to_contain("code: 17")
+        expect(s_vbox).to_contain("extra: Option::Some(33)")
+        expect(vbox.tag()).to_equal(17)
+
+    it "handles type-alias trait impls, char fields, and explicit generic Option<T> fields":
+        val abox = RealAliasBox(code: 17, extra: Some(33))
+        val s_abox = "{abox}"
+        expect(s_abox.contains("invalid-heap")).to_equal(false)
+        expect(s_abox).to_start_with("RealAliasBox(")
+        expect(s_abox).to_contain("code: 17")
+        expect(s_abox).to_contain("extra: Option::Some(33)")
+
+        val cb = CharBox(ch: 120 as char, tag: 7)
+        val s_cb = "{cb}"
+        expect(s_cb).to_start_with("CharBox(")
+        expect(s_cb).to_contain("ch: x")
+        expect(s_cb).to_contain("tag: 7")
+
+        val cs1 = CharStruct(ch: 233 as char)
+        val cs2 = CharStruct(ch: 233 as char)
+        val cs3 = CharStruct(ch: 120 as char)
+        expect("{cs1}").to_equal("CharStruct(ch: é)")
+        val a1: any = cs1
+        val a2: any = cs2
+        val a3: any = cs3
+        expect(a1 == a2).to_equal(true)
+        expect(a1 == a3).to_equal(false)
+
+        val eo = ExplicitGenericOpt(g1: None, g2: None)
+        val s_eo = "{eo}"
+        expect(s_eo.contains("invalid-heap")).to_equal(false)
+        expect(s_eo).to_start_with("ExplicitGenericOpt(")
+        expect(s_eo).to_contain("g1: Option::None")
+        expect(s_eo).to_contain("g2: Option::None")
