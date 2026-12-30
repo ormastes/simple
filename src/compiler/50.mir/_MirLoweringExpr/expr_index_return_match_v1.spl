@@ -391,7 +391,7 @@ impl MirLowering:
                         result = self.ensure_option_handle(result, found_return)
                         result = self.encode_lambda_erased_opt_return_if_needed_v1(result, rv, pre_ret_det)
                     case HirTypeKind.Any:
-                        result = self.box_runtime_value(self.box_unit_for_any_v1(result))
+                        result = self.box_runtime_value(self.box_tuple_for_any_expr_v1(self.box_unit_for_any_v1(self.scalar_option_word_v1(result, false)), rv))
                     case HirTypeKind.TypeParam(_, _):
                         # Explicit and implicit returns share the tagged ABI for
                         # `-> T` EXCEPT non-Dict class-erased containers whose bare
@@ -985,12 +985,9 @@ impl MirLowering:
         # the flag-aware, tagged-in/tagged-out rt_index_get. The result stays a
         # tagged runtime value; unsafe code owns decoding it. Typed arrays,
         # tuples, raw pointers and GPU paths are untouched.
-        # A positional `t.N` read is a native tuple word read even when the
-        # receiver is erased to `Any` (json values are `(tag, payload)`
-        # tuples passed as `value: any`): rt_index_get only knows registered
-        # arrays/strings/dicts and answered nil for the raw tuple block.
-        val tuple_positional_read = self.index_is_tuple_positional(base, index)
-        if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
+        if self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
+            if self.index_is_tuple_positional(base, index):
+                return self.lower_any_tuple_member_v1(base_local, index_local, self.tuple_index_literal(index))
             return self.lower_any_runtime_index_get(base_local, index_local)
         val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
@@ -1273,6 +1270,38 @@ impl MirLowering:
         val got = b.emit_call(getter, [mir_operand_copy(base_local), mir_operand_copy(tagged_index)], MirType.i64())
         self.builder = b
         val result = got ?? base_local
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+        result
+
+    me lower_any_tuple_member_v1(base_local: LocalId, index_local: LocalId, index: i64) -> LocalId:
+        """`v.N` with `v: any`. A tuple that enters `any` is a runtime tuple, a
+        tagged handle. A tuple out of a typed array that was passed as a `list`
+        is still a native block, which `rt_index_get` does not know: its word is
+        handed over as it is. Only such a block has no tag; nil has one."""
+        var b = self.builder
+        val word = b.emit_bitcast(mir_operand_copy(base_local), MirType.i64())
+        val mask = b.emit_const_int(7)
+        val no_tag = b.emit_const_int(0)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(mask), MirType.i64())
+        val is_block = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(no_tag), MirType.bool())
+        val result = b.new_temp(MirType.i64())
+        val handle_block = b.new_block(Some("any_member_handle"))
+        val native_block = b.new_block(Some("any_member_native"))
+        val merge_block = b.new_block(Some("any_member_merge"))
+        b.terminate_if(mir_operand_copy(is_block), native_block, handle_block)
+        b.switch_to_block(native_block)
+        val loaded = b.emit_get_field(mir_operand_copy(word), index, MirType.i64())
+        b.emit_copy(result, loaded)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(handle_block)
+        self.builder = b
+        val member = self.lower_any_runtime_index_get(word, index_local)
+        var done = self.builder
+        done.emit_copy(result, member)
+        done.terminate_goto(merge_block)
+        done.switch_to_block(merge_block)
+        self.builder = done
         self.mark_runtime_value_local(result.id)
         self.remember_local_hir_type(result.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
         result

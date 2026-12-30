@@ -1,0 +1,117 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A tuple in an `any` is a runtime tuple wherever it enters, and `v.N` reads one
+
+Guard for `native_any_tuple_member_read_crash_2026-12-30`: calls box a tuple
+for an `any` parameter, but `v.0` read the handle as a native block (exit 139),
+and a dict, a list, a `val`, a return, an `any?` and an `any` slot of another
+tuple kept the native block.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering, mir_error_is_fatal}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+fn calls_of(body: text, wanted: text) -> i64:
+    """How often the function `f` calls the runtime function `wanted`."""
+    val parsed = parse_full_frontend(body, "src/any_member.spl", "any_member", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("src/any_member.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    for problem in lowering.errors:
+        if mir_error_is_fatal(problem): return -1
+    var found = 0
+    for function in mir.functions.values():
+        if function.name == "f" or function.name.ends_with(".f"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == wanted: found = found + 1
+                                case _: pass
+                        case _: pass
+    found
+
+fn member_reads(head: text, with_read: text, without_read: text) -> i64:
+    """The runtime reads that `with_read` adds."""
+    calls_of(head + with_read, "rt_index_get") - calls_of(head + without_read, "rt_index_get")
+
+describe "a tuple in an `any`":
+    it "is read by v.N as a runtime tuple":
+        expect(calls_of("fn f(v: any) -> text:\n    v.0\n", "rt_index_get")).to_equal(1)
+        expect(calls_of("fn f(v: any) -> i64:\n    v.1\n", "rt_index_get")).to_equal(1)
+        expect(calls_of("fn f(v: any) -> f64:\n    v.1\n", "rt_index_get")).to_equal(1)
+
+    it "is boxed as a value of a dict":
+        expect(calls_of("fn f() -> i64:\n    val d: {text: any} = {\"a\": (\"k\", 5)}\n    d.len()\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f(d: {text: any}) -> i64:\n    var e = d\n    e[\"a\"] = (\"k\", 5)\n    e.len()\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn g(d: {text: any}) -> i64:\n    d.len()\n\nfn f() -> i64:\n    g({\"a\": (\"k\", 5), \"b\": 1})\n", "rt_tuple_new")).to_equal(1)
+
+    it "is boxed as an element of a list":
+        expect(calls_of("fn f() -> i64:\n    val d: [any] = [(\"k\", 5)]\n    d.len()\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f() -> i64:\n    var d: list = []\n    d.push((\"k\", 5))\n    d.len()\n", "rt_tuple_new")).to_equal(1)
+
+    it "is boxed in a val, in an assignment and as a result":
+        expect(calls_of("fn f() -> text:\n    val x: any = (\"k\", 5)\n    x.0\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f() -> text:\n    var x: any = 1\n    x = (\"k\", 5)\n    x.0\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f() -> any:\n    (\"k\", 5)\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f(c: bool) -> any:\n    if c:\n        return (\"k\", 5)\n    1\n", "rt_tuple_new")).to_equal(1)
+
+    it "is boxed with the tuple inside it":
+        expect(calls_of("fn f() -> any:\n    (\"k\", (\"in\", 7))\n", "rt_tuple_new")).to_equal(2)
+
+    it "is boxed in an `any` slot of a tuple, beside a number":
+        # `json_parse` hands its root over in a `(bool, any, text, i64)`.
+        expect(calls_of("fn f() -> (bool, any):\n    (true, (\"k\", 5))\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f(c: bool) -> (text, any):\n    if c: return (\"a\", (\"k\", 5))\n    (\"a\", nil)\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn mk(n: i64):\n    (\"k\", n)\n\nfn f() -> (bool, any):\n    (true, mk(5))\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f(n: i64) -> (bool, any):\n    (true, n)\n", "rt_value_int_wide")).to_equal(1)
+
+    it "is boxed in an `any?`":
+        expect(calls_of("fn f() -> any?:\n    (\"k\", 5)\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f() -> any?:\n    Some((\"k\", 5))\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f(c: bool) -> any?:\n    if c: return Some((\"k\", 5))\n    None\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn f() -> Result<any, text>:\n    Ok((\"k\", 5))\n", "rt_tuple_new")).to_equal(1)
+        expect(calls_of("fn mk(n: i64):\n    (\"k\", n)\n\nfn f(c: bool) -> any?:\n    if c: return mk(5)\n    None\n", "rt_tuple_new")).to_equal(1)
+
+    it "leaves the `any?` when an `any` parameter takes it":
+        expect(calls_of("fn g(v: any) -> text:\n    v.0\n\nfn f(o: any?) -> text:\n    g(o)\n", "rt_unwrap_or_self")).to_equal(1)
+
+    it "leaves the `any?` in a val, a dict, a result and a tuple":
+        for body in ["    val x: any = o\n    x\n", "    var x: any = 1\n    x = o\n    x\n", "    o\n", "    val d: {text: any} = {\"a\": o}\n    1\n", "    val t: (text, any) = (\"a\", o)\n    1\n"]:
+            expect(calls_of("fn f(o: any?) -> any:\n" + body, "rt_unwrap_or_self")).to_equal(1)
+
+    it "is taken apart by a match and by a val":
+        expect(calls_of("fn f(v: any) -> i64:\n    val (a, b) = v\n    b\n", "rt_index_get")).to_equal(2)
+        expect(calls_of("fn f(v: any) -> i64:\n    match v:\n        case (\"k\", n): n\n        case _: 0\n", "rt_index_get")).to_equal(2)
+
+    it "is read from a list and a dict by v.N":
+        expect(member_reads("fn f(d: [any]) -> text:\n    val x = d[0]\n", "    x.0\n", "    \"\"\n")).to_equal(1)
+        expect(member_reads("fn f(d: {text: any}) -> text:\n    val x = d[\"a\"]\n", "    x.0\n", "    \"\"\n")).to_equal(1)
+        expect(member_reads("fn f() -> i64:\n    val d: [any] = [(\"k\", 5)]\n    val x = d[0]\n", "    x.1\n", "    0\n")).to_equal(1)
+        expect(member_reads("fn f() -> i64:\n    val d: {text: any} = {\"a\": (\"k\", 5)}\n    val x = d[\"a\"]\n", "    x.1\n", "    0\n")).to_equal(1)
+        expect(member_reads("fn f() -> i64:\n    var d: list = []\n    d.push((\"k\", 5))\n    val x = d[0]\n", "    x.1\n", "    0\n")).to_equal(1)
+        expect(member_reads("fn f() -> i64:\n    val d: [any] = [(\"k\", 5)]\n    var n = 0\n    for x in d:\n", "        n = x.1\n    n\n", "        n = 1\n    n\n")).to_equal(1)
+        expect(member_reads("fn f(v: any) -> i64:\n    val x = v.1\n", "    x.1\n", "    0\n")).to_equal(1)
+
+describe "a tuple with a type":
+    it "stays a native block":
+        expect(calls_of("fn f() -> i64:\n    val t = (\"k\", 5)\n    t.1\n", "rt_tuple_new")).to_equal(0)
+        expect(calls_of("fn f() -> i64:\n    val t = (\"k\", 5)\n    t.1\n", "rt_index_get")).to_equal(0)
+        expect(calls_of("fn f() -> i64:\n    val d: [(text, i64)] = [(\"k\", 5)]\n    d[0].1\n", "rt_tuple_new")).to_equal(0)
+        expect(calls_of("fn f() -> i64:\n    val d: {text: (text, i64)} = {\"a\": (\"k\", 5)}\n    d.len()\n", "rt_tuple_new")).to_equal(0)
