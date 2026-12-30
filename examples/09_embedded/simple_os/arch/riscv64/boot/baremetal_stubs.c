@@ -356,6 +356,19 @@ static void serial_putchar(char c)
     uart_putc(c);
 }
 
+/* Strong definition so linking with weak rt_riscv_uart_put in
+ * rv64_display_backend.c keeps rt_riscv_uart_put strongly bound (T) as
+ * required by check-rv64-wm-kernel-symbols-resolved.shs. Mirrors
+ * rv64_display_backend.c (and should be mirrored back to ormastes/simple-os). */
+void rt_riscv_uart_put(uint64_t byte)
+{
+    if (rv64_console_putc) {
+        rv64_console_putc((char)byte);
+        return;
+    }
+    *(volatile uint8_t *)UART_BASE = (uint8_t)byte;
+}
+
 void log_raw_println(RuntimeValue msg)
 {
     if (IS_HEAP(msg)) {
