@@ -1,7 +1,7 @@
 # Self-hosted native: `text.to_i32()` casts the text handle instead of parsing the text
 
 - Id: native_text_to_i32_casts_the_text_handle_2026-12-30
-- Status: verification_pending, until a self-hosted compiler with the fix runs the fixture
+- Status: closed (2026-12-30, Lane A1 on `linux_aarch64`).
 - Seen with: 1.0.0-rc.89, Linux x86_64 (simple-ide native specs); a comment in `render_jobs.spl` names rc.71
 - Reproducer: `test/fixtures/native/text_and_float_to_int/main.spl`
 
@@ -35,3 +35,14 @@ run; the C side stands in for the text runtime) and
 - `"a".to_i64()` is 97 in the seed and 0 with `rt_string_to_int_lenient`.
 - `text.to_int()` is `i64?`. The seed refuses to use it as a plain `i64` (E1003). rc.89 native accepted
   that and gave the tagged value (300 -> 2400). Not looked into on the release tip.
+
+## Verification (2026-12-30, Lane A1, `linux_aarch64`)
+
+Closed on real Stage-2 LLVM native fixture execution plus unit specs on `spark-f0ce` (`linux_aarch64`):
+
+- Fresh Stage-2 LLVM binary (`/home/yoon/.cache/vp-close-20261230/stage2/bin/simple`, built from `6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256: d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81`, contains `lower_text_parse_to_numeric`):
+  `native-build --backend llvm --source test/fixtures/native/text_and_float_to_int --entry test/fixtures/native/text_and_float_to_int/main.spl -o <scratch>/b2.bin` -> `BUILD_RC=0` (`1.891s`), `<scratch>/b2.bin` -> `RUN_RC=0`, exact diff match with `expected.txt`.
+- Fresh Stage-1 Rust seed (`/home/yoon/.cache/vp-close-20261230/cargo-target/bootstrap/simple`, `sha256: 60980a2cfab66e2bebc0577320c6d8957388314f3dbceda0153a3347b407bc21`) `--mode=interpreter --no-db` at `f192200e23c19d9b2d10f749006a86d4c80a80fa`:
+  - `test/01_unit/compiler/50.mir/text_to_fixed_width_int_spec.spl`: `11 total, 11 passed, 0 failed` (`RC=0`, `66746ms`).
+  - `test/01_unit/compiler/backend/interpreter_text_ord_spec.spl`: `5 total, 5 passed, 0 failed` (`RC=0`, `6110ms`).
+- Evidence: [vp_a1_stage2_fast_fixture_2026-12-30.md](evidence/vp_a1_stage2_fast_fixture_2026-12-30.md).
