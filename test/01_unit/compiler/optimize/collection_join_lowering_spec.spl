@@ -465,11 +465,15 @@ describe "guarded typed optimizer-to-MIR aggregate membership and equijoin lower
         expect(pa_r2.value).to_equal(pa_r0.value)
 
         # 4. Non-direct-var alias escapes (`if true: r else: r`, `right[0]`, `match r.v: case _: r`,
-        #    `match r: case alias: ...`, and nested field `r.sub` aliasing a row whose key is mutated):
-        #    -O2 must fail closed (`mutation-during-traversal`, `typed_mir=consumed` absent) and match -O0.
+        #    `match r: case alias: ...`, nested fields `l.sub`/`r.sub`, `&r`/`&mut r`, `r |> ...`,
+        #    and `r.subs + arr`): -O2 must fail closed on EVERY function (`typed_mir=consumed` absent)
+        #    and match -O0 execution.
         val alias_escape_src =
             "class R:\n    k: i64\n    v: i64\n\n" +
             "class RSub:\n    k: i64\n    v: i64\n    sub: R\n\n" +
+            "class RSubs:\n    k: i64\n    v: i64\n    subs: [R]\n\n" +
+            "fn id_row(row: R) -> R:\n    row\n\n" +
+            "fn sink_row(row: R) -> i64:\n    row.k = 0 - 1\n    row.v\n\n" +
             "fn alias_via_if_expr() -> i64:\n" +
             "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
             "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
@@ -547,19 +551,89 @@ describe "guarded typed optimizer-to-MIR aggregate membership and equijoin lower
             "                s = s * 10 + r.v\n" +
             "                val alias = r.sub\n" +
             "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_ref() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                val _p = &r\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn alias_via_ref_mut() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                val _pm = &mut r\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn escape_via_pipe_stmt() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                r |> sink_row\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn alias_via_pipe_let() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var alias: R = R(k: 0, v: 0)\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                alias = r |> id_row\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_sub_array_add() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val l_target = R(k: 3, v: 2)\n" +
+            "    val arr: [R] = [dummy]\n" +
+            "    val left: [R] = [R(k: 3, v: 1), l_target]\n" +
+            "    val right: [RSubs] = [\n" +
+            "        RSubs(k: 3, v: 4, subs: [l_target]), RSubs(k: 1, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 3, v: 9, subs: [dummy]), RSubs(k: 5, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 7, v: 1, subs: [dummy]), RSubs(k: 9, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 11, v: 1, subs: [dummy]), RSubs(k: 13, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 15, v: 1, subs: [dummy]), RSubs(k: 17, v: 1, subs: [dummy])\n" +
+            "    ]\n" +
+            "    var alias: [R] = [dummy]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                alias = r.subs + arr\n" +
+            "                val row0: R = alias[0]\n" +
+            "                row0.k = 0 - 1\n" +
             "    s\n"
-        val ae_o0 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
-        val ae_o2 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
-        expect(ae_o2.receipts).to_contain("key_contract=refused:mutation-during-traversal")
-        expect(ae_o2.receipts.contains("typed_mir=consumed")).to_be(false)
-        for fn_name in [
+        val ae_fns = [
             "alias_via_if_expr",
             "alias_via_collection_index",
             "alias_via_match_expr",
             "alias_via_match_binding",
             "alias_via_sub_field",
-            "alias_via_right_sub_field"
-        ]:
+            "alias_via_right_sub_field",
+            "alias_via_ref",
+            "alias_via_ref_mut",
+            "escape_via_pipe_stmt",
+            "alias_via_pipe_let",
+            "alias_via_sub_array_add"
+        ]
+        val ae_o0 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val ae_o2 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        expect(ae_o2.receipts.split("key_contract=refused:mutation-during-traversal").len() - 1).to_equal(ae_fns.len())
+        expect(ae_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        for fn_name in ae_fns:
             val r0 = execute_typed_collection_mir_fn_v1(ae_o0, fn_name)
             val r2 = execute_typed_collection_mir_fn_v1(ae_o2, fn_name)
             expect(r0.ok).to_be(true)
