@@ -1,0 +1,43 @@
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A dict literal in an `any` slot may mix the types of its values
+
+Guard for `dict_literal_any_values_float_text_refused_2026-12-30`: with
+`pairs: {text: any}` declared, `{"id": number(1.0), "body": string("b")}` was
+refused with E-TYPE-FLOAT-TEXT, because each value was compared with the first
+one and not with the declared type. This is how std.common.json builds objects.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+
+val HEAD = "fn number(v: f64):\n    (\"number\", v)\n\nfn string(v: text):\n    (\"string\", v)\n\nfn object(pairs: {text: any}) -> i64:\n    pairs.len()\n\nfn numbers(pairs: {text: f64}) -> i64:\n    pairs.len()\n\nfn take(v: f64) -> i64:\n    1\n\n"
+
+fn errors_of(body: text) -> text:
+    val parsed = parse_full_frontend(HEAD + body, "src/dict_any.spl", "dict_any", Logger(level: 0))
+    var lowering = HirLowering.with_filename("src/dict_any.spl")
+    val hir = lowering.lower_module(parsed)
+    collect_module_fn_value_receipt_v1("dict_any", hir).errors.join("\n")
+
+describe "a dict literal where {text: any} is declared":
+    it "takes values of different types as an argument":
+        expect(errors_of("fn go() -> i64:\n    object({\"id\": number(1.0), \"body\": string(\"b\")})\n")).to_equal("")
+        expect(errors_of("fn go() -> i64:\n    object({\"id\": 1.5, \"body\": \"b\"})\n")).to_equal("")
+
+    it "takes values of different types in a val with a type":
+        expect(errors_of("fn go() -> i64:\n    val d: {text: any} = {\"id\": 1.5, \"body\": \"b\"}\n    d.len()\n")).to_equal("")
+
+    it "takes a dict, a list and an empty literal as values":
+        expect(errors_of("fn go() -> i64:\n    object({\"id\": 1.5, \"data\": {\"k\": \"v\"}, \"rows\": [1, 2], \"none\": {}, \"empty\": []})\n")).to_equal("")
+        expect(errors_of("fn go() -> i64:\n    object({\"id\": 1.5, \"data\": object({\"a\": 1.5, \"b\": \"x\"})})\n")).to_equal("")
+
+    it "still checks what is inside a value":
+        expect(errors_of("fn go() -> i64:\n    object({\"id\": 1.5, \"body\": take(\"b\")})\n")).to_contain("E-TYPE-FLOAT-TEXT")
+
+    it "still refuses a text where numbers are declared":
+        expect(errors_of("fn go() -> i64:\n    numbers({\"a\": 1.5, \"b\": \"x\"})\n")).to_contain("E-TYPE-FLOAT-TEXT")
