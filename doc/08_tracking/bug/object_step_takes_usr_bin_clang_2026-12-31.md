@@ -1,7 +1,7 @@
 # The object step takes /usr/bin/clang-23, whatever the PATH says
 
-**Date:** 2026-12-31. **State:** open. **Seen with:** rc.87 (aarch64 Linux host);
-release/1.0.0 at 3d3874470393b has the same order in its source (read, not run).
+**Date:** 2026-12-31. **State:** rc.87 has it, repaired on release/1.0.0, two points
+open (see the end). **Seen with:** rc.87 (aarch64 Linux host).
 
 ## What happens
 
@@ -32,20 +32,23 @@ So `/usr/bin` always wins against the PATH.
 
 ## The tip
 
-Partly better. Commit d478e12faeaf6 added `find_clang_for_target`, which passes
-over a clang without the wanted target, but only the bare metal link
-(`70.backend/backend/baremetal_native_link.spl`) calls it. The object step,
-`_llvm_resolve_object_tools_v1` and `_llvm_preferred_object_tools_v1` in
-`70.backend/backend/llvm_backend_tools.spl`, still calls `find_clang()` without
-a target.
+Repaired there. Since commit d478e12faeaf6 (2026-12-29) the object step asks for
+a clang that knows the wanted target (`find_clang_for_target`), in the serial
+lane and in the pool of `70.backend/backend/llvm_backend_tools.spl`. A Stage 2 of
+2026-12-30 (sha256 d431057fd662...), with only `/usr/bin:/bin` in the PATH, asks
+clang-23 for its targets, passes over it and makes the RISC-V object with
+`/usr/bin/clang-18`. rc.87 is from 2026-12-25 and does not have this.
 
-## Way around
+`/usr/bin` still comes before the PATH on the tip.
+
+## Way around for rc.87
 
 `SIMPLE_LLVM_BIN=/usr/lib/llvm-18/bin`: that folder is asked first. With it rc.87
 makes the RISC-V object of a small program on the same host.
 
-## Repair (not done)
+## Still open
 
-1. The object step passes its target triple to `find_clang_for_target`.
-2. The PATH is asked before `/usr/bin`.
-3. A missing target is reported before the first module, not after the last.
+1. When no clang has the target, say so before the first module, not after the
+   last one. How the tip behaves then was not tried.
+2. The PATH before `/usr/bin` would change what every host picks. That needs a
+   decision and is not planned here.
