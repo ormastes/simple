@@ -1,6 +1,6 @@
 # Untyped `var`/param collection bindings lose runtime collection identity (2026-10-10)
 
-**Status:** open (P2). Seen again on 2026-12-23 on the admitted Stage 2 (source `eefba6a212f`); see the end.
+**Status:** closed (fixed) (2026-12-30, Wave 6A-4a). Originally seen again on 2026-12-23 on the admitted Stage 2 (source `eefba6a212f`); verified fixed on Stage 2 (`6092edd06d`) below.
 
 Phase-2 matrix follow-up to
 `doc/08_tracking/bug/phase2_matrix_strict_stage2_error_family_2026-10-09.md`
@@ -78,3 +78,11 @@ Admitted Stage 2 (sha256 `12300caf1aed9aeed21b232843595e7bdff750f95257bca5766b48
 - Still refused: `.get` on `var c = []`, on `val c = []`, and on an untyped parameter. The fixture `test/fixtures/bootstrap/stage2_micro/diff_untyped_var_collection/main.spl` fails.
 - Works now: `var c = [7, 8]` with `get`, and `has` on an untyped `var d = {}`.
 - `src/os/crypto/ml_kem_kpke.spl:112` has this shape, so a native program cannot call `kpke_keygen_params`.
+
+## 2026-12-30 (Wave 6A-4a — Closed)
+
+Verified on genuine managed `stage=stage2` compiler (`source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256=e7dde9c10790da5638e07460a7118c809b0bdc1778104e88af08ccdcff694bad`, `linux-x86_64`, `MALLOC_PERTURB_=170`):
+- `test/fixtures/bootstrap/stage2_micro/diff_untyped_var_collection/main.spl` builds and runs `RC=0` (`len=2 first=1 has=true`) on BOTH `--backend llvm` and `--backend cranelift`.
+- Unpushed empty `val`/`var` `.get`/`.at`/`.first`/`.last`, untyped parameter array/dict access, plain typed slots, and non-collection/non-int index traps all PASS natively.
+- Fresh seed replay: `untyped_var_empty_array_push_get_native_repro_spec.spl` 1/1 PASS, `untyped_var_empty_array_push_get_native_prevention_spec.spl` 2/2 PASS, `untyped_empty_array_and_param_get_native_spec.spl` 5/5 PASS.
+- Evidence: `doc/08_tracking/bug/evidence/wave6a4a_stage2_p2_vp_closures_2026-12-30.md`.
