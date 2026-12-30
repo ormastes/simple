@@ -1,0 +1,319 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl
+"""
+# M6 self-push array copy elision and SSA alloca transform regression spec
+
+Verifies the Tier 1 (`compiler_mir` pack) RSS & speed fixes:
+1. Under M6 value ownership (`passes.value_ownership = true`), self-reassignment
+   `x = x.push(v)` (and `x = x`) does NOT emit a redundant `rt_array_copy` or
+   element-clone loop on `x`, preserves `x` in `m6_owned_local_array_syms`
+   (proven both directly and by returning `x` without copying), and does NOT
+   revoke ownership in `maybe_free_overwritten_array_v1`.
+2. Negative control: cross-variable assignment `y = x` (`assigned_value.id != local.id`)
+   still emits `rt_array_copy` for value-ownership alias isolation.
+3. `ssa_alloca_transform_blocks` (`var_reassign_ssa.spl`) produces the expected
+   `Alloc`/`Load`/`Store` layout for reassigned locals, cross-block-live locals,
+   and reassigned parameters (with entry seed `Store`).
+"""
+
+# @tag: unit, compiler, mir, mir_opt, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering, MirReleasePasses}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{LocalKind, MirLocal}
+use compiler.mir.mir_instructions.*
+use compiler.mir_opt.mir_opt.var_reassign_ssa.{
+    ssa_alloca_transform_blocks,
+    ssa_reassigned_locals_for_blocks,
+    ssa_cross_block_live_locals,
+    ssa_reassigned_param_locals
+}
+
+val M6_SELF_PUSH_SOURCE = """
+fn self_push_only(v: i64) -> i64:
+    var x: [i64] = []
+    x = x.push(v)
+    x = x.push(v + 1)
+    x.len()
+
+fn self_push_then_return(v: i64) -> [i64]:
+    var x: [i64] = []
+    x = x.push(v)
+    return x
+
+fn self_push_str_array(s: text) -> i64:
+    var xs: [text] = []
+    xs = xs.push(s)
+    xs = xs.push("b")
+    xs.len()
+
+fn self_assign_noop(v: i64) -> i64:
+    var x: [i64] = [v]
+    x = x
+    x.len()
+
+fn self_push_loop(n: i64) -> [i64]:
+    var x: [i64] = []
+    var i = 0
+    while i < n:
+        x = x.push(i)
+        i = i + 1
+    return x
+
+fn cross_var_assign_copies(v: i64) -> i64:
+    var x: [i64] = [v]
+    var y: [i64] = []
+    y = x
+    y.push(v + 1)
+    x.len() + y.len()
+"""
+
+fn lower_m6_source(returned_structs: bool) -> MirModule:
+    val ast = parse_full_frontend(M6_SELF_PUSH_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: M6_SELF_PUSH_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(MirReleasePasses(
+        param_struct_copies: returned_structs,
+        returned_structs: returned_structs,
+        literal_object_locals: false,
+        boxed_number_rc: false,
+        value_ownership: true
+    ))
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _M6_MIR_CACHE: MirModule? = None
+var _M6_MIR_RET_CACHE: MirModule? = None
+
+fn m6_mir(returned_structs: bool) -> MirModule:
+    if returned_structs:
+        if not _M6_MIR_RET_CACHE.?:
+            _M6_MIR_RET_CACHE = Some(lower_m6_source(true))
+        return _M6_MIR_RET_CACHE.unwrap()
+    if not _M6_MIR_CACHE.?:
+        _M6_MIR_CACHE = Some(lower_m6_source(false))
+    _M6_MIR_CACHE.unwrap()
+
+fn count_runtime_call(mir: MirModule, fn_name: text, runtime_name: text) -> i64:
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with(".{fn_name}") or function.name.ends_with("__{fn_name}"):
+            var found = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == runtime_name:
+                                        found = found + 1
+                                case _: ()
+                        case _: ()
+            return found
+    -1
+
+fn has_copy_array_loop(mir: MirModule, fn_name: text) -> bool:
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with(".{fn_name}") or function.name.ends_with("__{fn_name}"):
+            for block in function.blocks:
+                match block.label:
+                    case Some(lbl):
+                        if lbl.contains("arr_copy") or lbl.contains("array_copy") or lbl.contains("copy_loop"):
+                            return true
+                    case None: ()
+            return false
+    true
+
+fn count_inst_kind(blocks: [MirBlock], kind_name: text) -> i64:
+    var count = 0
+    for block in blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Alloc(_, _):
+                    if kind_name == "Alloc":
+                        count = count + 1
+                case MirInstKind.Load(_, _):
+                    if kind_name == "Load":
+                        count = count + 1
+                case MirInstKind.Store(_, _):
+                    if kind_name == "Store":
+                        count = count + 1
+                case _: ()
+    count
+
+fn find_alloc_dests(block: MirBlock) -> [i64]:
+    var out: [i64] = []
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Alloc(dest, _):
+                out.push(dest.id)
+            case _: ()
+    out
+
+fn find_store_targets(block: MirBlock) -> [i64]:
+    var out: [i64] = []
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Store(ptr, _):
+                match ptr.kind:
+                    case MirOperandKind.Copy(local):
+                        out.push(local.id)
+                    case _: ()
+            case _: ()
+    out
+
+fn make_local(id: i64, kind: LocalKind, ty: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: None, type_: ty, kind: kind, is_ghost: false)
+
+fn op_copy(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn op_int(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), MirType.i64()))
+
+describe "M6 value ownership self-assignment elision (Tier 1)":
+    it "does not emit rt_array_copy or clone loop for x = x.push(v) or x = x":
+        val mir = m6_mir(false)
+        expect(count_runtime_call(mir, "self_push_only", "rt_array_copy")).to_equal(0)
+        expect(has_copy_array_loop(mir, "self_push_only")).to_equal(false)
+        expect(count_runtime_call(mir, "self_push_str_array", "rt_array_copy")).to_equal(0)
+        expect(has_copy_array_loop(mir, "self_push_str_array")).to_equal(false)
+        expect(count_runtime_call(mir, "self_assign_noop", "rt_array_copy")).to_equal(0)
+        expect(has_copy_array_loop(mir, "self_assign_noop")).to_equal(false)
+        expect(count_runtime_call(mir, "self_push_loop", "rt_array_copy")).to_equal(0)
+        expect(has_copy_array_loop(mir, "self_push_loop")).to_equal(false)
+
+    it "preserves m6_owned_local_array_syms across x = x.push(v) so returning x does not copy":
+        val mir = m6_mir(false)
+        expect(count_runtime_call(mir, "self_push_then_return", "rt_array_copy")).to_equal(0)
+        expect(count_runtime_call(mir, "self_push_loop", "rt_array_copy")).to_equal(0)
+
+    it "keeps release ownership on x = x.push(v) when returned_structs is enabled":
+        val mir = m6_mir(true)
+        expect(count_runtime_call(mir, "self_push_only", "rt_array_copy")).to_equal(0)
+        expect(count_runtime_call(mir, "self_push_only", "rt_array_free")).to_equal(1)
+
+    it "still emits rt_array_copy on cross-variable assignment y = x (negative control)":
+        val mir = m6_mir(false)
+        expect(count_runtime_call(mir, "cross_var_assign_copies", "rt_array_copy")).to_be_greater_than(0)
+
+describe "ssa_alloca_transform_blocks exact output (var_reassign_ssa.spl)":
+    it "slots a single-block reassigned local with 1 Alloc, 2 Stores, and 1 Load":
+        val locals = [
+            make_local(0, LocalKind.Var, MirType.i64()),
+            make_local(1, LocalKind.Temp, MirType.i64())
+        ]
+        val entry = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(1), MirType.i64()), span: None),
+                MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(2), MirType.i64()), span: None),
+                MirInst(kind: MirInstKind.Copy(LocalId(id: 1), LocalId(id: 0)), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(op_copy(1)))
+        )
+        expect(ssa_reassigned_locals_for_blocks([entry])).to_equal([0])
+        expect(ssa_cross_block_live_locals([entry], locals)).to_equal([])
+        expect(ssa_reassigned_param_locals([entry], locals)).to_equal([])
+
+        val res = ssa_alloca_transform_blocks([entry], locals, BlockId(id: 0))
+        expect(res.applied).to_equal(true)
+        expect(res.renamed_count).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Alloc")).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Store")).to_equal(2)
+        expect(count_inst_kind(res.blocks, "Load")).to_equal(1)
+        val allocs = find_alloc_dests(res.blocks[0])
+        expect(allocs).to_equal([2])
+        expect(find_store_targets(res.blocks[0])).to_equal([2, 2])
+
+    it "slots a cross-block-live local defined in entry and read in exit":
+        val locals = [
+            make_local(0, LocalKind.Temp, MirType.i64()),
+            make_local(1, LocalKind.Temp, MirType.i64())
+        ]
+        val b0 = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(42), MirType.i64()), span: None)
+            ],
+            terminator: MirTerminator.Goto(BlockId(id: 1))
+        )
+        val b1 = MirBlock(
+            id: BlockId(id: 1),
+            label: Some("exit"),
+            instructions: [
+                MirInst(kind: MirInstKind.Copy(LocalId(id: 1), LocalId(id: 0)), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(op_copy(1)))
+        )
+        expect(ssa_reassigned_locals_for_blocks([b0, b1])).to_equal([])
+        expect(ssa_cross_block_live_locals([b0, b1], locals)).to_equal([0])
+
+        val res = ssa_alloca_transform_blocks([b0, b1], locals, BlockId(id: 0))
+        expect(res.applied).to_equal(true)
+        expect(res.renamed_count).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Alloc")).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Store")).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Load")).to_equal(1)
+        expect(find_alloc_dests(res.blocks[0])).to_equal([2])
+        expect(find_store_targets(res.blocks[0])).to_equal([2])
+        expect(find_store_targets(res.blocks[1])).to_equal([])
+
+    it "slots a reassigned param with an entry seed Store before body Stores":
+        val locals = [
+            make_local(0, LocalKind.Arg(0), MirType.i64()),
+            make_local(1, LocalKind.Temp, MirType.i64())
+        ]
+        val entry = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.BinOp(LocalId(id: 0), MirBinOp.Add, op_copy(0), op_int(1)), span: None),
+                MirInst(kind: MirInstKind.Copy(LocalId(id: 1), LocalId(id: 0)), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(op_copy(1)))
+        )
+        expect(ssa_reassigned_param_locals([entry], locals)).to_equal([0])
+
+        val res = ssa_alloca_transform_blocks([entry], locals, BlockId(id: 0))
+        expect(res.applied).to_equal(true)
+        expect(res.renamed_count).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Alloc")).to_equal(1)
+        expect(count_inst_kind(res.blocks, "Store")).to_equal(2)
+        expect(count_inst_kind(res.blocks, "Load")).to_equal(2)
+        val allocs = find_alloc_dests(res.blocks[0])
+        expect(allocs).to_equal([2])
+        expect(find_store_targets(res.blocks[0])).to_equal([2, 2])
+        # First Store must be the raw incoming arg seed (Copy(0)), not a Load.
+        match res.blocks[0].instructions[1].kind:
+            case MirInstKind.Store(ptr, value):
+                match ptr.kind:
+                    case MirOperandKind.Copy(slot):
+                        expect(slot.id).to_equal(2)
+                    case _:
+                        expect(false).to_equal(true)
+                match value.kind:
+                    case MirOperandKind.Copy(arg):
+                        expect(arg.id).to_equal(0)
+                    case _:
+                        expect(false).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
