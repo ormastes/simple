@@ -13,6 +13,10 @@ static RuntimeArray *simpleos_as_array(RuntimeValue v)
     RuntimeArray *a = (RuntimeArray *)addr;
     if (a->hdr.type != HEAP_ARRAY || a->len > a->cap) return 0;
     uintptr_t items = (uintptr_t)runtime_array_items(a);
+    if (_rv64_is_byte_packed(a)) {
+        if (items < start || items > end || a->cap > end - items) return 0;
+        return a;
+    }
     if (items < start || items > end || items % _Alignof(RuntimeValue) ||
         a->cap > (end - items) / sizeof(RuntimeValue)) return 0;
     return a;
