@@ -838,6 +838,7 @@ mod interp_ast_guard {
             env_undo: Vec::new(),
             widened_vars: HashSet::new(),
             current_owner: ENTRY_OWNER.to_string(),
+            current_self_owner: None,
         };
         checker.check_top_items(items)
     }
@@ -1137,6 +1138,8 @@ mod interp_ast_guard {
         /// Owner module of the function being checked; selects among
         /// co-compiled same-named callees (`ModuleSymbols::fn_returns_by_owner`).
         current_owner: String,
+        /// Enclosing nominal type for non-static methods (`self.<method>(..)` / `self.<field>`).
+        current_self_owner: Option<String>,
     }
 
     impl<'a> ShapeChecker<'a> {
@@ -1190,13 +1193,31 @@ mod interp_ast_guard {
         }
 
         fn check_function(&mut self, func: &FunctionDef, extra_generics: &[String]) -> Option<String> {
+            self.check_method(func, extra_generics, None)
+        }
+
+        fn check_method(
+            &mut self,
+            func: &FunctionDef,
+            extra_generics: &[String],
+            self_type: Option<&Type>,
+        ) -> Option<String> {
             let saved_owner = std::mem::replace(&mut self.current_owner, function_owner(func).to_string());
-            let res = self.check_function_in_owner(func, extra_generics);
+            let effective_self_type = if func.is_static { None } else { self_type };
+            let effective_self_owner = effective_self_type.and_then(type_head_name);
+            let saved_self = std::mem::replace(&mut self.current_self_owner, effective_self_owner);
+            let res = self.check_function_in_owner(func, extra_generics, effective_self_type);
+            self.current_self_owner = saved_self;
             self.current_owner = saved_owner;
             res
         }
 
-        fn check_function_in_owner(&mut self, func: &FunctionDef, extra_generics: &[String]) -> Option<String> {
+        fn check_function_in_owner(
+            &mut self,
+            func: &FunctionDef,
+            extra_generics: &[String],
+            self_type: Option<&Type>,
+        ) -> Option<String> {
             let saved_env = self.scope_mark();
             let saved_widened = std::mem::take(&mut self.widened_vars);
 
@@ -1204,17 +1225,26 @@ mod interp_ast_guard {
             generics.extend(func.generic_params.iter().cloned());
             collect_widened_assignments(&func.body.statements, &mut self.widened_vars);
 
+            let inferred_self_shape = self_type.map(|st| {
+                ast_type_to_shape(st, &generics, &self.symbols.structs, &self.symbols.enums)
+            });
+            if let Some(ref self_shape) = inferred_self_shape {
+                self.bind_shape("self".to_string(), self_shape.clone());
+            }
+
             for param in &func.params {
                 if let Some(err) = param.default.as_ref().and_then(|d| self.check_expr(d)) {
                     self.scope_restore(saved_env);
                     self.widened_vars = saved_widened;
                     return Some(err);
                 }
-                let shape = param
-                    .ty
-                    .as_ref()
-                    .map(|t| ast_type_to_shape(t, &generics, &self.symbols.structs, &self.symbols.enums))
-                    .unwrap_or(AstShape::Unknown);
+                let shape = if let Some(t) = &param.ty {
+                    ast_type_to_shape(t, &generics, &self.symbols.structs, &self.symbols.enums)
+                } else if param.name == "self" && inferred_self_shape.is_some() {
+                    inferred_self_shape.clone().unwrap_or(AstShape::Unknown)
+                } else {
+                    AstShape::Unknown
+                };
                 self.bind_param(param, shape);
             }
 
@@ -1246,28 +1276,72 @@ mod interp_ast_guard {
             None
         }
 
+        fn check_and_bind_if_let_pattern(
+            &mut self,
+            pat: &Pattern,
+            condition: &Expr,
+            form: &str,
+        ) -> Option<String> {
+            let cond_expr = match condition {
+                Expr::ExistsCheck(inner) => inner.as_ref(),
+                other => other,
+            };
+            let cond_shape = self.infer_expr_shape(cond_expr);
+            if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, form) {
+                return Some(err);
+            }
+            // `if val x = opt:` / `elif val x = opt:` / `while val x = opt:` checks
+            // presence (`rt_is_some` / `rt_is_present`) and binds `x` to the unwrapped
+            // payload `T` (narrowing e.g. `Result<T, E>?` -> `Result<T, E>`). Explicit
+            // `Some(...)` constructor patterns already unwrap one `AstShape::Optional`
+            // layer inside `bind_pattern`, so avoid double-unwrapping `Option<Option<T>>`.
+            let is_explicit_some = matches!(
+                pat,
+                Pattern::Enum { name: owner, variant, .. }
+                    if super::is_option_pattern_owner(Some(owner.as_str())) && variant == "Some"
+            );
+            let bound_shape = if is_explicit_some {
+                &cond_shape
+            } else {
+                match &cond_shape {
+                    AstShape::Optional(inner) => inner.as_ref(),
+                    other => other,
+                }
+            };
+            let mutability = if matches!(pat, Pattern::MutIdentifier(_)) {
+                Mutability::Mutable
+            } else {
+                Mutability::Immutable
+            };
+            self.bind_pattern(pat, bound_shape, mutability, false);
+            None
+        }
+
         fn check_node(&mut self, node: &Node) -> Option<String> {
             match node {
                 Node::Function(f) => self.check_function(f, &[]),
                 Node::Struct(s) => {
+                    let self_ty = Type::Simple(s.name.clone());
                     for m in &s.methods {
-                        if let Some(err) = self.check_function(m, &s.generic_params) {
+                        if let Some(err) = self.check_method(m, &s.generic_params, Some(&self_ty)) {
                             return Some(err);
                         }
                     }
                     None
                 }
                 Node::Class(c) => {
+                    let self_ty = Type::Simple(c.name.clone());
                     for m in &c.methods {
-                        if let Some(err) = self.check_function(m, &c.generic_params) {
+                        if let Some(err) = self.check_method(m, &c.generic_params, Some(&self_ty)) {
                             return Some(err);
                         }
                     }
                     None
                 }
                 Node::Enum(e) => {
+                    let self_ty = Type::Simple(e.name.clone());
                     for m in &e.methods {
-                        if let Some(err) = self.check_function(m, &e.generic_params) {
+                        if let Some(err) = self.check_method(m, &e.generic_params, Some(&self_ty)) {
                             return Some(err);
                         }
                     }
@@ -1283,15 +1357,16 @@ mod interp_ast_guard {
                 }
                 Node::Impl(imp) => {
                     for m in &imp.methods {
-                        if let Some(err) = self.check_function(m, &imp.generic_params) {
+                        if let Some(err) = self.check_method(m, &imp.generic_params, Some(&imp.target_type)) {
                             return Some(err);
                         }
                     }
                     None
                 }
                 Node::Extend(ext) => {
+                    let self_ty = Type::Simple(ext.target_type.clone());
                     for m in &ext.methods {
-                        if let Some(err) = self.check_function(m, &ext.generic_params) {
+                        if let Some(err) = self.check_method(m, &ext.generic_params, Some(&self_ty)) {
                             return Some(err);
                         }
                     }
@@ -1357,11 +1432,10 @@ mod interp_ast_guard {
                     }
                     let saved = self.scope_mark();
                     if let Some(pat) = &if_stmt.let_pattern {
-                        let cond_shape = self.infer_expr_shape(&if_stmt.condition);
-                        if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "if-val condition") {
+                        if let Some(err) = self.check_and_bind_if_let_pattern(pat, &if_stmt.condition, "if-val condition") {
+                            self.scope_restore(saved);
                             return Some(err);
                         }
-                        self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let then_err = self.check_block(&if_stmt.then_block);
                     self.scope_restore(saved);
@@ -1373,11 +1447,10 @@ mod interp_ast_guard {
                             return Some(err);
                         }
                         if let Some(pat) = elif_pat {
-                            let cond_shape = self.infer_expr_shape(elif_cond);
-                            if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "elif-val condition") {
+                            if let Some(err) = self.check_and_bind_if_let_pattern(pat, elif_cond, "elif-val condition") {
+                                self.scope_restore(saved);
                                 return Some(err);
                             }
-                            self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                         }
                         let elif_err = self.check_block(elif_block);
                         self.scope_restore(saved);
@@ -1397,11 +1470,10 @@ mod interp_ast_guard {
                     }
                     let saved = self.scope_mark();
                     if let Some(pat) = &while_stmt.let_pattern {
-                        let cond_shape = self.infer_expr_shape(&while_stmt.condition);
-                        if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "while-val condition") {
+                        if let Some(err) = self.check_and_bind_if_let_pattern(pat, &while_stmt.condition, "while-val condition") {
+                            self.scope_restore(saved);
                             return Some(err);
                         }
-                        self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let err = self.check_block(&while_stmt.body);
                     self.scope_restore(saved);
@@ -1578,11 +1650,10 @@ mod interp_ast_guard {
                     }
                     let saved = self.scope_mark();
                     if let Some(pat) = let_pattern {
-                        let cond_shape = self.infer_expr_shape(condition);
-                        if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "if-val condition") {
+                        if let Some(err) = self.check_and_bind_if_let_pattern(pat, condition, "if-val condition") {
+                            self.scope_restore(saved);
                             return Some(err);
                         }
-                        self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let then_err = self.check_expr(then_branch);
                     self.scope_restore(saved);
@@ -2112,18 +2183,48 @@ mod interp_ast_guard {
                     Expr::Path(parts) if parts.len() == 2 => {
                         self.infer_static_member_shape(&parts[0], &parts[1], Some(args))
                     }
-                    Expr::FieldAccess { receiver, field } => match receiver.as_ref() {
-                        Expr::Identifier(owner) if self.is_static_type_receiver(owner) => {
-                            self.infer_static_member_shape(owner, field, Some(args))
+                    Expr::FieldAccess { receiver, field } => {
+                        if let Expr::Identifier(owner) = receiver.as_ref() {
+                            if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
+                                if let Some(self_owner) = &self.current_self_owner {
+                                    return self
+                                        .symbols
+                                        .method_returns
+                                        .get(&(self_owner.clone(), field.clone()))
+                                        .cloned()
+                                        .unwrap_or(AstShape::Unknown);
+                                }
+                            }
+                            if self.is_static_type_receiver(owner) {
+                                return self.infer_static_member_shape(owner, field, Some(args));
+                            }
                         }
-                        _ => AstShape::Unknown,
-                    },
+                        match self.infer_expr_shape(receiver) {
+                            AstShape::Struct(owner) | AstShape::UserEnum(owner) => self
+                                .symbols
+                                .method_returns
+                                .get(&(owner, field.clone()))
+                                .cloned()
+                                .unwrap_or(AstShape::Unknown),
+                            _ => AstShape::Unknown,
+                        }
+                    }
                     _ => AstShape::Unknown,
                 },
                 Expr::MethodCall {
                     receiver, method, args, ..
                 } => {
                     if let Expr::Identifier(owner) = receiver.as_ref() {
+                        if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
+                            if let Some(self_owner) = &self.current_self_owner {
+                                return self
+                                    .symbols
+                                    .method_returns
+                                    .get(&(self_owner.clone(), method.clone()))
+                                    .cloned()
+                                    .unwrap_or(AstShape::Unknown);
+                            }
+                        }
                         if self.is_static_type_receiver(owner) {
                             return self.infer_static_member_shape(owner, method, Some(args));
                         }
@@ -2165,6 +2266,16 @@ mod interp_ast_guard {
                 },
                 Expr::FieldAccess { receiver, field } => {
                     if let Expr::Identifier(owner) = receiver.as_ref() {
+                        if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
+                            if let Some(self_owner) = &self.current_self_owner {
+                                return self
+                                    .symbols
+                                    .struct_fields
+                                    .get(&(self_owner.clone(), field.clone()))
+                                    .cloned()
+                                    .unwrap_or(AstShape::Unknown);
+                            }
+                        }
                         if !self.env.contains_key(owner)
                             && (owner == "Option" || self.symbols.enums.contains_key(owner))
                         {

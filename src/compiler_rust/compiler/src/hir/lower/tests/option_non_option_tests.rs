@@ -1289,3 +1289,232 @@ fn result_ok_err_patterns_accept_result_and_custom_enums_but_reject_non_result_s
         );
     }
 }
+
+#[test]
+fn unwrapped_optional_result_via_if_val_narrows_to_result_in_hir_and_interp_guard() {
+    // Regression for PR #22433 review item 2: functions and methods returning
+    // `Result<T, E>?` (or `Option<Result<T, E>>`) narrowed via `if val`, `elif val`,
+    // `while val`, or expression-position `if val` (matching `interpreter_binop.spl`
+    // and `run_commands.spl`) must bind the unwrapped `Result<T, E>` in BOTH HIR
+    // lowering and `interp_ast_guard`, while direct un-unwrapped `Ok`/`Err` matches
+    // on `Result<T, E>?` remain rejected with `SPL-PAT-001` (`found Option`).
+
+    // 1. Free-function `Result<T, E>?` shape (`src/app/io/_CliCommands/run_commands.spl:201`).
+    let free_fn_if_val = "\
+fn interpreter_run_abi(name: text) -> Result<i64, text>?:
+    if name == \"ok\":
+        return Some(Ok(42))
+    if name == \"err\":
+        return Some(Err(\"boom\"))
+    None
+
+fn bdd_total(name: text) -> i64:
+    if val res = interpreter_run_abi(name):
+        match res:
+            case Ok(v): return v
+            case Err(_): return -1
+    0
+
+fn main() -> i64:
+    bdd_total(\"ok\") * 10 + bdd_total(\"err\") + bdd_total(\"absent\")
+";
+    parse_and_lower(free_fn_if_val).expect("free-fn Result<T, E>? narrowed via if-val must lower in HIR");
+    assert_eq!(
+        eval_source(free_fn_if_val).expect("free-fn Result<T, E>? narrowed via if-val must pass interp guard & eval"),
+        419
+    );
+
+    // 2. Method-on-self `Result<T, E>?` shape (`src/compiler/70.backend/backend/interpreter_binop.spl:172`).
+    let method_self_if_val = "\
+struct BinopEval:
+    bias: i64
+
+impl BinopEval:
+    fn call_method_by_key(key: text) -> Result<bool, text>?:
+        if key == \"eq_true\":
+            return Some(Ok(true))
+        if key == \"eq_false\":
+            return Some(Ok(false))
+        if key == \"eq_err\":
+            return Some(Err(\"bad\"))
+        None
+
+    fn eval_not_eq(key: text) -> Result<bool, text>?:
+        if val eq_res = self.call_method_by_key(key):
+            match eq_res:
+                case Ok(eq_b): return Some(Ok(not eq_b))
+                case Err(err): return Some(Err(err))
+        None
+
+fn score(r: Result<bool, text>?) -> i64:
+    if val inner = r:
+        match inner:
+            case Ok(b):
+                if b:
+                    return 100
+                return 10
+            case Err(_): return 1
+    0
+
+fn main() -> i64:
+    val ev = BinopEval(bias: 0)
+    score(ev.eval_not_eq(\"eq_true\")) + score(ev.eval_not_eq(\"eq_false\")) + score(ev.eval_not_eq(\"eq_err\")) + score(ev.eval_not_eq(\"missing\"))
+";
+    parse_and_lower(method_self_if_val).expect("impl self method Result<T, E>? narrowed via if-val must lower in HIR");
+    assert_eq!(
+        eval_source(method_self_if_val).expect("impl self method Result<T, E>? narrowed via if-val must eval"),
+        10 + 100 + 1
+    );
+
+    // 3. Explicit `Some(res)`, `elif val`, `while val`, expression `if val`, `.?` ExistsCheck, and `Option<Result<..>>`.
+    let additional_narrowing_forms = "\
+fn step_res(step: i64) -> Option<Result<i64, text>>:
+    if step == 1:
+        return Some(Ok(5))
+    if step == 2:
+        return Some(Err(\"e\"))
+    None
+
+fn probe(a: i64, b: i64) -> i64:
+    var acc = 0
+    if val Some(r1) = step_res(a):
+        match r1:
+            case Ok(v): acc = acc + v
+            case Err(_): acc = acc + 1
+    elif val r2 = step_res(b):
+        match r2:
+            case Ok(v): acc = acc + v * 10
+            case Err(_): acc = acc + 20
+    var cursor = 1
+    while val rw = step_res(cursor):
+        match rw:
+            case Ok(v): acc = acc + v * 100
+            case Err(_): acc = acc + 300
+        cursor = cursor + 1
+    val expr_part = if val rx = step_res(1).?:
+        match rx:
+            case Ok(v): v * 1000
+            case Err(_): 0
+    else:
+        0
+    acc + expr_part
+
+fn main() -> i64:
+    probe(0, 2)
+";
+    parse_and_lower(additional_narrowing_forms).expect("additional Result<T, E>? narrowing forms must lower in HIR");
+    assert_eq!(
+        eval_source(additional_narrowing_forms).expect("additional Result<T, E>? narrowing forms must eval"),
+        20 + 500 + 300 + 5000
+    );
+
+    // 4. Negative controls: matching `Ok`/`Err` directly on `Result<T, E>?` WITHOUT `if val`
+    //    must still be rejected with `SPL-PAT-001` (`found Option`) in BOTH HIR and interp_ast_guard!
+    for bad in [
+        "fn get_res() -> Result<i64, text>?:\n    Some(Ok(1))\nfn main() -> i64:\n    val r = get_res()\n    match r:\n        case Ok(v): v\n        case _: 0\n",
+        "struct S:\n    x: i64\nimpl S:\n    fn m() -> Result<i64, text>?:\n        Some(Ok(1))\n    fn bad() -> i64:\n        match self.m():\n            case Ok(v): v\n            case _: 0\nfn main() -> i64:\n    S(x: 0).bad()\n",
+    ] {
+        let hir_msg = lower_err(bad);
+        assert!(
+            hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Option"),
+            "expected HIR SPL-PAT-001 `found Option` for un-unwrapped Result<T, E>?, got `{hir_msg}` for:\n{bad}"
+        );
+        let eval_msg = eval_err(bad);
+        assert!(
+            eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Option"),
+            "expected interp SPL-PAT-001 `found Option` for un-unwrapped Result<T, E>?, got `{eval_msg}` for:\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn builtin_generic_impl_self_resolves_result_and_option_in_hir_and_interp_guard() {
+    // Regression uncovered by running the full 1,796-module Stage-2 compiler build
+    // (`src/lib/nogc_sync_mut/src/hash.spl:151`): `impl<T, E> Hash for Result<T, E>`
+    // previously left `current_class_type = None` because parameterized builtins are
+    // not pre-registered under bare `"Result"` in `TypeRegistry::name_to_id`, causing
+    // implicit `self` to fall back to `TypeId::VOID` (`()`) and trip default-on
+    // `SPL-PAT-001` (`pattern 'Ok(_)' expects Result<T, E>, found ()`).
+    let valid_builtin_impls = "\
+pub trait MyHash:
+    fn my_hash() -> i64
+
+impl MyHash for i64:
+    fn my_hash() -> i64:
+        self
+
+impl MyHash for text:
+    fn my_hash() -> i64:
+        1
+
+impl<T, E> MyHash for Result<T, E> where T: MyHash, E: MyHash:
+    fn my_hash() -> i64:
+        match self:
+            case Ok(value):
+                value.my_hash() * 3
+            case Err(error):
+                error.my_hash() * 5 + 1
+
+impl<T> MyHash for Option<T> where T: MyHash:
+    fn my_hash() -> i64:
+        match self:
+            case Some(value):
+                value.my_hash() * 7
+            case None:
+                0
+
+fn hash_array<T>(arr: [T]) -> i64 where T: MyHash:
+    var h = 0
+    for elem in arr:
+        h = h + elem.my_hash()
+    h
+
+impl<T> MyHash for [T] where T: MyHash:
+    fn my_hash() -> i64:
+        hash_array(self)
+
+fn main() -> i64:
+    0
+";
+    parse_and_lower(valid_builtin_impls).expect("builtin Result/Option/[T] trait impls must lower in HIR");
+    let ast = Parser::new(valid_builtin_impls)
+        .parse()
+        .expect("parse builtin Result/Option/[T] trait impls");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "builtin Result/Option/[T] trait impls must pass interp_ast_guard"
+    );
+
+    // Cross-family mismatches on `self` inside builtin `impl` blocks must reject with
+    // the true receiver shape (`Option`, `Result`, `[T]`/`Array`) instead of `()`.
+    let wrong_impl_cases = [
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T> Bad for Option<T>:\n    fn bad() -> i64:\n        match self:\n            case Ok(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found Option",
+            "found Option",
+        ),
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T, E> Bad for Result<T, E>:\n    fn bad() -> i64:\n        match self:\n            case Some(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found Result",
+            "found Result",
+        ),
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T> Bad for [T]:\n    fn bad() -> i64:\n        match self:\n            case Ok(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found [T]",
+            "found Array",
+        ),
+    ];
+    for (bad, expected_hir, expected_interp) in wrong_impl_cases {
+        let hir_msg = lower_err(bad);
+        assert!(
+            hir_msg.contains("SPL-PAT-001") && hir_msg.contains(expected_hir),
+            "expected HIR SPL-PAT-001 `{expected_hir}`, got `{hir_msg}` for:\n{bad}"
+        );
+        let eval_msg = eval_err(bad);
+        assert!(
+            eval_msg.contains("SPL-PAT-001") && eval_msg.contains(expected_interp),
+            "expected interp SPL-PAT-001 `{expected_interp}`, got `{eval_msg}` for:\n{bad}"
+        );
+    }
+}
