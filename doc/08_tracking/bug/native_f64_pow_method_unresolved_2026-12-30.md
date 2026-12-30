@@ -17,11 +17,16 @@ Repair: `pow`, `powf`, `powi`, `exp`, `ln`, `log`, `log2`, `log10`, `cbrt`, `hyp
 and the trigonometric and hyperbolic methods call the `rt_math_*` function of the same
 meaning. A signed whole-number exponent, literal or not and of any width, is converted,
 as in the interpreter. An unsigned one is refused: write `u.to_f64()`. An f32 receiver is
-widened for the call and the result narrowed, as for `sqrt`. Any
-other argument that is not a decimal number is refused with the text that `min` has.
+widened for the call and the result narrowed, as for `sqrt`. Any other argument that is
+not a decimal number is refused with the text that `min` has.
 
 Still refused natively, though the interpreter accepts them: `clamp`, `fdiv`,
 `log(base)`, `trunc`, `sign` and the `is_*` questions of a decimal number.
+
+Checked 2026-12-30 with the seed running this compiler: the program of the spec, built and
+run on Windows x86_64, gives the expected values. On Linux x86_64 the LLVM IR of that
+Windows build, with only its two target lines changed, was linked with the C runtime and
+printed the same. That shows the runtime calls there, not a separate lowering for Linux.
 
 Workaround before the repair: `math_pow` of `std.common.math.math`.
 
