@@ -84,8 +84,8 @@ pub unsafe fn alloc_typed_struct_raw(size: i64, type_id: i64) -> *mut u8 {
     ptr
 }
 
-/// Storage encoding of one 8-byte (or 4-byte `F32`) value-struct field slot,
-/// matching `widen_struct_field_value` in `codegen/instr/closures_structs.rs`.
+/// Storage encoding of one 8-byte (or 4-byte `F32`) value-struct/class field
+/// slot, matching `widen_struct_field_value` in `codegen/instr/closures_structs.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueStructFieldKind {
     I64,
@@ -93,7 +93,9 @@ pub enum ValueStructFieldKind {
     F64,
     F32,
     Bool,
+    Char,
     Tagged,
+    OptionalTagged,
 }
 
 impl ValueStructFieldKind {
@@ -118,9 +120,14 @@ pub struct ValueStructLayout {
     pub fields: Vec<ValueStructFieldLayout>,
 }
 
-static VALUE_STRUCT_LAYOUTS: OnceLock<RwLock<HashMap<i64, Arc<ValueStructLayout>>>> = OnceLock::new();
+/// Entry stored in `VALUE_STRUCT_LAYOUTS`: `(is_value_struct, layout)`.
+/// Both value `struct`s and reference `class`es register their field layout for
+/// runtime display (`lookup_struct_display_layout`), while `lookup_value_struct`
+/// returns `Some` only when `is_value_struct` is `true` so classes keep
+/// pointer-identity equality and hashing (Decision 38).
+static VALUE_STRUCT_LAYOUTS: OnceLock<RwLock<HashMap<i64, (bool, Arc<ValueStructLayout>)>>> = OnceLock::new();
 
-fn layout_map() -> &'static RwLock<HashMap<i64, Arc<ValueStructLayout>>> {
+fn layout_map() -> &'static RwLock<HashMap<i64, (bool, Arc<ValueStructLayout>)>> {
     VALUE_STRUCT_LAYOUTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -130,13 +137,24 @@ pub fn register_value_struct_layout(type_id: i64, layout: ValueStructLayout) {
         return;
     }
     if let Ok(mut guard) = layout_map().write() {
-        guard.insert(type_id, Arc::new(layout));
+        guard.insert(type_id, (true, Arc::new(layout)));
     }
 }
 
-/// Remove any value-struct layout registered under `type_id` (used when a
-/// module declares a reference `class` whose name hashes to `type_id`, ensuring
-/// class instances keep pointer-identity equality).
+/// Register (or refresh) the display-only field layout for a Cranelift reference
+/// `class` `type_id`. Overwrites any prior value-struct entry under `type_id` so
+/// class instances keep pointer-identity equality while still rendering their
+/// fields instead of `<invalid-heap:...>`.
+pub fn register_class_display_layout(type_id: i64, layout: ValueStructLayout) {
+    if type_id == 0 {
+        return;
+    }
+    if let Ok(mut guard) = layout_map().write() {
+        guard.insert(type_id, (false, Arc::new(layout)));
+    }
+}
+
+/// Remove any value-struct or class layout registered under `type_id`.
 pub fn unregister_value_struct_layout(type_id: i64) {
     if type_id == 0 {
         return;
@@ -158,7 +176,29 @@ pub fn lookup_value_struct(v: RuntimeValue) -> Option<(usize, i64, Arc<ValueStru
     if type_id == 0 {
         return None;
     }
-    let layout = layout_map().read().ok()?.get(&type_id).cloned()?;
+    let (is_value_struct, layout) = layout_map().read().ok()?.get(&type_id).cloned()?;
+    if !is_value_struct {
+        return None;
+    }
+    let base = (v.to_raw() as usize) & !7usize;
+    if base == 0 {
+        return None;
+    }
+    Some((base, type_id, layout))
+}
+
+/// Look up `(untagged_base_ptr, type_id, layout)` for runtime display of either
+/// a registered value `struct` or a registered reference `class`.
+pub fn lookup_struct_display_layout(v: RuntimeValue) -> Option<(usize, i64, Arc<ValueStructLayout>)> {
+    if v.tag() != tags::TAG_HEAP {
+        return None;
+    }
+    let raw = v.to_raw() as i64;
+    let type_id = unsafe { rt_struct_type_id(raw) };
+    if type_id == 0 {
+        return None;
+    }
+    let (_, layout) = layout_map().read().ok()?.get(&type_id).cloned()?;
     let base = (v.to_raw() as usize) & !7usize;
     if base == 0 {
         return None;
@@ -186,6 +226,31 @@ pub unsafe fn read_struct_u64(base: usize, byte_offset: u32) -> u64 {
 #[inline]
 pub unsafe fn read_struct_i64(base: usize, byte_offset: u32) -> i64 {
     std::ptr::read_unaligned((base + byte_offset as usize) as *const i64)
+}
+
+/// Decode a `ValueStructFieldKind::Char` slot word back into its Unicode scalar.
+/// Mirrors `rt_char_to_string`: default seed JIT stores `char` values as
+/// 1-character `HeapObjectType::String` handles, while `SIMPLE_CHAR_LITERAL_LEXER=1`
+/// and the SMF bridge may store `TAG_SPECIAL` char boxes or raw `u32` code points.
+pub fn decode_struct_char_slot(raw: u64) -> Option<char> {
+    let rv = RuntimeValue::from_raw(raw);
+    if rv.is_nil() {
+        return None;
+    }
+    if rv.heap_type() == Some(super::heap::HeapObjectType::String) {
+        let ptr = rv.as_heap_ptr() as *const super::collections::RuntimeString;
+        if !ptr.is_null() {
+            let bytes = unsafe { (*ptr).as_bytes() };
+            return std::str::from_utf8(bytes).ok().and_then(|s| s.chars().next());
+        }
+    }
+    if let Some(ch) = rv.as_char() {
+        return Some(ch);
+    }
+    if raw <= 0x10FFFF {
+        return char::from_u32(raw as u32);
+    }
+    None
 }
 
 #[inline]
