@@ -5,9 +5,8 @@ use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.register.{validate_registration_package}
 use app.pkg.version.{is_exact_package_semver}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
-use std.common.crypto.ed25519.{pure_ed25519_verify}
-use std.common.crypto.signature_sffi.{ed25519_verify_native_checked}
-use std.nogc_sync_mut.sffi.host_heap.{is_pure_hir_interpreter_runtime}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_seed_checked, ed25519_verify_native_checked}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -126,20 +125,159 @@ pub struct PackageEd25519VerifyInputV1:
     message: [u8]
     signature: [u8]
 
-pub fn _pkg_ed25519_verify_v1(input: PackageEd25519VerifyInputV1) -> Result<(), text>:
+pub struct PackageEd25519SeedSignInputV1:
+    seed: [u8]
+    expected_public_key: [u8]
+    message: [u8]
+
+val _PKG_ED25519_VERIFY_UNAVAILABLE_V1: text = "E-SFFI-017: Ed25519 verification provider unavailable"
+val _PKG_ED25519_ORD8_A_31_V1: [u8] = [
+    0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8,
+    0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8,
+    0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8,
+    0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8
+]
+val _PKG_ED25519_ORD8_B_31_V1: [u8] = [
+    0xc7u8, 0x17u8, 0x6au8, 0x70u8, 0x3du8, 0x4du8, 0xd8u8, 0x4fu8,
+    0xbau8, 0x3cu8, 0x0bu8, 0x76u8, 0x0du8, 0x10u8, 0x67u8, 0x0fu8,
+    0x2au8, 0x20u8, 0x53u8, 0xfau8, 0x2cu8, 0x39u8, 0xccu8, 0xc6u8,
+    0x4eu8, 0xc7u8, 0xfdu8, 0x77u8, 0x92u8, 0xacu8, 0x03u8
+]
+val _PKG_ED25519_L_LE_V1: [u8] = [
+    0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+    0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8
+]
+
+var _pkg_ed25519_provider_state_v1: i64 = 0
+
+fn _pkg_ed25519_bytes_eq_at_v1(buf: [u8], offset: i64, expected_31: [u8], last_y_byte: i64) -> bool:
+    if ((buf[offset + 31] as i64) & 127) != last_y_byte:
+        return false
+    var idx = 0
+    while idx < 31:
+        if buf[offset + idx] != expected_31[idx]:
+            return false
+        idx = idx + 1
+    true
+
+fn _pkg_ed25519_point_strict_valid_at_v1(buf: [u8], offset: i64) -> bool:
+    if buf.len() < offset + 32:
+        return false
+    val high = (buf[offset + 31] as i64) & 127
+    val b0 = buf[offset + 0] as i64
+    if high == 127:
+        var idx = 30
+        var below_ff = false
+        while idx >= 1 and not below_ff:
+            if (buf[offset + idx] as i64) < 255:
+                below_ff = true
+            idx = idx - 1
+        if not below_ff:
+            # All bytes 1..30 are 0xFF and high == 0x7F: y >= p (b0 >= 237) is non-canonical,
+            # and y == p - 1 (b0 == 236) is order-2 torsion (sign=0) or invalid x=-0 (sign=1).
+            return b0 < 236
+    # Reject remaining torsion points (y in {0, 1, ord8_a, ord8_b}) and x=-0 at y=1.
+    if high == 0 and (b0 == 0 or b0 == 1):
+        var j = 1
+        var all_zero = true
+        while j < 31 and all_zero:
+            if (buf[offset + j] as i64) != 0:
+                all_zero = false
+            j = j + 1
+        if all_zero:
+            return false
+    if b0 == 0x26 and high == 5 and _pkg_ed25519_bytes_eq_at_v1(buf, offset, _PKG_ED25519_ORD8_A_31_V1, 5):
+        return false
+    if b0 == 0xc7 and high == 122 and _pkg_ed25519_bytes_eq_at_v1(buf, offset, _PKG_ED25519_ORD8_B_31_V1, 122):
+        return false
+    true
+
+fn _pkg_ed25519_s_is_canonical_v1(signature: [u8]) -> bool:
+    if signature.len() != 64:
+        return false
+    val top = signature[63] as i64
+    if top < 16:
+        return true
+    if top > 16:
+        return false
+    var idx = 30
+    while idx >= 0:
+        val sb = signature[32 + idx] as i64
+        val lb = _PKG_ED25519_L_LE_V1[idx] as i64
+        if sb < lb:
+            return true
+        if sb > lb:
+            return false
+        idx = idx - 1
+    false
+
+fn _pkg_ed25519_native_available_v1() -> Result<bool, text>:
+    if _pkg_ed25519_provider_state_v1 == 1:
+        return Ok(true)
+    if _pkg_ed25519_provider_state_v1 == 2:
+        return Ok(false)
+    val probe_pk: [u8] = [0u8; 32]
+    val probe_sig: [u8] = [0u8; 64]
+    match ed25519_verify_native_checked(probe_pk, [], probe_sig):
+        case Ok(_):
+            _pkg_ed25519_provider_state_v1 = 1
+            Ok(true)
+        case Err(reason):
+            if reason == _PKG_ED25519_VERIFY_UNAVAILABLE_V1:
+                _pkg_ed25519_provider_state_v1 = 2
+                return Ok(false)
+            Err(reason)
+
+pub fn verify_package_ed25519_detached_v1(input: PackageEd25519VerifyInputV1) -> Result<(), text>:
     if input.public_key.len() != 32 or input.signature.len() != 64:
         return Err("invalid_ed25519_length")
-    if is_pure_hir_interpreter_runtime():
-        if pure_ed25519_verify(input.public_key, input.message, input.signature):
-            return Ok(())
+    if not _pkg_ed25519_point_strict_valid_at_v1(input.public_key, 0) or
+            not _pkg_ed25519_point_strict_valid_at_v1(input.signature, 0) or
+            not _pkg_ed25519_s_is_canonical_v1(input.signature):
         return Err("invalid_ed25519_signature")
     match ed25519_verify_native_checked(input.public_key, input.message, input.signature):
         case Ok(valid):
             if valid: Ok(()) else: Err("invalid_ed25519_signature")
         case Err(reason):
-            if reason.starts_with("E-SFFI-017:") and pure_ed25519_verify(input.public_key, input.message, input.signature):
-                return Ok(())
+            if reason == _PKG_ED25519_VERIFY_UNAVAILABLE_V1:
+                if pure_ed25519_verify(input.public_key, input.message, input.signature):
+                    return Ok(())
             Err("invalid_ed25519_signature")
+
+pub fn sign_package_ed25519_seed_checked_v1(input: PackageEd25519SeedSignInputV1) -> Result<[u8], text>:
+    if input.seed.len() != 32 or input.expected_public_key.len() != 32:
+        return Err("Registry signing seed does not match its independently scoped public key")
+    if not _pkg_ed25519_point_strict_valid_at_v1(input.expected_public_key, 0):
+        return Err("Registry signing seed does not match its independently scoped public key")
+    val native_available = match _pkg_ed25519_native_available_v1():
+        case Ok(value): value
+        case Err(_): return Err("Registry detached signature failed verification against its exact object bytes")
+    if native_available:
+        match ed25519_sign_seed_checked(input.seed, input.expected_public_key, input.message):
+            case Ok(signature):
+                if verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+                        public_key: input.expected_public_key, message: input.message, signature: signature)).is_err():
+                    return Err("Registry detached signature failed verification against its exact object bytes")
+                return Ok(signature)
+            case Err(reason):
+                if reason.contains("provider unavailable") or reason.contains("provider is missing"):
+                    ()
+                else:
+                    return Err("Registry signing seed does not match its independently scoped public key")
+    val derived = ed25519_pubkey(input.seed)
+    if derived.len() != 32:
+        return Err("Registry signing seed does not match its independently scoped public key")
+    var idx = 0
+    while idx < 32:
+        if derived[idx] != input.expected_public_key[idx]:
+            return Err("Registry signing seed does not match its independently scoped public key")
+        idx = idx + 1
+    val signature = pure_ed25519_sign(input.seed, input.expected_public_key, input.message)
+    if signature.len() != 64 or not pure_ed25519_verify(input.expected_public_key, input.message, signature):
+        return Err("Registry detached signature failed verification against its exact object bytes")
+    Ok(signature)
 
 fn _authenticate_package_release_shard(data: [u8], signature: [u8],
         trust: PackageReleaseShardTrust) -> Result<SdnValue, text>:
@@ -149,7 +287,7 @@ fn _authenticate_package_release_shard(data: [u8], signature: [u8],
         return Err("Package release shard requires a delegated key and detached Ed25519 signature")
     if not sha256_lower_hex_valid(trust.expected_sha256):
         return Err("Package release shard requires a trusted parent snapshot digest binding")
-    if _pkg_ed25519_verify_v1(PackageEd25519VerifyInputV1(
+    if verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
             public_key: trust.public_key, message: data, signature: signature)).is_err():
         return Err("Package release shard signature is invalid")
     val digest = package_bytes_sha256(data)?

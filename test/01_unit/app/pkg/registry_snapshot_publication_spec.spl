@@ -4,12 +4,13 @@ use std.spec.{describe, it, expect}
 use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationStateV1,
     PackageRegistryPublicationDispositionV1, PackageRegistrySnapshotPublicationPlanV1, plan_package_snapshot_publication_v1}
 use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
-    PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+    PackageSnapshotDetachedSignatures}
+use app.pkg.registry_local_publication.{sign_package_snapshot_export_checked_v1}
 use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport, PackageSnapshotExportInput,
     PackageUnsignedSnapshotExport, PackageUnsignedRegistryObject, export_unsigned_package_snapshot}
 use app.pkg.registry_binding.{PackageSnapshotSignatureRoute}
 use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, verify_package_snapshot}
-use app.pkg.registry_release_shard.{registry_release_shard_key}
+use app.pkg.registry_release_shard.{PackageEd25519VerifyInputV1, registry_release_shard_key, verify_package_ed25519_detached_v1}
 use app.pkg.registry_install.{PackageRegistryInstallMetadata, plan_registry_package_install}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_selection.{PackageArchiveRequest}
@@ -70,7 +71,7 @@ fn _publication_fixture(generation: i64 = 1) -> PublicationFixture:
     val scope = PackageSnapshotSigningScope(registry: "simple.fixture", generation: generation, policy_revision: 1, now_unix_seconds: 110,
         snapshot_sha256: unsigned.snapshot.sha256, denial_content_sha256: unsigned.denial_content_sha256,
         snapshot_public_key: root, release_shard_public_key: shard)
-    val signed = match sign_package_snapshot_export(unsigned, scope, PackageSnapshotRoleSeeds(
+    val signed = match sign_package_snapshot_export_checked_v1(unsigned, scope, PackageSnapshotRoleSeeds(
             snapshot_seed: _publication_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
             release_shard_seed: _publication_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))):
         case Ok(value): value
@@ -187,3 +188,19 @@ describe "signed registry snapshot publication write plan":
         changed.bytes = [1u8]
         unsigned.snapshot = changed
         expect(plan_package_snapshot_publication_v1(unsigned, fixture.signed, fixture.approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)
+        # Strict RFC 8032 / small-order parity across backends: reject torsion (order | 8) and non-canonical y >= p or S >= L.
+        val identity_pk = _publication_hex("0100000000000000000000000000000000000000000000000000000000000000")
+        val identity_forgery_sig = _publication_hex("0100000000000000000000000000000000000000000000000000000000000000" +
+            "0000000000000000000000000000000000000000000000000000000000000000")
+        expect(verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+            public_key: identity_pk, message: fixture.unsigned.snapshot.bytes, signature: identity_forgery_sig)).is_err()).to_be(true)
+        val ord8_pk = _publication_hex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+        expect(verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+            public_key: ord8_pk, message: fixture.unsigned.snapshot.bytes, signature: identity_forgery_sig)).is_err()).to_be(true)
+        val noncanonical_y_pk = _publication_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        expect(verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+            public_key: noncanonical_y_pk, message: fixture.unsigned.snapshot.bytes, signature: fixture.signed.signatures[0].bytes)).is_err()).to_be(true)
+        val noncanonical_s_sig = _publication_hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+            "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+        expect(verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+            public_key: fixture.approval.signing_scope.snapshot_public_key, message: [], signature: noncanonical_s_sig)).is_err()).to_be(true)
