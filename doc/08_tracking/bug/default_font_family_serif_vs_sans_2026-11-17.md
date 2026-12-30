@@ -1,6 +1,6 @@
 # Default font-family: Chrome draws serif, Simple draws sans (2026-11-17)
 
-**Status:** open. Found while re-pinning the 8 px text in `simple_web_renderer_spec`.
+**Status:** FIXED (2026-11-18: default `Style.font_family` set to `serif` matching Chrome 159 / Linux while preserving UA form-control sans and code/kbd mono overrides; pinned by `default_font_family_chrome159_spec.spl`). Found while re-pinning the 8 px text in `simple_web_renderer_spec`.
 
 A page that sets no `font-family` is drawn by Chrome 159 in Liberation Serif
 (`fc-match "Times New Roman"`), the `serif` default. The Simple web renderer draws the

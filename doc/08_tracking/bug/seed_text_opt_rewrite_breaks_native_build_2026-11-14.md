@@ -1,6 +1,6 @@
 # Seed native-build rewrote `text?` to `text`, breaking Option matches (2026-11-14)
 
-Status: partial (verification-pending for the rewrite fix; stall still open)
+Status: Partially Fixed (`normalize_text_opt_if_unparseable` verified by `text_opt_` tests and native-build stall resolved 2026-11-14 via `SIMPLE_NATIVE_BUILD_RUST=1` on `devhub`/`mail_credentials`; cross-module constant-default inlining and `llm_caret` bare-name enum collision remain open)
 
 ## Symptom
 Seed `native-build` of devhub / llm_caret / mail_credentials timed out at 900 s.
