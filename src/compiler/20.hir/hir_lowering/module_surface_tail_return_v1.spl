@@ -237,18 +237,23 @@ class TailResolver:
     me cover_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
         """A match that lists variants gives a value when it lists them all."""
         val joined = self.ref_answer(index, tail.parts[0])
-        if joined.kind == "unit" or tail.name == "": return if joined.kind == "unit": joined else: _tail_unknown()
-        val owner = _tail_find_owner(self.registry, index, tail.name, true)
-        if owner.index < 0: return _tail_unknown()
-        val surface: ModuleSurface = self.registry.surfaces[owner.index]
-        val position = module_surface_name_position(surface.enum_names, owner.name)
-        if position < 0: return _tail_unknown()
-        for variant in surface.enum_values[position].variants:
-            var listed = false
-            for part in tail.parts:
-                if part.kind == "variant" and part.name == variant.name: listed = true
-            if not listed: return _tail_unknown()
-        joined
+        if joined.kind == "unit": return joined
+        val taken = tail.parts[2:].map(\part: part.name)
+        # The type of what is matched, then the name that the arms use. A file may
+        # declare its own `Some` or `Ok`, so those names alone say nothing.
+        val matched = self.ref_answer(index, tail.parts[1])
+        var owner = TailOwner(index: -1, name: "")
+        if matched.kind == "type": owner = _tail_find_owner(self.registry, matched.owner, parser_type_kind_named_name(matched.types[0].kind), true)
+        elif tail.name != "": owner = _tail_find_owner(self.registry, index, tail.name, true)
+        if owner.index >= 0:
+            val surface: ModuleSurface = self.registry.surfaces[owner.index]
+            val position = module_surface_name_position(surface.enum_names, owner.name)
+            if position >= 0:
+                for variant in surface.enum_values[position].variants:
+                    if not taken.contains(variant.name): return _tail_unknown()
+                return joined
+        if (taken.contains("Some") and taken.contains("None")) or (taken.contains("Ok") and taken.contains("Err")): return joined
+        _tail_unknown()
 
     me join_answer(index: i64, parts: [ModuleSurfaceTailRef]) -> TailAnswer:
         """One type for all branches. A branch that ends in `nil` makes it an
