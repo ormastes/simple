@@ -20,8 +20,9 @@ Fix:
 - `type_infer/inference_expr.spl`: `pass` was also read as an absent value
   where `T?` is wanted. As the empty tuple it would be read natively as
   `Some(0)` (measured with rc.87 and `()`), so `()` and `pass` there, also as a
-  branch, now stop a default build with `[E-UNIT-INTO-OPTION]` (a warning
-  under `SIMPLE_BOOTSTRAP=1`, as the rest of that class). Write `None`.
+  branch, now stop a default build with `[E-UNIT-INTO-OPTION]`. Write `None`.
+  A build under `SIMPLE_BOOTSTRAP=1` is not stopped, as for the rest of that
+  class.
 - `95.interp/mir_interpreter.spl`: the one place in the tree that had such a
   `()`: `ScalableVecFence` in a function that returns `InterpError?`.
 
