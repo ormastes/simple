@@ -319,6 +319,10 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
         for _param in &func.params {
             sig.params.push(AbiParam::new(types::I64));
         }
+        if crate::codegen::jit_sandbox::is_sandbox_regfuel_body(func) {
+            // Extra register argument: `reg_fuel`.
+            sig.params.push(AbiParam::new(types::I64));
+        }
     }
 
     // Return type: main() must return I32 for process exit code.
@@ -333,6 +337,10 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
             .find(|spec| spec.name == func.name)
             .and_then(|spec| spec.returns.first().copied());
         sig.returns.push(AbiParam::new(runtime_return.unwrap_or(types::I64)));
+        if crate::codegen::jit_sandbox::is_sandbox_regfuel_body(func) {
+            // Second return register: updated `fuel`.
+            sig.returns.push(AbiParam::new(types::I64));
+        }
     }
 
     sig
