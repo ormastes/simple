@@ -193,6 +193,49 @@ Not fixed by this: the required job is still about 145 s of work once it has
 a runner (the local tier grew from 10 rows to 84), and long
 `workflow_dispatch` runs share the same pool as the required check.
 
+## Hosted slots shared by the heavy workflows (2026-12-30)
+
+The account runs 20 hosted jobs at a time over all its repositories. On
+2026-12-30 all 20 were busy and one of them was a required check: of 16
+required jobs created 03:37-06:21 UTC the wait was 1037 s (median) and 5505 s
+(max), the job itself 236 s. A `max-parallel` limits one matrix of one run;
+three ladders, an RC, its tools run and an SDK run still add up.
+
+So every long build job of `phase-ladder-rung.yml`, `platform-wide-rc.yml`,
+`platform-wide-tools-rc.yml`, `sdk-release.yml` and `windows-build.yml` holds one of seven slots, one per platform family, across
+all workflows, runs and refs of this repository:
+
+| slot `hosted-heavy-...` | platforms |
+|---|---|
+| `linux-x86_64` | linux-x86_64 |
+| `linux-aarch64` | linux-aarch64, windows-aarch64 |
+| `riscv64` | linux-riscv64, freebsd-riscv64, simpleos-* |
+| `darwin` | darwin-arm64, darwin-x86_64 |
+| `windows-x86_64` | windows-x86_64 |
+| `windows-x86_64-msvc` | windows-x86_64-msvc |
+| `freebsd` | freebsd-x86_64, freebsd-aarch64, and any name not listed |
+
+- `queue: max` is required in each block. Without it a group keeps one waiting
+  job and cancels the older one; with it up to 100 wait, first in first out.
+  It must not be combined with `cancel-in-progress: true`.
+- A new long job takes the slot of its platform. Do not add an eighth slot
+  without taking one away elsewhere: simple-ide holds 3 (two spec slots and one
+  short), simple-caret-suite 4 (three and one), simple-os and
+  simple-engineering one per open branch. With one branch each that is 16 of
+  20, which leaves 4 for required checks.
+- A matrix over several slots has no `max-parallel`: waiting jobs of one
+  platform must not hold back another platform.
+- What gets slower: heavy runs that need the same platform take turns. From job
+  times of 2026-12-28..30, one ladder plus one full RC needs about 34-54 h in
+  the busiest slots, and a tools run adds 20-45 h per slot (partly estimated).
+  A nightly therefore completes every second day or later, and a hand-started
+  ladder or SDK run can wait a day or more behind queued tool shards.
+- `schedule` uses the file of `main`, so a change here lands on `main` too.
+- Outside the slots, so not in the 16: `release.yml` (a tagged release must not
+  wait behind a nightly), short jobs (`resolve`, `select`, `publish`,
+  installers), the daily 02:00-04:00 UTC workflows, and the lanes a push to
+  `main` starts.
+
 ## Notes
 
 - Run the loop detached from anything slow. Every minute spent between step 3

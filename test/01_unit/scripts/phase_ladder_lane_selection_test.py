@@ -15,6 +15,8 @@ def test_phase_ladder_selection():
     body = selector.split("        shell: python\n        run: |\n", 1)[1]
     code = dedent(body.split("\n      - ", 1)[0])
     assert "needs: select" in native
+    # Both build jobs share the hosted slots of the heavy workflows.
+    assert native.count("group: hosted-heavy-") == native.count("queue: max") == 2
     assert "needs.select.outputs.lanes != '[]'" in native
     assert "include: ${{ fromJSON(needs.select.outputs.lanes) }}" in native
 
