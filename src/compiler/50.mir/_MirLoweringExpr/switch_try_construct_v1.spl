@@ -1622,6 +1622,9 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        # What a stored `T` value of a generic body binds (`T` itself). Kept
+        # apart: `construct_bindings` holds instantiated types only.
+        var open_bindings: Dict<text, HirType> = {}
         if construct_type_param_names.len() > 0 and explicit_type_args.len() > 0:
             # Explicit constructor type arguments (`Cell<text>(item: nil)`):
             # seed type-parameter bindings before inspecting field values so an
@@ -1706,7 +1709,7 @@ impl MirLowering:
                     ops = ops.push(spread_operand)
                     val spread_nested_name = self.struct_value_syms.get(spread_field_val.id)
                     field_type_names.push(spread_nested_name ?? "")
-                    instance_field_types.push(spread_field_type)
+                    instance_field_types.push(self.spread_instance_field_type_v1(struct_name, spread_local, fi, spread_field_type))
                     fi = fi + 1
                     continue
                 # Declared field omitted at the call site (no named arg, no
@@ -1887,6 +1890,7 @@ impl MirLowering:
                         # Bind before coercion/boxing replaces the value local.
                         val chosen_source_hir = self.construct_field_source_hir_type(chosen, v, chosen.span)
                         construct_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, construct_bindings)
+                        open_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, open_bindings, true)
                     v = self.coerce_native_trait_assignment(v, chosen.kind, field_hir_types[fi], chosen.span)
                     self.check_result_slot_payload_records(v, field_hir_types[fi], "Result field", chosen.span)
                     if val ctor_optional_refusal = self.ctor_arg_optional_into_non_optional_message(struct_name, want, fi, field_hir_types[fi], chosen, v):
@@ -1975,6 +1979,9 @@ impl MirLowering:
                         if field_word.id != v.id:
                             unboxed_field_type = self.local_mir_type_of(v)
                             v = field_word
+                        elif val stored_type = self.local_mir_type_of(v):
+                            if stored_type.kind == MirTypeKind.I64:
+                                unboxed_field_type = Some(self.param_word_field_type_v1())
                     if field_hir_types[fi].kind == HirTypeKind.Any:
                         v = self.tag_any_field_value_v1(v)
                     v = self.list_of_typed_array_v1(chosen.kind, v, Some(field_hir_types[fi])) ?? v
@@ -2136,6 +2143,11 @@ impl MirLowering:
                         if construct_bindings.has(tp_name):
                             val bound_arg: HirType = construct_bindings[tp_name]
                             constructed_args.push(bound_arg)
+                        elif open_bindings.has(tp_name):
+                            val open_arg: HirType = open_bindings[tp_name]
+                            constructed_args.push(open_arg)
+                        elif val spread_arg = self.spread_type_arg_v1(has_spread, spread_local, constructed_args.len()):
+                            constructed_args.push(spread_arg)
                         else:
                             constructed_complete = false
                     if not constructed_complete:
