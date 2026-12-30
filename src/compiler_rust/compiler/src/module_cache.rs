@@ -1044,6 +1044,17 @@ pub fn is_module_namespace_dict(dict: &DictMap) -> bool {
         .is_some_and(|(held, _)| Arc::as_ptr(held) as usize == addr)
 }
 
+/// The name of the module whose namespace `dict` is (file stem, or the package
+/// directory for an `__init__.spl`), also for its filtered copy. For messages.
+pub fn module_namespace_name(dict: &Arc<DictMap>) -> Option<String> {
+    let own = Value::Dict(Arc::clone(module_dict_view(dict)?.table.own()));
+    let owner = module_exports_owner(&own)?;
+    let path = Path::new(&*owner);
+    let stem = path.file_stem()?;
+    let name = if stem == "__init__" { path.parent()?.file_name()? } else { stem };
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// The registered view of `dict` when it resolves anything beyond `dict`
 /// itself; `None` for plain dicts and modules that imported nothing whole.
 pub fn layered_view(dict: &Arc<DictMap>) -> Option<TableView> {

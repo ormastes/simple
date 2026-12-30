@@ -1720,9 +1720,13 @@ pub fn arm_new_with_binding_and_rationale(pattern: i64, guard: i64, body: [i64],
     idx
 
 pub fn arm_get_pattern(idx: i64) -> i64:
+    if idx < 0 or idx >= arm_pattern.len():
+        return -1
     arm_pattern[idx]
 
 pub fn arm_get_guard(idx: i64) -> i64:
+    if idx < 0 or idx >= arm_guard.len():
+        return -1
     arm_guard[idx]
 
 fn _flat_csv_count(raw: text) -> i64:
@@ -1791,9 +1795,13 @@ fn _flat_csv_at(raw: text, pos: i64) -> i64:
 pub fn arm_get_body(idx: i64) -> [i64]:
     # Read from the flat [text] mirror (see arm_body_flat above): decoding a
     # fresh [i64] from text sidesteps the seed's nested-[[i64]] element erasure.
-    if idx >= 0 and idx < arm_body_flat.len():
+    if idx < 0:
+        return []
+    if idx < arm_body_flat.len():
         return ast_i64_list_split(arm_body_flat[idx])
-    arm_body[idx]
+    if idx < arm_body.len():
+        return arm_body[idx]
+    []
 
 pub fn arm_body_len(idx: i64) -> i64:
     if idx < 0: return 0
@@ -1812,6 +1820,8 @@ pub fn arm_body_at(idx: i64, pos: i64) -> i64:
     -1
 
 pub fn arm_get_binding(idx: i64) -> text:
+    if idx < 0 or idx >= arm_binding.len():
+        return ""
     arm_binding[idx]
 
 pub fn arm_get_rationale(idx: i64) -> text:
@@ -1857,12 +1867,18 @@ pub fn elif_count() -> i64:
     elif_cond.len()
 
 pub fn elif_get_cond(idx: i64) -> i64:
+    if idx < 0 or idx >= elif_cond.len():
+        return -1
     elif_cond[idx]
 
 pub fn elif_get_body(idx: i64) -> [i64]:
+    if idx < 0 or idx >= elif_body.len():
+        return []
     elif_body[idx]
 
 pub fn elif_get_else(idx: i64) -> [i64]:
+    if idx < 0 or idx >= elif_else.len():
+        return []
     elif_else[idx]
 
 pub fn elif_body_len(idx: i64) -> i64:
@@ -2234,8 +2250,42 @@ export ast_decl_bridge_scope_enter, ast_decl_bridge_scope_exit
 # module_decls is a legacy compatibility pool: module_add_decl writes the
 # authoritative module_decl_slots. That owner supports a preallocated tail;
 # validate its active prefix rather than rejecting legitimate spare slots.
+fn flat_csv_is_i64_list_v1(raw: text) -> bool:
+    if raw == "":
+        return true
+    val parts = raw.split(",")
+    var pi = 0
+    while pi < parts.len():
+        val piece = parts[pi]
+        if piece == "":
+            return false
+        val parsed = ast_parse_i64(piece)
+        if piece != "{parsed}":
+            return false
+        pi = pi + 1
+    true
+
+fn flat_csv_matches_i64_list_v1(raw: text, expected: [i64]) -> bool:
+    if raw == "":
+        return expected.len() == 0
+    val parts = raw.split(",")
+    if parts.len() != expected.len():
+        return false
+    var pi = 0
+    while pi < parts.len():
+        val piece = parts[pi]
+        if piece == "":
+            return false
+        val parsed = ast_parse_i64(piece)
+        if piece != "{parsed}" or parsed != expected[pi]:
+            return false
+        pi = pi + 1
+    true
+
 pub fn flat_decl_pools_consistent() -> bool:
     if ast_decl_count_slot.len() > 1 or ast_module_decl_count_slot.len() > 1:
+        return false
+    if ast_decl_mirror_high_slot.len() > 1 or ast_module_decl_mirror_high_slot.len() > 1:
         return false
     if module_path_slot.len() < 1 or lexer_state_core_pos_slot.len() < 1 or lexer_state_core_line_slot.len() < 1:
         return false
@@ -2251,6 +2301,25 @@ pub fn flat_decl_pools_consistent() -> bool:
         if decl_index < 0 or decl_index >= count:
             return false
         module_index = module_index + 1
+    var legacy_mod_i = 0
+    while legacy_mod_i < module_decls.len():
+        val legacy_did = module_decls[legacy_mod_i]
+        if legacy_did < 0 or legacy_did >= count:
+            return false
+        legacy_mod_i = legacy_mod_i + 1
+    val arm_count = arm_pattern.len()
+    if arm_guard.len() != arm_count or arm_body.len() != arm_count or
+            arm_body_flat.len() != arm_count or arm_binding.len() != arm_count or
+            arm_rationale.len() != arm_count:
+        return false
+    var arm_i = 0
+    while arm_i < arm_count:
+        if not flat_csv_matches_i64_list_v1(arm_body_flat[arm_i], arm_body[arm_i]):
+            return false
+        arm_i = arm_i + 1
+    val elif_n = elif_cond.len()
+    if elif_body.len() != elif_n or elif_else.len() != elif_n:
+        return false
     if decl_tag.len() != count: return false
     if decl_span.len() != count: return false
     if decl_name.len() != count: return false
@@ -2304,6 +2373,35 @@ pub fn flat_decl_pools_consistent() -> bool:
     if macro_use_args.len() != macro_uses or macro_use_line.len() != macro_uses or
             macro_use_col.len() != macro_uses:
         return false
+    var di = 0
+    while di < count:
+        val dtag = decl_tag[di]
+        if dtag < 1 or dtag > 18:
+            return false
+        if not flat_csv_matches_i64_list_v1(decl_body_stmts_flat[di], decl_body_stmts[di]):
+            return false
+        if not flat_csv_is_i64_list_v1(decl_param_mut_text[di]):
+            return false
+        if not flat_csv_is_i64_list_v1(decl_param_default_text[di]):
+            return false
+        if dtag == DECL_ENUM:
+            val variant_counts = decl_field_bits[di]
+            val flat_types_len = decl_field_types[di].len()
+            if variant_counts.len() > decl_field_names[di].len():
+                return false
+            var running_payload: i64 = 0
+            var vi = 0
+            while vi < variant_counts.len():
+                val vc = variant_counts[vi]
+                if vc < 0 or vc > flat_types_len - running_payload:
+                    return false
+                running_payload = running_payload + vc
+                vi = vi + 1
+            if variant_counts.len() > 0 and running_payload != flat_types_len:
+                return false
+            if variant_counts.len() == 0 and flat_types_len != 0:
+                return false
+        di = di + 1
     true
 export decl_pools_promote_transient_owners, decl_pools_release_parse_scratch_v1
 export macro_facts_reset, macro_fact_def_push, macro_fact_use_push

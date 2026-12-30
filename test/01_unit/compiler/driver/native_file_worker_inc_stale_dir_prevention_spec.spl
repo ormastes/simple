@@ -1,0 +1,315 @@
+# Prevention specification for bug:
+# file_worker_incremental_dirs_never_removed_2026-12-30
+#
+# Verifies all race-free and path-safety invariants of the file-worker-incremental
+# stale-folder sweeper: live claim protection, fresh TTL protection, dead-PID
+# cleanup after TTL, claim-before-read/sweep ordering, own-folder protection under
+# clock skew, non-empty producer preservation, path containment and symlink safety,
+# and sweep throttling via `.last-sweep`.
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, file_delete,
+    file_exists, file_write, getpid, host_os, process_run, time_now_unix_micros}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
+    file_worker_inc_manifest_encode_v2}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    file_worker_inc_dir_v1, file_worker_inc_producer_v1,
+    file_worker_inc_prepare_v1, file_worker_inc_source_digest_v1,
+    file_worker_inc_iface_digest_v1, file_worker_inc_fast_restore_with_digest_v1,
+    _inc_is_hex64_v1, _inc_parse_layout_v1, _inc_parse_positive_pid_v1,
+    _inc_dir_is_stale_v1, _inc_inspect_output_dir_v1,
+    _sweep_stale_inc_dirs_at_v1, _inc_claim_and_sweep_at_v1}
+
+fn _prev_tmp_root(tag: text) -> text:
+    val root = "/tmp/fw_inc_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _made = dir_create_all(root)
+    root
+
+fn _plant_folder(dir: text, tag: text) -> bool:
+    if not dir_create_all(dir + "/obj"):
+        return false
+    file_write(dir + "/manifest", "manifest-{tag}\n") and
+        file_write(dir + "/obj/unit.1111.o", "obj-{tag}")
+
+describe "file-worker-incremental stale folder prevention":
+    it "never removes a folder holding a live build, pending, or reuse claim even past 72h":
+        val cache_root = _prev_tmp_root("live_claims")
+        val p_build = file_worker_inc_producer_v1("live-build", [])
+        val p_pending = file_worker_inc_producer_v1("live-pending", [])
+        val p_reuse = file_worker_inc_producer_v1("live-reuse", [])
+        val p_cur = file_worker_inc_producer_v1("current-sweep", [])
+
+        val d_build = file_worker_inc_dir_v1(cache_root, p_build, "/out/a")
+        val d_pending = file_worker_inc_dir_v1(cache_root, p_pending, "/out/b")
+        val d_reuse = file_worker_inc_dir_v1(cache_root, p_reuse, "/out/c")
+        val d_cur = file_worker_inc_dir_v1(cache_root, p_cur, "/out/cur")
+
+        expect(_plant_folder(d_build, "b")).to_equal(true)
+        expect(_plant_folder(d_pending, "p")).to_equal(true)
+        expect(_plant_folder(d_reuse, "r")).to_equal(true)
+
+        val pid = getpid()
+        expect(file_write("{d_build}/build.{pid}", "build\n")).to_equal(true)
+        expect(file_write("{d_pending}/pending.{pid}.0123456789abcdef", "pending\n")).to_equal(true)
+        expect(file_write("{d_reuse}/reuse.{pid}", "reuse\n")).to_equal(true)
+
+        val now_secs = time_now_unix_micros() / 1000000
+        # 6 days later: every live-claimed folder must still be protected.
+        val res = _inc_claim_and_sweep_at_v1(d_cur, now_secs + 518400, 259200, 0)
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(0)
+
+        expect(dir_exists(d_build)).to_equal(true)
+        expect(file_exists("{d_build}/manifest")).to_equal(true)
+        expect(dir_exists(d_pending)).to_equal(true)
+        expect(dir_exists(d_reuse)).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "preserves fresh unclaimed folders within 72h TTL and removes them at the TTL boundary":
+        val cache_root = _prev_tmp_root("ttl_boundary")
+        val p_old = file_worker_inc_producer_v1("ttl-old", [])
+        val p_cur = file_worker_inc_producer_v1("ttl-cur", [])
+        val d_old = file_worker_inc_dir_v1(cache_root, p_old, "/out/ttl")
+        val d_cur = file_worker_inc_dir_v1(cache_root, p_cur, "/out/cur")
+
+        expect(_plant_folder(d_old, "ttl")).to_equal(true)
+        val inspected = _inc_inspect_output_dir_v1(d_old)
+        expect(inspected.0).to_equal(false)
+        expect(inspected.1 > 0).to_equal(true)
+
+        # 1 second before the 72h TTL expires -> must remain.
+        val before = _inc_claim_and_sweep_at_v1(d_cur, inspected.1 + 259199, 259200, 0)
+        expect(before.0).to_equal(true)
+        expect(before.1).to_equal(0)
+        expect(dir_exists(d_old)).to_equal(true)
+
+        # Exactly at 72h TTL -> eligible and removed along with empty producer dir.
+        val at_ttl = _inc_claim_and_sweep_at_v1(d_cur, inspected.1 + 259200, 259200, 0)
+        expect(at_ttl.0).to_equal(true)
+        expect(at_ttl.1).to_equal(1)
+        expect(dir_exists(d_old)).to_equal(false)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{p_old}")).to_equal(false)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "cleans up stale dead-PID claims after TTL while keeping fresh dead-PID claims within TTL":
+        val cache_root = _prev_tmp_root("dead_pid")
+        val p_dead = file_worker_inc_producer_v1("dead-proc", [])
+        val p_cur = file_worker_inc_producer_v1("live-proc", [])
+        val d_dead = file_worker_inc_dir_v1(cache_root, p_dead, "/out/dead")
+        val d_cur = file_worker_inc_dir_v1(cache_root, p_cur, "/out/cur")
+
+        expect(_plant_folder(d_dead, "dead")).to_equal(true)
+        # PID 99999999 exceeds OS PID limits and is never running.
+        expect(file_write("{d_dead}/build.99999999", "build\n")).to_equal(true)
+        expect(file_write("{d_dead}/pending.99999999.0123456789abcdef", "pending\n")).to_equal(true)
+
+        val inspected = _inc_inspect_output_dir_v1(d_dead)
+        expect(inspected.0).to_equal(false)
+        expect(inspected.1 > 0).to_equal(true)
+
+        # Within TTL (e.g. another PID namespace / container): still protected by mtime.
+        val fresh_run = _inc_claim_and_sweep_at_v1(d_cur, inspected.1 + 120, 259200, 0)
+        expect(fresh_run.1).to_equal(0)
+        expect(dir_exists(d_dead)).to_equal(true)
+
+        # Past TTL: dead-PID folder and empty producer parent are cleaned up.
+        val stale_run = _inc_claim_and_sweep_at_v1(d_cur, inspected.1 + 259205, 259200, 0)
+        expect(stale_run.1).to_equal(1)
+        expect(dir_exists(d_dead)).to_equal(false)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{p_dead}")).to_equal(false)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "writes build.<pid> claim before reading manifest and before sweeping":
+        val cache_root = _prev_tmp_root("claim_before_read")
+        val prod = file_worker_inc_producer_v1("claim-order", [])
+        val cur_dir = file_worker_inc_dir_v1(cache_root, prod, "/out/claim_bin")
+        val src_path = "{cache_root}/src/m.spl"
+        val obj_bytes = "compiled-object-bytes"
+        val obj_digest = sha256_text(obj_bytes)
+        val obj_path = "{cur_dir}/obj/m.{obj_digest}.o"
+
+        expect(dir_create_all("{cache_root}/src")).to_equal(true)
+        expect(dir_create_all("{cur_dir}/obj")).to_equal(true)
+        expect(file_write(src_path, "pub fn answer() -> i64: 42\n")).to_equal(true)
+        expect(file_write(obj_path, obj_bytes)).to_equal(true)
+
+        val row = FileWorkerIncRowV1(
+            path: src_path,
+            source_digest: file_worker_inc_source_digest_v1(src_path),
+            iface_digest: file_worker_inc_iface_digest_v1(src_path),
+            imports_known: true,
+            imports: [],
+            object_digest: obj_digest,
+            cached_object: obj_path,
+            functions: 1,
+            statics: 0,
+            capsule: "",
+            macro_candidate: macro_forward_candidate_unknown_v1())
+        val out_bytes = "linked-binary"
+        val out_digest = sha256_text(out_bytes)
+        expect(file_write("{cur_dir}/output", out_bytes)).to_equal(true)
+        val encoded = file_worker_inc_manifest_encode_v2([row], out_digest, prod, "scope-1", "inv-1")
+        expect(file_write("{cur_dir}/manifest", encoded)).to_equal(true)
+
+        # Before prepare, no claim file exists.
+        val claim_file = "{cur_dir}/build.{getpid()}"
+        expect(file_exists(claim_file)).to_equal(false)
+
+        var selected: Dict<text, text> = {}
+        selected[src_path] = file_worker_inc_source_digest_v1(src_path)
+        val (reuse_path, reused) = file_worker_inc_prepare_v1(cur_dir, prod, [src_path],
+            selected, "scope-1", "inv-1", "")
+        expect(reuse_path != "").to_equal(true)
+        expect(reused).to_equal(1)
+        expect(file_exists(claim_file)).to_equal(true)
+        # Concurrent sweeper sees the live claim immediately and will never delete cur_dir.
+        expect(_inc_inspect_output_dir_v1(cur_dir).0).to_equal(true)
+
+        # Fast-restore also ensures a live claim exists before reading cached output.
+        expect(file_delete(claim_file)).to_equal(true)
+        expect(file_exists(claim_file)).to_equal(false)
+        val restored_out = "{cache_root}/restored_bin"
+        expect(file_worker_inc_fast_restore_with_digest_v1(cur_dir, restored_out, out_digest)).to_equal(true)
+        expect(file_exists(claim_file)).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "never removes own folder even with zero TTL or clock skew, and fails closed on invalid inputs":
+        val cache_root = _prev_tmp_root("own_protected")
+        val prod = file_worker_inc_producer_v1("own-prod", [])
+        val own_dir = file_worker_inc_dir_v1(cache_root, prod, "/out/own_bin")
+        expect(_plant_folder(own_dir, "own")).to_equal(true)
+
+        val now_secs = time_now_unix_micros() / 1000000
+        # Even without a build.<pid> file and with max_age_secs=0, own_dir is skipped by identity.
+        val removed = _sweep_stale_inc_dirs_at_v1(own_dir, now_secs + 1000000, 0, 0)
+        expect(removed).to_equal(0)
+        expect(dir_exists(own_dir)).to_equal(true)
+        expect(file_exists("{own_dir}/manifest")).to_equal(true)
+
+        # Pure staleness predicate fail-closed checks (clock skew, zero mtime, negative TTL, live claim).
+        expect(_inc_dir_is_stale_v1(1000, 999, 0, false)).to_equal(false)
+        expect(_inc_dir_is_stale_v1(0, 500000, 1, false)).to_equal(false)
+        expect(_inc_dir_is_stale_v1(1000, 0, 1, false)).to_equal(false)
+        expect(_inc_dir_is_stale_v1(1000, 500000, -1, false)).to_equal(false)
+        expect(_inc_dir_is_stale_v1(1000, 500000, 1, true)).to_equal(false)
+        expect(_inc_dir_is_stale_v1(1000, 1000 + 259200, 259200, false)).to_equal(true)
+        expect(_inc_dir_is_stale_v1(1000, 1000 + 259199, 259200, false)).to_equal(false)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "preserves a non-empty producer directory when one sibling output is live and another is stale":
+        val cache_root = _prev_tmp_root("mixed_siblings")
+        val shared_p = file_worker_inc_producer_v1("shared-prod", [])
+        val cur_p = file_worker_inc_producer_v1("sweeper-prod", [])
+        val stale_out = file_worker_inc_dir_v1(cache_root, shared_p, "/out/stale")
+        val live_out = file_worker_inc_dir_v1(cache_root, shared_p, "/out/live")
+        val cur_dir = file_worker_inc_dir_v1(cache_root, cur_p, "/out/cur")
+
+        expect(_plant_folder(stale_out, "stale")).to_equal(true)
+        expect(_plant_folder(live_out, "live")).to_equal(true)
+        expect(file_write("{live_out}/build.{getpid()}", "build\n")).to_equal(true)
+
+        val now_secs = time_now_unix_micros() / 1000000
+        val res = _inc_claim_and_sweep_at_v1(cur_dir, now_secs + 300000, 259200, 0)
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(1)
+
+        expect(dir_exists(stale_out)).to_equal(false)
+        expect(dir_exists(live_out)).to_equal(true)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{shared_p}")).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "enforces strict path containment, rejects non-hex names, and never follows symlinks":
+        val valid_hex = sha256_text("valid")
+        expect(_inc_is_hex64_v1(valid_hex)).to_equal(true)
+        expect(_inc_is_hex64_v1(valid_hex.substring(0, 63))).to_equal(false)
+        expect(_inc_is_hex64_v1("A" + valid_hex.substring(1))).to_equal(false)
+        expect(_inc_is_hex64_v1("..")).to_equal(false)
+
+        expect(_inc_parse_layout_v1("").0).to_equal("")
+        expect(_inc_parse_layout_v1("build/test_tmp/foo/cache").0).to_equal("")
+        expect(_inc_parse_layout_v1("/tmp/other/{valid_hex}/{valid_hex}").0).to_equal("")
+        expect(_inc_parse_layout_v1("/tmp/file-worker-incremental/short/{valid_hex}").0).to_equal("")
+        expect(_inc_parse_layout_v1("/tmp/file-worker-incremental/{valid_hex}/..").0).to_equal("")
+        expect(_inc_parse_layout_v1("/tmp/escape/../file-worker-incremental/{valid_hex}/{valid_hex}").0).to_equal("")
+        val parsed = _inc_parse_layout_v1("/tmp/cache/file-worker-incremental/{valid_hex}/{valid_hex}/")
+        expect(parsed.0).to_equal("/tmp/cache/file-worker-incremental")
+        expect(parsed.1).to_equal(valid_hex)
+        expect(parsed.2).to_equal(valid_hex)
+
+        expect(_inc_parse_positive_pid_v1("12345")).to_equal(12345)
+        expect(_inc_parse_positive_pid_v1("0")).to_equal(0)
+        expect(_inc_parse_positive_pid_v1("-5")).to_equal(0)
+        expect(_inc_parse_positive_pid_v1("123.tmp.123.1")).to_equal(0)
+        expect(_inc_parse_positive_pid_v1("")).to_equal(0)
+
+        # Non-hex sibling directories and symlinked output directories must never be deleted.
+        val cache_root = _prev_tmp_root("path_safety")
+        val cur_p = file_worker_inc_producer_v1("safe-cur", [])
+        val other_p = file_worker_inc_producer_v1("safe-other", [])
+        val cur_dir = file_worker_inc_dir_v1(cache_root, cur_p, "/out/cur")
+        val non_hex_dir = "{cache_root}/file-worker-incremental/keep-custom-dir"
+        val external_victim = "{cache_root}/external_victim"
+        val sym_parent = "{cache_root}/file-worker-incremental/{other_p}"
+        val sym_out = "{sym_parent}/{sha256_text(\"/out/symlink\")}"
+
+        expect(dir_create_all(non_hex_dir)).to_equal(true)
+        expect(file_write("{non_hex_dir}/sentinel.txt", "keep")).to_equal(true)
+        expect(dir_create_all(external_victim)).to_equal(true)
+        expect(file_write("{external_victim}/important.txt", "do-not-delete")).to_equal(true)
+        expect(dir_create_all(sym_parent)).to_equal(true)
+
+        var symlink_created = false
+        if host_os() != "windows":
+            val ln_res = process_run("ln", ["-s", external_victim, sym_out])
+            symlink_created = ln_res.2 == 0
+
+        val now_secs = time_now_unix_micros() / 1000000
+        val res = _inc_claim_and_sweep_at_v1(cur_dir, now_secs + 500000, 259200, 0)
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(0)
+        expect(file_exists("{non_hex_dir}/sentinel.txt")).to_equal(true)
+        expect(file_exists("{external_victim}/important.txt")).to_equal(true)
+        if symlink_created:
+            expect(dir_exists(sym_parent)).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "throttles repeated cross-folder sweeps via .last-sweep within min_interval_secs":
+        val cache_root = _prev_tmp_root("throttle")
+        val p1 = file_worker_inc_producer_v1("throttle-1", [])
+        val p2 = file_worker_inc_producer_v1("throttle-2", [])
+        val p_cur = file_worker_inc_producer_v1("throttle-cur", [])
+        val d1 = file_worker_inc_dir_v1(cache_root, p1, "/out/1")
+        val d2 = file_worker_inc_dir_v1(cache_root, p2, "/out/2")
+        val d_cur = file_worker_inc_dir_v1(cache_root, p_cur, "/out/cur")
+
+        expect(_plant_folder(d1, "t1")).to_equal(true)
+        val now_secs = time_now_unix_micros() / 1000000
+        # First sweep runs and writes .last-sweep (mtime ~= now_secs).
+        val first = _inc_claim_and_sweep_at_v1(d_cur, now_secs, 0, 3600)
+        expect(first.0).to_equal(true)
+        expect(first.1).to_equal(1)
+        expect(dir_exists(d1)).to_equal(false)
+
+        # Plant a second stale folder and sweep 60s later (< 3600s interval): throttled!
+        expect(_plant_folder(d2, "t2")).to_equal(true)
+        val throttled = _inc_claim_and_sweep_at_v1(d_cur, now_secs + 60, 0, 3600)
+        expect(throttled.0).to_equal(true)
+        expect(throttled.1).to_equal(0)
+        expect(dir_exists(d2)).to_equal(true)
+
+        # Once interval elapses (3601s >= 3600s): sweep runs again and removes d2.
+        val unthrottled = _inc_claim_and_sweep_at_v1(d_cur, now_secs + 3601, 0, 3600)
+        expect(unthrottled.0).to_equal(true)
+        expect(unthrottled.1).to_equal(1)
+        expect(dir_exists(d2)).to_equal(false)
+
+        val _clean = dir_remove_all(cache_root)

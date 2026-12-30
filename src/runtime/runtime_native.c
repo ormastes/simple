@@ -2971,7 +2971,8 @@ static inline void rt_core_note_immortal_min_addr(uintptr_t p) {
  * dict scope-read view and for the fork selfchecks that hold it. */
 #define rt_core_immortal_registry_lock (rt_core_immortal_shards[0].lock)
 
-/* Scatters every object, unlike rt_pointer_hash: core_dict_scope_read_heap_v1
+/* Scatters every object on each platform; rt_pointer_hash keeps neighbours
+ * together on glibc, with longer runs. core_dict_scope_read_heap_v1
  * gives up after RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 probes, so runs must be short. */
 static inline uint64_t rt_core_immortal_hash64(uintptr_t p) {
     uint64_t x = (uint64_t)p;

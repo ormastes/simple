@@ -1,0 +1,142 @@
+# Bug: seed_module_call_runs_dictionary_method_2026-12-31
+#
+# The seed interpreter keeps a module as a dictionary value. A call of a
+# function the module does not have ran the dictionary method of that name:
+# `use std.fs`, `fs.copy(a, b)` made no file and no error. Such a call is
+# refused in the words of the JIT; a real dictionary keeps every method.
+#
+# Each row runs a small program with the seed as a child process, on the
+# interpreter lane and on the JIT lane.
+# Needs the fixed seed: SIMPLE_BINARY=<seed built from this tree>.
+use std.spec.engine_probe.{simple_binary}
+use std.spec.{describe, it, expect}
+use std.io_runtime.{write_file, env_get, mkdir_p}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    simple_binary()
+
+fn fixture_root(tag: text) -> text:
+    val root = get_temp_dir().replace("\\", "/") + "/module_missing_fn_" + tag
+    val _d = mkdir_p(root + "/src/app/box")
+    # `tool` has functions and globals, none named like the methods it is
+    # called with; `named` has real members with such names.
+    val _t = write_file(root + "/src/app/box/tool.spl", "pub fn there() -> i64:\n    7\npub val COUNT = 3\n")
+    val _n = write_file(root + "/src/app/box/named.spl", "pub fn len() -> i64:\n    70\npub fn get(k: text) -> text:\n    \"got \" + k\npub fn remove(k: text) -> text:\n    \"gone \" + k\npub val merge = \\x: x + 1\npub val keys = 5\n")
+    val _p = write_file(root + "/src/app/box/__init__.spl", "use app.box.tool\nexport tool\n")
+    val _g = write_file(root + "/src/app/box/bag.spl", "pub var TABLE = {{\"a\": 1, \"b\": 2}}\npub fn make() -> Dict<text, i64>:\n    {{\"x\": 9}}\n")
+    root
+
+fn run_lane(tag: text, src: text, mode: text) -> (text, text, i64):
+    val path = fixture_root(tag) + "/src/main_" + mode + ".spl"
+    val _w = write_file(path, src)
+    process_run_timeout("/usr/bin/env", ["SIMPLE_EXECUTION_MODE=" + mode, binary(), path], 300000)
+
+# "" when every lane refuses with exactly this module and function name.
+fn refusal_faults(tag: text, src: text, module: text, name: text) -> text:
+    var faults = ""
+    for mode in ["interpret", "jit"]:
+        val (out, err, rc) = run_lane(tag, src, mode)
+        if rc == 0 or out.contains("AFTER") or not err.contains("module `{module}` has no function `{name}`"):
+            faults = faults + "[{mode} rc={rc} out={out.trim()}]"
+    faults
+
+# "" when every lane ends well and prints exactly `want`.
+fn output_faults(tag: text, src: text, want: text) -> text:
+    var faults = ""
+    for mode in ["interpret", "jit"]:
+        val (out, err, rc) = run_lane(tag, src, mode)
+        if rc != 0 or out.trim() != want:
+            faults = faults + "[{mode} rc={rc} out={out.trim()} err={err.trim()}]"
+    faults
+
+fn tool_main(call: text) -> text:
+    "use app.box.tool\nfn main():\n    " + call + "\n    print \"AFTER\"\n"
+
+describe "a function the module does not have is refused":
+    it "std.fs has no copy: the program of the record":
+        val src = "use std.fs\nfn main():\n    val r = fs.copy(\"a\", \"b\")\n    print r\n    print \"AFTER\"\n"
+        expect(refusal_faults("fs", src, "fs", "copy")).to_equal("")
+
+    it "names of reading dictionary methods":
+        expect(refusal_faults("len", tool_main("val r = tool.len()"), "tool", "len")).to_equal("")
+        expect(refusal_faults("get", tool_main("val r = tool.get(\"there\")"), "tool", "get")).to_equal("")
+        expect(refusal_faults("keys", tool_main("val r = tool.keys()"), "tool", "keys")).to_equal("")
+        expect(refusal_faults("contains", tool_main("val r = tool.contains(\"there\")"), "tool", "contains")).to_equal("")
+
+    it "names of writing dictionary methods, as a statement and as a value":
+        expect(refusal_faults("remove", tool_main("tool.remove(\"there\")"), "tool", "remove")).to_equal("")
+        expect(refusal_faults("removev", tool_main("val r = tool.remove(\"there\")"), "tool", "remove")).to_equal("")
+        expect(refusal_faults("clear", tool_main("tool.clear()"), "tool", "clear")).to_equal("")
+        expect(refusal_faults("copy", tool_main("val r = tool.copy()"), "tool", "copy")).to_equal("")
+
+    it "a name no type has":
+        expect(refusal_faults("none", tool_main("val r = tool.nothing_here(1)"), "tool", "nothing_here")).to_equal("")
+
+    it "through an alias, and at the top level of the program":
+        expect(refusal_faults("alias", "use app.box.tool as t\nfn main():\n    t.remove(\"there\")\n    print \"AFTER\"\n", "t", "remove")).to_equal("")
+        expect(refusal_faults("top", "use app.box.tool\ntool.remove(\"there\")\nprint \"AFTER\"\n", "tool", "remove")).to_equal("")
+
+    it "a global of the module that is no function":
+        expect(refusal_faults("valkeys", "use app.box.named\nfn main():\n    val r = named.keys()\n    print \"AFTER\"\n", "named", "keys")).to_equal("")
+
+    it "a module held in a local, a submodule and optional chaining, interpreter lane":
+        val (o1, e1, r1) = run_lane("local", tool_main("val m = tool\n    m.remove(\"there\")"), "interpret")
+        expect(e1).to_contain("has no function `remove`")
+        expect(o1.contains("AFTER")).to_equal(false)
+        for call in ["box.tool.remove(\"there\")", "val r = box.tool.remove(\"there\")"]:
+            val (o2, e2, r2) = run_lane("sub", "use app.box\nfn main():\n    " + call + "\n    print \"AFTER\"\n", "interpret")
+            expect(e2).to_contain("module `box.tool` has no function `remove`")
+            expect(o2.contains("AFTER")).to_equal(false)
+        val (o3, e3, r3) = run_lane("opt", tool_main("val r = tool?.len()"), "interpret")
+        expect(e3).to_contain("module `tool` has no function `len`")
+        expect(o3.contains("AFTER")).to_equal(false)
+
+    it "a module in an object field and one a function returns, interpreter lane":
+        val head = "use app.box.tool\nclass Holder:\n    m: any\nstruct Pair:\n    m: any\nfn give() -> any:\n    tool\nfn main():\n    "
+        for call in ["var h = Holder(m: tool)\n    h.m.remove(\"there\")", "var p = Pair(m: tool)\n    p.m.remove(\"there\")", "val r = give().remove(\"there\")", "val r = give().keys().len()"]:
+            val (out, err, rc) = run_lane("field", head + call + "\n    print \"AFTER\"\n", "interpret")
+            expect(err).to_contain("has no function `")
+            expect(out.contains("AFTER")).to_equal(false)
+
+describe "what the module has still works":
+    it "a function by whole-module, alias and group import":
+        expect(output_faults("has", "use app.box.tool\nfn main():\n    print tool.there()\n", "7")).to_equal("")
+        expect(output_faults("hasalias", "use app.box.tool as t\nfn main():\n    print t.there()\n", "7")).to_equal("")
+        expect(output_faults("hasgroup", "use app.box.tool.{{there}}\nfn main():\n    print there()\n", "7")).to_equal("")
+        expect(output_faults("hasfs", "use std.fs\nfn main():\n    print fs.exists(\"/no/such/file\")\n", "false")).to_equal("")
+
+    it "a function of a submodule reached through its parent, interpreter lane":
+        val (out, err, rc) = run_lane("hassub", "use app.box\nfn main():\n    print box.tool.there()\n", "interpret")
+        expect(out.trim()).to_equal("7")
+
+    it "own functions named like dictionary methods":
+        expect(output_faults("named", "use app.box.named\nfn main():\n    print named.len()\n    print named.get(\"k\")\n    print named.remove(\"k\")\n", "70\ngot k\ngone k")).to_equal("")
+
+    it "a lambda in a module global named like a dictionary method, interpreter lane":
+        val (out, err, rc) = run_lane("lam", "use app.box.named\nfn main():\n    print named.merge(4)\n", "interpret")
+        expect(out.trim()).to_equal("5")
+
+describe "a dictionary keeps its methods":
+    it "a dictionary the program built":
+        val src = "fn main():\n    var d = {{\"a\": 1, \"b\": 2}}\n    d.remove(\"a\")\n    print d.len()\n    print d.contains(\"b\")\n    print d.keys()\n    print d.get(\"b\") ?? 0\n    d.clear()\n    print d.len()\n"
+        expect(output_faults("dict", src, "1\ntrue\n[b]\n2\n0")).to_equal("")
+
+    # The JIT has no `Dict.copy` (exit 70), so this row is interpreter only.
+    it "copy of a dictionary, interpreter lane":
+        val (out, err, rc) = run_lane("dcopy", "fn main():\n    val d = {{\"a\": 1}}\n    var e = d.copy()\n    e.remove(\"a\")\n    print d.len()\n    print e.len()\n", "interpret")
+        expect(out.trim()).to_equal("1\n0")
+
+    it "a dictionary with functions as values":
+        val src = "fn one() -> i64:\n    1\nfn main():\n    var d = {{\"f\": one, \"g\": one}}\n    d.remove(\"g\")\n    print d.len()\n    print d.contains(\"f\")\n"
+        expect(output_faults("fndict", src, "1\ntrue")).to_equal("")
+
+    it "a dictionary in a module variable, by name and through the module":
+        expect(output_faults("bag", "use app.box.bag\nfn main():\n    print bag.TABLE.len()\n    print bag.make().len()\n", "2\n1")).to_equal("")
+        expect(output_faults("bagname", "use app.box.bag.{{TABLE}}\nfn main():\n    print TABLE.contains(\"a\")\n    print TABLE.len()\n", "true\n2")).to_equal("")
+
+    it "a dictionary named like the module that made it":
+        expect(output_faults("shadow", "use app.box.bag\nfn main():\n    val bag = {{\"q\": 1}}\n    print bag.len()\n", "1")).to_equal("")

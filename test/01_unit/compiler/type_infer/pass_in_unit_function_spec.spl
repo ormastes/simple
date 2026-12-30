@@ -1,0 +1,229 @@
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `pass` is a body for a function that returns nothing
+
+`native_pass_in_unit_function_typed_optional_2026-12-30`: `pass` was lowered to
+`nil`, and the type check then refused it in a function declared `-> ()`, as an
+optional value where none is wanted. It is now the empty tuple, the same value
+as a written `()`, also as a branch. That is no licence for anything else: `nil`
+is still refused where `()` is wanted, so is a wrong value beside a `pass`, and
+`pass` no longer stands for an absent value where `T?` is wanted.
+"""
+
+use std.spec.{before_each, describe, it, expect}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val G = "fn g(n: i64) -> ():\n    val _m = n\n\nfn gi(n: i64) -> i64:\n    n\n\nfn maybe(n: i64) -> i64?:\n    if n > 0: Some(n) else: nil\n\n"
+
+fn refused_by_build(src: text) -> text:
+    """The type errors that stop a default build."""
+    var lowering = HirLowering.with_filename("pass_probe.spl")
+    collect_module_fn_value_receipt_v1("pass_probe", lowering.lower_module(parse_and_build_module(src, "pass_probe.spl"))).errors.join("\n")
+
+fn said(src: text) -> [text]:
+    simple_semantic_check_source(src, "pass_probe.spl").diagnostics
+
+describe "a function declared `-> ()`":
+    before_each:
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "may consist of pass":
+        expect(said("fn f(t: text) -> ():\n    pass\n")).to_equal([])
+
+    it "may consist of pass_do_nothing with a reason":
+        expect(said("fn f(t: text) -> ():\n    pass_do_nothing(\"not needed here\")\n")).to_equal([])
+
+    it "may consist of pass in a method":
+        expect(said("class C:\n    n: i64\n    me f(t: text) -> ():\n        pass\n")).to_equal([])
+
+    it "may end in pass after other statements":
+        expect(said("fn f(n: i64) -> ():\n    val m = n + 1\n    pass\n")).to_equal([])
+
+    it "may have pass in every branch of an if":
+        expect(said("fn f(n: i64) -> ():\n    if n > 1:\n        pass\n    else:\n        pass\n")).to_equal([])
+
+    it "may have pass in one branch of an if":
+        expect(said("fn g(n: i64) -> ():\n    val _m = n\n\nfn f(n: i64) -> ():\n    if n > 1:\n        g(n)\n    else:\n        pass\n")).to_equal([])
+
+    it "may have pass in one arm of a match":
+        expect(said("fn g(n: i64) -> ():\n    val _m = n\n\nfn f(n: i64) -> ():\n    match n:\n        case 1: g(n)\n        case _: pass\n")).to_equal([])
+
+    it "may have pass in a branch of a branch":
+        expect(said("fn g(n: i64) -> ():\n    val _m = n\n\nfn f(n: i64) -> ():\n    if n > 1:\n        if n > 2:\n            g(n)\n        else:\n            pass\n    elif n < 0:\n        match n:\n            case -1: g(n)\n            case _: pass\n    else:\n        pass\n")).to_equal([])
+
+    it "may return pass, and take it as an argument or from a lambda":
+        for placeholder in ["pass", "pass_dn(\"x\")", "pass_do_nothing(\"x\")", "()"]:
+            expect(said("fn f(n: i64) -> ():\n    return {placeholder}\n")).to_equal([])
+            expect(said("fn h(u: ()):\n    val _m = u\n\nfn f(n: i64):\n    h({placeholder})\n")).to_equal([])
+            expect(said("fn each(k: fn(i64) -> ()):\n    k(1)\n\nfn f(n: i64):\n    each(\\x: {placeholder})\n")).to_equal([])
+
+    it "takes a written () wherever () is declared":
+        expect(said("fn f(n: i64) -> ():\n    ()\n")).to_equal([])
+        expect(said("fn f(n: i64):\n    val u: () = ()\n    val _m = u\n")).to_equal([])
+        expect(said("fn f(n: i64) -> Result<(), text>:\n    Ok(())\n")).to_equal([])
+
+    it "is not stopped by a build":
+        for placeholder in ["pass", "pass_dn(\"x\")", "return pass"]:
+            expect(refused_by_build("fn f(n: i64) -> ():\n    {placeholder}\n")).to_equal("")
+
+    it "still refuses a wrong value in a branch of a branch beside a pass":
+        for wrong in ["123", "maybe(n)", "nil"]:
+            val inner_if = said(G + "fn f(n: i64) -> ():\n    if n > 1:\n        if n > 2:\n            g(n)\n        else:\n            {wrong}\n    else:\n        pass\n")
+            expect(inner_if.join("\n")).to_contain("expected (), found")
+            val inner_match = said(G + "fn f(n: i64) -> ():\n    if n > 1:\n        match n:\n            case 2: g(n)\n            case _: {wrong}\n    else:\n        pass\n")
+            expect(inner_match.join("\n")).to_contain("expected (), found")
+            val bound = said(G + "fn f(n: i64):\n    val u: () = if n > 1:\n        if n > 2: g(n) else: {wrong}\n    else:\n        pass\n    g(n)\n")
+            expect(bound.join("\n")).to_contain("expected (), found")
+
+    it "still refuses nil":
+        expect(said("fn h(u: ()):\n    val _m = u\n\nfn f(n: i64):\n    h(nil)\n").join("\n")).to_contain("expected (), found")
+        expect(said("fn f(n: i64):\n    val u: () = nil\n    val _m = u\n").join("\n")).to_contain("expected (), found")
+        expect(said("fn f(n: i64) -> ():\n    nil\n").join("\n")).to_contain("cannot satisfy the non-optional return type")
+        expect(refused_by_build("fn f(n: i64) -> ():\n    nil\n")).to_contain("cannot satisfy the non-optional return type")
+
+    it "is stopped by a build where nil or an optional value stands beside a pass":
+        # While `pass` was nil, most of these with `pass` were "cannot satisfy the
+        # non-optional return type"; those with a written `()` went through.
+        for unit in ["pass", "()"]:
+            for wrong in ["nil", "None", "maybe(n)"]:
+                for body in [
+                    "match n:\n        case 1: {unit}\n        case _: {wrong}",
+                    "match n:\n        case 1: {wrong}\n        case _: {unit}",
+                    "if n > 1: {unit} else: {wrong}",
+                    "if n > 1:\n        {wrong}\n    elif n > 0:\n        {unit}\n    else:\n        {unit}",
+                    "if n > 1:\n        if n > 2:\n            {wrong}\n        else:\n            {unit}\n    else:\n        {unit}",
+                    "match n:\n        case 1: {unit}\n        case 2: g(n)\n        case _: {wrong}",
+                    "return if n > 1: {unit} else: {wrong}"]:
+                    expect(refused_by_build(G + "fn f(n: i64) -> ():\n    {body}\n")).to_contain("[E-UNIT-BRANCH]")
+
+    it "is not stopped by a build where every branch is ()":
+        for body in [
+            "match n:\n        case 1: pass\n        case 2: g(n)\n        case _: ()",
+            "if n > 1: g(n) else: pass",
+            "if n > 1:\n        maybe(n)\n    else:\n        pass\n    g(n)",
+            "val u = if n > 1: g(n) else: pass\n    u"]:
+            expect(refused_by_build(G + "fn f(n: i64) -> ():\n    {body}\n")).to_equal("")
+
+    it "still refuses a tuple that has elements":
+        expect(said("fn f(n: i64) -> ():\n    (1, 2)\n").len()).to_equal(1)
+
+    it "still refuses an optional value":
+        expect(said("fn maybe(n: i64) -> i64?:\n    if n > 0: Some(n) else: nil\n\nfn f(n: i64) -> ():\n    maybe(n)\n").len()).to_equal(1)
+
+    it "still refuses an optional value beside a pass":
+        expect(said("fn maybe(n: i64) -> i64?:\n    if n > 0: Some(n) else: nil\n\nfn f(n: i64) -> ():\n    if n > 1:\n        pass\n    else:\n        maybe(n)\n").len()).to_be_greater_than(0)
+
+    it "still refuses branches that give a value, equal types or not":
+        val same = said("fn f(c: bool) -> ():\n    if c: 1 else: 2\n")
+        expect(same.len()).to_equal(1)
+        expect(same.join("\n")).to_contain("expected (), found i64")
+        # Branches that disagree are refused for that, before `()` is looked at.
+        for branches in ["if c: 1 else: \"a\"", "if c:\n        1\n    else:\n        \"a\""]:
+            val found = said("fn f(c: bool) -> ():\n    {branches}\n")
+            expect(found.len()).to_equal(1)
+            expect(found.join("\n")).to_contain("expected i64, found text")
+
+describe "a function that returns a value":
+    before_each:
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "still refuses pass":
+        expect(said("fn f(n: i64) -> i64:\n    pass\n").len()).to_be_greater_than(0)
+        expect(refused_by_build("fn f(n: i64) -> i64:\n    pass\n")).to_contain("[E-RETURN-TYPE]")
+
+    it "is stopped by a build where a bound value is a pass in one branch":
+        for unit in ["pass", "()"]:
+            for bound in [
+                "val x = match n:\n        case 1: 7\n        case _: {unit}",
+                "val x = match n:\n        case 1: {unit}\n        case _: 7",
+                "val x = if n > 1: gi(n) else: {unit}",
+                "var x = if n > 1:\n        if n > 2: 7 else: {unit}\n    else:\n        3"]:
+                for used in ["x", "return x", "val y = x\n    y"]:
+                    expect(refused_by_build(G + "fn f(n: i64) -> i64:\n    {bound}\n    {used}\n")).to_contain("[E-UNIT-BRANCH]")
+            expect(refused_by_build("fn f(n: i64) -> text:\n    val x = if n > 1: \"a\" else: {unit}\n    x\n")).to_contain("[E-UNIT-BRANCH]")
+            expect(refused_by_build(G + "fn f(n: i64) -> i64?:\n    val x = if n > 1: maybe(n) else: {unit}\n    x\n")).to_contain("[E-UNIT-BRANCH]")
+
+    it "is stopped by a build where a mix is bound to a name, not where it is dropped":
+        for mix in ["if n > 1: gi(n) else: pass", "if n > 1: maybe(n) else: pass", "match n:\n        case 1: nil\n        case _: ()"]:
+            expect(refused_by_build(G + "fn f(n: i64):\n    val x = {mix}\n    g(n)\n")).to_contain("[E-UNIT-BRANCH]")
+            expect(said(G + "fn f(n: i64):\n    val _ = {mix}\n    g(n)\n")).to_equal([])
+        # What follows a dropped value, or stands inside it, is still read.
+        expect(refused_by_build(G + "fn f(n: i64) -> ():\n    val _ = if n > 1: gi(n) else: pass\n    nil\n")).to_contain("cannot satisfy the non-optional return type")
+        expect(refused_by_build(G + "fn f(n: i64):\n    val _ = if n > 1:\n        val y = if n > 2: 7 else: pass\n        y\n    else:\n        pass\n    g(n)\n")).to_contain("[E-UNIT-BRANCH]")
+
+    it "may still leave an arm to todo wherever it could":
+        # Lint reports the mismatch, a build goes on.
+        for later in ["todo(\"what\", \"hint\")", "pass_todo(\"what\")"]:
+            for src in [
+                "fn f(n: i64) -> i64:\n    val x = match n:\n        case 1: 7\n        case _: {later}\n    x\n",
+                "fn f(n: i64) -> i64?:\n    val x = match n:\n        case 1: maybe(n)\n        case _: {later}\n    x\n",
+                "fn f(n: i64) -> ():\n    match n:\n        case 1: {later}\n        case _: nil\n",
+                "fn f(n: i64) -> i64?:\n    match n:\n        case 1: Some(n)\n        case _: {later}\n",
+                "fn f(n: i64):\n    val x: i64? = if n > 1: Some(n) else: {later}\n    val _m = x\n"]:
+                expect(refused_by_build(G + src)).to_equal("")
+            # It does not excuse a `pass` beside the same nil.
+            expect(refused_by_build(G + "fn f(n: i64) -> ():\n    match n:\n        case 1: {later}\n        case 2: pass\n        case _: nil\n")).to_contain("[E-UNIT-BRANCH]")
+        expect(refused_by_build("fn f(n: i64) -> text:\n    match n:\n        case 1: \"a\"\n        case _: pass_todo(\"later\")\n")).to_equal("")
+
+describe "a function without a declared result":
+    it "may have pass beside a branch that gives a value":
+        for body in ["if n > 1:\n        gi(n)\n    else:\n        pass", "match n:\n        case 1: pass\n        case _: gi(n)"]:
+            expect(said(G + "fn f(n: i64):\n    {body}\n")).to_equal([])
+        expect(refused_by_build(G + "fn f(n: i64):\n    if n > 1: maybe(n) else: pass\n")).to_equal("")
+
+# Natively `()` there is read as `Some(0)`: a default build must stop.
+describe "a place that wants `T?`":
+    before_each:
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "refuses pass and () in a build, and says to write None":
+        # As the whole result each was already an error of the returned type.
+        for whole in ["pass_todo(\"x\")", "return pass_todo(\"x\")"]:
+            expect(refused_by_build("fn f(n: i64) -> i64?:\n    {whole}\n")).to_contain("[E-RETURN-TYPE]")
+        for unit in ["pass", "()"]:
+            for whole in ["{unit}", "return {unit}"]:
+                expect(refused_by_build("fn f(n: i64) -> i64?:\n    {whole}\n")).to_contain("[E-RETURN-TYPE]")
+            for src in [
+                "fn f(n: i64) -> text?:\n    if n > 1:\n        Some(\"a\")\n    else:\n        {unit}\n",
+                "fn f(n: i64) -> i64?:\n    if n > 1:\n        Some(n)\n    elif n > 0:\n        {unit}\n    else:\n        Some(1)\n",
+                "fn f(n: i64) -> i64?:\n    match n:\n        case 1: Some(n)\n        case _: {unit}\n",
+                "fn f(n: i64) -> i64?:\n    if n > 1:\n        if n > 2:\n            Some(n)\n        else:\n            {unit}\n    else:\n        Some(1)\n",
+                "fn f(n: i64):\n    val x: i64? = match n:\n        case 1: Some(n)\n        case _: {unit}\n    val _m = x\n",
+                "fn f(n: i64):\n    val x: i64? = {unit}\n    val _m = x\n",
+                "fn h(u: i64?):\n    val _m = u\n\nfn f(n: i64):\n    h({unit})\n"]:
+                val found = refused_by_build(src)
+                expect(found).to_contain("[E-UNIT-INTO-OPTION]")
+                expect(found.split("[E-UNIT-INTO-OPTION]").len()).to_equal(2)
+                expect(found).to_contain("write `None`")
+
+    it "still takes None and nil":
+        for absent in ["None", "nil"]:
+            expect(refused_by_build("fn f(n: i64) -> i64?:\n    match n:\n        case 1: Some(n)\n        case _: {absent}\n")).to_equal("")
+            expect(refused_by_build("fn f(n: i64) -> i64?:\n    {absent}\n")).to_equal("")
+
+    it "leaves a pass alone in a branch that is no result":
+        expect(refused_by_build(G + "fn f(n: i64) -> i64?:\n    match n:\n        case 1: g(n)\n        case _: pass\n    if n > 3:\n        pass\n    Some(n)\n")).to_equal("")
+
+fn runs_pass(n: i64) -> ():
+    pass
+
+fn runs_branch(n: i64, seen: [i64]) -> ():
+    if n > 1:
+        seen.push(n)
+        ()
+    else:
+        pass
+
+describe "a program with pass in a `()` function":
+    # Pinned, not repaired: the bootstrap seed ran these before the change.
+    it "runs":
+        val seen: [i64] = []
+        runs_pass(1)
+        runs_branch(1, seen)
+        expect(seen.len()).to_equal(0)
