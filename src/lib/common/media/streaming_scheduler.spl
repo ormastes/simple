@@ -1,0 +1,919 @@
+#![allow(primitive_api)]
+# Bounded Segment Scheduler — Dual-Track Video/Audio Backpressure, Eviction & Seek Planner
+#
+# Implements Item 1c of the YouTube Rendering & Adaptive Streaming Carbon Plan:
+# - Manages independent Video + Audio adaptation tracks with hard memory quotas
+#   (default Desktop: 48 MiB video / 8 MiB audio; Strict Embedded: 6 MiB video / 2 MiB audio).
+# - Dual-watermark Backpressure State Machine:
+#   pauses fetching when buffered ahead >= `high_water_ms` (30_000 ms),
+#   resumes only when buffered ahead drops below `low_water_ms` (15_000 ms).
+# - Memory-Quota Eviction:
+#   proactively evicts behind-playhead segments (`< playhead_ms - keep_behind_ms`, and up to
+#   `playhead_ms` under acute pressure) before scheduling new chunks near memory quota;
+#   refuses over-quota scheduling if ahead buffer alone saturates the hard byte cap.
+# - Seek Handling:
+#   flushes obsolete in-flight requests, resolves exact `sidx`/template/HLS segment index
+#   for `target_ms` in O(log N), aligns video seeks to SAP keyframes, and schedules
+#   initialization segment + media segment (`Range: bytes=start-end`).
+# - Produces deterministic `SegmentFetchPlan` structs.
+
+use std.common.media.streaming_manifest.{
+    StreamingMediaKind, StreamingByteRange, StreamingManifestError,
+    DashManifest, DashRepresentation, DashAddressingMode,
+    HlsMediaPlaylist, BmffSidxIndex,
+    resolve_manifest_url, expand_dash_template, materialize_dash_segments
+}
+use std.common.media.streaming_abr.{AbrLadderRung, HybridAbrController}
+
+pub val DEFAULT_MAX_VIDEO_BUFFER_BYTES: i64 = 50331648
+pub val DEFAULT_MAX_AUDIO_BUFFER_BYTES: i64 = 8388608
+pub val DEFAULT_HIGH_WATER_MS: i64 = 30000
+pub val DEFAULT_LOW_WATER_MS: i64 = 15000
+pub val DEFAULT_KEEP_BEHIND_MS: i64 = 8000
+
+# ============================================================================
+# Scheduler Configuration & Data Model
+# ============================================================================
+
+# reason: scheduler watermarks and hard byte quotas use protocol ms and byte counts
+@allow(primitive_api)
+pub struct SchedulerConfig:
+    max_video_buffer_bytes: i64
+    max_audio_buffer_bytes: i64
+    high_water_ms: i64
+    low_water_ms: i64
+    keep_behind_ms: i64
+    max_inflight_per_track: i64
+    near_quota_ratio: f64
+
+# reason: desktop and embedded factory presets for SchedulerConfig
+@allow(primitive_api)
+impl SchedulerConfig:
+    # reason: desktop Carbon budget (48 MiB video, 8 MiB audio, 15s/30s watermarks)
+    @allow(primitive_api)
+    pub static fn desktop_default() -> SchedulerConfig:
+        SchedulerConfig(
+            max_video_buffer_bytes: DEFAULT_MAX_VIDEO_BUFFER_BYTES,
+            max_audio_buffer_bytes: DEFAULT_MAX_AUDIO_BUFFER_BYTES,
+            high_water_ms: DEFAULT_HIGH_WATER_MS,
+            low_water_ms: DEFAULT_LOW_WATER_MS,
+            keep_behind_ms: DEFAULT_KEEP_BEHIND_MS,
+            max_inflight_per_track: 1,
+            near_quota_ratio: 0.85
+        )
+
+    # reason: strict embedded Carbon budget (6 MiB video, 2 MiB audio, 6s/12s watermarks)
+    @allow(primitive_api)
+    pub static fn strict_embedded() -> SchedulerConfig:
+        SchedulerConfig(
+            max_video_buffer_bytes: 6291456,
+            max_audio_buffer_bytes: 2097152,
+            high_water_ms: 12000,
+            low_water_ms: 6000,
+            keep_behind_ms: 2000,
+            max_inflight_per_track: 1,
+            near_quota_ratio: 0.80
+        )
+
+# reason: deterministic HTTP fetch instruction emitted by SegmentScheduler
+@allow(primitive_api)
+pub struct SegmentFetchPlan:
+    url: text
+    range_start: i64
+    range_end: i64
+    media_kind: StreamingMediaKind
+    representation_id: text
+    segment_index: i64
+    pts_ms: i64
+    duration_ms: i64
+    is_init: bool
+    evict_before_ms: i64
+
+# reason: HTTP Range header helper on SegmentFetchPlan
+@allow(primitive_api)
+impl SegmentFetchPlan:
+    # reason: returns RFC 9110 Range header value or empty text for full-resource GET
+    @allow(primitive_api)
+    pub fn http_range_header() -> text:
+        if self.range_start >= 0 and self.range_end >= self.range_start:
+            return "bytes={self.range_start}-{self.range_end}"
+        ""
+
+    # reason: returns true when fetch uses HTTP byte-range addressing
+    @allow(primitive_api)
+    pub fn has_byte_range() -> bool:
+        self.range_start >= 0 and self.range_end >= self.range_start
+
+# reason: contiguous buffered presentation time interval [start_ms, end_ms]
+@allow(primitive_api)
+pub struct BufferedTimeRange:
+    start_ms: i64
+    end_ms: i64
+
+# reason: resolved media segment metadata on a representation timeline
+@allow(primitive_api)
+pub struct ResolvedMediaSegment:
+    segment_index: i64
+    url: text
+    range_start: i64
+    range_end: i64
+    pts_ms: i64
+    duration_ms: i64
+    estimated_bytes: i64
+    is_keyframe: bool
+
+# reason: normalized representation track ready for scheduling
+@allow(primitive_api)
+pub struct SchedulerRepresentationTrack:
+    representation_id: text
+    media_kind: StreamingMediaKind
+    bitrate_bps: i64
+    width: i64
+    height: i64
+    frame_rate: f64
+    codecs: text
+    has_init: bool
+    init_url: text
+    init_range_start: i64
+    init_range_end: i64
+    init_estimated_bytes: i64
+    segments: [ResolvedMediaSegment]
+
+# reason: converts SchedulerRepresentationTrack into AbrLadderRung
+@allow(primitive_api)
+impl SchedulerRepresentationTrack:
+    # reason: extracts ABR ladder rung metadata
+    @allow(primitive_api)
+    pub fn to_abr_rung() -> AbrLadderRung:
+        AbrLadderRung(
+            representation_id: self.representation_id,
+            bitrate_bps: self.bitrate_bps,
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            codecs: self.codecs
+        )
+
+# reason: committed buffered segment entry inside MSE SourceBuffer budget tracker
+@allow(primitive_api)
+pub struct BufferedSegmentRecord:
+    representation_id: text
+    segment_index: i64
+    pts_ms: i64
+    duration_ms: i64
+    byte_size: i64
+    is_init: bool
+
+# ============================================================================
+# Builders from DASH (SegmentBase+sidx / SegmentTemplate / SegmentList) & HLS
+# ============================================================================
+
+# reason: builds a SchedulerRepresentationTrack from a YouTube DASH SegmentBase representation + sidx
+@allow(primitive_api)
+pub fn build_track_from_dash_sidx(
+    rep: DashRepresentation,
+    sidx: BmffSidxIndex
+) -> SchedulerRepresentationTrack:
+    """Bind a parsed `BmffSidxIndex` to a YouTube single-file `<SegmentBase>` representation."""
+    var has_init = false
+    var init_url = rep.base_url
+    var init_start: i64 = -1
+    var init_end: i64 = -1
+    var init_bytes: i64 = 1024
+
+    if rep.segment_base.is_some():
+        val sb = rep.segment_base.unwrap()
+        if sb.init_source_url.byte_len() > 0:
+            init_url = resolve_manifest_url(rep.base_url, sb.init_source_url)
+            has_init = true
+        if sb.init_range.is_some():
+            val ir = sb.init_range.unwrap()
+            has_init = true
+            init_start = ir.start
+            init_end = ir.end_inclusive
+            init_bytes = ir.byte_count()
+
+    var segs: [ResolvedMediaSegment] = []
+    var i: i64 = 0
+    # cpu-lane-loop-ok: O(N) over bounded sidx entries
+    while i < sidx.entries.len():
+        val e = sidx.entries[i]
+        segs.push(ResolvedMediaSegment(
+            segment_index: i,
+            url: rep.base_url,
+            range_start: e.range_start,
+            range_end: e.range_end,
+            pts_ms: e.pts_ms,
+            duration_ms: e.duration_ms,
+            estimated_bytes: e.reference_size,
+            is_keyframe: e.starts_with_sap
+        ))
+        i = i + 1
+
+    SchedulerRepresentationTrack(
+        representation_id: rep.id,
+        media_kind: rep.media_kind,
+        bitrate_bps: rep.bandwidth_bps,
+        width: rep.width,
+        height: rep.height,
+        frame_rate: rep.frame_rate,
+        codecs: rep.codecs,
+        has_init: has_init,
+        init_url: init_url,
+        init_range_start: init_start,
+        init_range_end: init_end,
+        init_estimated_bytes: init_bytes,
+        segments: segs
+    )
+
+# reason: builds a SchedulerRepresentationTrack from a DASH SegmentTemplate or SegmentList representation
+@allow(primitive_api)
+pub fn build_track_from_dash_representation(
+    rep: DashRepresentation,
+    period_duration_ms: i64
+) -> Result<SchedulerRepresentationTrack, StreamingManifestError>:
+    """Materialize a DASH `SegmentTemplate` or `SegmentList` representation into a schedulable track."""
+    val expanded = materialize_dash_segments(rep, period_duration_ms)?
+    var has_init = false
+    var init_url = ""
+    var init_start: i64 = -1
+    var init_end: i64 = -1
+    var init_bytes: i64 = 2048
+
+    match rep.addressing_mode:
+        case DashAddressingMode.Template:
+            if rep.segment_template.is_some():
+                val st = rep.segment_template.unwrap()
+                if st.initialization_pattern.byte_len() > 0:
+                    val rel = expand_dash_template(st.initialization_pattern, rep.id, st.start_number, 0, rep.bandwidth_bps)
+                    init_url = resolve_manifest_url(rep.base_url, rel)
+                    has_init = true
+        case DashAddressingMode.ExplicitList:
+            if rep.segment_list.is_some():
+                val sl = rep.segment_list.unwrap()
+                if sl.init_source_url.byte_len() > 0 or sl.init_range.is_some():
+                    has_init = true
+                    init_url = if sl.init_source_url.byte_len() > 0: resolve_manifest_url(rep.base_url, sl.init_source_url) else: rep.base_url
+                    if sl.init_range.is_some():
+                        val ir = sl.init_range.unwrap()
+                        init_start = ir.start
+                        init_end = ir.end_inclusive
+                        init_bytes = ir.byte_count()
+        case DashAddressingMode.SingleBase:
+            if rep.segment_base.is_some():
+                val sb = rep.segment_base.unwrap()
+                if sb.init_range.is_some():
+                    val ir = sb.init_range.unwrap()
+                    has_init = true
+                    init_url = if sb.init_source_url.byte_len() > 0: resolve_manifest_url(rep.base_url, sb.init_source_url) else: rep.base_url
+                    init_start = ir.start
+                    init_end = ir.end_inclusive
+                    init_bytes = ir.byte_count()
+
+    var segs: [ResolvedMediaSegment] = []
+    var idx: i64 = 0
+    # cpu-lane-loop-ok: O(N) over bounded materialized DASH segments
+    while idx < expanded.len():
+        val item = expanded[idx]
+        var r_start: i64 = -1
+        var r_end: i64 = -1
+        var est_b = (rep.bandwidth_bps * item.duration_ms) / 8000
+        if est_b <= 0:
+            est_b = 4096
+        if item.byte_range.is_some():
+            val br = item.byte_range.unwrap()
+            r_start = br.start
+            r_end = br.end_inclusive
+            est_b = br.byte_count()
+        segs.push(ResolvedMediaSegment(
+            segment_index: idx,
+            url: item.url,
+            range_start: r_start,
+            range_end: r_end,
+            pts_ms: item.pts_ms,
+            duration_ms: item.duration_ms,
+            estimated_bytes: est_b,
+            is_keyframe: true
+        ))
+        idx = idx + 1
+
+    Ok(SchedulerRepresentationTrack(
+        representation_id: rep.id,
+        media_kind: rep.media_kind,
+        bitrate_bps: rep.bandwidth_bps,
+        width: rep.width,
+        height: rep.height,
+        frame_rate: rep.frame_rate,
+        codecs: rep.codecs,
+        has_init: has_init,
+        init_url: init_url,
+        init_range_start: init_start,
+        init_range_end: init_end,
+        init_estimated_bytes: init_bytes,
+        segments: segs
+    ))
+
+# reason: builds a SchedulerRepresentationTrack from an HLS media playlist
+@allow(primitive_api)
+pub fn build_track_from_hls_media(
+    representation_id: text,
+    media_kind: StreamingMediaKind,
+    bitrate_bps: i64,
+    width: i64,
+    height: i64,
+    frame_rate: f64,
+    codecs: text,
+    playlist: HlsMediaPlaylist
+) -> SchedulerRepresentationTrack:
+    """Convert a parsed `HlsMediaPlaylist` (with optional `#EXT-X-MAP` and `#EXT-X-BYTERANGE`) into a track."""
+    var has_init = false
+    var init_url = ""
+    var init_start: i64 = -1
+    var init_end: i64 = -1
+    var init_bytes: i64 = 1024
+
+    if playlist.init_map.is_some():
+        val imap = playlist.init_map.unwrap()
+        has_init = true
+        init_url = imap.uri
+        if imap.byte_range.is_some():
+            val br = imap.byte_range.unwrap()
+            init_start = br.start
+            init_end = br.end_inclusive
+            init_bytes = br.byte_count()
+
+    var segs: [ResolvedMediaSegment] = []
+    var idx: i64 = 0
+    # cpu-lane-loop-ok: O(N) over bounded HLS media segments
+    while idx < playlist.segments.len():
+        val hs = playlist.segments[idx]
+        var r_start: i64 = -1
+        var r_end: i64 = -1
+        var est_b = (bitrate_bps * hs.duration_ms) / 8000
+        if est_b <= 0:
+            est_b = 4096
+        if hs.byte_range.is_some():
+            val br = hs.byte_range.unwrap()
+            r_start = br.start
+            r_end = br.end_inclusive
+            est_b = br.byte_count()
+        segs.push(ResolvedMediaSegment(
+            segment_index: idx,
+            url: hs.uri,
+            range_start: r_start,
+            range_end: r_end,
+            pts_ms: hs.pts_ms,
+            duration_ms: hs.duration_ms,
+            estimated_bytes: est_b,
+            is_keyframe: true
+        ))
+        idx = idx + 1
+
+    SchedulerRepresentationTrack(
+        representation_id: representation_id,
+        media_kind: media_kind,
+        bitrate_bps: bitrate_bps,
+        width: width,
+        height: height,
+        frame_rate: frame_rate,
+        codecs: codecs,
+        has_init: has_init,
+        init_url: init_url,
+        init_range_start: init_start,
+        init_range_end: init_end,
+        init_estimated_bytes: init_bytes,
+        segments: segs
+    )
+
+# ============================================================================
+# O(log N) Segment Lookup Helper
+# ============================================================================
+
+fn _lookup_segment_index_ms(
+    segments: [ResolvedMediaSegment],
+    target_ms: i64,
+    require_keyframe: bool
+) -> i64:
+    val count = segments.len()
+    if count == 0:
+        return -1
+    if target_ms <= segments[0].pts_ms:
+        return 0
+    var lo: i64 = 0
+    var hi: i64 = count - 1
+    var best: i64 = 0
+    # cpu-lane-loop-ok: O(log N) binary search over monotonic segment pts_ms
+    while lo <= hi:
+        val mid = lo + ((hi - lo) / 2)
+        if segments[mid].pts_ms <= target_ms:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if not require_keyframe:
+        return best
+    var k = best
+    # cpu-lane-loop-ok: bounded keyframe walkback on GOP
+    while k > 0:
+        if segments[k].is_keyframe:
+            return k
+        k = k - 1
+    0
+
+fn _merge_time_ranges(buffered: [BufferedSegmentRecord]) -> [BufferedTimeRange]:
+    var raw: [BufferedTimeRange] = []
+    var i: i64 = 0
+    while i < buffered.len():
+        val b = buffered[i]
+        if not b.is_init and b.duration_ms > 0:
+            raw.push(BufferedTimeRange(start_ms: b.pts_ms, end_ms: b.pts_ms + b.duration_ms))
+        i = i + 1
+    if raw.len() <= 1:
+        return raw
+
+    var a: i64 = 1
+    # cpu-lane-loop-ok: insertion sort over bounded active SourceBuffer segments
+    while a < raw.len():
+        val key = raw[a]
+        var b = a - 1
+        while b >= 0 and raw[b].start_ms > key.start_ms:
+            raw[b + 1] = raw[b]
+            b = b - 1
+        raw[b + 1] = key
+        a = a + 1
+
+    var merged: [BufferedTimeRange] = []
+    var cur = raw[0]
+    var k: i64 = 1
+    while k < raw.len():
+        val nxt = raw[k]
+        # Allow 5 ms tolerance for integer rounding across timescale ticks
+        if nxt.start_ms <= cur.end_ms + 5:
+            val new_end = if nxt.end_ms > cur.end_ms: nxt.end_ms else: cur.end_ms
+            cur = BufferedTimeRange(start_ms: cur.start_ms, end_ms: new_end)
+        else:
+            merged.push(cur)
+            cur = nxt
+        k = k + 1
+    merged.push(cur)
+    merged
+
+fn _contiguous_ahead_ms(ranges: [BufferedTimeRange], playhead_ms: i64) -> i64:
+    var i: i64 = 0
+    while i < ranges.len():
+        val r = ranges[i]
+        if r.start_ms <= playhead_ms + 5 and r.end_ms > playhead_ms:
+            return r.end_ms - playhead_ms
+        i = i + 1
+    0
+
+# ============================================================================
+# Internal Per-Stream (Video or Audio) Lane State
+# ============================================================================
+
+struct _InflightEntry:
+    plan: SegmentFetchPlan
+    estimated_bytes: i64
+
+class _TrackLaneState:
+    media_kind: StreamingMediaKind
+    max_buffer_bytes: i64
+    tracks: [SchedulerRepresentationTrack]
+    active_init_rep_id: text
+    force_init_next: bool
+    pending_seek_ms: Option<i64>
+    next_segment_index: i64
+    paused_by_backpressure: bool
+    buffered: [BufferedSegmentRecord]
+    inflight: [_InflightEntry]
+    buffered_bytes: i64
+    inflight_bytes: i64
+
+    static fn new(kind: StreamingMediaKind, max_bytes: i64, tracks: [SchedulerRepresentationTrack]) -> _TrackLaneState:
+        _TrackLaneState(
+            media_kind: kind,
+            max_buffer_bytes: max_bytes,
+            tracks: tracks,
+            active_init_rep_id: "",
+            force_init_next: true,
+            pending_seek_ms: None,
+            next_segment_index: 0,
+            paused_by_backpressure: false,
+            buffered: [],
+            inflight: [],
+            buffered_bytes: 0,
+            inflight_bytes: 0
+        )
+
+    fn find_track(rep_id: text) -> Option<SchedulerRepresentationTrack>:
+        if self.tracks.len() == 0:
+            return None
+        var i: i64 = 0
+        while i < self.tracks.len():
+            if self.tracks[i].representation_id == rep_id:
+                return Some(self.tracks[i])
+            i = i + 1
+        Some(self.tracks[0])
+
+    fn has_inflight_init(rep_id: text) -> bool:
+        var i: i64 = 0
+        while i < self.inflight.len():
+            val p = self.inflight[i].plan
+            if p.is_init and p.representation_id == rep_id:
+                return true
+            i = i + 1
+        false
+
+    fn buffered_ahead_ms(playhead_ms: i64) -> i64:
+        val ranges = _merge_time_ranges(self.buffered)
+        _contiguous_ahead_ms(ranges, playhead_ms)
+
+    me evict_behind(cutoff_ms: i64) -> i64:
+        if cutoff_ms <= 0 or self.buffered.len() == 0:
+            return 0
+        var kept: [BufferedSegmentRecord] = []
+        var kept_bytes: i64 = 0
+        var evicted_any = false
+        var i: i64 = 0
+        # cpu-lane-loop-ok: O(N) filter over bounded active buffer records
+        while i < self.buffered.len():
+            val rec = self.buffered[i]
+            val seg_end = rec.pts_ms + rec.duration_ms
+            if not rec.is_init and seg_end <= cutoff_ms:
+                evicted_any = true
+            else:
+                kept.push(rec)
+                kept_bytes = kept_bytes + rec.byte_size
+            i = i + 1
+        self.buffered = kept
+        self.buffered_bytes = kept_bytes
+        if evicted_any:
+            return cutoff_ms
+        0
+
+# ============================================================================
+# Public Bounded SegmentScheduler
+# ============================================================================
+
+# reason: stateful dual-track (video + audio) segment scheduler with memory caps and backpressure
+@allow(primitive_api)
+pub class SegmentScheduler:
+    config: SchedulerConfig
+    playhead_ms: i64
+    _video_lane: _TrackLaneState
+    _audio_lane: _TrackLaneState
+    seek_generation: i64
+    cancelled_inflight_count: i64
+
+    # reason: constructs SegmentScheduler with independent video and audio representation sets
+    @allow(primitive_api)
+    pub static fn new(
+        config: SchedulerConfig,
+        video_tracks: [SchedulerRepresentationTrack],
+        audio_tracks: [SchedulerRepresentationTrack]
+    ) -> SegmentScheduler:
+        SegmentScheduler(
+            config: config,
+            playhead_ms: 0,
+            _video_lane: _TrackLaneState.new(StreamingMediaKind.Video, config.max_video_buffer_bytes, video_tracks),
+            _audio_lane: _TrackLaneState.new(StreamingMediaKind.Audio, config.max_audio_buffer_bytes, audio_tracks),
+            seek_generation: 0,
+            cancelled_inflight_count: 0
+        )
+
+    # reason: builds video AbrLadderRung list from registered video tracks
+    @allow(primitive_api)
+    pub fn video_abr_ladder() -> [AbrLadderRung]:
+        var rungs: [AbrLadderRung] = []
+        var i: i64 = 0
+        while i < self._video_lane.tracks.len():
+            rungs.push(self._video_lane.tracks[i].to_abr_rung())
+            i = i + 1
+        rungs
+
+    # reason: updates current playback clock position in milliseconds
+    @allow(primitive_api)
+    pub me advance_playhead(new_playhead_ms: i64):
+        if new_playhead_ms >= 0:
+            self.playhead_ms = new_playhead_ms
+
+    # reason: returns contiguous buffered video duration ahead of playhead in ms
+    @allow(primitive_api)
+    pub fn video_buffered_ahead_ms() -> i64:
+        self._video_lane.buffered_ahead_ms(self.playhead_ms)
+
+    # reason: returns contiguous buffered audio duration ahead of playhead in ms
+    @allow(primitive_api)
+    pub fn audio_buffered_ahead_ms() -> i64:
+        self._audio_lane.buffered_ahead_ms(self.playhead_ms)
+
+    # reason: returns merged buffered video TimeRanges
+    @allow(primitive_api)
+    pub fn video_buffered_ranges() -> [BufferedTimeRange]:
+        _merge_time_ranges(self._video_lane.buffered)
+
+    # reason: returns merged buffered audio TimeRanges
+    @allow(primitive_api)
+    pub fn audio_buffered_ranges() -> [BufferedTimeRange]:
+        _merge_time_ranges(self._audio_lane.buffered)
+
+    # reason: returns committed video buffer occupancy in bytes
+    @allow(primitive_api)
+    pub fn video_buffered_bytes() -> i64:
+        self._video_lane.buffered_bytes
+
+    # reason: returns committed audio buffer occupancy in bytes
+    @allow(primitive_api)
+    pub fn audio_buffered_bytes() -> i64:
+        self._audio_lane.buffered_bytes
+
+    # reason: returns count of currently in-flight HTTP fetch plans across video + audio
+    @allow(primitive_api)
+    pub fn total_inflight_count() -> i64:
+        self._video_lane.inflight.len() + self._audio_lane.inflight.len()
+
+    # reason: returns whether video track is currently paused by high-watermark backpressure
+    @allow(primitive_api)
+    pub fn is_video_backpressured() -> bool:
+        self._video_lane.paused_by_backpressure
+
+    # reason: returns whether audio track is currently paused by high-watermark backpressure
+    @allow(primitive_api)
+    pub fn is_audio_backpressured() -> bool:
+        self._audio_lane.paused_by_backpressure
+
+    # reason: flushes obsolete in-flight requests and aligns video (keyframe) + audio indices to target_ms
+    @allow(primitive_api)
+    pub me seek(target_ms: i64):
+        """Seek to `target_ms`: flush in-flight requests, clear backpressure, and resolve O(log N) indices."""
+        val clamped_ms = if target_ms > 0: target_ms else: 0
+        self.playhead_ms = clamped_ms
+        self.seek_generation = self.seek_generation + 1
+
+        val dropped = self._video_lane.inflight.len() + self._audio_lane.inflight.len()
+        self.cancelled_inflight_count = self.cancelled_inflight_count + dropped
+
+        self._video_lane.inflight = []
+        self._video_lane.inflight_bytes = 0
+        self._video_lane.paused_by_backpressure = false
+        self._video_lane.force_init_next = true
+        self._video_lane.pending_seek_ms = Some(clamped_ms)
+        self._video_lane.buffered = []
+        self._video_lane.buffered_bytes = 0
+
+        self._audio_lane.inflight = []
+        self._audio_lane.inflight_bytes = 0
+        self._audio_lane.paused_by_backpressure = false
+        self._audio_lane.force_init_next = true
+        self._audio_lane.pending_seek_ms = Some(clamped_ms)
+        self._audio_lane.buffered = []
+        self._audio_lane.buffered_bytes = 0
+
+        if self._video_lane.tracks.len() > 0:
+            val vt = self._video_lane.tracks[0]
+            val v_idx = _lookup_segment_index_ms(vt.segments, clamped_ms, true)
+            self._video_lane.next_segment_index = if v_idx >= 0: v_idx else: 0
+
+        if self._audio_lane.tracks.len() > 0:
+            val at = self._audio_lane.tracks[0]
+            val a_idx = _lookup_segment_index_ms(at.segments, clamped_ms, false)
+            self._audio_lane.next_segment_index = if a_idx >= 0: a_idx else: 0
+
+    # reason: schedules next deterministic video + audio fetches using ABR controller for video
+    @allow(primitive_api)
+    pub me schedule_with_abr(
+        video_abr: HybridAbrController,
+        preferred_audio_rep_id: text
+    ) -> [SegmentFetchPlan]:
+        """Run ABR for video + schedule next deterministic fetches for video and audio."""
+        var video_rep_id = ""
+        if self._video_lane.tracks.len() > 0:
+            val v_ahead = self.video_buffered_ahead_ms()
+            val v_bytes = self._video_lane.buffered_bytes + self._video_lane.inflight_bytes
+            val dec_res = video_abr.select_rung(v_ahead, v_bytes)
+            if val Ok(dec) = dec_res:
+                video_rep_id = dec.representation_id
+            else:
+                video_rep_id = self._video_lane.tracks[0].representation_id
+        self.plan_next_fetches(video_rep_id, preferred_audio_rep_id)
+
+    # reason: schedules next deterministic video + audio SegmentFetchPlans for chosen representations
+    @allow(primitive_api)
+    pub me plan_next_fetches(
+        video_rep_id: text,
+        audio_rep_id: text
+    ) -> [SegmentFetchPlan]:
+        """Produce deterministic `SegmentFetchPlan` items respecting watermarks and memory quotas."""
+        var plans: [SegmentFetchPlan] = []
+        if self._video_lane.tracks.len() > 0:
+            val v_plans = self._plan_lane(self._video_lane, video_rep_id, true)
+            var i: i64 = 0
+            while i < v_plans.len():
+                plans.push(v_plans[i])
+                i = i + 1
+        if self._audio_lane.tracks.len() > 0:
+            val a_plans = self._plan_lane(self._audio_lane, audio_rep_id, false)
+            var i: i64 = 0
+            while i < a_plans.len():
+                plans.push(a_plans[i])
+                i = i + 1
+        plans
+
+    me _plan_lane(
+        lane: _TrackLaneState,
+        requested_rep_id: text,
+        align_keyframe_on_switch: bool
+    ) -> [SegmentFetchPlan]:
+        var emitted: [SegmentFetchPlan] = []
+        if lane.inflight.len() >= self.config.max_inflight_per_track:
+            return emitted
+
+        val track_opt = lane.find_track(requested_rep_id)
+        if track_opt.is_none():
+            return emitted
+        val track = track_opt.unwrap()
+
+        # 1. Backpressure hysteresis state machine (high_water_ms = 30s, low_water_ms = 15s)
+        val ahead_ms = lane.buffered_ahead_ms(self.playhead_ms)
+        if not lane.paused_by_backpressure:
+            if ahead_ms >= self.config.high_water_ms:
+                lane.paused_by_backpressure = true
+                return emitted
+        else:
+            if ahead_ms < self.config.low_water_ms:
+                lane.paused_by_backpressure = false
+            else:
+                return emitted
+
+        if lane.pending_seek_ms.is_some():
+            val seek_target = lane.pending_seek_ms.unwrap()
+            lane.pending_seek_ms = None
+            val resolved_idx = _lookup_segment_index_ms(track.segments, seek_target, align_keyframe_on_switch)
+            lane.next_segment_index = if resolved_idx >= 0: resolved_idx else: 0
+
+        if lane.next_segment_index < 0 or lane.next_segment_index >= track.segments.len():
+            return emitted
+
+        # If representation changed on video and current index is mid-GOP, align or keep index
+        var seg_idx = lane.next_segment_index
+        if align_keyframe_on_switch and lane.active_init_rep_id != "" and lane.active_init_rep_id != track.representation_id:
+            if not track.segments[seg_idx].is_keyframe:
+                var k = seg_idx
+                while k > 0 and not track.segments[k].is_keyframe:
+                    k = k - 1
+                seg_idx = k
+                lane.next_segment_index = seg_idx
+
+        val media_seg = track.segments[seg_idx]
+        val needs_init = track.has_init and (lane.force_init_next or lane.active_init_rep_id != track.representation_id) and not lane.has_inflight_init(track.representation_id)
+        val needed_bytes = media_seg.estimated_bytes + (if needs_init: track.init_estimated_bytes else: 0)
+
+        # 2. Memory quota & behind-playhead eviction check
+        var evict_before: i64 = 0
+        val current_usage = lane.buffered_bytes + lane.inflight_bytes
+        val near_limit = ((current_usage + needed_bytes) as f64) >= (self.config.near_quota_ratio * (lane.max_buffer_bytes as f64))
+        val over_limit = (current_usage + needed_bytes) > lane.max_buffer_bytes
+
+        if near_limit or over_limit:
+            val keep_cutoff = self.playhead_ms - self.config.keep_behind_ms
+            if keep_cutoff > 0:
+                val ev1 = lane.evict_behind(keep_cutoff)
+                if ev1 > evict_before:
+                    evict_before = ev1
+            if (lane.buffered_bytes + lane.inflight_bytes + needed_bytes) > lane.max_buffer_bytes and self.playhead_ms > 0:
+                val ev2 = lane.evict_behind(self.playhead_ms)
+                if ev2 > evict_before:
+                    evict_before = ev2
+
+        if (lane.buffered_bytes + lane.inflight_bytes + needed_bytes) > lane.max_buffer_bytes:
+            # Hard memory ceiling enforced: wait for playhead advancement before fetching more
+            return emitted
+
+        # 3. Emit init segment plan (when switching representation or post-seek) + media segment plan
+        var next_inflight = lane.inflight
+        if needs_init:
+            val init_plan = SegmentFetchPlan(
+                url: track.init_url,
+                range_start: track.init_range_start,
+                range_end: track.init_range_end,
+                media_kind: lane.media_kind,
+                representation_id: track.representation_id,
+                segment_index: -1,
+                pts_ms: media_seg.pts_ms,
+                duration_ms: 0,
+                is_init: true,
+                evict_before_ms: evict_before
+            )
+            emitted.push(init_plan)
+            next_inflight.push(_InflightEntry(plan: init_plan, estimated_bytes: track.init_estimated_bytes))
+            lane.inflight_bytes = lane.inflight_bytes + track.init_estimated_bytes
+            evict_before = 0
+
+        val media_plan = SegmentFetchPlan(
+            url: media_seg.url,
+            range_start: media_seg.range_start,
+            range_end: media_seg.range_end,
+            media_kind: lane.media_kind,
+            representation_id: track.representation_id,
+            segment_index: media_seg.segment_index,
+            pts_ms: media_seg.pts_ms,
+            duration_ms: media_seg.duration_ms,
+            is_init: false,
+            evict_before_ms: evict_before
+        )
+        emitted.push(media_plan)
+        next_inflight.push(_InflightEntry(plan: media_plan, estimated_bytes: media_seg.estimated_bytes))
+        lane.inflight = next_inflight
+        lane.inflight_bytes = lane.inflight_bytes + media_seg.estimated_bytes
+        lane.next_segment_index = seg_idx + 1
+        emitted
+
+    # reason: commits completed HTTP fetch bytes into the track's bounded buffer
+    @allow(primitive_api)
+    pub me on_fetch_complete(plan: SegmentFetchPlan, actual_bytes: i64):
+        """Transition a completed `SegmentFetchPlan` from in-flight to buffered."""
+        val clamped_bytes = if actual_bytes >= 0: actual_bytes else: 0
+        match plan.media_kind:
+            case StreamingMediaKind.Video:
+                self._complete_on_lane(self._video_lane, plan, clamped_bytes)
+            case StreamingMediaKind.Audio:
+                self._complete_on_lane(self._audio_lane, plan, clamped_bytes)
+            case _:
+                return
+
+    me _complete_on_lane(lane: _TrackLaneState, plan: SegmentFetchPlan, actual_bytes: i64):
+        var kept_inflight: [_InflightEntry] = []
+        var kept_inflight_bytes: i64 = 0
+        var matched = false
+        var i: i64 = 0
+        while i < lane.inflight.len():
+            val entry = lane.inflight[i]
+            val p = entry.plan
+            val same = not matched and p.is_init == plan.is_init and p.segment_index == plan.segment_index and p.representation_id == plan.representation_id
+            if same:
+                matched = true
+            else:
+                kept_inflight.push(entry)
+                kept_inflight_bytes = kept_inflight_bytes + entry.estimated_bytes
+            i = i + 1
+        lane.inflight = kept_inflight
+        lane.inflight_bytes = kept_inflight_bytes
+
+        if not matched:
+            # Stale completion from before a seek flush: ignore safely!
+            return
+
+        if plan.is_init:
+            lane.active_init_rep_id = plan.representation_id
+            lane.force_init_next = false
+
+        if lane.buffered_bytes + actual_bytes > lane.max_buffer_bytes and self.playhead_ms > 0:
+            lane.evict_behind(self.playhead_ms)
+
+        if lane.buffered_bytes + actual_bytes <= lane.max_buffer_bytes:
+            var next_buf = lane.buffered
+            next_buf.push(BufferedSegmentRecord(
+                representation_id: plan.representation_id,
+                segment_index: plan.segment_index,
+                pts_ms: plan.pts_ms,
+                duration_ms: plan.duration_ms,
+                byte_size: actual_bytes,
+                is_init: plan.is_init
+            ))
+            lane.buffered = next_buf
+            lane.buffered_bytes = lane.buffered_bytes + actual_bytes
+            if lane.buffered_ahead_ms(self.playhead_ms) >= self.config.high_water_ms:
+                lane.paused_by_backpressure = true
+
+    # reason: releases failed in-flight fetch slot and rewinds next_segment_index for retry
+    @allow(primitive_api)
+    pub me on_fetch_failed(plan: SegmentFetchPlan):
+        """Remove a failed request from in-flight tracking so ABR can retry at a lower rung."""
+        match plan.media_kind:
+            case StreamingMediaKind.Video:
+                self._fail_on_lane(self._video_lane, plan)
+            case StreamingMediaKind.Audio:
+                self._fail_on_lane(self._audio_lane, plan)
+            case _:
+                return
+
+    me _fail_on_lane(lane: _TrackLaneState, plan: SegmentFetchPlan):
+        var kept: [_InflightEntry] = []
+        var kept_bytes: i64 = 0
+        var matched = false
+        var i: i64 = 0
+        while i < lane.inflight.len():
+            val entry = lane.inflight[i]
+            val p = entry.plan
+            val same = not matched and p.is_init == plan.is_init and p.segment_index == plan.segment_index and p.representation_id == plan.representation_id
+            if same:
+                matched = true
+            else:
+                kept.push(entry)
+                kept_bytes = kept_bytes + entry.estimated_bytes
+            i = i + 1
+        lane.inflight = kept
+        lane.inflight_bytes = kept_bytes
+        if matched and not plan.is_init and plan.segment_index >= 0:
+            if plan.segment_index < lane.next_segment_index:
+                lane.next_segment_index = plan.segment_index

@@ -1,0 +1,637 @@
+"""
+# HTTP Range / 206 Partial Content Bounded Media Streaming Fetcher
+
+Implements RFC 9110 §14 byte-range request formatting, `Content-Range` parsing,
+bounded chunked media segment fetching (`64 KiB`..`2 MiB`, default `512 KiB`),
+`8 MiB` in-flight memory budget enforcement, safe `200 OK` full-body slicing
+fallback, transient `429`/`503` retry backoff accounting, stream seek abort
+cancellation, and per-chunk `(bytes, elapsed_us)` throughput sampling for ABR.
+"""
+
+#![allow(REQC001)]
+#![allow(REQC004)]
+#![allow(unnamed_duplicate_typed_args)]
+
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
+    FetchRequest, FetchResponse, RequestMode
+}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.net.browser_http_transport.{
+    BrowserHttpTransport
+}
+use std.io_runtime.{time_now_unix_micros}
+
+# ============================================================================
+# Streaming chunk & memory budget constants
+# ============================================================================
+
+pub val MEDIA_MIN_CHUNK_BYTES: i64 = 65536
+pub val MEDIA_DEFAULT_CHUNK_BYTES: i64 = 524288
+pub val MEDIA_MAX_CHUNK_BYTES: i64 = 2097152
+pub val MEDIA_MAX_INFLIGHT_BYTES: i64 = 8388608
+pub val MEDIA_DEFAULT_MAX_RETRIES: i64 = 3
+pub val MEDIA_DEFAULT_BACKOFF_MS: i64 = 100
+
+# ============================================================================
+# Internal ASCII / decimal helpers (pure byte-indexed text scanning)
+# ============================================================================
+
+fn _range_digit_val(ch: text) -> i64:
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+fn _parse_nonneg_decimal(raw: text) -> i64:
+    val n = raw.byte_len()
+    if n == 0:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    # cpu-lane-loop-ok: bounded RFC 9110 header decimal token scan
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        val d = _range_digit_val(ch)
+        if d < 0:
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    return acc
+
+fn _extract_header_value(raw_headers: text, target_lower: text) -> Option<text>:
+    val lines = raw_headers.split("\r\n")
+    var idx: i64 = 0
+    val line_count = lines.len()
+    # cpu-lane-loop-ok: bounded HTTP response header line lookup
+    while idx < line_count:
+        val line = lines[idx].trim()
+        val colon = line.index_of(":")
+        if colon > 0:
+            val name = line.slice(0, colon).trim().to_lower()
+            if name == target_lower:
+                val line_blen = line.byte_len()
+                val value = line.slice(colon + 1, line_blen).trim()
+                return Some(value)
+        idx = idx + 1
+    return None
+
+fn _slice_bytes_bounded(src: [u8], start_idx: i64, end_exclusive: i64) -> [u8]:
+    var out: [u8] = []
+    val total = src.len()
+    var i = if start_idx < 0: 0 else: start_idx
+    val limit = if end_exclusive > total: total else: end_exclusive
+    # cpu-lane-loop-ok: bounded <= 2 MiB chunk byte copy
+    while i < limit:
+        out.push(src[i])
+        i = i + 1
+    return out
+
+# ============================================================================
+# RFC 9110 §14.1.2 & §14.4 Range / Content-Range wire types
+# ============================================================================
+
+# reason: RFC 9110 byte-range request metadata exposes stream ID and 64-bit byte offsets
+@allow(primitive_api)
+pub class MediaRangeRequest:
+    stream_id: i64
+    url: Url
+    start_byte: i64
+    end_byte: i64
+
+    # reason: constructs range request from protocol stream ID and byte bounds
+    @allow(primitive_api)
+    static fn create(stream_id: i64, url: Url, start_byte: i64, end_byte: i64) -> MediaRangeRequest:
+        MediaRangeRequest(
+            stream_id: stream_id,
+            url: url,
+            start_byte: start_byte,
+            end_byte: end_byte
+        )
+
+    # reason: returns byte span count as i64
+    @allow(primitive_api)
+    fn requested_bytes() -> i64:
+        if self.end_byte < self.start_byte or self.start_byte < 0:
+            return 0
+        self.end_byte - self.start_byte + 1
+
+# reason: RFC 9110 §14.4 Content-Range header fields carry exact 64-bit offsets and flags
+@allow(primitive_api)
+pub class ContentRangeHeader:
+    unit: text
+    start_byte: i64
+    end_byte: i64
+    total_bytes: i64
+    has_total: bool
+    is_unsatisfied: bool
+
+    # reason: returns inclusive byte span width as i64
+    @allow(primitive_api)
+    fn span_bytes() -> i64:
+        if self.is_unsatisfied or self.start_byte < 0 or self.end_byte < self.start_byte:
+            return 0
+        self.end_byte - self.start_byte + 1
+
+# reason: formats RFC 9110 §14.1.2 Range header value from 64-bit inclusive byte bounds
+@allow(primitive_api)
+pub fn build_range_header(start: i64, end: i64) -> text:
+    """Build an RFC 9110 byte-range specifier `bytes=start-end`."""
+    if start < 0 or end < start:
+        return ""
+    "bytes={start}-{end}"
+
+# reason: parses RFC 9110 §14.4 Content-Range header value into structured offsets
+@allow(primitive_api)
+pub fn parse_content_range(header_val: text) -> Result<ContentRangeHeader, text>:
+    """Parse RFC 9110 §14.4 `Content-Range` values:
+    - `bytes start-end/total`
+    - `bytes start-end/*`
+    - `bytes */total`
+    """
+    val trimmed = header_val.trim()
+    val blen = trimmed.byte_len()
+    if blen < 8:
+        return Err("Content-Range too short: '{header_val}'")
+
+    val space_pos = trimmed.index_of(" ")
+    if space_pos <= 0:
+        return Err("Content-Range missing unit separator: '{header_val}'")
+
+    val unit = trimmed.slice(0, space_pos).trim().to_lower()
+    if unit != "bytes":
+        return Err("unsupported Content-Range unit '{unit}'")
+
+    val spec = trimmed.slice(space_pos + 1, blen).trim()
+    val slash_pos = spec.index_of("/")
+    if slash_pos <= 0:
+        return Err("Content-Range missing '/' separator: '{header_val}'")
+
+    val spec_blen = spec.byte_len()
+    val range_part = spec.slice(0, slash_pos).trim()
+    val total_part = spec.slice(slash_pos + 1, spec_blen).trim()
+    if range_part.byte_len() == 0 or total_part.byte_len() == 0:
+        return Err("Content-Range empty range or complete-length: '{header_val}'")
+
+    if range_part == "*":
+        if total_part == "*":
+            return Err("Content-Range 'bytes */*' is invalid per RFC 9110 §14.4")
+        val total_only = _parse_nonneg_decimal(total_part)
+        if total_only < 0:
+            return Err("Content-Range invalid unsatisfied complete-length: '{total_part}'")
+        return Ok(ContentRangeHeader(
+            unit: "bytes",
+            start_byte: -1,
+            end_byte: -1,
+            total_bytes: total_only,
+            has_total: true,
+            is_unsatisfied: true
+        ))
+
+    val dash_pos = range_part.index_of("-")
+    if dash_pos <= 0:
+        return Err("Content-Range missing '-' in byte-range-resp: '{range_part}'")
+    val range_blen = range_part.byte_len()
+    val start_str = range_part.slice(0, dash_pos).trim()
+    val end_str = range_part.slice(dash_pos + 1, range_blen).trim()
+    val start_val = _parse_nonneg_decimal(start_str)
+    val end_val = _parse_nonneg_decimal(end_str)
+    if start_val < 0 or end_val < 0 or start_val > end_val:
+        return Err("Content-Range invalid start-end bounds: '{range_part}'")
+
+    if total_part == "*":
+        return Ok(ContentRangeHeader(
+            unit: "bytes",
+            start_byte: start_val,
+            end_byte: end_val,
+            total_bytes: -1,
+            has_total: false,
+            is_unsatisfied: false
+        ))
+
+    val total_val = _parse_nonneg_decimal(total_part)
+    if total_val <= end_val:
+        return Err("Content-Range complete-length {total_val} must exceed end {end_val}")
+
+    Ok(ContentRangeHeader(
+        unit: "bytes",
+        start_byte: start_val,
+        end_byte: end_val,
+        total_bytes: total_val,
+        has_total: true,
+        is_unsatisfied: false
+    ))
+
+# ============================================================================
+# ABR throughput sample & chunk result types
+# ============================================================================
+
+# reason: ABR throughput sample carries exact byte count and elapsed microseconds
+@allow(primitive_api)
+pub class MediaThroughputSample:
+    stream_id: i64
+    bytes: i64
+    elapsed_us: i64
+
+    # reason: returns measured throughput in bits per second
+    @allow(primitive_api)
+    fn throughput_bps() -> i64:
+        val safe_us = if self.elapsed_us > 0: self.elapsed_us else: 1
+        (self.bytes * 8 * 1000000) / safe_us
+
+# reason: fetched media chunk carries HTTP status, byte offsets, timing, and retry metrics
+@allow(primitive_api)
+pub class MediaRangeChunk:
+    stream_id: i64
+    status: i64
+    start_byte: i64
+    end_byte: i64
+    total_bytes: i64
+    data: [u8]
+    elapsed_us: i64
+    retries_used: i64
+    was_200_fallback: bool
+
+# reason: deterministic mock step holds HTTP status and simulated elapsed microseconds
+@allow(primitive_api)
+pub class MediaRangeMockStep:
+    url_pattern: text
+    status: i64
+    headers: text
+    body: [u8]
+    elapsed_us: i64
+
+# ============================================================================
+# MediaRangeFetcher — bounded chunked streaming fetcher
+# ============================================================================
+
+# reason: streaming fetcher exposes chunk size bounds, byte budgets, and retry counters
+@allow(primitive_api)
+pub class MediaRangeFetcher:
+    transport: BrowserHttpTransport
+    min_chunk_bytes: i64
+    default_chunk_bytes: i64
+    max_chunk_bytes: i64
+    max_inflight_bytes: i64
+    inflight_bytes: i64
+    max_retries: i64
+    base_backoff_ms: i64
+    total_backoff_ms: i64
+    aborted_stream_ids: [i64]
+    tracked_stream_ids: [i64]
+    tracked_stream_bytes: [i64]
+    samples: [MediaThroughputSample]
+    mock_steps: [MediaRangeMockStep]
+    observed_range_headers: [text]
+
+    static fn new(transport: BrowserHttpTransport) -> MediaRangeFetcher:
+        MediaRangeFetcher(
+            transport: transport,
+            min_chunk_bytes: MEDIA_MIN_CHUNK_BYTES,
+            default_chunk_bytes: MEDIA_DEFAULT_CHUNK_BYTES,
+            max_chunk_bytes: MEDIA_MAX_CHUNK_BYTES,
+            max_inflight_bytes: MEDIA_MAX_INFLIGHT_BYTES,
+            inflight_bytes: 0,
+            max_retries: MEDIA_DEFAULT_MAX_RETRIES,
+            base_backoff_ms: MEDIA_DEFAULT_BACKOFF_MS,
+            total_backoff_ms: 0,
+            aborted_stream_ids: [],
+            tracked_stream_ids: [],
+            tracked_stream_bytes: [],
+            samples: [],
+            mock_steps: [],
+            observed_range_headers: []
+        )
+
+    static fn create_default() -> MediaRangeFetcher:
+        MediaRangeFetcher.new(BrowserHttpTransport.new())
+
+    # reason: clamps requested chunk byte size into [min_chunk_bytes, max_chunk_bytes]
+    @allow(primitive_api)
+    fn clamp_chunk_bytes(requested_bytes: i64) -> i64:
+        val base = if requested_bytes <= 0: self.default_chunk_bytes else: requested_bytes
+        if base < self.min_chunk_bytes:
+            return self.min_chunk_bytes
+        if base > self.max_chunk_bytes:
+            return self.max_chunk_bytes
+        base
+
+    # reason: scripted mock step takes HTTP status and simulated microseconds for deterministic tests
+    @allow(primitive_api)
+    me enqueue_mock_response(
+        url_pattern: text,
+        status: i64,
+        headers: text,
+        body: [u8],
+        elapsed_us: i64
+    ):
+        self.mock_steps.push(MediaRangeMockStep(
+            url_pattern: url_pattern,
+            status: status,
+            headers: headers,
+            body: body,
+            elapsed_us: elapsed_us
+        ))
+
+    # reason: reserves in-flight memory budget for a numeric stream ID
+    @allow(primitive_api)
+    me reserve_inflight(stream_id: i64, bytes: i64) -> Result<bool, text>:
+        if bytes < 0:
+            return Err("cannot reserve negative in-flight bytes")
+        if self.inflight_bytes + bytes > self.max_inflight_bytes:
+            return Err("media range in-flight budget exceeded ({self.inflight_bytes + bytes} > {self.max_inflight_bytes})")
+        self.inflight_bytes = self.inflight_bytes + bytes
+        var i: i64 = 0
+        val count = self.tracked_stream_ids.len()
+        # cpu-lane-loop-ok: bounded active media stream slot lookup
+        while i < count:
+            if self.tracked_stream_ids[i] == stream_id:
+                self.tracked_stream_bytes[i] = self.tracked_stream_bytes[i] + bytes
+                return Ok(true)
+            i = i + 1
+        self.tracked_stream_ids.push(stream_id)
+        self.tracked_stream_bytes.push(bytes)
+        Ok(true)
+
+    # reason: releases in-flight memory budget for a numeric stream ID
+    @allow(primitive_api)
+    me release_inflight(stream_id: i64, bytes: i64):
+        if bytes <= 0:
+            return
+        val updated_total = self.inflight_bytes - bytes
+        self.inflight_bytes = if updated_total > 0: updated_total else: 0
+        var i: i64 = 0
+        val count = self.tracked_stream_ids.len()
+        # cpu-lane-loop-ok: bounded active media stream slot lookup
+        while i < count:
+            if self.tracked_stream_ids[i] == stream_id:
+                val rem = self.tracked_stream_bytes[i] - bytes
+                self.tracked_stream_bytes[i] = if rem > 0: rem else: 0
+                return
+            i = i + 1
+
+    # reason: checks whether numeric stream ID was cancelled on seek
+    @allow(primitive_api)
+    fn is_stream_aborted(stream_id: i64) -> bool:
+        if stream_id <= 0:
+            return false
+        var i: i64 = 0
+        val n = self.aborted_stream_ids.len()
+        # cpu-lane-loop-ok: bounded cancelled stream ID table scan
+        while i < n:
+            if self.aborted_stream_ids[i] == stream_id:
+                return true
+            i = i + 1
+        false
+
+    # reason: cancels an active stream ID on seek and immediately reclaims its reserved budget
+    @allow(primitive_api)
+    me abort_stream(stream_id: i64) -> bool:
+        if stream_id <= 0:
+            return false
+        if not self.is_stream_aborted(stream_id):
+            self.aborted_stream_ids.push(stream_id)
+        var reclaimed = false
+        var i: i64 = 0
+        val count = self.tracked_stream_ids.len()
+        # cpu-lane-loop-ok: bounded active media stream slot cleanup
+        while i < count:
+            if self.tracked_stream_ids[i] == stream_id:
+                val held = self.tracked_stream_bytes[i]
+                if held > 0:
+                    val next_total = self.inflight_bytes - held
+                    self.inflight_bytes = if next_total > 0: next_total else: 0
+                    self.tracked_stream_bytes[i] = 0
+                    reclaimed = true
+            i = i + 1
+        true or reclaimed
+
+    # reason: clears aborted state if stream ID is recycled after seek settles
+    @allow(primitive_api)
+    me clear_aborted_stream(stream_id: i64):
+        var kept: [i64] = []
+        var i: i64 = 0
+        val n = self.aborted_stream_ids.len()
+        # cpu-lane-loop-ok: bounded cancelled stream ID filter
+        while i < n:
+            if self.aborted_stream_ids[i] != stream_id:
+                kept.push(self.aborted_stream_ids[i])
+            i = i + 1
+        self.aborted_stream_ids = kept
+
+    fn latest_throughput_sample() -> Option<MediaThroughputSample>:
+        val n = self.samples.len()
+        if n == 0:
+            return None
+        Some(self.samples[n - 1])
+
+    # reason: returns count of recorded ABR throughput samples
+    @allow(primitive_api)
+    fn throughput_sample_count() -> i64:
+        self.samples.len()
+
+    # reason: plans and fetches one bounded chunk sized within [min_chunk_bytes, max_chunk_bytes]
+    @allow(primitive_api)
+    me fetch_chunk(stream_id: i64, url: Url, start_byte: i64, preferred_chunk_bytes: i64) -> Result<MediaRangeChunk, text>:
+        if start_byte < 0:
+            return Err("negative start_byte {start_byte}")
+        val chunk_len = self.clamp_chunk_bytes(preferred_chunk_bytes)
+        self.fetch_stream_byte_range(stream_id, url, start_byte, start_byte + chunk_len - 1)
+
+    # reason: fetches an inclusive byte range [start, end] on the default stream
+    @allow(primitive_api)
+    me fetch_byte_range(url: Url, start: i64, end: i64) -> Result<MediaRangeChunk, text>:
+        self.fetch_stream_byte_range(0, url, start, end)
+
+    # reason: fetches an inclusive byte range [start, end] for stream_id with 206/200/retry/budget guards
+    @allow(primitive_api)
+    me fetch_stream_byte_range(
+        stream_id: i64,
+        url: Url,
+        start: i64,
+        end: i64
+    ) -> Result<MediaRangeChunk, text>:
+        if self.is_stream_aborted(stream_id):
+            return Err("media stream {stream_id} aborted before range fetch")
+        if start < 0 or end < start:
+            return Err("invalid byte range {start}-{end}")
+
+        # Cap single request width at max_chunk_bytes (2 MiB) so an oversized
+        # range never allocates unbounded buffers.
+        val requested_span = end - start + 1
+        val capped_span = if requested_span > self.max_chunk_bytes:
+            self.max_chunk_bytes
+        else:
+            requested_span
+        val effective_end = start + capped_span - 1
+
+        match self.reserve_inflight(stream_id, capped_span):
+            case Ok(_):
+                pass_do_nothing
+            case Err(msg):
+                return Err(msg)
+
+        val range_value = build_range_header(start, effective_end)
+        var attempt: i64 = 0
+
+        # cpu-lane-loop-ok: bounded retry loop capped by self.max_retries (default 3)
+        while attempt <= self.max_retries:
+            if self.is_stream_aborted(stream_id):
+                self.release_inflight(stream_id, capped_span)
+                return Err("media stream {stream_id} aborted during retry")
+
+            self.observed_range_headers.push(range_value)
+            val dispatch_res = self._dispatch_once(url, start, effective_end)
+            val resp = dispatch_res.response
+            val elapsed_us = dispatch_res.elapsed_us
+
+            if resp.status == 429 or resp.status == 503:
+                if attempt < self.max_retries:
+                    val backoff_ms = self._compute_backoff_ms(attempt, resp.headers)
+                    self.total_backoff_ms = self.total_backoff_ms + backoff_ms
+                    attempt = attempt + 1
+                    continue
+                self.release_inflight(stream_id, capped_span)
+                return Err("transient HTTP {resp.status} persisted after {attempt} retries")
+
+            if resp.status == 206:
+                val cr_opt = _extract_header_value(resp.headers, "content-range")
+                match cr_opt:
+                    case None:
+                        self.release_inflight(stream_id, capped_span)
+                        return Err("206 Partial Content missing Content-Range header")
+                    case Some(cr_raw):
+                        match parse_content_range(cr_raw):
+                            case Err(parse_err):
+                                self.release_inflight(stream_id, capped_span)
+                                return Err("206 Partial Content invalid Content-Range: {parse_err}")
+                            case Ok(cr):
+                                if cr.is_unsatisfied:
+                                    self.release_inflight(stream_id, capped_span)
+                                    return Err("206 Partial Content carried unsatisfied Content-Range")
+                                if cr.start_byte != start or cr.end_byte > effective_end:
+                                    self.release_inflight(stream_id, capped_span)
+                                    return Err("206 Content-Range {cr.start_byte}-{cr.end_byte} outside requested {start}-{effective_end}")
+                                val expected_len = cr.span_bytes()
+                                val body_len = resp.body.len()
+                                if body_len != expected_len or body_len > self.max_chunk_bytes:
+                                    self.release_inflight(stream_id, capped_span)
+                                    return Err("206 body length {body_len} mismatches Content-Range span {expected_len}")
+                                self.samples.push(MediaThroughputSample(
+                                    stream_id: stream_id,
+                                    bytes: body_len,
+                                    elapsed_us: elapsed_us
+                                ))
+                                self.release_inflight(stream_id, capped_span)
+                                return Ok(MediaRangeChunk(
+                                    stream_id: stream_id,
+                                    status: 206,
+                                    start_byte: cr.start_byte,
+                                    end_byte: cr.end_byte,
+                                    total_bytes: cr.total_bytes,
+                                    data: resp.body,
+                                    elapsed_us: elapsed_us,
+                                    retries_used: attempt,
+                                    was_200_fallback: false
+                                ))
+
+            if resp.status == 200:
+                # Origin ignored Range and returned full representation.
+                # Slice safely within [start .. effective_end + 1] and cap within
+                # max_chunk_bytes & max_inflight_bytes so we never OOM.
+                val full_len = resp.body.len()
+                if start >= full_len:
+                    self.release_inflight(stream_id, capped_span)
+                    return Err("200 OK fallback body ({full_len} bytes) shorter than range start {start}")
+                val wanted_end_excl = effective_end + 1
+                val bounded_end_excl = if wanted_end_excl < full_len: wanted_end_excl else: full_len
+                val sliced = _slice_bytes_bounded(resp.body, start, bounded_end_excl)
+                val sliced_len = sliced.len()
+                val sampled_bytes = if full_len > self.max_inflight_bytes:
+                    self.max_inflight_bytes
+                else:
+                    full_len
+                self.samples.push(MediaThroughputSample(
+                    stream_id: stream_id,
+                    bytes: sampled_bytes,
+                    elapsed_us: elapsed_us
+                ))
+                self.release_inflight(stream_id, capped_span)
+                return Ok(MediaRangeChunk(
+                    stream_id: stream_id,
+                    status: 200,
+                    start_byte: start,
+                    end_byte: start + sliced_len - 1,
+                    total_bytes: full_len,
+                    data: sliced,
+                    elapsed_us: elapsed_us,
+                    retries_used: attempt,
+                    was_200_fallback: true
+                ))
+
+            self.release_inflight(stream_id, capped_span)
+            return Err("range fetch failed with HTTP status {resp.status}")
+
+        self.release_inflight(stream_id, capped_span)
+        Err("range fetch exhausted retries")
+
+    me _compute_backoff_ms(attempt: i64, headers: text) -> i64:
+        val retry_after_opt = _extract_header_value(headers, "retry-after")
+        match retry_after_opt:
+            case Some(ra_text):
+                val secs = _parse_nonneg_decimal(ra_text)
+                if secs > 0 and secs <= 30:
+                    return secs * 1000
+            case None:
+                pass_do_nothing
+        val mult = 1 << attempt
+        self.base_backoff_ms * mult
+
+    me _dispatch_once(url: Url, start: i64, end: i64) -> _DispatchedRangeAttempt:
+        val url_text = url.to_text()
+        val queued = self.mock_steps.len()
+        if queued > 0:
+            var match_idx: i64 = -1
+            var i: i64 = 0
+            # cpu-lane-loop-ok: bounded mock step queue scan for unit tests
+            while i < queued:
+                if url_text.contains(self.mock_steps[i].url_pattern):
+                    match_idx = i
+                    break
+                i = i + 1
+            if match_idx >= 0:
+                val step = self.mock_steps[match_idx]
+                var remaining: [MediaRangeMockStep] = []
+                var j: i64 = 0
+                # cpu-lane-loop-ok: bounded mock step removal copy
+                while j < queued:
+                    if j != match_idx:
+                        remaining.push(self.mock_steps[j])
+                    j = j + 1
+                self.mock_steps = remaining
+                val sim_us = if step.elapsed_us > 0: step.elapsed_us else: 1
+                return _DispatchedRangeAttempt(
+                    response: FetchResponse(
+                        status: step.status,
+                        headers: step.headers,
+                        body: step.body
+                    ),
+                    elapsed_us: sim_us
+                )
+
+        val t0 = time_now_unix_micros()
+        val resp = self.transport.fetch_range(url, start, end)
+        val t1 = time_now_unix_micros()
+        val dt = t1 - t0
+        val safe_dt = if dt > 0: dt else: 1
+        _DispatchedRangeAttempt(response: resp, elapsed_us: safe_dt)
+
+class _DispatchedRangeAttempt:
+    response: FetchResponse
+    elapsed_us: i64

@@ -1,0 +1,159 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/animation.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_css_rules.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 80%
+"""
+# Wave 3 Browser CSS, Flexbox Order, Custom Property & Animation Parity Spec
+
+Regression coverage for Chromium 161 parity fixes:
+- Smooth CSS transform interpolation (`translateX`, `scale`, `rotate`, `none` identity)
+- Rounded RGBA color interpolation matching Chromium channel rounding
+- Multi-property comma-separated `transition:` shorthand parsing & validation
+- End-to-end `BrowserSession` CSS transitions (no mid-flight self-corruption,
+  color + width interpolation, live pixel painting, `TransitionEvent.propertyName`)
+- CSS Custom Properties Level 1 guaranteed-invalid `initial` fallback (CSSTools/LightningCSS)
+- Column flexbox CSS `order` layout ordering
+"""
+
+use std.spec.*
+use std.common.color.types.{from_rgba}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{
+    CSSValue, animation_css_value_text, interpolate_transform_css,
+    sample_keyframes, Keyframe, CSSDeclaration
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_prepare_retained,
+    simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images,
+    web_html_layout_tree, empty_i32_lists
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _eval_str(session: BrowserSession, expr: text) -> text:
+    match session.eval_script(expr):
+        Ok(JsValue.String(v)): v
+        Ok(_): ""
+        Err(e): "ERR:{e}"
+
+describe "Wave 3 CSS, Flexbox Order, Custom Property & Animation Parity":
+    it "interpolates CSS transform functions smoothly including none identity":
+        val mid = interpolate_transform_css("translateX(0px) scale(1)", "translateX(120px) scale(1.25)", 0.5)
+        expect(mid).to_equal(Some("translateX(60px) scale(1.125)"))
+        val from_none = interpolate_transform_css("none", "translateX(80px) scale(1.5)", 0.25)
+        expect(from_none).to_equal(Some("translateX(20px) scale(1.125)"))
+        val rot = interpolate_transform_css("rotate(0deg)", "rotate(90deg)", 0.5)
+        expect(rot).to_equal(Some("rotate(45deg)"))
+
+    it "interpolates keyframe RGBA color channels cleanly without HIR type ambiguity":
+        val kf0 = Keyframe.create(0.0, [
+            CSSDeclaration.create("background-color", CSSValue.Color(color: from_rgba(239, 68, 68, 255)))
+        ])
+        val kf1 = Keyframe.create(1.0, [
+            CSSDeclaration.create("background-color", CSSValue.Color(color: from_rgba(37, 99, 235, 255)))
+        ])
+        val updates = sample_keyframes(1, [kf0, kf1], 0.5)
+        expect(updates.len()).to_equal(1)
+        expect(animation_css_value_text(updates[0].value)).to_equal("rgb(138,83,151)")
+
+    it "supports multi-property comma-separated CSS transitions, live pixels, and transitionend propertyName":
+        var session = BrowserSession.new()
+        val html = (
+            "<!DOCTYPE html><html><head><style>" +
+            "body{{margin:0;background:#ffffff}}" +
+            "#box{{width:80px;height:40px;background-color:#ef4444;transition:background-color 400ms linear, width 400ms linear;}}" +
+            "#box.go{{width:240px;background-color:#2563eb;}}" +
+            "</style></head><body><div id='box'></div><script>" +
+            "window.__ev=[];" +
+            "var b=document.getElementById('box');" +
+            "b.addEventListener('transitionend', function(e){{ window.__ev.push(e.propertyName + ':' + Math.round(e.elapsedTime * 1000)); }});" +
+            "window.__go=function(){{ b.className='go'; }};" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://example.test/wave3-transition", html).is_ok()).to_equal(true)
+        val r0 = session.render_to_pixels(300, 80)
+        expect(r0.pixel_data[10 * 300 + 20]).to_equal(0xFFEF4444u32)
+        expect(r0.pixel_data[10 * 300 + 120]).to_equal(0xFFFFFFFFu32)
+
+        val _ = session.eval_script("window.__go()")
+        expect(session.css_transitions.len()).to_equal(2)
+
+        val _ = session.advance_time(200)
+        expect(_eval_str(session, "getComputedStyle(document.getElementById('box')).width")).to_equal("160px")
+        expect(_eval_str(session, "getComputedStyle(document.getElementById('box')).backgroundColor")).to_equal("rgb(138, 84, 152)")
+        val r200 = session.render_to_pixels(300, 80)
+        expect(r200.pixel_data[10 * 300 + 120]).to_equal(0xFF8A5498u32)
+        expect(r200.pixel_data[10 * 300 + 200]).to_equal(0xFFFFFFFFu32)
+
+        # Second mid-flight step must not self-corrupt the running transition
+        val _ = session.advance_time(250)
+        expect(_eval_str(session, "getComputedStyle(document.getElementById('box')).width")).to_equal("180px")
+        expect(_eval_str(session, "getComputedStyle(document.getElementById('box')).backgroundColor")).to_equal("rgb(113, 87, 172)")
+
+        # End of transition fires transitionend with propertyName and elapsedTime
+        val _ = session.advance_time(400)
+        expect(session.css_transitions.len()).to_equal(0)
+        val ev_log = _eval_str(session, "window.__ev.join(',')")
+        expect(ev_log).to_contain("width:400")
+        expect(ev_log).to_contain("background-color:400")
+
+    it "treats custom property initial value as guaranteed-invalid for var() fallback toggles":
+        val html = (
+            "<!DOCTYPE html><html><head><style>" +
+            ":root{{" +
+            "--toggle-light:initial;" +
+            "--color-dark:#1b1b1b;" +
+            "--color-light:#ffffff;" +
+            "--bg-toggle:var(--toggle-light) var(--color-dark);" +
+            "--page-bg:var(--bg-toggle, var(--color-light));" +
+            "}}" +
+            "html{{background-color:var(--page-bg);}}" +
+            "</style></head><body><p>MDN light toggle</p></body></html>"
+        )
+        val prep = simple_web_layout_prepare_retained(
+            html, 320, 200, true, 0, 0, browser_text_input_overlay_empty(), [], []
+        )
+        var html_bg: u32 = 0u32
+        var i = 0
+        while i < prep.nodes.len():
+            if prep.nodes[i].tag == "html":
+                html_bg = prep.styles[i].bg
+                break
+            i = i + 1
+        expect(html_bg).to_equal(0xFFFFFFFFu32)
+
+    it "applies CSS order in flex-direction column layout":
+        val html = (
+            "<!DOCTYPE html><html><head><style>" +
+            "body{{margin:0}}" +
+            "main{{display:flex;flex-direction:column;width:200px}}" +
+            "#first_dom{{order:2;height:50px;background:#6bbdd6}}" +
+            "#second_dom{{order:1;height:50px;background:#ffffff}}" +
+            "</style></head><body><main><div id='first_dom'>A</div><div id='second_dom'>B</div></main></body></html>"
+        )
+        val prep = simple_web_layout_prepare_retained(
+            html, 200, 120, true, 0, 0, browser_text_input_overlay_empty(), [], []
+        )
+        val n = prep.nodes.len() as i32
+        val zeros: [i32] = [0; n]
+        val negs: [i32] = [-1; n]
+        val boxes = web_html_layout_tree(
+            prep.nodes, prep.styles, prep.child_index,
+            0, 0, 0, 200, 200, 120,
+            zeros, zeros, zeros, zeros,
+            empty_i32_lists(n), empty_i32_lists(n), negs
+        )
+        var y_first: i32 = -1
+        var y_second: i32 = -1
+        var i = 0
+        while i < prep.nodes.len():
+            if prep.nodes[i].attrs_raw.contains("first_dom"):
+                y_first = boxes.by[i]
+            if prep.nodes[i].attrs_raw.contains("second_dom"):
+                y_second = boxes.by[i]
+            i = i + 1
+        expect(y_second).to_equal(0)
+        expect(y_first).to_equal(50)

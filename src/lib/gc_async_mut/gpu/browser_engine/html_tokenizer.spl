@@ -152,6 +152,276 @@ pub fn html_tokenizer_tokenize_with_limit(
         t, requested_token_limit, HTML_MAX_ATTRIBUTES
     )
 
+fn _find_raw_end_tag_s(html: text, n: i32, tag_lower: text, start: i32) -> i32:
+    """Native-accelerated byte-offset scan for </tag (case-insensitive)."""
+    val tag_len = tag_lower.byte_len() as i32
+    var scan = start
+    while scan < n:
+        val hit = html.index_of("</", scan) as i32
+        if hit < 0 or hit + 2 + tag_len > n:
+            return -1
+        var tag_i: i32 = 0
+        while tag_i < tag_len:
+            val b = html.byte_at(hit + 2 + tag_i)
+            val tb = tag_lower.byte_at(tag_i)
+            if b != tb and not (b >= 65 and b <= 90 and b + 32 == tb):
+                break
+            tag_i = tag_i + 1
+        if tag_i == tag_len:
+            val boundary_pos = hit + 2 + tag_len
+            val boundary_ok = if boundary_pos >= n:
+                true
+            else:
+                val b = html.byte_at(boundary_pos)
+                b == 62 or b == 32 or b == 9 or b == 10 or b == 13 or b == 47
+            if boundary_ok:
+                val next_gt = html.index_of(">", boundary_pos) as i32
+                val next_lt = html.index_of("<", boundary_pos) as i32
+                if next_gt >= 0 and (next_lt < 0 or next_gt < next_lt):
+                    return hit
+                if next_lt >= 0:
+                    scan = next_lt
+                    continue
+                return -1
+        scan = hit + 2
+    -1
+
+fn _find_tag_close_s(html: text, n: i32, start: i32) -> i32:
+    """Native-accelerated scan for the closing > of a start tag, respecting quotes."""
+    val first_gt = html.index_of(">", start) as i32
+    if first_gt < 0:
+        return -1
+    val first_dq = html.index_of("\"", start) as i32
+    val first_sq = html.index_of("'", start) as i32
+    if (first_dq < 0 or first_dq > first_gt) and (first_sq < 0 or first_sq > first_gt):
+        return first_gt
+    var i = start
+    while i < n:
+        val ngt = html.index_of(">", i) as i32
+        if ngt < 0:
+            return -1
+        val ndq = html.index_of("\"", i) as i32
+        val nsq = html.index_of("'", i) as i32
+        var qpos = ngt
+        var qstr = ""
+        if ndq >= 0 and ndq < qpos:
+            qpos = ndq
+            qstr = "\""
+        if nsq >= 0 and nsq < qpos:
+            qpos = nsq
+            qstr = "'"
+        if qstr == "":
+            return ngt
+        val qend = html.index_of(qstr, qpos + 1) as i32
+        if qend < 0:
+            return -1
+        i = qend + 1
+    -1
+
+fn _is_ws_byte_i64(c: i64) -> bool:
+    c == 32 or c == 9 or c == 10 or c == 13 or c == 12
+
+fn _is_alpha_byte_i64(c: i64) -> bool:
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+
+fn _trailing_slash_self_closes_s(html: text, start: i32, slash: i32) -> bool:
+    var i = start
+    while i < slash and not _is_ws_byte_i64(html.byte_at(i)):
+        i = i + 1
+    while i < slash:
+        while i < slash and _is_ws_byte_i64(html.byte_at(i)):
+            i = i + 1
+        while i < slash and html.byte_at(i) != 61 and not _is_ws_byte_i64(html.byte_at(i)):
+            i = i + 1
+        while i < slash and _is_ws_byte_i64(html.byte_at(i)):
+            i = i + 1
+        if i < slash and html.byte_at(i) == 61:
+            i = i + 1
+            while i < slash and _is_ws_byte_i64(html.byte_at(i)):
+                i = i + 1
+            if i >= slash:
+                return false
+            val quote = html.byte_at(i)
+            if quote == 34 or quote == 39:
+                val qstr = if quote == 34: "\"" else: "'"
+                val qend = html.index_of(qstr, i + 1) as i32
+                if qend < 0 or qend >= slash:
+                    return false
+                i = qend + 1
+            else:
+                while i < slash and not _is_ws_byte_i64(html.byte_at(i)):
+                    i = i + 1
+                if i >= slash:
+                    return false
+    true
+
+fn _intern_tag_s(html: text, p: i32, tag_end: i32) -> text:
+    val len = tag_end - p
+    if len == 3:
+        val b0 = html.byte_at(p)
+        val b1 = html.byte_at(p + 1)
+        val b2 = html.byte_at(p + 2)
+        if b0 == 100 and b1 == 105 and b2 == 118: return "div"
+        if b0 == 105 and b1 == 109 and b2 == 103: return "img"
+    elif len == 4:
+        val b0 = html.byte_at(p)
+        val b1 = html.byte_at(p + 1)
+        val b2 = html.byte_at(p + 2)
+        val b3 = html.byte_at(p + 3)
+        if b0 == 115 and b1 == 112 and b2 == 97 and b3 == 110: return "span"
+    elif len == 1:
+        val b0 = html.byte_at(p)
+        if b0 == 112: return "p"
+        if b0 == 97: return "a"
+    elif len == 2:
+        val b0 = html.byte_at(p)
+        val b1 = html.byte_at(p + 1)
+        if b0 == 108 and b1 == 105: return "li"
+        if b0 == 116 and b1 == 100: return "td"
+        if b0 == 116 and b1 == 114: return "tr"
+        if b0 == 117 and b1 == 108: return "ul"
+    elif len == 7:
+        if html.byte_at(p) == 115 and html.byte_at(p + 1) == 101 and html.byte_at(p + 2) == 99 and html.byte_at(p + 3) == 116 and html.byte_at(p + 4) == 105 and html.byte_at(p + 5) == 111 and html.byte_at(p + 6) == 110:
+            return "section"
+    ""
+
+fn _intern_attr_s(html: text, p: i32, end_pos: i32) -> text:
+    val len = end_pos - p
+    if len == 2 and html.byte_at(p) == 105 and html.byte_at(p + 1) == 100:
+        return "id"
+    elif len == 5:
+        val b0 = html.byte_at(p)
+        if b0 == 99 and html.byte_at(p + 1) == 108 and html.byte_at(p + 2) == 97 and html.byte_at(p + 3) == 115 and html.byte_at(p + 4) == 115:
+            return "class"
+        if b0 == 115 and html.byte_at(p + 1) == 116 and html.byte_at(p + 2) == 121 and html.byte_at(p + 3) == 108 and html.byte_at(p + 4) == 101:
+            return "style"
+    elif len == 4:
+        val b0 = html.byte_at(p)
+        if b0 == 116 and html.byte_at(p + 1) == 121 and html.byte_at(p + 2) == 112 and html.byte_at(p + 3) == 101:
+            return "type"
+        if b0 == 104 and html.byte_at(p + 1) == 114 and html.byte_at(p + 2) == 101 and html.byte_at(p + 3) == 102:
+            return "href"
+        if b0 == 110 and html.byte_at(p + 1) == 97 and html.byte_at(p + 2) == 109 and html.byte_at(p + 3) == 101:
+            return "name"
+        if b0 == 114 and html.byte_at(p + 1) == 111 and html.byte_at(p + 2) == 108 and html.byte_at(p + 3) == 101:
+            return "role"
+    ""
+
+fn _parse_attrs_s(src: text, start_pos: i32, end_trim: i32, attr_limit: i32) -> _ParsedAttrs:
+    """Parse attributes directly from byte offsets in `src` without copying to [u8]."""
+    var attrs: [HtmlAttr] = []
+    var pos = start_pos
+    while pos < end_trim and _is_ws_byte_i64(src.byte_at(pos)):
+        pos = pos + 1
+    if pos >= end_trim:
+        return _ParsedAttrs(attrs: attrs, truncated: false)
+    var seen_many: Dict<text, bool> = {}
+    var use_dict = false
+    while pos < end_trim:
+        val name_start = pos
+        var name_upper = false
+        while pos < end_trim:
+            val nc = src.byte_at(pos)
+            if nc == 61 or _is_ws_byte_i64(nc):
+                break
+            if nc >= 65 and nc <= 90:
+                name_upper = true
+            pos = pos + 1
+        var attr_name = ""
+        if pos > name_start:
+            if not name_upper:
+                attr_name = _intern_attr_s(src, name_start, pos)
+            if attr_name == "":
+                val raw_name = src.substring(name_start, pos)
+                attr_name = if name_upper: raw_name.lower() else: raw_name
+        var keep_attr = false
+        if attr_name.len() > 0:
+            if use_dict:
+                keep_attr = not seen_many.has(attr_name)
+            else:
+                keep_attr = not _attr_list_has_name(attrs, attr_name)
+        if keep_attr:
+            if attrs.len() >= attr_limit:
+                return _ParsedAttrs(attrs: attrs, truncated: true)
+            if use_dict:
+                seen_many[attr_name] = true
+            elif attrs.len() >= 12:
+                var si = 0
+                while si < attrs.len():
+                    seen_many[attrs[si].name] = true
+                    si = si + 1
+                seen_many[attr_name] = true
+                use_dict = true
+        while pos < end_trim and _is_ws_byte_i64(src.byte_at(pos)):
+            pos = pos + 1
+        if pos < end_trim and src.byte_at(pos) == 61:
+            pos = pos + 1
+            while pos < end_trim and _is_ws_byte_i64(src.byte_at(pos)):
+                pos = pos + 1
+            var attr_val = ""
+            if pos < end_trim:
+                val qc = src.byte_at(pos)
+                if qc == 34 or qc == 39:
+                    pos = pos + 1
+                    val val_start = pos
+                    val qstr = if qc == 34: "\"" else: "'"
+                    val qclose = src.index_of(qstr, val_start) as i32
+                    if qclose >= 0 and qclose < end_trim:
+                        pos = qclose
+                    else:
+                        pos = end_trim
+                    if keep_attr and pos > val_start:
+                        val raw_val = src.substring(val_start, pos)
+                        attr_val = if raw_val.index_of("&", 0) >= 0: _decode_character_references(raw_val) else: raw_val
+                    if pos < end_trim and src.byte_at(pos) == qc:
+                        pos = pos + 1
+                else:
+                    val val_start = pos
+                    while pos < end_trim and not _is_ws_byte_i64(src.byte_at(pos)):
+                        pos = pos + 1
+                    if keep_attr and pos > val_start:
+                        val raw_val = src.substring(val_start, pos)
+                        attr_val = if raw_val.index_of("&", 0) >= 0: _decode_character_references(raw_val) else: raw_val
+            if keep_attr:
+                attrs.push(HtmlAttr(name: attr_name, value: attr_val))
+        else:
+            if keep_attr:
+                attrs.push(HtmlAttr(name: attr_name, value: ""))
+        while pos < end_trim and _is_ws_byte_i64(src.byte_at(pos)):
+            pos = pos + 1
+    _ParsedAttrs(attrs: attrs, truncated: false)
+
+fn _parse_start_tag_s(src: text, start: i32, end_limit: i32, attr_limit: i32) -> _ParsedTag:
+    var p = start
+    while p < end_limit and _is_ws_byte_i64(src.byte_at(p)):
+        p = p + 1
+    var end_trim = end_limit
+    while end_trim > p and _is_ws_byte_i64(src.byte_at(end_trim - 1)):
+        end_trim = end_trim - 1
+    if p >= end_trim:
+        return _ParsedTag(tag_name: "", attrs: [], truncated: false)
+    var tag_end = p
+    var tag_upper = false
+    while tag_end < end_trim:
+        val c = src.byte_at(tag_end)
+        if _is_ws_byte_i64(c):
+            break
+        if c >= 65 and c <= 90:
+            tag_upper = true
+        tag_end = tag_end + 1
+    var tag_name = if not tag_upper: _intern_tag_s(src, p, tag_end) else: ""
+    if tag_name == "":
+        val tag_raw = src.substring(p, tag_end)
+        tag_name = if tag_upper: tag_raw.lower() else: tag_raw
+    if tag_end >= end_trim:
+        return _ParsedTag(tag_name: tag_name, attrs: [], truncated: false)
+    val parsed_attrs = _parse_attrs_s(src, tag_end, end_trim, attr_limit)
+    _ParsedTag(
+        tag_name: tag_name,
+        attrs: parsed_attrs.attrs,
+        truncated: parsed_attrs.truncated
+    )
+
 pub fn html_tokenizer_tokenize_with_limits(
     t: HtmlTokenizer, requested_token_limit: i32,
     requested_attr_limit: i32
@@ -169,45 +439,38 @@ pub fn html_tokenizer_tokenize_with_limits(
     else:
         requested_attr_limit
     val sink = _TokenSink(tokens: [], limit: token_limit, truncated: false)
-    var pos = 0
+    var pos: i32 = 0
     val html = t.html
-    # Decode the WHOLE document to bytes exactly once. The main scan loop and
-    # its `_find_*_b`/`_scan_char_data_b` helpers below index into this same
-    # array by BYTE offset — so `n` must be the BYTE length (hb.len()), not
-    # the character length html.len(): for documents containing multi-byte
-    # characters the two differ, and a char-count bound silently truncated
-    # the byte array mid-character (the raw-text/entity desync class).
-    val hb: [u8] = text_to_bytes(html)
-    val n = hb.len()
-    val is_ascii = n == (html.len() as i32)
+    # Operate directly on UTF-8 byte offsets of `html` using native byte-indexed
+    # `byte_len`, `byte_at`, `substring`, and `index_of(needle, pos)` — avoiding
+    # whole-document `[u8]` conversion and byte-by-byte Simple loops.
+    val n = html.byte_len() as i32
     var retained_attrs = 0
     # Raw-text mode for script/style and RCDATA mode for textarea.
     var raw_text_tag = ""
     var raw_text_decodes_entities = false
     while pos < n and not sink.truncated:
-        val chb = hb[pos]
+        val chb = html.byte_at(pos)
         if raw_text_tag != "":
             val current_raw_tag = raw_text_tag
-            val found_end = _find_raw_end_tag_b(hb, text_to_bytes(current_raw_tag), pos)
+            val found_end = _find_raw_end_tag_s(html, n, current_raw_tag, pos)
             val raw_end = if found_end < 0: n else: found_end
-            # Decode the byte span to text once; everything below this line
-            # works on the decoded raw_data with its own char offsets.
-            val raw_data = bytes_to_text(hb.slice(pos, raw_end))
-            if raw_data.len() > 0:
+            val raw_data = html.substring(pos, raw_end)
+            if raw_data.byte_len() > 0:
                 if raw_text_decodes_entities:
-                    var raw_pos = 0
-                    val raw_data_blen = raw_data.byte_len()
+                    var raw_pos: i32 = 0
+                    val raw_data_blen = raw_data.byte_len() as i32
                     while raw_pos < raw_data_blen and not sink.truncated:
-                        val amp = _find_char(raw_data, "&", raw_pos)
+                        val amp = raw_data.index_of("&", raw_pos) as i32
                         if amp < 0:
                             val _ = sink.push(_tok_char(
-                                raw_data.slice(raw_pos, raw_data_blen)
+                                raw_data.substring(raw_pos, raw_data_blen)
                             ))
                             raw_pos = raw_data_blen
                         else:
                             if amp > raw_pos:
                                 val _ = sink.push(_tok_char(
-                                    raw_data.slice(raw_pos, amp)
+                                    raw_data.substring(raw_pos, amp)
                                 ))
                             val entity = _parse_entity(raw_data, amp, false)
                             val _ = sink.push(_tok_char(entity.decoded))
@@ -218,8 +481,7 @@ pub fn html_tokenizer_tokenize_with_limits(
                 pos = n
             else:
                 pos = found_end
-                # Emit the end tag
-                val close_end = _find_byte(hb, n, 62, pos)
+                val close_end = html.index_of(">", pos) as i32
                 if close_end < 0:
                     pos = n
                 else:
@@ -228,104 +490,85 @@ pub fn html_tokenizer_tokenize_with_limits(
             raw_text_tag = ""
             raw_text_decodes_entities = false
         elif chb == 60:
-            # Peek at next char
             if pos + 1 >= n:
-                # Lone < at end — emit as character
                 val _ = sink.push(_tok_char("<"))
                 pos = pos + 1
             else:
-                val nextb = hb[pos + 1]
+                val nextb = html.byte_at(pos + 1)
                 if nextb == 33:
-                    # Comment or doctype
-                    if pos + 3 < n and bytes_to_text(hb.slice(pos + 2, pos + 4)) == "--":
-                        # Comment: <!-- ... -->
-                        if (
-                            pos + 4 < n and
-                            bytes_to_text(hb.slice(pos + 4, pos + 5)) == ">"
-                        ):
+                    if pos + 3 < n and html.byte_at(pos + 2) == 45 and html.byte_at(pos + 3) == 45:
+                        if pos + 4 < n and html.byte_at(pos + 4) == 62:
                             val _ = sink.push(_tok_comment(""))
                             pos = pos + 5
-                        elif (
-                            pos + 5 < n and
-                            bytes_to_text(hb.slice(pos + 4, pos + 6)) == "->"
-                        ):
+                        elif pos + 5 < n and html.byte_at(pos + 4) == 45 and html.byte_at(pos + 5) == 62:
                             val _ = sink.push(_tok_comment(""))
                             pos = pos + 6
                         else:
-                            val comment_end = _find_bytes3_b(
-                                hb, n, 45u8, 45u8, 62u8, pos + 4
-                            )
+                            val comment_end = html.index_of("-->", pos + 4) as i32
                             if comment_end < 0:
-                                val comment_data = bytes_to_text(hb.slice(pos + 4, n))
+                                val comment_data = html.substring(pos + 4, n)
                                 val _ = sink.push(_tok_comment(comment_data))
                                 pos = n
                             else:
-                                val comment_data2 = bytes_to_text(hb.slice(
-                                    pos + 4, comment_end
-                                ))
+                                val comment_data2 = html.substring(pos + 4, comment_end)
                                 val _ = sink.push(_tok_comment(comment_data2))
                                 pos = comment_end + 3
-                    elif pos + 8 < n and bytes_to_text(hb.slice(pos + 2, pos + 9)).lower() == "doctype":
-                        # Doctype
-                        val gt = _find_byte(hb, n, 62, pos)
+                    elif pos + 8 < n and html.substring(pos + 2, pos + 9).lower() == "doctype":
+                        val gt = html.index_of(">", pos) as i32
                         if gt < 0:
                             pos = n
                         else:
-                            val dt_inner = bytes_to_text(hb.slice(pos + 9, gt)).trim()
+                            val dt_inner = html.substring(pos + 9, gt).trim()
                             val dt_parts = _split_first_word(dt_inner)
                             val _ = sink.push(_tok_doctype(dt_parts))
                             pos = gt + 1
                     else:
-                        # Unknown <! sequence — skip to >
-                        val gt2 = _find_byte(hb, n, 62, pos)
+                        val gt2 = html.index_of(">", pos) as i32
                         if gt2 < 0:
                             pos = n
                         else:
                             pos = gt2 + 1
                 elif nextb == 47:
-                    # End tag
-                    val gt = _find_byte(hb, n, 62, pos + 2)
+                    val gt = html.index_of(">", pos + 2) as i32
                     if gt < 0:
                         val _ = sink.push(_tok_char("<"))
                         pos = pos + 1
                     else:
                         var ts = pos + 2
-                        while ts < gt and _is_ws_byte(hb[ts]):
+                        while ts < gt and _is_ws_byte_i64(html.byte_at(ts)):
                             ts = ts + 1
                         var te = ts
                         var has_upper = false
                         while te < gt:
-                            val tb = hb[te]
-                            if _is_ws_byte(tb) or tb == 47:
+                            val tb = html.byte_at(te)
+                            if _is_ws_byte_i64(tb) or tb == 47:
                                 break
                             if tb >= 65 and tb <= 90:
                                 has_upper = true
                             te = te + 1
-                        val tag_raw = if te > ts: bytes_to_text(hb.slice(ts, te)) else: ""
+                        val tag_raw = if te > ts: html.substring(ts, te) else: ""
                         val tag_name = if has_upper: tag_raw.lower() else: tag_raw
                         val _ = sink.push(_tok_end(tag_name))
                         pos = gt + 1
                 elif nextb == 63:
-                    # Processing instruction — skip to >
-                    val gt3 = _find_byte(hb, n, 62, pos)
+                    val gt3 = html.index_of(">", pos) as i32
                     if gt3 < 0:
                         pos = n
                     else:
                         pos = gt3 + 1
-                elif _is_alpha_byte(nextb):
-                    # Start tag
-                    val gt4 = _find_tag_close_b(hb, n, pos + 1)
+                elif _is_alpha_byte_i64(nextb):
+                    val gt4 = _find_tag_close_s(html, n, pos + 1)
                     if gt4 < 0:
                         val _ = sink.push(_tok_char("<"))
                         pos = pos + 1
                     else:
                         val self_closing = (
-                            gt4 > 0 and hb[gt4 - 1] == 47 and
-                            _trailing_slash_self_closes(hb, pos + 1, gt4 - 1)
+                            gt4 > 0 and html.byte_at(gt4 - 1) == 47 and
+                            _trailing_slash_self_closes_s(html, pos + 1, gt4 - 1)
                         )
                         val inner_end = if self_closing: gt4 - 1 else: gt4
-                        val parsed = _parse_start_tag_b(
-                            html, hb, pos + 1, inner_end, attr_limit - retained_attrs, is_ascii
+                        val parsed = _parse_start_tag_s(
+                            html, pos + 1, inner_end, attr_limit - retained_attrs
                         )
                         val tag_name2 = parsed.tag_name
                         val attrs2 = parsed.attrs
@@ -342,31 +585,23 @@ pub fn html_tokenizer_tokenize_with_limits(
                                 tag_name2 == "title" or tag_name2 == "textarea"
                             )
                 else:
-                    # Stray < — emit as character
                     val _ = sink.push(_tok_char("<"))
                     pos = pos + 1
         elif chb == 38:
-            # Named entity reference. `pos` is a byte offset, so delegate to
-            # the text parser on a decoded candidate window and map the end
-            # position back to bytes.
-            var window_end = if pos + 48 < n: pos + 48 else: n
-            # Entities are pure ASCII; never split a multi-byte UTF-8
-            # sequence at the window edge (a partial decode yields U+FFFD).
-            if window_end < n:
-                while window_end > pos and hb[window_end - 1] > 127u8:
-                    window_end = window_end - 1
-            val decoded = bytes_to_text(hb.slice(pos, window_end))
-            val entity_result = _parse_entity(decoded, 0, false)
+            val entity_result = _parse_entity(html, pos, false)
             val _ = sink.push(_tok_char(entity_result.decoded))
-            # end_pos is a char offset inside the decoded window; convert the
-            # consumed prefix back to bytes before advancing the byte cursor.
-            pos = pos + text_to_bytes(decoded.slice(0, entity_result.end_pos)).len()
+            pos = entity_result.end_pos
         else:
-            # Regular character data — accumulate until < or &
-            val end_pos = _scan_char_data_b(hb, n, pos)
+            val next_lt = html.index_of("<", pos) as i32
+            val next_amp = html.index_of("&", pos) as i32
+            var end_pos = n
+            if next_lt >= 0 and next_lt < end_pos:
+                end_pos = next_lt
+            if next_amp >= 0 and next_amp < end_pos:
+                end_pos = next_amp
             if end_pos > pos:
-                val char_data = if is_ascii: html.slice(pos, end_pos) else: bytes_to_text(hb.slice(pos, end_pos))
-                if char_data.len() > 0:
+                val char_data = html.substring(pos, end_pos)
+                if char_data.byte_len() > 0:
                     val _ = sink.push(_tok_char(char_data))
             pos = end_pos
     sink.tokens.push(_tok_eof())
@@ -709,31 +944,36 @@ fn _is_ascii_alnum_or_equals(value: text) -> bool:
         (value >= "0" and value <= "9")
     )
 
+fn _entity_digit_byte(b: i64, hex: bool) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if hex and b >= 65 and b <= 70:
+        return b - 55
+    if hex and b >= 97 and b <= 102:
+        return b - 87
+    -1
+
 fn _parse_entity(
     html: text, pos: i32, in_attribute: bool
 ) -> _EntityResult:
     """Parse an HTML entity reference starting at pos (which points to &)."""
-    val n = html.byte_len()
+    val n = html.byte_len() as i32
     if pos + 1 >= n:
         return _EntityResult(decoded: "&", end_pos: pos + 1)
-    val next = html.slice(pos + 1, pos + 2)
-    if next == "#":
+    val nb = html.byte_at(pos + 1)
+    if nb == 35:
         var cursor = pos + 2
         var hex = false
-        if (
-            cursor < n and
-            (html.slice(cursor, cursor + 1) == "x" or
-             html.slice(cursor, cursor + 1) == "X")
-        ):
-            hex = true
-            cursor = cursor + 1
+        if cursor < n:
+            val xb = html.byte_at(cursor)
+            if xb == 120 or xb == 88:
+                hex = true
+                cursor = cursor + 1
         val digit_start = cursor
         var code = 0i64
         var valid = true
         while cursor < n and valid:
-            val digit = _entity_digit(
-                html.slice(cursor, cursor + 1), hex
-            )
+            val digit = _entity_digit_byte(html.byte_at(cursor), hex)
             if digit < 0:
                 valid = false
             else:
@@ -744,33 +984,43 @@ fn _parse_entity(
                 cursor = cursor + 1
         if cursor == digit_start:
             return _EntityResult(decoded: "&", end_pos: pos + 1)
-        if cursor < n and html.slice(cursor, cursor + 1) == ";":
+        if cursor < n and html.byte_at(cursor) == 59:
             cursor = cursor + 1
         return _EntityResult(
             decoded: _codepoint_text(_normalize_numeric_character_reference(code)),
             end_pos: cursor
         )
-    var match_length = n - pos - 1
-    if match_length > HTML_NAMED_REFERENCE_MAX_LENGTH:
-        match_length = HTML_NAMED_REFERENCE_MAX_LENGTH
+    if not _is_alpha_byte_i64(nb):
+        return _EntityResult(decoded: "&", end_pos: pos + 1)
+    # Bound candidate length to the contiguous ASCII alnum run (+ optional ';')
+    # so query-string '&foo=bar' never binary-searches past '='.
+    var max_len = n - pos - 1
+    if max_len > HTML_NAMED_REFERENCE_MAX_LENGTH:
+        max_len = HTML_NAMED_REFERENCE_MAX_LENGTH
+    var scan_len: i32 = 0
+    while scan_len < max_len:
+        val sb = html.byte_at(pos + 1 + scan_len)
+        if _is_alpha_byte_i64(sb) or (sb >= 48 and sb <= 57):
+            scan_len = scan_len + 1
+        elif sb == 59:
+            scan_len = scan_len + 1
+            break
+        else:
+            break
+    var match_length = scan_len
     while match_length > 0:
         val entity_end = pos + 1 + match_length
-        val entity_name = html.slice(pos + 1, entity_end)
+        val entity_name = html.substring(pos + 1, entity_end)
         val named_index = _named_reference_index(entity_name)
         if named_index >= 0:
-            val has_semicolon = entity_name.ends_with(";")
-            val next = if entity_end < n:
-                html.slice(entity_end, entity_end + 1)
-            else:
-                ""
-            if (
-                not has_semicolon and in_attribute and
-                _is_ascii_alnum_or_equals(next)
-            ):
-                return _EntityResult(
-                    decoded: html.slice(pos, entity_end),
-                    end_pos: entity_end
-                )
+            val has_semicolon = html.byte_at(entity_end - 1) == 59
+            if not has_semicolon and in_attribute and entity_end < n:
+                val next_b = html.byte_at(entity_end)
+                if next_b == 61 or _is_alpha_byte_i64(next_b) or (next_b >= 48 and next_b <= 57):
+                    return _EntityResult(
+                        decoded: html.substring(pos, entity_end),
+                        end_pos: entity_end
+                    )
             return _EntityResult(
                 decoded: html_named_reference_values()[named_index],
                 end_pos: entity_end
@@ -779,24 +1029,21 @@ fn _parse_entity(
     _EntityResult(decoded: "&", end_pos: pos + 1)
 
 fn _decode_character_references(value: text) -> text:
-    if not value.contains("&"):
+    if value.index_of("&", 0) < 0:
         return value
     var parts: [text] = []
-    var pos = 0
-    var literal_start = 0
-    val value_blen = value.byte_len()
+    var pos: i32 = 0
+    val value_blen = value.byte_len() as i32
     while pos < value_blen:
-        if value.slice(pos, pos + 1) == "&":
-            if pos > literal_start:
-                parts.push(value.slice(literal_start, pos))
-            val entity = _parse_entity(value, pos, true)
-            parts.push(entity.decoded)
-            pos = entity.end_pos
-            literal_start = pos
-        else:
-            pos = pos + 1
-    if literal_start < value_blen:
-        parts.push(value.slice(literal_start, value_blen))
+        val amp = value.index_of("&", pos) as i32
+        if amp < 0:
+            parts.push(value.substring(pos, value_blen))
+            break
+        if amp > pos:
+            parts.push(value.substring(pos, amp))
+        val entity = _parse_entity(value, amp, true)
+        parts.push(entity.decoded)
+        pos = entity.end_pos
     parts.join("")
 
 # =========================================================================
