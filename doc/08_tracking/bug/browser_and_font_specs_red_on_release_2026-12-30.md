@@ -49,7 +49,7 @@
 
 ## Not known
 
-`bundled_variable_fonts_weight_spec` did not finish within 25 minutes, so its state is unknown.
+`bundled_variable_fonts_weight_spec` was stopped at the 15 minute limit of the runner, so its state is unknown.
 
 ## Next step
 
