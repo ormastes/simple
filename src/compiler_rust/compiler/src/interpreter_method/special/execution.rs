@@ -268,7 +268,8 @@ pub fn exec_function_with_self_return(
     crate::interpreter::interpreter_call::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
     let self_mode = simple_parser::ast::SelfMode::SkipSelf;
     let bound = bind_args(
-        &func.params,
+        func,
+        None,
         args,
         outer_env,
         functions,
@@ -454,7 +455,8 @@ pub fn exec_function_with_self_return_values(
     );
     let self_mode = simple_parser::ast::SelfMode::SkipSelf;
     let bound = crate::interpreter::interpreter_call::bind_args_with_values_named(
-        &func.params,
+        func,
+        None,
         arg_vals,
         arg_exprs,
         outer_env,

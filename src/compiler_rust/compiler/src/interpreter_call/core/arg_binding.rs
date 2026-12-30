@@ -610,7 +610,8 @@ pub(crate) fn name_callee(err: CompileError, func: &FunctionDef) -> CompileError
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -620,7 +621,8 @@ pub(crate) fn bind_args(
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
     bind_args_with_injected(
-        params,
+        func,
+        captured_env,
         args,
         outer_env,
         functions,
@@ -634,7 +636,8 @@ pub(crate) fn bind_args(
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args_with_injected(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -644,7 +647,19 @@ pub(crate) fn bind_args_with_injected(
     self_mode: SelfMode,
     injected: &HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>, CompileError> {
-    bind_args_impl(params, args, outer_env, functions, classes, enums, impl_methods, self_mode, injected, None)
+    bind_args_impl(
+        func,
+        captured_env,
+        args,
+        outer_env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        self_mode,
+        injected,
+        None,
+    )
 }
 
 /// `bind_args`, also returning the caller place of each argument for the
@@ -653,7 +668,8 @@ pub(crate) fn bind_args_with_injected(
 /// `evaluate_argument_with_place`).
 #[allow(clippy::too_many_arguments)] // reason: mirrors bind_args
 pub(crate) fn bind_args_with_places(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -664,7 +680,8 @@ pub(crate) fn bind_args_with_places(
 ) -> Result<(HashMap<String, Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
     let mut places = Vec::with_capacity(args.len());
     let bound = bind_args_impl(
-        params,
+        func,
+        captured_env,
         args,
         outer_env,
         functions,
@@ -680,7 +697,8 @@ pub(crate) fn bind_args_with_places(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_args_impl(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -691,6 +709,7 @@ fn bind_args_impl(
     injected: &HashMap<String, Value>,
     mut places: Option<&mut Vec<Option<crate::interpreter::place::Place>>>,
 ) -> Result<HashMap<String, Value>, CompileError> {
+    let params = &func.params;
     let params_to_bind: Vec<_> = params
         .iter()
         .filter(|p| !(self_mode.should_skip_self() && p.name == METHOD_SELF))
@@ -1026,7 +1045,16 @@ fn bind_args_impl(
             if let Some(default_expr) = &param.default {
                 crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
                     .map_err(CompileError::semantic)?;
-                let v = evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?;
+                let v = super::function_exec::evaluate_default(
+                    default_expr,
+                    super::function_exec::function_module_owner(func).as_ref(),
+                    captured_env,
+                    outer_env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
                 let v = coerce_param(wrap_trait_object!(v, param.ty.as_ref()), param.ty.as_ref());
                 validate_unit!(
                     &v,
@@ -1069,7 +1097,8 @@ fn bind_args_impl(
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args_with_values(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Value],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -1079,7 +1108,8 @@ pub(crate) fn bind_args_with_values(
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
     bind_args_with_values_named(
-        params,
+        func,
+        captured_env,
         args,
         &[],
         outer_env,
@@ -1101,7 +1131,8 @@ pub(crate) fn bind_args_with_values(
 /// `15 - 50`. Pass an empty slice for a call with no labels.
 #[allow(clippy::too_many_arguments)] // reason: mirrors bind_args_with_values' locked signature
 pub(crate) fn bind_args_with_values_named(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Value],
     arg_exprs: &[Argument],
     outer_env: &mut Env,
@@ -1111,6 +1142,7 @@ pub(crate) fn bind_args_with_values_named(
     impl_methods: &ImplMethods,
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
+    let params = &func.params;
     let skip_self = self_mode.should_skip_self();
     let is_bindable = |p: &&Parameter| !(skip_self && p.name == METHOD_SELF);
     // Counted without materialising the parameter list: the `Vec` below is
@@ -1333,7 +1365,16 @@ pub(crate) fn bind_args_with_values_named(
         } else if let Some(default_expr) = &param.default {
             crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
                 .map_err(CompileError::semantic)?;
-            evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?
+            super::function_exec::evaluate_default(
+                default_expr,
+                super::function_exec::function_module_owner(func).as_ref(),
+                captured_env,
+                outer_env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
         } else {
             let ctx = ErrorContext::new()
                 .with_code(codes::ARGUMENT_COUNT_MISMATCH)

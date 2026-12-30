@@ -395,12 +395,19 @@ jobs:
             : > "$RUNNER_TEMP/pr-endpoints-fetched"
           fi
 
+      - name: Restore runtime link-completeness object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/runtime-link-obj-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-rt-link-v1-${{ hashFiles('src/runtime/**/*.c', 'src/runtime/**/*.h', 'src/runtime/**/*.inc', 'src/compiler/70.backend/backend/runtime_compiler.spl', 'src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h', 'src/compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h', 'tools/counterpart/sdk/c/simple_counterpart_abi.h', 'src/compiler_rust/runtime/build.rs', 'scripts/check/check-runtime-link-completeness.shs') }}
+
       - name: Run the trusted merge-group gate tier
         if: github.event_name == 'merge_group'
         shell: sh
         env:
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUNTIME_LINK_OBJ_CACHE_DIR: ${{ runner.temp }}/runtime-link-obj-cache
         run: |
           set -eu
           reject_queue() { echo "fast-gates: merge-group $*" >&2; exit 2; }
@@ -442,8 +449,11 @@ jobs:
           trap 'rm -f "$_launcher"' EXIT
           git -C "$_checkout" show "$QUEUE_BASE_SHA:$_launcher_path" > "$_launcher" && [ -s "$_launcher" ] ||
             reject_queue "cannot read the BASE launcher"
+          _cpus=$(nproc 2>/dev/null || echo 4)
+          case "$_cpus" in ''|*[!0-9]*|0) _cpus=4 ;; esac
+          [ "$_cpus" -le 8 ] || _cpus=8
           sh "$_launcher" --repo "$_checkout" --base "$QUEUE_BASE_SHA" --ref "$_candidate" \
-            --tier local --range "$QUEUE_BASE_SHA..$_candidate" --jobs 8 --budget 240
+            --tier local --range "$QUEUE_BASE_SHA..$_candidate" --jobs "$_cpus" --budget 240
 
       - name: Exercise traceability enforcement on the candidate
         shell: sh
@@ -845,6 +855,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT: ${{ vars.ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT }}
+          RUNTIME_LINK_OBJ_CACHE_DIR: ${{ runner.temp }}/runtime-link-obj-cache
         run: |
           # `shell: sh` is `sh -e`; without this a red runner exit aborts the
           # step before background subshells are waited and checked below.
@@ -907,7 +918,7 @@ jobs:
             [ -n "$_jt_list" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _jt_list=$(git rev-parse HEAD)
             (
               sh scripts/check/run-gate-tier.shs --tier job --ref HEAD --base "$_jt_list" --range "$_jt_list..HEAD" \
-                --manifest-rev "$_jt_list" --jobs 8 --budget 240
+                --manifest-rev "$_jt_list" --jobs 2 --budget 240
             ) >"$RUNNER_TEMP/fg-job-tier.log" 2>&1 </dev/null &
             _pid_job_tier=$!
           fi
@@ -1122,10 +1133,13 @@ jobs:
             # Trust closure (§18.3): extract run-trusted-base-gate.shs (and all
             # scripts/check + config/check) from BASE_SHA when present on BASE so
             # candidate HEAD cannot weaken the dispatcher or checker scripts.
+            _cpus=$(nproc 2>/dev/null || echo 4)
+            case "$_cpus" in ''|*[!0-9]*|0) _cpus=4 ;; esac
+            [ "$_cpus" -le 8 ] || _cpus=8
             if git cat-file -e "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" 2>/dev/null; then
               _trusted_launcher="$RUNNER_TEMP/run-trusted-base-gate.shs"
               git show "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" > "$_trusted_launcher" || exit 2
-              set -- --base "$BASE_SHA" --ref "$HEAD_SHA" --tier local --range "$_candidate_range" --jobs 8 --budget 240
+              set -- --base "$BASE_SHA" --ref "$HEAD_SHA" --tier local --range "$_candidate_range" --jobs "$_cpus" --budget 240
               if grep -Fxq '# Capability: trusted-pr-candidate-ref-v1' "$_trusted_launcher"; then
                 set -- "$@" --candidate-ref "$_candidate"
               fi
@@ -1134,7 +1148,7 @@ jobs:
             else
               PRIVATE_IMPORT_BASE="$BASE_SHA" sh scripts/check/run-gate-tier.shs --tier local \
                   --range "$_candidate_range" --ref "$HEAD_SHA" --base "$BASE_SHA" \
-                  --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
+                  --manifest-rev "$BASE_SHA" --jobs "$_cpus" --budget 240
               _tier_rc=$?
             fi
           elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then

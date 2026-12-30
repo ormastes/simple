@@ -1,6 +1,6 @@
 # Native: `find` over a list of structs or classes is refused
 
-**Status:** verification_pending (P2, fix landed in 50.mir; awaiting Stage-2 bootstrap refresh)
+**Status:** closed (fixed) (2026-12-30, Wave 6A-4a)
 **Date:** 2026-12-30
 
 ```simple
@@ -39,3 +39,11 @@ Measured on release/1.0.0 at 42120d530e6 by lowering the program to LLVM IR.
   interpreter output).
 - Status remains `verification_pending` until a refreshed Stage-2 binary
   verifies native self-hosted execution directly.
+
+## Stage-2 Closure Verification (2026-12-30, Wave 6A-4a)
+
+- Verified on genuine managed `stage=stage2` compiler (`source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256=e7dde9c10790da5638e07460a7118c809b0bdc1778104e88af08ccdcff694bad`, `linux-x86_64`, `--backend llvm`, `MALLOC_PERTURB_=165`):
+  - `test/fixtures/native/array_find_record_elements/main.spl` builds `RC=0` and runs `RC=0` matching `expected.txt` bit-for-bit (`diff -u` RC=0).
+  - Negative controls `[i64?].find(\e: true)` and non-lambda predicate `ps.find(is_big)` remain fail-closed (`BUILD_RC=1`).
+- Fresh seed replay: `test/01_unit/compiler/50.mir/array_find_record_elements_spec.spl` 4/4 PASS and `test/01_unit/compiler/50.mir/lambda_optional_field_spec.spl` 11/11 PASS.
+- Evidence: `doc/08_tracking/bug/evidence/wave6a4a_stage2_p2_vp_closures_2026-12-30.md`.
