@@ -1,0 +1,954 @@
+# One frame of the cs terminal dashboard per tick, as its idle loop builds it.
+# The functions are copied unchanged from ormastes/simple-caret-suite
+# (cs_dashboard.spl, cs_main.spl) and from std (utf8, text_metrics, tui.style),
+# so that one file holds the whole program. Kept to measure memory per tick:
+# caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.
+extern fn rt_process_rss_kib() -> i64
+
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?  # raw-byte-copy primitive; see std.common.string_core for why this (not bytes_to_string / rt_char_from_code) was chosen
+
+fn utf8_encode_one(codepoint: i64) -> [i64]:
+    """Encode a single Unicode codepoint to a UTF-8 byte sequence.
+    Returns array of 1-4 bytes. Returns [0xEF, 0xBF, 0xBD] (U+FFFD) for invalid."""
+    if codepoint < 0 or codepoint > 0x10FFFF:
+        return [0xEF, 0xBF, 0xBD]  # U+FFFD replacement
+    if codepoint >= 0xD800 and codepoint <= 0xDFFF:
+        return [0xEF, 0xBF, 0xBD]  # surrogates invalid
+
+    if codepoint < 0x80:
+        return [codepoint]
+
+    if codepoint < 0x800:
+        return [
+            0xC0 | (codepoint >> 6),
+            0x80 | (codepoint & 0x3F)
+        ]
+
+    if codepoint < 0x10000:
+        return [
+            0xE0 | (codepoint >> 12),
+            0x80 | ((codepoint >> 6) & 0x3F),
+            0x80 | (codepoint & 0x3F)
+        ]
+
+    [
+        0xF0 | (codepoint >> 18),
+        0x80 | ((codepoint >> 12) & 0x3F),
+        0x80 | ((codepoint >> 6) & 0x3F),
+        0x80 | (codepoint & 0x3F)
+    ]
+
+fn text_codepoints(s: text) -> [i64]:
+    """Return array of Unicode codepoints from a text string."""
+    val n = s.byte_len()
+    if n == 0:
+        return []
+    if n == 1:
+        val b0 = s.byte_at(0) as i64
+        if b0 >= 0 and b0 < 0x80:
+            return [b0]
+        return [0xFFFD]
+    var result: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val b0 = s.byte_at(i) as i64
+        if b0 >= 0 and b0 < 0x80:
+            result.push(b0)
+            i = i + 1
+        elif b0 < 0xC0 or b0 >= 0xF8:
+            result.push(0xFFFD)
+            i = i + 1
+        elif b0 < 0xE0:
+            if i + 2 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                if b1 < 0x80 or b1 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                    if cp < 0x80:
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 2
+        elif b0 < 0xF0:
+            if i + 3 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                val b2 = s.byte_at(i + 2) as i64
+                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+                    if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF):
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 3
+        else:
+            if i + 4 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                val b2 = s.byte_at(i + 2) as i64
+                val b3 = s.byte_at(i + 3) as i64
+                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                    if cp < 0x10000 or cp > 0x10FFFF:
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 4
+    result
+
+fn char_from_codepoint(cp: i64) -> text:
+    """Convert a Unicode codepoint to a single-character text string.
+    Invalid codepoints (surrogates, or above U+10FFFF) yield U+FFFD, matching
+    utf8_encode_one's replacement-character policy elsewhere in this file."""
+    # `cp >= 0` guard: char_from_code(negative) delegates back here, so a bare
+    # `cp < 128` would recurse forever on negative input.
+    if cp >= 0 and cp < 128:
+        return char_from_code(cp)
+    # Bug: this used to assemble the codepoint's UTF-8 bytes and route each
+    # individual byte back through char_from_code(byte), but every
+    # continuation/lead byte of a multi-byte UTF-8 sequence is itself >= 0x80
+    # and not valid UTF-8 in isolation, so char_from_code(byte) returned
+    # U+FFFD per byte instead of the intended character (e.g.
+    # char_from_codepoint(0x4E2D) produced three replacement characters
+    # instead of "中"). Fix: hand the whole encoded byte array to
+    # rt_bytes_to_text in one call instead of decoding it one (invalid, in
+    # isolation) byte at a time. utf8_encode_one already replaces invalid
+    # codepoints (surrogates, > U+10FFFF) with the U+FFFD byte sequence, so
+    # the array handed to rt_bytes_to_text is always well-formed UTF-8.
+    var byte_arr: [u8] = []
+    if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343):
+        byte_arr = [239 as u8, 191 as u8, 189 as u8]
+    elif cp < 128:
+        byte_arr = [cp as u8]
+    elif cp < 2048:
+        val b0 = (192 + (cp / 64)) as u8
+        val b1 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1]
+    elif cp < 65536:
+        val b0 = (224 + (cp / 4096)) as u8
+        val b1 = (128 + ((cp / 64) % 64)) as u8
+        val b2 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1, b2]
+    else:
+        val b0 = (240 + (cp / 262144)) as u8
+        val b1 = (128 + ((cp / 4096) % 64)) as u8
+        val b2 = (128 + ((cp / 64) % 64)) as u8
+        val b3 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1, b2, b3]
+    rt_bytes_to_text(byte_arr) ?? ""
+
+fn char_from_code(code: i64) -> text:
+    """Convert a Unicode scalar value to a single-character text string.
+
+    Same contract as `std.string_core.char_from_code` for every valid scalar
+    0..0x10FFFF (byte-for-byte identical UTF-8). Under the flat function
+    namespace whichever definition loads last wins, so this one must NOT
+    disagree: it used to return U+FFFD for every code >= 128, which turned
+    `char_from_code(0xA2)` into `\uFFFD` whenever this module was loaded
+    (doc/08_tracking/bug/llm_caret_tui_input_utf8_cursor_counts_bytes_2026-08-25.md).
+    Invalid input (negative, surrogates, > U+10FFFF) yields U+FFFD, matching
+    utf8_encode_one; string_core returns "" for those."""
+    if code >= 0 and code <= 127:
+        # From bytes, not a string table: a table literal starting with NUL sliced
+        # to "" on the pinned Phase 2 producer, so every decoded text was empty.
+        var byte_arr: [u8] = []
+        byte_arr.push(code as u8)
+        return rt_bytes_to_text(byte_arr) ?? ""
+    char_from_codepoint(code)
+
+fn is_zero_width_codepoint(cp: i64) -> bool:
+    """Return true when `cp` advances no column: a combining mark, a variation
+    selector, or a zero-width joiner."""
+    if cp < 0x0300:
+        return false
+    if cp >= 0x0300 and cp <= 0x036F:
+        return true
+    if cp >= 0xFE00 and cp <= 0xFE0F:
+        return true
+    if cp == 0x200D:
+        return true
+    false
+
+fn is_wide_codepoint(cp: i64) -> bool:
+    """Return true when `cp` occupies two columns: East-Asian wide/fullwidth
+    blocks and the common emoji planes."""
+    if cp < 0x1100:
+        return false
+    if cp >= 0x1100 and cp <= 0x115F:
+        return true
+    if cp >= 0x2E80 and cp <= 0x303E:
+        return true
+    if cp >= 0x3041 and cp <= 0x33FF:
+        return true
+    if cp >= 0x3400 and cp <= 0x4DBF:
+        return true
+    if cp >= 0x4E00 and cp <= 0x9FFF:
+        return true
+    if cp >= 0xAC00 and cp <= 0xD7A3:
+        return true
+    if cp >= 0xF900 and cp <= 0xFAFF:
+        return true
+    if cp >= 0xFF00 and cp <= 0xFF60:
+        return true
+    if cp >= 0x1F300 and cp <= 0x1FAFF:
+        return true
+    if cp >= 0x1F000 and cp <= 0x1F2FF:
+        return true
+    # EastAsianWidth.txt: FFE0..FFE6 fullwidth signs (F); 20000..2FFFD and
+    # 30000..3FFFD CJK Extension B+ / compatibility supplement (W).
+    if cp >= 0xFFE0 and cp <= 0xFFE6:
+        return true
+    if cp >= 0x20000 and cp <= 0x2FFFD:
+        return true
+    if cp >= 0x30000 and cp <= 0x3FFFD:
+        return true
+    false
+
+fn codepoint_cells(cp: i64) -> i64:
+    """Return how many monospace cells `cp` advances: 0, 1 or 2."""
+    if cp >= 32 and cp < 127:
+        return 1
+    if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+        return 0
+    if is_zero_width_codepoint(cp):
+        return 0
+    if is_wide_codepoint(cp):
+        return 2
+    1
+
+fn text_cell_width(s: text) -> i64:
+    """Return the monospace cell width of `s`, counting by codepoint.
+
+    This is a CELL count, not a pixel advance and not an ANSI-aware visible
+    width — see the contract table at the top of this file."""
+    val cps = text_codepoints(s)
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < cps.len():
+        total = total + codepoint_cells(cps[i])
+        i = i + 1
+    total
+
+val s = make_style(COLOR_RED, COLOR_NONE, true, false, false, false)
+
+val output = styled("Error!", s)
+
+val COLOR_NONE: i64 = -1
+
+val COLOR_BLACK: i64 = 0
+
+val COLOR_RED: i64 = 1
+
+val COLOR_BLUE: i64 = 4
+
+val COLOR_CYAN: i64 = 6
+
+val COLOR_WHITE: i64 = 7
+
+struct RgbColor:
+    """An RGB color with 8-bit channels.
+
+    Fields:
+        r: Red channel (0-255)
+        g: Green channel (0-255)
+        b: Blue channel (0-255)
+    """
+    r: i64
+    g: i64
+    b: i64
+
+struct Style:
+    """Text style combining foreground, background, and attributes.
+
+    Fields:
+        fg: Foreground color constant (COLOR_NONE for default)
+        bg: Background color constant (COLOR_NONE for default)
+        bold: Whether text is bold
+        italic: Whether text is italic
+        underline: Whether text is underlined
+        dim: Whether text is dimmed
+        fg_rgb: Optional RGB foreground (used when fg == -2)
+        bg_rgb: Optional RGB background (used when bg == -2)
+    """
+    fg: i64
+    bg: i64
+    bold: bool
+    italic: bool
+    underline: bool
+    dim: bool
+    fg_rgb: RgbColor
+    bg_rgb: RgbColor
+
+val COLOR_RGB: i64 = -2
+
+fn make_style(fg: i64, bg: i64, bold: bool, italic: bool, underline: bool, dim: bool) -> Style:
+    """Create a style with basic color constants.
+
+    Args:
+        fg: Foreground color (COLOR_RED, COLOR_NONE, etc.)
+        bg: Background color (COLOR_RED, COLOR_NONE, etc.)
+        bold: Enable bold
+        italic: Enable italic
+        underline: Enable underline
+        dim: Enable dim
+
+    Returns:
+        Style with the given attributes
+    """
+    Style(
+        fg: fg,
+        bg: bg,
+        bold: bold,
+        italic: italic,
+        underline: underline,
+        dim: dim,
+        fg_rgb: RgbColor(r: 0, g: 0, b: 0),
+        bg_rgb: RgbColor(r: 0, g: 0, b: 0)
+    )
+
+fn fg_style(color: i64) -> Style:
+    """Create a style with only foreground color set."""
+    make_style(color, COLOR_NONE, false, false, false, false)
+
+fn fg_ansi_code(color: i64) -> text:
+    """Convert a basic color constant to an ANSI foreground code.
+
+    Args:
+        color: Color constant (COLOR_BLACK through COLOR_WHITE)
+
+    Returns:
+        ANSI escape sequence for foreground color, or "" for COLOR_NONE / invalid
+    """
+    if color < COLOR_BLACK or color > COLOR_WHITE:
+        return ""
+    val code = 30 + color
+    "\x1b[{code}m"
+
+fn bg_ansi_code(color: i64) -> text:
+    """Convert a basic color constant to an ANSI background code.
+
+    Args:
+        color: Color constant (COLOR_BLACK through COLOR_WHITE)
+
+    Returns:
+        ANSI escape sequence for background color, or "" for COLOR_NONE / invalid
+    """
+    if color < COLOR_BLACK or color > COLOR_WHITE:
+        return ""
+    val code = 40 + color
+    "\x1b[{code}m"
+
+fn fg_rgb_ansi_code(rgb: RgbColor) -> text:
+    """Generate ANSI 24-bit foreground color code.
+
+    Args:
+        rgb: RGB color
+
+    Returns:
+        ANSI escape sequence for 24-bit foreground color
+    """
+    "\x1b[38;2;{_clamp_channel(rgb.r)};{_clamp_channel(rgb.g)};{_clamp_channel(rgb.b)}m"
+
+fn bg_rgb_ansi_code(rgb: RgbColor) -> text:
+    """Generate ANSI 24-bit background color code.
+
+    Args:
+        rgb: RGB color
+
+    Returns:
+        ANSI escape sequence for 24-bit background color
+    """
+    "\x1b[48;2;{_clamp_channel(rgb.r)};{_clamp_channel(rgb.g)};{_clamp_channel(rgb.b)}m"
+
+fn _clamp_channel(v: i64) -> i64:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+fn style_to_ansi(s: Style) -> text:
+    """Convert a Style to its ANSI escape prefix string.
+
+    Concatenates all relevant ANSI codes for the style's attributes.
+
+    Args:
+        s: Style to convert
+
+    Returns:
+        Combined ANSI escape sequence string
+    """
+    var parts: [text] = []
+
+    if s.bold:
+        parts.push("\x1b[1m")
+    if s.dim:
+        parts.push("\x1b[2m")
+    if s.italic:
+        parts.push("\x1b[3m")
+    if s.underline:
+        parts.push("\x1b[4m")
+
+    if s.fg == COLOR_RGB:
+        parts.push(fg_rgb_ansi_code(s.fg_rgb))
+    elif s.fg >= COLOR_BLACK and s.fg <= COLOR_WHITE:
+        parts.push(fg_ansi_code(s.fg))
+
+    if s.bg == COLOR_RGB:
+        parts.push(bg_rgb_ansi_code(s.bg_rgb))
+    elif s.bg >= COLOR_BLACK and s.bg <= COLOR_WHITE:
+        parts.push(bg_ansi_code(s.bg))
+
+    parts.join("")
+
+fn styled(content: text, s: Style) -> text:
+    """Wrap text with ANSI escape codes for the given style.
+
+    Args:
+        content: The text to style
+        s: Style to apply
+
+    Returns:
+        Text wrapped with ANSI prefix and reset suffix
+
+    Example:
+        val s = fg_style(COLOR_RED)
+        print styled("error", s)  # prints red text
+    """
+    val prefix = style_to_ansi(s)
+    if prefix == "":
+        return content
+    "{prefix}{content}\x1b[0m"
+
+struct SessionId:
+    # Opaque and stable for the life of the logical session.
+    value: text
+    # Bumped on every restart/replacement of the underlying execution.
+    generation: i64
+
+fn new_session_id(value: text) -> SessionId:
+    SessionId(value: value, generation: 1)
+
+fn _roster_contains_id(xs: [text], x: text) -> bool:
+    for y in xs:
+        if y == x:
+            return true
+    false
+
+fn _roster_take_matching(sessions: [SessionId], ids: [text], taken: [text]) -> [SessionId]:
+    var out: [SessionId] = []
+    var seen = taken
+    for id in ids:
+        if _roster_contains_id(seen, id):
+            continue
+        for s in sessions:
+            if s.value == id:
+                out = out + [s]
+                seen = seen + [id]
+                break
+    out
+
+fn roster_order(sessions: [SessionId], pins: [text], mru: [text]) -> [SessionId]:
+    val pinned = _roster_take_matching(sessions, pins, [])
+    var taken: [text] = []
+    for p in pinned:
+        taken = taken + [p.value]
+    val recent = _roster_take_matching(sessions, mru, taken)
+    for r in recent:
+        taken = taken + [r.value]
+    var rest: [SessionId] = []
+    for s in sessions:
+        if not _roster_contains_id(taken, s.value):
+            rest = rest + [s]
+    pinned + recent + rest
+
+struct CsAgent:
+    agent_id: text
+    spec: text
+    status: text
+    pid: i64
+    pane_id: text
+    cpu_pct: f64
+    rss_mb: i64
+    detail: text
+    subscription_id: text = ""
+
+struct CsDashboard:
+    session: text
+    manager_status: text
+    agents: [CsAgent]
+    selected: i64
+    input: text
+    log: [text]
+    # What the SELECTED agent's pane child printed, oldest first; empty when
+    # nothing is selected or the backend could not capture it.
+    screen: [text]
+    # Roster ordering inputs (agent ids). Only `pins` orders rows today; `mru`
+    # (most recently selected first) is written but never read for ordering.
+    # TODO: bind Ctrl+Tab to caret.agent.mru_next (design doc
+    # doc/05_design/app/llm_caret/caret_workbench_ui.md:298) or delete this field
+    # and roster_order's mru parameter.
+    pins: [text]
+    mru: [text]
+    # Pane presentation mode for both TUI and GUI: "split" | "maximized" | "minimized".
+    pane_mode: text = "split"
+
+fn cs_dashboard_new(session: text) -> CsDashboard:
+    CsDashboard(session: session, manager_status: "unknown: not polled yet",
+        agents: [], selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+fn _roster_indices(d: CsDashboard) -> [i64]:
+    var ids: [SessionId] = []
+    for a in d.agents:
+        ids = ids + [new_session_id(a.agent_id)]
+    var out: [i64] = []
+    for s in roster_order(ids, d.pins, []):
+        var i = 0
+        while i < d.agents.len():
+            if d.agents[i].agent_id == s.value:
+                out = out + [i]
+            i = i + 1
+    out
+
+fn _selected_position(d: CsDashboard) -> i64:
+    var pos = 0
+    for i in _roster_indices(d):
+        if i == d.selected:
+            return pos
+        pos = pos + 1
+    -1
+
+fn _usage_text(a: CsAgent) -> text:
+    if a.rss_mb < 0:
+        return "cpu -  rss -"
+    # Windows reports rss without a cpu source (no per-pid start time from
+    # tasklist); -1.0 is the UNMEASURED sentinel, not an idle reading.
+    if a.cpu_pct < 0.0:
+        return "cpu -  rss " + a.rss_mb.to_text() + "MB"
+    "cpu " + a.cpu_pct.to_text() + "%  rss " + a.rss_mb.to_text() + "MB"
+
+fn _agent_list_text(d: CsDashboard) -> text:
+    if d.agents.len() == 0:
+        return "(no agents)\n"
+    var out = ""
+    for i in _roster_indices(d):
+        val a = d.agents[i]
+        val marker = if i == d.selected: ">" else: " "
+        val pin = if _is_pinned(d, a.agent_id): "*" else: " "
+        out = out + marker + pin + (i + 1).to_text() + " " + a.agent_id + "  " +
+            a.spec + "  " + a.status + "\n"
+    out
+
+fn _is_pinned(d: CsDashboard, id: text) -> bool:
+    for p in d.pins:
+        if p == id:
+            return true
+    false
+
+fn _detail_lines(d: CsDashboard) -> [text]:
+    if d.selected < 0 or d.selected >= d.agents.len():
+        return ["DETAIL  (no agent selected)"]
+    val a = d.agents[d.selected]
+    val pane = if a.pane_id == "": "(none)" else: a.pane_id
+    var out = ["DETAIL  " + a.agent_id,
+        "  spec " + a.spec + "   pane " + pane + "   pid " + a.pid.to_text(),
+        "  status " + a.status,
+        "  " + _usage_text(a),
+        "  " + a.detail]
+    if a.subscription_id != "":
+        out = out + ["  subscription " + a.subscription_id]
+    val err_path = cs_stderr_path(d.session, a.agent_id)
+    if a.pane_id != "" and err_path != "":
+        out = out + ["  stderr " + err_path]
+    out
+
+fn cs_stderr_path(session: text, agent_id: text) -> text:
+    if sosix_platform() == "windows":
+        return ""
+    var dir = ""
+    if dir == "":
+        dir = "/tmp"
+    if dir.ends_with("/"):
+        dir = dir.substring(0, dir.byte_len() - 1)
+    dir + "/cs-" + session + "-" + agent_id + ".stderr"
+
+const CS_SPLIT_MIN_COLS: i64 = 60
+
+const CS_LEFT_MIN_COLS: i64 = 32
+
+const CS_CHROME_ROWS: i64 = 3
+
+const CS_LOG_SHOWN: i64 = 6
+
+const CS_HELP_BAR: text = "/launch <spec>  /switch <n>  /key <name>  /kill <n>  /quit  ·  Enter send"
+
+const CS_DIVIDER: text = "│"
+
+fn _cs_fit_impl(content: text, width: i64, keep_sgr: bool) -> text:
+    if width <= 0:
+        return ""
+    val cps = text_codepoints(content)
+    var out = ""
+    var seq = ""
+    var n = 0
+    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC, 4 ESC inside OSC
+    var i = 0
+    while i < cps.len():
+        val cp = cps[i]
+        val ch = char_from_codepoint(cp)
+        if mode == 1:
+            if cp == 27:
+                mode = 1
+            elif cp == 91:
+                mode = 2
+                seq = "\x1b["
+            elif cp == 93:
+                mode = 3
+            else:
+                mode = 0
+        elif mode == 2:
+            if keep_sgr:
+                seq = seq + ch
+            if cp >= 64 and cp <= 126:
+                mode = 0
+                if keep_sgr and cp == 109:
+                    out = out + seq
+        elif mode == 3:
+            if cp == 7:
+                mode = 0
+            elif cp == 27:
+                mode = 4
+        elif mode == 4:
+            if cp == 92:
+                mode = 0
+            elif cp != 27:
+                mode = 3
+        elif cp == 27:
+            mode = 1
+        elif cp == 9:
+            if n + 1 > width:
+                break
+            out = out + " "
+            n = n + 1
+        elif cp >= 32 and cp != 127 and not (cp >= 0x80 and cp <= 0x9F):
+            val w = codepoint_cells(cp)
+            if w == 0:
+                if n > 0:
+                    out = out + ch
+            else:
+                if n + w > width:
+                    break
+                out = out + ch
+                n = n + w
+        i = i + 1
+    if keep_sgr:
+        out = out + "\x1b[0m"
+    if n < width:
+        return out + " ".repeat(width - n)
+    out
+
+fn cs_fit(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, false)
+
+fn cs_fit_sgr(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, true)
+
+fn _left_width(cols: i64) -> i64:
+    var left_w = cols * 2 / 5
+    if left_w < CS_LEFT_MIN_COLS:
+        left_w = CS_LEFT_MIN_COLS
+    left_w
+
+fn _screen_lines(d: CsDashboard, height: i64, stop_hint: text = "") -> [text]:
+    if d.selected < 0 or d.selected >= d.agents.len():
+        return ["AGENT  (no agent selected)"]
+    val a = d.agents[d.selected]
+    var out: [text] = []
+    out.push("AGENT  " + (if stop_hint != "": "[" + stop_hint + "]  " else: "") + a.agent_id + "  " + a.spec)
+    if d.screen.len() == 0:
+        out.push("  (no output captured yet)")
+        return out
+    val room = height - 1
+    var start = d.screen.len() - room
+    if start < 0:
+        start = 0
+    var i = start
+    while i < d.screen.len():
+        out.push(d.screen[i])
+        i = i + 1
+    out
+
+fn _remote_screen_lines(lines: [text], height: i64) -> [text]:
+    if lines.len() <= height: return lines
+    if height <= 0: return []
+    if height <= 2: return lines.slice(0, height)
+    lines.slice(0, 2) + lines.slice(lines.len() - (height - 2), lines.len())
+
+fn _header(d: CsDashboard, clock: text) -> text:
+    var running = 0
+    for a in d.agents:
+        if a.status == "running":
+            running = running + 1
+    var h = " cs " + d.session + " · " + d.manager_status + " · " +
+        d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
+    if clock != "":
+        h = h + " · " + clock
+    h
+
+struct CsHeaderButton:
+    id: text
+    label: text
+    x: i64
+    w: i64
+
+fn cs_header_status_w(d: CsDashboard) -> i64:
+    var running = 0
+    for a in d.agents:
+        if a.status == "running":
+            running = running + 1
+    var h = " cs " + d.session + " · " + d.manager_status + " · " +
+        d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
+    text_cell_width(h)
+
+fn cs_header_buttons(cols: i64, pane_mode: text, status_w: i64 = 0) -> [CsHeaderButton]:
+    if pane_mode == "maximized":
+        return []
+    if cols >= CS_SPLIT_MIN_COLS and status_w <= cols - 15:
+        return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 14, w: 6),
+            CsHeaderButton(id: "topbar:host_picker", label: "[hosts]", x: cols - 7, w: 7)]
+    if cols >= 30 and status_w <= cols - 7:
+        return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 6, w: 6)]
+    []
+
+fn _header_row(d: CsDashboard, clock: text, cols: i64) -> text:
+    val btns = cs_header_buttons(cols, d.pane_mode, cs_header_status_w(d))
+    if btns.len() == 0:
+        return _header(d, clock)
+    var row = cs_fit(_header(d, clock), btns[0].x - 1)
+    for btn in btns:
+        row = row + " " + btn.label
+    row
+
+fn _paint(content: text, width: i64, style: Style, styled_out: bool) -> text:
+    val fitted = cs_fit(content, width)
+    if styled_out:
+        return styled(fitted, style)
+    fitted
+
+fn _is_section(line: text) -> bool:
+    line.starts_with("AGENTS") or line.starts_with("DETAIL") or line == "LOG" or
+        line.starts_with("AGENT ")
+
+fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
+        styled_out: bool, remote_screen: [text] = [], stop_hint: text = "") -> [text]:
+    val header_style = make_style(COLOR_WHITE, COLOR_BLUE, true, false, false, false)
+    val plain = make_style(COLOR_NONE, COLOR_NONE, false, false, false, false)
+    val title = make_style(COLOR_CYAN, COLOR_NONE, true, false, false, false)
+    val chosen = make_style(COLOR_BLACK, COLOR_CYAN, true, false, false, false)
+    val muted = make_style(COLOR_NONE, COLOR_NONE, false, false, false, true)
+    # LOG entries wrap to the column the body is painted into; body_rows is
+    # how many body lines that layout shows, so the newest LOG rows survive.
+    val split = cols >= CS_SPLIT_MIN_COLS and rows > CS_CHROME_ROWS
+    var log_w = cols
+    var body_rows = if rows > 1: rows - 1 else: 0
+    if split and d.pane_mode == "minimized":
+        body_rows = rows - CS_CHROME_ROWS - 1
+    elif split:
+        log_w = _left_width(cols)
+        body_rows = rows - CS_CHROME_ROWS + 1
+    var body = _dashboard_lines(d, log_w, body_rows)
+    val input_row = _paint("> " + d.input, cols, plain, false)
+    if cols < CS_SPLIT_MIN_COLS or rows <= CS_CHROME_ROWS:
+        var single: [text] = []
+        val budget = if rows > 1: rows - 1 else: 0
+        val remote = _remote_screen_lines(remote_screen, budget - 1)
+        var i = 0
+        while i < budget:
+            if i == 0:
+                single.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
+            else:
+                val line = if remote_screen.len() > 0:
+                    if i - 1 < remote.len(): remote[i - 1] else: ""
+                else:
+                    if i < body.len(): body[i] else: ""
+                single.push(_paint(line, cols, plain, false))
+            i = i + 1
+        single.push(input_row)
+        return single
+    if d.pane_mode == "maximized":
+        val mid_max = rows - CS_CHROME_ROWS
+        val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max, stop_hint)
+        var out_max: [text] = []
+        out_max.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
+        var mi = 0
+        while mi < mid_max:
+            val right_line = if mi < screen_max.len(): screen_max[mi] else: ""
+            val cell = if styled_out and mi > 0: cs_fit_sgr(right_line, cols)
+                else: _paint(right_line, cols, title, styled_out and mi == 0)
+            out_max.push(cell)
+            mi = mi + 1
+        out_max.push(_paint(CS_HELP_BAR, cols, muted, styled_out))
+        out_max.push(input_row)
+        return out_max
+    if d.pane_mode == "minimized":
+        val mid_min = rows - CS_CHROME_ROWS
+        val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)", stop_hint]
+        var out_min: [text] = []
+        out_min.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
+        var ni = 0
+        while ni < mid_min:
+            val left_line = if ni + 1 < min_body.len(): min_body[ni + 1] else: ""
+            val cell_style = if _is_section(left_line) or left_line.starts_with("PANE"): title else: plain
+            out_min.push(_paint(left_line, cols, cell_style, styled_out and (cell_style == title)))
+            ni = ni + 1
+        out_min.push(_paint(CS_HELP_BAR, cols, muted, styled_out))
+        out_min.push(input_row)
+        return out_min
+    val left_w = _left_width(cols)
+    val right_w = cols - left_w - 1
+    val mid = rows - CS_CHROME_ROWS
+    val screen = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid) else: _screen_lines(d, mid, stop_hint)
+    val position = _selected_position(d)
+    val selected_row = if position >= 0: 2 + position else: -1
+    val divider = if styled_out: styled(CS_DIVIDER, muted) else: CS_DIVIDER
+    var out: [text] = []
+    out.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
+    var i = 0
+    while i < mid:
+        val left = if i + 1 < body.len(): body[i + 1] else: ""
+        val right = if i < screen.len(): screen[i] else: ""
+        var left_style = plain
+        var left_styled = false
+        if i + 1 == selected_row:
+            left_style = chosen
+            left_styled = styled_out
+        elif _is_section(left):
+            left_style = title
+            left_styled = styled_out
+        val right_cell = if styled_out and i > 0: cs_fit_sgr(right, right_w)
+            else: _paint(right, right_w, title, styled_out and i == 0)
+        out.push(_paint(left, left_w, left_style, left_styled) + divider + right_cell)
+        i = i + 1
+    out.push(_paint(CS_HELP_BAR, cols, muted, styled_out))
+    out.push(input_row)
+    out
+
+fn _cs_log_entry_rows(entry: text, width: i64, max_rows: i64) -> [text]:
+    if max_rows <= 0:
+        return []
+    if width <= 8:
+        return ["  " + entry]
+    val byte_cap = max_rows * width * 4
+    val shown = if entry.byte_len() > byte_cap: entry.slice(0, byte_cap) else: entry
+    var rows: [text] = []
+    var cur = ""
+    var n = 0
+    for cp in text_codepoints(shown):
+        val w = if cp < 32: 0 else: codepoint_cells(cp)
+        val limit = if rows.len() == 0: width - 2 else: width - 4
+        if w > 0 and n > 0 and n + w > limit:
+            rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+            if rows.len() >= max_rows:
+                return rows
+            cur = ""
+            n = 0
+        cur = cur + char_from_codepoint(cp)
+        n = n + w
+    rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+    rows
+
+fn _dashboard_lines(d: CsDashboard, log_w: i64, max_rows: i64) -> [text]:
+    var body: [text] = []
+    body.push(_header(d, ""))
+    body.push("AGENTS (" + d.agents.len().to_text() + ")")
+    for line in _agent_list_text(d).split("\n"):
+        if line != "":
+            body.push("  " + line)
+    body.push("")
+    for line in _detail_lines(d):
+        body.push(line)
+    if d.log.len() > 0:
+        body.push("")
+        body.push("LOG")
+        var start = d.log.len() - CS_LOG_SHOWN
+        if start < 0:
+            start = 0
+        # Newest entry first, stopping once the shown body is full; an older
+        # entry that only partly fits shows its first rows.
+        var room = max_rows - body.len()
+        var blocks: [[text]] = []
+        var k = d.log.len() - 1
+        while k >= start and room > 0:
+            val rows = _cs_log_entry_rows(d.log[k], log_w, room)
+            blocks.push(rows)
+            room = room - rows.len()
+            k = k - 1
+        var b = blocks.len() - 1
+        while b >= 0:
+            for row in blocks[b]:
+                body.push(row)
+            b = b - 1
+    body
+
+fn _two(n: i64) -> text:
+    if n < 10:
+        return "0" + n.to_text()
+    n.to_text()
+
+fn _clock(day: i64) -> text:
+    _two(day / 3600) + ":" + _two((day / 60) % 60) + ":" + _two(day % 60) + " UTC"
+
+fn cs_live_paint(prev: [text], next: [text], full: bool, cursor_col: i64) -> text:
+    var body = ""
+    var i = 0
+    while i < next.len():
+        if full or i >= prev.len() or prev[i] != next[i]:
+            body = body + "\x1b[" + (i + 1).to_text() + ";1H" + next[i] + "\x1b[0m"
+        i = i + 1
+    if body == "":
+        return ""
+    val clear = if full: "\x1b[2J" else: ""
+    "\x1b[?2026h\x1b[?25l" + clear + body + "\x1b[" + next.len().to_text() + ";" +
+        cursor_col.to_text() + "H\x1b[?25h\x1b[?2026l"
+
+fn sosix_platform() -> text: "linux"
+
+fn main() -> i64:
+    val d = cs_dashboard_new("probe")
+    var prev: [text] = []
+    var sum = 0
+    var start = 0
+    var i = 0
+    while i < 1200:
+        if i == 200:
+            start = rt_process_rss_kib()
+        val frame = cs_frame_rows(d, 280, 69, _clock(i), true, [])
+        val paint = cs_live_paint(prev, frame, false, 3)
+        sum = (sum + paint.len()) % 1000003
+        prev = frame
+        i = i + 1
+    print "sum={sum} kept {(rt_process_rss_kib() - start) / 1000} KiB per tick"
+    0
