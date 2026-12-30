@@ -68,6 +68,43 @@ fn _lr_mounted() -> Fat32Core:
     core
 
 describe "FAT32 in a long run":
+    it "does not remember files that are gone":
+        var core = _lr_mounted()
+        for i in 0..100:
+            val file = core.create_file("/T.TMP").unwrap()
+            expect(core.write(file, [1u8], 1).unwrap()).to_equal(1)
+            expect(core.close(file).is_ok()).to_equal(true)
+            expect(core.unlink("/T.TMP").is_ok()).to_equal(true)
+        expect(core.file_generations.len()).to_be_less_than(3)
+
+    it "never gives a new file the generation of an old one in the same cluster":
+        var core = _lr_mounted()
+        val old = core.create_file("/A.TXT").unwrap()
+        for i in 0..5:
+            expect(core.write(old, [1u8], 1).unwrap()).to_equal(1)
+        val before = core.execute_observation_v1(old).unwrap()
+        expect(core.close(old).is_ok()).to_equal(true)
+        expect(core.unlink("/A.TXT").is_ok()).to_equal(true)
+        core._next_free_hint = before.start_cluster
+        val again = core.create_file("/B.TXT").unwrap()
+        expect(core.write(again, [2u8], 1).unwrap()).to_equal(1)
+        val after = core.execute_observation_v1(again).unwrap()
+        expect(after.start_cluster).to_equal(before.start_cluster)
+        expect(after.content_generation).to_be_greater_than(before.content_generation)
+
+    it "keeps the generation of a deleted file that is still open":
+        var core = _lr_mounted()
+        val file = core.create_file("/A.TXT").unwrap()
+        expect(core.write(file, [1u8], 1).unwrap()).to_equal(1)
+        expect(core.unlink("/A.TXT").is_ok()).to_equal(true)
+        val held = core.file_generation_v1(file).unwrap()
+        val other = core.create_file("/B.TXT").unwrap()
+        expect(core.write(other, [1u8], 1).unwrap()).to_equal(1)
+        expect(core.file_generation_v1(file).unwrap()).to_equal(held)
+        val free = core.count_free_clusters().unwrap()
+        expect(core.close(file).is_ok()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(free + 1u32)
+
     it "keeps few clusters of an open file in memory, and all of them on the disk":
         var core = _lr_mounted()
         val file = core.create_file("/BIG.BIN").unwrap()
