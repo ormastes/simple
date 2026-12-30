@@ -1,0 +1,445 @@
+# Bit-for-bit parity and error-handling tests for the fast zero-alloc SMF image
+# planner (_smf_image_plan_fast_v1) and direct-to-mmap linker
+# (_smf_image_link_into_mapping_v1) vs the reference smf_image_plan_v1 /
+# smf_image_link_v1 implementation.
+
+use std.spec.{describe, it, expect}
+use compiler.driver.smf_group_object_adapter.{
+    smf_object_image_from_bytes_v1, smf_object_image_from_parts_v1, SmfObjectImageNotesV1
+}
+use compiler.loader.smf_image_exec.{
+    smf_image_plan_v1, smf_image_link_v1, SmfImagePlanV1,
+    _smf_image_plan_fast_v1, _smf_image_link_into_mapping_v1
+}
+use compiler.loader.smf_mmap_native.{
+    native_alloc_exec_memory, native_mmap_read_bytes, native_free_exec_memory,
+    native_exec_memory_count
+}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_writer_config_x86_64, elf_writer_config_aarch64, elf_write_object
+}
+use std.io_runtime.{file_read_bytes, file_write_bytes, getpid}
+
+val REAL_AARCH64_OBJECT: text = "test/fixtures/linker/elf/aarch64_mapping/mapping_a64.o"
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _info(symbol: i64, kind: i64) -> i64:
+    symbol * 4294967296 + kind
+
+fn _notes() -> SmfObjectImageNotesV1:
+    SmfObjectImageNotesV1(source_hash: 99, deps_bytes: [], meta_bytes: [7 as u8],
+        driver_manifest_bytes: [], launch_metadata_bytes: [])
+
+fn _roundtrip_packed(data: [u8], tag: text) -> [u8]:
+    val path = "/tmp/test_smf_fast_load_{tag}_{getpid()}.smf"
+    expect(file_write_bytes(path, data)).to_equal(true)
+    file_read_bytes(path)
+
+fn _x86_full_object() -> [u8]:
+    # PLT32 call rt_println, PC32 mov eax,[rip+g], REX_GOTPCRELX g, GOTPCRELX rt_exit, ret
+    val code: [i64] = [
+        0xe8, 0, 0, 0, 0,
+        0x8b, 0x05, 0, 0, 0, 0,
+        0x48, 0x8b, 0x05, 0, 0, 0, 0,
+        0xff, 0x15, 0, 0, 0, 0,
+        0xc3, 0x90, 0x90, 0xc3
+    ]
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, code, 0, 0),
+        ElfWriterSection(".rodata", 1, 2, [0x68, 0x69, 0, 0, 0, 0, 0, 0, 0xab, 0xcd, 0xef, 0x01], 0, 0),
+        ElfWriterSection(".data.rel.ro.tbl", 1, 3, [0, 0, 0, 0, 0, 0, 0, 0], 0, 0),
+        ElfWriterSection(".data", 1, 3, [42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("", 0x03, 0, 1, 0, 0),
+        ElfWriterSymbol("greeting", 0x01, 0, 2, 0, 3),
+        ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, 25),
+        ElfWriterSymbol("__module_init_beta", 0x12, 0, 1, 27, 1),
+        ElfWriterSymbol("__module_init_weak", 0x22, 0, 1, 27, 1),
+        ElfWriterSymbol("tbl", 0x11, 0, 3, 0, 8),
+        ElfWriterSymbol("g", 0x11, 0, 4, 0, 8),
+        ElfWriterSymbol("rt_println", 0x10, 0, 0, 0, 0),
+        ElfWriterSymbol("rt_exit", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(1, _info(7, 4), -4, ".text"),
+        ElfWriterReloc(7, _info(6, 2), -4, ".text"),
+        ElfWriterReloc(14, _info(6, 42), -4, ".text"),
+        ElfWriterReloc(20, _info(8, 41), -4, ".text"),
+        ElfWriterReloc(4, _info(0, 2), 5, ".rodata"),
+        ElfWriterReloc(0, _info(2, 1), 0, ".data.rel.ro.tbl"),
+        ElfWriterReloc(8, _info(1, 1), 0, ".data")
+    ]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+fn _x86_init_module(init_name: text) -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [0x90, 0xc3], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol(init_name, 0x12, 0, 1, 0, 2)
+    ]
+    val relocs: [ElfWriterReloc] = []
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+fn _aarch64_synthetic_object() -> [u8]:
+    # 7 AArch64 4-byte instructions in .text (28 bytes):
+    #  0: adrp x0, g_data              (R_AARCH64_ADR_PREL_PG_HI21 = 275 -> rtype 6)
+    #  4: add  x0, x0, :lo12:g_data    (R_AARCH64_ADD_ABS_LO12_NC  = 277 -> rtype 7)
+    #  8: adrp x1, :got:rt_print       (R_AARCH64_ADR_GOT_PAGE     = 311 -> rtype 8)
+    # 12: ldr  x1, [x1, :got_lo12:...] (R_AARCH64_LD64_GOT_LO12_NC = 312 -> rtype 9)
+    # 16: bl   rt_print                (R_AARCH64_CALL26           = 283 -> rtype 10)
+    # 20: bl   helper_fn               (R_AARCH64_CALL26           = 283 -> rtype 10)
+    # 24: ret                          (0xd65f03c0)
+    # 28: helper_fn: ret               (0xd65f03c0)
+    val code: [i64] = [
+        0x00, 0x00, 0x00, 0x90,
+        0x00, 0x00, 0x00, 0x91,
+        0x01, 0x00, 0x00, 0x90,
+        0x21, 0x00, 0x40, 0xf9,
+        0x00, 0x00, 0x00, 0x94,
+        0x00, 0x00, 0x00, 0x94,
+        0xc0, 0x03, 0x5f, 0xd6,
+        0xc0, 0x03, 0x5f, 0xd6
+    ]
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, code, 0, 0),
+        ElfWriterSection(".rodata", 1, 2, [0x41, 0x42, 0x43, 0, 0, 0, 0, 0], 0, 0),
+        ElfWriterSection(".data", 1, 3, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("main", 0x12, 0, 1, 0, 28),
+        ElfWriterSymbol("helper_fn", 0x12, 0, 1, 28, 4),
+        ElfWriterSymbol("ro_str", 0x11, 0, 2, 0, 4),
+        ElfWriterSymbol("g_data", 0x11, 0, 3, 0, 16),
+        ElfWriterSymbol("rt_print", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(0, _info(3, 275), 0, ".text"),
+        ElfWriterReloc(4, _info(3, 277), 0, ".text"),
+        ElfWriterReloc(8, _info(4, 311), 0, ".text"),
+        ElfWriterReloc(12, _info(4, 312), 0, ".text"),
+        ElfWriterReloc(16, _info(4, 283), 0, ".text"),
+        ElfWriterReloc(20, _info(1, 283), 0, ".text"),
+        ElfWriterReloc(0, _info(2, 257), 0, ".data"),
+        ElfWriterReloc(8, _info(4, 257), 0, ".data")
+    ]
+    _to_u8(elf_write_object(elf_writer_config_aarch64(), sections, symbols, relocs))
+
+fn _assert_plan_parity(ref_plan: SmfImagePlanV1, fast_plan: SmfImagePlanV1):
+    expect(fast_plan.section_base).to_equal(ref_plan.section_base)
+    expect(fast_plan.section_file_offset).to_equal(ref_plan.section_file_offset)
+    expect(fast_plan.section_size).to_equal(ref_plan.section_size)
+    expect(fast_plan.host_names).to_equal(ref_plan.host_names)
+    expect(fast_plan.host_symbols).to_equal(ref_plan.host_symbols)
+    expect(fast_plan.got_symbols).to_equal(ref_plan.got_symbols)
+    expect(fast_plan.host_of_symbol).to_equal(ref_plan.host_of_symbol)
+    expect(fast_plan.got_of_symbol).to_equal(ref_plan.got_of_symbol)
+    expect(fast_plan.veneer_base).to_equal(ref_plan.veneer_base)
+    expect(fast_plan.got_base).to_equal(ref_plan.got_base)
+    expect(fast_plan.names_base).to_equal(ref_plan.names_base)
+    expect(fast_plan.code_end).to_equal(ref_plan.code_end)
+    expect(fast_plan.rodata_end).to_equal(ref_plan.rodata_end)
+    expect(fast_plan.total).to_equal(ref_plan.total)
+    expect(fast_plan.entry_offset).to_equal(ref_plan.entry_offset)
+    expect(fast_plan.init_offsets).to_equal(ref_plan.init_offsets)
+    expect(fast_plan.x86_64).to_equal(ref_plan.x86_64)
+    expect(fast_plan.platform_code).to_equal(ref_plan.platform_code)
+    expect(fast_plan.aarch64).to_equal(ref_plan.aarch64)
+    # Fast plan must not materialize SmfSymbol / SmfRelocEntry arrays.
+    expect(fast_plan.symbols.len()).to_equal(0)
+    expect(fast_plan.relocs.len()).to_equal(0)
+
+fn _assert_full_bit_parity(data: [u8], host_addrs: [i64], trap_addr: i64):
+    val ref_plan = smf_image_plan_v1(data).unwrap()
+    val (fast_plan, meta) = _smf_image_plan_fast_v1(data).unwrap()
+    _assert_plan_parity(ref_plan, fast_plan)
+    val base = native_alloc_exec_memory(fast_plan.total)
+    expect(base > 0).to_equal(true)
+    val ref_bytes = smf_image_link_v1(ref_plan, base, host_addrs, trap_addr).unwrap()
+    var written: i64 = -1
+    var mapped_bytes: [u8] = []
+    var freed = false
+    unsafe(capabilities: [raw_ptr]):
+        written = _smf_image_link_into_mapping_v1(fast_plan, meta, base, host_addrs, trap_addr).unwrap()
+        mapped_bytes = native_mmap_read_bytes(base, 0, fast_plan.total)
+        freed = native_free_exec_memory(base, fast_plan.total)
+    expect(freed).to_equal(true)
+    expect(written).to_equal(fast_plan.total)
+    expect(mapped_bytes.len()).to_equal(ref_bytes.len())
+    var diff_idx: i64 = -1
+    var i: i64 = 0
+    while i < ref_bytes.len():
+        if mapped_bytes[i] != ref_bytes[i]:
+            diff_idx = i
+            break
+        i = i + 1
+    expect(diff_idx).to_equal(-1)
+
+fn _copy_bytes(data: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in data:
+        out.push(b)
+    out
+
+fn _reloc_table_offset(data: [u8]) -> i64:
+    val reader = SmfReaderMemory.from_data(data).unwrap()
+    val table = reader.header.section_table_offset as i64
+    var i = 0
+    while i < (reader.header.section_count as i64):
+        if (data[table + i * 64] as i64) == 5:
+            val b0 = data[table + i * 64 + 8] as i64
+            val b1 = data[table + i * 64 + 9] as i64
+            val b2 = data[table + i * 64 + 10] as i64
+            val b3 = data[table + i * 64 + 11] as i64
+            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        i = i + 1
+    -1
+
+fn _write_u64_le(bytes: [u8], at: i64, value: i64) -> [u8]:
+    var out = bytes
+    var k = 0
+    while k < 8:
+        out[at + k] = ((value >> (8 * k)) & 0xff) as u8
+        k = k + 1
+    out
+
+describe "SMF fast zero-alloc plan and direct-to-mmap link bit-for-bit parity":
+    it "matches x86_64 reference byte-for-byte on non-packed and file-backed packed buffers":
+        val smf = smf_object_image_from_parts_v1(
+            ["z_init", "main_mod", "a_init"],
+            [_x86_init_module("__module_init_zeta"), _x86_full_object(), _x86_init_module("__module_init")],
+            "linux", "x86_64", _notes()).unwrap()
+        val host_addrs: [i64] = [0x7f0000001000, 0x7f0000002000]
+        # True non-packed [u8] buffer (basis == 0 fallback path)
+        val unpacked = _copy_bytes(smf)
+        _assert_full_bit_parity(unpacked, host_addrs, 0x7f0000009000)
+        # Packed file_read_bytes buffer (basis != 0 fast memcpy + pointer read path)
+        val packed = _roundtrip_packed(smf, "x86_full")
+        _assert_full_bit_parity(packed, host_addrs, 0x7f0000009000)
+        expect(native_exec_memory_count()).to_equal(0)
+
+    it "matches x86_64 unresolved-call trap veneers byte-for-byte":
+        val smf = smf_object_image_from_bytes_v1("trap", _x86_full_object(), "linux", "x86_64", _notes()).unwrap()
+        val packed = _roundtrip_packed(smf, "x86_trap")
+        # rt_println (PLT32 call) = 0 -> trap veneer; rt_exit (GOTPCRELX) resolved
+        _assert_full_bit_parity(packed, [0, 0x7f0000002000], 0x7f0000009000)
+
+    it "matches AArch64 real clang object byte-for-byte on non-packed and packed buffers":
+        val wire = smf_object_image_from_bytes_v1(
+            "a64_real", file_read_bytes(REAL_AARCH64_OBJECT), "linux", "aarch64", _notes()).unwrap()
+        val ref_plan = smf_image_plan_v1(wire).unwrap()
+        var addrs: [i64] = []
+        var k: i64 = 0
+        while k < ref_plan.host_names.len():
+            addrs.push(0x7f0000010000 + k * 64)
+            k = k + 1
+        _assert_full_bit_parity(_copy_bytes(wire), addrs, 0x7f0000090000)
+        val packed = _roundtrip_packed(wire, "a64_real")
+        _assert_full_bit_parity(packed, addrs, 0x7f0000090000)
+
+    it "matches AArch64 synthetic ADRP/LO12/GOT/CALL26/ABS64 and trap veneers byte-for-byte":
+        val wire = smf_object_image_from_bytes_v1(
+            "a64_syn", _aarch64_synthetic_object(), "linux", "aarch64", _notes()).unwrap()
+        val packed = _roundtrip_packed(wire, "a64_syn")
+        # Resolved rt_print
+        _assert_full_bit_parity(wire, [0x7f0000005000], 0x7f0000009000)
+        _assert_full_bit_parity(packed, [0x7f0000005000], 0x7f0000009000)
+
+        # Also test AArch64 CALL26-only unresolved host -> trap veneer
+        val call_only_code: [i64] = [0x00, 0x00, 0x00, 0x94, 0xc0, 0x03, 0x5f, 0xd6]
+        val call_only_obj = _to_u8(elf_write_object(
+            elf_writer_config_aarch64(),
+            [ElfWriterSection(".text", 1, 6, call_only_code, 0, 0)],
+            [ElfWriterSymbol("main", 0x12, 0, 1, 0, 8), ElfWriterSymbol("rt_missing_a64", 0x10, 0, 0, 0, 0)],
+            [ElfWriterReloc(0, _info(1, 283), 0, ".text")]))
+        val call_wire = smf_object_image_from_bytes_v1("a64_trap", call_only_obj, "linux", "aarch64", _notes()).unwrap()
+        val call_packed = _roundtrip_packed(call_wire, "a64_trap")
+        _assert_full_bit_parity(call_packed, [0], 0x7f0000009000)
+
+    it "matches library module (no main) plan with entry_offset == -1":
+        val wire = smf_object_image_from_bytes_v1(
+            "lib", _x86_init_module("helper_only"), "linux", "x86_64", _notes()).unwrap()
+        val ref_plan = smf_image_plan_v1(wire).unwrap()
+        val (fast_plan, _meta) = _smf_image_plan_fast_v1(wire).unwrap()
+        _assert_plan_parity(ref_plan, fast_plan)
+        expect(fast_plan.entry_offset).to_equal(-1)
+
+describe "SMF fast loader error parity on malformed images":
+    it "rejects unknown machine, truncated file, missing note.image, and wrapping sections":
+        val base_smf = smf_object_image_from_bytes_v1("err", _x86_full_object(), "linux", "x86_64", _notes()).unwrap()
+        val reader = SmfReaderMemory.from_data(base_smf).unwrap()
+
+        # Unknown arch byte
+        var bad_arch = _copy_bytes(base_smf)
+        bad_arch[reader.header.header_offset + 7] = 99 as u8
+        expect(smf_image_plan_v1(bad_arch).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(bad_arch).is_err()).to_equal(true)
+
+        # Truncated file
+        var cut: [u8] = []
+        var i = 0
+        while i < base_smf.len() - 40:
+            cut.push(base_smf[i])
+            i = i + 1
+        expect(smf_image_plan_v1(cut).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(cut).is_err()).to_equal(true)
+
+        # Wrapping section offset+size (0x7FFFFFFFFFFFFFF0)
+        var wrap = _copy_bytes(base_smf)
+        val sec0 = reader.header.section_table_offset as i64
+        wrap = _write_u64_le(wrap, sec0 + 8, 0x7FFFFFFFFFFFFFF0)
+        wrap = _write_u64_le(wrap, sec0 + 16, 0x7FFFFFFFFFFFFFF0)
+        expect(smf_image_plan_v1(wrap).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(wrap).is_err()).to_equal(true)
+
+        # Out-of-bounds relocation symbol index
+        var bad_sym = _copy_bytes(base_smf)
+        val rtab = _reloc_table_offset(base_smf)
+        bad_sym[rtab + 8] = 0xee as u8
+        bad_sym[rtab + 9] = 0xee as u8
+        expect(smf_image_plan_v1(bad_sym).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(bad_sym).is_err()).to_equal(true)
+
+        # Missing note.image marker (corrupt name byte of note.image section)
+        var no_note = _copy_bytes(base_smf)
+        var s = 0
+        while s < (reader.header.section_count as i64):
+            val off = sec0 + s * 64 + 40
+            if (no_note[off] as i64) == 110 and (no_note[off + 1] as i64) == 111 and (no_note[off + 4] as i64) == 46:
+                no_note[off] = 120 as u8
+            s = s + 1
+        expect(smf_image_plan_v1(no_note).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(no_note).is_err()).to_equal(true)
+
+    it "rejects unresolved address-taken host symbol, missing trap_addr, and out-of-range reloc":
+        val base_smf = smf_object_image_from_bytes_v1("err2", _x86_full_object(), "linux", "x86_64", _notes()).unwrap()
+        val ref_plan = smf_image_plan_v1(base_smf).unwrap()
+        val (fast_plan, meta) = _smf_image_plan_fast_v1(base_smf).unwrap()
+        val base = native_alloc_exec_memory(fast_plan.total)
+        expect(base > 0).to_equal(true)
+
+        # rt_exit is taken by GOT address; passing 0 must fail in both!
+        val ref_addr_err = smf_image_link_v1(ref_plan, base, [0x7f0000001000, 0], 0x7f0000009000)
+        var fast_addr_err: Result<i64, text> = Ok(0)
+        unsafe(capabilities: [raw_ptr]):
+            fast_addr_err = _smf_image_link_into_mapping_v1(fast_plan, meta, base, [0x7f0000001000, 0], 0x7f0000009000)
+        expect(ref_addr_err.is_err()).to_equal(true)
+        expect(fast_addr_err.is_err()).to_equal(true)
+        expect(fast_addr_err.unwrap_err()).to_contain("rt_exit by address")
+
+        # rt_println call with 0 and trap_addr == 0 must fail in both!
+        val ref_trap_err = smf_image_link_v1(ref_plan, base, [0, 0x7f0000002000], 0)
+        var fast_trap_err: Result<i64, text> = Ok(0)
+        unsafe(capabilities: [raw_ptr]):
+            fast_trap_err = _smf_image_link_into_mapping_v1(fast_plan, meta, base, [0, 0x7f0000002000], 0)
+        expect(ref_trap_err.is_err()).to_equal(true)
+        expect(fast_trap_err.is_err()).to_equal(true)
+        expect(fast_trap_err.unwrap_err()).to_contain("rt_println")
+
+        unsafe(capabilities: [raw_ptr]):
+            val _freed = native_free_exec_memory(base, fast_plan.total)
+
+        # Out-of-32-bit-range PC32 addend must fail in both!
+        var bad_range = _copy_bytes(base_smf)
+        val rtab = _reloc_table_offset(base_smf)
+        # Entry 1 is PC32; set high 32 bits of addend to 0x7f
+        bad_range[rtab + 24 + 16 + 4] = 0x7f as u8
+        val r_plan2 = smf_image_plan_v1(bad_range).unwrap()
+        val (f_plan2, f_meta2) = _smf_image_plan_fast_v1(bad_range).unwrap()
+        val base2 = native_alloc_exec_memory(f_plan2.total)
+        val ref_rng = smf_image_link_v1(r_plan2, base2, [0x7f0000001000, 0x7f0000002000], 0)
+        var fast_rng: Result<i64, text> = Ok(0)
+        unsafe(capabilities: [raw_ptr]):
+            fast_rng = _smf_image_link_into_mapping_v1(f_plan2, f_meta2, base2, [0x7f0000001000, 0x7f0000002000], 0)
+            val _freed2 = native_free_exec_memory(base2, f_plan2.total)
+        expect(ref_rng.is_err()).to_equal(true)
+        expect(fast_rng.is_err()).to_equal(true)
+        expect(fast_rng.unwrap_err()).to_contain("out of 32-bit range")
+
+    it "rejects AArch64 legacy ambiguous relocation wire type 5":
+        val wire = smf_object_image_from_bytes_v1(
+            "a64_leg", _aarch64_synthetic_object(), "linux", "aarch64", _notes()).unwrap()
+        var damaged = _copy_bytes(wire)
+        val rtab = _reloc_table_offset(wire)
+        # Rewrite first reloc type byte (at +12) to legacy 5
+        damaged[rtab + 12] = 5 as u8
+        val r_plan = smf_image_plan_v1(damaged).unwrap()
+        val (f_plan, f_meta) = _smf_image_plan_fast_v1(damaged).unwrap()
+        val base = native_alloc_exec_memory(f_plan.total)
+        val ref_err = smf_image_link_v1(r_plan, base, [0x7f0000005000], 0)
+        var fast_err: Result<i64, text> = Ok(0)
+        unsafe(capabilities: [raw_ptr]):
+            fast_err = _smf_image_link_into_mapping_v1(f_plan, f_meta, base, [0x7f0000005000], 0)
+            val _freed = native_free_exec_memory(base, f_plan.total)
+        expect(ref_err.is_err()).to_equal(true)
+        expect(fast_err.is_err()).to_equal(true)
+        expect(fast_err.unwrap_err()).to_contain("legacy ambiguous")
+
+    it "rejects invalid UTF-8 in a referenced host symbol name":
+        val base_smf = smf_object_image_from_bytes_v1("utf8", _x86_full_object(), "linux", "x86_64", _notes()).unwrap()
+        val reader = SmfReaderMemory.from_data(base_smf).unwrap()
+        var damaged = _copy_bytes(base_smf)
+        # Find "rt_println" inside string table and corrupt its first byte to 0xFF
+        var pos = reader.string_table_offset
+        var corrupted = false
+        while pos + 10 <= reader.string_table_end:
+            if (damaged[pos] as i64) == 114 and (damaged[pos + 1] as i64) == 116 and
+                    (damaged[pos + 2] as i64) == 95 and (damaged[pos + 3] as i64) == 112 and
+                    (damaged[pos + 4] as i64) == 114:
+                damaged[pos] = 0xff as u8
+                corrupted = true
+                break
+            pos = pos + 1
+        expect(corrupted).to_equal(true)
+        expect(smf_image_plan_v1(damaged).is_err()).to_equal(true)
+        expect(_smf_image_plan_fast_v1(damaged).is_err()).to_equal(true)
+
+describe "SMF fast loader multi-module scale parity":
+    it "matches reference byte-for-byte on a multi-module image with many symbols and relocations":
+        var names: [text] = []
+        var objs: [[u8]] = []
+        names.push("entry_mod")
+        objs.push(_x86_full_object())
+        var m = 0
+        while m < 12:
+            val mname = "mod_{m}"
+            # Each module has 256 bytes of code, 10 local functions + 1 init + 5 relocs
+            var code: [i64] = []
+            var b = 0
+            while b < 256:
+                code.push(0x90)
+                b = b + 1
+            code[255] = 0xc3
+            var syms: [ElfWriterSymbol] = []
+            syms.push(ElfWriterSymbol("__module_init_m_{m}", 0x12, 0, 1, 255, 1))
+            var f = 0
+            while f < 10:
+                syms.push(ElfWriterSymbol("fn_{m}_{f}", 0x12, 0, 1, f * 16, 16))
+                f = f + 1
+            syms.push(ElfWriterSymbol("rt_println", 0x10, 0, 0, 0, 0))
+            var rels: [ElfWriterReloc] = []
+            var r = 0
+            while r < 5:
+                rels.push(ElfWriterReloc(r * 16 + 1, _info(11, 4), -4, ".text"))
+                r = r + 1
+            names.push(mname)
+            objs.push(_to_u8(elf_write_object(
+                elf_writer_config_x86_64(),
+                [ElfWriterSection(".text", 1, 6, code, 0, 0)],
+                syms, rels)))
+            m = m + 1
+        val smf = smf_object_image_from_parts_v1(names, objs, "linux", "x86_64", _notes()).unwrap()
+        val packed = _roundtrip_packed(smf, "scale_12")
+        val ref_plan = smf_image_plan_v1(packed).unwrap()
+        expect(ref_plan.init_offsets.len()).to_equal(13)
+        expect(ref_plan.symbols.len() > 130).to_equal(true)
+        _assert_full_bit_parity(packed, [0x7f0000001000, 0x7f0000002000], 0x7f0000009000)
+        expect(native_exec_memory_count()).to_equal(0)

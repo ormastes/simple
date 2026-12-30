@@ -31,4 +31,4 @@ The file must be inside the checkout.
   - `test/01_unit/compiler/20.hir/guarded_tuple_or_pattern_bindings_spec.spl`: 4/4 PASS
   - `test/01_unit/compiler/tuple_or_binding_spec.spl`: 2/2 PASS
   - `test/01_unit/compiler/50.mir/enum_match_or_binding_lowering_spec.spl`: 17/17 PASS
-- Held `verification_pending`: end-to-end `native-build --entry --backend llvm` verification requires a Stage-2 compiler rebuilt from this commit.
+- Closed (Wave 6A-7, 2026-12-30, `linux-x86_64`): compiled and executed the exact in-tree `unify2` reproducer natively on fresh Stage-2 `S2_V3` (`be92862981`, sha256 `5d36def09131bb7b267ec8e75f3e39c2e267f69724b26095f232f9d55ec8365f`, `native-build --entry --backend=llvm --threads 1`): `BUILD_RC=0`, `RUN_RC=0`, stdout `ut=true tu=true ub=false`. Re-verified all three specs on `SEED` (`be92862981`): 4/4 + 2/2 + 17/17 PASS. Cleared `blk_stage2_native_rebuild`. Evidence: `doc/08_tracking/evidence/wave6a7_s2v3_tier_a1_2026-12-30.md`.
