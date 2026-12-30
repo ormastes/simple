@@ -71,12 +71,21 @@ fn bind_module_namespace_after_import(
     true
 }
 
-/// Closure origin for a flattened global initializer: it runs at the entry's
-/// top level but is written in `owner` (test_private_access_closure_attribution).
+/// Origin of a flattened global initializer: it runs at the entry's top level but
+/// is written in `owner`, so closures belong there (test_private_access_closure_attribution)
+/// and names resolve through the imports of `owner`, not those of the entry.
 fn flattened_initializer_origin(
-    owner: Option<&str>,
-) -> Option<crate::interpreter::interpreter_module::ClosureOriginGuard> {
-    owner.map(|owner| crate::interpreter::interpreter_module::ClosureOriginGuard::enter_module_top_level(Some(owner)))
+    owner: Option<&Arc<str>>,
+) -> Option<(
+    crate::interpreter::interpreter_module::ClosureOriginGuard,
+    Option<ExecModuleGuard>,
+)> {
+    owner.map(|owner| {
+        (
+            crate::interpreter::interpreter_module::ClosureOriginGuard::enter_module_top_level(Some(owner)),
+            ExecModuleGuard::enter(Some(owner)),
+        )
+    })
 }
 
 struct ExecModuleGuard(Option<Arc<str>>);
@@ -529,7 +538,16 @@ pub(crate) fn call_value_with_args(
                 } else if let Some(default_expr) = &param.default {
                     crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
                         .map_err(CompileError::semantic)?;
-                    let val = evaluate_expr(default_expr, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let val = super::interpreter_call::evaluate_default(
+                        default_expr,
+                        super::interpreter_call::function_module_owner(def).as_ref(),
+                        Some(captured_env),
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     bound_args.insert(param.name.clone(), val);
                 }
             }
@@ -1340,16 +1358,32 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     def: Arc::new(f.clone()),
                     captured_env: Arc::new(Env::new()),
                 };
-                if let Some(decorated) = crate::decorator_apply::apply_runtime_decorators(
-                    f,
-                    plain,
-                    true,
-                    &mut env,
-                    &mut functions,
-                    &mut classes,
-                    &enums,
-                    &impl_methods,
-                )? {
+                let decorate = |env: &mut Env| {
+                    crate::decorator_apply::apply_runtime_decorators(
+                        f,
+                        plain,
+                        true,
+                        env,
+                        &mut functions,
+                        &mut classes,
+                        &enums,
+                        &impl_methods,
+                    )
+                };
+                // A decorator and its arguments are written in the module of `f`.
+                let owner = (!f.decorators.is_empty())
+                    .then(|| flattened_decl_owner(&f.attributes))
+                    .filter(|owner| &**owner != "<entry>");
+                let decorated = match &owner {
+                    Some(_) => super::interpreter_call::with_definition_env(
+                        owner.as_ref(),
+                        &Env::shared_empty(),
+                        &mut env,
+                        decorate,
+                    )?,
+                    None => decorate(&mut env)?,
+                };
+                if let Some(decorated) = decorated {
                     // NOTE: the entry in `functions` is deliberately left in place.
                     // `evaluate_call` checks `functions` (Priority 5) before `env`
                     // (Priority 6), so a MODULE-level decorator is still bypassed by
@@ -2098,7 +2132,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             Node::Let(let_stmt) => {
                 use super::Control;
                 // A flattened global initializer is lexically in its owner module.
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {
@@ -2133,7 +2167,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Const(const_stmt) => {
                 use super::Control;
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {
@@ -2154,7 +2188,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Static(static_stmt) => {
                 use super::Control;
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {

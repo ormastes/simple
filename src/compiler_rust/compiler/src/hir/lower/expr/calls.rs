@@ -2868,15 +2868,41 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         if let Some(callee_owner) = self.fn_param_default_owners.get(callee).cloned() {
             if callee_owner != self.current_function_owner {
-                let prev_owner = std::mem::replace(&mut self.current_function_owner, callee_owner);
-                let prev_scope = self.enter_flatten_struct_scope();
-                let res = self.lower_expr(expr, ctx);
-                self.module.types.replace_scope_aliases(prev_scope);
-                self.current_function_owner = prev_owner;
-                return res;
+                return self.lower_expr_in_owner_scope(callee_owner, expr, ctx);
             }
         }
         self.lower_expr(expr, ctx)
+    }
+
+    /// Lower `expr` as code of the module `owner`.
+    pub(in crate::hir::lower) fn lower_expr_in_owner_scope(
+        &mut self,
+        owner: Option<String>,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let prev_owner = std::mem::replace(&mut self.current_function_owner, owner);
+        let prev_scope = self.enter_flatten_struct_scope();
+        let res = self.lower_expr(expr, ctx);
+        self.module.types.replace_scope_aliases(prev_scope);
+        self.current_function_owner = prev_owner;
+        res
+    }
+
+    /// Lower the `= default` of a field of `type_name` as code of the module that
+    /// declares the type: its names are never the constructing function's locals,
+    /// nor what the constructing module imports.
+    pub(super) fn lower_field_default(
+        &mut self,
+        type_name: &str,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let owner = self.struct_field_default_owners.get(type_name).cloned().flatten();
+        let caller_names = std::mem::take(&mut ctx.local_map);
+        let res = self.lower_expr_in_owner_scope(owner, expr, ctx);
+        ctx.local_map = caller_names;
+        res
     }
 
     fn is_flattened_unit(&self) -> bool {

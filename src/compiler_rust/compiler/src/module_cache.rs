@@ -2091,6 +2091,22 @@ fn flattened_owner_of(class_def: &ClassDef) -> Option<Arc<str>> {
         })
 }
 
+/// Module that declares `class_def`, for the names its field defaults use.
+/// `None` for a type declared inside a block: its defaults may name locals of
+/// that block. The entry's types are known by declaration, not by allocation:
+/// they are registered more than once.
+pub fn class_declaring_module(class_def: &ClassDef) -> Option<Arc<str>> {
+    flattened_owner_of(class_def).or_else(|| {
+        FLATTEN_OWNER_CLASSES.with(|t| {
+            t.borrow()
+                .get(ENTRY_OWNER)?
+                .get(crate::interpreter::flatten_owner_source_name(&class_def.name))
+                .is_some_and(|entry| entry.span == class_def.span)
+                .then(|| Arc::from(ENTRY_OWNER))
+        })
+    })
+}
+
 /// Record a class declared by the entry/root script under [`ENTRY_OWNER`],
 /// so a bare name used from the entry resolves to the entry's own definition
 /// even when an imported module declares the same name. In the flattened
