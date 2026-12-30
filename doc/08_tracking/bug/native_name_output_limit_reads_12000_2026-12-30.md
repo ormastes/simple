@@ -1,6 +1,6 @@
 # Native: every name `OUTPUT_LIMIT` reads 12000
 
-Status: open. Severity P1: a wrong value without a message.
+Status: repaired in source, waiting for a self-hosted build. Severity P1: a wrong value without a message.
 
 ```simple
 val OUTPUT_LIMIT = 16777216
@@ -41,3 +41,5 @@ The machine code of its x86-64 CI package holds 0x2EE0 at the call.
 ## Until a repaired compiler is released
 
 Give the value another name.
+
+Spec: `test/01_unit/compiler/50.mir/value_name_never_decides_constant_spec.spl`.
