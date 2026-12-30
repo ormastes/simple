@@ -183,7 +183,12 @@ impl<'a> MirLowerer<'a> {
         let else_shared = else_branch
             .as_ref()
             .is_some_and(|e| self.hir_expr_yields_shared_struct(e));
-        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty) && (then_shared != else_shared);
+        // The failure arm of `x!` never reaches the merge, so it is not a fresh
+        // value: a copy would lose what `x!.method()` writes. Only `!` names the
+        // place; `x?` gives a value, as in the interpreter.
+        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty)
+            && then_shared != else_shared
+            && !matches!(&then_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_panic");
 
         // Lower then branch
         let saved_zero_int_locals = self.zero_int_locals.clone();

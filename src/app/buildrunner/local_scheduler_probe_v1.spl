@@ -190,6 +190,212 @@ pub fn scheduler_probe_host_capacity_v1(managed_limit_kib: i64,
         sampled_at_ms: now_ms
     )
 
+# Pure trailing-digits integer extractor for lines like "Pages free:   12345."
+fn _parse_colon_int_v1(line: text) -> i64:
+    val idx = line.find(":")
+    if idx < 0:
+        return -1
+    var rest = line.substring(idx + 1).trim()
+    while rest.byte_len() > 0 and rest.ends_with("."):
+        rest = rest.substring(0, rest.byte_len() - 1).trim()
+    rest.to_int() ?? -1
+
+# Parse Windows memory telemetry from WMI (*MemorySize in KiB) or
+# MEMORYSTATUSEX (ull* in bytes). Returns:
+# (total_phys_kib, avail_phys_kib, commit_limit_kib, commit_avail_kib).
+@allow(primitive_api) # reason: cross-platform Windows physical and commit KiB tuple
+pub fn scheduler_parse_windows_memory_status_v1(raw: text) -> (i64, i64, i64, i64):
+    var total_phys: i64 = -1
+    var avail_phys: i64 = -1
+    var commit_limit: i64 = -1
+    var commit_avail: i64 = -1
+    for line in raw.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val eq_idx = trimmed.find("=")
+        val col_idx = trimmed.find(":")
+        val sep_idx = if eq_idx >= 0 and (col_idx < 0 or eq_idx < col_idx): eq_idx else: col_idx
+        if sep_idx <= 0:
+            continue
+        val key = trimmed.substring(0, sep_idx).trim()
+        val val_str = trimmed.substring(sep_idx + 1).trim()
+        val parsed = val_str.to_int() ?? -1
+        if parsed < 0:
+            continue
+        if key == "TotalVisibleMemorySize":
+            total_phys = parsed
+        elif key == "FreePhysicalMemory":
+            avail_phys = parsed
+        elif key == "TotalVirtualMemorySize":
+            commit_limit = parsed
+        elif key == "FreeVirtualMemory":
+            commit_avail = parsed
+        elif key == "ullTotalPhys":
+            total_phys = parsed / 1024
+        elif key == "ullAvailPhys":
+            avail_phys = parsed / 1024
+        elif key == "ullTotalPageFile":
+            commit_limit = parsed / 1024
+        elif key == "ullAvailPageFile":
+            commit_avail = parsed / 1024
+    (total_phys, avail_phys, commit_limit, commit_avail)
+
+# Build a Windows capacity snapshot carrying distinct physical and commit limits.
+@allow(too_many_arguments) # reason: explicit Windows telemetry inputs for deterministic probing/testing
+@allow(primitive_api) # reason: Windows capacity snapshot builder over KiB scalars
+pub fn scheduler_probe_windows_snapshot_v1(cpus: i64, status_text: text,
+        enforcement: text, managed_limit_kib: i64, managed_current_kib: i64,
+        external_peer_kib: i64, now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    val mem = scheduler_parse_windows_memory_status_v1(status_text)
+    val total_phys = mem.0
+    val avail_phys = mem.1
+    val commit_limit = mem.2
+    val commit_avail = mem.3
+    val eff_enf = if enforcement == "job-object": "job-object" else: "none"
+    val user = env_get_nullable("USERNAME") ?? (env_get_nullable("USER") ?? "local")
+    val reserve_kib = scheduler_compute_host_reserve_kib_v1(total_phys, -1, 0)
+    SchedulerCapacitySnapshotV1(
+        cpus: cpus,
+        cpu_quota_milli: -1,
+        idle_cpu_milli: if cpus > 0: cpus * 1000 else: -1,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: total_phys,
+        mem_available_kib: avail_phys,
+        host_reserve_kib: reserve_kib,
+        cgroup_readable: false,
+        cgroup_max_kib: -1,
+        cgroup_headroom_kib: -1,
+        cgroup_high_events: 0,
+        cgroup_max_events: 0,
+        cgroup_oom_events: 0,
+        cgroup_oom_kill_events: 0,
+        managed_mem_limit_kib: managed_limit_kib,
+        managed_mem_current_kib: managed_current_kib,
+        psi_some_avg10_x100: -1,
+        psi_full_avg10_x100: -1,
+        external_peer_reserved_kib: external_peer_kib,
+        domain_id: "{user}|windows|{eff_enf}",
+        enforcement_kind: eff_enf,
+        sampled_at_ms: now_ms,
+        commit_limit_kib: commit_limit,
+        commit_available_kib: commit_avail,
+        os_pressure_level: 0
+    )
+
+# Parse macOS `vm_stat` output into (page_size_bytes, reclaimable_kib).
+# Reclaimable pages = Pages free + Pages inactive + Pages speculative.
+@allow(primitive_api) # reason: macOS vm_stat page size (bytes) and reclaimable KiB tuple
+pub fn scheduler_parse_darwin_vm_stat_v1(vm_stat_text: text) -> (i64, i64):
+    if vm_stat_text.trim() == "":
+        return (-1, -1)
+    var page_size: i64 = -1
+    var pages_free: i64 = -1
+    var pages_inactive: i64 = 0
+    var pages_speculative: i64 = 0
+    for line in vm_stat_text.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.find("page size of ") >= 0:
+            val start = trimmed.find("page size of ") + 13
+            val tail = trimmed.substring(start)
+            val sp = tail.find(" ")
+            val num_str = if sp > 0: tail.substring(0, sp) else: tail
+            val ps = num_str.to_int() ?? -1
+            if ps > 0:
+                page_size = ps
+        elif trimmed.starts_with("Pages free:"):
+            val v = _parse_colon_int_v1(trimmed)
+            if v >= 0:
+                pages_free = v
+        elif trimmed.starts_with("Pages inactive:"):
+            val v = _parse_colon_int_v1(trimmed)
+            if v >= 0:
+                pages_inactive = v
+        elif trimmed.starts_with("Pages speculative:"):
+            val v = _parse_colon_int_v1(trimmed)
+            if v >= 0:
+                pages_speculative = v
+    if page_size <= 0 or pages_free < 0:
+        return (page_size, -1)
+    val reclaim_pages = pages_free + pages_inactive + pages_speculative
+    val reclaim_kib = (reclaim_pages * page_size) / 1024
+    (page_size, reclaim_kib)
+
+# Parse macOS memory pressure level (`kern.memorystatus_vm_pressure_level` or text):
+# 1/normal -> 0, 2/warn/warning -> 1, 4/critical -> 2, unknown -> -1.
+@allow(primitive_api) # reason: normalized OS pressure level scalar
+pub fn scheduler_parse_darwin_pressure_level_v1(raw: text) -> i64:
+    val s = raw.trim().to_lower()
+    if s == "" or s == "-1":
+        return -1
+    if s == "1" or s == "normal":
+        return 0
+    if s == "2" or s == "warn" or s == "warning":
+        return 1
+    if s == "4" or s == "critical":
+        return 2
+    val col = s.find(":")
+    if col >= 0:
+        return scheduler_parse_darwin_pressure_level_v1(s.substring(col + 1))
+    -1
+
+# Build a macOS capacity snapshot reporting advisory (non-hard) containment explicitly.
+@allow(too_many_arguments) # reason: explicit macOS telemetry inputs for deterministic probing/testing
+@allow(primitive_api) # reason: macOS capacity snapshot builder over KiB scalars
+pub fn scheduler_probe_darwin_snapshot_v1(cpus: i64, mem_total_kib: i64,
+        vm_stat_text: text, pressure_text: text, managed_limit_kib: i64,
+        managed_current_kib: i64, external_peer_kib: i64,
+        now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    val vs = scheduler_parse_darwin_vm_stat_v1(vm_stat_text)
+    val raw_pl = scheduler_parse_darwin_pressure_level_v1(pressure_text)
+    val pl = if raw_pl >= 0: raw_pl else: 0
+    val user = env_get_nullable("USER") ?? (env_get_nullable("USERNAME") ?? "local")
+    val reserve_kib = scheduler_compute_host_reserve_kib_v1(mem_total_kib, -1, 0)
+    SchedulerCapacitySnapshotV1(
+        cpus: cpus,
+        cpu_quota_milli: -1,
+        idle_cpu_milli: if cpus > 0: cpus * 1000 else: -1,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: mem_total_kib,
+        mem_available_kib: vs.1,
+        host_reserve_kib: reserve_kib,
+        cgroup_readable: false,
+        cgroup_max_kib: -1,
+        cgroup_headroom_kib: -1,
+        cgroup_high_events: 0,
+        cgroup_max_events: 0,
+        cgroup_oom_events: 0,
+        cgroup_oom_kill_events: 0,
+        managed_mem_limit_kib: managed_limit_kib,
+        managed_mem_current_kib: managed_current_kib,
+        psi_some_avg10_x100: -1,
+        psi_full_avg10_x100: -1,
+        external_peer_reserved_kib: external_peer_kib,
+        domain_id: "{user}|darwin|advisory",
+        enforcement_kind: "macos-advisory",
+        sampled_at_ms: now_ms,
+        commit_limit_kib: -1,
+        commit_available_kib: -1,
+        os_pressure_level: pl
+    )
+
+# Provider qualification gate for default-on attachment.
+# Only Linux cgroup v2 / systemd-scope with live readable memory telemetry is qualified.
+@allow(primitive_api) # reason: qualification boolean and explicit reason token
+pub fn scheduler_provider_qualified_default_v1(cap: SchedulerCapacitySnapshotV1) -> (bool, text):
+    if cap.enforcement_kind == "cgroup" or cap.enforcement_kind == "systemd-scope":
+        if cap.mem_total_kib > 0 and cap.mem_available_kib >= 0:
+            return (true, "qualified_linux_cgroup")
+        return (false, "unqualified_blind_memory_probe")
+    if cap.enforcement_kind == "macos-advisory":
+        return (false, "unqualified_macos_advisory")
+    if cap.enforcement_kind == "job-object":
+        return (false, "unqualified_windows_pending_host_qual")
+    (false, "unqualified_no_containment")
+
 export scheduler_parse_psi_memory_v1, scheduler_parse_memory_events_v1
 export scheduler_compute_host_reserve_kib_v1, scheduler_probe_cadence_ms_v1
 export scheduler_probe_host_capacity_v1
+export scheduler_parse_windows_memory_status_v1, scheduler_probe_windows_snapshot_v1
+export scheduler_parse_darwin_vm_stat_v1, scheduler_parse_darwin_pressure_level_v1
+export scheduler_probe_darwin_snapshot_v1, scheduler_provider_qualified_default_v1

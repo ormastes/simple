@@ -228,6 +228,151 @@ fn main() -> i64:
     assert_eq!(copies, 0, "return_owned_local must not double-copy an owned local");
 }
 
+/// SimpleOS lost its network: `g_netstack!.poll_at(..)` changed a copy.
+#[test]
+fn force_unwrap_is_a_place_for_writes_and_a_copy_for_bindings() {
+    let src = r#"
+struct Driver:
+    last: i64
+    me receive() -> i64:
+        self.last = self.last + 1
+        self.last
+
+struct Service:
+    driver: Driver
+    n: i64
+    me poll() -> i64:
+        self.driver.receive()
+    me set(n: i64, last: i64):
+        self.n = n
+        self.driver.last = last
+
+struct Holder:
+    service: Service?
+
+var g_service: Service? = nil
+
+fn fresh() -> Service:
+    Service(driver: Driver(last: 0), n: 0)
+
+fn taken() -> Service:
+    g_service!
+
+fn main() -> i64:
+    g_service = Some(fresh())
+    g_service!.poll()
+    if g_service!.poll() != 2: return 1
+    g_service!.set(5, 40)
+    if g_service!.n != 5 or g_service!.driver.last != 40: return 2
+    var local: Service? = Some(fresh())
+    local!.poll()
+    if local!.poll() != 2: return 3
+    var h = Holder(service: Some(fresh()))
+    h.service!.poll()
+    if h.service!.poll() != 2: return 4
+    # A binding, a stored element and a returned value are copies.
+    var bound = g_service!
+    bound.n = 9
+    bound.driver.last = 9
+    var list = [g_service!]
+    list[0].n = 8
+    var back = taken()
+    back.driver.last = 7
+    var wrapped = Holder(service: Some(g_service!))
+    wrapped.service!.set(6, 6)
+    if g_service!.n != 5 or g_service!.driver.last != 40: return 5
+    if bound.n != 9 or list[0].n != 8 or back.driver.last != 7 or wrapped.service!.n != 6: return 6
+    0
+"#;
+    assert_eq!(run_interp_i64(src), 0, "interpreter");
+    assert_eq!(run_jit_i64(src), 0, "cranelift JIT");
+}
+
+/// `x?` gives a value: a method on it does not write to `x`.
+#[test]
+fn try_operator_is_not_a_place_for_writes() {
+    let src = r#"
+struct Service:
+    n: i64
+    me poll() -> i64:
+        self.n = self.n + 1
+        self.n
+
+fn twice(s: Result<Service, text>) -> Result<i64, text>:
+    (s?).poll()
+    Ok((s?).poll())
+
+fn main() -> i64:
+    twice(Ok(Service(n: 0))).unwrap()
+"#;
+    assert_eq!(run_interp_i64(src), 1, "interpreter");
+    assert_eq!(run_jit_i64(src), 1, "cranelift JIT");
+}
+
+/// A class field of a copied struct stays the same object, also when a module
+/// imported later has a struct of the same name. The SimpleOS desktop got a
+/// kernel scheduler with the size of `std.ecs.system.Scheduler`.
+#[test]
+fn class_field_is_shared_when_another_module_has_a_struct_of_that_name() {
+    let kernel = "pub class Scheduler:
+    tasks: [i64]
+    slot: i64
+    last: i64
+    static fn new() -> Scheduler:
+        Scheduler(tasks: [1], slot: 2, last: 3)
+    me set(v: i64):
+        self.slot = v
+        self.last = v
+export Scheduler
+";
+    let context = "use kernel.{Scheduler}
+pub struct Context:
+    scheduler: Scheduler
+    n: i64
+pub fn publish(s: Scheduler) -> Context?:
+    Some(Context(scheduler: s, n: 5))
+export Context, publish
+";
+    let library = "struct Scheduler:
+    systems: [i64]
+    tick: i64
+export Scheduler
+";
+    let window = "use library.{Scheduler}
+pub struct Window:
+    scheduler: Scheduler
+    id: i64
+    static fn new() -> Window:
+        Window(scheduler: Scheduler(systems: [], tick: 0), id: 4)
+export Window
+";
+    let main = "use kernel.{Scheduler}
+use context.{publish}
+use window.{Window}
+
+fn main() -> i64:
+    val w = Window.new()
+    val made = publish(Scheduler.new())
+    if not made.?: return 1
+    val first = made.unwrap()
+    val second = made.unwrap()
+    first.scheduler.set(9)
+    print \"{w.id} {second.scheduler.slot} {second.scheduler.last}\"
+    0
+";
+    let (code, stdout, stderr) = build_and_run_native_project(
+        &[
+            ("kernel.spl", kernel),
+            ("context.spl", context),
+            ("library.spl", library),
+            ("window.spl", window),
+            ("main.spl", main),
+        ],
+        "cranelift",
+    );
+    assert_eq!((code, stdout.trim()), (0, "4 9 9"), "stderr: {stderr}");
+}
+
 #[test]
 fn struct_in_list_tuple_and_optional_copies_on_store_and_extract() {
     let src = r#"

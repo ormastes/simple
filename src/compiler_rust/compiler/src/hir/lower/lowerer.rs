@@ -284,6 +284,8 @@ pub struct Lowerer {
     /// constructor-call default `T(...)` is lowered in the caller only when `T`
     /// is not one of these (a local `T` would shadow the callee type).
     pub(super) own_declared_type_names: std::collections::HashSet<String>,
+    /// Bare names registered both as `struct` and as `class` in this module.
+    pub(super) mixed_kind_type_names: std::collections::HashSet<String>,
     /// Names this module imports by `use` (`*` for a glob import). A constructor
     /// default is lowered in the caller only for a type the caller itself sees.
     pub(super) own_imported_names: std::collections::HashSet<String>,
@@ -791,6 +793,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
@@ -958,6 +961,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
@@ -1148,6 +1152,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
