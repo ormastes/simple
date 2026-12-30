@@ -121,6 +121,13 @@ impl Lowerer {
         self.module.types.update_named(name, hir_type)
     }
 
+    fn record_type_kind(&mut self, name: &str, is_value: bool) {
+        let earlier = self.module.type_value_kinds.insert(name.to_string(), is_value);
+        if earlier.is_some_and(|kind| kind != is_value) {
+            self.mixed_kind_type_names.insert(name.to_string());
+        }
+    }
+
     /// Register a class type and its invariant
     ///
     /// Inherited invariants: If the class extends a parent class, the child class
@@ -151,7 +158,7 @@ impl Lowerer {
         // is also routed through this function as a ClassDef but keeps
         // `is_value_type == true` (parser/src/types_def/mod.rs:109), so read
         // the flag rather than assuming this path means "class".
-        self.module.type_value_kinds.insert(c.name.clone(), c.is_value_type);
+        self.record_type_kind(&c.name, c.is_value_type);
 
         // Collect class's own fields
         let mut fields: Vec<_> = c
@@ -249,7 +256,7 @@ impl Lowerer {
 
         // F1/S3 — recorded BEFORE the packed-bitfield early return below, so a
         // `@packed` struct is not silently left kindless.
-        self.module.type_value_kinds.insert(s.name.clone(), true);
+        self.record_type_kind(&s.name, true);
 
         if is_packed && has_bitwidth_fields {
             return self.register_packed_struct_as_bitfield(s);

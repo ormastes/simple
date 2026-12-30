@@ -309,6 +309,70 @@ fn main() -> i64:
     assert_eq!(run_jit_i64(src), 1, "cranelift JIT");
 }
 
+/// A class field of a copied struct stays the same object, also when a module
+/// imported later has a struct of the same name. The SimpleOS desktop got a
+/// kernel scheduler with the size of `std.ecs.system.Scheduler`.
+#[test]
+fn class_field_is_shared_when_another_module_has_a_struct_of_that_name() {
+    let kernel = "pub class Scheduler:
+    tasks: [i64]
+    slot: i64
+    last: i64
+    static fn new() -> Scheduler:
+        Scheduler(tasks: [1], slot: 2, last: 3)
+    me set(v: i64):
+        self.slot = v
+        self.last = v
+export Scheduler
+";
+    let context = "use kernel.{Scheduler}
+pub struct Context:
+    scheduler: Scheduler
+    n: i64
+pub fn publish(s: Scheduler) -> Context?:
+    Some(Context(scheduler: s, n: 5))
+export Context, publish
+";
+    let library = "struct Scheduler:
+    systems: [i64]
+    tick: i64
+export Scheduler
+";
+    let window = "use library.{Scheduler}
+pub struct Window:
+    scheduler: Scheduler
+    id: i64
+    static fn new() -> Window:
+        Window(scheduler: Scheduler(systems: [], tick: 0), id: 4)
+export Window
+";
+    let main = "use kernel.{Scheduler}
+use context.{publish}
+use window.{Window}
+
+fn main() -> i64:
+    val w = Window.new()
+    val made = publish(Scheduler.new())
+    if not made.?: return 1
+    val first = made.unwrap()
+    val second = made.unwrap()
+    first.scheduler.set(9)
+    print \"{w.id} {second.scheduler.slot} {second.scheduler.last}\"
+    0
+";
+    let (code, stdout, stderr) = build_and_run_native_project(
+        &[
+            ("kernel.spl", kernel),
+            ("context.spl", context),
+            ("library.spl", library),
+            ("window.spl", window),
+            ("main.spl", main),
+        ],
+        "cranelift",
+    );
+    assert_eq!((code, stdout.trim()), (0, "4 9 9"), "stderr: {stderr}");
+}
+
 #[test]
 fn struct_in_list_tuple_and_optional_copies_on_store_and_extract() {
     let src = r#"

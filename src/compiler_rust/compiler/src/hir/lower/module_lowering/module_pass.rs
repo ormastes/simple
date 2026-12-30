@@ -4541,6 +4541,15 @@ impl super::super::Lowerer {
     /// for value structs reached transitively without an explicit `use` of the
     /// struct type itself (`seed_native_struct_copy_lost_when_type_not_imported_2026-12-25`).
     fn backfill_unimported_value_struct_metadata(&mut self) {
+        // This table has one kind for each bare name. When a loaded module has a
+        // struct and another one a class of that name, a copy can take a class for
+        // a small struct. Unknown means no copy. `value_kinds` below leaves such
+        // names out as well.
+        for name in &self.mixed_kind_type_names {
+            if !self.own_declared_type_names.contains(name) {
+                self.module.type_value_kinds.remove(name);
+            }
+        }
         if let Some(project) = self.project_borrowed_params.as_ref() {
             for (name, &is_value) in &project.value_kinds {
                 self.module
