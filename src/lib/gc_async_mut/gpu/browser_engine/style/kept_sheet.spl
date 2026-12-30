@@ -25,7 +25,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rul
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
     CssReading, CssRuleNeeds, css_declaration_priority_split, css_media_applies, css_read_sheet, css_root_attrs,
     css_rule_needs, css_scan_sheet, extract_css_vw, filter_rules_for_dom, filter_rules_with_needs,
-    simple_web_current_media_preferences
+    simple_web_current_media_preferences, css_sheet_stands_alone, css_page_has_own_rules, css_apply_page_steps
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
     CssMaskSite, css_mask, css_mask_sites, css_page_names, css_sites_to_mask, simple_web_prune_unmatched_rule_css_vars
@@ -419,6 +419,8 @@ fn _only_uses_vars(body: text) -> bool:
 # the rules stand at the same places whatever a page masks; where that is not sure,
 # the answer is `apart: false`.
 fn _sheet_masks(css: text) -> SheetMasks:
+    if not css_sheet_stands_alone(css):
+        return _no_masks()
     val sites = css_mask_sites(css)
     var sets: [bool] = []
     var uses: [bool] = []
@@ -550,6 +552,13 @@ pub fn web_no_page_rules() -> KeptPageRules:
 # @allow(primitive_api)
 pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], viewport_w: i32, viewport_h: i32) -> KeptPageRules:
     """The rules of a page with a kept sheet: the kept ones, or read and kept."""
+    if css_page_has_own_rules(split.page, split.root_attrs):
+        # Such a page changes the rules, and its nodes with them: nothing is kept of it.
+        val page_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), viewport_w, false, viewport_h)
+        val page_filtered = filter_rules_for_dom(page_rules, nodes)
+        return KeptPageRules(
+            sheet: 0, window: "", media: "", root_attrs: "", names: "", bytes: 0, rules: page_rules,
+            filtered: page_filtered, buckets: build_rule_buckets(page_filtered, false))
     val media = simple_web_current_media_preferences()
     val masks = split.sheet.masks
     val names = _names_of(nodes)
@@ -560,6 +569,7 @@ pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], vie
     for kept in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
         if (kept.sheet == split.sheet.number and (kept.window == answers or kept.window == size) and
             kept.media == media and kept.root_attrs == split.root_attrs and kept.names == names):
+            css_apply_page_steps(kept.rules, kept.filtered, nodes)
             return kept
     val masked = if masks.apart: _sites_to_mask(masks, nodes) else: []
     val kept_reading = _reading_for(split, masked, viewport_w, viewport_h)
@@ -579,7 +589,7 @@ pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], vie
         root_attrs: split.root_attrs, names: names, bytes: bytes, rules: rules, filtered: filtered,
         buckets: build_rule_buckets(filtered, false))
     _kept_page_rule_reads = _kept_page_rule_reads + 1
-    if bytes <= KEPT_PAGE_RULES_BYTES - _readings_bytes():
+    if not rules.page_cascade and bytes <= KEPT_PAGE_RULES_BYTES - _readings_bytes():
         _keep_page_rules(found)
     found
 
@@ -678,7 +688,8 @@ fn _rules_of_reading(masks: SheetMasks, masked: [bool], reading: CssReading, vie
                 decls.push(rules.decls[r])
                 important_decls.push(rules.important_decls[r])
         r = r + 1
-    Rules(group_parts: group_parts, group_specificities: group_specificities, decls: decls, important_decls: important_decls)
+    Rules(group_parts: group_parts, group_specificities: group_specificities, decls: decls, important_decls: important_decls,
+        custom_props: rules.custom_props)
 
 fn _keep_page_rules(newest: KeptPageRules):
     var sizes: [i64] = []
