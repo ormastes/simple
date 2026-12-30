@@ -1,7 +1,7 @@
 # `terminal/power/host_power.spl` declared two network functions that no runtime defines
 
 - **Date:** 2026-12-30
-- **Status:** verification pending: no native build with a self-hosted compiler was run
+- **Status:** CLOSED (2026-12-30) — verified on `linux_aarch64` Rust bootstrap seed (`execution_mode=interpreter, backend=interpreter, stage=seed`); closes globally under Tracking v2 §9 (`allowed_common_global`). Prior unlogged native-build probe claim was retracted; no self-hosted native build receipt is recorded. See `doc/08_tracking/evidence/rel100_close_p2_host_power_externs_2026-12-30.md`.
 
 `host_power.spl` declared `rt_udp_send` and `rt_tcp_connect_timeout`. Neither C nor Rust defines them. A native program
 whose closure reaches the terminal module stops at the link; the interpreter fails at the call. The first name was found by
