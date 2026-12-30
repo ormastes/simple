@@ -26,10 +26,23 @@ Fix:
 - `95.interp/mir_interpreter.spl`: the one place in the tree that had such a
   `()`: `ScalableVecFence` in a function that returns `InterpError?`.
 
+- `type_infer/inference_expr.spl`, `inference_control.spl`: with `pass` no
+  longer `nil`, a branch that disagrees with it ended as a plain mismatch, which
+  does not stop a build. `[E-UNIT-BRANCH]` stops a default build where a branch
+  gives `()` and another `nil` or an optional value, and where a binding with no
+  declared type gets `()` from one branch and a value of another type from
+  another (`val x = match n: case 1: 7; case _: pass`; `x` would be 0).
+
 `nil` is accepted nowhere it was refused before.
 
-Open: `val x = match n: case 1: n; case _: pass`, with no declared type, is
-reported by lint as a mismatch but does not stop a build; `x` is then 0.
-No file of the tree does this.
+Open:
+
+- `match n: case 1: 7; case _: pass` as the result of a function `-> i64` is
+  reported by lint and does not stop a build, as before. A `todo(..)` arm is the
+  same empty tuple and must not stop one.
+- `case (A, T(x)) | (T(x), A) if x.len() == 0:` does not build with rc.87:
+  "MIR lowering error: undefined variable x". `expand_enum_or_arms`
+  (`match_desugaring.spl`) leaves a guarded or-pattern of tuples unsplit.
+  `type_infer/core.spl` therefore has two arms.
 
 Spec: `test/01_unit/compiler/type_infer/pass_in_unit_function_spec.spl`.
