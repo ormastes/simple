@@ -1,7 +1,7 @@
 # Positional `t.N` on an `Any` receiver lowered to `rt_index_get` — native json values read as nil
 
 - **Date:** 2026-11-13
-- **Status:** PARTLY FIXED; native json reads still fail on rc.87 (see "Rechecked on rc.87")
+- **Status:** PARTLY FIXED; the json functions listed under "JSON library fixed" work in native builds, the compiler gaps are open
 - **Severity:** High — every `std.common.json.types` reader (`json_get_type`,
   `json_to_number`, ...) is broken in native builds; `json_to_number` then
   segfaults (rc 139)
@@ -94,3 +94,50 @@ library of `release/1.0.0` plus PR #22338 (that PR does not touch these reads).
   `lib.common.json.types.json_get_type`, 0x14 bytes after its start. The same
   kind of read on a tuple made in the same file works, so the cause is
   something else. It was not found.
+
+## JSON library fixed (2026-12-30)
+
+The crash without the variable came from the constructors. `json_string` and
+the others had no declared return type, so a caller in another file treated the
+result as an integer and boxed it. `json_get_type` then read a wrong address.
+
+Changed in `src/lib/common/json`:
+
+- Constructors declare `-> any`.
+- Readers take `any?` and read the pair through its real type
+  (`val pair: (text, f64) = present`, then `pair.1`). An untyped `.1` gave raw
+  float bits without the variable and nil with it.
+- `json_to_*` declare `bool?`, `f64?`, `text?`, `[any]?`, `{text: any}?`.
+- `json_serialize`, `json_stringify`, `json_format` and `json_pretty` take `any?`.
+  With `any`, native `json_serialize(json_parse("{\"n\":7}"))` printed `{}`.
+- `json_object_set` lost the update and `json_validate_schema` refused a matching
+  type in native code; both are fixed.
+
+Check: `sh test/01_unit/lib/common/json/native/json_values.shs <compiler>`
+compares one program under `run` and both native modes with fixed output. All
+three pass on rc.87.
+
+Still open:
+
+- Comparing a reader result without unwrapping is false:
+  `json_to_string(json_string("Ada")) == "Ada"`. This happens under `run` and in
+  both native modes, and under `run` it did so before this change too. Another
+  native program got true for the same comparison, so rely on neither. Use `??`
+  first. `parsers_json_return_contract_spec` expects a plain value and stops at
+  `d < 0.0`. Returning `any` fixes that under `run`, but callers of `.is_some()`
+  stop building and native `(d ?? 0) as i64` gives a wrong number, so it was not
+  done.
+- An `any?` passed to an `any` parameter stays wrapped.
+- With `SIMPLE_BOOTSTRAP=1`, a function `-> any` that passes on another call's
+  `any` (`fn plain() -> any: json_number(3.0)`) boxes it as an integer, and
+  reading the result crashes. `json_object_set` and `json_object_remove` build
+  the pair themselves to avoid it. The other `-> any` functions in
+  `object_ops.spl`, `array_ops.spl` and `path_ops.spl` still have that form.
+- A raw nil or an optional stored in a JSON array crashes native code (exit 139):
+  `xs.push(nil)` and then `json_serialize(json_array(xs))`, or
+  `json_array_append(arr, json_object_get(o, "n"))`. `run` is right, and so are
+  the same values in an object and `json_parse("[1,null]")`. Cause not found.
+- A `text` field of a typed pair read inside an `if val` block is cut to one
+  bit in native code. The readers avoid that form.
+- Other library functions without a declared return type can fail the same way.
+  They were not checked.
