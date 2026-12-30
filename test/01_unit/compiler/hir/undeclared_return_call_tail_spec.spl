@@ -138,6 +138,55 @@ describe "untyped main ending in a call":
         val method = lower_hir("fn main():\n    \"abc\".len()\n", "main_method_tail")
         expect(ret_kind_name(method.0, "main")).to_equal("unit")
 
+val TRAIT_SRC = "trait Sink:\n    me put(x: i64)\n    fn note(x: i64):\n        helper(x)\n\nclass Buf:\n    items: [i64]\n\nfn helper(n: i64) -> i64:\n    n\n\nimpl Buf:\n    me add(x: i64) -> bool:\n        self.items.push(x)\n        true\n    me add_plain(x: i64):\n        self.add(x)\n\nimpl Sink for Buf:\n    me put(x: i64):\n        self.add(x)\n\nfn fill(s: Sink):\n    s.put(4)\n\nfn use_it():\n    var b = Buf(items: [])\n    fill(b)\n"
+
+describe "untyped method of a trait ending in a call":
+    it "keeps the result the trait states, so the class still converts to the trait":
+        val lowered = lower_hir(TRAIT_SRC, "trait_put_tail")
+        expect(lowered.1.errors.len()).to_equal(0)
+        var mir_lowering = MirLowering.new(lowered.0.symbols)
+        val mir = mir_lowering.lower_module(lowered.0)
+        var messages = ""
+        for failure in mir_lowering.errors:
+            messages = messages + failure.message + ";"
+        expect(messages).to_equal("")
+        var put_unit = false
+        var note_unit = false
+        var plain_unit = true
+        for function in mir.functions.values():
+            val returns_unit = serialize_mir_function(function).contains("\"return_type\":\"Unit\"")
+            if function.name.ends_with("put"): put_unit = returns_unit
+            if function.name.ends_with("note"): note_unit = returns_unit
+            if function.name.ends_with("add_plain"): plain_unit = returns_unit
+        expect(put_unit).to_equal(true)
+        expect(note_unit).to_equal(true)
+        expect(plain_unit).to_equal(false)
+
+fn trait_errors(src: text, name: text) -> text:
+    val lowered = lower_hir(src, name)
+    var mir_lowering = MirLowering.new(lowered.0.symbols)
+    val _mir = mir_lowering.lower_module(lowered.0)
+    var messages = ""
+    for failure in mir_lowering.errors:
+        messages = messages + failure.message + ";"
+    messages
+
+val WITH_TRAIT_SRC = "trait Sink:\n    me put(x: i64)\n\nclass Buf with Sink:\n    n: i64\n    me put(x: i64):\n        self.add(x)\n    me add(x: i64) -> bool:\n        self.n = x\n        true\n\nfn fill(s: Sink):\n    s.put(4)\n\nfn use_it():\n    var b = Buf(n: 0)\n    fill(b)\n"
+
+val OVERRIDE_SRC = "trait Sink:\n    me put(x: i64)\n    fn note(x: i64):\n        print(\"default\")\n\nclass Buf:\n    n: i64\n\nfn helper(n: i64) -> i64:\n    n\n\nimpl Buf:\n    fn note(x: i64):\n        helper(x)\n\nimpl Sink for Buf:\n    me put(x: i64):\n        self.n = x\n\nfn fill(s: Sink):\n    s.note(4)\n\nfn use_it():\n    var b = Buf(n: 0)\n    fill(b)\n"
+
+val DECLARED_SRC = "trait Counted:\n    fn size() -> i64\n\nclass Buf:\n    n: i64\n    fn count() -> i64:\n        self.n\n\nimpl Counted for Buf:\n    fn size():\n        self.count()\n\nfn show(s: Counted) -> i64:\n    s.size()\n\nfn use_it() -> i64:\n    val b = Buf(n: 3)\n    show(b)\n"
+
+describe "untyped method that a trait names":
+    it "stays Unit in a class written with the trait":
+        expect(trait_errors(WITH_TRAIT_SRC, "trait_with_class")).to_equal("")
+
+    it "stays Unit in a plain impl that overrides a default of the trait":
+        expect(trait_errors(OVERRIDE_SRC, "trait_default_override")).to_equal("")
+
+    it "is inferred when the trait declares a result":
+        expect(trait_errors(DECLARED_SRC, "trait_declared_result")).to_equal("")
+
 describe "untyped tail method call return inference":
     it "infers builtin text/array methods and nominal non-Unit methods while keeping Unit mutators Unit":
         val (hir, lowering) = lower_hir(METHOD_TAIL_SRC, "method_tail")
