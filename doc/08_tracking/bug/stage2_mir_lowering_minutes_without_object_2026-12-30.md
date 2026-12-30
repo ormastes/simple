@@ -1,7 +1,6 @@
 # Stage 2: minutes in MIR lowering without an object
 
-Status: cause found, repaired by #22462 (8ac64f75ae159). Still to be shown:
-`electron_entry.spl` built by a compiler that contains the repair.
+Status: closed (repaired by #22462 `8ac64f75ae159`; `electron_entry.spl` native build verified on fresh Stage-2 `S2_V3` `be92862981`, `linux-x86_64`).
 
 In: 5a0b92b5808 (2026-12-30, the warning W-UNIT-VALUE-USED) up to #22462, so
 rc.90 and Stage 2 builds of that day. Not in rc.87. The same fault crashed
@@ -44,3 +43,7 @@ the last one ran twice in the same folder, one after the other.
 
 An earlier version of this record gave 884 s for `path_pure`. Two builds shared
 one cache folder there by mistake, so that is no measurement of one build.
+
+## Stage-2 Verification (Wave 6A-7, 2026-12-30, `linux-x86_64`)
+
+Built `src/app/cli/electron_entry.spl` (151 modules, 128 linked objects, 1.4M binary) with fresh Stage-2 `S2_V3` (`be92862981`, sha256 `5d36def09131bb7b267ec8e75f3e39c2e267f69724b26095f232f9d55ec8365f`) under `MALLOC_PERTURB_=165`, `SIMPLE_FILE_WORKERS=1`, `--backend=llvm --threads 1`, `MemoryMax=10G`: first batch of 8 objects emitted in `29.3s`, `phase=link state=succeeded`, `BUILD_RC=0`, wall `9:21.53` (`530.86s` user, `36.24s` sys), peak RSS `4004744 kB`. Specs `unit_function_value_use_spec.spl` (21/21 on `SEED`) and `mir_checkpoint_call_values_native_spec.spl` (2/2 with `SIMPLE_NATIVE_COMPILER=S2_V3`) PASS. Evidence: `doc/08_tracking/evidence/wave6a7_s2v3_tier_a1_2026-12-30.md`.
