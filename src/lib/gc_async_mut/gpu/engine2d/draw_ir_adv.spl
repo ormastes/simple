@@ -1586,7 +1586,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
             if rw > 0 and rh > 0:
                 val base_color = if _engine2d_draw_ir_has_visible_alpha(under_layers): under_layers else: 0u32
                 eng.draw_image_blend(rx, ry, rw, rh, gradient_layer_list_round_image(
-                    x, y, rx, ry, rw, rh, base_color, shape, layer_geom, layer_stop_text, layer_tiles, layer_repeat_text))
+                    x, y, rx, ry, rw, rh, base_color, shape, layer_geom, layer_stop_text, layer_tiles, layer_repeat_text).pixels)
         else:
             if _engine2d_draw_ir_has_visible_alpha(under_layers):
                 eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, under_layers)
@@ -5721,10 +5721,10 @@ fn _engine2d_draw_ir_composition_has_text(composition: DrawIrComposition) -> boo
     false
 
 fn _engine2d_draw_ir_adv_composition_with_images(engine: Engine2D, composition: DrawIrComposition, gpu_available: bool, images: [Engine2dResolvedDrawIrImage], allow_parent_image: bool, present_frame: bool, readback_frame: bool) -> Engine2dDrawIrAdvResult:
-    val owned = _engine2d_draw_ir_adv_composition_owner_with_images(
-        engine, composition, gpu_available, images,
+    # Not `owner(..).result`: a returned field, with its frame of pixels, is a copy.
+    _engine2d_draw_ir_adv_composition_run(
+        _Engine2dDrawIrEngineSlot(engine: engine), engine, composition, gpu_available, images,
         allow_parent_image, present_frame, readback_frame, true)
-    owned.result
 
 fn engine2d_draw_ir_adv_composition_owner_with_images(engine: Engine2D, composition: DrawIrComposition, gpu_available: bool, images: [Engine2dResolvedDrawIrImage]) -> Engine2dDrawIrAdvOwnerResult:
     """Render and present once; continue with the returned engine.
@@ -5746,7 +5746,18 @@ fn engine2d_draw_ir_adv_composition_owner_device_resident_with_images(engine: En
     _engine2d_draw_ir_adv_composition_owner_with_images(
         engine, composition, true, images, false, false, false, false)
 
+# Where a composition leaves its engine, beside the result it returns.
+class _Engine2dDrawIrEngineSlot:
+    engine: Engine2D
+
 fn _engine2d_draw_ir_adv_composition_owner_with_images(engine: Engine2D, composition: DrawIrComposition, gpu_available: bool, images: [Engine2dResolvedDrawIrImage], allow_parent_image: bool, present_frame: bool, readback_frame: bool, legacy_writeback: bool) -> Engine2dDrawIrAdvOwnerResult:
+    val slot = _Engine2dDrawIrEngineSlot(engine: engine)
+    val result = _engine2d_draw_ir_adv_composition_run(
+        slot, engine, composition, gpu_available, images,
+        allow_parent_image, present_frame, readback_frame, legacy_writeback)
+    Engine2dDrawIrAdvOwnerResult(engine: slot.engine, result: result)
+
+fn _engine2d_draw_ir_adv_composition_run(slot: _Engine2dDrawIrEngineSlot, engine: Engine2D, composition: DrawIrComposition, gpu_available: bool, images: [Engine2dResolvedDrawIrImage], allow_parent_image: bool, present_frame: bool, readback_frame: bool, legacy_writeback: bool) -> Engine2dDrawIrAdvResult:
     val plan = simple_2d_draw_ir_adv_composition_plan(composition, gpu_available)
     # Preserve the public fallback invariant from the original inputs. The
     # native cross-module aggregate path can lose this bool from `plan`.
@@ -5952,7 +5963,8 @@ fn _engine2d_draw_ir_adv_composition_owner_with_images(engine: Engine2D, composi
         readback.device_identity > 0): 1 else: 0
     result.device_submit_count = device_receipt_count
     result.device_fence_count = device_receipt_count
-    Engine2dDrawIrAdvOwnerResult(engine: eng, result: result)
+    slot.engine = eng
+    result
 
 # ---------------------------------------------------------------------------
 # T4 tile lane (tile_render_culling_plan): per-tile replay of one DrawIR

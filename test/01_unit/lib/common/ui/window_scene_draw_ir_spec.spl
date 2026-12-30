@@ -8,12 +8,13 @@ use common.ui.draw_ir.{DRAW_IR_BACKEND_AUTO, DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEN
 use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
 use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
 use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
-use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
+use common.ui.window_scene_draw_ir.{shared_wm_content_frame_for_window, shared_wm_scene_draw_ir_content_over_base, shared_wm_top_content_frame_index, wm_theme_wallpaper_uri}
+use common.ui.pixel_surface_content_frame.{pixel_surface_content_frame}
 use common.ui.theme_render_snapshot.{ThemeDesktopChrome, ThemeGradientLayer, ThemeMaterialSemantics, ThemeRenderSnapshot, ThemeShadowLayer, theme_material_sha256}
 use common.ui.taskbar_model.{AppRef, TaskbarModel, TrayItem, WindowRef}
 use common.ui.window.{WindowManager}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB}
-use common.ui.window_scene.{shared_wm_drag_window, shared_wm_scene_from_window_manager, shared_wm_scene_layout_key, shared_wm_translate_pointer_event, shared_wm_translate_pointer_event_cached}
+use common.ui.window_scene.{SharedWmScene, WM_CHROME_KIND_BORDERLESS, WmContentFrame, simple_gui_internal_window_scene, simple_gui_internal_window_with_chrome_kind, shared_wm_drag_window, shared_wm_scene_from_window_manager, shared_wm_scene_layout_key, shared_wm_translate_pointer_event, shared_wm_translate_pointer_event_cached}
 use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{shared_wm_scene_draw_ir_composition}
 use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme, wm_chrome_theme}
 
@@ -498,3 +499,90 @@ describe "window scene Draw IR projection":
         expect(context.batch_local_x).to_equal(10)
         expect(context.batch_local_y).to_equal(5)
         expect(context.backend_target).to_equal(DRAW_IR_BACKEND_GPU)
+
+# One borderless 2x2 window "w1": its content rect is the window itself.
+fn _one_window_scene() -> SharedWmScene:
+    simple_gui_internal_window_scene(40, 30, "test", [simple_gui_internal_window_with_chrome_kind("s1", "w1", 1u64, "app", "W", 4, 5, 2, 2, "", false, true, 1, WM_CHROME_KIND_BORDERLESS)])
+
+fn _frame(id: text, parent: text, width: i32, scene_revision: i64, content_revision: i64) -> WmContentFrame:
+    var pixels: [u32] = []
+    var i = 0
+    while i < width * 2:
+        pixels.push(0xFF102030u32 + i.to_u32())
+        i = i + 1
+    var frame = pixel_surface_content_frame(id, parent, 0, 0, width, 2, pixels, 1, 1, "")
+    frame.scene_revision = scene_revision
+    frame.content_revision = content_revision
+    frame
+
+fn _changed(checksum_flip: u64, origin: text, drop_pixel: bool) -> WmContentFrame:
+    var frame = _frame("w1", "", 2, 7, 3)
+    frame.checksum = frame.checksum ^ checksum_flip
+    if origin != "":
+        frame.origin_kind = origin
+    if drop_pixel:
+        frame.pixels = [0xFF102030u32]
+    frame
+
+struct FrameCase:
+    name: text
+    frames: [WmContentFrame]
+    at_revision_7: i64
+    at_revision_0: i64
+
+# What is shown when the scene has revision 7, and when it has none (0).
+fn _frame_cases() -> [FrameCase]:
+    val good = _frame("w1", "", 2, 7, 3)
+    [
+        FrameCase(name: "the frame", frames: [good], at_revision_7: 0, at_revision_0: 0),
+        FrameCase(name: "second in the list", frames: [_frame("w2", "", 2, 7, 3), good], at_revision_7: 1, at_revision_0: 1),
+        FrameCase(name: "beside its child", frames: [_frame("w1", "w2", 2, 7, 3), good], at_revision_7: 1, at_revision_0: 1),
+        FrameCase(name: "no frame", frames: [], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "another window", frames: [_frame("w2", "", 2, 7, 3)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "another scene revision", frames: [_frame("w1", "", 2, 6, 3)], at_revision_7: -1, at_revision_0: 0),
+        FrameCase(name: "no scene revision", frames: [_frame("w1", "", 2, 0, 3)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "no content revision", frames: [_frame("w1", "", 2, 7, 0)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "another size", frames: [_frame("w1", "", 3, 7, 3)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "two frames", frames: [good, good], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "a good and a stale frame", frames: [good, _frame("w1", "", 2, 6, 3)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "another checksum", frames: [_changed(1u64, "", false)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "an unknown origin", frames: [_changed(0u64, "canned", false)], at_revision_7: -1, at_revision_0: -1),
+        FrameCase(name: "too few pixels", frames: [_changed(0u64, "", true)], at_revision_7: -1, at_revision_0: -1)
+    ]
+
+describe "the content picture of a window":
+    it "is found by its place in the list, or refused":
+        var wrong = ""
+        for c in _frame_cases():
+            val with_revision = shared_wm_top_content_frame_index(c.frames, 7, "w1", 2, 2)
+            val strict_zero = shared_wm_top_content_frame_index(c.frames, 0, "w1", 2, 2)
+            val any_revision = shared_wm_top_content_frame_index(c.frames, 0, "w1", 2, 2, true)
+            if with_revision != c.at_revision_7 or strict_zero != -1 or any_revision != c.at_revision_0:
+                wrong = wrong + "{c.name}: {with_revision} {strict_zero} {any_revision}; "
+        expect(wrong).to_equal("")
+
+    it "is the same for a caller that takes the frame itself":
+        val window = _one_window_scene().windows[0]
+        var wrong = ""
+        for c in _frame_cases():
+            val with_revision = shared_wm_content_frame_for_window(c.frames, 7, window, 28)
+            val any_revision = shared_wm_content_frame_for_window(c.frames, 0, window, 28)
+            if with_revision.is_some() != (c.at_revision_7 >= 0) or any_revision.is_some() != (c.at_revision_0 >= 0):
+                wrong = wrong + "{c.name}; "
+        expect(wrong).to_equal("")
+
+    it "is an image in the composition, and a marked rectangle when it is refused":
+        val scene = _one_window_scene()
+        val base = shared_wm_scene_draw_ir_composition(scene, _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        var wrong = ""
+        for c in _frame_cases():
+            var found = ""
+            for batch in shared_wm_scene_draw_ir_content_over_base(base, scene, c.frames, DRAW_IR_BACKEND_CPU, 1000).batches:
+                if batch.batch_id == "content-w1":
+                    found = found + batch.commands[0].component_id
+            var want = if c.at_revision_0 >= 0: "w1-content-image" else: "w1-content-invalid"
+            if c.frames.len() == 0:
+                want = ""       # a scene without any picture is only the base
+            if found != want:
+                wrong = wrong + "{c.name}: '{found}'; "
+        expect(wrong).to_equal("")
