@@ -31,11 +31,15 @@ The last two are released by the ahead-of-time ownership pass. All printed value
 
 `plan_struct_refill_v1` (`returned_struct_free_v1.spl`) names, per function body, the local and the direct struct
 fields whose block nothing else can hold: every mention is a store, a field chain or a `return`, and no expression reads the
-whole field. Only structs of scalars and texts: an inner struct, list or dict would be shared. Such a slot gets a hidden word that names the block its last store made. The next store from a place copies
+whole field. A field counts only when this function made the holder with a struct literal and never stores it as a whole:
+a holder from a call, a place or a class may have another name, and `val k = other.s` or `return other.s` keeps the
+block of `s` without a copy.
+Only structs of scalars and texts: an inner struct, list or dict would be shared. Such a slot gets a hidden word that names the block its last store made. The next store from a place copies
 the fields into that block when the slot still holds it; otherwise it takes a new block, as before. A text field is stored as an ordinary
 field store does it (the word is copied, the old text is not released).
 
-Not covered, stores as before: list elements as target, a target that is captured, passed, stored elsewhere or read into
+Not covered, stores as before: list elements as target; a field of a class object (`self.s = x` too), of a holder from a
+call or of a holder that is also stored as a whole; a target that is captured, passed, stored elsewhere or read into
 another name, parameters, module variables, structs with an inner struct, list or dict, optional and enum
 payloads, generic structs, functions that suspend.
 
