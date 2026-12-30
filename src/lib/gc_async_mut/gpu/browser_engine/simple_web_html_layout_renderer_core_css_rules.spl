@@ -272,6 +272,61 @@ fn _css_selector_matches_root_tier(
         gi = gi + 1
     best_tier
 
+fn _css_split_top_level_decls(body: text) -> [text]:
+    if (
+        find_from(body, "(", 0) < 0 and
+        find_from(body, "\"", 0) < 0 and
+        find_from(body, "'", 0) < 0
+    ):
+        return body.split(";")
+    val n = body.byte_len()
+    var out: [text] = []
+    var quote: i64 = 0
+    var paren = 0
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: quote/paren-aware declaration split of ONE rule body
+        val b = body.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 1
+            elif b == quote:
+                quote = 0
+        elif b == 92:
+            i = i + 1
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41 and paren > 0:
+            paren = paren - 1
+        elif b == 59 and paren == 0:
+            out.push(body.substring(seg_start, i))
+            seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        out.push(body.substring(seg_start, n))
+    out
+
+fn _css_extract_custom_prop_entries(decl_body: text) -> [text]:
+    if find_from(decl_body, "--", 0) < 0:
+        return []
+    var out: [text] = []
+    for item in _css_split_top_level_decls(decl_body):
+        val trimmed = item.trim()
+        val tlen = trimmed.byte_len()
+        if tlen > 3 and trimmed.starts_with("--"):
+            val colon = find_from(trimmed, ":", 2)
+            if colon > 2:
+                val name = trimmed.substring(0, colon).trim()
+                var prop_val = trimmed.substring(colon + 1, tlen).trim()
+                val imp = css_important_marker_start(prop_val)
+                if imp >= 0:
+                    prop_val = prop_val.substring(0, imp).trim()
+                if name.byte_len() > 2 and find_from(name, " ", 0) < 0:
+                    out.push(name + ":" + prop_val + "\n")
+    out
+
 fn _css_collect_custom_props(css: text, root_attrs: text) -> text:
     _css_collect_custom_props_vw(css, root_attrs, -1)
 
@@ -1941,7 +1996,6 @@ fn _css_read(
         val _ppc_tr = if _ppc_on: default_frame_clock().now_micros() else: 0
         while bi < candidate_count and out_i < remaining_rules:  # cpu-lane-loop-ok: walks the candidate rules _css_scan_rules_simple produced for ONE <style> block; bound is that block's rule count, capped by remaining_rules; once per style invalidation
             var include = true
-            var rule_layer_parts: [text] = []
             val wrapper_start = bounds.wrapper_starts[bi]
             val wrapper_end = (
                 wrapper_start + bounds.wrapper_counts[bi]
@@ -1963,12 +2017,7 @@ fn _css_read(
                             wrapper_prelude.substring(9, wrapper_prelude.byte_len()).trim()
                         )
                     CssWrapperKind.Layer:
-                        val lname = wrapper_prelude.substring(6, wrapper_prelude.byte_len()).trim()
-                        if lname.byte_len() > 0:
-                            rule_layer_parts.push(lname)
-                        else:
-                            anon_layer_seq = anon_layer_seq + 1
-                            rule_layer_parts.push("@anon_" + anon_layer_seq.to_text())
+                        include = true
                     CssWrapperKind.Unsupported:
                         include = false
                 wrapper_i = wrapper_i + 1
@@ -2262,3 +2311,12 @@ pub fn simple_web_layout_debug_capped_css_rule_count(
     _extract_css_vw_with_rule_limit(
         html, -1, false, requested_rule_limit
     ).group_parts.len()
+
+# reason: debug and unit-spec helper running viewport CSS extraction plus DOM rule pruning
+# @allow(primitive_api)
+pub fn simple_web_debug_filter_rules_for_html(
+    html: text, viewport_w: i32, viewport_h: i32
+) -> Rules:
+    val nodes = parse_html(html)
+    val raw_rules = extract_css_vw(html, viewport_w, false, viewport_h)
+    filter_rules_for_dom(raw_rules, nodes)

@@ -27,9 +27,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 fn _decl_has_measured_host_fonts() -> bool:
     browser_host_has_measured_face_set()
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
-    parse_opacity_pct_or_neg1, parse_scale_axes_permille,
-    parse_transform_scale_axes_permille, parse_rotate_quarter_turn_deg,
-    parse_transform_rotate_quarter_turn_deg,
+    parse_opacity_pct_or_neg1,
     SIMPLE_WEB_MAX_HEIGHT_ZERO, fv_cascade_viewport_w, fv_cascade_viewport_h
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
@@ -142,7 +140,7 @@ fn _apply_decls_without_grid_inner(
     # that shared table, including Grid and authored-metadata owners.
     # Ordering comparisons below use entry indices from `decl_tbl_last_index`,
     # which rank identically to the byte offsets `decl_last_pos` used to return.
-    if not st.size_fold_on and _decl_tbl_all_dispatch_handled(decl_tbl) and not _decl_dispatch_needs_full_probe(decl_tbl):
+    if _decl_tbl_all_dispatch_handled(decl_tbl) and not _decl_dispatch_needs_full_probe(decl_tbl):
         if _wsc_armed():
             val d0 = _wsc_now_us()
             val dispatched = _apply_decls_dispatch(st, decl_tbl, em_base, apply_display)
@@ -3915,9 +3913,7 @@ fn _decl_inset_exact_milli(tok: text, font_px: i32) -> i64:
 
 # Whole px of an exact milli-px inset, rounded half up (Chrome snaps a box
 # edge at .5 to the next pixel); the rest goes to `Style.*_milli`.
-# reason: shared milli-px rounding helper used by layout post-pass transform resolution
-# @allow(primitive_api)
-pub fn _inset_round_px(exact_milli: i64) -> i32:
+fn _inset_round_px(exact_milli: i64) -> i32:
     val shifted = exact_milli + 500
     var q = shifted / 1000
     if shifted < 0 and q * 1000 != shifted:
@@ -4270,56 +4266,6 @@ fn _decl_signed_spacing_milli(raw: text, font_px: i32) -> i32:
         unit_px = font_px.to_i64()
     (svg_number_milli(v) * unit_px).to_i32()
 
-fn _transform_fn_first_pos(t: text, name: text) -> i32:
-    var pos = 0
-    val n = t.byte_len()
-    while pos < n:
-        val rem = t.substring(pos, n)
-        if rem.starts_with(name):
-            if pos == 0:
-                return pos
-            val prev = t.substring(pos - 1, pos)
-            if prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ")" or prev == "," or prev == ";":
-                return pos
-        pos = pos + 1
-    -1
-
-# reason: shared transform ordering predicate used by post-layout transform pass
-# @allow(primitive_api)
-pub fn _transform_scale_before_rotate(raw: text) -> bool:
-    val t = raw.trim().lower()
-    if t == "" or t == "none":
-        return false
-    val rot_pos = _transform_fn_first_pos(t, "rotate(")
-    if rot_pos < 0:
-        return false
-    val s_pos = _transform_fn_first_pos(t, "scale(")
-    val sx_pos = _transform_fn_first_pos(t, "scalex(")
-    val sy_pos = _transform_fn_first_pos(t, "scaley(")
-    var best_s = -1
-    if s_pos >= 0:
-        best_s = s_pos
-    if sx_pos >= 0 and (best_s < 0 or sx_pos < best_s):
-        best_s = sx_pos
-    if sy_pos >= 0 and (best_s < 0 or sy_pos < best_s):
-        best_s = sy_pos
-    best_s >= 0 and best_s < rot_pos
-
-fn _scale_px_milli(px: i32, milli: i32, factor_permille: i32) -> [i32]:
-    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
-    val scaled_milli = (total_milli * (factor_permille as i64)) / 1000
-    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
-
-fn _scale_px_milli_round(px: i32, milli: i32, factor_permille: i32) -> [i32]:
-    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
-    val scaled_milli = (total_milli * (factor_permille as i64) + 500) / 1000
-    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
-
-fn _swap_dims_with_milli(w: i32, w_parsed: i32, w_milli: i32, h: i32, h_parsed: i32, h_milli: i32) -> [i32]:
-    val wm = if w == w_parsed and w_milli > 0: w_milli else: 0
-    val hm = if h == h_parsed and h_milli > 0: h_milli else: 0
-    [h, hm, w, wm]
-
 fn _origin_axis_milli_exact(tok: text, basis_milli: i64, font_px: i32) -> i64:
     val t = tok.trim().lower()
     if t == "left" or t == "top":
@@ -4579,46 +4525,3 @@ fn css_transform_moves(transform_raw: text, translate_raw: text, scale_raw: text
     if not css_transform_set(transform_raw) and not css_transform_set(translate_raw) and not css_transform_set(scale_raw) and not css_transform_set(rotate_raw):
         return false
     not css_matrix_is_identity(css_own_transform_matrix(transform_raw, translate_raw, scale_raw, rotate_raw, 1000000, 1000000, font_px, false))
-
-fn _apply_scale_bounds(bounds: [i64], sx_permille: i32, sy_permille: i32) -> [i64]:
-    [
-        (bounds[0] * (sx_permille as i64)) / 1000,
-        (bounds[1] * (sx_permille as i64)) / 1000,
-        (bounds[2] * (sy_permille as i64)) / 1000,
-        (bounds[3] * (sy_permille as i64)) / 1000
-    ]
-
-fn _apply_rotate_bounds(bounds: [i64], deg: i32) -> [i64]:
-    if deg == 90:
-        return [0 - bounds[3], 0 - bounds[2], bounds[0], bounds[1]]
-    if deg == 270:
-        return [bounds[2], bounds[3], 0 - bounds[1], 0 - bounds[0]]
-    bounds
-
-# reason: shared transform-origin shift calculator in milli-px used by post-layout transform pass
-# @allow(primitive_api)
-pub fn _transform_origin_shift_milli(
-    origin_raw: text, box_w: i32, box_w_milli: i32, box_h: i32, box_h_milli: i32, font_px: i32,
-    tsx: i32, tsy: i32, trot_deg: i32, t_scale_before_rot: bool,
-    psx: i32, psy: i32, prot_deg: i32
-) -> [i64]:
-    val total_w_milli: i64 = (box_w as i64) * 1000 + (box_w_milli as i64)
-    val total_h_milli: i64 = (box_h as i64) * 1000 + (box_h_milli as i64)
-    val orig = _resolve_transform_origin_milli(origin_raw, total_w_milli, total_h_milli, font_px)
-    val ox = orig[0]
-    val oy = orig[1]
-    var bounds: [i64] = [
-        0 - ox,
-        total_w_milli - ox,
-        0 - oy,
-        total_h_milli - oy
-    ]
-    if t_scale_before_rot and trot_deg != 0:
-        bounds = _apply_rotate_bounds(bounds, trot_deg)
-        bounds = _apply_scale_bounds(bounds, tsx, tsy)
-    else:
-        bounds = _apply_scale_bounds(bounds, tsx, tsy)
-        bounds = _apply_rotate_bounds(bounds, trot_deg)
-    bounds = _apply_scale_bounds(bounds, psx, psy)
-    bounds = _apply_rotate_bounds(bounds, prot_deg)
-    [ox + bounds[0], oy + bounds[2]]
