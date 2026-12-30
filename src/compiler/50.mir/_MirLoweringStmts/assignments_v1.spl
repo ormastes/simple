@@ -41,6 +41,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_rt_operand_v1}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
@@ -233,12 +234,15 @@ impl MirLowering:
         for slot in self.struct_refill_plan.get(sid) ?? []:
             var b = self.builder
             self.struct_refill_own["{sid}.{slot}"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.struct_refill_own["{sid}.{slot}#scope"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
             self.builder = b
             self.forget_own_block_v1("{sid}.{slot}")
 
     me forget_own_block_v1(key: text):
         var b = self.builder
-        b.emit_copy(LocalId(id: self.struct_refill_own[key]), b.emit_const_int(0))
+        val zero = b.emit_const_int(0)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key]), zero)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key + "#scope"]), zero)
         self.builder = b
 
     me store_struct_into_own_block_v1(sid: i64, slot: text, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
@@ -250,7 +254,7 @@ impl MirLowering:
             return false
         val source = assigned_expression_v1(value_kind, span)
         if self.struct_store_refills_v1(source, value):
-            self.emit_store_into_own_block_v1(LocalId(id: self.struct_refill_own[key]), slot == "", holder, field_index, value)
+            self.emit_store_into_own_block_v1(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value)
             return true
         self.forget_own_block_v1(key)
         false
@@ -269,7 +273,10 @@ impl MirLowering:
                 return false
         true
 
-    me emit_store_into_own_block_v1(own: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId):
+    me emit_store_into_own_block_v1(own: LocalId, scope: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId):
+        """`own` is the block the slot made last and `scope` its rt_object_unscoped token. A memory scope that
+        owned the block may have ended since, in any callee: its token no longer answers, and the store makes
+        a new block."""
         val word = MirType.i64()
         val record = self.struct_value_syms[value.id]
         var b = self.builder
@@ -291,6 +298,8 @@ impl MirLowering:
         for test in [still, there, untagged]:
             refill = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(refill), mir_operand_copy(test), MirType.bool())
         val refill_block = b.new_block(Some("struct_refill_own"))
+        val unscoped_block = b.new_block(Some("struct_refill_unscoped"))
+        val scope_block = b.new_block(Some("struct_refill_scope"))
         val copy_block = b.new_block(Some("struct_refill_new"))
         val done_block = b.new_block(Some("struct_refill_done"))
         if tags_structs:
@@ -304,7 +313,15 @@ impl MirLowering:
             ), call_origin: MirCallOrigin.Runtime)
             val enum_id = b.emit_call(enum_id_fn, [mir_operand_copy(value_word)], word) ?? zero
             refill = b.emit_binop(MirBinOp.Lt, mir_operand_copy(enum_id), mir_operand_copy(zero), MirType.bool())
-        b.terminate_if(mir_operand_copy(refill), refill_block, copy_block)
+        val one = b.emit_const_int(1)
+        b.terminate_if(mir_operand_copy(refill), unscoped_block, copy_block)
+        b.switch_to_block(unscoped_block)
+        val unowned = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(unowned), refill_block, scope_block)
+        b.switch_to_block(scope_block)
+        val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+        val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(still_live), refill_block, copy_block)
         b.switch_to_block(refill_block)
         self.builder = b
         # The plan admits only scalar and text fields, so the source needs no copy of its own first.
@@ -319,7 +336,13 @@ impl MirLowering:
         if is_local: b_done.emit_copy(holder, copied)
         else: b_done.emit_set_field(mir_operand_copy(holder), field_index, mir_operand_copy(copied))
         # Without a copy the source keeps the block: the slot made none.
-        b_done.emit_copy(own, if copied.id == value.id: zero else: b_done.emit_bitcast(mir_operand_copy(copied), word))
+        if copied.id == value.id:
+            b_done.emit_copy(own, zero)
+        else:
+            val made_word = b_done.emit_bitcast(mir_operand_copy(copied), word)
+            b_done.emit_copy(own, made_word)
+            val tagged = b_done.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
+            b_done.emit_copy(scope, b_done.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
         b_done.terminate_goto(done_block)
         b_done.switch_to_block(done_block)
         self.builder = b_done
