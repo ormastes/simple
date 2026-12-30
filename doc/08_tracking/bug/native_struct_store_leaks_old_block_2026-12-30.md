@@ -32,8 +32,10 @@ The last two are released by the ahead-of-time ownership pass. All printed value
 `plan_struct_refill_v1` (`returned_struct_free_v1.spl`) names, per function body, the local and the direct struct
 fields whose block nothing else can hold: every mention is a store, a field chain or a `return`, and no expression reads the
 whole field. A field counts only when this function made the holder with a struct literal and never stores it as a whole:
-a holder from a call, a place or a class may have another name, and `val k = other.s` or `return other.s` keeps the
-block of `s` without a copy.
+a holder from a call, a place or a class may have another name, and the plan sees no reader that comes through it. (The
+readers tried through a second name do copy today, native and JIT: `val k = other.s`, `return other.s`, a struct literal
+and a call argument, and natively `list.push(other.s)`. So the narrower rule guards no known wrong value; it keeps the
+refill from depending on every reader copying.)
 Only structs of scalars and texts: an inner struct, list or dict would be shared. Such a slot gets a hidden word that names the block its last store made. The next store from a place copies
 the fields into that block when the slot still holds it; otherwise it takes a new block, as before. A text field is stored as an ordinary
 field store does it (the word is copied, the old text is not released).
