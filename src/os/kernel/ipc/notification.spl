@@ -114,14 +114,19 @@ fn notification_signal(table: NotificationTable, id: u64, bits: u64) -> u64:
     if tbl.slots[idx].notif.waiter_ids.len() == 0:
         return 0  # No waiter
 
-    # If threads are waiting, stage them for wakeup.
-    val waiters = tbl.slots[idx].notif.waiter_ids
-    tbl.slots[idx].notif.signaled_waiter_ids = waiters
-    tbl.slots[idx].notif.waiter_ids = []
+    # Move waiter ids in place to avoid allocating replacement arrays on every signal.
+    val first_waiter = tbl.slots[idx].notif.waiter_ids[0]
+    val waiters_len = tbl.slots[idx].notif.waiter_ids.len()
+    tbl.slots[idx].notif.signaled_waiter_ids.clear()
+    var i = 0
+    while i < waiters_len:
+        tbl.slots[idx].notif.signaled_waiter_ids.push(tbl.slots[idx].notif.waiter_ids[i])
+        i = i + 1
+    tbl.slots[idx].notif.waiter_ids.clear()
     # Clear bits — the staged waiters receive the accumulated value
     # via the syscall return path (stored before clearing).
     tbl.slots[idx].notif.bits = 0
-    waiters[0]
+    first_waiter
 
 fn notification_wait(table: NotificationTable, id: u64, thread_id: u64) -> u64:
     """Wait for notification bits.
@@ -228,6 +233,36 @@ fn notification_drain_signaled_waiters(table: NotificationTable, id: u64) -> [u6
     val staged = tbl.slots[idx].notif.signaled_waiter_ids
     tbl.slots[idx].notif.signaled_waiter_ids = []
     staged
+
+fn notification_signaled_waiter_count(table: NotificationTable, id: u64) -> i64:
+    """Number of waiters staged by notification_signal() without allocating."""
+    if id == 0 or id > MAX_NOTIFICATIONS:
+        return 0
+    val idx = id - 1
+    if not table.slots[idx].active:
+        return 0
+    table.slots[idx].notif.signaled_waiter_ids.len()
+
+fn notification_signaled_waiter_at(table: NotificationTable, id: u64, pos: i64) -> u64:
+    """Read one staged waiter ID in place without allocating."""
+    if id == 0 or id > MAX_NOTIFICATIONS or pos < 0:
+        return 0
+    val idx = id - 1
+    if not table.slots[idx].active:
+        return 0
+    if pos >= table.slots[idx].notif.signaled_waiter_ids.len():
+        return 0
+    table.slots[idx].notif.signaled_waiter_ids[pos]
+
+fn notification_clear_signaled_waiters(table: NotificationTable, id: u64):
+    """Clear staged waiters in place without replacing the backing array."""
+    if id == 0 or id > MAX_NOTIFICATIONS:
+        return
+    val idx = id - 1
+    var tbl = table
+    if not tbl.slots[idx].active:
+        return
+    tbl.slots[idx].notif.signaled_waiter_ids.clear()
 
 fn notification_clear_waiter(table: NotificationTable, thread_id: u64) -> u32:
     """Remove a thread from every notification waiter slot.
