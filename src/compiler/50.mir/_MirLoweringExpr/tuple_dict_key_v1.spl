@@ -50,6 +50,17 @@ fn tuple_key_runtime_v1(name: text, words: i64, result: MirType) -> MirOperand:
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: result, is_variadic: false)))
     ), call_origin: MirCallOrigin.Runtime)
 
+fn hir_type_is_handle_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_): true
+        case HirTypeKind.Optional(inner): hir_type_is_handle_v1(inner)
+        case _: false
+
+fn hir_type_is_raw_scalar_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char: true
+        case _: false
+
 fn tuple_only_read_by_position_v1(body: HirBlock, target: i64) -> bool:
     """Whether each mention of `target` is the base of `t.N`, outside lambdas."""
     var work = hir_children_of_block(body)
@@ -405,6 +416,24 @@ impl MirLowering:
         val rebuilt = self.rebuild_tuple_dict_key_v1(word, Some(declared), fields, true)
         self.remember_local_hir_type(rebuilt.id, declared, 0, 0)
         rebuilt
+
+    fn locals_typed_v1(scalar: bool) -> Dict<i64, bool>:
+        """Locals whose every recorded type is a text / array / dict / tuple
+        handle (`scalar`: an i64 / bool / char), for `boxed_number_rc_v1`."""
+        var out: Dict<i64, bool> = {}
+        var other: Dict<i64, bool> = {}
+        var i = 0
+        while i < self.local_hir_type_ids.len():
+            val id = self.local_hir_type_ids[i]
+            val held = self.local_hir_type_values[i]
+            i = i + 1
+            if held != None and held != 0 and (if scalar: hir_type_is_raw_scalar_v1(held) else: hir_type_is_handle_v1(held)):
+                out[id] = true
+            else:
+                other[id] = true
+        for id in other.keys():
+            out.remove(id)
+        out
 
     fn local_is_any_or_optional_any_v1(local: LocalId) -> bool:
         if self.local_is_list_element_word_v1(local): return true
