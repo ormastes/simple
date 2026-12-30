@@ -1247,14 +1247,14 @@ impl JsInterpreter:
                             return Ok(self._proto_method_value(property))
             if property == "constructor" and strict_equals(proto_val, JsValue.Undefined):
                 # `[].constructor === Array`, `({}).constructor === Object` —
-                # only when no slot exists (`{constructor: undefined}` keeps it).
+                # only when no own slot exists (`{constructor: undefined}` keeps it).
                 match obj_val:
                     JsValue.Array(_):
-                        if not self._js_has_property(obj_id, "constructor"):
+                        if self.object_store.find_prop_slot(obj_id, "constructor") < 0:
                             return Ok(self._js_builtin_ctor("Array"))
                     JsValue.Function(_): return Ok(self._js_builtin_ctor("Function"))
                     _:
-                        if not self._js_has_property(obj_id, "constructor"):
+                        if self.object_store.find_prop_slot(obj_id, "constructor") < 0 and not strict_equals(self.get_object_property(obj_id, "__proto__"), JsValue.Null):
                             return Ok(self._js_builtin_ctor("Object"))
             if strict_equals(proto_val, JsValue.Undefined):
                 if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
@@ -1352,14 +1352,17 @@ impl JsInterpreter:
             val old_style_id = _get_obj_id(
                 self.get_object_property(self.host_body_id, "style")
             )
-            val set_property_fn = self.get_object_property(
+            val set_property_fn = self._proto_lookup(
                 old_style_id, "setProperty"
             )
-            val get_property_fn = self.get_object_property(
+            val get_property_fn = self._proto_lookup(
                 old_style_id, "getPropertyValue"
             )
-            val remove_property_fn = self.get_object_property(
+            val remove_property_fn = self._proto_lookup(
                 old_style_id, "removeProperty"
+            )
+            val body_el_proto = self.get_object_property(
+                self.host_body_id, "__proto__"
             )
             var body_id_snapshot = js_to_string(
                 self.get_object_property(self.host_body_id, "id")
@@ -1383,6 +1386,12 @@ impl JsInterpreter:
                     if old_index < self.host_dom_style_snapshots.len():
                         body_style_snapshot = self.host_dom_style_snapshots[old_index]
                 old_index = old_index + 1
+            for old_eid in self.host_dom_element_ids:
+                if old_eid != self.host_body_id:
+                    self.set_object_property(old_eid, "parentNode", JsValue.Null)
+            self.set_object_property(
+                self.host_document_id, "__simple_by_id", JsValue.Undefined
+            )
             val element_list_id = self.create_object()
             self.object_store.mark_special_object(element_list_id)
             var element_ids: [i64] = []
@@ -1391,6 +1400,7 @@ impl JsInterpreter:
             var class_snapshots: [text] = []
             var value_snapshots: [text] = []
             var style_snapshots: [text] = []
+            var html_element_id: i64 = -1
             var index = 0
             for element in plan.elements:
                 val element_id = if element.is_body:
@@ -1404,6 +1414,10 @@ impl JsInterpreter:
                 self.object_store.mark_special_object(element_id)
                 self.object_store.mark_special_object(style_id)
                 if not element.is_body:
+                    if not strict_equals(body_el_proto, JsValue.Undefined):
+                        self.set_object_property(
+                            element_id, "__proto__", body_el_proto
+                        )
                     self.set_object_property(
                         style_id, "cssText", JsValue.String(v: "")
                     )
@@ -1432,6 +1446,9 @@ impl JsInterpreter:
                 )
                 if not element.is_body:
                     self.set_object_property(
+                        element_id, "nodeType", JsValue.Number(v: 1.0)
+                    )
+                    self.set_object_property(
                         element_id, "tagName",
                         JsValue.String(v: element.tag_name)
                     )
@@ -1444,6 +1461,30 @@ impl JsInterpreter:
                     )
                     self.set_object_property(
                         element_id, "value", JsValue.String(v: element.value)
+                    )
+                    if element.tag_name == "HTML":
+                        html_element_id = element_id
+                        self.set_object_property(
+                            element_id, "parentNode", JsValue.Null
+                        )
+                        self.set_object_property(
+                            self.host_document_id, "documentElement",
+                            JsValue.Object(id: element_id)
+                        )
+                    elif element.tag_name == "HEAD" and html_element_id >= 0:
+                        self.set_object_property(
+                            element_id, "parentNode",
+                            JsValue.Object(id: html_element_id)
+                        )
+                    else:
+                        self.set_object_property(
+                            element_id, "parentNode",
+                            JsValue.Object(id: self.host_body_id)
+                        )
+                elif html_element_id >= 0:
+                    self.set_object_property(
+                        element_id, "parentNode",
+                        JsValue.Object(id: html_element_id)
                     )
                 self.set_object_property(
                     element_id, "textContent",

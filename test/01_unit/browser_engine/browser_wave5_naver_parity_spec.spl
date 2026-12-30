@@ -1,0 +1,300 @@
+"""
+## Purpose and audience
+Purpose: Pin Wave 5 Lane 5E Naver.com live parity fixes against Chromium 161:
+1. Korean CSS `font-family` resolution and `.ttc#1` (`Noto Sans/Serif CJK KR`)
+   face selection across regular, bold, serif, and monospace weights.
+2. Elimination of `.notdef` tofu boxes on bold/italic Hangul runs when the CSS
+   `font-family` list names uninstalled Korean families (`"Malgun Gothic"`,
+   `"맑은 고딕"`, `"Apple SD Gothic Neo"`) alongside Latin host faces.
+3. Propagation of `used_face_units` on unshaped CJK fallback runs (including
+   fractional `font_size_milli`) so Korean `<a>` underlines render below the
+   Hangul baseline instead of slicing through glyph interiors.
+4. Guarding `_apply_google_search_control_polish` so author-styled search inputs
+   and non-Google `role="combobox"` fields (`input#query.search_input`) keep
+   their authored styling.
+5. Materializing author CSS `fill` / `stroke` (including resolved `var(--...)`
+   and `currentColor`) onto inline `<svg>` elements so Naver's `#03c75a` `N`
+   logo renders when `<svg fill="none">` is overridden via author CSS.
+6. Fractional root `rem` (`html.fzoom { font-size: 10.5px }`) milli-px mirror in
+   `foundation_values.spl`, O(N) byte-accurate UTF-8 CSS `url(...)` scanning in
+   `browser_session_html.spl`, and `HTML*Element` / `SVGElement` / `Image`
+   prototype chains for `instanceof` in `BrowserSession`.
+Audience: browser-engine rendering, text-layout, and web-runtime maintainers.
+"""
+
+"""
+Traceability: REQ-BROWSER-WAVE5-NAVER-PARITY-001
+"""
+# @tag: unit, browser_engine, naver, hangul, svg, css, js, wave5
+# @cover src/lib/nogc_sync_mut/text_layout/font_provider.spl 5%
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 2%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl 2%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation_values.spl 2%
+# @cover src/lib/gc_async_mut/web/browser_session_html.spl 5%
+# @cover src/lib/gc_async_mut/web/browser_session.spl 1%
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_exists}
+use std.nogc_sync_mut.text_layout.font_provider.{
+    browser_font_candidates_for_family,
+    browser_font_family_for_style,
+    browser_platform_hangul_faces,
+    browser_platform_hangul_bold_faces,
+    browser_platform_hangul_serif_faces,
+    browser_host_has_measured_linux_face_set
+}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    resolve_font_metrics_with_language_milli
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
+    fv_cascade_root_font_set,
+    fv_cascade_root_font_milli_set,
+    fv_cascade_root_font_milli,
+    gradient_rem_stops_to_px,
+    parse_line_height_value
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_html.{bind_render_background_url}
+use lib.js.types.js_types.{JsValue}
+
+val NAVER_BODY_FONT_FAMILY: text = "-apple-system, BlinkMacSystemFont, \"Malgun Gothic\", \"맑은 고딕\", helvetica, \"Apple SD Gothic Neo\", sans-serif"
+val NOTO_SANS_CJK_REG: text = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+val NOTO_SANS_CJK_BOLD: text = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+val NOTO_SERIF_CJK_REG: text = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"
+
+fn _has_linux_noto_cjk() -> bool:
+    (browser_host_has_measured_linux_face_set() and
+        file_exists(NOTO_SANS_CJK_REG) and
+        file_exists(NOTO_SANS_CJK_BOLD) and
+        file_exists(NOTO_SERIF_CJK_REG))
+
+fn _count_naver_green_pixels(pixels: [u32]) -> i32:
+    var count = 0
+    var i = 0
+    while i < pixels.len():
+        val px = pixels[i]
+        val r = ((px >> 16) & 255u32) as i32
+        val g = ((px >> 8) & 255u32) as i32
+        val b = (px & 255u32) as i32
+        if r < 30 and g > 170 and b > 60 and g > b + 70:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _count_gray_border_pixels(pixels: [u32]) -> i32:
+    var count = 0
+    var i = 0
+    while i < pixels.len():
+        val px = pixels[i]
+        val r = ((px >> 16) & 255u32) as i32
+        val g = ((px >> 8) & 255u32) as i32
+        val b = (px & 255u32) as i32
+        # Google search border #DFE1E5 = rgb(223, 225, 229)
+        if r >= 218 and r <= 228 and g >= 220 and g <= 230 and b >= 224 and b <= 234:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _eval_js_str(session: BrowserSession, code: text) -> text:
+    match session.eval_script(code):
+        Ok(v):
+            match v:
+                JsValue.String(s): s
+                _: ""
+        Err(e):
+            "ERR:" + e
+
+describe "Wave 5 Naver.com live parity (Hangul fonts, underlines, SVG CSS fill, search input, rem, BrowserSession)":
+    it "AC-1: selects Korean TTC face #1 for Hangul stacks and explicit Noto CJK KR families":
+        if _has_linux_noto_cjk():
+            step("platform Hangul stacks prefer Korean face #1 over Japanese face #0")
+            val reg_faces = browser_platform_hangul_faces()
+            val bold_faces = browser_platform_hangul_bold_faces()
+            val serif_faces = browser_platform_hangul_serif_faces()
+            expect(reg_faces[0]).to_equal(NOTO_SANS_CJK_REG + "#1")
+            expect(bold_faces[0]).to_equal(NOTO_SANS_CJK_BOLD + "#1")
+            expect(serif_faces[0]).to_equal(NOTO_SERIF_CJK_REG + "#1")
+
+            step("explicit Noto Sans/Serif/Mono CJK KR CSS families resolve to #1 / #1 / #6 and route bold weight")
+            val kr_sans = browser_font_candidates_for_family("\"Noto Sans CJK KR\", sans-serif")
+            val kr_serif = browser_font_candidates_for_family("\"Noto Serif CJK KR\", serif")
+            val kr_mono = browser_font_candidates_for_family("\"Noto Sans Mono CJK KR\", monospace")
+            expect(kr_sans[0]).to_equal(NOTO_SANS_CJK_REG + "#1")
+            expect(kr_serif[0]).to_equal(NOTO_SERIF_CJK_REG + "#1")
+            expect(kr_mono[0]).to_equal(NOTO_SANS_CJK_REG + "#6")
+            val kr_bold_style = browser_font_family_for_style("\"Noto Sans CJK KR\", sans-serif", true, false)
+            expect(kr_bold_style).to_contain("NotoSansCJK-Bold.ttc#1")
+        else:
+            expect(browser_font_candidates_for_family(NAVER_BODY_FONT_FAMILY).len()).to_be_greater_than(0)
+
+    it "AC-2: bold and regular Hangul runs on Naver font-family resolve to NotoSansCJK without .notdef tofu":
+        if _has_linux_noto_cjk():
+            step("bold Naver font-family routes Hangul to NotoSansCJK-Bold.ttc#1 instead of LiberationSans-Bold.ttf")
+            val bold_styled = browser_font_family_for_style(NAVER_BODY_FONT_FAMILY, true, false)
+            expect(bold_styled).to_contain("LiberationSans-Bold.ttf")
+            val bold_metrics = resolve_font_metrics_with_language_milli(
+                bold_styled, "버드를 만나보세요", 13000, "ko"
+            )
+            expect(bold_metrics.valid).to_be(true)
+            expect(bold_metrics.identity).to_contain("NotoSansCJK-Bold.ttc#1")
+            expect(bold_metrics.used_face_units.len()).to_equal(4)
+            expect(bold_metrics.used_face_units[0]).to_equal(1160)
+            expect(bold_metrics.width).to_be_greater_than(70)
+
+            val reg_styled = browser_font_family_for_style(NAVER_BODY_FONT_FAMILY, false, false)
+            val reg_metrics = resolve_font_metrics_with_language_milli(
+                reg_styled, "버드를 만나보세요", 13000, "ko"
+            )
+            expect(reg_metrics.valid).to_be(true)
+            expect(reg_metrics.identity).to_contain("NotoSansCJK-Regular.ttc#1")
+            expect(reg_metrics.used_face_units.len()).to_equal(4)
+
+            step("rendered bold Hangul newsstand tabs paint dense glyph ink distinct from regular weight")
+            val bold_html = "<!DOCTYPE html><html lang='ko'><body style='margin:0;background:#fff'>" +
+                "<div style='font-family:" + NAVER_BODY_FONT_FAMILY + ";font-size:16px;font-weight:800;color:#000'>뉴스스탠드 언론사편집</div>" +
+                "</body></html>"
+            val reg_html = "<!DOCTYPE html><html lang='ko'><body style='margin:0;background:#fff'>" +
+                "<div style='font-family:" + NAVER_BODY_FONT_FAMILY + ";font-size:16px;font-weight:400;color:#000'>뉴스스탠드 언론사편집</div>" +
+                "</body></html>"
+            val bold_px = simple_web_render_html_to_pixels_with_engine2d_backend(bold_html, 220, 32, "cpu_simd")
+            val reg_px = simple_web_render_html_to_pixels_with_engine2d_backend(reg_html, 220, 32, "cpu_simd")
+            var bold_dark = 0
+            var reg_dark = 0
+            var k = 0
+            while k < bold_px.len():
+                if ((bold_px[k] >> 16) & 255u32) < 180u32:
+                    bold_dark = bold_dark + 1
+                if ((reg_px[k] >> 16) & 255u32) < 180u32:
+                    reg_dark = reg_dark + 1
+                k = k + 1
+            expect(bold_dark).to_be_greater_than(reg_dark)
+        else:
+            expect(NAVER_BODY_FONT_FAMILY.byte_len()).to_be_greater_than(10)
+
+    it "AC-3: Korean anchor underlines render below the Hangul baseline instead of slicing through glyph middles":
+        if _has_linux_noto_cjk():
+            val html = "<!DOCTYPE html><html lang='ko'><body style='margin:0;background:#fff'>" +
+                "<a href='#news'><span>언론사 목록 바로가기</span></a></body></html>"
+            val w = 220
+            val h = 30
+            val pixels = simple_web_render_html_to_pixels_with_engine2d_backend(html, w, h, "cpu_simd")
+            var mid_underline_rows = 0
+            var low_underline_rows = 0
+            var y = 0
+            while y < h:
+                var blue_run = 0
+                var x = 0
+                while x < w:
+                    val px = pixels[y * w + x]
+                    val r = ((px >> 16) & 255u32) as i32
+                    val b = (px & 255u32) as i32
+                    if b > r + 80:
+                        blue_run = blue_run + 1
+                    x = x + 1
+                # Full underline spans > 120 continuous blue pixels across the row
+                if blue_run > 120:
+                    if y >= 12 and y <= 16:
+                        mid_underline_rows = mid_underline_rows + 1
+                    if y >= 19:
+                        low_underline_rows = low_underline_rows + 1
+                y = y + 1
+            step("no horizontal underline slices through Hangul glyph middle rows y=12..16; underline sits at y>=19")
+            expect(mid_underline_rows).to_equal(0)
+            expect(low_underline_rows).to_be_greater_than(0)
+        else:
+            expect(16).to_equal(16)
+
+    it "AC-4: author-styled Naver search input role='combobox' is not clobbered by Google Search pill polish":
+        val naver_input_html = "<!DOCTYPE html><html><body style='margin:0;background:#fff'>" +
+            "<form action='https://search.naver.com/search.naver'>" +
+            "<div style='width:300px;height:48px;background:#fff'>" +
+            "<input id='query' type='search' name='query' role='combobox' " +
+            "style='width:240px;height:36px;background:transparent;border:0;outline:0'>" +
+            "</div></form></body></html>"
+        val naver_px = simple_web_render_html_to_pixels_with_engine2d_backend(naver_input_html, 320, 60, "cpu_simd")
+        step("Naver search input with border:0 has zero #DFE1E5 Google pill border pixels")
+        expect(_count_gray_border_pixels(naver_px)).to_equal(0)
+
+        val naver_unstyled_html = "<!DOCTYPE html><html><body style='margin:0;background:#fff'>" +
+            "<form action='https://search.naver.com/search.naver'>" +
+            "<input id='query' type='search' name='query' role='combobox'>" +
+            "</form></body></html>"
+        val naver_unstyled_px = simple_web_render_html_to_pixels_with_engine2d_backend(naver_unstyled_html, 520, 60, "cpu_simd")
+        step("unstyled Naver /search.naver input[name='query'][role='combobox'] keeps native rectangular frame, not #DFE1E5 Google pill")
+        expect(_count_gray_border_pixels(naver_unstyled_px)).to_equal(0)
+
+        val google_input_html = "<!DOCTYPE html><html><body style='margin:0;background:#fff'>" +
+            "<form action='/search'><input name='q' role='combobox'></form></body></html>"
+        val google_px = simple_web_render_html_to_pixels_with_engine2d_backend(google_input_html, 520, 60, "cpu_simd")
+        step("unstyled Google /search input[name='q'][role='combobox'] still receives pill border polish")
+        expect(_count_gray_border_pixels(google_px)).to_be_greater_than(100)
+
+    it "AC-5: author CSS fill: var(--...) overrides fill='none' on inline <svg> (Naver green N logo)":
+        val svg_html = r"<!DOCTYPE html><html><head><style>" +
+            r":root { --color-primary-foreground-decorative: #03c75a; }" +
+            r"body { margin: 0; background: #ffffff; }" +
+            r".ico_n_logo_svg { width: 24px; height: 24px; display: block; }" +
+            r".ico_n_logo_svg > svg { width: 24px; height: 24px; fill: var(--color-primary-foreground-decorative); }" +
+            r"</style></head><body>" +
+            r"<span class='ico_n_logo_svg'><svg viewBox='0 0 24 24' fill='none'>" +
+            r"<path d='M16.273 12.845 7.376 0H0v24h7.727V11.155L16.624 24H24V0h-7.727v12.845z'></path>" +
+            r"</svg></span></body></html>"
+        val pixels = simple_web_render_html_to_pixels_with_engine2d_backend(svg_html, 32, 32, "cpu_simd")
+        val green_count = _count_naver_green_pixels(pixels)
+        step("inline <svg> paints > 200 bright #03c75a Naver green pixels")
+        expect(green_count).to_be_greater_than(200)
+
+    it "AC-6: fractional root rem (10.5px), UTF-8 Korean CSS url() binding, and HTML*Element instanceof work":
+        step("fv_cascade_root_font_milli_set(10500) scales rem by exact 10.5px instead of rounded 11px")
+        fv_cascade_root_font_milli_set(10500)
+        expect(fv_cascade_root_font_milli()).to_equal(10500)
+        val grad = gradient_rem_stops_to_px("linear-gradient(90deg, red 2rem, blue 4rem)", 11)
+        expect(grad).to_equal("linear-gradient(90deg, red 21px, blue 42px)")
+        expect(parse_line_height_value("2rem")).to_equal(21)
+        fv_cascade_root_font_set(16)
+        expect(fv_cascade_root_font_milli()).to_equal(16000)
+
+        step("bind_render_background_url preserves exact UTF-8 byte offsets after Korean font-family strings")
+        val kr_css = r"""body { font-family: "맑은 고딕", "나눔바른고딕 옛한글"; background-image: url("/sp_main.png"); color: #222; }"""
+        val bound_css = bind_render_background_url(
+            kr_css, "https://www.naver.com/", "https://www.naver.com/sp_main.png", "simple-render-image:1"
+        )
+        expect(bound_css).to_contain("\"맑은 고딕\", \"나눔바른고딕 옛한글\"")
+        expect(bound_css).to_contain("background-image: url(\"simple-render-image:1\"); color: #222;")
+
+        step("BrowserSession defines HTML*Element / SVGElement / Image prototypes for instanceof checks")
+        var session = BrowserSession.new()
+        val page = "<!DOCTYPE html><html><body>" +
+            "<picture id='pic'><img id='hero' src='/logo.png'></picture>" +
+            "<script>" +
+            "var hero = document.getElementById('hero');" +
+            "var pic = document.getElementById('pic');" +
+            "var dyn = new Image(24, 24);" +
+            "window.__probe = [" +
+            "  hero instanceof HTMLImageElement," +
+            "  hero instanceof HTMLLinkElement," +
+            "  hero instanceof HTMLElement," +
+            "  hero instanceof Element," +
+            "  hero instanceof Node," +
+            "  pic instanceof HTMLPictureElement," +
+            "  dyn instanceof HTMLImageElement" +
+            "].join(',');" +
+            "</script></body></html>"
+        val open_res = session.open_html("https://www.naver.com/", page)
+        expect(open_res.is_ok()).to_be(true)
+        while session.has_pending_requests():
+            if val Some(req) = session.take_pending_request():
+                val _ = session.commit_network_response(BrowserResponse.create(
+                    request_id: req.id,
+                    kind: req.kind,
+                    url: req.url,
+                    status: 0,
+                    headers: "",
+                    body: "",
+                    error: "offline"
+                ))
+        expect(_eval_js_str(session, "String(window.__probe)")).to_equal("true,false,true,true,true,true,true")

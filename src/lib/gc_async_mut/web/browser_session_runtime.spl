@@ -13,6 +13,7 @@
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer, BeRenderResult}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_resources_from_snapshot}
+use std.gc_async_mut.web.browser_media_mse.{BrowserMseSessionEngine}
 
 pub struct BrowserDomPresentationAttribute:
     route: DomNodeRoute
@@ -44,6 +45,27 @@ use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
 }
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
     browser_resource_size_allowed, BROWSER_MAX_DOCUMENT_SUBRESOURCES
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_tag,
+    be_dom_find_by_node_id,
+    be_dom_get_attr, be_dom_set_attr, be_dom_get_text_content,
+    be_dom_has_attr,
+    be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
+    be_dom_set_children,
+    be_dom_keyboard_activation_event_for_target,
+    be_dom_input_blocks_implicit_submission
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    BeDomRouteEventDispatch, _be_dom_default_listener_executor,
+    be_dom_focused_route, be_dom_node_for_route,
+    be_dom_find_by_tag_indexed,
+    be_dom_path_for_route, be_dom_dispatch_event_to_route,
+    be_dom_dispatch_keyboard_event_to_route,
+    be_dom_dispatch_input_event_to_route, be_dom_next_focus_route,
+    be_dom_checked_radio_route_for_target,
+    be_dom_form_owner_route, be_dom_submit_form_owner_route,
+    be_dom_reset_form_owner_route, be_dom_implicit_submit_route_result
 }
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
     html_tree_builder_build, html_tree_builder_build_with_scripts
@@ -78,6 +100,47 @@ use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
 
+fn _browser_dom_with_transition_styles(
+    node: BeDomNode, overrides: Dict<text, text>
+) -> BeDomNode:
+    var new_children: [BeDomNode] = []
+    var any_child_changed = false
+    for child in node.children:
+        val patched_child = _browser_dom_with_transition_styles(child, overrides)
+        new_children.push(patched_child)
+    val ov_opt = overrides.get("{node.node_id}")
+    var patched = be_dom_set_children(node, new_children)
+    if val Some(ov) = ov_opt:
+        val prev_style = be_dom_get_attr(patched, "style")
+        val next_style = if prev_style != "": prev_style + ";" + ov else: ov
+        be_dom_set_attr(patched, "style", next_style)
+    patched
+
+fn _browser_dom_with_video_frames(
+    node: BeDomNode, engine: BrowserMseSessionEngine, start_ordinal: i32
+) -> (BeDomNode, i32):
+    var cur_ord = start_ordinal
+    var own_ord: i32 = -1
+    if node.tag_name == "video":
+        own_ord = cur_ord
+        cur_ord = cur_ord + 1
+    var new_children: [BeDomNode] = []
+    for child in node.children:
+        val (patched_child, next_ord) = _browser_dom_with_video_frames(child, engine, cur_ord)
+        new_children.push(patched_child)
+        cur_ord = next_ord
+    var patched = be_dom_set_children(node, new_children)
+    if own_ord >= 0:
+        val vid_id = be_dom_get_attr(patched, "id")
+        if val Some(surf) = engine.find_video_surface_for_dom(vid_id, own_ord):
+            if surf.has_active_frame():
+                be_dom_set_attr(patched, "data-simple-video-src", surf.render_uri)
+                be_dom_set_attr(patched, "data-simple-video-w", "{surf.active_frame_width}")
+                be_dom_set_attr(patched, "data-simple-video-h", "{surf.active_frame_height}")
+                if be_dom_has_attr(patched, "poster"):
+                    be_dom_set_attr(patched, "\u0000simple-render-image-poster", "")
+    (patched, cur_ord)
+
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
 
@@ -88,12 +151,12 @@ fn _js_is_undefined(value: JsValue) -> bool:
 
 fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
     for b in blocks:
-        if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
+        if b.script_type == "module" or browser_script_type_is_classic_js(b.script_type):
             return true
     false
 use std.gc_async_mut.web.browser_session_layout_js.{BROWSER_LAYOUT_READBACK_JS, BROWSER_WAAPI_JS}
 use std.gc_async_mut.web.browser_session_limits.{BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT}
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserHostStyle, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserHostStyle, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api, browser_script_type_is_classic_js}
 
 # Elements between <body> and its children in the rendered document when host_style_framed is true.
 val BROWSER_HOST_FRAME_DEPTH: i32 = 2
@@ -106,7 +169,7 @@ use std.gc_async_mut.web.browser_session_url.{
     url_protocol, url_pathname, url_origin, url_host, url_search, url_hash
 }
 use std.gc_async_mut.web.browser_session_html.{
-    extract_title_text, extract_body_inner_html, own_text,
+    extract_title_text, extract_body_inner_html, extract_meta_refresh_url, own_text,
     html_to_text, escape_html_text,
     strip_script_blocks, strip_template_blocks, strip_noscript_blocks,
     browser_document_resource_plan, bind_render_background_url,
@@ -238,6 +301,8 @@ class _BrowserRuntimeTxSnapshot:
     body_html: text
     history_pump_active: bool
     monotonic_time_ms: i64
+    mse_engine: BrowserMseSessionEngine?
+    image_resources: [SimpleOsHostGpuImageResource]
 
 fn _bsr_dom_js_text(value: JsValue) -> text:
     match value:
@@ -2454,6 +2519,7 @@ impl BrowserSession:
                 needs_dom and needs_worker, not needs_dom, needs_worker
             )
         self._ensure_layout_readback_published_for_script(script)
+        self._ensure_el_proto_event_target()
         if val Some(state) = self.runtime_state:
             # Evaluation is tentative until its runtime/DOM mirrors publish as
             # one transaction.  Preserve the externally visible pre-eval state
@@ -2474,6 +2540,10 @@ impl BrowserSession:
             val previous_cookie_overflow = self.script_cookie_write_overflow
             val previous_current_title = self.current_title
             val previous_current_body_html = self.current_body_html
+            val previous_mse_engine = match self.mse_engine:
+                case Some(eng): Some(eng.clone_engine())
+                case None: None
+            val previous_image_resources = self.image_resources
             var runtime = state.runtime
             val result = runtime.eval(script)
             state.runtime = runtime
@@ -2497,6 +2567,8 @@ impl BrowserSession:
                 self.script_cookie_write_overflow = previous_cookie_overflow
                 self.current_title = previous_current_title
                 self.current_body_html = previous_current_body_html
+                self.mse_engine = previous_mse_engine
+                self.image_resources = previous_image_resources
                 return Err(error)
             match result:
                 Ok(value):
@@ -2582,7 +2654,11 @@ impl BrowserSession:
             local_storage_by_origin: self.local_storage_by_origin,
             body_html: self.current_body_html,
             history_pump_active: self.history_traversal_pump_active,
-            monotonic_time_ms: self.monotonic_time_ms
+            monotonic_time_ms: self.monotonic_time_ms,
+            mse_engine: match self.mse_engine:
+                case Some(eng): Some(eng.clone_engine())
+                case None: None,
+            image_resources: self.image_resources
         )
 
     me _restore_runtime_tx_snapshot(snap: _BrowserRuntimeTxSnapshot):
@@ -2614,6 +2690,8 @@ impl BrowserSession:
         self.current_body_html = snap.body_html
         self.history_traversal_pump_active = snap.history_pump_active
         self.monotonic_time_ms = snap.monotonic_time_ms
+        self.mse_engine = snap.mse_engine
+        self.image_resources = snap.image_resources
 
     me _drain_runtime_microtasks_and_async_rounds():
         var progress = true
@@ -2627,6 +2705,8 @@ impl BrowserSession:
                     progress = true
             if self._drain_runtime_async_requests():
                 progress = true
+            if self._sync_media_mse_from_js():
+                progress = true
             if val Some(loop_state) = self.runtime_state:
                 var runtime = loop_state.runtime
                 var interpreter = runtime.interpreter
@@ -2634,6 +2714,7 @@ impl BrowserSession:
                     runtime.interpreter = interpreter
                     loop_state.runtime = runtime
                     self.runtime_state = Some(loop_state)
+                    val _ = self._sync_media_mse_from_js()
                     progress = true
             if val Some(timer_state) = self.runtime_state:
                 var runtime = timer_state.runtime
@@ -2718,8 +2799,9 @@ impl BrowserSession:
                 self.monotonic_time_ms = current_time_ms
             return 0
         self._deliver_pending_window_events()
+        self._ensure_el_proto_event_target()
         val has_runtime = self.runtime_state.is_some()
-        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+        if self.css_animation_reconcile_pending and self._needs_eager_css_animation_tick():
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var tx_snap: _BrowserRuntimeTxSnapshot? = if has_runtime:
@@ -2727,6 +2809,7 @@ impl BrowserSession:
         else:
             None
         var pending_js_flush = false
+        var last_media_tick_ms = self.monotonic_time_ms
         var ran: i64 = 0
         var committed_ran: i64 = 0
         var steps = 0
@@ -2748,6 +2831,11 @@ impl BrowserSession:
             var step_ran: i64 = 0
             # Page callbacks of this step read the time of the step.
             self._publish_document_timeline()
+            if self.mse_engine.is_some() and self.monotonic_time_ms > last_media_tick_ms:
+                val media_delta_ms = self.monotonic_time_ms - last_media_tick_ms
+                last_media_tick_ms = self.monotonic_time_ms
+                if self._tick_media_mse_clock(media_delta_ms):
+                    pending_js_flush = true
             if val Some(state) = self.runtime_state:
                 var runtime = state.runtime
                 val js_ran = runtime.drain_due_timers_until(
@@ -2830,6 +2918,11 @@ impl BrowserSession:
             pending_js_flush = false
         if current_time_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = current_time_ms
+            if self.mse_engine.is_some() and self.monotonic_time_ms > last_media_tick_ms:
+                val tail_media_delta_ms = self.monotonic_time_ms - last_media_tick_ms
+                last_media_tick_ms = self.monotonic_time_ms
+                if self._tick_media_mse_clock(tail_media_delta_ms):
+                    val _ = self._flush_deferred_runtime_sync()
             # Past the step cap the rest of the backlog stays due: the next
             # turn drains it in deadline order, so nothing is dropped and no
             # catch-all runs inside this turn (TODO 639).
@@ -2837,6 +2930,78 @@ impl BrowserSession:
                 val tail_ran = self.pump_script_turn(self.monotonic_time_ms)
                 ran = ran + tail_ran
         ran
+
+    me _sync_media_mse_from_js() -> bool:
+        if val Some(mut state) = self.runtime_state:
+            var is_dirty = false
+            match state.runtime.get_host_property(state.document_id, "__simple_media_dirty"):
+                JsValue.Boolean(v):
+                    is_dirty = v
+                _:
+                    pass_dn
+            if not is_dirty:
+                return false
+            var ops_text = ""
+            match state.runtime.get_host_property(state.document_id, "__simple_media_ops_text"):
+                JsValue.String(s):
+                    ops_text = s
+                _:
+                    pass_dn
+            state.runtime.set_host_property(
+                state.document_id, "__simple_media_dirty", JsValue.Boolean(v: false)
+            )
+            state.runtime.set_host_property(
+                state.document_id, "__simple_media_ops_text", JsValue.String(v: "")
+            )
+            var eng = match self.mse_engine:
+                case Some(existing): existing
+                case None: BrowserMseSessionEngine.new()
+            eng.apply_js_ops_text(ops_text)
+            val (next_images, frames_updated) = eng.sync_image_resources(self.image_resources)
+            if frames_updated:
+                self.image_resources = next_images
+                self._advance_resource_revision()
+            val snap_text = eng.drain_js_sync_snapshot()
+            self.mse_engine = Some(eng)
+            if snap_text != "":
+                state.runtime.set_host_property(
+                    state.document_id, "__simple_media_host_snap", JsValue.String(v: snap_text)
+                )
+                var rt = state.runtime
+                val _ = rt.eval("window.__simple_media_apply_host_snap()")
+                state.runtime = rt
+            self.runtime_state = Some(state)
+            return true
+        false
+
+    me _tick_media_mse_clock(delta_ms: i64) -> bool:
+        if delta_ms <= 0:
+            return false
+        if val Some(mut eng) = self.mse_engine:
+            if not eng.has_playing_media():
+                return false
+            val ticked = eng.tick_all(delta_ms)
+            if not ticked:
+                self.mse_engine = Some(eng)
+                return false
+            val (next_images, frames_updated) = eng.sync_image_resources(self.image_resources)
+            if frames_updated:
+                self.image_resources = next_images
+                self._advance_resource_revision()
+            val snap_text = eng.drain_js_sync_snapshot()
+            self.mse_engine = Some(eng)
+            if snap_text != "":
+                if val Some(mut state) = self.runtime_state:
+                    state.runtime.set_host_property(
+                        state.document_id, "__simple_media_host_snap", JsValue.String(v: snap_text)
+                    )
+                    var rt = state.runtime
+                    val _ = rt.eval("window.__simple_media_apply_host_snap()")
+                    state.runtime = rt
+                    self.runtime_state = Some(state)
+                    self._drain_runtime_microtasks_and_async_rounds()
+            return true
+        false
 
     me pump_script_turn(now_ms: i64) -> i64:
         """Run one script turn at `now_ms` (async plan step 6, design S3)."""
@@ -2849,7 +3014,8 @@ impl BrowserSession:
         if now_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = now_ms
         val turn_ms = self.monotonic_time_ms
-        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+        self._ensure_el_proto_event_target()
+        if self.css_animation_reconcile_pending and self._needs_eager_css_animation_tick():
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
@@ -4215,6 +4381,7 @@ impl BrowserSession:
             default_action_allowed: true
         )
         if val Some(state) = self.runtime_state:
+            self._ensure_el_proto_event_target()
             val _ = state.drain_dom_callable_listener_ops()
             self.runtime_state = Some(state)
             if state.has_event_type_listener(normalized_event_type) or (inline_action != "" and inline_allowed):
@@ -5198,7 +5365,7 @@ impl BrowserSession:
     me render(width: i32, height: i32) -> BeRenderResult:
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self.render_html_document()
+        val html = self._render_html_document_with_transitions()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         # Fetched before arming: it may run page script, which may style too.
@@ -5240,11 +5407,18 @@ impl BrowserSession:
 
     me _sync_element_scroll_tops_from_js():
         if val Some(state) = self.runtime_state:
+            val dirty_tracking = state.runtime.is_dirty_tracking_active()
+            if dirty_tracking and not state.runtime.has_dirty_objects():
+                return
             var idx: i64 = 0
             while idx < state.dom_element_ids.len():
+                val el_id = state.dom_element_ids[idx]
+                if dirty_tracking and not state.runtime.is_object_dirty(el_id):
+                    idx = idx + 1
+                    continue
                 val id_snap = if idx < state.dom_id_snapshots.len(): state.dom_id_snapshots[idx] else: ""
                 if id_snap != "":
-                    val st_prop = state.runtime.get_host_property(state.dom_element_ids[idx], "scrollTop")
+                    val st_prop = state.runtime.get_host_property(el_id, "scrollTop")
                     match st_prop:
                         JsValue.Number(n):
                             val st_i32 = n.to_i32()
@@ -5259,7 +5433,7 @@ impl BrowserSession:
         # delivered at the next pump point (advance_time / script flush).
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self.render_html_document()
+        val html = self._render_html_document_with_transitions()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         var active_scroll_id = ""
@@ -5321,6 +5495,53 @@ impl BrowserSession:
         self.layout_readback_dirty = true
         Ok(true)
 
+    me _render_html_document_with_transitions() -> text:
+        if self.css_transitions.len() == 0:
+            return self.render_html_document()
+        var overrides: Dict<text, text> = {}
+        for tr in self.css_transitions:
+            if not tr.fired_end:
+                val key = "{tr.node_id}"
+                val decl = "{tr.property}:{tr.current_css_text(self.monotonic_time_ms)};"
+                val prev = overrides.get(key) ?? ""
+                overrides[key] = prev + decl
+        if overrides.len() == 0:
+            return self.render_html_document()
+        val title = if self.current_title != "": self.current_title else: self.current_url
+        val bodies = be_dom_find_by_tag(self.current_dom, "body")
+        val body_html = if bodies.len() > 0:
+            var patched_body = _browser_dom_with_transition_styles(bodies[0], overrides)
+            if val Some(eng) = self.mse_engine:
+                if eng.has_active_video_frames():
+                    val (with_vid, _ord) = _browser_dom_with_video_frames(patched_body, eng, 0)
+                    patched_body = with_vid
+            be_dom_serialize_html_for_render(patched_body)
+        else:
+            "<body>" + self.current_body_html + "</body>"
+        val style_html = bind_render_stylesheet_image_urls(
+            self.current_style_html, self.document_url,
+            self.admitted_image_sources
+        )
+        val html_nodes = be_dom_find_by_tag(self.current_dom, "html")
+        var html_open = "<html>"
+        if html_nodes.len() > 0:
+            val hnode = html_nodes[0]
+            var html_attrs = ""
+            val hid = be_dom_get_attr(hnode, "id")
+            if hid != "":
+                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
+            val hcls = be_dom_get_attr(hnode, "class")
+            if hcls != "":
+                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
+            var hstyle = be_dom_get_attr(hnode, "style")
+            if val Some(h_ov) = overrides.get("{hnode.node_id}"):
+                hstyle = if hstyle != "": hstyle + ";" + h_ov else: h_ov
+            if hstyle != "":
+                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
+            if html_attrs != "":
+                html_open = "<html{html_attrs}>"
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+
     me render_html_document() -> text:
         self._sync_script_animations()
         val title = if self.current_title != "": self.current_title else: self.current_url
@@ -5333,10 +5554,16 @@ impl BrowserSession:
         val frame_close = if self.host_style_framed: "</div></div>" else: ""
         val body_html = if bodies.len() == 0:
             "<body>" + frame_open + self.current_body_html + frame_close + "</body>"
-        elif self.host_style_framed:
-            be_dom_serialize_html_for_render_within(bodies[0], frame_open, frame_close)
         else:
-            be_dom_serialize_html_for_render(bodies[0])
+            var render_body = bodies[0]
+            if val Some(eng) = self.mse_engine:
+                if eng.has_active_video_frames():
+                    val (with_vid, _ord) = _browser_dom_with_video_frames(render_body, eng, 0)
+                    render_body = with_vid
+            if self.host_style_framed:
+                be_dom_serialize_html_for_render_within(render_body, frame_open, frame_close)
+            else:
+                be_dom_serialize_html_for_render(render_body)
         # First in the document, so that a page rule wins at equal specificity.
         val host_css = if host.css != "": "<style>" + host.css + "</style>" else: ""
         val style_html = bind_render_stylesheet_image_urls(
@@ -5483,6 +5710,7 @@ impl BrowserSession:
         self.wasm_modules = []
         self.agent_receipts = []
         self.image_resources = []
+        self.mse_engine = None
         self.admitted_image_sources = []
         self.resource_overrides = []
         self.pending_script_cookie_writes = []
@@ -5760,8 +5988,12 @@ impl BrowserSession:
         val previous_document_url = self.document_url
         if url.starts_with("https://guest.runtime/"):
             print "[BRS] load page source start"
+        val plan_html = if self.runtime_enabled:
+            strip_noscript_blocks(html)
+        else:
+            html
         val resource_plan = browser_document_resource_plan(
-            html, url, self.pending_content_security_policy
+            plan_html, url, self.pending_content_security_policy
         )
         val script_blocks = resource_plan.script_blocks
         val next_sandbox_policy = browser_csp_header_sandbox(
@@ -5816,21 +6048,19 @@ impl BrowserSession:
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
         val next_dom = form_capture_defaults(visible_parse.doc)
-        val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
         var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
         var page_needs_worker = false
-        if self.runtime_enabled and has_js_scripts:
+        if self.runtime_enabled and next_sandbox_policy.allow_scripts:
             for blk in admitted_script_blocks:
-                if blk.script_type != "text/simple" and not agent_script_is_type(blk.script_type):
+                if blk.script_type == "module" or browser_script_type_is_classic_js(blk.script_type):
                     if blk.src != "":
                         page_needs_dom = true
-                        page_needs_worker = true
                     else:
                         if _browser_source_needs_dom_bridge(blk.content):
                             page_needs_dom = true
                         if _browser_source_needs_worker_api(blk.content):
                             page_needs_worker = true
-            val page_full_bootstrap = page_needs_dom and page_needs_worker
+            val page_full_bootstrap = page_needs_dom or page_needs_worker
             val cookie_text = staged_storage._script_cookie_for_url(url)
             var state = BrowserRuntimeState.create(
                 own_text(url),
@@ -5892,6 +6122,7 @@ impl BrowserSession:
         if val Some(prev_rt) = previous_committed_runtime:
             var old_rt = prev_rt
             old_rt.close()
+        self._ensure_el_proto_event_target()
         self.next_request_seq = next_request_seq
         self.session_storage = staged_storage.session_storage
         self.local_storage = staged_storage.local_storage
@@ -5916,6 +6147,7 @@ impl BrowserSession:
         self.wasm_modules = []
         self.agent_receipts = []
         self.image_resources = []
+        self.mse_engine = None
         self.admitted_image_sources = []
         self.drag_data_transfer_keys = []
         self.drag_data_transfer_vals = []
@@ -5957,6 +6189,7 @@ impl BrowserSession:
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
         self.viewport_scroll_y = 0
+        self.meta_refresh_url = extract_meta_refresh_url(plan_html, url)
         self.current_title = if initial_title.len() > 0:
             initial_title
         elif url == "about:blank":
@@ -6065,9 +6298,43 @@ impl BrowserSession:
             self.current_dom, false, self.runtime_state, false, lazy_dom_bind
         )
         if published.is_err():
-            self.runtime_state = nil
+            self.runtime_state = None
             return None
+        self._ensure_el_proto_event_target()
         self.runtime_state
+
+    me _ensure_el_proto_event_target():
+        if val Some(state) = self.runtime_state:
+            if not state.dom_tree_bound:
+                return
+            match state.runtime.get_host_property(state.body_id, "__proto__"):
+                JsValue.Object(proto_id):
+                    if _js_is_undefined(
+                        state.runtime.get_host_property(proto_id, "addEventListener")
+                    ):
+                        val add_fn = state.runtime.get_host_property(
+                            state.document_id, "addEventListener"
+                        )
+                        if not _js_is_undefined(add_fn):
+                            var next_state = state
+                            next_state.runtime.set_host_property(
+                                proto_id, "addEventListener", add_fn
+                            )
+                            next_state.runtime.set_host_property(
+                                proto_id, "removeEventListener",
+                                next_state.runtime.get_host_property(
+                                    next_state.document_id, "removeEventListener"
+                                )
+                            )
+                            next_state.runtime.set_host_property(
+                                proto_id, "dispatchEvent",
+                                next_state.runtime.get_host_property(
+                                    next_state.document_id, "dispatchEvent"
+                                )
+                            )
+                            self.runtime_state = Some(next_state)
+                _:
+                    pass_dn
 
     me _sync_from_runtime(
         state: BrowserRuntimeState
@@ -6476,10 +6743,10 @@ impl BrowserSession:
                 pass_dn
 
         # textContent overrides the resolved innerHTML only when a script explicitly set
-        # textContent more recently than innerHTML, or when neither was script-set (the
-        # page-load values are mutually consistent). This stops a stale page-load
-        # textContent from clobbering a freshly script-assigned innerHTML.
-        if text_content_dirty or not inner_html_dirty:
+        # textContent more recently than innerHTML, or when neither was script-set AND
+        # the body host object was mutated (stopping read-only scripts from falsely
+        # comparing serialized textContent against html_to_text and clobbering the DOM).
+        if text_content_dirty or (not inner_html_dirty and (not state.runtime.is_dirty_tracking_active() or state.runtime.is_object_dirty(state.body_id))):
             match text_content_val:
                 JsValue.String(body_text):
                     val rendered_text = escape_html_text(body_text)
@@ -6495,7 +6762,7 @@ impl BrowserSession:
             state.runtime.interpreter.host_dom_mutation_generation > 0
         )
         val structural_changed = body_changed or bridge_changed
-        var candidate_dom = if body_changed:
+        var candidate_dom = if structural_changed:
             self._dom_with_replaced_body_children(next_body_html)
         else:
             self.current_dom
@@ -6733,6 +7000,15 @@ impl BrowserSession:
                 JsValue.String(v: "complete")
             )
         if document_changed:
+            if (
+                not self.is_loading and
+                self.active_load.is_none() and
+                self.last_layout_snapshots.len() == 0 and
+                self._html_has_transitions()
+            ):
+                val base_res = self._compute_current_layout_readback()
+                self.last_layout_snapshots = base_res.snapshots
+                self.last_layout_idx_by_nid = base_res.snapshot_index_by_node_id
             val replace_document = (
                 structural_changed or dom_sync.identity_changed
             )
@@ -6788,6 +7064,28 @@ impl BrowserSession:
                 self.current_body_html = previous_body_html
                 return Err(error)
             self.current_body_html = candidate_body_html
+            if replace_document:
+                if val Some(committed_state) = self.runtime_state:
+                    var listener_state = committed_state
+                    val _ = listener_state.drain_dom_callable_listener_ops()
+                    var li: i64 = 0
+                    var listeners_updated = false
+                    while li < listener_state.dom_callable_listeners.len():
+                        if listener_state.dom_callable_listeners[li].event_type != "":
+                            val resolved_route = listener_state.route_for_object_id(
+                                listener_state.dom_callable_listeners[li].target_object_id
+                            )
+                            if val Some(route) = resolved_route:
+                                listener_state.dom_callable_listeners[li].target_route = Some(route)
+                                listeners_updated = true
+                            elif listener_state.dom_callable_listeners[li].target_route.is_some():
+                                listener_state.dom_callable_listeners[li].event_type = ""
+                                listener_state.dom_callable_listeners[li].callback = JsValue.Undefined
+                                listeners_updated = true
+                        li = li + 1
+                    if listeners_updated:
+                        listener_state.rebuild_listener_buckets()
+                    self.runtime_state = Some(listener_state)
             self._advance_ui_access_revision()
             self._mark_css_animation_reconcile(structural_changed)
             if (
@@ -6805,6 +7103,11 @@ impl BrowserSession:
             if self.current_title != previous_title:
                 self._advance_ui_access_revision()
         self._sync_element_scroll_tops_from_js()
+        val _ = self._sync_media_mse_from_js()
+        if val Some(clear_state) = self.runtime_state:
+            var cleared = clear_state
+            cleared.runtime.clear_dirty_objects()
+            self.runtime_state = Some(cleared)
         var scroll_changed = false
         if val Some(scroll_state) = self.runtime_state:
             val sx = _browser_dom_js_i32_val(
@@ -6821,9 +7124,12 @@ impl BrowserSession:
                 scroll_changed = true
         if document_changed or scroll_changed:
             self.layout_readback_dirty = true
-        if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
-            self.layout_readback_active = true
-            self._refresh_layout_and_detect_transitions()
+            if (
+                not self.is_loading and
+                self.active_load.is_none() and
+                (self.layout_readback_active or self._html_has_transitions())
+            ):
+                self._refresh_layout_and_detect_transitions()
         if submit_pending:
             if val Some(cur_state) = self.runtime_state:
                 cur_state.runtime.set_host_property(
@@ -6868,6 +7174,32 @@ impl BrowserSession:
     fn _html_has_keyframes() -> bool:
         self.host_style_has_keyframes or self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
+    fn _html_has_transitions() -> bool:
+        val has_transition = (
+            self.source_html.contains("transition:") or
+            self.source_html.contains("transition :") or
+            self.source_html.contains("transition-property") or
+            self.source_html.contains("transition-duration") or
+            self.current_style_html.contains("transition:") or
+            self.current_style_html.contains("transition :") or
+            self.current_style_html.contains("transition-property") or
+            self.current_style_html.contains("transition-duration") or
+            self.current_body_html.contains("transition:") or
+            self.current_body_html.contains("transition-property") or
+            self.current_body_html.contains("transition-duration")
+        )
+        has_transition or self.css_transitions.len() > 0
+
+    fn _needs_eager_css_animation_tick() -> bool:
+        if not self._html_has_keyframes():
+            return false
+        if self.layout_readback_active:
+            return true
+        if val Some(state) = self.runtime_state:
+            if state.has_event_type_listener("animationend"):
+                return true
+        self.source_html.contains("onanimationend") or self.current_body_html.contains("onanimationend")
+
     fn _html_has_css_fx() -> bool:
         self.host_style_has_transition or self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
 
@@ -6889,6 +7221,26 @@ impl BrowserSession:
             script.contains("transitionstart") or
             script.contains("transitioncancel") or
             _script_uses_waapi(script)
+
+    me _compute_raw_layout_readback() -> LayoutReadbackResult:
+        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
+        val vh: i32 = self.viewport_height
+        val html = self.render_html_document()
+        self.prepare_css_animation_instances_with_html(vw, html)
+        val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
+        val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
+        layout_compute_dom_readback(
+            self.current_dom,
+            html,
+            vw,
+            vh,
+            anim_time_ms,
+            self.css_animation_instances,
+            [],
+            self.monotonic_time_ms,
+            self.viewport_scroll_x,
+            self.viewport_scroll_y
+        )
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         self.layout_pass_count = self.layout_pass_count + 1
@@ -7118,9 +7470,10 @@ impl BrowserSession:
             self._ensure_layout_readback_published()
 
     me _refresh_layout_and_detect_transitions():
-        val raw_res = self._compute_current_layout_readback()
+        # Always read un-interpolated target styles before transition detection so
+        # mid-flight interpolated values never overwrite the transition's target.
+        val raw_res = self._compute_raw_layout_readback()
         if self.last_layout_snapshots.len() > 0:
-            val prev_len = self.css_transitions.len()
             val next_trs = layout_detect_transitions(
                 self.last_layout_snapshots,
                 raw_res.snapshots,
@@ -7140,10 +7493,11 @@ impl BrowserSession:
             else:
                 self._publish_layout_readback_to_runtime(raw_res)
         else:
-            self._publish_layout_readback_to_runtime(raw_res)
+            if self.layout_readback_active:
+                self._publish_layout_readback_to_runtime(raw_res)
         self.last_layout_snapshots = raw_res.snapshots
         self.last_layout_idx_by_nid = raw_res.snapshot_index_by_node_id
-        self.layout_readback_dirty = false
+        self.layout_readback_dirty = not self.layout_readback_active
 
     fn _route_for_node_id(nid: i64) -> DomNodeRoute?:
         if nid < 0:

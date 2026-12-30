@@ -67,6 +67,11 @@ class ObjectStore:
     shape_transitions: [Dict<text, i64>]
     # Cached shape id for shape 0 -> "__proto__" transition.
     _proto_link_shape_id: i64
+    # Dirty-object mutation tracking (opt-in via enable_dirty_tracking for DOM sync).
+    # Flat [bool] + id list (never a Dict: seed_dict_field_get_linear_in_size_2026-12-01).
+    track_dirty: bool
+    obj_dirty: [bool]
+    dirty_obj_ids: [i64]
 
 fn _prop_slot_key(obj_id: i64, key: text) -> text:
     # obj_id is an integer, so the first ':' always ends it: unambiguous.
@@ -106,7 +111,10 @@ impl ObjectStore:
             obj_shape_ids: [-1],
             shape_prop_offsets: [{}],
             shape_transitions: [{}],
-            _proto_link_shape_id: -1
+            _proto_link_shape_id: -1,
+            track_dirty: false,
+            obj_dirty: [],
+            dirty_obj_ids: []
         )
 
     fn clone() -> ObjectStore:
@@ -133,8 +141,44 @@ impl ObjectStore:
             obj_shape_ids: self.obj_shape_ids,
             shape_prop_offsets: self.shape_prop_offsets,
             shape_transitions: self.shape_transitions,
-            _proto_link_shape_id: self._proto_link_shape_id
+            _proto_link_shape_id: self._proto_link_shape_id,
+            track_dirty: self.track_dirty,
+            obj_dirty: self.obj_dirty,
+            dirty_obj_ids: self.dirty_obj_ids
         )
+
+    me enable_dirty_tracking():
+        self.track_dirty = true
+
+    me clear_dirty_objects():
+        var i = 0
+        val n = self.dirty_obj_ids.len()
+        while i < n:
+            val oid = self.dirty_obj_ids[i]
+            if oid >= 0 and oid < self.obj_dirty.len():
+                self.obj_dirty[oid] = false
+            i = i + 1
+        self.dirty_obj_ids = []
+
+    fn is_dirty_tracking_active() -> bool:
+        self.track_dirty
+
+    fn has_dirty_objects() -> bool:
+        self.dirty_obj_ids.len() > 0
+
+    fn is_object_dirty(obj_id: i64) -> bool:
+        if obj_id < 0 or obj_id >= self.obj_dirty.len():
+            return false
+        self.obj_dirty[obj_id]
+
+    me mark_object_dirty(obj_id: i64):
+        if not self.track_dirty or obj_id < 1:
+            return
+        while self.obj_dirty.len() <= obj_id:
+            self.obj_dirty.push(false)
+        if not self.obj_dirty[obj_id]:
+            self.obj_dirty[obj_id] = true
+            self.dirty_obj_ids.push(obj_id)
 
     me reindex_prop_slots():
         """Rebuild the slot index from scratch. Call after any operation that
@@ -161,6 +205,8 @@ impl ObjectStore:
             return
         if n < self.prop_slot_indexed:
             self._clear_slot_index()
+        var psi = self.prop_slot_index
+        var psi_dirty = false
         var i = self.prop_slot_indexed
         while i < n:
             val obj_id = self.prop_obj_ids[i]
@@ -201,17 +247,20 @@ impl ObjectStore:
                     else:
                         self.obj_shape_ids[obj_id] = -1
                 if self.unlisted_slot_count > 0:
-                    self.prop_slot_index[_prop_slot_key(obj_id, key_i)] = i
+                    psi[_prop_slot_key(obj_id, key_i)] = i
+                    psi_dirty = true
                 elif new_count == OBJ_SHORT_SLOT_LIMIT + 1:
                     # Promote this object into prop_slot_index once it crosses the short-object cap.
                     var bi = 0
                     val blen = self.obj_slots_by_id[obj_id].len()
                     while bi < blen:
                         val bs = self.obj_slots_by_id[obj_id][bi]
-                        self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[bs])] = bs
+                        psi[_prop_slot_key(obj_id, self.prop_keys[bs])] = bs
                         bi = bi + 1
+                    psi_dirty = true
                 elif new_count > OBJ_SHORT_SLOT_LIMIT + 1:
-                    self.prop_slot_index[_prop_slot_key(obj_id, key_i)] = i
+                    psi[_prop_slot_key(obj_id, key_i)] = i
+                    psi_dirty = true
             else:
                 if self.unlisted_slot_count == 0:
                     # Once any unlisted slot exists, _slot_lists_complete() turns false,
@@ -224,12 +273,16 @@ impl ObjectStore:
                             while pi < plen:
                                 val ps = self.obj_slots_by_id[prev_id][pi]
                                 if self.prop_obj_ids[ps] == prev_id:
-                                    self.prop_slot_index[_prop_slot_key(prev_id, self.prop_keys[ps])] = ps
+                                    psi[_prop_slot_key(prev_id, self.prop_keys[ps])] = ps
+                                    psi_dirty = true
                                 pi = pi + 1
                         prev_id = prev_id + 1
                 self.unlisted_slot_count = self.unlisted_slot_count + 1
-                self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
+                psi[_prop_slot_key(obj_id, self.prop_keys[i])] = i
+                psi_dirty = true
             i = i + 1
+        if psi_dirty:
+            self.prop_slot_index = psi
         self.prop_slot_indexed = n
 
     # True when the per-object lists hold every slot (an id without a list
@@ -416,6 +469,8 @@ impl ObjectStore:
                     self.obj_is_special[obj_id] = false
                 if obj_id < self.obj_is_proto.len():
                     self.obj_is_proto[obj_id] = false
+                if obj_id < self.obj_dirty.len():
+                    self.obj_dirty[obj_id] = false
                 self.free_object_ids.push(obj_id)
                 if not was_free[obj_id - 1]:
                     reclaimed = reclaimed + 1
@@ -489,13 +544,13 @@ impl ObjectStore:
         # JsInterpreter.set_object_property); same first-match update and
         # append semantics as the former whole-store forward scan.
         self.sync_prop_slots()
-        if self._slot_lists_complete() and obj_id >= 1 and obj_id < self.obj_slots_by_id.len():
-            val scount = self.obj_slots_by_id[obj_id].len()
-            var i = 0
-            while i < scount:
-                val s = self.obj_slots_by_id[obj_id][i]
-                if self.prop_keys[s] == key:
-                    self.prop_values[s] = value
+        if self._slot_lists_complete() and obj_id >= 1 and obj_id < self.obj_slot_counts.len():
+            val scount = self.obj_slot_counts[obj_id]
+            if scount > 64:
+                val existing = self.find_prop_slot(obj_id, key)
+                if existing >= 0:
+                    self.prop_values[existing] = value
+                    self.mark_object_dirty(obj_id)
                     if key == "__proto__":
                         self.set_obj_proto_id_from_val(obj_id, value)
                         self.invalidate_object_shape(obj_id)
@@ -503,7 +558,21 @@ impl ObjectStore:
                     elif self.is_proto_object(obj_id):
                         self.proto_epoch = self.proto_epoch + 1
                     return
-                i = i + 1
+            else:
+                var i = 0
+                while i < scount:
+                    val s = self.obj_slots_by_id[obj_id][i]
+                    if self.prop_keys[s] == key:
+                        self.prop_values[s] = value
+                        self.mark_object_dirty(obj_id)
+                        if key == "__proto__":
+                            self.set_obj_proto_id_from_val(obj_id, value)
+                            self.invalidate_object_shape(obj_id)
+                            self.bump_proto_epoch()
+                        elif self.is_proto_object(obj_id):
+                            self.proto_epoch = self.proto_epoch + 1
+                        return
+                    i = i + 1
         else:
             val slots = self.object_slots(obj_id)
             var i = 0
@@ -511,6 +580,7 @@ impl ObjectStore:
                 val s = slots[i]
                 if self.prop_keys[s] == key:
                     self.prop_values[s] = value
+                    self.mark_object_dirty(obj_id)
                     if key == "__proto__":
                         self.set_obj_proto_id_from_val(obj_id, value)
                         self.invalidate_object_shape(obj_id)
@@ -542,8 +612,9 @@ impl ObjectStore:
         self.prop_values[i] = value
         self.prop_ref_tags[i] = 0
         self.prop_ref_ids[i] = 0
+        val owner_id = self.prop_obj_ids[i]
+        self.mark_object_dirty(owner_id)
         if self.prop_keys[i] == "__proto__":
-            val owner_id = self.prop_obj_ids[i]
             self.set_obj_proto_id_from_val(owner_id, value)
             self.invalidate_object_shape(owner_id)
             self.bump_proto_epoch()
@@ -565,6 +636,7 @@ impl ObjectStore:
         self.prop_ref_ids.push(obj_id)
         self.prop_enumerables.push(enumerable)
         self.prop_configurables.push(true)
+        self.mark_object_dirty(obj_id)
         if key.starts_with("__simple_"):
             self.mark_special_object(obj_id)
 
@@ -605,6 +677,7 @@ impl ObjectStore:
             i = i - 1
         self.reindex_prop_slots()
         self.invalidate_object_shape(obj_id)
+        self.mark_object_dirty(obj_id)
         if self.is_proto_object(obj_id) or key == "__proto__" or key == "prototype":
             self.bump_proto_epoch()
         if key == "__proto__" and obj_id >= 1 and obj_id <= self.obj_proto_ids.len():
@@ -634,6 +707,7 @@ impl ObjectStore:
             self.obj_slots_by_id[arr_id] = kept
             self.obj_slot_counts[arr_id] = kept.len()
             self.invalidate_object_shape(arr_id)
+            self.mark_object_dirty(arr_id)
 
     me array_length(arr_id: i64) -> i64:
         # Only this object's slots can hold its element keys.
@@ -798,6 +872,7 @@ impl ObjectStore:
                         self.prop_values[slot] = value
                         self.prop_ref_tags[slot] = 0
                         self.prop_ref_ids[slot] = 0
+                        self.mark_object_dirty(obj_id)
                         if self.obj_is_proto[obj_id]:
                             self.proto_epoch = self.proto_epoch + 1
                         return true
@@ -846,6 +921,7 @@ impl ObjectStore:
         self.prop_values[slot] = value
         self.prop_ref_tags[slot] = 0
         self.prop_ref_ids[slot] = 0
+        self.mark_object_dirty(oid)
         true
 
     me ic_append_slot_with_shape(oid: i64, key: text, value: JsValue, expected_shape: i64, expected_offset: i64, next_shape: i64) -> bool:

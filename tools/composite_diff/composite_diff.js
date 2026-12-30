@@ -117,9 +117,18 @@ function diffFixture(name, chromeDoc, simpleDoc) {
   const used = new Set();
   for (const l of C.elements) {
     let hit = -1;
+    // Prefer matching an unused promoted Simple component of the same size so
+    // a full-width promoted element (e.g. 800x300 .scroller) is not shadowed by
+    // an unpromoted 800x300 <html>/<body> command in the root batch.
     for (let i = 0; i < S.components.length; i++) {
-      if (used.has(i)) continue;
+      if (used.has(i) || !S.components[i].promoted) continue;
       if (near(S.components[i].w, l.w) && near(S.components[i].h, l.h)) { hit = i; break; }
+    }
+    if (hit < 0) {
+      for (let i = 0; i < S.components.length; i++) {
+        if (used.has(i)) continue;
+        if (near(S.components[i].w, l.w) && near(S.components[i].h, l.h)) { hit = i; break; }
+      }
     }
     const reasons = l.compositing_reasons.length ? l.compositing_reasons.join('+') : 'no-reason';
     if (hit < 0) {
@@ -131,14 +140,17 @@ function diffFixture(name, chromeDoc, simpleDoc) {
     }
     used.add(hit);
     const c = S.components[hit];
+    const sReasons = Array.isArray(c.compositing_reasons) ? c.compositing_reasons : [];
 
     // (2a) the promotion itself
-    add('major', 'promotion-missing',
-      'component "' + c.component_id + '" is its own composited layer in Chrome; in Simple it is an ordinary command inside the shared batch',
-      'layer ' + l.layer_id + ' ' + fmtBox(l) + ' draws=' + l.draws_content + ' reasons=[' + reasons + ']',
-      'command "' + c.component_id + '" ' + fmtRect(c) + ' in batch "' + c.batch + '" (no independent unit)');
+    if (!c.promoted) {
+      add('major', 'promotion-missing',
+        'component "' + c.component_id + '" is its own composited layer in Chrome; in Simple it is an ordinary command inside the shared batch',
+        'layer ' + l.layer_id + ' ' + fmtBox(l) + ' draws=' + l.draws_content + ' reasons=[' + reasons + ']',
+        'command "' + c.component_id + '" ' + fmtRect(c) + ' in batch "' + c.batch + '" (no independent unit)');
+    }
 
-    // (2b) does the triggering property even reach Simple's Draw IR?
+    // (2b) does the triggering property reach Simple's Draw IR and drive layerization?
     for (const r of l.compositing_reasons) {
       const prop = REASON_TRIGGER[r];
       if (prop === null) continue;      // geometry-induced, no property to check
@@ -155,16 +167,16 @@ function diffFixture(name, chromeDoc, simpleDoc) {
           r + ' (driven by CSS `' + prop + '`)',
           '`' + prop + '` absent; component carries ' + Object.keys(c.triggers).length
             + ' trigger prop(s): ' + (Object.keys(c.triggers).join(', ') || 'none'));
-      } else {
+      } else if (!c.promoted || !sReasons.includes(r)) {
         add('major', 'trigger-property-inert',
           'Simple carries the property driving Chrome\'s "' + r + '" promotion of "' + c.component_id + '" but nothing acts on it',
           r + ' (driven by CSS `' + prop + '`)',
-          '`' + prop + '` = "' + c.triggers[prop] + '" present in Draw IR, no layerization consumes it');
+          '`' + prop + '` = "' + c.triggers[prop] + '" present in Draw IR, reason "' + r + '" not active in [' + sReasons.join('+') + ']');
       }
     }
 
     // (2c) structural attributes Simple has no representation for
-    if (l.transform && l.transform.has_3d) {
+    if (l.transform && l.transform.has_3d && !(c.promoted && c.transform && c.transform.has_3d)) {
       add('major', 'layer-transform-absent',
         'Chrome carries a 3D transform on the layer; Simple\'s Draw IR command has no transform field',
         'layer transform matrix with 3D component: [' + l.transform.matrix.join(',') + ']',
