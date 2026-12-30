@@ -23,8 +23,8 @@ Two workflows implement the first slice of
 | freebsd-x86_64 | `ubuntu-24.04` + FreeBSD VM | native inside `vmactions/freebsd-vm` |
 | freebsd-riscv64 | none hosted | local QEMU guest; see below |
 
-Each lane takes the hosted slot of its platform, shared with the RC, tools, SDK and
-release builds, so a rung can wait for one of them. See `pr_landing_timing_race.md`
+Each lane takes the hosted slot of its platform, shared with the RC, tools, SDK
+and Windows builds, so a rung can wait for one of them. See `pr_landing_timing_race.md`
 § "Hosted slots shared by the heavy workflows".
 
 ### Limited-CI memory policy and cross-build boundaries
