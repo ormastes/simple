@@ -1,0 +1,80 @@
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_core.spl
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_file_ops.spl
+"""
+# FAT32 in a program that runs for a long time
+
+A mounted volume must not need more memory for each file that comes and goes, or
+for each cluster of a large file that is still open.
+"""
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core}
+
+val LR_FAT: i64 = 32
+val LR_FAT_SECTORS: i64 = 16
+val LR_SECTORS: i64 = 1600
+
+var _lr_sectors: [[u8]] = []
+
+class LrDisk:
+    id: i64
+
+impl BlockDevice for LrDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        Ok(_lr_sectors[lba.to_i64()].slice(0, 512))
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        _lr_sectors[lba.to_i64()] = data
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _lr_put_u32(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+fn _lr_bytes(count: i64, value: u8) -> [u8]:
+    var out: [u8] = []
+    while out.len() < count:
+        out.push(value)
+    out
+
+fn _lr_mounted() -> Fat32Core:
+    var disk: [[u8]] = []
+    while disk.len() < LR_SECTORS:
+        disk.push(_lr_bytes(512, 0u8))
+    var boot = _lr_bytes(512, 0u8)
+    boot[12] = 2u8    # 512 bytes/sector
+    boot[13] = 1u8    # 1 sector/cluster
+    boot[14] = 32u8   # reserved sectors
+    boot[16] = 2u8    # FATs
+    boot = _lr_put_u32(_lr_put_u32(_lr_put_u32(boot, 32, LR_SECTORS), 36, LR_FAT_SECTORS), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    disk[0] = boot
+    val fat = _lr_put_u32(_lr_put_u32(_lr_put_u32(_lr_bytes(512, 0u8), 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    disk[LR_FAT] = fat
+    disk[LR_FAT + LR_FAT_SECTORS] = fat
+    _lr_sectors = disk
+    var core = Fat32Core.new(LrDisk(id: 1))
+    expect(core.mount().is_ok()).to_equal(true)
+    core
+
+describe "FAT32 in a long run":
+    it "keeps few clusters of an open file in memory, and all of them on the disk":
+        var core = _lr_mounted()
+        val file = core.create_file("/BIG.BIN").unwrap()
+        for i in 0..100:
+            expect(core.write(file, _lr_bytes(512, i.to_u8()), 512).unwrap()).to_equal(512)
+        expect(core._cluster_cache_keys.len()).to_be_less_than(17)
+        expect(core.dirty_cluster_count_for_test()).to_be_less_than(17)
+        expect(core.seek(file, 0).is_ok()).to_equal(true)
+        for i in 0..100:
+            expect(core.read_bytes(file, 512).unwrap()).to_equal(_lr_bytes(512, i.to_u8()))
