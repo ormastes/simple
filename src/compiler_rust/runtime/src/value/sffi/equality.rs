@@ -265,7 +265,17 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
             unsafe {
                 let mut hash = fnv1a_bits((*ep).enum_id as u64);
                 hash = hash.wrapping_mul(0x100000001b3) ^ fnv1a_bits((*ep).discriminant as u64);
-                hash.wrapping_mul(0x100000001b3) ^ value_hash_inner((*ep).payload, depth + 1)
+                let payload_hash =
+                    if ((*ep).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                        let mut d = f64::from_bits((*ep).payload.to_raw());
+                        if d == 0.0 {
+                            d = 0.0;
+                        }
+                        fnv1a_bits(d.to_bits())
+                    } else {
+                        value_hash_inner((*ep).payload, depth + 1)
+                    };
+                hash.wrapping_mul(0x100000001b3) ^ payload_hash
             }
         }
         Some(HeapObjectType::Unit) => {
@@ -556,6 +566,25 @@ unsafe fn heap_value_eq(
             let eb = typed::<RuntimeEnum>(b);
             if (*ea).enum_id != (*eb).enum_id || (*ea).discriminant != (*eb).discriminant {
                 return false;
+            }
+            let raw_a = ((*ea).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            let raw_b = ((*eb).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            if raw_a || raw_b {
+                let fa = if raw_a {
+                    Some(f64::from_bits((*ea).payload.to_raw()))
+                } else if (*ea).payload.is_float() {
+                    Some((*ea).payload.as_float())
+                } else {
+                    None
+                };
+                let fb = if raw_b {
+                    Some(f64::from_bits((*eb).payload.to_raw()))
+                } else if (*eb).payload.is_float() {
+                    Some((*eb).payload.as_float())
+                } else {
+                    None
+                };
+                return matches!((fa, fb), (Some(x), Some(y)) if x == y);
             }
             // A canonical `Option::Some` holding a tagged float (generic or
             // untyped producer) may meet one holding raw IEEE bits (explicit

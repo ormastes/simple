@@ -1,0 +1,467 @@
+# @cover src/compiler/99.loader/joinpoint_slots.spl
+# @cover src/compiler/99.loader/hot_swap_pin.spl
+# @req REQ-SSPEC-UNIT
+#
+# Shared Hotspot / JIT Execution Service — EntryCell lifecycle & lease-pin spec
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (§5.1, §6, §8.4, §9)
+# Covers TODO #662 + #743:
+#   1. Explicit version state machine (Unpublished / Published / Invalidated / Retired)
+#      and monotonic version_id / generation counters
+#   2. Typed call descriptor / ABI signature compatibility check on publish and dispatch
+#      (fail-closed on arity, param kind, result kind, env kind, trap behavior, or wire mismatch)
+#   3. Real mapped-cell native execution, hot-swap, invalidate, lease-pinned retention
+#      integrated with hot_swap_pin (HotSwapLeaseRing + SMF HotSwapSlot), and zero-pin retirement
+#   4. Bounded version history, ring slots, retired-target table, and mmap reclaim
+#      across 128+ hot-swap cycles with zero premature free and zero leaked mappings.
+
+use std.spec.*
+use std.spec.step
+use std.platform.{get_host_arch}
+use std.common.exec_contract.abi.{
+    AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior
+}
+use std.common.exec_contract.hotspot_service.{
+    CodeVersionState, code_version_state_code
+}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.smf_mmap_native.{
+    native_alloc_rw_memory, native_write_exec_memory, native_make_executable,
+    native_flush_icache, native_free_exec_memory, native_exec_memory_count
+}
+use compiler.loader.hot_swap_pin.{
+    HotSwapSlot, hot_swap_slot_load, hot_swap_try, hot_swap_image_live,
+    hot_swap_lease_ring_new, hot_swap_lease_publish, hot_swap_lease_acquire,
+    hot_swap_lease_release, hot_swap_lease_try_reclaim_generation, hot_swap_lease_ring_close
+}
+use compiler.loader.joinpoint_slots.{
+    EntryCellVersionState, EntryCellCallDescriptor, EntryCellTable,
+    entry_cell_state_code, entry_cell_state_name, entry_cell_state_to_exec_contract,
+    entry_cell_transition_allowed, entry_cell_validate_transition,
+    entry_cell_descriptor_from_abi, entry_cell_descriptor_from_wire,
+    entry_cell_descriptor_validate, entry_cell_descriptor_check_compatible
+}
+
+fn _ec_host_is_arm64() -> bool:
+    val arch = get_host_arch()
+    arch == "aarch64" or arch == "arm64"
+
+fn _ec_const_fn_bytes(value: i64) -> [u8]:
+    if _ec_host_is_arm64():
+        val word = 0x52800000 | ((value & 0xFFFF) << 5)
+        return [
+            (word & 0xFF) as u8,
+            ((word >> 8) & 0xFF) as u8,
+            ((word >> 16) & 0xFF) as u8,
+            ((word >> 24) & 0xFF) as u8,
+            0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8
+        ]
+    [
+        0xB8u8,
+        (value & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 24) & 0xFF) as u8,
+        0xC3u8
+    ]
+
+fn _ec_emit_const_fn(value: i64) -> i64:
+    val bytes = _ec_const_fn_bytes(value)
+    val addr = native_alloc_rw_memory(4096)
+    if addr == 0:
+        return 0
+    _ = native_write_exec_memory(addr, bytes, 0)
+    if not native_make_executable(addr, 4096):
+        _ = native_free_exec_memory(addr, 4096)
+        return 0
+    native_flush_icache(addr, 4096)
+    addr
+
+fn _ec_free_fn(addr: i64) -> bool:
+    if addr == 0:
+        return false
+    native_free_exec_memory(addr, 4096)
+
+fn _ec_desc_0_i64() -> EntryCellCallDescriptor:
+    entry_cell_descriptor_from_abi(AbiDescriptor(
+        params: [],
+        result: AbiValueKind.I64,
+        environment: AbiEnvironmentKind.NoEnvironment,
+        traps: AbiTrapBehavior.NoTrap
+    )).unwrap()
+
+fn _ec_desc_1_i64() -> EntryCellCallDescriptor:
+    entry_cell_descriptor_from_abi(AbiDescriptor(
+        params: [AbiValueKind.I64],
+        result: AbiValueKind.I64,
+        environment: AbiEnvironmentKind.NoEnvironment,
+        traps: AbiTrapBehavior.NoTrap
+    )).unwrap()
+
+fn _ec_smf_identity() -> UnitIdentity:
+    val triple = if _ec_host_is_arm64(): "aarch64-unknown-linux-gnu" else: "x86_64-unknown-linux-gnu"
+    UnitIdentity(
+        iface_digest: "iface-ec-v1",
+        abi_digest: "abi-ec-v1",
+        target_triple: triple,
+        policy: "release",
+        capabilities: ["io"]
+    )
+
+fn _ec_smf_image(id: UnitIdentity, tag_byte: u8) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.unit_identity_bytes = unit_identity_encode(id).bytes()
+    generate_smf_with_options([tag_byte, 0xC3u8], opts)
+
+fn _ec_smf_slot() -> HotSwapSlot:
+    val id = _ec_smf_identity()
+    val row: SmfManifestEntry = smf_manifest_entry_new_with_identity(
+        "ec_unit.spl", "build/ec_unit.smf", 1, "cranelift", 0, true, false, false,
+        id.policy, id.capabilities, id.iface_digest, id.abi_digest, [], [], id.target_triple
+    )
+    hot_swap_slot_load(row, _ec_smf_image(id, 0x90u8)).unwrap()
+
+describe "EntryCell version state machine, ABI descriptors, lease pinning, and bounded hot-swap":
+
+    it "enforces all 16 state-transition edges and bridges cleanly to exec_contract CodeVersionState":
+        step("verify state names, codes, exec_contract bridge, and all 4 allowed vs 12 forbidden transitions")
+        val states = [
+            EntryCellVersionState.Unpublished,
+            EntryCellVersionState.Published,
+            EntryCellVersionState.Invalidated,
+            EntryCellVersionState.Retired
+        ]
+        expect(entry_cell_state_name(EntryCellVersionState.Unpublished)).to_equal("unpublished")
+        expect(entry_cell_state_name(EntryCellVersionState.Published)).to_equal("published")
+        expect(entry_cell_state_name(EntryCellVersionState.Invalidated)).to_equal("invalidated")
+        expect(entry_cell_state_name(EntryCellVersionState.Retired)).to_equal("retired")
+
+        expect(code_version_state_code(entry_cell_state_to_exec_contract(EntryCellVersionState.Unpublished, false))).to_equal(code_version_state_code(CodeVersionState.Unpublished))
+        expect(code_version_state_code(entry_cell_state_to_exec_contract(EntryCellVersionState.Published, false))).to_equal(code_version_state_code(CodeVersionState.Current))
+        expect(code_version_state_code(entry_cell_state_to_exec_contract(EntryCellVersionState.Invalidated, true))).to_equal(code_version_state_code(CodeVersionState.Superseded))
+        expect(code_version_state_code(entry_cell_state_to_exec_contract(EntryCellVersionState.Invalidated, false))).to_equal(code_version_state_code(CodeVersionState.Invalid))
+        expect(code_version_state_code(entry_cell_state_to_exec_contract(EntryCellVersionState.Retired, false))).to_equal(code_version_state_code(CodeVersionState.Retired))
+
+        var allowed_count = 0
+        var forbidden_count = 0
+        for from_s in states:
+            for to_s in states:
+                if entry_cell_transition_allowed(from_s, to_s):
+                    allowed_count = allowed_count + 1
+                    expect(entry_cell_validate_transition(from_s, to_s, 0).is_ok()).to_equal(true)
+                else:
+                    forbidden_count = forbidden_count + 1
+                    val bad = entry_cell_validate_transition(from_s, to_s, 0)
+                    expect(bad.is_err()).to_equal(true)
+                    expect(bad.unwrap_err()).to_contain("ENTRY-CELL-E-STATE-TRANSITION")
+        expect(allowed_count).to_equal(4)
+        expect(forbidden_count).to_equal(12)
+
+        val pinned_retire = entry_cell_validate_transition(
+            EntryCellVersionState.Invalidated, EntryCellVersionState.Retired, 2
+        )
+        expect(pinned_retire.is_err()).to_equal(true)
+        expect(pinned_retire.unwrap_err()).to_contain("ENTRY-CELL-E-PINNED")
+
+    it "validates typed call descriptors and fails closed on ABI or state mismatches during publish and dispatch":
+        step("reject malformed wire/ABI descriptors and verify fail-closed publish & dispatch checks")
+        val bad_unit_param = entry_cell_descriptor_from_abi(AbiDescriptor(
+            params: [AbiValueKind.Unit],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ))
+        expect(bad_unit_param.is_err()).to_equal(true)
+        expect(bad_unit_param.unwrap_err()).to_contain("ENTRY-CELL-E-ABI-MALFORMED")
+
+        expect(entry_cell_descriptor_from_wire([]).is_err()).to_equal(true)
+        expect(entry_cell_descriptor_from_wire([9u8, 2u8]).is_err()).to_equal(true)
+        expect(entry_cell_descriptor_from_wire([99u8]).is_err()).to_equal(true)
+
+        val wire_roundtrip = entry_cell_descriptor_from_wire([2u8, 1u8, 5u8]).unwrap()
+        expect(wire_roundtrip.abi.params.len()).to_equal(2)
+        expect(entry_cell_descriptor_validate(wire_roundtrip).unwrap()).to_equal(true)
+
+        val tampered = EntryCellCallDescriptor(abi: _ec_desc_0_i64().abi, wire_bytes: [1u8])
+        expect(entry_cell_descriptor_validate(tampered).is_err()).to_equal(true)
+
+        val exec_before = native_exec_memory_count()
+        val base_fn = _ec_emit_const_fn(11)
+        val v1_fn = _ec_emit_const_fn(22)
+        val bad_fn = _ec_emit_const_fn(77)
+        expect(base_fn != 0 and v1_fn != 0 and bad_fn != 0).to_equal(true)
+
+        val table = EntryCellTable.alloc(4).unwrap()
+        val cell = table.register_unit(10, "hot_fn", _ec_desc_0_i64(), base_fn).unwrap()
+        expect(table.seal().unwrap()).to_equal(1)
+
+        # Incompatible descriptors: arity, param kind, result kind, environment, trap behavior.
+        val wrong_arity = _ec_desc_1_i64()
+        val wrong_result = entry_cell_descriptor_from_abi(AbiDescriptor(
+            params: [], result: AbiValueKind.Bool,
+            environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.NoTrap
+        )).unwrap()
+        val wrong_env = entry_cell_descriptor_from_abi(AbiDescriptor(
+            params: [], result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.ClosureEnvironment, traps: AbiTrapBehavior.NoTrap
+        )).unwrap()
+        val wrong_trap = entry_cell_descriptor_from_abi(AbiDescriptor(
+            params: [], result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.TrapCode
+        )).unwrap()
+
+        expect(entry_cell_descriptor_check_compatible(_ec_desc_1_i64(), entry_cell_descriptor_from_abi(AbiDescriptor(
+            params: [AbiValueKind.I32], result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.NoTrap
+        )).unwrap()).unwrap_err()).to_contain("ENTRY-CELL-E-ABI-PARAM-MISMATCH")
+
+        for bad_desc in [wrong_arity, wrong_result, wrong_env, wrong_trap]:
+            val cand = table.stage_version(10, bad_fn, bad_desc).unwrap()
+            val pub_res = table.publish(10, cand, cell.current_generation())
+            expect(pub_res.is_err()).to_equal(true)
+            expect(pub_res.unwrap_err()).to_contain("ENTRY-CELL-E-ABI-")
+            expect(cell.current_generation()).to_equal(0)
+            expect(table.read_cell_raw(10).unwrap()).to_equal(base_fn)
+            expect(table.discard_unpublished(cand).unwrap().state).to_equal(EntryCellVersionState.Retired)
+            # Discarded (Retired) version cannot subsequently be published.
+            val repub = table.publish(10, cand, 0)
+            expect(repub.is_err()).to_equal(true)
+            expect(repub.unwrap_err()).to_contain("ENTRY-CELL-E-STATE-TRANSITION")
+
+        # Valid publish succeeds, advances generation 0 -> 1, and rejects stale-generation or duplicate publish.
+        val good_v = table.stage_version(10, v1_fn, _ec_desc_0_i64()).unwrap()
+        expect(good_v.version_id).to_equal(5)
+        expect(table.publish(10, good_v, 0).is_ok()).to_equal(true)
+        expect(cell.current_generation()).to_equal(1)
+        expect(good_v.state).to_equal(EntryCellVersionState.Published)
+
+        val dup_pub = table.publish(10, good_v, 1)
+        expect(dup_pub.is_err()).to_equal(true)
+        expect(dup_pub.unwrap_err()).to_contain("ENTRY-CELL-E-STATE-TRANSITION")
+
+        val stale_cand = table.stage_version(10, bad_fn, _ec_desc_0_i64()).unwrap()
+        val stale_pub = table.publish(10, stale_cand, 0)
+        expect(stale_pub.is_err()).to_equal(true)
+        expect(stale_pub.unwrap_err()).to_contain("ENTRY-CELL-E-STALE-GENERATION")
+
+        # Caller dispatch with mismatched call descriptor is refused with zero native entries added.
+        val entries_before = cell.native_entries
+        val bad_call = table.call_through_0(10, wrong_arity)
+        expect(bad_call.is_err()).to_equal(true)
+        expect(bad_call.unwrap_err()).to_contain("ENTRY-CELL-E-ABI-ARITY-MISMATCH")
+        expect(cell.native_entries).to_equal(entries_before)
+
+        expect(table.call_through_0(10, _ec_desc_0_i64()).unwrap()).to_equal(22)
+        expect(cell.native_entries).to_equal(1)
+
+        expect(table.free().unwrap()).to_equal(true)
+        expect(_ec_free_fn(bad_fn)).to_equal(true)
+        expect(_ec_free_fn(v1_fn)).to_equal(true)
+        expect(_ec_free_fn(base_fn)).to_equal(true)
+        expect(native_exec_memory_count()).to_equal(exec_before)
+
+    it "executes publish -> dispatch -> hot-swap -> invalidate -> pinned retention -> zero-pin retirement with hot_swap_pin":
+        step("wire EntryCell to mapped JoinpointSlotTable + HotSwapLeaseRing + SMF HotSwapSlot and execute live native code")
+        val exec_before = native_exec_memory_count()
+        val base_fn = _ec_emit_const_fn(11)
+        val v1_fn = _ec_emit_const_fn(22)
+        val v2_fn = _ec_emit_const_fn(33)
+        expect(base_fn != 0 and v1_fn != 0 and v2_fn != 0).to_equal(true)
+
+        val smf_slot = _ec_smf_slot()
+        val table = EntryCellTable.alloc(4).unwrap()
+        val cell = table.register_unit(42, "compute_hot", _ec_desc_0_i64(), base_fn, Some(smf_slot)).unwrap()
+        val peer = table.register_unit(43, "dep_peer", _ec_desc_0_i64(), base_fn).unwrap()
+        expect(table.seal().unwrap()).to_equal(2)
+
+        # 1. Baseline fallback before any compiled version is published.
+        expect(table.read_cell_raw(42).unwrap()).to_equal(base_fn)
+        expect(table.call_through_0(42, _ec_desc_0_i64()).unwrap()).to_equal(11)
+        expect(cell.baseline_dispatches).to_equal(1)
+        expect(cell.native_entries).to_equal(0)
+        expect(table.invalidate(42, "nothing-yet").unwrap_err()).to_contain("ENTRY-CELL-E-NOT-PUBLISHED")
+
+        # 2. Publish v1 (returns 22) with dependency tag 900.
+        val v1 = table.stage_version(42, v1_fn, _ec_desc_0_i64(), [900], 1, 500, 0).unwrap()
+        expect(v1.state).to_equal(EntryCellVersionState.Unpublished)
+        expect(table.publish(42, v1, 0).is_ok()).to_equal(true)
+        expect(v1.state).to_equal(EntryCellVersionState.Published)
+        expect(v1.generation).to_equal(1)
+        expect(table.read_cell_raw(42).unwrap()).to_equal(v1_fn)
+        expect(table.call_through_0(42, _ec_desc_0_i64()).unwrap()).to_equal(22)
+        expect(cell.native_entries).to_equal(1)
+
+        # 3. Acquire two concurrent reader leases on v1 (pins both HotSwapLeaseRing gen 1 and SMF HotSwapSlot gen 0).
+        val lease1 = table.acquire_lease(42, _ec_desc_0_i64()).unwrap()
+        val lease2 = table.acquire_lease(42, _ec_desc_0_i64()).unwrap()
+        expect(lease1.is_baseline).to_equal(false)
+        expect(lease1.version_id).to_equal(v1.version_id)
+        expect(cell.active_leases_for_version(v1.version_id)).to_equal(2)
+
+        # Advance SMF slot to gen 1 while lease1/lease2 still pin SMF gen 0.
+        expect(hot_swap_try(smf_slot, 0, _ec_smf_image(_ec_smf_identity(), 0x91u8)).unwrap()).to_equal(1)
+        expect(hot_swap_image_live(smf_slot, 0)).to_equal(true)
+
+        # 4. Hot-swap v2 (returns 33) over pinned v1: v2 becomes Published, v1 becomes Invalidated (retained!).
+        val v2 = table.stage_version(42, v2_fn, _ec_desc_0_i64(), [901], 1, 500, 1).unwrap()
+        expect(table.publish(42, v2, 1).is_ok()).to_equal(true)
+        expect(v2.state).to_equal(EntryCellVersionState.Published)
+        expect(v2.generation).to_equal(2)
+        expect(v1.state).to_equal(EntryCellVersionState.Invalidated)
+        expect(v1.superseded_by_swap).to_equal(true)
+        expect(table.read_cell_raw(42).unwrap()).to_equal(v2_fn)
+
+        # New calls execute v2 (33), while pinned lease1 & lease2 continue executing v1 (22)!
+        expect(table.call_through_0(42, _ec_desc_0_i64()).unwrap()).to_equal(33)
+        expect(table.call_lease_0(lease1).unwrap()).to_equal(22)
+        expect(table.call_lease_0(lease2).unwrap()).to_equal(22)
+
+        # Premature retirement and table free MUST fail closed while v1 is pinned.
+        expect(table.retire_version(42, v1.version_id).unwrap_err()).to_contain("ENTRY-CELL-E-PINNED")
+        expect(table.reclaim_retired(42).unwrap()).to_equal(0)
+        expect(table.free().unwrap_err()).to_contain("ENTRY-CELL-E-PINNED")
+
+        # Release first lease on v1 -> refcount drops 2 -> 1; v1 MUST remain Invalidated and callable via lease2.
+        expect(table.release_lease(lease1).unwrap()).to_equal(1)
+        expect(v1.state).to_equal(EntryCellVersionState.Invalidated)
+        expect(table.call_lease_0(lease2).unwrap()).to_equal(22)
+        expect(table.release_lease(lease1).unwrap_err()).to_contain("ENTRY-CELL-E-LEASE-ALREADY-RELEASED")
+        expect(table.call_lease_0(lease1).unwrap_err()).to_contain("ENTRY-CELL-E-LEASE-ALREADY-RELEASED")
+
+        # Release final lease on v1 -> refcount drops 1 -> 0; v1 automatically retires & reclaims SMF gen 0 + v1_fn!
+        expect(table.release_lease(lease2).unwrap()).to_equal(0)
+        expect(v1.state).to_equal(EntryCellVersionState.Retired)
+        expect(hot_swap_image_live(smf_slot, 0)).to_equal(false)
+        expect(cell.reclaimed_targets.contains(v1_fn)).to_equal(true)
+        expect(_ec_free_fn(v1_fn)).to_equal(true)
+
+        # 5. Pin v2, also publish peer v_peer with dependency 901, then invalidate_dependency(901).
+        val peer_v = table.stage_version(43, v2_fn, _ec_desc_0_i64(), [901]).unwrap()
+        expect(table.publish(43, peer_v, 0).is_ok()).to_equal(true)
+        val lease_v2 = table.acquire_lease(42, _ec_desc_0_i64()).unwrap()
+        expect(lease_v2.version_id).to_equal(v2.version_id)
+
+        expect(table.invalidate_dependency(901, "assumption-901-broken").unwrap()).to_equal(2)
+        expect(v2.state).to_equal(EntryCellVersionState.Invalidated)
+        expect(v2.superseded_by_swap).to_equal(false)
+        expect(peer_v.state).to_equal(EntryCellVersionState.Invalidated)
+        expect(cell.current_generation()).to_equal(3)
+
+        # Mapped cell restored to baseline_fn (11); future calls & leases never enter invalidated v2!
+        expect(table.read_cell_raw(42).unwrap()).to_equal(base_fn)
+        val entries_after_inv = cell.native_entries
+        expect(table.call_through_0(42, _ec_desc_0_i64()).unwrap()).to_equal(11)
+        expect(cell.native_entries).to_equal(entries_after_inv)
+
+        # Unpinned peer_v retires immediately on explicit retire_version; pinned v2 stays alive until lease_v2 releases.
+        expect(table.retire_version(43, peer_v.version_id).unwrap().state).to_equal(EntryCellVersionState.Retired)
+        expect(table.call_lease_0(lease_v2).unwrap()).to_equal(33)
+        expect(table.release_lease(lease_v2).unwrap()).to_equal(0)
+        expect(v2.state).to_equal(EntryCellVersionState.Retired)
+        expect(table.slot_table.protection_transitions).to_equal(0)
+
+        expect(table.free().unwrap()).to_equal(true)
+        expect(_ec_free_fn(v2_fn)).to_equal(true)
+        expect(_ec_free_fn(base_fn)).to_equal(true)
+        expect(native_exec_memory_count()).to_equal(exec_before)
+
+    it "bounds version history, ring slots, and retired targets over 128+ hot-swap cycles and refuses ring overflow when all slots are pinned":
+        step("run 128 hot-swap cycles under mixed pinning and verify strict O(1) capacity bounds and zero leaks")
+        val exec_before = native_exec_memory_count()
+        val base_fn = _ec_emit_const_fn(10)
+        val fn_even = _ec_emit_const_fn(40)
+        val fn_odd = _ec_emit_const_fn(50)
+        val fn_hold = _ec_emit_const_fn(60)
+        expect(base_fn != 0 and fn_even != 0 and fn_odd != 0 and fn_hold != 0).to_equal(true)
+
+        val table = EntryCellTable.alloc(4, 8, 8).unwrap()
+        val hot_cell = table.register_unit(1, "swap_target", _ec_desc_0_i64(), base_fn).unwrap()
+        val pinned_sibling = table.register_unit(2, "long_pinned_sibling", _ec_desc_0_i64(), base_fn).unwrap()
+        expect(table.seal().unwrap()).to_equal(2)
+
+        # Keep sibling cell AND one early version on hot_cell pinned across 128 hot-swap cycles!
+        val sib_v1 = table.stage_version(2, fn_hold, _ec_desc_0_i64()).unwrap()
+        expect(table.publish(2, sib_v1, 0).is_ok()).to_equal(true)
+        val sib_lease = table.acquire_lease(2, _ec_desc_0_i64()).unwrap()
+
+        val anchor_v = table.stage_version(1, fn_hold, _ec_desc_0_i64()).unwrap()
+        expect(table.publish(1, anchor_v, 0).is_ok()).to_equal(true)
+        val anchor_lease = table.acquire_lease(1, _ec_desc_0_i64()).unwrap()
+
+        var cycle = 0
+        while cycle < 128:
+            val target = if (cycle % 2) == 0: fn_even else: fn_odd
+            val expected_ret = if (cycle % 2) == 0: 40 else: 50
+            val cand = table.stage_version(1, target, _ec_desc_0_i64()).unwrap()
+            val obs = hot_cell.current_generation()
+            expect(table.publish(1, cand, obs).is_ok()).to_equal(true)
+            val transient_lease = table.acquire_lease(1, _ec_desc_0_i64()).unwrap()
+            expect(table.call_lease_0(transient_lease).unwrap()).to_equal(expected_ret)
+            expect(table.release_lease(transient_lease).unwrap()).to_equal(0)
+
+            # Bounded invariants on EVERY single iteration:
+            expect(hot_cell.versions.len() <= 8).to_equal(true)
+            expect(hot_cell.reclaimed_targets.len() <= 8).to_equal(true)
+            expect(hot_cell.lease_ring.live_slot_count() <= 2).to_equal(true)
+            expect(table.slot_table.retired_count() <= 4).to_equal(true)
+            cycle = cycle + 1
+
+        # Anchor lease on v1 (returning 60) and sibling lease are still intact after 128 swaps!
+        expect(anchor_v.state).to_equal(EntryCellVersionState.Invalidated)
+        expect(table.call_lease_0(anchor_lease).unwrap()).to_equal(60)
+        expect(table.call_lease_0(sib_lease).unwrap()).to_equal(60)
+        expect(hot_cell.current_generation()).to_equal(129)
+        expect(hot_cell.retired_count).to_equal(127)
+
+        # Now pin 7 more distinct versions on hot_cell so all 8 ring slots are occupied (anchor + 6 draining + 1 Published).
+        var held_leases = [anchor_lease]
+        var k = 0
+        while k < 6:
+            val v_k = table.stage_version(1, if (k % 2) == 0: fn_even else: fn_odd, _ec_desc_0_i64()).unwrap()
+            expect(table.publish(1, v_k, hot_cell.current_generation()).is_ok()).to_equal(true)
+            held_leases.push(table.acquire_lease(1, _ec_desc_0_i64()).unwrap())
+            k = k + 1
+        val v_8th = table.stage_version(1, fn_even, _ec_desc_0_i64()).unwrap()
+        expect(table.publish(1, v_8th, hot_cell.current_generation()).is_ok()).to_equal(true)
+        expect(hot_cell.lease_ring.live_slot_count()).to_equal(8)
+
+        # 9th publish while 7 draining + 1 published occupy all 8 ring slots MUST fail closed with SMF-E-HOTSWAP-FULL.
+        val v_overflow = table.stage_version(1, fn_odd, _ec_desc_0_i64()).unwrap()
+        val overflow_res = table.publish(1, v_overflow, hot_cell.current_generation())
+        expect(overflow_res.is_err()).to_equal(true)
+        expect(overflow_res.unwrap_err()).to_contain("SMF-E-HOTSWAP-FULL")
+
+        # Release all held leases -> all 7 draining versions auto-retire, freeing 7 ring slots so v_overflow now publishes!
+        for hl in held_leases:
+            expect(table.release_lease(hl).unwrap()).to_equal(0)
+        expect(hot_cell.lease_ring.live_slot_count()).to_equal(1)
+        expect(table.publish(1, v_overflow, hot_cell.current_generation()).is_ok()).to_equal(true)
+
+        expect(table.release_lease(sib_lease).unwrap()).to_equal(0)
+        val _ = table.reclaim_all_retired().unwrap()
+        expect(table.slot_table.retired_count()).to_equal(0)
+        expect(table.slot_table.protection_transitions).to_equal(0)
+
+        expect(table.free().unwrap()).to_equal(true)
+        expect(_ec_free_fn(fn_hold)).to_equal(true)
+        expect(_ec_free_fn(fn_odd)).to_equal(true)
+        expect(_ec_free_fn(fn_even)).to_equal(true)
+        expect(_ec_free_fn(base_fn)).to_equal(true)
+        expect(native_exec_memory_count()).to_equal(exec_before)
+
+    it "exercises direct HotSwapLeaseRing lockless pin, active-reclaim refusal, and close invariants":
+        step("verify direct HotSwapLeaseRing CAS refusal on active slot and clean close drainage")
+        val ring = hot_swap_lease_ring_new(4).unwrap()
+        expect(hot_swap_lease_acquire(ring).unwrap().?).to_equal(false)
+        expect(hot_swap_lease_publish(ring, 0, 1, 0x5001000).unwrap()).to_equal(1)
+        expect(hot_swap_lease_try_reclaim_generation(ring, 1).unwrap_err()).to_contain("SMF-E-HOTSWAP-ACTIVE")
+
+        val l1 = hot_swap_lease_acquire(ring).unwrap().unwrap()
+        expect(l1.generation()).to_equal(1)
+        expect(hot_swap_lease_publish(ring, 1, 2, 0x5002000).unwrap()).to_equal(2)
+        expect(hot_swap_lease_try_reclaim_generation(ring, 1).unwrap()).to_equal(false)
+        expect(hot_swap_lease_release(l1).unwrap()).to_equal(0)
+        expect(hot_swap_lease_try_reclaim_generation(ring, 1).unwrap()).to_equal(true)
+        expect(hot_swap_lease_ring_close(ring).unwrap()).to_equal(1)
+        expect(hot_swap_lease_ring_close(ring).is_err()).to_equal(true)

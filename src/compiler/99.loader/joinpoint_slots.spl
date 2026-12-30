@@ -63,6 +63,22 @@ use .smf_mmap_native.{
 }
 use std.common.target.{target_arch_from_host_name}
 use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+use std.common.exec_contract.abi.{
+    AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior,
+    abi_descriptor_check, abi_value_kind_code, abi_value_kind_from_code,
+    abi_environment_kind_code, abi_trap_behavior_code
+}
+use std.common.exec_contract.hotspot_service.{CodeVersionState}
+use compiler.loader.hot_swap_pin.{
+    HOT_SWAP_CAPACITY,
+    HotSwapSlot, HotSwapRead,
+    HotSwapGenerationLease, HotSwapLeaseRing,
+    hot_swap_read_begin, hot_swap_read_end, hot_swap_reclaim,
+    hot_swap_lease_ring_new, hot_swap_lease_publish,
+    hot_swap_lease_invalidate, hot_swap_lease_acquire,
+    hot_swap_lease_release, hot_swap_lease_try_reclaim_generation,
+    hot_swap_lease_ring_close
+}
 
 # Raw-cell atomics. Same externs `nogc_sync_mut/trace/observer_native_channel_v1.spl`
 # already uses on mmap'd arenas; this module introduces no new way to touch
@@ -332,6 +348,24 @@ impl JoinpointSlotTable:
         self.retired = []
         Ok(drained)
 
+    """Prune retired records for one `(slot_id, target)` pair once an external
+    per-generation lease owner (`HotSwapLeaseRing`) has confirmed zero active
+    pins on that target. Refused while table-wide `reader_pins > 0`."""
+    me prune_retired_for_slot_target(slot_id: i64, target: i64) -> Result<i64, text>:
+        if self.base == 0:
+            return Err("Join-point slot table has been freed")
+        if self.reader_pins > 0:
+            return Err("Cannot prune retired join-point target: {self.reader_pins} reader(s) still pinned")
+        var kept: [RetiredTarget] = []
+        var removed: i64 = 0
+        for item in self.retired:
+            if item.slot_id == slot_id and item.target == target:
+                removed = removed + 1
+            else:
+                kept.push(item)
+        self.retired = kept
+        Ok(removed)
+
     """Perform the join point's indirect call: atomically load the cell, call
     what it names. This is the ONLY dispatch path, so an unadvised join point
     and an advised one execute the identical instruction sequence and differ
@@ -364,3 +398,741 @@ impl JoinpointSlotTable:
         self.sealed = false
         self.retired = []
         true
+
+# ============================================================================
+# Shared Hotspot / JIT Execution Service — EntryCell (design §6.1, §6.2, §8.4)
+# ============================================================================
+#
+# One `EntryCell` per registered `UnitId`, backed by one mapped RW pointer cell
+# in `JoinpointSlotTable` (zero RX transitions, atomic `rt_par_atomic_xchg_i64`
+# publication and `rt_par_atomic_load_i64` dispatch) and one fixed-capacity
+# lockless `HotSwapLeaseRing` in `hot_swap_pin.spl` for per-generation reader
+# lease refcounting and zero-pin retirement.
+
+val ENTRY_CELL_DEFAULT_HISTORY_CAP: i64 = 8
+val ENTRY_CELL_MAX_HISTORY_CAP: i64 = 64
+
+"""Explicit `EntryCell` code-version lifecycle states (TODO #662 / design §6.1):
+  Unpublished -> Published -> Invalidated -> Retired
+  Unpublished -> Retired (discarded or lost CAS before publication)
+Every other transition is refused fail-closed, and `Invalidated -> Retired`
+additionally requires zero active pinned leases."""
+enum EntryCellVersionState:
+    Unpublished
+    Published
+    Invalidated
+    Retired
+
+fn entry_cell_state_code(state: EntryCellVersionState) -> i64:
+    match state:
+        case EntryCellVersionState.Unpublished: 0
+        case EntryCellVersionState.Published: 1
+        case EntryCellVersionState.Invalidated: 2
+        case EntryCellVersionState.Retired: 3
+
+fn entry_cell_state_name(state: EntryCellVersionState) -> text:
+    match state:
+        case EntryCellVersionState.Unpublished: "unpublished"
+        case EntryCellVersionState.Published: "published"
+        case EntryCellVersionState.Invalidated: "invalidated"
+        case EntryCellVersionState.Retired: "retired"
+
+"""Map `EntryCellVersionState` onto `std.common.exec_contract.hotspot_service.CodeVersionState`."""
+fn entry_cell_state_to_exec_contract(
+    state: EntryCellVersionState,
+    superseded_by_swap: bool = false
+) -> CodeVersionState:
+    match state:
+        case EntryCellVersionState.Unpublished: CodeVersionState.Unpublished
+        case EntryCellVersionState.Published: CodeVersionState.Current
+        case EntryCellVersionState.Invalidated:
+            if superseded_by_swap: CodeVersionState.Superseded else: CodeVersionState.Invalid
+        case EntryCellVersionState.Retired: CodeVersionState.Retired
+
+fn entry_cell_transition_allowed(
+    from_state: EntryCellVersionState,
+    to_state: EntryCellVersionState
+) -> bool:
+    val f = entry_cell_state_code(from_state)
+    val t = entry_cell_state_code(to_state)
+    if f == 0:
+        return t == 1 or t == 3
+    if f == 1:
+        return t == 2
+    if f == 2:
+        return t == 3
+    false
+
+fn entry_cell_validate_transition(
+    from_state: EntryCellVersionState,
+    to_state: EntryCellVersionState,
+    active_leases: i64 = 0
+) -> Result<EntryCellVersionState, text>:
+    if not entry_cell_transition_allowed(from_state, to_state):
+        val fnm = entry_cell_state_name(from_state)
+        val tnm = entry_cell_state_name(to_state)
+        return Err("ENTRY-CELL-E-STATE-TRANSITION: forbidden transition {fnm} -> {tnm}")
+    if entry_cell_state_code(to_state) == 3 and active_leases != 0:
+        return Err("ENTRY-CELL-E-PINNED: cannot retire version with {active_leases} active lease(s)")
+    Ok(to_state)
+
+"""Typed call descriptor & ABI signature contract for an `EntryCell` (§5.1, §8.4).
+`wire_bytes` carries parameter `AbiValueKind` codes `1..8` followed by result
+`AbiValueKind` code `1..9`, matching `rt_jit_call_desc`."""
+struct EntryCellCallDescriptor:
+    abi: AbiDescriptor
+    wire_bytes: [u8]
+
+fn entry_cell_descriptor_from_abi(abi: AbiDescriptor) -> Result<EntryCellCallDescriptor, text>:
+    val reason = abi_descriptor_check(abi)
+    if reason != "":
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: {reason}")
+    var wire: [u8] = []
+    for p in abi.params:
+        val code = abi_value_kind_code(p)
+        if code < 1 or code > 8:
+            return Err("ENTRY-CELL-E-ABI-MALFORMED: invalid parameter kind code {code}")
+        wire.push(code as u8)
+    val res_code = abi_value_kind_code(abi.result)
+    if res_code < 1 or res_code > 9:
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: invalid result kind code {res_code}")
+    wire.push(res_code as u8)
+    Ok(EntryCellCallDescriptor(abi: abi, wire_bytes: wire))
+
+fn entry_cell_descriptor_from_wire(
+    wire_bytes: [u8],
+    environment: AbiEnvironmentKind = AbiEnvironmentKind.NoEnvironment,
+    traps: AbiTrapBehavior = AbiTrapBehavior.NoTrap
+) -> Result<EntryCellCallDescriptor, text>:
+    if wire_bytes.len() == 0:
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: empty call descriptor wire bytes")
+    var params: [AbiValueKind] = []
+    val param_count = wire_bytes.len() - 1
+    var idx = 0
+    while idx < param_count:
+        val code = wire_bytes[idx] as i64
+        match abi_value_kind_from_code(code):
+            case Some(kind):
+                if abi_value_kind_code(kind) == 9:
+                    return Err("ENTRY-CELL-E-ABI-MALFORMED: abi-unit-param")
+                params.push(kind)
+            case None:
+                return Err("ENTRY-CELL-E-ABI-MALFORMED: unknown parameter kind code {code}")
+        idx = idx + 1
+    val res_code = wire_bytes[param_count] as i64
+    val res_kind = match abi_value_kind_from_code(res_code):
+        case Some(k): k
+        case None:
+            return Err("ENTRY-CELL-E-ABI-MALFORMED: unknown result kind code {res_code}")
+    val abi = AbiDescriptor(
+        params: params,
+        result: res_kind,
+        environment: environment,
+        traps: traps
+    )
+    entry_cell_descriptor_from_abi(abi)
+
+fn entry_cell_descriptor_validate(desc: EntryCellCallDescriptor) -> Result<bool, text>:
+    val reason = abi_descriptor_check(desc.abi)
+    if reason != "":
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: {reason}")
+    if desc.wire_bytes.len() != desc.abi.params.len() + 1:
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: wire length {desc.wire_bytes.len()} does not match arity {desc.abi.params.len()}")
+    var i = 0
+    while i < desc.abi.params.len():
+        val expected_code = abi_value_kind_code(desc.abi.params[i])
+        val wire_code = desc.wire_bytes[i] as i64
+        if expected_code < 1 or expected_code > 8 or wire_code != expected_code:
+            return Err("ENTRY-CELL-E-ABI-MALFORMED: parameter {i} wire byte {wire_code} disagrees with ABI kind {expected_code}")
+        i = i + 1
+    val expected_res = abi_value_kind_code(desc.abi.result)
+    val wire_res = desc.wire_bytes[desc.abi.params.len()] as i64
+    if expected_res < 1 or expected_res > 9 or wire_res != expected_res:
+        return Err("ENTRY-CELL-E-ABI-MALFORMED: result wire byte {wire_res} disagrees with ABI kind {expected_res}")
+    Ok(true)
+
+fn entry_cell_descriptor_check_compatible(
+    expected: EntryCellCallDescriptor,
+    candidate: EntryCellCallDescriptor
+) -> Result<bool, text>:
+    val _ = entry_cell_descriptor_validate(expected)?
+    val _ = entry_cell_descriptor_validate(candidate)?
+    if expected.abi.params.len() != candidate.abi.params.len():
+        return Err("ENTRY-CELL-E-ABI-ARITY-MISMATCH: expected {expected.abi.params.len()} parameter(s), got {candidate.abi.params.len()}")
+    var i = 0
+    while i < expected.abi.params.len():
+        val exp_p = abi_value_kind_code(expected.abi.params[i])
+        val got_p = abi_value_kind_code(candidate.abi.params[i])
+        if exp_p != got_p:
+            return Err("ENTRY-CELL-E-ABI-PARAM-MISMATCH: parameter {i} expected kind {exp_p}, got {got_p}")
+        i = i + 1
+    val exp_r = abi_value_kind_code(expected.abi.result)
+    val got_r = abi_value_kind_code(candidate.abi.result)
+    if exp_r != got_r:
+        return Err("ENTRY-CELL-E-ABI-RESULT-MISMATCH: expected result kind {exp_r}, got {got_r}")
+    val exp_env = abi_environment_kind_code(expected.abi.environment)
+    val got_env = abi_environment_kind_code(candidate.abi.environment)
+    if exp_env != got_env:
+        return Err("ENTRY-CELL-E-ABI-ENV-MISMATCH: expected environment kind {exp_env}, got {got_env}")
+    val exp_trap = abi_trap_behavior_code(expected.abi.traps)
+    val got_trap = abi_trap_behavior_code(candidate.abi.traps)
+    if exp_trap != got_trap:
+        return Err("ENTRY-CELL-E-ABI-TRAP-MISMATCH: expected trap behavior {exp_trap}, got {got_trap}")
+    Ok(true)
+
+"""One compiled code version tracked by an `EntryCell`."""
+class EntryCellVersion:
+    version_id: i64
+    unit_id: i64
+    generation: i64
+    state: EntryCellVersionState
+    descriptor: EntryCellCallDescriptor
+    code_target: i64
+    jit_handle: i64
+    compiled_module_id: i64
+    function_index: i64
+    dependencies: [i64]
+    native_entries: i64
+    superseded_by_swap: bool
+    reason: text
+
+"""Reader lease pinning either a `Published` native code generation or the
+cell's baseline trampoline fallback."""
+class EntryCellLease:
+    unit_id: i64
+    slot_id: i64
+    version_id: i64
+    generation: i64
+    target_address: i64
+    is_baseline: bool
+    pin_lease: HotSwapGenerationLease?
+    smf_read: HotSwapRead?
+    baseline_released: bool
+
+    fn is_released() -> bool:
+        if self.is_baseline:
+            return self.baseline_released
+        if val pl = self.pin_lease:
+            return pl.is_released()
+        true
+
+"""Stable per-`UnitId` indirect-call cell metadata (§6.2)."""
+class EntryCell:
+    unit_id: i64
+    key: text
+    slot_id: i64
+    descriptor: EntryCellCallDescriptor
+    baseline_target: i64
+    lease_ring: HotSwapLeaseRing
+    smf_slot: HotSwapSlot?
+    next_version_id: i64
+    active_version_id: i64
+    native_entries: i64
+    baseline_dispatches: i64
+    published_count: i64
+    invalidated_count: i64
+    retired_count: i64
+    max_history: i64
+    versions: [EntryCellVersion]
+    reclaimed_targets: [i64]
+
+    fn current_generation() -> i64:
+        self.lease_ring.current_generation()
+
+    fn active_lease_count() -> i64:
+        self.lease_ring.total_active_readers()
+
+    fn active_leases_for_version(version_id: i64) -> i64:
+        for v in self.versions:
+            if v.version_id == version_id:
+                return self.lease_ring.reader_count_for_generation(v.generation)
+        0
+
+    fn active_version() -> EntryCellVersion?:
+        if self.active_version_id <= 0:
+            return None
+        for v in self.versions:
+            if v.version_id == self.active_version_id and entry_cell_state_code(v.state) == 1:
+                return Some(v)
+        None
+
+    fn find_version(version_id: i64) -> EntryCellVersion?:
+        for v in self.versions:
+            if v.version_id == version_id:
+                return Some(v)
+        None
+
+    fn retained_version_count() -> i64:
+        var count = 0
+        for v in self.versions:
+            val sc = entry_cell_state_code(v.state)
+            if sc == 1 or sc == 2:
+                count = count + 1
+        count
+
+"""Owner table pairing `JoinpointSlotTable` mapped RW cells with per-unit
+`EntryCell` version state machines and `HotSwapLeaseRing` pin tracking."""
+class EntryCellTable:
+    slot_table: JoinpointSlotTable
+    ring_capacity: i64
+    max_history: i64
+    cells: [EntryCell]
+    by_unit_id: Dict<i64, i64>
+    closed: bool
+
+    static fn alloc(
+        capacity: i64,
+        ring_capacity: i64 = HOT_SWAP_CAPACITY,
+        max_history: i64 = ENTRY_CELL_DEFAULT_HISTORY_CAP
+    ) -> Result<EntryCellTable, text>:
+        if ring_capacity <= 0 or ring_capacity > 64:
+            return Err("ENTRY-CELL-E-CONFIG: ring_capacity must be in 1..64, got {ring_capacity}")
+        if max_history <= 0 or max_history > ENTRY_CELL_MAX_HISTORY_CAP:
+            return Err("ENTRY-CELL-E-CONFIG: max_history must be in 1..{ENTRY_CELL_MAX_HISTORY_CAP}, got {max_history}")
+        val tbl = JoinpointSlotTable.alloc(capacity)?
+        Ok(EntryCellTable(
+            slot_table: tbl,
+            ring_capacity: ring_capacity,
+            max_history: max_history,
+            cells: [],
+            by_unit_id: {},
+            closed: false
+        ))
+
+    me _require_open() -> Result<bool, text>:
+        if self.closed or self.slot_table.base == 0:
+            return Err("ENTRY-CELL-E-CLOSED: EntryCellTable has been freed")
+        Ok(true)
+
+    me register_unit(
+        unit_id: i64,
+        debug_symbol: text,
+        descriptor: EntryCellCallDescriptor,
+        baseline_target: i64,
+        smf_slot: HotSwapSlot? = None
+    ) -> Result<EntryCell, text>:
+        val _ = self._require_open()?
+        if unit_id < 0:
+            return Err("ENTRY-CELL-E-UNIT-ID: unit_id must be non-negative, got {unit_id}")
+        if self.by_unit_id.has(unit_id):
+            return Err("ENTRY-CELL-E-DUPLICATE-UNIT: unit_id {unit_id} is already registered")
+        val _ = entry_cell_descriptor_validate(descriptor)?
+        if baseline_target == 0:
+            return Err("ENTRY-CELL-E-NULL-TARGET: baseline_target for unit {unit_id} must be non-null")
+        val ring = hot_swap_lease_ring_new(self.ring_capacity)?
+        val sym = if debug_symbol == "": "fn" else: debug_symbol
+        val key = joinpoint_key("entry_cell.unit", sym, unit_id)
+        var tbl = self.slot_table
+        val slot_id = match tbl.reserve(key, baseline_target):
+            case Ok(sid):
+                self.slot_table = tbl
+                sid
+            case Err(e):
+                self.slot_table = tbl
+                val _ = hot_swap_lease_ring_close(ring)
+                return Err(e)
+        val cell = EntryCell(
+            unit_id: unit_id,
+            key: key,
+            slot_id: slot_id,
+            descriptor: descriptor,
+            baseline_target: baseline_target,
+            lease_ring: ring,
+            smf_slot: smf_slot,
+            next_version_id: 1,
+            active_version_id: 0,
+            native_entries: 0,
+            baseline_dispatches: 0,
+            published_count: 0,
+            invalidated_count: 0,
+            retired_count: 0,
+            max_history: self.max_history,
+            versions: [],
+            reclaimed_targets: []
+        )
+        val idx = self.cells.len()
+        self.cells.push(cell)
+        self.by_unit_id[unit_id] = idx
+        Ok(cell)
+
+    me seal() -> Result<i64, text>:
+        val _ = self._require_open()?
+        var tbl = self.slot_table
+        val res = tbl.seal()
+        self.slot_table = tbl
+        res
+
+    fn cell_for(unit_id: i64) -> Result<EntryCell, text>:
+        if self.closed or self.slot_table.base == 0:
+            return Err("ENTRY-CELL-E-CLOSED: EntryCellTable has been freed")
+        if not self.by_unit_id.has(unit_id):
+            return Err("ENTRY-CELL-E-UNKNOWN-UNIT: unit_id {unit_id} is not registered")
+        Ok(self.cells[self.by_unit_id[unit_id]])
+
+    me dispatch_target(unit_id: i64) -> Result<i64, text>:
+        val cell = self.cell_for(unit_id)?
+        var tbl = self.slot_table
+        val res = tbl.dispatch_target(cell.slot_id)
+        self.slot_table = tbl
+        res
+
+    me read_cell_raw(unit_id: i64) -> Result<i64, text>:
+        val cell = self.cell_for(unit_id)?
+        var tbl = self.slot_table
+        val res = tbl.read_cell_raw(cell.slot_id)
+        self.slot_table = tbl
+        res
+
+    me stage_version(
+        unit_id: i64,
+        code_target: i64,
+        descriptor: EntryCellCallDescriptor,
+        dependencies: [i64] = [],
+        jit_handle: i64 = 0,
+        compiled_module_id: i64 = 0,
+        function_index: i64 = 0
+    ) -> Result<EntryCellVersion, text>:
+        val cell = self.cell_for(unit_id)?
+        if code_target == 0:
+            return Err("ENTRY-CELL-E-NULL-TARGET: compiled code_target must be non-null")
+        val _ = entry_cell_descriptor_validate(descriptor)?
+        val vid = cell.next_version_id
+        cell.next_version_id = vid + 1
+        Ok(EntryCellVersion(
+            version_id: vid,
+            unit_id: unit_id,
+            generation: 0,
+            state: EntryCellVersionState.Unpublished,
+            descriptor: descriptor,
+            code_target: code_target,
+            jit_handle: jit_handle,
+            compiled_module_id: compiled_module_id,
+            function_index: function_index,
+            dependencies: dependencies,
+            native_entries: 0,
+            superseded_by_swap: false,
+            reason: "staged"
+        ))
+
+    me discard_unpublished(
+        version: EntryCellVersion,
+        reason: text = "discarded"
+    ) -> Result<EntryCellVersion, text>:
+        val _ = self._require_open()?
+        val next_state = entry_cell_validate_transition(
+            version.state, EntryCellVersionState.Retired, 0
+        )?
+        version.state = next_state
+        version.reason = reason
+        Ok(version)
+
+    me _record_reclaimed_target(cell: EntryCell, target: i64):
+        if target == 0 or target == cell.baseline_target:
+            return
+        for v in cell.versions:
+            val sc = entry_cell_state_code(v.state)
+            if (sc == 1 or sc == 2) and v.code_target == target:
+                return
+        var tbl = self.slot_table
+        if tbl.reader_pins == 0:
+            val _ = tbl.prune_retired_for_slot_target(cell.slot_id, target)
+            self.slot_table = tbl
+        cell.reclaimed_targets.push(target)
+        if cell.reclaimed_targets.len() > cell.max_history:
+            var trimmed: [i64] = []
+            val drop_n = cell.reclaimed_targets.len() - cell.max_history
+            var i = drop_n
+            while i < cell.reclaimed_targets.len():
+                trimmed.push(cell.reclaimed_targets[i])
+                i = i + 1
+            cell.reclaimed_targets = trimmed
+
+    me _trim_cell_history(cell: EntryCell):
+        if cell.versions.len() <= cell.max_history:
+            return
+        var to_drop = cell.versions.len() - cell.max_history
+        var kept: [EntryCellVersion] = []
+        for v in cell.versions:
+            if to_drop > 0 and entry_cell_state_code(v.state) == 3:
+                to_drop = to_drop - 1
+            else:
+                kept.push(v)
+        cell.versions = kept
+
+    me _try_retire_invalidated_version(cell: EntryCell, ver: EntryCellVersion) -> Result<bool, text>:
+        if entry_cell_state_code(ver.state) != 2:
+            return Ok(false)
+        val pins = cell.lease_ring.reader_count_for_generation(ver.generation)
+        if pins > 0:
+            return Ok(false)
+        val reclaimed = hot_swap_lease_try_reclaim_generation(cell.lease_ring, ver.generation)?
+        if not reclaimed and cell.lease_ring.is_generation_live(ver.generation):
+            return Ok(false)
+        val next_state = entry_cell_validate_transition(ver.state, EntryCellVersionState.Retired, 0)?
+        ver.state = next_state
+        ver.reason = "retired"
+        cell.retired_count = cell.retired_count + 1
+        if val hs = cell.smf_slot:
+            val _ = hot_swap_reclaim(hs)
+        self._record_reclaimed_target(cell, ver.code_target)
+        self._trim_cell_history(cell)
+        Ok(true)
+
+    me _sweep_cell_retired(cell: EntryCell) -> Result<i64, text>:
+        var count = 0
+        for v in cell.versions:
+            if entry_cell_state_code(v.state) == 2:
+                if self._try_retire_invalidated_version(cell, v)?:
+                    count = count + 1
+        Ok(count)
+
+    me publish(
+        unit_id: i64,
+        version: EntryCellVersion,
+        observed_generation: i64
+    ) -> Result<EntryCellVersion, text>:
+        val cell = self.cell_for(unit_id)?
+        if version.unit_id != unit_id:
+            return Err("ENTRY-CELL-E-UNIT-MISMATCH: version belongs to unit {version.unit_id}, not {unit_id}")
+        val _ = entry_cell_validate_transition(version.state, EntryCellVersionState.Published, 0)?
+        if version.code_target == 0:
+            return Err("ENTRY-CELL-E-NULL-TARGET: compiled code_target must be non-null")
+        val _ = entry_cell_descriptor_check_compatible(cell.descriptor, version.descriptor)?
+        if cell.current_generation() != observed_generation:
+            return Err("ENTRY-CELL-E-STALE-GENERATION: observed generation {observed_generation} is stale (current={cell.current_generation()})")
+
+        val _ = self._sweep_cell_retired(cell)?
+        val next_gen = hot_swap_lease_publish(
+            cell.lease_ring, observed_generation, version.version_id, version.code_target
+        )?
+
+        var tbl = self.slot_table
+        val patch_res = tbl.patch_cell(cell.slot_id, version.code_target)
+        self.slot_table = tbl
+        match patch_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass
+
+        for prev in cell.versions:
+            if entry_cell_state_code(prev.state) == 1:
+                prev.state = EntryCellVersionState.Invalidated
+                prev.superseded_by_swap = true
+                prev.reason = "superseded"
+                cell.invalidated_count = cell.invalidated_count + 1
+                val _ = self._try_retire_invalidated_version(cell, prev)?
+
+        version.generation = next_gen
+        version.state = EntryCellVersionState.Published
+        version.superseded_by_swap = false
+        version.reason = "published"
+        cell.active_version_id = version.version_id
+        cell.published_count = cell.published_count + 1
+        cell.versions.push(version)
+        self._trim_cell_history(cell)
+        Ok(version)
+
+    me invalidate(unit_id: i64, reason: text = "invalidated") -> Result<EntryCellVersion, text>:
+        val cell = self.cell_for(unit_id)?
+        val cur_opt = cell.active_version()
+        if not cur_opt.?:
+            return Err("ENTRY-CELL-E-NOT-PUBLISHED: unit {unit_id} has no currently published version")
+        val cur_v = cur_opt.unwrap()
+        val pins = cell.lease_ring.reader_count_for_generation(cur_v.generation)
+        val next_state = entry_cell_validate_transition(
+            cur_v.state, EntryCellVersionState.Invalidated, pins
+        )?
+
+        # Restore baseline target in mapped RW cell FIRST so no indirect call
+        # can enter the invalidated version after invalidation commits.
+        var tbl = self.slot_table
+        val patch_res = tbl.patch_cell(cell.slot_id, cell.baseline_target)
+        self.slot_table = tbl
+        match patch_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass
+
+        val _ = hot_swap_lease_invalidate(cell.lease_ring, cell.current_generation())?
+        cur_v.state = next_state
+        cur_v.superseded_by_swap = false
+        cur_v.reason = "invalidated:" + reason
+        cell.active_version_id = 0
+        cell.invalidated_count = cell.invalidated_count + 1
+        if pins == 0:
+            var tbl2 = self.slot_table
+            if tbl2.reader_pins == 0:
+                val _ = tbl2.prune_retired_for_slot_target(cell.slot_id, cell.baseline_target)
+                self.slot_table = tbl2
+        Ok(cur_v)
+
+    me invalidate_dependency(
+        dependency_id: i64,
+        reason: text = "dependency-invalidated"
+    ) -> Result<i64, text>:
+        val _ = self._require_open()?
+        var count = 0
+        for cell in self.cells:
+            if val cur_v = cell.active_version():
+                if cur_v.dependencies.contains(dependency_id):
+                    val _ = self.invalidate(cell.unit_id, reason)?
+                    count = count + 1
+        Ok(count)
+
+    me acquire_lease(
+        unit_id: i64,
+        call_descriptor: EntryCellCallDescriptor
+    ) -> Result<EntryCellLease, text>:
+        val cell = self.cell_for(unit_id)?
+        val _ = entry_cell_descriptor_check_compatible(cell.descriptor, call_descriptor)?
+        val pin_opt = hot_swap_lease_acquire(cell.lease_ring)?
+        if val pl = pin_opt:
+            val ver_opt = cell.find_version(pl.version_id())
+            if val ver = ver_opt:
+                if entry_cell_state_code(ver.state) == 1:
+                    var smf_pin: HotSwapRead? = None
+                    if val hs = cell.smf_slot:
+                        match hot_swap_read_begin(hs):
+                            case Ok(sr):
+                                smf_pin = Some(sr)
+                            case Err(e):
+                                val _ = hot_swap_lease_release(pl)
+                                return Err(e)
+                    cell.native_entries = cell.native_entries + 1
+                    ver.native_entries = ver.native_entries + 1
+                    return Ok(EntryCellLease(
+                        unit_id: unit_id,
+                        slot_id: cell.slot_id,
+                        version_id: ver.version_id,
+                        generation: pl.generation(),
+                        target_address: pl.target(),
+                        is_baseline: false,
+                        pin_lease: Some(pl),
+                        smf_read: smf_pin,
+                        baseline_released: false
+                    ))
+            val _ = hot_swap_lease_release(pl)
+
+        var tbl = self.slot_table
+        val base_tgt = tbl.dispatch_target(cell.slot_id)
+        self.slot_table = tbl
+        val target = base_tgt?
+        cell.baseline_dispatches = cell.baseline_dispatches + 1
+        Ok(EntryCellLease(
+            unit_id: unit_id,
+            slot_id: cell.slot_id,
+            version_id: 0,
+            generation: 0,
+            target_address: target,
+            is_baseline: true,
+            pin_lease: None,
+            smf_read: None,
+            baseline_released: false
+        ))
+
+    me release_lease(lease: EntryCellLease) -> Result<i64, text>:
+        val cell = self.cell_for(lease.unit_id)?
+        if lease.is_baseline:
+            if lease.baseline_released:
+                return Err("ENTRY-CELL-E-LEASE-ALREADY-RELEASED: baseline lease already released")
+            lease.baseline_released = true
+            return Ok(0)
+        if val pl = lease.pin_lease:
+            val remaining = match hot_swap_lease_release(pl):
+                case Ok(rem): rem
+                case Err(e):
+                    return Err("ENTRY-CELL-E-LEASE-ALREADY-RELEASED: {e}")
+            if val sr = lease.smf_read:
+                hot_swap_read_end(sr)
+            if remaining == 0:
+                if val ver = cell.find_version(lease.version_id):
+                    if entry_cell_state_code(ver.state) == 2:
+                        val _ = self._try_retire_invalidated_version(cell, ver)?
+            return Ok(remaining)
+        Err("ENTRY-CELL-E-LEASE-CORRUPT: non-baseline lease carries no pin handle")
+
+    me retire_version(unit_id: i64, version_id: i64) -> Result<EntryCellVersion, text>:
+        val cell = self.cell_for(unit_id)?
+        val ver_opt = cell.find_version(version_id)
+        if not ver_opt.?:
+            return Err("ENTRY-CELL-E-UNKNOWN-VERSION: unit {unit_id} has no version {version_id}")
+        val ver = ver_opt.unwrap()
+        val pins = cell.lease_ring.reader_count_for_generation(ver.generation)
+        val _ = entry_cell_validate_transition(ver.state, EntryCellVersionState.Retired, pins)?
+        val _ = self._try_retire_invalidated_version(cell, ver)?
+        if entry_cell_state_code(ver.state) != 3:
+            return Err("ENTRY-CELL-E-PINNED: version {version_id} still has active lease(s)")
+        Ok(ver)
+
+    me reclaim_retired(unit_id: i64) -> Result<i64, text>:
+        val cell = self.cell_for(unit_id)?
+        val count = self._sweep_cell_retired(cell)?
+        if self.total_active_leases() == 0:
+            var tbl = self.slot_table
+            if tbl.reader_pins == 0:
+                val _ = tbl.drain_retired()
+                self.slot_table = tbl
+        Ok(count)
+
+    me reclaim_all_retired() -> Result<i64, text>:
+        val _ = self._require_open()?
+        var total = 0
+        for cell in self.cells:
+            total = total + self._sweep_cell_retired(cell)?
+        if self.total_active_leases() == 0:
+            var tbl = self.slot_table
+            if tbl.reader_pins == 0:
+                val _ = tbl.drain_retired()
+                self.slot_table = tbl
+        Ok(total)
+
+    fn total_active_leases() -> i64:
+        var total = 0
+        for cell in self.cells:
+            total = total + cell.active_lease_count()
+        total
+
+    me call_lease_0(lease: EntryCellLease) -> Result<i64, text>:
+        val _ = self._require_open()?
+        if lease.is_released():
+            return Err("ENTRY-CELL-E-LEASE-ALREADY-RELEASED: cannot invoke released lease")
+        if lease.target_address == 0:
+            return Err("ENTRY-CELL-E-NULL-TARGET: lease holds a null target address")
+        var called: Result<i64, text> = Err("entry-cell lease call was not attempted")
+        unsafe(capabilities: [raw_ptr]):
+            called = native_call_function_0(lease.target_address)
+        called
+
+    me call_through_0(
+        unit_id: i64,
+        call_descriptor: EntryCellCallDescriptor
+    ) -> Result<i64, text>:
+        val lease = self.acquire_lease(unit_id, call_descriptor)?
+        val call_res = self.call_lease_0(lease)
+        val rel_res = self.release_lease(lease)
+        match rel_res:
+            case Err(re):
+                return Err(re)
+            case Ok(_):
+                call_res
+
+    me free() -> Result<bool, text>:
+        if self.closed or self.slot_table.base == 0:
+            return Ok(false)
+        val active = self.total_active_leases()
+        if active > 0:
+            return Err("ENTRY-CELL-E-PINNED: cannot free EntryCellTable while {active} lease(s) remain pinned")
+        for cell in self.cells:
+            val _ = self._sweep_cell_retired(cell)?
+            val _ = hot_swap_lease_ring_close(cell.lease_ring)
+        var tbl = self.slot_table
+        val ok = tbl.free()
+        self.slot_table = tbl
+        if not ok:
+            return Err("ENTRY-CELL-E-FREE: failed to release underlying JoinpointSlotTable mapping")
+        self.cells = []
+        self.by_unit_id = {}
+        self.closed = true
+        Ok(true)

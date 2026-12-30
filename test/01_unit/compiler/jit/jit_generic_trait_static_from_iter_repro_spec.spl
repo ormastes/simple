@@ -1,0 +1,121 @@
+"""Regression guard for jit_generic_trait_static_array_from_iter_unresolved_2026-12-31.
+
+Verifies that a generic trait default method calling `C.from_iter(self)` does
+not emit an unresolved `array_dot_from_iter` external symbol under strict JIT,
+both when unused and when specialized through `.collect<C>()` / target-typed
+`.collect()`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val UNUSED_PROGRAM = """trait IterLike:
+    type Item
+    me next() -> Option<Self.Item>
+    fn collect<C: FromIterLike<Self.Item>>(self) -> C:
+        return C.from_iter(self)
+
+trait FromIterLike<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self
+
+struct One:
+    n: i64
+
+impl IterLike for One:
+    type Item = i64
+    me next() -> Option<Self.Item>:
+        return None
+
+fn main():
+    print "ok"
+"""
+
+val CALLED_PROGRAM = """trait IterLike:
+    type Item
+    me next() -> Option<Self.Item>
+    fn collect<C: FromIterLike<Self.Item>>(self) -> C:
+        return C.from_iter(self)
+
+trait FromIterLike<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self
+
+struct BoxArr<T>:
+    items: [T]
+
+impl FromIterLike<T> for BoxArr<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self:
+        var out: [T] = []
+        var steps = 0
+        while steps < 16:
+            steps = steps + 1
+            match iter.next():
+                case Some(item):
+                    out.push(item)
+                case None:
+                    break
+        return BoxArr(items: out)
+
+struct StepIter:
+    cur: i64
+    limit: i64
+
+impl IterLike for StepIter:
+    type Item = i64
+    me next() -> Option<Self.Item>:
+        if self.cur < self.limit:
+            val v = self.cur
+            self.cur = self.cur + 1
+            return Some(v)
+        return None
+
+fn main():
+    val b1 = StepIter(cur: 1, limit: 5).collect<BoxArr<i64>>()
+    val b2: BoxArr<i64> = StepIter(cur: 5, limit: 8).collect()
+    print "b1={b1.items.len()},{b1.items[0]},{b1.items[3]}"
+    print "b2={b2.items.len()},{b2.items[1]}"
+"""
+
+fn _with_env(name: text, value: text, body: fn() -> (text, text, i64)) -> (text, text, i64):
+    val prev = env_get(name) ?? ""
+    env_set(name, value)
+    val result = body()
+    if prev == "":
+        val _ = env_remove_process(name)
+    else:
+        env_set(name, prev)
+    result
+
+fn _fixture(tag: text, source: text) -> text:
+    val dir = get_temp_dir() + "/jit_from_iter_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val _ = file_write(dir + "/main.spl", source)
+    dir
+
+describe "generic trait default C.from_iter(self) under strict JIT":
+    it "runs strict JIT when collect default is declared but never called":
+        val dir = _fixture("unused", UNUSED_PROGRAM)
+        val path = dir + "/main.spl"
+        val (iout, _ierr, irc) = run_under_engine(path, "interpret")
+        val (jout, jerr, jrc) = _with_env("SIMPLE_JIT_STRICT_ALL", "1", \: run_under_engine(path, "jit"))
+        val _ = dir_remove_all(dir)
+        expect(irc).to_equal(0)
+        expect(iout.trim()).to_equal("ok")
+        expect(jrc).to_equal(0)
+        expect(jout.trim()).to_equal("ok")
+        expect(jerr.contains("array_dot_from_iter")).to_equal(false)
+        expect(jerr.contains("[engine-demotion]")).to_equal(false)
+
+    it "specializes explicit and inferred collect calls identically under strict JIT":
+        val dir = _fixture("called", CALLED_PROGRAM)
+        val path = dir + "/main.spl"
+        val (iout, _ierr, irc) = run_under_engine(path, "interpret")
+        val (jout, jerr, jrc) = _with_env("SIMPLE_JIT_STRICT_ALL", "1", \: run_under_engine(path, "jit"))
+        val _ = dir_remove_all(dir)
+        expect(irc).to_equal(0)
+        expect(iout.trim()).to_equal("b1=4,1,4\nb2=3,6")
+        expect(jrc).to_equal(0)
+        expect(jout.trim()).to_equal("b1=4,1,4\nb2=3,6")
+        expect(jerr.contains("array_dot_from_iter")).to_equal(false)
+        expect(jerr.contains("[engine-demotion]")).to_equal(false)

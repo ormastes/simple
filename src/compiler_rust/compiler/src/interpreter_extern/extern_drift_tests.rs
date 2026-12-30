@@ -228,6 +228,14 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
 const PINNED_C_ONLY_SYMBOLS: &[(&str, &str)] = &[
     ("rt_list_dir_recursive", "runtime_core_io_exports.c only; caller 80.driver/project.spl"),
     ("rt_fs_read_text", "runtime_native.c only; caller sffi/fs.spl fs_read_text"),
+    (
+        "rt_sosix_directory_pair_check_v1",
+        "runtime_native.c C-only owner; caller lib/nogc_sync_mut/io/directory_roots_v1.spl",
+    ),
+    (
+        "rt_shared_parse_cell_read_v1",
+        "runtime_secure_staging.c C-only owner; caller lib/nogc_sync_mut/io/shared_parse_cell.spl",
+    ),
 ];
 
 /// Sentinels that must appear in the scanned universe, so a wrong repo-root

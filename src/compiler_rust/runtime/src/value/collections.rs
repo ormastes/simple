@@ -4540,7 +4540,13 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
         }
         HeapObjectType::Enum => {
             let ptr = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)?;
-            unsafe { Some(vec![(*ptr).payload]) }
+            unsafe {
+                if ((*ptr).header.reserved & super::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                    Some(Vec::new())
+                } else {
+                    Some(vec![(*ptr).payload])
+                }
+            }
         }
         HeapObjectType::Unit => {
             let ptr = get_typed_ptr::<super::heap::HeapUnit>(value, HeapObjectType::Unit)?;

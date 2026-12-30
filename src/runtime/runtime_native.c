@@ -7979,6 +7979,39 @@ static int rt_core_enum_eq(
         left->discriminant != right->discriminant) {
         return 0;
     }
+    int raw_l = (__atomic_load_n(&left->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+    int raw_r = (__atomic_load_n(&right->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+    if (raw_l || raw_r) {
+        RtCoreFloat* lf = raw_l ? NULL : rt_core_as_heap_float(left->payload);
+        RtCoreFloat* rf = raw_r ? NULL : rt_core_as_heap_float(right->payload);
+        int l_is_float = raw_l || lf != NULL || rt_core_is_float(left->payload);
+        int r_is_float = raw_r || rf != NULL || rt_core_is_float(right->payload);
+        if (!l_is_float || !r_is_float) return 0;
+        double l, r;
+        if (raw_l) {
+            memcpy(&l, &left->payload, sizeof(l));
+        } else if (lf) {
+            l = lf->value;
+        } else {
+            l = rt_core_as_float(left->payload);
+        }
+        if (raw_r) {
+            memcpy(&r, &right->payload, sizeof(r));
+        } else if (rf) {
+            r = rf->value;
+        } else {
+            r = rt_core_as_float(right->payload);
+        }
+        if (float_bits_eq) {
+            if (l == 0.0) l = 0.0;
+            if (r == 0.0) r = 0.0;
+            uint64_t lb = 0, rb = 0;
+            memcpy(&lb, &l, sizeof(lb));
+            memcpy(&rb, &r, sizeof(rb));
+            return lb == rb;
+        }
+        return l == r;
+    }
     /* Canonical Option (enum_id 1), positional Some = 0: a generic/untyped
      * producer stores a tagged float payload while an explicit typed `Some(x)`
      * stores raw IEEE-754 bits. Compare both as floats (IEEE `==` for normal
@@ -9804,18 +9837,28 @@ int64_t rt_option_float_pack(int64_t cached, int64_t tag, double value) {
     }
 }
 
+static inline int64_t core_enum_payload_tagged(const RtCoreEnum* e) {
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        double f;
+        memcpy(&f, &e->payload, sizeof(f));
+        return rt_value_float(f);
+    }
+    return e->payload;
+}
+
 int64_t rt_unwrap_or_value(int64_t value, int64_t default_val) {
+    if (value == rt_core_nil()) return default_val;
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e) return value; /* bare/flat-nullable payload convention */
 
     if (e->enum_id == RT_OPTION_ENUM_ID) {
-        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return e->payload;
+        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return core_enum_payload_tagged(e);
         if (e->discriminant == 1 || e->discriminant == RT_DISC_NONE) return default_val;
         return value;
     }
 
     if (rt_is_result_enum_id(e->enum_id)) {
-        if (rt_result_disc_is_ok(e->discriminant)) return e->payload;
+        if (rt_result_disc_is_ok(e->discriminant)) return core_enum_payload_tagged(e);
         if (rt_result_disc_is_err(e->discriminant)) return default_val;
     }
 
@@ -9935,13 +9978,16 @@ int8_t rt_is_present(int64_t value) {
     int64_t payload = 0;
     RtCoreEnum* result = rt_core_as_enum(value);
     if (result) {
+        int is_raw_f64 = (__atomic_load_n(&result->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
         if (result->enum_id == RT_OPTION_ENUM_ID) {
+            if (is_raw_f64) return 1;
             is_explicit_some = 1;
             payload = result->payload;
             has_payload = 1;
         } else if (rt_is_result_enum_id(result->enum_id)) {
             if (rt_result_disc_is_err(result->discriminant)) return 0;
             if (rt_result_disc_is_ok(result->discriminant)) {
+                if (is_raw_f64) return 1;
                 payload = result->payload;
                 has_payload = 1;
             }
@@ -13908,7 +13954,11 @@ static int64_t core_rc_child_count(const RtCoreRcNode* n) {
             RtCoreDict* d = (RtCoreDict*)n->ptr;
             return d->entries ? d->cap * 2 : 0;
         }
-        case RT_VALUE_HEAP_ENUM: return 1;
+        case RT_VALUE_HEAP_ENUM:
+            if (__atomic_load_n(&((RtCoreEnum*)n->ptr)->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+                return 0;
+            }
+            return 1;
         case RT_VALUE_HEAP_CLOSURE: return ((RtCoreClosure*)n->ptr)->capture_count;
         case RT_CORE_RC_RAW: return (int64_t)(rt_ptrmap_size(n->bytes) / sizeof(int64_t));
         default: return 0;
@@ -17413,6 +17463,24 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return value;
 }
 
+/* rt_enum_new for a single-field enum variant carrying raw IEEE-754 f64 bits
+ * in `payload`. Allocates a fresh non-interned, non-unit-singleton box so a
+ * 0.0 payload (raw bits 0) never shares a unit singleton with integer 0, and
+ * stamps RT_ENUM_FLAG_RAW_F64_PAYLOAD before publishing. */
+int64_t rt_enum_new_raw_f64(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
+    value->kind = RT_VALUE_HEAP_ENUM;
+    value->enum_id = (uint32_t)enum_id;
+    value->discriminant = (uint32_t)discriminant;
+    value->reserved2 = RT_ENUM_FLAG_RAW_F64_PAYLOAD;
+    value->payload = payload;
+    if (!rt_core_register_enum(value)) {
+        free(value);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
+}
+
 /* Lifecycle lock held; `ptr` is a registered enum box and `value` its tagged
  * handle. 1 when no other holder can be handed this box, so rt_rc_share may
  * make it an rc root: not a unit-payload singleton, not the interned box for
@@ -17456,9 +17524,10 @@ int64_t rt_enum_release_fresh(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e) return 0;
     if (core_rc_is_rooted(e)) return 0;
-    if (enum_payload_is_unit(e->payload)) return 0;
+    int is_raw_f64 = (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+    if (!is_raw_f64 && enum_payload_is_unit(e->payload)) return 0;
     if (e->transient_scope_id != 0) return 0;
-    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    if (!is_raw_f64 && enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
     if (!rt_core_unregister_immortal_ptr(e)) return 0;
     free(e);
     return 1;
@@ -17478,8 +17547,9 @@ int64_t rt_enum_box_free(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e) return 0;
     if (core_rc_is_rooted(e)) return 0; /* an rc root: its count owns it */
-    if (enum_payload_is_unit(e->payload)) return 0;
-    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    int is_raw_f64 = (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+    if (!is_raw_f64 && enum_payload_is_unit(e->payload)) return 0;
+    if (!is_raw_f64 && enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
     if (!rt_core_unregister_immortal_ptr(e)) return 0;
     free(e);
     return 1;
@@ -17573,6 +17643,17 @@ int8_t rt_try_is_absent(int64_t value, int64_t expected_enum_id, int64_t err_dis
 int64_t rt_enum_payload(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     return e ? e->payload : rt_core_nil();
+}
+
+int64_t rt_enum_payload_tagged(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return rt_core_nil();
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        double f;
+        memcpy(&f, &e->payload, sizeof(f));
+        return rt_value_float(f);
+    }
+    return e->payload;
 }
 
 /* Formation-only check for a plausible object reference. Native class
@@ -17997,10 +18078,15 @@ void spl_closure_pin_stats(int64_t* retains, int64_t* releases, int64_t* live) {
 typedef int64_t (*RtArrayElemFn)(int64_t, int64_t);
 typedef int64_t (*RtArrayFoldFn)(int64_t, int64_t, int64_t);
 
-/* Callback parameter facts encode arity + 1 in bits 11..14. */
+/* Callback parameter facts encode arity + 1 in bits 11..14, fresh result in bit 15. */
 static int spl_core_callback_consumes(int64_t closure, int arity, int parameter) {
     int64_t facts = rt_closure_boundary_facts(closure);
     return ((facts >> 11) & 15) == arity + 1 && (facts & (1 << parameter));
+}
+
+static int spl_core_callback_fresh_result(int64_t closure, int arity) {
+    int64_t facts = rt_closure_boundary_facts(closure);
+    return ((facts >> 11) & 15) == arity + 1 && (facts & (1 << 15));
 }
 
 /* A packed read creates a float box. Only a consumed parameter gives
@@ -18357,17 +18443,42 @@ int64_t rt_option_map(int64_t value, int64_t closure_value) {
     if (rt_is_none(value)) return value;
     RtCoreEnum* e = rt_core_as_enum(value);
     int result_ok = 0;
-    if (e && rt_is_result_enum_id(e->enum_id)) {
-        if (rt_result_disc_is_err(e->discriminant)) return value;
-        result_ok = rt_result_disc_is_ok(e->discriminant);
+    int was_raw_f64 = 0;
+    if (e) {
+        was_raw_f64 = (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+        if (rt_is_result_enum_id(e->enum_id)) {
+            if (rt_result_disc_is_err(e->discriminant)) return value;
+            result_ok = rt_result_disc_is_ok(e->discriminant);
+        }
     }
-    int64_t payload = rt_enum_payload(value);
     int64_t func_ptr = rt_closure_func_ptr(closure_value);
     if (!func_ptr) return rt_core_nil();
+    int64_t payload = rt_enum_payload_tagged(value);
+    int64_t payload_token = 0;
+    if (was_raw_f64 && spl_core_callback_consumes(closure_value, 1, 0)) {
+        payload_token = rt_float_unscoped_token(payload);
+    }
     RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
     int64_t mapped = func(closure_value, payload);
-    if (result_ok) return rt_enum_new((int32_t)e->enum_id, (int32_t)e->discriminant, mapped);
-    return rt_enum_new(1, 0, mapped);
+    if (result_ok) {
+        if (rt_core_is_float(mapped)) {
+            double f = rt_core_as_float(mapped);
+            int64_t raw_bits = 0;
+            memcpy(&raw_bits, &f, sizeof(raw_bits));
+            int64_t out = rt_enum_new_raw_f64((int32_t)e->enum_id, (int32_t)e->discriminant, raw_bits);
+            if (payload_token) rt_float_release_fresh(payload_token);
+            if (spl_core_callback_fresh_result(closure_value, 1) && mapped != payload_token) {
+                rt_float_release_fresh(mapped);
+            }
+            return out;
+        }
+        int64_t out = rt_enum_new((int32_t)e->enum_id, (int32_t)e->discriminant, mapped);
+        if (payload_token) rt_float_release_fresh_unless_returned(payload_token, mapped);
+        return out;
+    }
+    int64_t out = rt_enum_new(1, 0, mapped);
+    if (payload_token) rt_float_release_fresh_unless_returned(payload_token, mapped);
+    return out;
 }
 
 typedef int64_t (*RtClosure0Fn)(int64_t closure);
@@ -18386,7 +18497,7 @@ int64_t rt_unwrap_or_else(int64_t value, int64_t closure_value) {
     if (!e) return value; /* bare/flat-nullable present payload */
 
     if (e->enum_id == RT_OPTION_ENUM_ID) {
-        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return e->payload;
+        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return core_enum_payload_tagged(e);
         if (e->discriminant == 1 || e->discriminant == RT_DISC_NONE) {
             int64_t func_ptr = rt_closure_func_ptr(closure_value);
             if (!func_ptr) return rt_core_nil();
@@ -18396,12 +18507,20 @@ int64_t rt_unwrap_or_else(int64_t value, int64_t closure_value) {
     }
 
     if (rt_is_result_enum_id(e->enum_id)) {
-        if (rt_result_disc_is_ok(e->discriminant)) return e->payload;
+        if (rt_result_disc_is_ok(e->discriminant)) return core_enum_payload_tagged(e);
         if (rt_result_disc_is_err(e->discriminant)) {
             int64_t func_ptr = rt_closure_func_ptr(closure_value);
             if (!func_ptr) return rt_core_nil();
+            int was_raw_f64 = (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            int64_t boxed_err = core_enum_payload_tagged(e);
+            int64_t err_token = 0;
+            if (was_raw_f64 && spl_core_callback_consumes(closure_value, 1, 0)) {
+                err_token = rt_float_unscoped_token(boxed_err);
+            }
             RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
-            return func(closure_value, e->payload);
+            int64_t res = func(closure_value, boxed_err);
+            if (err_token) rt_float_release_fresh_unless_returned(err_token, res);
+            return res;
         }
     }
 
@@ -30542,6 +30661,40 @@ int64_t rt_unwrap_or_trap(int64_t value) {
     }
     /* Untagged legacy Result lane (no reserved id) still carries name hashes. */
     if (discriminant == (int64_t)SPL_HASH_OK) return rt_enum_payload(value);
+    if (discriminant == (int64_t)SPL_HASH_ERR) {
+        fprintf(stderr, "simple runtime: .unwrap() called on Err\n");
+        fflush(stderr);
+        abort();
+    }
+    return value;
+}
+
+int64_t rt_unwrap_or_trap_tagged(int64_t value) {
+    if (value == rt_value_nil()) {
+        fprintf(stderr, "simple runtime: .unwrap() called on None\n");
+        fflush(stderr);
+        abort();
+    }
+    int64_t enum_id = rt_enum_id(value);
+    int64_t discriminant;
+    if (enum_id < 0) return value;
+    discriminant = rt_enum_discriminant(value);
+    if (enum_id == SPL_OPTION_ENUM_ID) {
+        if (discriminant == 0 || discriminant == (int64_t)SPL_HASH_SOME) return rt_enum_payload_tagged(value);
+        if (discriminant == 1 || discriminant == (int64_t)SPL_HASH_NONE) {
+            fprintf(stderr, "simple runtime: .unwrap() called on None\n");
+            fflush(stderr);
+            abort();
+        }
+        return value;
+    }
+    if ((enum_id == SPL_RESULT_ENUM_ID || enum_id == 0) && discriminant == 0) return rt_enum_payload_tagged(value);
+    if ((enum_id == SPL_RESULT_ENUM_ID || enum_id == 0) && discriminant == 1) {
+        fprintf(stderr, "simple runtime: .unwrap() called on Err\n");
+        fflush(stderr);
+        abort();
+    }
+    if (discriminant == (int64_t)SPL_HASH_OK) return rt_enum_payload_tagged(value);
     if (discriminant == (int64_t)SPL_HASH_ERR) {
         fprintf(stderr, "simple runtime: .unwrap() called on Err\n");
         fflush(stderr);

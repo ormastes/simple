@@ -351,10 +351,46 @@ fn bootstrap_unknown_decl_return_type(name: text) -> text:
     "i64"
 
 fn bootstrap_emit_llvm_trailer(translator: MirToLlvm):
+    val need_bounds_decl = translator.defined_func_names.has("__need_decl:__simple_intrinsic_bounds_check") or translator.unknown_func_decls.has("__simple_intrinsic_bounds_check")
+    val emit_bounds_decl = need_bounds_decl and not translator.defined_func_names.has("__simple_intrinsic_bounds_check")
+    if emit_bounds_decl:
+        translator.builder.emit("declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+    if translator.defined_func_names.has("__need_guard:bounds"):
+        translator.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+        translator.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+        translator.builder.emit("  %below = icmp slt i64 %index, %len")
+        translator.builder.emit("  %valid = and i1 %nonnegative, %below")
+        translator.builder.emit("  br i1 %valid, label %done, label %failed")
+        translator.builder.emit("failed:")
+        translator.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+        translator.builder.emit("  br label %done")
+        translator.builder.emit("done:")
+        translator.builder.emit("  ret void")
+        translator.builder.emit("}")
+    if translator.defined_func_names.has("__need_guard:index"):
+        translator.builder.emit("define private void @simple.index.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+        translator.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+        translator.builder.emit("  %below = icmp slt i64 %index, %len")
+        translator.builder.emit("  %valid = and i1 %nonnegative, %below")
+        translator.builder.emit("  br i1 %valid, label %done, label %outside")
+        translator.builder.emit("outside:")
+        translator.builder.emit("  %from_end = add i64 %index, %len")
+        translator.builder.emit("  %reaches = icmp sge i64 %from_end, 0")
+        translator.builder.emit("  %negative = icmp slt i64 %index, 0")
+        translator.builder.emit("  %named = and i1 %negative, %reaches")
+        translator.builder.emit("  br i1 %named, label %done, label %failed")
+        translator.builder.emit("failed:")
+        translator.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+        translator.builder.emit("  br label %done")
+        translator.builder.emit("done:")
+        translator.builder.emit("  ret void")
+        translator.builder.emit("}")
     if translator.unknown_func_decls.keys().len() > 0:
         translator.builder.emit("")
         translator.builder.emit("; External call declarations")
         for unknown_name in translator.unknown_func_decls.keys():
+            if unknown_name == "__simple_intrinsic_bounds_check" and emit_bounds_decl:
+                continue
             if not translator.defined_func_names.has(unknown_name) and not bootstrap_is_runtime_declared_name(unknown_name):
                 translator.builder.emit("declare {bootstrap_unknown_decl_return_type(unknown_name)} @{unknown_name}(...)")
     val string_globals = llvm_bootstrap_string_globals_text()

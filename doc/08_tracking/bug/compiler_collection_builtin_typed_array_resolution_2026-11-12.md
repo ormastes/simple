@@ -1,6 +1,6 @@
 # Typed `Array.map` is not resolved to the builtin-array-map operation (2026-11-12)
 
-Status: open
+Status: Partially Fixed (2026-11-13: MethodResolver quiet walk, HirBlock.has propagation, eval_block tail fallback, and v7 codec oracle landed — collection_builtin_resolution_spec.spl 3/3 PASS; manual MethodResolver seed segfault and HirBlock lowering dropped-store transport remainders stay open)
 Area: src/compiler (builtin method resolution / HIR codec provenance)
 
 ## Symptom

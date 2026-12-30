@@ -143,12 +143,62 @@ fn _duplicate_call_key(name: text, arg_count: i64) -> text:
 fn _collect_indexed_call_replacements(
     lines: [text], file: text, signatures: [DuplicateTypedArgSignature]
 ) -> [IndexedDuplicateCallReplacement]:
+    # Classify each declaration line as method vs free function so method calls
+    # (`p.emit(...)`) never match free functions (`fn emit(...)`) and vice versa.
+    var method_decl_lines: Dict<i64, bool> = {}
+    var all_decl_key_counts: Dict<text, i64> = {}
+    var in_type_block = false
+    var line_idx = 0
+    while line_idx < lines.len():
+        val raw_line = lines[line_idx]
+        val trimmed_line = raw_line.trim()
+        val line_indent = raw_line.len() - raw_line.trim_start().len()
+        if trimmed_line != "" and not trimmed_line.starts_with("#"):
+            if line_indent == 0:
+                if (trimmed_line.starts_with("impl ")
+                    or trimmed_line.starts_with("class ")
+                    or trimmed_line.starts_with("struct ")
+                    or trimmed_line.starts_with("trait ")
+                    or trimmed_line.starts_with("enum ")
+                    or trimmed_line.starts_with("pub class ")
+                    or trimmed_line.starts_with("pub struct ")
+                    or trimmed_line.starts_with("pub trait ")
+                    or trimmed_line.starts_with("pub enum ")):
+                    in_type_block = true
+                else:
+                    in_type_block = false
+            if _is_fn_sig(trimmed_line):
+                val is_method_decl = (trimmed_line.starts_with("me ")
+                    or trimmed_line.starts_with("pub me ")
+                    or trimmed_line.starts_with("static fn ")
+                    or trimmed_line.starts_with("pub static fn ")
+                    or (line_indent > 0 and in_type_block))
+                val ln_num = line_idx + 1
+                method_decl_lines[ln_num] = is_method_decl
+                val p_start = trimmed_line.find("(")
+                if p_start > 0:
+                    val p_end = _find_matching_paren_on_line(trimmed_line, p_start)
+                    if p_end > p_start:
+                        val decl_name = _extract_sig_name(trimmed_line, p_start)
+                        if decl_name != "":
+                            val raw_params = _split_top_level_csv(trimmed_line.slice(p_start + 1, p_end))
+                            var param_count = 0
+                            for rp in raw_params:
+                                if rp.trim() != "":
+                                    param_count = param_count + 1
+                            val scope_tag = if is_method_decl: "method" else: "free"
+                            val decl_key = "{scope_tag}:{_duplicate_call_key(decl_name, param_count)}"
+                            all_decl_key_counts[decl_key] = (all_decl_key_counts[decl_key] ?? 0) + 1
+        line_idx = line_idx + 1
+
     var key_counts: Dict<text, i64> = {}
     var eligible_names: Dict<text, bool> = {}
     for sig in signatures:
         if not sig.can_rewrite_calls:
             continue
-        val key = _duplicate_call_key(sig.name, sig.arg_count)
+        val sig_is_method = method_decl_lines[sig.line_num] ?? false
+        val scope_tag = if sig_is_method: "method" else: "free"
+        val key = "{scope_tag}:{_duplicate_call_key(sig.name, sig.arg_count)}"
         key_counts[key] = (key_counts[key] ?? 0) + 1
         eligible_names[sig.name] = true
 
@@ -157,8 +207,11 @@ fn _collect_indexed_call_replacements(
         val sig = signatures[sig_index]
         if not sig.can_rewrite_calls:
             continue
-        val key = _duplicate_call_key(sig.name, sig.arg_count)
-        if key_counts[key] == 1:
+        val sig_is_method = method_decl_lines[sig.line_num] ?? false
+        val scope_tag = if sig_is_method: "method" else: "free"
+        val key = "{scope_tag}:{_duplicate_call_key(sig.name, sig.arg_count)}"
+        val total_same_scope = all_decl_key_counts[key] ?? key_counts[key]
+        if key_counts[key] == 1 and total_same_scope == 1:
             target_by_key[key] = sig_index
 
     var indexed: [IndexedDuplicateCallReplacement] = []
@@ -188,9 +241,12 @@ fn _collect_indexed_call_replacements(
             if _args_have_named_entries(args):
                 i = close_paren + 1
                 continue
-            val key = _duplicate_call_key(name, args.len())
+            val before_tok = line.slice(0, token_start).trim()
+            val is_method_call = before_tok.ends_with(".") and not before_tok.ends_with("..")
+            val call_scope = if is_method_call: "method" else: "free"
+            val key = "{call_scope}:{_duplicate_call_key(name, args.len())}"
             if not target_by_key.has(key):
-                i = close_paren + 1
+                i = open_paren + 1
                 continue
             val sig_index = target_by_key[key]
             val sig = signatures[sig_index]
