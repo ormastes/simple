@@ -63,8 +63,101 @@ impl From<BridgeValue> for RuntimeValue {
 // Direct Value <-> RuntimeValue conversion (for simple types)
 // ============================================================================
 
+/// Strip module and flattening prefixes from a type name.
+fn strip_type_prefix(name: &str) -> &str {
+    let unflattened = name
+        .rsplit_once("__")
+        .filter(|(prefix, _)| prefix.starts_with("__spl_flat_"))
+        .map_or(name, |(_, tail)| tail);
+    unflattened.rsplit(['.', ':']).next().unwrap_or(unflattened)
+}
+
+/// Follow type aliases (`type Alias = Target`, `alias Alias = Target`) and
+/// capability wrappers with a bounded hop count to guard against cycles.
+fn resolve_type_alias<'a>(ty: &'a Type) -> std::borrow::Cow<'a, Type> {
+    let mut current: std::borrow::Cow<'a, Type> = std::borrow::Cow::Borrowed(ty);
+    for _ in 0..16 {
+        match current.as_ref() {
+            Type::Capability { inner, .. } => {
+                current = std::borrow::Cow::Owned((**inner).clone());
+            }
+            Type::Simple(name) => {
+                if let Some(target) = crate::interpreter_sffi::interp_type_alias(name) {
+                    current = std::borrow::Cow::Owned(target);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
+/// True when `ty` (after following type aliases) is a scalar float (`f64`,
+/// `f32`, `float`, `Float`) stored as raw IEEE-754 `f64` bits inside a
+/// single-field enum payload slot.
+fn type_is_raw_enum_float(ty: &Type) -> bool {
+    let resolved = resolve_type_alias(ty);
+    matches!(
+        resolved.as_ref(),
+        Type::Simple(name) if matches!(name.as_str(), "f64" | "f32" | "float" | "Float")
+    )
+}
+
+/// Substitute generic type parameters in `ty` using `bindings`.
+fn substitute_type(ty: &Type, bindings: &std::collections::HashMap<&str, &Type>) -> Type {
+    if bindings.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::Simple(name) => bindings
+            .get(name.as_str())
+            .map(|&bound| bound.clone())
+            .unwrap_or_else(|| ty.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_type(a, bindings)).collect(),
+        },
+        Type::Capability { capability, inner } => Type::Capability {
+            capability: *capability,
+            inner: Box::new(substitute_type(inner, bindings)),
+        },
+        Type::Pointer { kind, inner } => Type::Pointer {
+            kind: *kind,
+            inner: Box::new(substitute_type(inner, bindings)),
+        },
+        Type::Tuple(items) => Type::Tuple(items.iter().map(|t| substitute_type(t, bindings)).collect()),
+        Type::LabeledTuple(fields) => Type::LabeledTuple(
+            fields
+                .iter()
+                .map(|f| simple_parser::ast::TupleTypeField {
+                    label: f.label.clone(),
+                    ty: substitute_type(&f.ty, bindings),
+                })
+                .collect(),
+        ),
+        Type::Array { element, size } => Type::Array {
+            element: Box::new(substitute_type(element, bindings)),
+            size: size.clone(),
+        },
+        Type::Optional(inner) => Type::Optional(Box::new(substitute_type(inner, bindings))),
+        Type::Union(variants) => Type::Union(variants.iter().map(|t| substitute_type(t, bindings)).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Convert an interpreter Value to a RuntimeValue (one level; see `value_to_runtime`).
 fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
+    value_to_runtime_inner_typed(v, None)
+}
+
+/// Convert an interpreter Value to a RuntimeValue using optional expected AST
+/// type context so `Result<f64, _>`, generic enums instantiated with float
+/// types, and nested containers match compiled payload layouts while keeping
+/// `any`-typed payloads tagged.
+fn value_to_runtime_inner_typed(v: &Value, expected_ty: Option<&Type>) -> RuntimeValue {
+    let resolved_expected = expected_ty.map(resolve_type_alias);
     match v {
         Value::Nil => RuntimeValue::NIL,
         Value::Int(i) => RuntimeValue::from_int(*i),
@@ -75,8 +168,25 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         Value::Str(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::StrBytes(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::Symbol(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
-        Value::Array(items) | Value::FrozenArray(items) => values_to_runtime_array(items.iter()),
-        Value::FixedSizeArray { data, .. } => values_to_runtime_array(data.iter()),
+        Value::Array(items) | Value::FrozenArray(items) => {
+            let elem_ty = match resolved_expected.as_deref() {
+                Some(Type::Array { element, .. }) => Some(element.as_ref()),
+                Some(Type::Generic { name, args })
+                    if matches!(strip_type_prefix(name), "Array" | "List") && args.len() == 1 =>
+                {
+                    Some(&args[0])
+                }
+                _ => None,
+            };
+            values_to_runtime_array_typed(items.iter().map(|item| (item, elem_ty)))
+        }
+        Value::FixedSizeArray { data, .. } => {
+            let elem_ty = match resolved_expected.as_deref() {
+                Some(Type::Array { element, .. }) => Some(element.as_ref()),
+                _ => None,
+            };
+            values_to_runtime_array_typed(data.iter().map(|item| (item, elem_ty)))
+        }
         // Packed `[u8]` (`rt_bytes_alloc` and the other runtime byte
         // allocators) is the same `[u8]` as a boxed array of `u8` values and
         // must cross the bridge as one. It used to fall through to the `NIL`
@@ -102,8 +212,29 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         // byte-identical to a natively-constructed tuple and reads correctly via
         // `rt_tuple_get`/destructuring when an extern's tuple result is kept boxed
         // across the interpreter bridge (see compile_interp_call).
-        Value::Tuple(data) => values_to_runtime_tuple(data.iter()),
-        Value::LabeledTuple { values, .. } => values_to_runtime_array(values.iter()),
+        Value::Tuple(data) => {
+            let elem_tys = match resolved_expected.as_deref() {
+                Some(Type::Tuple(tys)) => Some(tys.as_slice()),
+                _ => None,
+            };
+            values_to_runtime_tuple_typed(
+                data.iter()
+                    .enumerate()
+                    .map(|(i, item)| (item, elem_tys.and_then(|tys| tys.get(i)))),
+            )
+        }
+        Value::LabeledTuple { values, .. } => {
+            let field_tys = match resolved_expected.as_deref() {
+                Some(Type::LabeledTuple(fields)) => Some(fields.as_slice()),
+                _ => None,
+            };
+            values_to_runtime_array_typed(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (item, field_tys.and_then(|fs| fs.get(i).map(|f| &f.ty)))),
+            )
+        }
         // Enum values cross the interpreter/native boundary as the same boxed
         // RuntimeEnum ABI used by native constructors and match checks. Type
         // IDs come from the shared helper: Option and Result have reserved IDs,
@@ -131,18 +262,93 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
                 variant,
                 (fields.len() as u32).max(u32::from(payload.is_some())),
             );
-            // A user variant named `None` carries the stamp a compiled
-            // constructor gives it (`enum_constructor_symbol`).
-            let new_enum = if variant == "None" && enum_id >= 2 {
+            let single_field_ty: Option<Type> = match enum_id {
+                0 => match resolved_expected.as_deref() {
+                    Some(Type::Generic { name, args }) if strip_type_prefix(name) == "Result" => {
+                        if variant == "Ok" {
+                            args.first().cloned()
+                        } else if variant == "Err" {
+                            args.get(1).cloned()
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                1 => {
+                    if variant == "Some" {
+                        match resolved_expected.as_deref() {
+                            Some(Type::Optional(inner)) => Some((**inner).clone()),
+                            Some(Type::Generic { name, args }) if strip_type_prefix(name) == "Option" => {
+                                args.first().cloned()
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => def.as_ref().and_then(|def| {
+                    if fields.len() != 1 {
+                        return None;
+                    }
+                    if def.generic_params.is_empty() {
+                        Some(fields[0].ty.clone())
+                    } else {
+                        let bindings: std::collections::HashMap<&str, &Type> = match resolved_expected.as_deref() {
+                            Some(Type::Generic { args, .. }) if args.len() == def.generic_params.len() => def
+                                .generic_params
+                                .iter()
+                                .zip(args.iter())
+                                .map(|(p, a)| (p.as_str(), a))
+                                .collect(),
+                            _ => std::collections::HashMap::new(),
+                        };
+                        Some(substitute_type(&fields[0].ty, &bindings))
+                    }
+                }),
+            };
+            // Option keeps its tagged HeapFloat form (compatible with both
+            // Option<f64> via rt_option_float_bits and Option<any>). Result and
+            // user/generic enums store single scalar float payloads as raw
+            // IEEE-754 f64 bits stamped with RT_ENUM_FLAG_RAW_F64_PAYLOAD via
+            // rt_enum_new_raw_f64, while `any`-typed payloads stay tagged.
+            let raw_f64 = enum_id != 1 && single_field_ty.as_ref().is_some_and(type_is_raw_enum_float);
+            let is_raw_float_payload = raw_f64
+                && matches!(
+                    payload.as_deref(),
+                    Some(Value::Float(_) | Value::Float32(_) | Value::Int(_))
+                );
+            // Raw f64 payloads take priority so a user variant named `None`
+            // carrying a single float payload never drops
+            // `RT_ENUM_FLAG_RAW_F64_PAYLOAD` or aliases unit singletons.
+            let new_enum = if is_raw_float_payload {
+                simple_runtime::value::rt_enum_new_raw_f64
+            } else if variant == "None" && enum_id >= 2 {
                 simple_runtime::value::rt_enum_new_none
             } else {
                 simple_runtime::value::rt_enum_new
             };
-            let raw_f64 = def.as_ref().is_some_and(|def| stores_raw_f64(def, fields));
             let payload = match payload.as_deref() {
                 None => RuntimeValue::NIL,
                 // Several fields are an array in compiled code, not a tuple.
-                Some(Value::Tuple(parts)) if fields.len() > 1 => values_to_runtime_array(parts.iter()),
+                Some(Value::Tuple(parts)) if fields.len() > 1 => {
+                    let bindings: std::collections::HashMap<&str, &Type> =
+                        match (def.as_ref(), resolved_expected.as_deref()) {
+                            (Some(def), Some(Type::Generic { args, .. }))
+                                if !def.generic_params.is_empty() && args.len() == def.generic_params.len() =>
+                            {
+                                def.generic_params
+                                    .iter()
+                                    .zip(args.iter())
+                                    .map(|(p, a)| (p.as_str(), a))
+                                    .collect()
+                            }
+                            _ => std::collections::HashMap::new(),
+                        };
+                    let field_tys: Vec<Type> = fields.iter().map(|f| substitute_type(&f.ty, &bindings)).collect();
+                    values_to_runtime_array_typed(parts.iter().enumerate().map(|(i, v)| (v, field_tys.get(i))))
+                }
                 Some(value @ (Value::Float(_) | Value::Float32(_) | Value::Int(_))) if raw_f64 => {
                     let number = match value {
                         Value::Float(number) => *number,
@@ -150,10 +356,12 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
                         Value::Int(number) => *number as f64,
                         _ => unreachable!("only numbers reach this arm"),
                     };
-                    simple_runtime::value::rt_enum_register_raw_f64_payload(enum_id, discriminant);
+                    if def.as_ref().is_some_and(|def| def.generic_params.is_empty()) {
+                        simple_runtime::value::rt_enum_register_raw_f64_payload(enum_id, discriminant);
+                    }
                     RuntimeValue::from_raw(number.to_bits())
                 }
-                Some(value) => value_to_runtime(value),
+                Some(value) => value_to_runtime_inner_typed(value, single_field_ty.as_ref()),
             };
             new_enum(enum_id, discriminant, payload)
         }
@@ -183,7 +391,17 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         // above), which is correct for a *return value*: the interpreter-side
         // dict is a fresh, uniquely-owned object with no other alias, so a
         // deep copy loses no shared-mutation semantics.
-        Value::Dict(map) | Value::FrozenDict(map) => values_to_runtime_dict(map.iter()),
+        Value::Dict(map) | Value::FrozenDict(map) => {
+            let val_ty = match resolved_expected.as_deref() {
+                Some(Type::Generic { name, args })
+                    if matches!(strip_type_prefix(name), "Dict" | "Map") && args.len() == 2 =>
+                {
+                    Some(&args[1])
+                }
+                _ => None,
+            };
+            values_to_runtime_dict_typed(map.iter(), val_ty)
+        }
         // Struct values and class instances: when the active compiled module
         // (SMF / hybrid lane) registered a compiled field layout for this type,
         // allocate a real `rt_struct_alloc_typed` block with the exact native
@@ -192,10 +410,14 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         // (`seed_smf_struct_crossing_corrupts_memory_2026-12-23`). Otherwise
         // fall back to `object_bridge` (`RuntimeObject`) for generic bridge
         // round-tripping.
-        Value::Object { class, fields } => compiled_struct_bridge::try_struct_to_runtime(class, fields)
-            .unwrap_or_else(|| object_bridge::struct_to_runtime(class, fields)),
-        Value::ClassInstance(instance) => compiled_struct_bridge::try_class_to_runtime(instance)
-            .unwrap_or_else(|| object_bridge::class_to_runtime(instance)),
+        Value::Object { class, fields } => {
+            compiled_struct_bridge::try_struct_to_runtime(class, fields, resolved_expected.as_deref())
+                .unwrap_or_else(|| object_bridge::struct_to_runtime(class, fields))
+        }
+        Value::ClassInstance(instance) => {
+            compiled_struct_bridge::try_class_to_runtime(instance, resolved_expected.as_deref())
+                .unwrap_or_else(|| object_bridge::class_to_runtime(instance))
+        }
         // A trait object carrying a compiled struct/class whose layout and
         // vtable pointer are registered marshals as that compiled struct
         // (whose offset 0 already holds the vtable pointer). Any other trait
@@ -224,7 +446,16 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
 /// crossing. Nested values recurse through `value_to_runtime_inner` so the
 /// per-crossing alias/cycle memo lives exactly as long as one crossing.
 pub fn value_to_runtime(v: &Value) -> RuntimeValue {
-    object_bridge::with_crossing(|| compiled_struct_bridge::with_crossing(|| value_to_runtime_inner(v)))
+    value_to_runtime_with_type(v, None)
+}
+
+/// Marshal an interpreter value to a runtime value with optional expected AST
+/// type context (for example the return type of an interpreted function called
+/// across the SMF/hybrid boundary).
+pub fn value_to_runtime_with_type(v: &Value, expected_ty: Option<&Type>) -> RuntimeValue {
+    object_bridge::with_crossing(|| {
+        compiled_struct_bridge::with_crossing(|| value_to_runtime_inner_typed(v, expected_ty))
+    })
 }
 
 /// Convert a RuntimeValue to an interpreter Value at the top of a bridge
@@ -622,6 +853,7 @@ mod compiled_struct_bridge {
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, RwLock};
 
+    use simple_parser::ast::Type;
     use simple_runtime::value::{
         alloc_typed_struct_raw, read_struct_i64, read_struct_u32, read_struct_u64, register_class_display_layout,
         register_value_struct_layout, rt_struct_type_id_of, write_struct_i64, write_struct_u32, write_struct_u64,
@@ -630,7 +862,8 @@ mod compiled_struct_bridge {
     use simple_runtime::RuntimeValue;
 
     use super::{
-        record_bridge_error, runtime_to_value_inner, value_to_runtime_inner, CompiledFieldKind, CompiledStructLayout,
+        record_bridge_error, runtime_to_value_inner, substitute_type, value_to_runtime_inner_typed, CompiledFieldKind,
+        CompiledStructLayout,
     };
     use crate::value::{ClassInstance, Value};
 
@@ -742,6 +975,7 @@ mod compiled_struct_bridge {
     fn write_compiled_struct(
         layout: &CompiledStructLayout,
         fields: &HashMap<String, Value>,
+        expected_ty: Option<&Type>,
         before_fill: impl FnOnce(RuntimeValue),
     ) -> RuntimeValue {
         if let Err(err) = layout.validate() {
@@ -775,6 +1009,20 @@ mod compiled_struct_bridge {
             }
         }
         before_fill(tagged);
+        let class_def = crate::interpreter_sffi::interp_class_definition(&layout.canonical_name)
+            .or_else(|| crate::interpreter_sffi::interp_class_definition(&layout.display_name));
+        let generic_bindings: HashMap<&str, &Type> = match (class_def.as_ref(), expected_ty) {
+            (Some(def), Some(Type::Generic { args, .. }))
+                if !def.generic_params.is_empty() && args.len() == def.generic_params.len() =>
+            {
+                def.generic_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.as_str(), a))
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
         for field in &layout.fields {
             if !field_addr_valid(base, field.byte_offset, field.kind, layout.byte_size) {
                 record_bridge_error(format!(
@@ -844,7 +1092,15 @@ mod compiled_struct_bridge {
                         write_struct_u64(base, field.byte_offset, code);
                     }
                     CompiledFieldKind::Tagged => {
-                        let rv = value.map_or(RuntimeValue::NIL, value_to_runtime_inner);
+                        let field_ty = class_def.as_ref().and_then(|def| {
+                            def.fields
+                                .iter()
+                                .find(|f| f.name == field.name)
+                                .map(|f| substitute_type(&f.ty, &generic_bindings))
+                        });
+                        let rv = value.map_or(RuntimeValue::NIL, |v| {
+                            value_to_runtime_inner_typed(v, field_ty.as_ref())
+                        });
                         write_struct_u64(base, field.byte_offset, rv.to_raw());
                     }
                 }
@@ -853,19 +1109,26 @@ mod compiled_struct_bridge {
         tagged
     }
 
-    pub(super) fn try_struct_to_runtime(class: &str, fields: &HashMap<String, Value>) -> Option<RuntimeValue> {
+    pub(super) fn try_struct_to_runtime(
+        class: &str,
+        fields: &HashMap<String, Value>,
+        expected_ty: Option<&Type>,
+    ) -> Option<RuntimeValue> {
         let layout = lookup_by_name(class)?;
-        Some(write_compiled_struct(&layout, fields, |_| {}))
+        Some(write_compiled_struct(&layout, fields, expected_ty, |_| {}))
     }
 
-    pub(super) fn try_class_to_runtime(instance: &Arc<ClassInstance>) -> Option<RuntimeValue> {
+    pub(super) fn try_class_to_runtime(
+        instance: &Arc<ClassInstance>,
+        expected_ty: Option<&Type>,
+    ) -> Option<RuntimeValue> {
         let layout = lookup_by_name(instance.class())?;
         let addr = Arc::as_ptr(instance) as usize;
         if let Some(existing) = OUT_MEMO.with(|m| m.borrow().get(&addr).copied()) {
             return Some(existing);
         }
         let fields = instance.fields_snapshot();
-        let rv = write_compiled_struct(&layout, &fields, |tagged| {
+        let rv = write_compiled_struct(&layout, &fields, expected_ty, |tagged| {
             OUT_MEMO.with(|m| m.borrow_mut().insert(addr, tagged));
         });
         if rv.is_nil() {
@@ -885,8 +1148,8 @@ mod compiled_struct_bridge {
             return None;
         }
         match inner {
-            Value::Object { fields, .. } => Some(write_compiled_struct(&layout, fields, |_| {})),
-            Value::ClassInstance(instance) => try_class_to_runtime(instance),
+            Value::Object { fields, .. } => Some(write_compiled_struct(&layout, fields, None, |_| {})),
+            Value::ClassInstance(instance) => try_class_to_runtime(instance, None),
             _ => None,
         }
     }
@@ -978,8 +1241,11 @@ mod compiled_struct_bridge {
     }
 }
 
-fn values_to_runtime_tuple<'a>(items: impl IntoIterator<Item = &'a Value>) -> RuntimeValue {
-    let values: Vec<RuntimeValue> = items.into_iter().map(value_to_runtime).collect();
+fn values_to_runtime_tuple_typed<'a>(items: impl IntoIterator<Item = (&'a Value, Option<&'a Type>)>) -> RuntimeValue {
+    let values: Vec<RuntimeValue> = items
+        .into_iter()
+        .map(|(value, ty)| value_to_runtime_inner_typed(value, ty))
+        .collect();
     let tuple = simple_runtime::value::rt_tuple_new(values.len() as u64);
     if tuple == RuntimeValue::NIL {
         return RuntimeValue::NIL;
@@ -994,18 +1260,21 @@ fn values_to_runtime_tuple<'a>(items: impl IntoIterator<Item = &'a Value>) -> Ru
 
 /// Marshal an interpreter dict (`String` keys, arbitrary `Value` values) into
 /// a native heap `RuntimeDict` via `rt_dict_new`/`rt_dict_set`, recursively
-/// converting nested values through `value_to_runtime`. Dict keys are always
+/// converting nested values through `value_to_runtime_inner_typed`. Dict keys are always
 /// `String` on the interpreter side (`Value::Dict(Arc<HashMap<String, Value>>)`),
 /// so each key is marshaled through `rt_string_new` to match the native
 /// runtime's `RuntimeValue` key convention used by `rt_dict_get`/`rt_dict_set`.
-fn values_to_runtime_dict<'a>(entries: impl IntoIterator<Item = (&'a String, &'a Value)>) -> RuntimeValue {
+fn values_to_runtime_dict_typed<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    val_ty: Option<&'a Type>,
+) -> RuntimeValue {
     let dict = simple_runtime::value::rt_dict_new(0);
     if dict == RuntimeValue::NIL {
         return RuntimeValue::NIL;
     }
     for (key, value) in entries {
         let key_rv = simple_runtime::value::rt_string_new(key.as_ptr(), key.len() as u64);
-        let value_rv = value_to_runtime(Value::dict_entry_value_ref(value));
+        let value_rv = value_to_runtime_inner_typed(Value::dict_entry_value_ref(value), val_ty);
         if !simple_runtime::value::rt_dict_set(dict, key_rv, value_rv) {
             return RuntimeValue::NIL;
         }
@@ -1013,8 +1282,11 @@ fn values_to_runtime_dict<'a>(entries: impl IntoIterator<Item = (&'a String, &'a
     dict
 }
 
-fn values_to_runtime_array<'a>(items: impl IntoIterator<Item = &'a Value>) -> RuntimeValue {
-    let values: Vec<RuntimeValue> = items.into_iter().map(value_to_runtime).collect();
+fn values_to_runtime_array_typed<'a>(items: impl IntoIterator<Item = (&'a Value, Option<&'a Type>)>) -> RuntimeValue {
+    let values: Vec<RuntimeValue> = items
+        .into_iter()
+        .map(|(value, ty)| value_to_runtime_inner_typed(value, ty))
+        .collect();
     let array = simple_runtime::value::rt_array_new(values.len() as u64);
     if array == RuntimeValue::NIL {
         return RuntimeValue::NIL;
@@ -1046,12 +1318,10 @@ fn runtime_to_value_inner(rv: RuntimeValue) -> Value {
 }
 
 /// Whether compiled code stores the payload of this variant as the bare bits
-/// of an `f64`: one `f64` field of an enum without type parameters. The same
-/// rule as `TypeRegistry::note_enum_positions`.
+/// of an `f64`: one scalar float field (`f64`, `f32`, or a type alias to one)
+/// of an enum without type parameters.
 fn stores_raw_f64(def: &EnumDef, fields: &[EnumField]) -> bool {
-    def.generic_params.is_empty()
-        && matches!(fields, [EnumField { ty: Type::Simple(name), .. }]
-            if matches!(name.as_str(), "f64" | "float" | "Float"))
+    def.generic_params.is_empty() && matches!(fields, [field] if type_is_raw_enum_float(&field.ty))
 }
 
 /// The interpreter value of an enum that compiled code made. An identity or a
@@ -1060,13 +1330,13 @@ fn runtime_to_enum(object: &simple_runtime::value::RuntimeEnum) -> Result<Value,
     use simple_runtime::value::{enum_payload_is_raw_f64, hash_variant_discriminant, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
 
     let (enum_id, discriminant) = (object.enum_id, object.discriminant);
-    let raw_f64 =
-        object.header.reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD != 0 || enum_payload_is_raw_f64(enum_id, discriminant);
+    let raw_flag = object.header.reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD != 0;
+    let raw_f64 = raw_flag || enum_payload_is_raw_f64(enum_id, discriminant);
     let payload = |raw_f64: bool| {
-        if raw_f64 && object.payload.as_heap_float_ptr().is_none() {
+        if raw_flag || (raw_f64 && object.payload.as_heap_float_ptr().is_none()) {
             Value::Float(f64::from_bits(object.payload.to_raw()))
         } else {
-            runtime_to_value(object.payload)
+            runtime_to_value_inner(object.payload)
         }
     };
     let builtin = match enum_id {
@@ -2057,5 +2327,178 @@ mod tests {
             0,
             "registry must be empty after RAII guard drop on unwind"
         );
+    }
+
+    #[test]
+    fn result_generic_and_aliased_float_enums_round_trip_with_raw_flag_and_preserve_any() {
+        use simple_parser::Parser;
+        use simple_runtime::value::{rt_enum_payload, RuntimeEnum, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
+
+        struct InterpStateGuard;
+        impl Drop for InterpStateGuard {
+            fn drop(&mut self) {
+                crate::interpreter_sffi::clear_interpreter_state();
+            }
+        }
+        let _guard = InterpStateGuard;
+
+        let source = "\
+type Real = f64
+enum Boxed<T>:
+    Val(v: T)
+    Empty
+enum Measure:
+    Exact(v: Real)
+    Small(v: f32)
+enum NamedNone:
+    None(v: f64)
+";
+        let mut parser = Parser::new(source);
+        let module = parser.parse().expect("parse enum bridge fixture");
+        crate::interpreter_sffi::init_interpreter_state(&module.items);
+
+        let result_f64_ty = Type::Generic {
+            name: "Result".to_string(),
+            args: vec![Type::Simple("f64".to_string()), Type::Simple("text".to_string())],
+        };
+        let result_err_f64_ty = Type::Generic {
+            name: "Result".to_string(),
+            args: vec![Type::Simple("i64".to_string()), Type::Simple("f64".to_string())],
+        };
+        let result_any_ty = Type::Generic {
+            name: "Result".to_string(),
+            args: vec![Type::Simple("any".to_string()), Type::Simple("text".to_string())],
+        };
+        let boxed_f64_ty = Type::Generic {
+            name: "Boxed".to_string(),
+            args: vec![Type::Simple("f64".to_string())],
+        };
+        let boxed_f32_ty = Type::Generic {
+            name: "Boxed".to_string(),
+            args: vec![Type::Simple("f32".to_string())],
+        };
+        let boxed_any_ty = Type::Generic {
+            name: "Boxed".to_string(),
+            args: vec![Type::Simple("any".to_string())],
+        };
+
+        let enum_flag = |rv: RuntimeValue| -> u16 {
+            let ptr = rv.as_heap_ptr() as *const RuntimeEnum;
+            unsafe { (*ptr).header.reserved }
+        };
+
+        // Result<f64, text> Ok(2.5), Ok(-0.0), Ok(0.0)
+        for sample in [2.5_f64, -0.0_f64, 0.0_f64, 0.1_f64] {
+            let val = Value::Enum {
+                enum_name: "Result".to_string(),
+                variant: "Ok".to_string(),
+                payload: Some(Box::new(Value::Float(sample))),
+            };
+            let rv = value_to_runtime_with_type(&val, Some(&result_f64_ty));
+            assert_ne!(enum_flag(rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+            assert_eq!(rt_enum_payload(rv).to_raw(), sample.to_bits());
+            let back = runtime_to_value(rv);
+            match back {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload,
+                } => {
+                    assert_eq!(enum_name, "Result");
+                    assert_eq!(variant, "Ok");
+                    match payload.as_deref() {
+                        Some(Value::Float(got)) => assert_eq!(got.to_bits(), sample.to_bits()),
+                        other => panic!("expected Float, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Enum, got {other:?}"),
+            }
+        }
+
+        // Result<i64, f64> Err(2.5)
+        let err_val = Value::Enum {
+            enum_name: "Result".to_string(),
+            variant: "Err".to_string(),
+            payload: Some(Box::new(Value::Float(2.5))),
+        };
+        let err_rv = value_to_runtime_with_type(&err_val, Some(&result_err_f64_ty));
+        assert_ne!(enum_flag(err_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(err_rv).to_raw(), 2.5_f64.to_bits());
+        assert_eq!(runtime_to_value(err_rv), err_val);
+
+        // Result<any, text> Ok(2.5) must stay a tagged HeapFloat (no raw flag)
+        let any_ok = Value::Enum {
+            enum_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            payload: Some(Box::new(Value::Float(2.5))),
+        };
+        let any_rv = value_to_runtime_with_type(&any_ok, Some(&result_any_ty));
+        assert_eq!(enum_flag(any_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert!(rt_enum_payload(any_rv).as_heap_float_ptr().is_some());
+        assert_eq!(runtime_to_value(any_rv), any_ok);
+
+        // Boxed<f64>, Boxed<f32>, Boxed<any>
+        let b64 = Value::Enum {
+            enum_name: "Boxed".to_string(),
+            variant: "Val".to_string(),
+            payload: Some(Box::new(Value::Float(3.25))),
+        };
+        let b64_rv = value_to_runtime_with_type(&b64, Some(&boxed_f64_ty));
+        assert_ne!(enum_flag(b64_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(b64_rv).to_raw(), 3.25_f64.to_bits());
+        assert_eq!(runtime_to_value(b64_rv), b64);
+
+        let b32 = Value::Enum {
+            enum_name: "Boxed".to_string(),
+            variant: "Val".to_string(),
+            payload: Some(Box::new(Value::Float32(1.5))),
+        };
+        let b32_rv = value_to_runtime_with_type(&b32, Some(&boxed_f32_ty));
+        assert_ne!(enum_flag(b32_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(b32_rv).to_raw(), 1.5_f64.to_bits());
+        assert_eq!(
+            runtime_to_value(b32_rv),
+            Value::Enum {
+                enum_name: "Boxed".to_string(),
+                variant: "Val".to_string(),
+                payload: Some(Box::new(Value::Float(1.5))),
+            }
+        );
+
+        let bany_rv = value_to_runtime_with_type(&b64, Some(&boxed_any_ty));
+        assert_eq!(enum_flag(bany_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert!(rt_enum_payload(bany_rv).as_heap_float_ptr().is_some());
+        assert_eq!(runtime_to_value(bany_rv), b64);
+
+        // Type-aliased f64 and concrete f32 fields without explicit expected_ty
+        let exact = Value::Enum {
+            enum_name: "Measure".to_string(),
+            variant: "Exact".to_string(),
+            payload: Some(Box::new(Value::Float(4.5))),
+        };
+        let exact_rv = value_to_runtime(&exact);
+        assert_ne!(enum_flag(exact_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(exact_rv).to_raw(), 4.5_f64.to_bits());
+        assert_eq!(runtime_to_value(exact_rv), exact);
+
+        let small = Value::Enum {
+            enum_name: "Measure".to_string(),
+            variant: "Small".to_string(),
+            payload: Some(Box::new(Value::Float32(0.5))),
+        };
+        let small_rv = value_to_runtime(&small);
+        assert_ne!(enum_flag(small_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(small_rv).to_raw(), 0.5_f64.to_bits());
+
+        // User variant named `None` with a float payload must keep RT_ENUM_FLAG_RAW_F64_PAYLOAD
+        let named_none = Value::Enum {
+            enum_name: "NamedNone".to_string(),
+            variant: "None".to_string(),
+            payload: Some(Box::new(Value::Float(1.0 + f64::EPSILON))),
+        };
+        let named_none_rv = value_to_runtime(&named_none);
+        assert_ne!(enum_flag(named_none_rv) & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+        assert_eq!(rt_enum_payload(named_none_rv).to_raw(), (1.0 + f64::EPSILON).to_bits());
+        assert_eq!(runtime_to_value(named_none_rv), named_none);
     }
 }
