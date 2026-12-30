@@ -2,7 +2,7 @@
 
 - **Id:** native_build_sigsegv_function_checkpoint_with_call_values_2026-12-30
 - **Severity:** P1: `native-build` stops with SIGSEGV on correct programs, with the default build
-- **Status:** verification_pending: PR #22462 verified on `linux-x86_64` Stage-2 (`S2_V2`, 41-function reproducer 3/3 pass across intervals 16/4/1) and 20-function unit regression added; simple-os smoke passes on `linux-aarch64` with a Stage 2 of 2026-12-31 (3 of 3 builds); awaiting a published post-#22462 RC
+- **Status:** verification_pending: PR #22462 verified on `linux-x86_64` Stage-2 (`S2_V2`, 41-function reproducer 3/3 pass across intervals 16/4/1) and 20-function unit regression added; simple-os smoke passes on `linux-aarch64` with a Stage 2 of 2026-12-31 (5 of 5 builds, two of them in a fresh checkout with empty caches); awaiting a published post-#22462 RC
 
 rc-1.0.0-rc.90 stops with SIGSEGV in the MIR stage. It was seen first in the native smoke of `ormastes/simple-os`
 (`mir_in_flight=apps.archive_manager.archive_model`, a module with 23 functions), on linux-x86_64 in CI and on
