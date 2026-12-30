@@ -1,0 +1,153 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR verification — per-function transient scoping and signature-only call index
+
+Verifies that `mir_verify_module` preserves exact findings (including promoted
+spans and messages), exact `functions_checked` and `instructions_checked`
+counts (including early-return missing-type functions), and leaves no active
+transient scope behind across multi-function modules with calls, duplicates,
+and findings.
+"""
+
+# @tag: unit, compiler, mir, verify
+
+use std.spec
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_verify.*
+
+fn span_at(line: i64) -> Span:
+    Span(start: 0, end: 0, line: line, col: 1, file: "fixture/mv_scoped.spl", length: 0)
+
+fn i64_t() -> MirType:
+    MirType(kind: MirTypeKind.I64)
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn const_i64(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), i64_t()))
+
+fn callee_op(name: text, params: [MirType], ret: MirType) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: params, return_type: ret, is_variadic: false, params_known: true)))))
+
+fn arg_local(id: i64, t: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some("a{id}"), type_: t, kind: LocalKind.Arg(id), is_ghost: false)
+
+fn tmp_local(id: i64, t: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: t, kind: LocalKind.Temp, is_ghost: false)
+
+fn mk_inst(kind: MirInstKind, line: i64) -> MirInst:
+    MirInst(kind: kind, span: Some(span_at(line)))
+
+fn mk_fn(sym: i64, name: text, params: [MirType], ret: MirType, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: sym), name: name,
+        signature: MirSignature(params: params, return_type: ret, is_variadic: false, params_known: true),
+        locals: locals, blocks: blocks,
+        entry_block: BlockId(id: 0), span: span_at(sym), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+    )
+
+fn mk_module(functions: [MirFunction]) -> MirModule:
+    var fns: Dict<SymbolId, MirFunction> = {}
+    for f in functions:
+        fns[f.symbol] = f
+    MirModule(name: "fixture.mv_scoped", functions: fns, statics: {}, constants: {}, types: {})
+
+fn make_chain_fn(sym: i64, name: text, callee_name: text, inst_count: i64) -> MirFunction:
+    var locals: [MirLocal] = [arg_local(0, i64_t()), arg_local(1, i64_t())]
+    var insts: [MirInst] = []
+    var i = 0
+    while i < inst_count:
+        val dst = 2 + i
+        locals = locals.push(tmp_local(dst, i64_t()))
+        val prev = if i == 0: 0 else: 2 + i - 1
+        insts = insts.push(mk_inst(MirInstKind.BinOp(LocalId(id: dst), MirBinOp.Add, copy_op(prev), copy_op(1)), 10 + i))
+        i = i + 1
+    val call_dst = 2 + inst_count
+    locals = locals.push(tmp_local(call_dst, i64_t()))
+    val last_val = if inst_count == 0: 0 else: 2 + inst_count - 1
+    insts = insts.push(mk_inst(
+        MirInstKind.Call(
+            Some(LocalId(id: call_dst)),
+            callee_op(callee_name, [i64_t(), i64_t()], i64_t()),
+            [copy_op(last_val), const_i64(1)]),
+        100))
+    val blocks = [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: insts, terminator: MirTerminator.Ret(Some(copy_op(call_dst))))]
+    mk_fn(sym, name, [i64_t(), i64_t()], i64_t(), locals, blocks)
+
+describe "MIR verify: per-function transient scope and instruction accounting":
+    it "verifies a multi-function module cleanly, counts instructions accurately, and leaves transient scope inactive":
+        var funcs: [MirFunction] = []
+        var i = 0
+        while i < 24:
+            val next_idx = (i + 1) % 24
+            funcs = funcs.push(make_chain_fn(100 + i, "fixture.fn_{i}", "fixture.fn_{next_idx}", 10))
+            i = i + 1
+        val report = mir_verify_module(mk_module(funcs))
+        expect(report.is_clean()).to_equal(true)
+        expect(report.functions_checked).to_equal(24)
+        # Each function has 10 BinOps + 1 Call + 1 Ret terminator = 12 instructions
+        expect(report.instructions_checked).to_equal(24 * 12)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "promotes findings, messages, and spans cleanly out of per-function transient scopes":
+        val target = make_chain_fn(200, "fixture.target", "fixture.target", 2)
+        val bad_call_locals = [tmp_local(0, i64_t())]
+        val bad_call_insts = [mk_inst(
+            MirInstKind.Call(
+                Some(LocalId(id: 0)),
+                callee_op("fixture.target", [i64_t(), i64_t()], i64_t()),
+                [const_i64(42)]),
+            77)]
+        val bad_caller = mk_fn(
+            201, "fixture.bad_caller", [], i64_t(), bad_call_locals,
+            [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: bad_call_insts, terminator: MirTerminator.Ret(Some(copy_op(0))))])
+        val dup_a = mk_fn(202, "fixture.dup_name", [], i64_t(), [],
+            [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [], terminator: MirTerminator.Ret(Some(const_i64(1))))])
+        val dup_b = mk_fn(203, "fixture.dup_name", [], i64_t(), [],
+            [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [], terminator: MirTerminator.Ret(Some(const_i64(2))))])
+        val report = mir_verify_module(mk_module([target, bad_caller, dup_a, dup_b]))
+        expect(report.functions_checked).to_equal(4)
+        expect(report.instructions_checked).to_equal(4 + 2 + 1 + 1)
+        var saw_arity = false
+        var saw_arity_line = 0
+        var saw_dup = false
+        var saw_dup_file = ""
+        for f in report.findings:
+            if f.rule == "MIRV-004b":
+                saw_arity = f.message.contains("passes 1 argument(s) but the callee declares 2")
+                if val sp = f.span:
+                    saw_arity_line = sp.line
+            if f.rule == "MIRV-007":
+                saw_dup = f.function == "fixture.dup_name"
+                if val sp = f.span:
+                    saw_dup_file = sp.file
+        expect(saw_arity).to_equal(true)
+        expect(saw_arity_line).to_equal(77)
+        expect(saw_dup).to_equal(true)
+        expect(saw_dup_file).to_equal("fixture/mv_scoped.spl")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "counts instructions accurately even on missing-type early return":
+        val missing_ty: MirType = None
+        val f = mk_fn(
+            300, "fixture.missing_ret", [], missing_ty, [],
+            [MirBlock(id: BlockId(id: 0), label: Some("entry"),
+                      instructions: [mk_inst(MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(1), i64_t()), 12)],
+                      terminator: MirTerminator.Ret(None))])
+        val report = mir_verify_module(mk_module([f]))
+        expect(report.functions_checked).to_equal(1)
+        expect(report.instructions_checked).to_equal(2)
+        expect(report.fatal_count()).to_equal(1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
