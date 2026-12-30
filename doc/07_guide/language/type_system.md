@@ -31,6 +31,11 @@ fn double(x: i64):
 assert(double(21) == 42)
 ```
 
+A call, a method call, or an `if` or `match` with a value in every branch at the
+end gives its type too. When the call at the end returns nothing, the function
+returns nothing. When no type can be found, for example in a recursion, using the
+value is an error that asks for a declared return type.
+
 ### Generic Instantiation
 
 ```simple:tag=example-generic-inference

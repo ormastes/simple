@@ -1,0 +1,224 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_tail_return_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A function that ends in a call returns what the call returns
+
+Owner decision of 2026-12-30: `fn a(): b()` without `-> T` returns what `b`
+returns. The same holds for a method call at the end and for an `if` or `match`
+with a value in every branch. A function that ends in something without a value
+stays without one. A use of a value that nobody can type is an error that asks
+for the return type, never a silent 0.
+
+Every module is lowered alone, as in a build, then to LLVM IR; clang builds it
+and it is run. The C side stands in for the runtime.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+# The IR of each module, or one text that starts with "error: ".
+fn irs_of(names: [text], sources: [text]) -> [text]:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..names.len():
+        val path = names[i] + ".spl"
+        modules[names[i]] = parse_full_frontend(sources[i], path, names[i], Logger(level: 0))
+        files.push(SourceFile(path: path, content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        # As the driver does it: the module is known by its path.
+        lowering.begin_module(name + ".spl")
+        val hir = lowering.lower_module(modules[name])
+        for error in lowering.errors:
+            if not error.message.starts_with("[W-"): return ["error: hir {name}: {error.message}"]
+        hirs.push(hir)
+        prescan[name] = hir
+    var irs: [text] = []
+    for i in 0..names.len():
+        var lowering = MirLowering.new(hirs[i].symbols)
+        for name in names: lowering.prescan_module_struct_names(prescan, name)
+        val mir = lowering.lower_module(hirs[i], [hirs[i]], i + 1 == names.len())
+        for error in lowering.errors: return ["error: mir {names[i]}: {error.message}"]
+        for advisory in lowering.mir_advisories:
+            if advisory.message.starts_with("W-UNIT-VALUE-USED"): return ["error: " + advisory.message]
+        var llvm = MirToLlvm.create(names[i], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0: return ["error: llvm: " + llvm.codegen_errors[0]]
+    irs
+
+# How many E-RET-INFER-002 each module gets when one HirLowering lowers all.
+fn errors_of_one_lowering(sources: [text]) -> [i64]:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..sources.len():
+        modules["m{i}"] = parse_full_frontend(sources[i], "m{i}.spl", "m{i}", Logger(level: 0))
+        files.push(SourceFile(path: "m{i}.spl", content: sources[i], module_name: "m{i}"))
+    var lowering = hirlowering_for_module("m0", module_surfaces_from_modules(modules, files).unwrap())
+    var counts: [i64] = []
+    for i in 0..sources.len():
+        # As the driver does it (driver_hir_pipeline_lowering.spl).
+        lowering.begin_module("m{i}.spl")
+        val _hir = lowering.lower_module(modules["m{i}"])
+        counts.push(lowering.errors.filter(\e: e.message.contains("E-RET-INFER-002")).len())
+    counts
+
+val C_SIDE = "#include <stdio.h>\n#include <stdlib.h>\ntypedef long long W;\n_Bool rt_is_none(W v) \{ return v == 3 || v == 0; \}\nvoid* rt_alloc(W n) \{ return calloc(1, n); \}\nvoid* rt_struct_alloc_typed(W a, W b) \{ return calloc(16, 8); \}\nW rt_num_box_rc_retain(W v) \{ return v; \}\nW rt_num_box_rc_release(W v) \{ return 0; \}\nW rt_closure_func_ptr(W v) \{ return 0; \}\nW rt_enum_id(W v) \{ return -1; \}\n"
+
+# What `go(7)` of the last module gives.
+fn answer(run: text, names: [text], sources: [text]) -> text:
+    val irs = irs_of(names, sources)
+    if irs[0].starts_with("error: "): return irs[0]
+    val dir = cwd_process() + "/build/test/undeclared_call_return"
+    expect(dir_create_all(dir)).to_equal(true)
+    var args = ["-O1", "-Wno-override-module"]
+    for i in 0..names.len():
+        expect(file_write("{dir}/{run}{i}.ll", irs[i])).to_equal(true)
+        args.push("{dir}/{run}{i}.ll")
+    val last = names[names.len() - 1]
+    expect(file_write("{dir}/{run}.c", C_SIDE + "extern W go(W) __asm__(\"{last}.go\");\nint main(void) \{ printf(\"%lld\", go(7)); return 0; \}\n")).to_equal(true)
+    args = args + ["{dir}/{run}.c", "-o", "{dir}/{run}.exe"]
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), args, 120000)
+    if crc != 0: return "clang {crc}: " + cerr
+    val (out, err, rc) = process_run_timeout("{dir}/{run}.exe", [], 60000)
+    if rc != 0: "exit {rc} {err}" else: out
+
+fn go_ends_in(body: text) -> text:
+    "pub fn go(n: i64) -> i64:\n    " + body + "\n"
+
+val INC = "fn inc(n: i64) -> i64:\n    n + 1\n\n"
+val DOC = "struct Doc:\n    a: i64\n    b: i64\n\nimpl Doc:\n    fn sum() -> i64:\n        self.a + self.b\n\n"
+
+describe "a function without a return type that ends in a call":
+    it "returns the value of the call":
+        expect(answer("call", ["m"], [INC + "fn a(n: i64):\n    inc(n)\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+    it "returns it through a chain, in any order of declaration":
+        expect(answer("chain", ["m"], [go_ends_in("a(n) * 2") + "\nfn a(n: i64):\n    b(n)\n\nfn b(n: i64):\n    val m = n + 1\n    inc(m)\n\n" + INC])).to_equal("18")
+
+    it "returns a record that another function builds":
+        expect(answer("record", ["m"], [DOC + "fn mk(n: i64) -> Doc:\n    Doc(a: 1, b: n)\n\nfn a(n: i64):\n    mk(n)\n\n" + go_ends_in("a(n).b")])).to_equal("7")
+
+    it "returns the value of a method of a parameter":
+        expect(answer("method", ["m"], [DOC + "fn a(d: Doc):\n    d.sum()\n\n" + go_ends_in("a(Doc(a: 1, b: n)) * 2")])).to_equal("16")
+
+    it "returns the value of a method of self":
+        expect(answer("self", ["m"], [DOC + "impl Doc:\n    fn twice():\n        self.sum()\n\n" + go_ends_in("Doc(a: 1, b: n).twice() * 2")])).to_equal("16")
+
+    it "returns the value of a method of a local value":
+        expect(answer("local", ["m"], [DOC + "fn mk(n: i64) -> Doc:\n    Doc(a: 1, b: n)\n\nfn a(n: i64):\n    val d = mk(n)\n    d.sum()\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+    it "returns the value of a method of a call":
+        expect(answer("nested", ["m"], [DOC + "fn mk(n: i64):\n    Doc(a: 1, b: n)\n\nfn a(n: i64):\n    mk(n).sum()\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+describe "a function without a return type that ends in branches":
+    it "returns the value of an if with else":
+        expect(answer("if", ["m"], [INC + "fn a(n: i64):\n    if n > 3:\n        inc(n)\n    else:\n        0\n\n" + go_ends_in("a(n) * 2 + a(1)")])).to_equal("16")
+
+    it "returns the value of elif branches":
+        expect(answer("elif", ["m"], [INC + "fn a(n: i64):\n    if n > 9:\n        1\n    elif n > 3:\n        inc(n)\n    else:\n        2\n\n" + go_ends_in("a(n) * 2 + a(1)")])).to_equal("18")
+
+    it "returns the value of a match":
+        expect(answer("match", ["m"], [INC + "fn a(n: i64):\n    match n:\n        case 7: inc(n)\n        case _: 5\n\n" + go_ends_in("a(n) * 2 + a(1)")])).to_equal("21")
+
+    it "stays without a value when a branch is missing":
+        val irs = irs_of(["m"], [INC + "fn a(n: i64):\n    if n > 3:\n        inc(n)\n\n" + go_ends_in("a(n)\n    n")])
+        expect(irs[0]).to_contain("define void @m.a(")
+
+val LIB = "pub struct Doc:\n    a: i64\n    b: i64\n\nimpl Doc:\n    fn sum() -> i64:\n        self.a + self.b\n\npub fn inc(n: i64) -> i64:\n    n + 1\n\npub fn mk(n: i64):\n    Doc(a: 1, b: n)\n\npub fn next(n: i64):\n    inc(n)\n\n"
+
+describe "a call of an imported function at the end":
+    it "gives the declared type of that function":
+        expect(answer("imported", ["lib", "m"], [LIB, "use lib.\{inc\}\n\nfn a(n: i64):\n    inc(n)\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+    it "gives the type that the other module infers":
+        expect(answer("far", ["lib", "m"], [LIB, "use lib.\{next\}\n\nfn a(n: i64):\n    next(n)\n\n" + go_ends_in("a(n) * 2 + next(n)")])).to_equal("24")
+
+    it "gives it to a third module":
+        expect(answer("third", ["lib", "mid", "m"], [LIB, "use lib.\{next as step\}\n\npub fn a(n: i64):\n    step(n)\n", "use mid.\{a\}\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+    it "gives it through a module that passes the name on":
+        expect(answer("facade", ["lib", "mid", "m"], [LIB, "export use lib.\{next\}\n", "use mid.\{next\}\n\nfn a(n: i64):\n    next(n)\n\n" + go_ends_in("a(n) * 2")])).to_equal("16")
+
+    it "gives the value of a method of an imported record":
+        expect(answer("far_method", ["lib", "m"], [LIB, "use lib.\{Doc, mk\}\n\nfn a(d: Doc):\n    d.sum()\n\nfn b(n: i64):\n    mk(n).sum()\n\n" + go_ends_in("a(mk(n)) * 2 + b(n)")])).to_equal("24")
+
+    it "gives a record of a module that is not imported, in any order":
+        val m1 = LIB
+        val mid = "pub fn mid(n: i64):\n    mk(n)\n\n"
+        val top = "pub fn top(n: i64):\n    mid(n)\n\n"
+        val user = "use m2.\{top\}\n\n" + go_ends_in("top(n).b")
+        for m2 in ["use m1.\{mk\}\n\n" + mid + top, "use m1.\{mk\}\n\n" + top + mid]:
+            expect(answer("order1", ["m1", "m2", "m"], [m1, m2, user])).to_equal("7")
+            expect(answer("order2", ["m2", "m1", "m"], [m2, m1, user])).to_equal("7")
+
+    it "asks again in the next module that the same lowering serves":
+        val unknown = "fn a(n: i64):\n    a(n)\n\nfn user(n: i64) -> i64:\n    val k = a(n)\n    n\n"
+        val nothing = "fn a(n: i64) -> ():\n    val _x = n\n\nfn user(n: i64) -> i64:\n    val k = a(n)\n    n\n"
+        expect(errors_of_one_lowering([unknown, nothing])).to_equal([1, 0])
+        expect(errors_of_one_lowering([nothing, unknown])).to_equal([0, 1])
+
+describe "a function that ends in something without a value":
+    it "stays without a value":
+        val irs = irs_of(["m"], ["var seen: i64 = 0\n\nfn note(n: i64):\n    seen = n\n\nfn a(n: i64):\n    note(n)\n\nfn b(n: i64) -> ():\n    note(n)\n\nfn c(n: i64):\n    b(n)\n\n" + go_ends_in("a(n)\n    c(n)\n    n")])
+        expect(irs[0]).to_contain("define void @m.a(")
+        expect(irs[0]).to_contain("define void @m.c(")
+
+    it "stays without a value when a bare return leaves it":
+        val irs = irs_of(["m"], [INC + "fn a(n: i64):\n    if n > 3:\n        return\n    inc(n)\n\n" + go_ends_in("a(n)\n    n")])
+        expect(irs[0]).to_contain("define void @m.a(")
+
+    it "can be handed to a place that expects no value":
+        expect(answer("callback", ["m"], [INC + "fn each(f: fn(i64), n: i64):\n    f(n)\n\nfn a(n: i64):\n    inc(n)\n\n" + go_ends_in("each(a, n)\n    n")])).to_equal("7")
+
+    it "gives a trait method the type that the trait writes":
+        expect(answer("trait", ["m"], [DOC + "trait Sized:\n    fn size() -> i64\n\nimpl Sized for Doc:\n    fn size() -> i64:\n        self.sum()\n\nfn a(d: Doc):\n    d.size()\n\n" + go_ends_in("a(Doc(a: 1, b: n)) * 2")])).to_equal("16")
+
+    it "leaves main without a value":
+        val irs = irs_of(["m"], [INC + go_ends_in("inc(n)") + "\nfn main():\n    inc(1)\n"])
+        expect(irs[0]).to_contain("@m.go(")
+
+describe "a value that nobody can type":
+    it "is an error for a function that only calls itself":
+        expect(irs_of(["m"], ["fn a(n: i64):\n    a(n - 1)\n\n" + go_ends_in("a(n) * 2")])[0]).to_contain("write its return type")
+
+    it "is an error for two functions that call each other":
+        expect(irs_of(["m"], ["fn a(n: i64):\n    b(n)\n\nfn b(n: i64):\n    a(n)\n\n" + go_ends_in("a(n) * 2")])[0]).to_contain("write its return type")
+
+fn here_inc(n: i64):
+    n + 1
+
+fn here_call(n: i64):
+    here_inc(n)
+
+fn here_branch(n: i64):
+    if n > 3: here_call(n) else: 0
+
+fn here_match(n: i64):
+    match n:
+        case 7: here_branch(n)
+        case _: 5
+
+describe "the interpreter that runs this spec":
+    it "gives the same values":
+        expect(here_call(7) * 2).to_equal(16)
+        expect(here_branch(7) * 2 + here_branch(1)).to_equal(16)
+        expect(here_match(7) * 2 + here_match(1)).to_equal(21)

@@ -20,7 +20,10 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering.MirLowering
@@ -93,9 +96,9 @@ describe "untyped tail constructor call return inference":
         expect(ret_kind_name(hir, "mk_box")).to_equal("named")
         expect(diag_count(lowering, "W-RET-INFER-001")).to_equal(0)
 
-    it "does not infer a constructor type when a parameter shadows the record name":
+    it "takes the type of the parameter, not of the record, when a parameter shadows the record name":
         val (hir, _) = lower_hir(SHADOWED_CTOR_SRC, "shadowed_ctor_tail")
-        expect(ret_kind_name(hir, "shadowed")).to_equal("unit")
+        expect(ret_kind_name(hir, "shadowed")).to_equal("int")
 
 describe "untyped tail declared function call return inference":
     it "infers same-module declared non-Unit call tails and keeps Unit callees Unit":
@@ -114,16 +117,16 @@ describe "untyped tail declared function call return inference":
         expect(mir_ret_signature(hir, "wrap_print")).to_equal("unit")
 
     it "infers imported function and imported struct constructor call tails from symbols":
-        val src = "fn call_imp():\n    ext_fn()\n\nfn call_imp_void():\n    ext_void()\n\nfn call_imp_ctor():\n    ExtRec()\n"
-        val parsed = parse_full_frontend(src, "testdata/imp_fn_tail.spl", "imp_fn_tail", Logger(level: 0))
-        var lowering = HirLowering.with_filename("testdata/imp_fn_tail.spl")
-        val span = Span.empty()
-        val ext_fn_ty = HirType(kind: HirTypeKind.Function([], HirType(kind: HirTypeKind.Str, span: span), []), span: span)
-        val ext_void_ty = HirType(kind: HirTypeKind.Function([], HirType(kind: HirTypeKind.Unit, span: span), []), span: span)
-        val _ = lowering.symbols.define("ext_fn", SymbolKind.Function, Some(ext_fn_ty), span, Visibility.Public, false, Some("other_mod"))
-        val _ = lowering.symbols.define("ext_void", SymbolKind.Function, Some(ext_void_ty), span, Visibility.Public, false, Some("other_mod"))
-        val _ = lowering.symbols.define("ExtRec", SymbolKind.Struct, nil, span, Visibility.Public, false, Some("other_mod"))
-        val hir = lowering.lower_module(parsed)
+        # The imported module is a real one: importer and owner read one surface.
+        val ext = "pub struct ExtRec:\n    a: i64\n\npub fn ext_fn() -> text:\n    \"x\"\n\npub fn ext_void() -> ():\n    print(\"v\")\n"
+        val src = "use other_mod.\{ext_fn, ext_void, ExtRec\}\n\nfn call_imp():\n    ext_fn()\n\nfn call_imp_void():\n    ext_void()\n\nfn call_imp_ctor():\n    ExtRec(a: 1)\n"
+        var modules: Dict<text, ParserModule> = {}
+        modules["other_mod"] = parse_full_frontend(ext, "other_mod.spl", "other_mod", Logger(level: 0))
+        modules["imp_fn_tail"] = parse_full_frontend(src, "imp_fn_tail.spl", "imp_fn_tail", Logger(level: 0))
+        val files = [SourceFile(path: "other_mod.spl", content: ext, module_name: "other_mod"), SourceFile(path: "imp_fn_tail.spl", content: src, module_name: "imp_fn_tail")]
+        var lowering = hirlowering_for_module("imp_fn_tail.spl", module_surfaces_from_modules(modules, files).unwrap())
+        lowering.begin_module("imp_fn_tail.spl")
+        val hir = lowering.lower_module(modules["imp_fn_tail"])
         expect(ret_kind_name(hir, "call_imp")).to_equal("text")
         expect(ret_kind_name(hir, "call_imp_void")).to_equal("unit")
         expect(ret_kind_name(hir, "call_imp_ctor")).to_equal("named")
