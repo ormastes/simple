@@ -812,24 +812,48 @@ pub extern "C" fn rt_value_format_string(v: RuntimeValue, fmt_ptr: *const u8, fm
     unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
 }
 
+thread_local! {
+    static DISPLAY_VISITED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct DisplayVisitGuard;
+
+impl Drop for DisplayVisitGuard {
+    fn drop(&mut self) {
+        DISPLAY_VISITED.with(|v| {
+            v.borrow_mut().pop();
+        });
+    }
+}
+
 pub(crate) fn value_to_display_string(v: RuntimeValue) -> String {
-    value_to_display_string_inner(v, &mut Vec::new())
+    value_to_display_string_inner(v)
 }
 
 pub(crate) fn try_display_value_struct(v: RuntimeValue) -> Option<String> {
-    display_value_struct_inner(v, &mut Vec::new())
+    display_value_struct_inner(v)
 }
 
-fn display_value_struct_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> Option<String> {
+fn display_value_struct_inner(v: RuntimeValue) -> Option<String> {
     use crate::value::value_struct_layout::{
-        lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64, struct_field_valid, ValueStructFieldKind,
+        decode_struct_char_slot, lookup_struct_display_layout, read_struct_i64, read_struct_u32, read_struct_u64,
+        struct_field_valid, ValueStructFieldKind,
     };
     const MAX_VALUE_STRUCT_DISPLAY_DEPTH: usize = 32;
-    let (base, _, layout) = lookup_value_struct(v)?;
-    if visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH || visited.contains(&base) {
+    let (base, _, layout) = lookup_struct_display_layout(v)?;
+    let cycle_or_deep = DISPLAY_VISITED.with(|cell| {
+        let mut visited = cell.borrow_mut();
+        if visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH || visited.contains(&base) {
+            true
+        } else {
+            visited.push(base);
+            false
+        }
+    });
+    if cycle_or_deep {
         return Some(format!("{}(...)", layout.display_name));
     }
-    visited.push(base);
+    let _visit_guard = DisplayVisitGuard;
     let mut parts = Vec::with_capacity(layout.fields.len());
     for field in &layout.fields {
         let rendered = if !struct_field_valid(v, field) {
@@ -846,6 +870,11 @@ fn display_value_struct_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> Opti
                             "false".to_string()
                         }
                     }
+                    ValueStructFieldKind::Char => {
+                        decode_struct_char_slot(read_struct_u64(base, field.byte_offset))
+                            .map(|c| c.to_string())
+                            .unwrap_or_default()
+                    }
                     ValueStructFieldKind::F64 => {
                         format_float_display(f64::from_bits(read_struct_u64(base, field.byte_offset)))
                     }
@@ -859,18 +888,25 @@ fn display_value_struct_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> Opti
                     }
                     ValueStructFieldKind::Tagged => {
                         let rv = RuntimeValue::from_raw(read_struct_u64(base, field.byte_offset));
-                        value_to_display_string_inner(rv, visited)
+                        value_to_display_string_inner(rv)
+                    }
+                    ValueStructFieldKind::OptionalTagged => {
+                        let rv = RuntimeValue::from_raw(read_struct_u64(base, field.byte_offset));
+                        if rv.is_nil() {
+                            "Option::None".to_string()
+                        } else {
+                            value_to_display_string_inner(rv)
+                        }
                     }
                 }
             }
         };
         parts.push(format!("{}: {}", field.name, rendered));
     }
-    visited.pop();
     Some(format!("{}({})", layout.display_name, parts.join(", ")))
 }
 
-fn value_to_display_string_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> String {
+fn value_to_display_string_inner(v: RuntimeValue) -> String {
     match v.tag() {
         tags::TAG_SPECIAL => match v.payload() {
             tags::SPECIAL_NIL => "nil".to_string(),
@@ -883,7 +919,7 @@ fn value_to_display_string_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> S
         tags::TAG_INT => v.as_int().to_string(),
         tags::TAG_FLOAT => format_float_display(v.as_float()),
         tags::TAG_HEAP => {
-            if let Some(rendered) = display_value_struct_inner(v, visited) {
+            if let Some(rendered) = display_value_struct_inner(v) {
                 return rendered;
             }
             heap_value_to_display_string(v)
