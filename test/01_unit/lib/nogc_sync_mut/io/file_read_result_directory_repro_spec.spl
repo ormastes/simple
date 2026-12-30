@@ -1,0 +1,147 @@
+# Reproducer spec for interpreter_file_read_result_directory_is_empty_text_2026-12-30:
+# Verifies that file_read_result and its compatibility wrappers refuse a
+# directory with Err (matching compiled/JIT behavior) instead of returning
+# Ok("") under the interpreter, while keeping empty regular files as Ok("").
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{file_read, file_read_result, file_write}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, read_file_text_result, file_write_bytes, dir_create_all, dir_remove_all, process_run, host_os, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn _dir_repro_root(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val dir = "{base}/simple_file_read_dir_repro_{label}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+describe "file_read_result directory refusal reproducer":
+    it "returns Err for a directory instead of Ok empty text":
+        val root = _dir_repro_root("basic")
+        val sub = "{root}/target_dir"
+        expect(dir_create_all(sub)).to_equal(true)
+
+        match file_read_result(sub):
+            case Ok(content):
+                dir_remove_all(root)
+                fail("file_read_result(dir) returned Ok with len={content.len()}")
+            case Err(msg):
+                expect(msg).to_contain("cannot open directory:")
+                expect(msg).to_contain(sub)
+
+        val trailing = "{sub}/"
+        match file_read_result(trailing):
+            case Ok(content):
+                dir_remove_all(root)
+                fail("file_read_result(dir/) returned Ok with len={content.len()}")
+            case Err(msg):
+                expect(msg).to_contain("cannot open directory:")
+
+        match read_file_text_result(sub):
+            case Ok(_):
+                dir_remove_all(root)
+                fail("read_file_text_result(dir) returned Ok")
+            case Err(msg):
+                expect(msg).to_contain("cannot open directory:")
+
+        expect(file_read(sub)).to_equal("")
+        val opt = file_read_nullable(sub)
+        expect(opt.is_none()).to_equal(true)
+        dir_remove_all(root)
+
+    it "keeps empty regular files as Ok empty text and distinguishes missing files":
+        val root = _dir_repro_root("empty_missing")
+        val empty_path = "{root}/empty.txt"
+        val normal_path = "{root}/hello.txt"
+        val missing_path = "{root}/does_not_exist.txt"
+        expect(file_write_bytes(empty_path, [])).to_equal(true)
+        expect(file_write(normal_path, "hello directory guard\n")).to_equal(true)
+
+        match file_read_result(empty_path):
+            case Err(msg):
+                dir_remove_all(root)
+                fail("empty regular file returned Err: {msg}")
+            case Ok(content):
+                expect(content).to_equal("")
+
+        match file_read_nullable(empty_path):
+            case None:
+                dir_remove_all(root)
+                fail("empty regular file returned None from file_read_nullable")
+            case Some(content):
+                expect(content).to_equal("")
+
+        match file_read_result(normal_path):
+            case Err(msg):
+                dir_remove_all(root)
+                fail("normal regular file returned Err: {msg}")
+            case Ok(content):
+                expect(content).to_equal("hello directory guard\n")
+
+        match file_read_result(missing_path):
+            case Ok(_):
+                dir_remove_all(root)
+                fail("missing file returned Ok")
+            case Err(msg):
+                expect(msg).to_contain("failed to open:")
+
+        dir_remove_all(root)
+
+    it "refuses a symlink to a directory while following symlinks to regular files":
+        val root = _dir_repro_root("symlinks")
+        val sub = "{root}/real_dir"
+        val empty_path = "{root}/empty.txt"
+        val normal_path = "{root}/normal.txt"
+        expect(dir_create_all(sub)).to_equal(true)
+        expect(file_write_bytes(empty_path, [])).to_equal(true)
+        expect(file_write(normal_path, "via symlink")).to_equal(true)
+
+        if host_os() != "windows":
+            val dir_link = "{root}/link_to_dir"
+            val empty_link = "{root}/link_to_empty"
+            val file_link = "{root}/link_to_file"
+            val dangling_link = "{root}/link_dangling"
+            val (_o1, _e1, c1) = process_run("ln", ["-s", sub, dir_link])
+            val (_o2, _e2, c2) = process_run("ln", ["-s", empty_path, empty_link])
+            val (_o3, _e3, c3) = process_run("ln", ["-s", normal_path, file_link])
+            val (_o4, _e4, c4) = process_run("ln", ["-s", "{root}/absent_target", dangling_link])
+            expect(c1).to_equal(0)
+            expect(c2).to_equal(0)
+            expect(c3).to_equal(0)
+            expect(c4).to_equal(0)
+
+            match file_read_result(dir_link):
+                case Ok(_):
+                    dir_remove_all(root)
+                    fail("symlink to directory returned Ok")
+                case Err(msg):
+                    expect(msg).to_contain("cannot open directory:")
+            expect(file_read_nullable(dir_link).is_none()).to_equal(true)
+
+            match file_read_result(empty_link):
+                case Err(msg):
+                    dir_remove_all(root)
+                    fail("symlink to empty regular file returned Err: {msg}")
+                case Ok(content):
+                    expect(content).to_equal("")
+
+            match file_read_result(file_link):
+                case Err(msg):
+                    dir_remove_all(root)
+                    fail("symlink to regular file returned Err: {msg}")
+                case Ok(content):
+                    expect(content).to_equal("via symlink")
+
+            match file_read_result(dangling_link):
+                case Ok(_):
+                    dir_remove_all(root)
+                    fail("dangling symlink returned Ok")
+                case Err(msg):
+                    expect(msg).to_contain("failed to open:")
+        else:
+            match file_read_result(sub):
+                case Ok(_):
+                    dir_remove_all(root)
+                    fail("directory returned Ok")
+                case Err(msg):
+                    expect(msg).to_contain("cannot open directory:")
+
+        dir_remove_all(root)

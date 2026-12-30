@@ -1,0 +1,148 @@
+# Regression: doc/08_tracking/bug/remote_arm32_raw_link_undefined_bounds_check_2026-12-31.md
+# Verifies that LLVM IR emission only emits `@simple.bounds.guard`,
+# `@simple.index.guard`, and `declare i64 @__simple_intrinsic_bounds_check`
+# when the module actually uses a bounds/index check.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_delete, env_get, env_set, process_run}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_bootstrap.{bootstrap_emit_real_llvm_module_object}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.native.remote_arm32_compile.{compile_remote_arm32_binary}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+val ARM32_DATALAYOUT: text = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
+
+fn build_return_zero_module() -> MirModule:
+    val fn_main = MirFunction(
+        symbol: SymbolId(id: 1), name: "main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [],
+            terminator: MirTerminator.Ret(Some(mir_operand_const_int(0))))],
+        entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+        is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[fn_main.symbol] = fn_main
+    MirModule(name: "return_zero", functions: functions, statics: {}, constants: {}, types: {})
+
+fn build_checked_module(intrinsic_name: text) -> MirModule:
+    val args = [mir_operand_const_int(1), mir_operand_const_int(4)]
+    val fn_check = MirFunction(
+        symbol: SymbolId(id: 2), name: "checked_main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [MirInst(kind: MirInstKind.Intrinsic(None, intrinsic_name, args), span: None)],
+            terminator: MirTerminator.Ret(Some(mir_operand_const_int(0))))],
+        entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+        is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[fn_check.symbol] = fn_check
+    MirModule(name: "checked", functions: functions, statics: {}, constants: {}, types: {})
+
+describe "LLVM preamble omits unused bounds-check helpers":
+    it "emits zero bounds-check references for baremetal arm32 main returning 0":
+        step("Translate fn main() -> i64: 0 for thumbv7m-unknown-none-eabi")
+        val module = build_return_zero_module()
+        var translator = MirToLlvm.create_explicit_target(
+            module.name,
+            CodegenTarget.Arm,
+            "thumbv7m",
+            "unknown",
+            "none",
+            "eabi",
+            true,
+            ARM32_DATALAYOUT,
+            true
+        )
+        val ir = translator.translate_module_with_entry(module, true)
+        expect(ir).to_contain("define i64 @__simple_main()")
+        expect(ir).to_not_contain("__simple_intrinsic_bounds_check")
+        expect(ir).to_not_contain("simple.bounds.guard")
+        expect(ir).to_not_contain("simple.index.guard")
+
+    it "emits zero bounds-check references for hosted x86_64 main returning 0":
+        step("Translate fn main() -> i64: 0 for x86_64-unknown-linux-gnu")
+        val module = build_return_zero_module()
+        var translator = MirToLlvm.create(module.name, CodegenTarget.X86_64, None)
+        val ir = translator.translate_module_with_entry(module, true)
+        expect(ir).to_not_contain("__simple_intrinsic_bounds_check")
+        expect(ir).to_not_contain("simple.bounds.guard")
+        expect(ir).to_not_contain("simple.index.guard")
+
+    it "still emits simple.bounds.guard and declaration when bounds_check is used":
+        step("Translate a module invoking bounds_check intrinsic")
+        val module = build_checked_module("bounds_check")
+        var translator = MirToLlvm.create_explicit_target(
+            module.name,
+            CodegenTarget.Arm,
+            "thumbv7m",
+            "unknown",
+            "none",
+            "eabi",
+            true,
+            ARM32_DATALAYOUT,
+            true
+        )
+        val ir = translator.translate_module_with_entry(module, true)
+        expect(ir).to_contain("call void @simple.bounds.guard(i64 1, i64 4)")
+        expect(ir).to_contain("define private void @simple.bounds.guard(i64 %index, i64 %len)")
+        expect(ir).to_contain("declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+        expect(ir).to_not_contain("define private void @simple.index.guard(")
+
+    it "still emits simple.index.guard and declaration when hosted index_check is used":
+        step("Translate a hosted x86_64 module invoking index_check intrinsic")
+        val module = build_checked_module("index_check")
+        var translator = MirToLlvm.create(module.name, CodegenTarget.X86_64, None)
+        val ir = translator.translate_module(module)
+        expect(ir).to_contain("call void @simple.index.guard(i64 1, i64 4)")
+        expect(ir).to_contain("define private void @simple.index.guard(i64 %index, i64 %len)")
+        expect(ir).to_contain("declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+        expect(ir).to_not_contain("define private void @simple.bounds.guard(")
+
+    it "links fn main() -> i64 returning 0 via compile_remote_arm32_binary":
+        step("Compile and raw-link fn main() -> i64: 0 into an ARM32 Thumb image")
+        val compiled = compile_remote_arm32_binary("fn main() -> i64:\n    0\n", 0x20000000)
+        expect(compiled.is_ok()).to_equal(true)
+        expect(compiled.unwrap().len() > 0).to_equal(true)
+
+    it "assembles bootstrap_emit_real_llvm_module_object with and without bounds/index guards":
+        step("Exercise bootstrap_emit_llvm_trailer on unchecked, bounds_check, and index_check modules")
+        val prev_boot = env_get("SIMPLE_BOOTSTRAP")
+        val _ = env_set("SIMPLE_BOOTSTRAP", "1")
+        val cases: [(text, MirModule, bool)] = [
+            ("/tmp/wave5f50_boot_unchecked", build_return_zero_module(), false),
+            ("/tmp/wave5f50_boot_bounds", build_checked_module("bounds_check"), true),
+            ("/tmp/wave5f50_boot_index", build_checked_module("index_check"), true)
+        ]
+        for triple in cases:
+            val out_base = triple.0
+            val mod_case = triple.1
+            val expect_bounds_ref = triple.2
+            val res = bootstrap_emit_real_llvm_module_object(mod_case, out_base, 0)
+            var err_msg = ""
+            var obj_path = ""
+            match res:
+                case CompileResult.Success(path):
+                    obj_path = path ?? ""
+                case CompileResult.CodegenError(detail):
+                    err_msg = detail
+                case _:
+                    err_msg = "non-success compile result"
+            expect(err_msg).to_equal("")
+            expect(file_exists(obj_path)).to_equal(true)
+            val (nm_out, _nm_err, nm_code) = process_run("nm", [obj_path])
+            expect(nm_code).to_equal(0)
+            expect(nm_out.contains("__simple_intrinsic_bounds_check")).to_equal(expect_bounds_ref)
+            if obj_path != "" and file_exists(obj_path):
+                val _ = file_delete(obj_path)
+        val _ = env_set("SIMPLE_BOOTSTRAP", prev_boot)
