@@ -10,11 +10,19 @@ one and not with the declared type. This is how std.common.json builds objects.
 """
 
 use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_ir_output}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
 
 val HEAD = "fn number(v: f64):\n    (\"number\", v)\n\nfn string(v: text):\n    (\"string\", v)\n\nfn object(pairs: {text: any}) -> i64:\n    pairs.len()\n\nfn numbers(pairs: {text: f64}) -> i64:\n    pairs.len()\n\nfn take(v: f64) -> i64:\n    1\n\n"
 
@@ -41,3 +49,29 @@ describe "a dict literal where {text: any} is declared":
 
     it "still refuses a text where numbers are declared":
         expect(errors_of("fn go() -> i64:\n    numbers({\"a\": 1.5, \"b\": \"x\"})\n")).to_contain("E-TYPE-FLOAT-TEXT")
+
+val PROGRAM = """
+fn show(pairs: {text: any}) -> text:
+    val id = pairs["id"] as f64
+    val body = pairs["body"] as text
+    "{id} {body} {pairs.len()}"
+fn main() -> i64:
+    print(show({"id": 1.5, "body": "b"}))
+    val d: {text: any} = {"id": 2.25, "body": "c", "n": 7}
+    val n = d["n"] as i64
+    print("{show(d)} {n}")
+    0
+"""
+
+describe "a compiled program with such a literal":
+    if host_os() == "linux":
+        it "reads the f64, the text and the integer back":
+            var lowering = HirLowering.with_filename("any_dict.spl")
+            val hir = lowering.lower_module(parse_full_frontend(PROGRAM, "any_dict.spl", "any_dict", Logger(level: 0)))
+            var mir_lowering = MirLowering.new(hir.symbols)
+            val mir = mir_lowering.lower_module(hir)
+            expect(mir_lowering.errors.filter(\e: not e.message.starts_with("E-MIR-TYPE-Any")).len()).to_equal(0)
+            var llvm = MirToLlvm.create("any_dict", CodegenTarget.Host, None)
+            expect(native_ir_output([llvm.translate_module(mir)], "any_dict")).to_equal("1.5 b 2\n2.25 c 3 7\n")
+    else:
+        skip("reads the f64, the text and the integer back", "the link line uses Linux linker flags")

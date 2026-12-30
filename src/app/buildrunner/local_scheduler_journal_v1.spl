@@ -1,0 +1,199 @@
+# BuildRunner Local Scheduler Durable Lease Journal (v1)
+#
+# Extracted from local_scheduler_daemon_v1.spl to keep each module small enough
+# to compile cleanly inside a hard 6 GiB swapless cgroup without changing APIs.
+
+use std.io_runtime.{file_read_nullable, process_is_running}
+use app.io.file_ops.{file_atomic_write}
+use app.buildrunner.local_scheduler_types_v1.{
+    SchedulerConfigV1, SchedulerGrantV1, SchedulerSessionV1
+}
+use app.buildrunner.local_scheduler_state_v1.{
+    LocalSchedulerStateV1, local_scheduler_new_v1
+}
+
+pub fn local_scheduler_journal_path_v1(scheduler_dir: text) -> text:
+    scheduler_dir + "/leases.sdn"
+
+fn _clean_field_v1(value: text) -> text:
+    value.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+fn _bool_bit_v1(flag: bool) -> text:
+    if flag: "1" else: "0"
+
+fn _encode_session_line_v1(s: SchedulerSessionV1) -> text:
+    var parts: [text] = []
+    parts.push("SESSION")
+    parts.push(_clean_field_v1(s.session_id))
+    parts.push("{s.client_pid}")
+    parts.push(_clean_field_v1(s.worktree_root))
+    parts.push(_clean_field_v1(s.output_root))
+    parts.push(_clean_field_v1(s.producer_id))
+    parts.push("{s.weight_x100}")
+    parts.push("{s.threads_cap}")
+    parts.push("{s.registered_at_ms}")
+    parts.join("\t")
+
+fn _encode_grant_line_v1(g: SchedulerGrantV1) -> text:
+    var parts: [text] = []
+    parts.push("GRANT")
+    parts.push(_clean_field_v1(g.grant_id))
+    parts.push("{g.daemon_generation}")
+    parts.push(_clean_field_v1(g.session_id))
+    parts.push(_clean_field_v1(g.action_id))
+    parts.push(_clean_field_v1(g.idempotency_key))
+    parts.push(_clean_field_v1(g.action_class))
+    parts.push(_clean_field_v1(g.parent_grant_id))
+    parts.push(_clean_field_v1(g.scope_id))
+    parts.push(_clean_field_v1(g.output_lock_key))
+    parts.push(_clean_field_v1(g.history_key))
+    parts.push("{g.cpu_slots}")
+    parts.push("{g.lending_parent_cpu}")
+    parts.push("{g.reserved_ram_kib}")
+    parts.push("{g.current_ram_kib}")
+    parts.push("{g.peak_ram_kib}")
+    parts.push("{g.link_slots}")
+    parts.push("{g.priority}")
+    parts.push(_bool_bit_v1(g.replayable))
+    parts.push(_bool_bit_v1(g.is_heavy))
+    parts.push(_bool_bit_v1(g.is_unknown_heavy))
+    parts.push("{g.expected_duration_ms}")
+    parts.push("{g.granted_at_ms}")
+    parts.push("{g.start_deadline_ms}")
+    parts.push(_bool_bit_v1(g.started))
+    parts.push(_bool_bit_v1(g.cancelled))
+    parts.push(_bool_bit_v1(g.evict_requested))
+    parts.join("\t")
+
+# Encode active sessions and top-level/nested grants into durable TSV/SDN text.
+pub fn scheduler_journal_encode_sdn_v1(core: LocalSchedulerStateV1) -> text:
+    var lines: [text] = []
+    lines.push("BUILD_RUNNER_LOCAL_SCHEDULER_JOURNAL_V1\t{core.daemon_generation}\t{core.next_grant_seq}\t{_clean_field_v1(core.domain_id)}")
+    for s in core.sessions:
+        if not s.closed:
+            lines.push(_encode_session_line_v1(s))
+    for g in core.active_grants:
+        lines.push(_encode_grant_line_v1(g))
+    lines.join("\n") + "\n"
+
+fn _decode_session_parts_v1(parts: [text]) -> SchedulerSessionV1:
+    SchedulerSessionV1(
+        session_id: parts[1],
+        client_pid: parts[2].to_int() ?? 0,
+        worktree_root: parts[3],
+        output_root: parts[4],
+        producer_id: parts[5],
+        weight_x100: parts[6].to_int() ?? 100,
+        threads_cap: parts[7].to_int() ?? 0,
+        registered_at_ms: parts[8].to_int() ?? 0,
+        closed: false
+    )
+
+fn _decode_grant_parts_v1(parts: [text], default_gen: i64) -> SchedulerGrantV1:
+    SchedulerGrantV1(
+        grant_id: parts[1],
+        daemon_generation: parts[2].to_int() ?? default_gen,
+        session_id: parts[3],
+        action_id: parts[4],
+        idempotency_key: parts[5],
+        action_class: parts[6],
+        parent_grant_id: parts[7],
+        scope_id: parts[8],
+        output_lock_key: parts[9],
+        history_key: parts[10],
+        cpu_slots: parts[11].to_int() ?? 0,
+        lending_parent_cpu: parts[12].to_int() ?? 0,
+        reserved_ram_kib: parts[13].to_int() ?? 0,
+        current_ram_kib: parts[14].to_int() ?? 0,
+        peak_ram_kib: parts[15].to_int() ?? 0,
+        link_slots: parts[16].to_int() ?? 0,
+        priority: parts[17].to_int() ?? 0,
+        replayable: parts[18] == "1",
+        is_heavy: parts[19] == "1",
+        is_unknown_heavy: parts[20] == "1",
+        expected_duration_ms: parts[21].to_int() ?? 0,
+        granted_at_ms: parts[22].to_int() ?? 0,
+        start_deadline_ms: parts[23].to_int() ?? 0,
+        started: parts[24] == "1",
+        cancelled: parts[25] == "1",
+        evict_requested: parts[26] == "1"
+    )
+
+# Parse durable lease journal back into (generation, next_grant_seq, sessions, grants).
+@allow(primitive_api) # reason: journal decode returning ok flag, generation, next seq, sessions, grants
+pub fn scheduler_journal_decode_sdn_v1(raw: text) -> (bool, i64, i64, [SchedulerSessionV1], [SchedulerGrantV1]):
+    val lines = raw.split("\n")
+    if lines.len() == 0 or not lines[0].starts_with("BUILD_RUNNER_LOCAL_SCHEDULER_JOURNAL_V1\t"):
+        return (false, 0, 1, [], [])
+    val hdr = lines[0].split("\t")
+    if hdr.len() < 3:
+        return (false, 0, 1, [], [])
+    val gen = hdr[1].to_int() ?? 0
+    val next_seq = hdr[2].to_int() ?? 1
+    var sessions: [SchedulerSessionV1] = []
+    var grants: [SchedulerGrantV1] = []
+    for i in 1..lines.len():
+        val line = lines[i].trim()
+        if line == "":
+            continue
+        val parts = line.split("\t")
+        if parts[0] == "SESSION" and parts.len() >= 9:
+            sessions.push(_decode_session_parts_v1(parts))
+        elif parts[0] == "GRANT" and parts.len() >= 27:
+            grants.push(_decode_grant_parts_v1(parts, gen))
+    (true, gen, next_seq, sessions, grants)
+
+@allow(primitive_api) # reason: journal atomic persist status flag
+pub fn scheduler_daemon_persist_journal_v1(scheduler_dir: text,
+        core: LocalSchedulerStateV1) -> bool:
+    val payload = scheduler_journal_encode_sdn_v1(core)
+    file_atomic_write(local_scheduler_journal_path_v1(scheduler_dir), payload)
+
+fn _session_pid_for_v1(sessions: [SchedulerSessionV1], session_id: text) -> i64:
+    for s in sessions:
+        if s.session_id == session_id:
+            return s.client_pid
+    0
+
+# Reconcile prior-generation leases.sdn: retain grants whose client PID is alive,
+# reclaim orphaned dead-PID leases, and bump daemon_generation so stale receipts
+# cannot publish or release newer allocations.
+@allow(primitive_api) # reason: startup reconciliation returning (state, retained, reclaimed)
+pub fn scheduler_daemon_reconcile_journal_v1(scheduler_dir: text,
+        config: SchedulerConfigV1, domain_id: text,
+        check_pid_alive: bool = true) -> (LocalSchedulerStateV1, i64, i64):
+    val jpath = local_scheduler_journal_path_v1(scheduler_dir)
+    val raw = file_read_nullable(jpath) ?? ""
+    if raw == "":
+        return (local_scheduler_new_v1(config, 1, domain_id), 0, 0)
+    val parsed = scheduler_journal_decode_sdn_v1(raw)
+    if not parsed.0:
+        return (local_scheduler_new_v1(config, 1, domain_id), 0, 0)
+    val next_gen = parsed.1 + 1
+    var core = local_scheduler_new_v1(config, next_gen, domain_id)
+    core.next_grant_seq = if parsed.2 > 1: parsed.2 else: 1
+    var alive_sessions: [SchedulerSessionV1] = []
+    for s in parsed.3:
+        val alive = if not check_pid_alive or s.client_pid <= 0: true else: process_is_running(s.client_pid)
+        if alive:
+            alive_sessions.push(s)
+    var retained: i64 = 0
+    var reclaimed: i64 = 0
+    var kept_grants: [SchedulerGrantV1] = []
+    for g in parsed.4:
+        val pid = _session_pid_for_v1(parsed.3, g.session_id)
+        val alive = if not check_pid_alive or pid <= 0: true else: process_is_running(pid)
+        if alive:
+            var adopted = g
+            adopted.daemon_generation = next_gen
+            kept_grants.push(adopted)
+            retained = retained + 1
+        else:
+            reclaimed = reclaimed + 1
+    core.sessions = alive_sessions
+    core.active_grants = kept_grants
+    (core, retained, reclaimed)
+
+export local_scheduler_journal_path_v1
+export scheduler_journal_encode_sdn_v1, scheduler_journal_decode_sdn_v1
+export scheduler_daemon_persist_journal_v1, scheduler_daemon_reconcile_journal_v1

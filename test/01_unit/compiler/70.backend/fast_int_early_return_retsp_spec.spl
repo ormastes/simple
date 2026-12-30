@@ -1,0 +1,95 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: fast-int bytecode VM unwinds ret_sps on early return
+
+Regression spec for the #22518 P1 bug where `case 50` / `case 51` in
+`_fast_int_fn_exec_v1` (`src/compiler/70.backend/backend/interpreter_calls.spl`)
+saved only `ret_pcs` and `ret_bases` without saving/restoring
+`ret_sps[call_depth] = arg_base`. An early `return` inside a value-producing
+sub-expression while `call_depth > 0` leaked pending callee operand slots onto
+the caller's stack and corrupted subsequent expressions.
+
+Drives `InterpreterBackendImpl` directly from source so it tests the fixed
+compiler module on any runner.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_fast_int(src: text) -> text:
+    val module = parse_full_frontend(src, "fast_int_retsp_repro.spl", "fast_int_retsp_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("fast_int_retsp_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Fast-int VM early return operand stack unwind":
+    it "unwinds pending callee operands on early return inside a recursive sub-expression":
+        val src = """
+fn f(n: i64) -> i64:
+    val x = 10 + (if n <= 0: return 7 else: f(n - 1))
+    x
+
+fn main() -> i64:
+    100 + f(1)
+"""
+        expect(run_hir_fast_int(src)).to_equal("int:117")
+
+    it "preserves caller operands for f(1) + f(1) and deep recursion":
+        val src = """
+fn f(n: i64) -> i64:
+    val x = 10 + (if n <= 0: return 7 else: f(n - 1))
+    x
+
+fn main() -> i64:
+    f(1) + f(1) + f(4)
+"""
+        # 17 + 17 + 47 = 81
+        expect(run_hir_fast_int(src)).to_equal("int:81")
+
+    it "preserves caller operands across dual recursive calls with early return":
+        val src = """
+fn g(n: i64) -> i64:
+    if n <= 0:
+        return 1
+    if n == 1:
+        val _ignored = 99 + (if n == 1: return 2 else: 0)
+        return _ignored
+    g(n - 1) + g(n - 2)
+
+fn main() -> i64:
+    var total = 0
+    var i = 0
+    while i < 8:
+        total = total + g(i)
+        i = i + 1
+    total
+"""
+        # Sequence for n=0..7: 1, 2, 3, 5, 8, 13, 21, 34 => sum = 87
+        expect(run_hir_fast_int(src)).to_equal("int:87")
+
+    it "restores stack pointer accurately when accumulating across deep early returns":
+        val src = """
+fn h(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        val _dead = (acc * 3) + (if acc >= 0: return acc + 5 else: 0)
+        return _dead
+    acc + h(n - 1, acc + 1)
+
+fn main() -> i64:
+    h(0, 10) * 100 + h(3, 1) * 10 + h(5, 0)
+"""
+        # h(0,10)=15, h(3,1)=1+2+3+9=15, h(5,0)=0+1+2+3+4+10=20 => 1500 + 150 + 20 = 1670
+        expect(run_hir_fast_int(src)).to_equal("int:1670")

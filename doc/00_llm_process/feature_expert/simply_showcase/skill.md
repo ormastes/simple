@@ -117,3 +117,9 @@ the recursion guards between simply and this repo.
   `scripts/check/check-test-runner-single-lane-paths.shs`. Resume protocol when a sweep dies: diff the file list against
   `^(PASS|FAIL) ` verdicts, and the first unverdicted file in original order is
   the offender.
+
+## Portfolio shared components
+
+- Design: [`doc/03_plan/app/universal_platform/simply_portfolio_shared_components.md`](../../../03_plan/app/universal_platform/simply_portfolio_shared_components.md)
+- Group rule: other repos import its code -> `lib`; other repos call it as a service -> `infra`; otherwise -> `app`.
+- Shared logic goes to the SDK or a lib repo first, never copied into an app repo.

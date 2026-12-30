@@ -1,0 +1,105 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+# The name of a value never decides what it is
+
+`native_name_output_limit_reads_12000_2026-12-30`: MIR lowering emitted 12000
+for every name `OUTPUT_LIMIT`, before it looked for a local, a parameter or a
+module value. So a native program got a wrong value without a message. The
+compiler's own sources have a private value of that name
+(`src/app/cli/check_entry.spl`), and a program may have one too. Two modules of
+one program may also each have a private value of the same name.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+# The constants that the function `check` of the module `own` loads, in order,
+# or the messages of a refusal. `other` is a second module of the program.
+fn loaded(own: text, other: text) -> [text]:
+    val log = Logger(level: 0)
+    val own_path = "/tmp/value_name_spec/src/own.spl"
+    val other_path = "/tmp/value_name_spec/src/other.spl"
+    val own_ast = parse_full_frontend(own, own_path, "own", log)
+    val other_ast = parse_full_frontend(other, other_path, "other", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["own"] = own_ast
+    modules["other"] = other_ast
+    val sources = [
+        SourceFile(path: own_path, content: own, module_name: "own"),
+        SourceFile(path: other_path, content: other, module_name: "other")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var own_hl = hirlowering_for_module("own", surfaces)
+    var other_hl = hirlowering_for_module("other", surfaces)
+    own_hl.module_filename = own_path
+    other_hl.module_filename = other_path
+    val own_hir = own_hl.lower_module(own_ast)
+    val other_hir = other_hl.lower_module(other_ast)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["own"] = own_hir
+    prescan["other"] = other_hir
+    var ml = MirLowering.new_for_target(own_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    ml.prescan_module_struct_names(prescan, "own")
+    ml.prescan_module_struct_names(prescan, "other")
+    val mir = ml.lower_module(own_hir, [own_hir, other_hir])
+    var out: [text] = []
+    for e in ml.errors:
+        if e.fatal: out.push("error: " + e.message)
+    for f in mir.functions.values():
+        if f.name != "check" and not f.name.ends_with(".check"): continue
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Const(_, value, _):
+                        match value:
+                            case MirConstValue.Int(n): out.push("{n}")
+                            case MirConstValue.Float(x): out.push("{x}")
+                            case MirConstValue.FloatLexeme(x): out.push(x)
+                            case MirConstValue.Str(s): out.push(s)
+                            case _: out.push("another kind")
+                    case _: ()
+    out
+
+val EMPTY = "fn idle() -> i64: 0\n"
+
+describe "a value that has the name of one in the compiler":
+    it "keeps its integer, as val and as const":
+        for word in ["val", "const"]:
+            expect(loaded("{word} OUTPUT_LIMIT: i64 = 16777216\n\nfn check() -> i64:\n    OUTPUT_LIMIT\n", EMPTY)).to_equal(["16777216"])
+
+    it "keeps its text":
+        expect(loaded("val OUTPUT_LIMIT: text = \"wide\"\n\nfn check() -> text:\n    OUTPUT_LIMIT\n", EMPTY)).to_equal(["wide"])
+
+    it "keeps its float":
+        expect(loaded("val OUTPUT_LIMIT: f64 = 2.5\n\nfn check() -> f64:\n    OUTPUT_LIMIT\n", EMPTY)).to_equal(["2.5"])
+
+    it "keeps the value of a local":
+        expect(loaded("fn check() -> i64:\n    val OUTPUT_LIMIT = 5\n    OUTPUT_LIMIT\n", EMPTY)).to_equal(["5"])
+
+    it "is the argument when it is a parameter":
+        expect(loaded("fn check(OUTPUT_LIMIT: i64) -> i64:\n    OUTPUT_LIMIT\n", EMPTY)).to_equal([])
+
+    it "is the same as under any other name":
+        val body = "val NAME: i64 = 7\n\nfn check(n: i64) -> i64:\n    var left = NAME\n    left = left - n\n    if left > NAME: NAME else: left + NAME\n"
+        expect(loaded(body.replace("NAME", "OUTPUT_LIMIT"), EMPTY)).to_equal(loaded(body.replace("NAME", "ANSWER_LIMIT"), EMPTY))
+
+describe "private values of the same name in two modules":
+    it "each keep their own":
+        for sample in [["i64", "111", "222"], ["f64", "1.5", "2.5"], ["text", "\"own\"", "\"other\""]]:
+            for word in ["val", "const"]:
+                for name in ["SHARED_LIMIT", "OUTPUT_LIMIT"]:
+                    val own = "{word} {name}: {sample[0]} = {sample[1]}\n\nfn check() -> {sample[0]}:\n    {name}\n"
+                    val other = "{word} {name}: {sample[0]} = {sample[2]}\n\npub fn seen() -> {sample[0]}:\n    {name}\n"
+                    expect(loaded(own, other)).to_equal([sample[1].replace("\"", "")])

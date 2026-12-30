@@ -21,43 +21,57 @@
 # release_status: ready    every selected platform built every planned tool
 #                 partial  at least one tool is missing; missing_tools names it
 #                 blocked  nothing usable, or failed integrity/provenance (exit 1)
-# --check-required refuses (exit 1) when the release says that a required tool
-# is missing for a listed platform. A platform without a tools archive is not
-# judged here: the caller decides about its fallback.
+# missing_tools  names every tool whose row is not ok; "unrecorded" when planned
+#                tools have no row (their build was killed); "all" without a receipt
+# built_tools    names every tool whose row is ok
+# --check-required refuses (exit 1) unless built_tools names every required tool
+# for every listed platform. A release without built_tools cannot prove it.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$SCRIPT_DIR/../lib/host.shs"
 
-# Tools of a receipt that did not end "ok", comma separated, or "none".
-receipt_missing_tools() {
-  awk '
+# Tools of a receipt, comma separated, or "none": $2 = ok lists the built ones,
+# $2 = missing the others, plus "unrecorded" for planned tools without a row.
+receipt_tools() {
+  awk -v want="$2" '
+    function add(t) { out = out (out == "" ? "" : ",") t }
+    $1 == "tool_total_count:" { total = $2 + 0 }
     $1 == "-" && $2 == "tool:" { tool = $3; next }
-    $1 == "status:" && tool != "" { if ($2 != "ok") out = out (out == "" ? "" : ",") tool; tool = "" }
-    END { print (out == "" ? "none" : out) }' "$1"
+    $1 == "status:" && tool != "" { rows++; if (($2 == "ok") == (want == "ok")) add(tool); tool = "" }
+    END { if (want != "ok" && rows < total) add("unrecorded"); print (out == "" ? "none" : out) }' "$1"
 }
 
 check_required() {
   [ -f "$1" ] && [ -s "$1" ] || { echo "tools release check: no manifest: $1" >&2; exit 2; }
+  case "$2" in *[a-z]*) ;; *) echo "tools release check: no platform to check" >&2; exit 2 ;; esac
+  case "$3" in *[a-z]*) ;; *) echo "tools release check: the list of required tools is empty" >&2; exit 2 ;; esac
   _cr_bad=0
   for _cr_platform in $(printf '%s' "$2" | tr ',' ' '); do
     _cr_row=$(awk -v p="$_cr_platform" '
       $1 == "-" && $2 == "platform:" { on = ($3 == p); next }
       on && $1 == "status:" { s = $2 }
-      on && $1 == "missing_tools:" { m = $2 }
-      END { print s "|" m }' "$1")
+      on && $1 == "built_tools:" { b = $2 }
+      END { print s "|" b }' "$1")
     _cr_status=${_cr_row%%|*}
-    _cr_missing=${_cr_row#*|}
-    [ "$_cr_status" = partial ] || continue
-    if [ -z "$_cr_missing" ] || [ "$_cr_missing" = none ]; then
-      echo "tools release check: $_cr_platform is partial and the release does not say which tools are missing" >&2
+    _cr_built=${_cr_row#*|}
+    case "$_cr_status" in
+      qualified|partial) ;;
+      *)
+        echo "tools release check: this release has no tools for $_cr_platform (status: ${_cr_status:-not listed})" >&2
+        _cr_bad=1
+        continue
+        ;;
+    esac
+    if [ -z "$_cr_built" ]; then
+      echo "tools release check: the release does not say which tools it has for $_cr_platform" >&2
       _cr_bad=1
       continue
     fi
     _cr_hit=""
     for _cr_tool in $(printf '%s' "$3" | tr ',' ' '); do
-      case ",$_cr_missing," in *",$_cr_tool,"*) _cr_hit="${_cr_hit:+$_cr_hit,}$_cr_tool" ;; esac
+      case ",$_cr_built," in *",$_cr_tool,"*) ;; *) _cr_hit="${_cr_hit:+$_cr_hit,}$_cr_tool" ;; esac
     done
     if [ -n "$_cr_hit" ]; then
       echo "tools release check: $_cr_platform lacks required tools: $_cr_hit" >&2
@@ -79,6 +93,9 @@ platform: linux-x86_64
 overall_status: ok
 tool_ok_count: 1
 tool_total_count: 1
+tools:
+  - tool: simple_lint
+    status: ok
 EOF
   for _t in "tools-1.0.0-rc.80" "tools-v1.0.0-rc.1" "tools-v1.0.0"; do
     _v=$(printf '%s\n' "$_t" | sed -E 's/^(tools-v|tools-|rc-)//')
@@ -137,10 +154,28 @@ EOF
   if _msg=$(sh "$0" --check-required "$_part" linux-x86_64 simple_lint,spm 2>&1); then echo "SELFTEST FAIL: missing spm was accepted" >&2; exit 1; fi
   case "$_msg" in *"linux-x86_64 lacks required tools: spm") ;; *) echo "SELFTEST FAIL: refusal does not name spm: $_msg" >&2; exit 1 ;; esac
   sh "$0" --check-required "$_part" linux-x86_64 simple_lint >/dev/null 2>&1 || { echo "SELFTEST FAIL: a missing optional tool was refused" >&2; exit 1; }
-  sh "$0" --check-required "$_out" linux-x86_64 simple_lint,spm >/dev/null 2>&1 || { echo "SELFTEST FAIL: a complete release was refused" >&2; exit 1; }
-  # Releases made before missing_tools existed.
-  sed '/missing_tools:/d' "$_part" > "$_st_tmp/old.sdn"
-  if sh "$0" --check-required "$_st_tmp/old.sdn" linux-x86_64 spm >/dev/null 2>&1; then echo "SELFTEST FAIL: partial release without a list was accepted" >&2; exit 1; fi
+  sh "$0" --check-required "$_out" linux-x86_64 simple_lint >/dev/null 2>&1 || { echo "SELFTEST FAIL: a complete release was refused" >&2; exit 1; }
+  # Every planned tool was built, but the plan did not hold spm.
+  if sh "$0" --check-required "$_out" linux-x86_64 simple_lint,spm >/dev/null 2>&1; then echo "SELFTEST FAIL: a tool that was never planned was accepted" >&2; exit 1; fi
+  # A killed shard leaves no row for the tool it was building.
+  mkdir -p "$_st_tmp/killed/platform-tools-linux-x86_64"
+  sed '/tool: spm/,/status:/d' "$_st_tmp/part/platform-tools-linux-x86_64/receipt.sdn" > "$_st_tmp/killed/platform-tools-linux-x86_64/receipt.sdn"
+  _killed="$_st_tmp/killed.sdn"
+  sh "$0" "tools-v1.0.0-rc.1" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/killed" "$_st_tmp/pkg" "$_killed" release >/dev/null 2>&1 || { echo "SELFTEST FAIL: release of a killed shard was blocked" >&2; exit 1; }
+  grep -Fxq '    missing_tools: serial_mcp,unrecorded' "$_killed" || { echo "SELFTEST FAIL: a tool without a row is not reported" >&2; exit 1; }
+  if _msg=$(sh "$0" --check-required "$_killed" linux-x86_64 simple_lint,spm 2>&1); then echo "SELFTEST FAIL: a required tool without a row was accepted" >&2; exit 1; fi
+  case "$_msg" in *"linux-x86_64 lacks required tools: spm") ;; *) echo "SELFTEST FAIL: refusal does not name the tool without a row: $_msg" >&2; exit 1 ;; esac
+  # Platforms that are missing, not selected or unknown have no tools.
+  for _p in windows-x86_64 darwin-arm64 no-such; do
+    if sh "$0" --check-required "$_st_tmp/absent.sdn" "$_p" simple_lint >/dev/null 2>&1; then echo "SELFTEST FAIL: $_p without tools was accepted" >&2; exit 1; fi
+  done
+  for _e in "" "," " "; do
+    if sh "$0" --check-required "$_part" linux-x86_64 "$_e" >/dev/null 2>&1; then echo "SELFTEST FAIL: an empty required list was accepted" >&2; exit 1; fi
+    if sh "$0" --check-required "$_part" "$_e" simple_lint >/dev/null 2>&1; then echo "SELFTEST FAIL: an empty platform list was accepted" >&2; exit 1; fi
+  done
+  # Releases made before built_tools existed.
+  sed '/built_tools:/d' "$_part" > "$_st_tmp/old.sdn"
+  if sh "$0" --check-required "$_st_tmp/old.sdn" linux-x86_64 simple_lint >/dev/null 2>&1; then echo "SELFTEST FAIL: a release without a list was accepted" >&2; exit 1; fi
   if sh "$0" --check-required "$_st_tmp/none.sdn" linux-x86_64 spm >/dev/null 2>&1; then echo "SELFTEST FAIL: absent manifest was accepted" >&2; exit 1; fi
   printf 'corrupt\n' > "$_st_tmp/pkg/simple-libs-1.0.0-noarch.tar.gz"
   if sh "$0" "tools-v1.0.0" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad-libs.sdn" release >/dev/null 2>&1; then
@@ -292,6 +327,7 @@ for platform in $all_platforms; do
       echo "    selection: not_selected"
       echo "    status: not_selected"
       echo "    missing_tools: not_selected"
+      echo "    built_tools: none"
       echo "    source_revision: $source_revision"
       echo "    tool_ok_count: 0"
       echo "    tool_total_count: 0"
@@ -317,6 +353,7 @@ for platform in $all_platforms; do
       echo "    selection: selected"
       echo "    status: missing"
       echo "    missing_tools: all"
+      echo "    built_tools: none"
       echo "    source_revision: $source_revision"
       echo "    tool_ok_count: 0"
       echo "    tool_total_count: 0"
@@ -410,7 +447,8 @@ for platform in $all_platforms; do
     echo "    tier: $tier"
     echo "    selection: selected"
     echo "    status: $status"
-    echo "    missing_tools: $(receipt_missing_tools "$receipt")"
+    echo "    missing_tools: $(receipt_tools "$receipt" missing)"
+    echo "    built_tools: $(receipt_tools "$receipt" ok)"
     echo "    source_revision: $source_revision"
     echo "    tool_ok_count: ${r_ok:-0}"
     echo "    tool_total_count: ${r_tot:-0}"
