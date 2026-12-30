@@ -340,22 +340,33 @@ fn eval_text_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
             return val_make_int(s.last_index_of(r_needle))
         return val_make_int(-1)
 
-    # char_at is left BYTE-indexed on purpose: the compiled lanes lower it to
-    # rt_string_char_at, which is `rt_string_new(s->data + index, 1)` -- a raw
-    # one-byte slice (runtime_native.c). The seed disagrees (it uses
-    # `s.chars().nth(idx)`), so char_at is a genuine cross-lane divergence in
-    # its own right, but the split is between the SEED and the RUNTIME, not
-    # something this interpreter introduced -- matching the seed here would
-    # break agreement with native/JIT. Tracked separately in
-    # doc/08_tracking/bug/2026-08-01_interpreter_char_code_at_byte_indexed.md;
-    # do not "fix" one side of it in isolation.
+    # char_at is CODE-POINT indexed across all engines under the 2026-12-30
+    # owner decision (matching len(), s[i], s[a:b], Rust seed/JIT, and both
+    # contract specs). Negative and out-of-range indices return "".
+    # Step UTF-8 widths explicitly so behavior is code-point exact regardless
+    # of which runtime executes this interpreter.
     if method_name == "char_at":
         if arg_eids.len() > 0:
             val ca_idx_val = eval_expr(arg_eids[0])
             if eval_post_call_trap_active(): return -1
             val ca_idx = val_get_int(ca_idx_val)
-            if ca_idx >= 0 and ca_idx < s.len():
-                return val_make_text(s.substring(ca_idx, ca_idx + 1))
+            val ca_byte_len = s.byte_len()
+            if ca_idx >= 0 and ca_idx < ca_byte_len:
+                var ca_pos = 0
+                var ca_cp = 0
+                while ca_pos < ca_byte_len:
+                    val ca_lead = rt_string_byte_at(s, ca_pos) & 255
+                    var ca_width = 1
+                    if ca_lead >= 194 and ca_lead <= 223 and ca_pos + 2 <= ca_byte_len:
+                        ca_width = 2
+                    elif ca_lead >= 224 and ca_lead <= 239 and ca_pos + 3 <= ca_byte_len:
+                        ca_width = 3
+                    elif ca_lead >= 240 and ca_lead <= 244 and ca_pos + 4 <= ca_byte_len:
+                        ca_width = 4
+                    if ca_cp == ca_idx:
+                        return val_make_text(s.substring(ca_pos, ca_pos + ca_width))
+                    ca_pos = ca_pos + ca_width
+                    ca_cp = ca_cp + 1
             return val_make_text("")
         return val_make_text("")
 

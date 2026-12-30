@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-UNIT
+# design: doc/04_architecture/adr/ADR-005-text-index-yields-char.md
+# bug: doc/08_tracking/bug/text_char_at_unit_differs_between_engines_2026-12-30.md
+
+use std.spec.{describe, it, expect}
+
+extern fn rt_file_read_text(path: text) -> text
+
+describe "text.char_at counts Unicode code points (2026-12-30 owner decision)":
+    it "indexes ASCII and 2/3/4-byte UTF-8 by code point":
+        expect("hello".char_at(0)).to_equal("h")
+        expect("hello".char_at(4)).to_equal("o")
+        expect("h\u{e9}llo".char_at(1)).to_equal("\u{e9}")
+        expect("h\u{e9}llo".char_at(4)).to_equal("o")
+        val mb = "a\u{e9}\u{2014}\u{1F600}z"
+        expect(mb.char_at(0)).to_equal("a")
+        expect(mb.char_at(1)).to_equal("\u{e9}")
+        expect(mb.char_at(2)).to_equal("\u{2014}")
+        expect(mb.char_at(3)).to_equal("\u{1F600}")
+        expect(mb.char_at(4)).to_equal("z")
+
+    it "returns empty text for negative, code-point OOB, byte OOB, and empty receiver":
+        expect("h\u{e9}llo".char_at(-1)).to_equal("")
+        expect("h\u{e9}llo".char_at(5)).to_equal("")
+        expect("h\u{e9}llo".char_at(6)).to_equal("")
+        expect("a\u{e9}\u{2014}\u{1F600}z".char_at(5)).to_equal("")
+        expect("a\u{e9}\u{2014}\u{1F600}z".char_at(-10)).to_equal("")
+        expect("".char_at(0)).to_equal("")
+
+    it "matches char_at in MIR lowering, both self-hosted interpreters, and runtimes":
+        val mir_src = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl") ?? ""
+        expect(mir_src).to_contain("me try_lower_text_char_at_v1(")
+        val mir_idx = mir_src.index_of("me try_lower_text_char_at_v1(")
+        val mir_end = mir_src.index_of("me try_lower_text_search_and_transform_v1(")
+        val mir_fn = mir_src.slice(mir_idx, mir_end)
+        expect(mir_fn).to_contain("rt_string_char_at")
+        expect(mir_fn).to_not_contain("spl_str_slice")
+
+        val eval_src = rt_file_read_text("src/compiler/10.frontend/core/interpreter/_EvalOps/access_literal_assign_eval.spl") ?? ""
+        val eval_idx = eval_src.index_of("if method_name == \"char_at\":")
+        val eval_end = eval_src.index_of("# Text `at`:")
+        val eval_arm = eval_src.slice(eval_idx, eval_end)
+        expect(eval_arm).to_not_contain("s.substring(ca_idx, ca_idx + 1)")
+        expect(eval_arm).to_contain("ca_pos + ca_width")
+
+        val ctrl_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_control.spl") ?? ""
+        expect(ctrl_src).to_contain("fn _interp_text_char_at(")
+        expect(ctrl_src).to_contain("case \"char_at\": return Ok(backend_value_string_v1(_interp_text_char_at(s, n)))")
+
+        val twin_src = rt_file_read_text("src/runtime/simple_core/core_string.spl") ?? ""
+        expect(twin_src).to_contain("text_bytes_ascii(data, len)")
+        expect(twin_src).to_contain("return alloc_string(0)")
