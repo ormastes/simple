@@ -5346,17 +5346,22 @@ impl<'a> MirLowerer<'a> {
                 else {
                     continue;
                 };
+                // The type test is cheap, the scans below read the whole body.
+                if !self.copies_as_value_struct(*ty) {
+                    continue;
+                }
                 let payload_of = payload_extraction_arg(val).filter(|arg| self.holds_struct_payload(arg.ty, *ty));
+                if payload_of.is_none()
+                    && !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
+                {
+                    continue;
+                }
                 let only_leaf_reads = if payload_of.is_some() {
                     super::returned_struct_free::mentions_are_scalar_or_text_field_reads(body, *local_index)
                 } else {
                     super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
                 };
-                if !self.copies_as_value_struct(*ty)
-                    || !only_leaf_reads
-                    || (payload_of.is_none()
-                        && !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. }))
-                {
+                if !only_leaf_reads {
                     continue;
                 }
                 let ex = super::array_move::EscapeExempt {
