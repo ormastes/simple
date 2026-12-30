@@ -1067,7 +1067,33 @@ EOF
   grep -Fqx 'overall_status: failed' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" && \
     grep -Fqx '    status: failed_libunwind' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" || {
     echo "SELFTEST FAIL: missing libunwind.dll must record failed_libunwind receipt" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt + windows libunwind.dll staging verified)"
+  # Cross-arch Darwin build (e.g. darwin-x86_64 on arm64/aarch64) must wrap clang with --target=<triple>.
+  _cur_arch=$(uname -m 2>/dev/null || true)
+  case "$_cur_arch" in
+    arm64|aarch64) _xplat="darwin-x86_64"; _xtriple="x86_64-apple-darwin" ;;
+    x86_64) _xplat="darwin-arm64"; _xtriple="aarch64-apple-darwin" ;;
+    *) _xplat=""; _xtriple="" ;;
+  esac
+  if [ -n "$_xplat" ]; then
+    _mac_x_rc=0
+    (
+      cd "$_st_tmp" && \
+      SIMPLE_RELEASE_LINK_JOBS=1 SIMPLE_RELEASE_LINK_THREADS=1 \
+      LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+        --platform "$_xplat" \
+        --compiler "$_st_tmp/mock-darwin-compiler" \
+        --out "$_st_tmp/mac-cross" \
+        --tools macos_sandbox >/dev/null
+    ) || _mac_x_rc=$?
+    [ "$_mac_x_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin cross ($_xplat) mock compiler failed rc=$_mac_x_rc" >&2; exit 1; }
+    _mac_x_cc="$_st_tmp/mac-cross/toolchain/darwin-clang"
+    [ -x "$_mac_x_cc" ] || { echo "SELFTEST FAIL: missing darwin cross clang wrapper $_mac_x_cc" >&2; exit 1; }
+    grep -Fq -- "--target=$_xtriple" "$_mac_x_cc" || {
+      echo "SELFTEST FAIL: darwin cross wrapper missing --target=$_xtriple" >&2; exit 1; }
+    grep -Fqx "CC=$_mac_x_cc" "$_st_tmp/mac-cross/bin/macos_sandbox_worker.env" || {
+      echo "SELFTEST FAIL: darwin cross build did not export wrapped CC" >&2; exit 1; }
+  fi
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + darwin cross target + per-tool receipt + windows libunwind.dll staging verified)"
   exit 0
 }
 
@@ -1425,10 +1451,20 @@ run_tool_build() {
         elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
           _darwin_cc=$(command -v clang)
         fi
-        if [ -n "$_darwin_cc" ] && [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; then
+        _darwin_host_arch=$(uname -m 2>/dev/null || true)
+        _darwin_is_cross=0
+        case "$T_PLATFORM:$_darwin_host_arch" in
+          darwin-x86_64:arm64|darwin-x86_64:aarch64|darwin-arm64:x86_64) _darwin_is_cross=1 ;;
+        esac
+        if [ -n "$_darwin_cc" ] && { [ "$_darwin_is_cross" -eq 1 ] || [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; }; then
           _darwin_cc_wrap="$OUT_DIR/toolchain/darwin-clang"
-          write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
-            "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          if [ "$_darwin_is_cross" -eq 1 ]; then
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc" "--target=$T_CLANG_TRIPLE"
+          else
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          fi
           _darwin_cc="$_darwin_cc_wrap"
         fi
         _darwin_path="$PATH"
