@@ -222,6 +222,8 @@ pub struct InstrContext<'a, M: Module> {
     /// Vtable data IDs: struct_name → DataId for trait-impl structs.
     /// Used by compile_struct_init to write vtable_ptr at offset 0.
     pub vtable_data_ids: &'a std::collections::BTreeMap<String, cranelift_module::DataId>,
+    pub sandbox_fuel_var: Option<cranelift_frontend::Variable>,
+    pub sandbox_regfuel_body: bool,
     /// Vtable data IDs by TypeId (HIR TypeId → DataId).
     /// Used by MirInst::StructInit which has type_id, not struct_name.
     pub vtable_type_ids: &'a std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
@@ -438,6 +440,8 @@ impl<'a, M: Module> InstrContext<'a, M> {
             use_map,
             data_exports,
             vtable_data_ids,
+            sandbox_fuel_var: None,
+            sandbox_regfuel_body: false,
             vtable_type_ids,
             vtable_trait_redirects,
             type_value_kinds: Box::leak(Box::new(HashMap::new())),

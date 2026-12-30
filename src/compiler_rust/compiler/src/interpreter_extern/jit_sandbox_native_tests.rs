@@ -514,7 +514,7 @@ const CORPUS: &[(&str, &str, i64, i64)] = &[
         8,
     ),
     ("cpush", "fn cpush(n: i64) -> i64:\n    val g: fn(i64) -> i64 = \\x: x + 1\n    var xs: [i64] = []\n    xs.push(g(n))\n    xs[0]\n", 4, 5),
-    ("cjoin", "fn cjoin(n: i64) -> i64:\n    val s = [1, 2, n].join(\",\")\n    s.len()\n", 3, 5),
+    ("cjoin", "fn cjoin(n: i64) -> i64:\n    val s = [\"1\", \"2\", \"{n}\"].join(\",\")\n    s.len()\n", 3, 5),
     ("cmap", "fn cmap(n: i64) -> i64:\n    val g: fn(i64) -> i64 = \\x: x * 2\n    val ys = [1, 2, n].map(g)\n    ys[2]\n", 4, 8),
     (
         "ep",
@@ -1566,5 +1566,802 @@ fn poisoned_mutex_and_hostile_page_refusal_leave_no_stuck_lock() {
     assert!(sandbox.inner.is_poisoned());
     assert_eq!(error_text(h), "");
     assert_eq!(steps_used(h), 0);
+    cleanup(h);
+}
+
+#[test]
+fn non_text_array_join_returns_code_trap_under_decision_39() {
+    let h = compiled(
+        "",
+        "fn bad_join(n: i64) -> i64:\n    val s = [1, 2, n].join(\",\")\n    s.len()\n",
+    );
+    assert_eq!(call1(h, "bad_join", 3), (TRAP_CODE, 0));
+    assert_eq!(error_text(h), "runtime trap in compiled code");
+    // Scratch buffer must be empty after the trap unwind.
+    assert_eq!(SANDBOX_SCRATCH.with(|s| s.borrow().capacity()), 0);
+    cleanup(h);
+}
+
+#[test]
+fn unbounded_struct_allocation_stops_at_the_memory_limit_and_cleanup_reclaims_it() {
+    let source = concat!(
+        "struct Block:\n    a: i64\n    b: i64\n    c: i64\n    d: i64\n\n",
+        "fn spin_structs(n: i64) -> i64:\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val blk = Block(a: i, b: i + 1, c: i + 2, d: i + 3)\n",
+        "        acc = acc + blk.a\n",
+        "        i = i + 1\n",
+        "    acc\n"
+    );
+    let before_process = PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed);
+    let h = compiled("", source);
+    // 8 MiB memory budget: 500,000 * 32-byte structs (16 MiB) must hit TRAP_MEMORY.
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(0),
+        Value::Int(8 * 1024 * 1024),
+    ])
+    .expect("set_budget");
+    assert_eq!(call1(h, "spin_structs", 500_000).0, TRAP_MEMORY);
+    assert_eq!(error_text(h), "script execution memory limit reached");
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+    assert!(
+        lock_unpoisoned(&sandbox.inner).raw_bytes_live > 0,
+        "non-transient C struct allocations must be tracked on the instance"
+    );
+    cleanup(h);
+    let after_process = PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed);
+    // Cleanup must return the C-heap charge back to the process budget.
+    assert!(
+        after_process <= before_process + 256 * 1024,
+        "process charge leaked across struct cleanup: before={before_process}, after={after_process}"
+    );
+}
+
+#[test]
+fn cleanup_frees_abandoned_string_builders_and_rejects_stale_jir_entries() {
+    let source = concat!(
+        "extern fn rt_string_builder_new() -> i64\n",
+        "extern fn rt_string_builder_push(sb: i64, chunk: text) -> i64\n\n",
+        "fn abandon_On_trap(n: i64) -> i64:\n",
+        "    val sb = rt_string_builder_new()\n",
+        "    val chunk = \"x\".repeat(65536)\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        rt_string_builder_push(sb, chunk)\n",
+        "        i = i + 1\n",
+        "    10 / (n - n)\n"
+    );
+    let h = compiled("rt_string_builder_new rt_string_builder_push", source);
+    assert_eq!(call1(h, "abandon_On_trap", 16).0, TRAP_DIV_ZERO);
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+    let leaked_sb = {
+        let inner = lock_unpoisoned(&sandbox.inner);
+        assert_eq!(inner.string_builders.len(), 1);
+        *inner.string_builders.iter().next().unwrap()
+    };
+    cleanup(h);
+    // After cleanup, the builder's magic tag was poisoned & freed, so len returns -1.
+    assert_eq!(
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_len(leaked_sb) },
+        -1
+    );
+    // Stale JIR call / entry-reader attempts on a cleaned-up handle fail closed.
+    assert!(sandbox_call_jir(h, 0x1000, &[], 0x1000).is_err());
+    assert!(sandbox_call_entry_reader(h, 0x1000).is_err());
+}
+
+#[test]
+fn linear_64mib_string_replace_stops_at_20ms_deadline_without_leaking_scratch() {
+    // Build a 64 MiB text inside the sandbox heap once (`16 * 2^22 = 67,108,864` bytes),
+    // then measure `replace` and `contains` directly under a 20 ms deadline (#583 / #588)
+    // without confounding `invoke` wall-clock with 64 MiB input staging page faults.
+    let source = concat!(
+        "var big: text = \"\"\n\n",
+        "fn build_big(doublings: i64) -> i64:\n",
+        "    var s = \"aaaaaaaaaaaaaaaa\"\n",
+        "    var i = 0\n",
+        "    while i < doublings:\n",
+        "        s = s + s\n",
+        "        i = i + 1\n",
+        "    big = s\n",
+        "    big.len()\n\n",
+        "fn replace_all(n: i64) -> i64:\n",
+        "    val out = big.replace(\"a\", \"b\")\n",
+        "    out.len() + n\n\n",
+        "fn contains_many(n: i64) -> i64:\n",
+        "    var hits = 0\n",
+        "    var i = 0\n",
+        "    while i < 32:\n",
+        "        if big.contains(\"zq\"):\n",
+        "            hits = hits + 1\n",
+        "        i = i + 1\n",
+        "    hits + n\n"
+    );
+    let h = compiled("", source);
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(0),
+        Value::Int(512 * 1024 * 1024),
+    ])
+    .expect("set_budget init");
+    assert_eq!(call1(h, "build_big", 22), (0, 64 * 1024 * 1024));
+
+    // 20 ms deadline (20,000 us): previously `replace` on 64 MiB text overran to ~129 ms.
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(20_000),
+        Value::Int(512 * 1024 * 1024),
+    ])
+    .expect("set_budget");
+    arg_i64(h, 0);
+    let start = std::time::Instant::now();
+    let status = Host::new("").invoke(h, "replace_all");
+    let elapsed = start.elapsed();
+    eprintln!(
+        "[perf][replace_64mib_20ms_deadline] elapsed={:.2}ms status={status}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert_eq!(status, TRAP_DEADLINE, "64 MiB replace must trap at 20 ms deadline");
+    assert!(
+        elapsed < std::time::Duration::from_millis(60),
+        "64 MiB replace overran 20 ms deadline too far: {elapsed:?}"
+    );
+    assert_eq!(
+        SANDBOX_SCRATCH.with(|s| s.borrow().capacity()),
+        0,
+        "trapped linear replace must reclaim SANDBOX_SCRATCH capacity"
+    );
+
+    arg_i64(h, 0);
+    let start_c = std::time::Instant::now();
+    let status_c = Host::new("").invoke(h, "contains_many");
+    let elapsed_c = start_c.elapsed();
+    eprintln!(
+        "[perf][contains_64mib_20ms_deadline] elapsed={:.2}ms status={status_c}",
+        elapsed_c.as_secs_f64() * 1000.0
+    );
+    assert_eq!(status_c, TRAP_DEADLINE, "64 MiB contains loop must trap at 20 ms deadline");
+    assert!(
+        elapsed_c < std::time::Duration::from_millis(60),
+        "64 MiB contains overran 20 ms deadline too far: {elapsed_c:?}"
+    );
+    cleanup(h);
+}
+
+#[test]
+fn fib35_step_budget_overhead_and_exact_steps_used() {
+    // Unsandboxed Cranelift JIT baseline for fib(35).
+    let ast = Parser::new(FIB).parse().expect("parse fib");
+    let hir_mod = hir::lower(&ast).expect("hir fib");
+    let mir_mod = lower_to_mir_sandbox(&hir_mod).expect("mir fib");
+    let mut plain_jit = JitCompiler::new().expect("plain jit");
+    plain_jit.compile_module(&mir_mod).expect("compile plain fib");
+    // Warm up both engines, then take best-of-3 interleaved runs to avoid
+    // heterogeneous core-migration skew on big.LITTLE hosts.
+    assert_eq!(unsafe { plain_jit.call_i64_i64("fib", 20).unwrap() }, 6765);
+    let h = compiled("", FIB);
+    set_budget(h, 50_000_000, 0);
+    assert_eq!(call1(h, "fib", 20), (0, 6765));
+    assert_eq!(steps_used(h), 21_891);
+
+    let mut plain_elapsed = std::time::Duration::MAX;
+    let mut sandbox_elapsed = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let t_plain = std::time::Instant::now();
+        let plain_res = unsafe { plain_jit.call_i64_i64("fib", 35).unwrap() };
+        plain_elapsed = plain_elapsed.min(t_plain.elapsed());
+        assert_eq!(plain_res, 9_227_465);
+
+        let t_sandbox = std::time::Instant::now();
+        let (status, sandbox_res) = call1(h, "fib", 35);
+        sandbox_elapsed = sandbox_elapsed.min(t_sandbox.elapsed());
+        assert_eq!((status, sandbox_res), (0, 9_227_465));
+        assert_eq!(steps_used(h), 29_860_703);
+    }
+
+    let plain_ms = plain_elapsed.as_secs_f64() * 1000.0;
+    let sandbox_ms = sandbox_elapsed.as_secs_f64() * 1000.0;
+    let overhead_pct = ((sandbox_ms - plain_ms) / plain_ms.max(0.001)) * 100.0;
+    eprintln!(
+        "[perf][fib35] plain_jit={plain_ms:.2}ms sandbox_jit={sandbox_ms:.2}ms overhead={overhead_pct:+.2}%"
+    );
+    cleanup(h);
+    unsafe { plain_jit.free_memory() };
+}
+
+#[test]
+fn hybrid_host_jit_callbacks_resolve_and_jit_import_resolves_never_shadows_sandbox() {
+    use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
+    use crate::codegen::ExecutionManager;
+
+    let provider = default_runtime_provider();
+    for sym in [
+        "rt_jit_sandbox_create",
+        "rt_jit_sandbox_compile",
+        "rt_jit_sandbox_invoke",
+        "rt_jit_sandbox_cleanup",
+        "rt_jit_compile_ir",
+        "rt_jit_ir_function_count",
+        "rt_jit_call_desc",
+        "rt_jit_entry_count",
+    ] {
+        assert!(
+            !crate::codegen::jit::jit_import_resolves(provider.as_ref(), sym),
+            "{sym} must never resolve directly to jit_sandbox_twins via dlsym"
+        );
+    }
+
+    // Compile host functions into a live Cranelift LocalExecutionManager (as
+    // `simple run` does), with an EMPTY interpreter function table, and prove
+    // sandboxed code invokes them with status 0 (not status 8!).
+    let host_src = concat!(
+        "var host_acc: i64 = 100\n\n",
+        "fn host_bump(delta: i64) -> i64:\n",
+        "    host_acc = host_acc + delta\n",
+        "    host_acc\n\n",
+        "fn host_mix_text(prefix: text, n: i64) -> text:\n",
+        "    \"{prefix}:{n}\"\n\n",
+        "fn main() -> i32:\n",
+        "    0\n"
+    );
+    let host_ast = Parser::new(host_src).parse().expect("parse host");
+    let host_hir = hir::lower(&host_ast).expect("hir host");
+    let host_mir = crate::mir::lower_to_mir(&host_hir).expect("mir host");
+    let mut em = LocalExecutionManager::new(JitBackend::Cranelift).expect("host em");
+    em.compile_module(&host_mir).expect("compile host");
+    assert_eq!(em.execute("main", &[]).expect("run host main"), 0);
+
+    let page = concat!(
+        "extern fn host_bump(delta: i64) -> i64\n",
+        "extern fn host_mix_text(prefix: text, n: i64) -> text\n\n",
+        "fn run(n: i64) -> text:\n",
+        "    val v = host_bump(n)\n",
+        "    host_mix_text(\"acc\", v)\n"
+    );
+    let h = compiled("host:host_bump host:host_mix_text", page);
+
+    // Enter active host JIT scope with an EMPTY interpreter Host table,
+    // reproducing `simple run` where `INTERP_FUNCTIONS` is empty.
+    let jit_fns = match () {
+        _ => {
+            // Re-run via active scope helper using a standalone JitCompiler to verify
+            // both global mutation and text marshaling across host/sandbox heaps.
+            let mut host_jit = JitCompiler::new().expect("host_jit");
+            host_jit.compile_module(&host_mir).expect("compile host_jit");
+            unsafe { host_jit.call_i64_void("main").expect("init globals") };
+            let _scope = crate::codegen::jit_sandbox::enter_active_host_jit(host_jit.host_callable_fns());
+            let mut empty_interp = Host::new("");
+            arg_i64(h, 23);
+            assert_eq!(empty_interp.invoke(h, "run"), 0, "{}", error_text(h));
+            assert_eq!(result_text(h), "acc:123");
+            arg_i64(h, 7);
+            assert_eq!(empty_interp.invoke(h, "run"), 0, "{}", error_text(h));
+            assert_eq!(result_text(h), "acc:130");
+            drop(_scope);
+            unsafe { host_jit.free_memory() };
+        }
+    };
+    let _ = jit_fns;
+    cleanup(h);
+}
+
+#[test]
+fn hybrid_host_jit_reentrant_rt_interp_call_does_not_double_borrow_interp_env() {
+    use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
+    use crate::codegen::ExecutionManager;
+
+    crate::interpreter_sffi::init_interpreter_handlers();
+
+    // Exact end-to-end hybrid-JIT flow (`simple run`): outer compiled `main`
+    // calls `rt_jit_sandbox_*` via `rt_interp_call`, sandbox calls compiled
+    // `host_twice`, and `host_twice` re-enters `rt_jit_sandbox_*` via nested
+    // `rt_interp_call` without tripping `INTERP_ENV` RefCell double-borrow.
+    let host_src = concat!(
+        "extern fn rt_jit_sandbox_create(imports: text) -> i64\n",
+        "extern fn rt_jit_sandbox_compile(handle: i64, source: text, trust: text) -> text\n",
+        "extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64\n",
+        "extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64\n",
+        "extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64\n",
+        "extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64\n\n",
+        "fn host_twice(h: i64, n: i64) -> i64:\n",
+        "    rt_jit_sandbox_arg_i64(h, n * 2)\n",
+        "    val st = rt_jit_sandbox_invoke(h, \"inner\")\n",
+        "    rt_jit_sandbox_result_i64(h) + st * 1000\n\n",
+        "fn main() -> i64:\n",
+        "    val h = rt_jit_sandbox_create(\"host:host_twice\")\n",
+        "    val src = \"extern fn host_twice(h: i64, n: i64) -> i64\\nfn inner(n: i64) -> i64:\\n    n + 50\\nfn outer(h: i64) -> i64:\\n    host_twice(h, 50)\\n\"\n",
+        "    val err = rt_jit_sandbox_compile(h, src, \"trusted_bundle\")\n",
+        "    if err != \"\":\n",
+        "        rt_jit_sandbox_cleanup(h)\n",
+        "        return -1\n",
+        "    rt_jit_sandbox_arg_i64(h, h)\n",
+        "    val st = rt_jit_sandbox_invoke(h, \"outer\")\n",
+        "    val res = rt_jit_sandbox_result_i64(h)\n",
+        "    val cl = rt_jit_sandbox_cleanup(h)\n",
+        "    if st != 0 or cl != 0:\n",
+        "        return -2 - st * 10\n",
+        "    res\n"
+    );
+    let host_ast = Parser::new(host_src).parse().expect("parse reentrant host");
+    let host_hir = hir::lower(&host_ast).expect("hir reentrant host");
+    let mut host_mir = crate::mir::lower_to_mir(&host_hir).expect("mir reentrant host");
+    let non_compilable: HashSet<String> = [
+        "rt_jit_sandbox_create",
+        "rt_jit_sandbox_compile",
+        "rt_jit_sandbox_arg_i64",
+        "rt_jit_sandbox_invoke",
+        "rt_jit_sandbox_result_i64",
+        "rt_jit_sandbox_cleanup",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let boxed_returns: HashSet<String> = ["rt_jit_sandbox_compile"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    crate::mir::hybrid::apply_hybrid_transform(&mut host_mir, &non_compilable, &boxed_returns);
+
+    let mut em = LocalExecutionManager::new(JitBackend::Cranelift).expect("host em");
+    em.compile_module(&host_mir).expect("compile hybrid host");
+    let out = em.execute("main", &[]).expect("execute hybrid main");
+    assert_eq!(out, 150);
+}
+
+#[test]
+fn self_recursive_function_with_internal_loop_cannot_double_fuel_or_bypass_budgets() {
+    // Regression for PR #22427 P0 review finding: a self-recursive function
+    // satisfying all scalar size bounds (`<= 6` params, `<= 16` locals, `<= 32`
+    // MIR instructions) that ALSO contains an internal `while` loop (`> FUEL_SLICE`
+    // iterations) previously got rewritten as `__sandbox_regfuel__*`, causing its
+    // loop back-edge to overwrite `state.fuel` and double fuel on return.
+    let source = concat!(
+        "fn loopy_rec(n: i64) -> i64:\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < 20000:\n",
+        "        acc = acc + 1\n",
+        "        i = i + 1\n",
+        "    if n <= 0:\n",
+        "        return acc\n",
+        "    acc + loopy_rec(n - 1)\n\n",
+        "fn exploit_outer(rounds: i64) -> i64:\n",
+        "    var total = 0\n",
+        "    var r = 0\n",
+        "    while r < rounds:\n",
+        "        total = total + loopy_rec(1)\n",
+        "        r = r + 1\n",
+        "    total\n"
+    );
+    let h = compiled("", source);
+
+    // 1. Tight step limit (50,000) must trap on the second `loopy_rec` call
+    //    instead of doubling fuel exponentially across `exploit_outer(1000)`.
+    set_budget(h, 50_000, 0);
+    assert_eq!(call1(h, "exploit_outer", 1_000), (TRAP_STEPS, 0));
+    assert_eq!(steps_used(h), 50_000);
+
+    // 2. Exact step accounting when budget suffices:
+    //    `loopy_rec(1)` = 2 entries * (1 entry tick + 20,000 back-edge ticks) = 40,002 ticks.
+    //    `exploit_outer(2)` = 1 entry tick + 2 * (1 outer back-edge tick + 40,002) = 80,007 ticks.
+    let exact = 1 + 2 * (1 + 2 * (1 + 20_000));
+    set_budget(h, exact, 0);
+    assert_eq!(call1(h, "exploit_outer", 2), (0, 80_000));
+    assert_eq!(steps_used(h), exact);
+    set_budget(h, exact - 1, 0);
+    assert_eq!(call1(h, "exploit_outer", 2).0, TRAP_STEPS);
+    assert_eq!(steps_used(h), exact - 1);
+
+    // 3. Deadline budget (15 ms) also stops `exploit_outer` promptly under large step budget.
+    set_budget(h, 500_000_000, 15_000);
+    let started = std::time::Instant::now();
+    assert_eq!(call1(h, "exploit_outer", 1_000_000).0, TRAP_DEADLINE);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "loopy_rec bypassed 15ms deadline: {:?}",
+        started.elapsed()
+    );
+    cleanup(h);
+}
+
+#[test]
+fn repeated_compile_invoke_cleanup_never_returns_stale_interned_literals() {
+    // Regression for PR #22427 review finding: `JITModule::free_memory()` frees
+    // the module's `readonly` data segment, so if sandbox literals entered the
+    // process-global `STRING_LITERAL_INTERN` cache (keyed by `(rodata_ptr, len)`),
+    // a later module receiving a recycled readonly segment address for an
+    // equal-length literal would return stale text from the earlier module.
+    let before_charged = PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut host = Host::new("");
+    for iter in 0..96usize {
+        // Every iteration compiles a distinct literal of identical 28-byte length.
+        let expected_lit = format!("sandbox_literal_payload_{iter:04}");
+        assert_eq!(expected_lit.len(), 28);
+        let source = format!(
+            concat!(
+                "fn read_twice(reps: i64) -> text:\n",
+                "    var out = \"\"\n",
+                "    var i = 0\n",
+                "    while i < reps:\n",
+                "        out = \"{lit}\"\n",
+                "        i = i + 1\n",
+                "    out + \"|\" + \"{lit}\"\n"
+            ),
+            lit = expected_lit
+        );
+        let h = compiled("", &source);
+        arg_i64(h, 8);
+        assert_eq!(host.invoke(h, "read_twice"), 0, "iter {iter}: {}", error_text(h));
+        let expected_out = format!("{expected_lit}|{expected_lit}");
+        assert_eq!(
+            result_text(h),
+            expected_out,
+            "stale interned literal observed at iteration {iter}"
+        );
+        cleanup(h);
+    }
+    let after_charged = PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        after_charged <= before_charged + 512 * 1024,
+        "per-instance literal cache leaked across 96 cleanups: before={before_charged}, after={after_charged}"
+    );
+}
+
+#[test]
+fn forged_double_freed_and_foreign_string_builder_handles_are_rejected_safely() {
+    // Regression for PR #22427 P1 review finding: `sandbox_rt_string_builder_*`
+    // must validate ownership against `frame.string_builders` BEFORE dereferencing
+    // any raw pointer handle, preventing arbitrary pointer dereference, double-free,
+    // or cross-boundary hijacking of host / sibling-sandbox StringBuilders.
+    let host_sb = simple_runtime::value::string_builder::rt_string_builder_new();
+    assert_ne!(host_sb, 0);
+    let host_piece = simple_runtime::value::rt_string_new(b"host-secret".as_ptr(), 11);
+    assert_eq!(
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_push(host_sb, host_piece) },
+        1
+    );
+
+    let sibling_src = concat!(
+        "extern fn rt_string_builder_new() -> i64\n",
+        "extern fn rt_string_builder_push(sb: i64, chunk: text) -> i64\n\n",
+        "fn make_sb(n: i64) -> i64:\n",
+        "    val sb = rt_string_builder_new()\n",
+        "    rt_string_builder_push(sb, \"sibling-data\")\n",
+        "    sb + n * 0\n"
+    );
+    let sibling_h = compiled("rt_string_builder_new rt_string_builder_push", sibling_src);
+    let (sib_status, sibling_sb) = call1(sibling_h, "make_sb", 0);
+    assert_eq!(sib_status, 0);
+    assert_ne!(sibling_sb, 0);
+
+    let guest_src = concat!(
+        "extern fn rt_string_builder_new() -> i64\n",
+        "extern fn rt_string_builder_push(sb: i64, chunk: text) -> i64\n",
+        "extern fn rt_string_builder_len(sb: i64) -> i64\n",
+        "extern fn rt_string_builder_finish(sb: i64) -> any\n",
+        "extern fn rt_string_builder_free(sb: i64)\n\n",
+        "fn probe_foreign_or_forged(target: i64) -> any:\n",
+        "    val l = rt_string_builder_len(target)\n",
+        "    val p = rt_string_builder_push(target, \"hijack\")\n",
+        "    val f = rt_string_builder_finish(target)\n",
+        "    rt_string_builder_free(target)\n",
+        "    [f, l, p]\n\n",
+        "fn exercise_double_finish_and_free(n: i64) -> any:\n",
+        "    val sb = rt_string_builder_new()\n",
+        "    rt_string_builder_push(sb, \"hello\")\n",
+        "    rt_string_builder_push(sb, \" world\")\n",
+        "    val first = rt_string_builder_finish(sb)\n",
+        "    val second = rt_string_builder_finish(sb)\n",
+        "    rt_string_builder_free(sb)\n",
+        "    val after_len = rt_string_builder_len(sb)\n",
+        "    val after_push = rt_string_builder_push(sb, \"stale\")\n",
+        "    val sb2 = rt_string_builder_new()\n",
+        "    rt_string_builder_push(sb2, \"temp\")\n",
+        "    rt_string_builder_free(sb2)\n",
+        "    rt_string_builder_free(sb2)\n",
+        "    val after_free_finish = rt_string_builder_finish(sb2)\n",
+        "    [first, second, after_free_finish, after_len, after_push, n]\n"
+    );
+    let h = compiled(
+        "rt_string_builder_new rt_string_builder_push rt_string_builder_len rt_string_builder_finish rt_string_builder_free",
+        guest_src,
+    );
+
+    let mut host = Host::new("");
+    // Forged addresses (`0`, `0xdead_beef`, `-1`), host builder, and sibling-sandbox builder:
+    // all must report finish=nil, len=-1, push=0.
+    for target in [0i64, 0xdead_beefi64, -1i64, host_sb, sibling_sb] {
+        arg_i64(h, target);
+        assert_eq!(
+            host.invoke(h, "probe_foreign_or_forged"),
+            0,
+            "target handle {target:#x}: {}",
+            error_text(h)
+        );
+        assert_eq!(
+            result_any(h),
+            Value::array(vec![Value::Nil, Value::Int(-1), Value::Int(0)]),
+            "target handle {target:#x} was not rejected"
+        );
+    }
+
+    // Double-finish and double-free on guest-owned handles are safe no-ops / nil.
+    arg_i64(h, 7);
+    assert_eq!(host.invoke(h, "exercise_double_finish_and_free"), 0, "{}", error_text(h));
+    assert_eq!(
+        result_any(h),
+        Value::array(vec![
+            Value::text("hello world"),
+            Value::Nil,
+            Value::Nil,
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(7),
+        ])
+    );
+
+    // Verify neither the host builder nor the sibling builder was touched or freed!
+    assert_eq!(
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_len(host_sb) },
+        11
+    );
+    assert_eq!(
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_len(sibling_sb) },
+        12
+    );
+    let host_finished = unsafe { simple_runtime::value::string_builder::rt_string_builder_finish(host_sb) };
+    assert_eq!(
+        raw_text_to_value(host_finished.to_raw() as i64),
+        Ok(Value::text("host-secret"))
+    );
+
+    cleanup(h);
+    cleanup(sibling_h);
+}
+
+#[test]
+fn linear_string_allocating_loops_enforce_tight_memory_limit_inside_single_call() {
+    // Regression for PR #22427 P1 review finding: `find_all`, `split`,
+    // `split_limit`, and `lines` allocate in loops and must check `memory_limit`
+    // alongside `poll_active_deadline()` so a single call with a generous deadline
+    // and tight memory budget traps with `TRAP_MEMORY`.
+    let source = concat!(
+        "extern fn rt_string_split_limit(s: text, delim: text, limit: i64) -> [text]\n\n",
+        "var corpus: text = \"\"\n\n",
+        "fn build_corpus(doublings: i64) -> i64:\n",
+        "    var s = \"aaaa\\n\"\n",
+        "    var i = 0\n",
+        "    while i < doublings:\n",
+        "        s = s + s\n",
+        "        i = i + 1\n",
+        "    corpus = s\n",
+        "    corpus.len()\n\n",
+        "fn run_find_all(n: i64) -> i64:\n",
+        "    corpus.find_all(\"a\").len() + n\n\n",
+        "fn run_split(n: i64) -> i64:\n",
+        "    corpus.split(\"\\n\").len() + n\n\n",
+        "fn run_split_limit(lim: i64) -> i64:\n",
+        "    rt_string_split_limit(corpus, \"\\n\", lim).len()\n\n",
+        "fn run_lines(n: i64) -> i64:\n",
+        "    corpus.lines().len() + n\n"
+    );
+    for (entry, arg) in [
+        ("run_find_all", 0i64),
+        ("run_split", 0i64),
+        ("run_split_limit", 450_000i64),
+        ("run_lines", 0i64),
+    ] {
+        let h = compiled("rt_string_split_limit", source);
+        // Build `5 * 2^19 = 2,621,440` byte corpus (524,288 lines, 2,097,152 'a's).
+        rt_jit_sandbox_set_budget(&[
+            Value::Int(h),
+            Value::Int(50_000_000),
+            Value::Int(10_000_000),
+            Value::Int(64 * 1024 * 1024),
+        ])
+        .expect("setup budget");
+        assert_eq!(call1(h, "build_corpus", 19), (0, 5 * (1 << 19)));
+
+        // Leave only 1 MiB of remaining instance memory headroom (charged + 1 MiB)
+        // with a generous 10 s deadline; each operation needs >= 16..30 MiB and
+        // MUST trap with TRAP_MEMORY inside the single runtime call.
+        let charged = {
+            let sb = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+            let c = lock_unpoisoned(&sb.inner).memory_charged;
+            c
+        };
+        rt_jit_sandbox_set_budget(&[
+            Value::Int(h),
+            Value::Int(50_000_000),
+            Value::Int(10_000_000),
+            Value::Int(charged + 1024 * 1024),
+        ])
+        .expect("tight memory budget");
+
+        let (status, _) = call1(h, entry, arg);
+        assert_eq!(
+            status,
+            TRAP_MEMORY,
+            "{entry} failed to enforce tight memory_limit inside single call: {}",
+            error_text(h)
+        );
+        assert_eq!(error_text(h), "script execution memory limit reached", "{entry}");
+        cleanup(h);
+    }
+}
+
+#[test]
+fn interpreted_host_callback_clears_host_context_preventing_jit_reentry_aliasing() {
+    // Regression for PR #22427 P1 review finding: while `host_dispatch` is
+    // running an interpreted host callback (`exec_function_with_value_args`
+    // holding live `&mut Env` / `&mut HashMap` borrows), `HOST_CONTEXT` must
+    // be cleared so any nested JIT -> `rt_jit_sandbox_invoke_from_jit` call
+    // cannot alias those mutable borrows, and restored on return so subsequent
+    // interpreted host callbacks in the same outer `invoke` continue working.
+    use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
+    use crate::codegen::ExecutionManager;
+
+    crate::interpreter_sffi::init_interpreter_handlers();
+
+    // Inner sandbox: `pure_add` needs no host context; `needs_interp_host` tries
+    // to call `interp_only_cb`, which exists ONLY in the outer `Host` interpreter.
+    let inner_h = compiled(
+        "host:interp_only_cb",
+        concat!(
+            "extern fn interp_only_cb(x: i64) -> i64\n\n",
+            "fn pure_add(x: i64) -> i64:\n    x + 7\n\n",
+            "fn needs_interp_host(x: i64) -> i64:\n    interp_only_cb(x)\n"
+        ),
+    );
+
+    // Hybrid-JIT helper function that invokes `inner_h` via `rt_interp_call`
+    // (`rt_jit_sandbox_invoke_from_jit`).
+    let jit_bridge_src = format!(
+        concat!(
+            "extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64\n",
+            "extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64\n",
+            "extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64\n\n",
+            "fn jit_reenter_pure(x: i64) -> i64:\n",
+            "    rt_jit_sandbox_arg_i64({h}, x)\n",
+            "    val st = rt_jit_sandbox_invoke({h}, \"pure_add\")\n",
+            "    st * 1000 + rt_jit_sandbox_result_i64({h})\n\n",
+            "fn jit_reenter_interp_cb(x: i64) -> i64:\n",
+            "    rt_jit_sandbox_arg_i64({h}, x)\n",
+            "    rt_jit_sandbox_invoke({h}, \"needs_interp_host\")\n"
+        ),
+        h = inner_h
+    );
+    let bridge_ast = Parser::new(&jit_bridge_src).parse().expect("parse bridge");
+    let bridge_hir = hir::lower(&bridge_ast).expect("hir bridge");
+    let mut bridge_mir = crate::mir::lower_to_mir(&bridge_hir).expect("mir bridge");
+    let non_compilable: HashSet<String> = [
+        "rt_jit_sandbox_arg_i64",
+        "rt_jit_sandbox_invoke",
+        "rt_jit_sandbox_result_i64",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    crate::mir::hybrid::apply_hybrid_transform(&mut bridge_mir, &non_compilable, &HashSet::new());
+    let mut bridge_em = LocalExecutionManager::new(JitBackend::Cranelift).expect("bridge em");
+    bridge_em.compile_module(&bridge_mir).expect("compile bridge");
+
+    // Verify directly under a simulated interpreted callback scope (`ClearHostContextGuard`):
+    // 1. Before guard: simulate outer interpreter `HOST_CONTEXT` active.
+    let mut outer_host = Host::new(concat!(
+        "fn interp_only_cb(x: i64) -> i64:\n    x * 3\n\n",
+        "fn outer_cb(x: i64) -> i64:\n    x + 10\n"
+    ));
+    let fake_ctx = HostContext {
+        env: &mut outer_host.env,
+        functions: &mut outer_host.functions,
+        classes: &mut outer_host.classes,
+        enums: &outer_host.enums,
+        impl_methods: &outer_host.impl_methods,
+    };
+    HOST_CONTEXT.with(|c| c.set(&fake_ctx));
+    {
+        let _clear = ClearHostContextGuard::new();
+        assert!(
+            HOST_CONTEXT.with(|c| c.get().is_null()),
+            "ClearHostContextGuard must null HOST_CONTEXT during interpreted callback"
+        );
+        // Pure inner sandbox invocation via JIT `rt_jit_sandbox_invoke_from_jit` succeeds (0 * 1000 + 42).
+        assert_eq!(bridge_em.execute("jit_reenter_pure", &[35]).unwrap(), 42);
+        // Attempting to reach `interp_only_cb` through `HOST_CONTEXT` fails closed with TRAP_HOST
+        // instead of aliasing `outer_host`'s `&mut` fields!
+        assert_eq!(
+            bridge_em.execute("jit_reenter_interp_cb", &[5]).unwrap(),
+            TRAP_HOST
+        );
+    }
+    assert_eq!(
+        HOST_CONTEXT.with(|c| c.get()),
+        &fake_ctx as *const HostContext,
+        "ClearHostContextGuard must restore HOST_CONTEXT on drop"
+    );
+    HOST_CONTEXT.with(|c| c.set(std::ptr::null()));
+
+    // End-to-end outer sandbox calling `outer_cb` twice in one invoke works cleanly.
+    let outer_h = compiled(
+        "host:outer_cb",
+        "extern fn outer_cb(x: i64) -> i64\nfn two_calls(x: i64) -> i64:\n    outer_cb(x) + outer_cb(x + 1)\n",
+    );
+    arg_i64(outer_h, 5);
+    assert_eq!(outer_host.invoke(outer_h, "two_calls"), 0, "{}", error_text(outer_h));
+    assert_eq!(result_i64(outer_h), 15 + 16);
+
+    cleanup(outer_h);
+    cleanup(inner_h);
+}
+
+#[test]
+fn scratch_finish_to_string_leaves_scratch_unborrowed_across_memory_trap() {
+    // Regression for PR #22427 review finding: `scratch_finish_to_string` must
+    // detach the `Vec<u8>` from `SANDBOX_SCRATCH` BEFORE calling `rt_string_new`
+    // or tripping a peak-memory trap, so `SANDBOX_SCRATCH` is never left borrowed
+    // across `_longjmp` and subsequent linear string calls on the same thread succeed.
+    let source = concat!(
+        "var base: text = \"\"\n\n",
+        "fn init_base(doublings: i64) -> i64:\n",
+        "    var s = \"aaaaaaaaaaaaaaaa\"\n",
+        "    var i = 0\n",
+        "    while i < doublings:\n",
+        "        s = s + s\n",
+        "        i = i + 1\n",
+        "    base = s\n",
+        "    base.len()\n\n",
+        "fn run_replace(n: i64) -> i64:\n",
+        "    base.replace(\"a\", \"b\").len() + n\n"
+    );
+    let h = compiled("", source);
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(0),
+        Value::Int(64 * 1024 * 1024),
+    ])
+    .expect("init budget");
+    // `16 * 2^19 = 8 MiB` (> LINEAR_POLL_BYTES = 256 KiB so `replace` uses `SANDBOX_SCRATCH`).
+    assert_eq!(call1(h, "init_base", 19), (0, 8 * 1024 * 1024));
+
+    // Set remaining headroom to 12 MiB: `SANDBOX_SCRATCH` can accumulate the 8 MiB
+    // replacement buffer, and peak `8 MiB scratch + 8 MiB RuntimeString = 16 MiB > 12 MiB`
+    // traps right inside `scratch_finish_to_string`!
+    let charged = {
+        let sb = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+        let c = lock_unpoisoned(&sb.inner).memory_charged;
+        c
+    };
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(0),
+        Value::Int(charged + 12 * 1024 * 1024),
+    ])
+    .expect("finish-trap budget");
+    assert_eq!(call1(h, "run_replace", 0), (TRAP_MEMORY, 0));
+
+    // `SANDBOX_SCRATCH` must NOT be left borrowed and must have zero retained capacity.
+    SANDBOX_SCRATCH.with(|s| {
+        let guard = s.try_borrow_mut().expect("SANDBOX_SCRATCH left borrowed after finish trap!");
+        assert_eq!(guard.capacity(), 0, "SANDBOX_SCRATCH leaked capacity after finish trap");
+    });
+
+    // Raising the budget on the same thread runs `run_replace` cleanly without panicking.
+    rt_jit_sandbox_set_budget(&[
+        Value::Int(h),
+        Value::Int(50_000_000),
+        Value::Int(0),
+        Value::Int(charged + 32 * 1024 * 1024),
+    ])
+    .expect("generous budget");
+    assert_eq!(call1(h, "run_replace", 5), (0, 8 * 1024 * 1024 + 5));
     cleanup(h);
 }

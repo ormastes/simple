@@ -1,0 +1,261 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @tag: unit, compiler, mir, memory, perf
+"""
+# boxed_number_rc_v1 shared exit-release epilogue (O(R + K) vs O(R * K))
+
+Regression for the Stage-2/3 single-module 40.66 GiB RSS spike on
+`compiler.frontend.generated.ast_semantic_value` (1,206 early returns):
+emitting `owned_all.len()` `rt_num_box_rc_release` calls at every `Ret` block
+blew up MIR instruction counts quadratically as O(R * K), causing massive
+alloca slotting, LLVM IR translation time, and RSS spikes.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal, MirSignature, LocalId, LocalKind}
+use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
+
+fn count_bnr_calls(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(v, _):
+                            match v:
+                                case Str(name):
+                                    if name == target:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+                case _: ()
+    n
+
+fn has_block_label(f: MirFunction, want: text) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == want:
+                return true
+    false
+
+fn has_local_prefix(f: MirFunction, prefix: text) -> bool:
+    for l in f.locals:
+        if val name = l.name:
+            if name.starts_with(prefix):
+                return true
+    false
+
+fn build_multi_ret_fn(n_arms: i64, ret_borrowed_arg: bool) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val bool_ty = MirType.bool()
+    val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+        params: [i64_ty], return_type: i64_ty, is_variadic: false
+    )))
+    val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+    var locals: [MirLocal] = [
+        MirLocal(id: LocalId(id: 0), name: Some("sel"), type_: i64_ty, kind: LocalKind.Arg(0), is_ghost: false),
+        MirLocal(id: LocalId(id: 1), name: Some("cond"), type_: bool_ty, kind: LocalKind.Temp, is_ghost: false)
+    ]
+    var i: i64 = 0
+    while i < n_arms:
+        locals.push(MirLocal(id: LocalId(id: 2 + i), name: Some("x{i}"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false))
+        i = i + 1
+    var blocks: [MirBlock] = []
+    # Block 0: entry branches on sel == 0 -> ret_0, else -> check_1 ...
+    i = 0
+    while i < n_arms:
+        val check_bid = i
+        val ret_bid = n_arms + i
+        val next_bid = if i + 1 < n_arms: i + 1 else: ret_bid
+        blocks.push(MirBlock(
+            id: BlockId(id: check_bid),
+            label: Some("check_{i}"),
+            instructions: [
+                MirInst(kind: MirInstKind.BinOp(LocalId(id: 1), MirBinOp.Eq, mir_operand_copy(LocalId(id: 0)), mir_operand_const_int(i)), span: None)
+            ],
+            terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 1)), BlockId(id: ret_bid), BlockId(id: next_bid))
+        ))
+        val ret_local = if ret_borrowed_arg: 0 else: 2 + i
+        blocks.push(MirBlock(
+            id: BlockId(id: ret_bid),
+            label: Some("ret_{i}"),
+            instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2 + i)), rt_f, [mir_operand_const_float(1.5)]), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: ret_local))))
+        ))
+        i = i + 1
+    MirFunction(
+        symbol: SymbolId(id: 950),
+        name: "multi_ret_test",
+        signature: MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+
+fn find_epilogue_releases(f: MirFunction, label: text) -> [i64]:
+    var out: [i64] = []
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case Call(_, callee, args):
+                            match callee.kind:
+                                case Const(v, _):
+                                    match v:
+                                        case Str(name):
+                                            if name == "rt_num_box_rc_release" and args.len() == 1:
+                                                match args[0].kind:
+                                                    case Copy(lid): out.push(lid.id)
+                                                    case _: ()
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+    out
+
+fn ret_block_has_zero(f: MirFunction, label: text, local_id: i64) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case Const(dest, v, _):
+                            if dest.id == local_id:
+                                match v:
+                                    case Zero: return true
+                                    case _: ()
+                        case _: ()
+    false
+
+fn ret_block_retains(f: MirFunction, label: text, local_id: i64) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case Call(_, callee, args):
+                            match callee.kind:
+                                case Const(v, _):
+                                    match v:
+                                        case Str(name):
+                                            if name == "rt_num_box_rc_retain" and args.len() == 1:
+                                                match args[0].kind:
+                                                    case Copy(lid):
+                                                        if lid.id == local_id:
+                                                            return true
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+    false
+
+describe "boxed_number_rc_v1 shared exit-release epilogue":
+    it "emits O(R + K) release calls instead of O(R * K) on a 40-return function":
+        val raw = build_multi_ret_fn(40, false)
+        val out = boxed_number_rc_v1(raw)
+        expect(has_block_label(out, "bnr_epilogue_ret")).to_equal(true)
+        # 40 owned locals released once in the shared epilogue (NOT 40 * 40 = 1600)
+        expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(40)
+        val rel_ids = find_epilogue_releases(out, "bnr_epilogue_ret")
+        expect(rel_ids.len()).to_equal(40)
+        # Each early-return block copies its owned return value then zeroes it
+        expect(ret_block_has_zero(out, "ret_0", 2)).to_equal(true)
+        expect(ret_block_has_zero(out, "ret_39", 41)).to_equal(true)
+
+    it "retains a borrowed Arg before branching to the shared epilogue":
+        val raw = build_multi_ret_fn(10, true)
+        val out = boxed_number_rc_v1(raw)
+        expect(has_block_label(out, "bnr_epilogue_ret")).to_equal(true)
+        # 10 owned locals released once (NOT 10 * 10 = 100)
+        expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(10)
+        # Borrowed arg 0 is retained before copying to ret_val, never zeroed
+        expect(ret_block_retains(out, "ret_0", 0)).to_equal(true)
+        expect(ret_block_has_zero(out, "ret_0", 0)).to_equal(false)
+
+    it "shares a single bnr_epilogue_void across multiple Ret(None) blocks":
+        val i64_ty = MirType.i64()
+        val bool_ty = MirType.bool()
+        val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [i64_ty], return_type: i64_ty, is_variadic: false
+        )))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("c"), type_: bool_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("a"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: Some("b"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 3), name: Some("d"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val blocks = [
+            MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [], terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 0)), BlockId(id: 1), BlockId(id: 2))),
+            MirBlock(id: BlockId(id: 1), label: Some("t"), instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), rt_f, [mir_operand_const_float(1.0)]), span: None),
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_f, [mir_operand_const_float(2.0)]), span: None)
+            ], terminator: MirTerminator.Ret(None)),
+            MirBlock(id: BlockId(id: 2), label: Some("e"), instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 3)), rt_f, [mir_operand_const_float(3.0)]), span: None)
+            ], terminator: MirTerminator.Ret(None))
+        ]
+        val raw = MirFunction(
+            symbol: SymbolId(id: 951),
+            name: "void_multi_ret",
+            signature: MirSignature(params: [bool_ty], return_type: MirType.unit(), is_variadic: false),
+            locals: locals,
+            blocks: blocks,
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val out = boxed_number_rc_v1(raw)
+        expect(has_block_label(out, "bnr_epilogue_void")).to_equal(true)
+        # 3 owned locals released once (NOT 2 * 3 = 6)
+        expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(3)
+
+    it "detects multi-block cycles via Tarjan SCC for overwrite release":
+        val i64_ty = MirType.i64()
+        val bool_ty = MirType.bool()
+        val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [i64_ty], return_type: i64_ty, is_variadic: false
+        )))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("c"), type_: bool_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("x"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val blocks = [
+            MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [], terminator: MirTerminator.Goto(BlockId(id: 1))),
+            MirBlock(id: BlockId(id: 1), label: Some("hdr"), instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), rt_f, [mir_operand_const_float(2.0)]), span: None)
+            ], terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 0)), BlockId(id: 2), BlockId(id: 3))),
+            MirBlock(id: BlockId(id: 2), label: Some("latch"), instructions: [], terminator: MirTerminator.Goto(BlockId(id: 1))),
+            MirBlock(id: BlockId(id: 3), label: Some("exit"), instructions: [], terminator: MirTerminator.Ret(None))
+        ]
+        val raw = MirFunction(
+            symbol: SymbolId(id: 952),
+            name: "cycle_test",
+            signature: MirSignature(params: [bool_ty], return_type: MirType.unit(), is_variadic: false),
+            locals: locals,
+            blocks: blocks,
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val out = boxed_number_rc_v1(raw)
+        # Single-def local `x` inside a 2-block cycle MUST get bnr_old_local_* overwrite release
+        expect(has_local_prefix(out, "bnr_old_local_")).to_equal(true)

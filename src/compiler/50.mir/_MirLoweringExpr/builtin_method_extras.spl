@@ -1655,20 +1655,77 @@ impl MirLowering:
 
     me field_read_declared_type_v1(base: HirExpr, field_name: text) -> HirType?:
         """Declared type of `base.field_name`, also when the owner is itself
-        read from a call, an element or another field (`r.unwrap().inner.big`)."""
-        if val direct = self.declared_field_hir_type(base, field_name):
-            return Some(direct)
-        var owner = self.method_call_receiver_declared_type_v1(base)
+        read from a call, an element or another field (`r.unwrap().inner.big`),
+        with generic type arguments of the owner substituted into the field
+        type so arithmetic on a `T` field behind an optional proves its result
+        type without treating the boxed field slot itself as a plain number."""
+        var owner: HirType? = None
+        match base.kind:
+            case HirExprKind.Field(outer_base, outer_name, _):
+                owner = self.field_read_declared_type_v1(outer_base, outer_name)
+            case HirExprKind.Unwrap(unwrap_base):
+                match unwrap_base.kind:
+                    case HirExprKind.Field(outer_base, outer_name, _):
+                        if val wrapped = self.field_read_declared_type_v1(outer_base, outer_name):
+                            match wrapped.kind:
+                                case HirTypeKind.Optional(inner): owner = Some(inner)
+                                case HirTypeKind.Result(ok_t, _): owner = Some(ok_t)
+                                case _: ()
+                    case _: ()
+            case HirExprKind.MethodCall(unwrap_recv, unwrap_method, unwrap_args, _):
+                if (unwrap_method == "unwrap" and unwrap_args.len() == 0) or (unwrap_method == "expect" and unwrap_args.len() == 1):
+                    match unwrap_recv.kind:
+                        case HirExprKind.Field(outer_base, outer_name, _):
+                            if val wrapped = self.field_read_declared_type_v1(outer_base, outer_name):
+                                match wrapped.kind:
+                                    case HirTypeKind.Optional(inner): owner = Some(inner)
+                                    case HirTypeKind.Result(ok_t, _): owner = Some(ok_t)
+                                    case _: ()
+                        case _: ()
+            case HirExprKind.Index(index_base, _):
+                match index_base.kind:
+                    case HirExprKind.Field(outer_base, outer_name, _):
+                        if val arr_t = self.field_read_declared_type_v1(outer_base, outer_name):
+                            match arr_t.kind:
+                                case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t): owner = Some(elem_t)
+                                case _: ()
+                    case _: ()
+            case _: ()
         if owner.is_none():
-            match base.kind:
-                case HirExprKind.Field(outer_base, outer_name, _): owner = self.field_read_declared_type_v1(outer_base, outer_name)
-                case _: ()
+            owner = self.method_call_receiver_declared_type_v1(base)
+        if owner.is_none():
+            return self.declared_field_hir_type(base, field_name)
         if val owner_type = owner:
             # A field read is well typed only after the source narrowed the owner.
-            val record_type: HirType = match owner_type.kind:
-                case HirTypeKind.Optional(narrowed_owner): narrowed_owner
-                case _: owner_type
-            return self.declared_field_hir_type_of_owner(record_type, field_name)
+            var record_type: HirType = owner_type
+            match record_type.kind:
+                case HirTypeKind.Ref(borrowed_owner, _): record_type = borrowed_owner
+                case _: ()
+            match record_type.kind:
+                case HirTypeKind.Optional(narrowed_owner): record_type = narrowed_owner
+                case _: ()
+            match record_type.kind:
+                case HirTypeKind.Ref(borrowed_inner, _): record_type = borrowed_inner
+                case _: ()
+            if val raw_field_type = self.declared_field_hir_type_of_owner(record_type, field_name):
+                match record_type.kind:
+                    case HirTypeKind.Named(owner_sym, owner_args):
+                        if owner_args.len() > 0:
+                            if val owner_info = self.symbols.get_symbol_raw(owner_sym.id):
+                                val exact_key = if owner_info.kind == SymbolKind.Struct: self.declared_struct_layout_key(self.composite_layout_key(owner_info)) else: mir_class_identity_raw(self.symbols, owner_sym.id)
+                                var tp_names: [text] = []
+                                if self.struct_type_param_names.has(exact_key):
+                                    tp_names = self.struct_type_param_names[exact_key]
+                                if tp_names.len() == 0 and owner_info.kind == SymbolKind.Class:
+                                    val class_layout_key = self.declared_struct_layout_key(self.composite_layout_key(owner_info))
+                                    if self.struct_type_param_names.has(class_layout_key):
+                                        tp_names = self.struct_type_param_names[class_layout_key]
+                                if tp_names.len() == 0 and not self.struct_field_order_conflict_warned.contains(owner_info.name) and self.struct_type_param_names.has(owner_info.name):
+                                    tp_names = self.struct_type_param_names[owner_info.name]
+                                if tp_names.len() > 0:
+                                    return Some(self.substitute_struct_type_params(raw_field_type, tp_names, owner_args))
+                    case _: ()
+                return Some(raw_field_type)
         None
 
     me arithmetic_operand_kind_v1(operand: HirExpr) -> i64:
@@ -1677,11 +1734,12 @@ impl MirLowering:
         val kind = self.builtin_numeric_expr_kind(operand)
         if kind != 0:
             return kind
-        var declared = self.enum_match_expr_type(operand)
+        var declared: HirType? = None
+        match operand.kind:
+            case HirExprKind.Field(base, field_name, _): declared = self.field_read_declared_type_v1(base, field_name)
+            case _: ()
         if declared.is_none():
-            match operand.kind:
-                case HirExprKind.Field(base, field_name, _): declared = self.field_read_declared_type_v1(base, field_name)
-                case _: ()
+            declared = self.enum_match_expr_type(operand)
         if val declared_type = declared:
             match declared_type.kind:
                 case HirTypeKind.Optional(inner): return self.builtin_numeric_kind_of_hir(inner)
@@ -1714,7 +1772,7 @@ impl MirLowering:
             case Unary(unary_op, unary_operand):
                 match unary_op:
                     case HirUnaryOp.Neg:
-                        val neg_kind = self.builtin_numeric_expr_kind(unary_operand)
+                        val neg_kind = self.arithmetic_operand_kind_v1(unary_operand)
                         numeric_kind = if neg_kind == 2: 1 else: neg_kind
                     case _: ()
             case Binary(binary_op, binary_left, binary_right):
@@ -1761,11 +1819,12 @@ impl MirLowering:
                 numeric_kind = self.builtin_numeric_kind_of_hir(cast_target)
             case Index(index_base, _):
                 # An element of a DECLARED numeric array (`xs[0]` on `[i64]`).
-                var index_container = self.enum_match_expr_type(index_base)
+                var index_container: HirType? = None
+                match index_base.kind:
+                    case HirExprKind.Field(list_base, list_name, _): index_container = self.field_read_declared_type_v1(list_base, list_name)
+                    case _: ()
                 if index_container.is_none():
-                    match index_base.kind:
-                        case HirExprKind.Field(list_base, list_name, _): index_container = self.field_read_declared_type_v1(list_base, list_name)
-                        case _: ()
+                    index_container = self.enum_match_expr_type(index_base)
                 if val index_base_type = index_container:
                     match index_base_type.kind:
                         case HirTypeKind.Array(index_elem, _): numeric_kind = self.builtin_numeric_kind_of_hir(index_elem)

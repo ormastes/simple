@@ -47,9 +47,14 @@ fn native_group_batch_u64(bytes: [u8], at: i64) -> i64:
     native_group_batch_u32(bytes, at) |
         (native_group_batch_u32(bytes, at + 4) << 32)
 
+fn native_group_batch_host_arch() -> Result<Arch, text>:
+    val arch = get_host_arch()
+    if arch == "x86_64": return Ok(Arch.X86_64)
+    if arch == "aarch64": return Ok(Arch.Aarch64)
+    Err("native group batch requires a proven x86_64 or aarch64 host: {arch}")
+
 fn native_group_batch_host() -> Result<Platform, text>:
-    if get_host_arch() != "x86_64":
-        return Err("native group batch requires a proven x86_64 host")
+    val _ = native_group_batch_host_arch()?
     val os = get_host_os()
     if os == "linux": return Ok(Platform.Linux)
     if os == "windows": return Ok(Platform.Windows)
@@ -57,10 +62,11 @@ fn native_group_batch_host() -> Result<Platform, text>:
     Err("native group batch host OS is unsupported: {os}")
 
 fn native_group_batch_validate_sections(bytes: [u8],
-        reader: SmfReaderImpl, host: Platform) ->
+        reader: SmfReaderImpl, host: Platform,
+        host_arch: Arch = Arch.X86_64) ->
         Result<[NativeGroupBatchSectionV1], text>:
     val header = reader.sffi.mem.header
-    if header.platform != host or header.arch != Arch.X86_64 or
+    if header.platform != host or header.arch != host_arch or
             not header.flags.executable or header.flags.aspect_pack or
             header.flags.has_stub or
             header.compression != CompressionType.None_:
@@ -130,12 +136,13 @@ fn native_group_batch_validate_sections(bytes: [u8],
     Ok(sections)
 
 fn native_group_batch_preflight(path: text,
-        host: Platform) -> Result<NativeGroupBatchImageV1, text>:
+        host: Platform,
+        host_arch: Arch = Arch.X86_64) -> Result<NativeGroupBatchImageV1, text>:
     val reader = SmfReaderImpl.open(path)?
     val bytes = reader.sffi.mem.data
     if bytes.len() < SMF_HEADER_SIZE or bytes.len() > 134217728:
         return Err("native group SMF byte size is invalid: {path}")
-    val sections = native_group_batch_validate_sections(bytes, reader, host)?
+    val sections = native_group_batch_validate_sections(bytes, reader, host, host_arch)?
     val symbols = reader.sffi.mem.symbols_in_table_order()?
     if symbols.len() == 0 or symbols.len() > 100000:
         return Err("native group SMF symbol inventory is invalid: {path}")
@@ -190,6 +197,9 @@ fn native_group_batch_preflight(path: text,
         elif source > 0 and source < sections.len() and
                 (sections[source].kind == 2 or
                  sections[source].kind == 3):
+            if host_arch == Arch.Aarch64 and
+                    (reloc.reloc_type == 3 or reloc.reloc_type == 4):
+                return Err("native group AArch64 data relocation rejects x86 PLT/GOT wire type: {reloc.reloc_type}")
             val width = if reloc.reloc_type == 1: 8 else: 4
             if reloc.reloc_type < 1 or reloc.reloc_type > 5 or
                     reloc.offset < 0 or
@@ -237,6 +247,8 @@ fn native_group_batch_preflight(path: text,
                     cur = dr_next[cur]
                 data_relocs[sec_i] = bucket
             sec_i = sec_i + 1
+    use compiler.loader.reloc_value.{loader_smf_check_code_relocs}
+    loader_smf_check_code_relocs(host_arch, code_relocs, symbols)?
     # Keep the admitted ownership plan; mapping does not change symbol offsets.
     val code_partition = smf_partition_code_relocations_v1(code_relocs, code)?
     Ok(NativeGroupBatchImageV1(path, reader, bytes, symbols,
@@ -341,6 +353,7 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
     if loader.config.hot_reload:
         return Err("native group batch does not support hot reload")
     val host = native_group_batch_host()?
+    val host_arch = native_group_batch_host_arch()?
     var seen_paths: Dict<text, bool> = {}
     var images: [NativeGroupBatchImageV1] = []
     var public_names: Dict<text, text> = {}
@@ -350,7 +363,7 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                 loader.hot_swap_slots.has(path):
             return Err("native group batch path is empty, repeated, or loaded")
         seen_paths[path] = true
-        val image = native_group_batch_preflight(path, host)?
+        val image = native_group_batch_preflight(path, host, host_arch)?
         total_bytes = total_bytes + image.bytes.len()
         if total_bytes > 536870912:
             return Err("native group batch exceeds byte bound")

@@ -100,22 +100,6 @@ use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
 
-fn _browser_dom_with_transition_styles(
-    node: BeDomNode, overrides: Dict<text, text>
-) -> BeDomNode:
-    var new_children: [BeDomNode] = []
-    var any_child_changed = false
-    for child in node.children:
-        val patched_child = _browser_dom_with_transition_styles(child, overrides)
-        new_children.push(patched_child)
-    val ov_opt = overrides.get("{node.node_id}")
-    var patched = be_dom_set_children(node, new_children)
-    if val Some(ov) = ov_opt:
-        val prev_style = be_dom_get_attr(patched, "style")
-        val next_style = if prev_style != "": prev_style + ";" + ov else: ov
-        be_dom_set_attr(patched, "style", next_style)
-    patched
-
 fn _browser_dom_with_video_frames(
     node: BeDomNode, engine: BrowserMseSessionEngine, start_ordinal: i32
 ) -> (BeDomNode, i32):
@@ -3288,7 +3272,9 @@ impl BrowserSession:
         if val Some(init_state) = self.runtime_state:
             var state = init_state
             var runtime = state.runtime
-            val body_text = if skip_text_content:
+            # The kept text is that of the kept HTML: a body that was written out
+            # anew can read differently from the page source it was made from.
+            val body_text = if skip_text_content and spliced_body_html.is_some():
                 match runtime.interpreter.host_body_text_content_value:
                     JsValue.String(cached): cached
                     _: html_to_text(next_body_html)
@@ -5365,7 +5351,7 @@ impl BrowserSession:
     me render(width: i32, height: i32) -> BeRenderResult:
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
+        val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         # Fetched before arming: it may run page script, which may style too.
@@ -5433,7 +5419,7 @@ impl BrowserSession:
         # delivered at the next pump point (advance_time / script flush).
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
+        val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         var active_scroll_id = ""
@@ -5494,53 +5480,6 @@ impl BrowserSession:
         self._mark_css_animation_reconcile(false)
         self.layout_readback_dirty = true
         Ok(true)
-
-    me _render_html_document_with_transitions() -> text:
-        if self.css_transitions.len() == 0:
-            return self.render_html_document()
-        var overrides: Dict<text, text> = {}
-        for tr in self.css_transitions:
-            if not tr.fired_end:
-                val key = "{tr.node_id}"
-                val decl = "{tr.property}:{tr.current_css_text(self.monotonic_time_ms)};"
-                val prev = overrides.get(key) ?? ""
-                overrides[key] = prev + decl
-        if overrides.len() == 0:
-            return self.render_html_document()
-        val title = if self.current_title != "": self.current_title else: self.current_url
-        val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
-            var patched_body = _browser_dom_with_transition_styles(bodies[0], overrides)
-            if val Some(eng) = self.mse_engine:
-                if eng.has_active_video_frames():
-                    val (with_vid, _ord) = _browser_dom_with_video_frames(patched_body, eng, 0)
-                    patched_body = with_vid
-            be_dom_serialize_html_for_render(patched_body)
-        else:
-            "<body>" + self.current_body_html + "</body>"
-        val style_html = bind_render_stylesheet_image_urls(
-            self.current_style_html, self.document_url,
-            self.admitted_image_sources
-        )
-        val html_nodes = be_dom_find_by_tag(self.current_dom, "html")
-        var html_open = "<html>"
-        if html_nodes.len() > 0:
-            val hnode = html_nodes[0]
-            var html_attrs = ""
-            val hid = be_dom_get_attr(hnode, "id")
-            if hid != "":
-                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
-            val hcls = be_dom_get_attr(hnode, "class")
-            if hcls != "":
-                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
-            var hstyle = be_dom_get_attr(hnode, "style")
-            if val Some(h_ov) = overrides.get("{hnode.node_id}"):
-                hstyle = if hstyle != "": hstyle + ";" + h_ov else: h_ov
-            if hstyle != "":
-                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
-            if html_attrs != "":
-                html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
 
     me render_html_document() -> text:
         self._sync_script_animations()
@@ -7222,27 +7161,14 @@ impl BrowserSession:
             script.contains("transitioncancel") or
             _script_uses_waapi(script)
 
+    # The target styles, without the values of running transitions.
     me _compute_raw_layout_readback() -> LayoutReadbackResult:
-        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
-        val vh: i32 = self.viewport_height
-        val html = self.render_html_document()
-        self.prepare_css_animation_instances_with_html(vw, html)
-        val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
-        val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
-        layout_compute_dom_readback(
-            self.current_dom,
-            html,
-            vw,
-            vh,
-            anim_time_ms,
-            self.css_animation_instances,
-            [],
-            self.monotonic_time_ms,
-            self.viewport_scroll_x,
-            self.viewport_scroll_y
-        )
+        self._layout_readback_with([])
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
+        self._layout_readback_with(self.css_transitions)
+
+    me _layout_readback_with(transitions: [CssTransitionState]) -> LayoutReadbackResult:
         self.layout_pass_count = self.layout_pass_count + 1
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
@@ -7258,7 +7184,7 @@ impl BrowserSession:
             vh,
             anim_time_ms,
             self.css_animation_instances,
-            self.css_transitions,
+            transitions,
             self.monotonic_time_ms,
             self.viewport_scroll_x,
             self.viewport_scroll_y,
@@ -7483,15 +7409,12 @@ impl BrowserSession:
             )
             self._queue_css_transition_cancels(self.css_transitions, next_trs, self.monotonic_time_ms)
             self.css_transitions = next_trs
-            var restarted = next_trs.len() != prev_len
-            for tr in next_trs:
-                if tr.start_time_ms == self.monotonic_time_ms:
-                    restarted = true
-            if restarted:
-                val tr_res = self._compute_current_layout_readback()
-                self._publish_layout_readback_to_runtime(tr_res)
-            else:
-                self._publish_layout_readback_to_runtime(raw_res)
+            if self.layout_readback_active:
+                if self.css_transitions.len() > 0:
+                    val tr_res = self._compute_current_layout_readback()
+                    self._publish_layout_readback_to_runtime(tr_res)
+                else:
+                    self._publish_layout_readback_to_runtime(raw_res)
         else:
             if self.layout_readback_active:
                 self._publish_layout_readback_to_runtime(raw_res)

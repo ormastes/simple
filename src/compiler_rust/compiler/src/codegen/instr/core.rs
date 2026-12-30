@@ -465,7 +465,18 @@ pub(crate) fn compile_binop<M: Module>(
         && matches!(op, BinOp::Div | BinOp::Mod)
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
     {
-        crate::codegen::jit_sandbox::emit_div_zero_guard(builder, ctx.module.isa().default_call_conv(), rhs);
+        let flush_fuel = (!ctx.sandbox_regfuel_body)
+            .then(|| {
+                ctx.sandbox_fuel_var
+                    .and_then(|fv| crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).map(|sa| (sa, fv)))
+            })
+            .flatten();
+        crate::codegen::jit_sandbox::emit_div_zero_guard_with_fuel(
+            builder,
+            ctx.module.isa().default_call_conv(),
+            rhs,
+            flush_fuel,
+        );
     } else if !is_float
         && matches!(op, BinOp::Div | BinOp::Mod)
         && (jit_reports_runtime_errors(ctx)

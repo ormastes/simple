@@ -2033,10 +2033,18 @@ impl Lowerer {
         // fresh function-local aliasing domain.
         self.capability_env.clear();
 
-        // Set current class type for Self resolution
+        // Set current class type for Self resolution. Builtin parameterized
+        // impl targets (`Result<T, E>`, `Option<T>`, `[T]`) are instantiated on
+        // demand rather than registered under a bare name in `module.types`, so
+        // fall back to the active `impl` target resolved in
+        // `enter_impl_signature_scope`.
         let previous_class_type = self.current_class_type;
         if let Some(type_name) = owner_type {
-            self.current_class_type = self.module.types.lookup(type_name);
+            self.current_class_type = self.module.types.lookup(type_name).or_else(|| {
+                self.active_impl_target
+                    .as_ref()
+                    .and_then(|(impl_name, ty)| (impl_name == type_name).then_some(*ty))
+            });
         }
 
         // Set function name for lifetime error messages

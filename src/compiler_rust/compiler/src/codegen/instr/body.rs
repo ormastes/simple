@@ -930,6 +930,46 @@ pub fn compile_function_body<M: Module>(
         return compile_naked_function_body(module, cranelift_func, func, func_ids);
     }
 
+    if let (Some(state_addr), Some(target_name)) = (
+        super::super::jit_sandbox::sandbox_state_addr(func),
+        super::super::jit_sandbox::sandbox_regfuel_entry_target(func),
+    ) {
+        let mut func_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(cranelift_func, &mut func_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let mut call_args: Vec<cranelift_codegen::ir::Value> = builder.block_params(entry).to_vec();
+        let flags = cranelift_codegen::ir::MemFlags::trusted();
+        let call_conv = module.isa().default_call_conv();
+        let state = builder.ins().iconst(types::I64, state_addr);
+        let mut enter_sig = cranelift_codegen::ir::Signature::new(call_conv);
+        enter_sig.params.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        enter_sig.returns.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        let enter_sig_ref = builder.import_signature(enter_sig);
+        let enter_fn = builder.ins().iconst(
+            types::I64,
+            super::super::jit_sandbox::sandbox_regfuel_enter as *const () as usize as i64,
+        );
+        let enter_call = builder.ins().call_indirect(enter_sig_ref, enter_fn, &[state]);
+        let reg_fuel = builder.inst_results(enter_call)[0];
+        call_args.push(reg_fuel);
+        let target_id = *func_ids
+            .get(target_name)
+            .ok_or_else(|| format!("missing register-fuel body '{target_name}'"))?;
+        let target_ref = module.declare_func_in_func(target_id, builder.func);
+        let call = builder.ins().call(target_ref, &call_args);
+        let res = builder.inst_results(call)[0];
+        let out_reg_fuel = builder.inst_results(call)[1];
+        let rem_fuel = builder.ins().load(types::I64, flags, state, 0);
+        let synced_fuel = builder.ins().iadd(rem_fuel, out_reg_fuel);
+        builder.ins().store(flags, synced_fuel, state, 0);
+        builder.ins().return_(&[res]);
+        builder.finalize();
+        return Ok(());
+    }
+
     let mut func_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(cranelift_func, &mut func_ctx);
 
@@ -1058,17 +1098,35 @@ pub fn compile_function_body<M: Module>(
     // every function entry (codegen/jit_sandbox.rs).
     let sandbox_state = super::super::jit_sandbox::sandbox_state_addr(func);
     let sandbox_call_conv = module.isa().default_call_conv();
-    // A function that cannot run other sandboxed code carries the fuel in a
-    // register across its loops. The index sits in the unused gap below
-    // `extra_var_base`.
+    // A function that cannot run other sandboxed code (or a synthesized
+    // self-recursive register-fuel body) carries the fuel in a register.
+    // The index sits in the unused gap below `extra_var_base`.
     let mut sandbox_fuel_var: Option<Variable> = None;
+    let mut sandbox_regfuel_body = false;
     if let Some(state_addr) = sandbox_state {
-        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, true);
-        if super::super::jit_sandbox::fuel_in_register(func) {
+        if super::super::jit_sandbox::is_sandbox_regfuel_body(func) {
+            let extra_base = implicit_param_slots + func.params.len();
+            let init_fuel = builder.block_params(entry_block)[extra_base];
             let fuel_var = Variable::from_u32(var_idx + 512);
             builder.declare_var(fuel_var, types::I64);
-            super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+            builder.def_var(fuel_var, init_fuel);
+            super::super::jit_sandbox::emit_regfuel_entry_tick(
+                &mut builder,
+                sandbox_call_conv,
+                state_addr,
+                fuel_var,
+            );
             sandbox_fuel_var = Some(fuel_var);
+            sandbox_regfuel_body = true;
+        } else {
+            let check_stack = super::super::jit_sandbox::func_needs_stack_check(func);
+            super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, check_stack);
+            if super::super::jit_sandbox::fuel_in_register(func) {
+                let fuel_var = Variable::from_u32(var_idx + 512);
+                builder.declare_var(fuel_var, types::I64);
+                super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+                sandbox_fuel_var = Some(fuel_var);
+            }
         }
     }
     let aot_safepoint_var = if !jit_runtime_errors && runtime_funcs.contains_key("rt_pool_safepoint") {
@@ -1485,6 +1543,8 @@ pub fn compile_function_body<M: Module>(
                     use_map,
                     data_exports,
                     vtable_data_ids,
+                    sandbox_fuel_var,
+                    sandbox_regfuel_body,
                     vtable_type_ids,
                     vtable_trait_redirects,
                     type_value_kinds,
@@ -1545,6 +1605,8 @@ pub fn compile_function_body<M: Module>(
                     use_map,
                     data_exports,
                     vtable_data_ids,
+                    sandbox_fuel_var,
+                    sandbox_regfuel_body,
                     vtable_type_ids,
                     vtable_trait_redirects,
                     type_value_kinds,
@@ -1675,6 +1737,14 @@ pub fn compile_function_body<M: Module>(
                 .any(|succ| sandbox_emitted_blocks.contains(succ))
             {
                 match sandbox_fuel_var {
+                    Some(fuel_var) if sandbox_regfuel_body => {
+                        super::super::jit_sandbox::emit_regfuel_entry_tick(
+                            &mut builder,
+                            sandbox_call_conv,
+                            state_addr,
+                            fuel_var,
+                        )
+                    }
                     Some(fuel_var) => super::super::jit_sandbox::emit_tick_in_register(
                         &mut builder,
                         sandbox_call_conv,
@@ -1689,6 +1759,20 @@ pub fn compile_function_body<M: Module>(
         }
         match &mir_block.terminator {
             Terminator::Return(val) => {
+                macro_rules! emit_sandbox_return {
+                    ($ret_val:expr) => {{
+                        let rv = $ret_val;
+                        if sandbox_regfuel_body {
+                            let cur_fuel = builder.use_var(sandbox_fuel_var.expect("regfuel body has fuel_var"));
+                            builder.ins().return_(&[rv, cur_fuel]);
+                        } else {
+                            if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                                super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                            }
+                            builder.ins().return_(&[rv]);
+                        }
+                    }};
+                }
                 let mut mark_done = false;
                 let mut next_state_val = generator_done_state as i64;
                 if let Some(map) = generator_state_map.as_ref() {
@@ -1735,7 +1819,7 @@ pub fn compile_function_body<M: Module>(
                                 }
                                 builder.ins().iconst(types::I64, 0)
                             };
-                            builder.ins().return_(&[ret_val]);
+                            emit_sandbox_return!(ret_val);
                         }
                     } else {
                         // Use signature return type (main returns I32 for C ABI,
@@ -1842,21 +1926,25 @@ pub fn compile_function_body<M: Module>(
                             let wrap_call = adapted_call(&mut builder, wrap_ref, &[ret_val]);
                             ret_val = builder.inst_results(wrap_call)[0];
                         }
-                        builder.ins().return_(&[ret_val]);
+                        if ret_ty == types::I32 && func.name == "main" {
+                            builder.ins().return_(&[ret_val]);
+                        } else {
+                            emit_sandbox_return!(ret_val);
+                        }
                     }
                 } else if generator_states.is_some() {
                     let nil_id = runtime_funcs["rt_value_nil"];
                     let nil_ref = module.declare_func_in_func(nil_id, builder.func);
                     let call = adapted_call(&mut builder, nil_ref, &[]);
                     let nil_val = builder.inst_results(call)[0];
-                    builder.ins().return_(&[nil_val]);
+                    emit_sandbox_return!(nil_val);
                 } else if func.return_type == TypeId::VOID {
                     if func.name == "main" {
                         let zero = builder.ins().iconst(types::I32, 0);
                         builder.ins().return_(&[zero]);
                     } else {
                         let nil_val = builder.ins().iconst(types::I64, 0);
-                        builder.ins().return_(&[nil_val]);
+                        emit_sandbox_return!(nil_val);
                     }
                 } else if func.return_type == TypeId::ANY {
                     // A function with no declared return type whose body ends
@@ -1872,8 +1960,11 @@ pub fn compile_function_body<M: Module>(
                     // ObjectModule backend does not register "rt_value_nil"
                     // in `runtime_funcs`, so no runtime call here.
                     let nil_val = builder.ins().iconst(types::I64, 3);
-                    builder.ins().return_(&[nil_val]);
+                    emit_sandbox_return!(nil_val);
                 } else {
+                    if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                        super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                    }
                     super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
@@ -1953,6 +2044,9 @@ pub fn compile_function_body<M: Module>(
             }
 
             Terminator::Unreachable => {
+                if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                    super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                }
                 super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                 builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
             }

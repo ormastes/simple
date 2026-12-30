@@ -1,6 +1,6 @@
 # A slice of a text list reads freed memory in native builds
 
-**Status:** OPEN (fix written on `work/slice-of-split-freed-20261230`)
+**Status:** Partially Fixed (1D text-list slice/copy/concat lifetime fix and `native_slice_of_dead_list_freed_repro_spec.spl` landed 2026-12-30; nested list slice `rows[0][1:3]` in `m6_borrowed_projection_ok` remains open)
 
 ## Symptom
 

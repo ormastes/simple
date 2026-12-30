@@ -2590,6 +2590,9 @@ impl<M: Module> CodegenBackend<M> {
                     data_desc.define_zeroinit(size);
                 }
 
+                // The slot can hold a pointer: a collector that scans data word by
+                // word only sees it on a word boundary. Unset means 1.
+                data_desc.set_align(8);
                 self.module
                     .define_data(data_id, &data_desc)
                     .map_err(|e| BackendError::ModuleError(e.to_string()))?;
@@ -3174,6 +3177,7 @@ impl<M: Module> CodegenBackend<M> {
 
             let mut data_desc = cranelift_module::DataDescription::new();
             data_desc.define(vec![0u8; n * 8].into_boxed_slice());
+            data_desc.set_align(8);
 
             // For each method slot, write a relocation pointing to the implementing
             // function — skipping slots this impl doesn't override (left zero).
@@ -3331,6 +3335,13 @@ impl<M: Module> CodegenBackend<M> {
         self.capture_code = None;
     }
 
+    /// Consume the backend and return the inner Cranelift module (e.g. so
+    /// `JITModule::free_memory` can reclaim finalized segments).
+    pub fn into_module(mut self) -> M {
+        self.release_compile_tables();
+        self.module
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
         self.compile_all_functions_inner(mir, None, None, None)
@@ -3418,6 +3429,11 @@ impl<M: Module> CodegenBackend<M> {
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
             super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+            for func in &functions {
+                self.function_return_types
+                    .entry(func.name.clone())
+                    .or_insert(func.return_type);
+            }
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());

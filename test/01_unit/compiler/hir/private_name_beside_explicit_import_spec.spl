@@ -1,0 +1,99 @@
+# A private function of another module never takes the place of an imported one:
+# `use std.spec.{fail}` with `fail(message)`, while an unrelated module of the
+# build has a private `fail(state, reason)`.
+
+use std.spec
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val SPEC = "pub fn fail(message: text):\n    print(message)\n"
+val FACADE = "export use pn.kit.spec.{{fail}}\n"
+val OWNER = "fn fail(state: i64, reason: text) -> i64:\n    state\npub fn run_owner() -> i64:\n    fail(1, \"r\")\n"
+val MIDDLE = "use pn.io.owner.{{run_owner}}\npub fn run_middle() -> i64:\n    run_owner()\n"
+val PACK = "export use pn.pack.tools.{{pack_fn}}\n"
+val TOOLS = "fn pack_fn(state: i64, reason: text) -> i64:\n    state\n"
+val BODY = "fn main() -> i64:\n    fail(\"x\")\n    0\n"
+
+fn errors_of(head: text, with_spec: bool, owner_tail: text = "", relay: text = "") -> text:
+    """The errors of a main module that starts with the imports `head`. Without
+    `with_spec` the private function is the only `fail` of the build. `relay` is
+    the import line of the module pn.io.relay, which declares nothing else."""
+    val first = if with_spec: 0 else: 2
+    val names = ["pn.kit.spec", "pn.api.spec", "pn.io.owner", "pn.io.middle", "pn.io.relay", "pn.pack.__init__", "pn.pack.tools", "pn.app.main"][first:]
+    val sources = [SPEC, FACADE, OWNER + owner_tail, MIDDLE, relay + "val RELAY_READY = true\n", PACK, TOOLS, head + BODY][first:]
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        modules[names[i]] = parse_full_frontend(sources[i], names[i], names[i], log)
+        files.push(SourceFile(path: names[i].replace(".", "/") + ".spl", content: sources[i], module_name: names[i]))
+        i = i + 1
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, files):
+        case Ok(value): surfaces = value
+        case Err(why): return "surfaces: {why}"
+    var lowering = hirlowering_for_module("pn.app.main", surfaces)
+    lowering.lower_module(modules["pn.app.main"])
+    lowering.errors.map(\found: found.message).join("\n")
+
+val DIRECT = "use pn.kit.spec.{{fail}}\n"
+val REEXPORTED = "use pn.api.spec.{{fail}}\n"
+
+describe "an imported function beside a private one of the same name":
+    it "is called when the other module is only part of the build":
+        expect(errors_of(DIRECT, true)).to_equal("")
+        expect(errors_of(REEXPORTED, true)).to_equal("")
+
+    it "is called when another function of that module is imported":
+        for own in [DIRECT, REEXPORTED]:
+            expect(errors_of(own + "use pn.io.owner.{{run_owner}}\n", true)).to_equal("")
+            expect(errors_of("use pn.io.owner.{{run_owner}}\n" + own, true)).to_equal("")
+
+    it "is called when the other module is imported whole":
+        for own in [DIRECT, REEXPORTED]:
+            expect(errors_of(own + "use pn.io.owner.*\n", true)).to_equal("")
+            expect(errors_of("use pn.io.owner.*\n" + own, true)).to_equal("")
+
+    it "is called when the other module comes in through a third one":
+        for own in [DIRECT, REEXPORTED]:
+            expect(errors_of(own + "use pn.io.middle.{{run_middle}}\n", true)).to_equal("")
+            expect(errors_of("use pn.io.middle.*\n" + own, true)).to_equal("")
+
+    it "is called when both sides are imported whole":
+        expect(errors_of("use pn.kit.spec.*\nuse pn.io.owner.*\n", true)).to_equal("")
+        expect(errors_of("use pn.io.owner.*\nuse pn.kit.spec.*\n", true)).to_equal("")
+        expect(errors_of("use pn.io.owner.*\nuse pn.api.spec.*\n", true)).to_equal("")
+
+describe "a private function that is the only one of its name":
+    it "is the one that is called where nothing else has the name":
+        expect(errors_of("use pn.io.owner.*\n", false)).to_contain("requires argument(s) reason")
+
+    it "is not called for a name that is imported from a module without it":
+        for head in ["use pn.io.middle.{{run_middle, fail}}\n", "use pn.io.middle.{{fail}}\nuse pn.io.owner.{{run_owner}}\n",
+                "use pn.io.middle.{{fail}}\nuse pn.io.owner.*\n"]:
+            val found = errors_of(head, false)
+            expect(found).to_contain("unresolved name: fail")
+            expect(found).to_contain("undeclared import from `pn.io.middle.fail`")
+            expect(found.contains("requires argument")).to_equal(false)
+
+    it "is still found when its module exports it":
+        val found = errors_of("use pn.io.middle.{{fail}}\n", false, "export fail\n")
+        expect(found).to_contain("requires argument(s) reason")
+
+    it "is still found through a module that itself only imports it":
+        for relay in ["use pn.io.owner.{{fail}}\n", "use pn.io.owner.*\n", "use pn.io.owner*\n", "use pn.io.owner\n"]:
+            val found = errors_of("use pn.io.relay.{{fail}}\n", false, "", relay)
+            expect(found).to_contain("requires argument(s) reason")
+            expect(found.contains("unresolved name")).to_equal(false)
+
+    it "is still found when the package of its module passes it on":
+        val head = "use pn.kit.spec.{{fail}}\nuse pn.io.relay.{{pack_fn}}\nfn early() -> i64:\n    pack_fn(1)\n"
+        val found = errors_of(head, true, "", "use pn.pack.{{pack_fn}}\n")
+        expect(found).to_contain("function 'pack_fn' requires argument(s) reason")
