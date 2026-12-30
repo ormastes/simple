@@ -753,3 +753,60 @@ fn seed5f_generic_collect_and_default_jit_matches_interpreter() {
     assert_eq!(text(&jit.stdout), text(&interp.stdout));
     assert!(!jit_stderr.contains("[engine-demotion]"), "{jit_stderr}");
 }
+
+const WAVE5F47_CARET_EXTERNS: &str = r#"
+extern fn spl_thread_sleep(millis: i64)
+extern fn rt_process_spawn_session_value(cmd: text, args: [text]) -> i64
+extern fn rt_process_owned_v3_input_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_cancel_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_result_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_collect_value(handle: i64) -> [i64]
+extern fn rt_windows_private_alloc_v1(size: i64) -> i64
+extern fn rt_windows_private_free_v1(memory: i64)
+extern fn rt_windows_private_root_open_v1(path: i64) -> i64
+extern fn rt_windows_journal_open_v1(root: i64) -> i64
+extern fn rt_windows_journal_live_v1(token: i64) -> i64
+extern fn rt_cache_daemon_route_v1(root: text) -> i64
+
+fn main():
+    spl_thread_sleep(0)
+    val bad_pid = rt_process_spawn_session_value("/nonexistent/wave5f47-never-here", [])
+    val inp = rt_process_owned_v3_input_value(-1)
+    val can = rt_process_owned_v3_cancel_value(-1)
+    val res = rt_process_owned_v3_result_value(-1)
+    val col = rt_process_owned_v3_collect_value(-1)
+    val buf = rt_windows_private_alloc_v1(16)
+    rt_windows_private_free_v1(buf)
+    val wroot = rt_windows_private_root_open_v1(0)
+    val wjopen = rt_windows_journal_open_v1(-1)
+    val wjlive = rt_windows_journal_live_v1(-1)
+    val croute = rt_cache_daemon_route_v1("")
+    print "pid_neg={bad_pid < 0} inp={inp.len()} can={can.len()} res={res.len()} col={col.len()}"
+    print "buf_pos={buf != 0} wroot={wroot} wjopen={wjopen} wjlive={wjlive} croute_neg={croute < 0}"
+"#;
+
+#[test]
+fn wave5f47_newly_registered_caret_externs_link_natively() {
+    let path = write_source("wave5f47_caret_externs", WAVE5F47_CARET_EXTERNS);
+    let out = Command::new(seed())
+        .arg("run")
+        .arg(&path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let stderr = text(&out.stderr);
+    assert!(!stderr.contains("hybrid-interp-splice"), "spliced:\n{stderr}");
+    assert!(!stderr.contains("[engine-demotion]"), "demoted:\n{stderr}");
+    assert!(out.status.success(), "JIT run failed:\n{stderr}");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("pid_neg=true inp=39 can=4 res=15 col=15"),
+        "unexpected v3/session output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("buf_pos=true wroot=-1 wjopen=-1 wjlive=0 croute_neg=true"),
+        "unexpected windows/cache_daemon output:\n{stdout}"
+    );
+}

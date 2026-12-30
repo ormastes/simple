@@ -1,0 +1,50 @@
+# simple_trace_runner: the program that SIMPLE_TRACE_WORKER names.
+# It is both the frozen trace worker and the qualification parent. The worker
+# proves its identity from its own image, so neither can be forwarded.
+# Contract: doc/10_metrics/tracking/trace_parent_qualification.md
+# @req REQ-TRC-012 REQ-TRC-013
+use std.nogc_sync_mut.sffi.cli_args.{cli_process_args_v1}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.env_ops.{cwd, env_vars}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.trace_worker_observation.{capture_trace_worker_observation}
+use app.test_runner_new.trace_lazy_seams.{trace_dispatch_frozen_worker_in_process, trace_qualify_parent_in_process}
+
+fn run_frozen_worker(argv: [text]) -> i64:
+    # Capture before anything can change the environment.
+    match capture_trace_worker_observation(argv):
+        case Err(reason):
+            eprint "ERROR: {reason}"
+            2
+        case Ok(observed):
+            match parse_private_sdn_worker_args(observed.raw_args, true):
+                case Err(reason):
+                    eprint "ERROR: {reason}"
+                    2
+                case Ok(parsed):
+                    match trace_dispatch_frozen_worker_in_process(observed, parsed):
+                        case Ok(reply): reply.exit_code as i64
+                        case Err(problem):
+                            eprint "ERROR: {problem}"
+                            3
+
+fn main() -> i64:
+    val argv = cli_process_args_v1()
+    if argv.len() == 2 and argv[1] == "--help":
+        print "Usage: simple_trace_runner --qualify-trace-parent WORKER DB_CLI SUBJECT EXPECTATION LANE SHARD sha256:HEX -- OPTIONS SPEC"
+        print "The test runner starts this program when SIMPLE_TRACE_CASE_EVENTS=1 and SIMPLE_TRACE_WORKER names it."
+        return 0
+    if argv.len() > 2 and argv[2] == "--test-sdn-worker" and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        return run_frozen_worker(argv)
+    if argv.len() < 2:
+        eprint "ERROR: expected --qualify-trace-parent; see --help"
+        return 2
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?:
+        eprint "Trace qualification error: trace qualification environment unavailable"
+        return 2
+    match trace_qualify_parent_in_process(argv[1:argv.len()], cwd(), snapshot ?? []):
+        case Ok(code): code
+        case Err(reason):
+            eprint "Trace qualification error: {reason}"
+            2

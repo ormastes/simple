@@ -3,11 +3,17 @@
 # The ordinary runner never executes trace mode itself: it executes live
 # checkout bytes with options that are not bound to a preparation receipt.
 # Admission therefore delegates to the standalone qualification parent
-# (trace_qualification_main.spl), which binds the frozen source bytes, the
+# (simple_trace_runner, trace_runner_main.spl), which binds the frozen source bytes, the
 # pinned worker and DB CLI, the effective worker options, timeout and
 # transport before preparation. The public gate only supplies that parent's
 # pins from the environment and refuses, naming every missing pin, when any
 # is absent. All further validation stays in the parent.
+
+use std.common.fs.host_path.{host_path_is_absolute}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run_inherit}
+
+pub val TRACE_RUNNER_REQUIRED: text = "trace qualification needs the simple_trace_runner program: set SIMPLE_TRACE_WORKER to its absolute path (build it with cross-compile-platform-tools.shs --tools simple_trace_runner); simple_test_runner cannot do this work"
 
 val TRACE_PUBLIC_PINS: [text] = [
     "SIMPLE_TRACE_WORKER", "SIMPLE_TRACE_DB_CLI", "SIMPLE_TRACE_SUBJECT_ID",
@@ -34,3 +40,19 @@ pub fn trace_public_qualification_args(args: [text], environment: [(text, text)]
     if missing.len() > 0:
         return Err("trace event mode is not admitted: missing pinned preparation inputs " + missing.join(", "))
     Ok(["--qualify-trace-parent"] + values + ["--"] + args)
+
+# Run the qualification parent as its own process, from the pinned worker
+# program. It inherits this process's directory, environment and output, so the
+# receipt is printed unchanged. Call this before changing any variable.
+# reason: process exit code and argv text mirror the CLI entry contract
+@allow(primitive_api)
+pub fn trace_delegate_qualification(qualification_args: [text]) -> Result<i64, text>:
+    val program = qualification_args[1]
+    if not host_path_is_absolute(program):
+        return Err("SIMPLE_TRACE_WORKER is not an absolute path: " + program + "; " + TRACE_RUNNER_REQUIRED)
+    if not file_exists(program):
+        return Err("SIMPLE_TRACE_WORKER does not exist: " + program + "; " + TRACE_RUNNER_REQUIRED)
+    val code = process_run_inherit(program, qualification_args)
+    if code < 0:
+        return Err("cannot start SIMPLE_TRACE_WORKER: " + program)
+    Ok(code)
