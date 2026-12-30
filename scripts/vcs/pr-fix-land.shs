@@ -30,7 +30,8 @@
 #   4 rewind   a file that differs from base after the merge but was not touched
 #              by the PR's own (non-merge) commits is a FAIL, exit 5.
 #   5 land     push to the PR branch (pre-push gates run; never --no-verify),
-#              admin-merge when no check is FAILING, retry from step 3 at most
+#              admin-merge when no check is FAILING and the PR head had the
+#              required check green before the base merge, retry from step 3 at most
 #              twice when the merge fails (base advanced). Confirm the
 #              committed release tree matches the checked tree before deleting
 #              the remote branch and the worktree.
@@ -433,6 +434,15 @@ verify_landed_tree() { # worktree checked-head merge-commit release-tip [leased-
     return 1
 }
 
+# required_check_state : reads `gh pr checks --json name,bucket` rows "name<TAB>bucket"
+# on stdin, prints the state of the required check; rc 0 only when it passed.
+REQUIRED_CHECK='Code Idiom & Structural Ratchet Gates'
+required_check_state() {
+    _rs=$(awk -F '\t' -v n="$REQUIRED_CHECK" '$1==n{print $2}' | sort -u | tr '\n' ' ')
+    echo "${_rs:-missing }" | sed 's/ $//'
+    [ "$_rs" = "pass " ]
+}
+
 land() {
     PR=$1
     cd "$ADMIN" 2>/dev/null || finish 2 "ERROR — admin clone $ADMIN missing"
@@ -458,6 +468,13 @@ land() {
     rmdir "$WT_ROOT/.create.lock"
     [ $_rc -eq 0 ] || finish 2 "ERROR — #$PR: worktree $W setup failed"
     git -C "$W" checkout -q --detach "$HSHA" >/dev/null 2>&1 || finish 2 "ERROR — #$PR: checkout failed"
+
+    # Owner rule 2026-12-30: the PR head must have the required check green. A
+    # merge with the base made below starts a new run and is not waited for.
+    if [ "$DRY" = 0 ]; then
+        _rc_state=$(gh pr checks "$PR" --json name,bucket --jq '.[]|[.name,.bucket]|@tsv' 2>/dev/null | required_check_state) ||
+            finish 1 "HELD — #$PR required check is '$_rc_state' on $HSHA; land after it is green"
+    fi
 
     _try=0
     _expected_head=$HSHA
@@ -777,6 +794,16 @@ selftest() {
         resolve_rows "$_t/$1" "$_t/$2" "$_t/$3" > "$_t/sep.out" 2>&1; _rc=$?
         { [ $_rc -eq 0 ] && cmp -s "$_t/sep.out" "$_t/good"; } || fail "table separator lost ($_c, rc=$_rc)"
     done
+
+    # 21-26 only a passed required check lets a PR land
+    _tab=$(printf '\t')
+    for _c in "0 pass" "1 pending" "1 cancel" "1 fail" "1 skipping"; do
+        _n=$((_n+1))
+        printf '%s\n' "publish${_tab}pass" "$REQUIRED_CHECK${_tab}${_c#* }" | required_check_state >/dev/null; _rc=$?
+        [ $_rc -eq "${_c%% *}" ] || fail "required check '${_c#* }' gave rc=$_rc"
+    done
+    _n=$((_n+1))
+    [ "$(printf 'publish\tpass\n' | required_check_state)" = missing ] || fail "missing required check not named"
 
     cd / && rm -rf "$_t"
     if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi
