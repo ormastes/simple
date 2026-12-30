@@ -81,6 +81,29 @@ ahead-of-time passes (three programs compared: loops with field stores, calls th
 Two examples of `rc_stage3_struct_field_release_spec` fail with and without this change: "keeps its own count when a
 callee stores it into a global" and "survives as an element of the struct's array field".
 
+## Compiled by a compiler with the change (Stage 2, 2026-12-31)
+
+Two compilers from the same sources (release at f949fe3db6fe), without and with the change, built the same programs. Every form ran alone in
+its process, three alternating runs, native LLVM, C runtime, aarch64 Linux. All printed values were equal.
+Growth of the resident memory over 3 million rounds and median user + system time:
+
+| Form | Memory before | after | Time before | after |
+|---|---|---|---|---|
+| `f = e; f.a = i` | 393 MB | 0 | 2.18 s | 0.10 s |
+| `f = e`, only read afterwards | 393 MB | 0 | 2.16 s | 0.09 s |
+| `h.s = e; h.s.a = i` | 393 MB | 0 | 4.47 s | 0.15 s |
+| `f = e` with a text field | 346 MB | 0 | 3.41 s | 0.05 s |
+| `best = xs[i % 2]` | 393 MB | 0 | 2.76 s | 0.29 s |
+| `f = e; f.a = i`, then `break` | 393 MB | 0 | 3.35 s | 0.13 s |
+
+Still growing, the same with and without the change (3 million rounds): a function called each round that does `f = e` once 1,178 MB;
+`self.s = x` in a method 786 MB; a struct with a struct inside 740 MB; `[e]` 733 MB; a struct with a list inside 687 MB; and 393 MB
+each for a field of a class local, a holder from a call, a target passed to a call, `xs[i] = e`, `list.push(e)`, `d[k] = e`, `f = S(..); f.b = i`
+and `val e = S(..); f = e; f.b = i`.
+
+A struct of lists of structs of lists, four levels, through a parameter, a field, a local and a call result (20,000 rounds): the same
+memory, peak and native code size with and without the change. The program with all forms grew from 206,864 to 211,488 bytes.
+
 ## Open: step two
 
 - the last block of a local when its function returns;
