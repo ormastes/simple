@@ -2073,7 +2073,7 @@ impl Lowerer {
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     if !is_extern_callee {
-                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1), Some(ctx))?;
                     }
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }

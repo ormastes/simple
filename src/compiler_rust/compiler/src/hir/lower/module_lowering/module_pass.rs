@@ -789,6 +789,12 @@ impl Lowerer {
                 // cross-module same-named function keeps its own return type.
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 self.globals.insert(symbol.clone(), ret_ty);
                 self.local_globals.insert(symbol.clone());
                 if owner.is_none() && f.generic_params.is_empty() {
@@ -2160,6 +2166,12 @@ impl Lowerer {
             if let Node::Function(f) = item {
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 // An all-None vector is authoritative too: a declaration with
                 // no defaults must not borrow an imported namesake's defaults.
                 self.fn_param_names

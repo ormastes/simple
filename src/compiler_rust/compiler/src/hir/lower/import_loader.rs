@@ -1468,6 +1468,11 @@ impl Lowerer {
                 if self.extern_fn_names.contains(&original_name) {
                     self.extern_fn_names.insert(alias_name.clone());
                 }
+                if self.erased_runtime_value_fns.contains(&original_name)
+                    || super::module_lowering::is_erased_runtime_value_extern(&original_name)
+                {
+                    self.erased_runtime_value_fns.insert(alias_name.clone());
+                }
                 if self.pure_functions.contains(&original_name) {
                     self.pure_functions.insert(alias_name.clone());
                 }
@@ -1753,6 +1758,9 @@ impl Lowerer {
                 }
                 Node::Function(func_def) => {
                     if self.should_import_symbol(&func_def.name, target) {
+                        if super::module_lowering::is_erased_runtime_value_wrapper(func_def) {
+                            self.erased_runtime_value_fns.insert(func_def.name.clone());
+                        }
                         // A default naming a scalar-literal `const`/`val` in the
                         // callee's module scope (declared locally or imported via
                         // `use`/`export use`) is recorded as that literal; any
