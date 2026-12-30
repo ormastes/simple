@@ -27,7 +27,11 @@ use app.check.check_options.{check_source_roots}
 use app.check.import_warnings.{unresolved_import_diagnostics}
 use app.check.sspec_source.{check_sspec_guidance}
 use app.check.concurrency_lint.{run_concurrency_api_lint}
+use app.check.semantic_surface_loader.{check_semantic_with_module_surfaces}
 use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
+use compiler.tools.lint.any_rules.{any_rules_mask_from_env}
+use compiler.tools.lint.semantic_check.{simple_check_is_clean}
+use common.text.{escape_json}
 use compiler.driver.driver_api_compile_single.{check_file}
 use compiler.common.driver_compile_result.{compile_result_is_success, compile_result_errors}
 
@@ -335,6 +339,32 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text
                 print check_diagnostic_text(warning)
         if not syntax_only:
             ast_reset()
+            if any_rules_mask_from_env() != "":
+                val semantic_result = check_semantic_with_module_surfaces(source, path, source_roots)
+                if not as_json:
+                    for warning in semantic_result.warnings:
+                        print warning
+                else:
+                    for warning in semantic_result.warnings:
+                        import_json.push("{\"type\":\"check-diagnostic\",\"severity\":\"warning\",\"file\":\"{escape_json(path)}\",\"message\":\"{escape_json(warning)}\"}")
+                if not simple_check_is_clean(semantic_result):
+                    val count = if semantic_result.diagnostics.len() > 0: semantic_result.diagnostics.len() else: 1
+                    if as_json:
+                        var diag_json: [text] = []
+                        for item in import_json:
+                            diag_json.push(item)
+                        for rec in semantic_result.diagnostic_records:
+                            diag_json.push(check_diagnostic_json(rec))
+                        return (count, diag_json.join(","), import_warnings.len() + semantic_result.warnings.len())
+                    for diagnostic in semantic_result.diagnostics:
+                        print diagnostic
+                    if semantic_result.diagnostics.len() == 0:
+                        print "{path}: semantic check incomplete"
+                    return (count, "", import_warnings.len() + semantic_result.warnings.len())
+                if not as_json:
+                    for warning in host_gpu_warnings:
+                        print "{path}: {warning}"
+                return (0, import_json.join(","), import_warnings.len() + semantic_result.warnings.len())
             val check_result = check_file(path)
             if not compile_result_is_success(check_result):
                 val check_errors = compile_result_errors(check_result)
@@ -443,13 +473,17 @@ fn run_check(args: [text]) -> i64:
             elif not as_json and warning_count == 0:
                 print "OK"
 
-    # Run repo hygiene gate (forbidden file types, naming, secrets)
-    if not as_json:
+    # Run repo hygiene gate (forbidden file types, naming, secrets).
+    # Skip when running as an opted-in SIMPLE_ANY_RULES worker child (spawned per
+    # file by `simple lint` or `check-any-warn-rules-ratchet.shs`), matching
+    # `src/app/check/main.spl`.
+    val any_rules_worker = any_rules_mask_from_env() != ""
+    if not as_json and not any_rules_worker:
         if repo_hygiene_gate_present():
             print "\nRunning repo hygiene gate..."
         else:
             print "\nRepo hygiene gate skipped (not the Simple repository root)"
-    val hygiene_exit = run_repo_hygiene_gate()
+    val hygiene_exit = if any_rules_worker: 0 else: run_repo_hygiene_gate()
     if as_json:
         val (status, summary) = check_summary_json(CheckSummary(
             syntax_only: syntax_only, files: file_args.len(), files_checked: files_checked,
