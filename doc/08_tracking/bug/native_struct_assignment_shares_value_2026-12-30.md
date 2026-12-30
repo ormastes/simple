@@ -2,7 +2,7 @@
 
 - **Id:** native_struct_assignment_shares_value_2026-12-30
 - **Severity:** P1: a wrong value without any message
-- **Status:** open (Open 1 fixed in source, native `[q]` proof & full bootstrap pending rebuild from this tip; Open 2 JIT/baremetal open)
+- **Status:** open (Open 1 fixed in source, native `[q]` proof & full bootstrap pending rebuild; Open 2 Cranelift JIT fixed in source, baremetal/wasm stay disabled pending freestanding allocator/value-ABI contract)
 
 rc.89 (Linux, `compile --format=native`) shared the struct in every form below: a later change through one name showed in the
 other. ADR-009 and `doc/07_guide/quick_reference/syntax_quick_reference.md` say that a struct is copied on bind, store and
@@ -62,9 +62,49 @@ because copying it broke Stage 2 on 2026-12-05
 - **Remaining:** rebuild Stage 2 from this tip to natively verify `lit_local=one:x` and complete a full bootstrap
   covering the 64 unreviewed list-mutating literals from the text census.
 
-## Open 2: JIT and baremetal
+## Open 2: JIT and baremetal/wasm
 
-The copies depend on `m6_value_ownership_enabled_v1`, which `driver_mir_value_ownership_enabled`
-(`src/compiler/80.driver/driver_mir_target.spl`) allows only for hosted AOT builds with LLVM or Cranelift. In the self-hosted
-JIT, on baremetal and in wasm these forms do not get this copy. The runtime free functions that the paired drops need are
-missing there.
+### Cranelift JIT (fixed in source; live JIT rebuild proof pending)
+
+Previously `m6_value_ownership_enabled_v1()` conflated value-struct copying with
+paired M6 drop insertion (`m6_release_drops_enabled`), which
+`driver_mir_value_ownership_enabled` (`src/compiler/80.driver/driver_mir_target.spl`)
+keeps `false` outside hosted AOT (`llvm`/`cranelift`) because the Rust seed's
+Cranelift JIT symbol table (`src/compiler_rust/compiler/src/codegen/runtime_sffi.rs`
+and `elf_utils.rs`) lacks `rt_dict_free_deep` (no Rust runtime definition) and
+`rt_rc_release_value` (defined in `rc_graph.rs`, not registered for JIT).
+
+`maybe_copy_struct_value` emits only `GetField`, `AggregateKind.Struct`
+(`rt_alloc` / `rt_struct_alloc_typed`, both present in JIT), and stack
+`Store`/`Load` — zero paired-drop symbols. Decoupled
+`m6_materialize_stored_record_v1`, `allow_var_container_record_copy`, and
+`copy_array_literal_place_element_v1` from `m6_release_drops_enabled` (no new
+public method on `MirLowering`, so `compiler_mir` Carbon iface stays unchanged:
+`version_bump_required: 0`). Value-struct copy runs when not `@no_gc(strict)` /
+`@no_alloc` / `@gpu_kernel` / noalloc-baremetal-wasm and
+`m6_release_drops_enabled or free_literal_object_locals or backend == "cranelift"`.
+`m6_materialize_stored_array_v1` and paired M6 drop insertion stay strictly
+under `m6_value_ownership_enabled_v1()` / `m6_release_drops_enabled`.
+
+Pinned by `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl`:
+fail-before 8/9 (Cranelift JIT did not copy stored structs) -> pass-after 9/9
+(Cranelift JIT copies `assign_var=2`, `assign_field=1`, `bind_element=2`,
+`assign_element=2`, `push_local=2`, `lit_local=2`, skips fresh/class/carrier,
+keeps `value_ownership == false`, and emits zero `rt_dict_free_deep` /
+`rt_rc_release_value` calls).
+
+### Baremetal and WASM (stays disabled — owner ABI decision required)
+
+- **Baremetal** (`none`, `baremetal`, `freestanding`, `simpleos`):
+  `src/lib/nogc_async_mut_noalloc/baremetal/freestanding/bm_rt.spl` and
+  `bm_rt32.spl` export only string/print/panic hooks (`rt_string_*`,
+  `rt_raw_i64_to_string`, `rt_strcat_tagged`, `rt_interp_cstr`, `rt_println*`,
+  `rt_panic`). No `rt_alloc`, `rt_free`, `rt_array_*`, `rt_dict_*`, or `rt_rc_*`
+  contract exists. Enabling `maybe_copy_struct_value` would emit
+  `rt_alloc`-backed `AggregateKind.Struct` blocks without a freestanding
+  allocator/drop ABI, so baremetal stays disabled (tested: `0` copies and zero
+  `rt_dict_free_deep`/`rt_rc_release_value` calls).
+- **WASM** (`wasm`, `wasi`, `wasm32`, `wasm64`):
+  `src/compiler/70.backend/backend/wasm_codegen_adapter.spl` is currently a stub
+  emitting `unreachable` for every function with no allocator/copy/drop contract.
+  Stays disabled until `MirToWat` defines a linear-memory allocator ABI.
