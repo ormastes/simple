@@ -14,10 +14,10 @@ fn collection_literal_i64(type_: HirType) -> bool:
         case HirTypeKind.Int(bits, signed): bits == 64 and signed
         case _: false
 
-# Names why a literal key/element refuses substitution; "" admits. Map
-# literals have only the linear lowering, so they are capped at 8 keys.
+# Names why a literal key/element refuses substitution; "" admits. Map and
+# array literals above the 8-key linear limit lower to a sorted binary search.
 fn collection_literal_key_contract(keys: [HirExpr]) -> text:
-    if keys.len() > 8: return "literal-exceeds-8-keys"
+    if keys.len() > 64: return "literal-exceeds-64-keys"
     collection_literal_key_equality_contract(keys)
 
 # Array literals above the linear limit lower to a sorted binary search.
@@ -128,6 +128,10 @@ impl MirLowering:
         match receiver.kind:
             case HirExprKind.DictLit(values, _, _): entries = values
             case _: return None
+        if entries.len() == 0: return None
+        var keys: [HirExpr] = []
+        for entry in entries:
+            keys.push(entry.0)
         var facts = collection_plan_unproven_facts()
         facts.collection_kind = "map"
         facts.policy = self.target_context.collection_policy
@@ -135,7 +139,7 @@ impl MirLowering:
         facts.static_size = entries.len()
         facts.static_lookups = 1
         facts.hard_size_bound = entries.len()
-        val primitive = collection_literal_keys(entries) and self.collection_probe_is_i64(probe)
+        val primitive = collection_literal_key_contract(keys) == "" and self.collection_probe_is_i64(probe)
         val target = self.target_context
         val known_target = mir_collection_target_is_supported(target)
         val operands = self.collection_literal_operands.get(receiver_local.id) ?? []
@@ -147,6 +151,10 @@ impl MirLowering:
         facts.duplicate_semantics_preserved = primitive
         facts.order_insensitive = primitive
         facts.mutation_epoch_stable = primitive
+        facts.key_hashable = primitive
+        facts.key_orderable = primitive
+        facts.target_has_ordered = known_target
+        facts.ordered_update_bound_proven = primitive
         facts.p0_correctness_ready = proof and target.collection_opt_level > 0 and not target.collection_trace_active
         if proof:
             # Upper bound for additional live MIR scalar slots: retained keys
@@ -155,6 +163,7 @@ impl MirLowering:
             # covers an 8-byte spill plus alignment on these 64-bit ABIs.
             # This is scratch storage above Original, not heap/RSS evidence.
             facts.linear_extra_memory_bytes = (8 * entries.len() + 8) * 16
+            facts.ordered_extra_memory_bytes = (8 * entries.len() + 8) * 16
         val decision = collection_plan_select(facts)
         var owner = "module"
         if val function = self.builder.current_function:
@@ -169,11 +178,9 @@ impl MirLowering:
         val site = identity + "/" + ordinal.to_text()
         var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
         report = report + "target.admitted={target.collection_target_admitted}\n"
-        var keys: [HirExpr] = []
-        for entry in entries:
-            keys.push(entry.0)
         report = report + collection_key_contract_line(self.collection_key_contract(collection_literal_key_contract(keys), probe))
-        if decision.selected != CollectionPlanAlgorithm.Linear:
+        val ordered = decision.selected == CollectionPlanAlgorithm.Ordered
+        if decision.selected != CollectionPlanAlgorithm.Linear and not ordered:
             report = report + "\ntyped_mir=original"
             var original_builder = self.builder
             var original_module = original_builder.module
@@ -194,12 +201,57 @@ impl MirLowering:
         val result = b.new_temp(MirType.bool())
         b.terminate_if(mir_operand_copy(constructed), linear, original)
         b.switch_to_block(linear)
-        var found = b.emit_const_bool(false)
-        for operand in operands:
-            val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(operand.0), MirType.bool())
-            found = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(found), mir_operand_copy(equal), MirType.bool())
-        b.emit_copy(result, found)
-        b.terminate_goto(done)
+        if ordered:
+            # Sorted binary search over the distinct literal keys: each node
+            # tests equality, then signed order, so a probe makes at most
+            # 2 * ceil(log2(distinct + 1)) comparisons.
+            val sorted = collection_sorted_distinct_ints(keys)
+            val hit = b.new_block(Some("collection_ordered_hit"))
+            val miss = b.new_block(Some("collection_ordered_miss"))
+            var lows: [i64] = [0]
+            var highs: [i64] = [sorted.len() - 1]
+            var blocks: [BlockId] = [linear]
+            var next = 0
+            while next < blocks.len():
+                val low = lows[next]
+                val high = highs[next]
+                b.switch_to_block(blocks[next])
+                next = next + 1
+                val middle = (low + high) / 2
+                val pivot = b.emit_const_int(sorted[middle])
+                val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(pivot), MirType.bool())
+                val descend = b.new_block(Some("collection_ordered_descend"))
+                b.terminate_if(mir_operand_copy(equal), hit, descend)
+                b.switch_to_block(descend)
+                val less = b.emit_binop(MirBinOp.Lt, mir_operand_copy(key_local), mir_operand_copy(pivot), MirType.bool())
+                var left = miss
+                if low <= middle - 1:
+                    left = b.new_block(Some("collection_ordered_left"))
+                    lows.push(low)
+                    highs.push(middle - 1)
+                    blocks.push(left)
+                var right = miss
+                if middle + 1 <= high:
+                    right = b.new_block(Some("collection_ordered_right"))
+                    lows.push(middle + 1)
+                    highs.push(high)
+                    blocks.push(right)
+                b.terminate_if(mir_operand_copy(less), left, right)
+            b.switch_to_block(hit)
+            val present = b.emit_const_bool(true)
+            b.emit_copy(result, present)
+            b.terminate_goto(done)
+            b.switch_to_block(miss)
+            val absent = b.emit_const_bool(false)
+            b.emit_copy(result, absent)
+            b.terminate_goto(done)
+        else:
+            var found = b.emit_const_bool(false)
+            for operand in operands:
+                val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(operand.0), MirType.bool())
+                found = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(found), mir_operand_copy(equal), MirType.bool())
+            b.emit_copy(result, found)
+            b.terminate_goto(done)
         b.switch_to_block(original)
         val lookup = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_contains"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
@@ -211,6 +263,8 @@ impl MirLowering:
         b.switch_to_block(done)
         report = report.replace("fallback=none-after-selection", "fallback=original-on-materialization-failure")
         report = report + "\ntyped_mir=consumed\nmaterialization_guard=all-insertions-succeeded\nscratch_bound=mir-scalar-spills-16-byte-slots"
+        if ordered:
+            report = report + "\nlowering=sorted-binary-search"
         var module = b.module
         module.collection_plan_explanations = module.collection_plan_explanations.push(report)
         b.module = module
