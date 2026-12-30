@@ -22,7 +22,8 @@
 # A temp entry is a candidate only when it is directly in --tmp (default
 # ${TMPDIR:-/tmp}), belongs to this user and has a name our tools produce
 # (tmp_is_ours below). --include-generic adds mktemp names (tmp.*, .tmp*),
-# which other programs use too. Live and young entries are kept.
+# which other programs use too. Live and young entries are kept, and so is any
+# entry that holds a git worktree or clone.
 #
 # Usage: agent-leftover-cleanup.shs [--apply] [--min-age-hours=N] [--repo=DIR]
 #            [--base=REF]... [--tmp=DIR] [--include-generic]
@@ -50,7 +51,7 @@ for arg in "$@"; do
         --worktrees-only) DO_TMP=0 ;;
         --tmp-only) DO_WT=0 ;;
         --selftest) SELFTEST=1 ;;
-        --help|-h) sed -n '2,33p' "$SELF"; exit 0 ;;
+        --help|-h) sed -n '2,32p' "$SELF"; exit 0 ;;
         *) die "unknown argument: $arg" ;;
     esac
 done
@@ -145,6 +146,8 @@ scan_tmp() {
         if ! tmp_is_ours "${st_path##*/}"; then st_other=$((st_other + 1)); continue; fi
         if is_young "$st_path"; then echo young >>"$WORK/tmp_kept"; continue; fi
         if is_live "$st_path"; then echo "KEEP     live      $st_path"; continue; fi
+        # A worktree or clone may hold unsaved work; scan_worktrees judges the linked ones.
+        if ! st_git=$(find "$st_path" -name .git -print -quit 2>/dev/null) || [ -n "$st_git" ]; then echo "KEEP     git tree  $st_path"; continue; fi
         echo "REMOVE   temp      $st_path"
         echo "$st_path" >>"$WORK/rm_tmp"
     done <"$WORK/tmp_all"
@@ -185,6 +188,8 @@ selftest() {
     rm -rf "$st/main/.git/worktrees/wt-gone"
     for t in simple-live scv-young tmp.generic foreign.txt; do echo x >"$st/tmp/$t"; done
     echo x >"$st/tmp/simple-old/sub/f"
+    mkdir -p "$st/tmp/simple-clone/deep"; git init -q "$st/tmp/simple-clone/deep/r"; echo x >"$st/tmp/simple-clone/deep/r/new"
+    git -C "$st/main" worktree add -q -b work/intmp "$st/tmp/simple-wt"; echo x >"$st/tmp/simple-wt/new"
     find "$st"/wt-* "$st/tmp" -exec touch -h -t "$old" {} +
     touch "$st/wt-young/.gitignore" "$st/tmp/scv-young"
     # wt-live is used; wt-livelong only shares the prefix and must not be kept.
@@ -200,13 +205,14 @@ selftest() {
     want 'REMOVE +worktree .*/wt-merged$'; want 'REMOVE +worktree .*/wt-livelong$'
     for w in dirty unmerged live young locked; do want "KEEP +$w .*/wt-$w\$"; done
     want 'ORPHAN .*/wt-gone$'; want 'REMOVE +temp .*/simple-old$'; want 'KEEP +live .*/simple-live$'
+    want "KEEP +git tree .*/simple-wt\$"; want "KEEP +git tree .*/simple-clone\$"
     here wt-merged; here tmp/simple-old
 
     run --apply >"$WORK/out" || bad=1
     want '^PASS .* 3 removed$'
     away wt-merged; away wt-livelong; away tmp/simple-old
     for w in dirty unmerged live young locked gone; do here "wt-$w"; done
-    for t in simple-live scv-young tmp.generic foreign.txt; do here "tmp/$t"; done
+    for t in simple-live scv-young tmp.generic foreign.txt simple-wt/new simple-clone/deep/r/new; do here "tmp/$t"; done
     if ! git -C "$st/main" rev-parse -q --verify refs/heads/work/merged >/dev/null; then
         echo 'selftest: branch lost'; bad=1
     fi
