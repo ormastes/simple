@@ -2,7 +2,7 @@
 # asserted by the existence of this file. Scope is host loader/file-cache
 # behavior, not JIT-provider emission, active native frames, zero compiler jobs
 # on a persistent native cache hit, or measured overhead/RSS qualification.
-# Native fixture bodies are explicitly x86-64 zero-argument integer functions.
+# Native fixture bodies are explicitly x86-64 or AArch64 zero-argument integer functions.
 # Unsupported host/provider setup is a failing prerequisite, never a skip/pass.
 use std.spec.{describe, it, expect, step, fail}
 use std.io_runtime.{dir_create_all, file_write_bytes}
@@ -29,16 +29,20 @@ fn loader_acceptance_directory_v1() -> Result<text, text>:
     # artifacts for diagnosis; never recursively delete a computed path.
     secure_temp_dir("build/test-artifacts", "jit-loader-acceptance")
 
-fn loader_acceptance_platform_v1() -> Result<Platform, text>:
+fn loader_acceptance_arch_v1() -> Result<Arch, text>:
     # Runtime compile-time ISA evidence describes this executing process even
     # under emulation; environment variables/uname fallback cannot authorize a
     # raw native call. This is not a physical-hardware qualification receipt.
     match compiled_host_arch_v1():
         case Some(arch):
-            if arch != "x86_64":
-                return Err("native loader fixture requires an x86_64 process; {arch} remains unqualified")
+            if arch == "x86_64": return Ok(Arch.X86_64)
+            if arch == "aarch64": return Ok(Arch.Aarch64)
+            return Err("native loader fixture requires an x86_64 or aarch64 process; {arch} remains unqualified")
         case None:
             return Err("native loader fixture cannot establish the executing process ISA")
+
+fn loader_acceptance_platform_v1() -> Result<Platform, text>:
+    val _ = loader_acceptance_arch_v1()?
     val os = platform_name_raw()
     if os == "windows": return Ok(Platform.Windows)
     if os == "linux": return Ok(Platform.Linux)
@@ -99,16 +103,31 @@ fn loader_acceptance_data_owner_v1(loader: LazyModuleLoader, path: text,
         if section.address == address and section.size >= 8: return true
     false
 
+fn loader_acceptance_code_words_v1(arch: Arch, result: i64) -> [i64]:
+    if arch == Arch.Aarch64:
+        # movz x0, #imm16 (0xD2800000 | (imm16 << 5)); ret (0xD65F03C0).
+        # Zero-extended 64-bit x0 returns the positive i64 result on AAPCS64.
+        return [((result << 5) & 255), ((result >> 3) & 255), 128, 210,
+            192, 3, 95, 214]
+    # mov eax, imm32; ret. Zero-extension gives the same positive i64 result
+    # for the declared no-argument entry on the admitted hosted x86-64 ABIs.
+    [184, result, 0, 0, 0, 195]
+
 fn loader_acceptance_image_v1(platform: Platform, own: text, result: i64,
         imported: text = "", overflow: bool = false) -> Result<[u8], text>:
     if result < 0 or result > 255:
         return Err("loader fixture return value is outside its admitted encoding")
-    var writer = SmfWriter.create_target(platform, Arch.X86_64)
-    # mov eax, imm32; ret. Zero-extension gives the same positive i64 result
-    # for the declared no-argument entry on the admitted hosted x86-64 ABIs.
-    writer.add_code_section(".text", [184, result, 0, 0, 0, 195])
+    val arch = if platform == Platform.Any:
+        match compiled_host_arch_v1():
+            case Some("aarch64"): Arch.Aarch64
+            case _: Arch.X86_64
+    else:
+        loader_acceptance_arch_v1()?
+    val code = loader_acceptance_code_words_v1(arch, result)
+    var writer = SmfWriter.create_target(platform, arch)
+    writer.add_code_section(".text", code)
     writer.add_symbol(loader_acceptance_symbol_v1(own,
-        SmfWriterSymbolType.Function, 0, 6))
+        SmfWriterSymbolType.Function, 0, code.len()))
     if imported != "":
         writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
             DataSectionKind.Mutable)
@@ -449,7 +468,11 @@ describe "Simple loader acceptance with explicit native and cache scope":
             if before < 0:
                 fail("native executable ownership counter is unavailable")
                 return
-            val code: [u8] = [184, 7, 0, 0, 0, 195]
+            val cap_arch = match compiled_host_arch_v1():
+                case Some("aarch64"): Arch.Aarch64
+                case _: Arch.X86_64
+            val code: [u8] = loader_acceptance_bytes_v1(
+                loader_acceptance_code_words_v1(cap_arch, 7))
             step("Request one further mapping and keep allocation and ownership unchanged")
             val mapped = mapper.map_symbol("capacity-owner", "capacity_entry", code, false)
             if mapped.is_ok():
