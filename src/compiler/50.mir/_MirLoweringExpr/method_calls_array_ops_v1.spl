@@ -258,12 +258,60 @@ impl MirLowering:
                     self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
         else:
             self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
+        var push_val_is_opt_any = false
+        if val push_opt_hir = self.find_local_hir_type(push_val_raw.id):
+            match push_opt_hir.kind:
+                case HirTypeKind.Optional(push_opt_inner):
+                    if push_opt_inner.kind == HirTypeKind.Any:
+                        push_val_is_opt_any = true
+                case _: ()
+        var push_recv_accepts_any_word = self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id)
+        if not push_recv_accepts_any_word and push_val_is_opt_any:
+            val push_infer_state = if self.inferred_array_elem_state.contains(actual_recv.id): self.inferred_array_elem_state[actual_recv.id] else: 0
+            if push_infer_state == 1:
+                push_recv_accepts_any_word = true
+            elif push_infer_state == 0:
+                if val recv_hir_chk = self.find_local_hir_type(actual_recv.id):
+                    match recv_hir_chk.kind:
+                        case HirTypeKind.Array(recv_elem_chk, _):
+                            match recv_elem_chk.kind:
+                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                                    push_recv_accepts_any_word = true
+                                case _: ()
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                            push_recv_accepts_any_word = true
+                        case _: ()
+                else:
+                    push_recv_accepts_any_word = true
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
         elif val push_opt_elem = self.scalar_optional_element_type(actual_recv):
             push_val_raw = self.scalar_option_slot_word_v1(push_val_raw, push_opt_elem)
         elif (self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id)) and self.scalar_option_handle_type_v1(push_val_raw).is_some():
             push_val_raw = self.scalar_option_word_v1(push_val_raw, false)
+            self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Any, span: push_value.span), 0, 0)
+        elif push_val_is_opt_any and push_recv_accepts_any_word:
+            val push_opt_absent = self.scalar_optional_is_none_v1(push_val_raw)
+            var b_push_opt = self.builder
+            val push_opt_some_block = b_push_opt.new_block(Some("push_opt_any_some"))
+            val push_opt_none_block = b_push_opt.new_block(Some("push_opt_any_none"))
+            val push_opt_merge_block = b_push_opt.new_block(Some("push_opt_any_merge"))
+            val push_opt_word = b_push_opt.new_temp(MirType.i64())
+            b_push_opt.terminate_if(mir_operand_copy(push_opt_absent), push_opt_none_block, push_opt_some_block)
+            b_push_opt.switch_to_block(push_opt_some_block)
+            self.builder = b_push_opt
+            val push_opt_payload = self.option_payload_or_self(push_val_raw)
+            b_push_opt = self.builder
+            b_push_opt.emit_copy(push_opt_word, push_opt_payload)
+            b_push_opt.terminate_goto(push_opt_merge_block)
+            b_push_opt.switch_to_block(push_opt_none_block)
+            val push_opt_nil = b_push_opt.emit_const_int(3)
+            b_push_opt.emit_copy(push_opt_word, push_opt_nil)
+            b_push_opt.terminate_goto(push_opt_merge_block)
+            b_push_opt.switch_to_block(push_opt_merge_block)
+            self.builder = b_push_opt
+            push_val_raw = push_opt_word
+            self.mark_runtime_value_local(push_val_raw.id)
             self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Any, span: push_value.span), 0, 0)
         elif self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id):
             self.warn_any_record_local_v1(push_val_raw, "push", Some(push_value.span))
@@ -274,13 +322,16 @@ impl MirLowering:
             val loaded_push = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, actual_recv)
             actual_recv = loaded_push.recv
             actual_wb_base = loaded_push.base
-        # A bare integer literal carries no local HIR type, and `i64` MIR type
-        # is the erased default (ignored by infer_empty_array_elem_hir_type).
-        # Record `Int(64, true)` when the pushed expression is a literal `i64`
-        # (or negated literal `i64`) so `var c = []; c.push(1); c.get(0)` knows
-        # the element type without guessing on untyped variables.
+        # A bare integer literal or unboxed integer arithmetic/bitwise expression
+        # carries no local HIR type, and `i64` MIR type is the erased default
+        # (ignored by infer_empty_array_elem_hir_type). Record `Int(64, true)`
+        # when the pushed expression is a literal `i64` or an unboxed `i64`
+        # arithmetic/bitwise expression so `var c = []; c.push(1); c.get(0)` and
+        # `byte_buf.push((lane >> (8 * bk)) & 0xFF); byte_buf.get(0)` know the
+        # element type without guessing on untyped variables.
         if self.find_local_hir_type(push_val_raw.id) == None:
             var push_int_lit = false
+            val push_unboxed_i64 = not self.is_runtime_value_local(push_val_raw.id) and not self.local_is_str(push_val_raw) and not self.local_is_runtime_array(push_val_raw) and not self.local_is_runtime_dict(push_val_raw) and not self.struct_value_syms.contains(push_val_raw.id) and not self.option_value_locals.contains(push_val_raw.id) and (if val pm = self.local_mir_type_of(push_val_raw): pm.kind == MirTypeKind.I64 else: false)
             match push_value.kind:
                 case HirExprKind.IntLit(_, suffix):
                     push_int_lit = suffix == None
@@ -289,6 +340,15 @@ impl MirLowering:
                         match inner.kind:
                             case HirExprKind.IntLit(_, suffix):
                                 push_int_lit = suffix == None
+                            case _:
+                                push_int_lit = push_unboxed_i64
+                    elif op == HirUnaryOp.BitNot:
+                        push_int_lit = push_unboxed_i64
+                case HirExprKind.Binary(op, _, _):
+                    if push_unboxed_i64:
+                        match op:
+                            case HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr | HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow:
+                                push_int_lit = true
                             case _: ()
                 case _: ()
             if push_int_lit:

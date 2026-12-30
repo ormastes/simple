@@ -1,0 +1,402 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_registration.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native trait objects with `list` / `Result<list, text>` signatures and ML-KEM K-PKE `list` buffer lowering
+
+Regression for `x25519mlkem768_neon_rvv_ntt_not_implemented_2026-08-08`:
+1. Bare `list` lowers to `Array(Any)` in HIR; `native_trait_signature_type_key`
+   previously lacked an arm for `HirTypeKind.Any`, rejecting native trait
+   objects whose methods take `list` or return `Result<list, text>` (such as
+   `MlKemNttBatchProvider`).
+2. In `src/os/crypto/ml_kem_kpke.spl`, `_shake_absorb` (`var buf = []`,
+   `buf.push(input.get(i))`, `buf.push(0x1F)`, `buf.get(rate_bytes - 1)`),
+   `_sample_ntt` (`var byte_buf = []`, `byte_buf.push((lane >> (8 * bk)) & 0xFF)`,
+   `byte_buf.get(byte_pos)`), and `_transpose` (`out[idx] = a_hat.get(...)`)
+   need `Optional(Any)` unwrapping into bare tagged words when stored in `list`
+   or unannotated empty arrays, promotion to dynamic `Array(Any)` instead of
+   poisoning on `Any` stores, and unboxed `i64` arithmetic/bitwise inference
+   on `push` while keeping concrete heterogeneous pushes fail-closed.
+"""
+
+# @tag: unit, compiler, mir, native-trait
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{SymbolTable, HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use test.helpers.native_program_run.{native_program_output}
+
+fn ntl_span() -> Span:
+    Span.new(1, 2, 1, 1)
+
+fn ntl_lowering():
+    MirLowering.new_for_target(SymbolTable.new(), driver_mir_target_context(driver_core_compile_options_default()))
+
+val BATCH_PROVIDER_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+    fn inverse(polynomials: list) -> Result<list, text>
+
+class CpuProvider:
+    bias: i64
+    static fn create(bias: i64) -> CpuProvider:
+        CpuProvider(bias: bias)
+
+impl BatchProvider for CpuProvider:
+    fn forward(polynomials: list) -> Result<list, text>:
+        if polynomials.len() == 0:
+            return Err("empty")
+        var out = []
+        var i: i64 = 0
+        while i < polynomials.len():
+            out.push(polynomials.get(i) + self.bias)
+            i = i + 1
+        Ok(out)
+    fn inverse(polynomials: list) -> Result<list, text>:
+        var out = []
+        var i: i64 = 0
+        while i < polynomials.len():
+            out.push(polynomials.get(i) - self.bias)
+            i = i + 1
+        Ok(out)
+
+fn apply(v: list, provider: BatchProvider) -> Result<list, text>:
+    val transformed = match provider.forward(v):
+        case Ok(values): values
+        case Err(reason): return Err(reason)
+    provider.inverse(transformed)
+
+fn fwd(v: list, provider: BatchProvider) -> Result<list, text>:
+    val transformed = match provider.forward(v):
+        case Ok(values): values
+        case Err(reason): return Err(reason)
+    Ok(transformed)
+
+fn show(name: text, r: Result<list, text>):
+    match r:
+        case Ok(v):
+            val a: i64 = v.get(0)
+            val b: i64 = v.get(2)
+            print "{name} ok len={v.len()} first={a} last={b}"
+        case Err(e): print "{name} err={e}"
+
+fn main() -> i64:
+    val p = CpuProvider.create(10)
+    show("fwd", fwd([1, 2, 3], p))
+    show("round", apply([1, 2, 3], p))
+    show("empty", fwd([], p))
+    0
+"""
+
+val MISMATCH_RETURN_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class BadProvider:
+    tag: i64
+
+impl BatchProvider for BadProvider:
+    fn forward(polynomials: list) -> Result<i64, text>:
+        Ok(self.tag)
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(BadProvider(tag: 7))}"
+    0
+"""
+
+val MISMATCH_ELEM_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class TypedProvider:
+    tag: i64
+
+impl BatchProvider for TypedProvider:
+    fn forward(polynomials: list) -> Result<[i64], text>:
+        Ok([self.tag])
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(TypedProvider(tag: 7))}"
+    0
+"""
+
+val MISMATCH_PARAM_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class TypedParamProvider:
+    tag: i64
+
+impl BatchProvider for TypedParamProvider:
+    fn forward(polynomials: [i64]) -> Result<list, text>:
+        Ok([self.tag])
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(TypedParamProvider(tag: 7))}"
+    0
+"""
+
+val MLKEM_KPKE_BUFFERS_SRC = """fn le_read(bytes: list, idx: i64) -> i64:
+    val b: i64 = bytes.get(idx) & 0xFF
+    b
+
+fn shake_buf_pattern(input: list, rate: i64) -> text:
+    var buf = []
+    var i: i64 = 0
+    while i < input.len():
+        buf.push(input.get(i))
+        i = i + 1
+    buf.push(0x1F)
+    while buf.len() < rate:
+        buf.push(0)
+    val last: i64 = buf.get(rate - 1)
+    buf[rate - 1] = last | 0x80
+    val b0 = le_read(buf, 0)
+    val b1 = le_read(buf, 1)
+    val b2 = le_read(buf, 2)
+    val b3 = le_read(buf, 3)
+    val b7 = le_read(buf, 7)
+    "{b0},{b1},{b2},{b3},{b7}"
+
+fn sample_ntt_pattern(lane: i64) -> text:
+    var byte_buf = []
+    var bk: i64 = 0
+    while bk < 8:
+        byte_buf.push((lane >> (8 * bk)) & 0xFF)
+        bk = bk + 1
+    val b0: i64 = byte_buf.get(0) & 0xFF
+    val b1: i64 = byte_buf.get(1) & 0xFF
+    val b2: i64 = byte_buf.get(2) & 0xFF
+    "{b0},{b1},{b2}"
+
+fn transpose_pattern(a_hat: list, k: i64) -> list:
+    var out = []
+    var i: i64 = 0
+    while i < k * k:
+        out.push(0)
+        i = i + 1
+    var ii: i64 = 0
+    while ii < k:
+        var jj: i64 = 0
+        while jj < k:
+            out[jj * k + ii] = a_hat.get(ii * k + jj)
+            jj = jj + 1
+        ii = ii + 1
+    out
+
+fn main() -> i64:
+    print shake_buf_pattern([11, 22, 33], 8)
+    print sample_ntt_pattern(0x00123456)
+    val tr = transpose_pattern([[1, 2], [3, 4], [5, 6], [7, 8]], 2)
+    val p01: list = tr.get(1)
+    val p10: list = tr.get(2)
+    print "{p01.get(0) & 0xFF},{p10.get(1) & 0xFF}"
+    0
+"""
+
+val TRAIT_RETURN_ANY_SRC = """trait AnyGetter:
+    fn get() -> Any
+
+class IntGetter:
+    v: i64
+
+class TextGetter:
+    s: text
+
+impl AnyGetter for IntGetter:
+    fn get() -> Any: self.v
+
+impl AnyGetter for TextGetter:
+    fn get() -> Any: self.s
+
+fn add_one(g: AnyGetter) -> i64:
+    g.get() + 1
+
+fn push_into(xs: list, g: AnyGetter) -> list:
+    xs.push(g.get())
+    xs
+
+fn main() -> i64:
+    val ig: AnyGetter = IntGetter(v: 42)
+    val tg: AnyGetter = TextGetter(s: "hello")
+    val sum = add_one(ig)
+    var xs: list = []
+    xs = push_into(xs, ig)
+    xs = push_into(xs, tg)
+    val n: i64 = xs[0]
+    val t: text = xs[1]
+    print "sum={sum} n={n} t={t}"
+    0
+"""
+
+val OPTIONAL_ANY_NONE_STORE_SRC = """fn check_slot(xs: list, idx: i64) -> text:
+    val v = xs[idx]
+    val absent = not v.?
+    val eq_zero = v == 0
+    val coal: i64 = v ?? -1
+    "{absent}:{eq_zero}:{coal}"
+
+fn test_list(src: list) -> text:
+    val x: Any? = None
+    val y: Any? = Some(src[1])
+    var xs: list = []
+    xs.push(x)
+    xs.push(src.get(99))
+    xs.push(y)
+    xs.push(src.get(0))
+    xs.push(0)
+    var buf = []
+    buf.push(x)
+    buf.push(src.get(99))
+    buf.push(y)
+    buf.push(src.get(0))
+    var idx_buf = []
+    idx_buf.push(0)
+    idx_buf.push(0)
+    idx_buf[0] = x
+    idx_buf[1] = src.get(99)
+    val y_xs: i64 = xs[2]
+    val s0_xs: i64 = xs[3]
+    val y_buf: i64 = buf[2]
+    val s0_buf: i64 = buf[3]
+    "{check_slot(xs, 0)} {check_slot(xs, 1)} {check_slot(xs, 4)} {y_xs} {s0_xs} | {check_slot(buf, 0)} {check_slot(buf, 1)} {y_buf} {s0_buf} | {check_slot(idx_buf, 0)} {check_slot(idx_buf, 1)}"
+
+fn main() -> i64:
+    print test_list([11, 77])
+    0
+"""
+
+describe "native trait signature key: Any and bare list":
+    it "keys Any, Array(Any), and Result<list, text> canonically":
+        val lowering = ntl_lowering()
+        val any_t = HirType(kind: HirTypeKind.Any, span: ntl_span())
+        val list_t = HirType(kind: HirTypeKind.Array(any_t, None), span: ntl_span())
+        val str_t = HirType(kind: HirTypeKind.Str, span: ntl_span())
+        val res_t = HirType(kind: HirTypeKind.Result(list_t, str_t), span: ntl_span())
+        val i64_t = HirType(kind: HirTypeKind.Int(64, true), span: ntl_span())
+        val i64_list_t = HirType(kind: HirTypeKind.Array(i64_t, None), span: ntl_span())
+        val err_t = HirType(kind: HirTypeKind.Error, span: ntl_span())
+        expect(lowering.native_trait_signature_type_key(any_t)).to_equal("any")
+        expect(lowering.native_trait_signature_type_key(list_t)).to_equal("array[?][any]")
+        expect(lowering.native_trait_signature_type_key(res_t)).to_equal("result[array[?][any]][text]")
+        expect(lowering.native_trait_signature_type_key(list_t) == lowering.native_trait_signature_type_key(i64_list_t)).to_equal(false)
+        expect(lowering.native_trait_signature_type_key(HirType(kind: HirTypeKind.Array(err_t, None), span: ntl_span()))).to_equal("")
+
+    it "lowers src/os/crypto/ml_kem_kpke.spl through Pure-Simple HIR and MIR with zero fatal errors":
+        val raw = file_read("src/os/crypto/ml_kem_kpke.spl")
+        val marker = "trait MlKemNttBatchProvider:"
+        val body_start = raw.find(marker)
+        expect(body_start >= 0).to_equal(true)
+        val stubs = """fn keccak_f1600(s: list) -> list: s
+fn sha3_256_bytes(b: [u8]) -> [u8]: b
+fn sha3_512_bytes(b: [u8]) -> [u8]: b
+fn ntt(p: list) -> list: p
+fn intt(p: list) -> list: p
+fn ntt_simd(p: list) -> list: p
+fn intt_simd(p: list) -> list: p
+fn ntt_multiply(a: list, b: list) -> list: a
+fn poly_add(a: list, b: list) -> list: a
+fn poly_sub(a: list, b: list) -> list: a
+fn compress_poly(p: list, d: i64) -> list: p
+fn decompress_poly(p: list, d: i64) -> list: p
+fn byte_encode(p: list, d: i64) -> list: p
+fn byte_decode(b: list, d: i64) -> list: b
+fn ml_kem_n() -> i64: 256
+fn ml_kem_q() -> i64: 3329
+fn ml_kem_k_512() -> i64: 2
+fn ml_kem_eta1_512() -> i64: 3
+fn ml_kem_eta2_512() -> i64: 2
+fn ml_kem_du_512() -> i64: 10
+fn ml_kem_dv_512() -> i64: 4
+fn ml_kem_k_768() -> i64: 3
+fn ml_kem_eta1_768() -> i64: 2
+fn ml_kem_eta2_768() -> i64: 2
+fn ml_kem_du_768() -> i64: 10
+fn ml_kem_dv_768() -> i64: 4
+fn ml_kem_k_1024() -> i64: 4
+fn ml_kem_eta1_1024() -> i64: 2
+fn ml_kem_eta2_1024() -> i64: 2
+fn ml_kem_du_1024() -> i64: 11
+fn ml_kem_dv_1024() -> i64: 5
+fn mlkem_ntt_simd_batch(xs: [i64], inv: bool) -> [i64]: xs
+fn mlkem_ntt_simd_backend() -> i64: 1
+"""
+        val src = stubs + raw.substring(body_start, raw.len())
+        val ast = parse_full_frontend(src, "src/os/crypto/ml_kem_kpke.spl", "os.crypto.ml_kem_kpke", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("src/os/crypto/ml_kem_kpke.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        var closure: Dict<text, HirModule> = {}
+        closure["os.crypto.ml_kem_kpke"] = hir
+        mir_lowering.prescan_module_struct_names(closure, "os.crypto.ml_kem_kpke")
+        val _mir = mir_lowering.lower_module(hir)
+        var fatal_msgs: [text] = []
+        for err in mir_lowering.errors:
+            if err.message.contains("(warning under profile"): continue
+            fatal_msgs.push(err.message)
+        expect(fatal_msgs.join("\n")).to_equal("")
+
+describe "native trait objects with Result<list, text> and ML-KEM K-PKE list buffers, native":
+    if host_os() != "linux":
+        skip("dispatches trait methods taking list and returning Result<list, text>", "the link line uses Linux linker flags")
+    else:
+        it "compiles and executes BatchProvider returning Result<list, text> natively":
+            step("Compile and run BatchProvider trait object with bare list and Result<list, text>")
+            expect(native_program_output(BATCH_PROVIDER_SRC, "native_trait_result_list")).to_equal("fwd ok len=3 first=11 last=13\nround ok len=3 first=1 last=3\nempty err=empty\n")
+
+        it "still rejects mismatched Result<list, text> vs Result<i64, text> return type":
+            step("Verify incompatible return type stays rejected")
+            val out = native_program_output(MISMATCH_RETURN_SRC, "native_trait_result_list_bad_ret")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "still rejects mismatched Result<list, text> vs Result<[i64], text> return type":
+            step("Verify list vs [i64] return mismatch stays rejected")
+            val out = native_program_output(MISMATCH_ELEM_SRC, "native_trait_result_list_bad_elem")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "still rejects mismatched list vs [i64] parameter type":
+            step("Verify list vs [i64] parameter mismatch stays rejected")
+            val out = native_program_output(MISMATCH_PARAM_SRC, "native_trait_result_list_bad_param")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "compiles and executes ML-KEM K-PKE untyped list buffer, bitwise push, and transpose patterns natively":
+            step("Verify _shake_absorb, _sample_ntt, and _transpose patterns produce exact values (never option-handle addresses)")
+            expect(native_program_output(MLKEM_KPKE_BUFFERS_SRC, "mlkem_kpke_buffers")).to_equal("11,22,33,31,128\n86,52,18\n5,4\n")
+
+        it "keeps concrete heterogeneous pushes fail-closed":
+            step("Verify mixed i64 and text pushes remain refused")
+            val mixed = "fn main() -> i64:\n    var c = []\n    c.push(1)\n    c.push(\"x\")\n    print c.get(0)\n    0\n"
+            expect(native_program_output(mixed, "mlkem_kpke_mixed_control")).to_contain("unresolved method call: get")
+
+        it "marks -> Any trait object return values as tagged runtime values without double-boxing":
+            step("Verify fn get() -> Any supports arithmetic and list.push for i64 and text")
+            expect(native_program_output(TRAIT_RETURN_ANY_SRC, "native_trait_return_any")).to_equal("sum=43 n=42 t=hello\n")
+
+        it "stores Optional(Any) None and OOB list.get as absent sentinel rather than integer 0":
+            step("Verify val x: Any? = None and src.get(99) store RT_NIL in list, var buf = [], and index assignment")
+            expect(native_program_output(OPTIONAL_ANY_NONE_STORE_SRC, "native_opt_any_none_store")).to_equal("true:false:-1 true:false:-1 false:true:0 77 11 | true:false:-1 true:false:-1 77 11 | true:false:-1 true:false:-1\n")

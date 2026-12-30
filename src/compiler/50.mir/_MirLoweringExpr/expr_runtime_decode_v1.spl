@@ -129,14 +129,17 @@ impl MirLowering:
                     case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
                     case _: return
         var elem_kind_found = false
+        var elem_is_any = false
         var elem_type = HirType(kind: HirTypeKind.Error, span: Span.empty())
         if val value_hir = self.find_local_hir_type(value_local.id):
             match value_hir.kind:
-                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Any:
+                    elem_is_any = true
                 case _:
                     elem_type = value_hir
                     elem_kind_found = true
-        if not elem_kind_found:
+        if not elem_kind_found and not elem_is_any:
             if self.local_is_str(value_local):
                 elem_type = HirType(kind: HirTypeKind.Str, span: Span.empty())
                 elem_kind_found = true
@@ -151,6 +154,22 @@ impl MirLowering:
                     case _: ()
         if state >= 3:
             self.store_in_declared_list_v1(container, elem_type, elem_kind_found)
+            return
+        if elem_is_any:
+            # Storing a dynamic `Any` element (e.g. from `list.get(i)`) into an
+            # unannotated empty array promotes it to a dynamic `list` (`[Any]`)
+            # rather than poisoning it to `[Error]`. Concrete heterogeneous
+            # mismatches (e.g. `Int` then `Str`) remain poisoned below.
+            self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
+            if state == 1:
+                self.runtime_elem_value_type = mir_type_map_without(self.runtime_elem_value_type, container.id)
+                if self.array_element_struct_syms.contains_key(container.id):
+                    var kept_struct_syms: Dict<i64, text> = {}
+                    for sk in self.array_element_struct_syms.keys():
+                        if sk != container.id:
+                            kept_struct_syms[sk] = self.array_element_struct_syms[sk]
+                    self.array_element_struct_syms = kept_struct_syms
+                self.inferred_array_elem_state[container.id] = 0
             return
         var agrees = elem_kind_found
         if agrees and state == 1:
