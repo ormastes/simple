@@ -265,6 +265,12 @@ fn unpack(kind: i64) -> i64:
         "Inner",
     );
     assert_rejected(
+        "compound assign with rt_enum_payload produces scalar and is rejected",
+        "struct Inner:\n    n: i64\n\nextern fn rt_enum_payload<T>(value: T) -> i64\n\nfn bad(kind: i64) -> i64:\n    var x = 1\n    x += rt_enum_payload(kind)\n    val inner: Inner = x\n    inner.n\n",
+        "binding `inner`",
+        "Inner",
+    );
+    assert_rejected(
         "ordinary i64 helper function result into struct param still rejected",
         "struct Ctx:\n    handle: i64\n    alive: bool\n\nfn make_handle() -> i64:\n    1\n\nfn take_ctx(c: Ctx) -> i64:\n    c.handle\n\nfn main() -> i64:\n    val h = make_handle()\n    take_ctx(h)\n",
         "argument 1",

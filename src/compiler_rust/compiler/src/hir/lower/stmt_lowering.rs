@@ -3848,7 +3848,9 @@ impl Lowerer {
                     if self.value_has_unproven_array(&value, ctx) {
                         ctx.unproven_value_locals.insert(index);
                     }
-                    if self.is_erased_runtime_value_expr(&value, Some(ctx)) {
+                    if compound_assign_binop(assign.op).is_none()
+                        && self.is_erased_runtime_value_expr(&value, Some(ctx))
+                    {
                         ctx.erased_runtime_value_locals.insert(index);
                     } else {
                         ctx.erased_runtime_value_locals.remove(&index);

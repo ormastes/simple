@@ -791,7 +791,9 @@ impl Lowerer {
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
                 if super::is_erased_runtime_value_wrapper(f) {
                     self.erased_runtime_value_fns.insert(symbol.clone());
-                    self.erased_runtime_value_fns.insert(f.name.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
                 }
                 self.globals.insert(symbol.clone(), ret_ty);
                 self.local_globals.insert(symbol.clone());
@@ -2166,7 +2168,9 @@ impl Lowerer {
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
                 if super::is_erased_runtime_value_wrapper(f) {
                     self.erased_runtime_value_fns.insert(symbol.clone());
-                    self.erased_runtime_value_fns.insert(f.name.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
                 }
                 // An all-None vector is authoritative too: a declaration with
                 // no defaults must not borrow an imported namesake's defaults.

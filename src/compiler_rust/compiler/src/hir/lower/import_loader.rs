@@ -1468,7 +1468,9 @@ impl Lowerer {
                 if self.extern_fn_names.contains(&original_name) {
                     self.extern_fn_names.insert(alias_name.clone());
                 }
-                if self.erased_runtime_value_fns.contains(&original_name) {
+                if self.erased_runtime_value_fns.contains(&original_name)
+                    || super::module_lowering::is_erased_runtime_value_extern(&original_name)
+                {
                     self.erased_runtime_value_fns.insert(alias_name.clone());
                 }
                 if self.pure_functions.contains(&original_name) {
