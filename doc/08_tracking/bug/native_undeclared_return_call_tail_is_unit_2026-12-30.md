@@ -58,12 +58,74 @@ procedure. A constructor of a record of the same module could be typed alone.
 Until then write the return type. As a guard, using the value of a function whose
 type is Unit should be a build error.
 
+### Done, 2026-12-30
+
+The owner decided that `fn a(): b()` returns what `b` returns; the text is in the
+first related record, "Decision (2026-12-30)". The compiler now finds the type
+of a call, a method call, `if` and `match` at the end of a function when the
+module surfaces are frozen, across modules. Where no type can be found, using the
+value is the build error `[E-RET-INFER-002]`. The uses as an argument, in a `val`,
+in a `return` and with a field are covered by
+`test/01_unit/compiler/50.mir/undeclared_record_return_spec.spl`, calls by
+`test/01_unit/compiler/50.mir/undeclared_call_return_spec.spl`.
+
+`stage2_typed_lambda_abi_diagnostic.spl` and
+`stage2_inferred_word_callback_diagnostic.spl` in `src/compiler/bootstrap_admission/`
+use the value of `fn invoke_word(callback, value): callback(value)`. Nothing
+changes for them: a function that calls a parameter without a type returns `Any`
+in its own module, as before, and both lower without E-RET-INFER-002. An importer
+of such a function gets the error. Neither program was built.
+
+Two more points of the review. The type that this pass publishes for a function
+belongs to the module that declares it, not to the module that publishes it; the
+pass now asks its own answer first, so `fn mid(): mk()` before or after
+`fn top(): mid()` gives the same (before, `top` was an unknown when the record's
+module was not imported). `native_prelower_object_key.spl` (opt-in cache) keyed a
+dependency by its headers; a dependency with a function that states no return
+type is now keyed by its whole source, because an edit of the body can change the
+type that a consumer reads.
+
+The driver names a module by its path, the surface registry by its name. The
+first version looked for its own row by the path, found none, and left the
+declaring module at `()` while importers read the inferred type. The specs passed
+the module name and did not show it. `lowered_surface_index` answers for both;
+`test/01_unit/compiler/driver/undeclared_return_driver_route_spec.spl` runs the
+driver's own steps on files and compares both sides in the MIR.
+
+Still open: a function that really returns nothing, used as an operand
+(`fn a(n: i64): val _x = n`, then `a(n) * 2`), is built without a message.
+W-UNIT-VALUE-USED does not look at operands.
+
 ## Not shown
 
 Read from LLVM IR; not run with a self-hosted compiler. That this explains the
 failures in simple-ide and simple-caret-suite is likely but was not checked there.
 
-## Resolution (2026-12-30)
+## Two versions, one kept (2026-12-30)
+
+PR #22377 landed an inference inside the lowering of the declaring module, at the
+same time as the one above. The module surface, which importers read, stayed
+empty. Types in the MIR after the driver, defined / used by an importer:
+
+| function without a return type | before #22377 | #22377 | now |
+| --- | --- | --- | --- |
+| method ending in a call, f64 | Unit / I64 | F64 / I64 | F64 / F64 |
+| function ending in a record constructor | Struct / I64 | Struct / I64 | Struct / Struct |
+| call of an imported function without a return type | Unit / Unit | Unit / Unit | F64 / F64 |
+| function ending in a call, f64 | Unit / Unit | F64 / F64 | F64 / F64 |
+
+With i64 nothing shows: an unknown type is I64 at the call. The surface pass is
+the only one now. Kept from #22377: a `match` gives a value only when its arms
+take every value (all variants of an enum count), an early bare `return`, a name
+bound in a branch, and `main` stay without a type. A module lowered without a
+surface registry gets a surface of its own.
+
+A module summary (`tldr-summary-v1.12`) keeps the body of an `impl` member
+without a return type; before, a stub with `pass` told importers that it returns
+nothing. 56 of 1,067 modules of the compiler have such members.
+
+## Resolution of PR #22377 (2026-12-30), replaced by the above
+
 
 Under the 2026-12-30 owner decision, `tail_value_return_type_v1` in
 `src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl` now performs
@@ -86,3 +148,9 @@ and `not tail_has_bare_return_prefix_v1(...)`):
 Held at `verification_pending`: verified on `rust_seed` (`--mode=interpreter`)
 across HIR+MIR specs (`66/66 PASS`); native stage-2 end-to-end verification is
 pending a fresh stage-2 binary built from this change.
+
+`test/01_unit/compiler/50.mir/unit_function_value_use_spec.spl` failed 9 of 15
+after #22377: its `fn mk(): typed()` was the function that returns nothing, and
+since the owner's decision it returns i64, so W-UNIT-VALUE-USED is right to be
+silent. The fixture is a procedure now (`val _n = typed()`); what is expected is
+unchanged.
