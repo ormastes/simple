@@ -9653,7 +9653,7 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
 /// rebinding also keeps the copy.
 /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
 pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
-    if stmts_have_defer(body) || local_escapes_except(body, p, ex) {
+    if super::returned_struct_free::has_defer(body) || local_escapes_except(body, p, ex) {
         return false;
     }
     !stmts_assign_local(body, p)
