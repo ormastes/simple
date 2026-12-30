@@ -3745,10 +3745,29 @@ spl_i64 rt_string_to_upper(spl_i64 value) {
 
 spl_i64 rt_string_char_at(spl_i64 string, spl_i64 index) {
     RtString *s = rt_as_string(string);
-    if (!s || index < 0 || (spl_u64)index >= s->len) {
+    if (!s) {
         return rt_nil();
     }
-    return rt_string_new((spl_i64)(spl_u64)(const spl_u8 *)(s->data + index), 1);
+    if (index < 0 || (spl_u64)index >= s->len) {
+        return rt_string_new(0, 0);
+    }
+    /* RtString has no dedicated ASCII memo field in its header, so step in one
+     * pass and stop as soon as cp == index (ASCII bytes advance by 1). */
+    spl_u64 cp = 0;
+    for (spl_u64 i = 0; i < s->len;) {
+        spl_u8 lead = (spl_u8)s->data[i];
+        spl_u64 remaining = s->len - i;
+        spl_u64 width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && remaining >= 2) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && remaining >= 3) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && remaining >= 4) width = 4;
+        if (cp == (spl_u64)index) {
+            return rt_string_new((spl_i64)(spl_u64)(const spl_u8 *)(s->data + i), (spl_i64)width);
+        }
+        i += width;
+        cp += 1;
+    }
+    return rt_string_new(0, 0);
 }
 
 spl_i64 rt_char_from_code(spl_i64 code) {

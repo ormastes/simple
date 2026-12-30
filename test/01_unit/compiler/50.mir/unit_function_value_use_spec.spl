@@ -1,0 +1,96 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Using the value of a function that returns nothing is reported
+
+Guard for `native_undeclared_return_call_tail_is_unit_2026-12-30`: a function
+without `-> T` whose last expression is a call returns nothing, and a caller
+that used its value got null without a word. Lowering now records the advisory
+W-UNIT-VALUE-USED with the name of the function, the place and the fix.
+
+The programs are lowered to MIR; nothing is built or run.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val HEAD = "struct Doc:\n    a: i64\n\nfn typed() -> i64:\n    7\n\nfn mk():\n    typed()\n\nfn take(n: i64) -> i64:\n    n\n\n"
+
+# One "line: message" per report; "error: .." when the program does not lower.
+fn reports(name: text, body: text) -> [text]:
+    val ast = parse_full_frontend(HEAD + body, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return ["error: hir: " + error.message]
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        if error.fatal: return ["error: mir: " + error.message]
+    var found: [text] = []
+    for advisory in mir_lowering.mir_advisories:
+        if advisory.message.starts_with("W-UNIT-VALUE-USED"):
+            var line = 0
+            if val span = advisory.span: line = span.line
+            found.push("{line}: {advisory.message}")
+    found
+
+# HEAD has 12 lines, so the second line of a body is line 14.
+fn said(place: text) -> [text]:
+    ["14: W-UNIT-VALUE-USED: {place} uses the value of `mk`, but `mk` returns nothing; write its return type (`fn mk(..) -> T`) or do not use the value"]
+
+describe "the value of a function that returns nothing":
+    it "is reported as an argument":
+        expect(reports("arg", "fn go() -> i64:\n    take(mk())\n")).to_equal(said("an argument"))
+
+    it "is reported as an argument of a method":
+        expect(reports("method_arg", "fn go(xs: [i64]):\n    xs.push(mk())\n")).to_equal(said("an argument"))
+
+    it "is reported as a field of a record":
+        expect(reports("field", "fn go() -> Doc:\n    Doc(a: mk())\n")).to_equal(said("an argument"))
+
+    it "is reported in a val":
+        expect(reports("bind", "fn go() -> i64:\n    val d = mk()\n    typed()\n")).to_equal(said("`d`"))
+
+    it "is reported in a val with a type":
+        expect(reports("typed_bind", "fn go() -> i64:\n    val d: i64 = mk()\n    d\n")).to_equal(said("`d`"))
+
+    it "is reported in a return":
+        expect(reports("ret", "fn go() -> i64:\n    return mk()\n")).to_equal(said("a return"))
+
+    it "is reported as the last expression of a function with a return type":
+        expect(reports("tail", "fn go() -> i64:\n    mk()\n")).to_equal(said("a return"))
+
+    it "is reported as an element of a list":
+        expect(reports("element", "fn go() -> [i64]:\n    [mk()]\n")).to_equal(said("a list element"))
+
+    it "is reported for a method":
+        val got = reports("method", "impl Doc:\n    fn pick():\n        typed()\n\nfn go(d: Doc) -> i64:\n    take(d.pick())\n")
+        expect(got).to_equal(["18: W-UNIT-VALUE-USED: an argument uses the value of `pick`, but `pick` returns nothing; write its return type (`fn pick(..) -> T`) or do not use the value"])
+
+describe "a call that only runs":
+    it "is not reported as a statement":
+        expect(reports("statement", "fn go() -> i64:\n    mk()\n    typed()\n")).to_equal([])
+
+    it "is not reported as the last expression of a function without a return type":
+        expect(reports("procedure", "fn go():\n    mk()\n")).to_equal([])
+
+    it "is not reported when the name of the val starts with an underscore":
+        expect(reports("discard", "fn go() -> i64:\n    val _done = mk()\n    typed()\n")).to_equal([])
+
+    it "is not reported for panic, which does not return":
+        expect(reports("never", "fn go() -> i64:\n    panic(\"stop\")\n")).to_equal([])
+
+    it "is not reported for a function with a return type":
+        expect(reports("value", "fn go() -> i64:\n    val d = typed()\n    take(typed())\n")).to_equal([])
+
+    it "is not reported where the place takes nothing":
+        expect(reports("nothing", "fn go() -> ():\n    return mk()\n")).to_equal([])

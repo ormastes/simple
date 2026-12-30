@@ -1,0 +1,228 @@
+# Golden 60 Deterministic Replay & Differential Layout/SSIM CLI (Pillar 3)
+#
+# Usage:
+#   SIMPLE_EXECUTION_MODE=interpreter bin/simple run tools/browser_verify/golden60_compare.spl -- --validate-manifest
+#   SIMPLE_EXECUTION_MODE=interpreter bin/simple run tools/browser_verify/golden60_compare.spl -- --emit-prelude
+#   SIMPLE_EXECUTION_MODE=interpreter bin/simple run tools/browser_verify/golden60_compare.spl -- --self-check [--format=json]
+
+use std.common.browser_verify.golden_diff.{
+    GOLDEN60_CAT_STATIC_DOCS,
+    GOLDEN60_CAT_MODERN_CSS,
+    Golden60ValidationReport,
+    GoldenPageDiffResult,
+    validate_golden60_manifest,
+    deterministic_replay_prelude_js,
+    dom_geometry_dumper_js,
+    dom_box_record_new,
+    compare_dom_geometry,
+    compare_pixels_aa_aware,
+    evaluate_golden_page_diff,
+    format_golden_diff_sdn,
+    format_golden_diff_json
+}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_exists}
+use std.nogc_sync_mut.sffi.cli.{cli_get_args, cli_exit}
+
+val DEFAULT_MANIFEST_PATH = "config/browser_verify/golden60_manifest.sdn"
+
+fn _extract_args() -> [text]:
+    val raw = cli_get_args()
+    var out: [text] = []
+    var after_script = false
+    var i: i64 = 0
+    while i < raw.len():
+        val a = raw[i]
+        if after_script:
+            if a != "--":
+                out = out.push(a)
+        elif a.ends_with("golden60_compare.spl"):
+            after_script = true
+        i = i + 1
+    if not after_script:
+        var j: i64 = 0
+        while j < raw.len():
+            val b = raw[j]
+            if b != "--" and b != "run" and not b.ends_with("simple") and not b.ends_with("simple_runtime"):
+                out = out.push(b)
+            j = j + 1
+    out
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    var i: i64 = 0
+    while i < args.len():
+        if args[i] == flag:
+            return true
+        i = i + 1
+    false
+
+fn _flag_value(args: [text], prefix: text, fallback: text) -> text:
+    val eq_prefix = prefix + "="
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == prefix and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with(eq_prefix):
+            return a.substring(eq_prefix.byte_len(), a.byte_len())
+        i = i + 1
+    fallback
+
+fn _print_help():
+    print "Golden 60 Replay & SSIM Differential Comparator (Pillar 3)"
+    print "Options:"
+    print "  --validate-manifest       Validate config/browser_verify/golden60_manifest.sdn (60 pages / 6x10 categories)"
+    print "  --manifest=<path>         Override manifest path"
+    print "  --emit-prelude            Emit deterministic JS replay prelude (Date.now / Math.random / performance.now)"
+    print "  --emit-dom-dumper         Emit Layer A DOM bounding-box geometry dumper JS"
+    print "  --self-check              Run built-in Layer A geometry + Layer B SSIM/AA verification suite"
+    print "  --format=sdn|json         Output format (default: sdn)"
+
+fn _format_validation_sdn(path: text, rep: Golden60ValidationReport) -> text:
+    var lines: [text] = []
+    lines = lines.push("schema: simple-browser-golden60-manifest-validation/1")
+    lines = lines.push("manifest_path: " + path)
+    lines = lines.push("valid: " + (if rep.valid: "true" else: "false"))
+    lines = lines.push("total_entries: " + rep.total_entries.to_string())
+    lines = lines.push("categories:")
+    lines = lines.push("  static_docs: " + rep.static_docs_count.to_string())
+    lines = lines.push("  modern_css_editorial: " + rep.modern_css_editorial_count.to_string())
+    lines = lines.push("  heavy_spa_js: " + rep.heavy_spa_js_count.to_string())
+    lines = lines.push("  ecommerce_forms: " + rep.ecommerce_forms_count.to_string())
+    lines = lines.push("  graphics_svg_canvas: " + rep.graphics_svg_canvas_count.to_string())
+    lines = lines.push("  i18n_edge_layouts: " + rep.i18n_edge_layouts_count.to_string())
+    lines = lines.push("error_count: " + rep.errors.len().to_string())
+    var i: i64 = 0
+    while i < rep.errors.len():
+        lines = lines.push("error_" + i.to_string() + ": " + rep.errors[i])
+        i = i + 1
+    lines.join("\n")
+
+fn _format_validation_json(path: text, rep: Golden60ValidationReport) -> text:
+    '{' +
+        "\"schema\":\"simple-browser-golden60-manifest-validation/1\"," +
+        "\"manifestPath\":\"" + path + "\"," +
+        "\"valid\":" + (if rep.valid: "true" else: "false") + "," +
+        "\"totalEntries\":" + rep.total_entries.to_string() + "," +
+        "\"categories\":" + '{' +
+            "\"static_docs\":" + rep.static_docs_count.to_string() + "," +
+            "\"modern_css_editorial\":" + rep.modern_css_editorial_count.to_string() + "," +
+            "\"heavy_spa_js\":" + rep.heavy_spa_js_count.to_string() + "," +
+            "\"ecommerce_forms\":" + rep.ecommerce_forms_count.to_string() + "," +
+            "\"graphics_svg_canvas\":" + rep.graphics_svg_canvas_count.to_string() + "," +
+            "\"i18n_edge_layouts\":" + rep.i18n_edge_layouts_count.to_string() +
+        '}' + "," +
+        "\"errorCount\":" + rep.errors.len().to_string() +
+    '}'
+
+fn _make_vertical_edge_image(w: i32, h: i32, aa_blend: bool) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            if x < 16:
+                px = px.push(0xFF101010u32)
+            elif x == 16 and aa_blend:
+                px = px.push(0xFFC0C0C0u32)
+            else:
+                px = px.push(0xFFF0F0F0u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn _run_validate_manifest(manifest_path: text, fmt: text) -> i32:
+    if not file_exists(manifest_path):
+        print "ERROR: manifest file not found: " + manifest_path
+        return 1
+    val sdn = file_read_text(manifest_path)
+    val rep = validate_golden60_manifest(sdn)
+    if fmt == "json":
+        print _format_validation_json(manifest_path, rep)
+    else:
+        print _format_validation_sdn(manifest_path, rep)
+    if rep.valid:
+        return 0
+    1
+
+fn _run_self_check(manifest_path: text, fmt: text) -> i32:
+    if not file_exists(manifest_path):
+        print "ERROR: manifest file not found: " + manifest_path
+        return 1
+    val sdn = file_read_text(manifest_path)
+    val mrep = validate_golden60_manifest(sdn)
+    if not mrep.valid:
+        print "ERROR: manifest validation failed during self-check"
+        return 1
+
+    val ref_boxes = [
+        dom_box_record_new("header", "masthead", "site-header", 0, 0.0, 0.0, 1280.0, 64.0, "block", "visible"),
+        dom_box_record_new("main", "article", "content", 1, 0.0, 64.0, 920.0, 720.0, "block", "visible"),
+        dom_box_record_new("aside", "sidebar", "rail", 2, 920.0, 64.0, 360.0, 720.0, "block", "visible")
+    ]
+    val jitter_boxes = [
+        dom_box_record_new("header", "masthead", "site-header", 0, 0.0, 0.0, 1280.0, 66.0, "block", "visible"),
+        dom_box_record_new("main", "article", "content", 1, 0.0, 67.0, 918.0, 719.0, "block", "visible"),
+        dom_box_record_new("aside", "sidebar", "rail", 2, 922.0, 67.0, 358.0, 721.0, "block", "visible")
+    ]
+    val drop_boxes = [
+        dom_box_record_new("header", "masthead", "site-header", 0, 0.0, 0.0, 1280.0, 64.0, "block", "visible"),
+        dom_box_record_new("main", "article", "content", 1, 0.0, 64.0, 920.0, 720.0, "block", "visible"),
+        dom_box_record_new("aside", "sidebar", "rail", 2, 0.0, 864.0, 360.0, 720.0, "block", "visible")
+    ]
+
+    val geom_pass = compare_dom_geometry(ref_boxes, jitter_boxes, 4.0)
+    val geom_drop = compare_dom_geometry(ref_boxes, drop_boxes, 4.0)
+
+    val ref_img = _make_vertical_edge_image(32, 32, false)
+    val aa_img = _make_vertical_edge_image(32, 32, true)
+    val px_aa = compare_pixels_aa_aware(ref_img, aa_img, 32, 32, 8)
+    val px_exact = compare_pixels_aa_aware(ref_img, ref_img, 32, 32, 8)
+
+    val page1 = evaluate_golden_page_diff(
+        "g60_static_01",
+        GOLDEN60_CAT_STATIC_DOCS,
+        geom_pass,
+        px_aa,
+        0.95,
+        1.0
+    )
+    val page2 = evaluate_golden_page_diff(
+        "g60_css_01",
+        GOLDEN60_CAT_MODERN_CSS,
+        geom_pass,
+        px_exact,
+        0.96,
+        0.5
+    )
+
+    val results: [GoldenPageDiffResult] = [page1, page2]
+    if fmt == "json":
+        print format_golden_diff_json(results)
+    else:
+        print format_golden_diff_sdn(results)
+
+    if not page1.passed or not page2.passed or geom_drop.passed:
+        return 1
+    0
+
+val cli_args = _extract_args()
+if cli_args.len() == 0 or _has_flag(cli_args, "--help") or _has_flag(cli_args, "-h"):
+    _print_help()
+    cli_exit(0)
+
+val fmt = _flag_value(cli_args, "--format", "sdn")
+val manifest_path = _flag_value(cli_args, "--manifest", DEFAULT_MANIFEST_PATH)
+
+if _has_flag(cli_args, "--validate-manifest"):
+    cli_exit(_run_validate_manifest(manifest_path, fmt))
+elif _has_flag(cli_args, "--emit-prelude"):
+    print deterministic_replay_prelude_js(1700000000000, 1337)
+    cli_exit(0)
+elif _has_flag(cli_args, "--emit-dom-dumper"):
+    print dom_geometry_dumper_js()
+    cli_exit(0)
+elif _has_flag(cli_args, "--self-check"):
+    cli_exit(_run_self_check(manifest_path, fmt))
+else:
+    print "ERROR: unknown option (use --help)"
+    cli_exit(2)

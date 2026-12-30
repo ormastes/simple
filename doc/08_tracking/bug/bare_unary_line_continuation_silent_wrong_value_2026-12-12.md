@@ -99,3 +99,20 @@ Left alone on purpose:
 - In the native-build worker path (`src/app/cli/native_build_main.spl`,
   `run_native_build_worker` at :3913, about lines 4211-4220), use the same output-exists check through the restore function
   with `file_is_regular_no_follow`, instead of a separate check.
+
+## 2026-12-30: the two parsers differ after a block value
+
+After `val at = if e > 0:` / `4` / `else:` / `5`, a line at the column of `val`
+(run with the seed, `e = 1`; self-hosted checked by statement count):
+
+| line | seed | self-hosted |
+|---|---|---|
+| `-1`, `- 1` | joined, `at` is 3 | new statement, `at` is 4 |
+| `+ 1` | joined, 5 | new statement, 4 |
+| `* 2`, `& 1`, `[0]`, `..9` | joined | new statement |
+| `== 4`, `< 9`, `and true`, `as i64`, `\|> f` | joined | parse error |
+
+The self-hosted reading follows the rule that a dedent to the statement's own
+column begins a new statement. The seed is not changed.
+No `.spl` file in the checkout (57,030 scanned) has a line starting with a sign
+after a block value, so nothing of ours depends on the difference today.
