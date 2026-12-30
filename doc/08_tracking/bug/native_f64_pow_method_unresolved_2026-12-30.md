@@ -28,6 +28,11 @@ run on Windows x86_64, gives the expected values. On Linux x86_64 the LLVM IR of
 Windows build, with only its two target lines changed, was linked with the C runtime and
 printed the same. That shows the runtime calls there, not a separate lowering for Linux.
 
+Checked 2026-12-31 on release/1.0.0 (4a8ea016e86): 20 small native programs, one or two
+for most methods and the program above among them, all stopped with "unresolved method call"
+before the repair and all print the expected values with it. On 0eab4e92fa9, 22 programs that use `abs`,
+`min`, `sqrt` or a user's own `pow`, `log` and `cos` are the same before and after.
+
 Workaround before the repair: `math_pow` of `std.common.math.math`.
 
 Spec: `test/01_unit/compiler/50.mir/native_float_math_methods_spec.spl`.
