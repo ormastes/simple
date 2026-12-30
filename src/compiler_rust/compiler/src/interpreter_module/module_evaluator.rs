@@ -131,7 +131,18 @@ fn evaluate_module_exports_body(
     }
 
     // Second pass: process imports and assignments to build the environment
-    process_imports_and_assignments(
+    // `register_definitions` keeps an imported `main` out of the global table so
+    // it never becomes the program entry. This module's initializers may still
+    // call it: lend it for the pass, unless the entry has one (the owner rule
+    // then picks this module's).
+    let lent_main = match local_functions.get("main") {
+        Some(main) if !global_functions.contains_key("main") => {
+            global_functions.insert("main".to_string(), Arc::clone(main));
+            true
+        }
+        _ => false,
+    };
+    let processed = process_imports_and_assignments(
         items,
         module_path,
         &mut env,
@@ -144,7 +155,11 @@ fn evaluate_module_exports_body(
         global_enums,
         &mut exports,
         &mut bare_exports,
-    )?;
+    );
+    if lent_main {
+        global_functions.remove("main");
+    }
+    processed?;
 
     // Create filtered environment and export functions.
     // export_functions returns the Arc<FunctionDef> map it builds internally,
