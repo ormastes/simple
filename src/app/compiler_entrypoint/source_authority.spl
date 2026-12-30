@@ -384,13 +384,12 @@ fn compiler_source_authority_validate_scoped_v1(
     # No scope is active here. Verify the admitted generation once now so the
     # scoped read below (and every later scoped admitted read in this process)
     # is a memo hit instead of another full read/hash/decode of the blob.
-    if not acquired:
-        val seeded = compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
+    val seeded = if acquired: false else: compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
     if not transient_scope_begin():
         return compiler_source_authority_validate_unscoped_v1(
             root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     val result = compiler_source_authority_validate_unscoped_v1(
-        root, cache_root, snapshot, expected_digest, expected_generation, acquired)
+        root, cache_root, snapshot, expected_digest, expected_generation, acquired, seeded)
     # The validation call graph contains no unconditional pause/end. Its only
     # nested begin (entry validation) ends scratch only when it owns that begin.
     val scope_state = transient_array_scope_state_v1()
@@ -414,7 +413,7 @@ fn compiler_source_authority_validate_scoped_v1(
 
 fn compiler_source_authority_validate_unscoped_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
-    expected_digest: text, expected_generation: i64, acquired: bool
+    expected_digest: text, expected_generation: i64, acquired: bool, seeded: bool = false
 ) -> CompilerSourceAuthorityV1:
     # Read only the generation the parent admitted; CURRENT may have advanced.
     # Both fresh and inherited snapshots must remain owned by this checkout.
@@ -439,7 +438,9 @@ fn compiler_source_authority_validate_unscoped_v1(
         if sha256_text(manifest) != snapshot.inventory_digest:
             return compiler_source_authority_invalid_v1("snapshot-source-manifest-mismatch")
         return CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
-    val prefixes = _source_authority_manifest_prefixes_v1(manifest)
+    # The seeded generation is decoded in full already. Membership walks it with
+    # one cursor, so filtering it by every manifest row first adds only work.
+    val prefixes = if seeded: [] else: _source_authority_manifest_prefixes_v1(manifest)
     val actual = if prefixes.len() > 0:
         compile_source_inventory_read_admitted_projected_v1(cache_root, expected_digest, prefixes)
     else:
@@ -728,10 +729,10 @@ fn compiler_source_authority_open_published_v1(root: text) -> CompilerSourceAuth
     if validated.valid and _source_authority_cache_mutable_v1():
         _published_authority_memo_root_v1 = norm_root
         _published_authority_memo_v1 = validated
-        val snap_prefixes = _source_authority_snapshot_prefixes_v1(validated.snapshot)
-        if snap_prefixes.len() == 0:
+        # Validation bound the manifest to exactly `inventory_count` rows.
+        if validated.snapshot.inventory_count == 0:
             val _handle = compile_source_inventory_admitted_handle_get_v1(
-                root, cache_root, validated.source_inventory_digest, false, "", snap_prefixes)
+                root, cache_root, validated.source_inventory_digest, false, "", [])
     validated
 
 fn _source_authority_snapshot_prefixes_v1(snapshot: ScvCompileSnapshotV1) -> [text]:

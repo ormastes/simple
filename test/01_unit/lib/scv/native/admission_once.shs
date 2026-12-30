@@ -1,0 +1,32 @@
+#!/bin/sh
+# A native-build process must hash each unchanged admission file once, and must
+# still refuse a changed one. Needs compiled code, so it is no spec:
+#
+#   admission_once.shs <compiler>
+# run from the root of this checkout (Linux). The last line is PASS, FAIL or ERROR; exit 0, 1 or 2.
+set -u
+compiler=${1:?compiler}
+dir=test/01_unit/lib/scv/native
+[ -f "$dir/admission_once_main.spl" ] || { echo "ERROR - nothing was checked: run from the checkout root"; exit 2; }
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+cat > "$work/want" <<'W'
+unchanged valid=true,true,true hashes=0
+same-size change size=true valid=false reason=inventory-generation-invalid
+rewritten valid=true hashes=1
+image same=3 measured=1
+other file digest=true missing=true measured=1
+W
+: > "$work/got"
+for name in admission_once running_image_once; do
+    "$compiler" native-build --release --source src/lib --source src/compiler --source src/app --entry-closure \
+        --entry "$dir/${name}_main.spl" -o "$work/$name" > "$work/$name.log" 2>&1 ||
+        { tail -20 "$work/$name.log"; echo "FAIL - $name did not build"; exit 1; }
+    "$work/$name" >> "$work/got" 2>/dev/null || { echo "FAIL - $name exited with an error"; exit 1; }
+done
+if diff "$work/want" "$work/got"; then
+    echo "PASS - 5 line(s) checked"
+else
+    echo "FAIL - the lines above differ"
+    exit 1
+fi
