@@ -1,7 +1,7 @@
 # Internal ELF linker cannot load the Phase 4 full-CLI inputs: per-byte `[i64]` widening OOMs
 
 - **Date:** 2026-10-20
-- **Status:** open
+- **Status:** FIXED (2026-10-20: hosted internal ELF linker keeps inputs as packed `[u8]` from file read to published image with quadratic copies removed; input read 2.2 s vs 16.7 GB OOM, and full Phase 4 CLI 2,793-object link verified in 79 s via `internal_link_spec_driver.spl` matching `ld.lld` acceptance)
 - **Where:** `src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl`. This is
   `_InternalElfByteInputs.read_i64` (`:1407-1411`) and `read` (`:1399-1405`, which caches every
   input's `[u8]` for the whole link), plus `internal_link_native_with_operations` (`:1527-1556`).

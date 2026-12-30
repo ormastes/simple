@@ -1,6 +1,6 @@
 # Stage 2 CLI build exceeds 60 GiB RSS cap (1551-module leak_check closure)
 
-- **Status:** open. Admission margin hardened (see Root cause and change); a first run of a new producer can still reach the cap
+- **Status:** Pending Verification (25% peak margin, 30 GiB Linux HIR first-run worker pricing, `leak_check` driver-closure removal, and `shard_worker_estimate_kib_v1` floor landed 2026-11-27..28; full `stage2-compiler-tests` `compiler_cli_build` bootstrap rerun verification pending)
 - **Found:** 2026-11-27, bootstrap of pinned `967f9178950e` (release/1.0.0 head)
 - **Evidence:** Rust seed-built Stage 2, bootstrap verification campaign. Diagnostic only.
 
