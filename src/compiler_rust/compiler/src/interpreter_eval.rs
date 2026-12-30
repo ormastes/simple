@@ -71,12 +71,21 @@ fn bind_module_namespace_after_import(
     true
 }
 
-/// Closure origin for a flattened global initializer: it runs at the entry's
-/// top level but is written in `owner` (test_private_access_closure_attribution).
+/// Origin of a flattened global initializer: it runs at the entry's top level but
+/// is written in `owner`, so closures belong there (test_private_access_closure_attribution)
+/// and names resolve through the imports of `owner`, not those of the entry.
 fn flattened_initializer_origin(
-    owner: Option<&str>,
-) -> Option<crate::interpreter::interpreter_module::ClosureOriginGuard> {
-    owner.map(|owner| crate::interpreter::interpreter_module::ClosureOriginGuard::enter_module_top_level(Some(owner)))
+    owner: Option<&Arc<str>>,
+) -> Option<(
+    crate::interpreter::interpreter_module::ClosureOriginGuard,
+    Option<ExecModuleGuard>,
+)> {
+    owner.map(|owner| {
+        (
+            crate::interpreter::interpreter_module::ClosureOriginGuard::enter_module_top_level(Some(owner)),
+            ExecModuleGuard::enter(Some(owner)),
+        )
+    })
 }
 
 struct ExecModuleGuard(Option<Arc<str>>);
@@ -2098,7 +2107,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             Node::Let(let_stmt) => {
                 use super::Control;
                 // A flattened global initializer is lexically in its owner module.
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {
@@ -2133,7 +2142,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Const(const_stmt) => {
                 use super::Control;
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {
@@ -2154,7 +2163,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Static(static_stmt) => {
                 use super::Control;
-                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_deref());
+                let _origin = flattened_initializer_origin(pending_flattened_global_owner.as_ref());
                 if let Control::Return(val) =
                     exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods)?
                 {

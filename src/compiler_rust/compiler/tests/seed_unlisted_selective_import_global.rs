@@ -269,3 +269,32 @@ fn main() -> i64:
     assert_eq!(run_interp_unflattened(&files_own, "main.spl"), Ok(5103));
     assert_eq!(run_jit(&files_own, "main.spl"), Ok(5103));
 }
+
+/// A listed name in a library initializer stays valid when the entry imports the
+/// same module without that name: the imports of the library decide, not the entry's.
+#[test]
+fn library_initializer_uses_the_imports_of_its_own_module() {
+    let files: &[(&str, &str)] = &[
+        ("base.spl", "pub const MARK: i64 = 5\npub const OTHER: i64 = 7\n"),
+        (
+            "user.spl",
+            "use base.{MARK}\npub const COPY: i64 = MARK\npub val seen: i64 = MARK + 1\npub fn total() -> i64:\n    COPY + seen\n",
+        ),
+        (
+            "main.spl",
+            "use base.{OTHER}\nuse user.{total}\nfn main() -> i64:\n    OTHER + total()\n",
+        ),
+    ];
+    assert_eq!(run_interp_flattened(files, "main.spl"), Ok(18));
+    assert_eq!(run_interp_unflattened(files, "main.spl"), Ok(18));
+    assert_eq!(run_jit(files, "main.spl"), Ok(18));
+
+    // The rule itself holds in an initializer too.
+    let unlisted: &[(&str, &str)] = &[
+        files[0],
+        ("user.spl", "use base.{OTHER}\npub const COPY: i64 = MARK\npub fn total() -> i64:\n    COPY\n"),
+        ("main.spl", "use base.{MARK}\nuse user.{total}\nfn main() -> i64:\n    MARK + total()\n"),
+    ];
+    let err = run_interp_flattened(unlisted, "main.spl").unwrap_err();
+    assert!(err.contains(UNLISTED_SELECTIVE_IMPORT_TAG), "{err}");
+}
