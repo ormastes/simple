@@ -812,9 +812,10 @@ fn scv_compile_snapshot_retain_newest_v2(
         cache_root, keep, legacy_cap, min_age_s, "scv-revision-v1-")
     removed_v2 + removed_v1
 
-# A snapshot has its SCV_COMPILE_SNAPSHOT before its folder gets this name. A
-# folder without one is what a killed eviction left: no build can use it, and
-# the provenance check of the eviction refuses it for ever.
+# A snapshot has its SCV_COMPILE_SNAPSHOT, and a v2 one also its receipt, before
+# its folder gets this name. A folder without them is what a killed eviction
+# left: no build can use it, and the provenance check of the eviction refuses
+# it for ever. A v1 receipt is written after the folder, so it proves nothing.
 fn _scv_compile_snapshot_remove_leftovers_v1(
     cache_root: text, keep: text, min_age_s: i64, prefix: text
 ) -> i64:
@@ -824,13 +825,15 @@ fn _scv_compile_snapshot_remove_leftovers_v1(
         val root = "{cache_root}/snapshots/{name}"
         if (name == keep or (prefix != "" and not name.starts_with(prefix)) or
                 scv_compile_snapshot_header_for_revision_v1(name) == "" or
-                file_exists("{root}/SCV_COMPILE_SNAPSHOT") or
-                not dir_is_real_no_follow(root) or
+                (file_exists("{root}/SCV_COMPILE_SNAPSHOT") and
+                    (not scv_compile_snapshot_is_bundle_v2(name) or file_exists("{root}/SCV_COMPILE_RECEIPT"))) or
                 scv_compile_snapshot_has_live_lease_v1(cache_root, name)):
             continue
         val used = scv_compile_snapshot_last_use_v1(cache_root, name)
         val changed = file_modified_time(root)
         if min_age_s > 0 and (changed <= 0 or now - changed < min_age_s or now - used < min_age_s):
+            continue
+        if not _scv_compile_snapshot_real_folders_v1(cache_root, ["", "/snapshots", "/snapshots/{name}"]):
             continue
         if dir_remove(root, true):
             file_delete("{cache_root}/receipts/{name}.used")
@@ -901,13 +904,17 @@ fn _scv_compile_snapshot_mark_chunks_v1(snapshot_root: text, live: Dict<text, bo
         index = index + 1
     (true, marked)
 
-# The store and the folders the sweep works in are real folders, not symbolic
-# links or Windows junctions.
-fn _scv_compile_snapshot_own_folders_v1(cache_root: text) -> bool:
-    for folder in ["", "/snapshots", "/objects", "/objects/chunks"]:
+# These folders of the store are real folders, not symbolic links or Windows
+# junctions. A link swapped in between this check and the delete after it can
+# still redirect that one deletion.
+fn _scv_compile_snapshot_real_folders_v1(cache_root: text, folders: [text]) -> bool:
+    for folder in folders:
         if not dir_is_real_no_follow(cache_root + folder):
             return false
     true
+
+fn _scv_compile_snapshot_own_folders_v1(cache_root: text) -> bool:
+    _scv_compile_snapshot_real_folders_v1(cache_root, ["", "/snapshots", "/objects", "/objects/chunks"])
 
 # Evicting a snapshot removes its names for the shared content chunks, not the
 # chunks: until 2026-12-30 nothing deleted those, so objects/chunks kept every

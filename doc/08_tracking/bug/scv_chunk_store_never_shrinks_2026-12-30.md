@@ -22,8 +22,9 @@ The sweep never works through a link: `build/scv`, `snapshots`, `objects` and `o
 another store, such as `.scv/objects/chunks`, whose files have the same names. A checkout with a linked `build/scv` is
 therefore not swept.
 
-A killed eviction leaves a snapshot folder without `SCV_COMPILE_SNAPSHOT`. Retention now removes such a folder after the
-same age limit; before, it stayed for ever and would have stopped every sweep. Entries that are not named like a
+A killed eviction leaves a snapshot folder without `SCV_COMPILE_SNAPSHOT` or, for a v2 snapshot, without its receipt.
+Retention now removes such a folder after the same age limit, also never through a link; before, it stayed for ever and
+could stop every sweep. Entries that are not named like a
 snapshot are ignored. A real snapshot with an unreadable list still stops the sweep.
 
 ## Measured (Linux x86_64)
@@ -52,6 +53,7 @@ evicted and swept kept its snapshot byte for byte and finished correctly.
 
 ## Not repaired
 
+- A link that is swapped in between the check and the delete right after it can still redirect that one deletion.
 - Windows: chunks are read-only there and the delete does not clear that, so the sweep probably frees nothing. Clearing
   it would also unseal the snapshot files, which are the same file. Not run.
 - When the live snapshots together list an eighth more chunks than the largest one, each eviction reads all lists again
