@@ -2155,6 +2155,389 @@ pub fn flat_pools_clear_chunks_v1() -> [text]:
 pub fn flat_pools_restore_all(blob: text) -> bool:
     flat_pools_restore_reader_v1(FlatPoolReader.new_canonical(blob))
 
+fn flat_pools_span_valid_v1(span_id: i64) -> bool:
+    span_id == -1 or span_id == 0 or span_is_valid(span_id)
+
+fn flat_pools_type_tag_valid_v1(tag: i64, ec: i64) -> bool:
+    if tag < -1:
+        return false
+    if tag >= TYPE_NAMED_BASE:
+        return not type_tag_name(tag).starts_with("#oob_named_")
+    if tag >= 300:
+        return type_tag_name(tag) != "unknown"
+    if tag >= 34:
+        return tag < ec
+    true
+
+fn flat_pools_pattern_expr_safe_v1(root_eid: i64, ec: i64, checked: [bool]) -> bool:
+    if root_eid < 0:
+        return true
+    if root_eid >= ec:
+        return false
+    if checked[root_eid]:
+        return true
+    var stack: [i64] = [root_eid]
+    while stack.len() > 0:
+        val top = stack.len() - 1
+        val cur = stack[top]
+        stack.pop()
+        if cur < 0:
+            continue
+        if cur >= ec:
+            return false
+        if checked[cur]:
+            continue
+        checked[cur] = true
+        val ptag = expr_get_tag(cur)
+        if ptag == EXPR_MATCH or ptag == EXPR_ASM_MATCH:
+            return false
+        val l = expr_get_left(cur)
+        if l >= 0:
+            stack.push(l)
+        val ri = expr_get_right(cur)
+        if ri >= 0:
+            stack.push(ri)
+        for aid in expr_get_args(cur):
+            if aid < 0 or aid >= ec:
+                return false
+            stack.push(aid)
+    true
+
+fn flat_pools_cross_refs_valid_v1() -> bool:
+    val dc = decl_count()
+    val ec = expr_count()
+    val sc = stmt_count()
+    val ac = arm_pattern_len()
+    val elc = elif_count()
+    if dc < 0 or ec < 0 or sc < 0 or ac < 0 or elc < 0:
+        return false
+    var di = 0
+    while di < dc:
+        if not flat_pools_span_valid_v1(decl_get_span(di)):
+            return false
+        if not flat_pools_type_tag_valid_v1(decl_get_ret_type(di), ec):
+            return false
+        for ptag in decl_get_param_types(di):
+            if not flat_pools_type_tag_valid_v1(ptag, ec):
+                return false
+        for pd_eid in decl_get_param_defaults(di):
+            if pd_eid < -1 or pd_eid >= ec:
+                return false
+        for ftag in decl_get_field_types(di):
+            if not flat_pools_type_tag_valid_v1(ftag, ec):
+                return false
+        for fd_eid in decl_get_field_defaults(di):
+            if fd_eid < -1 or fd_eid >= ec:
+                return false
+        for vg_eid in decl_get_vhdl_generic_args(di):
+            if vg_eid < -1 or vg_eid >= ec:
+                return false
+        for raw_assoc in decl_get_assoc_types(di):
+            val assoc_parts = raw_assoc.split("|")
+            if assoc_parts.len() >= 3 and assoc_parts[0] != "":
+                if assoc_parts[1] != "":
+                    for btag in ast_i64_list_split(assoc_parts[1]):
+                        if not flat_pools_type_tag_valid_v1(btag, ec):
+                            return false
+                val def_tag = ast_parse_i64(assoc_parts[2])
+                if not flat_pools_type_tag_valid_v1(def_tag, ec):
+                    return false
+        val dtag = decl_get_tag(di)
+        val dbody = decl_get_body(di)
+        if dtag == DECL_FN or dtag == DECL_CE:
+            for sid in dbody:
+                if sid < 0 or sid >= sc:
+                    return false
+        elif dtag == DECL_VAL or dtag == DECL_VAR or dtag == DECL_LAZY_VAL:
+            for eid in dbody:
+                if eid < -1 or eid >= ec:
+                    return false
+        elif dtag == DECL_IMPL:
+            val impl_tt = decl_get_impl_trait_type_tag(di)
+            if impl_tt >= 0 and not flat_pools_type_tag_valid_v1(impl_tt, ec):
+                return false
+            for mid in dbody:
+                if mid < 0 or mid >= dc or mid == di:
+                    return false
+        elif dtag == DECL_CLI:
+            for sub_id in dbody:
+                if sub_id < 0 or sub_id >= dc or sub_id == di:
+                    return false
+        elif (dtag == DECL_STRUCT or dtag == DECL_CLASS) and (decl_get_is_trait(di) != 0 or decl_get_is_mixin(di) != 0):
+            for mid in dbody:
+                if mid < 0 or mid >= dc or mid == di:
+                    return false
+        di = di + 1
+    var pat_checked: [bool] = []
+    var pci = 0
+    while pci < ec:
+        pat_checked.push(false)
+        pci = pci + 1
+    var ai = 0
+    while ai < ac:
+        val pat_eid = arm_get_pattern(ai)
+        if pat_eid < -1 or pat_eid >= ec:
+            return false
+        if not flat_pools_pattern_expr_safe_v1(pat_eid, ec, pat_checked):
+            return false
+        val guard_eid = arm_get_guard(ai)
+        if guard_eid < -1 or guard_eid >= ec:
+            return false
+        for sid in arm_get_body(ai):
+            if sid < 0 or sid >= sc:
+                return false
+        ai = ai + 1
+    var eli = 0
+    while eli < elc:
+        val cond_eid = elif_get_cond(eli)
+        if cond_eid < -1 or cond_eid >= ec:
+            return false
+        for sid in elif_get_body(eli):
+            if sid < 0 or sid >= sc:
+                return false
+        for sid in elif_get_else(eli):
+            if sid < 0 or sid >= sc:
+                return false
+        eli = eli + 1
+    var si = 0
+    while si < sc:
+        if not flat_pools_span_valid_v1(stmt_get_span(si)):
+            return false
+        val stag = stmt_get_tag(si)
+        val sexpr = stmt_get_expr(si)
+        val stype = stmt_get_type(si)
+        val sbody = stmt_get_body(si)
+        val selse = stmt_get_if_single_else(si)
+        if selse < -1 or selse >= sc:
+            return false
+        if stag == STMT_USE_IMPORT:
+            if sexpr < 0 or sexpr >= dc:
+                return false
+        elif stag == STMT_MATCH:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            for aid in sbody:
+                if aid < 0 or aid >= ac:
+                    return false
+        elif stag == STMT_RECEIVE:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            if stype < -1 or stype >= sc:
+                return false
+            for aid in sbody:
+                if aid < 0 or aid >= ac:
+                    return false
+        elif stag == STMT_IF:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            if stype < -1 or stype >= elc:
+                return false
+            for sid in sbody:
+                if sid < 0 or sid >= sc:
+                    return false
+        elif stag == STMT_ASSIGN or stag == STMT_COMPOUND_ASSIGN:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            for eid in sbody:
+                if eid < -1 or eid >= ec:
+                    return false
+        elif stag == STMT_VAL_DECL or stag == STMT_VAR_DECL or stag == STMT_LAZY_VAL_DECL:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            if not flat_pools_type_tag_valid_v1(stype, ec):
+                return false
+        elif stag == STMT_GPU_LAUNCH:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            for sid in sbody:
+                if sid < 0 or sid >= sc:
+                    return false
+            for ge in stmt_get_gpu_grid(si):
+                if ge < 0 or ge >= ec:
+                    return false
+            for be in stmt_get_gpu_block(si):
+                if be < 0 or be >= ec:
+                    return false
+        elif stag == STMT_EXPR or stag == STMT_RETURN or stag == STMT_BIND or stag == STMT_BREAK or stag == STMT_CONTINUE:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+        else:
+            if sexpr < -1 or sexpr >= ec:
+                return false
+            for sid in sbody:
+                if sid < 0 or sid >= sc:
+                    return false
+        si = si + 1
+    var ei = 0
+    while ei < ec:
+        if not flat_pools_span_valid_v1(expr_get_span(ei)):
+            return false
+        for ct in expr_get_call_type_args(ei):
+            if not flat_pools_type_tag_valid_v1(ct, ec):
+                return false
+        val etag = expr_get_tag(ei)
+        if etag == EXPR_CAST:
+            if not flat_pools_type_tag_valid_v1(expr_get_int(ei), ec):
+                return false
+        elif etag == EXPR_MATCH:
+            for aid in expr_get_args(ei):
+                if aid < 0 or aid >= ac:
+                    return false
+        elif etag == EXPR_FOR or etag == EXPR_WHILE or etag == EXPR_BLOCK or etag == EXPR_DO_BLOCK or etag == EXPR_UNSAFE_BLOCK:
+            for sid in expr_get_stmts(ei):
+                if sid < 0 or sid >= sc:
+                    return false
+        if etag != EXPR_MATCH and etag != EXPR_ASM_MATCH:
+            for arg_eid in expr_get_args(ei):
+                if arg_eid < 0 or arg_eid >= ec:
+                    return false
+        ei = ei + 1
+    for ext_tid in parser_extend_ctor_type_ids():
+        if not flat_pools_type_tag_valid_v1(ext_tid, ec):
+            return false
+    # O(V + E) iterative 3-color DFS over the unified AST graph
+    # (Expr | Stmt | Arm | Elif | Decl) to reject cyclic pool indices.
+    val off_stmt = ec
+    val off_arm = off_stmt + sc
+    val off_elif = off_arm + ac
+    val off_decl = off_elif + elc
+    val total = off_decl + dc
+    if total == 0:
+        return true
+    var color: [i64] = []
+    var ci = 0
+    while ci < total:
+        color.push(0)
+        ci = ci + 1
+    var stack_node: [i64] = []
+    var stack_phase: [i64] = []
+    var root = 0
+    while root < total:
+        if color[root] == 0:
+            stack_node.push(root)
+            stack_phase.push(0)
+            while stack_node.len() > 0:
+                val top = stack_node.len() - 1
+                val cur = stack_node[top]
+                val phase = stack_phase[top]
+                stack_node.pop()
+                stack_phase.pop()
+                if phase == 1:
+                    color[cur] = 2
+                    continue
+                if color[cur] == 2:
+                    continue
+                if color[cur] == 1:
+                    return false
+                color[cur] = 1
+                stack_node.push(cur)
+                stack_phase.push(1)
+                var next_nodes: [i64] = []
+                if cur < off_stmt:
+                    val etag = expr_get_tag(cur)
+                    val l = expr_get_left(cur)
+                    if l >= 0: next_nodes.push(l)
+                    val ri = expr_get_right(cur)
+                    if ri >= 0: next_nodes.push(ri)
+                    if etag != EXPR_SUFFIXED_LIT:
+                        val ex = expr_get_extra(cur)
+                        if ex >= 0: next_nodes.push(ex)
+                    if etag == EXPR_MATCH:
+                        for aid in expr_get_args(cur):
+                            next_nodes.push(off_arm + aid)
+                    elif etag != EXPR_ASM_MATCH:
+                        for arg_eid in expr_get_args(cur):
+                            if arg_eid >= 0: next_nodes.push(arg_eid)
+                    if etag == EXPR_FOR or etag == EXPR_WHILE or etag == EXPR_BLOCK or etag == EXPR_DO_BLOCK or etag == EXPR_UNSAFE_BLOCK:
+                        for sid in expr_get_stmts(cur):
+                            next_nodes.push(off_stmt + sid)
+                    elif etag == EXPR_DICT_LIT or etag == EXPR_STRUCT_LIT or etag == EXPR_LAMBDA:
+                        for sub_eid in expr_get_stmts(cur):
+                            if sub_eid >= 0: next_nodes.push(sub_eid)
+                    if etag == EXPR_ASM:
+                        for out_eid in expr_get_asm_outputs(cur):
+                            if out_eid >= 0: next_nodes.push(out_eid)
+                elif cur < off_arm:
+                    val sid = cur - off_stmt
+                    val stag = stmt_get_tag(sid)
+                    val sexpr = stmt_get_expr(sid)
+                    val stype = stmt_get_type(sid)
+                    val sbody = stmt_get_body(sid)
+                    val selse = stmt_get_if_single_else(sid)
+                    if selse >= 0:
+                        next_nodes.push(off_stmt + selse)
+                    if stag == STMT_USE_IMPORT:
+                        if sexpr >= 0: next_nodes.push(off_decl + sexpr)
+                    elif stag == STMT_MATCH:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        for aid in sbody: next_nodes.push(off_arm + aid)
+                    elif stag == STMT_RECEIVE:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        if stype >= 0: next_nodes.push(off_stmt + stype)
+                        for aid in sbody: next_nodes.push(off_arm + aid)
+                    elif stag == STMT_IF:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        if stype >= 0: next_nodes.push(off_elif + stype)
+                        for child_sid in sbody: next_nodes.push(off_stmt + child_sid)
+                    elif stag == STMT_ASSIGN or stag == STMT_COMPOUND_ASSIGN:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        for eid in sbody:
+                            if eid >= 0: next_nodes.push(eid)
+                    elif stag == STMT_GPU_LAUNCH:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        for child_sid in sbody: next_nodes.push(off_stmt + child_sid)
+                        for ge in stmt_get_gpu_grid(sid): next_nodes.push(ge)
+                        for be in stmt_get_gpu_block(sid): next_nodes.push(be)
+                    elif stag == STMT_EXPR or stag == STMT_RETURN or stag == STMT_VAL_DECL or stag == STMT_VAR_DECL or stag == STMT_LAZY_VAL_DECL or stag == STMT_BIND or stag == STMT_BREAK or stag == STMT_CONTINUE:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                    else:
+                        if sexpr >= 0: next_nodes.push(sexpr)
+                        for child_sid in sbody: next_nodes.push(off_stmt + child_sid)
+                elif cur < off_elif:
+                    val aid = cur - off_arm
+                    val pat_eid = arm_get_pattern(aid)
+                    if pat_eid >= 0: next_nodes.push(pat_eid)
+                    val guard_eid = arm_get_guard(aid)
+                    if guard_eid >= 0: next_nodes.push(guard_eid)
+                    for child_sid in arm_get_body(aid):
+                        next_nodes.push(off_stmt + child_sid)
+                elif cur < off_decl:
+                    val eli_id = cur - off_elif
+                    val cond_eid = elif_get_cond(eli_id)
+                    if cond_eid >= 0: next_nodes.push(cond_eid)
+                    for child_sid in elif_get_body(eli_id):
+                        next_nodes.push(off_stmt + child_sid)
+                    for child_sid in elif_get_else(eli_id):
+                        next_nodes.push(off_stmt + child_sid)
+                else:
+                    val did = cur - off_decl
+                    val dtag = decl_get_tag(did)
+                    val dbody = decl_get_body(did)
+                    if dtag == DECL_IMPL or dtag == DECL_CLI or ((dtag == DECL_STRUCT or dtag == DECL_CLASS) and (decl_get_is_trait(did) != 0 or decl_get_is_mixin(did) != 0)):
+                        for mid in dbody:
+                            next_nodes.push(off_decl + mid)
+                var ni = 0
+                while ni < next_nodes.len():
+                    val nxt = next_nodes[ni]
+                    if color[nxt] == 1:
+                        return false
+                    if color[nxt] == 0:
+                        stack_node.push(nxt)
+                        stack_phase.push(0)
+                    ni = ni + 1
+        root = root + 1
+    true
+
+fn flat_pools_reset_on_refusal_v1() -> ():
+    reset_all_pools()
+    ast_reset()
+    val _par_reset = flat_parser_state_restore(FlatPoolReader.new(""))
+    val _ext_reset = flat_extend_pools_restore(FlatPoolReader.new(""))
+    val _pend_reset = flat_pending_pools_restore(FlatPoolReader.new(""))
+    val _lock_reset = flat_lock_level_pools_restore(FlatPoolReader.new(""))
+    decl_manifest_roles_refuse_v1()
+    parser_top_level_visibility_intent_clear_v1()
+
 # Same restore over any cursor: the canonical line blob, or the typed token
 # stream of a packed .spab blob (FlatPoolReader.from_tokens).
 pub fn flat_pools_restore_reader_v1(r: FlatPoolReader) -> bool:
@@ -2163,6 +2546,7 @@ pub fn flat_pools_restore_reader_v1(r: FlatPoolReader) -> bool:
     parser_top_level_visibility_intent_clear_v1()
     val version = r.next()
     if version != FLAT_POOL_CODEC_VERSION:
+        flat_pools_reset_on_refusal_v1()
         return false
     val ok_decl = flat_decl_pools_restore(r)
     val ok_expr = flat_expr_pools_restore(r)
@@ -2173,20 +2557,12 @@ pub fn flat_pools_restore_reader_v1(r: FlatPoolReader) -> bool:
     val ok_pend = flat_pending_pools_restore(r)
     val ok_lock = flat_lock_level_pools_restore(r)
     val restored = (ok_decl and ok_expr and ok_stmt and ok_type and ok_par and ok_ext and ok_pend and ok_lock and
-        r.finish_canonical_frame() and flat_decl_pools_consistent())
+        r.finish_canonical_frame() and flat_decl_pools_consistent() and flat_pools_cross_refs_valid_v1())
     if not restored:
-        reset_all_pools()
-        ast_reset()
-        val _ = flat_lock_level_pools_restore(FlatPoolReader.new(""))
-        decl_manifest_roles_refuse_v1()
-        parser_top_level_visibility_intent_clear_v1()
+        flat_pools_reset_on_refusal_v1()
         return false
     if not parser_top_level_visibility_admit_restored_bindings_v1():
-        reset_all_pools()
-        ast_reset()
-        val _ = flat_lock_level_pools_restore(FlatPoolReader.new(""))
-        decl_manifest_roles_refuse_v1()
-        parser_top_level_visibility_intent_clear_v1()
+        flat_pools_reset_on_refusal_v1()
         return false
     true
 
@@ -2401,7 +2777,7 @@ fn _build_module_from_cache_v1(blob: text, packed: SpabViewV1?, source: text, pa
         blob_usable = false
     if not blob_usable:
         # Leave nothing half-restored behind for the reparse that follows.
-        reset_all_pools()
+        flat_pools_reset_on_refusal_v1()
         parser_init_with_path(source, path)
         val source_restored = _sffi_env_set(
             "SIMPLE_BOOTSTRAP_LEX_SOURCE", saved_lex_source)
