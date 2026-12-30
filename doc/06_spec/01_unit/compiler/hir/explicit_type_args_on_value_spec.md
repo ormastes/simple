@@ -192,6 +192,28 @@ for mode in ["default", "interpret"]:
 
 </details>
 
+#### accepts explicit type arguments on a generic extern function
+
+- the compiler's own value_access.spl calls rt_tuple_get<T>; refusing it stops every full build
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+step("the compiler's own value_access.spl calls rt_tuple_get<T>; refusing it stops every full build")
+for mode in ["default", "interpret"]:
+    val (code, out) = run_fixture("type_args_generic_extern.spl", mode)
+    expect(out).to_contain("result=true")
+    expect(code).to_equal(0)
+```
+
+</details>
+
 #### rejects explicit type arguments on a non-scalar local in both lanes
 
 - a lambda local; the interpreter used to check scalar and array locals only
@@ -255,8 +277,8 @@ for mode in ["default", "interpret"]:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 11 |
+| Active scenarios | 11 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
