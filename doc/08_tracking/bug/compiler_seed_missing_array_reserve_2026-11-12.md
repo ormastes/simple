@@ -1,6 +1,6 @@
 # Rust seed lacks the `Array.reserve` builtin (2026-11-12)
 
-Status: open
+Status: Pending Verification (2026-11-13: Rust seed Array.reserve + rt_array_reserve landed across HIR/interpreter/Cranelift/LLVM and minimal repro PASS in interpret+jit; tracked bin/simple.exe seed refresh/redeploy and coherent_snapshot_cas_spec 3 cas-root-authority rows remain pending)
 Area: src/compiler_rust (bootstrap seed codegen) vs src/lib stdlib parity
 
 ## Symptom
