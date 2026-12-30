@@ -83,7 +83,7 @@ fn enter_generic_type_bindings(
 use crate::interpreter_unit::{is_unit_type, validate_unit_type};
 use crate::value::*;
 use simple_parser::ast::{
-    Argument, Attribute, Block, ClassDef, EnumDef, Expr, FunctionDef, LetStmt, Mutability, Node, Pattern, ReturnStmt,
+    Argument, Attribute, Block, ClassDef, EnumDef, Expr, FStringPart, FunctionDef, LetStmt, Mutability, Node, Parameter, Pattern, ReturnStmt,
     SelfMode, StorageClass, Type,
 };
 use simple_runtime::value::diagram_sffi;
@@ -265,7 +265,16 @@ pub(crate) fn owner_scope(owner: &Arc<str>) -> GlobalScope {
 }
 
 pub(crate) fn captured_env_with_live_globals(func: &FunctionDef, captured_env: &Env) -> Env {
-    let Some(owner) = function_module_owner(func) else {
+    env_in_module(function_module_owner(func).as_ref(), captured_env)
+}
+
+/// `captured_env` over the module scope of `owner`: the frame of a function
+/// that `owner` declares. A nested `fn` carries no owner of its own: it belongs to
+/// the module of the frame it captured, not to the one that happens to call it.
+fn env_in_module(owner: Option<&Arc<str>>, captured_env: &Env) -> Env {
+    let nested = owner.is_none();
+    let captured_owner = captured_env.scope().map(|scope| scope.owner());
+    let Some(owner) = owner.or(captured_owner) else {
         let mut initial_env = captured_env.clone();
         let live_globals = MODULE_GLOBALS.with(|cell| {
             let globals = cell.borrow();
@@ -287,9 +296,79 @@ pub(crate) fn captured_env_with_live_globals(func: &FunctionDef, captured_env: &
     // base before; the owner's live globals and imports sit above any base
     // the captured env carried, and the static module env below it.
     let mut env = captured_env.clone();
-    env.clear_dirty();
-    env.set_scope(owner_scope(&owner));
+    if !nested {
+        env.clear_dirty();
+    }
+    env.set_scope(owner_scope(owner));
+    if nested {
+        // The captured frame's copies of its globals date from the capture.
+        env.drop_published_globals();
+        env.clear_dirty();
+    }
     env
+}
+
+/// Runs `body` with a frame of the module that wrote it, while a caller in
+/// another module runs: a parameter or field default, a constructor body. Its
+/// names, functions and classes are those of `owner`, never the caller's, and
+/// its writes reach the caller as those of a call do. Code without an owner
+/// (a nested `fn`) runs over the environment it captured.
+pub(crate) fn with_definition_env<R>(
+    owner: Option<&Arc<str>>,
+    captured_env: &Env,
+    caller_env: &mut Env,
+    body: impl FnOnce(&mut Env) -> R,
+) -> R {
+    use crate::interpreter::interpreter_module::ClosureOriginGuard;
+    publish_and_repoint(caller_env);
+    let mut env = env_in_module(owner, captured_env);
+    caller_env.release_scope();
+    let result = {
+        let _origin = match owner {
+            Some(_) => ClosureOriginGuard::enter(None),
+            None => ClosureOriginGuard::enter_closure(&env),
+        };
+        crate::interpreter::with_exec_owner(owner.cloned(), || body(&mut env))
+    };
+    env.release_scope();
+    sync_globals_of_module(owner.cloned(), &[], &env, caller_env);
+    result
+}
+
+/// True for a default that names nothing: it has the same value in every module,
+/// so it needs no frame of its own.
+fn default_names_nothing(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Nil | Expr::String(_) => true,
+        Expr::FString { parts, .. } => parts.iter().all(|part| matches!(part, FStringPart::Literal(_))),
+        Expr::Unary { operand, .. } => matches!(operand.as_ref(), Expr::Integer(_) | Expr::Float(_)),
+        Expr::Array(items) => items.is_empty(),
+        Expr::Dict(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// Evaluates the default of a parameter or a field, written in module `owner`.
+/// `captured_env` is what a function without an owner closed over; with neither
+/// (a type declared in a block) the default sees the constructing frame.
+#[allow(clippy::too_many_arguments)] // reason: mirrors evaluate_expr
+pub(crate) fn evaluate_default(
+    default: &Expr,
+    owner: Option<&Arc<str>>,
+    captured_env: Option<&Env>,
+    caller_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    if default_names_nothing(default) || (owner.is_none() && captured_env.is_none()) {
+        return evaluate_expr(default, caller_env, functions, classes, enums, impl_methods);
+    }
+    let empty = Env::shared_empty();
+    with_definition_env(owner, captured_env.unwrap_or(&empty), caller_env, |env| {
+        evaluate_expr(default, env, functions, classes, enums, impl_methods)
+    })
 }
 
 /// Call-entry publish for a frame about to call out: drop the frame's store
@@ -446,8 +525,14 @@ pub(crate) fn sync_live_bound_globals(local_env: &Env, outer_env: &mut Env) {
 /// `Arc::make_mut` would then copy every global of that owner
 /// (tests/interpreter_call_env_o_args.rs caught exactly that ordering).
 pub(crate) fn sync_owned_captured_globals(func: &FunctionDef, local_env: &Env, outer_env: &mut Env) {
+    sync_globals_of_module(function_module_owner(func), &func.params, local_env, outer_env);
+}
+
+/// [`sync_owned_captured_globals`] for a frame of module `owner` with `params`.
+fn sync_globals_of_module(owner: Option<Arc<str>>, params: &[Parameter], local_env: &Env, outer_env: &mut Env) {
     let caller_owner = CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone());
-    let Some(owner) = function_module_owner(func).or_else(|| caller_owner.clone()) else {
+    let owner = owner.or_else(|| local_env.scope().map(|scope| Arc::clone(scope.owner())));
+    let Some(owner) = owner.or_else(|| caller_owner.clone()) else {
         outer_env.refresh_scope(owned_globals_snapshot());
         return;
     };
@@ -461,7 +546,7 @@ pub(crate) fn sync_owned_captured_globals(func: &FunctionDef, local_env: &Env, o
     // half of this filter is now structural, so the walk is O(names written or
     // synced), not O(callee frame width).
     for (local_name, value) in local_env.publish_candidate_entries() {
-        if func.params.iter().any(|param| param.name == *local_name) {
+        if params.iter().any(|param| param.name == *local_name) {
             continue;
         }
         let (target_owner, target_name) = local_env
@@ -1470,7 +1555,8 @@ pub(crate) fn exec_function_with_values_and_self(
         };
 
         let bound = bind_args_with_values(
-            &func.params,
+            func,
+            None,
             args,
             outer_env,
             functions,
@@ -1517,7 +1603,8 @@ pub(crate) fn exec_function_with_captured_env(
 
         let self_mode = SelfMode::IncludeSelf;
         let (bound_args, arg_places) = bind_args_with_places(
-            &func.params,
+            func,
+            Some(captured_env),
             args,
             outer_env,
             functions,
@@ -4796,7 +4883,8 @@ fn exec_function_inner(
         SelfMode::IncludeSelf
     };
     let (bound, arg_places) = bind_args_with_places(
-        &func.params,
+        func,
+        None,
         args,
         outer_env,
         functions,
@@ -4891,7 +4979,8 @@ fn exec_function_with_values_and_writeback_inner(
     let self_mode = SelfMode::IncludeSelf;
     let t = phase_start();
     let bound = bind_args_with_values_named(
-        &func.params,
+        func,
+        captured_env,
         &args,
         // Spread arguments expand to several values, so names only line up 1:1.
         if original_args.len() == args.len() { original_args } else { &[] },
@@ -4985,7 +5074,8 @@ fn exec_function_with_values_inner(
 ) -> Result<Value, CompileError> {
     let self_mode = SelfMode::IncludeSelf;
     let bound = bind_args_with_values(
-        &func.params,
+        func,
+        None,
         args,
         outer_env,
         functions,
