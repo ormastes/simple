@@ -1,32 +1,21 @@
-# BuildRunner Local Scheduler Pure Admission & Pressure Core (v1)
+# BuildRunner Local Scheduler Pure Admission & Fairness Core (v1)
 #
-# Deterministic, zero-I/O state machine implementing:
-# - Multi-boundary CPU (milli-CPU) and RAM (KiB) budget accounting
-# - Unstarted full reservation + started remaining-growth floor (no double-count)
-# - Weighted DRF multi-client fairness with aging & Slurm bounded backfill
-# - 5-state memory pressure controller with hysteresis & single-victim eviction
-# - Nested parent-child grant subdivision & parent CPU slot lending
-# - Bounded peak/duration learning with forced-stop lower-bound floors
+# Deterministic, zero-I/O DRF scheduling, aged-heavy reservation, Slurm
+# bounded backfill, nested parent-child subdivision, and completion learning.
+# State container and capacity transitions live in local_scheduler_state_v1.spl.
 
 use app.buildrunner.local_scheduler_types_v1.{
     ACTION_CLASS_CACHE_ONLY,
-    PRESSURE_NORMAL, PRESSURE_CONSTRAINED, PRESSURE_DRAIN,
-    PRESSURE_EMERGENCY, PRESSURE_RECOVERY,
+    PRESSURE_CONSTRAINED, PRESSURE_DRAIN, PRESSURE_EMERGENCY, PRESSURE_RECOVERY,
     ADMIT_GRANTED, ADMIT_QUEUED, ADMIT_STRUCTURALLY_IMPOSSIBLE,
     ADMIT_LOCK_CONFLICT, ADMIT_UNKNOWN_CAPACITY_WAIT, ADMIT_REJECTED,
-    SchedulerConfigV1, SchedulerCapacitySnapshotV1, SchedulerActionSpecV1,
-    SchedulerGrantV1, SchedulerSessionV1, SchedulerPeakHistoryEntryV1,
-    SchedulerAdmissionDecisionV1, SchedulerPressureActionV1,
-    SchedulerDiagnosticsV1,
+    SchedulerActionSpecV1, SchedulerGrantV1, SchedulerAdmissionDecisionV1,
     scheduler_class_defaults_v1, scheduler_history_key_v1,
     scheduler_action_is_heavy_v1
 }
 use app.buildrunner.local_scheduler_pressure_v1.{
     scheduler_effective_cpu_milli_v1, scheduler_remaining_growth_kib_v1,
-    scheduler_standalone_max_ram_kib_v1, scheduler_lookup_estimate_v1,
-    scheduler_record_history_v1, scheduler_pick_eviction_victim_v1,
-    scheduler_eval_pressure_state_v1,
-    scheduler_session_find_v1 as _session_find_v1,
+    scheduler_standalone_max_ram_kib_v1, scheduler_record_history_v1,
     scheduler_session_weight_v1 as _session_weight_v1,
     scheduler_session_threads_cap_v1 as _session_threads_cap_v1,
     scheduler_session_active_cpu_v1 as _session_active_cpu_v1,
@@ -35,149 +24,16 @@ use app.buildrunner.local_scheduler_pressure_v1.{
     scheduler_grant_index_v1 as _grant_index_v1,
     scheduler_parent_remaining_budget_v1 as _parent_remaining_budget_v1
 }
-
-@allow(primitive_api) # reason: pure scheduler state container with counters and timestamps
-pub struct LocalSchedulerStateV1:
-    config: SchedulerConfigV1
-    daemon_generation: i64
-    domain_id: text
-    capacity: SchedulerCapacitySnapshotV1
-    has_capacity: bool
-    pressure_state: text
-    recovery_since_ms: i64
-    recovery_heavy_starts_remaining: i64
-    prev_high_events: i64
-    prev_max_events: i64
-    prev_oom_events: i64
-    prev_oom_kill_events: i64
-    pending_evict_grant_id: text
-    emergency_cancel_count: i64
-    next_grant_seq: i64
-    sessions: [SchedulerSessionV1]
-    active_grants: [SchedulerGrantV1]
-    queued_actions: [SchedulerActionSpecV1]
-    history: [SchedulerPeakHistoryEntryV1]
-    last_wait_reasons: Dict<text, text>
-    aged_reservation_action_id: text
-
-pub fn scheduler_empty_capacity_v1(domain_id: text) -> SchedulerCapacitySnapshotV1:
-    SchedulerCapacitySnapshotV1(
-        cpus: 0, cpu_quota_milli: -1, idle_cpu_milli: -1,
-        external_cpu_contention_milli: 0,
-        mem_total_kib: -1, mem_available_kib: -1, host_reserve_kib: 0,
-        cgroup_readable: false, cgroup_max_kib: -1, cgroup_headroom_kib: -1,
-        cgroup_high_events: 0, cgroup_max_events: 0,
-        cgroup_oom_events: 0, cgroup_oom_kill_events: 0,
-        managed_mem_limit_kib: 0, managed_mem_current_kib: 0,
-        psi_some_avg10_x100: -1, psi_full_avg10_x100: -1,
-        external_peer_reserved_kib: 0,
-        domain_id: domain_id, enforcement_kind: "none", sampled_at_ms: 0
-    )
-
-@allow(primitive_api) # reason: generation id constructor parameter
-pub fn local_scheduler_new_v1(config: SchedulerConfigV1, generation: i64,
-        domain_id: text) -> LocalSchedulerStateV1:
-    val eff_gen = if generation > 0: generation else: 1
-    LocalSchedulerStateV1(
-        config: config,
-        daemon_generation: eff_gen,
-        domain_id: domain_id,
-        capacity: scheduler_empty_capacity_v1(domain_id),
-        has_capacity: false,
-        pressure_state: PRESSURE_NORMAL,
-        recovery_since_ms: -1,
-        recovery_heavy_starts_remaining: 0,
-        prev_high_events: 0,
-        prev_max_events: 0,
-        prev_oom_events: 0,
-        prev_oom_kill_events: 0,
-        pending_evict_grant_id: "",
-        emergency_cancel_count: 0,
-        next_grant_seq: 1,
-        sessions: [],
-        active_grants: [],
-        queued_actions: [],
-        history: [],
-        last_wait_reasons: {},
-        aged_reservation_action_id: ""
-    )
-
-@allow(primitive_api) # reason: milli-CPU arithmetic across active grants
-pub fn scheduler_active_cpu_slots_v1(grants: [SchedulerGrantV1]) -> i64:
-    var total: i64 = 0
-    for g in grants:
-        if g.parent_grant_id == "":
-            val effective = g.cpu_slots - g.lending_parent_cpu
-            if effective > 0:
-                total = total + effective
-    total
-
-@allow(primitive_api) # reason: link slot counter across top-level grants
-pub fn scheduler_active_link_slots_v1(grants: [SchedulerGrantV1]) -> i64:
-    var total: i64 = 0
-    for g in grants:
-        if g.parent_grant_id == "" and g.link_slots > 0:
-            total = total + g.link_slots
-    total
-
-@allow(primitive_api) # reason: counts active unestimated heavy top-level grants
-pub fn scheduler_active_unknown_heavy_v1(grants: [SchedulerGrantV1]) -> i64:
-    var total: i64 = 0
-    for g in grants:
-        if g.parent_grant_id == "" and g.is_unknown_heavy:
-            total = total + 1
-    total
-
-@allow(primitive_api) # reason: checks whether probe is stale or absent
-pub fn scheduler_capacity_is_unknown_v1(state: LocalSchedulerStateV1, now_ms: i64) -> bool:
-    if not state.has_capacity:
-        return true
-    if state.config.probe_stale_ms > 0 and state.capacity.sampled_at_ms > 0:
-        if now_ms - state.capacity.sampled_at_ms > state.config.probe_stale_ms:
-            return true
-    val has_host = state.capacity.mem_available_kib >= 0
-    val has_cg = state.capacity.cgroup_readable and state.capacity.cgroup_headroom_kib >= 0
-    val has_commit = state.capacity.commit_available_kib >= 0
-    val managed_cap = if state.config.managed_mem_limit_kib > 0: state.config.managed_mem_limit_kib else: state.capacity.managed_mem_limit_kib
-    val has_managed = managed_cap > 0
-    not has_host and not has_cg and not has_managed and not has_commit
-
-@allow(primitive_api) # reason: computes tightest residual RAM (KiB) and boundary name
-pub fn scheduler_residual_ram_kib_v1(state: LocalSchedulerStateV1, now_ms: i64) -> (i64, text):
-    if scheduler_capacity_is_unknown_v1(state, now_ms):
-        return (-1, "unknown_capacity")
-    val cap = state.capacity
-    val growth = scheduler_remaining_growth_kib_v1(state.active_grants)
-    val peer = if cap.external_peer_reserved_kib > 0: cap.external_peer_reserved_kib else: 0
-    var best: i64 = -1
-    var boundary = "unknown_capacity"
-    if cap.mem_available_kib >= 0:
-        val eff_reserve = if state.config.configured_reserve_kib > 0: state.config.configured_reserve_kib else: cap.host_reserve_kib
-        val host_res = cap.mem_available_kib - eff_reserve - peer - growth
-        best = host_res
-        boundary = "ram_host"
-    if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0:
-        val cg_res = cap.cgroup_headroom_kib - growth
-        if best < 0 or cg_res < best:
-            best = cg_res
-            boundary = "ram_cgroup"
-    val managed_cap = if state.config.managed_mem_limit_kib > 0: state.config.managed_mem_limit_kib else: cap.managed_mem_limit_kib
-    if managed_cap > 0:
-        val mg_res = managed_cap - cap.managed_mem_current_kib - growth
-        if best < 0 or mg_res < best:
-            best = mg_res
-            boundary = "ram_managed"
-    if cap.commit_available_kib >= 0:
-        val cm_res = cap.commit_available_kib - growth
-        if best < 0 or cm_res < best:
-            best = cm_res
-            boundary = "ram_commit"
-    (best, boundary)
-
-@allow(primitive_api) # reason: pure learned RAM/duration estimate lookup with forced-stop floor
-pub fn scheduler_effective_estimate_kib_v1(state: LocalSchedulerStateV1,
-        action: SchedulerActionSpecV1) -> (i64, i64, bool):
-    scheduler_lookup_estimate_v1(state.history, action)
+use app.buildrunner.local_scheduler_state_v1.{
+    LocalSchedulerStateV1, scheduler_empty_capacity_v1, local_scheduler_new_v1,
+    scheduler_active_cpu_slots_v1, scheduler_active_link_slots_v1,
+    scheduler_active_unknown_heavy_v1, scheduler_capacity_is_unknown_v1,
+    scheduler_residual_ram_kib_v1, scheduler_effective_estimate_kib_v1,
+    scheduler_register_session_v1, scheduler_update_capacity_v1,
+    scheduler_ack_launch_v1, scheduler_heartbeat_grant_v1,
+    scheduler_cancel_session_v1, scheduler_expire_unstarted_v1,
+    scheduler_diagnostics_v1
+}
 
 fn _record_history_v1(state: LocalSchedulerStateV1, action_key: text,
         peak_ram_kib: i64, duration_ms: i64, forced_stop: bool,
@@ -187,89 +43,6 @@ fn _record_history_v1(state: LocalSchedulerStateV1, action_key: text,
         updated.history, updated.config.max_history_entries,
         action_key, peak_ram_kib, duration_ms, forced_stop, now_ms)
     updated
-
-@allow(primitive_api) # reason: monotonic timestamp parameter in milliseconds
-pub fn scheduler_register_session_v1(state: LocalSchedulerStateV1,
-        session: SchedulerSessionV1, now_ms: i64) -> LocalSchedulerStateV1:
-    var updated = state
-    val eff_weight = if session.weight_x100 > 0: session.weight_x100 else: 100
-    val normalized = SchedulerSessionV1(
-        session_id: session.session_id,
-        client_pid: session.client_pid,
-        worktree_root: session.worktree_root,
-        output_root: session.output_root,
-        producer_id: session.producer_id,
-        weight_x100: eff_weight,
-        threads_cap: session.threads_cap,
-        registered_at_ms: if session.registered_at_ms > 0: session.registered_at_ms else: now_ms,
-        closed: false
-    )
-    val idx = _session_find_v1(updated.sessions, session.session_id)
-    if idx >= 0:
-        updated.sessions[idx] = normalized
-    else:
-        updated.sessions.push(normalized)
-    updated
-
-@allow(primitive_api) # reason: updates live capacity and drives 5-state pressure machine
-pub fn scheduler_update_capacity_v1(state: LocalSchedulerStateV1,
-        cap: SchedulerCapacitySnapshotV1,
-        now_ms: i64) -> (LocalSchedulerStateV1, SchedulerPressureActionV1):
-    var updated = state
-    val prev_state = updated.pressure_state
-    val high_delta = if updated.has_capacity and cap.cgroup_high_events > updated.prev_high_events:
-        cap.cgroup_high_events - updated.prev_high_events else: 0
-    val max_delta = if updated.has_capacity and cap.cgroup_max_events > updated.prev_max_events:
-        cap.cgroup_max_events - updated.prev_max_events else: 0
-    val oom_delta = if updated.has_capacity and cap.cgroup_oom_events > updated.prev_oom_events:
-        cap.cgroup_oom_events - updated.prev_oom_events else: 0
-    val oom_kill_delta = if updated.has_capacity and cap.cgroup_oom_kill_events > updated.prev_oom_kill_events:
-        cap.cgroup_oom_kill_events - updated.prev_oom_kill_events else: 0
-    updated.capacity = cap
-    updated.has_capacity = true
-    updated.prev_high_events = cap.cgroup_high_events
-    updated.prev_max_events = cap.cgroup_max_events
-    updated.prev_oom_events = cap.cgroup_oom_events
-    updated.prev_oom_kill_events = cap.cgroup_oom_kill_events
-    val standalone = scheduler_standalone_max_ram_kib_v1(updated.config, cap)
-    val res_pair = scheduler_residual_ram_kib_v1(updated, now_ms)
-    val hard_event = max_delta > 0 or oom_delta > 0 or oom_kill_delta > 0
-    val ext_cpu_high = cap.cpus > 0 and cap.external_cpu_contention_milli >= (cap.cpus * 500)
-    val tr = scheduler_eval_pressure_state_v1(
-        updated.config, prev_state, updated.recovery_since_ms,
-        updated.recovery_heavy_starts_remaining, standalone, res_pair.0,
-        cap.psi_some_avg10_x100, cap.psi_full_avg10_x100,
-        high_delta, hard_event, ext_cpu_high,
-        updated.active_grants.len() > 0, now_ms, cap.os_pressure_level)
-    val new_state = tr.0
-    var reason = tr.1
-    updated.recovery_since_ms = tr.2
-    updated.recovery_heavy_starts_remaining = tr.3
-    updated.pressure_state = new_state
-    var evict_gid = ""
-    var evict_sid = ""
-    var evict_aid = ""
-    val retire_coop = new_state == PRESSURE_DRAIN or new_state == PRESSURE_EMERGENCY
-    if new_state == PRESSURE_EMERGENCY and updated.pending_evict_grant_id == "":
-        val vidx = scheduler_pick_eviction_victim_v1(updated.active_grants, now_ms)
-        if vidx >= 0:
-            updated.active_grants[vidx].evict_requested = true
-            evict_gid = updated.active_grants[vidx].grant_id
-            evict_sid = updated.active_grants[vidx].session_id
-            evict_aid = updated.active_grants[vidx].action_id
-            updated.pending_evict_grant_id = evict_gid
-            updated.emergency_cancel_count = updated.emergency_cancel_count + 1
-            reason = reason + "+evict_selected"
-    val action = SchedulerPressureActionV1(
-        previous_state: prev_state,
-        new_state: new_state,
-        reason: reason,
-        retire_cooperative: retire_coop,
-        evict_grant_id: evict_gid,
-        evict_session_id: evict_sid,
-        evict_action_id: evict_aid
-    )
-    (updated, action)
 
 fn _dominant_share_x10000_v1(state: LocalSchedulerStateV1, session_id: text,
         eff_cpu_milli: i64, standalone_ram_kib: i64) -> i64:
@@ -340,6 +113,77 @@ fn _blocker_drain_ms_v1(grants: [SchedulerGrantV1], now_ms: i64) -> i64:
             max_rem = rem
     max_rem
 
+fn _deny_decision_v1(gen: i64, outcome: text, factor: text, reason: text,
+        hint: text) -> SchedulerAdmissionDecisionV1:
+    SchedulerAdmissionDecisionV1(
+        outcome: outcome, grant_id: "", daemon_generation: gen,
+        cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
+        limiting_factor: factor, reason: reason, lower_memory_hint: hint)
+
+fn _try_admit_nested_v1(state: LocalSchedulerStateV1, act: SchedulerActionSpecV1,
+        est_ram: i64, est_dur: i64, is_heavy: bool, min_cpu: i64, max_cpu: i64,
+        now_ms: i64) -> (LocalSchedulerStateV1, SchedulerAdmissionDecisionV1):
+    var updated = state
+    val pbud = _parent_remaining_budget_v1(updated.active_grants, act.parent_grant_id)
+    if not pbud.0:
+        return (updated, _deny_decision_v1(updated.daemon_generation, ADMIT_REJECTED, "parent_grant", "parent grant not found", act.lower_memory_hint))
+    if pbud.1 < min_cpu:
+        return (updated, _deny_decision_v1(updated.daemon_generation, ADMIT_QUEUED, "parent_cpu", "parent grant cpu slots exhausted", act.lower_memory_hint))
+    if pbud.2 < est_ram:
+        return (updated, _deny_decision_v1(updated.daemon_generation, ADMIT_QUEUED, "parent_ram", "parent grant ram exhausted", act.lower_memory_hint))
+    val child_cpu = if max_cpu < pbud.1: max_cpu else: pbud.1
+    val gid = "g-{updated.daemon_generation}-{updated.next_grant_seq}"
+    updated.next_grant_seq = updated.next_grant_seq + 1
+    val deadline = now_ms + updated.config.start_deadline_ms
+    updated.active_grants.push(SchedulerGrantV1(
+        grant_id: gid, daemon_generation: updated.daemon_generation,
+        session_id: act.session_id, action_id: act.action_id,
+        idempotency_key: act.idempotency_key, action_class: act.action_class,
+        parent_grant_id: act.parent_grant_id, scope_id: "",
+        output_lock_key: act.output_lock_key,
+        history_key: scheduler_history_key_v1(act), cpu_slots: child_cpu,
+        lending_parent_cpu: 0, reserved_ram_kib: est_ram,
+        current_ram_kib: 0, peak_ram_kib: 0, link_slots: 0,
+        priority: act.priority, replayable: act.replayable,
+        is_heavy: is_heavy, is_unknown_heavy: false,
+        expected_duration_ms: est_dur, granted_at_ms: now_ms,
+        start_deadline_ms: deadline, started: false,
+        cancelled: false, evict_requested: false))
+    (updated, SchedulerAdmissionDecisionV1(
+        outcome: ADMIT_GRANTED, grant_id: gid, daemon_generation: updated.daemon_generation,
+        cpu_slots: child_cpu, reserved_ram_kib: est_ram, start_deadline_ms: deadline,
+        limiting_factor: "none", reason: "nested_grant_from_parent",
+        lower_memory_hint: ""))
+
+fn _check_global_ram_pressure_v1(state: LocalSchedulerStateV1, act: SchedulerActionSpecV1,
+        est_ram: i64, est_dur: i64, has_dur: bool, is_heavy: bool,
+        aged_id: text, blocker_drain_ms: i64, now_ms: i64) -> SchedulerAdmissionDecisionV1?:
+    val gen = state.daemon_generation
+    if scheduler_capacity_is_unknown_v1(state, now_ms):
+        return _deny_decision_v1(gen, ADMIT_UNKNOWN_CAPACITY_WAIT, "unknown_capacity", "capacity probe missing or stale", act.lower_memory_hint)
+    val standalone = scheduler_standalone_max_ram_kib_v1(state.config, state.capacity)
+    if standalone > 0 and est_ram > standalone:
+        val hint = if act.lower_memory_hint != "": act.lower_memory_hint else: "use lower-memory mode or reduce worker concurrency"
+        return _deny_decision_v1(gen, ADMIT_STRUCTURALLY_IMPOSSIBLE, "structural_ram", "action peak {est_ram} KiB exceeds standalone max {standalone} KiB", hint)
+    if state.pressure_state == PRESSURE_DRAIN or state.pressure_state == PRESSURE_EMERGENCY:
+        return _deny_decision_v1(gen, ADMIT_QUEUED, "pressure_drain", "pressure state {state.pressure_state} freezes new allocating work", act.lower_memory_hint)
+    val is_unknown_heavy = is_heavy and not act.has_estimate
+    if state.pressure_state == PRESSURE_CONSTRAINED and (is_heavy or not act.has_estimate):
+        return _deny_decision_v1(gen, ADMIT_QUEUED, "pressure_constrained", "constrained pressure pauses heavy or unestimated starts", act.lower_memory_hint)
+    if state.pressure_state == PRESSURE_RECOVERY and is_heavy and state.recovery_heavy_starts_remaining <= 0:
+        return _deny_decision_v1(gen, ADMIT_QUEUED, "pressure_recovery", "recovery window allows one heavy start per refresh", "")
+    if is_unknown_heavy and scheduler_active_unknown_heavy_v1(state.active_grants) >= state.config.max_unknown_heavy:
+        return _deny_decision_v1(gen, ADMIT_QUEUED, "unknown_heavy_cap", "at most one cold unknown heavy action per domain", "")
+    if act.link_slots > 0 and scheduler_active_link_slots_v1(state.active_grants) + act.link_slots > state.config.max_concurrent_links:
+        return _deny_decision_v1(gen, ADMIT_QUEUED, "link_slot", "heavy link cap reached", "")
+    if aged_id != "" and act.action_id != aged_id:
+        if not has_dur or blocker_drain_ms <= 0 or est_dur > blocker_drain_ms:
+            return _deny_decision_v1(gen, ADMIT_QUEUED, "aged_reservation", "reserved for aged heavy action {aged_id}", "")
+    val res_pair = scheduler_residual_ram_kib_v1(state, now_ms)
+    if res_pair.0 < est_ram:
+        return _deny_decision_v1(gen, ADMIT_QUEUED, res_pair.1, "need {est_ram} KiB, residual {res_pair.0} KiB at {res_pair.1}", act.lower_memory_hint)
+    None
+
 fn _try_admit_one_v1(state: LocalSchedulerStateV1, act: SchedulerActionSpecV1,
         aged_id: text, blocker_drain_ms: i64, now_ms: i64) -> (LocalSchedulerStateV1, SchedulerAdmissionDecisionV1):
     var updated = state
@@ -353,132 +197,14 @@ fn _try_admit_one_v1(state: LocalSchedulerStateV1, act: SchedulerActionSpecV1,
     val min_cpu = if act.min_cpu_slots > 0: act.min_cpu_slots elif is_cache: 0 else: 1
     val max_cpu = if act.max_cpu_slots >= min_cpu: act.max_cpu_slots elif defs.default_cpu_slots >= min_cpu: defs.default_cpu_slots else: min_cpu
 
-    # Nested parent-child subdivision: charges parent grant, never global budget twice.
     if act.parent_grant_id != "":
-        val pbud = _parent_remaining_budget_v1(updated.active_grants, act.parent_grant_id)
-        if not pbud.0:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_REJECTED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "parent_grant", reason: "parent grant not found",
-                lower_memory_hint: act.lower_memory_hint))
-        if pbud.1 < min_cpu:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "parent_cpu", reason: "parent grant cpu slots exhausted",
-                lower_memory_hint: act.lower_memory_hint))
-        if pbud.2 < est_ram:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "parent_ram", reason: "parent grant ram exhausted",
-                lower_memory_hint: act.lower_memory_hint))
-        val child_cpu = if max_cpu < pbud.1: max_cpu else: pbud.1
-        val gid = "g-{updated.daemon_generation}-{updated.next_grant_seq}"
-        updated.next_grant_seq = updated.next_grant_seq + 1
-        val deadline = now_ms + updated.config.start_deadline_ms
-        updated.active_grants.push(SchedulerGrantV1(
-            grant_id: gid, daemon_generation: updated.daemon_generation,
-            session_id: act.session_id, action_id: act.action_id,
-            idempotency_key: act.idempotency_key, action_class: act.action_class,
-            parent_grant_id: act.parent_grant_id, scope_id: "",
-            output_lock_key: act.output_lock_key,
-            history_key: scheduler_history_key_v1(act), cpu_slots: child_cpu,
-            lending_parent_cpu: 0, reserved_ram_kib: est_ram,
-            current_ram_kib: 0, peak_ram_kib: 0, link_slots: 0,
-            priority: act.priority, replayable: act.replayable,
-            is_heavy: is_heavy, is_unknown_heavy: false,
-            expected_duration_ms: est_dur, granted_at_ms: now_ms,
-            start_deadline_ms: deadline, started: false,
-            cancelled: false, evict_requested: false))
-        return (updated, SchedulerAdmissionDecisionV1(
-            outcome: ADMIT_GRANTED, grant_id: gid, daemon_generation: updated.daemon_generation,
-            cpu_slots: child_cpu, reserved_ram_kib: est_ram, start_deadline_ms: deadline,
-            limiting_factor: "none", reason: "nested_grant_from_parent",
-            lower_memory_hint: ""))
-
-    # Output lock conflict across distinct sessions.
+        return _try_admit_nested_v1(updated, act, est_ram, est_dur, is_heavy, min_cpu, max_cpu, now_ms)
     if _output_lock_held_v1(updated.active_grants, act.output_lock_key, act.session_id):
-        return (updated, SchedulerAdmissionDecisionV1(
-            outcome: ADMIT_LOCK_CONFLICT, grant_id: "", daemon_generation: updated.daemon_generation,
-            cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-            limiting_factor: "output_lock", reason: "output root locked by another session",
-            lower_memory_hint: ""))
-
-    # Cache-only work uses its own bounded bypass queue even under RAM pressure.
+        return (updated, _deny_decision_v1(updated.daemon_generation, ADMIT_LOCK_CONFLICT, "output_lock", "output root locked by another session", ""))
     if not is_cache:
-        if scheduler_capacity_is_unknown_v1(updated, now_ms):
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_UNKNOWN_CAPACITY_WAIT, grant_id: "",
-                daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "unknown_capacity",
-                reason: "capacity probe missing or stale",
-                lower_memory_hint: act.lower_memory_hint))
-        val standalone = scheduler_standalone_max_ram_kib_v1(updated.config, updated.capacity)
-        if standalone > 0 and est_ram > standalone:
-            val hint = if act.lower_memory_hint != "": act.lower_memory_hint else: "use lower-memory mode or reduce worker concurrency"
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_STRUCTURALLY_IMPOSSIBLE, grant_id: "",
-                daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "structural_ram",
-                reason: "action peak {est_ram} KiB exceeds standalone max {standalone} KiB",
-                lower_memory_hint: hint))
-        if updated.pressure_state == PRESSURE_DRAIN or updated.pressure_state == PRESSURE_EMERGENCY:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "pressure_drain",
-                reason: "pressure state {updated.pressure_state} freezes new allocating work",
-                lower_memory_hint: act.lower_memory_hint))
-        val is_unknown_heavy = is_heavy and not act.has_estimate
-        if updated.pressure_state == PRESSURE_CONSTRAINED and (is_heavy or not act.has_estimate):
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "pressure_constrained",
-                reason: "constrained pressure pauses heavy or unestimated starts",
-                lower_memory_hint: act.lower_memory_hint))
-        if updated.pressure_state == PRESSURE_RECOVERY and is_heavy and updated.recovery_heavy_starts_remaining <= 0:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "pressure_recovery",
-                reason: "recovery window allows one heavy start per refresh",
-                lower_memory_hint: ""))
-        if is_unknown_heavy and scheduler_active_unknown_heavy_v1(updated.active_grants) >= updated.config.max_unknown_heavy:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "unknown_heavy_cap",
-                reason: "at most one cold unknown heavy action per domain",
-                lower_memory_hint: ""))
-        if act.link_slots > 0 and scheduler_active_link_slots_v1(updated.active_grants) + act.link_slots > updated.config.max_concurrent_links:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: "link_slot",
-                reason: "heavy link cap reached",
-                lower_memory_hint: ""))
-        # Slurm-style aged heavy reservation and bounded backfill.
-        if aged_id != "" and act.action_id != aged_id:
-            if not has_dur or blocker_drain_ms <= 0 or est_dur > blocker_drain_ms:
-                return (updated, SchedulerAdmissionDecisionV1(
-                    outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                    cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                    limiting_factor: "aged_reservation",
-                    reason: "reserved for aged heavy action {aged_id}",
-                    lower_memory_hint: ""))
-        val res_pair = scheduler_residual_ram_kib_v1(updated, now_ms)
-        if res_pair.0 < est_ram:
-            return (updated, SchedulerAdmissionDecisionV1(
-                outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-                cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-                limiting_factor: res_pair.1,
-                reason: "need {est_ram} KiB, residual {res_pair.0} KiB at {res_pair.1}",
-                lower_memory_hint: act.lower_memory_hint))
+        val blocked = _check_global_ram_pressure_v1(updated, act, est_ram, est_dur, has_dur, is_heavy, aged_id, blocker_drain_ms, now_ms)
+        if blocked.is_some():
+            return (updated, blocked.unwrap())
 
     val active_cpu = scheduler_active_cpu_slots_v1(updated.active_grants)
     val eff_cpu_milli = scheduler_effective_cpu_milli_v1(updated.config, updated.capacity, active_cpu * 1000)
@@ -489,12 +215,7 @@ fn _try_admit_one_v1(state: LocalSchedulerStateV1, act: SchedulerActionSpecV1,
     val usable_cpu = if not is_cache and sess_avail < avail_cpu_slots: sess_avail else: avail_cpu_slots
     if not is_cache and usable_cpu < min_cpu:
         val factor = if sess_cap > 0 and sess_avail < avail_cpu_slots: "session_threads" else: "cpu"
-        return (updated, SchedulerAdmissionDecisionV1(
-            outcome: ADMIT_QUEUED, grant_id: "", daemon_generation: updated.daemon_generation,
-            cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-            limiting_factor: factor,
-            reason: "need {min_cpu} cpu slots, {usable_cpu} available",
-            lower_memory_hint: ""))
+        return (updated, _deny_decision_v1(updated.daemon_generation, ADMIT_QUEUED, factor, "need {min_cpu} cpu slots, {usable_cpu} available", ""))
 
     var granted_cpu = if is_cache: 0 else: max_cpu
     if not is_cache and usable_cpu < granted_cpu:
@@ -618,44 +339,7 @@ pub fn scheduler_submit_action_v1(state: LocalSchedulerStateV1,
         elif wait_reason.starts_with("output_lock"): ADMIT_LOCK_CONFLICT
         else: ADMIT_QUEUED
     val factor = wait_reason.split(":")[0]
-    (updated, SchedulerAdmissionDecisionV1(
-        outcome: outcome, grant_id: "", daemon_generation: updated.daemon_generation,
-        cpu_slots: 0, reserved_ram_kib: 0, start_deadline_ms: 0,
-        limiting_factor: factor, reason: wait_reason,
-        lower_memory_hint: normalized.lower_memory_hint))
-
-@allow(primitive_api) # reason: launch acknowledgement returning updated state and success flag
-pub fn scheduler_ack_launch_v1(state: LocalSchedulerStateV1, grant_id: text,
-        scope_id: text, now_ms: i64) -> (LocalSchedulerStateV1, bool):
-    var updated = state
-    val idx = _grant_index_v1(updated.active_grants, grant_id)
-    if idx < 0:
-        return (updated, false)
-    updated.active_grants[idx].started = true
-    updated.active_grants[idx].scope_id = scope_id
-    (updated, true)
-
-@allow(primitive_api) # reason: updates live RAM/peak/slot-lending and returns cooperative advice
-pub fn scheduler_heartbeat_grant_v1(state: LocalSchedulerStateV1, grant_id: text,
-        current_ram_kib: i64, peak_ram_kib: i64,
-        lending_parent_cpu: i64, now_ms: i64) -> (LocalSchedulerStateV1, text):
-    var updated = state
-    val idx = _grant_index_v1(updated.active_grants, grant_id)
-    if idx < 0:
-        return (updated, "unknown_grant")
-    var g = updated.active_grants[idx]
-    if current_ram_kib >= 0:
-        g.current_ram_kib = current_ram_kib
-    if peak_ram_kib > g.peak_ram_kib:
-        g.peak_ram_kib = peak_ram_kib
-    if lending_parent_cpu >= 0 and lending_parent_cpu <= g.cpu_slots:
-        g.lending_parent_cpu = lending_parent_cpu
-    updated.active_grants[idx] = g
-    if g.cancelled or g.evict_requested:
-        return (updated, "evict_cancel")
-    if updated.pressure_state == PRESSURE_DRAIN or updated.pressure_state == PRESSURE_EMERGENCY:
-        return (updated, "retire_cooperative")
-    (updated, "continue")
+    (updated, _deny_decision_v1(updated.daemon_generation, outcome, factor, wait_reason, normalized.lower_memory_hint))
 
 @allow(primitive_api) # reason: confirms reap, updates peak history, and triggers next dispatch tick
 pub fn scheduler_complete_grant_v1(state: LocalSchedulerStateV1, generation: i64,
@@ -683,73 +367,6 @@ pub fn scheduler_complete_grant_v1(state: LocalSchedulerStateV1, generation: i64
         updated.pending_evict_grant_id = ""
     val tick = scheduler_schedule_tick_v1(updated, now_ms)
     (tick.0, true, tick.1)
-
-@allow(primitive_api) # reason: session cancellation returning updated state and cancelled count
-pub fn scheduler_cancel_session_v1(state: LocalSchedulerStateV1,
-        session_id: text, now_ms: i64) -> (LocalSchedulerStateV1, i64):
-    var updated = state
-    var removed: i64 = 0
-    var kept_q: [SchedulerActionSpecV1] = []
-    for q in updated.queued_actions:
-        if q.session_id == session_id:
-            removed = removed + 1
-        else:
-            kept_q.push(q)
-    updated.queued_actions = kept_q
-    for i in 0..updated.active_grants.len():
-        if updated.active_grants[i].session_id == session_id:
-            updated.active_grants[i].cancelled = true
-            removed = removed + 1
-    (updated, removed)
-
-@allow(primitive_api) # reason: expires only unstarted grants past start deadline
-pub fn scheduler_expire_unstarted_v1(state: LocalSchedulerStateV1,
-        now_ms: i64) -> (LocalSchedulerStateV1, i64):
-    var updated = state
-    var kept: [SchedulerGrantV1] = []
-    var expired: i64 = 0
-    for g in updated.active_grants:
-        if not g.started and g.start_deadline_ms > 0 and now_ms > g.start_deadline_ms:
-            expired = expired + 1
-        else:
-            kept.push(g)
-    updated.active_grants = kept
-    (updated, expired)
-
-@allow(primitive_api) # reason: builds operator diagnostics snapshot
-pub fn scheduler_diagnostics_v1(state: LocalSchedulerStateV1,
-        now_ms: i64) -> SchedulerDiagnosticsV1:
-    val active_cpu = scheduler_active_cpu_slots_v1(state.active_grants)
-    val eff_cpu_milli = scheduler_effective_cpu_milli_v1(state.config, state.capacity, active_cpu * 1000)
-    val avail_cpu = if eff_cpu_milli > active_cpu * 1000: (eff_cpu_milli - active_cpu * 1000) / 1000 else: 0
-    val standalone = scheduler_standalone_max_ram_kib_v1(state.config, state.capacity)
-    val res_pair = scheduler_residual_ram_kib_v1(state, now_ms)
-    val growth = scheduler_remaining_growth_kib_v1(state.active_grants)
-    var wait_parts: [text] = []
-    for k in state.last_wait_reasons.keys():
-        val r = state.last_wait_reasons[k] ?? ""
-        if r != "":
-            wait_parts.push("{k}={r}")
-    SchedulerDiagnosticsV1(
-        daemon_generation: state.daemon_generation,
-        domain_id: state.domain_id,
-        enforcement_kind: state.capacity.enforcement_kind,
-        pressure_state: state.pressure_state,
-        effective_cpu_milli: eff_cpu_milli,
-        active_cpu_milli: active_cpu * 1000,
-        available_cpu_slots: avail_cpu,
-        standalone_max_ram_kib: standalone,
-        residual_ram_kib: res_pair.0,
-        remaining_growth_kib: growth,
-        limiting_boundary: res_pair.1,
-        active_grant_count: state.active_grants.len(),
-        queued_action_count: state.queued_actions.len(),
-        active_link_slots: scheduler_active_link_slots_v1(state.active_grants),
-        emergency_cancel_count: state.emergency_cancel_count,
-        aged_reservation_action_id: state.aged_reservation_action_id,
-        pending_evict_grant_id: state.pending_evict_grant_id,
-        session_wait_summary: wait_parts.join("; ")
-    )
 
 export LocalSchedulerStateV1
 export scheduler_empty_capacity_v1, local_scheduler_new_v1

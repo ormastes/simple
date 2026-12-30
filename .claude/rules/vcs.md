@@ -403,10 +403,10 @@ shallow, blob-less clone with the job's sparse cone, a round took 40-85 s
 (about 10 s to build the merge and its checkout, then the tier: 30-70 s,
 bounded by `local-runtime-link-completeness` and
 `local-bootstrap-unified-scripts-contract` at 25-30 s each; this host, not a
-CI runner). At most 2 rounds run inside the step's 300 s limit. The selftest
+CI runner). At most 3 rounds run inside the step's 300 s limit. The selftest
 takes about 55 s. Before round 1 the runner
 must reproduce the tree of GitHub's own merge. The tip is read again after each round; a
-third tip after 2 rounds refuses with the old message. Any fetch, merge-tree
+fourth tip after 3 rounds refuses with the old message. Any fetch, merge-tree
 or gate error, a conflict, or "nothing was checked" refuses.
 
 ```
