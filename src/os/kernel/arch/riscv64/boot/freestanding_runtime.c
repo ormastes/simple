@@ -3751,6 +3751,8 @@ spl_i64 rt_string_char_at(spl_i64 string, spl_i64 index) {
     if (index < 0 || (spl_u64)index >= s->len) {
         return rt_string_new(0, 0);
     }
+    /* RtString has no dedicated ASCII memo field in its header, so step in one
+     * pass and stop as soon as cp == index (ASCII bytes advance by 1). */
     spl_u64 cp = 0;
     for (spl_u64 i = 0; i < s->len;) {
         spl_u8 lead = (spl_u8)s->data[i];

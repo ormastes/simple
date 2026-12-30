@@ -111,10 +111,14 @@ Unicode characters (code points) across ALL engines alongside `len()`, `s[i]`
 and `s[a:b]`, matching the Rust seed/JIT and both contract specs
 (`"h\u{e9}llo".char_at(1) == "\u{e9}"`, `"h\u{e9}llo".char_at(4) == "o"`).
 Negative and out-of-range indices return `""` (never `nil`, never a panic).
-Self-hosted native MIR (hosted and freestanding/SimpleOS), C runtime
-`rt_string_char_at`, freestanding C runtime, `simple_core/core_string.spl`, and
-both self-hosted interpreters (`access_literal_assign_eval.spl`,
-`interpreter_control.spl`) share this single contract.
+Self-hosted native MIR (hosted and freestanding/SimpleOS, with an explicit
+`index < 0 -> ""` guard so the Rust runtime's negative-from-end `rt_string_char_at`
+cannot leak), C runtime `rt_string_char_at`, the riscv64 freestanding C runtime
+(`src/os/kernel/arch/riscv64/boot/freestanding_runtime.c`; the seven copies under
+`examples/09_embedded/simple_os/arch/*/boot` remain byte-based),
+`simple_core/core_string.spl` (using memoized `string_ascii_state`), and both
+self-hosted interpreters (`access_literal_assign_eval.spl`,
+`interpreter_control.spl`, using `s[i:i + 1]`) share this single contract.
 Record: `doc/08_tracking/bug/text_char_at_unit_differs_between_engines_2026-12-30.md`.
 
 | item | now | after phase 3 passes once |

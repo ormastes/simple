@@ -2122,14 +2122,40 @@ impl MirLowering:
         # contract specs), returning "" for negative or out-of-range indices.
         # Route both hosted and freestanding/SimpleOS targets through
         # rt_string_char_at with a normalized tagged receiver so raw rodata
-        # literals and heap handles share one ABI.
+        # literals and heap handles share one ABI. Guard `index < 0` explicitly
+        # to return "" even when linked against the Rust runtime, whose
+        # rt_string_char_at counts negative indices from the end.
         if method == "char_at" and args.len() == 1 and resolution_is_unresolved:
             val ca_recv_raw = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
             val ca_recv = self.ensure_tagged_str(ca_recv_raw)
             val ca_idx_raw = self.lower_text_index_operand(args[0].value)
-            var b_ca = self.builder
-            val ca_handle = b_ca.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
-            val ca_idx = b_ca.emit_cast(mir_operand_copy(ca_idx_raw), MirType.i64())
+            var b_ca_prep = self.builder
+            val ca_handle = b_ca_prep.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
+            val ca_idx = b_ca_prep.emit_cast(mir_operand_copy(ca_idx_raw), MirType.i64())
+            val ca_zero = b_ca_prep.new_temp(MirType.i64())
+            b_ca_prep.emit_const(ca_zero, MirConstValue.Int(0), MirType.i64())
+            val ca_is_neg = b_ca_prep.emit_binop(MirBinOp.Lt, mir_operand_copy(ca_idx), mir_operand_copy(ca_zero), MirType.bool())
+            val ca_neg_block = b_ca_prep.new_block(Some("char_at_neg"))
+            val ca_pos_block = b_ca_prep.new_block(Some("char_at_pos"))
+            val ca_merge_block = b_ca_prep.new_block(Some("char_at_merge"))
+            val ca_result = b_ca_prep.new_temp(MirType.i64())
+            b_ca_prep.terminate_if(mir_operand_copy(ca_is_neg), ca_neg_block, ca_pos_block)
+            self.builder = b_ca_prep
+
+            var b_ca_neg = self.builder
+            b_ca_neg.switch_to_block(ca_neg_block)
+            val ca_empty_raw = b_ca_neg.new_temp(self.bootstrap_text_type())
+            b_ca_neg.emit_const(ca_empty_raw, MirConstValue.Str(""), self.bootstrap_text_type())
+            self.builder = b_ca_neg
+            val ca_empty_tagged = self.ensure_tagged_str(ca_empty_raw)
+            b_ca_neg = self.builder
+            val ca_empty_word = b_ca_neg.emit_bitcast(mir_operand_copy(ca_empty_tagged), MirType.i64())
+            b_ca_neg.emit_copy(ca_result, ca_empty_word)
+            b_ca_neg.terminate_goto(ca_merge_block)
+            self.builder = b_ca_neg
+
+            var b_ca_pos = self.builder
+            b_ca_pos.switch_to_block(ca_pos_block)
             val ca_rt_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_string_char_at"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -2138,13 +2164,21 @@ impl MirLowering:
                     is_variadic: false
                 )))
             ), call_origin: MirCallOrigin.Runtime)
-            val ca_res = b_ca.emit_call(ca_rt_op, [mir_operand_copy(ca_handle), mir_operand_copy(ca_idx)], MirType.i64())
-            self.builder = b_ca
+            val ca_res = b_ca_pos.emit_call(ca_rt_op, [mir_operand_copy(ca_handle), mir_operand_copy(ca_idx)], MirType.i64())
             if val ca_local = ca_res:
-                self.mark_tagged_text_local(ca_local.id)
-                self.remember_local_hir_type(ca_local.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
-                return ca_local
-            return ca_recv
+                b_ca_pos.emit_copy(ca_result, ca_local)
+            else:
+                val ca_fb = b_ca_pos.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
+                b_ca_pos.emit_copy(ca_result, ca_fb)
+            b_ca_pos.terminate_goto(ca_merge_block)
+            self.builder = b_ca_pos
+
+            var b_ca_merge = self.builder
+            b_ca_merge.switch_to_block(ca_merge_block)
+            self.builder = b_ca_merge
+            self.mark_tagged_text_local(ca_result.id)
+            self.remember_local_hir_type(ca_result.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
+            return ca_result
         None
 
     me try_lower_text_search_and_transform_v1(receiver: HirExpr, method: text, args: [HirCallArg],
