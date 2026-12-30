@@ -1,0 +1,212 @@
+# Purpose and audience: executable specification evidence for Wave 4 CSS custom-property performance, @layer/@media/theme cascade, and DaisyUI rule-index hardening.
+# @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_css_rules.spl 65%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_rule_index.spl 65%
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    simple_web_layout_debug_style_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    simple_web_media_query_matches, simple_web_debug_filter_rules_for_html
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{
+    build_rule_buckets
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{
+    _unescape_css_class_for_html_probe
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_presentable_engine2d
+}
+
+describe "Wave 4 CSS custom-property budget, @layer/@media/theme scoping, and DaisyUI rule bucketing":
+
+    it "resolves >1,600 var() substitutions with @property initial-value, LightningCSS empty space-toggles, and negative memoization":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Build a stylesheet exceeding the legacy 1,024 var() budget with @property and space-toggle vars")
+        var filler_rules: [text] = []
+        var i = 0
+        while i < 1600:
+            filler_rules.push(".u-{i} \{ color: var(--brand-fg); \}")
+            i = i + 1
+        val css = (
+            "@property --tw-alpha \{ syntax: \"*\"; inherits: false; initial-value: 1; \}\n" +
+            ":root, :host \{\n" +
+            "  --lightningcss-light: ;\n" +
+            "  --lightningcss-dark: initial;\n" +
+            "  --brand-fg: #e2e8f0;\n" +
+            "  --surface: var(--lightningcss-light, #ffffff) var(--lightningcss-dark, #16171d);\n" +
+            "\}\n" +
+            filler_rules.join("\n") + "\n" +
+            "body \{ margin: 0; background-color: #ffffff; \}\n" +
+            ".hero \{ width: 80px; height: 80px; background-color: var(--surface); opacity: var(--tw-alpha); \}\n"
+        )
+        val html = "<!DOCTYPE html><html><head><style>" + css + "</style></head><body><div id=\"hero\" class=\"hero\">Hero</div></body></html>"
+        val frame = simple_web_layout_render_html_presentable_engine2d(html, 100, 100, "software")
+        expect(frame.pixels[50 * 100 + 50]).to_equal(0xFF16171Du32)
+
+    it "orders root, body, and matched [attr=val] custom properties accurately without inactive theme pollution":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Verify compound [data-brand][data-theme] beats :where(:root), matched body beats later section.dark, and active [data-accent] wins")
+        val html1 = (
+            "<!DOCTYPE html><html lang=\"en\" data-brand=\"hues\" data-theme=\"light\"><head><style>" +
+            "[data-brand=hues][data-theme=light] \{ --canvas: #f7f6f4; \}\n" +
+            ":where(:root), [data-theme=dark] \{ --canvas: #0e1e25; \}\n" +
+            "body \{ margin: 0; background-color: var(--canvas); \}" +
+            "</style></head><body><div style=\"width:40px;height:40px\">A</div></body></html>"
+        )
+        val frame1 = simple_web_layout_render_html_presentable_engine2d(html1, 120, 80, "software")
+        expect(frame1.pixels[0]).to_equal(0xFFF7F6F4u32)
+
+        val html2 = (
+            "<!DOCTYPE html><html><head><style>" +
+            "body, body.light, section.light \{ --sys-bg: #f4f4f4; \}\n" +
+            "body.dark, section.dark \{ --sys-bg: #030303; \}\n" +
+            "[data-accent=amber] \{ --chip: #f59e0b; \}\n" +
+            "[data-accent=indigo] \{ --chip: #4f46e5; \}\n" +
+            "body \{ margin: 0; background-color: var(--sys-bg); \}\n" +
+            ".chip \{ width: 40px; height: 40px; background-color: var(--chip); \}" +
+            "</style></head><body id=\"b2\" class=\"auto\">" +
+            "<div data-accent=\"indigo\"><div id=\"chip2\" class=\"chip\"></div></div>" +
+            "<section class=\"dark\" style=\"margin-top:200px\">Dark Footer</section>" +
+            "</body></html>"
+        )
+        val frame2 = simple_web_layout_render_html_presentable_engine2d(html2, 120, 80, "software")
+        expect(frame2.pixels[10 * 120 + 80]).to_equal(0xFFF4F4F4u32)
+        expect(frame2.pixels[10 * 120 + 10]).to_equal(0xFF4F46E5u32)
+
+    it "strips @charset/@layer statement preambles and enforces CSS Cascade Level 5 @layer and sub-layer post-order":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Verify declared @layer order, nested sub-layer post-order (parent utilities > utilities.daisyui.l1 > l2), and unlayered override")
+        val html = (
+            "<!DOCTYPE html><html><head><style>" +
+            "@charset \"UTF-8\";\n" +
+            "@layer reset, base, utilities;\n" +
+            "@layer utilities \{\n" +
+            "  @layer daisyui.l1.l2 \{ .card \{ display: flex; background-color: #f59e0b; \} \}\n" +
+            "  @layer daisyui.l1 \{ .card \{ background-color: #3b82f6; \} \}\n" +
+            "  .card \{ background-color: #10b981; color: #ef4444; \}\n" +
+            "  .hidden \{ display: none; \}\n" +
+            "\}\n" +
+            "@layer base \{ div.card \{ background-color: #dc2626; color: #dc2626; \} \}\n" +
+            ".card \{ color: #1e293b; \}\n" +
+            "</style></head><body>" +
+            "<div id=\"visible-card\" class=\"card\">Layered</div>" +
+            "<div id=\"hidden-card\" class=\"card hidden\">Hidden</div>" +
+            "</body></html>"
+        )
+        expect(simple_web_layout_debug_style_by_id(html, "visible-card", "background_color")).to_equal((0xFF10B981u32).to_string())
+        expect(simple_web_layout_debug_style_by_id(html, "visible-card", "color")).to_equal((0xFF1E293Bu32).to_string())
+        expect(simple_web_layout_debug_style_by_id(html, "hidden-card", "display")).to_equal("none")
+
+    it "evaluates Media Queries Level 4 range syntax with rem/em units and admits >16 comma-separated selector groups":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Verify @media range comparisons at 640x400 and 26-selector body reset")
+        expect(simple_web_media_query_matches("(width >= 40rem)", 640, 400)).to_equal(true)
+        expect(simple_web_media_query_matches("(width < 40rem)", 640, 400)).to_equal(false)
+        expect(simple_web_media_query_matches("(30rem <= width <= 50rem)", 640, 400)).to_equal(true)
+        expect(simple_web_media_query_matches("(50rem <= width <= 80rem)", 640, 400)).to_equal(false)
+        expect(simple_web_media_query_matches("(height >= 20em)", 640, 400)).to_equal(true)
+
+        val reset_26 = (
+            "a,abbr,acronym,address,applet,article,aside,audio,b,big,blockquote," +
+            "canvas,caption,center,cite,code,dd,del,details,dfn,div,dl,dt,em,html,body" +
+            " \{ margin: 0; padding: 0; \}"
+        )
+        val html = (
+            "<!DOCTYPE html><html><head><style>" + reset_26 +
+            "@media (width >= 40rem) \{ body \{ background-color: #163341; \} \}" +
+            "</style></head><body><div>Full bleed</div></body></html>"
+        )
+        val frame = simple_web_layout_render_html_presentable_engine2d(html, 640, 80, "software")
+        expect(frame.pixels[0]).to_equal(0xFF163341u32)
+
+    it "flattens standalone :is()/:where() branches, prunes absent attributes/:has(:checked)/[dir=rtl]/[disabled], and avoids fallback_rules":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Build a DaisyUI-shaped rule set and verify zero fallback_rules, zero absent [hidden] attr buckets, and exact complex :where() matching")
+        val html = (
+            "<!DOCTYPE html><html lang=\"en\" dir=\"ltr\"><head><style>" +
+            "::backdrop \{ box-sizing: border-box; \}\n" +
+            "::file-selector-button \{ border: 0; \}\n" +
+            "::-webkit-search-decoration \{ display: none; \}\n" +
+            ":host \{ line-height: 1.5; \}\n" +
+            ":where(:root) \{ color-scheme: light; \}\n" +
+            "[hidden] \{ display: none !important; \}\n" +
+            "[aria-checked=true] \{ opacity: 0.5; \}\n" +
+            ":is(:root:has(input.theme-controller[value=dark]:checked), [data-theme=dark]) \{ background-color: #1d232a; \}\n" +
+            ":where(:root:has(.drawer-toggle:checked)) \{ overflow: hidden; \}\n" +
+            "[dir=rtl] .summary-item \{ background-color: #ef4444; \}\n" +
+            "input[disabled] \{ opacity: 0.2; \}\n" +
+            ".menu :where(li > details > summary) \{ background-color: #2563eb; \}\n" +
+            "</style></head><body>" +
+            "<div id=\"swatch\" data-theme=\"dark\" class=\"swatch\">Swatch</div>" +
+            "<ul class=\"menu\"><li><details open><summary id=\"sum1\" class=\"summary-item\">Open</summary></details></li></ul>" +
+            "<input type=\"checkbox\" class=\"toggle\" checked=\"checked\"/>" +
+            "</body></html>"
+        )
+        val rules = simple_web_debug_filter_rules_for_html(html, 640, 400)
+        val buckets = build_rule_buckets(rules, false)
+        expect(buckets.fallback_rules.len()).to_equal(0)
+        expect(buckets.attr_key_dict.has("hidden")).to_equal(false)
+        expect(buckets.attr_key_dict.has("aria-checked")).to_equal(false)
+        expect(simple_web_layout_debug_style_by_id(html, "swatch", "background_color")).to_equal((0xFF1D232Au32).to_string())
+        expect(simple_web_layout_debug_style_by_id(html, "sum1", "background_color")).to_equal((0xFF2563EBu32).to_string())
+
+    it "applies non-root [data-theme] subtree custom-property overrides and UA dark canvas fallback":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Verify sibling [data-theme] containers resolve distinct custom properties and <html data-theme=dark> gets #121212 fallback")
+        val scoped_html = (
+            "<!DOCTYPE html><html><head><style>" +
+            ":root \{ --panel-bg: #ffffff; \}\n" +
+            "[data-theme=dark-alt] \{ --panel-bg: #163341; \}\n" +
+            "[data-theme=dark] \{ --panel-bg: #091a23; \}\n" +
+            ".panel \{ background-color: var(--panel-bg); width: 60px; height: 40px; \}" +
+            "</style></head><body>" +
+            "<div data-theme=\"dark-alt\"><div id=\"p1\" class=\"panel\">P1</div></div>" +
+            "<section data-theme=\"dark\"><div id=\"p2\" class=\"panel\">P2</div></section>" +
+            "</body></html>"
+        )
+        expect(simple_web_layout_debug_style_by_id(scoped_html, "p1", "background_color")).to_equal((0xFF163341u32).to_string())
+        expect(simple_web_layout_debug_style_by_id(scoped_html, "p2", "background_color")).to_equal((0xFF091A23u32).to_string())
+
+        val dark_canvas_html = "<!DOCTYPE html><html lang=\"en\" data-theme=\"dark\"><head><style>.title \{ font-size: 20px; \}</style></head><body><h1 class=\"title\">Linear</h1></body></html>"
+        val dark_frame = simple_web_layout_render_html_presentable_engine2d(dark_canvas_html, 120, 80, "software")
+        expect(dark_frame.pixels[0]).to_equal(0xFF121212u32)
+
+    it "buckets multi-class rules by rarest class, unescapes safe Tailwind probes, and prunes tree-disjoint combinators without false negatives":
+        # @req REQ-BROWSER-WAVE4-CSS-PERF-THEME
+        step("Verify _unescape_css_class_for_html_probe, rarest-class RuleBuckets distribution, and backtracking ancestor filter")
+        expect(_unescape_css_class_for_html_probe(".lg\\:grid-cols-4")).to_equal("lg:grid-cols-4")
+        expect(_unescape_css_class_for_html_probe(".w-1\\/2")).to_equal("w-1/2")
+        expect(_unescape_css_class_for_html_probe(".\\32 xl\\:flex")).to_equal("")
+        expect(_unescape_css_class_for_html_probe(".\\[\\&\\:first-line\\]\\:font-black")).to_equal("")
+
+        val html = (
+            "<!DOCTYPE html><html><head><style>" +
+            ".btn \{ background-color: #334155; \}\n" +
+            ".btn.btn-primary \{ background-color: #2563eb; \}\n" +
+            ".btn.btn-secondary \{ background-color: #7c3aed; \}\n" +
+            ".btn.btn-accent \{ background-color: #0d9488; \}\n" +
+            ".card-side figure \{ background-color: #dc2626; \}\n" +
+            "section > .box .target \{ background-color: #16a34a; \}\n" +
+            ".orphan-host::before \{ content: \"X\"; color: #ef4444; \}\n" +
+            ".card-side .fig::before \{ content: \"Y\"; color: #ef4444; \}\n" +
+            "</style></head><body>" +
+            "<button id=\"b-plain\" class=\"btn\">Plain</button>" +
+            "<button id=\"b-prim\" class=\"btn btn-primary\">Primary</button>" +
+            "<div class=\"btn-secondary btn-accent\"></div>" +
+            "<div class=\"card-side\"><span>Side</span></div>" +
+            "<div><figure id=\"fig1\" class=\"fig\">Fig</figure></div>" +
+            "<section><div class=\"box\"><div><div class=\"box\"><span id=\"nested-t\" class=\"target\">T</span></div></div></div></section>" +
+            "</body></html>"
+        )
+        val rules = simple_web_debug_filter_rules_for_html(html, 640, 400)
+        val buckets = build_rule_buckets(rules, false)
+        val btn_bucket_idx = buckets.class_key_dict["btn"]
+        expect(buckets.class_rules[btn_bucket_idx].len()).to_equal(1)
+        expect(simple_web_layout_debug_style_by_id(html, "b-plain", "background_color")).to_equal((0xFF334155u32).to_string())
+        expect(simple_web_layout_debug_style_by_id(html, "b-prim", "background_color")).to_equal((0xFF2563EBu32).to_string())
+        expect(simple_web_layout_debug_style_by_id(html, "fig1", "background_color")).to_equal("0")
+        expect(simple_web_layout_debug_style_by_id(html, "nested-t", "background_color")).to_equal((0xFF16A34Au32).to_string())

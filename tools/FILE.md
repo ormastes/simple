@@ -7,6 +7,7 @@ compiler or stdlib). Enforced by `scripts/check-workspace-root-guard.shs`.
 
 | Entry | Description |
 |---|---|
+| `browser_verify` | Four-pillar browser verification CLI tools (`simple_js_shell.spl`, `golden60_compare.spl`, `smoke_crawler.spl`) |
 | `chrome-live-bitmap` | Chrome-based live bitmap capture harness |
 | `claude-plugin` | Claude Code plugins (codex-research, dev, gemini-ui-design, sstack, verify-agent, marketplace + cmm-lsp/obsidian-search manifests) |
 | `docker` | Dockerfiles for cross-language perf and test-isolation containers |

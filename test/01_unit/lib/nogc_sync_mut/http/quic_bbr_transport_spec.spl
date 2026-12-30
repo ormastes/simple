@@ -1,0 +1,371 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.http.h3.quic_bbr.{
+    BbrMode, BbrController,
+    BBR_STARTUP_PACING_GAIN, BBR_DRAIN_PACING_GAIN,
+    BBR_PROBE_BW_UP_GAIN, BBR_PROBE_BW_DOWN_GAIN, BBR_UNIT_GAIN,
+    BBR_DEFAULT_MSS_BYTES, BBR_MIN_RTT_WINDOW_US, BBR_PROBE_RTT_DURATION_US,
+    bbr_probe_bw_gain_for_phase
+}
+use std.nogc_sync_mut.http.h3.quic_transport.{
+    QUIC_VERSION_1, QUIC_PKT_INITIAL, QUIC_PKT_HANDSHAKE, QUIC_PKT_SHORT_1RTT,
+    QuicAckRange, QuicAckFrame, QuicResetStreamFrame, QuicStopSendingFrame,
+    QuicStreamFrame, QuicMaxStreamDataFrame, QuicConnectionCloseFrame,
+    QuicFrame, QuicConnection, QuicLoopbackPair,
+    quic_encode_frame, quic_decode_frame, quic_decode_frames,
+    quic_encode_long_packet, quic_encode_short_packet, quic_decode_packet
+}
+use std.nogc_sync_mut.http.h3.qpack_encoder.{QpackHeader}
+
+fn _make_pattern_bytes(count: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        val v = (seed + (i * 17)) & 0xff
+        out.push(v.to_u8())
+        i = i + 1
+    out
+
+fn _mode_name(m: BbrMode) -> text:
+    match m:
+        case Startup: "Startup"
+        case Drain: "Drain"
+        case ProbeBW: "ProbeBW"
+        case ProbeRTT: "ProbeRTT"
+
+describe "QUIC BBRv2 congestion control and pacing engine":
+    it "converges from Startup (2.89x) through Drain (1/2.89) into ProbeBW 8-phase cycle":
+        var bbr = BbrController.new()
+        expect(_mode_name(bbr.mode)).to_equal("Startup")
+        expect(bbr.pacing_gain).to_equal(BBR_STARTUP_PACING_GAIN)
+        expect(bbr.cwnd_bytes).to_equal(12000)
+
+        var now_us: i64 = 0
+        val rtt_us: i64 = 20000
+        var next_pn: i64 = 0
+
+        # Rounds 1..3: bandwidth doubles each round (10 -> 20 -> 40 packets per 20ms RTT)
+        val round_packets: [i64] = [10, 20, 40]
+        var r: i64 = 0
+        while r < round_packets.len():
+            val pkt_count = round_packets[r]
+            val low_pn = next_pn
+            var p: i64 = 0
+            while p < pkt_count:
+                bbr.on_packet_sent(next_pn, BBR_DEFAULT_MSS_BYTES, now_us)
+                next_pn = next_pn + 1
+                p = p + 1
+            now_us = now_us + rtt_us
+            bbr.on_ack_range(low_pn, next_pn - 1, rtt_us, now_us)
+            r = r + 1
+
+        # 40 * 1200 bytes in 20ms = 19,200,000 bps (19.2 Mbps)
+        expect(bbr.btl_bw_bps).to_equal(19200000)
+        expect(bbr.min_rtt_us).to_equal(20000)
+        expect(_mode_name(bbr.mode)).to_equal("Startup")
+        expect(bbr.filled_pipe).to_equal(false)
+
+        # Rounds 4..6: bottleneck saturates at 40 packets / RTT (0% growth < 25% threshold)
+        # Keep an extra burst in flight on round 6 so Drain holds until queue drains <= BDP
+        var plateau_r: i64 = 0
+        while plateau_r < 2:
+            val low_pn = next_pn
+            var p: i64 = 0
+            while p < 40:
+                bbr.on_packet_sent(next_pn, BBR_DEFAULT_MSS_BYTES, now_us)
+                next_pn = next_pn + 1
+                p = p + 1
+            now_us = now_us + rtt_us
+            bbr.on_ack_range(low_pn, next_pn - 1, rtt_us, now_us)
+            plateau_r = plateau_r + 1
+
+        # Third plateau round with excess startup queue (60 packets in flight > 40-packet BDP)
+        val plateau3_low = next_pn
+        var p3: i64 = 0
+        while p3 < 60:
+            bbr.on_packet_sent(next_pn, BBR_DEFAULT_MSS_BYTES, now_us)
+            next_pn = next_pn + 1
+            p3 = p3 + 1
+        now_us = now_us + rtt_us
+        # ACK first 10 packets: pipe is marked full (3 plateau rounds), 50 packets (60,000 B) remain > BDP (48,000 B)
+        bbr.on_ack_range(plateau3_low, plateau3_low + 9, rtt_us, now_us)
+        expect(bbr.filled_pipe).to_equal(true)
+        expect(_mode_name(bbr.mode)).to_equal("Drain")
+        expect(bbr.pacing_gain).to_equal(BBR_DRAIN_PACING_GAIN)
+
+        # Drain remaining 50 packets -> in_flight drops to 0 <= BDP -> enters ProbeBW phase 0 (1.25x)
+        now_us = now_us + 5000
+        bbr.on_ack_range(plateau3_low + 10, next_pn - 1, rtt_us, now_us)
+        expect(_mode_name(bbr.mode)).to_equal("ProbeBW")
+        expect(bbr.cycle_index).to_equal(0)
+        expect(bbr.pacing_gain).to_equal(BBR_PROBE_BW_UP_GAIN)
+
+        # Verify all 8 phases of ProbeBW cycle [1.25, 0.75, 1, 1, 1, 1, 1, 1]
+        val expected_gains: [i64] = [
+            BBR_PROBE_BW_UP_GAIN,
+            BBR_PROBE_BW_DOWN_GAIN,
+            BBR_UNIT_GAIN,
+            BBR_UNIT_GAIN,
+            BBR_UNIT_GAIN,
+            BBR_UNIT_GAIN,
+            BBR_UNIT_GAIN,
+            BBR_UNIT_GAIN
+        ]
+        var ph: i64 = 0
+        while ph < 8:
+            expect(bbr_probe_bw_gain_for_phase(ph)).to_equal(expected_gains[ph])
+            ph = ph + 1
+
+        # Advance one RTT to step ProbeBW from phase 0 (1.25x) to phase 1 (0.75x) or phase 2 when flight <= BDP
+        bbr.on_packet_sent(next_pn, 60000, now_us)
+        now_us = now_us + rtt_us
+        bbr.on_ack(next_pn, 1200, rtt_us, now_us)
+        expect(bbr.cycle_index).to_equal(1)
+        expect(bbr.pacing_gain).to_equal(BBR_PROBE_BW_DOWN_GAIN)
+
+    it "enters ProbeRTT after 10s min_rtt expiry, holds cwnd at 4 MSS for 200ms, and enforces pacer + loss guard":
+        var bbr = BbrController.new()
+        # Seed initial RTT of 30ms at t=100,000 us
+        bbr.on_packet_sent(0, 12000, 80000)
+        bbr.on_ack(0, 12000, 30000, 110000)
+        expect(bbr.min_rtt_us).to_equal(30000)
+
+        # Check packet pacing schedule prevents immediate back-to-back burst before next_send_time_us
+        bbr.on_packet_sent(1, 1200, 200000)
+        expect(bbr.next_send_time_us).to_be_greater_than(200000)
+        expect(bbr.can_send(200000, 1200)).to_equal(false)
+        expect(bbr.pacing_delay_us(200000)).to_be_greater_than(0)
+        bbr.on_ack(1, 1200, 30000, 230000)
+
+        # Jump past 10s min_rtt window -> enters ProbeRTT and drops cwnd to 4 * MSS (4800 bytes)
+        val expire_t = 230000 + BBR_MIN_RTT_WINDOW_US + 1000
+        bbr.on_packet_sent(2, 1200, expire_t - 18000)
+        bbr.on_ack(2, 1200, 18000, expire_t)
+        expect(_mode_name(bbr.mode)).to_equal("ProbeRTT")
+        expect(bbr.cwnd_bytes).to_equal(4800)
+        expect(bbr.min_rtt_us).to_equal(18000)
+
+        # Hold for < 200ms: remains in ProbeRTT
+        bbr.on_packet_sent(3, 1200, expire_t + 50000)
+        bbr.on_ack(3, 1200, 18000, expire_t + 100000)
+        expect(_mode_name(bbr.mode)).to_equal("ProbeRTT")
+
+        # After 200ms ProbeRTT hold completes: exits ProbeRTT and restores cwnd > 4800
+        val done_t = expire_t + BBR_PROBE_RTT_DURATION_US + 10000
+        bbr.on_packet_sent(4, 1200, done_t - 18000)
+        bbr.on_ack(4, 1200, 18000, done_t)
+        expect(_mode_name(bbr.mode)).to_equal("Startup")
+        expect(bbr.cwnd_bytes).to_be_greater_than(4800)
+
+        # Trigger > 2% packet loss rate -> BBRv2 loss guard engages inflight_hi ceiling
+        val cwnd_before_loss = bbr.cwnd_bytes
+        bbr.on_packet_sent(10, 12000, done_t + 1000)
+        bbr.on_packet_sent(11, 2400, done_t + 2000)
+        bbr.on_ack(10, 12000, 18000, done_t + 20000)
+        bbr.on_loss(11, 2400, done_t + 21000)
+        expect(bbr.inflight_hi_bytes).to_be_greater_than(0)
+        expect(bbr.cwnd_bytes).to_be_less_than(cwnd_before_loss)
+        expect(bbr.cwnd_bytes >= bbr.min_cwnd_bytes()).to_equal(true)
+
+describe "QUIC v1 packet, RFC 9000 frame codec, out-of-order reassembly, and HTTP/3 loopback mux":
+    it "encodes and decodes Long/Short QUIC v1 packet headers and all RFC 9000 transport frames":
+        val dcid: [u8] = [(0x11).to_u8(), (0x22).to_u8(), (0x33).to_u8(), (0x44).to_u8()]
+        val scid: [u8] = [(0xaa).to_u8(), (0xbb).to_u8(), (0xcc).to_u8(), (0xdd).to_u8()]
+        val tok: [u8] = [(0x09).to_u8(), (0x0a).to_u8()]
+
+        var frames_wire: [u8] = []
+        val f_list: [QuicFrame] = [
+            QuicFrame.Padding(count: 3),
+            QuicFrame.Ping,
+            QuicFrame.Ack(QuicAckFrame(
+                largest_acked: 42,
+                ack_delay: 125,
+                first_ack_range: 5,
+                extra_ranges: [QuicAckRange(gap: 2, ack_range_len: 4)]
+            )),
+            QuicFrame.ResetStream(QuicResetStreamFrame(
+                stream_id: 4,
+                app_error_code: 0x010c,
+                final_size: 8192
+            )),
+            QuicFrame.StopSending(QuicStopSendingFrame(
+                stream_id: 8,
+                app_error_code: 0x010c
+            )),
+            QuicFrame.MaxData(max_data: 1048576),
+            QuicFrame.MaxStreamData(QuicMaxStreamDataFrame(
+                stream_id: 4,
+                max_stream_data: 524288
+            )),
+            QuicFrame.Stream(QuicStreamFrame(
+                stream_id: 0,
+                offset: 128,
+                has_offset: true,
+                has_length: true,
+                fin: true,
+                data: _make_pattern_bytes(16, 7)
+            )),
+            QuicFrame.ConnectionClose(QuicConnectionCloseFrame(
+                is_app_error: true,
+                error_code: 0x0100,
+                frame_type: 0,
+                reason: "h3_no_error"
+            ))
+        ]
+
+        var i: i64 = 0
+        while i < f_list.len():
+            val enc = quic_encode_frame(f_list[i])
+            var j: i64 = 0
+            while j < enc.len():
+                frames_wire.push(enc[j])
+                j = j + 1
+            i = i + 1
+
+        val long_pkt = quic_encode_long_packet(
+            QUIC_PKT_INITIAL,
+            QUIC_VERSION_1,
+            dcid,
+            scid,
+            tok,
+            77,
+            frames_wire
+        ).unwrap()
+        val dec_long = quic_decode_packet(long_pkt, 4).unwrap()
+        expect(dec_long.header.is_long).to_equal(true)
+        expect(dec_long.header.packet_kind).to_equal(QUIC_PKT_INITIAL)
+        expect(dec_long.header.version).to_equal(QUIC_VERSION_1)
+        expect(dec_long.header.packet_number).to_equal(77)
+        expect(dec_long.header.token.len()).to_equal(2)
+
+        val parsed_frames = quic_decode_frames(dec_long.payload).unwrap()
+        expect(parsed_frames.len()).to_equal(9)
+
+        val short_pkt = quic_encode_short_packet(dcid, 1024, quic_encode_frame(QuicFrame.Ping)).unwrap()
+        val dec_short = quic_decode_packet(short_pkt, 4).unwrap()
+        expect(dec_short.header.is_long).to_equal(false)
+        expect(dec_short.header.packet_kind).to_equal(QUIC_PKT_SHORT_1RTT)
+        expect(dec_short.header.packet_number).to_equal(1024)
+
+        # Reject cleared fixed bit (0x00 in bit 6)
+        var bad_pkt = short_pkt
+        bad_pkt[0] = (0x03).to_u8()
+        expect(quic_decode_packet(bad_pkt, 4).is_err()).to_equal(true)
+
+    it "reassembles out-of-order and overlapping STREAM frames within flow-control and buffer caps":
+        val cid_a: [u8] = [(0x01).to_u8(), (0x02).to_u8(), (0x03).to_u8(), (0x04).to_u8()]
+        val cid_b: [u8] = [(0x05).to_u8(), (0x06).to_u8(), (0x07).to_u8(), (0x08).to_u8()]
+        var receiver = QuicConnection.create(false, cid_b, cid_a, 1024, 512, 320)
+
+        val full_msg = _make_pattern_bytes(300, 11)
+        var tail_200_300: [u8] = []
+        var mid_100_200: [u8] = []
+        var dup_50_150: [u8] = []
+        var head_0_100: [u8] = []
+        var k: i64 = 0
+        while k < 100:
+            head_0_100.push(full_msg[k])
+            mid_100_200.push(full_msg[100 + k])
+            tail_200_300.push(full_msg[200 + k])
+            dup_50_150.push(full_msg[50 + k])
+            k = k + 1
+
+        # Deliver tail [200..300) with FIN first -> buffered out-of-order, 0 contiguous readable bytes
+        val pkt1 = quic_encode_short_packet(cid_b, 1, quic_encode_frame(QuicFrame.Stream(QuicStreamFrame(
+            stream_id: 0, offset: 200, has_offset: true, has_length: true, fin: true, data: tail_200_300
+        )))).unwrap()
+        expect(receiver.receive_datagram(pkt1, 1000, 10000).is_ok()).to_equal(true)
+        expect(receiver.stream_readable_bytes(0)).to_equal(0)
+        expect(receiver.stream_buffered_bytes(0)).to_equal(100)
+
+        # Deliver middle [100..200) and overlapping [50..150) -> still waiting for [0..50)
+        val pkt2 = quic_encode_short_packet(cid_b, 2, quic_encode_frame(QuicFrame.Stream(QuicStreamFrame(
+            stream_id: 0, offset: 100, has_offset: true, has_length: true, fin: false, data: mid_100_200
+        )))).unwrap()
+        val pkt3 = quic_encode_short_packet(cid_b, 3, quic_encode_frame(QuicFrame.Stream(QuicStreamFrame(
+            stream_id: 0, offset: 50, has_offset: true, has_length: true, fin: false, data: dup_50_150
+        )))).unwrap()
+        expect(receiver.receive_datagram(pkt2, 2000, 10000).is_ok()).to_equal(true)
+        expect(receiver.receive_datagram(pkt3, 3000, 10000).is_ok()).to_equal(true)
+        expect(receiver.stream_readable_bytes(0)).to_equal(0)
+
+        # Deliver head [0..100) -> coalesces entire 300-byte stream contiguously without duplicate corruption!
+        val pkt4 = quic_encode_short_packet(cid_b, 4, quic_encode_frame(QuicFrame.Stream(QuicStreamFrame(
+            stream_id: 0, offset: 0, has_offset: false, has_length: true, fin: false, data: head_0_100
+        )))).unwrap()
+        expect(receiver.receive_datagram(pkt4, 4000, 10000).is_ok()).to_equal(true)
+        expect(receiver.stream_readable_bytes(0)).to_equal(300)
+
+        val assembled = receiver.read_stream(0, 500).unwrap()
+        expect(assembled.len()).to_equal(300)
+        expect(assembled[0]).to_equal(full_msg[0])
+        expect(assembled[149]).to_equal(full_msg[149])
+        expect(assembled[299]).to_equal(full_msg[299])
+
+        # Verify flow-control violation (> stream_max_data = 512) is rejected on stream 4
+        val over_fc_pkt = quic_encode_short_packet(cid_b, 5, quic_encode_frame(QuicFrame.Stream(QuicStreamFrame(
+            stream_id: 4, offset: 500, has_offset: true, has_length: true, fin: false, data: _make_pattern_bytes(32, 1)
+        )))).unwrap()
+        expect(receiver.receive_datagram(over_fc_pkt, 5000, 10000).is_err()).to_equal(true)
+
+    it "multiplexes concurrent HTTP/3 HEADERS + DATA video/audio streams over QuicLoopbackPair with BBR pacing":
+        var pair = QuicLoopbackPair.create(5000, 1048576, 524288, 524288)
+        val video_sid = pair.client.open_bidi_stream()
+        val audio_sid = pair.client.open_bidi_stream()
+        expect(video_sid).to_equal(0)
+        expect(audio_sid).to_equal(4)
+
+        val video_req_headers: [QpackHeader] = [
+            QpackHeader(name: ":method", value: "GET"),
+            QpackHeader(name: ":scheme", value: "https"),
+            QpackHeader(name: ":authority", value: "rr1---sn-yt.googlevideo.com"),
+            QpackHeader(name: ":path", value: "/videoplayback?itag=248"),
+            QpackHeader(name: "range", value: "bytes=0-4095")
+        ]
+        val audio_req_headers: [QpackHeader] = [
+            QpackHeader(name: ":method", value: "GET"),
+            QpackHeader(name: ":scheme", value: "https"),
+            QpackHeader(name: ":authority", value: "rr1---sn-yt.googlevideo.com"),
+            QpackHeader(name: ":path", value: "/videoplayback?itag=251"),
+            QpackHeader(name: "range", value: "bytes=0-1023")
+        ]
+
+        expect(pair.client.send_h3_headers_and_data(video_sid, video_req_headers, [], true).is_ok()).to_equal(true)
+        expect(pair.client.send_h3_headers_and_data(audio_sid, audio_req_headers, [], true).is_ok()).to_equal(true)
+
+        val _ = pair.pump(0, 5000, 6).unwrap()
+
+        val srv_video_req = pair.server.read_h3_message(video_sid).unwrap()
+        val srv_audio_req = pair.server.read_h3_message(audio_sid).unwrap()
+        expect(srv_video_req.fin_complete).to_equal(true)
+        expect(srv_audio_req.fin_complete).to_equal(true)
+        expect(srv_video_req.headers.len()).to_equal(5)
+        expect(srv_audio_req.headers.len()).to_equal(5)
+
+        # Server responds concurrently with multi-packet 4096-byte video segment + 1024-byte audio segment
+        val video_payload = _make_pattern_bytes(4096, 33)
+        val audio_payload = _make_pattern_bytes(1024, 99)
+        val resp_headers_v: [QpackHeader] = [
+            QpackHeader(name: ":status", value: "200"),
+            QpackHeader(name: "content-type", value: "application/octet-stream")
+        ]
+        val resp_headers_a: [QpackHeader] = [
+            QpackHeader(name: ":status", value: "200"),
+            QpackHeader(name: "content-type", value: "application/octet-stream")
+        ]
+        expect(pair.server.send_h3_headers_and_data(video_sid, resp_headers_v, video_payload, true).is_ok()).to_equal(true)
+        expect(pair.server.send_h3_headers_and_data(audio_sid, resp_headers_a, audio_payload, true).is_ok()).to_equal(true)
+
+        # Pump paced UDP datagrams across the loopback pipe until all packets & ACKs settle
+        val _ = pair.pump(30000, 5000, 20).unwrap()
+
+        val cli_video_resp = pair.client.read_h3_message(video_sid).unwrap()
+        val cli_audio_resp = pair.client.read_h3_message(audio_sid).unwrap()
+        expect(cli_video_resp.fin_complete).to_equal(true)
+        expect(cli_audio_resp.fin_complete).to_equal(true)
+        expect(cli_video_resp.body.len()).to_equal(4096)
+        expect(cli_audio_resp.body.len()).to_equal(1024)
+        expect(cli_video_resp.body[0]).to_equal(video_payload[0])
+        expect(cli_video_resp.body[4095]).to_equal(video_payload[4095])
+        expect(cli_audio_resp.body[1023]).to_equal(audio_payload[1023])
+        expect(pair.server.bbr.in_flight_bytes).to_equal(0)
+        expect(pair.pipe.datagrams_sent).to_be_greater_than(6)

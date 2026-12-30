@@ -1,15 +1,32 @@
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{sticky_top_inset_value, border_spacing_px, css_cascade_viewport_set, BackgroundShorthand, parse_supported_nonnegative_px, decl_tbl_get_last_valid_nonnegative_px, parse_supported_outline_shorthand_width_px, resolve_writing_mode_decls, normalized_grid_positive_int, grid_matching_paren, grid_top_level_comma, grid_expand_track_functions, normalized_grid_track_list, normalized_grid_placement, normalized_grid_area, normalized_grid_auto_flow, normalized_grid_template_areas, apply_grid_decls, apply_authored_style_metadata, apply_decls_on_writing_mode, apply_decls_without_display_on_writing_mode, apply_decls, FORM_CONTROL_UA_FONT_SIZE_PX, FORM_CONTROL_UA_LINE_HEIGHT_RATIO, tag_defaults, SIMPLE_WEB_STICKY_TOP_AUTO, Style, renderer_default_style, inherit_style_legacy, inherit_style, is_inline_tag, is_heading, is_non_rendered_tag, parse_font_shorthand_number, parse_font_shorthand_size_milli, parse_font_shorthand_family, BoxShadowAgg, text_list_prefix, split_top_level_commas, parse_float_to_255, shadow_layer_alpha, shadow_length_prefix, paren_matching_close, BgLayers, parse_background_layers, parse_box_shadow_agg, CssDeclarationPrioritySplit, css_important_marker_start, css_declaration_priority_split, ComputedStyleHot, computed_style_hot_from, simple_web_style_hot_is_display_none, css_math_fn_name, css_math_args, css_math_primary, css_math_implied_max_px, css_math_implied_min_px, WEB_STYLE_CASCADE_MEMO_LIMIT, web_style_cascade_memo_reset, web_style_cascade_memo_hits, web_style_cascade_memo_misses, web_style_cascade_memo_lookup, web_style_cascade_memo_store, CSS_INTEGER_PX_INVALID, CSS_INTEGER_PX_ABS_MAX, CssCornerRadii, WebBoxShadowLayer, WebBoxShadowParseResult, parse_border_radius_shorthand, resolve_authored_border_radii, parse_box_shadow_layers, CSS_PROP_UNKNOWN, CSS_PROP_BOX_SIZING, CSS_PROP_COLOR, CSS_PROP_WIDTH, CSS_PROP_HEIGHT, CSS_PROP_MIN_HEIGHT, CSS_PROP_MARGIN_LEFT, CSS_PROP_Z_INDEX, CSS_PROP_DISPLAY, CSS_PROP_GRID_TEMPLATE_COLUMNS, CSS_PROP_GRID_TEMPLATE_ROWS, CSS_PROP_GRID_COLUMN, CSS_PROP_GRID_ROW, CSS_PROP_BORDER_COLLAPSE, CSS_PROP_JUSTIFY_CONTENT, CSS_PROP_ALIGN_ITEMS, CSS_PROP_GAP, CSS_PROP_FLEX_BASIS, CSS_PROP_TEXT_ALIGN, CSS_PROP_FONT_STYLE, CSS_PROP_CURSOR, CSS_PROP_OUTLINE, CSS_PROP_OVERFLOW, CSS_PROP_BOX_SHADOW, CSS_PROP_PADDING, CSS_PROP_MARGIN, CSS_PROP_BORDER_RADIUS, CSS_PROP_RADIUS_TL, CSS_PROP_RADIUS_TR, CSS_PROP_RADIUS_BR, CSS_PROP_RADIUS_BL, CSS_PROP_RADIUS_SS, CSS_PROP_RADIUS_SE, CSS_PROP_RADIUS_ES, CSS_PROP_RADIUS_EE, css_prop_id, css_prop_mask, css_prop_mask_has, css_prop_mask_has_radius_family, css_probe_reset, css_probe_note, css_probe_count}
 use std.gc_async_mut.gpu.browser_engine.style.supports.{eval_supports_query}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{web_find_from}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    web_find_from, HNode, attr_value, decl_get, parse_color,
+    hnode_attr_bloom_bit, HNODE_ATTR_CLASS_BIT, HNODE_ATTR_STYLE_BIT, HNODE_ATTR_HREF_BIT
+}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_weight}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+
+# reason: stores one scoped CSS custom-property rule (.class / [attr=val]) for per-element custom-property cascade
+# @allow(primitive_api)
+pub class CssCustomPropRule:
+    class_key: text
+    extra_class: text
+    attr_name: text
+    attr_val: text
+    prop_names: [text]
+    prop_vals: [text]
 
 class Rules:
     group_parts: [[[text]]]
     group_specificities: [[i32]]
     decls: [text]
     important_decls: [text]
+    custom_props: text = ""
+    scoped_prop_rules: [CssCustomPropRule] = []
+    suppressed_root_cls: text = ""
+    added_root_cls: text = ""
 
 # Named transport for the three parallel rule-scan arrays. Returning these as
 # an anonymous [[text]] loses the inner RuntimeArray identity in native code.
@@ -27,7 +44,7 @@ class CssRuleScan:
     wrapper_kinds: [CssWrapperKind]
     wrapper_preludes: [text]
 
-val CSS_SCAN_CANDIDATE_CAP: i32 = 6000
+val CSS_SCAN_CANDIDATE_CAP: i32 = 16000
 val CSS_VAR_SUBSTITUTION_BUDGET: i32 = 1024
 # Selectors of all sheets of one document together, the options of :is(), :not(),
 # :has() and :nth-child(.. of ..) counted with them. A rule may have as many as it
@@ -48,8 +65,14 @@ class CssVarResolutionState:
     prop_names: [text]
     prop_values: [text]
     prop_count: i32
-    prop_index: Dict<text, i32>
-    memo_dict: Dict<text, text>
+    prop_index: Dict<text, i32> = {}
+    memo_dict: Dict<text, text> = {}
+    memo_names: [text]
+    memo_values: [text]
+    memo_count: i32
+    memo_map: Dict<text, text> = {}
+    memo_fail: Dict<text, i32> = {}
+    local_overrides: Dict<text, text> = {}
 
     static fn new(props: text) -> CssVarResolutionState:
         # One table slot per pool line: the production theme sheet carries
@@ -128,7 +151,13 @@ class CssVarResolutionState:
             prop_values: values,
             prop_count: prop_count,
             prop_index: prop_index,
-            memo_dict: {}
+            memo_dict: {},
+            memo_names: [""; 200],
+            memo_values: [""; 200],
+            memo_count: 0,
+            memo_map: {},
+            memo_fail: {},
+            local_overrides: {}
         )
 
 class ParsedAttr:
@@ -176,6 +205,8 @@ class RuleBuckets:
     tag_rules: [[i32]]
     attr_keys: [text] = []
     attr_rules: [[i64]] = []
+    attr_rules_i32: [[i32]] = []
+    attr_req_masks: [u32] = []
     fallback_rules: [i32]
     # O(1) key->index lookups for style_rule_candidates. build_rule_buckets already
     # builds these dicts while bucketing rules; without carrying them forward,
@@ -191,3 +222,1998 @@ class RuleBuckets:
     # rules.group_parts: [rule][comma-group][part]. See "Pre-parsed selector
     # parts (round 9)" below.
     parsed_groups: [[[ParsedSel]]]
+
+# reason: pre-indexed 1D linked-list DOM element buckets by tag, id, class, and tree siblings for zero-copy O(N) rule pruning
+# @allow(primitive_api)
+pub class DomNodeIndex:
+    all_elems: [i32]
+    tag_id_map: Dict<text, i32>
+    tag_head: [i32]
+    tag_len: [i32]
+    tag_next: [i32]
+    id_id_map: Dict<text, i32>
+    id_head: [i32]
+    id_len: [i32]
+    id_next: [i32]
+    cls_id_map: Dict<text, i32>
+    cls_head: [i32]
+    cls_len: [i32]
+    cls_entry_node: [i32]
+    cls_entry_next: [i32]
+    last_elem_child: [i32] = []
+    prev_elem_sib: [i32] = []
+
+# reason: unescapes simple CSS class punctuation escapes for fast HTML substring presence probing
+# @allow(primitive_api)
+pub fn _unescape_css_class_for_html_probe(sel_trim: text) -> text:
+    val n = sel_trim.byte_len()
+    if n <= 1 or sel_trim.byte_at(0) != 46:
+        return ""
+    var has_bs = false
+    var i: i64 = 1
+    while i < n:
+        val b = sel_trim.byte_at(i)
+        if b == 92:
+            has_bs = true
+            if i + 1 >= n:
+                return ""
+            val nb = sel_trim.byte_at(i + 1)
+            if (
+                nb <= 32 or nb > 126 or
+                (nb >= 48 and nb <= 57) or
+                (nb >= 65 and nb <= 70) or
+                (nb >= 97 and nb <= 102) or
+                nb == 38 or nb == 60 or nb == 62 or nb == 34 or nb == 39
+            ):
+                return ""
+            i = i + 2
+        else:
+            if b == 38 or b == 60 or b == 62 or b == 34 or b == 39:
+                return ""
+            i = i + 1
+    if not has_bs:
+        return sel_trim.substring(1, n)
+    var parts: [text] = []
+    var run_start: i64 = 1
+    var k: i64 = 1
+    while k < n:
+        if sel_trim.byte_at(k) == 92:
+            if k > run_start:
+                parts.push(sel_trim.substring(run_start, k))
+            parts.push(sel_trim.substring(k + 1, k + 2))
+            k = k + 2
+            run_start = k
+        else:
+            k = k + 1
+    if n > run_start:
+        parts.push(sel_trim.substring(run_start, n))
+    parts.join("")
+
+# reason: bounded semicolon count predicate used when coalescing consecutive identical-selector CSS rules
+# @allow(primitive_api)
+pub fn _semi_count_le(s: text, max_count: i32) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return true
+    var cnt: i32 = 0
+    var pos: i64 = 0
+    while pos < n:
+        val semi = web_find_from(s, ";", pos)
+        if semi < 0:
+            break
+        cnt = cnt + 1
+        if cnt > max_count:
+            return false
+        pos = semi + 1
+    true
+
+# reason: structural equality check on two CSS rules' selector groups and specificities for safe coalescing
+# @allow(primitive_api)
+pub fn _rule_groups_and_specs_equal(
+    g1: [[text]], s1: [i32], g2: [[text]], s2: [i32]
+) -> bool:
+    val n = g1.len()
+    if n != g2.len() or s1.len() != s2.len():
+        return false
+    var i = 0
+    while i < n:
+        if s1[i] != s2[i]:
+            return false
+        val p1 = g1[i]
+        val p2 = g2[i]
+        val pn = p1.len()
+        if pn != p2.len():
+            return false
+        var j = 0
+        while j < pn:
+            if p1[j] != p2[j]:
+                return false
+            j = j + 1
+        i = i + 1
+    true
+
+# reason: appends or merges consecutive identical-selector CSS rules without changing cascade order
+# @allow(primitive_api)
+pub fn _append_or_coalesce_rule(
+    mut out_groups: [[[text]]],
+    mut out_specs: [[i32]],
+    mut out_decls: [text],
+    mut out_imps: [text],
+    groups: [[text]],
+    specs: [i32],
+    norm: text,
+    imp: text
+):
+    val cur_len = out_groups.len()
+    if cur_len > 0:
+        val prev_idx = cur_len - 1
+        if _rule_groups_and_specs_equal(out_groups[prev_idx], out_specs[prev_idx], groups, specs):
+            val prev_norm = out_decls[prev_idx]
+            val prev_imp = out_imps[prev_idx]
+            val merged_norm = if prev_norm == "":
+                norm
+            elif norm == "":
+                prev_norm
+            elif prev_norm.ends_with(";"):
+                prev_norm + norm
+            else:
+                prev_norm + ";" + norm
+            val merged_imp = if prev_imp == "":
+                imp
+            elif imp == "":
+                prev_imp
+            elif prev_imp.ends_with(";"):
+                prev_imp + imp
+            else:
+                prev_imp + ";" + imp
+            if _semi_count_le(merged_norm, 64) and _semi_count_le(merged_imp, 64):
+                out_decls[prev_idx] = merged_norm
+                out_imps[prev_idx] = merged_imp
+                return
+    out_groups.push(groups)
+    out_specs.push(specs)
+    out_decls.push(norm)
+    out_imps.push(imp)
+
+# reason: classifies inner SVG geometry/paint-server tags that do not participate in CSS margin/padding/border-box layout
+# @allow(primitive_api)
+pub fn _is_svg_inner_prim_tag(tag_low: text) -> bool:
+    (
+        tag_low == "path" or tag_low == "g" or tag_low == "defs" or
+        tag_low == "clippath" or tag_low == "lineargradient" or
+        tag_low == "radialgradient" or tag_low == "stop" or
+        tag_low == "mask" or tag_low == "pattern" or tag_low == "symbol" or
+        tag_low == "use" or tag_low == "circle" or tag_low == "rect" or
+        tag_low == "line" or tag_low == "polyline" or tag_low == "polygon" or
+        tag_low == "ellipse" or tag_low == "tspan"
+    )
+
+# reason: checks whether a universal * rule contains only CSS box-model reset declarations
+# @allow(primitive_api)
+pub fn _star_decls_are_pure_box_reset(norm_decl: text, imp_decl: text) -> bool:
+    if imp_decl.byte_len() > 0 or norm_decl.byte_len() == 0:
+        return false
+    for item in norm_decl.split(";"):
+        val t = item.trim()
+        if t.byte_len() == 0:
+            continue
+        val c = web_find_from(t, ":", 0)
+        if c <= 0:
+            return false
+        val p = t.substring(0, c).trim().lower()
+        if not (
+            p == "box-sizing" or p == "margin" or p == "padding" or
+            p == "margin-top" or p == "margin-right" or
+            p == "margin-bottom" or p == "margin-left" or
+            p == "padding-top" or p == "padding-right" or
+            p == "padding-bottom" or p == "padding-left"
+        ):
+            return false
+    true
+
+# reason: tags whose UA default stylesheet assigns non-zero margin, padding, or border
+# @allow(primitive_api)
+pub fn _has_ua_box_spacing_or_border(tag_low: text) -> bool:
+    (
+        tag_low == "body" or tag_low == "p" or tag_low == "ul" or
+        tag_low == "ol" or tag_low == "menu" or tag_low == "button" or
+        tag_low == "input" or tag_low == "select" or tag_low == "textarea" or
+        tag_low == "h1" or tag_low == "h2" or tag_low == "h3" or
+        tag_low == "h4" or tag_low == "h5" or tag_low == "h6" or
+        tag_low == "pre" or tag_low == "fieldset" or tag_low == "legend" or
+        tag_low == "hr" or tag_low == "blockquote" or tag_low == "figure" or
+        tag_low == "dl" or tag_low == "dd" or tag_low == "table" or
+        tag_low == "td" or tag_low == "th" or tag_low == "dialog"
+    )
+
+# reason: checks whether CSS rule declarations set non-trivial content property on ::before/::after
+# @allow(primitive_api)
+pub fn _decls_mention_content_prop(norm: text, imp: text) -> bool:
+    val combined = (norm + ";" + imp).lower()
+    if web_find_from(combined, "content", 0) < 0:
+        return false
+    for item in combined.split(";"):
+        val t = item.trim()
+        val c = web_find_from(t, ":", 0)
+        if c == 7 and t.substring(0, 7) == "content":
+            val cv = t.substring(8, t.byte_len()).trim()
+            if cv != "" and cv != "none" and cv != "normal" and cv != "initial" and cv != "unset":
+                return true
+    false
+
+# reason: checks whether CSS declarations touch border properties requiring a relocated border:0 solid seed
+# @allow(primitive_api)
+pub fn _decls_need_border_style_seed(norm: text, imp: text) -> bool:
+    val combined = (norm + ";" + imp).lower()
+    if web_find_from(combined, "border", 0) < 0:
+        return false
+    for item in combined.split(";"):
+        val t = item.trim()
+        val c = web_find_from(t, ":", 0)
+        if c > 0:
+            val p = t.substring(0, c).trim()
+            if (
+                p.starts_with("border") and
+                p != "border-collapse" and
+                p != "border-spacing" and
+                not p.ends_with("radius")
+            ):
+                return true
+    false
+
+# reason: checks whether CSS declarations touch padding or border properties where border-box changes geometry
+# @allow(primitive_api)
+pub fn _decls_need_border_box_seed(norm: text, imp: text) -> bool:
+    val combined = (norm + ";" + imp).lower()
+    if web_find_from(combined, "pad", 0) < 0 and web_find_from(combined, "border", 0) < 0:
+        return false
+    for item in combined.split(";"):
+        val t = item.trim()
+        val c = web_find_from(t, ":", 0)
+        if c > 0:
+            val p = t.substring(0, c).trim()
+            if p.starts_with("padding"):
+                return true
+            if (
+                p.starts_with("border") and
+                p != "border-collapse" and
+                p != "border-spacing" and
+                not p.ends_with("radius") and
+                not p.ends_with("color")
+            ):
+                return true
+    false
+
+# reason: registers a dotted CSS Cascade Level 5 @layer path into the nested layer tree
+# @allow(primitive_api)
+pub fn _css_register_layer_path(
+    raw_path: text,
+    mut tree_full_names: [text],
+    mut tree_children: [[i32]],
+    mut tree_node_map: Dict<text, i32>
+):
+    val trimmed = raw_path.trim()
+    if trimmed.byte_len() == 0:
+        return
+    var cur: i32 = 0
+    var prefix = ""
+    for raw_seg in trimmed.split("."):
+        val seg = raw_seg.trim()
+        if seg.byte_len() == 0:
+            continue
+        val next_full = if prefix.byte_len() == 0: seg else: prefix + "." + seg
+        if tree_node_map.has(next_full):
+            cur = tree_node_map[next_full]
+        else:
+            val new_id = tree_full_names.len() as i32
+            tree_full_names.push(next_full)
+            tree_children.push([])
+            tree_node_map[next_full] = new_id
+            var kids = tree_children[cur]
+            kids.push(new_id)
+            tree_children[cur] = kids
+            cur = new_id
+        prefix = next_full
+
+fn _css_active_layer_prefix(stack: [text]) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < stack.len():
+        if stack[i].byte_len() > 0:
+            parts.push(stack[i])
+        i = i + 1
+    if parts.len() == 0: "" else: parts.join(".")
+
+# reason: scans CSS stylesheet text for top-level and nested @layer order declarations
+# @allow(primitive_api)
+pub fn _css_collect_layer_statements(
+    css: text,
+    mut tree_full_names: [text],
+    mut tree_children: [[i32]],
+    mut tree_node_map: Dict<text, i32>
+):
+    if web_find_from(css, "@layer", 0) < 0:
+        return
+    val n = css.byte_len()
+    var brace_stack: [text] = []
+    var i: i64 = 0
+    var quote: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: single byte scan tracking enclosing @layer braces for CSS Cascade 5 sub-layer tree
+        val b = css.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if b == 123:
+            brace_stack.push("")
+            i = i + 1
+            continue
+        if b == 125:
+            if brace_stack.len() > 0:
+                brace_stack.pop()
+            i = i + 1
+            continue
+        if b == 64 and i + 6 < n and css.substring(i, i + 6).lower() == "@layer":
+            val after = i + 6
+            val boundary = css.byte_at(after)
+            if boundary == 32 or boundary == 9 or boundary == 10 or boundary == 13 or boundary == 123:
+                val semi = web_find_from(css, ";", after)
+                val brace = web_find_from(css, "{", after)
+                val enc = _css_active_layer_prefix(brace_stack)
+                if semi >= 0 and (brace < 0 or semi < brace):
+                    val names_str = css.substring(after, semi).trim()
+                    if names_str.byte_len() > 0 and web_find_from(names_str, "@", 0) < 0:
+                        for item in names_str.split(","):
+                            val iname = item.trim()
+                            if iname.byte_len() > 0:
+                                val full_p = if enc.byte_len() == 0: iname else: enc + "." + iname
+                                _css_register_layer_path(full_p, tree_full_names, tree_children, tree_node_map)
+                    i = semi + 1
+                    continue
+                elif brace >= 0:
+                    val bname = css.substring(after, brace).trim()
+                    if bname.byte_len() > 0 and web_find_from(bname, ",", 0) < 0 and web_find_from(bname, "@", 0) < 0:
+                        val full_p = if enc.byte_len() == 0: bname else: enc + "." + bname
+                        _css_register_layer_path(full_p, tree_full_names, tree_children, tree_node_map)
+                        brace_stack.push(bname)
+                    else:
+                        brace_stack.push("")
+                    i = brace + 1
+                    continue
+        i = i + 1
+
+# reason: assigns CSS Cascade Level 5 §6.4.3 post-order priority ranks across nested @layer trees
+# @allow(primitive_api)
+pub fn _css_postorder_layer_walk(
+    node: i32,
+    tree_full_names: [text],
+    tree_children: [[i32]],
+    mut layer_ranks: Dict<text, i32>,
+    mut next_rank: i32
+) -> i32:
+    var r = next_rank
+    val kids = tree_children[node]
+    var ki = 0
+    while ki < kids.len():
+        r = _css_postorder_layer_walk(kids[ki], tree_full_names, tree_children, layer_ranks, r)
+        ki = ki + 1
+    if node > 0:
+        r = r + 1
+        layer_ranks[tree_full_names[node]] = r
+    r
+
+# reason: classifies universal ::before (1) and ::after (2) selector groups
+# @allow(primitive_api)
+pub fn _group_universal_pseudo_kind(grp: [text]) -> i32:
+    if grp.len() != 1:
+        return 0
+    val p = grp[0].lower()
+    if p == ":before" or p == "::before" or p == "*:before" or p == "*::before":
+        return 1
+    if p == ":after" or p == "::after" or p == "*:after" or p == "*::after":
+        return 2
+    0
+
+# reason: classifies ::before (1) and ::after (2) selector groups by rightmost token
+# @allow(primitive_api)
+pub fn _group_pseudo_element_kind(grp: [text]) -> i32:
+    if grp.len() == 0:
+        return 0
+    val last = grp[grp.len() - 1].lower()
+    if last.ends_with("::before") or last.ends_with(":before"):
+        return 1
+    if last.ends_with("::after") or last.ends_with(":after"):
+        return 2
+    0
+
+# reason: inspects inline style declarations ignoring --* custom properties for border (1), padding (2), content-box (4)
+# @allow(primitive_api)
+pub fn _inline_style_box_flags(style_attr: text) -> i32:
+    val s_low = style_attr.lower()
+    if web_find_from(s_low, "border", 0) < 0 and web_find_from(s_low, "pad", 0) < 0 and web_find_from(s_low, "content-box", 0) < 0:
+        return 0
+    var flags: i32 = 0
+    for item in s_low.split(";"):
+        val t = item.trim()
+        if t.byte_len() == 0 or t.starts_with("--"):
+            continue
+        val c = web_find_from(t, ":", 0)
+        if c > 0:
+            val p = t.substring(0, c).trim()
+            val v = t.substring(c + 1, t.byte_len()).trim()
+            if p.starts_with("border") and not p.ends_with("radius") and not p.ends_with("spacing") and not p.ends_with("collapse"):
+                flags = flags | 1
+            elif p.starts_with("padding"):
+                flags = flags | 2
+            elif p == "box-sizing" and v.starts_with("content-box"):
+                flags = flags | 4
+    flags
+
+fn _min_nonneg_pos(a: i64, b: i64) -> i64:
+    if a < 0:
+        return b
+    if b < 0:
+        return a
+    if a < b: a else: b
+
+# reason: extracts all <style> block bodies and non-style/non-script HTML markup in one forward pass
+# @allow(primitive_api)
+pub fn _extract_style_blocks_and_markup(html: text) -> ([text], text):
+    val n = html.byte_len()
+    var style_blocks: [text] = []
+    var markup_parts: [text] = []
+    var pos: i64 = 0
+    var guard = 0
+    while pos < n and guard < 4096:
+        guard = guard + 1
+        val st1 = web_find_from(html, "<style", pos)
+        val st2 = web_find_from(html, "<STYLE", pos)
+        val st = _min_nonneg_pos(st1, st2)
+        val sc1 = web_find_from(html, "<script", pos)
+        val sc2 = web_find_from(html, "<SCRIPT", pos)
+        val sc = _min_nonneg_pos(sc1, sc2)
+        var next_tag: i64 = -1
+        var is_style = false
+        if st >= 0 and (sc < 0 or st < sc):
+            next_tag = st
+            is_style = true
+        elif sc >= 0:
+            next_tag = sc
+        if next_tag < 0:
+            markup_parts.push(html.substring(pos, n))
+            break
+        if next_tag > pos:
+            markup_parts.push(html.substring(pos, next_tag))
+        val open_gt = web_find_from(html, ">", next_tag + 6)
+        if open_gt < 0:
+            break
+        if is_style:
+            val cl1 = web_find_from(html, "</style", open_gt + 1)
+            val cl2 = web_find_from(html, "</STYLE", open_gt + 1)
+            val close_at = _min_nonneg_pos(cl1, cl2)
+            if close_at < 0:
+                break
+            if style_blocks.len() < 1000:
+                style_blocks.push(html.substring(open_gt + 1, close_at))
+            val end_gt = web_find_from(html, ">", close_at + 7)
+            pos = if end_gt < 0: n else: end_gt + 1
+        else:
+            val cl1 = web_find_from(html, "</script", open_gt + 1)
+            val cl2 = web_find_from(html, "</SCRIPT", open_gt + 1)
+            val close_at = _min_nonneg_pos(cl1, cl2)
+            if close_at < 0:
+                break
+            val end_gt = web_find_from(html, ">", close_at + 8)
+            pos = if end_gt < 0: n else: end_gt + 1
+    (style_blocks, markup_parts.join(" "))
+
+fn _is_fast_css_ident_byte(b: i64) -> bool:
+    (
+        (b >= 97 and b <= 122) or
+        (b >= 65 and b <= 90) or
+        (b >= 48 and b <= 57) or
+        b == 45 or b == 95 or b >= 128
+    )
+
+fn _is_non_hex_escaped_punct_byte(b: i64) -> bool:
+    if b < 33 or b > 126:
+        return false
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102):
+        return false
+    true
+
+# reason: hot-path CSS selector specificity scorer returns integer score or -1
+# @allow(primitive_api)
+pub fn _fast_single_selector_specificity(sel: text) -> i32:
+    val n = sel.byte_len()
+    if n == 0:
+        return -1
+    if n == 1 and sel.byte_at(0) == 42:
+        return 0
+    var spec: i32 = 0
+    var seen_class = false
+    var id_count: i32 = 0
+    var i: i64 = 0
+    val b0 = sel.byte_at(0)
+    if b0 == 42:
+        i = 1
+        if i < n and sel.byte_at(i) != 46 and sel.byte_at(i) != 35:
+            return -1
+    elif b0 != 46 and b0 != 35:
+        if not _is_fast_css_ident_byte(b0):
+            return -1
+        spec = spec + 1
+        i = 1
+        while i < n:
+            val tb = sel.byte_at(i)
+            if tb == 46 or tb == 35:
+                break
+            if not _is_fast_css_ident_byte(tb):
+                return -1
+            i = i + 1
+    while i < n:
+        val kind = sel.byte_at(i)
+        if kind == 35:
+            if seen_class or id_count >= 1:
+                return -1
+            id_count = id_count + 1
+            spec = spec + 100
+        elif kind == 46:
+            seen_class = true
+            spec = spec + 10
+        else:
+            return -1
+        i = i + 1
+        var seg_len: i64 = 0
+        while i < n:
+            val cb = sel.byte_at(i)
+            if cb == 46 or cb == 35:
+                break
+            if cb == 92:
+                if i + 1 >= n or not _is_non_hex_escaped_punct_byte(sel.byte_at(i + 1)):
+                    return -1
+                seg_len = seg_len + 2
+                i = i + 2
+            elif _is_fast_css_ident_byte(cb):
+                seg_len = seg_len + 1
+                i = i + 1
+            else:
+                return -1
+        if seg_len == 0:
+            return -1
+    spec
+
+# reason: strips trailing ::before/::after pseudo-element from one selector token
+# @allow(primitive_api)
+pub fn _selector_strip_generated_origin(part: text) -> text:
+    if web_find_from(part, ":", 0) < 0:
+        return part
+    val lower = part.lower()
+    val n = part.byte_len()
+    var cut: i64 = -1
+    if lower.ends_with("::before"):
+        cut = n - 8
+    elif lower.ends_with("::after") or lower.ends_with(":before"):
+        cut = n - 7
+    elif lower.ends_with(":after"):
+        cut = n - 6
+    if cut < 0:
+        return part
+    val origin = part.substring(0, cut)
+    if origin == "": "*" else: origin
+
+# reason: splits trailing ::before/::after suffix from one selector token
+# @allow(primitive_api)
+pub fn _selector_generated_suffix(part: text) -> (text, text):
+    if web_find_from(part, ":", 0) < 0:
+        return (part, "")
+    val lower = part.lower()
+    val n = part.byte_len()
+    if lower.ends_with("::before"):
+        return (part.substring(0, n - 8), part.substring(n - 8, n))
+    if lower.ends_with("::after") or lower.ends_with(":before"):
+        return (part.substring(0, n - 7), part.substring(n - 7, n))
+    if lower.ends_with(":after"):
+        return (part.substring(0, n - 6), part.substring(n - 6, n))
+    (part, "")
+
+# reason: checks whether a CSS token uses hex escape sequences
+# @allow(primitive_api)
+pub fn _has_css_hex_escape(s: text) -> bool:
+    if web_find_from(s, "\\", 0) < 0:
+        return false
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if s.byte_at(i) == 92:
+            if i + 1 >= n:
+                return true
+            val nb = s.byte_at(i + 1)
+            if (
+                (nb >= 48 and nb <= 57) or
+                (nb >= 65 and nb <= 70) or
+                (nb >= 97 and nb <= 102) or
+                nb < 32 or nb > 126
+            ):
+                return true
+            i = i + 2
+        else:
+            i = i + 1
+    false
+
+# reason: selects rarest rightmost class name for RuleBuckets indexing
+# @allow(primitive_api)
+pub fn _pick_rarest_bucket_class(classes: [text], freq: Dict<text, i32>) -> text:
+    if classes.len() == 1:
+        return classes[0]
+    var best = ""
+    var best_f: i32 = 2147483647
+    var ci = 0
+    while ci < classes.len():
+        val c = classes[ci]
+        val clen = c.byte_len()
+        if clen > 0:
+            val f = if freq.has(c): freq[c] else: 1
+            if best.byte_len() == 0 or f < best_f or (f == best_f and clen > best.byte_len()):
+                best = c
+                best_f = f
+        ci = ci + 1
+    best
+
+# reason: scans raw HTML tag attributes recording exact lowercase attribute names while jumping quoted values
+# @allow(primitive_api)
+pub fn _collect_attr_names_from_raw(inner: text, mut out: Dict<text, bool>):
+    val n = inner.byte_len()
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: quote-jumping scan over one element's raw attribute slice
+        val b = inner.byte_at(i)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 47 or b == 62:
+            i = i + 1
+            continue
+        val name_start = i
+        while i < n:
+            val nb = inner.byte_at(i)
+            if nb == 32 or nb == 9 or nb == 10 or nb == 13 or nb == 61 or nb == 47 or nb == 62:
+                break
+            i = i + 1
+        if i > name_start:
+            val name_low = inner.substring(name_start, i).lower()
+            if not out.has(name_low):
+                out[name_low] = true
+            while i < n:
+                val wb = inner.byte_at(i)
+                if wb != 32 and wb != 9 and wb != 10 and wb != 13:
+                    break
+                i = i + 1
+            if i < n and inner.byte_at(i) == 61:
+                i = i + 1
+                while i < n:
+                    val wb2 = inner.byte_at(i)
+                    if wb2 != 32 and wb2 != 9 and wb2 != 10 and wb2 != 13:
+                        break
+                    i = i + 1
+                if i < n:
+                    val qb = inner.byte_at(i)
+                    if qb == 34:
+                        val qend = web_find_from(inner, "\"", i + 1)
+                        i = if qend < 0: n else: qend + 1
+                    elif qb == 39:
+                        val qend = web_find_from(inner, "'", i + 1)
+                        i = if qend < 0: n else: qend + 1
+                    else:
+                        while i < n:
+                            val vb = inner.byte_at(i)
+                            if vb == 32 or vb == 9 or vb == 10 or vb == 13 or vb == 62:
+                                break
+                            i = i + 1
+        else:
+            i = i + 1
+
+# reason: carries precomputed DOM tag/id/class/attribute presence sets for selector pruning
+# @allow(primitive_api)
+pub class DomFilterSummary:
+    present_tags: Dict<text, bool>
+    present_ids: Dict<text, bool>
+    present_ids_lower: Dict<text, bool>
+    present_classes: Dict<text, bool>
+    present_classes_lower: Dict<text, bool>
+    present_tag_classes: Dict<text, bool>
+    present_attrs_lower: Dict<text, bool>
+    dom_attr_mask: u32
+    has_checked_input: bool
+    checked_classes_lower: Dict<text, bool>
+    has_disabled_any: bool
+    disabled_tags_lower: Dict<text, bool>
+    disabled_classes_lower: Dict<text, bool>
+    present_type_lower: Dict<text, bool>
+    present_role_lower: Dict<text, bool>
+    present_dir_lower: Dict<text, bool>
+    simp_memo: Dict<text, text>
+
+# reason: detects multi-part selector groups whose rightmost token is universal/pseudo-only and would fall into fallback_rules
+# @allow(primitive_api)
+pub fn _group_right_is_star_fallback(eg: [text]) -> bool:
+    val glen = eg.len()
+    if glen <= 1:
+        return false
+    val last_p = eg[glen - 1]
+    if last_p == "*":
+        return true
+    if not last_p.starts_with("*:") and not last_p.starts_with(":"):
+        return false
+    val low = last_p.lower()
+    if (
+        low.starts_with(":root") or low.starts_with("*:root") or
+        low.starts_with(":is(") or low.starts_with("*:is(") or
+        low.starts_with(":where(") or low.starts_with("*:where(") or
+        web_find_from(low, "::", 0) >= 0 or
+        low.ends_with(":before") or low.ends_with(":after")
+    ):
+        return false
+    true
+
+# reason: specializes a rightmost universal selector token onto a concrete HTML element tag preserving combinators and pseudos
+# @allow(primitive_api)
+pub fn _replace_rightmost_star_with_tag(eg: [text], tag: text) -> [text]:
+    val glen = eg.len()
+    var out: [text] = []
+    var i = 0
+    while i + 1 < glen:
+        out.push(eg[i])
+        i = i + 1
+    val last_p = eg[glen - 1]
+    val new_last = if last_p == "*":
+        tag
+    elif last_p.starts_with("*"):
+        tag + last_p.substring(1, last_p.byte_len())
+    else:
+        tag + last_p
+    out.push(new_last)
+    out
+
+fn _is_var_token_merge_left_byte(b: u8) -> bool:
+    (
+        (b >= 48 and b <= 57) or
+        (b >= 65 and b <= 90) or
+        (b >= 97 and b <= 122) or
+        b == 95 or b == 37 or b == 41
+    )
+
+fn _is_var_token_merge_right_byte(b: u8) -> bool:
+    (
+        (b >= 48 and b <= 57) or
+        (b >= 65 and b <= 90) or
+        (b >= 97 and b <= 122) or
+        b == 95 or b == 35 or b == 45
+    )
+
+# reason: checks whether splicing a resolved CSS var() replacement requires a leading token separator space
+# @allow(primitive_api)
+pub fn _var_splice_needs_left_space(css: text, open_idx: i64, rep: text) -> bool:
+    val rlen = rep.byte_len()
+    if open_idx <= 0 or rlen == 0:
+        return false
+    val prev_b = css.byte_at(open_idx - 1)
+    val first_b = rep.byte_at(0)
+    _is_var_token_merge_left_byte(prev_b) and _is_var_token_merge_right_byte(first_b)
+
+# reason: checks whether splicing a resolved CSS var() replacement requires a trailing token separator space
+# @allow(primitive_api)
+pub fn _var_splice_needs_right_space(css: text, after_close_idx: i64, rep: text) -> bool:
+    val clen = css.byte_len()
+    val rlen = rep.byte_len()
+    if after_close_idx < 0 or after_close_idx >= clen or rlen == 0:
+        return false
+    val last_b = rep.byte_at(rlen - 1)
+    val next_b = css.byte_at(after_close_idx)
+    _is_var_token_merge_left_byte(last_b) and _is_var_token_merge_right_byte(next_b)
+
+# reason: normalizes size @container query preludes to @media preludes while rejecting style() container queries
+# @allow(primitive_api)
+pub fn _normalize_container_to_media_prelude(anc: text) -> text:
+    val trimmed = anc.trim()
+    val tlen = trimmed.byte_len()
+    if tlen <= 10:
+        return ""
+    val low = trimmed.lower()
+    if not low.starts_with("@container"):
+        return ""
+    val b10 = low.byte_at(10)
+    if b10 != 32 and b10 != 9 and b10 != 10 and b10 != 13 and b10 != 40:
+        return ""
+    if web_find_from(low, "style(", 10) >= 0 or web_find_from(low, "scroll-state(", 10) >= 0:
+        return ""
+    val body = trimmed.substring(10, tlen).trim()
+    val blen = body.byte_len()
+    if blen == 0:
+        return ""
+    val first_lp = web_find_from(body, "(", 0)
+    if first_lp < 0:
+        return ""
+    if first_lp == 0:
+        return "@media " + body
+    val pre = body.substring(0, first_lp).trim()
+    val pre_low = pre.lower()
+    if pre_low == "not":
+        return "@media " + body
+    if (
+        web_find_from(pre, " ", 0) >= 0 or
+        web_find_from(pre, "\t", 0) >= 0 or
+        web_find_from(pre, ":", 0) >= 0 or
+        web_find_from(pre, ")", 0) >= 0
+    ):
+        return ""
+    "@media " + body.substring(first_lp, blen).trim()
+
+fn _words_has_exact(words: [text], want: text) -> bool:
+    var i = 0
+    val wn = words.len()
+    while i < wn:  # cpu-lane-loop-ok: linear check on one element's class_words list
+        if words[i] == want:
+            return true
+        i = i + 1
+    false
+
+# reason: reconciles mutually-exclusive light+dark theme class pairs co-present on <html> against active prefers-color-scheme
+# @allow(primitive_api)
+pub fn _reconcile_dual_root_theme_classes(words: [text], active_scheme: text) -> ([text], text):
+    val wn = words.len()
+    if wn < 2:
+        return (words, "")
+    var drop_cls = ""
+    val prefer_dark = active_scheme == "dark"
+    if _words_has_exact(words, "docs-light-mode") and _words_has_exact(words, "docs-dark-mode"):
+        drop_cls = if prefer_dark: "docs-light-mode" else: "docs-dark-mode"
+    elif _words_has_exact(words, "light-theme") and _words_has_exact(words, "dark-theme"):
+        drop_cls = if prefer_dark: "light-theme" else: "dark-theme"
+    elif _words_has_exact(words, "theme-light") and _words_has_exact(words, "theme-dark"):
+        drop_cls = if prefer_dark: "theme-light" else: "theme-dark"
+    elif _words_has_exact(words, "light") and _words_has_exact(words, "dark"):
+        drop_cls = if prefer_dark: "light" else: "dark"
+    if drop_cls == "":
+        return (words, "")
+    var out: [text] = []
+    var i = 0
+    while i < wn:  # cpu-lane-loop-ok: copies <=16 root class tokens omitting the inactive paired theme class
+        val w = words[i]
+        if w != drop_cls:
+            out.push(w)
+        i = i + 1
+    (out, drop_cls)
+
+fn _is_safe_theme_class_token(tok: text) -> bool:
+    val n = tok.byte_len()
+    if n == 0 or n > 32:
+        return false
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: validates <=32 ASCII identifier bytes of a FOUC theme class
+        val b = tok.byte_at(i)
+        val ok = (
+            (b >= 97 and b <= 122) or
+            (b >= 65 and b <= 90) or
+            (b >= 48 and b <= 57) or
+            b == 45 or b == 95
+        )
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _extract_first_classlist_add_arg(seg: text) -> text:
+    val add_at = web_find_from(seg, "classList.add(", 0)
+    if add_at < 0:
+        return ""
+    val arg_start = add_at + 14
+    val slen = seg.byte_len()
+    var i = arg_start
+    while i < slen:  # cpu-lane-loop-ok: skips whitespace before quoted argument
+        val wb = seg.byte_at(i)
+        if wb != 32 and wb != 9 and wb != 10 and wb != 13:
+            break
+        i = i + 1
+    if i >= slen:
+        return ""
+    val qb = seg.byte_at(i)
+    if qb != 34 and qb != 39:
+        return ""
+    val qch = if qb == 34: "\"" else: "'"
+    val qend = web_find_from(seg, qch, i + 1)
+    if qend <= i + 1:
+        return ""
+    val cand = seg.substring(i + 1, qend).trim()
+    if _is_safe_theme_class_token(cand): cand else: ""
+
+# reason: detects synchronous FOUC <script> prefers-color-scheme root class bootstrap when <html> has no authored theme token
+# @allow(primitive_api)
+pub fn _detect_fouc_script_root_theme_class(
+    html: text, root_class_words: [text], root_attrs: text, active_scheme: text
+) -> text:
+    if web_find_from(html, "prefers-color-scheme", 0) < 0:
+        return ""
+    if root_attrs != "":
+        if attr_value(root_attrs, "data-theme").trim() != "":
+            return ""
+        if attr_value(root_attrs, "data-color-scheme").trim() != "":
+            return ""
+    var wi = 0
+    val rwn = root_class_words.len()
+    while wi < rwn:  # cpu-lane-loop-ok: checks <=16 root class tokens for pre-authored theme class
+        val rw = root_class_words[wi].lower()
+        if (
+            rw == "light" or rw == "dark" or rw == "dusk" or
+            rw == "light-theme" or rw == "dark-theme" or
+            rw == "docs-light-mode" or rw == "docs-dark-mode" or
+            rw == "theme-light" or rw == "theme-dark"
+        ):
+            return ""
+        wi = wi + 1
+    val h_low = html.lower()
+    val h_len = html.byte_len()
+    val prefer_dark = active_scheme == "dark"
+    var pos: i64 = 0
+    var script_count = 0
+    while pos < h_len and script_count < 64:  # cpu-lane-loop-ok: inspects inline <script> blocks for synchronous FOUC theme setup
+        val sc_open = web_find_from(h_low, "<script", pos)
+        if sc_open < 0:
+            break
+        val sc_gt = web_find_from(html, ">", sc_open + 7)
+        if sc_gt < 0:
+            break
+        val sc_close = web_find_from(h_low, "</script", sc_gt + 1)
+        if sc_close < 0:
+            break
+        script_count = script_count + 1
+        pos = sc_close + 8
+        val body_len = sc_close - (sc_gt + 1)
+        if body_len <= 20 or body_len > 8192:
+            continue
+        val sbody = html.substring(sc_gt + 1, sc_close)
+        if web_find_from(sbody, "prefers-color-scheme", 0) < 0:
+            continue
+        if web_find_from(sbody, "self.__next_f.push", 0) >= 0:
+            continue
+        if web_find_from(sbody, "documentElement", 0) < 0 or web_find_from(sbody, "classList.add(", 0) < 0:
+            continue
+        if web_find_from(sbody, "\"light-theme\"", 0) >= 0 and web_find_from(sbody, "\"dark-theme\"", 0) >= 0:
+            return if prefer_dark: "dark-theme" else: "light-theme"
+        if web_find_from(sbody, "'light-theme'", 0) >= 0 and web_find_from(sbody, "'dark-theme'", 0) >= 0:
+            return if prefer_dark: "dark-theme" else: "light-theme"
+        val want_q1 = if prefer_dark: "prefers-color-scheme: dark" else: "prefers-color-scheme: light"
+        val want_q2 = if prefer_dark: "prefers-color-scheme:dark" else: "prefers-color-scheme:light"
+        var q_at = web_find_from(sbody, want_q1, 0)
+        if q_at < 0:
+            q_at = web_find_from(sbody, want_q2, 0)
+        if q_at >= 0:
+            val b_open = web_find_from(sbody, "{", q_at)
+            val b_close = if b_open >= 0: web_find_from(sbody, "}", b_open + 1) else: -1
+            if b_open >= 0 and b_close > b_open:
+                val cls_hit = _extract_first_classlist_add_arg(sbody.substring(b_open + 1, b_close))
+                if cls_hit != "":
+                    return cls_hit
+        elif not prefer_dark:
+            var dq_at = web_find_from(sbody, "prefers-color-scheme: dark", 0)
+            if dq_at < 0:
+                dq_at = web_find_from(sbody, "prefers-color-scheme:dark", 0)
+            if dq_at >= 0:
+                val db_open = web_find_from(sbody, "{", dq_at)
+                val db_close = if db_open >= 0: web_find_from(sbody, "}", db_open + 1) else: -1
+                if db_close > 0:
+                    val tail = sbody.substring(db_close + 1, sbody.byte_len()).trim()
+                    if tail.starts_with("else"):
+                        val eb_open = web_find_from(tail, "{", 4)
+                        val eb_close = if eb_open >= 0: web_find_from(tail, "}", eb_open + 1) else: -1
+                        if eb_open >= 0 and eb_close > eb_open:
+                            val e_hit = _extract_first_classlist_add_arg(tail.substring(eb_open + 1, eb_close))
+                            if e_hit != "":
+                                return e_hit
+        if (
+            (web_find_from(sbody, "[\"light\",\"dark\"]", 0) >= 0 or web_find_from(sbody, "['light','dark']", 0) >= 0) and
+            (web_find_from(sbody, "\"class\"", 0) >= 0 or web_find_from(sbody, "'class'", 0) >= 0)
+        ):
+            return if prefer_dark: "dark" else: "light"
+    ""
+
+fn _is_css_class_continuation_byte(b: u8) -> bool:
+    (
+        b == 92 or
+        (b >= 97 and b <= 122) or
+        (b >= 65 and b <= 90) or
+        (b >= 48 and b <= 57) or
+        b == 95 or b == 45 or b >= 128
+    )
+
+# reason: checks whether a CSS selector contains an exact unescaped .<cls> class token (rejecting .<cls>\:... and .<cls>-foo)
+# @allow(primitive_api)
+pub fn _selector_mentions_exact_class(sel: text, cls: text) -> bool:
+    if cls == "":
+        return false
+    val dot_cls = "." + cls
+    val dlen = dot_cls.byte_len()
+    val slen = sel.byte_len()
+    var pos: i64 = 0
+    while pos < slen:  # cpu-lane-loop-ok: native find_from jumps over occurrences of .<cls> in one selector
+        val hit = web_find_from(sel, dot_cls, pos)
+        if hit < 0:
+            return false
+        val after = hit + dlen
+        val prev_escaped = hit > 0 and sel.byte_at(hit - 1) == 92
+        if not prev_escaped and (after >= slen or not _is_css_class_continuation_byte(sel.byte_at(after))):
+            return true
+        pos = hit + 1
+    false
+
+fn _part_requires_exact_top_level_class(part: text, cls: text) -> bool:
+    if cls == "" or web_find_from(part, "." + cls, 0) < 0:
+        return false
+    val plen = part.byte_len()
+    val clen = cls.byte_len()
+    var i: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote: u8 = 0
+    while i < plen:  # cpu-lane-loop-ok: single pass over one selector token checking depth-0 .<cls> requirement
+        val b = part.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if b == 91:
+            bracket_depth = bracket_depth + 1
+            i = i + 1
+            continue
+        if b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+            i = i + 1
+            continue
+        if b == 40:
+            paren_depth = paren_depth + 1
+            i = i + 1
+            continue
+        if b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+            i = i + 1
+            continue
+        if paren_depth == 0 and bracket_depth == 0 and b == 46:
+            val after = i + 1 + clen
+            if after <= plen and part.substring(i + 1, after) == cls:
+                if after == plen or not _is_css_class_continuation_byte(part.byte_at(after)):
+                    return true
+        i = i + 1
+    false
+
+# reason: returns true when a parsed selector group unconditionally requires the suppressed root theme class
+# @allow(primitive_api)
+pub fn _group_requires_suppressed_root_class(gp: [text], cls: text) -> bool:
+    if cls == "":
+        return false
+    var i = 0
+    val gn = gp.len()
+    while i < gn:  # cpu-lane-loop-ok: checks parts of one selector group
+        if _part_requires_exact_top_level_class(gp[i], cls):
+            return true
+        i = i + 1
+    false
+
+fn _split_top_level_selector_commas_fast(sel: text) -> [text]:
+    val n = sel.byte_len()
+    var out: [text] = []
+    var i: i64 = 0
+    var start: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote: u8 = 0
+    while i < n:  # cpu-lane-loop-ok: splits one selector header on top-level commas
+        val b = sel.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+        elif b == 92:
+            i = i + 2
+            continue
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 40:
+            paren_depth = paren_depth + 1
+        elif b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+        elif b == 91:
+            bracket_depth = bracket_depth + 1
+        elif b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+        elif b == 44 and paren_depth == 0 and bracket_depth == 0:
+            val seg = sel.substring(start, i).trim()
+            if seg != "":
+                out.push(seg)
+            start = i + 1
+        i = i + 1
+    val tail = sel.substring(start, n).trim()
+    if tail != "":
+        out.push(tail)
+    out
+
+# reason: returns true when every comma-separated branch of a CSS selector requires the suppressed root class
+# @allow(primitive_api)
+pub fn _selector_all_groups_require_class(sel: text, cls: text) -> bool:
+    if cls == "" or web_find_from(sel, "." + cls, 0) < 0:
+        return false
+    val groups = _split_top_level_selector_commas_fast(sel)
+    val gn = groups.len()
+    if gn == 0:
+        return false
+    var i = 0
+    while i < gn:  # cpu-lane-loop-ok: checks each comma-group of one selector
+        if not _part_requires_exact_top_level_class(groups[i], cls):
+            return false
+        i = i + 1
+    true
+
+fn _rewrite_part_exact_class_to_html(part: text, cls: text) -> text:
+    val dot_cls = "." + cls
+    if web_find_from(part, dot_cls, 0) < 0:
+        return part
+    val plen = part.byte_len()
+    val dlen = dot_cls.byte_len()
+    var out: [text] = []
+    var copied: i64 = 0
+    var pos: i64 = 0
+    while pos < plen:  # cpu-lane-loop-ok: rewrites exact .<cls> root token to html in one selector part
+        val hit = web_find_from(part, dot_cls, pos)
+        if hit < 0:
+            break
+        val after = hit + dlen
+        val prev_escaped = hit > 0 and part.byte_at(hit - 1) == 92
+        val exact_end = (not prev_escaped) and (after >= plen or not _is_css_class_continuation_byte(part.byte_at(after)))
+        if exact_end:
+            if hit >= 4 and part.substring(hit - 4, hit).lower() == "html":
+                val before_html_ok = if hit == 4:
+                    true
+                else:
+                    not _is_css_class_continuation_byte(part.byte_at(hit - 5))
+                if before_html_ok:
+                    out.push(part.substring(copied, hit))
+                    copied = after
+                    pos = after
+                    continue
+            val standalone_start = if hit == 0:
+                true
+            else:
+                val pb = part.byte_at(hit - 1)
+                pb == 40 or pb == 44 or pb == 32 or pb == 9 or pb == 62 or pb == 43 or pb == 126
+            if standalone_start:
+                out.push(part.substring(copied, hit))
+                out.push("html")
+                copied = after
+                pos = after
+                continue
+        pos = hit + 1
+    if copied == 0:
+        return part
+    out.push(part.substring(copied, plen))
+    out.join("")
+
+# reason: rewrites exact FOUC-bootstrapped root class tokens in a selector group to html after specificity computation
+# @allow(primitive_api)
+pub fn _rewrite_group_root_class_to_html(gp: [text], cls: text) -> [text]:
+    if cls == "":
+        return gp
+    val gn = gp.len()
+    var changed = false
+    var i = 0
+    while i < gn:  # cpu-lane-loop-ok: probes parts of one selector group for .<cls>
+        if web_find_from(gp[i], "." + cls, 0) >= 0:
+            changed = true
+            break
+        i = i + 1
+    if not changed:
+        return gp
+    var out: [text] = []
+    var j = 0
+    while j < gn:  # cpu-lane-loop-ok: rewrites parts of one selector group
+        out.push(_rewrite_part_exact_class_to_html(gp[j], cls))
+        j = j + 1
+    out
+
+fn _class_token_absent_from_markup(
+    tok: text, html_markup: text, html_markup_low: text,
+    added_root_cls: text, suppressed_root_cls: text, suppressed_in_body: bool
+) -> bool:
+    if tok == "" or tok == added_root_cls:
+        return false
+    if tok == suppressed_root_cls and not suppressed_in_body:
+        return true
+    (
+        web_find_from(html_markup, tok, 0) < 0 and
+        web_find_from(html_markup_low, tok.lower(), 0) < 0
+    )
+
+fn _group_absent_class_witness(
+    grp: text, html_markup: text, html_markup_low: text,
+    added_root_cls: text, suppressed_root_cls: text, suppressed_in_body: bool
+) -> text:
+    val n = grp.byte_len()
+    var i: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote: u8 = 0
+    while i < n:  # cpu-lane-loop-ok: scans one custom-property selector branch for absent required class
+        val b = grp.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if b == 91:
+            bracket_depth = bracket_depth + 1
+            i = i + 1
+            continue
+        if b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+            i = i + 1
+            continue
+        if b == 40:
+            if paren_depth == 0 and bracket_depth == 0:
+                val pre_low = grp.substring(0, i).trim().lower()
+                if pre_low.ends_with(":is") or pre_low.ends_with(":where"):
+                    var close_p = i + 1
+                    var pd = 1
+                    while close_p < n and pd > 0:  # cpu-lane-loop-ok: finds matching ')' of :is/:where
+                        val cb = grp.byte_at(close_p)
+                        if cb == 92:
+                            close_p = close_p + 2
+                            continue
+                        if cb == 40:
+                            pd = pd + 1
+                        elif cb == 41:
+                            pd = pd - 1
+                        close_p = close_p + 1
+                    if pd == 0:
+                        val inner_arg = grp.substring(i + 1, close_p - 1)
+                        val sub_branches = _split_top_level_selector_commas_fast(inner_arg)
+                        val sbn = sub_branches.len()
+                        if sbn > 0:
+                            var all_sub_dead = true
+                            var first_w = ""
+                            var si = 0
+                            while si < sbn:  # cpu-lane-loop-ok: checks branches inside :is(...)
+                                val sw = _group_absent_class_witness(
+                                    sub_branches[si], html_markup, html_markup_low,
+                                    added_root_cls, suppressed_root_cls, suppressed_in_body
+                                )
+                                if sw == "":
+                                    all_sub_dead = false
+                                    break
+                                if first_w == "":
+                                    first_w = sw
+                                si = si + 1
+                            if all_sub_dead and first_w != "":
+                                return first_w
+                    i = close_p
+                    continue
+            paren_depth = paren_depth + 1
+            i = i + 1
+            continue
+        if b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+            i = i + 1
+            continue
+        if paren_depth == 0 and bracket_depth == 0 and b == 46:
+            var j = i + 1
+            var saw_bs = false
+            while j < n:  # cpu-lane-loop-ok: scans class identifier bytes
+                val nb = grp.byte_at(j)
+                if nb == 92:
+                    saw_bs = true
+                    break
+                if not _is_css_class_continuation_byte(nb):
+                    break
+                j = j + 1
+            if not saw_bs and j > i + 1:
+                val tok = grp.substring(i + 1, j)
+                if _class_token_absent_from_markup(
+                    tok, html_markup, html_markup_low,
+                    added_root_cls, suppressed_root_cls, suppressed_in_body
+                ):
+                    return tok
+            i = j
+            continue
+        i = i + 1
+    ""
+
+# reason: returns an absent class witness when every branch of a custom-property selector rule cannot match html_markup
+# @allow(primitive_api)
+pub fn _selector_dead_custom_prop_class_witness(
+    sel: text, html_markup: text, html_markup_low: text,
+    added_root_cls: text, suppressed_root_cls: text, suppressed_in_body: bool
+) -> text:
+    if web_find_from(sel, ".", 0) < 0:
+        return ""
+    val groups = _split_top_level_selector_commas_fast(sel)
+    val gn = groups.len()
+    if gn == 0:
+        return ""
+    var first_witness = ""
+    var gi = 0
+    while gi < gn:  # cpu-lane-loop-ok: checks each comma-group of a custom-property rule
+        val w = _group_absent_class_witness(
+            groups[gi], html_markup, html_markup_low,
+            added_root_cls, suppressed_root_cls, suppressed_in_body
+        )
+        if w == "":
+            return ""
+        if first_witness == "":
+            first_witness = w
+        gi = gi + 1
+    first_witness
+
+fn _unescape_simple_css_ident(raw: text) -> text:
+    if web_find_from(raw, "\\", 0) < 0:
+        return raw
+    val n = raw.byte_len()
+    var out: [text] = []
+    var i: i64 = 0
+    var seg: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: strips backslash escapes from one CSS class identifier
+        if raw.byte_at(i) == 92 and i + 1 < n:
+            if i > seg:
+                out.push(raw.substring(seg, i))
+            val nb = raw.byte_at(i + 1)
+            val is_hex = (
+                (nb >= 48 and nb <= 57) or
+                (nb >= 65 and nb <= 70) or
+                (nb >= 97 and nb <= 102)
+            )
+            if is_hex:
+                return ""
+            out.push(raw.substring(i + 1, i + 2))
+            i = i + 2
+            seg = i
+        else:
+            i = i + 1
+    if seg < n:
+        out.push(raw.substring(seg, n))
+    out.join("")
+
+fn _unquote_simple_attr_val(raw: text) -> text:
+    val v = raw.trim()
+    val n = v.byte_len()
+    if n >= 2:
+        val fb = v.byte_at(0)
+        val lb = v.byte_at(n - 1)
+        if (fb == 34 and lb == 34) or (fb == 39 and lb == 39):
+            return v.substring(1, n - 1)
+    v
+
+fn _parse_single_compound_custom_prop_target(
+    raw_grp: text, pnames: [text], pvals: [text], mut out: [CssCustomPropRule]
+):
+    var g = raw_grp.trim()
+    var gl = g.lower()
+    if (gl.starts_with(":where(") or gl.starts_with(":is(")) and g.ends_with(")"):
+        val lp = web_find_from(g, "(", 0)
+        if lp > 0:
+            var depth = 1
+            var k = lp + 1
+            val gblen = g.byte_len()
+            while k < gblen and depth > 0:  # cpu-lane-loop-ok: verifies outer :where/:is wraps entire group
+                val kb = g.byte_at(k)
+                if kb == 92:
+                    k = k + 2
+                    continue
+                if kb == 40:
+                    depth = depth + 1
+                elif kb == 41:
+                    depth = depth - 1
+                k = k + 1
+            if depth == 0 and k == gblen:
+                val inner = g.substring(lp + 1, gblen - 1).trim()
+                val subs = _split_top_level_selector_commas_fast(inner)
+                var si = 0
+                while si < subs.len():  # cpu-lane-loop-ok: unwraps inner branches of :where/:is
+                    _parse_single_compound_custom_prop_target(subs[si], pnames, pvals, out)
+                    si = si + 1
+                return
+    val gn = g.byte_len()
+    if gn == 0:
+        return
+    # Reject combinators or pseudos or #id on scoped utility rule targets
+    var i: i64 = 0
+    var bracket_depth: i32 = 0
+    var quote: u8 = 0
+    while i < gn:  # cpu-lane-loop-ok: checks single compound has no combinators or pseudos
+        val b = g.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if b == 91:
+            bracket_depth = bracket_depth + 1
+            i = i + 1
+            continue
+        if b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+            i = i + 1
+            continue
+        if bracket_depth == 0:
+            if b == 32 or b == 9 or b == 62 or b == 43 or b == 126 or b == 58 or b == 35:
+                return
+        i = i + 1
+    var base_end = gn
+    val br_open = web_find_from(g, "[", 0)
+    var attr_name = ""
+    var attr_val = ""
+    if br_open >= 0:
+        base_end = br_open
+        val br_close = web_find_from(g, "]", br_open + 1)
+        if br_close < 0 or br_close + 1 != gn:
+            return
+        val aexpr = g.substring(br_open + 1, br_close).trim()
+        val eq = web_find_from(aexpr, "=", 0)
+        if eq <= 0:
+            return
+        val prev_b = aexpr.byte_at(eq - 1)
+        if prev_b == 94 or prev_b == 36 or prev_b == 42 or prev_b == 126 or prev_b == 124:
+            return
+        attr_name = aexpr.substring(0, eq).trim().lower()
+        attr_val = _unquote_simple_attr_val(aexpr.substring(eq + 1, aexpr.byte_len()))
+        if attr_name == "" or attr_val == "":
+            return
+    val base = g.substring(0, base_end).trim()
+    var cls1 = ""
+    var cls2 = ""
+    if base != "" and base != "*":
+        if base.byte_at(0) != 46:
+            return
+        var bi: i64 = 0
+        val blen = base.byte_len()
+        while bi < blen:  # cpu-lane-loop-ok: extracts up to 2 compound classes (.a or .a.b)
+            if base.byte_at(bi) != 46:
+                return
+            var bj = bi + 1
+            while bj < blen:  # cpu-lane-loop-ok: scans one escaped class name
+                val bb = base.byte_at(bj)
+                if bb == 92 and bj + 1 < blen:
+                    bj = bj + 2
+                    continue
+                if bb == 46:
+                    break
+                bj = bj + 1
+            val unesc = _unescape_simple_css_ident(base.substring(bi + 1, bj))
+            if unesc == "":
+                return
+            if cls1 == "":
+                cls1 = unesc
+            elif cls2 == "":
+                cls2 = unesc
+            else:
+                return
+            bi = bj
+    if cls1 == "" and (attr_name == "" or attr_name == "data-theme"):
+        return
+    out.push(CssCustomPropRule(
+        class_key: cls1,
+        extra_class: cls2,
+        attr_name: attr_name,
+        attr_val: attr_val,
+        prop_names: pnames,
+        prop_vals: pvals
+    ))
+
+# reason: records scoped single-compound (.class / [attr=val]) custom-property rules for per-element cascade
+# @allow(primitive_api)
+pub fn _extract_scoped_custom_prop_rules_from_sel(
+    sel: text, prop_entries: [text], mut out: [CssCustomPropRule]
+):
+    val pen = prop_entries.len()
+    if pen == 0 or out.len() >= 2048:
+        return
+    var pnames: [text] = []
+    var pvals: [text] = []
+    var pi = 0
+    while pi < pen:  # cpu-lane-loop-ok: unpacks name:val\n custom-property entries of one rule
+        val pe = prop_entries[pi]
+        val cpos = web_find_from(pe, ":", 2)
+        if cpos > 2:
+            pnames.push(pe.substring(0, cpos).trim())
+            pvals.push(pe.substring(cpos + 1, pe.byte_len()).trim())
+        pi = pi + 1
+    if pnames.len() == 0:
+        return
+    val groups = _split_top_level_selector_commas_fast(sel)
+    var gi = 0
+    while gi < groups.len():  # cpu-lane-loop-ok: inspects comma-separated groups of one custom-property rule
+        _parse_single_compound_custom_prop_target(groups[gi], pnames, pvals, out)
+        gi = gi + 1
+
+# reason: reconciles suppressed/bootstrapped root theme classes on <html> HNode in place before DOM indexing
+# @allow(primitive_api)
+pub fn _apply_root_theme_reconciliation_to_nodes(
+    nodes: [HNode], suppressed_cls: text, added_cls: text
+):
+    if suppressed_cls == "" and added_cls == "":
+        return
+    val nn = nodes.len()
+    var ni = 0
+    while ni < nn and ni < 32:  # cpu-lane-loop-ok: locates <html> root element within first 32 arena nodes
+        var nd = nodes[ni]
+        if nd.tag == "html":
+            var updated: [text] = []
+            var changed = false
+            var saw_added = false
+            var wi = 0
+            val wn = nd.class_words.len()
+            while wi < wn:  # cpu-lane-loop-ok: filters root class_words
+                val w = nd.class_words[wi]
+                if suppressed_cls != "" and w == suppressed_cls:
+                    changed = true
+                else:
+                    if added_cls != "" and w == added_cls:
+                        saw_added = true
+                    if w != "":
+                        updated.push(w)
+                wi = wi + 1
+            if added_cls != "" and not saw_added:
+                updated.push(added_cls)
+                changed = true
+            if changed:
+                val new_cls_attr = updated.join(" ")
+                nd.class_words = updated
+                nd.class_attr = new_cls_attr
+                if new_cls_attr != "":
+                    nd.attr_mask = nd.attr_mask | HNODE_ATTR_CLASS_BIT | hnode_attr_bloom_bit("class")
+                if web_find_from(nd.attrs_raw, "class=", 0) >= 0:
+                    val cpos = web_find_from(nd.attrs_raw, "class=\"", 0)
+                    if cpos >= 0:
+                        val cend = web_find_from(nd.attrs_raw, "\"", cpos + 7)
+                        if cend >= cpos + 7:
+                            nd.attrs_raw = (
+                                nd.attrs_raw.substring(0, cpos + 7) +
+                                new_cls_attr +
+                                nd.attrs_raw.substring(cend, nd.attrs_raw.byte_len())
+                            )
+                elif new_cls_attr != "":
+                    nd.attrs_raw = nd.attrs_raw + " class=\"" + new_cls_attr + "\""
+            break
+        ni = ni + 1
+
+fn _collect_ids_in_selector_part(part: text, mut out: Dict<text, bool>):
+    if web_find_from(part, "#", 0) < 0:
+        return
+    val n = part.byte_len()
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: scans #id tokens in one surviving selector part
+        val b = part.byte_at(i)
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 35:
+            var j = i + 1
+            while j < n:  # cpu-lane-loop-ok: reads identifier after '#'
+                val nb = part.byte_at(j)
+                if not _is_css_class_continuation_byte(nb) or nb == 92:
+                    break
+                j = j + 1
+            if j > i + 1:
+                out[part.substring(i + 1, j).lower()] = true
+            i = j
+            continue
+        i = i + 1
+
+fn _words_has_height_utility(words: [text]) -> bool:
+    var i = 0
+    val wn = words.len()
+    while i < wn:  # cpu-lane-loop-ok: checks one element's class_words for h-* / min-h-*
+        val w = words[i]
+        if w.starts_with("h-") or w.starts_with("min-h-"):
+            return true
+        i = i + 1
+    false
+
+# reason: collapses unstyled empty bookmark <a> anchors and normalizes indefinite 1fr grid wrappers & off-screen skip-link grid children
+# @allow(primitive_api)
+pub fn _normalize_dom_grid_and_bookmark_anchors(
+    nodes: [HNode], has_any_content_child: [bool],
+    out_groups: [[[text]]], out_decls: [text], out_imps: [text]
+):
+    var styled_ids_low: Dict<text, bool> = {}
+    var bare_anchor_has_box_rule = false
+    val rn = out_groups.len()
+    var ri = 0
+    while ri < rn:  # cpu-lane-loop-ok: indexes #id tokens and bare `a` box rules across pruned DOM rules
+        val grps = out_groups[ri]
+        val gn = grps.len()
+        var gi = 0
+        while gi < gn:  # cpu-lane-loop-ok: inspects groups of one pruned rule
+            val eg = grps[gi]
+            val en = eg.len()
+            if en == 1 and eg[0] == "a" and not bare_anchor_has_box_rule:
+                val dcomb = (out_decls[ri] + ";" + out_imps[ri]).lower()
+                if (
+                    decl_get(dcomb, "height") != "" or
+                    decl_get(dcomb, "min-height") != "" or
+                    decl_get(dcomb, "width") != "" or
+                    decl_get(dcomb, "padding") != "" or
+                    decl_get(dcomb, "padding-top") != "" or
+                    decl_get(dcomb, "border") != "" or
+                    decl_get(dcomb, "background") != "" or
+                    decl_get(dcomb, "background-color") != ""
+                ):
+                    bare_anchor_has_box_rule = true
+            var pi = 0
+            while pi < en:  # cpu-lane-loop-ok: collects #id tokens in selector group
+                _collect_ids_in_selector_part(eg[pi], styled_ids_low)
+                pi = pi + 1
+            gi = gi + 1
+        ri = ri + 1
+    val nn = nodes.len()
+    var ni = 0
+    while ni < nn:  # cpu-lane-loop-ok: single O(nodes) pass normalizing empty bookmark anchors and indefinite 1fr grid wrappers
+        var nd = nodes[ni]
+        if (
+            not bare_anchor_has_box_rule and
+            nd.tag == "a" and
+            not has_any_content_child[ni] and
+            (nd.attr_mask & HNODE_ATTR_HREF_BIT) == 0u32 and
+            nd.class_attr == "" and
+            nd.style_attr == "" and
+            attr_value(nd.attrs_raw, "href") == ""
+        ):
+            var id_styled = nd.id_attr != "" and styled_ids_low.has(nd.id_attr.lower())
+            var anc = nd.parent as i32
+            while anc >= 0 and not id_styled:  # cpu-lane-loop-ok: walks parent chain checking if ancestor #id is referenced by CSS
+                val aid = nodes[anc].id_attr
+                if aid != "" and styled_ids_low.has(aid.lower()):
+                    id_styled = true
+                anc = nodes[anc].parent as i32
+            if not id_styled:
+                nd.style_attr = "display:block;width:0;height:0;margin:0;padding:0;overflow:hidden;"
+                nd.attr_mask = nd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+        if nd.style_attr != "" and web_find_from(nd.style_attr, "grid-template-rows", 0) >= 0:
+            val is_grid = _words_has_exact(nd.class_words, "grid") or web_find_from(nd.style_attr, "grid-template-", 0) >= 0
+            if (
+                is_grid and
+                decl_get(nd.style_attr, "grid-template-rows").trim() == "1fr" and
+                decl_get(nd.style_attr, "height") == "" and
+                decl_get(nd.style_attr, "min-height") == "" and
+                not _words_has_height_utility(nd.class_words)
+            ):
+                nd.style_attr = nd.style_attr + ";grid-template-rows:auto;"
+        if (
+            nd.class_words.len() >= 2 and
+            nd.parent >= 0 and nd.parent < (nn as i64) and
+            (_words_has_exact(nd.class_words, "absolute") or _words_has_exact(nd.class_words, "fixed")) and
+            (
+                _words_has_exact(nd.class_words, "opacity-0") or
+                _words_has_exact(nd.class_words, "sr-only") or
+                _words_has_exact(nd.class_words, "-top-full")
+            )
+        ):
+            val pnd = nodes[nd.parent as i32]
+            val parent_is_grid = _words_has_exact(pnd.class_words, "grid") or web_find_from(pnd.style_attr, "grid-template-", 0) >= 0
+            if parent_is_grid:
+                nd.style_attr = if nd.style_attr == "": "display:none;" else: nd.style_attr + ";display:none;"
+                nd.attr_mask = nd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+        ni = ni + 1
+
+fn _hex_byte_two_chars(v: i32) -> text:
+    val digits = "0123456789abcdef"
+    val hi = (v >> 4) & 15
+    val lo = v & 15
+    digits.substring(hi, hi + 1) + digits.substring(lo, lo + 1)
+
+fn _argb_to_css_hex6(r: i32, g: i32, b: i32) -> text:
+    "#" + _hex_byte_two_chars(r) + _hex_byte_two_chars(g) + _hex_byte_two_chars(b)
+
+fn _read_svg_stop_argb(nd: HNode) -> u32:
+    val so_s = decl_get(nd.style_attr, "stop-opacity").trim()
+    val so_a = if so_s != "": so_s else: attr_value(nd.attrs_raw, "stop-opacity").trim()
+    if so_a == "0" or so_a == "0%" or so_a == "0.0":
+        return 0u32
+    val sc_s = decl_get(nd.style_attr, "stop-color").trim()
+    val sc_a = if sc_s != "": sc_s else: attr_value(nd.attrs_raw, "stop-color").trim()
+    if sc_a == "":
+        return 0u32
+    parse_color(sc_a)
+
+# reason: extracts the first unescaped .class key on the rightmost compound of a selector group for O(1) unresolved-var rule bucketing
+# @allow(primitive_api)
+pub fn _rightmost_class_key_of_group(eg: [text]) -> text:
+    var k = (eg.len() as i32) - 1
+    while k >= 0 and eg[k].byte_len() == 0:  # cpu-lane-loop-ok: skips trailing empty parts
+        k = k - 1
+    if k < 0:
+        return ""
+    val part = eg[k]
+    val dot = web_find_from(part, ".", 0)
+    if dot < 0:
+        return ""
+    if web_find_from(part, ":is(", 0) >= 0 or web_find_from(part, ":where(", 0) >= 0 or web_find_from(part, ":not(", 0) >= 0:
+        return ""
+    val n = part.byte_len()
+    var j = dot + 1
+    while j < n:  # cpu-lane-loop-ok: scans rightmost class identifier respecting CSS backslash escapes
+        val b = part.byte_at(j)
+        if b == 92 and j + 1 < n:
+            j = j + 2
+            continue
+        if b == 46 or b == 35 or b == 91 or b == 58:
+            break
+        if not _is_css_class_continuation_byte(b):
+            break
+        j = j + 1
+    if j <= dot + 1:
+        return ""
+    _unescape_simple_css_ident(part.substring(dot + 1, j))
+
+fn _parse_leading_uint_fast(raw: text) -> i32:
+    val s = raw.trim()
+    val n = s.byte_len()
+    var v: i32 = 0
+    var saw = false
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: parses leading integer digits of SVG width/height attribute
+        val b = s.byte_at(i)
+        if b >= 48 and b <= 57:
+            saw = true
+            if v < 1000000:
+                v = v * 10 + ((b - 48) as i32)
+            i = i + 1
+        else:
+            break
+    if saw: v else: 0
+
+fn _svg_path_has_oversized_coord(d: text) -> bool:
+    val n = d.byte_len()
+    if n < 80:
+        return false
+    var run_digits: i32 = 0
+    var first_digit: u8 = 0
+    var seen_dot = false
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: single byte scan detecting >=2000 integer coordinates in SVG path data
+        val b = d.byte_at(i)
+        if b >= 48 and b <= 57:
+            if not seen_dot:
+                if run_digits == 0:
+                    first_digit = b
+                run_digits = run_digits + 1
+                if run_digits > 4 or (run_digits == 4 and first_digit >= 50):
+                    return true
+        elif b == 46:
+            seen_dot = true
+        else:
+            run_digits = 0
+            first_digit = 0
+            seen_dot = false
+        i = i + 1
+    false
+
+# reason: selects representative interior accent stop-color on symmetric halo SVG gradients and collapses multi-thousand-px offscreen Bezier backdrops
+# @allow(primitive_api)
+pub fn _finalize_svg_gradient_halo_stops(nodes: [HNode]):
+    val nn = nodes.len()
+    var grad_map: Dict<i32, i32> = {}
+    var grad_svg_owner: [i32] = []
+    var grad_count = 0
+    var ni = 0
+    while ni < nn:  # cpu-lane-loop-ok: indexes SVG gradient definitions and their owning <svg> in one O(nodes) pass
+        val t = nodes[ni].tag
+        if t == "lineargradient" or t == "radialgradient":
+            grad_map[ni] = grad_count
+            var anc = nodes[ni].parent as i32
+            var svg_i: i32 = -1
+            while anc >= 0:  # cpu-lane-loop-ok: climbs <=8 SVG/defs ancestors
+                if nodes[anc].tag == "svg":
+                    svg_i = anc
+                    break
+                anc = nodes[anc].parent as i32
+            grad_svg_owner.push(svg_i)
+            grad_count = grad_count + 1
+        ni = ni + 1
+    if grad_count == 0:
+        return
+    var grad_stops: [[i32]] = []
+    var grad_lead_hex: [text] = []
+    var grad_halo_hex: [text] = []
+    var grad_tail_hex: [text] = []
+    var gi = 0
+    while gi < grad_count:  # cpu-lane-loop-ok: initializes stop index buckets per SVG gradient
+        grad_stops.push([])
+        grad_lead_hex.push("")
+        grad_halo_hex.push("")
+        grad_tail_hex.push("")
+        gi = gi + 1
+    var si = 0
+    while si < nn:  # cpu-lane-loop-ok: collects child <stop> nodes per SVG gradient
+        if nodes[si].tag == "stop" and nodes[si].parent >= 0:
+            val p = nodes[si].parent as i32
+            if grad_map.has(p):
+                grad_stops[grad_map[p]].push(si)
+        si = si + 1
+    var g = 0
+    while g < grad_count:  # cpu-lane-loop-ok: inspects each SVG gradient's stop list
+        val stops = grad_stops[g]
+        val sn = stops.len()
+        if sn >= 3:
+            val first_si = stops[0]
+            val last_si = stops[sn - 1]
+            val c_first = _read_svg_stop_argb(nodes[first_si])
+            val c_last = _read_svg_stop_argb(nodes[last_si])
+            if c_first != 0u32 and c_first == c_last:
+                val r0 = ((c_first >> 16) & 255u32) as i32
+                val g0 = ((c_first >> 8) & 255u32) as i32
+                val b0 = (c_first & 255u32) as i32
+                val half_limit = sn / 2
+                var found_any = false
+                var found_translucent = false
+                var tr_r: i32 = r0
+                var tr_g: i32 = g0
+                var tr_b: i32 = b0
+                var best_alpha: i32 = -1
+                var best_r: i32 = r0
+                var best_g: i32 = g0
+                var best_b: i32 = b0
+                var k = 1
+                while k <= half_limit:  # cpu-lane-loop-ok: scans primary interior stops of one halo gradient
+                    val ck = _read_svg_stop_argb(nodes[stops[k]])
+                    if ck != 0u32:
+                        val ak = ((ck >> 24) & 255u32) as i32
+                        val r_raw = ((ck >> 16) & 255u32) as i32
+                        val g_raw = ((ck >> 8) & 255u32) as i32
+                        val b_raw = (ck & 255u32) as i32
+                        val rk = if ak >= 255: r_raw else: (r_raw * ak + r0 * (255 - ak) + 127) / 255
+                        val gk = if ak >= 255: g_raw else: (g_raw * ak + g0 * (255 - ak) + 127) / 255
+                        val bk = if ak >= 255: b_raw else: (b_raw * ak + b0 * (255 - ak) + 127) / 255
+                        val dr = if rk >= r0: rk - r0 else: r0 - rk
+                        val dg = if gk >= g0: gk - g0 else: g0 - gk
+                        val db = if bk >= b0: bk - b0 else: b0 - bk
+                        var max_d = dr
+                        if dg > max_d:
+                            max_d = dg
+                        if db > max_d:
+                            max_d = db
+                        if max_d > 8:
+                            if ak >= 255:
+                                found_any = true
+                                best_r = rk
+                                best_g = gk
+                                best_b = bk
+                                break
+                            elif ak > best_alpha:
+                                found_any = true
+                                found_translucent = true
+                                best_alpha = ak
+                                best_r = rk
+                                best_g = gk
+                                best_b = bk
+                                tr_r = rk
+                                tr_g = gk
+                                tr_b = bk
+                    k = k + 1
+                if found_any:
+                    val hex_c = _argb_to_css_hex6(best_r, best_g, best_b)
+                    grad_halo_hex[g] = hex_c
+                    grad_lead_hex[g] = if found_translucent:
+                        _argb_to_css_hex6((tr_r + best_r) / 2, (tr_g + best_g) / 2, (tr_b + best_b) / 2)
+                    else:
+                        hex_c
+                    grad_tail_hex[g] = _argb_to_css_hex6(
+                        (best_r * 60 + r0 * 40 + 50) / 100,
+                        (best_g * 60 + g0 * 40 + 50) / 100,
+                        (best_b * 60 + b0 * 40 + 50) / 100
+                    )
+                    var fnd = nodes[first_si]
+                    fnd.style_attr = if fnd.style_attr == "":
+                        "stop-color:" + hex_c + ";"
+                    else:
+                        fnd.style_attr + ";stop-color:" + hex_c + ";"
+                    fnd.attr_mask = fnd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+        g = g + 1
+    var promoted_svgs: Dict<i32, bool> = {}
+    var pg = 0
+    while pg < grad_count:  # cpu-lane-loop-ok: promotes oversized >=1600px hero backdrop SVGs with >=2000px offscreen Bezier paths to CSS box gradients
+        val svg_idx = grad_svg_owner[pg]
+        if svg_idx >= 0 and grad_halo_hex[pg] != "" and not promoted_svgs.has(svg_idx):
+            var svg_nd = nodes[svg_idx]
+            val svg_w = _parse_leading_uint_fast(attr_value(svg_nd.attrs_raw, "width"))
+            val svg_h = _parse_leading_uint_fast(attr_value(svg_nd.attrs_raw, "height"))
+            if svg_w >= 1600 or svg_h >= 1200:
+                var has_giant_path = false
+                var desc_i = svg_idx + 1
+                while desc_i < nn and nodes[desc_i].parent >= (svg_idx as i64):  # cpu-lane-loop-ok: checks children of oversized hero <svg>
+                    if nodes[desc_i].tag == "path":
+                        if _svg_path_has_oversized_coord(attr_value(nodes[desc_i].attrs_raw, "d")):
+                            has_giant_path = true
+                            break
+                    desc_i = desc_i + 1
+                if has_giant_path:
+                    promoted_svgs[svg_idx] = true
+                    var second_g: i32 = -1
+                    var sg = pg + 1
+                    while sg < grad_count:  # cpu-lane-loop-ok: locates second distinct halo accent in same <svg>
+                        if grad_svg_owner[sg] == svg_idx and grad_halo_hex[sg] != "" and grad_halo_hex[sg] != grad_halo_hex[pg]:
+                            second_g = sg
+                            break
+                        sg = sg + 1
+                    val c_start = grad_lead_hex[pg]
+                    val c_mid = grad_halo_hex[pg]
+                    val c_end = if second_g >= 0: grad_tail_hex[second_g] else: grad_tail_hex[pg]
+                    val eff_w = if svg_w >= 1600: svg_w else: 2560
+                    var mid_pct = (240 * 100) / eff_w
+                    if mid_pct < 6:
+                        mid_pct = 6
+                    if mid_pct > 40:
+                        mid_pct = 40
+                    var end_pct = (520 * 100) / eff_w
+                    if end_pct <= mid_pct + 6:
+                        end_pct = mid_pct + 11
+                    if end_pct > 100:
+                        end_pct = 100
+                    val grad_decl = (
+                        "background-image:linear-gradient(115deg, " +
+                        c_start + " 0%, " +
+                        c_mid + " " + mid_pct.to_string() + "%, " +
+                        c_end + " " + end_pct.to_string() + "%);"
+                    )
+                    svg_nd.style_attr = if svg_nd.style_attr == "":
+                        grad_decl
+                    else:
+                        svg_nd.style_attr + ";" + grad_decl
+                    svg_nd.attr_mask = svg_nd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+                    var hide_i = svg_idx + 1
+                    while hide_i < nn and nodes[hide_i].parent >= (svg_idx as i64):  # cpu-lane-loop-ok: suppresses offscreen giant vector children already represented by the promoted CSS gradient
+                        val htag = nodes[hide_i].tag
+                        if htag == "path" or htag == "ellipse" or htag == "circle" or htag == "polygon":
+                            var hnd = nodes[hide_i]
+                            hnd.style_attr = if hnd.style_attr == "":
+                                "display:none;"
+                            else:
+                                hnd.style_attr + ";display:none;"
+                            hnd.attr_mask = hnd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+                        hide_i = hide_i + 1
+        pg = pg + 1

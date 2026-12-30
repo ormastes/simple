@@ -1975,15 +1975,12 @@ fn _js_parser_comment_end(expr: text, i: i64) -> i64:
     if expr.byte_at(i) != 47 or i + 1 >= n:
         return -1
     val nxt = expr.byte_at(i + 1)
-    var j = i + 2
     if nxt == 47:
-        while j < n and expr.byte_at(j) != 10:
-            j = j + 1
-        return j - 1
+        val nl = expr.index_of("\n", i + 2)
+        return if nl >= 0: nl - 1 else: n - 1
     if nxt == 42:
-        while j + 1 < n and not (expr.byte_at(j) == 42 and expr.byte_at(j + 1) == 47):
-            j = j + 1
-        return if j + 1 < n: j + 1 else: n - 1
+        val cl = expr.index_of("*/", i + 2)
+        return if cl >= 0: cl + 1 else: n - 1
     -1
 
 # `source` with every comment outside string, template and regex literals
@@ -1994,8 +1991,10 @@ fn _js_parser_comment_end(expr: text, i: i64) -> i64:
 # brace depth at each open template `${`, so comments inside interpolations
 # are blanked too (`${ /* } */ 1 }`).
 fn _js_parser_blank_comments(source: text) -> text:
+    if source.index_of("//", 0) < 0 and source.index_of("/*", 0) < 0:
+        return source
     val n = source.byte_len()
-    var out = ""
+    var parts: [text] = []
     var seg_start = 0
     var holes: [i64] = []
     var depth = 0
@@ -2024,7 +2023,9 @@ fn _js_parser_blank_comments(source: text) -> text:
                 # A block comment spanning a line is a line terminator for
                 # ASI (`return /*\n*/ 5` returns undefined), so keep one `\n`.
                 val sep = if source.byte_at(i + 1) == 42 and source.slice(i, c_end + 1).contains("\n"): "\n" else: " "
-                out = out + source.slice(seg_start, i) + sep
+                if i > seg_start:
+                    parts.push(source.slice(seg_start, i))
+                parts.push(sep)
                 i = c_end
                 seg_start = c_end + 1
             else:
@@ -2041,7 +2042,9 @@ fn _js_parser_blank_comments(source: text) -> text:
         i = i + 1
     if seg_start == 0:
         return source
-    out + source.slice(seg_start, n)
+    if seg_start < n:
+        parts.push(source.slice(seg_start, n))
+    parts.join("")
 
 # Index of the byte that ends the template text run starting at `start`
 # (just after a backtick or an interpolation's closing `}`): the closing
@@ -2573,14 +2576,16 @@ fn _js_parser_regex_literal_at(expr: text, pos: i64, end: i64) -> JsExpression:
 fn _js_parser_string_end(expr: text, start: i64) -> i64:
     val n = expr.byte_len()
     val quote = expr.byte_at(start)
+    val qstr = if quote == 34: "\"" else: "'"
     var i = start + 1
     while i < n:
-        val b = expr.byte_at(i)
-        if b == 92:
-            i = i + 1
-        elif b == quote:
-            return i
-        i = i + 1
+        val nq = expr.index_of(qstr, i)
+        if nq < 0:
+            return n
+        val nbs = expr.index_of("\\", i)
+        if nbs < 0 or nq < nbs:
+            return nq
+        i = nbs + 2
     n
 
 # Index of the closing backtick of the template literal starting at `start`,
@@ -2957,29 +2962,19 @@ pub fn js_source_syntax_error(source: text) -> text:
             continue
         if b == 39 or b == 34:
             val quote = b
-            i = i + 1
-            while i < n:
-                val sb = source.byte_at(i)
-                if sb == 92:
-                    i = i + 2
-                    continue
-                if sb == quote:
-                    break
-                i = i + 1
+            val str_end = _js_parser_string_end(source, i)
             prev_b = quote
             word_start = -1
             word_end = -1
-            i = i + 1
+            i = if str_end < n: str_end + 1 else: n
             continue
         elif b == 47 and i + 1 < n and source.byte_at(i + 1) == 47:
-            while i < n and source.byte_at(i) != 10:
-                i = i + 1
+            val nl = source.index_of("\n", i + 2)
+            i = if nl >= 0: nl else: n
             continue
         elif b == 47 and i + 1 < n and source.byte_at(i + 1) == 42:
-            i = i + 2
-            while i + 1 < n and not (source.byte_at(i) == 42 and source.byte_at(i + 1) == 47):
-                i = i + 1
-            i = i + 2
+            val cl = source.index_of("*/", i + 2)
+            i = if cl >= 0: cl + 2 else: n
             continue
         elif b == 47 and _js_regex_context_byte(source, prev_b, word_start, word_end):
             # Regex literal: skip to the unescaped closing `/`, treating `[...]`

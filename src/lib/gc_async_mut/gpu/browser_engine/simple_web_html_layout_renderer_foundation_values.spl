@@ -273,7 +273,9 @@ pub fn html_has_presentational_attr(inner: text) -> bool:
                 _html_attr_name_at(inner, inner_len, i, "height") or
                 _html_attr_name_at(inner, inner_len, i, "align") or
                 _html_attr_name_at(inner, inner_len, i, "valign") or
-                _html_attr_name_at(inner, inner_len, i, "dir")
+                _html_attr_name_at(inner, inner_len, i, "dir") or
+                _html_attr_name_at(inner, inner_len, i, "cellspacing") or
+                _html_attr_name_at(inner, inner_len, i, "cellpadding")
             ):
                 return true
         i = i + 1
@@ -421,20 +423,65 @@ fn parse_alpha_fraction_range(s: text, start: i32, end: i32) -> i32:
         return 255
     (frac_num * 255 + frac_den / 2) / frac_den
 
+# True for a CSS gradient colour-space name (CSS Color 4 §12.1).
+fn _is_css_gradient_color_space(tok: text) -> bool:
+    (
+        tok == "srgb" or tok == "srgb-linear" or tok == "display-p3" or
+        tok == "a98-rgb" or tok == "prophoto-rgb" or tok == "rec2020" or
+        tok == "lab" or tok == "oklab" or tok == "xyz" or
+        tok == "xyz-d50" or tok == "xyz-d65" or
+        tok == "hsl" or tok == "hwb" or tok == "lch" or tok == "oklch"
+    )
+
+# Strips an optional CSS Color 4 `<color-interpolation-method>` clause
+# (`in oklab`, `in oklch shorter hue`, ...) from a gradient header token
+# (`"to right in oklab"` -> `"to right"`, `"135deg in oklch"` -> `"135deg"`,
+# `"in oklab"` -> `""`). Non-matching tokens return lowered/trimmed unchanged.
+# reason: shared CSS gradient header normalizer across foundation, decl_apply, and paint
+# @allow(primitive_api)
+pub fn strip_gradient_color_space_clause(s: text) -> text:
+    val t = s.trim().lower()
+    if t.byte_len() == 0:
+        return ""
+    if text_starts_with_portable(t, "in "):
+        val rest = t.substring(3, t.byte_len()).trim()
+        val sp = find_from(rest, " ", 0)
+        val cs = if sp >= 0: rest.substring(0, sp) else: rest
+        if _is_css_gradient_color_space(cs):
+            return ""
+    val in_pos = text_index_of(t, " in ")
+    if in_pos >= 0:
+        val rest = t.substring(in_pos + 4, t.byte_len()).trim()
+        val sp = find_from(rest, " ", 0)
+        val cs = if sp >= 0: rest.substring(0, sp) else: rest
+        if _is_css_gradient_color_space(cs):
+            return t.substring(0, in_pos).trim()
+    t
+
+# True when a gradient's first comma-separated argument is ONLY a CSS Color 4
+# `<color-interpolation-method>` (`in oklab`, `in oklch longer hue`), with the
+# direction/shape left at its default.
+# reason: shared CSS gradient header predicate across foundation and paint
+# @allow(primitive_api)
+pub fn is_gradient_color_space_only_token(s: text) -> bool:
+    val t = s.trim()
+    t.byte_len() > 0 and strip_gradient_color_space_clause(t).byte_len() == 0
+
 # True for a bare CSS angle token ("45deg", "-90deg", "0.5turn", "200grad",
-# "1rad"). `parse_linear_gradient_color` and `parse_gradient_angle_deg` both
-# need this to tell an angle apart from a color stop — a numeric angle has no
-# color meaning and must never reach `parse_color_any`.
+# "1rad", optionally followed by `in <color-space>`). `parse_linear_gradient_color`
+# and `parse_gradient_angle_deg` both need this to tell an angle apart from a
+# color stop — a numeric angle has no color meaning and must never reach `parse_color_any`.
 fn is_gradient_angle_token(s: text) -> bool:
-    val n = s.byte_len()
+    val stripped = strip_gradient_color_space_clause(s)
+    val n = stripped.byte_len()
     if n == 0:
         return false
     var i = 0
-    if s.substring(0, 1) == "-" or s.substring(0, 1) == "+":
+    if stripped.substring(0, 1) == "-" or stripped.substring(0, 1) == "+":
         i = 1
     var saw_digit = false
     while i < n:
-        val c = s.substring(i, i + 1)
+        val c = stripped.substring(i, i + 1)
         val d = dec_val(c)
         if d < 10:
             saw_digit = true
@@ -445,7 +492,7 @@ fn is_gradient_angle_token(s: text) -> bool:
             break
     if not saw_digit:
         return false
-    val suffix = s.substring(i, n)
+    val suffix = stripped.substring(i, n)
     suffix == "deg" or suffix == "grad" or suffix == "rad" or suffix == "turn"
 
 # Index of the `)` that closes the `(` at `lp`, or -1. A gradient whose stops
@@ -783,7 +830,9 @@ fn is_radial_gradient(raw: text) -> bool:
     text_index_of(raw.lower(), "radial-gradient(") >= 0
 
 fn is_gradient_shape_or_position_token(s: text) -> bool:
-    val lower = s.lower()
+    if is_gradient_color_space_only_token(s):
+        return true
+    val lower = strip_gradient_color_space_clause(s)
     (
         text_starts_with_portable(lower, "circle") or text_starts_with_portable(lower, "ellipse") or
         text_index_of(lower, "at ") >= 0 or lower == "closest-side" or
@@ -879,18 +928,19 @@ fn parse_signed_leading_int(s: text) -> i32:
 # A `<angle>` token (`deg`, `grad`, `rad`, `turn`, decimals allowed) in
 # whole degrees, rounded and reduced to 0..359.
 fn gradient_angle_token_deg(s: text) -> i32:
-    val n = s.byte_len()
+    val clean = strip_gradient_color_space_clause(s)
+    val n = clean.byte_len()
     var i = 0
     var neg = false
-    if n > 0 and s.substring(0, 1) == "-":
+    if n > 0 and clean.substring(0, 1) == "-":
         neg = true
         i = 1
-    elif n > 0 and s.substring(0, 1) == "+":
+    elif n > 0 and clean.substring(0, 1) == "+":
         i = 1
     var v = 0.0
     var scale = 0.0
     while i < n:
-        val c = s.substring(i, i + 1)
+        val c = clean.substring(i, i + 1)
         val d = dec_val(c)
         if d < 10:
             if scale > 0.0:
@@ -904,7 +954,7 @@ fn gradient_angle_token_deg(s: text) -> i32:
             i = i + 1
         else:
             break
-    val unit = s.substring(i, n)
+    val unit = clean.substring(i, n)
     var deg = v
     if unit == "grad":
         deg = v * 0.9
@@ -983,6 +1033,15 @@ pub fn gradient_stop_token(tok: text, em_px: i32) -> [i64]:
 # reason: cascade-time text rewrite of one declaration value; root font in px
 # @allow(primitive_api)
 pub fn gradient_rem_stops_to_px(v: text, root_px: i32) -> text:
+    val active_milli = if _fv_cascade_root_font_milli > 0 and (_fv_cascade_root_font_milli + 500) / 1000 == root_px:
+        _fv_cascade_root_font_milli
+    else:
+        root_px * 1000
+    gradient_rem_stops_to_px_milli(v, active_milli)
+
+# reason: cascade-time text rewrite of one declaration value; fractional root font in milli-px
+# @allow(primitive_api)
+pub fn gradient_rem_stops_to_px_milli(v: text, root_px_milli: i32) -> text:
     if text_index_of(v, "rem") < 0 or text_index_of(v, "gradient(") < 0:
         return v
     var out = ""
@@ -1017,7 +1076,7 @@ pub fn gradient_rem_stops_to_px(v: text, root_px: i32) -> text:
                     else:
                         int_part = int_part * 10 + (dec_val(c) as i64)
                     j = j + 1
-                val px_milli = (int_part * 1000 + frac * 1000 / frac_den) * (root_px as i64)
+                val px_milli = ((int_part * 1000 + frac * 1000 / frac_den) * (root_px_milli as i64) + 500) / 1000
                 val whole = px_milli / 1000
                 val part = px_milli % 1000
                 val part_text = if part == 0: "" elif part < 10: ".00{part}" elif part < 100: ".0{part}" else: ".{part}"
@@ -1091,18 +1150,84 @@ fn parse_signed_nth_int(s: text, target: i32) -> i32:
             i = i + 1
     -1000000
 
+# Sentinel for an authored numeric `max-height: 0` (`Style.max_height_px == 0`
+# means `none` / unset).
+val SIMPLE_WEB_MAX_HEIGHT_ZERO: i32 = -2147483646
+
+# Active cascade viewport and root font-size mirrored from `core.spl`, allowing
+# `foundation_values.spl` and `decl_apply.spl` to resolve `vw`/`vh`/`rem` inside
+# `transform: translate*(...)`, `calc(...)`, and `min-`/`max-` sizing.
+var _fv_cascade_viewport_w: i32 = -1
+var _fv_cascade_viewport_h: i32 = -1
+var _fv_cascade_root_font_px: i32 = 16
+var _fv_cascade_root_font_milli: i32 = 16000
+
+# reason: internal cascade viewport state mirror in CSS px
+# @allow(primitive_api)
+pub fn fv_cascade_viewport_set(w: i32, h: i32):
+    _fv_cascade_viewport_w = w
+    _fv_cascade_viewport_h = h
+
+# reason: internal cascade viewport width getter in CSS px
+# @allow(primitive_api)
+pub fn fv_cascade_viewport_w() -> i32:
+    _fv_cascade_viewport_w
+
+# reason: internal cascade viewport height getter in CSS px
+# @allow(primitive_api)
+pub fn fv_cascade_viewport_h() -> i32:
+    _fv_cascade_viewport_h
+
+# reason: internal cascade root font-size mirror in CSS px
+# @allow(primitive_api)
+pub fn fv_cascade_root_font_set(px: i32):
+    val safe_px = if px > 0: px else: 16
+    _fv_cascade_root_font_px = safe_px
+    _fv_cascade_root_font_milli = safe_px * 1000
+
+# reason: internal cascade root font-size mirror in CSS milli-px (e.g. 10500 for 10.5px)
+# @allow(primitive_api)
+pub fn fv_cascade_root_font_milli_set(px_milli: i32):
+    val safe_milli = if px_milli > 0: px_milli else: 16000
+    _fv_cascade_root_font_milli = safe_milli
+    _fv_cascade_root_font_px = (safe_milli + 500) / 1000
+
+# reason: internal cascade root font-size getter in CSS px
+# @allow(primitive_api)
+pub fn fv_cascade_root_font_px() -> i32:
+    _fv_cascade_root_font_px
+
+# reason: internal cascade root font-size getter in CSS milli-px
+# @allow(primitive_api)
+pub fn fv_cascade_root_font_milli() -> i32:
+    _fv_cascade_root_font_milli
+
 # Sentinel of the translate parsers below: no such component.
 val TRANSLATE_NONE_MILLI: i64 = -1000000000000
 
+fn _translate_unit_apply(val_milli: i64, unit: text, basis: i32) -> i64:
+    if unit == "%":
+        val safe_basis = if basis > 0: basis.to_i64() else: 0
+        return (val_milli * safe_basis) / 100
+    if unit == "rem":
+        return (val_milli * _fv_cascade_root_font_milli.to_i64() + 500) / 1000
+    if unit == "em":
+        return (val_milli * _fv_cascade_root_font_milli.to_i64() + 500) / 1000
+    if (unit == "vw" or unit == "svw" or unit == "lvw" or unit == "dvw") and _fv_cascade_viewport_w > 0:
+        return (val_milli * _fv_cascade_viewport_w.to_i64()) / 100
+    if (unit == "vh" or unit == "svh" or unit == "lvh" or unit == "dvh") and _fv_cascade_viewport_h > 0:
+        return (val_milli * _fv_cascade_viewport_h.to_i64()) / 100
+    val_milli
+
 fn parse_signed_nth_length_milli(s: text, target: i32, basis: i32) -> i64:
     """The `target`-th signed number of `s` in milli-px, a `%` resolved
-    against `basis`; TRANSLATE_NONE_MILLI when there is none.
+    against `basis` (only when `basis > 0`, never against a negative `%`-size
+    sentinel); TRANSLATE_NONE_MILLI when there is none.
 
     CSS transform translate percentages resolve against the element's own
     border box (CSS Transforms 1 §3), so `basis` is the element width for the
-    x axis and its height for the y axis. A unitless/px value is taken as px.
-    A decimal is ONE number (`0.3px` is 300, not 0 and 3); digits past the
-    thousandth are dropped.
+    x axis and its height for the y axis. Viewport (`vw`, `vh`) and root-font
+    (`rem`, `em`) units resolve when an active cascade viewport is set.
     """
     var i = 0
     var seen = 0
@@ -1111,6 +1236,8 @@ fn parse_signed_nth_length_milli(s: text, target: i32, basis: i32) -> i64:
         var sign: i64 = 1
         if s.substring(i, i + 1) == "-":
             sign = -1
+            i = i + 1
+        elif s.substring(i, i + 1) == "+":
             i = i + 1
         val starts_frac = i + 1 < s_len and s.substring(i, i + 1) == "." and dec_val(s.substring(i + 1, i + 2)) < 10
         if i < s_len and (dec_val(s.substring(i, i + 1)) < 10 or starts_frac):
@@ -1132,14 +1259,46 @@ fn parse_signed_nth_length_milli(s: text, target: i32, basis: i32) -> i64:
                     v = v + digit.to_i64() * place
                     place = place / 10
                     i = i + 1
+            var u_end = i
+            while u_end < s_len:
+                val uc = s.substring(u_end, u_end + 1)
+                if uc == "%" or (uc >= "a" and uc <= "z"):
+                    u_end = u_end + 1
+                    if uc == "%":
+                        break
+                else:
+                    break
+            val unit = s.substring(i, u_end)
+            i = u_end
             if seen == target:
-                if i < s_len and s.substring(i, i + 1) == "%":
-                    return (v * sign * basis.to_i64()) / 100
-                return v * sign
+                return _translate_unit_apply(v * sign, unit, basis)
             seen = seen + 1
         else:
             i = i + 1
     TRANSLATE_NONE_MILLI
+
+fn _nth_token_has_percent(s: text, target: i32) -> bool:
+    var i = 0
+    var seen = 0
+    val s_len = s.byte_len()
+    while i < s_len:
+        if s.substring(i, i + 1) == "-" or s.substring(i, i + 1) == "+":
+            i = i + 1
+        val starts_frac = i + 1 < s_len and s.substring(i, i + 1) == "." and dec_val(s.substring(i + 1, i + 2)) < 10
+        if i < s_len and (dec_val(s.substring(i, i + 1)) < 10 or starts_frac):
+            while i < s_len and dec_val(s.substring(i, i + 1)) < 10:
+                i = i + 1
+            if i < s_len and s.substring(i, i + 1) == ".":
+                i = i + 1
+                while i < s_len and dec_val(s.substring(i, i + 1)) < 10:
+                    i = i + 1
+            val is_pct = i < s_len and s.substring(i, i + 1) == "%"
+            if seen == target:
+                return is_pct
+            seen = seen + 1
+        else:
+            i = i + 1
+    false
 
 # The x / y translation of a `transform` (translate / translateX /
 # translateY) or of the individual `translate` property, in milli-px; 0 when
@@ -1148,30 +1307,163 @@ fn parse_signed_nth_length_milli(s: text, target: i32, basis: i32) -> i64:
 # the perpendicular axis.
 fn parse_transform_translate_x_milli(raw: text, box_w: i32, box_h: i32 = 0) -> i64:
     val t = raw.trim().lower()
-    if t == "none":
+    val n = t.byte_len()
+    if n == 0 or t == "none":
         return 0
     val list_offset = transform_list_offset_milli(t, box_w, box_h)
     if list_offset.len() == 2:
         return list_offset[0]
-    if text_index_of(t, "translatex(") >= 0 or text_index_of(t, "translate(") >= 0:
-        val v = parse_signed_nth_length_milli(t, 0, box_w)
-        return if v == TRANSLATE_NONE_MILLI: 0 else: v
-    0
+    var total: i64 = 0
+    var pos = 0
+    while pos < n:
+        if _scale_fn_boundary_ok(t, pos):
+            val rem = t.substring(pos, n)
+            var arg_start = -1
+            if rem.starts_with("translatex("):
+                arg_start = pos + 11
+            elif rem.starts_with("translate("):
+                arg_start = pos + 10
+            elif rem.starts_with("translate3d("):
+                arg_start = pos + 12
+            if arg_start >= 0:
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                val inner = t.substring(arg_start, end_i)
+                val v = parse_signed_nth_length_milli(inner, 0, box_w)
+                if v != TRANSLATE_NONE_MILLI:
+                    total = total + v
+                pos = end_i + 1
+                continue
+        pos = pos + 1
+    total
 
 fn parse_transform_translate_y_milli(raw: text, box_h: i32, box_w: i32 = 0) -> i64:
     val t = raw.trim().lower()
-    if t == "none":
+    val n = t.byte_len()
+    if n == 0 or t == "none":
         return 0
     val list_offset = transform_list_offset_milli(t, box_w, box_h)
     if list_offset.len() == 2:
         return list_offset[1]
-    if text_index_of(t, "translatey(") >= 0:
-        val v = parse_signed_nth_length_milli(t, 0, box_h)
-        return if v == TRANSLATE_NONE_MILLI: 0 else: v
-    if text_index_of(t, "translate(") >= 0:
-        val v = parse_signed_nth_length_milli(t, 1, box_h)
-        return if v == TRANSLATE_NONE_MILLI: 0 else: v
-    0
+    var total: i64 = 0
+    var pos = 0
+    while pos < n:
+        if _scale_fn_boundary_ok(t, pos):
+            val rem = t.substring(pos, n)
+            if rem.starts_with("translatey("):
+                val arg_start = pos + 11
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                val v = parse_signed_nth_length_milli(t.substring(arg_start, end_i), 0, box_h)
+                if v != TRANSLATE_NONE_MILLI:
+                    total = total + v
+                pos = end_i + 1
+                continue
+            if rem.starts_with("translate(") or rem.starts_with("translate3d("):
+                val arg_start = pos + (if rem.starts_with("translate3d("): 12 else: 10)
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                val v = parse_signed_nth_length_milli(t.substring(arg_start, end_i), 1, box_h)
+                if v != TRANSLATE_NONE_MILLI:
+                    total = total + v
+                pos = end_i + 1
+                continue
+        pos = pos + 1
+    total
+
+# reason: post-layout percentage-translate detector for transform X axis
+# @allow(primitive_api)
+pub fn transform_has_percent_translate_x(raw: text) -> bool:
+    val t = raw.trim().lower()
+    val n = t.byte_len()
+    if n == 0 or t == "none" or text_index_of(t, "%") < 0:
+        return false
+    var pos = 0
+    while pos < n:
+        if _scale_fn_boundary_ok(t, pos):
+            val rem = t.substring(pos, n)
+            var arg_start = -1
+            if rem.starts_with("translatex("):
+                arg_start = pos + 11
+            elif rem.starts_with("translate("):
+                arg_start = pos + 10
+            elif rem.starts_with("translate3d("):
+                arg_start = pos + 12
+            if arg_start >= 0:
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                if _nth_token_has_percent(t.substring(arg_start, end_i), 0):
+                    return true
+                pos = end_i + 1
+                continue
+        pos = pos + 1
+    false
+
+# reason: post-layout percentage-translate detector for transform Y axis
+# @allow(primitive_api)
+pub fn transform_has_percent_translate_y(raw: text) -> bool:
+    val t = raw.trim().lower()
+    val n = t.byte_len()
+    if n == 0 or t == "none" or text_index_of(t, "%") < 0:
+        return false
+    var pos = 0
+    while pos < n:
+        if _scale_fn_boundary_ok(t, pos):
+            val rem = t.substring(pos, n)
+            if rem.starts_with("translatey("):
+                val arg_start = pos + 11
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                if _nth_token_has_percent(t.substring(arg_start, end_i), 0):
+                    return true
+                pos = end_i + 1
+                continue
+            if rem.starts_with("translate(") or rem.starts_with("translate3d("):
+                val arg_start = pos + (if rem.starts_with("translate3d("): 12 else: 10)
+                val rp = gradient_matching_close(t, arg_start - 1)
+                val end_i = if rp > arg_start: rp else: n
+                if _nth_token_has_percent(t.substring(arg_start, end_i), 1):
+                    return true
+                pos = end_i + 1
+                continue
+        pos = pos + 1
+    false
+
+# reason: post-layout percentage-translate detector for individual translate X axis
+# @allow(primitive_api)
+pub fn individual_translate_has_percent_x(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t.byte_len() == 0 or t == "none" or text_index_of(t, "%") < 0:
+        return false
+    _nth_token_has_percent(t, 0)
+
+# reason: post-layout percentage-translate detector for individual translate Y axis
+# @allow(primitive_api)
+pub fn individual_translate_has_percent_y(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t.byte_len() == 0 or t == "none" or text_index_of(t, "%") < 0:
+        return false
+    _nth_token_has_percent(t, 1)
+
+# True when a `scale*(...)` function precedes `translate*(...)` in `transform`,
+# meaning CSS left-to-right matrix composition scales the translation vector.
+# reason: post-layout transform composition order predicate
+# @allow(primitive_api)
+pub fn transform_scale_precedes_translate(raw: text) -> bool:
+    val t = raw.trim().lower()
+    val n = t.byte_len()
+    var first_scale = -1
+    var first_trans = -1
+    var pos = 0
+    while pos < n:
+        if _scale_fn_boundary_ok(t, pos):
+            val rem = t.substring(pos, n)
+            if first_scale < 0 and (rem.starts_with("scale(") or rem.starts_with("scalex(") or rem.starts_with("scaley(")):
+                first_scale = pos
+            elif first_trans < 0 and (rem.starts_with("translate(") or rem.starts_with("translatex(") or rem.starts_with("translatey(") or rem.starts_with("translate3d(")):
+                first_trans = pos
+        pos = pos + 1
+    first_scale >= 0 and first_trans >= 0 and first_scale < first_trans
 
 fn parse_individual_translate_x_milli(raw: text, box_w: i32) -> i64:
     val t = raw.trim().lower()
@@ -1574,12 +1866,28 @@ fn css_timing_list_items(raw: text) -> [text]:
         return [raw]
     web_anim_split(raw, ",")
 
+fn _transition_first_layer(raw: text) -> text:
+    var depth: i32 = 0
+    var i: i64 = 0
+    val rlen = raw.byte_len()
+    while i < rlen:
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")" and depth > 0:
+            depth = depth - 1
+        elif ch == "," and depth == 0:
+            return raw.substring(0, i).trim()
+        i = i + 1
+    raw.trim()
+
 fn parse_transition_nth_time_ms(raw: text, target: i32) -> i32:
+    val first_layer = _transition_first_layer(raw)
     var has_duration = false
     var duration_ms = 0
     var has_delay = false
     var delay_ms = 0
-    for part in css_timing_shorthand_tokens(raw):
+    for part in css_timing_shorthand_tokens(first_layer):
         val token = part.trim()
         if transition_token_is_time(token):
             val ms = parse_css_time_ms(token)
@@ -2098,15 +2406,36 @@ fn line_height_after_normal_keyword(current: i32, measured_host: bool) -> i32:
     if measured_host: 0 else: current
 
 fn parse_line_height_value(raw: text) -> i32:
-    if raw.contains("%"):
-        val tenths = parse_decimal_x10(raw) / 100
+    val t = raw.trim().lower()
+    if t.contains("%"):
+        val tenths = parse_decimal_x10(t) / 100
         if tenths > 0:
             return 0 - tenths
         return 0
-    if raw.contains("px"):
-        val lh = parse_int(raw)
+    if t.contains("px"):
+        val lh = parse_int(t)
         if lh > 0:
             return lh
+        return 0
+    if t.ends_with("rem"):
+        val num_rem = parse_signed_nth_length_milli(t, 0, 0)
+        if num_rem > 0:
+            val lh_rem = ((num_rem + 500) / 1000) as i32
+            return if lh_rem > 0: lh_rem else: 1
+        return 0
+    if t.ends_with("pt"):
+        val body_pt = t.substring(0, t.byte_len() - 2).trim()
+        val num_pt = parse_signed_nth_length_milli(body_pt, 0, 0)
+        if num_pt > 0:
+            val lh_pt = ((num_pt * 4 + 1500) / 3000) as i32
+            return if lh_pt > 0: lh_pt else: 1
+        return 0
+    if t.ends_with("pc"):
+        val body_pc = t.substring(0, t.byte_len() - 2).trim()
+        val num_pc = parse_signed_nth_length_milli(body_pc, 0, 0)
+        if num_pc > 0:
+            val lh_pc = ((num_pc * 16 + 500) / 1000) as i32
+            return if lh_pc > 0: lh_pc else: 1
         return 0
     val dot = find_from(raw, ".", 0)
     # Whole part before the dot only (parse_int skips a leading dot: `.5`

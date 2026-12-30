@@ -1,0 +1,689 @@
+# @cover src/lib/common/media/streaming_manifest.spl 90%
+# @cover src/lib/common/media/streaming_abr.spl 90%
+# @cover src/lib/common/media/streaming_scheduler.spl 90%
+# @tag: media, streaming, dash, hls, sidx, abr, bola, youtube
+#
+# Unit Specification for YouTube Adaptive Streaming (Carbon YT-1):
+# - MPEG-DASH (.mpd) SegmentBase+Initialization, SegmentTemplate+SegmentTimeline, SegmentList
+# - HLS (.m3u8) Master (#EXT-X-STREAM-INF, #EXT-X-MEDIA) + Media (#EXT-X-MAP, #EXT-X-BYTERANGE, VOD/Live)
+# - ISO BMFF `sidx` (v0 & v1) bounded parser + O(log N) timestamp & keyframe lookup
+# - Dual-EWMA (3s/8s) throughput estimator + BOLA Lyapunov utility + Hybrid ABR (hysteresis, rebuffer guard, viewport & memory caps)
+# - Bounded dual-track SegmentScheduler (30s/15s backpressure hysteresis, O(log N) seek + init/keyframe planning, behind-playhead eviction)
+
+use std.spec.{describe, context, it, expect}
+use std.common.media.streaming_manifest.{
+    MAX_STREAMING_MANIFEST_BYTES, MAX_STREAMING_REPRESENTATIONS, MAX_STREAMING_SEGMENTS,
+    StreamingMediaKind, ManifestPresentationType, StreamingManifestError,
+    StreamingByteRange, DashAddressingMode,
+    parse_iso8601_duration_ms, parse_dash_frame_rate, parse_dash_byte_range,
+    resolve_manifest_url, expand_dash_template, materialize_dash_segments,
+    parse_dash_mpd, HlsMediaPlaylist, HlsPlaylist, parse_hls_m3u8,
+    bmff_decode_sidx_bounded, sidx_lookup_timestamp_ms, sidx_lookup_keyframe_aligned_ms
+}
+use std.common.media.streaming_abr.{
+    abr_ln, abr_exp,
+    DualEwmaEstimator, AbrLadderRung,
+    compute_bola_parameters, select_bola_rung,
+    AbrPhase, AbrReason, AbrConfig, HybridAbrController
+}
+use std.common.media.streaming_scheduler.{
+    DEFAULT_MAX_VIDEO_BUFFER_BYTES, DEFAULT_MAX_AUDIO_BUFFER_BYTES,
+    SchedulerConfig, SegmentFetchPlan,
+    build_track_from_dash_sidx, build_track_from_dash_representation,
+    build_track_from_hls_media, SegmentScheduler
+}
+
+fn _push_u16_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u64_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var shift: i64 = 56
+    while shift >= 0:
+        out.push(((v >> shift) & 0xFF) as u8)
+        shift = shift - 8
+    out
+
+fn _build_sidx_box_bytes(
+    version: i64,
+    ref_id: i64,
+    timescale: i64,
+    earliest_pts: i64,
+    first_offset: i64,
+    sizes: [i64],
+    durations: [i64],
+    saps: [bool]
+) -> [u8]:
+    val count = sizes.len()
+    val header_payload = if version == 0: 24 else: 32
+    val total_size = 8 + header_payload + (count * 12)
+    var out: [u8] = []
+    out = _push_u32_be(out, total_size)
+    # "sidx" = 115, 105, 100, 120
+    out.push(115u8)
+    out.push(105u8)
+    out.push(100u8)
+    out.push(120u8)
+    # FullBox version + 24-bit flags (0)
+    out.push((version & 0xFF) as u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out = _push_u32_be(out, ref_id)
+    out = _push_u32_be(out, timescale)
+    if version == 0:
+        out = _push_u32_be(out, earliest_pts)
+        out = _push_u32_be(out, first_offset)
+    else:
+        out = _push_u64_be(out, earliest_pts)
+        out = _push_u64_be(out, first_offset)
+    out = _push_u16_be(out, 0)
+    out = _push_u16_be(out, count)
+    var i: i64 = 0
+    while i < count:
+        val w0 = sizes[i] & 0x7FFFFFFF
+        val w1 = durations[i]
+        val sap_bit = if saps[i]: 1 else: 0
+        val sap_type = if saps[i]: 1 else: 0
+        val w2 = (sap_bit << 31) | (sap_type << 28)
+        out = _push_u32_be(out, w0)
+        out = _push_u32_be(out, w1)
+        out = _push_u32_be(out, w2)
+        i = i + 1
+    out
+
+fn _youtube_video_ladder() -> [AbrLadderRung]:
+    [
+        AbrLadderRung(representation_id: "243_360p", bitrate_bps: 600000, width: 640, height: 360, frame_rate: 30.0, codecs: "vp09.00.21.08"),
+        AbrLadderRung(representation_id: "247_720p", bitrate_bps: 2200000, width: 1280, height: 720, frame_rate: 30.0, codecs: "vp09.00.31.08"),
+        AbrLadderRung(representation_id: "248_1080p", bitrate_bps: 4500000, width: 1920, height: 1080, frame_rate: 60.0, codecs: "vp09.00.40.08"),
+        AbrLadderRung(representation_id: "313_2160p", bitrate_bps: 16000000, width: 3840, height: 2160, frame_rate: 60.0, codecs: "vp09.00.51.08")
+    ]
+
+describe "YouTube DASH/HLS Manifests, ISO BMFF sidx, Hybrid BOLA ABR & Segment Scheduler (YT-1)":
+    context "MPEG-DASH (.mpd) parser & template expansion":
+        it "parses YouTube single-file SegmentBase + Initialization byte-range DASH manifest":
+            val mpd_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<!-- YouTube DASH VOD sample -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2M0.000S" minBufferTime="PT1.500S">
+  <BaseURL>https://rr1---sn-yt.googlevideo.com/videoplayback/</BaseURL>
+  <Period id="0" start="PT0S" duration="PT120.000S">
+    <AdaptationSet id="0" mimeType="video/webm" contentType="video" subsegmentAlignment="true">
+      <Representation id="247" bandwidth="2200000" width="1280" height="720" frameRate="30000/1001" codecs="vp09.00.31.08">
+        <BaseURL>itag_247_720p.webm</BaseURL>
+        <SegmentBase indexRange="742-1189" timescale="1000">
+          <Initialization range="0-741"/>
+        </SegmentBase>
+      </Representation>
+      <Representation id="313" bandwidth="16000000" width="3840" height="2160" frameRate="60" codecs="vp09.00.51.08">
+        <BaseURL>itag_313_2160p.webm</BaseURL>
+        <SegmentBase indexRange="800-1311" timescale="1000">
+          <Initialization range="0-799"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet id="1" mimeType="audio/webm" contentType="audio" lang="en">
+      <Representation id="251" bandwidth="136000" codecs="opus">
+        <BaseURL>itag_251_opus.webm</BaseURL>
+        <SegmentBase indexRange="512-895" timescale="48000">
+          <Initialization range="0-511"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            val res = parse_dash_mpd(mpd_xml)
+            expect(res.is_ok()).to_equal(true)
+            val mpd = res.unwrap()
+            expect(mpd.presentation_type == ManifestPresentationType.StaticVod).to_equal(true)
+            expect(mpd.media_presentation_duration_ms).to_equal(120000)
+            expect(mpd.min_buffer_time_ms).to_equal(1500)
+            expect(mpd.total_representations).to_equal(3)
+            expect(mpd.periods.len()).to_equal(1)
+
+            val p0 = mpd.periods[0]
+            expect(p0.adaptation_sets.len()).to_equal(2)
+            val vas = p0.adaptation_sets[0]
+            val aas = p0.adaptation_sets[1]
+            expect(vas.media_kind == StreamingMediaKind.Video).to_equal(true)
+            expect(aas.media_kind == StreamingMediaKind.Audio).to_equal(true)
+            expect(aas.lang).to_equal("en")
+
+            val r720 = vas.representations[0]
+            expect(r720.id).to_equal("247")
+            expect(r720.bandwidth_bps).to_equal(2200000)
+            expect(r720.width).to_equal(1280)
+            expect(r720.height).to_equal(720)
+            expect(r720.frame_rate > 29.96 and r720.frame_rate < 29.98).to_equal(true)
+            expect(r720.base_url).to_equal("https://rr1---sn-yt.googlevideo.com/videoplayback/itag_247_720p.webm")
+            expect(r720.addressing_mode == DashAddressingMode.SingleBase).to_equal(true)
+
+            val sb = r720.segment_base.unwrap()
+            val idx_rng = sb.index_range.unwrap()
+            val init_rng = sb.init_range.unwrap()
+            expect(idx_rng.start == 742 and idx_rng.end_inclusive == 1189).to_equal(true)
+            expect(init_rng.start == 0 and init_rng.end_inclusive == 741).to_equal(true)
+            expect(init_rng.to_http_range_header()).to_equal("bytes=0-741")
+
+        it "expands SegmentTemplate ($RepresentationID$, $Number%05d$, $Time$) and SegmentList manifests":
+            val mpd_xml = """<MPD type="dynamic" mediaPresentationDuration="PT20S" minBufferTime="PT2S">
+  <Period id="live0" duration="PT20S">
+    <AdaptationSet mimeType="video/mp4" codecs="av01.0.05M.08">
+      <SegmentTemplate initialization="https://cdn.example/v/$RepresentationID$/init.mp4" media="https://cdn.example/v/$RepresentationID$/chunk_$Number%05d$_$Time$.m4s" timescale="1000" startNumber="10">
+        <SegmentTimeline>
+          <S t="0" d="4000" r="4"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="av1_720p" bandwidth="1800000" width="1280" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" codecs="opus" lang="en">
+      <Representation id="opus_128" bandwidth="128000">
+        <BaseURL>https://cdn.example/a/</BaseURL>
+        <SegmentList timescale="1000" duration="4000" startNumber="1">
+          <Initialization sourceURL="audio_init.mp4" range="0-511"/>
+          <SegmentURL media="audio_full.mp4" mediaRange="512-64511"/>
+          <SegmentURL media="audio_full.mp4" mediaRange="64512-128511"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            val mpd = parse_dash_mpd(mpd_xml).unwrap()
+            expect(mpd.presentation_type == ManifestPresentationType.DynamicLive).to_equal(true)
+            val v_rep = mpd.periods[0].adaptation_sets[0].representations[0]
+            val v_segs = materialize_dash_segments(v_rep, 20000).unwrap()
+            expect(v_segs.len()).to_equal(5)
+            expect(v_segs[0].url).to_equal("https://cdn.example/v/av1_720p/chunk_00010_0.m4s")
+            expect(v_segs[2].url).to_equal("https://cdn.example/v/av1_720p/chunk_00012_8000.m4s")
+            expect(v_segs[4].pts_ms).to_equal(16000)
+
+            val a_rep = mpd.periods[0].adaptation_sets[1].representations[0]
+            val a_segs = materialize_dash_segments(a_rep, 20000).unwrap()
+            expect(a_segs.len()).to_equal(2)
+            expect(a_segs[1].url).to_equal("https://cdn.example/a/audio_full.mp4")
+            expect(a_segs[1].byte_range.unwrap().start).to_equal(64512)
+
+        it "enforces hard bounds on segment count, representation count, and ISO-8601 parsing":
+            val dur_ok = parse_iso8601_duration_ms("PT1H2M3.500S").unwrap()
+            expect(dur_ok).to_equal(3723500)
+
+            val huge_timeline = """<MPD type="static" mediaPresentationDuration="PT99999S">
+  <Period duration="PT99999S">
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="seg_$Number$.m4s" timescale="1000">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="20000"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="500000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            val err_segs = parse_dash_mpd(huge_timeline)
+            expect(err_segs.is_err()).to_equal(true)
+            expect(err_segs.unwrap_err().kind()).to_equal("TooManySegments")
+
+            var reps_xml = "<MPD type=\"static\" mediaPresentationDuration=\"PT4S\"><Period><AdaptationSet mimeType=\"video/mp4\">"
+            var k: i64 = 0
+            while k <= MAX_STREAMING_REPRESENTATIONS:
+                reps_xml = reps_xml + "<Representation id=\"r{k}\" bandwidth=\"500000\"/>"
+                k = k + 1
+            reps_xml = reps_xml + "</AdaptationSet></Period></MPD>"
+            val err_reps = parse_dash_mpd(reps_xml)
+            expect(err_reps.is_err()).to_equal(true)
+            expect(err_reps.unwrap_err().kind()).to_equal("TooManyRepresentations")
+
+            # Build > 4 MiB payload in 23 doubling steps (8 bytes * 2^20 = 8 MiB) -> ManifestTooLarge
+            var oversize_chunk = "12345678"
+            var dbl: i64 = 0
+            while dbl < 20:
+                oversize_chunk = oversize_chunk + oversize_chunk
+                dbl = dbl + 1
+            expect(oversize_chunk.byte_len() > MAX_STREAMING_MANIFEST_BYTES).to_equal(true)
+            val err_big_mpd = parse_dash_mpd(oversize_chunk)
+            val err_big_hls = parse_hls_m3u8(oversize_chunk, "https://cdn.example/")
+            expect(err_big_mpd.is_err() and err_big_mpd.unwrap_err().kind() == "ManifestTooLarge").to_equal(true)
+            expect(err_big_hls.is_err() and err_big_hls.unwrap_err().kind() == "ManifestTooLarge").to_equal(true)
+
+    context "HLS (.m3u8) Master & Media playlist parser":
+        it "parses HLS Master playlist with quoted multi-codec strings and audio renditions":
+            val master_m3u8 = """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-opus",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="audio/en/prog.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-opus",NAME="Korean",LANGUAGE="ko",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2",URI="audio/ko/prog.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2450000,AVERAGE-BANDWIDTH=2100000,RESOLUTION=1280x720,FRAME-RATE=59.94,CODECS="vp09.00.31.08,opus",AUDIO="aud-opus"
+video/720p/prog.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4600000,RESOLUTION=1920x1080,FRAME-RATE=60.0,CODECS="av01.0.08M.08,opus",AUDIO="aud-opus"
+video/1080p/prog.m3u8"""
+            val parsed = parse_hls_m3u8(master_m3u8, "https://hls.youtube.example/manifest/master.m3u8").unwrap()
+            var checked = false
+            match parsed:
+                case HlsPlaylist.Master(pl):
+                    checked = pl.audio_renditions.len() == 2 and
+                        pl.variants.len() == 2 and
+                        pl.audio_renditions[0].is_default and
+                        pl.audio_renditions[0].uri == "https://hls.youtube.example/manifest/audio/en/prog.m3u8" and
+                        pl.variants[0].width == 1280 and
+                        pl.variants[0].height == 720 and
+                        pl.variants[0].codecs == "vp09.00.31.08,opus" and
+                        pl.variants[1].bandwidth_bps == 5200000 and
+                        pl.variants[1].uri == "https://hls.youtube.example/manifest/video/1080p/prog.m3u8"
+                case _:
+                    checked = false
+            expect(checked).to_equal(true)
+
+        it "parses fMP4 byte-range VOD media playlist and sliding-window Live playlist":
+            val vod_m3u8 = """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:50
+#EXT-X-MAP:URI="stream_720p.mp4",BYTERANGE="740@0"
+#EXTINF:4.000,
+#EXT-X-BYTERANGE:200000@740
+stream_720p.mp4
+#EXTINF:4.000,
+#EXT-X-BYTERANGE:210000
+stream_720p.mp4
+#EXT-X-ENDLIST"""
+            val vod_parsed = parse_hls_m3u8(vod_m3u8, "https://hls.youtube.example/v/").unwrap()
+            var vod_ok = false
+            match vod_parsed:
+                case HlsPlaylist.Media(mp):
+                    val imap = mp.init_map.unwrap()
+                    val ir = imap.byte_range.unwrap()
+                    val r0 = mp.segments[0].byte_range.unwrap()
+                    val r1 = mp.segments[1].byte_range.unwrap()
+                    vod_ok = mp.presentation_type == ManifestPresentationType.StaticVod and
+                        mp.is_endlist and
+                        mp.target_duration_ms == 4000 and
+                        mp.media_sequence == 50 and
+                        mp.total_duration_ms == 8000 and
+                        ir.start == 0 and ir.end_inclusive == 739 and
+                        r0.start == 740 and r0.end_inclusive == 200739 and
+                        r1.start == 200740 and r1.end_inclusive == 410739 and
+                        mp.segments[1].sequence_number == 51
+                case _:
+                    vod_ok = false
+            expect(vod_ok).to_equal(true)
+
+            val live_m3u8 = """#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:9001
+#EXTINF:2.0,
+seg_9001.m4s
+#EXTINF:2.0,
+seg_9002.m4s"""
+            val live_parsed = parse_hls_m3u8(live_m3u8, "https://live.example/").unwrap()
+            var live_ok = false
+            match live_parsed:
+                case HlsPlaylist.Media(lp):
+                    live_ok = lp.presentation_type == ManifestPresentationType.DynamicLive and not lp.is_endlist
+                case _:
+                    live_ok = false
+            expect(live_ok).to_equal(true)
+
+    context "ISO BMFF sidx (Segment Index Box) bounded parser & O(log N) seek resolution":
+        it "decodes Version 0 and Version 1 sidx boxes and resolves timestamps + SAP keyframes in O(log N)":
+            # indexRange="742-817" -> box starts at 742, 4 subsegments => 8 + 24 + 48 = 80 bytes -> anchor = 822
+            val sidx_v0 = _build_sidx_box_bytes(
+                0,
+                1,
+                1000,
+                0,
+                0,
+                [150000, 140000, 160000, 155000],
+                [4000, 4000, 4000, 4000],
+                [true, false, true, false]
+            )
+            val decoded = bmff_decode_sidx_bounded(sidx_v0, 742, 128).unwrap()
+            expect(decoded.anchor_byte_offset).to_equal(822)
+            expect(decoded.entries.len()).to_equal(4)
+            expect(decoded.entries[0].range_start).to_equal(822)
+            expect(decoded.entries[0].range_end).to_equal(150821)
+            expect(decoded.entries[1].range_start).to_equal(150822)
+            expect(decoded.entries[2].pts_ms).to_equal(8000)
+
+            # Exact lookup at 6500 ms -> subsegment 1 (pts 4000..8000, non-SAP)
+            val exact_hit = sidx_lookup_timestamp_ms(decoded, 6500).unwrap()
+            expect(exact_hit.subsegment_index).to_equal(1)
+
+            # Keyframe-aligned lookup at 6500 ms -> walks back from non-SAP subsegment 1 to SAP subsegment 0!
+            val kf_hit = sidx_lookup_keyframe_aligned_ms(decoded, 6500).unwrap()
+            expect(kf_hit.subsegment_index).to_equal(0)
+            expect(kf_hit.starts_with_sap).to_equal(true)
+
+            # Keyframe-aligned lookup at 14200 ms -> subsegment 3 is non-SAP, walks back to SAP subsegment 2 (8000 ms)
+            val kf_hit2 = sidx_lookup_keyframe_aligned_ms(decoded, 14200).unwrap()
+            expect(kf_hit2.subsegment_index).to_equal(2)
+
+            # Version 1 (64-bit offsets/timestamps) + budget rejection check
+            val sidx_v1 = _build_sidx_box_bytes(1, 2, 90000, 90000, 16, [80000, 82000], [180000, 180000], [true, true])
+            val dec_v1 = bmff_decode_sidx_bounded(sidx_v1, 1000, 16).unwrap()
+            expect(dec_v1.version).to_equal(1)
+            expect(dec_v1.entries[0].pts_ms).to_equal(1000)
+            expect(dec_v1.entries[1].pts_ms).to_equal(3000)
+
+            val over_budget = bmff_decode_sidx_bounded(sidx_v0, 742, 2)
+            expect(over_budget.is_err()).to_equal(true)
+            expect(over_budget.unwrap_err().kind()).to_equal("TooManySegments")
+
+    context "Dual-EWMA Throughput Estimator + BOLA + Hybrid YouTube ABR":
+        it "computes pure-Simple ln/exp accurately and reacts fast to bandwidth drops via Dual-EWMA":
+            val ln_e = abr_ln(2.718281828459045)
+            val roundtrip = abr_exp(abr_ln(7.25))
+            expect(ln_e > 0.999999 and ln_e < 1.000001).to_equal(true)
+            expect(roundtrip > 7.24999 and roundtrip < 7.25001).to_equal(true)
+
+            val est = DualEwmaEstimator.youtube_default(1000000.0)
+            # Transfer 1.5 MB (12,000,000 bits) in 1000 ms => 12 Mbps zero-bias initial sample
+            est.observe_transfer(1500000, 1000)
+            expect(est.estimated_bps() > 11900000.0 and est.estimated_bps() < 12100000.0).to_equal(true)
+
+            # Sudden congestion drop: 400 KB (3,200,000 bits) over 4000 ms => 800 kbps!
+            # Fast 3s EWMA drops much faster than slow 8s EWMA, and min(fast, slow) tracks the fast drop!
+            est.observe_transfer(400000, 4000)
+            expect(est.fast_estimate_bps() < est.slow_estimate_bps()).to_equal(true)
+            expect(est.estimated_bps() == est.fast_estimate_bps()).to_equal(true)
+            expect(est.safe_throughput_bps() < 4500000.0).to_equal(true)
+
+        it "selects monotonically increasing quality rungs with BOLA as buffer occupancy grows":
+            val ladder = _youtube_video_ladder()
+            val low_q = select_bola_rung(ladder, 3000, 5000, 30000, 4000)
+            val mid_q = select_bola_rung(ladder, 14000, 5000, 30000, 4000)
+            val high_q = select_bola_rung(ladder, 27000, 5000, 30000, 4000)
+            expect(low_q.chosen_index).to_equal(0)
+            expect(mid_q.chosen_index >= 1 and mid_q.chosen_index <= 2).to_equal(true)
+            expect(high_q.chosen_index).to_equal(3)
+
+        it "enforces startup ramp, anti-oscillation hysteresis, rebuffer guard, viewport cap, and memory cap":
+            var cfg = AbrConfig.youtube_default()
+            cfg = AbrConfig(
+                min_buffer_ms: 5000,
+                max_buffer_ms: 30000,
+                rebuffer_guard_ms: 2500,
+                segment_duration_ms: 4000,
+                safety_factor: 0.85,
+                fast_half_life_s: 3.0,
+                slow_half_life_s: 8.0,
+                initial_bandwidth_bps: 3000000.0,
+                min_upgrade_dwell_segments: 2,
+                min_consecutive_upward_steps: 2,
+                max_upgrade_step_rungs: 2,
+                max_viewport_width: 1280,
+                max_viewport_height: 720,
+                max_buffer_memory_bytes: 50331648
+            )
+            val abr = HybridAbrController.new(cfg, _youtube_video_ladder())
+
+            # 1. Startup phase (buffer = 2000 ms < 5000 ms): safe_bps = 2.55 Mbps -> picks 720p (2.2 Mbps, idx 1) immediately
+            val d_start = abr.select_rung(2000, 0).unwrap()
+            expect(d_start.phase == AbrPhase.Startup).to_equal(true)
+            expect(d_start.chosen_index).to_equal(1)
+
+            # 2. Enter steady-state with huge 30 Mbps bandwidth & 26s buffer, BUT 1280x720 viewport cap active!
+            abr.observe_transfer(15000000, 4000)
+            abr.observe_transfer(15000000, 4000)
+            val d_vp = abr.select_rung(26000, 4000000).unwrap()
+            expect(d_vp.viewport_capped).to_equal(true)
+            expect(d_vp.width).to_equal(1280)
+            expect(d_vp.height).to_equal(720)
+            expect(d_vp.reason == AbrReason.ViewportCapped).to_equal(true)
+
+            # 3. Expand viewport to 4K (3840x2160): first upward candidate is held by hysteresis!
+            abr.set_viewport(3840, 2160)
+            val d_hyst = abr.select_rung(26000, 4000000).unwrap()
+            expect(d_hyst.reason == AbrReason.HysteresisHold).to_equal(true)
+            expect(d_hyst.chosen_index).to_equal(1)
+
+            # Second consecutive high-buffer/high-throughput tick satisfies dwell & upward steps -> upgrades!
+            val d_up = abr.select_rung(26000, 6000000).unwrap()
+            expect(d_up.reason == AbrReason.SteadyStateUpgrade).to_equal(true)
+            expect(d_up.chosen_index).to_equal(3)
+
+            # 4. Emergency rebuffer guard: buffer plunges to 1800 ms (< 2500 ms) -> immediate downgrade!
+            val d_emerg = abr.select_rung(1800, 2000000).unwrap()
+            expect(d_emerg.phase == AbrPhase.RebufferRecovery).to_equal(true)
+            expect(d_emerg.reason == AbrReason.RebufferGuardDowngrade).to_equal(true)
+            expect(d_emerg.chosen_index < 3).to_equal(true)
+
+            # 5. Memory budget cap: 49.5 MiB of 48 MiB budget used -> clamps to lowest 360p rung
+            val d_mem = abr.select_rung(24000, 50000000).unwrap()
+            expect(d_mem.memory_capped).to_equal(true)
+            expect(d_mem.chosen_index).to_equal(0)
+
+    context "Bounded dual-track SegmentScheduler (backpressure, seek & behind-playhead eviction)":
+        it "schedules independent video+audio byte ranges, enforces 30s/15s backpressure, and seeks to SAP keyframes":
+            val mpd_xml = """<MPD type="static" mediaPresentationDuration="PT40S" minBufferTime="PT2S">
+  <Period duration="PT40S">
+    <AdaptationSet mimeType="video/webm" contentType="video">
+      <Representation id="v720" bandwidth="2000000" width="1280" height="720" codecs="vp9">
+        <BaseURL>https://yt.example/v720.webm</BaseURL>
+        <SegmentBase indexRange="500-639" timescale="1000">
+          <Initialization range="0-499"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/webm" contentType="audio" lang="en">
+      <Representation id="a128" bandwidth="128000" codecs="opus">
+        <BaseURL>https://yt.example/a128.webm</BaseURL>
+        <SegmentBase indexRange="300-439" timescale="1000">
+          <Initialization range="0-299"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            val mpd = parse_dash_mpd(mpd_xml).unwrap()
+            val v_rep = mpd.periods[0].adaptation_sets[0].representations[0]
+            val a_rep = mpd.periods[0].adaptation_sets[1].representations[0]
+
+            # 10 segments x 4000 ms = 40_000 ms; video keyframes on even segments (0, 2, 4, 6, 8)
+            var v_sizes: [i64] = []
+            var v_durs: [i64] = []
+            var v_saps: [bool] = []
+            var a_sizes: [i64] = []
+            var a_durs: [i64] = []
+            var a_saps: [bool] = []
+            var idx: i64 = 0
+            while idx < 10:
+                v_sizes.push(1000000)
+                v_durs.push(4000)
+                v_saps.push((idx % 2) == 0)
+                a_sizes.push(64000)
+                a_durs.push(4000)
+                a_saps.push(true)
+                idx = idx + 1
+
+            val v_sidx = bmff_decode_sidx_bounded(_build_sidx_box_bytes(0, 1, 1000, 0, 0, v_sizes, v_durs, v_saps), 500, 64).unwrap()
+            val a_sidx = bmff_decode_sidx_bounded(_build_sidx_box_bytes(0, 2, 1000, 0, 0, a_sizes, a_durs, a_saps), 300, 64).unwrap()
+
+            val v_track = build_track_from_dash_sidx(v_rep, v_sidx)
+            val a_track = build_track_from_dash_sidx(a_rep, a_sidx)
+
+            val sched = SegmentScheduler.new(SchedulerConfig.desktop_default(), [v_track], [a_track])
+            expect(DEFAULT_MAX_VIDEO_BUFFER_BYTES).to_equal(50331648)
+            expect(DEFAULT_MAX_AUDIO_BUFFER_BYTES).to_equal(8388608)
+
+            # Initial batch emits: [video init, video seg 0, audio init, audio seg 0]
+            val batch0 = sched.plan_next_fetches("v720", "a128")
+            expect(batch0.len()).to_equal(4)
+            expect(batch0[0].is_init and batch0[0].http_range_header() == "bytes=0-499").to_equal(true)
+            expect(not batch0[1].is_init and batch0[1].segment_index == 0).to_equal(true)
+            expect(batch0[2].is_init and batch0[2].http_range_header() == "bytes=0-299").to_equal(true)
+            expect(not batch0[3].is_init and batch0[3].segment_index == 0).to_equal(true)
+
+            var bi: i64 = 0
+            while bi < batch0.len():
+                val sz = batch0[bi].range_end - batch0[bi].range_start + 1
+                sched.on_fetch_complete(batch0[bi], sz)
+                bi = bi + 1
+
+            # Pump segments 1..7 (reaching 8 * 4s = 32_000 ms >= high_water_ms 30_000 ms)
+            var step: i64 = 0
+            while step < 7:
+                val plans = sched.plan_next_fetches("v720", "a128")
+                var pi: i64 = 0
+                while pi < plans.len():
+                    val sz = plans[pi].range_end - plans[pi].range_start + 1
+                    sched.on_fetch_complete(plans[pi], sz)
+                    pi = pi + 1
+                step = step + 1
+
+            expect(sched.video_buffered_ahead_ms()).to_equal(32000)
+            # Next poll hits >= 30_000 ms high watermark -> pauses both tracks!
+            val paused_plans = sched.plan_next_fetches("v720", "a128")
+            expect(paused_plans.len()).to_equal(0)
+            expect(sched.is_video_backpressured()).to_equal(true)
+
+            # Advance playhead to 12_000 ms -> ahead is 20_000 ms (still >= low_water_ms 15_000 ms -> stays paused!)
+            sched.advance_playhead(12000)
+            expect(sched.plan_next_fetches("v720", "a128").len()).to_equal(0)
+
+            # Advance playhead to 18_000 ms -> ahead is 14_000 ms (< 15_000 ms -> resumes!)
+            sched.advance_playhead(18000)
+            val resumed = sched.plan_next_fetches("v720", "a128")
+            expect(resumed.len()).to_equal(2)
+            expect(sched.is_video_backpressured()).to_equal(false)
+
+            # While those 2 fetches are still in-flight, user seeks to 21_500 ms!
+            # Segment 5 covers 20_000..24_000 ms (non-SAP), so video aligns to SAP keyframe segment 4 (16_000 ms),
+            # while audio resolves directly to segment 5 (20_000 ms), and both schedule init + byte-range segment!
+            expect(sched.total_inflight_count()).to_equal(2)
+            sched.seek(21500)
+            expect(sched.total_inflight_count()).to_equal(0)
+            expect(sched.cancelled_inflight_count).to_equal(2)
+
+            val seek_plans = sched.plan_next_fetches("v720", "a128")
+            expect(seek_plans.len()).to_equal(4)
+            expect(seek_plans[0].is_init and seek_plans[0].media_kind == StreamingMediaKind.Video).to_equal(true)
+            expect(not seek_plans[1].is_init and seek_plans[1].segment_index == 4 and seek_plans[1].pts_ms == 16000).to_equal(true)
+            expect(seek_plans[1].has_byte_range()).to_equal(true)
+            expect(seek_plans[2].is_init and seek_plans[2].media_kind == StreamingMediaKind.Audio).to_equal(true)
+            expect(not seek_plans[3].is_init and seek_plans[3].segment_index == 5 and seek_plans[3].pts_ms == 20000).to_equal(true)
+
+        it "evicts behind-playhead segments before scheduling when approaching hard memory quota":
+            # Tight ~3 MiB video cap (3,150,000 bytes fits init + 3 x 1 MiB segments, rejects 4th without eviction)
+            val tight_cfg = SchedulerConfig(
+                max_video_buffer_bytes: 3150000,
+                max_audio_buffer_bytes: 1048576,
+                high_water_ms: 30000,
+                low_water_ms: 15000,
+                keep_behind_ms: 4000,
+                max_inflight_per_track: 1,
+                near_quota_ratio: 0.80
+            )
+            val mpd_xml = """<MPD type="static" mediaPresentationDuration="PT24S">
+  <Period duration="PT24S">
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate initialization="https://cdn.example/init.mp4" media="https://cdn.example/seg_$Number$.m4s" timescale="1000" duration="4000" startNumber="1"/>
+      <Representation id="v_1mb" bandwidth="2097152" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            val mpd = parse_dash_mpd(mpd_xml).unwrap()
+            val v_rep = mpd.periods[0].adaptation_sets[0].representations[0]
+            val v_track = build_track_from_dash_representation(v_rep, 24000).unwrap()
+            val sched = SegmentScheduler.new(tight_cfg, [v_track], [])
+
+            # Fetch init + segments 0, 1, 2 (3 x 1 MiB = ~3 MiB full quota at playhead 0)
+            var s: i64 = 0
+            while s < 3:
+                val plans = sched.plan_next_fetches("v_1mb", "")
+                expect(plans.len() >= 1).to_equal(true)
+                var pi: i64 = 0
+                while pi < plans.len():
+                    val bsz = if plans[pi].is_init: 1024 else: 1048576
+                    sched.on_fetch_complete(plans[pi], bsz)
+                    pi = pi + 1
+                s = s + 1
+
+            expect(sched.video_buffered_bytes() <= tight_cfg.max_video_buffer_bytes).to_equal(true)
+            # At playhead 0, buffer is full (3 MiB + 1 KiB -> next 1 MiB segment would exceed 3 MiB cap), so scheduler holds!
+            expect(sched.plan_next_fetches("v_1mb", "").len()).to_equal(0)
+
+            # Advance playhead to 10_000 ms (keep_behind_ms = 4000 -> evict_cutoff = 6000 ms, evicting seg 0 [0..4000]!)
+            sched.advance_playhead(10000)
+            val evicted_plan = sched.plan_next_fetches("v_1mb", "")
+            expect(evicted_plan.len()).to_equal(1)
+            expect(evicted_plan[0].segment_index).to_equal(3)
+            expect(evicted_plan[0].evict_before_ms >= 6000).to_equal(true)
+            sched.on_fetch_complete(evicted_plan[0], 1048576)
+            expect(sched.video_buffered_bytes() <= tight_cfg.max_video_buffer_bytes).to_equal(true)
+
+        it "schedules HLS byte-range tracks with HybridAbrController and re-emits init on quality upgrade":
+            val hls_360 = """#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="v360.mp4",BYTERANGE="500@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:300000@500
+v360.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:300000
+v360.mp4
+#EXT-X-ENDLIST"""
+            val hls_1080 = """#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="v1080.mp4",BYTERANGE="600@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:2000000@600
+v1080.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:2000000
+v1080.mp4
+#EXT-X-ENDLIST"""
+            val mp_360 = match parse_hls_m3u8(hls_360, "https://hls.example/"):
+                case Ok(HlsPlaylist.Media(m)): m
+                case _: HlsMediaPlaylist(presentation_type: ManifestPresentationType.StaticVod, target_duration_ms: 4000, media_sequence: 0, is_endlist: true, init_map: None, segments: [], total_duration_ms: 0)
+            val mp_1080 = match parse_hls_m3u8(hls_1080, "https://hls.example/"):
+                case Ok(HlsPlaylist.Media(m)): m
+                case _: HlsMediaPlaylist(presentation_type: ManifestPresentationType.StaticVod, target_duration_ms: 4000, media_sequence: 0, is_endlist: true, init_map: None, segments: [], total_duration_ms: 0)
+
+            val t360 = build_track_from_hls_media("hls_360p", StreamingMediaKind.Video, 600000, 640, 360, 30.0, "vp9", mp_360)
+            val t1080 = build_track_from_hls_media("hls_1080p", StreamingMediaKind.Video, 4000000, 1920, 1080, 60.0, "vp9", mp_1080)
+            val sched = SegmentScheduler.new(SchedulerConfig.desktop_default(), [t360, t1080], [])
+
+            var cfg = AbrConfig.youtube_default()
+            cfg = AbrConfig(
+                min_buffer_ms: 5000,
+                max_buffer_ms: 30000,
+                rebuffer_guard_ms: 2000,
+                segment_duration_ms: 4000,
+                safety_factor: 0.85,
+                fast_half_life_s: 3.0,
+                slow_half_life_s: 8.0,
+                initial_bandwidth_bps: 900000.0,
+                min_upgrade_dwell_segments: 1,
+                min_consecutive_upward_steps: 1,
+                max_upgrade_step_rungs: 2,
+                max_viewport_width: 1920,
+                max_viewport_height: 1080,
+                max_buffer_memory_bytes: 50331648
+            )
+            val abr = HybridAbrController.new(cfg, sched.video_abr_ladder())
+
+            # Segment 0 at 900 kbps startup -> chooses hls_360p (init + seg 0)
+            val p0 = sched.schedule_with_abr(abr, "")
+            expect(p0.len()).to_equal(2)
+            expect(p0[0].is_init and p0[0].representation_id == "hls_360p").to_equal(true)
+            expect(not p0[1].is_init and p0[1].segment_index == 0).to_equal(true)
+            sched.on_fetch_complete(p0[0], 500)
+            sched.on_fetch_complete(p0[1], 300000)
+
+            # Fast 20 Mbps transfer -> next startup segment jumps to hls_1080p and emits hls_1080p init!
+            abr.observe_transfer(2500000, 1000)
+            val p1 = sched.schedule_with_abr(abr, "")
+            expect(p1.len()).to_equal(2)
+            expect(p1[0].is_init and p1[0].representation_id == "hls_1080p" and p1[0].http_range_header() == "bytes=0-599").to_equal(true)
+            expect(not p1[1].is_init and p1[1].representation_id == "hls_1080p" and p1[1].segment_index == 1).to_equal(true)
+

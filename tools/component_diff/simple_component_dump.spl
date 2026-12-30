@@ -31,9 +31,9 @@
 # "IO dispatch_<id>_default=<action>".
 
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    parse_html, extract_css_vw, build_child_index, compute_styles,
-    zero_i32_list, empty_i32_lists, neg_one_i32_list, layout
+    simple_web_layout_prepare_retained, web_html_layout_tree
 }
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 # BeDomEvent must be imported even though it is only used inside
 # dom_accessors' dispatch path — the interpreter resolves its static
@@ -56,13 +56,13 @@ val DROP_TAGS: [text] = ["head", "meta", "style", "script", "title", "link", "ba
 
 fn env_text_or(name: text, fallback: text) -> text:
     val raw = "" + env_get(name)
-    if raw == "" or raw == "nil":
+    if raw == "":
         return fallback
     raw
 
 fn env_i32(name: text, fallback: i32) -> i32:
     val raw = "" + env_get(name)
-    if raw == "" or raw == "nil":
+    if raw == "":
         return fallback
     val parsed = raw.to_i64()
     if parsed <= 0:
@@ -93,18 +93,60 @@ fn is_drop_tag(tag: text) -> bool:
 # states must re-use the fixture's static stylesheet. The fixture's CSS is
 # static by construction (no style mutation in the counter), so this is
 # faithful, and the asymmetry is recorded in CONTRACT.md.
+fn find_ascii_from(hay: text, needle: text, start: i64) -> i64:
+    val hlen = hay.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0 or start < 0 or start + nlen > hlen:
+        return -1
+    var i = start
+    while i + nlen <= hlen:
+        if hay.substring(i, i + nlen) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn extract_style_blocks(css_html: text) -> text:
+    val lower = css_html.lower()
+    var out = ""
+    var pos: i64 = 0
+    val total = css_html.byte_len()
+    while pos < total:
+        val open_at = find_ascii_from(lower, "<style", pos)
+        if open_at < 0:
+            break
+        val close_at = find_ascii_from(lower, "</style>", open_at)
+        if close_at < 0:
+            break
+        val block_end = close_at + 8
+        out = out + css_html.substring(open_at, block_end)
+        pos = block_end
+    out
+
+fn with_fixture_styles(html: text, css_html: text) -> text:
+    if html == css_html:
+        return html
+    if html.lower().contains("<style") and not html.lower().contains("<style></style>"):
+        return html
+    val styles_block = extract_style_blocks(css_html)
+    if styles_block == "":
+        return html
+    if html.contains("<style></style>"):
+        return html.replace("<style></style>", styles_block)
+    styles_block + html
+
 fn geometry_text(html: text, css_html: text, width: i32, height: i32) -> text:
-    val nodes = parse_html(html)
-    val rules = extract_css_vw(css_html, width, false)
-    val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index, false, true)
+    val merged_html = with_fixture_styles(html, css_html)
+    val prep = simple_web_layout_prepare_retained(
+        merged_html, width, height, true, -1, 0,
+        browser_text_input_overlay_empty(), [], []
+    )
+    val nodes = prep.nodes
+    val styles = prep.styles
+    val child_index = prep.child_index
     val node_count = nodes.len() as i32
-    val boxes = layout(
-        nodes, styles, child_index, 0, 0, 0, width, height,
-        zero_i32_list(node_count), zero_i32_list(node_count),
-        zero_i32_list(node_count), zero_i32_list(node_count),
-        empty_i32_lists(node_count), empty_i32_lists(node_count),
-        neg_one_i32_list(node_count)
+    val boxes = web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, width, width, height,
+        [], [], [], [], [], [], []
     )
     # retained flags: not under a dropped tag, not whitespace-only text.
     var retained: [bool] = [false; node_count]
@@ -194,8 +236,20 @@ fn apply_to(
 ) -> BeDomNode:
     val route = match index.route_for_author_id(author_id):
         Some(value): value
-        nil: return root
+        None: return root
     script_host_apply_action_to_route(root, index, route, action, false)
+
+fn listener_control_executor(
+    event: BeDomEvent, _node: BeDomNode, action: text, _phase: text
+) -> BeDomEvent:
+    var next = event
+    if action == "prevent-default":
+        next.prevent_default()
+    elif action == "stop-propagation":
+        next.stop_propagation()
+    elif action == "stop-immediate-propagation":
+        next.stop_immediate_propagation()
+    next
 
 # Dispatch one event through the engine's typed-route event path and print
 # the IO evidence (collected listener actions, default action, whether the
@@ -206,11 +260,12 @@ fn dispatch_route(
 ) -> bool:
     val route = match index.route_for_author_id(target_id):
         Some(value): value
-        nil:
+        None:
             print "IO dispatch_" + target_id + "_actions=-1"
             return false
     val dispatch = be_dom_dispatch_event_to_route(
-        root, index, route, event_type, true, true, true
+        root, index, route, event_type, true, true, true,
+        listener_control_executor
     )
     print "IO dispatch_" + target_id + "_actions=" + dispatch.actions.len().to_string()
     print "IO dispatch_" + target_id + "_default=" + dispatch.default_action
