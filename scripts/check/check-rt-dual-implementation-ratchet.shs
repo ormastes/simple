@@ -1237,6 +1237,46 @@ if [ -z "$ROOT" ]; then
     fi
 fi
 
+_fp_mb_resolved=0
+if [ -n "$BASELINE_REV" ] && [ -n "$REV" ] && [ "$GENERATE" -eq 0 ] \
+   && [ "$BASELINE_EXPLICIT" -eq 0 ] \
+   && [ "${RT_DUAL_RATCHET_SELFTEST_CHILD:-0}" != 1 ] \
+   && [ "${RT_DUAL_CENSUS_DIR:-}" != none ]; then
+    _mb=$(cd "$ROOT" && git merge-base "$REV" "$BASELINE_REV" 2>/dev/null)
+    _given=$(cd "$ROOT" && git rev-parse --verify -q "$BASELINE_REV^{commit}" 2>/dev/null)
+    if [ -n "$_mb" ] && [ -n "$_given" ] && [ "$_mb" != "$_given" ]; then
+        echo "note: base $BASELINE_REV is not an ancestor of $REV; judging against merge-base $_mb" >&2
+        BASELINE_REV=$_mb
+    elif [ -z "$_mb" ]; then
+        echo "note: no merge-base of $REV and $BASELINE_REV in this clone; using $BASELINE_REV as given" >&2
+    fi
+    _fp_mb_resolved=1
+    if ! git -C "$ROOT" cat-file -e "$REV:scripts/check/rt_dual_implementation_baseline.txt" 2>/dev/null; then
+        echo "ERROR — nothing was checked (baseline absent from $REV)"
+        exit 2
+    fi
+    _fp_base_oids=$(cd "$ROOT" && git rev-parse \
+        "$BASELINE_REV:src/runtime" \
+        "$BASELINE_REV:src/compiler_rust/runtime" \
+        "$BASELINE_REV:src/compiler_rust/native_all" \
+        "$BASELINE_REV:src/compiler_rust/native_loader" \
+        "$BASELINE_REV:scripts/check/check-rt-dual-implementation-ratchet.shs" 2>/dev/null)
+    _fp_base_rc=$?
+    _fp_rev_oids=$(cd "$ROOT" && git rev-parse \
+        "$REV:src/runtime" \
+        "$REV:src/compiler_rust/runtime" \
+        "$REV:src/compiler_rust/native_all" \
+        "$REV:src/compiler_rust/native_loader" \
+        "$REV:scripts/check/check-rt-dual-implementation-ratchet.shs" 2>/dev/null)
+    _fp_rev_rc=$?
+    if [ "$_fp_base_rc" -eq 0 ] && [ "$_fp_rev_rc" -eq 0 ] \
+       && [ -n "$_fp_base_oids" ] && [ "$_fp_base_oids" = "$_fp_rev_oids" ] \
+       && [ "$(printf '%s\n' "$_fp_base_oids" | grep -c '^[0-9a-f][0-9a-f]*$')" -eq 5 ]; then
+        echo "PASS — 0 new single-lane rt_* symbols (runtime trees and allowlist identical between $BASELINE_REV and $REV)"
+        exit 0
+    fi
+fi
+
 WORK=$(mktemp -d)
 RC=$?
 if [ $RC -ne 0 ]; then
@@ -1366,7 +1406,7 @@ if [ -n "$BASELINE_REV" ]; then
     # #4442, PR #4470 vs #4469, 2026-10-25). The merge-base is the tree the PR
     # actually changed. A shallow clone without the merge-base keeps the given
     # base (noted), which is the previous behaviour.
-    if [ -n "$REV" ]; then
+    if [ -n "$REV" ] && [ "${_fp_mb_resolved:-0}" -eq 0 ]; then
         _mb=$(cd "$ROOT" && git merge-base "$REV" "$BASELINE_REV" 2>/dev/null)
         _given=$(cd "$ROOT" && git rev-parse --verify -q "$BASELINE_REV^{commit}" 2>/dev/null)
         if [ -n "$_mb" ] && [ -n "$_given" ] && [ "$_mb" != "$_given" ]; then
