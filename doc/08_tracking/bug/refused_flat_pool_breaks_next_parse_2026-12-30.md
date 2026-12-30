@@ -2,7 +2,7 @@
 
 - **Id:** refused_flat_pool_breaks_next_parse_2026-12-30
 - **Severity:** P2
-- **Status:** open
+- **Status:** closed (2026-12-30, linux-x86_64)
 
 `build_module_from_flat_pool_blob` returns nil for a blob with the right codec line and a damaged body, but the restore has
 already emptied parser state that every parse expects to hold one element (`par_text_slot` and others in `parser.spl`, and

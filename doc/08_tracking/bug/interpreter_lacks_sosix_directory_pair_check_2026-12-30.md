@@ -2,7 +2,7 @@
 
 - **Id:** interpreter_lacks_sosix_directory_pair_check_2026-12-30
 - **Severity:** P2
-- **Status:** open
+- **Status:** closed (2026-12-30, linux-x86_64)
 
 `std.nogc_sync_mut.io.directory_roots_v1` calls `rt_sosix_directory_pair_check_v1`. The C runtime has it, the interpreter's extern
 table does not, so an interpreted program stops with "unknown extern function: rt_sosix_directory_pair_check_v1".
