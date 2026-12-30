@@ -132,10 +132,9 @@ fn _join_expr_has_call_effect(expr: HirExpr) -> bool:
             false
 
 fn _join_is_readonly_method_name(mname: text) -> bool:
-    """Explicit allow-list of pure read-only observation methods on join inputs."""
+    """Explicit allow-list of pure read-only observation methods returning non-aliasing scalars."""
     mname == "len" or mname == "is_empty" or mname == "contains" or
-        mname == "contains_key" or mname == "get" or
-        mname == "is_some" or mname == "is_none" or
+        mname == "contains_key" or mname == "is_some" or mname == "is_none" or
         mname == "to_text" or mname == "to_int"
 
 fn _join_expr_is_direct_var_sym(expr: HirExpr, sym_id: i64) -> bool:
@@ -146,6 +145,102 @@ fn _join_expr_is_direct_var_sym(expr: HirExpr, sym_id: i64) -> bool:
             _join_expr_is_direct_var_sym(inner, sym_id)
         case _:
             false
+
+fn _join_hir_let_type_allows_scalar_from_sym(ty: HirType) -> bool:
+    """Fail-closed (`case _: false`) check on `Let` binding type when init references `sym_id`."""
+    match ty.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool |
+             HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit |
+             HirTypeKind.Infer(_, _) | HirTypeKind.Any:
+            true
+        case _:
+            false
+
+fn _join_expr_is_proven_scalar_rvalue(expr: HirExpr) -> bool:
+    """Fail-closed (`case _: false`) check that `expr` evaluates to a fresh scalar value."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit |
+             HirExprKind.StringLit(_, _):
+            true
+        case HirExprKind.Unary(_, inner):
+            _join_expr_is_proven_scalar_rvalue(inner)
+        case HirExprKind.Binary(_, lhs, rhs):
+            _join_expr_is_proven_scalar_rvalue(lhs) and _join_expr_is_proven_scalar_rvalue(rhs)
+        case _:
+            false
+
+fn _join_expr_may_produce_alias_of_sym(expr: HirExpr, sym_id: i64) -> bool:
+    """Fail-closed (`case _: true`) check whether evaluating `expr` could produce a reference or
+    handle aliasing `sym_id` or any mutable element/sub-object reachable from `sym_id`."""
+    if not _join_expr_may_reference_sym(expr, sym_id):
+        return false
+    match expr.kind:
+        case HirExprKind.Unary(_, _) | HirExprKind.ExistsCheck(_) | HirExprKind.TypeTest(_, _) |
+             HirExprKind.ConvertCall(_, _):
+            false
+        case HirExprKind.Binary(op, lhs, rhs):
+            if op == HirBinOp.Add:
+                if _join_expr_is_direct_var_sym(lhs, sym_id) or _join_expr_is_direct_var_sym(rhs, sym_id):
+                    return true
+                match lhs.kind:
+                    case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): return true
+                    case _: ()
+                match rhs.kind:
+                    case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): return true
+                    case _: ()
+            false
+        case HirExprKind.NullCoalesce(lhs, rhs):
+            if _join_expr_may_reference_sym(rhs, sym_id) or not _join_expr_is_proven_scalar_rvalue(rhs):
+                return true
+            match lhs.kind:
+                case HirExprKind.Field(base, _, _):
+                    not _join_expr_is_direct_var_sym(base, sym_id)
+                case _:
+                    true
+        case HirExprKind.MethodCall(_, mname, _, _):
+            not _join_is_readonly_method_name(mname)
+        case _:
+            true
+
+fn _join_pattern_binds_any_symbol(pat: HirPattern) -> bool:
+    """Fail-closed (`case _: true`) check whether `pat` introduces any variable binding."""
+    match pat.kind:
+        case HirPatternKind.Wildcard | HirPatternKind.Literal(_) | HirPatternKind.Range(_, _, _):
+            false
+        case HirPatternKind.Tuple(items) | HirPatternKind.Or(items):
+            for p in items:
+                if _join_pattern_binds_any_symbol(p):
+                    return true
+            false
+        case HirPatternKind.Array(items, rest_opt):
+            if rest_opt.?:
+                return true
+            for p in items:
+                if _join_pattern_binds_any_symbol(p):
+                    return true
+            false
+        case HirPatternKind.Struct(_, fields):
+            for f in fields:
+                if _join_pattern_binds_any_symbol(f.1):
+                    return true
+            false
+        case HirPatternKind.Enum(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirPatternPayload.Tuple(ps):
+                        for p in ps:
+                            if _join_pattern_binds_any_symbol(p):
+                                return true
+                        return false
+                    case HirPatternPayload.Struct(fs):
+                        for f in fs:
+                            if _join_pattern_binds_any_symbol(f.1):
+                                return true
+                        return false
+            false
+        case _:
+            true
 
 fn _join_block_may_reference_sym(block: HirBlock, sym_id: i64) -> bool:
     for st in block.stmts:
@@ -526,12 +621,15 @@ fn _join_stmt_mutates_sym(stmt: HirStmt, sym_id: i64, forbid_alias: bool = true)
         case HirStmtKind.Assign(target, _, rhs):
             if _join_expr_may_reference_sym(target, sym_id):
                 return true
-            if forbid_alias and _join_expr_is_direct_var_sym(rhs, sym_id):
+            if forbid_alias and _join_expr_may_produce_alias_of_sym(rhs, sym_id):
                 return true
             _join_expr_mutates_sym(target, sym_id, forbid_alias) or _join_expr_mutates_sym(rhs, sym_id, forbid_alias)
-        case HirStmtKind.Let(_, _, init):
-            if forbid_alias and _join_expr_is_direct_var_sym(init, sym_id):
-                return true
+        case HirStmtKind.Let(_, declared_ty, init):
+            if forbid_alias:
+                if _join_expr_may_produce_alias_of_sym(init, sym_id):
+                    return true
+                if _join_expr_may_reference_sym(init, sym_id) and not _join_hir_let_type_allows_scalar_from_sym(declared_ty):
+                    return true
             _join_expr_mutates_sym(init, sym_id, forbid_alias)
         case HirStmtKind.Expr(e):
             _join_expr_mutates_sym(e, sym_id, forbid_alias)
@@ -562,26 +660,26 @@ fn _join_expr_mutates_sym(expr: HirExpr, sym_id: i64, forbid_alias: bool = true)
         case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b):
             _join_expr_mutates_sym(a, sym_id, forbid_alias) or _join_expr_mutates_sym(b, sym_id, forbid_alias)
         case HirExprKind.ArrayRepeat(v, cnt, _):
-            if forbid_alias and _join_expr_is_direct_var_sym(v, sym_id):
+            if forbid_alias and _join_expr_may_produce_alias_of_sym(v, sym_id):
                 return true
             _join_expr_mutates_sym(v, sym_id, forbid_alias) or _join_expr_mutates_sym(cnt, sym_id, forbid_alias)
         case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
             for el in elems:
-                if forbid_alias and _join_expr_is_direct_var_sym(el, sym_id):
+                if forbid_alias and _join_expr_may_produce_alias_of_sym(el, sym_id):
                     return true
                 if _join_expr_mutates_sym(el, sym_id, forbid_alias):
                     return true
             false
         case HirExprKind.DictLit(entries, _, _):
             for ent in entries:
-                if forbid_alias and (_join_expr_is_direct_var_sym(ent.0, sym_id) or _join_expr_is_direct_var_sym(ent.1, sym_id)):
+                if forbid_alias and (_join_expr_may_produce_alias_of_sym(ent.0, sym_id) or _join_expr_may_produce_alias_of_sym(ent.1, sym_id)):
                     return true
                 if _join_expr_mutates_sym(ent.0, sym_id, forbid_alias) or _join_expr_mutates_sym(ent.1, sym_id, forbid_alias):
                     return true
             false
         case HirExprKind.StructLit(_, fields):
             for f in fields:
-                if forbid_alias and _join_expr_is_direct_var_sym(f.1, sym_id):
+                if forbid_alias and _join_expr_may_produce_alias_of_sym(f.1, sym_id):
                     return true
                 if _join_expr_mutates_sym(f.1, sym_id, forbid_alias):
                     return true
@@ -591,14 +689,14 @@ fn _join_expr_mutates_sym(expr: HirExpr, sym_id: i64, forbid_alias: bool = true)
                 match pay:
                     case HirEnumPayload.Tuple(vals):
                         for v in vals:
-                            if forbid_alias and _join_expr_is_direct_var_sym(v, sym_id):
+                            if forbid_alias and _join_expr_may_produce_alias_of_sym(v, sym_id):
                                 return true
                             if _join_expr_mutates_sym(v, sym_id, forbid_alias):
                                 return true
                         return false
                     case HirEnumPayload.Struct(fs):
                         for f in fs:
-                            if forbid_alias and _join_expr_is_direct_var_sym(f.1, sym_id):
+                            if forbid_alias and _join_expr_may_produce_alias_of_sym(f.1, sym_id):
                                 return true
                             if _join_expr_mutates_sym(f.1, sym_id, forbid_alias):
                                 return true
@@ -652,9 +750,12 @@ fn _join_expr_mutates_sym(expr: HirExpr, sym_id: i64, forbid_alias: bool = true)
                 return _join_block_mutates_sym(eb, sym_id, forbid_alias)
             false
         case HirExprKind.MatchCase(scrut, arms):
-            if (forbid_alias and _join_expr_is_direct_var_sym(scrut, sym_id)) or _join_expr_mutates_sym(scrut, sym_id, forbid_alias):
+            if _join_expr_mutates_sym(scrut, sym_id, forbid_alias):
                 return true
+            val scrut_may_alias = forbid_alias and _join_expr_may_produce_alias_of_sym(scrut, sym_id)
             for arm in arms:
+                if scrut_may_alias and _join_pattern_binds_any_symbol(arm.pattern):
+                    return true
                 if _join_pattern_mutates_sym(arm.pattern, sym_id, forbid_alias):
                     return true
                 if arm.has_guard and _join_expr_mutates_sym(arm.guard, sym_id, forbid_alias):
@@ -723,7 +824,7 @@ fn _join_is_readonly_array_rt_call(cname: text) -> bool:
     cname == "rt_array_len" or cname == "rt_array_get" or cname == "rt_index_get" or cname == "rt_contains"
 
 fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases: [i64]) -> bool:
-    """Fail-closed check across every MIR instruction touching any alias of `root_id`."""
+    """Fail-closed (`case _: true`) check across every MIR instruction touching any alias of `root_id`."""
     match inst.kind:
         case MirInstKind.Const(_, _, _) | MirInstKind.Alloc(_, _) |
              MirInstKind.LoadGlobal(_, _) | MirInstKind.Nop | MirInstKind.DebugValue(_, _) |
@@ -731,7 +832,7 @@ fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases:
             false
         case MirInstKind.Copy(_, _) | MirInstKind.Move(_, _):
             false
-        case MirInstKind.Aggregate(dest, _, ops):
+        case MirInstKind.Aggregate(_, _, ops):
             for op in ops:
                 if _join_mir_op_in_set(op, aliases):
                     return true
@@ -740,7 +841,9 @@ fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases:
             _join_mir_op_in_set(l, aliases) or _join_mir_op_in_set(r, aliases)
         case MirInstKind.UnaryOp(_, _, op) | MirInstKind.Load(_, op) |
              MirInstKind.GetField(_, op, _) | MirInstKind.Cast(_, op, _) |
-             MirInstKind.Bitcast(_, op, _) | MirInstKind.StoreGlobal(_, op):
+             MirInstKind.Bitcast(_, op, _) | MirInstKind.StoreGlobal(_, op) |
+             MirInstKind.DecisionProbe(_, _, op, _, _, _) |
+             MirInstKind.ConditionProbe(_, _, _, _, op, _, _, _):
             _join_mir_op_in_set(op, aliases)
         case MirInstKind.Store(ptr, v) | MirInstKind.SetField(ptr, _, v):
             _join_mir_op_in_set(ptr, aliases) or _join_mir_op_in_set(v, aliases)
@@ -753,6 +856,9 @@ fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases:
             false
         case MirInstKind.Ref(_, _, place):
             aliases.contains(place.local.id)
+        case MirInstKind.ResultMatchSemantic(scrut, dest, _, _, _, ok_pay, err_pay):
+            aliases.contains(scrut.id) or aliases.contains(dest.id) or
+                aliases.contains(ok_pay.id) or aliases.contains(err_pay.id)
         case MirInstKind.Call(_, callee_op, args):
             var touches = false
             var idx = 0
@@ -771,27 +877,31 @@ fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases:
                     not _join_is_readonly_array_rt_call(cname)
                 case _:
                     true
+        case MirInstKind.CallIndirect(_, ptr, args, _):
+            if _join_mir_op_in_set(ptr, aliases):
+                return true
+            for a in args:
+                if _join_mir_op_in_set(a, aliases):
+                    return true
+            false
+        case MirInstKind.Intrinsic(_, _, args):
+            for a in args:
+                if _join_mir_op_in_set(a, aliases):
+                    return true
+            false
+        case MirInstKind.TransferOut(dest, src, _, _, _, _):
+            aliases.contains(dest.id) or aliases.contains(src.id)
+        case MirInstKind.TransferIn(dest, _, _, _):
+            aliases.contains(dest.id)
+        case MirInstKind.AcquireSnapshot(dest, src):
+            aliases.contains(dest.id) or aliases.contains(src.id)
+        case MirInstKind.CommitUpdates(_, base, upd):
+            aliases.contains(base.id) or aliases.contains(upd.id)
         case _:
-            # Fail closed if any unfamiliar instruction mentions any alias.
-            match inst.kind:
-                case MirInstKind.CallIndirect(_, ptr, args, _):
-                    if _join_mir_op_in_set(ptr, aliases):
-                        return true
-                    for a in args:
-                        if _join_mir_op_in_set(a, aliases):
-                            return true
-                    false
-                case MirInstKind.Intrinsic(_, _, args):
-                    for a in args:
-                        if _join_mir_op_in_set(a, aliases):
-                            return true
-                    false
-                case MirInstKind.TransferOut(_, src, _, _, _, _) | MirInstKind.AcquireSnapshot(_, src):
-                    aliases.contains(src.id)
-                case MirInstKind.CommitUpdates(_, base, upd):
-                    aliases.contains(base.id) or aliases.contains(upd.id)
-                case _:
-                    false
+            # Fail closed on InlineAsm, PipeForward, Compose, Parallel, LayerConnect,
+            # CreatePromise, Await, Yield, Spawn, Send, Receive, GPU/VHDL/SIMD ops,
+            # and any unknown or future MirInstKind.
+            true
 
 impl MirLowering:
     fn _join_trace_static_array_len(local: LocalId) -> i64:
@@ -871,6 +981,8 @@ impl MirLowering:
                             aliases.push(dest.id)
                             changed = true
                     case _: ()
+        if changed:
+            return -1
 
         for blk in self.builder.blocks:
             for inst in blk.instructions:

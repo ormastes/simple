@@ -464,6 +464,108 @@ describe "guarded typed optimizer-to-MIR aggregate membership and equijoin lower
         expect(pa_r2.ok).to_be(true)
         expect(pa_r2.value).to_equal(pa_r0.value)
 
+        # 4. Non-direct-var alias escapes (`if true: r else: r`, `right[0]`, `match r.v: case _: r`,
+        #    `match r: case alias: ...`, and nested field `r.sub` aliasing a row whose key is mutated):
+        #    -O2 must fail closed (`mutation-during-traversal`, `typed_mir=consumed` absent) and match -O0.
+        val alias_escape_src =
+            "class R:\n    k: i64\n    v: i64\n\n" +
+            "class RSub:\n    k: i64\n    v: i64\n    sub: R\n\n" +
+            "fn alias_via_if_expr() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = if true: r else: r\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_collection_index() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = right[0]\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_match_expr() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = match r.v:\n" +
+            "                    case _: r\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_match_binding() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                match r:\n" +
+            "                    case alias:\n" +
+            "                        alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_sub_field() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val r_target = R(k: 3, v: 9)\n" +
+            "    val left: [RSub] = [RSub(k: 3, v: 1, sub: r_target), RSub(k: 3, v: 2, sub: dummy)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), r_target, R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = l.sub\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_right_sub_field() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val l_target = R(k: 3, v: 2)\n" +
+            "    val left: [R] = [R(k: 3, v: 1), l_target]\n" +
+            "    val right: [RSub] = [\n" +
+            "        RSub(k: 3, v: 4, sub: l_target), RSub(k: 1, v: 1, sub: dummy),\n" +
+            "        RSub(k: 3, v: 9, sub: dummy), RSub(k: 5, v: 1, sub: dummy),\n" +
+            "        RSub(k: 7, v: 1, sub: dummy), RSub(k: 9, v: 1, sub: dummy),\n" +
+            "        RSub(k: 11, v: 1, sub: dummy), RSub(k: 13, v: 1, sub: dummy),\n" +
+            "        RSub(k: 15, v: 1, sub: dummy), RSub(k: 17, v: 1, sub: dummy)\n" +
+            "    ]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = r.sub\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n"
+        val ae_o0 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val ae_o2 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        expect(ae_o2.receipts).to_contain("key_contract=refused:mutation-during-traversal")
+        expect(ae_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        for fn_name in [
+            "alias_via_if_expr",
+            "alias_via_collection_index",
+            "alias_via_match_expr",
+            "alias_via_match_binding",
+            "alias_via_sub_field",
+            "alias_via_right_sub_field"
+        ]:
+            val r0 = execute_typed_collection_mir_fn_v1(ae_o0, fn_name)
+            val r2 = execute_typed_collection_mir_fn_v1(ae_o2, fn_name)
+            expect(r0.ok).to_be(true)
+            expect(r2.ok).to_be(true)
+            expect(r2.value).to_equal(r0.value)
+
     it "captures independent JIT host receipts and fails closed without copying interpreter fields when JIT binary is unavailable":
         val root = get_temp_dir() + "/simple_join_jit_receipt_{time_now_unix_micros()}"
         expect(dir_create(root, true)).to_be(true)
