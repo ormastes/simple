@@ -1,0 +1,324 @@
+# Purpose and audience: executable evidence for physics maintainers that the joints
+# of PhysicsWorld3D follow closed-form motion and keep bodies together.
+# @req REQ-SSPEC-LIB
+"""
+# PhysicsWorld3D joints
+
+Expected values are closed-form solutions. A compound pendulum of mass m, inertia I
+and length L let go level has `w^2 = 2 m g L / (I + m L^2)` at the bottom. A shaft of
+inertia I on a torsion spring k under a constant torque T turns by
+`T / k * (1 - cos(sqrt(k / I) t))`: the shaft of the simulation reference kit.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs, math_sqrt}
+use std.common.math.special.{cos_f64}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+val H: f64 = 0.008333333333333333
+
+fn node(idx: i64) -> NodeId: NodeId(raw: RawHandle.new(idx, 1))
+
+fn within(actual: f64, expected: f64, room: f64) -> bool: math_abs(actual - expected) < room
+
+# Node 1 is a static body at the origin.
+fn world_with(gravity: f64) -> PhysicsWorld3D:
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: 0.0, y: gravity, z: 0.0)
+    config.velocity_iterations = 2
+    config.sub_steps = 1
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+    world
+
+# Unit inertia, no damping.
+fn add_body(mut world: PhysicsWorld3D, id: i64, x: f64, y: f64, mass: f64):
+    val b = world.add_dynamic_body(node(id), x, y, 0.0, mass)
+    world.bodies.set_inverse_inertia(b, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    world.bodies.linear_damping[b] = 0.0
+    world.bodies.angular_damping[b] = 0.0
+
+fn far(world: PhysicsWorld3D, id: i64) -> f64:
+    var w = world
+    val p = w.get_position(node(id))
+    math_sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+
+describe "PhysicsWorld3D joints":
+    it "swings a hinged body as a compound pendulum":
+        step("Let 2 kg go level at 1 m, with unit inertia")
+        var world = world_with(-9.81)
+        add_body(world, 2, 1.0, 0.0, 2.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 3.0)
+        expect(hinge).to_equal(0)
+        var fastest = 0.0
+        var drift = 0.0
+        var highest = -9.0
+        for k in 0..320:
+            world.step(H)
+            val w: f64 = math_abs(world.get_angular_velocity(node(2)).z)
+            if w > fastest: fastest = w
+            val gap = math_abs(far(world, 2) - 1.0)
+            if gap > drift: drift = gap
+            if k > 160 and world.get_position(node(2)).y > highest: highest = world.get_position(node(2)).y
+        # w^2 = 2 * 2 * 9.81 * 1 / (1 + 2)
+        expect(within(fastest, 3.616628, 0.001)).to_equal(true)
+        expect(drift < 0.000001).to_equal(true)
+        step("It comes back up to where it was let go")
+        expect(within(highest, 0.0, 0.02)).to_equal(true)
+
+    it "turns a sprung shaft as the reference kit does":
+        step("0.5 kg m2 on 8 N m/rad under 2 N m for 2 s")
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        world.bodies.set_inverse_inertia(1, [2.0, 2.0, 2.0, 0.0, 0.0, 0.0])
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        expect(world.set_hinge_spring(hinge, 8.0, 0.0, 0.0)).to_equal(true)
+        var worst = 0.0
+        for k in 1..241:
+            world.apply_torque(node(2), 0.0, 2.0, 0.0)
+            world.fixed_step(H)
+            val gap = math_abs(world.hinge_angle(hinge) - 0.25 * (1.0 - cos_f64(4.0 * (k as f64) * H)))
+            if gap > worst: worst = gap
+        expect(worst < 0.012).to_equal(true)
+
+    it "damps a hinge spring to its rest angle, however stiff":
+        for stiffness in [50.0, 1000000000.0]:
+            var world = world_with(0.0)
+            add_body(world, 2, 0.5, 0.0, 1.0)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+            expect(world.set_hinge_spring(hinge, stiffness, 10.0, 0.5)).to_equal(true)
+            for _k in 0..240: world.step(H)
+            expect(within(world.hinge_angle(hinge), 0.5, 0.001)).to_equal(true)
+
+    it "counts whole turns":
+        step("Turn a free shaft at 10 rad/s for 1 s")
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        world.bodies.ang_vel_z[1] = 10.0
+        for _k in 0..120: world.fixed_step(H)
+        expect(within(world.hinge_angle(hinge), 10.0, 0.02)).to_equal(true)
+
+    it "lets a hinge turn only about its axis":
+        step("Push a body on a z hinge about x and y")
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val _ = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        for _k in 0..60:
+            world.apply_torque(node(2), 5.0, 5.0, 1.0)
+            world.fixed_step(H)
+        val w = world.get_angular_velocity(node(2))
+        expect(within(w.x, 0.0, 0.000001) and within(w.y, 0.0, 0.000001)).to_equal(true)
+        expect(within(w.z, 60.0 * H, 0.000001)).to_equal(true)
+
+    it "keeps momentum when two free bodies share a ball joint":
+        step("Strike one of two joined bodies and add up the momentum")
+        var world = world_with(0.0)
+        add_body(world, 2, -1.0, 0.0, 1.0)
+        add_body(world, 3, 1.0, 0.0, 3.0)
+        val _ = world.add_ball_joint(node(2), node(3), 0.0, 0.0, 0.0)
+        world.bodies.vel_y[1] = 4.0
+        for _k in 0..120: world.step(H)
+        val a = world.get_velocity(node(2))
+        val b = world.get_velocity(node(3))
+        expect(within(a.y + 3.0 * b.y, 4.0, 0.000000001)).to_equal(true)
+        expect(within(a.x + 3.0 * b.x, 0.0, 0.000000001)).to_equal(true)
+        # About the origin: m (x vy - y vx) + I w; at the start -1 * 4
+        val pa = world.get_position(node(2))
+        val pb = world.get_position(node(3))
+        val turn = pa.x * a.y - pa.y * a.x + 3.0 * (pb.x * b.y - pb.y * b.x) + world.get_angular_velocity(node(2)).z + world.get_angular_velocity(node(3)).z
+        expect(within(turn, -4.0, 0.000000001)).to_equal(true)
+        val wa = world.get_angular_velocity(node(2)).z
+        val wb = world.get_angular_velocity(node(3)).z
+        step("8 J before the first impulse P = 4 / (1 + 1/3 + 1 + 1) = 1.2 N s, less 4 P / 2 after it")
+        expect(within(a.x * a.x + a.y * a.y + 3.0 * (b.x * b.x + b.y * b.y) + wa * wa + wb * wb, 11.2, 0.000001)).to_equal(true)
+        step("The anchor of both is still one point")
+        val sa = world.bodies.rot_w[1] * world.bodies.rot_z[1] * 2.0
+        val ca = 1.0 - 2.0 * world.bodies.rot_z[1] * world.bodies.rot_z[1]
+        val sb = world.bodies.rot_w[2] * world.bodies.rot_z[2] * 2.0
+        val cb = 1.0 - 2.0 * world.bodies.rot_z[2] * world.bodies.rot_z[2]
+        expect(within(pa.x + ca, pb.x - cb, 0.0001) and within(pa.y + sa, pb.y - sb, 0.0001)).to_equal(true)
+
+    it "holds a welded beam level under gravity":
+        var world = world_with(-9.81)
+        add_body(world, 2, 1.0, 0.0, 1.0)
+        add_body(world, 3, 2.0, 0.0, 1.0)
+        val _ = world.add_weld_joint(node(1), node(2))
+        val _ = world.add_weld_joint(node(2), node(3))
+        for _k in 0..120: world.step(H)
+        val p = world.get_position(node(3))
+        expect(within(p.x, 2.0, 0.01) and within(p.y, 0.0, 0.01)).to_equal(true)
+
+    it "holds a chain while its end rests on the ground":
+        step("Three links hang from the origin; a floor lifts the last one")
+        var world = world_with(-9.81)
+        for id in [2, 3, 4]:
+            add_body(world, id, (id - 1) as f64 * 0.8, 0.0, 1.0)
+            val _ = world.add_sphere_collider(node(id), 0.3)
+            val _ = world.add_ball_joint(node(id - 1), node(id), (id - 2) as f64 * 0.8, 0.0, 0.0)
+        val _ = world.add_static_body(node(5), 0.0, -2.5, 0.0)
+        val _ = world.add_box_collider(node(5), 10.0, 0.5, 10.0)
+        for _k in 0..360: world.step(H)
+        val lowest = world.get_position(node(4)).y
+        expect(lowest > -1.75).to_equal(true)
+        expect(within(far(world, 2), 0.8, 0.001)).to_equal(true)
+
+    it "stops contacts between jointed bodies until the joint goes":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        add_body(world, 3, 0.5, 0.0, 1.0)
+        val _ = world.add_box_collider(node(2), 0.5, 0.5, 0.5)
+        val _ = world.add_box_collider(node(3), 0.5, 0.5, 0.5)
+        val joint = world.add_ball_joint(node(2), node(3), 0.25, 0.0, 0.0)
+        world.step(H)
+        expect(world.constraints.count).to_equal(0)
+        expect(world.remove_joint(joint)).to_equal(true)
+        expect(world.remove_joint(joint)).to_equal(false)
+        world.step(H)
+        expect(world.constraints.count > 0).to_equal(true)
+
+    it "rests a damped spring where its torque law says":
+        for damping in [20.0, 100.0]:
+            var world = world_with(-9.81)
+            add_body(world, 2, 0.5, 0.0, 1.0)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val held = world.set_hinge_spring(hinge, 1000.0, damping, 0.0)
+            expect(held).to_equal(true)
+            for _k in 0..360: world.step(H)
+            step("m g l / k = 9.81 * 0.5 / 1000 = 0.004905 rad")
+            expect(within(world.hinge_angle(hinge), -0.004905, 0.00001)).to_equal(true)
+
+    it "stays closed on fast spins and long steps":
+        for speed in [48.0, 150.0, 360.0]:
+            var world = world_with(0.0)
+            add_body(world, 2, 0.1, 0.0, 1.0)
+            world.bodies.set_inverse_inertia(1, [100.0, 100.0, 100.0, 0.0, 0.0, 0.0])
+            val _ = world.add_ball_joint(node(1), node(2), 0.0, 0.0, 0.0)
+            world.bodies.vel_y[1] = 0.1 * speed
+            world.bodies.ang_vel_z[1] = speed
+            var worst = 0.0
+            for _k in 0..60:
+                world.step(H)
+                val gap = math_abs(far(world, 2) - 0.1)
+                if gap > worst: worst = gap
+            val end = math_abs(world.get_angular_velocity(node(2)).z)
+            expect(worst < 0.05).to_equal(true)
+            expect(end < speed * 1.000001).to_equal(true)
+            step("Up to 60 degrees a substep the spin keeps its speed")
+            if speed == 48.0: expect(within(end, 48.0, 0.000001)).to_equal(true)
+
+    it "carries a heavy load on a light chain":
+        var world = world_with(-9.81)
+        world.config.velocity_iterations = 6
+        for i in 0..4: add_body(world, 2 + i, 0.5 * (i + 1) as f64, 0.0, if i == 3: 100.0 else: 1.0)
+        for i in 0..4: val _ = world.add_ball_joint(node(1 + i), node(2 + i), 0.5 * i as f64, 0.0, 0.0)
+        var reach = 0.0
+        for _k in 0..120:
+            world.step(H)
+            val r = far(world, 5)
+            if r > reach: reach = r
+        expect(reach < 2.1).to_equal(true)
+
+    it "holds a weld on a body that can turn about one axis only":
+        var world = world_with(0.0)
+        add_body(world, 2, 1.0, 0.0, 1.0)
+        world.bodies.set_inverse_inertia(1, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        val _ = world.add_weld_joint(node(1), node(2))
+        world.bodies.ang_vel_z[1] = 5.0
+        for _k in 0..60: world.step(H)
+        expect(within(world.get_angular_velocity(node(2)).z, 0.0, 0.0001)).to_equal(true)
+        expect(within(far(world, 2), 1.0, 0.0001)).to_equal(true)
+
+    it "swings about a skewed axis with uneven inertia":
+        var world = world_with(0.0)
+        world.config.velocity_iterations = 6
+        add_body(world, 2, 1.0, 0.0, 1.0)
+        world.bodies.set_inverse_inertia(1, [1.0, 0.5, 0.25, 0.0, 0.0, 0.0])
+        val _ = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        # Turning at 3 rad/s about (1, 1, 1) / sqrt(3).
+        val part = 3.0 / math_sqrt(3.0)
+        world.bodies.ang_vel_x[1] = part
+        world.bodies.ang_vel_y[1] = part
+        world.bodies.ang_vel_z[1] = part
+        world.bodies.vel_y[1] = part
+        world.bodies.vel_z[1] = 0.0 - part
+        for _k in 0..120: world.step(H)
+        val w = world.get_angular_velocity(node(2))
+        val p = world.get_position(node(2))
+        step("The turning stays about the axis, and x + y + z of the centre stays 1")
+        expect(within(w.x, w.y, 0.02) and within(w.y, w.z, 0.02)).to_equal(true)
+        expect(within(w.x, part, 0.02)).to_equal(true)
+        expect(within(p.x + p.y + p.z, 1.0, 0.001)).to_equal(true)
+        expect(within(far(world, 2), 1.0, 0.0001)).to_equal(true)
+
+    it "keeps a chain of damped hinges stable":
+        for damping in [20.0, 1000.0]:
+            var world = world_with(-9.81)
+            for i in 0..4: add_body(world, 2 + i, 0.5 * (i + 1) as f64, 0.0, 1.0)
+            for i in 0..4:
+                val hinge = world.add_hinge_joint(node(1 + i), node(2 + i), 0.5 * i as f64, 0.0, 0.0, 0.0, 0.0, 1.0)
+                val _ = world.set_hinge_spring(hinge, 0.0, damping, 0.0)
+            var fastest = 0.0
+            for _k in 0..120:
+                world.step(H)
+                val w = math_abs(world.get_angular_velocity(node(5)).z)
+                if not (w < fastest): fastest = w
+            expect(fastest < 10.0).to_equal(true)
+            expect(far(world, 5) < 2.01).to_equal(true)
+
+    it "leaves nothing of a damper that is switched off":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val _ = world.set_hinge_spring(hinge, 10.0, 5.0, 0.0)
+        world.bodies.ang_vel_z[1] = 10.0
+        for _k in 0..5: world.step(H)
+        val _ = world.set_hinge_spring(hinge, 10.0, 0.0, 0.0)
+        var low = 0.0
+        var high = 0.0
+        for _k in 0..480:
+            world.step(H)
+            val angle = world.hinge_angle(hinge)
+            if angle < low: low = angle
+            if angle > high: high = angle
+        expect(high > 1.0 and within(low + high, 0.0, 0.02)).to_equal(true)
+
+    it "leaves the load to the contact when a damped hinge rests on it":
+        var loads: [f64] = []
+        for damping in [0.0, 100.0]:
+            var world = world_with(-9.81)
+            world.config.velocity_iterations = 6
+            add_body(world, 2, 0.5, 0.0, 1.0)
+            val _ = world.add_sphere_collider(node(2), 0.1)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val _ = world.set_hinge_spring(hinge, 0.0, damping, 0.0)
+            val _ = world.add_static_body(node(3), 0.5, -0.6, 0.0)
+            val _ = world.add_box_collider(node(3), 0.5, 0.5, 0.5)
+            for _k in 0..240: world.step(H)
+            loads.push(if world.constraints.count > 0: world.constraints.lambda_normal[0] / H else: 0.0)
+        expect(loads[0] > 9.0).to_equal(true)
+        expect(within(loads[1], loads[0], 0.3)).to_equal(true)
+
+    it "refuses joints that cannot work":
+        var world = world_with(0.0)
+        add_body(world, 2, 1.0, 0.0, 1.0)
+        val _ = world.add_static_body(node(3), 5.0, 0.0, 0.0)
+        val zero = 0.0
+        expect(world.add_ball_joint(node(2), node(2), 0.0, 0.0, 0.0)).to_equal(-1)
+        expect(world.add_ball_joint(node(1), node(3), 0.0, 0.0, 0.0)).to_equal(-1)
+        expect(world.add_ball_joint(node(1), node(2), zero / zero, 0.0, 0.0)).to_equal(-1)
+        expect(world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)).to_equal(-1)
+        var cluster = ChunkCluster.create()
+        val _ = cluster.add_box_chunk(0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0)
+        val placed = world.add_cluster_body(node(4), cluster, ClusterMotion(
+            x: 9.0, y: 0.0, z: 0.0, rot_w: 1.0, rot_x: 0.0, rot_y: 0.0, rot_z: 0.0,
+            vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, ang_x: 0.0, ang_y: 0.0, ang_z: 0.0))
+        expect(placed).to_equal(true)
+        expect(world.add_weld_joint(node(1), node(4))).to_equal(-1)
+        val ball = world.add_ball_joint(node(1), node(2), 0.0, 0.0, 0.0)
+        expect(world.set_hinge_spring(ball, 1.0, 0.0, 0.0)).to_equal(false)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        expect(world.set_hinge_spring(hinge, -1.0, 0.0, 0.0)).to_equal(false)
