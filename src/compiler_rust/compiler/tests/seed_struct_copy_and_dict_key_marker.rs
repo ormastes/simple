@@ -288,6 +288,27 @@ fn main() -> i64:
     assert_eq!(run_jit_i64(src), 0, "cranelift JIT");
 }
 
+/// `x?` gives a value: a method on it does not write to `x`.
+#[test]
+fn try_operator_is_not_a_place_for_writes() {
+    let src = r#"
+struct Service:
+    n: i64
+    me poll() -> i64:
+        self.n = self.n + 1
+        self.n
+
+fn twice(s: Result<Service, text>) -> Result<i64, text>:
+    (s?).poll()
+    Ok((s?).poll())
+
+fn main() -> i64:
+    twice(Ok(Service(n: 0))).unwrap()
+"#;
+    assert_eq!(run_interp_i64(src), 1, "interpreter");
+    assert_eq!(run_jit_i64(src), 1, "cranelift JIT");
+}
+
 #[test]
 fn struct_in_list_tuple_and_optional_copies_on_store_and_extract() {
     let src = r#"
