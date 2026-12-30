@@ -4700,12 +4700,26 @@ impl<'a> MirLowerer<'a> {
             .any(|c| Self::expr_mutates_array_local(c, local))
     }
 
-    fn prefix_stmt_binds_only_scalars_from_param(stmt: &HirStmt, param: usize) -> bool {
+    fn is_prefix_safe_non_value_word(&self, ty: TypeId) -> bool {
+        Self::is_pure_primitive_scalar(ty)
+            || ty == TypeId::STRING
+            || self
+                .type_registry
+                .and_then(|tr| tr.get(ty))
+                .is_some_and(|t| matches!(t, crate::hir::HirType::Enum { .. }))
+    }
+
+    fn is_prefix_safe_enum_payload_expr(expr: &HirExpr) -> bool {
+        matches!(&expr.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_enum_payload")
+    }
+
+    fn prefix_stmt_binds_only_non_deep_words_from_param(&self, stmt: &HirStmt, param: usize) -> bool {
         match stmt {
             HirStmt::Let { ty, value, .. } => {
                 if value.as_ref().is_some_and(|v| {
                     Self::expr_mentions_local(v, param)
-                        && (!Self::is_pure_primitive_scalar(*ty) || !Self::is_pure_primitive_scalar(v.ty))
+                        && !Self::is_prefix_safe_enum_payload_expr(v)
+                        && (!self.is_prefix_safe_non_value_word(*ty) || !self.is_prefix_safe_non_value_word(v.ty))
                 }) {
                     return false;
                 }
@@ -4713,7 +4727,9 @@ impl<'a> MirLowerer<'a> {
             }
             HirStmt::Assign { target, value } => {
                 if Self::expr_mentions_local(value, param)
-                    && (!Self::is_pure_primitive_scalar(target.ty) || !Self::is_pure_primitive_scalar(value.ty))
+                    && !Self::is_prefix_safe_enum_payload_expr(value)
+                    && (!self.is_prefix_safe_non_value_word(target.ty)
+                        || !self.is_prefix_safe_non_value_word(value.ty))
                 {
                     return false;
                 }
@@ -4722,44 +4738,135 @@ impl<'a> MirLowerer<'a> {
             _ => super::array_move::child_stmt_lists(stmt)
                 .into_iter()
                 .flatten()
-                .all(|s| Self::prefix_stmt_binds_only_scalars_from_param(s, param)),
+                .all(|s| self.prefix_stmt_binds_only_non_deep_words_from_param(s, param)),
         }
     }
 
-    /// True when every read of `param` sits in a store-free, call-free prefix
-    /// of `body` (no `Index` writes, no user calls, no closures, no non-scalar
-    /// local derived from `param`), and neither `param` nor any value derived
-    /// from it is referenced from the first non-leaf statement onward.
+    fn stmts_reads_precede_side_effects(
+        &self,
+        body: &[HirStmt],
+        param: usize,
+        ctx: &CallTreeReadOnlyCtx<'_>,
+    ) -> (bool, bool) {
+        let mut saw_side_effect = false;
+        for stmt in body {
+            if !saw_side_effect {
+                if self.leaf_stmt_ok(stmt, param, Some(ctx)) {
+                    if super::array_move::count_mentions_stmt(stmt, param) > 0
+                        && !self.prefix_stmt_binds_only_non_deep_words_from_param(stmt, param)
+                    {
+                        return (false, true);
+                    }
+                    continue;
+                }
+                if let HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } = stmt
+                {
+                    if !self.leaf_expr_ok(condition, param, Some(ctx)) {
+                        return (false, true);
+                    }
+                    let (t_ok, t_se) = self.stmts_reads_precede_side_effects(then_block, param, ctx);
+                    let (e_ok, e_se) = else_block
+                        .as_ref()
+                        .map_or((true, false), |eb| self.stmts_reads_precede_side_effects(eb, param, ctx));
+                    if !t_ok || !e_ok {
+                        return (false, true);
+                    }
+                    if t_se || e_se {
+                        saw_side_effect = true;
+                    }
+                    continue;
+                }
+                if let HirStmt::Expr(expr) | HirStmt::Return(Some(expr)) = stmt {
+                    let (e_ok, e_se) = self.expr_reads_precede_side_effects(expr, param, ctx);
+                    if !e_ok {
+                        return (false, true);
+                    }
+                    if e_se {
+                        saw_side_effect = true;
+                    }
+                    continue;
+                }
+                if super::array_move::count_mentions_stmt(stmt, param) > 0 {
+                    return (false, true);
+                }
+                saw_side_effect = true;
+            } else if super::array_move::count_mentions_stmt(stmt, param) > 0 {
+                return (false, true);
+            }
+        }
+        (true, saw_side_effect)
+    }
+
+    fn expr_reads_precede_side_effects(
+        &self,
+        expr: &HirExpr,
+        param: usize,
+        ctx: &CallTreeReadOnlyCtx<'_>,
+    ) -> (bool, bool) {
+        if self.leaf_expr_ok(expr, param, Some(ctx)) {
+            return (true, false);
+        }
+        match &expr.kind {
+            HirExprKind::LetIn { local_idx, value, body } => {
+                if *local_idx == param || !self.leaf_expr_ok(value, param, Some(ctx)) {
+                    return (false, true);
+                }
+                if Self::expr_mentions_local(value, param)
+                    && !self.is_prefix_safe_non_value_word(value.ty)
+                    && !Self::is_prefix_safe_enum_payload_expr(value)
+                {
+                    return (false, true);
+                }
+                self.expr_reads_precede_side_effects(body, param, ctx)
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if !self.leaf_expr_ok(condition, param, Some(ctx)) {
+                    return (false, true);
+                }
+                let (t_ok, t_se) = self.expr_reads_precede_side_effects(then_branch, param, ctx);
+                let (e_ok, e_se) = else_branch
+                    .as_ref()
+                    .map_or((true, false), |eb| self.expr_reads_precede_side_effects(eb, param, ctx));
+                (t_ok && e_ok, t_se || e_se)
+            }
+            HirExprKind::Block(stmts) => self.stmts_reads_precede_side_effects(stmts, param, ctx),
+            _ => {
+                if Self::expr_mentions_local(expr, param) {
+                    (false, true)
+                } else {
+                    (true, true)
+                }
+            }
+        }
+    }
+
+    /// True when every read of `param` sits in a store-free, call-free acyclic
+    /// prefix of `body` (no `Index` writes, no user calls, no closures, no
+    /// loop mentions, no deep-copied value-struct/container locals derived from
+    /// `param`), and neither `param` nor any value derived from it is
+    /// referenced from the first non-leaf statement onward.
     ///
     /// Even if the suffix calls arbitrary mutating functions or writes a `mut`
     /// sibling parameter, all observations of `param` have already completed
-    /// in primitive registers before any write can happen.
+    /// in non-deep-copied words (scalars, `String`, `Enum`, or
+    /// `rt_enum_payload` reads) before any write can happen.
     pub(super) fn struct_param_reads_precede_side_effects(&self, body: &[HirStmt], param: usize) -> bool {
         let empty = HashMap::new();
         let no_calls_or_index_writes = CallTreeReadOnlyCtx {
             admitted: &empty,
             disjoint_mut_target: None,
         };
-        let mut saw_side_effect = false;
-        let mut saw_param_in_prefix = false;
-        for stmt in body {
-            if !saw_side_effect {
-                if self.leaf_stmt_ok(stmt, param, Some(&no_calls_or_index_writes)) {
-                    if super::array_move::count_mentions_stmt(stmt, param) > 0 {
-                        if !Self::prefix_stmt_binds_only_scalars_from_param(stmt, param) {
-                            return false;
-                        }
-                        saw_param_in_prefix = true;
-                    }
-                    continue;
-                }
-                saw_side_effect = true;
-            }
-            if super::array_move::count_mentions_stmt(stmt, param) > 0 {
-                return false;
-            }
-        }
-        saw_side_effect && saw_param_in_prefix
+        let (ok, _) = self.stmts_reads_precede_side_effects(body, param, &no_calls_or_index_writes);
+        ok
     }
 
     /// Whole-module greatest-fixed-point extension of the site-J leaf gate:
