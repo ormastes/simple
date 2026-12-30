@@ -944,7 +944,9 @@ pub fn compile_function_body<M: Module>(
         let flags = cranelift_codegen::ir::MemFlags::trusted();
         let call_conv = module.isa().default_call_conv();
         let state = builder.ins().iconst(types::I64, state_addr);
+        let sp = builder.ins().get_stack_pointer(types::I64);
         let mut enter_sig = cranelift_codegen::ir::Signature::new(call_conv);
+        enter_sig.params.push(cranelift_codegen::ir::AbiParam::new(types::I64));
         enter_sig.params.push(cranelift_codegen::ir::AbiParam::new(types::I64));
         enter_sig.returns.push(cranelift_codegen::ir::AbiParam::new(types::I64));
         let enter_sig_ref = builder.import_signature(enter_sig);
@@ -952,7 +954,7 @@ pub fn compile_function_body<M: Module>(
             types::I64,
             super::super::jit_sandbox::sandbox_regfuel_enter as *const () as usize as i64,
         );
-        let enter_call = builder.ins().call_indirect(enter_sig_ref, enter_fn, &[state]);
+        let enter_call = builder.ins().call_indirect(enter_sig_ref, enter_fn, &[state, sp]);
         let reg_fuel = builder.inst_results(enter_call)[0];
         call_args.push(reg_fuel);
         let target_id = *func_ids

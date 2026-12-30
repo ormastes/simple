@@ -1455,6 +1455,13 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return rt_enum_new(enum_id, discriminant, payload);
 }
 
+/* This legacy lane has no object header to stamp: raw f64 payloads store the
+ * payload word directly just like rt_enum_new. */
+SPL_WEAK
+int64_t rt_enum_new_raw_f64(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    return rt_enum_new(enum_id, discriminant, payload);
+}
+
 SPL_WEAK
 int64_t rt_enum_id(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
@@ -1471,6 +1478,11 @@ SPL_WEAK
 int64_t rt_enum_payload(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
     return enum_value ? enum_value->payload : 0;
+}
+
+SPL_WEAK
+int64_t rt_enum_payload_tagged(int64_t value) {
+    return rt_enum_payload(value);
 }
 
 /* Keep every legacy enum operation weak: mixed bundles use the registered

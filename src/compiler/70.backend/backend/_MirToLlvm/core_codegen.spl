@@ -970,6 +970,45 @@ impl MirTextCodegen for MirToLlvm:
                         fn_.span, -1, -1)
                     llvm_emit_trace_record(emit_trace_path, "translate", fn_name, ssa_blocks.len(), llvm_emit_trace_inst_count(ssa_blocks), t0)
 
+        val need_bounds_decl = self.defined_func_names.has("__need_decl:__simple_intrinsic_bounds_check") or self.unknown_func_decls.has("__simple_intrinsic_bounds_check")
+        if need_bounds_decl:
+            self.emit_runtime_declaration(runtime_provider_symbols, "declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+            self.defined_func_names["__simple_intrinsic_bounds_check"] = true
+        if self.defined_func_names.has("__need_guard:bounds"):
+            # Keep this branch inside a private function so inlining cannot
+            # change the MIR block labels used to construct LLVM phi nodes.
+            self.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+            self.builder.emit("  %below = icmp slt i64 %index, %len")
+            self.builder.emit("  %valid = and i1 %nonnegative, %below")
+            self.builder.emit("  br i1 %valid, label %done, label %failed")
+            self.builder.emit("failed:")
+            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+            self.builder.emit("  br label %done")
+            self.builder.emit("done:")
+            self.builder.emit("  ret void")
+            self.builder.emit("}")
+        if self.defined_func_names.has("__need_guard:index"):
+            # An index in range costs the same as above; -len..-1 is looked at
+            # only in the branch that leaves the fast path.
+            self.builder.emit("define private void @simple.index.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+            self.builder.emit("  %below = icmp slt i64 %index, %len")
+            self.builder.emit("  %valid = and i1 %nonnegative, %below")
+            self.builder.emit("  br i1 %valid, label %done, label %outside")
+            self.builder.emit("outside:")
+            self.builder.emit("  %from_end = add i64 %index, %len")
+            self.builder.emit("  %reaches = icmp sge i64 %from_end, 0")
+            self.builder.emit("  %negative = icmp slt i64 %index, 0")
+            self.builder.emit("  %named = and i1 %negative, %reaches")
+            self.builder.emit("  br i1 %named, label %done, label %failed")
+            self.builder.emit("failed:")
+            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+            self.builder.emit("  br label %done")
+            self.builder.emit("done:")
+            self.builder.emit("  ret void")
+            self.builder.emit("}")
+
         if self.unknown_func_decls.keys().len() > 0:
             self.builder.emit("")
             self.builder.emit("; External call declarations")

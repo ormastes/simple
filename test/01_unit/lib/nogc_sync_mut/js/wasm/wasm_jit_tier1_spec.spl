@@ -19,7 +19,7 @@
 #      first-trap preservation across multi-call unwinding.
 use std.spec.*
 
-use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule, WasmFunc, WasmFuncType, WasmGlobalDef, WasmTableDef, WasmElemSegment, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, WASM_T_FUNCREF}
+use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule, WasmFunc, WasmFuncType, WasmGlobalDef, WasmTableDef, WasmElemSegment, WasmDataSegment, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, WASM_T_FUNCREF, WASM_T_EXTERNREF}
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
 use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, wasm_resume, WASM_STATUS_OK, WASM_STATUS_TRAP, WASM_STATUS_HOST_CALL}
 use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_f64_bits, wasm_f64_to_f32_bits, WASM_I64_MIN, WASM_F32_CANON_NAN, WASM_F64_CANON_NAN}
@@ -188,8 +188,19 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         val m_mv = wasm_decode_module(wasm_hex_to_bytes(mv_hex))
         expect(m_mv.error).to_equal("")
         var jit_mv = wasm_jit_compile_module(m_mv)
-        expect(jit_mv.is_compiled(0)).to_equal(false)
-        expect(jit_mv.is_compiled(1)).to_equal(false)
+        expect(jit_mv.compiled_count).to_equal(6)
+        expect(jit_mv.is_compiled(0)).to_equal(true)
+        expect(jit_mv.is_compiled(1)).to_equal(true)
+        val (pure_mv_hit, _) = wasm_jit_invoke(jit_mv, 0, [3, 10])
+        expect(pure_mv_hit).to_equal(false)
+        var inst_mv = _new_init_inst(m_mv)
+        val (mv_hit0, mv_st0) = wasm_jit_invoke_on_instance(inst_mv, jit_mv, 0, [3, 10])
+        expect(mv_hit0).to_equal(true)
+        expect(mv_st0).to_equal(WASM_STATUS_OK)
+        expect(inst_mv.results.len()).to_equal(2)
+        expect(inst_mv.results[0]).to_equal(10)
+        expect(inst_mv.results[1]).to_equal(3)
+        _diff_export(m_mv, jit_mv, "sub_swapped", [3, 10])
         _diff_export(m_mv, jit_mv, "blockparam", [])
         _diff_export(m_mv, jit_mv, "brtable", [0])
         _diff_export(m_mv, jit_mv, "brtable", [1])
@@ -313,11 +324,61 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         val mm = wasm_decode_module(wasm_hex_to_bytes(mem_hex))
         expect(mm.error).to_equal("")
         var jit_m = wasm_jit_compile_module(mm)
+        expect(jit_m.compiled_count).to_equal(8)
         _diff_export(mm, jit_m, "ld8s", [])
         _diff_export(mm, jit_m, "ld16u", [])
         _diff_export(mm, jit_m, "ld32", [])
         _diff_export(mm, jit_m, "st64", [])
         _diff_export(mm, jit_m, "size", [])
+        _diff_export(mm, jit_m, "fillcopy", [])
+
+        # Stateful V8 memory conformance sequence: grow(1)->1, size()->2, grow(5)->-1,
+        # fillcopy()->117901063, initdrop()->52411, second initdrop()->OOB trap.
+        var inst_m_jit = _new_init_inst(mm)
+        var inst_m_ref = _new_init_inst(mm)
+        val grow_idx = mm.export_index("grow", 0)
+        val size_idx = mm.export_index("size", 0)
+        val fc_idx = mm.export_index("fillcopy", 0)
+        val id_idx = mm.export_index("initdrop", 0)
+
+        val (hg1, sg1) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, grow_idx, [1])
+        expect(hg1).to_equal(true)
+        expect(sg1).to_equal(wasm_invoke(inst_m_ref, grow_idx, [1]))
+        expect(inst_m_jit.results[0]).to_equal(1)
+        expect(inst_m_jit.results[0]).to_equal(inst_m_ref.results[0])
+        expect(inst_m_jit.mem_pages).to_equal(2)
+
+        val (hs1, ss1) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, size_idx, [])
+        expect(hs1).to_equal(true)
+        expect(ss1).to_equal(wasm_invoke(inst_m_ref, size_idx, []))
+        expect(inst_m_jit.results[0]).to_equal(2)
+        expect(inst_m_jit.results[0]).to_equal(inst_m_ref.results[0])
+
+        val (hg2, sg2) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, grow_idx, [5])
+        expect(hg2).to_equal(true)
+        expect(sg2).to_equal(wasm_invoke(inst_m_ref, grow_idx, [5]))
+        expect(inst_m_jit.results[0]).to_equal(-1)
+        expect(inst_m_jit.results[0]).to_equal(inst_m_ref.results[0])
+
+        val (hfc, sfc) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, fc_idx, [])
+        expect(hfc).to_equal(true)
+        expect(sfc).to_equal(wasm_invoke(inst_m_ref, fc_idx, []))
+        expect(inst_m_jit.results[0]).to_equal(117901063)
+        expect(inst_m_jit.results[0]).to_equal(inst_m_ref.results[0])
+
+        val (hid1, sid1) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, id_idx, [])
+        expect(hid1).to_equal(true)
+        expect(sid1).to_equal(wasm_invoke(inst_m_ref, id_idx, []))
+        expect(inst_m_jit.results[0]).to_equal(52411)
+        expect(inst_m_jit.results[0]).to_equal(inst_m_ref.results[0])
+        expect(inst_m_jit.data_dropped[1]).to_equal(true)
+
+        val (hid2, sid2) = wasm_jit_invoke_on_instance(inst_m_jit, jit_m, id_idx, [])
+        expect(hid2).to_equal(true)
+        expect(sid2).to_equal(WASM_STATUS_TRAP)
+        expect(sid2).to_equal(wasm_invoke(inst_m_ref, id_idx, []))
+        expect(inst_m_jit.trap).to_equal("out of bounds memory access")
+        expect(inst_m_jit.trap).to_equal(inst_m_ref.trap)
         wasm_jit_free(jit_m)
 
         var m2 = WasmModule.empty()
@@ -724,3 +785,339 @@ describe "WebAssembly Tier-1 Cranelift JIT":
             wasm_jit_free(j)
             c = c + 1
         expect(inst_cycle.results[0]).to_equal(80)
+
+    it "matches Tier-0 on dynamic memory.grow from 0 pages, overlapping memory.copy, memory.fill, and bulk OOB traps":
+        var m = WasmModule.empty()
+        m.has_memory = true
+        m.memory_min = 0
+        m.memory_max = 3
+        m.datas.push(WasmDataSegment(mode: 1, memory_index: 0, offset_op: -1, offset_imm: 0, bytes: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]))
+        m.has_data_count = true
+        m.data_count = 1
+        # func 0: grow(delta), if >=0 store 0x11223344 at 65532*delta and return memory.size*1000 + load8_u(65532*delta), else return -1
+        m.types.push(WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32]))
+        # func 1: init 12 bytes at 4, backward overlap copy [4..16)->[7..19), forward overlap copy [7..19)->[5..17), fill [1..4) with 0xAB, return load32_u(4) ^ load32_u(12)
+        m.types.push(WasmFuncType(params: [], results: [WASM_T_I32]))
+        # func 2: memory.fill(d, val, n) -> 0
+        m.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I32, WASM_T_I32], results: [WASM_T_I32]))
+        # func 3: memory.copy(d, s, n) -> 0
+        m.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I32, WASM_T_I32], results: [WASM_T_I32]))
+        m.func_type_indices = [0, 1, 2, 3]
+        m.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 1,
+            result_count: 1,
+            local_count: 2,
+            max_height: 8,
+            code: [
+                0x20, 0, 0x40, 0x22, 1,
+                0x41, 0, 0x4E,
+                0x04, 26,
+                0x41, 65532, 0x41, 0x11223344, 0x36, 0,
+                0x3F, 0x41, 1000, 0x6C, 0x41, 65532, 0x2D, 0, 0x6A, 0x0F,
+                0x20, 1, 0x0F
+            ]
+        ))
+        m.funcs.push(WasmFunc(
+            type_index: 1,
+            param_count: 0,
+            result_count: 1,
+            local_count: 0,
+            max_height: 8,
+            code: [
+                0x41, 4, 0x41, 0, 0x41, 12, 0x108, 0,
+                0x41, 7, 0x41, 4, 0x41, 12, 0x10A,
+                0x41, 5, 0x41, 7, 0x41, 12, 0x10A,
+                0x41, 1, 0x41, 0xAB, 0x41, 3, 0x10B,
+                0x41, 4, 0x28, 0, 0x41, 12, 0x28, 0, 0x73, 0x0F
+            ]
+        ))
+        m.funcs.push(WasmFunc(
+            type_index: 2,
+            param_count: 3,
+            result_count: 1,
+            local_count: 3,
+            max_height: 8,
+            code: [0x20, 0, 0x20, 1, 0x20, 2, 0x10B, 0x41, 0, 0x0F]
+        ))
+        m.funcs.push(WasmFunc(
+            type_index: 3,
+            param_count: 3,
+            result_count: 1,
+            local_count: 3,
+            max_height: 8,
+            code: [0x20, 0, 0x20, 1, 0x20, 2, 0x10A, 0x41, 0, 0x0F]
+        ))
+
+        var jit = wasm_jit_compile_module(m)
+        expect(jit.compiled_count).to_equal(4)
+        var inst_j = _new_init_inst(m)
+        var inst_r = _new_init_inst(m)
+
+        # Grow from 0 -> 1 page and immediately store/load inside page 0
+        val (h0, s0) = wasm_jit_invoke_on_instance(inst_j, jit, 0, [1])
+        expect(h0).to_equal(true)
+        expect(s0).to_equal(wasm_invoke(inst_r, 0, [1]))
+        expect(inst_j.results[0]).to_equal(inst_r.results[0])
+        expect(inst_j.mem_pages).to_equal(1)
+
+        # Negative/huge delta (-1 = 0xFFFFFFFF) fails cleanly with -1
+        val (h_neg, s_neg) = wasm_jit_invoke_on_instance(inst_j, jit, 0, [-1])
+        expect(h_neg).to_equal(true)
+        expect(s_neg).to_equal(wasm_invoke(inst_r, 0, [-1]))
+        expect(inst_j.results[0]).to_equal(-1)
+        expect(inst_j.results[0]).to_equal(inst_r.results[0])
+
+        # Overlapping backward + forward memory.copy + memory.fill + memory.init
+        val (h1, s1) = wasm_jit_invoke_on_instance(inst_j, jit, 1, [])
+        expect(h1).to_equal(true)
+        expect(s1).to_equal(wasm_invoke(inst_r, 1, []))
+        expect(inst_j.results[0]).to_equal(inst_r.results[0])
+        var bi = 0
+        while bi < 24:
+            expect(inst_j.read_byte(bi)).to_equal(inst_r.read_byte(bi))
+            bi = bi + 1
+
+        # Zero-length fill at exact memory end succeeds; d = mem_len + 1 traps OOB
+        val (hz_ok, sz_ok) = wasm_jit_invoke_on_instance(inst_j, jit, 2, [65536, 9, 0])
+        expect(hz_ok).to_equal(true)
+        expect(sz_ok).to_equal(WASM_STATUS_OK)
+        expect(sz_ok).to_equal(wasm_invoke(inst_r, 2, [65536, 9, 0]))
+
+        val (hz_oob, sz_oob) = wasm_jit_invoke_on_instance(inst_j, jit, 2, [65537, 9, 0])
+        expect(hz_oob).to_equal(true)
+        expect(sz_oob).to_equal(WASM_STATUS_TRAP)
+        expect(sz_oob).to_equal(wasm_invoke(inst_r, 2, [65537, 9, 0]))
+        expect(inst_j.trap).to_equal("out of bounds memory access")
+
+        # 32-bit wraparound attempt (0xFFFFFFFC + 16) traps OOB in memory.copy
+        val (hw_oob, sw_oob) = wasm_jit_invoke_on_instance(inst_j, jit, 3, [0, -4, 16])
+        expect(hw_oob).to_equal(true)
+        expect(sw_oob).to_equal(WASM_STATUS_TRAP)
+        expect(sw_oob).to_equal(wasm_invoke(inst_r, 3, [0, -4, 16]))
+        expect(inst_j.trap).to_equal("out of bounds memory access")
+        wasm_jit_free(jit)
+
+    it "matches Tier-0 on V8 tables conformance, table.get/set/grow/size/fill/copy/init, elem.drop, and table OOB traps":
+        val tables_hex = "0061736d010000000105016000017f0307060000000000000405017001020a072204077365745f67657400020467726f7700030473697a6500040669736e756c6c0005090b02030001010041000b01000a31060400410a0b040041140b0d004101d201260041011100000b0900d0704103fc0f000b0500fc10000b070041042500d10b"
+        val mt_v8 = wasm_decode_module(wasm_hex_to_bytes(tables_hex))
+        expect(mt_v8.error).to_equal("")
+        var jit_tv8 = wasm_jit_compile_module(mt_v8)
+        expect(jit_tv8.compiled_count).to_equal(6)
+        var inst_tj = _new_init_inst(mt_v8)
+        var inst_tr = _new_init_inst(mt_v8)
+
+        val sg_idx = mt_v8.export_index("set_get", 0)
+        val tg_idx = mt_v8.export_index("grow", 0)
+        val ts_idx = mt_v8.export_index("size", 0)
+        val in_idx = mt_v8.export_index("isnull", 0)
+
+        val (h_sg, s_sg) = wasm_jit_invoke_on_instance(inst_tj, jit_tv8, sg_idx, [])
+        expect(h_sg).to_equal(true)
+        expect(s_sg).to_equal(wasm_invoke(inst_tr, sg_idx, []))
+        expect(inst_tj.results[0]).to_equal(20)
+        expect(inst_tj.results[0]).to_equal(inst_tr.results[0])
+
+        val (h_tg, s_tg) = wasm_jit_invoke_on_instance(inst_tj, jit_tv8, tg_idx, [])
+        expect(h_tg).to_equal(true)
+        expect(s_tg).to_equal(wasm_invoke(inst_tr, tg_idx, []))
+        expect(inst_tj.results[0]).to_equal(2)
+        expect(inst_tj.results[0]).to_equal(inst_tr.results[0])
+
+        val (h_ts, s_ts) = wasm_jit_invoke_on_instance(inst_tj, jit_tv8, ts_idx, [])
+        expect(h_ts).to_equal(true)
+        expect(s_ts).to_equal(wasm_invoke(inst_tr, ts_idx, []))
+        expect(inst_tj.results[0]).to_equal(5)
+        expect(inst_tj.results[0]).to_equal(inst_tr.results[0])
+
+        val (h_in, s_in) = wasm_jit_invoke_on_instance(inst_tj, jit_tv8, in_idx, [])
+        expect(h_in).to_equal(true)
+        expect(s_in).to_equal(wasm_invoke(inst_tr, in_idx, []))
+        expect(inst_tj.results[0]).to_equal(1)
+        expect(inst_tj.results[0]).to_equal(inst_tr.results[0])
+        wasm_jit_free(jit_tv8)
+
+        # Bulk table operations: table.init + elem.drop + table.fill + overlapping table.copy + OOB traps
+        var mb = WasmModule.empty()
+        mb.types.push(WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32]))
+        mb.types.push(WasmFuncType(params: [], results: [WASM_T_I32]))
+        mb.func_type_indices = [0, 0, 0, 1, 0, 0]
+        # func 0: x + 10
+        mb.funcs.push(WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 10, 0x6A, 0x0F]))
+        # func 1: x + 20
+        mb.funcs.push(WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 20, 0x6A, 0x0F]))
+        # func 2: x + 30
+        mb.funcs.push(WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 30, 0x6A, 0x0F]))
+        # func 3: table.grow(0, ref.func 2, 2), table.init(elem 0, tab 0: d=0,s=0,n=3), elem.drop 0,
+        #         backward overlap table.copy(0,0: d=1,s=0,n=3), table.fill(0: i=4, val=ref.func 1, n=2),
+        #         call_indirect(slot 2 with arg 5) + call_indirect(slot 5 with arg 100) + table.size(0)
+        mb.funcs.push(WasmFunc(
+            type_index: 1,
+            param_count: 0,
+            result_count: 1,
+            local_count: 0,
+            max_height: 12,
+            code: [
+                0x42, 2, 0x41, 2, 0x10F, 0, 0x1A,
+                0x41, 0, 0x41, 0, 0x41, 3, 0x10C, 0, 0,
+                0x10D, 0,
+                0x41, 1, 0x41, 0, 0x41, 3, 0x10E, 0, 0,
+                0x41, 4, 0x42, 1, 0x41, 2, 0x111, 0,
+                0x41, 5, 0x41, 2, 0x11, 0, 0,
+                0x41, 100, 0x41, 5, 0x11, 0, 0, 0x6A,
+                0x110, 0, 0x6A, 0x0F
+            ]
+        ))
+        # func 4: table.get(0, idx) == -1 ? 1 : 0 (tests table.get OOB trap)
+        mb.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 1,
+            result_count: 1,
+            local_count: 1,
+            max_height: 8,
+            code: [0x20, 0, 0x25, 0, 0xD1, 0x0F]
+        ))
+        # func 5: second table.init on dropped elem 0 (n = arg)
+        mb.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 1,
+            result_count: 1,
+            local_count: 1,
+            max_height: 8,
+            code: [0x41, 0, 0x41, 0, 0x20, 0, 0x10C, 0, 0, 0x41, 1, 0x0F]
+        ))
+        mb.tables.push(WasmTableDef(elem_type: WASM_T_FUNCREF, limit_min: 4, limit_max: 6))
+        mb.elems.push(WasmElemSegment(mode: 1, table_index: 0, offset_op: -1, offset_imm: 0, elem_type: WASM_T_FUNCREF, items: [0, 1, 2]))
+
+        var jit_b = wasm_jit_compile_module(mb)
+        expect(jit_b.compiled_count).to_equal(6)
+        var inst_bj = _new_init_inst(mb)
+        var inst_br = _new_init_inst(mb)
+
+        val (hb3, sb3) = wasm_jit_invoke_on_instance(inst_bj, jit_b, 3, [])
+        expect(hb3).to_equal(true)
+        expect(sb3).to_equal(wasm_invoke(inst_br, 3, []))
+        expect(inst_bj.results[0]).to_equal(inst_br.results[0])
+        expect(inst_bj.tables[0].len()).to_equal(6)
+        expect(inst_bj.elem_dropped[0]).to_equal(true)
+
+        # table.get OOB traps with "out of bounds table access" (distinct from call_indirect's "undefined element")
+        val (hb4, sb4) = wasm_jit_invoke_on_instance(inst_bj, jit_b, 4, [99])
+        expect(hb4).to_equal(true)
+        expect(sb4).to_equal(WASM_STATUS_TRAP)
+        expect(sb4).to_equal(wasm_invoke(inst_br, 4, [99]))
+        expect(inst_bj.trap).to_equal("out of bounds table access")
+        expect(inst_bj.trap).to_equal(inst_br.trap)
+
+        # Post-drop table.init with n=0 succeeds; n=1 traps "out of bounds table access"
+        val (hb5_z, sb5_z) = wasm_jit_invoke_on_instance(inst_bj, jit_b, 5, [0])
+        expect(hb5_z).to_equal(true)
+        expect(sb5_z).to_equal(WASM_STATUS_OK)
+        expect(sb5_z).to_equal(wasm_invoke(inst_br, 5, [0]))
+
+        val (hb5_oob, sb5_oob) = wasm_jit_invoke_on_instance(inst_bj, jit_b, 5, [1])
+        expect(hb5_oob).to_equal(true)
+        expect(sb5_oob).to_equal(WASM_STATUS_TRAP)
+        expect(sb5_oob).to_equal(wasm_invoke(inst_br, 5, [1]))
+        expect(inst_bj.trap).to_equal("out of bounds table access")
+        wasm_jit_free(jit_b)
+
+        # Cross-table externref table.set / table.copy / table.get and pre-trap table commit
+        var mx = WasmModule.empty()
+        mx.types.push(WasmFuncType(params: [WASM_T_EXTERNREF], results: [WASM_T_EXTERNREF]))
+        mx.func_type_indices = [0, 0]
+        # func 0: table.set(0, 0, arg), cross-table table.copy(dt=1, st=0: d=1, s=0, n=1), table.get(1, 1)
+        mx.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 1,
+            result_count: 1,
+            local_count: 1,
+            max_height: 8,
+            code: [0x41, 0, 0x20, 0, 0x26, 0, 0x41, 1, 0x41, 0, 0x41, 1, 0x10E, 1, 0, 0x41, 1, 0x25, 1, 0x0F]
+        ))
+        # func 1: table.set(0, 1, arg) then OOB table.set(0, 99, arg) -> traps, but slot 1 stays committed
+        mx.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 1,
+            result_count: 1,
+            local_count: 1,
+            max_height: 8,
+            code: [0x41, 1, 0x20, 0, 0x26, 0, 0x41, 99, 0x20, 0, 0x26, 0, 0x20, 0, 0x0F]
+        ))
+        mx.tables.push(WasmTableDef(elem_type: WASM_T_EXTERNREF, limit_min: 2, limit_max: 4))
+        mx.tables.push(WasmTableDef(elem_type: WASM_T_EXTERNREF, limit_min: 3, limit_max: 4))
+
+        var jit_x = wasm_jit_compile_module(mx)
+        expect(jit_x.compiled_count).to_equal(2)
+        var inst_xj = _new_init_inst(mx)
+        var inst_xr = _new_init_inst(mx)
+
+        val (hx0, sx0) = wasm_jit_invoke_on_instance(inst_xj, jit_x, 0, [987654321])
+        expect(hx0).to_equal(true)
+        expect(sx0).to_equal(wasm_invoke(inst_xr, 0, [987654321]))
+        expect(inst_xj.results[0]).to_equal(987654321)
+        expect(inst_xj.tables[1][1]).to_equal(987654321)
+        expect(inst_xj.tables[1][1]).to_equal(inst_xr.tables[1][1])
+
+        val (hx1, sx1) = wasm_jit_invoke_on_instance(inst_xj, jit_x, 1, [777])
+        expect(hx1).to_equal(true)
+        expect(sx1).to_equal(WASM_STATUS_TRAP)
+        expect(sx1).to_equal(wasm_invoke(inst_xr, 1, [777]))
+        expect(inst_xj.trap).to_equal("out of bounds table access")
+        expect(inst_xj.tables[0][1]).to_equal(777)
+        expect(inst_xj.tables[0][1]).to_equal(inst_xr.tables[0][1])
+        wasm_jit_free(jit_x)
+
+    it "supports multi-value direct and indirect calls up to 8 results and falls back cleanly for >8 results":
+        var m = WasmModule.empty()
+        m.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I64], results: [WASM_T_I32, WASM_T_I64, WASM_T_I32]))
+        m.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I64, WASM_T_I32], results: [WASM_T_I64]))
+        m.func_type_indices = [0, 1]
+        # func 0: (a, b) -> (a + 1, b * 2, a - 1)
+        m.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 2,
+            result_count: 3,
+            local_count: 2,
+            max_height: 8,
+            code: [0x20, 0, 0x41, 1, 0x6A, 0x20, 1, 0x42, 2, 0x7E, 0x20, 0, 0x41, 1, 0x6B, 0x0F]
+        ))
+        # func 1: calls func 0 via call_indirect(slot) and combines all 3 results into i64
+        m.funcs.push(WasmFunc(
+            type_index: 1,
+            param_count: 3,
+            result_count: 1,
+            local_count: 3,
+            max_height: 10,
+            code: [0x20, 0, 0x20, 1, 0x20, 2, 0x11, 0, 0, 0xAC, 0x7C, 0x21, 1, 0xAC, 0x20, 1, 0x7C, 0x0F]
+        ))
+        m.tables.push(WasmTableDef(elem_type: WASM_T_FUNCREF, limit_min: 1, limit_max: 2))
+        m.elems.push(WasmElemSegment(mode: 0, table_index: 0, offset_op: 0x41, offset_imm: 0, elem_type: WASM_T_FUNCREF, items: [0]))
+
+        var jit = wasm_jit_compile_module(m)
+        expect(jit.compiled_count).to_equal(2)
+        var inst_j = _new_init_inst(m)
+        var inst_r = _new_init_inst(m)
+
+        val (h0, s0) = wasm_jit_invoke_on_instance(inst_j, jit, 0, [10, 100])
+        expect(h0).to_equal(true)
+        expect(s0).to_equal(wasm_invoke(inst_r, 0, [10, 100]))
+        expect(inst_j.results).to_equal(inst_r.results)
+
+        val (h1, s1) = wasm_jit_invoke_on_instance(inst_j, jit, 1, [10, 100, 0])
+        expect(h1).to_equal(true)
+        expect(s1).to_equal(wasm_invoke(inst_r, 1, [10, 100, 0]))
+        expect(inst_j.results[0]).to_equal(220)
+        expect(inst_j.results[0]).to_equal(inst_r.results[0])
+        wasm_jit_free(jit)
+
+        # >8 results (9 results) stays ineligible and falls back cleanly to Tier-0
+        val r9 = [WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32]
+        val m9 = _single_func_module([], r9, 0, [0x41, 1, 0x41, 2, 0x41, 3, 0x41, 4, 0x41, 5, 0x41, 6, 0x41, 7, 0x41, 8, 0x41, 9, 0x0F])
+        var jit9 = wasm_jit_compile_module(m9)
+        expect(jit9.is_compiled(0)).to_equal(false)
+        var inst9 = wasm_instance_new(m9)
+        expect(wasm_jit_invoke_or_interp(inst9, jit9, 0, [])).to_equal(WASM_STATUS_OK)
+        expect(inst9.results.len()).to_equal(9)
+        expect(inst9.results[8]).to_equal(9)
+        wasm_jit_free(jit9)

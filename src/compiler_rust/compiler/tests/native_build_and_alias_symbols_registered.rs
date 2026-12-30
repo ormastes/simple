@@ -61,3 +61,73 @@ fn compiler_owned_table_is_live() {
         "compiler-owned table answers yes for a nonexistent symbol; it cannot discriminate"
     );
 }
+
+#[test]
+fn wave5f47_registered_caret_and_cache_daemon_externs_resolve_without_dlsym() {
+    let provider = registered();
+    let expected = [
+        // Manifest-missing Rust runtime exports
+        "rt_cache_daemon_route_v1",
+        "rt_cache_daemon_serve_v1",
+        // Owned-process V3 opaque C adapter family (runtime_process_owned.c)
+        "rt_process_owned_v3_start_value",
+        "rt_process_owned_v3_start_pinned_value",
+        "rt_process_owned_v3_poll_value",
+        "rt_process_owned_v3_input_value",
+        "rt_process_owned_v3_cancel_value",
+        "rt_process_owned_v3_result_value",
+        "rt_process_owned_v3_collect_value",
+        "rt_process_owned_v3_release_value",
+        // Compiler-owned JIT bridges
+        "rt_process_spawn_session_value",
+        "spl_thread_sleep",
+        // Windows private root & journal ABI (real on Windows, fail-closed stubs on Unix)
+        "rt_windows_private_alloc_v1",
+        "rt_windows_private_free_v1",
+        "rt_windows_private_root_open_v1",
+        "rt_windows_private_root_ready_v1",
+        "rt_windows_private_directory_v1",
+        "rt_windows_private_file_v1",
+        "rt_windows_private_check_v1",
+        "rt_windows_private_file_write_v1",
+        "rt_windows_private_file_seal_v1",
+        "rt_windows_private_file_size_v1",
+        "rt_windows_private_file_read_v1",
+        "rt_windows_private_publish_v1",
+        "rt_windows_private_root_close_v1",
+        "rt_windows_private_file_close_v1",
+        "rt_windows_private_read_root_open_v2",
+        "rt_windows_private_read_root_ready_v2",
+        "rt_windows_private_read_directory_v2",
+        "rt_windows_private_read_file_open_v2",
+        "rt_windows_private_read_file_check_v2",
+        "rt_windows_private_read_file_size_v2",
+        "rt_windows_private_read_file_read_v2",
+        "rt_windows_private_read_root_close_v2",
+        "rt_windows_private_read_file_close_v2",
+        "rt_windows_private_roots_same_directory_v2",
+        "rt_windows_private_adopt_published_read_v2",
+        "rt_windows_private_stage_discard_v2",
+        "rt_windows_journal_open_v1",
+        "rt_windows_journal_live_v1",
+        "rt_windows_journal_read_v1",
+        "rt_windows_journal_publish_v1",
+        "rt_windows_journal_replace_v1",
+        "rt_windows_journal_compare_replace_v1",
+        "rt_windows_journal_consumption_claim_v1",
+        "rt_windows_journal_close_v1",
+    ];
+    for name in expected {
+        assert!(
+            simple_compiler::codegen::jit::jit_import_resolves_without_dlsym(provider.as_ref(), name),
+            "expected `{name}` to resolve in seed JIT runtime symbol table without dlsym"
+        );
+    }
+    assert!(
+        !simple_compiler::codegen::jit::jit_import_resolves_without_dlsym(
+            provider.as_ref(),
+            "rt_wave5f47_nonexistent_symbol_sentinel"
+        ),
+        "resolver must reject nonexistent symbols"
+    );
+}

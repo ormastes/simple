@@ -5,7 +5,8 @@ use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.register.{validate_registration_package}
 use app.pkg.version.{is_exact_package_semver}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
-use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_seed_checked, ed25519_verify_native_checked}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -119,6 +120,54 @@ pub fn package_release_shard_versions(catalog: PackageReleaseShardCatalog,
             versions.push(release)
     Ok(versions)
 
+pub struct PackageEd25519VerifyInputV1:
+    public_key: [u8]
+    message: [u8]
+    signature: [u8]
+
+pub struct PackageEd25519SeedSignInputV1:
+    seed: [u8]
+    expected_public_key: [u8]
+    message: [u8]
+
+val _PKG_ED25519_VERIFY_UNAVAILABLE_V1: text = "E-SFFI-017: Ed25519 verification provider unavailable"
+
+pub fn verify_package_ed25519_detached_v1(input: PackageEd25519VerifyInputV1) -> Result<(), text>:
+    if input.public_key.len() != 32 or input.signature.len() != 64:
+        return Err("invalid_ed25519_length")
+    match ed25519_verify_native_checked(input.public_key, input.message, input.signature):
+        case Ok(valid):
+            if valid: Ok(()) else: Err("invalid_ed25519_signature")
+        case Err(reason):
+            if reason == _PKG_ED25519_VERIFY_UNAVAILABLE_V1:
+                if pure_ed25519_verify(input.public_key, input.message, input.signature):
+                    return Ok(())
+            Err("invalid_ed25519_signature")
+
+pub fn sign_package_ed25519_seed_checked_v1(input: PackageEd25519SeedSignInputV1) -> Result<[u8], text>:
+    if input.seed.len() != 32 or input.expected_public_key.len() != 32:
+        return Err("Registry signing seed does not match its independently scoped public key")
+    match ed25519_sign_seed_checked(input.seed, input.expected_public_key, input.message):
+        case Ok(signature):
+            if verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+                    public_key: input.expected_public_key, message: input.message, signature: signature)).is_err():
+                return Err("Registry detached signature failed verification against its exact object bytes")
+            return Ok(signature)
+        case Err(_): ()
+    # No signature: another key, or no provider. The pure implementation tells which.
+    val derived = ed25519_pubkey(input.seed)
+    if derived.len() != 32:
+        return Err("Registry signing seed does not match its independently scoped public key")
+    var idx = 0
+    while idx < 32:
+        if derived[idx] != input.expected_public_key[idx]:
+            return Err("Registry signing seed does not match its independently scoped public key")
+        idx = idx + 1
+    val signature = pure_ed25519_sign(input.seed, input.expected_public_key, input.message)
+    if signature.len() != 64 or not pure_ed25519_verify(input.expected_public_key, input.message, signature):
+        return Err("Registry detached signature failed verification against its exact object bytes")
+    Ok(signature)
+
 fn _authenticate_package_release_shard(data: [u8], signature: [u8],
         trust: PackageReleaseShardTrust) -> Result<SdnValue, text>:
     if data.len() < 1 or data.len() > 1048576:
@@ -127,7 +176,8 @@ fn _authenticate_package_release_shard(data: [u8], signature: [u8],
         return Err("Package release shard requires a delegated key and detached Ed25519 signature")
     if not sha256_lower_hex_valid(trust.expected_sha256):
         return Err("Package release shard requires a trusted parent snapshot digest binding")
-    if not pure_ed25519_verify(trust.public_key, data, signature):
+    if verify_package_ed25519_detached_v1(PackageEd25519VerifyInputV1(
+            public_key: trust.public_key, message: data, signature: signature)).is_err():
         return Err("Package release shard signature is invalid")
     val digest = package_bytes_sha256(data)?
     if digest != trust.expected_sha256:

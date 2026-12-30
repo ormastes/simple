@@ -753,3 +753,186 @@ fn seed5f_generic_collect_and_default_jit_matches_interpreter() {
     assert_eq!(text(&jit.stdout), text(&interp.stdout));
     assert!(!jit_stderr.contains("[engine-demotion]"), "{jit_stderr}");
 }
+
+const WAVE5F47_CARET_EXTERNS: &str = r#"
+extern fn spl_thread_sleep(millis: i64)
+extern fn rt_process_spawn_session_value(cmd: text, args: [text]) -> i64
+extern fn rt_process_owned_v3_input_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_cancel_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_result_value(handle: i64) -> [i64]
+extern fn rt_process_owned_v3_collect_value(handle: i64) -> [i64]
+extern fn rt_windows_private_alloc_v1(size: i64) -> i64
+extern fn rt_windows_private_free_v1(memory: i64)
+extern fn rt_windows_private_root_open_v1(path: i64) -> i64
+extern fn rt_windows_journal_open_v1(root: i64) -> i64
+extern fn rt_windows_journal_live_v1(token: i64) -> i64
+extern fn rt_cache_daemon_route_v1(root: text) -> i64
+
+fn main():
+    spl_thread_sleep(0)
+    val bad_pid = rt_process_spawn_session_value("/nonexistent/wave5f47-never-here", [])
+    val inp = rt_process_owned_v3_input_value(-1)
+    val can = rt_process_owned_v3_cancel_value(-1)
+    val res = rt_process_owned_v3_result_value(-1)
+    val col = rt_process_owned_v3_collect_value(-1)
+    val buf = rt_windows_private_alloc_v1(16)
+    rt_windows_private_free_v1(buf)
+    val wroot = rt_windows_private_root_open_v1(0)
+    val wjopen = rt_windows_journal_open_v1(-1)
+    val wjlive = rt_windows_journal_live_v1(-1)
+    val croute = rt_cache_daemon_route_v1("")
+    print "pid_neg={bad_pid < 0} inp={inp.len()} can={can.len()} res={res.len()} col={col.len()}"
+    print "buf_pos={buf != 0} wroot={wroot} wjopen={wjopen} wjlive={wjlive} croute_neg={croute < 0}"
+"#;
+
+#[test]
+fn wave5f47_newly_registered_caret_externs_link_natively() {
+    let path = write_source("wave5f47_caret_externs", WAVE5F47_CARET_EXTERNS);
+    let out = Command::new(seed())
+        .arg("run")
+        .arg(&path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let stderr = text(&out.stderr);
+    assert!(!stderr.contains("hybrid-interp-splice"), "spliced:\n{stderr}");
+    assert!(!stderr.contains("[engine-demotion]"), "demoted:\n{stderr}");
+    assert!(out.status.success(), "JIT run failed:\n{stderr}");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("pid_neg=true inp=39 can=4 res=15 col=15"),
+        "unexpected v3/session output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("buf_pos=true wroot=-1 wjopen=-1 wjlive=0 croute_neg=true"),
+        "unexpected windows/cache_daemon output:\n{stdout}"
+    );
+}
+
+const WAVE5F52_UNUSED_TRAIT_DEFAULT_FROM_ITER: &str = r#"
+trait IterLike:
+    type Item
+    me next() -> Option<Self.Item>
+    fn collect<C: FromIterLike<Self.Item>>(self) -> C:
+        return C.from_iter(self)
+
+trait FromIterLike<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self
+
+struct One:
+    n: i64
+
+impl IterLike for One:
+    type Item = i64
+    me next() -> Option<Self.Item>:
+        return None
+
+fn main():
+    print "ok"
+"#;
+
+const WAVE5F52_RAW_EXTERN_FN_VALUE: &str = r#"
+extern fn rt_file_exists(path: text) -> bool
+
+fn main():
+    val f = rt_file_exists
+    val yes = f("__P__")
+    val no = f("__P__.does_not_exist")
+    print "exists={yes},{no}"
+"#;
+
+const WAVE5F52_ALIASED_EXTERN_FN_VALUE: &str = r#"
+@extern("runtime", "rt_file_exists")
+fn file_exists(path: text) -> bool
+
+fn main():
+    val f = file_exists
+    val yes = f("__P__")
+    val no = f("__P__.does_not_exist")
+    print "exists={yes},{no}"
+"#;
+
+#[test]
+fn wave5f52_unused_generic_trait_default_from_iter_runs_strict_jit() {
+    let path = write_source("wave5f52_unused_from_iter", WAVE5F52_UNUSED_TRAIT_DEFAULT_FROM_ITER);
+    let jit = Command::new(seed())
+        .arg("run")
+        .arg(&path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let interp = run(&path, true, b"");
+    let jit_stderr = text(&jit.stderr);
+    assert!(jit.status.success(), "strict JIT run failed:\n{jit_stderr}");
+    assert!(interp.status.success(), "interpreter run failed:\n{}", text(&interp.stderr));
+    assert_eq!(text(&jit.stdout), "ok\n");
+    assert_eq!(text(&jit.stdout), text(&interp.stdout));
+    assert!(!jit_stderr.contains("array_dot_from_iter"), "{jit_stderr}");
+    assert!(!jit_stderr.contains("[engine-demotion]"), "{jit_stderr}");
+}
+
+#[test]
+fn wave5f52_extern_fn_value_preserves_function_type_and_alias_runs_strict_jit() {
+    // Raw `extern fn` bound to a local preserves its function type through HIR/MIR
+    // (no longer rejected in MIR lowering as "value is not callable"); strict JIT
+    // reaches the bare-function-pointer guard (`first_named_fn_value_load`) instead,
+    // matching `strict_jit_still_rejects_a_raw_extern_function_value`.
+    let raw_path = write_source("wave5f52_raw_extern_val", WAVE5F52_RAW_EXTERN_FN_VALUE);
+    let raw_strict = Command::new(seed())
+        .arg("run")
+        .arg(&raw_path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let raw_strict_stderr = text(&raw_strict.stderr);
+    assert!(!raw_strict.status.success(), "{raw_strict_stderr}");
+    assert!(
+        !raw_strict_stderr.contains("value is not callable"),
+        "MIR lowering must accept extern fn value call:\n{raw_strict_stderr}"
+    );
+    assert!(
+        raw_strict_stderr.contains("no tag-boxed representation for a bare function pointer"),
+        "expected bare-fn-ptr JIT guard, got:\n{raw_strict_stderr}"
+    );
+    let raw_default = run(&raw_path, false, b"");
+    let raw_interp = run(&raw_path, true, b"");
+    assert!(raw_default.status.success(), "default run failed:\n{}", text(&raw_default.stderr));
+    assert!(raw_interp.status.success(), "interp run failed:\n{}", text(&raw_interp.stderr));
+    assert_eq!(text(&raw_default.stdout), "exists=true,false\n");
+    assert_eq!(text(&raw_default.stdout), text(&raw_interp.stdout));
+    assert!(
+        !text(&raw_default.stderr).contains("value is not callable"),
+        "{}",
+        text(&raw_default.stderr)
+    );
+    assert!(
+        !text(&raw_default.stderr).contains("hybrid-interp-splice"),
+        "{}",
+        text(&raw_default.stderr)
+    );
+
+    // `@extern("runtime", "rt_file_exists")` alias bound to a local uses its typed
+    // forwarder and executes natively under `SIMPLE_JIT_STRICT_ALL=1` with zero demotion.
+    let alias_path = write_source("wave5f52_alias_extern_val", WAVE5F52_ALIASED_EXTERN_FN_VALUE);
+    let alias_strict = Command::new(seed())
+        .arg("run")
+        .arg(&alias_path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let alias_interp = run(&alias_path, true, b"");
+    let alias_stderr = text(&alias_strict.stderr);
+    assert!(alias_strict.status.success(), "strict JIT alias run failed:\n{alias_stderr}");
+    assert!(alias_interp.status.success(), "interp alias run failed:\n{}", text(&alias_interp.stderr));
+    assert_eq!(text(&alias_strict.stdout), "exists=true,false\n");
+    assert_eq!(text(&alias_strict.stdout), text(&alias_interp.stdout));
+    assert!(!alias_stderr.contains("[engine-demotion]"), "{alias_stderr}");
+}

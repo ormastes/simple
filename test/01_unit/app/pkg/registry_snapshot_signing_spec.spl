@@ -9,6 +9,7 @@ use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageRe
     PackageUnsignedSnapshotExport, export_unsigned_package_snapshot}
 use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
     PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+use app.pkg.registry_local_publication.{sign_package_snapshot_export_checked_v1}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.binary_inspect.{hex_char_value}
 use std.common.crypto.ed25519.{pure_ed25519_verify}
@@ -95,13 +96,17 @@ describe "scoped detached registry snapshot signing":
     it "returns verified detached signatures over the exact two role-bound requests":
         val unsigned = _signing_test_export()
         val scope = _signing_test_scope(unsigned)
-        val result = _signing_test_result(unsigned, scope, _signing_test_seeds())
+        val seeds = _signing_test_seeds()
+        val result = _signing_test_result(unsigned, scope, seeds)
+        val checked = sign_package_snapshot_export_checked_v1(unsigned, scope, seeds).unwrap()
         expect(result.registry).to_equal(scope.registry)
         expect(result.snapshot_sha256).to_equal(scope.snapshot_sha256)
         expect(result.signatures.len()).to_equal(2)
+        expect(checked.signatures.len()).to_equal(2)
         for index in 0..result.signatures.len():
             val signed = result.signatures[index]
             val expected = unsigned.signing_requests[index]
+            expect(checked.signatures[index].bytes).to_equal(signed.bytes)
             expect(signed.signature_path).to_equal(expected.signature_path)
             expect(signed.object_path).to_equal(expected.object.relative_path)
             expect(signed.object_sha256).to_equal(expected.object.sha256)
@@ -116,8 +121,11 @@ describe "scoped detached registry snapshot signing":
         val seeds = _signing_test_seeds()
         val short = PackageSnapshotRoleSeeds(snapshot_seed: [], release_shard_seed: seeds.release_shard_seed)
         expect(_signing_test_refused(unsigned, scope, short)).to_be(true)
+        expect(sign_package_snapshot_export_checked_v1(unsigned, scope, short).unwrap_err()).to_contain("32-byte seeds")
         val swapped = PackageSnapshotRoleSeeds(snapshot_seed: seeds.release_shard_seed, release_shard_seed: seeds.snapshot_seed)
         expect(_signing_test_refused(unsigned, scope, swapped)).to_be(true)
+        expect(sign_package_snapshot_export_checked_v1(unsigned, scope, swapped).unwrap_err()).to_equal(
+            "Registry signing seed does not match its independently scoped public key")
 
     it "requires the separately reviewed root, counters, denial projection and distinct expected keys":
         val unsigned = _signing_test_export()

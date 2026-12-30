@@ -134,17 +134,22 @@ User pre-approved: **ship `sdk-1.0.0-rc.2` without `smf-run`, no extra approval 
    ```sh
    gh run list -R ormastes/simple --workflow sdk-release.yml -L 3
    ```
+   (Corrected 2026-12-31: `sdk-release.yml` now requires `simple_rc_tag`, refuses tools releases without a tool list, and refuses commit `4c7b648b53d` below because it lacks scripts the workflow runs.)
 3. Run dry-run (`publish=false`), then publish (`publish=true`, `advance_index=true`) targeting `sdk-1.0.0-rc.2` at commit `4c7b648b53d18a2c19e631a76b28204191ebf08c`:
    ```sh
    gh workflow run sdk-release.yml -R ormastes/simple --ref release/1.0.0 \
      -f release_tag=sdk-1.0.0-rc.2 \
-     -f commit=4c7b648b53d18a2c19e631a76b28204191ebf08c \
+     -f simple_rc_tag=<rc tag built from the same commit> \
+     -f tools_rc_tag=<tools tag that lists its tools> \
+     -f commit=<commit of the next candidate> \
      -f publish=false \
      -f advance_index=false
    # After green dry-run:
    gh workflow run sdk-release.yml -R ormastes/simple --ref release/1.0.0 \
      -f release_tag=sdk-1.0.0-rc.2 \
-     -f commit=4c7b648b53d18a2c19e631a76b28204191ebf08c \
+     -f simple_rc_tag=<rc tag built from the same commit> \
+     -f tools_rc_tag=<tools tag that lists its tools> \
+     -f commit=<commit of the next candidate> \
      -f publish=true \
      -f advance_index=true
    ```

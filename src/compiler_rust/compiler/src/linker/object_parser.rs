@@ -4,7 +4,7 @@
 //! and extracts sections, symbols, and relocations for SMF generation.
 
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind, SymbolKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use super::smf_writer::{
@@ -204,6 +204,7 @@ impl ParsedObject {
 
         // Phase 2: Parse symbols
         let mut object_symbol_indices = HashMap::new();
+        let mut undefined_symbols = HashSet::new();
         let mut object_section_symbols = Vec::new();
         // COFF `.refptr.SYMBOL` stub symbol -> real target object symbol.
         let mut refptr_stub_symbols: HashMap<object::SymbolIndex, object::SymbolIndex> = HashMap::new();
@@ -282,6 +283,9 @@ impl ParsedObject {
             };
 
             let index = parsed.symbols.len();
+            if symbol.is_undefined() {
+                undefined_symbols.insert(index as u32);
+            }
             parsed.symbol_name_to_index.insert(name, index);
             parsed.symbols.push(smf_symbol);
             object_symbol_indices.insert(object_symbol_index, index as u32);
@@ -385,7 +389,39 @@ impl ParsedObject {
             }
         }
 
+        parsed.drop_unreferenced_imports(undefined_symbols);
         Ok(parsed)
+    }
+
+    /// Drop imports that no relocation names. Codegen declares its whole
+    /// runtime table in every object, and the object writer keeps each
+    /// declaration as an undefined symbol: about 8 KB in every SMF, which put
+    /// even a one-function module above the 4096-byte page part limit (bug
+    /// ui_build_dyn_page_part_smf_never_below_4096_bytes_2026-12-30).
+    fn drop_unreferenced_imports(&mut self, mut unused: HashSet<u32>) {
+        for reloc in &self.relocations {
+            unused.remove(&reloc.symbol_index);
+        }
+        if unused.is_empty() {
+            return;
+        }
+        let mut new_index = vec![0u32; self.symbols.len()];
+        let mut kept = Vec::with_capacity(self.symbols.len() - unused.len());
+        for (old, symbol) in std::mem::take(&mut self.symbols).into_iter().enumerate() {
+            if !unused.contains(&(old as u32)) {
+                new_index[old] = kept.len() as u32;
+                kept.push(symbol);
+            }
+        }
+        self.symbols = kept;
+        for reloc in &mut self.relocations {
+            reloc.symbol_index = new_index[reloc.symbol_index as usize];
+        }
+        self.symbol_name_to_index
+            .retain(|_, index| !unused.contains(&(*index as u32)));
+        for index in self.symbol_name_to_index.values_mut() {
+            *index = new_index[*index] as usize;
+        }
     }
 
     /// Get section by name
@@ -614,6 +650,68 @@ mod tests {
         let err = ParsedObject::parse(&aarch64_elf_object_with_relocs(&[object::elf::R_AARCH64_LDST128_ABS_LO12_NC]))
             .expect_err("unsupported aarch64 relocation must not be dropped");
         assert!(format!("{err}").contains("299"), "{err}");
+    }
+
+    #[test]
+    fn drops_only_imports_no_relocation_names() {
+        use object::write::{Object, Relocation, Symbol, SymbolSection};
+        let mut obj = Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        );
+        let text = obj.section_id(object::write::StandardSection::Text);
+        obj.append_section_data(text, &[0xE8, 0, 0, 0, 0, 0xC3], 16);
+        let mut import = |obj: &mut Object, name: &str| {
+            obj.add_symbol(Symbol {
+                name: name.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: object::SymbolScope::Unknown,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: object::SymbolFlags::None,
+            })
+        };
+        import(&mut obj, "rt_unused_before");
+        let used = import(&mut obj, "rt_used");
+        import(&mut obj, "rt_unused_after");
+        obj.add_symbol(Symbol {
+            name: b"entry".to_vec(),
+            value: 0,
+            size: 6,
+            kind: SymbolKind::Text,
+            scope: object::SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+        obj.add_relocation(
+            text,
+            Relocation {
+                offset: 1,
+                symbol: used,
+                addend: -4,
+                flags: object::RelocationFlags::Generic {
+                    kind: object::RelocationKind::PltRelative,
+                    encoding: object::RelocationEncoding::X86Branch,
+                    size: 32,
+                },
+            },
+        )
+        .unwrap();
+
+        let parsed = ParsedObject::parse(&obj.write().unwrap()).unwrap();
+
+        assert!(parsed.get_symbol("rt_unused_before").is_none());
+        assert!(parsed.get_symbol("rt_unused_after").is_none());
+        // The index maps and the relocation follow the symbols that moved up.
+        assert_eq!(parsed.get_symbol("entry").unwrap().name, "entry");
+        assert_eq!(parsed.relocations.len(), 1);
+        let target = &parsed.symbols[parsed.relocations[0].symbol_index as usize];
+        assert_eq!(target.name, "rt_used");
+        assert_eq!(target.section_index, 0);
     }
 
     #[test]

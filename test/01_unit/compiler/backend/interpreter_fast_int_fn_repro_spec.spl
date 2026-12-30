@@ -1,0 +1,111 @@
+# Purpose and audience: compiler maintainers; keeps the i64 function fast path equal to the ordinary interpreter.
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-COMPILER
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.llvm_backend_tools.{_extract_symbols_elf_bytes_v1}
+use compiler.common.config.{Logger}
+
+fn fast_int_run(src: text) -> text:
+    val module = parse_full_frontend(src, "fast_int_main.spl", "fast_int_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("fast_int_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn put_le(bytes: [u8], at: i64, value: i64, width: i64) -> [u8]:
+    var out = bytes
+    var i = 0
+    while i < width:
+        out[at + i] = ((value >> (8 * i)) & 255) as u8
+        i = i + 1
+    out
+
+# ELF64 little endian: null, .text, .symtab, .strtab. Symbols: `$x` (local,
+# no type), `$dollar` (global function), `f` (global function), all in .text.
+fn mapping_symbol_object(machine: i64) -> [u8]:
+    var b: [u8] = []
+    var i = 0
+    while i < 448:
+        b.push(0u8)
+        i = i + 1
+    b = put_le(b, 0, 0x464c457f, 4)
+    b = put_le(b, 4, 2, 1)
+    b = put_le(b, 5, 1, 1)
+    b = put_le(b, 18, machine, 2)
+    b = put_le(b, 40, 192, 8)
+    b = put_le(b, 58, 64, 2)
+    b = put_le(b, 60, 4, 2)
+    b = put_le(b, 88, 1, 4)
+    b = put_le(b, 94, 1, 2)
+    b = put_le(b, 112, 4, 4)
+    b = put_le(b, 116, 18, 1)
+    b = put_le(b, 118, 1, 2)
+    b = put_le(b, 136, 12, 4)
+    b = put_le(b, 140, 18, 1)
+    b = put_le(b, 142, 1, 2)
+    b = put_le(b, 161, 0x7824, 2)
+    b = put_le(b, 164, 0x6c6c6f6424, 5)
+    b = put_le(b, 169, 0x7261, 2)
+    b = put_le(b, 172, 0x66, 1)
+    b = put_le(b, 260, 1, 4)
+    b = put_le(b, 264, 6, 8)
+    b = put_le(b, 324, 2, 4)
+    b = put_le(b, 344, 64, 8)
+    b = put_le(b, 352, 96, 8)
+    b = put_le(b, 360, 3, 4)
+    b = put_le(b, 376, 24, 8)
+    b = put_le(b, 388, 3, 4)
+    b = put_le(b, 408, 160, 8)
+    b = put_le(b, 416, 16, 8)
+    b
+
+fn mapping_symbol_names(machine: i64) -> text:
+    val found = _extract_symbols_elf_bytes_v1(mapping_symbol_object(machine))
+    if found.is_none():
+        return "none"
+    var names: [text] = []
+    for symbol in found.unwrap():
+        names.push(symbol.name)
+    names.join(",")
+
+describe "HIR interpreter i64 function fast path":
+    it "runs the present body after a same-length edit of the same file":
+        step("interpret three versions of one module in one process")
+        val head = "fn main() -> i64:\n    k(5)\nfn k(a: i64) -> i64:\n    "
+        expect(fast_int_run(head + "a + 1\n")).to_equal("int:6")
+        expect(fast_int_run(head + "a * 9\n")).to_equal("int:45")
+        expect(fast_int_run(head + "a - 2\n")).to_equal("int:3")
+
+    it "keeps the caller's operands across early returns":
+        step("return deep, from a loop inside an operand, and through nested calls")
+        val deep = "fn p(n: i64) -> i64:\n    if n == 0:\n        return 5 + (if n == 0: return 7 else: 1)\n    1 + p(n - 1)\nfn main() -> i64:\n    p(150)\n"
+        expect(fast_int_run(deep)).to_equal("int:157")
+        val looped = "fn q(n: i64) -> i64:\n    var s = 1000 * n\n    var i = 0\n    while i < 5:\n        i += 1\n        s += (if i == 3 and n > 0: return s + (3 * q(n - 1)) else: i)\n    s\nfn main() -> i64:\n    q(3)\n"
+        expect(fast_int_run(looped)).to_equal("int:18444")
+        val nested = "fn r(n: i64, k: i64) -> i64:\n    if n <= 0:\n        return 10 * (k + (if k > 2: return k else: 1))\n    r(n - 1, r(n - 2, k)) + n * (1 + r(n - 1, k + 1))\nfn main() -> i64:\n    r(5, 1)\n"
+        expect(fast_int_run(nested)).to_equal("int:185039")
+
+    it "keeps self-recursion, loops and the zero-divisor error":
+        step("run the ordinary fast-path cases")
+        expect(fast_int_run("fn fib(n: i64) -> i64:\n    if n < 2:\n        return n\n    fib(n - 1) + fib(n - 2)\nfn main() -> i64:\n    fib(10)\n")).to_equal("int:55")
+        expect(fast_int_run("fn dz(n: i64) -> i64:\n    if n == 0: return 7 / n\n    1 + dz(n - 1)\nfn main() -> i64:\n    dz(3)\n")).to_contain("division by zero")
+
+describe "ELF object symbols without nm":
+    it "leaves out ARM and RISC-V mapping symbols, as nm does":
+        step("read one local `$x` beside two functions")
+        expect(mapping_symbol_names(183)).to_equal("$dollar,f")
+        expect(mapping_symbol_names(243)).to_equal("$dollar,f")
+
+    it "keeps a local `$x` on other machines":
+        step("read the same object marked x86-64")
+        expect(mapping_symbol_names(62)).to_equal("$x,$dollar,f")

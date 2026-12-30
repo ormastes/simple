@@ -1,0 +1,293 @@
+# Regression specification for release/1.0.0 private list-parameter mut batch.
+# Exercises real call chains across all 12 migrated modules under interpreter run:
+#   - nogc_sync_mut/js/engine/jobs/coroutine_types.spl (_js_collect_pattern_names, _js_collect_stmt_lexical_names)
+#   - nogc_sync_mut/js/engine/js_regexp.spl (_split_chars_and_cps)
+#   - nogc_sync_mut/js/wasm/wasm_exec.spl (_wasm_exec_ext trap_out forwarding)
+#   - nogc_sync_mut/replay/codec.spl (_push_i64_le, _push_i32_le, _encode_entry_into)
+#   - nogc_sync_mut/sffi/dynamic_versioned.spl (_entry_push_u16, _entry_push_u32, _entry_push_text)
+#   - nogc_sync_mut/terminal/power/relay_power.spl (_push_relay_env)
+#   - skia/feature/path_op/boolean.spl (_subdiv_quad, _subdiv_cubic)
+#   - nogc_sync_mut/src/testing/benchmark.spl (sort_f64_in_place)
+#   - nogc_async_mut/src/testing/benchmark.spl (sort_f64_in_place)
+#   - gc_async_mut/allocator.spl, nogc_async_mut/allocator.spl, nogc_sync_mut/allocator.spl (memory_copy)
+
+use std.spec.{describe, it, expect}
+use std.js.types.js_types.{JsValue}
+use std.js.types.ast_types.{JsStatement, JsExpression, DestructProp}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_for_init_lexical_names}
+use std.nogc_sync_mut.js.engine.js_regexp.{
+    RegExpObj, regexp_test, regexp_exec, string_match, string_replace, string_split_regex
+}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{
+    wasm_instance_new, wasm_instance_initialize, wasm_invoke,
+    WASM_STATUS_OK, WASM_STATUS_TRAP
+}
+use std.nogc_sync_mut.replay.event_kinds.{ReplayEntry, EventKind}
+use std.nogc_sync_mut.replay.codec.{
+    encode_entry, decode_entry, encode_entries, decode_entries
+}
+use common.plugin.iface_id.{IfaceId}
+use std.nogc_sync_mut.sffi.dynamic_versioned.{
+    SffiPluginDescriptorV1, sffi_plugin_descriptor_encode_v1, sffi_plugin_descriptor_decode_v1
+}
+use std.terminal.types.{PowerConfig}
+use std.nogc_sync_mut.terminal.power.relay_power.{_relay_env_pairs}
+use std.skia.entity.path.{SkPath, sk_path_new}
+use std.skia.feature.path_op.{PathOp, path_op}
+use std.nogc_sync_mut.src.testing.benchmark.{calculate_stats as sync_calculate_stats}
+use std.nogc_async_mut.src.testing.benchmark.{calculate_stats as async_calculate_stats}
+use std.gc_async_mut.allocator.{ArenaAllocator as GcArenaAllocator}
+use std.nogc_async_mut.allocator.{ArenaAllocator as NogcAsyncArenaAllocator}
+use std.nogc_sync_mut.allocator.{ArenaAllocator as NogcSyncArenaAllocator}
+
+fn _make_relay_config(device: text, baud: text, cmd_on: text) -> PowerConfig:
+    PowerConfig(
+        kind: "relay",
+        name: "bench-relay",
+        host: "",
+        port: 0,
+        username: "",
+        auth_method: "",
+        credential: "",
+        key_path: "",
+        mac_address: "",
+        t32_host: "",
+        t32_port: 0,
+        on_script: "on.shs",
+        off_script: "off.shs",
+        toggle_script: "",
+        reset_script: "",
+        state_script: "",
+        relay_device: device,
+        relay_baud: baud,
+        relay_usb_vid: "",
+        relay_usb_pid: "",
+        relay_cmd_on: cmd_on,
+        relay_cmd_off: "",
+        relay_cmd_state: "",
+        relay_cmd_toggle: "",
+        relay_reset_delay: "2"
+    )
+
+describe "Release 1.0.0 private list-param mut batch regression suite":
+    it "collects lexical binding names through mut out in coroutine_types":
+        val num0 = JsExpression.Literal(JsValue.Number(0.0))
+        val obj_pat = JsExpression.ObjectPattern([
+            DestructProp(key: "x", value: JsExpression.Identifier("alpha")),
+            DestructProp(key: "y", value: JsExpression.Assignment(JsExpression.Identifier("beta"), num0))
+        ])
+        val arr_pat = JsExpression.ArrayPattern([
+            JsExpression.Identifier("gamma"),
+            JsExpression.SpreadElement(JsExpression.Identifier("rest"))
+        ])
+        val blk = JsStatement.Block([
+            JsStatement.LetDecl("i", num0),
+            JsStatement.ConstDecl("k", num0),
+            JsStatement.DestructVarDecl(obj_pat, num0, "let"),
+            JsStatement.DestructVarDecl(arr_pat, num0, "const"),
+            JsStatement.DestructVarDecl(JsExpression.Identifier("ignored_var"), num0, "var")
+        ])
+        val names = js_for_init_lexical_names(blk)
+        expect(names).to_equal(["i", "k", "alpha", "beta", "gamma", "rest"])
+
+    it "populates chars and codepoints in js_regexp via mut _split_chars_and_cps":
+        val re = RegExpObj.create("([a-z]+)-([0-9]+)", "")
+        expect(regexp_test(re, "item-42")).to_equal(true)
+        val m = regexp_exec(re, "prefix item-42 suffix")
+        expect(m.matched).to_equal(true)
+        expect(m.value).to_equal("item-42")
+        expect(m.index).to_equal(7)
+        expect(m.groups.len()).to_equal(2)
+        expect(m.groups[0]).to_equal("item")
+        expect(m.groups[1]).to_equal("42")
+
+        val all_nums = string_match("a1 b22 c333", "[0-9]+", "g")
+        expect(all_nums).to_equal(["1", "22", "333"])
+
+        val replaced = string_replace("foo-1 bar-2", "[0-9]+", "X", "g")
+        expect(replaced).to_equal("foo-X bar-X")
+
+        val parts = string_split_regex("one,two;three", "[,;]")
+        expect(parts).to_equal(["one", "two", "three"])
+
+    it "propagates bulk-memory trap messages through mut trap_out in _wasm_exec_ext":
+        val m = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010e036000017f6000017e60017f017f0309080000000102000000050401010103074208046c6438730000056c643136750001046c6433320002047374363400030467726f7700040473697a6500050866696c6c636f7079000608696e697464726f7000070c01020a6c08070041122c00000b070041122f01000b070041102802000b100041e400427e37030041e8003502000b0600200040000b04003f000b1e0041c80141074108fc0b0041ca0141c8014108fc0a000041ce012802000b160041ac0241014102fc080100fc090141ac022f01000b0b0f020041100b040102ff800103aabbcc"))
+        expect(m.error).to_equal("")
+        var inst = wasm_instance_new(m)
+        expect(wasm_instance_initialize(inst)).to_equal("")
+        val initdrop_idx = m.export_index("initdrop", 0)
+        expect(initdrop_idx >= 0).to_equal(true)
+        val st1 = wasm_invoke(inst, initdrop_idx, [])
+        expect(st1).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(52411)
+        val st2 = wasm_invoke(inst, initdrop_idx, [])
+        expect(st2).to_equal(WASM_STATUS_TRAP)
+        expect(inst.trap).to_equal("out of bounds memory access")
+
+    it "encodes and round-trips 80-byte ReplayEntry buffers through mut codec helpers":
+        val e1 = ReplayEntry(
+            event_id: 1001,
+            logical_time: 2002,
+            thread_id: 7,
+            process_id: 99,
+            cpu_id: 3,
+            kind: EventKind.SyscallEnter.to_i32(),
+            flags: 5,
+            payload_a: 111,
+            payload_b: 222,
+            payload_c: 333,
+            payload_d: 444,
+            crc32: 0x123456
+        )
+        val e2 = ReplayEntry(
+            event_id: 1002,
+            logical_time: 2009,
+            thread_id: 8,
+            process_id: 99,
+            cpu_id: 1,
+            kind: EventKind.IpcSend.to_i32(),
+            flags: 9,
+            payload_a: 555,
+            payload_b: 666,
+            payload_c: 777,
+            payload_d: 888,
+            crc32: 0x654321
+        )
+        val single_bytes = encode_entry(e1)
+        expect(single_bytes.len()).to_equal(80)
+        match decode_entry(single_bytes, 0):
+            case Ok(d):
+                expect(d.event_id).to_equal(1001)
+                expect(d.logical_time).to_equal(2002)
+                expect(d.thread_id).to_equal(7)
+                expect(d.payload_d).to_equal(444)
+                expect(d.crc32).to_equal(0x123456)
+            case Err(e):
+                expect(e).to_equal("")
+
+        val batch_bytes = encode_entries([e1, e2])
+        expect(batch_bytes.len()).to_equal(160)
+        val decoded = decode_entries(batch_bytes)
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].event_id).to_equal(1001)
+        expect(decoded[1].event_id).to_equal(1002)
+        expect(decoded[1].payload_a).to_equal(555)
+
+    it "encodes and decodes SffiPluginDescriptorV1 via mut _entry_push_* helpers":
+        val desc = SffiPluginDescriptorV1(
+            implements: IfaceId("simple.sffi.Audio", 2, 5, "sha256:audio-abi-v5"),
+            simple_abi_version: 3,
+            simple_abi_deferred: true,
+            requires_caps: ["audio.decode", "audio.mix"],
+            plugin_digest: "sha256:plugin-abc123"
+        )
+        val encoded = sffi_plugin_descriptor_encode_v1(desc)
+        expect(encoded.len() > 24).to_equal(true)
+        match sffi_plugin_descriptor_decode_v1(encoded):
+            case Ok(decoded):
+                expect(decoded.implements.name).to_equal("simple.sffi.Audio")
+                expect(decoded.implements.major).to_equal(2)
+                expect(decoded.implements.minor).to_equal(5)
+                expect(decoded.implements.abi_digest).to_equal("sha256:audio-abi-v5")
+                expect(decoded.simple_abi_version).to_equal(3)
+                expect(decoded.simple_abi_deferred).to_equal(true)
+                expect(decoded.requires_caps).to_equal(["audio.decode", "audio.mix"])
+                expect(decoded.plugin_digest).to_equal("sha256:plugin-abc123")
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "populates relay environment pairs via mut _push_relay_env":
+        val cfg = _make_relay_config("/dev/ttyACM0", "115200", "ON1")
+        match _relay_env_pairs(cfg):
+            case Ok(pairs):
+                expect(pairs.len()).to_equal(4)
+                expect(pairs[0].0).to_equal("RELAY_DEVICE")
+                expect(pairs[0].1).to_equal("/dev/ttyACM0")
+                expect(pairs[1].0).to_equal("RELAY_BAUD")
+                expect(pairs[1].1).to_equal("115200")
+                expect(pairs[2].0).to_equal("RELAY_CMD_ON")
+                expect(pairs[2].1).to_equal("ON1")
+                expect(pairs[3].0).to_equal("RELAY_RESET_DELAY")
+                expect(pairs[3].1).to_equal("2")
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "subdivides quadratic and cubic curves during Skia path_op boolean ops":
+        val q0 = sk_path_new().move_to(0.0, 0.0)
+        val q1 = q0.quad_to(5.0, -4.0, 10.0, 0.0)
+        val q2 = q1.line_to(10.0, 10.0)
+        val q3 = q2.cubic_to(7.0, 14.0, 3.0, 14.0, 0.0, 10.0)
+        val q4 = q3.line_to(0.0, 0.0)
+        val quad_shape = q4.close()
+
+        val r0 = sk_path_new().move_to(4.0, 2.0)
+        val r1 = r0.line_to(14.0, 2.0)
+        val r2 = r1.line_to(14.0, 8.0)
+        val r3 = r2.line_to(4.0, 8.0)
+        val r4 = r3.line_to(4.0, 2.0)
+        val rect_b = r4.close()
+
+        val inter = path_op(quad_shape, rect_b, PathOp.Intersect)
+        val ibb = inter.bounds()
+        expect(inter.count_verbs() > 0).to_equal(true)
+        expect(ibb.left >= 4.0 and ibb.right <= 10.0).to_equal(true)
+        expect(ibb.top >= 2.0 and ibb.bottom <= 8.0).to_equal(true)
+
+        val uni = path_op(quad_shape, rect_b, PathOp.Union)
+        val bb = uni.bounds()
+        # Quadratic control (5, -4) reaches y = -2.0; cubic controls (7, 14)/(3, 14) reach y = 13.0.
+        # Without mut on _subdiv_quad/_subdiv_cubic those subdivided chords are dropped under run.
+        expect(uni.count_verbs() > 60).to_equal(true)
+        expect(bb.top < -1.0).to_equal(true)
+        expect(bb.bottom > 12.0).to_equal(true)
+        expect(bb.left).to_equal(0.0)
+        expect(bb.right).to_equal(14.0)
+
+    it "sorts benchmark sample arrays in place in both sync and async testing/benchmark":
+        val unsorted: [f64] = [50.0, 10.0, 40.0, 20.0, 30.0]
+        val sync_stats = sync_calculate_stats(unsorted, 2.0)
+        expect(sync_stats.min_ns).to_equal(10.0)
+        expect(sync_stats.median_ns).to_equal(30.0)
+        expect(sync_stats.max_ns).to_equal(50.0)
+
+        val async_stats = async_calculate_stats(unsorted, 2.0)
+        expect(async_stats.min_ns).to_equal(10.0)
+        expect(async_stats.median_ns).to_equal(30.0)
+        expect(async_stats.max_ns).to_equal(50.0)
+
+    it "preserves copied bytes across ArenaAllocator.reallocate in all 3 allocator families":
+        val src: [u8] = [11u8, 22u8, 33u8, 44u8]
+
+        val gc_arena = GcArenaAllocator.new(64)
+        match gc_arena.reallocate(src, 4, 8, 8):
+            case Some(buf):
+                expect(buf.len() >= 8).to_equal(true)
+                expect(buf[0]).to_equal(11u8)
+                expect(buf[1]).to_equal(22u8)
+                expect(buf[2]).to_equal(33u8)
+                expect(buf[3]).to_equal(44u8)
+            case None:
+                expect(false).to_equal(true)
+
+        val nogc_async_arena = NogcAsyncArenaAllocator.new(64)
+        match nogc_async_arena.reallocate(src, 4, 8, 8):
+            case Some(buf):
+                expect(buf.len() >= 8).to_equal(true)
+                expect(buf[0]).to_equal(11u8)
+                expect(buf[1]).to_equal(22u8)
+                expect(buf[2]).to_equal(33u8)
+                expect(buf[3]).to_equal(44u8)
+            case None:
+                expect(false).to_equal(true)
+
+        val nogc_sync_arena = NogcSyncArenaAllocator.new(64)
+        match nogc_sync_arena.reallocate(src, 4, 8, 8):
+            case Some(buf):
+                expect(buf.len() >= 8).to_equal(true)
+                expect(buf[0]).to_equal(11u8)
+                expect(buf[1]).to_equal(22u8)
+                expect(buf[2]).to_equal(33u8)
+                expect(buf[3]).to_equal(44u8)
+            case None:
+                expect(false).to_equal(true)

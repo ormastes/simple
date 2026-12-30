@@ -2268,21 +2268,32 @@ impl LlvmBackend {
                 let i64_t = self.runtime_int_type();
                 let i32_t = self.context_ref().i32_type();
                 let disc = *discriminant;
-                let ctor = crate::codegen::shared::enum_constructor_symbol(enum_name, variant_name);
-                let rt_fn = module.get_function(ctor).unwrap_or_else(|| {
-                    let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
-                    module.add_function(ctor, fn_type, None)
-                });
                 let enum_id_val = i32_t.const_int(
                     u64::from(crate::codegen::shared::enum_runtime_type_id(enum_name)),
                     false,
                 );
                 let disc_val = i32_t.const_int(disc as u64, false);
-                let payload_val = vreg_map
+                let raw_payload = vreg_map
                     .get(payload)
                     .copied()
                     .unwrap_or_else(|| i64_t.const_int(3, false).into());
-                let payload_val = self.coerce_value_to_type(payload_val, Some(i64_t.into()), builder)?;
+                let raw_f64 = !self.target.is_baremetal()
+                    && !self.target.is_wasm()
+                    && (raw_payload.is_float_value()
+                        || matches!(
+                            vreg_types.get(payload).copied(),
+                            Some(crate::hir::TypeId::F64 | crate::hir::TypeId::F32)
+                        ));
+                let ctor = crate::codegen::shared::enum_constructor_symbol_with_raw_f64(
+                    enum_name,
+                    variant_name,
+                    raw_f64,
+                );
+                let rt_fn = module.get_function(ctor).unwrap_or_else(|| {
+                    let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
+                    module.add_function(ctor, fn_type, None)
+                });
+                let payload_val = self.coerce_value_to_type(raw_payload, Some(i64_t.into()), builder)?;
                 let result = builder
                     .build_call(
                         rt_fn,
@@ -2472,12 +2483,20 @@ impl LlvmBackend {
                 let disc = {
                     simple_runtime::value::hash_variant_discriminant("Ok") as u32
                 };
-                let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
+                let raw_val = self.get_vreg(value, vreg_map)?;
+                let raw_f64 = !self.target.is_baremetal()
+                    && !self.target.is_wasm()
+                    && (raw_val.is_float_value()
+                        || matches!(
+                            vreg_types.get(value).copied(),
+                            Some(crate::hir::TypeId::F64 | crate::hir::TypeId::F32)
+                        ));
+                let ctor = if raw_f64 { "rt_enum_new_raw_f64" } else { "rt_enum_new" };
+                let rt_fn = module.get_function(ctor).unwrap_or_else(|| {
                     let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
-                    module.add_function("rt_enum_new", fn_type, None)
+                    module.add_function(ctor, fn_type, None)
                 });
-                let val = self.get_vreg(value, vreg_map)?;
-                let val = self.coerce_value_to_type(val, Some(i64_t.into()), builder)?;
+                let val = self.coerce_value_to_type(raw_val, Some(i64_t.into()), builder)?;
                 let result = builder
                     .build_call(
                         rt_fn,
@@ -2500,12 +2519,20 @@ impl LlvmBackend {
                 let disc = {
                     simple_runtime::value::hash_variant_discriminant("Err") as u32
                 };
-                let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
+                let raw_val = self.get_vreg(value, vreg_map)?;
+                let raw_f64 = !self.target.is_baremetal()
+                    && !self.target.is_wasm()
+                    && (raw_val.is_float_value()
+                        || matches!(
+                            vreg_types.get(value).copied(),
+                            Some(crate::hir::TypeId::F64 | crate::hir::TypeId::F32)
+                        ));
+                let ctor = if raw_f64 { "rt_enum_new_raw_f64" } else { "rt_enum_new" };
+                let rt_fn = module.get_function(ctor).unwrap_or_else(|| {
                     let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
-                    module.add_function("rt_enum_new", fn_type, None)
+                    module.add_function(ctor, fn_type, None)
                 });
-                let val = self.get_vreg(value, vreg_map)?;
-                let val = self.coerce_value_to_type(val, Some(i64_t.into()), builder)?;
+                let val = self.coerce_value_to_type(raw_val, Some(i64_t.into()), builder)?;
                 let result = builder
                     .build_call(
                         rt_fn,
@@ -3730,10 +3757,10 @@ impl LlvmBackend {
                     // dropped `d` entirely. `unwrap_err` keeps the raw reader: there is no
                     // exported err-trap twin, and routing it through the Ok-trap helper
                     // would abort on the very receiver it exists to read.
-                    "unwrap" => Some("rt_unwrap_or_trap"),
+                    "unwrap" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_unwrap_or_trap_tagged" } else { "rt_unwrap_or_trap" }),
                     "unwrap_or" => Some("rt_unwrap_or_value"),
                     "unwrap_or_else" => Some("rt_unwrap_or_else"),
-                    "unwrap_err" => Some("rt_enum_payload"),
+                    "unwrap_err" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_enum_payload_tagged" } else { "rt_enum_payload" }),
                     "is_none" => Some("rt_is_none"),
                     "is_some" => Some("rt_is_some"),
                     "is_ok" | "is_err" => Some("rt_enum_check_discriminant"),

@@ -89,6 +89,8 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_alloc_probe_count_v1", "allocation-observer probe; C provider only, JIT links it natively"),
     ("rt_alloc_probe_coverage_v1", "see rt_alloc_probe_count_v1"),
     ("rt_alloc_probe_reset_v1", "see rt_alloc_probe_count_v1"),
+    ("rt_cache_daemon_route_v1", "host cache-daemon process authority (cache_daemon_process_v1.rs); JIT links natively, no interpreter handler yet"),
+    ("rt_cache_daemon_serve_v1", "see rt_cache_daemon_route_v1"),
     ("rt_cache_host_open_cas_kind_v1", "host cache-authority handle family (cache_host_authority_v1.rs); JIT links natively, no interpreter handler yet"),
     ("rt_cache_host_open_cas_leaf_v1", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_open_cas_shard_v1", "see rt_cache_host_open_cas_kind_v1"),
@@ -226,6 +228,14 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
 const PINNED_C_ONLY_SYMBOLS: &[(&str, &str)] = &[
     ("rt_list_dir_recursive", "runtime_core_io_exports.c only; caller 80.driver/project.spl"),
     ("rt_fs_read_text", "runtime_native.c only; caller sffi/fs.spl fs_read_text"),
+    (
+        "rt_sosix_directory_pair_check_v1",
+        "runtime_native.c C-only owner; caller lib/nogc_sync_mut/io/directory_roots_v1.spl",
+    ),
+    (
+        "rt_shared_parse_cell_read_v1",
+        "runtime_secure_staging.c C-only owner; caller lib/nogc_sync_mut/io/shared_parse_cell.spl",
+    ),
 ];
 
 /// Sentinels that must appear in the scanned universe, so a wrong repo-root

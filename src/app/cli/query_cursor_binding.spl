@@ -1,0 +1,1024 @@
+# Cursor-aware lexical binding resolution and non-code masking for query_engine.
+#
+# Resolves a 1-based (line, column) cursor position to either a local lexical
+# binding (parameter, val/var, for-loop variable, match case binding, or nested
+# fn) or binding id 0 (top-level / module / global symbol).
+# Also masks `#` line comments and `"..."`, `"""..."""`, `'...'`, `'''...'''`
+# string literals so non-reference text is never matched as code.
+
+use app.cli.query_helpers.{_query_ident_byte, _count_indent}
+
+struct QueryLocalBindingV1:
+    id: i64
+    name: text
+    kind: text
+    decl_line: i64
+    decl_byte_start: i64
+    decl_byte_end: i64
+    body_inline_start_byte: i64
+    body_start_line: i64
+    scope_end_line: i64
+    signature: text
+
+fn _spaces(count: i64) -> text:
+    if count <= 0:
+        return ""
+    var parts: [text] = []
+    var rem = count
+    while rem >= 16:
+        parts.push("                ")
+        rem = rem - 16
+    while rem >= 4:
+        parts.push("    ")
+        rem = rem - 4
+    while rem > 0:
+        parts.push(" ")
+        rem = rem - 1
+    parts.join("")
+
+fn _is_raw_string_prefix(line: text, quote_pos: i64) -> bool:
+    if quote_pos <= 0:
+        return false
+    val prev = line.byte_at(quote_pos - 1) as i64
+    if prev != 114:
+        return false
+    if quote_pos == 1:
+        return true
+    not _query_ident_byte(line.byte_at(quote_pos - 2) as i64)
+
+fn _mask_line_with_state(
+    line: text,
+    in_triple_dq_in: bool,
+    triple_dq_raw_in: bool,
+    in_triple_sq_in: bool,
+) -> (text, bool, bool, bool):
+    val n = line.byte_len()
+    var in_triple_dq = in_triple_dq_in
+    var triple_dq_raw = triple_dq_raw_in
+    var in_triple_sq = in_triple_sq_in
+    var parts: [text] = []
+    var code_start = if in_triple_dq or in_triple_sq: -1 else: 0
+    var space_run = 0
+    var i = 0
+
+    while i < n:
+        if in_triple_dq:
+            val b = line.byte_at(i) as i64
+            if not triple_dq_raw and b == 92:
+                val step = if i + 1 < n: 2 else: 1
+                space_run = space_run + step
+                i = i + step
+                continue
+            if i + 2 < n and b == 34 and (line.byte_at(i + 1) as i64) == 34 and (line.byte_at(i + 2) as i64) == 34:
+                space_run = space_run + 3
+                if space_run > 0:
+                    parts.push(_spaces(space_run))
+                    space_run = 0
+                i = i + 3
+                in_triple_dq = false
+                triple_dq_raw = false
+                code_start = i
+                continue
+            space_run = space_run + 1
+            i = i + 1
+            continue
+
+        if in_triple_sq:
+            val b = line.byte_at(i) as i64
+            if i + 2 < n and b == 39 and (line.byte_at(i + 1) as i64) == 39 and (line.byte_at(i + 2) as i64) == 39:
+                space_run = space_run + 3
+                if space_run > 0:
+                    parts.push(_spaces(space_run))
+                    space_run = 0
+                i = i + 3
+                in_triple_sq = false
+                code_start = i
+                continue
+            space_run = space_run + 1
+            i = i + 1
+            continue
+
+        val b = line.byte_at(i) as i64
+
+        # Line comment: `#` terminates code for the rest of the line.
+        if b == 35:
+            if code_start >= 0 and i > code_start:
+                parts.push(line.substring(code_start, i))
+            code_start = -1
+            break
+
+        # Triple double-quoted string `"""..."""`.
+        if b == 34 and i + 2 < n and (line.byte_at(i + 1) as i64) == 34 and (line.byte_at(i + 2) as i64) == 34:
+            if code_start >= 0 and i > code_start:
+                parts.push(line.substring(code_start, i))
+            triple_dq_raw = _is_raw_string_prefix(line, i)
+            in_triple_dq = true
+            code_start = -1
+            space_run = space_run + 3
+            i = i + 3
+            continue
+
+        # Triple single-quoted string `'''...'''`.
+        if b == 39 and i + 2 < n and (line.byte_at(i + 1) as i64) == 39 and (line.byte_at(i + 2) as i64) == 39:
+            if code_start >= 0 and i > code_start:
+                parts.push(line.substring(code_start, i))
+            in_triple_sq = true
+            code_start = -1
+            space_run = space_run + 3
+            i = i + 3
+            continue
+
+        # Single-line double-quoted string `"..."` (or `r"..."`).
+        if b == 34:
+            if code_start >= 0 and i > code_start:
+                parts.push(line.substring(code_start, i))
+            val is_raw = _is_raw_string_prefix(line, i)
+            var j = i + 1
+            while j < n:
+                val jb = line.byte_at(j) as i64
+                if not is_raw and jb == 92:
+                    j = j + 2
+                    if j > n:
+                        j = n
+                    continue
+                if jb == 34:
+                    j = j + 1
+                    break
+                j = j + 1
+            parts.push(_spaces(j - i))
+            i = j
+            code_start = i
+            continue
+
+        # Single-line single-quoted string `'...'`.
+        if b == 39:
+            if code_start >= 0 and i > code_start:
+                parts.push(line.substring(code_start, i))
+            var j = i + 1
+            while j < n:
+                val jb = line.byte_at(j) as i64
+                if jb == 92 and j + 1 < n:
+                    val nb = line.byte_at(j + 1) as i64
+                    if nb == 39 or nb == 92:
+                        j = j + 2
+                        continue
+                if jb == 39:
+                    j = j + 1
+                    break
+                j = j + 1
+            parts.push(_spaces(j - i))
+            i = j
+            code_start = i
+            continue
+
+        i = i + 1
+
+    if space_run > 0:
+        parts.push(_spaces(space_run))
+    if code_start >= 0 and code_start < n:
+        parts.push(line.substring(code_start, n))
+    (parts.join(""), in_triple_dq, triple_dq_raw, in_triple_sq)
+
+fn query_mask_non_code_lines_v1(lines: [text]) -> [text]:
+    var out: [text] = []
+    var in_triple_dq = false
+    var triple_dq_raw = false
+    var in_triple_sq = false
+    for line in lines:
+        val (masked, next_dq, next_raw, next_sq) = _mask_line_with_state(
+            line, in_triple_dq, triple_dq_raw, in_triple_sq)
+        out.push(masked)
+        in_triple_dq = next_dq
+        triple_dq_raw = next_raw
+        in_triple_sq = next_sq
+    out
+
+fn query_mask_single_line_v1(line: text) -> text:
+    val (masked, _, _, _) = _mask_line_with_state(line, false, false, false)
+    masked
+
+fn query_find_word_byte_offsets_v1(code_line: text, word: text) -> [i64]:
+    var offsets: [i64] = []
+    val width = word.byte_len()
+    val size = code_line.byte_len()
+    if width == 0 or width > size or not code_line.contains(word):
+        return offsets
+    val first = word.byte_at(0)
+    var pos = 0
+    while pos + width <= size:
+        if code_line.byte_at(pos) == first:
+            var matched = 1
+            while matched < width and code_line.byte_at(pos + matched) == word.byte_at(matched):
+                matched = matched + 1
+            if matched == width:
+                val left_ok = pos == 0 or not _query_ident_byte(code_line.byte_at(pos - 1) as i64)
+                val right_ok = pos + width == size or not _query_ident_byte(code_line.byte_at(pos + width) as i64)
+                if left_ok and right_ok:
+                    offsets.push(pos)
+                    pos = pos + width
+                    continue
+        pos = pos + 1
+    offsets
+
+fn _utf16_col_to_byte_offset(line: text, col0: i64) -> i64:
+    val width = line.byte_len()
+    var cursor = 0
+    var units = 0
+    while cursor < width and units < col0:
+        val byte = line.byte_at(cursor) as i64
+        val scalar_width = if byte < 128: 1 elif byte < 224: 2 elif byte < 240: 3 else: 4
+        units = units + (if scalar_width == 4: 2 else: 1)
+        cursor = cursor + scalar_width
+    cursor
+
+fn query_cursor_word_byte_v1(orig_line: text, code_line: text, col: i64, symbol: text) -> i64:
+    val offsets = query_find_word_byte_offsets_v1(code_line, symbol)
+    if offsets.len() == 0:
+        return -1
+    if col <= 0:
+        return offsets[0]
+    val sym_bytes = symbol.byte_len()
+    val cursor_byte = _utf16_col_to_byte_offset(orig_line, col - 1)
+    for off in offsets:
+        if cursor_byte >= off and cursor_byte < off + sym_bytes:
+            return off
+    for off in offsets:
+        if cursor_byte == off + sym_bytes:
+            return off
+    # If cursor sits directly on an identifier byte in the original line that
+    # was masked out (comment or string literal), do not redirect to an
+    # unrelated code occurrence earlier on the same line.
+    if cursor_byte < orig_line.byte_len():
+        if _query_ident_byte(orig_line.byte_at(cursor_byte) as i64):
+            val masked_out = cursor_byte >= code_line.byte_len() or not _query_ident_byte(code_line.byte_at(cursor_byte) as i64)
+            if masked_out:
+                return -1
+    offsets[0]
+
+fn _leading_ws_bytes(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b == 32 or b == 9:
+            i = i + 1
+        else:
+            break
+    i
+
+fn _skip_ws(line: text, pos: i64) -> i64:
+    val n = line.byte_len()
+    var i = pos
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b == 32 or b == 9:
+            i = i + 1
+        else:
+            break
+    i
+
+fn _scan_ident_end(line: text, start: i64) -> i64:
+    val n = line.byte_len()
+    var i = start
+    while i < n and _query_ident_byte(line.byte_at(i) as i64):
+        i = i + 1
+    i
+
+fn _strip_decl_prefixes_offset(line: text, start: i64) -> i64:
+    var p = _skip_ws(line, start)
+    val n = line.byte_len()
+    var changed = true
+    while changed and p < n:
+        changed = false
+        val rest = line.substring(p, n)
+        if rest.starts_with("pub(peer)"):
+            p = _skip_ws(line, p + 9)
+            changed = true
+        elif rest.starts_with("pub(up)"):
+            p = _skip_ws(line, p + 7)
+            changed = true
+        elif rest.starts_with("pub(friend)"):
+            p = _skip_ws(line, p + 11)
+            changed = true
+        elif rest.starts_with("pub(package)"):
+            p = _skip_ws(line, p + 12)
+            changed = true
+        elif rest.starts_with("pub "):
+            p = _skip_ws(line, p + 4)
+            changed = true
+        elif rest.starts_with("pri "):
+            p = _skip_ws(line, p + 4)
+            changed = true
+        elif rest.starts_with("async "):
+            p = _skip_ws(line, p + 6)
+            changed = true
+        elif rest.starts_with("static "):
+            p = _skip_ws(line, p + 7)
+            changed = true
+        elif rest.starts_with("extern "):
+            p = _skip_ws(line, p + 7)
+            changed = true
+    p
+
+fn _fn_keyword_after_offset(line: text) -> i64:
+    val p = _strip_decl_prefixes_offset(line, 0)
+    val rest = line.substring(p, line.byte_len())
+    if rest.starts_with("fn "):
+        return _skip_ws(line, p + 3)
+    if rest.starts_with("me "):
+        return _skip_ws(line, p + 3)
+    -1
+
+fn _is_type_container_header(code_line: text) -> bool:
+    val p = _strip_decl_prefixes_offset(code_line, 0)
+    val rest = code_line.substring(p, code_line.byte_len())
+    rest.starts_with("class ") or rest.starts_with("struct ") or
+        rest.starts_with("trait ") or rest.starts_with("impl ") or
+        rest.starts_with("enum ")
+
+fn _is_nested_local_fn(code_lines: [text], fn_line_idx: i64, fn_indent: i64) -> bool:
+    if fn_indent <= 0:
+        return false
+    var li = fn_line_idx - 1
+    while li >= 0:
+        val cl = code_lines[li]
+        if cl.trim() != "":
+            val ind = _count_indent(cl)
+            if ind < fn_indent:
+                return not _is_type_container_header(cl)
+        li = li - 1
+    false
+
+# Scan forward from `start_line` (1-based) while non-empty code lines stay at
+# indent >= `block_indent` (used for `val`/`var`/nested `fn` siblings).
+fn _block_end_line(code_lines: [text], start_line: i64, block_indent: i64) -> i64:
+    var last = start_line
+    var li = start_line
+    while li < code_lines.len():
+        val cl = code_lines[li]
+        if cl.trim() != "":
+            val ind = _count_indent(cl)
+            if ind < block_indent:
+                break
+            last = li + 1
+        li = li + 1
+    last
+
+# Scan forward from `start_line` (1-based) while non-empty code lines stay at
+# indent > `header_indent` (used for `fn`/`for`/`case`/`if val` bodies).
+fn _child_block_end_line(code_lines: [text], start_line: i64, header_indent: i64) -> i64:
+    var last = start_line
+    var li = start_line
+    while li < code_lines.len():
+        val cl = code_lines[li]
+        if cl.trim() != "":
+            val ind = _count_indent(cl)
+            if ind <= header_indent:
+                break
+            last = li + 1
+        li = li + 1
+    last
+
+# Find the end of a function header (1-based line), whether it has a body `:`,
+# and the byte offset of an inline body (if any) on `header_end_line`.
+fn _scan_fn_header(code_lines: [text], fn_line_idx: i64) -> (i64, bool, i64):
+    val total = code_lines.len()
+    var li = fn_line_idx
+    var paren_depth = 0
+    var angle_depth = 0
+    var bracket_depth = 0
+    var brace_depth = 0
+    var seen_lparen = false
+    while li < total:
+        val cl = code_lines[li]
+        val n = cl.byte_len()
+        var i = 0
+        var colon_after_close = -1
+        while i < n:
+            val b = cl.byte_at(i) as i64
+            if b == 40:
+                paren_depth = paren_depth + 1
+                seen_lparen = true
+            elif b == 41:
+                if paren_depth > 0:
+                    paren_depth = paren_depth - 1
+            elif b == 91:
+                bracket_depth = bracket_depth + 1
+            elif b == 93:
+                if bracket_depth > 0:
+                    bracket_depth = bracket_depth - 1
+            elif b == 123:
+                brace_depth = brace_depth + 1
+            elif b == 125:
+                if brace_depth > 0:
+                    brace_depth = brace_depth - 1
+            elif paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                if b == 60:
+                    angle_depth = angle_depth + 1
+                elif b == 62 and angle_depth > 0:
+                    val prev_dash = i > 0 and (cl.byte_at(i - 1) as i64) == 45
+                    if not prev_dash:
+                        angle_depth = angle_depth - 1
+                elif b == 58 and angle_depth == 0:
+                    val next_is_colon = i + 1 < n and (cl.byte_at(i + 1) as i64) == 58
+                    if not next_is_colon:
+                        colon_after_close = i
+                        break
+            i = i + 1
+        if paren_depth == 0 and angle_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+            if colon_after_close >= 0:
+                val after = cl.substring(colon_after_close + 1, n).trim()
+                val inline_byte = if after != "": colon_after_close + 1 else: -1
+                return (li + 1, true, inline_byte)
+            if not seen_lparen:
+                return (li + 1, false, -1)
+            # Single-line or multi-line extern/trait signature without body.
+            return (li + 1, false, -1)
+        li = li + 1
+    (fn_line_idx + 1, false, -1)
+
+fn _extract_param_ident(line: text, seg_start: i64, seg_end: i64) -> (text, i64, i64):
+    var p = _skip_ws(line, seg_start)
+    if p >= seg_end:
+        return ("", -1, -1)
+    # Strip parameter modifiers (`mut`, `val`, `var`, `*`).
+    var stripped = true
+    while stripped and p < seg_end:
+        stripped = false
+        val b = line.byte_at(p) as i64
+        if b == 42:
+            p = _skip_ws(line, p + 1)
+            stripped = true
+            continue
+        val e = _scan_ident_end(line, p)
+        if e > p and e <= seg_end:
+            val tok = line.substring(p, e)
+            if tok == "mut" or tok == "val" or tok == "var":
+                val after_ws = _skip_ws(line, e)
+                if after_ws < seg_end and _query_ident_byte(line.byte_at(after_ws) as i64):
+                    p = after_ws
+                    stripped = true
+    val name_end = _scan_ident_end(line, p)
+    if name_end <= p or name_end > seg_end:
+        return ("", -1, -1)
+    val name = line.substring(p, name_end)
+    if name == "" or name == "_" or name == "self":
+        return ("", -1, -1)
+    (name, p, name_end)
+
+fn _append_fn_param_bindings(
+    mut bindings: [QueryLocalBindingV1],
+    mut next_id: i64,
+    orig_lines: [text],
+    code_lines: [text],
+    fn_line_idx: i64,
+    header_end_line: i64,
+    inline_body_byte: i64,
+    fn_end_line: i64,
+    symbol: text,
+) -> i64:
+    var id = next_id
+    var paren_depth = 0
+    var bracket_depth = 0
+    var brace_depth = 0
+    var angle_depth = 0
+    var in_type = false
+    var in_params = false
+    var expecting_param = false
+    var seg_start = -1
+    var seg_line_idx = fn_line_idx
+
+    var li = fn_line_idx
+    while li < header_end_line:
+        val cl = code_lines[li]
+        val n = cl.byte_len()
+        var i = 0
+        while i < n:
+            val b = cl.byte_at(i) as i64
+            if not in_params:
+                if b == 40:
+                    in_params = true
+                    paren_depth = 1
+                    expecting_param = true
+                    seg_start = i + 1
+                    seg_line_idx = li
+                i = i + 1
+                continue
+
+            if b == 40:
+                paren_depth = paren_depth + 1
+            elif b == 41:
+                if paren_depth == 1:
+                    if expecting_param and seg_start >= 0:
+                        val seg_end = if seg_line_idx == li: i else: code_lines[seg_line_idx].byte_len()
+                        val (pname, pstart, pend) = _extract_param_ident(code_lines[seg_line_idx], seg_start, seg_end)
+                        if pname == symbol:
+                            val p_line = seg_line_idx + 1
+                            val p_inline = if p_line == header_end_line: inline_body_byte else: -1
+                            bindings.push(QueryLocalBindingV1(
+                                id: id,
+                                name: pname,
+                                kind: "param",
+                                decl_line: p_line,
+                                decl_byte_start: pstart,
+                                decl_byte_end: pend,
+                                body_inline_start_byte: p_inline,
+                                body_start_line: header_end_line + 1,
+                                scope_end_line: fn_end_line,
+                                signature: orig_lines[seg_line_idx].trim(),
+                            ))
+                            id = id + 1
+                    return id
+                paren_depth = paren_depth - 1
+            elif b == 91:
+                bracket_depth = bracket_depth + 1
+            elif b == 93:
+                if bracket_depth > 0:
+                    bracket_depth = bracket_depth - 1
+            elif b == 123:
+                brace_depth = brace_depth + 1
+            elif b == 125:
+                if brace_depth > 0:
+                    brace_depth = brace_depth - 1
+            elif paren_depth == 1 and bracket_depth == 0 and brace_depth == 0:
+                if b == 58 and not in_type and angle_depth == 0:
+                    in_type = true
+                elif b == 60 and in_type:
+                    angle_depth = angle_depth + 1
+                elif b == 62 and in_type and angle_depth > 0:
+                    val prev_dash = i > 0 and (cl.byte_at(i - 1) as i64) == 45
+                    if not prev_dash:
+                        angle_depth = angle_depth - 1
+                elif b == 61 and angle_depth == 0:
+                    in_type = false
+                elif b == 44 and angle_depth == 0:
+                    if expecting_param and seg_start >= 0:
+                        val seg_end = if seg_line_idx == li: i else: code_lines[seg_line_idx].byte_len()
+                        val (pname, pstart, pend) = _extract_param_ident(code_lines[seg_line_idx], seg_start, seg_end)
+                        if pname == symbol:
+                            val p_line = seg_line_idx + 1
+                            val p_inline = if p_line == header_end_line: inline_body_byte else: -1
+                            bindings.push(QueryLocalBindingV1(
+                                id: id,
+                                name: pname,
+                                kind: "param",
+                                decl_line: p_line,
+                                decl_byte_start: pstart,
+                                decl_byte_end: pend,
+                                body_inline_start_byte: p_inline,
+                                body_start_line: header_end_line + 1,
+                                scope_end_line: fn_end_line,
+                                signature: orig_lines[seg_line_idx].trim(),
+                            ))
+                            id = id + 1
+                    expecting_param = true
+                    in_type = false
+                    seg_start = i + 1
+                    seg_line_idx = li
+            i = i + 1
+
+        if in_params and expecting_param and seg_line_idx == li:
+            val tail = code_lines[li].substring(seg_start, n).trim()
+            if tail == "":
+                seg_start = 0
+                seg_line_idx = li + 1
+        li = li + 1
+    id
+
+fn _is_pattern_keyword(tok: text) -> bool:
+    tok == "_" or tok == "mut" or tok == "val" or tok == "var" or
+        tok == "if" or tok == "and" or tok == "or" or tok == "not" or
+        tok == "in" or tok == "as" or tok == "true" or tok == "false" or
+        tok == "case" or tok == "is" or tok == "self"
+
+fn _skip_type_annotation(line: text, start: i64, end_pos: i64) -> i64:
+    var p_depth = 0
+    var k_depth = 0
+    var b_depth = 0
+    var a_depth = 0
+    var i = start
+    while i < end_pos:
+        val b = line.byte_at(i) as i64
+        if b == 40:
+            p_depth = p_depth + 1
+        elif b == 41:
+            if p_depth == 0:
+                return i
+            p_depth = p_depth - 1
+        elif b == 91:
+            k_depth = k_depth + 1
+        elif b == 93:
+            if k_depth > 0:
+                k_depth = k_depth - 1
+        elif b == 123:
+            b_depth = b_depth + 1
+        elif b == 125:
+            if b_depth > 0:
+                b_depth = b_depth - 1
+        elif b == 60:
+            a_depth = a_depth + 1
+        elif b == 62:
+            val prev_dash = i > start and (line.byte_at(i - 1) as i64) == 45
+            if not prev_dash and a_depth > 0:
+                a_depth = a_depth - 1
+        elif b == 44 and p_depth == 0 and k_depth == 0 and b_depth == 0 and a_depth == 0:
+            return i + 1
+        i = i + 1
+    end_pos
+
+# Extract lowercase variable bindings from a pattern slice `line[start..end]`.
+fn _extract_pattern_bindings(line: text, start: i64, end_pos: i64, allow_upper: bool) -> [(text, i64, i64)]:
+    var result: [(text, i64, i64)] = []
+    var i = start
+    while i < end_pos:
+        val b = line.byte_at(i) as i64
+        val is_ident_start = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+        if not is_ident_start:
+            i = i + 1
+            continue
+        val tok_end = _scan_ident_end(line, i)
+        val clamped_end = if tok_end > end_pos: end_pos else: tok_end
+        val tok = line.substring(i, clamped_end)
+        val is_upper = b >= 65 and b <= 90
+        val preceded_by_dot = i > start and (line.byte_at(i - 1) as i64) == 46
+        val after_ws = _skip_ws(line, clamped_end)
+        val followed_by_lparen = after_ws < end_pos and (line.byte_at(after_ws) as i64) == 40
+        val followed_by_colon = after_ws < end_pos and (line.byte_at(after_ws) as i64) == 58
+        if not _is_pattern_keyword(tok) and not preceded_by_dot and not followed_by_lparen:
+            if not (not allow_upper and is_upper):
+                # In `case Foo(field: x):`, `field:` is a field label, not a binding.
+                # In `val (a: i64, b: i64)` or `val a: i64`, `:` starts a type annotation.
+                if allow_upper or not followed_by_colon:
+                    result.push((tok, i, clamped_end))
+        if allow_upper and followed_by_colon:
+            val next_colon = after_ws + 1 < end_pos and (line.byte_at(after_ws + 1) as i64) == 58
+            if not next_colon:
+                i = _skip_type_annotation(line, after_ws + 1, end_pos)
+                continue
+        i = clamped_end
+    result
+
+fn _find_top_level_char(line: text, start: i64, target_byte: i64) -> i64:
+    val n = line.byte_len()
+    var p_depth = 0
+    var b_depth = 0
+    var k_depth = 0
+    var i = start
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b == 40:
+            p_depth = p_depth + 1
+        elif b == 41:
+            if p_depth > 0:
+                p_depth = p_depth - 1
+        elif b == 91:
+            k_depth = k_depth + 1
+        elif b == 93:
+            if k_depth > 0:
+                k_depth = k_depth - 1
+        elif b == 123:
+            b_depth = b_depth + 1
+        elif b == 125:
+            if b_depth > 0:
+                b_depth = b_depth - 1
+        elif b == target_byte and p_depth == 0 and b_depth == 0 and k_depth == 0:
+            if target_byte == 58:
+                val next_colon = i + 1 < n and (line.byte_at(i + 1) as i64) == 58
+                if next_colon:
+                    i = i + 2
+                    continue
+            return i
+        i = i + 1
+    -1
+
+fn _find_top_level_in_keyword(line: text, start: i64) -> i64:
+    val n = line.byte_len()
+    var p_depth = 0
+    var k_depth = 0
+    var b_depth = 0
+    var i = start
+    while i + 2 <= n:
+        val b = line.byte_at(i) as i64
+        if b == 40:
+            p_depth = p_depth + 1
+        elif b == 41:
+            if p_depth > 0:
+                p_depth = p_depth - 1
+        elif b == 91:
+            k_depth = k_depth + 1
+        elif b == 93:
+            if k_depth > 0:
+                k_depth = k_depth - 1
+        elif b == 123:
+            b_depth = b_depth + 1
+        elif b == 125:
+            if b_depth > 0:
+                b_depth = b_depth - 1
+        elif p_depth == 0 and k_depth == 0 and b_depth == 0:
+            if b == 105 and (line.byte_at(i + 1) as i64) == 110:
+                val left_ws = i > start and ((line.byte_at(i - 1) as i64) == 32 or (line.byte_at(i - 1) as i64) == 9)
+                val right_ws = i + 2 < n and ((line.byte_at(i + 2) as i64) == 32 or (line.byte_at(i + 2) as i64) == 9)
+                if left_ws and right_ws:
+                    return i
+        i = i + 1
+    -1
+
+fn _find_top_level_if_guard(line: text, start: i64, limit: i64) -> i64:
+    var p_depth = 0
+    var k_depth = 0
+    var b_depth = 0
+    var i = start
+    while i + 2 <= limit:
+        val b = line.byte_at(i) as i64
+        if b == 40:
+            p_depth = p_depth + 1
+        elif b == 41:
+            if p_depth > 0:
+                p_depth = p_depth - 1
+        elif b == 91:
+            k_depth = k_depth + 1
+        elif b == 93:
+            if k_depth > 0:
+                k_depth = k_depth - 1
+        elif b == 123:
+            b_depth = b_depth + 1
+        elif b == 125:
+            if b_depth > 0:
+                b_depth = b_depth - 1
+        elif p_depth == 0 and k_depth == 0 and b_depth == 0:
+            if b == 105 and (line.byte_at(i + 1) as i64) == 102:
+                val left_ws = i > start and ((line.byte_at(i - 1) as i64) == 32 or (line.byte_at(i - 1) as i64) == 9)
+                val right_ws = i + 2 < limit and ((line.byte_at(i + 2) as i64) == 32 or (line.byte_at(i + 2) as i64) == 9)
+                if left_ws and right_ws:
+                    return i
+        i = i + 1
+    -1
+
+fn _extract_val_var_targets(code_line: text, after_kw: i64) -> [(text, i64, i64)]:
+    val n = code_line.byte_len()
+    var p = _skip_ws(code_line, after_kw)
+    if p >= n:
+        return []
+    val first = code_line.byte_at(p) as i64
+    # Tuple destructuring: `val (a, b) = ...`
+    if first == 40:
+        var depth = 0
+        var close = -1
+        var j = p
+        while j < n:
+            val jb = code_line.byte_at(j) as i64
+            if jb == 40:
+                depth = depth + 1
+            elif jb == 41:
+                depth = depth - 1
+                if depth == 0:
+                    close = j
+                    break
+            j = j + 1
+        if close > p + 1:
+            return _extract_pattern_bindings(code_line, p + 1, close, true)
+        return []
+    # Single identifier: `val name = ...` or `val name: Type = ...`
+    val name_end = _scan_ident_end(code_line, p)
+    if name_end <= p:
+        return []
+    val name = code_line.substring(p, name_end)
+    if name == "" or name == "_":
+        return []
+    [(name, p, name_end)]
+
+fn query_collect_local_bindings_v1(
+    orig_lines: [text],
+    code_lines: [text],
+    symbol: text,
+) -> [QueryLocalBindingV1]:
+    var bindings: [QueryLocalBindingV1] = []
+    if symbol == "":
+        return bindings
+    var next_id: i64 = 1
+    val total = code_lines.len()
+    var li = 0
+    while li < total:
+        val cl = code_lines[li]
+        val trimmed = cl.trim()
+        if trimmed == "":
+            li = li + 1
+            continue
+        val line_num = li + 1
+        val indent = _count_indent(cl)
+
+        # 1. Function / method headers (parameters + nested local functions).
+        val fn_name_pos = _fn_keyword_after_offset(cl)
+        if fn_name_pos >= 0:
+            val (header_end_line, has_body, inline_body_byte) = _scan_fn_header(code_lines, li)
+            var header_has_symbol = false
+            var hli = li
+            while hli < header_end_line:
+                if code_lines[hli].contains(symbol):
+                    header_has_symbol = true
+                    break
+                hli = hli + 1
+            if header_has_symbol:
+                val fn_end_line = if has_body: _child_block_end_line(code_lines, header_end_line, indent) else: header_end_line
+                # Nested local `fn` name binding inside another function/block.
+                if _is_nested_local_fn(code_lines, li, indent):
+                    val fn_name_end = _scan_ident_end(cl, fn_name_pos)
+                    if fn_name_end > fn_name_pos and cl.substring(fn_name_pos, fn_name_end) == symbol:
+                        val scope_end = _block_end_line(code_lines, line_num, indent)
+                        bindings.push(QueryLocalBindingV1(
+                            id: next_id,
+                            name: symbol,
+                            kind: "fn",
+                            decl_line: line_num,
+                            decl_byte_start: fn_name_pos,
+                            decl_byte_end: fn_name_end,
+                            body_inline_start_byte: if line_num == header_end_line: inline_body_byte else: -1,
+                            body_start_line: line_num + 1,
+                            scope_end_line: scope_end,
+                            signature: orig_lines[li].trim(),
+                        ))
+                        next_id = next_id + 1
+                if has_body:
+                    next_id = _append_fn_param_bindings(
+                        bindings, next_id, orig_lines, code_lines,
+                        li, header_end_line, inline_body_byte, fn_end_line, symbol)
+            if header_end_line > li:
+                li = header_end_line
+            else:
+                li = li + 1
+            continue
+
+        # 2. Local bindings inside indented blocks (`indent > 0`).
+        if indent <= 0 or not cl.contains(symbol):
+            li = li + 1
+            continue
+
+        val lead = _leading_ws_bytes(cl)
+
+        # `val ...` / `var ...`
+        if trimmed.starts_with("val ") or trimmed.starts_with("var "):
+            val kind = if trimmed.starts_with("val "): "val" else: "var"
+            val targets = _extract_val_var_targets(cl, lead + 4)
+            for target in targets:
+                if target.0 == symbol:
+                    val scope_end = _block_end_line(code_lines, line_num, indent)
+                    bindings.push(QueryLocalBindingV1(
+                        id: next_id,
+                        name: symbol,
+                        kind: kind,
+                        decl_line: line_num,
+                        decl_byte_start: target.1,
+                        decl_byte_end: target.2,
+                        body_inline_start_byte: -1,
+                        body_start_line: line_num + 1,
+                        scope_end_line: scope_end,
+                        signature: orig_lines[li].trim(),
+                    ))
+                    next_id = next_id + 1
+            li = li + 1
+            continue
+
+        # `for <pat> in <iter>:`
+        if trimmed.starts_with("for "):
+            val in_pos = _find_top_level_in_keyword(cl, lead + 4)
+            if in_pos > lead + 4:
+                val targets = _extract_pattern_bindings(cl, lead + 4, in_pos, true)
+                val colon_pos = _find_top_level_char(cl, in_pos + 2, 58)
+                val inline_body = if colon_pos >= 0 and cl.substring(colon_pos + 1, cl.byte_len()).trim() != "": colon_pos + 1 else: -1
+                for target in targets:
+                    if target.0 == symbol:
+                        val scope_end = _child_block_end_line(code_lines, line_num, indent)
+                        bindings.push(QueryLocalBindingV1(
+                            id: next_id,
+                            name: symbol,
+                            kind: "for",
+                            decl_line: line_num,
+                            decl_byte_start: target.1,
+                            decl_byte_end: target.2,
+                            body_inline_start_byte: inline_body,
+                            body_start_line: line_num + 1,
+                            scope_end_line: scope_end,
+                            signature: orig_lines[li].trim(),
+                        ))
+                        next_id = next_id + 1
+            li = li + 1
+            continue
+
+        # `if val <pat> = ...:` / `elif val <pat> = ...:` / `while val <pat> = ...:`
+        var if_val_start = -1
+        if trimmed.starts_with("if val "):
+            if_val_start = lead + 7
+        elif trimmed.starts_with("elif val "):
+            if_val_start = lead + 9
+        elif trimmed.starts_with("while val "):
+            if_val_start = lead + 10
+        if if_val_start >= 0:
+            val eq_pos = _find_top_level_char(cl, if_val_start, 61)
+            if eq_pos > if_val_start:
+                val targets = _extract_pattern_bindings(cl, if_val_start, eq_pos, false)
+                val colon_pos = _find_top_level_char(cl, eq_pos + 1, 58)
+                val inline_body = if colon_pos >= 0 and cl.substring(colon_pos + 1, cl.byte_len()).trim() != "": colon_pos + 1 else: -1
+                for target in targets:
+                    if target.0 == symbol:
+                        val scope_end = _child_block_end_line(code_lines, line_num, indent)
+                        bindings.push(QueryLocalBindingV1(
+                            id: next_id,
+                            name: symbol,
+                            kind: "val",
+                            decl_line: line_num,
+                            decl_byte_start: target.1,
+                            decl_byte_end: target.2,
+                            body_inline_start_byte: inline_body,
+                            body_start_line: line_num + 1,
+                            scope_end_line: scope_end,
+                            signature: orig_lines[li].trim(),
+                        ))
+                        next_id = next_id + 1
+            li = li + 1
+            continue
+
+        # `case <pat>:` / `case <pat> if <guard>:`
+        if trimmed.starts_with("case "):
+            val colon_pos = _find_top_level_char(cl, lead + 5, 58)
+            if colon_pos > lead + 5:
+                val guard_pos = _find_top_level_if_guard(cl, lead + 5, colon_pos)
+                val pat_end = if guard_pos >= 0: guard_pos else: colon_pos
+                val targets = _extract_pattern_bindings(cl, lead + 5, pat_end, false)
+                val inline_body = if guard_pos >= 0:
+                    guard_pos
+                elif cl.substring(colon_pos + 1, cl.byte_len()).trim() != "":
+                    colon_pos + 1
+                else:
+                    -1
+                for target in targets:
+                    if target.0 == symbol:
+                        val scope_end = _child_block_end_line(code_lines, line_num, indent)
+                        bindings.push(QueryLocalBindingV1(
+                            id: next_id,
+                            name: symbol,
+                            kind: "case",
+                            decl_line: line_num,
+                            decl_byte_start: target.1,
+                            decl_byte_end: target.2,
+                            body_inline_start_byte: inline_body,
+                            body_start_line: line_num + 1,
+                            scope_end_line: scope_end,
+                            signature: orig_lines[li].trim(),
+                        ))
+                        next_id = next_id + 1
+            li = li + 1
+            continue
+
+        li = li + 1
+
+    bindings
+
+fn query_resolve_binding_id_v1(
+    bindings: [QueryLocalBindingV1],
+    occ_line: i64,
+    occ_byte: i64,
+) -> i64:
+    var best_id: i64 = 0
+    var best_decl_line: i64 = -1
+    var best_is_decl = false
+    for b in bindings:
+        var active = false
+        var is_decl_site = false
+        if occ_line == b.decl_line:
+            is_decl_site = occ_byte >= b.decl_byte_start and occ_byte < b.decl_byte_end
+            val is_inline_body = b.body_inline_start_byte >= 0 and occ_byte >= b.body_inline_start_byte
+            active = is_decl_site or is_inline_body
+        elif occ_line >= b.body_start_line and occ_line <= b.scope_end_line:
+            active = true
+        if active:
+            if b.decl_line > best_decl_line or (b.decl_line == best_decl_line and is_decl_site and not best_is_decl):
+                best_id = b.id
+                best_decl_line = b.decl_line
+                best_is_decl = is_decl_site
+    best_id
+
+fn query_find_binding_by_id_v1(
+    bindings: [QueryLocalBindingV1],
+    binding_id: i64,
+) -> QueryLocalBindingV1:
+    for b in bindings:
+        if b.id == binding_id:
+            return b
+    QueryLocalBindingV1(
+        id: 0,
+        name: "",
+        kind: "",
+        decl_line: 0,
+        decl_byte_start: 0,
+        decl_byte_end: 0,
+        body_inline_start_byte: -1,
+        body_start_line: 0,
+        scope_end_line: 0,
+        signature: "",
+    )
+
+export QueryLocalBindingV1
+export query_mask_non_code_lines_v1, query_mask_single_line_v1
+export query_find_word_byte_offsets_v1, query_cursor_word_byte_v1
+export query_collect_local_bindings_v1, query_resolve_binding_id_v1
+export query_find_binding_by_id_v1

@@ -500,3 +500,27 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
     Not checked on base.
   - `interpreter_module::module_loader::tests::loads_real_exports_from_nogc_sync_mut_io_package`.
     It fails on base too, so it predates this change.
+
+## Follow-up (2026-12-30): initializer calls of a deferred module
+
+A module loaded at first use ran its global initializers with a function table
+of only its own functions and the names it imports. An imported function called
+there could not reach the helpers of its own module:
+
+```
+# cat_a.spl: pub fn build_a calls the private fn _hidden_a
+# svc_a.spl: use cat_a.{build_a}  +  var SVC_VALUE: i64 = build_a(41)
+# main.spl:  use lazy svc_a.{svc_value}   -> function `_hidden_a` not found
+```
+
+`use lazy` reported the error; a `use` inside a function swallowed it and left
+the global unbound. `process_imports_and_assignments` now passes the global
+function table, as the eager lane does. Tests:
+`deferred_module_initializer_*` in `driver/tests/interpreter_use_lazy_tests.rs`.
+
+Second fault behind the first: such an initializer calling a static of a
+separate `impl` block (`SessionBlockCatalog.empty(1)`) got "unknown static
+method" when the entry imports the struct too. The owner table then holds the
+definition from before the `impl`, and the impl table passed to the initializer
+is empty. `handle_constructor_methods` now falls back to `GLOBAL_IMPL_METHODS`,
+as the instance-method dispatch does.

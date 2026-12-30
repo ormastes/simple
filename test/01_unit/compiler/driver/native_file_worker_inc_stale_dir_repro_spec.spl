@@ -1,0 +1,103 @@
+# Reproducer specification for bug:
+# file_worker_incremental_dirs_never_removed_2026-12-30
+#
+# Reproduces unbounded accumulation of `<cache_root>/file-worker-incremental/<producer>/<output>`
+# folders across compiler rebuilds and temporary `-o` output paths, and verifies
+# that claiming a build directory sweeps unclaimed stale sibling folders (> 72h)
+# and prunes now-empty `<producer>` parent directories.
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, file_exists,
+    file_write, getpid, time_now_unix_micros}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    file_worker_inc_dir_v1, file_worker_inc_producer_v1,
+    file_worker_inc_prepare_v1, _inc_claim_and_sweep_at_v1}
+
+fn _repro_tmp_root(tag: text) -> text:
+    val root = "/tmp/fw_inc_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _made = dir_create_all(root)
+    root
+
+fn _seed_inc_folder(dir: text, tag: text) -> bool:
+    if not dir_create_all(dir + "/obj"):
+        return false
+    file_write(dir + "/manifest", "stale-manifest-{tag}\n") and
+        file_write(dir + "/obj/mod.0123.o", "stale-object-{tag}") and
+        file_write(dir + "/output", "stale-output-{tag}")
+
+describe "file-worker-incremental stale folder reproducer":
+    it "removes unclaimed stale producer/output folders and empty producer parents after 72h":
+        val cache_root = _repro_tmp_root("stale_producers")
+        val old_p1 = file_worker_inc_producer_v1("compiler-old-1", ["--opt=2"])
+        val old_p2 = file_worker_inc_producer_v1("compiler-old-2", ["--opt=2"])
+        val cur_p = file_worker_inc_producer_v1("compiler-current", ["--opt=2"])
+
+        val old_dir_1 = file_worker_inc_dir_v1(cache_root, old_p1, "/work/out/bin_a")
+        val old_dir_2 = file_worker_inc_dir_v1(cache_root, old_p2, "/work/out/bin_b")
+        val cur_dir = file_worker_inc_dir_v1(cache_root, cur_p, "/work/out/bin_cur")
+
+        expect(_seed_inc_folder(old_dir_1, "old1")).to_equal(true)
+        expect(_seed_inc_folder(old_dir_2, "old2")).to_equal(true)
+        expect(dir_exists(old_dir_1)).to_equal(true)
+        expect(dir_exists(old_dir_2)).to_equal(true)
+
+        val now_secs = time_now_unix_micros() / 1000000
+        # Simulate 3 days + 5 seconds elapsed since the old folders were last touched.
+        val res = _inc_claim_and_sweep_at_v1(cur_dir, now_secs + 259205, 259200, 0)
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(2)
+
+        # Active folder is claimed and preserved.
+        expect(dir_exists(cur_dir)).to_equal(true)
+        expect(file_exists("{cur_dir}/build.{getpid()}")).to_equal(true)
+
+        # Both stale output folders and their now-empty producer parent directories are gone.
+        expect(dir_exists(old_dir_1)).to_equal(false)
+        expect(dir_exists(old_dir_2)).to_equal(false)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{old_p1}")).to_equal(false)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{old_p2}")).to_equal(false)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{cur_p}")).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "removes stale temporary output folders under the same producer while keeping active output":
+        val cache_root = _repro_tmp_root("same_producer")
+        val prod = file_worker_inc_producer_v1("compiler-shared", ["--release"])
+        val stale_tmp_out = file_worker_inc_dir_v1(cache_root, prod, "/tmp/temp_out_1")
+        val active_out = file_worker_inc_dir_v1(cache_root, prod, "/work/out/main_bin")
+
+        expect(_seed_inc_folder(stale_tmp_out, "tmp1")).to_equal(true)
+        expect(dir_exists(stale_tmp_out)).to_equal(true)
+
+        val now_secs = time_now_unix_micros() / 1000000
+        val res = _inc_claim_and_sweep_at_v1(active_out, now_secs + 259205, 259200, 0)
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(1)
+
+        expect(dir_exists(stale_tmp_out)).to_equal(false)
+        expect(dir_exists(active_out)).to_equal(true)
+        expect(dir_exists("{cache_root}/file-worker-incremental/{prod}")).to_equal(true)
+        expect(file_exists("{active_out}/build.{getpid()}")).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)
+
+    it "claims own folder and records sweep stamp during real file_worker_inc_prepare_v1":
+        val cache_root = _repro_tmp_root("prepare_stamp")
+        val prod = file_worker_inc_producer_v1("compiler-prep", ["--release"])
+        val cur_dir = file_worker_inc_dir_v1(cache_root, prod, "/work/out/prep_bin")
+        val fresh_sibling = file_worker_inc_dir_v1(cache_root,
+            file_worker_inc_producer_v1("compiler-other", ["--release"]), "/work/out/other_bin")
+
+        expect(_seed_inc_folder(fresh_sibling, "fresh")).to_equal(true)
+        val empty_digests: Dict<text, text> = {}
+        val (reuse_path, reused) = file_worker_inc_prepare_v1(cur_dir, prod, [],
+            empty_digests, sha256_text("scope"), sha256_text("inv"), "")
+        expect(reuse_path).to_equal("")
+        expect(reused).to_equal(0)
+        expect(file_exists("{cur_dir}/build.{getpid()}")).to_equal(true)
+        expect(file_exists("{cache_root}/file-worker-incremental/.last-sweep")).to_equal(true)
+        # Fresh sibling was just created and must not be removed.
+        expect(dir_exists(fresh_sibling)).to_equal(true)
+
+        val _clean = dir_remove_all(cache_root)

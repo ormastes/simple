@@ -1304,7 +1304,15 @@ impl<'a> MirLowerer<'a> {
                     (addr, hit_id, miss_id, merge_id)
                 })?;
                 self.set_current_block(hit_id)?;
-                let helper = if is_res_flag { "rt_enum_payload" } else { "rt_unwrap_or_self" };
+                let helper = if is_res_flag {
+                    if self.signed_word_lane {
+                        "rt_enum_payload_tagged"
+                    } else {
+                        "rt_enum_payload"
+                    }
+                } else {
+                    "rt_unwrap_or_self"
+                };
                 self.with_func(|func, current_block| {
                     let payload = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();

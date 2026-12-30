@@ -91,6 +91,8 @@ impl HmInferContext:
                     # arm) asks whether x is present, whatever its payload.
                     if val read_arms = exists_arms_typed_v1(expr, HirType(kind: HirTypeKind.Bool, span: span)):
                         return self.check_expr(read_arms, expected)
+                case HirTypeKind.Optional(_):
+                    if hir_kind_has_arms_v1(expr.kind): self.note_unit_into_option_v1(expr, expected)
                 case _: pass
 
         # Special case: Lambda with expected function type
@@ -370,6 +372,10 @@ impl HmInferContext:
                                 case _: pass
                             i = i + 1
                         Ok(())
+                    case Optional(_):
+                        # Not in the guard: interpreted by the seed, the error was lost there.
+                        if self.note_unit_into_option_v1(expr, resolved_expected): return Ok(())
+                        self._subsume_fallback(expr, expected)
                     case _:
                         self._subsume_fallback(expr, expected)
 
@@ -445,6 +451,8 @@ impl HmInferContext:
                         var has_bool_exists = false
                         val resolved_val_ty = self.resolve(val_ty)
                         val val_is_bool = resolved_val_ty.kind == HirTypeKind.Bool
+                        # A declared `any` takes values of different types: type each on its own.
+                        val val_is_any = resolved_val_ty.kind == HirTypeKind.Any
                         for entry in entries:
                             val (_, entry_value) = entry
                             if not self.float_literal_takes_declared(entry_value, val_ty):
@@ -459,6 +467,16 @@ impl HmInferContext:
                             for entry in entries:
                                 val (entry_key, _) = entry
                                 match self.check_expr(entry_key, key_ty):
+                                    case Err(e): return Err(e)
+                                    case _: pass
+                            return Ok(())
+                        if val_is_any:
+                            for entry in entries:
+                                val (entry_key, entry_value) = entry
+                                match self.check_expr(entry_key, key_ty):
+                                    case Err(e): return Err(e)
+                                    case _: pass
+                                match self.synthesize_expr(entry_value):
                                     case Err(e): return Err(e)
                                     case _: pass
                             return Ok(())
@@ -1024,6 +1042,89 @@ impl HmInferContext:
             case _: site
         self.report_array_elem_message("error[E1003] [E-OPTION-INTO-PLAIN] ({place}) a value of type `{self.nil_compare_type_name(payload)}?` goes into a place of type `{self.nil_compare_type_name(target)}` in function `{self.current_fn_name}`: nothing opens it; open it (`if val v = x`, `x ?? default`, `x.unwrap()`) or declare the place optional", at)
 
+    me note_unit_into_option_v1(value: HirExpr, declared: HirType) -> bool:
+        """`()` or `pass`, also as a branch, where `T?` is wanted: natively the
+        caller reads it as a present zero, not as an absent value. An error of
+        a default build, none under `SIMPLE_BOOTSTRAP=1`, as the rest of its
+        class. The branches are read as written: one that disagrees with its
+        neighbour has no type to compare. True where any was reported."""
+        val unit = HirType(kind: HirTypeKind.Tuple([]), span: value.span)
+        if not self.return_type_differs_v1(unit, declared): return false
+        val leaves = self.unit_leaves_v1(value, false)
+        for leaf in leaves:
+            self.report_array_elem_message("error[E1003] [E-OPTION-INTO-PLAIN] [E-UNIT-INTO-OPTION] `()` (or `pass`) stands where `{self.return_type_text_v1(declared)}` is wanted in function `{self.current_fn_name}`: it is no absent value; write `None`", self.placed_v1(leaf))
+        leaves.len() > 0
+
+    fn placed_v1(at: Span) -> Span:
+        if at.line <= 0:
+            if val statement = self.statement_span: return statement
+        at
+
+    fn unit_leaves_v1(value: HirExpr, todo_: bool) -> [Span]:
+        """Where `value` is written as `()` or `pass`, itself or as a branch;
+        with `todo_` where as `todo(..)` or `pass_todo`, which fit anywhere."""
+        var blocks: [HirBlock] = []
+        match value.kind:
+            case HirExprKind.TupleLit(elements): return if elements.len() == 0 and value.arrow_update == todo_: [value.span] else: []
+            case HirExprKind.Block(block): blocks.push(block)
+            case HirExprKind.If(_, then_, else_):
+                blocks.push(then_)
+                if val else_block = else_: blocks.push(else_block)
+            case HirExprKind.IfChain(arms, else_):
+                for raw_arm in arms:
+                    val arm: HirIfArm = raw_arm
+                    blocks.push(arm.then_)
+                if val else_block = else_: blocks.push(else_block)
+            case HirExprKind.MatchCase(_, arms):
+                for raw_arm in arms:
+                    val arm: HirMatchArm = raw_arm
+                    blocks.push(arm.body)
+            case _: pass
+        var leaves: [Span] = []
+        for raw_block in blocks:
+            val block: HirBlock = raw_block
+            if block.has:
+                for leaf in self.unit_leaves_v1(block.value, todo_): leaves.push(leaf)
+        leaves
+
+    fn is_unit_type_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Unit: true
+            case HirTypeKind.Tuple(elements): elements.len() == 0
+            case _: false
+
+    me note_unit_branch_v1(value: HirExpr, left: HirType, right: HirType, optional: bool):
+        """Branches whose value counts, one `()` and the other a value of the
+        type beside it. `()` makes neither `nil` nor a value of another type
+        fit. An error of a default build. Where branches meet only an `optional` neighbour is named:
+        `7` beside a `pass` stays the ordinary mismatch there. A binding names
+        the plain one. A `()` that only a `todo(..)` gives is left alone."""
+        val one: HirType = self.resolve(left)
+        val two: HirType = self.resolve(right)
+        val left_is_unit = self.is_unit_type_v1(one)
+        if left_is_unit == self.is_unit_type_v1(two): return
+        val other: HirType = if left_is_unit: two else: one
+        val inner = self._option_assign_unwrap_inner(other)
+        if inner.is_some() != optional: return
+        val leaves = self.unit_leaves_v1(value, false)
+        if leaves.len() == 0 and (not optional or self.unit_leaves_v1(value, true).len() > 0): return
+        var beside = self.return_type_text_v1(other)
+        if val payload = inner:
+            match self.resolve(payload).kind:
+                case HirTypeKind.Infer(_, _):
+                    beside = "nil"
+                case _: pass
+        elif not self._option_assign_is_non_optional_target(other) or self.is_erased_result_v1(other): return
+        self.report_array_elem_message("error[E1003] [E-RETURN-TYPE] [E-UNIT-BRANCH] one branch gives `()` (or `pass`) and another `{beside}` in function `{self.current_fn_name}`: `()` is neither an absent value nor a value of another type; give every branch the same type", self.placed_v1(if optional: value.span else: leaves[0]))
+
+    me drops_unit_mix_v1(value: HirExpr, failed: TypeInferError) -> bool:
+        """True where branches differ only by a `()`: harmless in a value that
+        is dropped (`val _ = if c: f() else: pass`)."""
+        match failed:
+            case TypeInferError.Mismatch(wanted, found, _):
+                self.is_unit_type_v1(self.resolve(wanted)) != self.is_unit_type_v1(self.resolve(found)) and self.unit_leaves_v1(value, false).len() > 0
+            case _: false
+
     me note_option_branch_v1(branch: HirBlock, given: HirType, declared: HirType):
         if branch.has:
             self.note_option_into_plain_v1("branch", branch.value, given, declared)
@@ -1506,12 +1607,16 @@ impl HmInferContext:
         val _ = span
         Some("[E-TYPE-NIL-COMPARE] `{op_text} nil` on a {kind_word} declared non-optional (`{type_name}`) in function '{self.current_fn_name}': the declared type excludes nil, and under staged-native codegen the comparison reads nil's sentinel (RT_NIL=3) instead; if nil can arrive here, declare the operand `{type_name}?`, otherwise drop the comparison")
 
+    fn is_erased_result_v1(ty: HirType) -> bool:
+        """A result that a bootstrap build wrote down as `i64`."""
+        self.erased_result_spans.contains_key(ty.span.start * 0x40000000 + ty.span.end)
+
     fn return_type_tag_v1(ty: HirType) -> text:
         """What a type is for the check of a returned value; "" where that is
         not known here: a type parameter, an alias, a trait, `any`, a result
         that a bootstrap build erased."""
         match ty.kind:
-            case HirTypeKind.Int(_, _): if self.erased_result_spans.contains_key(ty.span.start * 0x40000000 + ty.span.end): "" else: "int"
+            case HirTypeKind.Int(_, _): if self.is_erased_result_v1(ty): "" else: "int"
             case HirTypeKind.Float(_): "float"
             case HirTypeKind.Bool: "bool"
             case HirTypeKind.Char: "char"
@@ -2339,6 +2444,7 @@ impl HmInferContext:
                                             elif else_terminates or value_unused:
                                                 Ok(self.resolve(then_ty))
                                             else:
+                                                self.note_unit_branch_v1(expr, then_ty, else_ty, true)
                                                 match self.unify(then_ty, else_ty):
                                                     case Err(e): Err(e)
                                                     case _: Ok(self.resolve(then_ty))
@@ -2383,7 +2489,9 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not arm_terminates:
                         if has_result:
-                            if not value_unused: self.unify(result_ty, arm_ty)?
+                            if not value_unused:
+                                self.note_unit_branch_v1(expr, result_ty, arm_ty, true)
+                                self.unify(result_ty, arm_ty)?
                         else:
                             result_ty = arm_ty
                             has_result = true
@@ -2412,7 +2520,9 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not else_terminates:
                         if has_result:
-                            if not value_unused: self.unify(result_ty, else_ty)?
+                            if not value_unused:
+                                self.note_unit_branch_v1(expr, result_ty, else_ty, true)
+                                self.unify(result_ty, else_ty)?
                         else:
                             result_ty = else_ty
                             has_result = true
@@ -2499,6 +2609,7 @@ impl HmInferContext:
                                 case Ok(arm_ty):
                                     if not arm_terminates and not (value_unused and has_result):
                                         if has_result:
+                                            self.note_unit_branch_v1(expr, result_ty, arm_ty, true)
                                             match self.unify(result_ty, arm_ty):
                                                 case Err(e): return Err(e)
                                                 case _: pass

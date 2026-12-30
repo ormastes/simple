@@ -1,0 +1,231 @@
+# @req REQ-SSPEC-UNIT
+# bug: p3_llvm_large_u8_array_literal_60gb_vm_2026_11_29
+# bug: p3a_spirv_blob_module_compile_peak_rss_12_to_30gb_2026-11-30
+# A literal of 64 or more plain integer constants is one MIR value, not some
+# instructions for each element; every shorter or not constant one keeps its path.
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_ir_output}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn numbers(count: i64, last: text) -> text:
+    """`0, 1, 2, ...` below 256, `count` of them with `last` at the end."""
+    var parts: [text] = []
+    var i = 0
+    while i < count - 1:
+        parts.push("{i % 256}")
+        i = i + 1
+    parts.push(last)
+    parts.join(", ")
+
+fn small_numbers(count: i64, last: text) -> text:
+    """`1, 1, 1, ...`, `count` of them with `last` at the end."""
+    "1, ".repeat(count - 1) + last
+
+fn lowered_with_messages(source: text) -> (MirModule, [text]):
+    """The module as an LLVM release build lowers it, and its error messages."""
+    var hir_lowering = HirLowering.with_filename("table.spl")
+    val hir = hir_lowering.lower_module(parse_full_frontend(source, "table.spl", "table", Logger(level: 0)))
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    val mir = mir_lowering.lower_module(hir)
+    var messages: [text] = []
+    for problem in mir_lowering.errors: messages.push(problem.message)
+    (mir, messages)
+
+fn lowering_errors(source: text) -> [text]:
+    val (_mir, messages) = lowered_with_messages(source)
+    messages
+
+fn lowered_with_errors(source: text) -> (MirModule, i64):
+    val (mir, messages) = lowered_with_messages(source)
+    (mir, messages.len())
+
+fn lowered(source: text) -> MirModule:
+    val (mir, errors) = lowered_with_errors(source)
+    expect(errors).to_equal(0)
+    mir
+
+fn table_module(element: text, values: text) -> MirModule:
+    lowered("fn table() -> [{element}]:\n    [{values}]\n")
+
+fn calls_of(mir: MirModule, callee: text) -> i64:
+    var count = 0
+    for body in mir.functions.values():
+        for block in body.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, func, _):
+                        match func.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name == callee: count = count + 1
+                            case _: ()
+                    case _: ()
+    count
+
+fn instruction_count(mir: MirModule) -> i64:
+    var count = 0
+    for body in mir.functions.values():
+        for block in body.blocks: count = count + block.instructions.len()
+    count
+
+fn table_hex(mir: MirModule) -> text:
+    """The text the byte table is built from."""
+    for body in mir.functions.values():
+        for block in body.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, func, args):
+                        match func.kind:
+                            case MirOperandKind.Const(MirConstValue.Str("rt_byte_array_from_hex"), _):
+                                match args[0].kind:
+                                    case MirOperandKind.Const(MirConstValue.Str(hex), _): return hex
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+    ""
+
+fn constant_words(mir: MirModule) -> [i64]:
+    """The words of the array aggregate that are constants."""
+    var words: [i64] = []
+    for body in mir.functions.values():
+        for block in body.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Aggregate(_, _, operands):
+                        for operand in operands:
+                            match operand.kind:
+                                case MirOperandKind.Const(MirConstValue.Int(word), _): words.push(word)
+                                case _: ()
+                    case _: ()
+    words
+
+fn ir_of(mir: MirModule) -> text:
+    var llvm = MirToLlvm.create("table", CodegenTarget.Host, None)
+    llvm.translate_module(mir)
+
+val PROGRAM = """
+val TABLE: [u8] = [VALUES]
+fn bytes() -> [u8]:
+    [VALUES]
+fn words() -> [i64]:
+    [VALUES]
+fn show_bytes(t: [u8]) -> text: "{t.len()} {t[0]} {t[63]}"
+fn show_words(t: [i64]) -> text: "{t.len()} {t[0]} {t[63]}"
+fn main() -> i64:
+    var b = bytes()
+    val b_first = show_bytes(b)
+    b[0] = 200
+    b[1] = 0
+    b.push(7)
+    print("{b_first} | {b.len()} {b[0]} {b[1]} {b[64]} | {show_bytes(bytes())} | {show_bytes(TABLE)} | {show_bytes([VALUES])}")
+    var w = words()
+    val w_first = show_words(w)
+    w[0] = -5
+    w[1] = 0
+    w.push(7)
+    print("{w_first} | {w.len()} {w[0]} {w[1]} {w[64]} | {show_words(words())} | {show_words([VALUES])}")
+    0
+"""
+
+describe "a literal of integer constants as a table":
+    it "makes a [u8] table with one call":
+        step("64 bytes, the last one 255")
+        val mir = table_module("u8", numbers(64, "255"))
+        expect(calls_of(mir, "rt_byte_array_from_hex")).to_equal(1)
+        expect(calls_of(mir, "rt_byte_array_new")).to_equal(0)
+        expect(calls_of(mir, "rt_typed_bytes_u8_push")).to_equal(0)
+        val hex = table_hex(mir)
+        expect(hex.len()).to_equal(128)
+        expect(hex.starts_with("000102030405060708090a0b")).to_equal(true)
+        expect(hex.ends_with("3c3d3eff")).to_equal(true)
+        step("the size of the function does not follow the length")
+        expect(instruction_count(table_module("u8", numbers(300, "1")))).to_equal(instruction_count(mir))
+        step("the LLVM text builds the array from the constant at each evaluation")
+        expect(ir_of(mir)).to_contain("@rt_byte_array_from_hex(")
+        expect(ir_of(mir)).to_contain(hex)
+
+    it "frees a [u8] table as it frees the shorter literal":
+        val short = lowered("fn size() -> i64:\n    val t: [u8] = [{numbers(63, "1")}]\n    t.len()\n")
+        val long = lowered("fn size() -> i64:\n    val t: [u8] = [{numbers(64, "1")}]\n    t.len()\n")
+        expect(calls_of(long, "rt_byte_array_from_hex")).to_equal(1)
+        for release in ["rt_array_free", "rt_array_free_deep", "rt_rc_release_value"]:
+            expect(calls_of(long, release)).to_equal(calls_of(short, release))
+
+    it "gives the backend the tagged words of an [i64] table":
+        val mir = table_module("i64", numbers(64, "1152921504606846975"))
+        val words = constant_words(mir)
+        expect(words.len()).to_equal(64)
+        expect(words[0]).to_equal(0)
+        expect(words[2]).to_equal(16)
+        expect(words[63]).to_equal(9223372036854775800)
+        expect(instruction_count(table_module("i64", numbers(300, "1")))).to_equal(instruction_count(mir))
+        expect(ir_of(mir)).to_contain("constant [64 x i64]")
+
+    it "keeps the element path of every other literal":
+        step("63 elements")
+        expect(calls_of(table_module("u8", numbers(63, "1")), "rt_typed_bytes_u8_push")).to_equal(63)
+        expect(constant_words(table_module("i64", numbers(63, "1"))).len()).to_equal(0)
+        step("one element that is a call")
+        val called = lowered("fn one() -> u8: 1\nfn table() -> [u8]:\n    [{numbers(64, "one()")}]\n")
+        expect(calls_of(called, "rt_typed_bytes_u8_push")).to_equal(64)
+        step("a word that needs a box, and a negative number")
+        expect(constant_words(table_module("i64", numbers(64, "1152921504606846976"))).len()).to_equal(0)
+        expect(constant_words(table_module("i64", numbers(64, "-1"))).len()).to_equal(0)
+        step("an option and a float slot")
+        expect(constant_words(table_module("i64?", numbers(64, "1"))).len()).to_equal(0)
+        expect(constant_words(table_module("f64", numbers(64, "1"))).len()).to_equal(0)
+
+    it "treats a [u8] element above 255 as the shorter literal does":
+        for last in ["256", "300"]:
+            val (short, short_errors) = lowered_with_errors("fn size() -> i64:\n    val t: [u8] = [{numbers(63, last)}]\n    t.len()\n")
+            val (long, long_errors) = lowered_with_errors("fn size() -> i64:\n    val t: [u8] = [{numbers(64, last)}]\n    t.len()\n")
+            expect(long_errors).to_equal(short_errors)
+            expect(calls_of(long, "rt_byte_array_from_hex")).to_equal(0)
+            expect(calls_of(short, "rt_typed_bytes_u8_push")).to_equal(63)
+            expect(calls_of(long, "rt_typed_bytes_u8_push")).to_equal(64)
+
+    it "refuses a number too large for a narrow element at both lengths":
+        for slot in ["i8 300", "i32 5000000000", "u8 300"]:
+            val parts = slot.split(" ")
+            for count in [63, 64]:
+                val source = if parts[0] == "u8": "val TABLE: [u8] = [{numbers(count, parts[1])}]\nfn size() -> i64: TABLE.len()\n" else: "fn table() -> [{parts[0]}]:\n    [{small_numbers(count, parts[1])}]\n"
+                val messages = lowering_errors(source)
+                expect(messages.len()).to_equal(1)
+                expect(messages[0]).to_equal("E1003: literal {parts[1]} is out of range for {parts[0]}")
+
+    it "reads hex, binary and underscore spellings as the same bytes":
+        val hex = table_hex(table_module("u8", "0xff, 0b1010, 1_0, 0xF_0, " + numbers(60, "7")))
+        expect(hex.len()).to_equal(128)
+        expect(hex.starts_with("ff0a0af0")).to_equal(true)
+
+    it "makes one table for an argument and for a module value":
+        val argument = lowered("fn size(t: [u8]) -> i64: t.len()\nfn table_size() -> i64:\n    size([{numbers(64, "1")}])\n")
+        expect(calls_of(argument, "rt_byte_array_from_hex")).to_equal(1)
+        expect(calls_of(argument, "rt_typed_bytes_u8_push")).to_equal(0)
+        val module_value = lowered("val TABLE: [u8] = [{numbers(64, "1")}]\nfn table_size() -> i64: TABLE.len()\n")
+        # Module storage holds tagged words, as it did: the words are constants.
+        expect(constant_words(module_value).len()).to_equal(64)
+        expect(calls_of(module_value, "rt_typed_bytes_u8_push")).to_equal(0)
+
+    if host_os() == "linux":
+        it "gives a new array that can grow at each evaluation":
+            expect(native_ir_output([ir_of(lowered(PROGRAM.replace("VALUES", numbers(64, "9"))))], "constant_table")).to_equal(
+                "64 0 9 | 65 200 0 7 | 64 0 9 | 64 0 9 | 64 0 9\n64 0 9 | 65 -5 0 7 | 64 0 9 | 64 0 9\n")
+    else:
+        skip("gives a new array that can grow at each evaluation", "the link line uses Linux linker flags")

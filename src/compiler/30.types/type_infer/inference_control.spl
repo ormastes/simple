@@ -813,7 +813,8 @@ impl HmInferContext:
                     init_sym_id >= 0 and
                     not (self.mutable_symbols.contains_key(init_sym_id) and self.mutable_symbols[init_sym_id]) and
                     self.narrowing.lookup(init_sym_id).is_some())
-                val init_result = if has_annotation and not narrowed_unannotated_opt:
+                val init_mark = self.errors.len()
+                var init_result = if has_annotation and not narrowed_unannotated_opt:
                     val expected: HirType = type_
                     # Use Check mode for ALL initializers (not just lambdas)
                     # This enables type propagation for lambdas, arrays, etc.
@@ -825,6 +826,19 @@ impl HmInferContext:
                     # No written type annotation (or HIR attached unnarrowed T?
                     # to an unannotated copy of a narrowed local): synthesize.
                     self.synthesize_expr(init)
+
+                if unannotated_provenance and let_local_name == "_":
+                    match init_result:
+                        case Err(e):
+                            if self.drops_unit_mix_v1(init, e):
+                                # Read it again as a statement would be.
+                                while self.errors.len() > init_mark:
+                                    val _ = self.errors.pop()
+                                    if self.error_fn_names.len() > self.errors.len():
+                                        val _ = self.error_fn_names.pop()
+                                self.value_unused = true
+                                init_result = self.synthesize_expr(init)
+                        case _: pass
 
                 match init_result:
                     case Ok(init_ty):
@@ -849,6 +863,12 @@ impl HmInferContext:
                         Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
                     case Err(e):
                         self.exit_level()
+                        # The rest of the function, where the wrong value would
+                        # be found, is not read after this.
+                        if unannotated_provenance:
+                            match e:
+                                case TypeInferError.Mismatch(wanted, found, _): self.note_unit_branch_v1(init, wanted, found, false)
+                                case _: pass
                         # The places after this one still know its type.
                         if not self.option_census: ()
                         elif has_annotation: self.bind_mono(symbol.id.to_text(), type_)
