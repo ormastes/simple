@@ -1,11 +1,19 @@
 # Standalone trace parent qualification
 
 TODO 1255 remains open. The ordinary test command admits trace mode only by
-delegating to this same parent before runner setup, when all seven pins are set:
+starting this same parent before runner setup, when all seven pins are set:
 `SIMPLE_TRACE_WORKER`, `SIMPLE_TRACE_DB_CLI`, `SIMPLE_TRACE_SUBJECT_ID`,
 `SIMPLE_TRACE_EXPECTATION_ID`, `SIMPLE_TRACE_LANE_ID`, `SIMPLE_TRACE_SHARD_ID`
 and `SIMPLE_TRACE_SOURCE_SHA256` (the positional arguments below). Otherwise it
 refuses and names the missing pins (`trace_public_admission.spl`).
+
+`SIMPLE_TRACE_WORKER` must be the absolute path of `simple_trace_runner`
+(`src/app/test_runner_new/trace_runner_main.spl`). That program is both the
+parent and the frozen worker. `simple_test_runner` holds no compiler and
+refuses both roles with exit code 2 (parent) or 3 (worker). The program is in
+no default tool list. Build it by name:
+`cross-compile-platform-tools.shs --tools simple_trace_runner`.
+
 The standalone source entry is `src/app/test_runner_new/trace_qualification_main.spl`.
 Run it from the root of a dedicated clean checkout. A successful launch
 writes TestDB and the test report. Use a fresh checkout for each independent

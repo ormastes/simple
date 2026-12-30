@@ -1,8 +1,8 @@
 # BuildRunner Local Scheduler Daemon (v1)
 #
 # Single per-user/domain daemon over std.daemon_sdk providing:
-# - Atomic SDN lease journal (leases.sdn) with dead-PID crash reconciliation
-# - Generation-fenced request handling for all 10 scheduler protocol kinds
+# - Atomic SDN lease journal (via local_scheduler_journal_v1.spl)
+# - Generation-fenced request handling for all scheduler protocol kinds
 # - Cross-process reservation bridge with resource_governor.spl
 # - Live adaptive host/cgroup/PSI probing before dispatch and on pressure ticks
 
@@ -10,13 +10,11 @@ use std.daemon_sdk.types.{
     DaemonConfig, DaemonRequest, DaemonResponse, daemon_response_new
 }
 use std.daemon_sdk.daemon.{
-    DaemonRunner, DaemonOwnedResponseV1, daemon_runner_start
+    DaemonOwnedResponseV1, daemon_runner_start
 }
 use std.io_runtime.{
-    file_read_nullable, mkdir_p, process_is_running,
-    time_now_unix_micros, thread_sleep, getpid
+    mkdir_p, time_now_unix_micros, thread_sleep, getpid
 }
-use app.io.file_ops.{file_atomic_write}
 use app.test_runner.nogc_sync_mut.resource_governor.{
     governor_bootstrap_session_dir_v1, governor_cross_process_reserved_mb_v1
 }
@@ -28,16 +26,20 @@ use app.buildrunner.local_scheduler_types_v1.{
     SCHED_REQ_QUERY_STATUS, SCHED_REQ_EXPIRE_OR_RECONCILE,
     SCHED_REQ_CLOSE_SESSION,
     ADMIT_GRANTED, ADMIT_REJECTED,
-    SchedulerConfigV1, SchedulerActionSpecV1, SchedulerGrantV1,
-    SchedulerSessionV1
+    SchedulerConfigV1, SchedulerActionSpecV1, SchedulerSessionV1
 }
 use app.buildrunner.local_scheduler_core_v1.{
-    LocalSchedulerStateV1, local_scheduler_new_v1,
+    LocalSchedulerStateV1,
     scheduler_active_cpu_slots_v1, scheduler_register_session_v1,
     scheduler_update_capacity_v1, scheduler_submit_action_v1,
     scheduler_ack_launch_v1, scheduler_heartbeat_grant_v1,
     scheduler_complete_grant_v1, scheduler_cancel_session_v1,
     scheduler_expire_unstarted_v1, scheduler_diagnostics_v1
+}
+use app.buildrunner.local_scheduler_journal_v1.{
+    local_scheduler_journal_path_v1,
+    scheduler_journal_encode_sdn_v1, scheduler_journal_decode_sdn_v1,
+    scheduler_daemon_persist_journal_v1, scheduler_daemon_reconcile_journal_v1
 }
 use app.buildrunner.local_scheduler_probe_v1.{
     scheduler_probe_host_capacity_v1, scheduler_probe_cadence_ms_v1
@@ -69,139 +71,8 @@ pub fn local_scheduler_daemon_config_v1(scheduler_dir: text, poll_ms: i64 = 100)
         max_concurrent: 64
     )
 
-pub fn local_scheduler_journal_path_v1(scheduler_dir: text) -> text:
-    scheduler_dir + "/leases.sdn"
-
-fn _clean_field_v1(value: text) -> text:
-    value.replace("\t", " ").replace("\n", " ").replace("\r", " ")
-
-# Encode active sessions and top-level/nested grants into durable TSV/SDN text.
-pub fn scheduler_journal_encode_sdn_v1(core: LocalSchedulerStateV1) -> text:
-    var lines: [text] = []
-    lines.push("BUILD_RUNNER_LOCAL_SCHEDULER_JOURNAL_V1\t{core.daemon_generation}\t{core.next_grant_seq}\t{_clean_field_v1(core.domain_id)}")
-    for s in core.sessions:
-        if s.closed:
-            continue
-        lines.push("SESSION\t{_clean_field_v1(s.session_id)}\t{s.client_pid}\t{_clean_field_v1(s.worktree_root)}\t{_clean_field_v1(s.output_root)}\t{_clean_field_v1(s.producer_id)}\t{s.weight_x100}\t{s.threads_cap}\t{s.registered_at_ms}")
-    for g in core.active_grants:
-        val started_i = if g.started: 1 else: 0
-        val replay_i = if g.replayable: 1 else: 0
-        val heavy_i = if g.is_heavy: 1 else: 0
-        val unk_i = if g.is_unknown_heavy: 1 else: 0
-        val canc_i = if g.cancelled: 1 else: 0
-        val evict_i = if g.evict_requested: 1 else: 0
-        lines.push("GRANT\t{_clean_field_v1(g.grant_id)}\t{g.daemon_generation}\t{_clean_field_v1(g.session_id)}\t{_clean_field_v1(g.action_id)}\t{_clean_field_v1(g.idempotency_key)}\t{_clean_field_v1(g.action_class)}\t{_clean_field_v1(g.parent_grant_id)}\t{_clean_field_v1(g.scope_id)}\t{_clean_field_v1(g.output_lock_key)}\t{_clean_field_v1(g.history_key)}\t{g.cpu_slots}\t{g.lending_parent_cpu}\t{g.reserved_ram_kib}\t{g.current_ram_kib}\t{g.peak_ram_kib}\t{g.link_slots}\t{g.priority}\t{replay_i}\t{heavy_i}\t{unk_i}\t{g.expected_duration_ms}\t{g.granted_at_ms}\t{g.start_deadline_ms}\t{started_i}\t{canc_i}\t{evict_i}")
-    lines.join("\n") + "\n"
-
-# Parse durable lease journal back into (generation, next_grant_seq, sessions, grants).
-@allow(primitive_api) # reason: journal decode returning ok flag, generation, next seq, sessions, grants
-pub fn scheduler_journal_decode_sdn_v1(raw: text) -> (bool, i64, i64, [SchedulerSessionV1], [SchedulerGrantV1]):
-    val lines = raw.split("\n")
-    if lines.len() == 0 or not lines[0].starts_with("BUILD_RUNNER_LOCAL_SCHEDULER_JOURNAL_V1\t"):
-        return (false, 0, 1, [], [])
-    val hdr = lines[0].split("\t")
-    if hdr.len() < 3:
-        return (false, 0, 1, [], [])
-    val gen = hdr[1].to_int() ?? 0
-    val next_seq = hdr[2].to_int() ?? 1
-    var sessions: [SchedulerSessionV1] = []
-    var grants: [SchedulerGrantV1] = []
-    for i in 1..lines.len():
-        val line = lines[i].trim()
-        if line == "":
-            continue
-        val parts = line.split("\t")
-        if parts[0] == "SESSION" and parts.len() >= 9:
-            sessions.push(SchedulerSessionV1(
-                session_id: parts[1],
-                client_pid: parts[2].to_int() ?? 0,
-                worktree_root: parts[3],
-                output_root: parts[4],
-                producer_id: parts[5],
-                weight_x100: parts[6].to_int() ?? 100,
-                threads_cap: parts[7].to_int() ?? 0,
-                registered_at_ms: parts[8].to_int() ?? 0,
-                closed: false
-            ))
-        elif parts[0] == "GRANT" and parts.len() >= 27:
-            grants.push(SchedulerGrantV1(
-                grant_id: parts[1],
-                daemon_generation: parts[2].to_int() ?? gen,
-                session_id: parts[3],
-                action_id: parts[4],
-                idempotency_key: parts[5],
-                action_class: parts[6],
-                parent_grant_id: parts[7],
-                scope_id: parts[8],
-                output_lock_key: parts[9],
-                history_key: parts[10],
-                cpu_slots: parts[11].to_int() ?? 0,
-                lending_parent_cpu: parts[12].to_int() ?? 0,
-                reserved_ram_kib: parts[13].to_int() ?? 0,
-                current_ram_kib: parts[14].to_int() ?? 0,
-                peak_ram_kib: parts[15].to_int() ?? 0,
-                link_slots: parts[16].to_int() ?? 0,
-                priority: parts[17].to_int() ?? 0,
-                replayable: parts[18] == "1",
-                is_heavy: parts[19] == "1",
-                is_unknown_heavy: parts[20] == "1",
-                expected_duration_ms: parts[21].to_int() ?? 0,
-                granted_at_ms: parts[22].to_int() ?? 0,
-                start_deadline_ms: parts[23].to_int() ?? 0,
-                started: parts[24] == "1",
-                cancelled: parts[25] == "1",
-                evict_requested: parts[26] == "1"
-            ))
-    (true, gen, next_seq, sessions, grants)
-
 fn _persist_journal_v1(state: LocalSchedulerDaemonStateV1) -> bool:
-    val payload = scheduler_journal_encode_sdn_v1(state.core)
-    file_atomic_write(local_scheduler_journal_path_v1(state.scheduler_dir), payload)
-
-fn _session_pid_for_v1(sessions: [SchedulerSessionV1], session_id: text) -> i64:
-    for s in sessions:
-        if s.session_id == session_id:
-            return s.client_pid
-    0
-
-# Reconcile prior-generation leases.sdn: retain grants whose client PID is alive,
-# reclaim orphaned dead-PID leases, and bump daemon_generation so stale receipts
-# cannot publish or release newer allocations.
-@allow(primitive_api) # reason: startup reconciliation returning (state, retained, reclaimed)
-pub fn scheduler_daemon_reconcile_journal_v1(scheduler_dir: text,
-        config: SchedulerConfigV1, domain_id: text,
-        check_pid_alive: bool = true) -> (LocalSchedulerStateV1, i64, i64):
-    val jpath = local_scheduler_journal_path_v1(scheduler_dir)
-    val raw = file_read_nullable(jpath) ?? ""
-    if raw == "":
-        return (local_scheduler_new_v1(config, 1, domain_id), 0, 0)
-    val parsed = scheduler_journal_decode_sdn_v1(raw)
-    if not parsed.0:
-        return (local_scheduler_new_v1(config, 1, domain_id), 0, 0)
-    val next_gen = parsed.1 + 1
-    var core = local_scheduler_new_v1(config, next_gen, domain_id)
-    core.next_grant_seq = if parsed.2 > 1: parsed.2 else: 1
-    var alive_sessions: [SchedulerSessionV1] = []
-    for s in parsed.3:
-        val alive = if not check_pid_alive or s.client_pid <= 0: true else: process_is_running(s.client_pid)
-        if alive:
-            alive_sessions.push(s)
-    var retained: i64 = 0
-    var reclaimed: i64 = 0
-    var kept_grants: [SchedulerGrantV1] = []
-    for g in parsed.4:
-        val pid = _session_pid_for_v1(parsed.3, g.session_id)
-        val alive = if not check_pid_alive or pid <= 0: true else: process_is_running(pid)
-        if alive:
-            var adopted = g
-            adopted.daemon_generation = next_gen
-            kept_grants.push(adopted)
-            retained = retained + 1
-        else:
-            reclaimed = reclaimed + 1
-    core.sessions = alive_sessions
-    core.active_grants = kept_grants
-    (core, retained, reclaimed)
+    scheduler_daemon_persist_journal_v1(state.scheduler_dir, state.core)
 
 @allow(primitive_api) # reason: daemon state constructor with live-probe flag and ms timestamp
 pub fn local_scheduler_daemon_state_new_v1(scheduler_dir: text,
@@ -270,6 +141,142 @@ fn _fill_diagnostics_fields_v1(resp: DaemonResponse, core: LocalSchedulerStateV1
     out.set_field("session_wait_summary", d.session_wait_summary)
     out
 
+fn _handle_register_session_v1(owner: LocalSchedulerDaemonStateV1, req: DaemonRequest,
+        resp0: DaemonResponse, now_ms: i64) -> DaemonOwnedResponseV1<LocalSchedulerDaemonStateV1>:
+    var state = owner
+    var resp = resp0
+    val sid = req.get_field("session_id")
+    if sid == "":
+        resp.status = 1
+        resp.set_field("ok", "false")
+        resp.set_field("error", "missing_session_id")
+        return DaemonOwnedResponseV1(owner: state, response: resp)
+    val sess = SchedulerSessionV1(
+        session_id: sid,
+        client_pid: req.get_field("client_pid").to_int() ?? 0,
+        worktree_root: req.get_field("worktree_root"),
+        output_root: req.get_field("output_root"),
+        producer_id: req.get_field("producer_id"),
+        weight_x100: req.get_field("weight_x100").to_int() ?? 100,
+        threads_cap: req.get_field("threads_cap").to_int() ?? 0,
+        registered_at_ms: now_ms,
+        closed: false
+    )
+    state.core = scheduler_register_session_v1(state.core, sess, now_ms)
+    val _ = _persist_journal_v1(state)
+    resp.set_field("ok", "true")
+    resp.set_field("session_id", sid)
+    resp.set_field("daemon_generation", "{state.core.daemon_generation}")
+    DaemonOwnedResponseV1(owner: state, response: resp)
+
+fn _handle_submit_action_v1(owner: LocalSchedulerDaemonStateV1, req: DaemonRequest,
+        resp0: DaemonResponse, now_ms: i64) -> DaemonOwnedResponseV1<LocalSchedulerDaemonStateV1>:
+    var state = _refresh_probe_if_due_v1(owner, now_ms, true)
+    var resp = resp0
+    val sid = req.get_field("session_id")
+    val aid = req.get_field("action_id")
+    if sid == "" or aid == "":
+        resp.status = 1
+        resp.set_field("ok", "false")
+        resp.set_field("error", "missing_session_or_action_id")
+        return DaemonOwnedResponseV1(owner: state, response: resp)
+    val act = SchedulerActionSpecV1(
+        action_id: aid,
+        session_id: sid,
+        idempotency_key: req.get_field("idempotency_key"),
+        action_class: req.get_field("action_class"),
+        min_cpu_slots: req.get_field("min_cpu_slots").to_int() ?? 1,
+        max_cpu_slots: req.get_field("max_cpu_slots").to_int() ?? 1,
+        est_ram_kib: req.get_field("est_ram_kib").to_int() ?? 0,
+        expected_duration_ms: req.get_field("expected_duration_ms").to_int() ?? 0,
+        has_duration_evidence: req.get_field("has_duration_evidence") == "true",
+        link_slots: req.get_field("link_slots").to_int() ?? 0,
+        priority: req.get_field("priority").to_int() ?? 0,
+        output_lock_key: req.get_field("output_lock_key"),
+        parent_grant_id: req.get_field("parent_grant_id"),
+        replayable: req.get_field("replayable") != "false",
+        has_estimate: req.get_field("has_estimate") == "true",
+        producer_id: req.get_field("producer_id"),
+        backend: req.get_field("backend"),
+        target: req.get_field("target"),
+        profile: req.get_field("profile"),
+        size_bucket: req.get_field("size_bucket"),
+        lower_memory_hint: req.get_field("lower_memory_hint"),
+        submitted_at_ms: now_ms
+    )
+    val sub = scheduler_submit_action_v1(state.core, act, now_ms)
+    state.core = sub.0
+    val dec = sub.1
+    if dec.outcome == ADMIT_GRANTED:
+        val _ = _persist_journal_v1(state)
+    resp.status = if dec.outcome == ADMIT_REJECTED: 1 else: 0
+    resp.set_field("ok", if dec.outcome == ADMIT_REJECTED: "false" else: "true")
+    resp.set_field("outcome", dec.outcome)
+    resp.set_field("grant_id", dec.grant_id)
+    resp.set_field("daemon_generation", "{dec.daemon_generation}")
+    resp.set_field("cpu_slots", "{dec.cpu_slots}")
+    resp.set_field("reserved_ram_kib", "{dec.reserved_ram_kib}")
+    resp.set_field("start_deadline_ms", "{dec.start_deadline_ms}")
+    resp.set_field("limiting_factor", dec.limiting_factor)
+    resp.set_field("reason", dec.reason)
+    resp.set_field("lower_memory_hint", dec.lower_memory_hint)
+    resp.set_field("pressure_state", state.core.pressure_state)
+    DaemonOwnedResponseV1(owner: state, response: resp)
+
+fn _handle_heartbeat_v1(owner: LocalSchedulerDaemonStateV1, req: DaemonRequest,
+        resp0: DaemonResponse, now_ms: i64) -> DaemonOwnedResponseV1<LocalSchedulerDaemonStateV1>:
+    var state = _refresh_probe_if_due_v1(owner, now_ms, false)
+    var resp = resp0
+    val gid = req.get_field("grant_id")
+    val cur_ram = req.get_field("current_ram_kib").to_int() ?? -1
+    val peak_ram = req.get_field("peak_ram_kib").to_int() ?? 0
+    val lend_cpu = req.get_field("lending_parent_cpu").to_int() ?? -1
+    val hb = scheduler_heartbeat_grant_v1(state.core, gid, cur_ram, peak_ram, lend_cpu, now_ms)
+    state.core = hb.0
+    resp.set_field("ok", if hb.1 == "unknown_grant": "false" else: "true")
+    resp.set_field("advice", hb.1)
+    resp.set_field("pressure_state", state.core.pressure_state)
+    DaemonOwnedResponseV1(owner: state, response: resp)
+
+fn _handle_complete_action_v1(owner: LocalSchedulerDaemonStateV1, req: DaemonRequest,
+        resp0: DaemonResponse, now_ms: i64) -> DaemonOwnedResponseV1<LocalSchedulerDaemonStateV1>:
+    var state = owner
+    var resp = resp0
+    val gen = req.get_field("daemon_generation").to_int() ?? 0
+    val gid = req.get_field("grant_id")
+    val exit_code = req.get_field("exit_code").to_int() ?? 0
+    val cause = req.get_field("termination_cause")
+    val peak = req.get_field("peak_ram_kib").to_int() ?? 0
+    val dur = req.get_field("duration_ms").to_int() ?? 0
+    val comp = scheduler_complete_grant_v1(state.core, gen, gid, exit_code, cause, peak, dur, now_ms)
+    state.core = comp.0
+    if comp.1:
+        val _ = _persist_journal_v1(state)
+    resp.status = if comp.1: 0 else: 1
+    resp.set_field("ok", if comp.1: "true" else: "false")
+    if not comp.1:
+        resp.set_field("error", "stale_generation_or_unknown_grant")
+    resp.set_field("pressure_state", state.core.pressure_state)
+    DaemonOwnedResponseV1(owner: state, response: resp)
+
+fn _handle_close_session_v1(owner: LocalSchedulerDaemonStateV1, req: DaemonRequest,
+        resp0: DaemonResponse) -> DaemonOwnedResponseV1<LocalSchedulerDaemonStateV1>:
+    var state = owner
+    var resp = resp0
+    val sid = req.get_field("session_id")
+    var kept_sessions: [SchedulerSessionV1] = []
+    for s in state.core.sessions:
+        if s.session_id == sid:
+            var cs = s
+            cs.closed = true
+            kept_sessions.push(cs)
+        else:
+            kept_sessions.push(s)
+    state.core.sessions = kept_sessions
+    val _ = _persist_journal_v1(state)
+    resp.set_field("ok", "true")
+    DaemonOwnedResponseV1(owner: state, response: resp)
+
 # Single-threaded owned request handler: atomically updates active/pending
 # reservations in the same turn that produces a grant.
 pub fn local_scheduler_handle_request_v1(owner: LocalSchedulerDaemonStateV1,
@@ -286,7 +293,6 @@ pub fn local_scheduler_handle_request_v1(owner: LocalSchedulerDaemonStateV1,
         resp.set_field("ok", "true")
         resp.set_field("status", "stopping")
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_PING:
         val client_ver = req.get_field("protocol_version")
         if client_ver != "" and client_ver != SCHED_PROTOCOL_VERSION_V1:
@@ -299,135 +305,29 @@ pub fn local_scheduler_handle_request_v1(owner: LocalSchedulerDaemonStateV1,
         resp.set_field("domain_id", state.core.domain_id)
         resp.set_field("pressure_state", state.core.pressure_state)
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_REGISTER_SESSION:
-        val sid = req.get_field("session_id")
-        if sid == "":
-            resp.status = 1
-            resp.set_field("ok", "false")
-            resp.set_field("error", "missing_session_id")
-            return DaemonOwnedResponseV1(owner: state, response: resp)
-        val sess = SchedulerSessionV1(
-            session_id: sid,
-            client_pid: req.get_field("client_pid").to_int() ?? 0,
-            worktree_root: req.get_field("worktree_root"),
-            output_root: req.get_field("output_root"),
-            producer_id: req.get_field("producer_id"),
-            weight_x100: req.get_field("weight_x100").to_int() ?? 100,
-            threads_cap: req.get_field("threads_cap").to_int() ?? 0,
-            registered_at_ms: now_ms,
-            closed: false
-        )
-        state.core = scheduler_register_session_v1(state.core, sess, now_ms)
-        val _ = _persist_journal_v1(state)
-        resp.set_field("ok", "true")
-        resp.set_field("session_id", sid)
-        resp.set_field("daemon_generation", "{state.core.daemon_generation}")
-        return DaemonOwnedResponseV1(owner: state, response: resp)
-
+        return _handle_register_session_v1(state, req, resp, now_ms)
     if req.kind == SCHED_REQ_SUBMIT_ACTION:
-        state = _refresh_probe_if_due_v1(state, now_ms, true)
-        val sid = req.get_field("session_id")
-        val aid = req.get_field("action_id")
-        if sid == "" or aid == "":
-            resp.status = 1
-            resp.set_field("ok", "false")
-            resp.set_field("error", "missing_session_or_action_id")
-            return DaemonOwnedResponseV1(owner: state, response: resp)
-        val act = SchedulerActionSpecV1(
-            action_id: aid,
-            session_id: sid,
-            idempotency_key: req.get_field("idempotency_key"),
-            action_class: req.get_field("action_class"),
-            min_cpu_slots: req.get_field("min_cpu_slots").to_int() ?? 1,
-            max_cpu_slots: req.get_field("max_cpu_slots").to_int() ?? 1,
-            est_ram_kib: req.get_field("est_ram_kib").to_int() ?? 0,
-            expected_duration_ms: req.get_field("expected_duration_ms").to_int() ?? 0,
-            has_duration_evidence: req.get_field("has_duration_evidence") == "true",
-            link_slots: req.get_field("link_slots").to_int() ?? 0,
-            priority: req.get_field("priority").to_int() ?? 0,
-            output_lock_key: req.get_field("output_lock_key"),
-            parent_grant_id: req.get_field("parent_grant_id"),
-            replayable: req.get_field("replayable") != "false",
-            has_estimate: req.get_field("has_estimate") == "true",
-            producer_id: req.get_field("producer_id"),
-            backend: req.get_field("backend"),
-            target: req.get_field("target"),
-            profile: req.get_field("profile"),
-            size_bucket: req.get_field("size_bucket"),
-            lower_memory_hint: req.get_field("lower_memory_hint"),
-            submitted_at_ms: now_ms
-        )
-        val sub = scheduler_submit_action_v1(state.core, act, now_ms)
-        state.core = sub.0
-        val dec = sub.1
-        if dec.outcome == ADMIT_GRANTED:
-            val _ = _persist_journal_v1(state)
-        resp.status = if dec.outcome == ADMIT_REJECTED: 1 else: 0
-        resp.set_field("ok", if dec.outcome == ADMIT_REJECTED: "false" else: "true")
-        resp.set_field("outcome", dec.outcome)
-        resp.set_field("grant_id", dec.grant_id)
-        resp.set_field("daemon_generation", "{dec.daemon_generation}")
-        resp.set_field("cpu_slots", "{dec.cpu_slots}")
-        resp.set_field("reserved_ram_kib", "{dec.reserved_ram_kib}")
-        resp.set_field("start_deadline_ms", "{dec.start_deadline_ms}")
-        resp.set_field("limiting_factor", dec.limiting_factor)
-        resp.set_field("reason", dec.reason)
-        resp.set_field("lower_memory_hint", dec.lower_memory_hint)
-        resp.set_field("pressure_state", state.core.pressure_state)
-        return DaemonOwnedResponseV1(owner: state, response: resp)
-
+        return _handle_submit_action_v1(state, req, resp, now_ms)
     if req.kind == SCHED_REQ_ACK_LAUNCH:
-        val gid = req.get_field("grant_id")
-        val scope = req.get_field("scope_id")
-        val ack = scheduler_ack_launch_v1(state.core, gid, scope, now_ms)
+        val ack = scheduler_ack_launch_v1(state.core, req.get_field("grant_id"), req.get_field("scope_id"), now_ms)
         state.core = ack.0
         if ack.1:
             val _ = _persist_journal_v1(state)
         resp.status = if ack.1: 0 else: 1
         resp.set_field("ok", if ack.1: "true" else: "false")
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_HEARTBEAT:
-        state = _refresh_probe_if_due_v1(state, now_ms, false)
-        val gid = req.get_field("grant_id")
-        val cur_ram = req.get_field("current_ram_kib").to_int() ?? -1
-        val peak_ram = req.get_field("peak_ram_kib").to_int() ?? 0
-        val lend_cpu = req.get_field("lending_parent_cpu").to_int() ?? -1
-        val hb = scheduler_heartbeat_grant_v1(state.core, gid, cur_ram, peak_ram, lend_cpu, now_ms)
-        state.core = hb.0
-        resp.set_field("ok", if hb.1 == "unknown_grant": "false" else: "true")
-        resp.set_field("advice", hb.1)
-        resp.set_field("pressure_state", state.core.pressure_state)
-        return DaemonOwnedResponseV1(owner: state, response: resp)
-
+        return _handle_heartbeat_v1(state, req, resp, now_ms)
     if req.kind == SCHED_REQ_COMPLETE_ACTION:
-        val gen = req.get_field("daemon_generation").to_int() ?? 0
-        val gid = req.get_field("grant_id")
-        val exit_code = req.get_field("exit_code").to_int() ?? 0
-        val cause = req.get_field("termination_cause")
-        val peak = req.get_field("peak_ram_kib").to_int() ?? 0
-        val dur = req.get_field("duration_ms").to_int() ?? 0
-        val comp = scheduler_complete_grant_v1(state.core, gen, gid, exit_code, cause, peak, dur, now_ms)
-        state.core = comp.0
-        if comp.1:
-            val _ = _persist_journal_v1(state)
-        resp.status = if comp.1: 0 else: 1
-        resp.set_field("ok", if comp.1: "true" else: "false")
-        if not comp.1:
-            resp.set_field("error", "stale_generation_or_unknown_grant")
-        resp.set_field("pressure_state", state.core.pressure_state)
-        return DaemonOwnedResponseV1(owner: state, response: resp)
-
+        return _handle_complete_action_v1(state, req, resp, now_ms)
     if req.kind == SCHED_REQ_CANCEL_SESSION:
-        val sid = req.get_field("session_id")
-        val canc = scheduler_cancel_session_v1(state.core, sid, now_ms)
+        val canc = scheduler_cancel_session_v1(state.core, req.get_field("session_id"), now_ms)
         state.core = canc.0
         val _ = _persist_journal_v1(state)
         resp.set_field("ok", "true")
         resp.set_field("cancelled_count", "{canc.1}")
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_QUERY_STATUS:
         state = _refresh_probe_if_due_v1(state, now_ms, true)
         resp = _fill_diagnostics_fields_v1(resp, state.core, now_ms)
@@ -435,7 +335,6 @@ pub fn local_scheduler_handle_request_v1(owner: LocalSchedulerDaemonStateV1,
         resp.set_field("reclaimed_on_boot", "{state.reclaimed_on_boot}")
         resp.set_field("retained_on_boot", "{state.retained_on_boot}")
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_EXPIRE_OR_RECONCILE:
         val exp = scheduler_expire_unstarted_v1(state.core, now_ms)
         state.core = exp.0
@@ -444,21 +343,8 @@ pub fn local_scheduler_handle_request_v1(owner: LocalSchedulerDaemonStateV1,
         resp.set_field("ok", "true")
         resp.set_field("expired_count", "{exp.1}")
         return DaemonOwnedResponseV1(owner: state, response: resp)
-
     if req.kind == SCHED_REQ_CLOSE_SESSION:
-        val sid = req.get_field("session_id")
-        var kept_sessions: [SchedulerSessionV1] = []
-        for s in state.core.sessions:
-            if s.session_id == sid:
-                var cs = s
-                cs.closed = true
-                kept_sessions.push(cs)
-            else:
-                kept_sessions.push(s)
-        state.core.sessions = kept_sessions
-        val _ = _persist_journal_v1(state)
-        resp.set_field("ok", "true")
-        return DaemonOwnedResponseV1(owner: state, response: resp)
+        return _handle_close_session_v1(state, req, resp)
 
     resp.status = 1
     resp.set_field("ok", "false")
