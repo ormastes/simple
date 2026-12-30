@@ -72,6 +72,9 @@ pub fn scheduler_standalone_max_ram_kib_v1(config: SchedulerConfigV1,
     if managed_cap > 0:
         if best < 0 or managed_cap < best:
             best = managed_cap
+    if cap.commit_limit_kib > 0:
+        if best < 0 or cap.commit_limit_kib < best:
+            best = cap.commit_limit_kib
     best
 
 @allow(primitive_api) # reason: pure learned RAM/duration estimate lookup with forced-stop floor
@@ -168,7 +171,7 @@ pub fn scheduler_eval_pressure_state_v1(config: SchedulerConfigV1,
         recovery_heavy_starts: i64, standalone_kib: i64,
         residual_kib: i64, psi_some_x100: i64, psi_full_x100: i64,
         high_delta: i64, hard_event: bool, ext_cpu_high: bool,
-        has_active: bool, now_ms: i64) -> (text, text, i64, i64):
+        has_active: bool, now_ms: i64, os_pressure_level: i64 = 0) -> (text, text, i64, i64):
     val free_pct = if standalone_kib > 0 and residual_kib >= 0: (residual_kib * 100) / standalone_kib elif standalone_kib > 0: 0 else: 100
     val psi_constrained = psi_some_x100 >= 0 and psi_some_x100 >= config.psi_some_constrained_x100
     val psi_drain = psi_full_x100 >= 0 and psi_full_x100 >= config.psi_full_drain_x100
@@ -176,20 +179,26 @@ pub fn scheduler_eval_pressure_state_v1(config: SchedulerConfigV1,
         (psi_full_x100 < 0 or psi_full_x100 < config.psi_full_drain_x100 / 2)
     val emerg_floor_hit = residual_kib >= 0 and (free_pct <= config.emergency_free_pct or residual_kib <= 262144)
 
+    if os_pressure_level >= 2 and has_active and (emerg_floor_hit or prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY):
+        return (PRESSURE_EMERGENCY, "os_pressure_critical_emergency", -1, 0)
     if (hard_event or emerg_floor_hit) and has_active and (prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY or hard_event):
         val r = if hard_event: "cgroup_hard_event" else: "emergency_free_margin"
         return (PRESSURE_EMERGENCY, r, -1, 0)
+    if os_pressure_level >= 2:
+        return (PRESSURE_DRAIN, "os_pressure_critical", -1, 0)
     if free_pct < config.drain_free_pct or psi_drain or high_delta >= 2:
         val r = if psi_drain: "psi_full_stall" elif high_delta >= 2: "repeated_cgroup_high" else: "critical_free_margin"
         return (PRESSURE_DRAIN, r, -1, 0)
+    if os_pressure_level == 1:
+        return (PRESSURE_CONSTRAINED, "os_pressure_warning", -1, 0)
     if free_pct < config.constrained_free_pct or psi_constrained or high_delta > 0 or ext_cpu_high:
         val r = if psi_constrained: "psi_some_pressure" elif high_delta > 0: "cgroup_high_event" elif ext_cpu_high: "external_cpu_contention" else: "low_free_margin"
         return (PRESSURE_CONSTRAINED, r, -1, 0)
     if prev_state == PRESSURE_CONSTRAINED or prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY:
-        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event:
+        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event and os_pressure_level == 0:
             return (PRESSURE_RECOVERY, "headroom_cleared_entering_recovery", now_ms, 1)
     elif prev_state == PRESSURE_RECOVERY:
-        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event:
+        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event and os_pressure_level == 0:
             if recovery_since_ms >= 0 and now_ms - recovery_since_ms >= config.recovery_stable_ms:
                 return (PRESSURE_NORMAL, "stable_recovery_complete", -1, 0)
             return (PRESSURE_RECOVERY, "recovery_window_holding", recovery_since_ms, 1)

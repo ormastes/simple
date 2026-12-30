@@ -16,14 +16,32 @@ Check daemon status, effective capacities, pressure state, and wait reasons:
 buildrunner scheduler-status --dir ~/.cache/simple/local_scheduler
 ```
 
-Run a BuildRunner manifest using the shared local scheduler (opt-in):
+Run a BuildRunner manifest using the shared local scheduler:
 
 ```sh
 buildrunner run --manifest build.sdn --state .build/state \
   --local-scheduler-dir ~/.cache/simple/local_scheduler
 ```
 
-Setting `SIMPLE_LOCAL_SCHEDULER_DIR` also enables scheduler coordination for `buildrunner run`. When neither the flag nor the environment variable is set, `buildrunner run` uses its existing direct local dispatch with zero IPC overhead.
+On qualified Linux hosts (`cgroup` or `systemd-scope` enforcement with readable `MemTotal`/`MemAvailable`), `buildrunner run` automatically attaches to the default per-user scheduler directory (`$XDG_RUNTIME_DIR/simple/local_scheduler`, `$XDG_CACHE_HOME/simple/local_scheduler`, or `~/.cache/simple/local_scheduler`) if a live daemon is already running and reachable within 400 ms. If no daemon is running or registration fails in default mode, it falls back cleanly to standalone dispatch.
+
+Explicit `--local-scheduler-dir` or `SIMPLE_LOCAL_SCHEDULER_DIR` stays **strict (fail-closed)**: if the daemon is unreachable or refuses registration, `buildrunner run` cancels active work and exits `2`. Opt out completely with:
+
+```sh
+buildrunner run --manifest build.sdn --state .build/state --no-local-scheduler
+# or:
+SIMPLE_LOCAL_SCHEDULER=0 buildrunner run --manifest build.sdn --state .build/state
+```
+
+Read-only commands (`verify`, `verify-settled`, `check`, `scheduler-status`) never auto-start or contact the daemon.
+
+## Cross-Platform Provider Semantics
+
+| Platform | Telemetry | Enforcement | Default-On Qualification |
+| --- | --- | --- | --- |
+| **Linux** | `MemAvailable`, ancestor cgroup v2 `memory.max - memory.current`, `memory.events`, PSI (`/proc/pressure/memory` when present) | `cgroup` or `systemd-scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | **Qualified** (`qualified_linux_cgroup`) when memory telemetry is readable |
+| **Windows** | WMI (`*MemorySize` KiB) and `MEMORYSTATUSEX` (`ull*` bytes -> KiB) with distinct physical (`ram_host`) and commit (`ram_commit`) limits | `job-object` (or `none` in interpreter) | Pending Windows host run (`unqualified_windows_pending_host_qual`) |
+| **macOS** | `vm_stat` (page size from header, `free + inactive + speculative`) and `kern.memorystatus_vm_pressure_level` (`1`/`2`/`4`) | `macos-advisory` (explicitly reports weaker non-hard containment) | Opt-in only (`unqualified_macos_advisory`) |
 
 ## Early-Bootstrap Coarse Grants (P1 / P2)
 
