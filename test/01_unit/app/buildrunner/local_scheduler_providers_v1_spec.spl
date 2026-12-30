@@ -1,0 +1,191 @@
+use std.spec.{describe, it, expect, step}
+use app.buildrunner.local_scheduler_types_v1.{
+    ACTION_CLASS_CODEGEN,
+    PRESSURE_NORMAL, PRESSURE_CONSTRAINED, PRESSURE_DRAIN,
+    PRESSURE_RECOVERY,
+    ADMIT_GRANTED, ADMIT_QUEUED,
+    SchedulerCapacitySnapshotV1, SchedulerActionSpecV1, SchedulerSessionV1,
+    scheduler_config_default_v1
+}
+use app.buildrunner.local_scheduler_core_v1.{
+    local_scheduler_new_v1, scheduler_register_session_v1,
+    scheduler_update_capacity_v1, scheduler_submit_action_v1,
+    scheduler_residual_ram_kib_v1
+}
+use app.buildrunner.local_scheduler_pressure_v1.{
+    scheduler_standalone_max_ram_kib_v1
+}
+use app.buildrunner.local_scheduler_probe_v1.{
+    scheduler_parse_windows_memory_status_v1,
+    scheduler_probe_windows_snapshot_v1,
+    scheduler_parse_darwin_vm_stat_v1,
+    scheduler_parse_darwin_pressure_level_v1,
+    scheduler_probe_darwin_snapshot_v1,
+    scheduler_provider_qualified_default_v1
+}
+use app.buildrunner.local_scheduler_client_v1.{
+    local_scheduler_resolve_effective_dir_v1
+}
+
+val GIB: i64 = 1048576
+
+fn _make_sess(sid: text) -> SchedulerSessionV1:
+    SchedulerSessionV1(
+        session_id: sid, client_pid: 200,
+        worktree_root: "/wt/" + sid, output_root: "/out/" + sid,
+        producer_id: "stage2", weight_x100: 100,
+        threads_cap: 0, registered_at_ms: 1000, closed: false
+    )
+
+fn _make_action(sid: text, aid: text, est_ram_kib: i64, now_ms: i64) -> SchedulerActionSpecV1:
+    SchedulerActionSpecV1(
+        action_id: aid, session_id: sid, idempotency_key: sid + ":" + aid,
+        action_class: ACTION_CLASS_CODEGEN, min_cpu_slots: 1, max_cpu_slots: 2,
+        est_ram_kib: est_ram_kib, expected_duration_ms: 1000,
+        has_duration_evidence: true, link_slots: 0,
+        priority: 1, output_lock_key: "",
+        parent_grant_id: "", replayable: true, has_estimate: true,
+        producer_id: "p2", backend: "llvm", target: "test",
+        profile: "rel", size_bucket: "m",
+        lower_memory_hint: "use --jobs=1", submitted_at_ms: now_ms
+    )
+
+describe "Cross-platform scheduler providers and default qualification":
+    it "parses Windows WMI and MEMORYSTATUSEX telemetry and enforces distinct commit limits":
+        step("WMI KiB keys and MEMORYSTATUSEX byte keys parse accurately")
+        val wmi = "TotalVisibleMemorySize=67108864\nFreePhysicalMemory=33554432\nTotalVirtualMemorySize=16777216\nFreeVirtualMemory=2097152\n"
+        val p1 = scheduler_parse_windows_memory_status_v1(wmi)
+        expect(p1.0).to_equal(67108864)
+        expect(p1.1).to_equal(33554432)
+        expect(p1.2).to_equal(16777216)
+        expect(p1.3).to_equal(2097152)
+
+        val ms = "ullTotalPhys: 68719476736\nullAvailPhys: 34359738368\nullTotalPageFile: 8589934592\nullAvailPageFile: 1073741824\n"
+        val p2 = scheduler_parse_windows_memory_status_v1(ms)
+        expect(p2.0).to_equal(64 * GIB)
+        expect(p2.1).to_equal(32 * GIB)
+        expect(p2.2).to_equal(8 * GIB)
+        expect(p2.3).to_equal(1 * GIB)
+
+        step("Commit headroom blocks admission when physical RAM is ample")
+        val cfg = scheduler_config_default_v1()
+        val wmi_norm = "TotalVisibleMemorySize=67108864\nFreePhysicalMemory=33554432\nTotalVirtualMemorySize=16777216\nFreeVirtualMemory=6291456\n"
+        val cap = scheduler_probe_windows_snapshot_v1(8, wmi_norm, "job-object", 0, 0, 0, 1000)
+        expect(cap.enforcement_kind).to_equal("job-object")
+        expect(cap.commit_limit_kib).to_equal(16 * GIB)
+        expect(cap.commit_available_kib).to_equal(6 * GIB)
+        expect(scheduler_standalone_max_ram_kib_v1(cfg, cap)).to_equal(16 * GIB)
+
+        var st = local_scheduler_new_v1(cfg, 1, cap.domain_id)
+        st = scheduler_update_capacity_v1(st, cap, 1000).0
+        st = scheduler_register_session_v1(st, _make_sess("win-a"), 1000)
+        val res = scheduler_residual_ram_kib_v1(st, 1000)
+        expect(res.0).to_equal(6 * GIB)
+        expect(res.1).to_equal("ram_commit")
+
+        val r = scheduler_submit_action_v1(st, _make_action("win-a", "a1", 8 * GIB, 1000), 1000)
+        expect(r.1.outcome).to_equal(ADMIT_QUEUED)
+        expect(r.1.limiting_factor).to_equal("ram_commit")
+
+        step("Tight commit headroom (12.5%) also triggers pressure_constrained")
+        val cap_low = scheduler_probe_windows_snapshot_v1(8, wmi, "job-object", 0, 0, 0, 1500)
+        val st_low = scheduler_update_capacity_v1(st, cap_low, 1500).0
+        val r_low = scheduler_submit_action_v1(st_low, _make_action("win-a", "a2", 4 * GIB, 1500), 1500)
+        expect(r_low.1.outcome).to_equal(ADMIT_QUEUED)
+        expect(r_low.1.limiting_factor).to_equal("pressure_constrained")
+
+    it "parses macOS vm_stat (16 KiB and 4 KiB pages) and drives advisory pressure hysteresis":
+        val vs16 = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                65536.\nPages inactive:                            32768.\nPages speculative:                         32768.\n"
+        val r16 = scheduler_parse_darwin_vm_stat_v1(vs16)
+        expect(r16.0).to_equal(16384)
+        expect(r16.1).to_equal(2 * GIB)
+
+        val vs4 = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 262144.\nPages inactive: 0.\nPages speculative: 0.\n"
+        val r4 = scheduler_parse_darwin_vm_stat_v1(vs4)
+        expect(r4.0).to_equal(4096)
+        expect(r4.1).to_equal(1 * GIB)
+
+        expect(scheduler_parse_darwin_pressure_level_v1("1")).to_equal(0)
+        expect(scheduler_parse_darwin_pressure_level_v1("2")).to_equal(1)
+        expect(scheduler_parse_darwin_pressure_level_v1("4")).to_equal(2)
+        expect(scheduler_parse_darwin_pressure_level_v1("kern.memorystatus_vm_pressure_level: 4")).to_equal(2)
+
+        step("Normal -> Constrained (warn) -> Drain (critical) -> Recovery -> Normal")
+        val cfg = scheduler_config_default_v1()
+        val cap_n = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "1", 0, 0, 0, 1000)
+        expect(cap_n.enforcement_kind).to_equal("macos-advisory")
+        var st = local_scheduler_new_v1(cfg, 1, cap_n.domain_id)
+        var tr = scheduler_update_capacity_v1(st, cap_n, 1000)
+        st = tr.0
+        expect(st.pressure_state).to_equal(PRESSURE_NORMAL)
+
+        val cap_w = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "2", 0, 0, 0, 1500)
+        tr = scheduler_update_capacity_v1(st, cap_w, 1500)
+        st = tr.0
+        expect(st.pressure_state).to_equal(PRESSURE_CONSTRAINED)
+        expect(tr.1.reason).to_equal("os_pressure_warning")
+
+        val cap_c = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "4", 0, 0, 0, 2000)
+        tr = scheduler_update_capacity_v1(st, cap_c, 2000)
+        st = tr.0
+        expect(st.pressure_state).to_equal(PRESSURE_DRAIN)
+        expect(tr.1.reason).to_equal("os_pressure_critical")
+
+        val cap_r1 = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "1", 0, 0, 0, 3000)
+        tr = scheduler_update_capacity_v1(st, cap_r1, 3000)
+        st = tr.0
+        expect(st.pressure_state).to_equal(PRESSURE_RECOVERY)
+
+        val cap_r2 = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "1", 0, 0, 0, 5500)
+        tr = scheduler_update_capacity_v1(st, cap_r2, 5500)
+        st = tr.0
+        expect(st.pressure_state).to_equal(PRESSURE_NORMAL)
+
+    it "gates default-on qualification strictly to readable Linux cgroup/systemd-scope providers":
+        val linux_cg = SchedulerCapacitySnapshotV1(
+            cpus: 8, cpu_quota_milli: -1, idle_cpu_milli: 8000,
+            external_cpu_contention_milli: 0, mem_total_kib: 16 * GIB,
+            mem_available_kib: 12 * GIB, host_reserve_kib: 2 * GIB,
+            cgroup_readable: true, cgroup_max_kib: 16 * GIB, cgroup_headroom_kib: 12 * GIB,
+            cgroup_high_events: 0, cgroup_max_events: 0, cgroup_oom_events: 0, cgroup_oom_kill_events: 0,
+            managed_mem_limit_kib: 0, managed_mem_current_kib: 0,
+            psi_some_avg10_x100: -1, psi_full_avg10_x100: -1, external_peer_reserved_kib: 0,
+            domain_id: "u|cg|v2", enforcement_kind: "cgroup", sampled_at_ms: 1000
+        )
+        expect(scheduler_provider_qualified_default_v1(linux_cg).0).to_equal(true)
+        expect(scheduler_provider_qualified_default_v1(linux_cg).1).to_equal("qualified_linux_cgroup")
+
+        val blind_cg = SchedulerCapacitySnapshotV1(
+            cpus: 8, cpu_quota_milli: -1, idle_cpu_milli: 8000,
+            external_cpu_contention_milli: 0, mem_total_kib: 0,
+            mem_available_kib: -1, host_reserve_kib: 0,
+            cgroup_readable: false, cgroup_max_kib: -1, cgroup_headroom_kib: -1,
+            cgroup_high_events: 0, cgroup_max_events: 0, cgroup_oom_events: 0, cgroup_oom_kill_events: 0,
+            managed_mem_limit_kib: 0, managed_mem_current_kib: 0,
+            psi_some_avg10_x100: -1, psi_full_avg10_x100: -1, external_peer_reserved_kib: 0,
+            domain_id: "u|cg|v2", enforcement_kind: "systemd-scope", sampled_at_ms: 1000
+        )
+        expect(scheduler_provider_qualified_default_v1(blind_cg).0).to_equal(false)
+        expect(scheduler_provider_qualified_default_v1(blind_cg).1).to_equal("unqualified_blind_memory_probe")
+
+        val win_cap = scheduler_probe_windows_snapshot_v1(8, "TotalVisibleMemorySize=67108864\nFreePhysicalMemory=33554432\n", "job-object", 0, 0, 0, 1000)
+        expect(scheduler_provider_qualified_default_v1(win_cap).0).to_equal(false)
+        expect(scheduler_provider_qualified_default_v1(win_cap).1).to_equal("unqualified_windows_pending_host_qual")
+
+        val mac_cap = scheduler_probe_darwin_snapshot_v1(8, 32 * GIB, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 6291456.\n", "1", 0, 0, 0, 1000)
+        expect(scheduler_provider_qualified_default_v1(mac_cap).0).to_equal(false)
+        expect(scheduler_provider_qualified_default_v1(mac_cap).1).to_equal("unqualified_macos_advisory")
+
+    it "resolves opt-out, explicit strict mode, and offline-safe default attach":
+        val disabled = local_scheduler_resolve_effective_dir_v1("/tmp/custom", true)
+        expect(disabled.0).to_equal("")
+        expect(disabled.1).to_equal(false)
+        expect(disabled.2).to_equal("disabled")
+
+        val explicit = local_scheduler_resolve_effective_dir_v1("/tmp/custom-sched", false)
+        expect(explicit.0).to_equal("/tmp/custom-sched")
+        expect(explicit.1).to_equal(true)
+        expect(explicit.2).to_equal("explicit_flag")
+
+        val auto_res = local_scheduler_resolve_effective_dir_v1("", false)
+        expect(auto_res.1).to_equal(false)

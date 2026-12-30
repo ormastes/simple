@@ -52,7 +52,7 @@ use app.buildrunner.local_scheduler_client_v1.{
     local_scheduler_client_register_v1, local_scheduler_client_submit_v1,
     local_scheduler_client_ack_launch_v1, local_scheduler_client_complete_v1,
     local_scheduler_client_cancel_session_v1, local_scheduler_client_close_session_v1,
-    local_scheduler_cli_dispatch_v1
+    local_scheduler_cli_dispatch_v1, local_scheduler_resolve_effective_dir_v1
 }
 use app.buildrunner.unit_offload_cas_v1.{unit_offload_dispatch_cli_v1}
 use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
@@ -548,7 +548,9 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         print "builder: retained failure authority invalid; cleanup={cleaned}"
         return 2
     var idle_rounds: i64 = 0
-    val sched_dir = if config.local_scheduler_dir != "": config.local_scheduler_dir else: (env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? "").trim()
+    val sched_res = local_scheduler_resolve_effective_dir_v1(config.local_scheduler_dir, config.no_local_scheduler)
+    var sched_dir = sched_res.0
+    val sched_strict = sched_res.1
     val sched_session_id = if sched_dir != "": "br-{getpid()}-{manifest_digest}" else: ""
     var sched_grants: Dict<text, (i64, text)> = {}
     if sched_dir != "":
@@ -565,9 +567,12 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         )
         val reg_resp = local_scheduler_client_register_v1(sched_dir, reg_sess, 5000)
         if reg_resp.request_id == "" or reg_resp.status != 0:
-            val cleaned = builder_cli_cancel_v1(active)
-            print "builder: local scheduler unreachable or refused session in {sched_dir}; cleanup={cleaned}"
-            return 2
+            if sched_strict:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: local scheduler unreachable or refused session in {sched_dir}; cleanup={cleaned}"
+                return 2
+            print "builder: local scheduler unavailable ({sched_res.2}); falling back to standalone mode"
+            sched_dir = ""
     var exit_wait = child_exit_wait_new(64)
     for attempt in active: exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
     while not build_runner_done(state):

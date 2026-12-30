@@ -35,7 +35,6 @@ use compiler.mir._MirLowering.module_lowering.{mir_lower_env_get}
 use compiler.mir.array_move.mir_array_move.{am_call_name_intercepted}
 use compiler.mir.array_move.mir_m6_ownership_v1.{m6_fn_is_pointer_identity_helper_v1}
 use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
-use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
@@ -1498,7 +1497,7 @@ fn rsf_has_body_hazard_v1(body: HirBlock) -> bool:
                     case _: ()
             case _: ()
         for child in hir_children_of(node):
-            work = work.push(child)
+            work.push(child)
     false
 
 fn rsf_has_error_recovery_v1(body: HirBlock) -> bool:
@@ -1516,7 +1515,7 @@ fn rsf_has_error_recovery_v1(body: HirBlock) -> bool:
                     case _: ()
             case _: ()
         for child in hir_children_of(node):
-            work = work.push(child)
+            work.push(child)
     false
 
 fn rsf_body_has_lambda_v1(body: HirBlock) -> bool:
@@ -1534,7 +1533,7 @@ fn rsf_body_has_lambda_v1(body: HirBlock) -> bool:
                     case _: ()
             case _: ()
         for child in hir_children_of(node):
-            work = work.push(child)
+            work.push(child)
     false
 
 fn rsf_collect_expr_leaves_v1(expr: HirExpr, leaves: [HirExpr]) -> [HirExpr]?:
@@ -1786,7 +1785,7 @@ fn rsf_name_eligible_v1(name: text) -> bool:
         return false
     if am_call_name_intercepted(name):
         return false
-    if name.starts_with("rt_") or name.starts_with("__") or is_gpu_intrinsic(name):
+    if name.starts_with("rt_") or name.starts_with("__") or name.starts_with("gpu_"):
         return false
     true
 
@@ -1836,9 +1835,11 @@ impl MirLowering:
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
-        val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_error_recovery_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        val bflags = self.rsf_ensure_body_flags_v1(fn_)
+        val fn_no_ts = (bflags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0
+        val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and (bflags & RSF_BODY_FLAG_ERROR) == 0 and fn_no_ts
         val rc3_temp_ok = self.literal_struct_releases and fn_temp_ok and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
-        self.arg_temp_enabled = self.free_returned_structs and ((self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)) or (rc3_temp_ok and self.literal_lend_params.len() > 0))
+        self.arg_temp_enabled = self.free_returned_structs and ((self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and fn_no_ts) or (rc3_temp_ok and self.literal_lend_params.len() > 0))
         self.reset_object_release_function_state_v1(fn_)
         self.lit_arg_temp_enabled = self.free_returned_structs and rc3_temp_ok and self.literal_lend_params.len() > 0
         val scan_tuples = self.free_returned_structs and self.fresh_scalar_tuple_returns.len() > 0

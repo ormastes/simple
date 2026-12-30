@@ -9,8 +9,10 @@ for its MIR maintainers. Partial S7-I07-AC05 evidence.
 ## Operator workflow
 Run: bin/simple test test/01_unit/compiler/mir_opt/collection_ordered_literal_membership_spec.spl
 ## Compatibility and limitations
-Array literals only (`[..].contains(k)`); map literals keep the 8-key linear
-limit. The MIR interpreter models runtime membership for integer keys only
+Covers integer array literals (`[..].contains(k)`) and verifies map literals
+above the 8-key linear limit also select the ordered lowering (full map
+differential suite: collection_ordered_map_literal_membership_spec.spl). The
+MIR interpreter models runtime membership for integer keys only
 (`integer_collection_model`). No native backend is exercised.
 ## Verification guidance and troubleshooting
 A result "1/0" is membership 1 with no runtime membership call; "1/1" asked
@@ -49,7 +51,7 @@ fn lower(source: text, budget: text, level: text) -> Lowered:
 # Returns "<result>/<runtime membership calls>", or the interpreter error.
 fn execute(lowered: Lowered, name: text) -> text:
     for function in lowered.module.functions.values():
-        if function.name == name:
+        if function.name == name or function.name.ends_with("." + name):
             var interpreter = MirInterpreter.create()
             interpreter.integer_collection_model = true
             val outcome = interpreter.execute_function(function)
@@ -149,9 +151,10 @@ describe "ordered literal array membership above the linear limit":
         expect(occurrences(below.receipts, "typed_mir=consumed")).to_equal(0)
         expect(execute(below, "p0")).to_equal("1/1")
 
-    it "keeps map literals above the linear limit on the original lookup":
+    it "lowers map literals above the linear limit to the ordered binary search":
         val source = "fn m() -> i64:\n    val k: i64 = 9\n    if {{1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}}.contains_key(k):\n        return 1\n    0\n"
         val map = lower(source, "8192", "O2")
-        expect(map.receipts).to_contain("key_contract=refused:literal-exceeds-8-keys")
-        expect(occurrences(map.receipts, "typed_mir=consumed")).to_equal(0)
-        expect(execute(map, "m")).to_equal("1/1")
+        expect(map.receipts).to_contain("selected=ordered")
+        expect(map.receipts).to_contain("typed_mir=consumed")
+        expect(map.receipts).to_contain("lowering=sorted-binary-search")
+        expect(execute(map, "m")).to_equal("1/0")
