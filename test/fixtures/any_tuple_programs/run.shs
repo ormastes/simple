@@ -1,0 +1,80 @@
+#!/bin/sh
+# Builds the programs of this folder natively with one compiler, runs them and counts the right checks.
+#
+#   sh run.shs <simple binary> [program...]      e.g.  sh run.shs bin/simple dict matrix/cells_001_045
+#
+# Every check prints "<what> want <right> got <value>"; the first lines of a program say how many there are.
+# The matrix puts tuples into an `any` in 448 ways. The comment above each cell says what rc.87 and rc.90
+# gave (right, wrong, crash, refused). A cell that crashes is passed over and the program starts again
+# behind it. Many cells are wrong with every compiler so far, so the matrix is judged against rc.87:
+#   LOST       right in rc.87, not right here
+#   NEW CRASH  no crash in rc.87, a crash here
+# Nine cells are marked "(new crash)": wrong in rc.87, a crash in rc.90.
+# Exit: 0 = the other programs all right and no such cell, 1 = not, 2 = could not start.
+#
+# SIMPLE_LIB   the library of the compiler (default: src of this repository)
+# CAP          command in front of each build and run, for example a memory limit:
+#              CAP="systemd-run --scope -q -p MemoryMax=4G -p MemorySwapMax=0"
+# WORK         folder for build output and logs (default: a new one under TMPDIR)
+#
+# With the compiler sources instead of a binary (test/helpers/native_program_run.spl), put
+# `extern fn native_program_case() -> i64` in place of the extern line and `native_program_case()` in place
+# of `rt_cli_arg_count() - 1`; the first argument of the program is then the cell to start with.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+[ $# -gt 0 ] && [ -x "$1" ] || { echo "usage: sh run.shs <simple binary> [program...]" >&2; exit 2; }
+simple=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
+work=${WORK:-$(mktemp -d)}; mkdir -p "$work" || exit 2
+SIMPLE_LIB=${SIMPLE_LIB:-$(cd "$here/../../.." && pwd)/src}; SIMPLE_BINARY=$simple; export SIMPLE_LIB SIMPLE_BINARY
+if [ $# -eq 0 ]; then set -- $(cd "$here" && ls *.spl matrix/*.spl); fi
+echo "compiler $simple; logs in $work"
+
+bad=0 cells=0 right_cells=0 lost=0 new=0
+for name in "$@"; do
+    name=${name%.spl}; from=$here/$name.spl; dir=$work/$name
+    [ -f "$from" ] || { echo "no program $name" >&2; exit 2; }
+    total=$(sed -n 's/^# checks: //p' "$from")
+    rm -rf "$dir"; mkdir -p "$dir/src"; cp "$from" "$dir/src/main.spl"; cd "$dir" || exit 2
+    { git init -q . && git add src && git -c user.name=t -c user.email=t@t commit -qm t; } 2> git.log || { cat git.log >&2; exit 2; }
+    # shellcheck disable=SC2086
+    ${CAP:-} timeout 900 "$simple" compile src/main.spl --format=native -o p.out > build.log 2>&1 < /dev/null; rc=$?
+    if [ $rc -ne 0 ] || [ ! -x p.out ]; then
+        echo "$name: NOT BUILT (exit $rc), see $dir/build.log"; bad=1; continue
+    fi
+    sed -n 's/^# cell \([a-z0-9_]*\): rc.87 \([a-z]*\), .*/\1 \2/p' "$from" > cells
+    : > out; at=0
+    while :; do
+        # The number of arguments is the cell to start with.
+        # shellcheck disable=SC2046,SC2086
+        ${CAP:-} timeout 60 ./p.out $(seq $at) > part 2> err < /dev/null; rc=$?
+        grep ' want .* got ' part >> out
+        [ -s cells ] && [ $rc -ne 0 ] || break
+        at=$((at + $(grep -c ' want .* got ' part)))
+        [ $at -lt "$total" ] || break
+        at=$((at + 1)); echo "$(sed -n ${at}p cells | cut -d' ' -f1) CRASH $rc" >> out
+        [ $at -lt "$total" ] || break
+    done
+    awk '{ g = index($0, " got "); w = index($0, " want ")
+           if (!w) print $1, "crash"
+           else print $1, (substr($0, w + 6, g - w - 6) == substr($0, g + 5) ? "right" : "wrong") }' out > verdicts
+    n() { awk -v v="$1" '$2 == v { k++ } END { print k + 0 }' verdicts; }
+    # The label of a plain check can have blanks, so its verdict is the last field.
+    right=$(awk '$NF == "right"' verdicts | wc -l | tr -d ' '); seen=$(wc -l < verdicts | tr -d ' ')
+    if [ -s cells ]; then
+        echo "$name: $right of $total cells right, $(n wrong) wrong, $(n crash) crash, $((total - seen)) not reached"
+        awk 'NR == FNR { now[$1] = $2; next }
+             $2 == "right" && now[$1] != "right" { print "  LOST " $1 ": " (now[$1] == "" ? "not reached" : now[$1]) }
+             $2 != "crash" && now[$1] == "crash" { print "  NEW CRASH " $1 ": rc.87 " $2 }' verdicts cells > judged
+        cat judged
+        cells=$((cells + total)); right_cells=$((right_cells + right))
+        lost=$((lost + $(grep -c ' LOST ' judged))); new=$((new + $(grep -c ' NEW CRASH ' judged)))
+        [ "$seen" -eq "$total" ] || bad=1
+    else
+        echo "$name: $right of $total right, exit $rc"
+        awk '{ g = index($0, " got "); w = index($0, " want ")
+               if (substr($0, w + 6, g - w - 6) != substr($0, g + 5)) print "  WRONG " $0 }' out
+        [ "$right" -eq "$total" ] && [ "$seen" -eq "$total" ] && [ $rc -eq 0 ] || bad=1
+    fi
+done
+[ $cells -eq 0 ] || echo "matrix: $right_cells of $cells cells right, $lost lost, $new new crash"
+[ $bad -eq 0 ] && [ $lost -eq 0 ] && [ $new -eq 0 ]
