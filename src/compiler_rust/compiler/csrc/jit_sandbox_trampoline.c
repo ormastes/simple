@@ -78,13 +78,28 @@ typedef int64_t (*spl_sandbox_fn5)(int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn7)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn9)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn10)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t);
+typedef int64_t (*spl_sandbox_fn11)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn12)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn13)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn14)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn15)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn16)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
 
 /* Returns the callee's result and stores 0 in *trap_out, or returns 0 and
- * stores the raised code (never 0) in *trap_out. argc must be 0..8. */
+ * stores the raised code (never 0) in *trap_out. argc must be 0..16. */
 SPL_SANDBOX_NOINLINE int64_t spl_jit_sandbox_enter(void *function, int64_t argc, const int64_t *argv,
                                                         int64_t *trap_out) {
     SplSandboxFrame frame;
@@ -118,6 +133,39 @@ SPL_SANDBOX_NOINLINE int64_t spl_jit_sandbox_enter(void *function, int64_t argc,
         break;
     case 8:
         result = ((spl_sandbox_fn8)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+        break;
+    case 9:
+        result = ((spl_sandbox_fn9)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                             argv[8]);
+        break;
+    case 10:
+        result = ((spl_sandbox_fn10)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9]);
+        break;
+    case 11:
+        result = ((spl_sandbox_fn11)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10]);
+        break;
+    case 12:
+        result = ((spl_sandbox_fn12)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10], argv[11]);
+        break;
+    case 13:
+        result = ((spl_sandbox_fn13)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10], argv[11], argv[12]);
+        break;
+    case 14:
+        result = ((spl_sandbox_fn14)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10], argv[11], argv[12], argv[13]);
+        break;
+    case 15:
+        result = ((spl_sandbox_fn15)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10], argv[11], argv[12], argv[13], argv[14]);
+        break;
+    case 16:
+        result = ((spl_sandbox_fn16)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                              argv[8], argv[9], argv[10], argv[11], argv[12], argv[13], argv[14],
+                                              argv[15]);
         break;
     default: spl_sandbox_top = frame.previous; *out = 6; return 0;
     }

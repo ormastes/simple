@@ -62,6 +62,12 @@ fn rsf_unpack_xmod_fresh_inner_v1(packed: [text]) -> [i64]:
         i = i + 1
     out
 
+val RSF_BODY_FLAG_HAZARD: i64 = 1
+val RSF_BODY_FLAG_ERROR: i64 = 2
+val RSF_BODY_FLAG_LAMBDA: i64 = 4
+val RSF_BODY_FLAG_TRANSIENT_SCOPE: i64 = 8
+val RSF_BODY_FLAG_ALL: i64 = 15
+
 fn rsf_is_transient_scope_call_name_v1(name: text) -> bool:
     name.contains("transient_scope_") or name.contains("transient_array_scope_") or name.contains("transient_raw_scope_") or name.contains("transient_session_") or name.contains("session_heap_") or name.contains("session_alloc_") or name.contains("rt_transient_") or name.contains("rt_session_") or name.contains("parse_closure_stage_end") or name.contains("parse_closure_session_end")
 
@@ -366,8 +372,94 @@ impl MirLowering:
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
-                work = work.push(child)
+                work.push(child)
         false
+
+    fn rsf_scan_body_flags_v1(body: HirBlock) -> i64:
+        """Single-pass scan collecting hazard, error, lambda, and transient-scope flags."""
+        var flags: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Error:
+                            flags = flags | RSF_BODY_FLAG_HAZARD | RSF_BODY_FLAG_ERROR
+                        case HirExprKind.Try(_) | HirExprKind.Await(_) | HirExprKind.Yield(_) | HirExprKind.InlineAsm(_) | HirExprKind.InlineAsmMatch(_) | HirExprKind.CustomBlock(_, _) | HirExprKind.LossBlock(_) | HirExprKind.NogradBlock(_) | HirExprKind.HostGpuLane(_, _, _, _):
+                            flags = flags | RSF_BODY_FLAG_HAZARD
+                        case HirExprKind.Lambda(_, _, _):
+                            flags = flags | RSF_BODY_FLAG_LAMBDA
+                        case HirExprKind.Call(callee, _, _):
+                            if (flags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0:
+                                var call_sym = SymbolId(id: -1)
+                                var call_name = ""
+                                match callee.kind:
+                                    case HirExprKind.Var(sym):
+                                        call_sym = sym
+                                    case HirExprKind.NamedVar(sym, name):
+                                        call_sym = sym
+                                        call_name = name
+                                    case _: ()
+                                var is_ts = call_name != "" and rsf_is_transient_scope_call_name_v1(call_name)
+                                if not is_ts and call_sym.id >= 0:
+                                    val bs_name = self.bootstrap_resolved_call_name(call_sym)
+                                    if bs_name != "" and rsf_is_transient_scope_call_name_v1(bs_name):
+                                        is_ts = true
+                                    else:
+                                        val sym_opt: HirSymbol? = self.symbols.get_symbol_raw(call_sym.id)
+                                        if val sym = sym_opt:
+                                            val s: HirSymbol = sym
+                                            if rsf_is_transient_scope_call_name_v1(s.name):
+                                                is_ts = true
+                                        if not is_ts:
+                                            val link_name = self.provider_callable_symbol_name(call_sym, call_name)
+                                            if link_name != "" and rsf_is_transient_scope_call_name_v1(link_name):
+                                                is_ts = true
+                                if is_ts:
+                                    flags = flags | RSF_BODY_FLAG_TRANSIENT_SCOPE
+                        case HirExprKind.MethodCall(_, method_name, _, _):
+                            if (flags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0 and rsf_is_transient_scope_call_name_v1(method_name):
+                                flags = flags | RSF_BODY_FLAG_TRANSIENT_SCOPE
+                        case HirExprKind.StaticCall(_, method_name, _, _):
+                            if (flags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0 and rsf_is_transient_scope_call_name_v1(method_name):
+                                flags = flags | RSF_BODY_FLAG_TRANSIENT_SCOPE
+                        case _: ()
+                case _: ()
+            if flags == RSF_BODY_FLAG_ALL:
+                return flags
+            for child in hir_children_of(node):
+                work.push(child)
+        flags
+
+    me rsf_ensure_body_flags_v1(fn_def: HirFunction) -> i64:
+        val sid = fn_def.symbol.id
+        if sid >= 0 and self.rsf_body_flags_cache.has(sid):
+            return self.rsf_body_flags_cache[sid]
+        val flags = self.rsf_scan_body_flags_v1(fn_def.body)
+        if sid >= 0:
+            self.rsf_body_flags_cache[sid] = flags
+        flags
+
+    fn rsf_cached_body_flags_v1(fn_def: HirFunction) -> i64:
+        val sid = fn_def.symbol.id
+        if sid >= 0 and self.rsf_body_flags_cache.has(sid):
+            return self.rsf_body_flags_cache[sid]
+        self.rsf_scan_body_flags_v1(fn_def.body)
+
+    fn rsf_fn_has_body_hazard_v1(fn_def: HirFunction) -> bool:
+        (self.rsf_cached_body_flags_v1(fn_def) & RSF_BODY_FLAG_HAZARD) != 0
+
+    fn rsf_fn_has_error_recovery_v1(fn_def: HirFunction) -> bool:
+        (self.rsf_cached_body_flags_v1(fn_def) & RSF_BODY_FLAG_ERROR) != 0
+
+    fn rsf_fn_has_lambda_v1(fn_def: HirFunction) -> bool:
+        (self.rsf_cached_body_flags_v1(fn_def) & RSF_BODY_FLAG_LAMBDA) != 0
+
+    fn rsf_fn_has_transient_scope_control_v1(fn_def: HirFunction) -> bool:
+        (self.rsf_cached_body_flags_v1(fn_def) & RSF_BODY_FLAG_TRANSIENT_SCOPE) != 0
 
     fn rsf_let_type_matches_v1(ht: HirType, expected_layout: text) -> bool:
         """Strict Case (b) annotation check: only Infer or exact value-struct Named matching `expected_layout`."""
@@ -448,7 +540,7 @@ impl MirLowering:
             for p in fn_def.params:
                 if p.name == "self" or p.name == "me":
                     return false
-        if rsf_has_body_hazard_v1(fn_def.body) or self.rsf_has_transient_scope_control_v1(fn_def.body):
+        if (self.rsf_cached_body_flags_v1(fn_def) & (RSF_BODY_FLAG_HAZARD | RSF_BODY_FLAG_TRANSIENT_SCOPE)) != 0:
             return false
         true
 
@@ -464,7 +556,7 @@ impl MirLowering:
         for p in fn_def.params:
             if p.name == "self" or p.name == "me":
                 return false
-        if rsf_has_body_hazard_v1(fn_def.body) or self.rsf_has_transient_scope_control_v1(fn_def.body):
+        if (self.rsf_cached_body_flags_v1(fn_def) & (RSF_BODY_FLAG_HAZARD | RSF_BODY_FLAG_TRANSIENT_SCOPE)) != 0:
             return false
         true
 
@@ -809,12 +901,22 @@ impl MirLowering:
         self.entry_copy_params = {}
         self.literal_struct_releases = false
         self.literal_lend_params = {}
+        self.rsf_body_flags_cache = {}
         # Aspect rules no longer block release: advice takes zero arguments,
         # `around` is rejected by checked placement, denying Result advices
         # renew stored Err via AdviceDenial.ReturnNewErr, non-Result denials
         # abort via AdviceDenial.Stop, and mid-body denial exits release live
         # owned locals (module_with_aspect_rule_never_frees_records_2026-12-24).
         self.literal_object_release_blocked = self.verification_capture_enabled or module.mock_decls.len() > 0
+        if self.free_returned_structs or self.m6_release_drops_enabled or self.free_param_struct_copies or self.free_literal_object_locals:
+            val flag_fns: [HirFunction] = module.functions.values()
+            var ffi = 0
+            while ffi < flag_fns.len():
+                val ff_opt: HirFunction? = flag_fns[ffi]
+                ffi = ffi + 1
+                if val ff_def = ff_opt:
+                    if not self.hir_function_is_extern(ff_def):
+                        val _ = self.rsf_ensure_body_flags_v1(ff_def)
         self.compute_object_borrow_summaries_v1(module)
         if (not self.free_returned_structs and not self.m6_release_drops_enabled) or self.verification_capture_enabled:
             return
@@ -1853,11 +1955,12 @@ impl MirLowering:
                 lends = self.rsf_lend_count_in_v1(fn_.body, sid, layout, self.literal_lend_params)
         elif layout != "" and self.arg_temp_enabled:
             lends = self.rsf_param_copy_lend_count_v1(fn_.body, sid, layout)
-        val plain_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        val bflags = self.rsf_cached_body_flags_v1(fn_)
+        val plain_frame = not fn_.has_suspension and not fn_.is_async and (bflags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0
         # `val x = m` (seed #14205 `binds`): the binding deep-copies, so the bare mention hands nothing
         # out. Only in a plain frame without a closure; lowering confirms each binding emitted a copy.
         var binds: [i64] = []
-        if plain_frame and layout != "" and not rsf_body_has_lambda_v1(fn_.body):
+        if plain_frame and layout != "" and (bflags & RSF_BODY_FLAG_LAMBDA) == 0:
             binds = self.rsf_bind_lets_v1(fn_.body, sid, layout)
         if bare != lends + binds.len():
             return (false, [])
