@@ -6,7 +6,7 @@
 #   ("null", nil) | ("boolean", bool) | ("number", f64)
 #   ("string", text) | ("array", [any]) | ("object", {text: any})
 
-use std.common.json.types.{json_get_type}
+use std.common.json.types.{json_get_type, json_null}
 use std.common.json.parser.{json_parse_with_error}
 
 val _JSON_HEX_DIGITS: text = "0123456789abcdef"
@@ -83,14 +83,18 @@ fn _json_serialize_into_depth(value: any, mut out: [text], depth: i64):
     if depth > _JSON_SERIALIZE_MAX_DEPTH:
         out.push("null")
         return
-    if _json_is_absent(value):
+    # A stored optional stays wrapped in `any` in compiled code; unwrap it.
+    val wrapped: any? = value
+    val present: any = wrapped ?? json_null()
+    if _json_is_absent(present):
         out.push("null")
         return
-    val t = json_get_type(value)
+    val t = json_get_type(present)
     if t == "null":
         out.push("null")
     elif t == "boolean":
-        if value.1:
+        val pair: (text, bool) = present
+        if pair.1:
             out.push("true")
         else:
             out.push("false")
@@ -98,14 +102,17 @@ fn _json_serialize_into_depth(value: any, mut out: [text], depth: i64):
         # Typed binding first: the pinned Cranelift bootstrap compiler passes the
         # erased payload straight into the f64 parameter otherwise (verifier:
         # "arg 0 has type i64, expected f64").
-        val number: f64 = value.1
+        val pair: (text, f64) = present
+        val number = pair.1
         out.push(_json_serialize_number(number))
     elif t == "string":
         out.push("\"")
-        out.push(json_escape_string(value.1))
+        val pair: (text, text) = present
+        out.push(json_escape_string(pair.1))
         out.push("\"")
     elif t == "array":
-        val items: [any] = value.1
+        val pair: (text, [any]) = present
+        val items = pair.1
         if _json_is_absent(items):
             out.push("[]")
             return
@@ -119,7 +126,8 @@ fn _json_serialize_into_depth(value: any, mut out: [text], depth: i64):
             _json_serialize_into_depth(item, out, depth + 1)
         out.push("]")
     elif t == "object":
-        val pairs = value.1
+        val pair: (text, {text: any}) = present
+        val pairs = pair.1
         if _json_is_absent(pairs):
             out.push("{}")
             return
@@ -139,24 +147,28 @@ fn _json_serialize_into_depth(value: any, mut out: [text], depth: i64):
     else:
         out.push("null")
 
-fn json_serialize(value: any) -> text:
+fn json_serialize(value: any?) -> text:
     """Serialize a JSON value to compact text."""
-    if _json_is_absent(value):
+    val present: any = value ?? json_null()
+    if _json_is_absent(present):
         return "null"
-    val t = json_get_type(value)
+    val t = json_get_type(present)
     if t == "null":
         return "null"
     if t == "boolean":
-        if value.1:
+        val pair: (text, bool) = present
+        if pair.1:
             return "true"
         return "false"
     if t == "number":
-        val number: f64 = value.1
+        val pair: (text, f64) = present
+        val number = pair.1
         return _json_serialize_number(number)
     if t == "string":
-        return "\"" + json_escape_string(value.1) + "\""
+        val pair: (text, text) = present
+        return "\"" + json_escape_string(pair.1) + "\""
     var out: [text] = []
-    _json_serialize_into(value, out)
+    _json_serialize_into(present, out)
     out.join("")
 
 # The parser stores every JSON number as f64 (`to_float()`), so `42` and
@@ -203,7 +215,7 @@ fn _json_serialize_object(pairs: any) -> text:
     out.push("}")
     out.join("")
 
-fn json_stringify(value: any) -> text:
+fn json_stringify(value: any?) -> text:
     """Alias for `json_serialize`."""
     json_serialize(value)
 
@@ -214,12 +226,16 @@ fn _json_format_into_depth(value: any, level: i64, size: i64, mut out: [text], d
     if depth > _JSON_SERIALIZE_MAX_DEPTH:
         out.push("null")
         return
-    if _json_is_absent(value):
+    # A stored optional stays wrapped in `any` in compiled code; unwrap it.
+    val wrapped: any? = value
+    val present: any = wrapped ?? json_null()
+    if _json_is_absent(present):
         out.push("null")
         return
-    val t = json_get_type(value)
+    val t = json_get_type(present)
     if t == "array":
-        val items: [any] = value.1
+        val pair: (text, [any]) = present
+        val items = pair.1
         if _json_is_absent(items) or items.len() == 0:
             out.push("[]")
             return
@@ -238,7 +254,8 @@ fn _json_format_into_depth(value: any, level: i64, size: i64, mut out: [text], d
         out.push(close)
         out.push("]")
     elif t == "object":
-        val pairs = value.1
+        val pair: (text, {text: any}) = present
+        val pairs = pair.1
         if _json_is_absent(pairs):
             out.push("{}")
             return
@@ -265,17 +282,18 @@ fn _json_format_into_depth(value: any, level: i64, size: i64, mut out: [text], d
         out.push(close)
         out.push("}")
     else:
-        _json_serialize_into_depth(value, out, depth)
+        _json_serialize_into_depth(present, out, depth)
 
-fn json_format(value: any, level: i64, size: i64) -> text:
+fn json_format(value: any?, level: i64, size: i64) -> text:
     """Serialize a JSON value with newline/indent formatting."""
-    if _json_is_absent(value):
+    val present: any = value ?? json_null()
+    if _json_is_absent(present):
         return "null"
-    val t = json_get_type(value)
+    val t = json_get_type(present)
     if t != "array" and t != "object":
-        return json_serialize(value)
+        return json_serialize(present)
     var out: [text] = []
-    _json_format_into(value, level, size, out)
+    _json_format_into(present, level, size, out)
     out.join("")
 
 fn _json_format_array(items: any, level: i64, size: i64) -> text:
@@ -326,7 +344,7 @@ fn _json_format_object(pairs: any, level: i64, size: i64) -> text:
     out.push("}")
     out.join("")
 
-fn json_pretty(value: any) -> text:
+fn json_pretty(value: any?) -> text:
     """Serialize a JSON value with 2-space indentation."""
     json_format(value, 0, 2)
 
