@@ -3589,13 +3589,20 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
 /// limitation for SIMD packed-byte bulk copy (bug_simd_bulk_copy_blocked_by_spl_array_layout
 /// workaround Option B).
 ///
+/// Negative count sentinel for `rt_array_extend_i64`: like any `count < 0` it
+/// appends all elements of `src`, and when `dst` is empty, distinct from `src`,
+/// layouts match, neither array is lazy-packed/pinned, and `src` is not
+/// RC-rooted, moves `src`'s backing buffer into `dst` in O(1) by swapping
+/// `(data, capacity, len)` without copying elements.
+pub const RT_ARRAY_EXTEND_STEAL_EMPTY_DST: i64 = -2147483647;
+
 /// Returns `false` if either pointer is invalid or allocation fails.
 #[no_mangle]
 pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, count: i64) -> bool {
     let Some(dst_arr) = get_typed_ptr_mut::<RuntimeArray>(dst, HeapObjectType::Array) else {
         array_extend_non_array_trap()
     };
-    let Some(src_arr) = get_typed_ptr::<RuntimeArray>(src, HeapObjectType::Array) else {
+    let Some(src_arr) = get_typed_ptr_mut::<RuntimeArray>(src, HeapObjectType::Array) else {
         array_extend_non_array_trap()
     };
     if count == 0 {
@@ -3612,6 +3619,23 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         }
         let layout =
             |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if count == RT_ARRAY_EXTEND_STEAL_EMPTY_DST
+            && dst_arr != src_arr
+            && (*dst_arr).len == 0
+            && src_len > 0
+            && !(*src_arr).data.is_null()
+            && layout(dst_arr) == layout(src_arr)
+            && (((*dst_arr).header.gc_flags | (*src_arr).header.gc_flags)
+                & (gc_flags::LAZY_WORDS | gc_flags::PINNED))
+                == 0
+            && !super::rc_graph::rc_is_rooted(src)
+        {
+            std::mem::swap(&mut (*dst_arr).data, &mut (*src_arr).data);
+            std::mem::swap(&mut (*dst_arr).capacity, &mut (*src_arr).capacity);
+            (*dst_arr).len = src_len;
+            (*src_arr).len = 0;
+            return true;
+        }
         if layout(dst_arr) != layout(src_arr) {
             // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
             // or a mapped list tagged values: re-encode element by element, as
