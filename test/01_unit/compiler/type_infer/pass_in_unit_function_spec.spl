@@ -149,8 +149,26 @@ describe "a function that returns a value":
             expect(refused_by_build("fn f(n: i64) -> text:\n    val x = if n > 1: \"a\" else: {unit}\n    x\n")).to_contain("[E-UNIT-BRANCH]")
             expect(refused_by_build(G + "fn f(n: i64) -> i64?:\n    val x = if n > 1: maybe(n) else: {unit}\n    x\n")).to_contain("[E-UNIT-BRANCH]")
 
-    it "may still leave a returned arm to todo":
-        # As before: the mismatch is reported by lint, a build goes on.
+    it "is stopped by a build where a mix is bound to a name, not where it is dropped":
+        for mix in ["if n > 1: gi(n) else: pass", "if n > 1: maybe(n) else: pass", "match n:\n        case 1: nil\n        case _: ()"]:
+            expect(refused_by_build(G + "fn f(n: i64):\n    val x = {mix}\n    g(n)\n")).to_contain("[E-UNIT-BRANCH]")
+            expect(said(G + "fn f(n: i64):\n    val _ = {mix}\n    g(n)\n")).to_equal([])
+        # What follows a dropped value, or stands inside it, is still read.
+        expect(refused_by_build(G + "fn f(n: i64) -> ():\n    val _ = if n > 1: gi(n) else: pass\n    nil\n")).to_contain("cannot satisfy the non-optional return type")
+        expect(refused_by_build(G + "fn f(n: i64):\n    val _ = if n > 1:\n        val y = if n > 2: 7 else: pass\n        y\n    else:\n        pass\n    g(n)\n")).to_contain("[E-UNIT-BRANCH]")
+
+    it "may still leave an arm to todo wherever it could":
+        # Lint reports the mismatch, a build goes on.
+        for later in ["todo(\"what\", \"hint\")", "pass_todo(\"what\")"]:
+            for src in [
+                "fn f(n: i64) -> i64:\n    val x = match n:\n        case 1: 7\n        case _: {later}\n    x\n",
+                "fn f(n: i64) -> i64?:\n    val x = match n:\n        case 1: maybe(n)\n        case _: {later}\n    x\n",
+                "fn f(n: i64) -> ():\n    match n:\n        case 1: {later}\n        case _: nil\n",
+                "fn f(n: i64) -> i64?:\n    match n:\n        case 1: Some(n)\n        case _: {later}\n",
+                "fn f(n: i64):\n    val x: i64? = if n > 1: Some(n) else: {later}\n    val _m = x\n"]:
+                expect(refused_by_build(G + src)).to_equal("")
+            # It does not excuse a `pass` beside the same nil.
+            expect(refused_by_build(G + "fn f(n: i64) -> ():\n    match n:\n        case 1: {later}\n        case 2: pass\n        case _: nil\n")).to_contain("[E-UNIT-BRANCH]")
         expect(refused_by_build("fn f(n: i64) -> text:\n    match n:\n        case 1: \"a\"\n        case _: pass_todo(\"later\")\n")).to_equal("")
 
 describe "a function without a declared result":
@@ -165,8 +183,10 @@ describe "a place that wants `T?`":
         env_set("SIMPLE_BOOTSTRAP", "0")
 
     it "refuses pass and () in a build, and says to write None":
-        for unit in ["pass", "()", "pass_todo(\"x\")"]:
-            # As the whole result it was already an error of the returned type.
+        # As the whole result each was already an error of the returned type.
+        for whole in ["pass_todo(\"x\")", "return pass_todo(\"x\")"]:
+            expect(refused_by_build("fn f(n: i64) -> i64?:\n    {whole}\n")).to_contain("[E-RETURN-TYPE]")
+        for unit in ["pass", "()"]:
             for whole in ["{unit}", "return {unit}"]:
                 expect(refused_by_build("fn f(n: i64) -> i64?:\n    {whole}\n")).to_contain("[E-RETURN-TYPE]")
             for src in [

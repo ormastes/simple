@@ -32,14 +32,18 @@ Fix:
   gives `()` and another `nil` or an optional value, and where a binding with no
   declared type gets `()` from one branch and a value of another type from
   another (`val x = match n: case 1: 7; case _: pass`; `x` would be 0).
+  `val _ = ...` may mix them: the value is dropped. An arm that is a `todo(..)`
+  or `pass_todo` is excused wherever a build took it before, also from
+  `[E-UNIT-INTO-OPTION]`. The bridge marks it: `arrow_update` on an empty tuple.
 
 `nil` is accepted nowhere it was refused before.
 
 Open:
 
 - `match n: case 1: 7; case _: pass` as the result of a function `-> i64` is
-  reported by lint and does not stop a build, as before. A `todo(..)` arm is the
-  same empty tuple and must not stop one.
+  reported by lint and does not stop a build, as before.
+- `todo(..)` does not stop the program. Built with rc.87, `val x = match n:
+  case 1: 7; case _: todo("a", "b")` goes on with `x` = 0.
 - `case (A, T(x)) | (T(x), A) if x.len() == 0:` does not build with rc.87:
   "MIR lowering error: undefined variable x". `expand_enum_or_arms`
   (`match_desugaring.spl`) leaves a guarded or-pattern of tuples unsplit.
