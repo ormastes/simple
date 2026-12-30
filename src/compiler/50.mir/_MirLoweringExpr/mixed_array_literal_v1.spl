@@ -36,7 +36,6 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of}
 use compiler.mir.array_move.mir_array_move.{am_var_symbol}
-use compiler.mir.array_move.mir_m6_ownership_v1.{m6_count_sym_in_expr_v1}
 
 impl MirLowering:
     fn array_literal_kinds_mix_v1(first: text, other: text) -> bool:
@@ -137,11 +136,11 @@ impl MirLowering:
             case _: false
 
     me decide_empty_list_elements_v1(symbol_id: i64, init: HirExpr, local: LocalId):
-        """`var b = []` that takes an `Any` somewhere in the body: what it holds is
+        """`var b = []` whose stores are an `Any` and integers: what it holds is
         decided here, before a read in a loop is lowered. It is a list of i64 when it
         goes to an `[i64]` place, and then each store is checked. It is a list of
-        any kind when every use of it is known to take one. Otherwise the stores
-        decide in the order of the text, and a list of i64 stays one."""
+        any kind when every use of it is known to take one. Otherwise, and for a list
+        that takes a record, a list or a text, the stores decide in the order of the text."""
         match init.kind:
             case HirExprKind.ArrayLit(elements, _):
                 if elements.len() > 0: return
@@ -156,88 +155,147 @@ impl MirLowering:
                 case _: return
         # The body of a lifted lambda has no statements, and its result has no type here.
         if self.lambda_scope_body.len() == 0 or self.lambda_scope_body[0].stmts.len() == 0: return
-        val body = self.lambda_scope_body[0]
+        if not self.empty_list_kinds_known:
+            self.empty_list_kinds_known = true
+            self.empty_list_kinds = self.empty_list_kinds_of_body_v1(self.lambda_scope_body[0])
+        if not self.empty_list_kinds.contains(symbol_id): return
+        if self.empty_list_kinds[symbol_id] == "i64":
+            val number = HirType(kind: HirTypeKind.Int(64, true), span: init.span)
+            self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Array(number, None), span: init.span), 0, 0)
+            self.inferred_array_elem_state[local.id] = 1
+        else:
+            self.read_as_list_of_any_v1(local)
+
+    me empty_list_kinds_of_body_v1(body: HirBlock) -> Dict<i64, text>:
+        """The empty lists of a function that take an `Any`: "i64" or "any". One
+        walk finds the stores; the uses are looked at only when there is such a list."""
+        var kinds: Dict<i64, text> = {}
+        var stored_in: [i64] = []
         var stored: [HirExpr] = []
         var sources: Dict<i64, HirExpr> = {}
-        var into_i64 = false
-        var any_fits = true
-        var work: [HirNode] = []
-        for stmt in body.stmts: work.push(HirNode.Stmt(stmt))
-        if body.has:
-            work.push(HirNode.Expr(HirExpr(kind: HirExprKind.Return(Some(body.value)), has_type_: false, type_: self.accessor_tests_result, span: body.value.span)))
+        var work: [HirNode] = [HirNode.Expr(HirExpr(kind: HirExprKind.Block(body), has_type_: false, type_: self.accessor_tests_result, span: body.span))]
         while work.len() > 0:
             val node: HirNode = work.pop().unwrap()
-            # The uses of the list that `node` itself explains.
-            var explained = 0
             match node:
                 case HirNode.Stmt(stmt):
                     match stmt.kind:
                         case HirStmtKind.Let(bound, _, value): sources[bound.id] = value
-                        case HirStmtKind.Assign(target, op, value):
+                        case HirStmtKind.Assign(target, None, value):
                             match target.kind:
                                 case HirExprKind.Index(base, _):
-                                    if op.is_none() and am_var_symbol(base) == symbol_id: stored.push(value)
-                                case _: ()
-                            match value.kind:
-                                case HirExprKind.ArrayLit(elements, _):
-                                    if op.is_none() and elements.len() == 0 and am_var_symbol(target) == symbol_id: explained = 1
+                                    stored_in.push(am_var_symbol(base))
+                                    stored.push(value)
                                 case _: ()
                         case _: ()
                 case HirNode.Expr(expr):
-                    if am_var_symbol(expr) == symbol_id: any_fits = false
+                    match expr.kind:
+                        case HirExprKind.Lambda(_, _, _): continue
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if (method == "push" or method == "insert") and args.len() > 0:
+                                stored_in.push(am_var_symbol(receiver))
+                                stored.push(args[args.len() - 1].value)
+                        case _: ()
+                case HirNode.Type_(_) | HirNode.Pattern(_): continue
+            for child in hir_children_of(node): work.push(child)
+        for index in 0..stored.len():
+            if stored_in[index] >= 0 and self.value_is_any_before_lowering_v1(stored[index], sources, 8): kinds[stored_in[index]] = "any"
+        if kinds.len() == 0: return kinds
+        for index in 0..stored.len():
+            val list = stored_in[index]
+            if kinds.contains(list) and not self.value_is_any_before_lowering_v1(stored[index], sources, 8) and not self.stored_is_i64_v1(stored[index]): kinds[list] = ""
+        self.empty_list_uses_v1(body, kinds)
+
+    me empty_list_uses_v1(body: HirBlock, stores: Dict<i64, text>) -> Dict<i64, text>:
+        """The lists of `stores` that can have their kind from the binding on: one
+        that goes to an `[i64]` place is "i64", one with a use that is not known to
+        take a `list` is left out."""
+        val result = self.accessor_tests_result
+        var into_i64: Dict<i64, bool> = {}
+        var unknown: Dict<i64, bool> = {}
+        var in_lambda: [HirNode] = []
+        var work: [HirNode] = []
+        for stmt in body.stmts: work.push(HirNode.Stmt(stmt))
+        if body.has:
+            work.push(HirNode.Expr(HirExpr(kind: HirExprKind.Return(Some(body.value)), has_type_: false, type_: result, span: body.value.span)))
+        while work.len() > 0:
+            val node: HirNode = work.pop().unwrap()
+            # The lists whose use `node` itself explains.
+            var explained: [i64] = []
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, None, value):
+                            match value.kind:
+                                case HirExprKind.ArrayLit(elements, _):
+                                    if elements.len() == 0: explained.push(am_var_symbol(target))
+                                case _: ()
+                        case _: ()
+                case HirNode.Expr(expr):
+                    if am_var_symbol(expr) >= 0: unknown[am_var_symbol(expr)] = true
                     match expr.kind:
                         case HirExprKind.Lambda(_, inner, _):
-                            if m6_count_sym_in_expr_v1(inner, symbol_id) > 0: any_fits = false
+                            in_lambda.push(HirNode.Expr(inner))
                             continue
                         case HirExprKind.Index(base, index):
-                            val cuts = match index.kind:
-                                case HirExprKind.Range(_, _, _, _): true
-                                case _: false
-                            if not cuts and am_var_symbol(base) == symbol_id: explained = 1
+                            match index.kind:
+                                case HirExprKind.Range(_, _, _, _): ()
+                                case _: explained.push(am_var_symbol(base))
                         case HirExprKind.MethodCall(receiver, method, args, _):
-                            if am_var_symbol(receiver) == symbol_id and ["push", "insert", "get", "len", "is_empty", "first", "last", "pop", "clear"].contains(method):
-                                explained = 1
-                                if (method == "push" or method == "insert") and args.len() > 0: stored.push(args[args.len() - 1].value)
+                            if ["push", "insert", "get", "len", "is_empty", "first", "last", "pop", "clear"].contains(method):
+                                explained.push(am_var_symbol(receiver))
+                                for arg in args: unknown[am_var_symbol(arg.value)] = true
                         case HirExprKind.Call(callee, args, _):
                             var slots: [HirType] = []
-                            if am_var_symbol(callee) >= 0: slots = self.resolved_call_hir_param_types(SymbolId(id: am_var_symbol(callee)))
                             for index in 0..args.len():
-                                if am_var_symbol(args[index].value) == symbol_id and not args[index].has_name and index < slots.len():
-                                    if self.hir_is_untyped_list_v1(slots[index]): explained = explained + 1
-                                    if self.hir_is_i64_list_v1(slots[index]): into_i64 = true
+                                val passed = am_var_symbol(args[index].value)
+                                if not stores.contains(passed): continue
+                                if slots.len() == 0 and am_var_symbol(callee) >= 0: slots = self.resolved_call_hir_param_types(SymbolId(id: am_var_symbol(callee)))
+                                if args[index].has_name or index >= slots.len(): unknown[passed] = true
+                                elif self.hir_is_i64_list_v1(slots[index]): into_i64[passed] = true
+                                elif not self.hir_is_untyped_list_v1(slots[index]): unknown[passed] = true
+                                explained.push(passed)
                         case HirExprKind.Return(Some(value)):
-                            if am_var_symbol(value) == symbol_id:
-                                if self.hir_is_untyped_list_v1(self.accessor_tests_result): explained = 1
-                                if self.hir_is_i64_list_v1(self.accessor_tests_result): into_i64 = true
-                            match (value.kind, self.accessor_tests_result.kind):
+                            var returned = value
+                            var slot = result
+                            match (value.kind, result.kind):
                                 case (HirExprKind.Call(callee, args, _), HirTypeKind.Result(ok_type, _)):
                                     val variant = match callee.kind:
                                         case HirExprKind.NamedVar(_, name): name
                                         case _: ""
-                                    if variant == "Ok" and args.len() == 1 and am_var_symbol(args[0].value) == symbol_id:
-                                        if self.hir_is_i64_list_v1(ok_type): into_i64 = true
-                                        if self.hir_is_untyped_list_v1(ok_type): continue
+                                    if variant == "Ok" and args.len() == 1:
+                                        returned = args[0].value
+                                        slot = ok_type
                                 case _: ()
+                            if am_var_symbol(returned) >= 0:
+                                if self.hir_is_i64_list_v1(slot): into_i64[am_var_symbol(returned)] = true
+                                elif not self.hir_is_untyped_list_v1(slot): unknown[am_var_symbol(returned)] = true
+                                continue
                         case _: ()
-                case _: ()
+                case HirNode.Type_(_) | HirNode.Pattern(_): continue
             for child in hir_children_of(node):
                 match child:
                     case HirNode.Expr(part):
-                        if explained > 0 and am_var_symbol(part) == symbol_id:
-                            explained = explained - 1
-                            continue
+                        if am_var_symbol(part) >= 0 and explained.contains(am_var_symbol(part)): continue
                     case _: ()
                 work.push(child)
-        var takes_any = false
-        for value in stored:
-            if self.value_is_any_before_lowering_v1(value, sources, 8): takes_any = true
-        if not takes_any: return
-        if into_i64:
-            val number = HirType(kind: HirTypeKind.Int(64, true), span: init.span)
-            self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Array(number, None), span: init.span), 0, 0)
-            self.inferred_array_elem_state[local.id] = 1
-        elif any_fits:
-            self.read_as_list_of_any_v1(local)
+        while in_lambda.len() > 0:
+            val node: HirNode = in_lambda.pop().unwrap()
+            match node:
+                case HirNode.Expr(expr):
+                    if am_var_symbol(expr) >= 0: unknown[am_var_symbol(expr)] = true
+                case _: ()
+            for child in hir_children_of(node): in_lambda.push(child)
+        var kinds: Dict<i64, text> = {}
+        for list in stores.keys():
+            if stores[list] == "": continue
+            if into_i64.contains(list): kinds[list] = "i64"
+            elif not unknown.contains(list): kinds[list] = "any"
+        kinds
+
+    me stored_is_i64_v1(value: HirExpr) -> bool:
+        """An expression that is an i64 by itself."""
+        if val known = self.type_before_lowering_v1(value): return known.kind == HirTypeKind.Int(64, true)
+        self.builtin_numeric_expr_kind(value) == 1
 
     fn hir_is_i64_list_v1(t: HirType) -> bool:
         match t.kind:
