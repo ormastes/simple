@@ -1,0 +1,579 @@
+# Pure-Simple html5lib-tests `.dat` Tree-Construction Parser, Serializer & Runner
+#
+# Parses upstream `html5lib-tests/tree-construction/*.dat` test vectors
+# (`#data`, `#errors`, `#new-errors`, `#document-fragment`, `#script-off`,
+# `#script-on`, `#document`), executes them against Simple's real HTML5
+# tokenizer + tree builder, serializes the resulting `BeDomNode` tree into
+# canonical html5lib `#document` format, and emits SDN (default) and JSON
+# conformance reports.
+
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
+    HtmlTokenKind, WebHtmlToken, html_tokenizer_new, html_tokenizer_tokenize
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+
+pub val HTML5LIB_REPORT_SCHEMA: text = "simple.browser.html5lib.report/v1"
+
+# reason: html5lib .dat test case record carries primitive case index and raw markup/tree text fields
+@allow(primitive_api)
+pub struct Html5libCase:
+    case_index: i64
+    data: text
+    errors: [text]
+    new_errors: [text]
+    document_fragment: text
+    script_mode: text
+    expected_document: text
+
+# reason: html5lib single-case execution verdict carries primitive index, pass boolean, and tree text diffs
+@allow(primitive_api)
+pub struct Html5libCaseResult:
+    case_index: i64
+    passed: bool
+    status: text
+    data: text
+    document_fragment: text
+    script_mode: text
+    expected_document: text
+    actual_document: text
+    diff_summary: text
+
+# reason: html5lib suite aggregate report carries primitive case counts, pass rate percentage, and verdict flag
+@allow(primitive_api)
+pub struct Html5libRunReport:
+    schema: text
+    suite_name: text
+    total_cases: i64
+    passed_cases: i64
+    failed_cases: i64
+    pass_rate_pct: f64
+    ok: bool
+    results: [Html5libCaseResult]
+
+fn _normalize_newlines(raw: text) -> text:
+    raw.replace("\r\n", "\n").replace("\r", "\n")
+
+fn _trim_trailing_empty_lines(lines: [text]) -> [text]:
+    var end_idx = lines.len()
+    while end_idx > 0 and lines[end_idx - 1] == "":
+        end_idx = end_idx - 1
+    var out: [text] = []
+    var i = 0
+    while i < end_idx:
+        out.push(lines[i])
+        i = i + 1
+    out
+
+fn _is_section_header_after_data(line: text) -> bool:
+    (
+        line == "#errors" or
+        line == "#new-errors" or
+        line == "#document-fragment" or
+        line == "#script-off" or
+        line == "#script-on" or
+        line == "#document"
+    )
+
+fn _indent_spaces(depth: i64) -> text:
+    var out = ""
+    var d: i64 = 0
+    while d < depth:
+        out = out + "  "
+        d = d + 1
+    out
+
+fn _lex_lt(a: text, b: text) -> bool:
+    val alen = a.byte_len()
+    val blen = b.byte_len()
+    val min_len = if alen < blen: alen else: blen
+    var i: i64 = 0
+    while i < min_len:
+        val ab = a.byte_at(i)
+        val bb = b.byte_at(i)
+        if ab < bb:
+            return true
+        if ab > bb:
+            return false
+        i = i + 1
+    alen < blen
+
+fn _sort_attr_names(names: [text]) -> [text]:
+    var sorted: [text] = []
+    var i = 0
+    while i < names.len():
+        val item = names[i]
+        sorted.push(item)
+        var j = sorted.len() - 1
+        while j > 0 and _lex_lt(sorted[j], sorted[j - 1]):
+            val tmp = sorted[j - 1]
+            sorted[j - 1] = sorted[j]
+            sorted[j] = tmp
+            j = j - 1
+        i = i + 1
+    sorted
+
+fn _escape_sdn_str(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _escape_json_str(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _is_ascii_ws_only(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b != 32 and b != 9 and b != 10 and b != 13 and b != 12:
+            return false
+        i = i + 1
+    true
+
+fn _make_special_node(kind_tag: text, payload: text) -> BeDomNode:
+    var node = BeDomNode.element(kind_tag)
+    node.data = payload
+    node
+
+fn _collect_doc_level_framing(tokens: [WebHtmlToken]) -> ([BeDomNode], [BeDomNode]):
+    var leading: [BeDomNode] = []
+    var trailing: [BeDomNode] = []
+    var seen_content = false
+    var seen_doctype = false
+    var after_html_close = false
+    var i = 0
+    while i < tokens.len():
+        val tok = tokens[i]
+        if tok.token_kind == HtmlTokenKind.Eof:
+            break
+        if not seen_content:
+            if tok.token_kind == HtmlTokenKind.Comment:
+                leading.push(_make_special_node("#comment", tok.data))
+            elif tok.token_kind == HtmlTokenKind.Doctype:
+                if not seen_doctype:
+                    val dt_name = if tok.tag_name != "": tok.tag_name.lower() else: "html"
+                    leading.push(_make_special_node("#doctype", dt_name))
+                    seen_doctype = true
+            elif tok.token_kind == HtmlTokenKind.Character:
+                if not _is_ascii_ws_only(tok.data):
+                    seen_content = true
+            else:
+                seen_content = true
+        else:
+            if tok.token_kind == HtmlTokenKind.EndTag and tok.tag_name == "html":
+                after_html_close = true
+            elif after_html_close:
+                if tok.token_kind == HtmlTokenKind.Comment:
+                    trailing.push(_make_special_node("#comment", tok.data))
+                elif tok.token_kind == HtmlTokenKind.StartTag:
+                    after_html_close = false
+                    trailing = []
+                elif tok.token_kind == HtmlTokenKind.Character and not _is_ascii_ws_only(tok.data):
+                    after_html_close = false
+                    trailing = []
+        i = i + 1
+    (leading, trailing)
+
+fn _find_first_tag_in_tree(node: BeDomNode, wanted_tag: text) -> Option<BeDomNode>:
+    if node.tag_name == wanted_tag:
+        return Some(node)
+    var i = 0
+    while i < node.children.len():
+        val found = _find_first_tag_in_tree(node.children[i], wanted_tag)
+        if found.is_some():
+            return found
+        i = i + 1
+    None
+
+fn _find_frag_marker_node(node: BeDomNode) -> Option<BeDomNode>:
+    if node.is_element() and node.get_attr("data-html5lib-frag-root") == "1":
+        return Some(node)
+    var i = 0
+    while i < node.children.len():
+        val found = _find_frag_marker_node(node.children[i])
+        if found.is_some():
+            return found
+        i = i + 1
+    None
+
+fn _fragment_context_tag(spec: text) -> text:
+    val trimmed = spec.trim()
+    if trimmed == "":
+        return ""
+    val parts = trimmed.split(" ")
+    if parts.len() >= 2:
+        return parts[parts.len() - 1].trim().lower()
+    trimmed.lower()
+
+# reason: parses raw html5lib .dat text into structured test cases
+@allow(primitive_api)
+pub fn parse_html5lib_dat(dat_text: text) -> [Html5libCase]:
+    val norm = _normalize_newlines(dat_text)
+    if norm.trim() == "":
+        return []
+    val lines = norm.split("\n")
+    var cases: [Html5libCase] = []
+    var has_case = false
+    var section = "none"
+    var next_index: i64 = 0
+    var data_lines: [text] = []
+    var error_lines: [text] = []
+    var new_error_lines: [text] = []
+    var doc_frag = ""
+    var script_mode = ""
+    var doc_lines: [text] = []
+
+    var li = 0
+    while li < lines.len():
+        val line = lines[li]
+        if not has_case:
+            if line == "#data":
+                has_case = true
+                section = "data"
+                data_lines = []
+                error_lines = []
+                new_error_lines = []
+                doc_frag = ""
+                script_mode = ""
+                doc_lines = []
+            li = li + 1
+            continue
+
+        if section == "data":
+            if line == "#errors":
+                section = "errors"
+            elif line == "#new-errors":
+                section = "new-errors"
+            elif line == "#document-fragment":
+                section = "document-fragment"
+            elif line == "#script-off":
+                script_mode = "off"
+                section = "meta"
+            elif line == "#script-on":
+                script_mode = "on"
+                section = "meta"
+            elif line == "#document":
+                section = "document"
+            else:
+                data_lines.push(line)
+        elif section == "errors" or section == "new-errors" or section == "document-fragment" or section == "meta":
+            if line == "#errors":
+                section = "errors"
+            elif line == "#new-errors":
+                section = "new-errors"
+            elif line == "#document-fragment":
+                section = "document-fragment"
+            elif line == "#script-off":
+                script_mode = "off"
+                section = "meta"
+            elif line == "#script-on":
+                script_mode = "on"
+                section = "meta"
+            elif line == "#document":
+                section = "document"
+            elif section == "errors":
+                if line != "":
+                    error_lines.push(line)
+            elif section == "new-errors":
+                if line != "":
+                    new_error_lines.push(line)
+            elif section == "document-fragment":
+                if line.trim() != "":
+                    doc_frag = line.trim()
+        elif section == "document":
+            if line == "#data":
+                val clean_doc = _trim_trailing_empty_lines(doc_lines)
+                cases.push(Html5libCase(
+                    case_index: next_index,
+                    data: data_lines.join("\n"),
+                    errors: error_lines,
+                    new_errors: new_error_lines,
+                    document_fragment: doc_frag,
+                    script_mode: script_mode,
+                    expected_document: clean_doc.join("\n")
+                ))
+                next_index = next_index + 1
+                section = "data"
+                data_lines = []
+                error_lines = []
+                new_error_lines = []
+                doc_frag = ""
+                script_mode = ""
+                doc_lines = []
+            else:
+                doc_lines.push(line)
+        li = li + 1
+
+    if has_case:
+        val final_doc = _trim_trailing_empty_lines(doc_lines)
+        cases.push(Html5libCase(
+            case_index: next_index,
+            data: data_lines.join("\n"),
+            errors: error_lines,
+            new_errors: new_error_lines,
+            document_fragment: doc_frag,
+            script_mode: script_mode,
+            expected_document: final_doc.join("\n")
+        ))
+    cases
+
+fn _serialize_single_node(node: BeDomNode, depth: i64, acc: [text]) -> [text]:
+    var out = acc
+    val pad = _indent_spaces(depth)
+    val tag = node.tag_name
+    if tag == "#document":
+        return _serialize_node_list(node.children, depth, out)
+    if tag == "#doctype" or tag == "!doctype":
+        val dt_name = if node.data != "": node.data else: "html"
+        out.push("| " + pad + "<!DOCTYPE " + dt_name + ">")
+        return out
+    if tag == "#comment":
+        out.push("| " + pad + "<!-- " + node.data + " -->")
+        return out
+    if tag == "#text":
+        if node.data != "":
+            out.push("| " + pad + "\"" + node.data + "\"")
+        return out
+
+    out.push("| " + pad + "<" + tag + ">")
+    val attr_pad = _indent_spaces(depth + 1)
+    val sorted_attrs = _sort_attr_names(node.attr_names())
+    var ai = 0
+    while ai < sorted_attrs.len():
+        val attr_name = sorted_attrs[ai]
+        if not attr_name.starts_with("\u0000"):
+            val attr_val = node.get_attr(attr_name)
+            out.push("| " + attr_pad + attr_name + "=\"" + attr_val + "\"")
+        ai = ai + 1
+
+    if tag == "template":
+        out.push("| " + attr_pad + "content")
+        return _serialize_node_list(node.children, depth + 2, out)
+
+    _serialize_node_list(node.children, depth + 1, out)
+
+fn _serialize_node_list(nodes: [BeDomNode], depth: i64, acc: [text]) -> [text]:
+    var out = acc
+    val pad = _indent_spaces(depth)
+    var pending_text = ""
+    var has_pending = false
+    var i = 0
+    while i < nodes.len():
+        val child = nodes[i]
+        if child.tag_name == "#text":
+            pending_text = pending_text + child.data
+            has_pending = true
+        else:
+            if has_pending:
+                if pending_text != "":
+                    out.push("| " + pad + "\"" + pending_text + "\"")
+                pending_text = ""
+                has_pending = false
+            out = _serialize_single_node(child, depth, out)
+        i = i + 1
+    if has_pending and pending_text != "":
+        out.push("| " + pad + "\"" + pending_text + "\"")
+    out
+
+# reason: serializes a BeDomNode tree into canonical html5lib `#document` text
+@allow(primitive_api)
+pub fn serialize_dom_to_html5lib(doc: BeDomNode) -> text:
+    var lines: [text] = []
+    if doc.tag_name == "#document":
+        lines = _serialize_node_list(doc.children, 0, lines)
+    else:
+        lines = _serialize_single_node(doc, 0, lines)
+    lines.join("\n")
+
+# reason: parses raw HTML (or fragment) using Simple's real HTML tokenizer and tree builder
+@allow(primitive_api)
+pub fn parse_html_for_html5lib(html_text: text, document_fragment: text) -> BeDomNode:
+    val frag_ctx = _fragment_context_tag(document_fragment)
+    if frag_ctx != "":
+        var frag_root = BeDomNode.document()
+        if frag_ctx == "html":
+            val full_doc = html_tree_builder_build(html_text)
+            if val Some(html_node) = _find_first_tag_in_tree(full_doc, "html"):
+                frag_root.children = html_node.children
+            return frag_root
+        if frag_ctx == "head":
+            val head_doc = html_tree_builder_build("<html><head>" + html_text + "</head><body></body></html>")
+            if val Some(head_node) = _find_first_tag_in_tree(head_doc, "head"):
+                frag_root.children = head_node.children
+            return frag_root
+        if frag_ctx == "body":
+            val body_doc = html_tree_builder_build("<html><head></head><body>" + html_text + "</body></html>")
+            if val Some(body_node) = _find_first_tag_in_tree(body_doc, "body"):
+                frag_root.children = body_node.children
+            return frag_root
+        if frag_ctx == "tbody" or frag_ctx == "thead" or frag_ctx == "tfoot":
+            val tbl_doc = html_tree_builder_build("<table><" + frag_ctx + ">" + html_text + "</" + frag_ctx + "></table>")
+            if val Some(sec_node) = _find_first_tag_in_tree(tbl_doc, frag_ctx):
+                frag_root.children = sec_node.children
+            return frag_root
+        if frag_ctx == "tr":
+            val tr_doc = html_tree_builder_build("<table><tbody><tr>" + html_text + "</tr></tbody></table>")
+            if val Some(tr_node) = _find_first_tag_in_tree(tr_doc, "tr"):
+                frag_root.children = tr_node.children
+            return frag_root
+        val wrapped = "<!DOCTYPE html><html><head></head><body><" + frag_ctx + " data-html5lib-frag-root=\"1\">" + html_text + "</" + frag_ctx + "></body></html>"
+        val wrapped_doc = html_tree_builder_build(wrapped)
+        if val Some(ctx_node) = _find_frag_marker_node(wrapped_doc):
+            frag_root.children = ctx_node.children
+        return frag_root
+
+    val tokens = html_tokenizer_tokenize(html_tokenizer_new(html_text))
+    val framing = _collect_doc_level_framing(tokens)
+    val leading = framing.0
+    val trailing = framing.1
+    val built_doc = html_tree_builder_build(html_text)
+    if leading.len() == 0 and trailing.len() == 0:
+        return built_doc
+
+    var combined = BeDomNode.document()
+    var kids: [BeDomNode] = []
+    var li = 0
+    while li < leading.len():
+        kids.push(leading[li])
+        li = li + 1
+    var ci = 0
+    while ci < built_doc.children.len():
+        kids.push(built_doc.children[ci])
+        ci = ci + 1
+    var ti = 0
+    while ti < trailing.len():
+        kids.push(trailing[ti])
+        ti = ti + 1
+    combined.children = kids
+    combined
+
+fn _first_diff_line(expected: text, actual: text) -> text:
+    if expected == actual:
+        return ""
+    val exp_lines = expected.split("\n")
+    val act_lines = actual.split("\n")
+    val max_n = if exp_lines.len() > act_lines.len(): exp_lines.len() else: act_lines.len()
+    var i = 0
+    while i < max_n:
+        val exp_l = if i < exp_lines.len(): exp_lines[i] else: "<eof>"
+        val act_l = if i < act_lines.len(): act_lines[i] else: "<eof>"
+        if exp_l != act_l:
+            val line_no = i + 1
+            return "line {line_no}: expected '{exp_l}' got '{act_l}'"
+        i = i + 1
+    "tree mismatch"
+
+# reason: executes one html5lib test case against Simple's real HTML parser
+@allow(primitive_api)
+pub fn run_html5lib_case(case_item: Html5libCase) -> Html5libCaseResult:
+    val dom = parse_html_for_html5lib(case_item.data, case_item.document_fragment)
+    val actual = serialize_dom_to_html5lib(dom)
+    val expected = _normalize_newlines(case_item.expected_document)
+    val ok = actual == expected
+    Html5libCaseResult(
+        case_index: case_item.case_index,
+        passed: ok,
+        status: if ok: "PASS" else: "FAIL",
+        data: case_item.data,
+        document_fragment: case_item.document_fragment,
+        script_mode: case_item.script_mode,
+        expected_document: expected,
+        actual_document: actual,
+        diff_summary: _first_diff_line(expected, actual)
+    )
+
+# reason: executes a list of html5lib test cases and computes pass-rate report
+@allow(primitive_api)
+pub fn run_html5lib_cases(cases: [Html5libCase], suite_name: text) -> Html5libRunReport:
+    var results: [Html5libCaseResult] = []
+    var passed: i64 = 0
+    var failed: i64 = 0
+    var i = 0
+    while i < cases.len():
+        val res = run_html5lib_case(cases[i])
+        if res.passed:
+            passed = passed + 1
+        else:
+            failed = failed + 1
+        results.push(res)
+        i = i + 1
+    val total = cases.len().to_i64()
+    val pct = if total == 0:
+        100.0
+    else:
+        (passed.to_f64() * 100.0) / total.to_f64()
+    Html5libRunReport(
+        schema: HTML5LIB_REPORT_SCHEMA,
+        suite_name: suite_name,
+        total_cases: total,
+        passed_cases: passed,
+        failed_cases: failed,
+        pass_rate_pct: pct,
+        ok: failed == 0,
+        results: results
+    )
+
+# reason: parses and executes an html5lib .dat payload end-to-end
+@allow(primitive_api)
+pub fn run_html5lib_dat(dat_text: text, suite_name: text = "html5lib-tree-construction") -> Html5libRunReport:
+    val cases = parse_html5lib_dat(dat_text)
+    run_html5lib_cases(cases, suite_name)
+
+# reason: formats Html5libRunReport into canonical SDN text (default report format)
+@allow(primitive_api)
+pub fn format_html5lib_report_sdn(report: Html5libRunReport) -> text:
+    val lb = r"{"
+    val rb = r"}"
+    var lines: [text] = [
+        "html5lib_run_report " + lb,
+        "  schema: \"" + _escape_sdn_str(report.schema) + "\"",
+        "  suite_name: \"" + _escape_sdn_str(report.suite_name) + "\"",
+        "  status: \"" + (if report.ok: "PASS" else: "FAIL") + "\"",
+        "  ok: " + (if report.ok: "true" else: "false"),
+        "  total_cases: " + report.total_cases.to_text(),
+        "  passed_cases: " + report.passed_cases.to_text(),
+        "  failed_cases: " + report.failed_cases.to_text(),
+        "  cases |case_index, status, document_fragment, script_mode, diff_summary|"
+    ]
+    var i = 0
+    while i < report.results.len():
+        val r = report.results[i]
+        lines.push(
+            "    " + r.case_index.to_text() + ", \"" + r.status + "\", \"" +
+            _escape_sdn_str(r.document_fragment) + "\", \"" +
+            _escape_sdn_str(r.script_mode) + "\", \"" +
+            _escape_sdn_str(r.diff_summary) + "\""
+        )
+        i = i + 1
+    lines.push(rb)
+    lines.join("\n") + "\n"
+
+# reason: exports Html5libRunReport as interoperable JSON text on demand
+@allow(primitive_api)
+pub fn format_html5lib_report_json(report: Html5libRunReport) -> text:
+    val lb = r"{"
+    val rb = r"}"
+    var case_parts: [text] = []
+    var i = 0
+    while i < report.results.len():
+        val r = report.results[i]
+        val item = (
+            lb + "\"case_index\":" + r.case_index.to_text() +
+            ",\"status\":\"" + _escape_json_str(r.status) + "\"" +
+            ",\"passed\":" + (if r.passed: "true" else: "false") +
+            ",\"document_fragment\":\"" + _escape_json_str(r.document_fragment) + "\"" +
+            ",\"script_mode\":\"" + _escape_json_str(r.script_mode) + "\"" +
+            ",\"expected_document\":\"" + _escape_json_str(r.expected_document) + "\"" +
+            ",\"actual_document\":\"" + _escape_json_str(r.actual_document) + "\"" +
+            ",\"diff_summary\":\"" + _escape_json_str(r.diff_summary) + "\"" + rb
+        )
+        case_parts.push(item)
+        i = i + 1
+    (
+        lb + "\"schema\":\"" + _escape_json_str(report.schema) + "\"" +
+        ",\"suite_name\":\"" + _escape_json_str(report.suite_name) + "\"" +
+        ",\"ok\":" + (if report.ok: "true" else: "false") +
+        ",\"total_cases\":" + report.total_cases.to_text() +
+        ",\"passed_cases\":" + report.passed_cases.to_text() +
+        ",\"failed_cases\":" + report.failed_cases.to_text() +
+        ",\"results\":[" + case_parts.join(",") + "]" + rb
+    )

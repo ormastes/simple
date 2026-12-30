@@ -1,0 +1,248 @@
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.net.browser_http_transport.{
+    BrowserHttpTransport
+}
+use std.gc_async_mut.gpu.browser_engine.net.h1_client.{
+    MockResponseRegistry, set_mock_registry, observed_mock_request
+}
+use std.gc_async_mut.gpu.browser_engine.net.media_range_fetcher.{
+    MEDIA_MIN_CHUNK_BYTES, MEDIA_DEFAULT_CHUNK_BYTES,
+    MEDIA_MAX_CHUNK_BYTES, MEDIA_MAX_INFLIGHT_BYTES,
+    MediaRangeRequest, MediaRangeFetcher,
+    build_range_header, parse_content_range
+}
+use std.gc_async_mut.gpu.browser_engine.net.h2_client.{
+    H2Connection, H2_RST_ERROR_CANCEL
+}
+use std.gc_async_mut.gpu.browser_engine.net.h2_frame.{
+    H2Frame, frame_type_to_id, encode_frame, decode_frame, decode_uint32
+}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{
+    Logger, BrowserLogLevel
+}
+use std.common.js.types.pair.{Pair}
+
+fn _make_bytes(len: i64, base: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < len:
+        out.push(((base + i) & 0xff).to_u8())
+        i = i + 1
+    out
+
+fn _ascii_body_of_len(len: i64) -> text:
+    val alphabet = "0123456789abcdef"
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < len:
+        val off = i % 16
+        parts.push(alphabet.slice(off, off + 1))
+        i = i + 1
+    parts.join("")
+
+describe "HTTP Range / 206 Partial Content parser and BrowserHttpTransport.fetch_range":
+    it "formats Range headers and parses RFC 9110 §14.4 Content-Range variants":
+        expect(build_range_header(0, 524287)).to_equal("bytes=0-524287")
+        expect(build_range_header(1048576, 2097151)).to_equal("bytes=1048576-2097151")
+        expect(build_range_header(-1, 100)).to_equal("")
+        expect(build_range_header(200, 100)).to_equal("")
+
+        val full = parse_content_range("bytes 0-524287/10485760").unwrap()
+        expect(full.unit).to_equal("bytes")
+        expect(full.start_byte).to_equal(0)
+        expect(full.end_byte).to_equal(524287)
+        expect(full.total_bytes).to_equal(10485760)
+        expect(full.has_total).to_equal(true)
+        expect(full.is_unsatisfied).to_equal(false)
+        expect(full.span_bytes()).to_equal(524288)
+
+        val unknown_total = parse_content_range("bytes 65536-131071/*").unwrap()
+        expect(unknown_total.start_byte).to_equal(65536)
+        expect(unknown_total.end_byte).to_equal(131071)
+        expect(unknown_total.has_total).to_equal(false)
+        expect(unknown_total.total_bytes).to_equal(-1)
+        expect(unknown_total.span_bytes()).to_equal(65536)
+
+        val unsat = parse_content_range("bytes */10485760").unwrap()
+        expect(unsat.is_unsatisfied).to_equal(true)
+        expect(unsat.total_bytes).to_equal(10485760)
+        expect(unsat.span_bytes()).to_equal(0)
+
+        expect(parse_content_range("bytes */*").is_err()).to_equal(true)
+        expect(parse_content_range("bytes 500-100/1000").is_err()).to_equal(true)
+        expect(parse_content_range("bytes 0-1000/1000").is_err()).to_equal(true)
+        expect(parse_content_range("items 0-9/100").is_err()).to_equal(true)
+
+    it "sends RFC 9110 Range GET via BrowserHttpTransport.fetch_range and validates bounds":
+        var mocks = MockResponseRegistry.create()
+        val body_str = _ascii_body_of_len(1024)
+        mocks.register_with_headers(
+            "https://cdn.youtube.test/seg0.m4s",
+            206,
+            [
+                Pair("Content-Type", "video/iso.segment"),
+                Pair("Content-Range", "bytes 0-1023/65536")
+            ],
+            body_str
+        )
+        set_mock_registry(mocks)
+
+        var transport = BrowserHttpTransport.new()
+        val url = Url.parse("https://cdn.youtube.test/seg0.m4s").unwrap()
+
+        val bad = transport.fetch_range(url, 500, 100)
+        expect(bad.status).to_equal(0)
+        expect(transport.failure().is_some()).to_equal(true)
+
+        val ok_resp = transport.fetch_range(url, 0, 1023)
+        expect(ok_resp.status).to_equal(206)
+        expect(ok_resp.body.len()).to_equal(1024)
+
+        val observed = observed_mock_request("cdn.youtube.test/seg0.m4s").unwrap()
+        expect(observed.headers).to_contain("Range: bytes=0-1023")
+        set_mock_registry(MockResponseRegistry.create())
+
+describe "MediaRangeFetcher bounded streaming, 200 OK fallback, retry/backoff, and seek abort":
+    it "enforces chunk clamping, validates 206 Partial Content, and emits ABR throughput samples":
+        var transport = BrowserHttpTransport.new()
+        var fetcher = MediaRangeFetcher.new(transport)
+        expect(fetcher.clamp_chunk_bytes(1024)).to_equal(MEDIA_MIN_CHUNK_BYTES)
+        expect(fetcher.clamp_chunk_bytes(0)).to_equal(MEDIA_DEFAULT_CHUNK_BYTES)
+        expect(fetcher.clamp_chunk_bytes(8000000)).to_equal(MEDIA_MAX_CHUNK_BYTES)
+
+        val url = Url.parse("https://rr2.googlevideo.test/videoplayback?itag=248").unwrap()
+        val req_meta = MediaRangeRequest.create(7, url, 0, 65535)
+        expect(req_meta.requested_bytes()).to_equal(65536)
+
+        val payload = _make_bytes(65536, 5)
+        fetcher.enqueue_mock_response(
+            "rr2.googlevideo.test",
+            206,
+            "Content-Range: bytes 0-65535/4194304\r\nContent-Type: video/webm\r\n",
+            payload,
+            25000
+        )
+
+        val chunk = fetcher.fetch_chunk(7, url, 0, 32768).unwrap()
+        expect(chunk.status).to_equal(206)
+        expect(chunk.start_byte).to_equal(0)
+        expect(chunk.end_byte).to_equal(65535)
+        expect(chunk.total_bytes).to_equal(4194304)
+        expect(chunk.data.len()).to_equal(65536)
+        expect(chunk.was_200_fallback).to_equal(false)
+        expect(fetcher.inflight_bytes).to_equal(0)
+
+        # 65,536 bytes * 8 = 524,288 bits in 25,000 us (0.025 s) = 20,971,520 bps (~20.97 Mbps)
+        val sample = fetcher.latest_throughput_sample().unwrap()
+        expect(sample.bytes).to_equal(65536)
+        expect(sample.elapsed_us).to_equal(25000)
+        expect(sample.throughput_bps()).to_equal(20971520)
+
+    it "slices 200 OK full-body origin fallback safely, retries 429/503, enforces 8 MiB budget, and aborts on seek":
+        var fetcher = MediaRangeFetcher.create_default()
+        val url = Url.parse("https://origin-no-range.test/clip.webm").unwrap()
+
+        # 1) Transient 503 then 429 (Retry-After: 1), followed by 200 OK full-body (4096 bytes) when requesting 100..299
+        val full_origin_body = _make_bytes(4096, 21)
+        fetcher.enqueue_mock_response("origin-no-range.test", 503, "", [], 5000)
+        fetcher.enqueue_mock_response("origin-no-range.test", 429, "Retry-After: 1\r\n", [], 5000)
+        fetcher.enqueue_mock_response("origin-no-range.test", 200, "Content-Type: video/webm\r\n", full_origin_body, 40000)
+
+        val fallback_chunk = fetcher.fetch_stream_byte_range(11, url, 100, 299).unwrap()
+        expect(fallback_chunk.status).to_equal(200)
+        expect(fallback_chunk.was_200_fallback).to_equal(true)
+        expect(fallback_chunk.retries_used).to_equal(2)
+        expect(fallback_chunk.data.len()).to_equal(200)
+        expect(fallback_chunk.data[0]).to_equal(full_origin_body[100])
+        expect(fallback_chunk.data[199]).to_equal(full_origin_body[299])
+        expect(fetcher.total_backoff_ms).to_equal(1100)
+
+        # 2) Enforce 8 MiB max in-flight budget
+        expect(fetcher.reserve_inflight(99, MEDIA_MAX_INFLIGHT_BYTES - 1024).is_ok()).to_equal(true)
+        expect(fetcher.fetch_stream_byte_range(12, url, 0, 4095).is_err()).to_equal(true)
+
+        # 3) Abort stream 99 on seek -> immediately reclaims 8 MiB reserved budget and blocks stream 99 fetches
+        expect(fetcher.abort_stream(99)).to_equal(true)
+        expect(fetcher.inflight_bytes).to_equal(0)
+        expect(fetcher.is_stream_aborted(99)).to_equal(true)
+        expect(fetcher.fetch_stream_byte_range(99, url, 0, 1023).is_err()).to_equal(true)
+
+describe "HTTP/2 multiplexed media Range streams, flow-control WINDOW_UPDATE, backpressure, and RST_STREAM seek cancel":
+    it "multiplexes concurrent video/audio Range streams, replenishes half-window credits, pauses on full buffer, and cancels with 0x8":
+        val logger = Logger.new("h2-media-spec", BrowserLogLevel.Error)
+        var conn = H2Connection.create("rr1---sn-yt.googlevideo.com", 443, logger)
+
+        # Limit max_concurrent_streams to 2 and configure 32 KiB windows + 24 KiB per-stream buffer cap
+        var remote_cfg = conn.remote_settings
+        remote_cfg.max_concurrent_streams = 2
+        conn.remote_settings = remote_cfg
+        conn.configure_media_flow_control(32768, 32768, 24576)
+        val _ = conn.drain_outbound_frames()
+
+        # Open concurrent 1080p video stream (id=1, weight=160) and Opus audio stream (id=3, weight=256)
+        val video_sid = conn.open_range_stream("/videoplayback?itag=248", 0, 1048575, 160).unwrap()
+        val audio_sid = conn.open_range_stream("/videoplayback?itag=251", 0, 131071, 256).unwrap()
+        expect(video_sid).to_equal(1)
+        expect(audio_sid).to_equal(3)
+        expect(conn.active_stream_count()).to_equal(2)
+
+        # Third concurrent stream is blocked while max_concurrent_streams (2) is saturated
+        expect(conn.open_range_stream("/videoplayback?itag=313", 0, 65535, 128).is_err()).to_equal(true)
+
+        # Open frames emitted 2 HEADERS frames (streams 1 and 3)
+        val open_frames = conn.drain_outbound_frames()
+        expect(open_frames.len()).to_equal(2)
+        expect(frame_type_to_id(open_frames[0].frame_type)).to_equal(1)
+        expect(frame_type_to_id(open_frames[1].frame_type)).to_equal(1)
+
+        # Receive 16 KiB video + 8 KiB audio -> scheduler prioritizes audio (weight 256 > 160)
+        expect(conn.receive_media_data(video_sid, _make_bytes(16384, 1), false).unwrap()).to_equal(16384)
+        expect(conn.receive_media_data(audio_sid, _make_bytes(8192, 2), false).unwrap()).to_equal(8192)
+        expect(conn.next_scheduled_media_stream_id()).to_equal(audio_sid)
+
+        # Drain 16 KiB video + 8 KiB audio (16 KiB >= half of 32 KiB conn & video windows)
+        val drained_v1 = conn.consume_stream_data(video_sid, 16384).unwrap()
+        val drained_a1 = conn.consume_stream_data(audio_sid, 8192).unwrap()
+        expect(drained_v1.len()).to_equal(16384)
+        expect(drained_a1.len()).to_equal(8192)
+
+        val wu_frames = conn.drain_outbound_frames()
+        # Expect connection WINDOW_UPDATE (stream 0) and video stream WINDOW_UPDATE (stream 1)
+        expect(wu_frames.len()).to_equal(2)
+        var saw_conn_wu = false
+        var saw_video_wu = false
+        var wi: i64 = 0
+        while wi < wu_frames.len():
+            val f = decode_frame(encode_frame(wu_frames[wi])).unwrap()
+            expect(frame_type_to_id(f.frame_type)).to_equal(8)
+            val inc = decode_uint32(f.payload, 0)
+            if f.stream_id == 0 and inc == 16384:
+                saw_conn_wu = true
+            if f.stream_id == video_sid and inc == 16384:
+                saw_video_wu = true
+            wi = wi + 1
+        expect(saw_conn_wu).to_equal(true)
+        expect(saw_video_wu).to_equal(true)
+
+        # Test bounded per-stream receive buffer backpressure (cap = 24,576 bytes)
+        expect(conn.receive_media_data(video_sid, _make_bytes(24576, 9), false).unwrap()).to_equal(24576)
+        expect(conn.is_stream_backpressured(video_sid)).to_equal(true)
+        # Overflowing full buffer pauses and fails safely without exceeding cap
+        expect(conn.receive_media_data(video_sid, _make_bytes(1024, 9), false).is_err()).to_equal(true)
+        expect(conn.stream_buffered_bytes(video_sid)).to_equal(24576)
+
+        # User seeks! Cancel superseded video stream 1 -> emits wire RST_STREAM with CANCEL (0x8)
+        val rst_frame = conn.cancel_stream(video_sid).unwrap()
+        val rst_wire = encode_frame(rst_frame)
+        val rst_decoded = decode_frame(rst_wire).unwrap()
+        expect(frame_type_to_id(rst_decoded.frame_type)).to_equal(3)
+        expect(rst_decoded.stream_id).to_equal(video_sid)
+        expect(decode_uint32(rst_decoded.payload, 0)).to_equal(H2_RST_ERROR_CANCEL)
+        expect(conn.stream_buffered_bytes(video_sid)).to_equal(0)
+        expect(conn.active_stream_count()).to_equal(1)
+
+        # Concurrency slot and connection flow-control credit are immediately available for new seek stream!
+        val seek_sid = conn.open_range_stream("/videoplayback?itag=248", 5242880, 5767167, 200).unwrap()
+        expect(seek_sid).to_equal(5)
+        expect(conn.active_stream_count()).to_equal(2)

@@ -1,0 +1,926 @@
+# Pure-Simple Test262 Frontmatter Parser, Harness Prelude & Conformance Runner
+#
+# Parses official TC39 Test262 YAML frontmatter (`/*--- ... ---*/`), generates
+# the `sta.js` + `assert.js` prelude (`Test262Error`, `$DONOTEVALUATE`, `$DONE`,
+# `assert.sameValue`, `assert.notSameValue`, `assert._isSameValue`,
+# `assert.throws`), executes conformance tests via an injected real JS engine
+# evaluator callback (so `src/lib/common/` retains zero host/OS imports), and
+# emits SDN-by-default and optional JSON conformance reports.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.browser_verify.expectation_manifest.{
+    ExpectationStatus, ExpectationManifest, TestRunOutcome, RatchetDiff,
+    expectation_status_to_text, evaluate_ratchet
+}
+
+# reason: Test262 negative expectation specifying failure phase and JS error constructor name
+@allow(primitive_api)
+pub struct Test262Negative:
+    phase: text
+    error_type: text
+
+# reason: Parsed TC39 Test262 YAML frontmatter metadata record
+@allow(primitive_api)
+pub struct Test262Metadata:
+    description: text
+    esid: text
+    flags: [text]
+    includes: [text]
+    negative: Test262Negative?
+    has_frontmatter: bool
+
+# reason: Result returned by an injected real JS engine evaluation callback
+@allow(primitive_api)
+pub struct JsEvalOutcome:
+    ok: bool
+    phase: text
+    error_type: text
+    message: text
+    value_text: text
+
+# reason: Single Test262 conformance case with identifier, category tag, and Test262 source
+@allow(primitive_api)
+pub struct Test262Case:
+    test_id: text
+    category: text
+    source: text
+
+# reason: Aggregated Test262 conformance suite summary with pass rate and milestone classification
+@allow(primitive_api)
+pub struct Test262SuiteSummary:
+    outcomes: [TestRunOutcome]
+    passed: i64
+    failed: i64
+    total: i64
+    pass_rate_pct: f64
+    milestone: text
+
+# reason: Checks whether a parsed Test262Metadata carries a specific flag (onlyStrict, noStrict, module, async, raw)
+@allow(primitive_api)
+pub fn test262_has_flag(meta: Test262Metadata, flag: text) -> bool:
+    var i = 0
+    val n = meta.flags.len()
+    while i < n:
+        if meta.flags[i] == flag:
+            return true
+        i = i + 1
+    false
+
+# reason: Checks whether a parsed Test262Metadata requests a specific harness include file
+@allow(primitive_api)
+pub fn test262_has_include(meta: Test262Metadata, include_name: text) -> bool:
+    var i = 0
+    val n = meta.includes.len()
+    while i < n:
+        if meta.includes[i] == include_name:
+            return true
+        i = i + 1
+    false
+
+fn _unquote_yaml_scalar(raw: text) -> text:
+    val t: text = raw.trim()
+    val blen = t.byte_len()
+    if blen >= 2:
+        val first = t.byte_at(0)
+        val last = t.byte_at(blen - 1)
+        if (first == 34 and last == 34) or (first == 39 and last == 39):
+            return t.substring(1, blen - 1)
+    t
+
+fn _parse_inline_yaml_list(raw: text) -> [text]:
+    val t: text = raw.trim()
+    val blen = t.byte_len()
+    var inner: text = t
+    if blen >= 2 and t.byte_at(0) == 91 and t.byte_at(blen - 1) == 93:
+        inner = t.substring(1, blen - 1)
+    var out: [text] = []
+    if inner.trim() == "":
+        return out
+    val parts = inner.split(",")
+    var i = 0
+    val n = parts.len()
+    while i < n:
+        val item = _unquote_yaml_scalar(parts[i])
+        if item != "":
+            out.push(item)
+        i = i + 1
+    out
+
+fn _leading_spaces(line: text) -> i64:
+    val blen = line.byte_len()
+    var i = 0
+    while i < blen:
+        val b = line.byte_at(i)
+        if b == 32:
+            i = i + 1
+        elif b == 9:
+            i = i + 2
+        else:
+            return i
+    i
+
+fn _extract_frontmatter_block(source: text) -> (bool, text):
+    val open_idx = source.index_of("/*---")
+    if open_idx < 0:
+        return (false, "")
+    val after_open = open_idx + 5
+    val src_bytes = source.byte_len()
+    if after_open > src_bytes:
+        return (false, "")
+    val tail = source.substring(after_open, src_bytes)
+    val close_rel = tail.index_of("---*/")
+    if close_rel < 0:
+        return (false, "")
+    (true, tail.substring(0, close_rel))
+
+# reason: Strips Test262 YAML frontmatter comment block from JS source text
+@allow(primitive_api)
+pub fn strip_test262_frontmatter(source: text) -> text:
+    val open_idx = source.index_of("/*---")
+    if open_idx < 0:
+        return source
+    val after_open = open_idx + 5
+    val src_bytes = source.byte_len()
+    val tail = source.substring(after_open, src_bytes)
+    val close_rel = tail.index_of("---*/")
+    if close_rel < 0:
+        return source
+    val prefix = source.substring(0, open_idx)
+    val suffix_start = after_open + close_rel + 5
+    val suffix = source.substring(suffix_start, src_bytes)
+    prefix + suffix
+
+# reason: Parses Test262 YAML frontmatter (`/*--- ... ---*/`) into Test262Metadata
+@allow(primitive_api)
+pub fn parse_test262_frontmatter(source: text) -> Result<Test262Metadata, text>:
+    if source.index_of("/*---") >= 0 and source.index_of("---*/") < 0:
+        return Err("unterminated Test262 frontmatter block (missing ---*/)")
+    val extracted = _extract_frontmatter_block(source)
+    if not extracted.0:
+        return Ok(Test262Metadata(
+            description: "",
+            esid: "",
+            flags: [],
+            includes: [],
+            negative: None,
+            has_frontmatter: false
+        ))
+
+    val yaml_block = extracted.1
+    val lines = yaml_block.split("\n")
+    var description = ""
+    var esid = ""
+    var flags: [text] = []
+    var includes: [text] = []
+    var saw_negative = false
+    var neg_phase = ""
+    var neg_type = ""
+
+    var section = ""
+    var li = 0
+    val line_count = lines.len()
+    while li < line_count:
+        val raw_line = lines[li]
+        val trimmed: text = raw_line.trim()
+        val indent = _leading_spaces(raw_line)
+        if trimmed == "" or trimmed.starts_with("#"):
+            li = li + 1
+            continue
+
+        if indent == 0:
+            section = ""
+            val colon = trimmed.index_of(":")
+            if colon > 0:
+                val tbytes = trimmed.byte_len()
+                val key: text = trimmed.substring(0, colon).trim()
+                val rest: text = trimmed.substring(colon + 1, tbytes).trim()
+                if key == "description":
+                    if rest == ">" or rest == "|" or rest == ">-" or rest == "|-":
+                        section = "description"
+                    else:
+                        description = _unquote_yaml_scalar(rest)
+                elif key == "esid" or key == "es5id" or key == "es6id":
+                    if esid == "" or key == "esid":
+                        esid = _unquote_yaml_scalar(rest)
+                elif key == "flags":
+                    if rest == "":
+                        section = "flags"
+                    else:
+                        flags = _parse_inline_yaml_list(rest)
+                elif key == "includes":
+                    if rest == "":
+                        section = "includes"
+                    else:
+                        includes = _parse_inline_yaml_list(rest)
+                elif key == "negative":
+                    saw_negative = true
+                    section = "negative"
+        else:
+            if section == "description":
+                if description == "":
+                    description = trimmed
+                else:
+                    description = description + " " + trimmed
+            elif section == "flags":
+                if trimmed.starts_with("-"):
+                    val tbytes = trimmed.byte_len()
+                    val item = _unquote_yaml_scalar(trimmed.substring(1, tbytes))
+                    if item != "":
+                        flags.push(item)
+            elif section == "includes":
+                if trimmed.starts_with("-"):
+                    val tbytes = trimmed.byte_len()
+                    val item = _unquote_yaml_scalar(trimmed.substring(1, tbytes))
+                    if item != "":
+                        includes.push(item)
+            elif section == "negative":
+                val colon = trimmed.index_of(":")
+                if colon > 0:
+                    val tbytes = trimmed.byte_len()
+                    val subkey: text = trimmed.substring(0, colon).trim()
+                    val subval: text = _unquote_yaml_scalar(trimmed.substring(colon + 1, tbytes))
+                    if subkey == "phase":
+                        neg_phase = subval
+                    elif subkey == "type":
+                        neg_type = subval
+        li = li + 1
+
+    var negative_opt: Test262Negative? = None
+    if saw_negative:
+        if neg_phase == "" or neg_type == "":
+            return Err("Test262 negative metadata requires both phase and type")
+        negative_opt = Some(Test262Negative(phase: neg_phase, error_type: neg_type))
+
+    Ok(Test262Metadata(
+        description: description,
+        esid: esid,
+        flags: flags,
+        includes: includes,
+        negative: negative_opt,
+        has_frontmatter: true
+    ))
+
+# reason: Builds the Test262 sta.js + assert.js JS prelude respecting raw/strict/includes metadata
+@allow(primitive_api)
+pub fn build_test262_prelude(meta: Test262Metadata, use_strict: bool) -> text:
+    if test262_has_flag(meta, "raw"):
+        return ""
+    var parts: [text] = []
+    if use_strict:
+        parts.push("\"use strict\";")
+
+    val expect_async = if test262_has_flag(meta, "async"): "true" else: "false"
+    parts.push("var __t262_expect_async_done = " + expect_async + ";")
+    parts.push(r"var __t262_last_error_name = '';")
+    parts.push(r"var __t262_last_error_msg = '';")
+    parts.push(r"var __t262_async_done = false;")
+    parts.push(r"var __t262_async_err = '';")
+    parts.push(r"function Test262Error(message) {")
+    parts.push(r"  this.name = 'Test262Error';")
+    parts.push(r"  this.message = message === undefined ? '' : String(message);")
+    parts.push(r"  __t262_last_error_name = 'Test262Error';")
+    parts.push(r"  __t262_last_error_msg = this.message;")
+    parts.push(r"}")
+    parts.push(r"Test262Error.prototype.toString = function() {")
+    parts.push(r"  return 'Test262Error: ' + this.message;")
+    parts.push(r"};")
+    parts.push(r"function $ERROR(message) {")
+    parts.push(r"  throw new Test262Error(message);")
+    parts.push(r"}")
+    parts.push(r"function $DONOTEVALUATE() {")
+    parts.push(r"  throw new Test262Error('Test262: This statement should not be evaluated.');")
+    parts.push(r"}")
+    parts.push(r"function $DONE(error) {")
+    parts.push(r"  __t262_async_done = true;")
+    parts.push(r"  if (error) {")
+    parts.push(r"    __t262_async_err = String(error);")
+    parts.push(r"  }")
+    parts.push(r"}")
+    parts.push(r"function assert(mustBeTrue, message) {")
+    parts.push(r"  if (mustBeTrue === true) {")
+    parts.push(r"    return;")
+    parts.push(r"  }")
+    parts.push(r"  var msg = message === undefined ? ('Expected true but got ' + String(mustBeTrue)) : String(message);")
+    parts.push(r"  throw new Test262Error(msg);")
+    parts.push(r"}")
+    parts.push(r"assert._isSameValue = function(a, b) {")
+    parts.push(r"  if (typeof a === 'number' && typeof b === 'number' && isNaN(a) && isNaN(b)) {")
+    parts.push(r"    return true;")
+    parts.push(r"  }")
+    parts.push(r"  if ((typeof a === 'number' && isNaN(a)) || (typeof b === 'number' && isNaN(b))) {")
+    parts.push(r"    return false;")
+    parts.push(r"  }")
+    parts.push(r"  if (a === b) {")
+    parts.push(r"    return a !== 0 || (1 / a) === (1 / b);")
+    parts.push(r"  }")
+    parts.push(r"  return a !== a && b !== b;")
+    parts.push(r"};")
+    parts.push(r"assert.sameValue = function(actual, expected, message) {")
+    parts.push(r"  if (assert._isSameValue(actual, expected)) {")
+    parts.push(r"    return;")
+    parts.push(r"  }")
+    parts.push(r"  var suffix = message === undefined ? '' : (' (' + String(message) + ')');")
+    parts.push(r"  throw new Test262Error('Expected SameValue(' + String(actual) + ', ' + String(expected) + ') to be true' + suffix);")
+    parts.push(r"};")
+    parts.push(r"assert.notSameValue = function(actual, unexpected, message) {")
+    parts.push(r"  if (!assert._isSameValue(actual, unexpected)) {")
+    parts.push(r"    return;")
+    parts.push(r"  }")
+    parts.push(r"  var suffix = message === undefined ? '' : (' (' + String(message) + ')');")
+    parts.push(r"  throw new Test262Error('Expected SameValue(' + String(actual) + ', ' + String(unexpected) + ') to be false' + suffix);")
+    parts.push(r"};")
+    parts.push(r"assert.throws = function(expectedErrorConstructor, func, message) {")
+    parts.push(r"  if (typeof func !== 'function') {")
+    parts.push(r"    throw new Test262Error('assert.throws requires a callable function');")
+    parts.push(r"  }")
+    parts.push(r"  var threw = false;")
+    parts.push(r"  var caught = undefined;")
+    parts.push(r"  try {")
+    parts.push(r"    func();")
+    parts.push(r"  } catch (err) {")
+    parts.push(r"    threw = true;")
+    parts.push(r"    caught = err;")
+    parts.push(r"  }")
+    parts.push(r"  var suffix = message === undefined ? '' : (' (' + String(message) + ')');")
+    parts.push(r"  if (!threw) {")
+    parts.push(r"    throw new Test262Error('Expected exception was not thrown' + suffix);")
+    parts.push(r"  }")
+    parts.push(r"  if (caught === null || (typeof caught !== 'object' && typeof caught !== 'function')) {")
+    parts.push(r"    throw new Test262Error('Unexpected primitive thrown: ' + String(caught) + suffix);")
+    parts.push(r"  }")
+    parts.push(r"  var expectedName = expectedErrorConstructor && expectedErrorConstructor.name ? expectedErrorConstructor.name : '';")
+    parts.push(r"  var isInst = false;")
+    parts.push(r"  try {")
+    parts.push(r"    isInst = caught instanceof expectedErrorConstructor;")
+    parts.push(r"  } catch (_ignore) {")
+    parts.push(r"    isInst = false;")
+    parts.push(r"  }")
+    parts.push(r"  if (!isInst && (expectedName === '' || caught.name !== expectedName)) {")
+    parts.push(r"    throw new Test262Error('Expected ' + expectedName + ' but caught ' + String(caught.name) + suffix);")
+    parts.push(r"  }")
+    parts.push(r"};")
+
+    if test262_has_include(meta, "compareArray.js"):
+        parts.push(r"assert.compareArray = function(actual, expected, message) {")
+        parts.push(r"  assert.sameValue(actual.length, expected.length, message);")
+        parts.push(r"  for (var i = 0; i < expected.length; i = i + 1) {")
+        parts.push(r"    assert.sameValue(actual[i], expected[i], message);")
+        parts.push(r"  }")
+        parts.push(r"};")
+
+    parts.join("\n") + "\n"
+
+# reason: Combines Test262 prelude and frontmatter-stripped test body into an executable JS script
+@allow(primitive_api)
+pub fn assemble_test262_script(source: text, meta: Test262Metadata, use_strict: bool) -> text:
+    if test262_has_flag(meta, "raw"):
+        return source
+    val body = strip_test262_frontmatter(source)
+    if val Some(neg) = meta.negative:
+        if neg.phase == "parse" or neg.phase == "early":
+            if use_strict:
+                return "\"use strict\";\n" + body
+            return body
+    build_test262_prelude(meta, use_strict) + body
+
+fn _negative_phase_matches(expected_phase: text, actual_phase: text) -> bool:
+    if expected_phase == "parse" or expected_phase == "early":
+        return actual_phase == "parse" or actual_phase == "early"
+    if expected_phase == "resolution":
+        return actual_phase == "resolution" or actual_phase == "parse"
+    if expected_phase == "runtime":
+        return actual_phase == "runtime"
+    expected_phase == actual_phase
+
+fn _negative_type_matches(expected_type: text, actual_type: text, message: text) -> bool:
+    if actual_type == expected_type:
+        return true
+    if actual_type == "" and message.contains(expected_type):
+        return true
+    false
+
+fn _evaluate_single_variant(
+    source: text,
+    meta: Test262Metadata,
+    use_strict: bool,
+    eval_fn: fn(text) -> JsEvalOutcome
+) -> (bool, text):
+    val script = assemble_test262_script(source, meta, use_strict)
+    val res = eval_fn(script)
+    val mode_tag = if use_strict: "[strict]" else: "[non-strict]"
+
+    match meta.negative:
+        case None:
+            if res.ok:
+                return (true, "ok")
+            val err_label = if res.error_type != "": res.error_type else: res.phase
+            (false, mode_tag + " " + err_label + ": " + res.message)
+        case Some(neg):
+            if res.ok:
+                return (
+                    false,
+                    mode_tag + " expected negative " + neg.phase + "/" + neg.error_type + " but script succeeded"
+                )
+            if not _negative_phase_matches(neg.phase, res.phase):
+                return (
+                    false,
+                    mode_tag + " expected negative phase " + neg.phase + " but failed in " + res.phase + " (" + res.message + ")"
+                )
+            if not _negative_type_matches(neg.error_type, res.error_type, res.message):
+                return (
+                    false,
+                    mode_tag + " expected negative type " + neg.error_type + " but got " + res.error_type + " (" + res.message + ")"
+                )
+            (true, "matched negative " + neg.phase + "/" + neg.error_type)
+
+# reason: Evaluates a single Test262 case across required strict/non-strict modes using an injected real JS engine callback
+@allow(primitive_api)
+pub fn evaluate_test262_case(
+    test_id: text,
+    source: text,
+    eval_fn: fn(text) -> JsEvalOutcome
+) -> TestRunOutcome:
+    val meta_res = parse_test262_frontmatter(source)
+    match meta_res:
+        case Err(parse_err):
+            return TestRunOutcome(
+                test_id: test_id,
+                actual: ExpectationStatus.Fail,
+                duration_ms: 0,
+                message: "frontmatter error: " + parse_err
+            )
+        case Ok(meta):
+            val is_raw = test262_has_flag(meta, "raw")
+            val only_strict = test262_has_flag(meta, "onlyStrict")
+            val no_strict = test262_has_flag(meta, "noStrict")
+            val is_module = test262_has_flag(meta, "module")
+
+            if is_raw or no_strict:
+                val single = _evaluate_single_variant(source, meta, false, eval_fn)
+                val status = if single.0: ExpectationStatus.Pass else: ExpectationStatus.Fail
+                return TestRunOutcome(test_id: test_id, actual: status, duration_ms: 1, message: single.1)
+
+            if only_strict or is_module:
+                val strict_res = _evaluate_single_variant(source, meta, true, eval_fn)
+                val status = if strict_res.0: ExpectationStatus.Pass else: ExpectationStatus.Fail
+                return TestRunOutcome(test_id: test_id, actual: status, duration_ms: 1, message: strict_res.1)
+
+            val sloppy_res = _evaluate_single_variant(source, meta, false, eval_fn)
+            if not sloppy_res.0:
+                return TestRunOutcome(
+                    test_id: test_id,
+                    actual: ExpectationStatus.Fail,
+                    duration_ms: 1,
+                    message: sloppy_res.1
+                )
+            val strict_res = _evaluate_single_variant(source, meta, true, eval_fn)
+            if not strict_res.0:
+                return TestRunOutcome(
+                    test_id: test_id,
+                    actual: ExpectationStatus.Fail,
+                    duration_ms: 1,
+                    message: strict_res.1
+                )
+            TestRunOutcome(test_id: test_id, actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok")
+
+# reason: Classifies a Test262 pass-rate percentage into the roadmap conformance phases (40% / 75% / 88%)
+@allow(primitive_api)
+pub fn classify_test262_milestone(pass_rate_pct: f64) -> text:
+    if pass_rate_pct >= 88.0:
+        return "Phase 3: 88%"
+    if pass_rate_pct >= 75.0:
+        return "Phase 2: 75%"
+    if pass_rate_pct >= 40.0:
+        return "Phase 1: 40%"
+    "Below Phase 1 (<40%)"
+
+# reason: Runs a corpus of Test262Case items through an injected real JS engine callback and summarizes pass rate and milestone
+@allow(primitive_api)
+pub fn run_test262_corpus(
+    cases: [Test262Case],
+    eval_fn: fn(text) -> JsEvalOutcome
+) -> Test262SuiteSummary:
+    var outcomes: [TestRunOutcome] = []
+    var passed: i64 = 0
+    var failed: i64 = 0
+    var i = 0
+    val total = cases.len()
+    while i < total:
+        val c = cases[i]
+        val outcome = evaluate_test262_case(c.test_id, c.source, eval_fn)
+        if outcome.actual == ExpectationStatus.Pass:
+            passed = passed + 1
+        else:
+            failed = failed + 1
+        outcomes.push(outcome)
+        i = i + 1
+    var pass_rate_pct = 0.0
+    if total > 0:
+        pass_rate_pct = (passed as f64) * 100.0 / (total as f64)
+    Test262SuiteSummary(
+        outcomes: outcomes,
+        passed: passed,
+        failed: failed,
+        total: total,
+        pass_rate_pct: pass_rate_pct,
+        milestone: classify_test262_milestone(pass_rate_pct)
+    )
+
+# Built-in representative ES5/ES6/Promise/Array/TypedArray/Proxy/Strict/Negative
+# Test262-formatted smoke corpus executed against Simple's real JS engine.
+pub fn builtin_test262_smoke_corpus() -> [Test262Case]:
+    var corpus: [Test262Case] = []
+
+    corpus.push(Test262Case(
+        test_id: "language/types/number/same-value-zero-nan.js",
+        category: "es5",
+        source: [
+            r"/*---",
+            r"description: SameValue distinguishes +0 from -0 and equates NaN with NaN",
+            r"esid: sec-samevalue",
+            r"includes: [assert.js, sta.js]",
+            r"---*/",
+            r"assert.sameValue(0 / 0, NaN, 'NaN equals NaN under SameValue');",
+            r"assert.notSameValue(+0, -0, '+0 and -0 are distinct under SameValue');",
+            r"assert.sameValue(40 + 2, 42);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/expressions/function/closure-capture-es5.js",
+        category: "es5",
+        source: [
+            r"/*---",
+            r"description: Nested closures capture and mutate outer lexical bindings",
+            r"esid: sec-function-definitions",
+            r"---*/",
+            r"function makeAccumulator(seed) {",
+            r"  var total = seed;",
+            r"  return function(delta) {",
+            r"    total = total + delta;",
+            r"    return total;",
+            r"  };",
+            r"}",
+            r"var acc = makeAccumulator(10);",
+            r"assert.sameValue(acc(5), 15);",
+            r"assert.sameValue(acc(7), 22);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Object/keys-and-assign-es6.js",
+        category: "es5",
+        source: [
+            r"/*---",
+            r"description: Object.keys and Object.assign copy enumerable own properties",
+            r"esid: sec-object.assign",
+            r"includes: [compareArray.js]",
+            r"---*/",
+            r"var target = { a: 1 };",
+            r"var merged = Object.assign(target, { b: 2, c: 3 });",
+            r"assert.sameValue(merged, target);",
+            r"assert.compareArray(Object.keys(merged), ['a', 'b', 'c']);",
+            r"assert.sameValue(merged.a + merged.b + merged.c, 6);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/statements/let-const/block-scope-arrow-es6.js",
+        category: "es6",
+        source: [
+            r"/*---",
+            r"description: Block-scoped let/const bindings and arrow functions preserve lexical values",
+            r"esid: sec-let-and-const-declarations",
+            r"---*/",
+            r"let outer = 100;",
+            r"const scale = (x, factor) => x * factor;",
+            r"{",
+            r"  let outer = 25;",
+            r"  assert.sameValue(scale(outer, 2), 50);",
+            r"}",
+            r"assert.sameValue(outer, 100);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/destructuring/binding/object-and-array-rest.js",
+        category: "es6",
+        source: [
+            r"/*---",
+            r"description: Object and array destructuring with defaults and rest elements",
+            r"esid: sec-destructuring-binding-patterns",
+            r"---*/",
+            r"const { x, y = 9 } = { x: 4 };",
+            r"const [head, ...tail] = [10, 20, 30, 40];",
+            r"assert.sameValue(x + y, 13);",
+            r"assert.sameValue(head, 10);",
+            r"assert.sameValue(tail.length, 3);",
+            r"assert.sameValue(tail[2], 40);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/statements/class/subclass-inheritance-es6.js",
+        category: "es6",
+        source: [
+            r"/*---",
+            r"description: ES6 class inheritance dispatches subclass and superclass methods",
+            r"esid: sec-class-definitions",
+            r"---*/",
+            r"class Shape {",
+            r"  constructor(kind) {",
+            r"    this.kind = kind;",
+            r"  }",
+            r"  describe() {",
+            r"    return 'shape:' + this.kind;",
+            r"  }",
+            r"}",
+            r"class Rect extends Shape {",
+            r"  constructor(w, h) {",
+            r"    super('rect');",
+            r"    this.w = w;",
+            r"    this.h = h;",
+            r"  }",
+            r"  area() {",
+            r"    return this.w * this.h;",
+            r"  }",
+            r"}",
+            r"var r = new Rect(6, 7);",
+            r"assert.sameValue(r.describe(), 'shape:rect');",
+            r"assert.sameValue(r.area(), 42);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Map-Set/collection-semantics-es6.js",
+        category: "es6",
+        source: [
+            r"/*---",
+            r"description: Map and Set store unique keys and preserve insertion lookup",
+            r"esid: sec-keyed-collections",
+            r"---*/",
+            r"var m = new Map();",
+            r"m.set('alpha', 11);",
+            r"m.set('beta', 22);",
+            r"assert.sameValue(m.get('alpha') + m.get('beta'), 33);",
+            r"var s = new Set([1, 2, 2, 3, 3]);",
+            r"assert.sameValue(s.has(2), true);",
+            r"assert.sameValue(s.size, 3);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Proxy/get-set-reflect-traps.js",
+        category: "proxy_reflect",
+        source: [
+            r"/*---",
+            r"description: Proxy get and set traps intercept property access with Reflect",
+            r"esid: sec-proxy-objects",
+            r"---*/",
+            r"var backing = { count: 3 };",
+            r"var p = new Proxy(backing, {",
+            r"  get: function(target, prop) {",
+            r"    if (prop === 'doubled') {",
+            r"      return target.count * 2;",
+            r"    }",
+            r"    return Reflect.get(target, prop);",
+            r"  },",
+            r"  set: function(target, prop, value) {",
+            r"    return Reflect.set(target, prop, value + 1);",
+            r"  }",
+            r"});",
+            r"assert.sameValue(p.doubled, 6);",
+            r"p.count = 9;",
+            r"assert.sameValue(backing.count, 10);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Array/prototype/higher-order-methods.js",
+        category: "array",
+        source: [
+            r"/*---",
+            r"description: Array.prototype.map, filter, reduce, every, and some",
+            r"esid: sec-properties-of-the-array-prototype-object",
+            r"---*/",
+            r"var nums = [1, 2, 3, 4, 5, 6];",
+            r"var sumEvenSquares = nums",
+            r"  .filter(function(n) { return n % 2 === 0; })",
+            r"  .map(function(n) { return n * n; })",
+            r"  .reduce(function(acc, n) { return acc + n; }, 0);",
+            r"assert.sameValue(sumEvenSquares, 56);",
+            r"assert.sameValue(nums.every(function(n) { return n > 0; }), true);",
+            r"assert.sameValue(nums.some(function(n) { return n === 5; }), true);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/TypedArrayConstructors/Uint8Array-DataView.js",
+        category: "typed_array",
+        source: [
+            r"/*---",
+            r"description: ArrayBuffer, Uint8Array, and DataView read/write binary views",
+            r"esid: sec-typedarray-objects",
+            r"---*/",
+            r"var buf = new ArrayBuffer(4);",
+            r"var view = new DataView(buf);",
+            r"view.setUint16(0, 0x1234, false);",
+            r"view.setUint16(2, 0xABCD, false);",
+            r"var bytes = new Uint8Array(buf);",
+            r"assert.sameValue(bytes.length, 4);",
+            r"assert.sameValue(bytes[0], 0x12);",
+            r"assert.sameValue(bytes[1], 0x34);",
+            r"assert.sameValue(bytes[2], 0xAB);",
+            r"assert.sameValue(bytes[3], 0xCD);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Promise/prototype/then/microtask-chain.js",
+        category: "promise",
+        source: [
+            r"/*---",
+            r"description: Promise.resolve chains fulfillment microtasks and signals $DONE",
+            r"esid: sec-promise.prototype.then",
+            r"flags: [async]",
+            r"---*/",
+            r"var log = [];",
+            r"Promise.resolve(3)",
+            r"  .then(function(v) {",
+            r"    log.push(v);",
+            r"    return v * 4;",
+            r"  })",
+            r"  .then(function(v) {",
+            r"    log.push(v);",
+            r"    if (log.length !== 2 || log[0] !== 3 || log[1] !== 12) {",
+            r"      $DONE('unexpected promise chain result: ' + log.join(','));",
+            r"      return;",
+            r"    }",
+            r"    $DONE();",
+            r"  }, $DONE);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "built-ins/Promise/prototype/catch/rejection-recovery.js",
+        category: "promise",
+        source: [
+            r"/*---",
+            r"description: Promise.reject routes rejection through .catch handler",
+            r"esid: sec-promise.prototype.catch",
+            r"flags: [async]",
+            r"---*/",
+            r"Promise.reject('boom')",
+            r"  .catch(function(reason) {",
+            r"    return 'recovered:' + reason;",
+            r"  })",
+            r"  .then(function(val) {",
+            r"    if (val !== 'recovered:boom') {",
+            r"      $DONE('expected recovered:boom, got ' + val);",
+            r"      return;",
+            r"    }",
+            r"    $DONE();",
+            r"  }, $DONE);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/directive-prologue/strict-this-undefined.js",
+        category: "strict",
+        source: [
+            r"/*---",
+            r"description: Unqualified function call in strict mode binds this to undefined",
+            r"esid: sec-strict-mode-code",
+            r"flags: [onlyStrict]",
+            r"---*/",
+            r"function inspectThis() {",
+            r"  return this;",
+            r"}",
+            r"assert.sameValue(inspectThis(), undefined);"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "harness/assert-throws-typeerror-null-property.js",
+        category: "es5",
+        source: [
+            r"/*---",
+            r"description: assert.throws verifies TypeError when reading a property of null",
+            r"esid: sec-property-accessors",
+            r"---*/",
+            r"assert.throws(TypeError, function() {",
+            r"  var v = null;",
+            r"  return v.missingProp;",
+            r"});"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/statements/var/syntax-error-invalid-ident.js",
+        category: "negative",
+        source: [
+            r"/*---",
+            r"description: Invalid numeric identifier in var declaration produces parse SyntaxError",
+            r"esid: sec-variable-statement",
+            r"negative:",
+            r"  phase: parse",
+            r"  type: SyntaxError",
+            r"---*/",
+            r"$DONOTEVALUATE();",
+            r"var broken = (1 + ;"
+        ].join("\n")
+    ))
+
+    corpus.push(Test262Case(
+        test_id: "language/identifiers/undeclared-reference-error.js",
+        category: "negative",
+        source: [
+            r"/*---",
+            r"description: Reading an undeclared identifier throws a runtime ReferenceError",
+            r"esid: sec-identifiers-runtime-semantics-evaluation",
+            r"negative:",
+            r"  phase: runtime",
+            r"  type: ReferenceError",
+            r"---*/",
+            r"var unreachable = __definitely_undeclared_test262_ident_xyz + 1;"
+        ].join("\n")
+    ))
+
+    corpus
+
+# reason: Formats a Test262SuiteSummary (and optional RatchetDiff) as canonical SDN
+@allow(primitive_api)
+pub fn format_test262_summary_sdn(summary: Test262SuiteSummary, ratchet: RatchetDiff?) -> text:
+    var outcome_rows: [SdnValue] = []
+    var i = 0
+    val n = summary.outcomes.len()
+    while i < n:
+        val o = summary.outcomes[i]
+        var d: Dict<text, SdnValue> = {}
+        d["test_id"] = SdnValue.String(o.test_id)
+        d["actual"] = SdnValue.String(expectation_status_to_text(o.actual))
+        d["duration_ms"] = SdnValue.Int(o.duration_ms)
+        d["message"] = SdnValue.String(o.message)
+        outcome_rows.push(SdnValue.Dict(d))
+        i = i + 1
+
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.browser_verify.test262_summary.v1")
+    root["passed"] = SdnValue.Int(summary.passed)
+    root["failed"] = SdnValue.Int(summary.failed)
+    root["total"] = SdnValue.Int(summary.total)
+    root["pass_rate_pct"] = SdnValue.Float(summary.pass_rate_pct)
+    root["milestone"] = SdnValue.String(summary.milestone)
+    if val Some(r) = ratchet:
+        root["gate_passed"] = SdnValue.Bool(r.gate_passed)
+        root["baseline_pass_rate_pct"] = SdnValue.Float(r.baseline_pass_rate_pct)
+    root["outcomes"] = SdnValue.Array(outcome_rows)
+    sdn_encode_canonical(SdnValue.Dict(root))
+
+fn _t262_json_escape(raw: text) -> text:
+    var out = raw.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    out
+
+fn _t262_json_quote(raw: text) -> text:
+    "\"" + _t262_json_escape(raw) + "\""
+
+fn _t262_json_float(v: f64) -> text:
+    val s = v.to_text()
+    if s.contains(".") or s.contains("e") or s.contains("E"):
+        return s
+    s + ".0"
+
+# reason: Formats a Test262SuiteSummary (and optional RatchetDiff) as JSON for external test262 dashboards
+@allow(primitive_api)
+pub fn format_test262_summary_json(summary: Test262SuiteSummary, ratchet: RatchetDiff?) -> text:
+    var outcome_items: [text] = []
+    var i = 0
+    val n = summary.outcomes.len()
+    while i < n:
+        val o = summary.outcomes[i]
+        var ofields: [text] = []
+        ofields.push(_t262_json_quote("test_id") + ": " + _t262_json_quote(o.test_id))
+        ofields.push(_t262_json_quote("actual") + ": " + _t262_json_quote(expectation_status_to_text(o.actual)))
+        ofields.push(_t262_json_quote("duration_ms") + ": " + o.duration_ms.to_text())
+        ofields.push(_t262_json_quote("message") + ": " + _t262_json_quote(o.message))
+        outcome_items.push("{" + ofields.join(", ") + "}")
+        i = i + 1
+
+    var fields: [text] = []
+    fields.push(_t262_json_quote("schema") + ": " + _t262_json_quote("simple.browser_verify.test262_summary.v1"))
+    fields.push(_t262_json_quote("passed") + ": " + summary.passed.to_text())
+    fields.push(_t262_json_quote("failed") + ": " + summary.failed.to_text())
+    fields.push(_t262_json_quote("total") + ": " + summary.total.to_text())
+    fields.push(_t262_json_quote("pass_rate_pct") + ": " + _t262_json_float(summary.pass_rate_pct))
+    fields.push(_t262_json_quote("milestone") + ": " + _t262_json_quote(summary.milestone))
+    if val Some(r) = ratchet:
+        val gp = if r.gate_passed: "true" else: "false"
+        fields.push(_t262_json_quote("gate_passed") + ": " + gp)
+        fields.push(_t262_json_quote("baseline_pass_rate_pct") + ": " + _t262_json_float(r.baseline_pass_rate_pct))
+    fields.push(_t262_json_quote("outcomes") + ": [" + outcome_items.join(", ") + "]")
+    "{" + fields.join(", ") + "}"

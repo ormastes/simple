@@ -1,0 +1,773 @@
+# @cover src/lib/common/video/vp9_obu_parse.spl 85%
+# @cover src/lib/common/audio/opus_packet.spl 85%
+# @cover src/lib/common/media/decode_pipeline.spl 85%
+# @tag: media, video, audio, vp9, av1, opus, decode-pipeline, youtube
+#
+# Unit Specification for Pure-Simple VP9 / AV1 OBU / Opus Bitstream Parsers
+# & Bounded Streaming Media Decode Pipeline (Carbon YT-3)
+
+use std.spec.{describe, context, it, expect}
+use std.common.media.core.{
+    CodecError, MediaCategory, ReleaseChannel,
+    RationalTimebase, ResourceBudget
+}
+use std.common.media.pixel.{
+    PixelFormat, ColorMatrix, ColorRange, VideoFrame,
+    argb_to_yuv420p
+}
+use std.common.media.container.{
+    BmffTrackId, BmffSampleDescriptionIndex, BmffSampleDuration,
+    BmffSampleSize, BmffSampleFlags, BmffTrackExtendsDefaults,
+    WebmTimestampScale,
+    bmff_encode_box, ebml_encode_element, ebml_encode_simple_block
+}
+use std.common.video.y4m.{Y4mStream, encode_y4m}
+use std.common.video.vp9_obu_parse.{
+    VP9_KEY_FRAME, VP9_INTER_FRAME, VP9_CS_BT_709, VP9_CS_BT_2020,
+    AV1_OBU_SEQUENCE_HEADER, AV1_OBU_TEMPORAL_DELIMITER,
+    AV1_OBU_FRAME_HEADER, AV1_OBU_TILE_GROUP, AV1_OBU_METADATA, AV1_OBU_FRAME,
+    BitReader,
+    vp9_parse_superframe_index, vp9_parse_uncompressed_header,
+    vp9_parse_uncompressed_header_with_budget,
+    av1_parse_obus_bounded, av1_parse_sequence_header,
+    av1_parse_sequence_header_with_budget
+}
+use std.common.audio.wav_encode.{encode_wav_pcm16}
+use std.common.audio.flac.{encode_flac}
+use std.common.audio.opus_packet.{
+    OpusMode, OpusBandwidth,
+    opus_mode_label, opus_bandwidth_label,
+    opus_parse_head, opus_parse_toc, opus_apply_pre_skip_and_gain
+}
+use std.common.media.decode_pipeline.{
+    AvSyncAction, AvSyncClock,
+    BoundedVideoFrameRing, BoundedAudioPcmRing,
+    DemuxedPacket, VideoDecoderProvider, AudioDecoderProvider,
+    MediaDecodePipeline, make_demuxed_packet
+}
+
+# ============================================================================
+# Spec Bitstream Construction Helpers (Normative MSB-First Bit Writer)
+# ============================================================================
+
+class _SpecBitWriter:
+    buf: [u8]
+    acc: i64
+    nbits: i64
+
+impl _SpecBitWriter:
+    static fn new() -> _SpecBitWriter:
+        _SpecBitWriter(buf: [], acc: 0, nbits: 0)
+
+    me write_bits(value: i64, count: i64):
+        var i = count - 1
+        while i >= 0:
+            val bit = (value >> i) & 1
+            self.acc = (self.acc << 1) | bit
+            self.nbits = self.nbits + 1
+            if self.nbits == 8:
+                self.buf.push((self.acc & 0xFF) as u8)
+                self.acc = 0
+                self.nbits = 0
+            i = i - 1
+
+    me finish_bytes() -> [u8]:
+        if self.nbits > 0:
+            self.write_bits(0, 8 - self.nbits)
+        self.buf
+
+fn _append_u8(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _push_u32_be(dst: [u8], v: i64) -> [u8]:
+    var out = dst
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _build_vp9_keyframe_bytes(
+    profile: i64,
+    ten_or_twelve: i64,
+    color_space: i64,
+    color_range: i64,
+    width: i64,
+    height: i64,
+    render_width: i64,
+    render_height: i64,
+    lf_level: i64,
+    base_q: i64,
+    tile_cols_inc_bits: [i64],
+    tile_rows_bits: [i64]
+) -> [u8]:
+    val bw = _SpecBitWriter.new()
+    bw.write_bits(2, 2)                       # frame_marker = 0b10
+    bw.write_bits(profile & 1, 1)             # profile_low_bit
+    bw.write_bits((profile >> 1) & 1, 1)      # profile_high_bit
+    if profile == 3:
+        bw.write_bits(0, 1)                   # reserved_zero
+    bw.write_bits(0, 1)                       # show_existing_frame = 0
+    bw.write_bits(0, 1)                       # frame_type = KEY_FRAME (0)
+    bw.write_bits(1, 1)                       # show_frame = 1
+    bw.write_bits(0, 1)                       # error_resilient_mode = 0
+    bw.write_bits(0x49, 8)                    # sync byte 0
+    bw.write_bits(0x83, 8)                    # sync byte 1
+    bw.write_bits(0x42, 8)                    # sync byte 2
+    if profile >= 2:
+        bw.write_bits(ten_or_twelve, 1)
+    bw.write_bits(color_space, 3)
+    if color_space != 7:
+        bw.write_bits(color_range, 1)
+        if profile == 1 or profile == 3:
+            bw.write_bits(1, 1)               # subsampling_x
+            bw.write_bits(0, 1)               # subsampling_y
+            bw.write_bits(0, 1)               # reserved_zero
+    bw.write_bits(width - 1, 16)
+    bw.write_bits(height - 1, 16)
+    val has_diff_render = render_width != width or render_height != height
+    if has_diff_render:
+        bw.write_bits(1, 1)
+        bw.write_bits(render_width - 1, 16)
+        bw.write_bits(render_height - 1, 16)
+    else:
+        bw.write_bits(0, 1)
+    bw.write_bits(1, 1)                       # refresh_frame_context
+    bw.write_bits(1, 1)                       # frame_parallel_decoding_mode
+    bw.write_bits(1, 2)                       # frame_context_idx
+    bw.write_bits(lf_level, 6)                # loop_filter_level
+    bw.write_bits(3, 3)                       # loop_filter_sharpness
+    bw.write_bits(0, 1)                       # loop_filter_delta_enabled = 0
+    bw.write_bits(base_q, 8)                  # base_q_idx
+    bw.write_bits(0, 3)                       # delta_q_y_dc, uv_dc, uv_ac = 0
+    bw.write_bits(0, 1)                       # segmentation_enabled = 0
+    var i: i64 = 0
+    while i < tile_cols_inc_bits.len():
+        bw.write_bits(tile_cols_inc_bits[i], 1)
+        i = i + 1
+    i = 0
+    while i < tile_rows_bits.len():
+        bw.write_bits(tile_rows_bits[i], 1)
+        i = i + 1
+    bw.write_bits(48, 16)                     # compressed_header_size = 48
+    bw.finish_bytes()
+
+fn _build_av1_seq_header_payload(
+    seq_profile: i64,
+    width: i64,
+    height: i64,
+    high_bitdepth: bool,
+    cp: i64,
+    tc: i64,
+    mc: i64,
+    full_range: bool
+) -> [u8]:
+    val bw = _SpecBitWriter.new()
+    bw.write_bits(seq_profile, 3)             # seq_profile
+    bw.write_bits(0, 1)                       # still_picture = 0
+    bw.write_bits(0, 1)                       # reduced_still_picture_header = 0
+    bw.write_bits(0, 1)                       # timing_info_present_flag = 0
+    bw.write_bits(0, 1)                       # initial_display_delay_present_flag = 0
+    bw.write_bits(0, 5)                       # operating_points_cnt_minus_1 = 0
+    bw.write_bits(0, 12)                      # operating_point_idc[0] = 0
+    bw.write_bits(5, 5)                       # seq_level_idx[0] = 5 (<= 7, no tier bit)
+    bw.write_bits(15, 4)                      # frame_width_bits_minus_1 = 15 (16 bits)
+    bw.write_bits(15, 4)                      # frame_height_bits_minus_1 = 15 (16 bits)
+    bw.write_bits(width - 1, 16)              # max_frame_width_minus_1
+    bw.write_bits(height - 1, 16)             # max_frame_height_minus_1
+    bw.write_bits(0, 1)                       # frame_id_numbers_present_flag = 0
+    bw.write_bits(1, 1)                       # use_128x128_superblock
+    bw.write_bits(1, 1)                       # enable_filter_intra
+    bw.write_bits(1, 1)                       # enable_intra_edge_filter
+    bw.write_bits(1, 1)                       # enable_interintra_compound
+    bw.write_bits(1, 1)                       # enable_masked_compound
+    bw.write_bits(1, 1)                       # enable_warped_motion
+    bw.write_bits(1, 1)                       # enable_dual_filter
+    bw.write_bits(1, 1)                       # enable_order_hint = 1
+    bw.write_bits(1, 1)                       # enable_jnt_comp
+    bw.write_bits(1, 1)                       # enable_ref_frame_mvs
+    bw.write_bits(1, 1)                       # seq_choose_screen_content_tools = 1
+    bw.write_bits(1, 1)                       # seq_choose_integer_mv = 1
+    bw.write_bits(6, 3)                       # order_hint_bits_minus_1 = 6
+    bw.write_bits(0, 1)                       # enable_superres = 0
+    bw.write_bits(1, 1)                       # enable_cdef = 1
+    bw.write_bits(1, 1)                       # enable_restoration = 1
+    # color_config()
+    bw.write_bits(if high_bitdepth: 1 else: 0, 1)
+    if seq_profile == 2 and high_bitdepth:
+        bw.write_bits(0, 1)                   # twelve_bit = 0 -> 10-bit
+    if seq_profile != 1:
+        bw.write_bits(0, 1)                   # mono_chrome = 0
+    bw.write_bits(1, 1)                       # color_description_present_flag = 1
+    bw.write_bits(cp, 8)
+    bw.write_bits(tc, 8)
+    bw.write_bits(mc, 8)
+    bw.write_bits(if full_range: 1 else: 0, 1)
+    bw.finish_bytes()
+
+fn _build_opus_head_stereo(pre_skip: i64, sample_rate: i64, gain_q78: i64) -> [u8]:
+    var g = gain_q78
+    if g < 0:
+        g = g + 65536
+    [
+        79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,  # "OpusHead"
+        1u8,                                                   # version = 1
+        2u8,                                                   # channel_count = 2
+        (pre_skip & 0xFF) as u8, ((pre_skip >> 8) & 0xFF) as u8,
+        (sample_rate & 0xFF) as u8, ((sample_rate >> 8) & 0xFF) as u8,
+        ((sample_rate >> 16) & 0xFF) as u8, ((sample_rate >> 24) & 0xFF) as u8,
+        (g & 0xFF) as u8, ((g >> 8) & 0xFF) as u8,
+        0u8                                                    # mapping_family = 0
+    ]
+
+fn _make_solid_yuv420_frame(width: i64, height: i64, argb_color: u32, pts_ms: i64) -> VideoFrame:
+    var px: [u32] = []
+    var i: i64 = 0
+    while i < width * height:
+        px.push(argb_color)
+        i = i + 1
+    val tb = RationalTimebase(num: 1, den: 1000)
+    argb_to_yuv420p(px, width, height, ColorMatrix.BT709, ColorRange.Limited, pts_ms, tb).unwrap()
+
+fn _build_fmp4_two_sample_segment(sample0: [u8], sample1: [u8], base_decode_ticks: i64) -> [u8]:
+    # tfhd: version=0, flags=0x020000 (default-base-is-moof), track_id=1
+    var tfhd_payload = _push_u32_be([], 0x020000)
+    tfhd_payload = _push_u32_be(tfhd_payload, 1)
+    val tfhd_box = bmff_encode_box("tfhd", tfhd_payload, false).unwrap()
+
+    # tfdt: version=0, flags=0, baseMediaDecodeTime
+    var tfdt_payload = _push_u32_be([], 0)
+    tfdt_payload = _push_u32_be(tfdt_payload, base_decode_ticks)
+    val tfdt_box = bmff_encode_box("tfdt", tfdt_payload, false).unwrap()
+
+    # Build temporary trun with placeholder data_offset to measure exact moof byte size
+    # trun flags = 0x000301 (data-offset-present | sample-duration-present | sample-size-present)
+    var trun_tmp = _push_u32_be([], 0x000301)
+    trun_tmp = _push_u32_be(trun_tmp, 2)
+    trun_tmp = _push_u32_be(trun_tmp, 0)
+    trun_tmp = _push_u32_be(trun_tmp, 3000)
+    trun_tmp = _push_u32_be(trun_tmp, sample0.len())
+    trun_tmp = _push_u32_be(trun_tmp, 3000)
+    trun_tmp = _push_u32_be(trun_tmp, sample1.len())
+    val trun_tmp_box = bmff_encode_box("trun", trun_tmp, false).unwrap()
+    val traf_tmp = bmff_encode_box("traf", _append_u8(_append_u8(tfhd_box, tfdt_box), trun_tmp_box), false).unwrap()
+    val moof_tmp = bmff_encode_box("moof", traf_tmp, false).unwrap()
+
+    # mdat header is 8 bytes immediately following moof
+    val data_offset = moof_tmp.len() + 8
+    var trun_payload = _push_u32_be([], 0x000301)
+    trun_payload = _push_u32_be(trun_payload, 2)
+    trun_payload = _push_u32_be(trun_payload, data_offset)
+    trun_payload = _push_u32_be(trun_payload, 3000)
+    trun_payload = _push_u32_be(trun_payload, sample0.len())
+    trun_payload = _push_u32_be(trun_payload, 3000)
+    trun_payload = _push_u32_be(trun_payload, sample1.len())
+    val trun_box = bmff_encode_box("trun", trun_payload, false).unwrap()
+
+    val traf_box = bmff_encode_box("traf", _append_u8(_append_u8(tfhd_box, tfdt_box), trun_box), false).unwrap()
+    val moof_box = bmff_encode_box("moof", traf_box, false).unwrap()
+    val mdat_box = bmff_encode_box("mdat", _append_u8(sample0, sample1), false).unwrap()
+    _append_u8(moof_box, mdat_box)
+
+fn _mock_vp9_provider_decode(pkt: DemuxedPacket, _budget: ResourceBudget) -> Result<[VideoFrame], CodecError>:
+    val hdr = vp9_parse_uncompressed_header(pkt.payload)
+    if val Err(msg) = hdr:
+        return Err(CodecError.InvalidHeader(msg))
+    val h = hdr.unwrap()
+    Ok([_make_solid_yuv420_frame(h.frame_width, h.frame_height, 0xFF20C040u32, pkt.pts_ms)])
+
+fn _mock_opus_provider_decode(pkt: DemuxedPacket, _budget: ResourceBudget) -> Result<[i16], CodecError>:
+    val info_r = opus_parse_toc(pkt.payload)
+    if val Err(msg) = info_r:
+        return Err(CodecError.InvalidHeader(msg))
+    val info = info_r.unwrap()
+    val ch = if info.stereo: 2 else: 1
+    val total = info.total_samples_48k * ch
+    var pcm: [i16] = []
+    var i: i64 = 0
+    while i < total:
+        pcm.push(4000 as i16)
+        i = i + 1
+    Ok(pcm)
+
+# ============================================================================
+# Executable Unit Specifications
+# ============================================================================
+
+describe "VP9 bitstream, uncompressed header & Annex B superframe parser":
+    context "Annex B superframe index framing":
+        it "returns a single full-packet slice for normal non-superframe VP9 packets":
+            val normal = _build_vp9_keyframe_bytes(
+                0, 0, VP9_CS_BT_709, 0, 1280, 720, 1280, 720, 24, 80, [0], [0]
+            )
+            var pkt = normal
+            pkt.push(0x15u8)  # trailing byte without 0xC0 marker
+            val slices = vp9_parse_superframe_index(pkt).unwrap()
+            val ok = slices.len() == 1 and
+                slices[0].offset == 0 and
+                slices[0].size == pkt.len() and
+                not slices[0].is_superframe_member
+            expect(ok).to_equal(true)
+
+        it "extracts bounded non-overlapping sub-frames from a valid 2-frame Annex B superframe":
+            val f0 = _build_vp9_keyframe_bytes(
+                0, 0, VP9_CS_BT_709, 0, 640, 360, 640, 360, 18, 65, [0], [0]
+            )
+            val f1 = _build_vp9_keyframe_bytes(
+                0, 0, VP9_CS_BT_709, 0, 640, 360, 640, 360, 22, 70, [0], [0]
+            )
+            # 2 frames (frames-1 = 1), 2 bytes per size ((2-1)<<3 = 0x08) -> marker 0xC9
+            val s0 = f0.len()
+            val s1 = f1.len()
+            var super_pkt = _append_u8(f0, f1)
+            val idx_bytes: [u8] = [
+                0xC9u8,
+                (s0 & 0xFF) as u8, ((s0 >> 8) & 0xFF) as u8,
+                (s1 & 0xFF) as u8, ((s1 >> 8) & 0xFF) as u8,
+                0xC9u8
+            ]
+            super_pkt = _append_u8(super_pkt, idx_bytes)
+
+            val slices = vp9_parse_superframe_index(super_pkt).unwrap()
+            val ok = slices.len() == 2 and
+                slices[0].offset == 0 and
+                slices[0].size == s0 and
+                slices[0].is_superframe_member and
+                slices[1].offset == s0 and
+                slices[1].size == s1 and
+                slices[0].offset + slices[0].size == slices[1].offset
+            expect(ok).to_equal(true)
+
+        it "rejects corrupted superframes with mismatched start/end markers":
+            var bad_pkt: [u8] = [1u8, 2u8, 3u8, 4u8, 0xC0u8, 4u8, 0xC1u8]
+            bad_pkt[4] = 0xC0u8
+            expect(vp9_parse_superframe_index(bad_pkt).is_err()).to_equal(true)
+
+    context "VP9 Spec §6.2 uncompressed header bit-level parsing":
+        it "parses Profile 0 1280x720 (render 1920x1080) BT.709 keyframe fields and tile log2":
+            # 1280px -> sb64_cols = 20 -> min_log2=0, max_log2=2; [1, 0] -> tile_cols_log2 = 1; [1, 1] -> tile_rows_log2 = 2
+            val kf = _build_vp9_keyframe_bytes(
+                0, 0, VP9_CS_BT_709, 0,
+                1280, 720, 1920, 1080,
+                28, 95,
+                [1, 0], [1, 1]
+            )
+            expect(kf[0] == 0x82u8 and kf[1] == 0x49u8 and kf[2] == 0x83u8 and kf[3] == 0x42u8).to_equal(true)
+            val hdr = vp9_parse_uncompressed_header(kf).unwrap()
+            val ok = hdr.profile == 0 and
+                not hdr.show_existing_frame and
+                hdr.frame_type == VP9_KEY_FRAME and
+                hdr.show_frame and
+                not hdr.error_resilient_mode and
+                hdr.bit_depth == 8 and
+                hdr.color_space == VP9_CS_BT_709 and
+                hdr.color_range == 0 and
+                hdr.subsampling_x == 1 and
+                hdr.subsampling_y == 1 and
+                hdr.frame_width == 1280 and
+                hdr.frame_height == 720 and
+                hdr.render_width == 1920 and
+                hdr.render_height == 1080 and
+                hdr.loop_filter_level == 28 and
+                hdr.base_q_idx == 95 and
+                hdr.tile_cols_log2 == 1 and
+                hdr.tile_rows_log2 == 2 and
+                hdr.compressed_header_size == 48
+            expect(ok).to_equal(true)
+
+        it "parses Profile 2 10-bit BT.2020 HDR keyframe and enforces ResourceBudget pixel ceiling":
+            val hdr10_kf = _build_vp9_keyframe_bytes(
+                2, 0, VP9_CS_BT_2020, 1,
+                3840, 2160, 3840, 2160,
+                16, 52,
+                [0], [0]
+            )
+            val parsed = vp9_parse_uncompressed_header(hdr10_kf).unwrap()
+            val ok_default = parsed.profile == 2 and
+                parsed.bit_depth == 10 and
+                parsed.color_space == VP9_CS_BT_2020 and
+                parsed.color_range == 1 and
+                parsed.frame_width == 3840 and
+                parsed.frame_height == 2160
+            # Strict embedded budget caps max_pixels at 1920x1080 (2,073,600), so 3840x2160 MUST fail
+            val embedded_res = vp9_parse_uncompressed_header_with_budget(
+                hdr10_kf,
+                ResourceBudget.strict_embedded()
+            )
+            expect(ok_default and embedded_res.is_err()).to_equal(true)
+
+        it "parses show_existing_frame short headers and BitReader uvlc codes":
+            # frame_marker=10, profile=00, show_existing_frame=1, idx=101 (5) -> 0b10_00_1_101 = 0x8D
+            val short_hdr = vp9_parse_uncompressed_header([0x8Du8]).unwrap()
+            val br = BitReader.new([0b00110100u8])  # leading_zeros=2, bits=10 (2) -> 2 + 3 = 5
+            val uv = br.read_uvlc().unwrap()
+            val ok = short_hdr.show_existing_frame and
+                short_hdr.frame_to_show_map_idx == 5 and
+                short_hdr.frame_type == VP9_INTER_FRAME and
+                uv == 5
+            expect(ok).to_equal(true)
+
+describe "AV1 OBU (Spec §5.3) & Sequence Header (Spec §5.5) parser":
+    context "OBU packet framing, LEB128 sizing, and extension headers":
+        it "parses TD, SH, extended FH, TG, Metadata, and multi-byte LEB128 Frame OBUs":
+            val sh_payload = _build_av1_seq_header_payload(0, 1920, 1080, false, 1, 1, 1, false)
+            var pkt: [u8] = [
+                0x12u8, 0x00u8,                   # OBU_TEMPORAL_DELIMITER (type=2, has_size=1), size=0
+                0x0Au8, sh_payload.len() as u8    # OBU_SEQUENCE_HEADER (type=1, has_size=1)
+            ]
+            pkt = _append_u8(pkt, sh_payload)
+            # OBU_FRAME_HEADER (type=3, ext=1, has_size=1 -> 0x1E), ext=(tid=2, sid=1 -> 0x48), size=3
+            pkt = _append_u8(pkt, [0x1Eu8, 0x48u8, 0x03u8, 0xAAu8, 0xBBu8, 0xCCu8])
+            # OBU_TILE_GROUP (type=4, has_size=1 -> 0x22), size=2
+            pkt = _append_u8(pkt, [0x22u8, 0x02u8, 0x11u8, 0x22u8])
+            # OBU_METADATA (type=5, has_size=1 -> 0x2A), size=1
+            pkt = _append_u8(pkt, [0x2Au8, 0x01u8, 0x7Fu8])
+            # OBU_FRAME (type=6, has_size=1 -> 0x32), LEB128 size = 130 (0x82, 0x01)
+            pkt = _append_u8(pkt, [0x32u8, 0x82u8, 0x01u8])
+            var k: i64 = 0
+            while k < 130:
+                pkt.push((k & 0xFF) as u8)
+                k = k + 1
+
+            val obus = av1_parse_obus_bounded(pkt, 16).unwrap()
+            val sh = av1_parse_sequence_header(obus[1].payload).unwrap()
+            val too_many = av1_parse_obus_bounded(pkt, 3)
+
+            val ok = obus.len() == 6 and
+                obus[0].obu_type == AV1_OBU_TEMPORAL_DELIMITER and
+                obus[1].obu_type == AV1_OBU_SEQUENCE_HEADER and
+                obus[2].obu_type == AV1_OBU_FRAME_HEADER and
+                obus[2].obu_extension_flag and
+                obus[2].temporal_id == 2 and
+                obus[2].spatial_id == 1 and
+                obus[3].obu_type == AV1_OBU_TILE_GROUP and
+                obus[4].obu_type == AV1_OBU_METADATA and
+                obus[5].obu_type == AV1_OBU_FRAME and
+                obus[5].obu_size == 130 and
+                sh.seq_profile == 0 and
+                not sh.still_picture and
+                not sh.reduced_still_picture_header and
+                sh.max_frame_width == 1920 and
+                sh.max_frame_height == 1080 and
+                sh.bit_depth == 8 and
+                not sh.mono_chrome and
+                sh.color_primaries == 1 and
+                sh.transfer_characteristics == 1 and
+                sh.matrix_coefficients == 1 and
+                too_many.is_err()
+            expect(ok).to_equal(true)
+
+        it "enforces ResourceBudget dimensions on 4K AV1 Sequence Headers under embedded budget":
+            val sh_4k = _build_av1_seq_header_payload(0, 3840, 2160, true, 9, 16, 9, false)
+            val ok_def = av1_parse_sequence_header(sh_4k).unwrap()
+            val emb = av1_parse_sequence_header_with_budget(sh_4k, ResourceBudget.strict_embedded())
+            expect(ok_def.bit_depth == 10 and ok_def.color_primaries == 9 and emb.is_err()).to_equal(true)
+
+describe "OpusHead (RFC 7845) & Opus TOC Code 0/1/2/3 (RFC 6716) parser":
+    context "OpusHead identification header and pre-skip / Q7.8 gain math":
+        it "parses stereo family-0 and 5.1 surround family-1 OpusHead structures":
+            val head_bytes = _build_opus_head_stereo(312, 48000, -1541)
+            val head = opus_parse_head(head_bytes).unwrap()
+
+            val surround_bytes: [u8] = [
+                79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+                1u8, 6u8, 56u8, 1u8, 0x80u8, 0xBBu8, 0u8, 0u8, 0u8, 0u8,
+                1u8, 4u8, 2u8, 0u8, 4u8, 1u8, 2u8, 3u8, 5u8
+            ]
+            val sur = opus_parse_head(surround_bytes).unwrap()
+            val ok = head.version == 1 and
+                head.channel_count == 2 and
+                head.pre_skip == 312 and
+                head.input_sample_rate == 48000 and
+                head.output_gain_q78 == (-1541 as i32) and
+                head.stream_count == 1 and
+                head.coupled_count == 1 and
+                sur.channel_mapping_family == 1 and
+                sur.channel_count == 6 and
+                sur.stream_count == 4 and
+                sur.coupled_count == 2
+            expect(ok).to_equal(true)
+
+        it "trims pre_skip samples and applies pure-integer Q7.8 dB gain with saturation clamping":
+            val pcm_in: [i16] = [
+                999 as i16, -999 as i16,     # 2 pre-skip samples to trim
+                1000 as i16, -1000 as i16,   # scaled by +20 dB (5120 Q7.8 = exact 10x) -> 10000, -10000
+                5000 as i16, -5000 as i16    # scaled by 10x -> clamped to 32767, -32768
+            ]
+            val boosted = opus_apply_pre_skip_and_gain(pcm_in, 2, 5120 as i32)
+            # -6.02 dB (-1541 Q7.8 ~= 0.5x) on 10000 -> ~5001
+            val attenuated = opus_apply_pre_skip_and_gain([10000 as i16], 0, (-1541) as i32)
+            val att_v = attenuated[0] as i64
+            val ok = boosted.len() == 4 and
+                (boosted[0] as i64) == 10000 and
+                (boosted[1] as i64) == -10000 and
+                (boosted[2] as i64) == 32767 and
+                (boosted[3] as i64) == -32768 and
+                att_v >= 4998 and att_v <= 5003
+            expect(ok).to_equal(true)
+
+    context "RFC 6716 §3 TOC Codes 0, 1, 2, and 3 packet framing":
+        it "parses Code 0 (single frame), Code 1 (2-frame CBR), Code 2 (2-frame VBR 2-byte len), and Code 3 (padded VBR)":
+            # Code 0: config=31 (CELT FB 20 ms = 960 samples), stereo=1, c=0 -> 0xFC
+            val p0 = opus_parse_toc([0xFCu8, 10u8, 20u8, 30u8]).unwrap()
+
+            # Code 1: config=15 (Hybrid FB 20 ms = 960 samples), stereo=1, c=1 -> 0x7D, 6 payload bytes -> 3+3
+            val p1 = opus_parse_toc([0x7Du8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]).unwrap()
+
+            # Code 2: config=9 (SILK WB 20 ms = 960 samples), stereo=0, c=2 -> 0x4A
+            # Frame 0 len = 260 -> 2-byte length [252, 2] (2*4 + 252 = 260); Frame 1 len = 40
+            var raw2: [u8] = [0x4Au8, 252u8, 2u8]
+            var i: i64 = 0
+            while i < 300:
+                raw2.push((i & 0xFF) as u8)
+                i = i + 1
+            val p2 = opus_parse_toc(raw2).unwrap()
+
+            # Code 3: config=28 (CELT FB 2.5 ms = 120 samples), stereo=1, c=3 -> 0xE7
+            # Byte 1: VBR=1, Padding=1, M=3 -> 0xC3; pad indicator = 4; N0=3, N1=5, N2=6 + 4 pad bytes
+            var raw3: [u8] = [0xE7u8, 0xC3u8, 4u8, 3u8, 5u8]
+            i = 0
+            while i < 18:
+                raw3.push(0x55u8)
+                i = i + 1
+            val p3 = opus_parse_toc(raw3).unwrap()
+
+            # Invalid Code 3 exceeding 120 ms: config=3 (SILK NB 60 ms), c=3 -> 0x1B, CBR M=3 (180 ms > 120 ms)
+            val over_120ms = opus_parse_toc([0x1Bu8, 0x03u8, 1u8, 2u8, 3u8])
+
+            val ok = opus_mode_label(p0.mode) == "CELT" and
+                opus_bandwidth_label(p0.bandwidth) == "FB" and
+                p0.stereo and p0.frame_count == 1 and p0.total_samples_48k == 960 and
+                opus_mode_label(p1.mode) == "Hybrid" and
+                p1.frame_count == 2 and p1.frames[0].size == 3 and p1.frames[1].size == 3 and
+                p1.total_samples_48k == 1920 and
+                opus_mode_label(p2.mode) == "SILK" and
+                opus_bandwidth_label(p2.bandwidth) == "WB" and
+                not p2.stereo and p2.is_vbr and
+                p2.frames[0].size == 260 and p2.frames[1].size == 40 and
+                p3.frame_count == 3 and p3.has_padding and p3.padding_bytes == 4 and
+                p3.frames[0].size == 3 and p3.frames[1].size == 5 and p3.frames[2].size == 6 and
+                p3.total_samples_48k == 360 and
+                over_120ms.is_err()
+            expect(ok).to_equal(true)
+
+describe "Bounded rings, LIC-001 policy gate, fMP4/WebM ingest & A/V sync decode pipeline":
+    context "LIC-001 codec release policy enforcement":
+        it "allows pure-Simple codecs on Stable, blocks experimental/restricted on Stable, and blocks H.264/AAC on Experimental":
+            val stable_pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Stable)
+            val exp_pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Experimental)
+            val restricted_pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.RestrictedProvider)
+
+            val ok = stable_pipe.verify_format_allowed("y4m").is_ok() and
+                stable_pipe.verify_format_allowed("flac").is_ok() and
+                stable_pipe.verify_format_allowed("pcm_wav").is_ok() and
+                stable_pipe.verify_format_allowed("vp9").is_err() and
+                stable_pipe.verify_format_allowed("av1").is_err() and
+                stable_pipe.verify_format_allowed("opus").is_err() and
+                exp_pipe.verify_format_allowed("vp9").is_ok() and
+                exp_pipe.verify_format_allowed("av1").is_ok() and
+                exp_pipe.verify_format_allowed("opus").is_ok() and
+                exp_pipe.verify_format_allowed("h264").is_err() and
+                exp_pipe.verify_format_allowed("aac_lc").is_err() and
+                restricted_pipe.verify_format_allowed("h264").is_ok() and
+                restricted_pipe.verify_format_allowed("aac_lc").is_ok()
+            expect(ok).to_equal(true)
+
+    context "bounded ring eviction, memory caps, and A/V sync late-frame drops":
+        it "clamps BoundedVideoFrameRing capacity, enforces max_bytes eviction, and drops late frames > 32 ms behind audio clock":
+            val ring = BoundedVideoFrameRing.new(3, 4096)
+            val vf0 = _make_solid_yuv420_frame(4, 4, 0xFFFF0000u32, 10)
+            val vf1 = _make_solid_yuv420_frame(4, 4, 0xFF00FF00u32, 40)
+            val vf2 = _make_solid_yuv420_frame(4, 4, 0xFF0000FFu32, 85)
+            val vf3 = _make_solid_yuv420_frame(4, 4, 0xFFFFFFFFu32, 105)
+            val px16: [u32] = [0xFF000000u32; 16]
+
+            val _ = ring.push_frame(vf0, 10, px16)
+            val _ = ring.push_frame(vf1, 40, px16)
+            val _ = ring.push_frame(vf2, 85, px16)
+            val _ = ring.push_frame(vf3, 105, px16)  # evicts vf0 (pts=10) because capacity == 3
+
+            val evicted_ok = ring.buffered_frames() == 3 and ring.evicted_frames == 1 and ring.memory_bytes() <= 4096
+            # At audio clock = 90 ms, vf1 (pts=40) is 50 ms late (> 32 ms threshold) -> dropped!
+            # vf2 (pts=85) is only 5 ms behind -> kept and returned!
+            val next_slot = ring.peek_for_pts(90, 32).unwrap()
+            ring.clear_for_seek()
+            val ok = evicted_ok and
+                ring.dropped_frames == 1 and
+                next_slot.pts_ms == 85 and
+                ring.memory_bytes() == 0 and
+                ring.buffered_frames() == 0
+            expect(ok).to_equal(true)
+
+        it "tracks BoundedAudioPcmRing buffered_ms, overruns, underruns, and AvSyncClock actions":
+            val pcm_ring = BoundedAudioPcmRing.new(96, 1000, 2)  # 2 samples/ms -> 48 ms max capacity
+            var s60: [i16] = []
+            var i: i64 = 0
+            while i < 60:
+                s60.push((i + 1) as i16)
+                i = i + 1
+            val _ = pcm_ring.push_pcm(s60, 100)      # 30 ms buffered @ pts=100 ms
+            val ms_before = pcm_ring.buffered_ms()
+            val _ = pcm_ring.push_pcm(s60, 130)      # 60 + 60 = 120 > 96 -> overrun evicts 24 samples (12 ms)!
+            val pulled = pcm_ring.pull_pcm(120)      # requests 120 > 96 -> underrun!
+
+            val clk = AvSyncClock.new()
+            val wait_act = clk.sync_action(0)
+            clk.update_audio_pts(100)
+            val drop_act = clk.sync_action(60)       # drift = -40 ms (< -32 ms)
+            val pres_act = clk.sync_action(95)       # drift = -5 ms (within [-32, +16])
+            val hold_act = clk.sync_action(125)      # drift = +25 ms (> +16 ms)
+
+            val ok = ms_before == 30 and
+                pcm_ring.overruns == 1 and
+                pcm_ring.underruns == 1 and
+                pulled.len() == 96 and
+                wait_act == AvSyncAction.WaitAudio and
+                drop_act == AvSyncAction.DropLateFrame and
+                pres_act == AvSyncAction.PresentNow and
+                hold_act == AvSyncAction.HoldFrame
+            expect(ok).to_equal(true)
+
+    context "end-to-end fMP4 & WebM segment ingest + pure-Simple & provider-backed decode + YUV420P->ARGB":
+        it "ingests an fMP4 VP9 media segment (moof/traf/tfhd/tfdt/trun + mdat) and decodes to ARGB video frames":
+            val pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Experimental)
+            pipe.register_video_provider(VideoDecoderProvider(
+                provider_name: "spec_vp9_mock",
+                supported_formats: ["vp9"],
+                decode_fn: _mock_vp9_provider_decode
+            ))
+
+            val vp9_f0 = _build_vp9_keyframe_bytes(0, 0, VP9_CS_BT_709, 0, 16, 16, 16, 16, 12, 60, [0], [0])
+            val vp9_f1 = _build_vp9_keyframe_bytes(0, 0, VP9_CS_BT_709, 0, 16, 16, 16, 16, 14, 64, [0], [0])
+            val fmp4_seg = _build_fmp4_two_sample_segment(vp9_f0, vp9_f1, 9000)  # 9000 ticks @ 90 kHz = 100 ms
+
+            val defaults = BmffTrackExtendsDefaults(
+                track_id: BmffTrackId(value: 1),
+                sample_description_index: BmffSampleDescriptionIndex(value: 1),
+                sample_duration: BmffSampleDuration(track_ticks: 3000),
+                sample_size: BmffSampleSize(bytes: 0),
+                sample_flags: BmffSampleFlags(bits: 0)
+            )
+            val count = pipe.ingest_fmp4_segment(fmp4_seg, defaults, "vp9", MediaCategory.Video, 90000).unwrap()
+            val decoded = pipe.drain_decode_queue().unwrap()
+            pipe.clock.update_audio_pts(105)
+            val presented = pipe.present_video_for_clock().unwrap()
+
+            # Verify YUV420p -> ARGB conversion produced real opaque green-dominant pixels (0xFF20C040 -> G > R and G > B)
+            val px0 = presented.argb_pixels[0] as i64
+            val alpha = (px0 >> 24) & 0xFF
+            val red = (px0 >> 16) & 0xFF
+            val green = (px0 >> 8) & 0xFF
+            val blue = px0 & 0xFF
+
+            val ok = count == 2 and
+                decoded == 2 and
+                pipe.last_vp9_header.is_some() and
+                pipe.last_vp9_header.unwrap().frame_width == 16 and
+                presented.pts_ms == 100 and
+                presented.argb_pixels.len() == 256 and
+                alpha == 255 and green > red and green > blue
+            expect(ok).to_equal(true)
+
+        it "ingests WebM Tracks (V_VP9 + A_OPUS with OpusHead) and Cluster SimpleBlocks, applying pre-skip & gain":
+            val pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Experimental)
+            pipe.register_video_provider(VideoDecoderProvider(
+                provider_name: "spec_vp9_mock",
+                supported_formats: ["vp9"],
+                decode_fn: _mock_vp9_provider_decode
+            ))
+            pipe.register_audio_provider(AudioDecoderProvider(
+                provider_name: "spec_opus_mock",
+                supported_formats: ["opus"],
+                decode_fn: _mock_opus_provider_decode
+            ))
+
+            # Build real EBML Tracks payload: Track 1 = V_VP9, Track 2 = A_OPUS with OpusHead (pre_skip=100 frames, +20dB)
+            val t1_num = ebml_encode_element(0xD7, [1u8]).unwrap()
+            val t1_type = ebml_encode_element(0x83, [1u8]).unwrap()
+            val t1_cid = ebml_encode_element(0x86, "V_VP9".bytes()).unwrap()
+            val t1_entry = ebml_encode_element(0xAE, _append_u8(_append_u8(t1_num, t1_type), t1_cid)).unwrap()
+
+            val opus_priv = _build_opus_head_stereo(100, 48000, 0)
+            val t2_num = ebml_encode_element(0xD7, [2u8]).unwrap()
+            val t2_type = ebml_encode_element(0x83, [2u8]).unwrap()
+            val t2_cid = ebml_encode_element(0x86, "A_OPUS".bytes()).unwrap()
+            val t2_cpriv = ebml_encode_element(0x63A2, opus_priv).unwrap()
+            val t2_entry = ebml_encode_element(
+                0xAE,
+                _append_u8(_append_u8(_append_u8(t2_num, t2_type), t2_cid), t2_cpriv)
+            ).unwrap()
+
+            val tracks_count = pipe.ingest_webm_tracks(_append_u8(t1_entry, t2_entry)).unwrap()
+
+            # Build real WebM Cluster at Timestamp = 50 ms containing VP9 SimpleBlock + Opus SimpleBlock (20ms stereo = 1920 i16 samples)
+            val ts_elem = ebml_encode_element(0xE7, [50u8]).unwrap()
+            val vp9_kf = _build_vp9_keyframe_bytes(0, 0, VP9_CS_BT_709, 0, 8, 8, 8, 8, 10, 50, [0], [0])
+            val sb_video = ebml_encode_simple_block(1, 0, 0x80u8, vp9_kf).unwrap()
+            val sb_audio = ebml_encode_simple_block(2, 0, 0x80u8, [0xFCu8, 1u8, 2u8, 3u8]).unwrap()
+            val cluster_payload = _append_u8(_append_u8(ts_elem, sb_video), sb_audio)
+
+            val scale = WebmTimestampScale(nanoseconds_per_tick: 1000000)
+            val pkt_cnt = pipe.ingest_webm_cluster(cluster_payload, scale).unwrap()
+            val _ = pipe.drain_decode_queue().unwrap()
+
+            # Opus packet produced 960 stereo frames (1920 i16 samples); OpusHead pre_skip=100 stereo frames (200 i16 samples) trimmed -> 1720 samples!
+            val ok = tracks_count == 2 and
+                pkt_cnt == 2 and
+                pipe.audio_ring.buffered_samples() == 1720 and
+                pipe.video_ring.buffered_frames() == 1 and
+                pipe.clock.audio_pts_ms == 50
+            expect(ok).to_equal(true)
+
+        it "decodes pure-Simple Y4M, WAV, FLAC, and supplied YUV420p fallback without external providers":
+            val pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Stable)
+
+            # 1. Pure-Simple Y4M video packet
+            val vf = _make_solid_yuv420_frame(8, 8, 0xFFE02020u32, 0)
+            val y4m_bytes = encode_y4m(Y4mStream(
+                width: 8, height: 8, fps_num: 25, fps_den: 1, format: PixelFormat.Yuv420p, frames: [vf]
+            )).unwrap()
+            val _ = pipe.enqueue_packet(make_demuxed_packet(1, "y4m", MediaCategory.Video, 0, 40, true, y4m_bytes)).unwrap()
+
+            # 2. Pure-Simple PCM16 WAV audio packet
+            val wav_bytes = encode_wav_pcm16([0.25 as f32, -0.25 as f32, 0.5 as f32, -0.5 as f32], 2 as i32, 48000 as i32)
+            val _ = pipe.enqueue_packet(make_demuxed_packet(2, "pcm_wav", MediaCategory.Audio, 0, 1, true, wav_bytes)).unwrap()
+
+            # 3. Pure-Simple FLAC audio packet
+            val flac_bytes = encode_flac([1200 as i32, -1200 as i32, 2400 as i32, -2400 as i32], 48000, 2, 16).unwrap()
+            val _ = pipe.enqueue_packet(make_demuxed_packet(2, "flac", MediaCategory.Audio, 1, 1, true, flac_bytes)).unwrap()
+
+            val _ = pipe.drain_decode_queue().unwrap()
+
+            # 4. Experimental AV1 packet with supplied decoded YUV420p frame fallback (no external provider registered)
+            val exp_pipe = MediaDecodePipeline.new(ResourceBudget.default_budget(), ReleaseChannel.Experimental)
+            val sh_payload = _build_av1_seq_header_payload(0, 8, 8, false, 1, 1, 1, false)
+            var av1_pkt_bytes: [u8] = [0x0Au8, sh_payload.len() as u8]
+            av1_pkt_bytes = _append_u8(av1_pkt_bytes, sh_payload)
+            val av1_pkt = DemuxedPacket(
+                track_id: 1,
+                format_id: "av1",
+                category: MediaCategory.Video,
+                pts_ms: 20,
+                dts_ms: 20,
+                duration_ms: 33,
+                is_keyframe: true,
+                payload: av1_pkt_bytes,
+                raw_width: 8,
+                raw_height: 8,
+                decoded_yuv_frame: Some(vf),
+                decoded_pcm_i16: None
+            )
+            val _ = exp_pipe.enqueue_packet(av1_pkt).unwrap()
+            val _ = exp_pipe.drain_decode_queue().unwrap()
+
+            val ok = pipe.video_ring.buffered_frames() == 1 and
+                pipe.audio_ring.buffered_samples() == 8 and
+                exp_pipe.last_av1_seq_header.is_some() and
+                exp_pipe.video_ring.buffered_frames() == 1
+            expect(ok).to_equal(true)

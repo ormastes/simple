@@ -197,7 +197,7 @@ pub fn simple_web_layout_hit_test_target_at_time_with_animations(
     val rules = filter_rules_for_dom(extract_css_vw(pruned_html, width, false, height), nodes)
     val child_index = build_child_index(nodes)
     var styles = compute_styles(nodes, rules, child_index, false, true, width, height, [])
-    if animation_time_ms >= 0:
+    if animation_time_ms >= 0 or animation_instances.len() > 0:
         val registry = _simple_web_extract_keyframes(html)
         if registry.entries.len() > 0 or animation_instances.len() > 0:
             val frame_index = _simple_web_animation_frame_index(
@@ -1313,54 +1313,55 @@ fn _simple_web_layout_compose_retained(
                 draw_ir_rect_bounds(paint_clip.x0, paint_clip.y0,
                     paint_clip.x1 - paint_clip.x0, paint_clip.y1 - paint_clip.y0))
             if visible.width > 0 and visible.height > 0:
-                val owner_id = _html_draw_ir_component_id(nodes[owner], owner)
-                val placeholder = draw_ir_rect_clipped(
-                    "{owner_id}:iframe-placeholder", content.x, content.y,
-                    content.width, content.height, WEB_IFRAME_PLACEHOLDER,
-                    visible
-                )
-                val now = default_frame_clock().now_micros()
-                if (
-                    depth + 1 > WEB_IFRAME_DEPTH_CAP or
-                    now >= _web_budget_deadline_us() or
-                    _simple_web_iframe_fractional_ancestor(nodes, styles, owner)
-                ):
-                    run_commands.push(_simple_web_opacity_place_command(
-                        placeholder, cmd_root, run_root, opacity_bounds,
-                        opacity_nest_texts))
-                else:
-                    val save_deadline = _web_budget_deadline_us()
-                    val child_deadline = now + (save_deadline - now) / 2
-                    val child_html = _web_iframe_child_html(nodes[owner])
-                    val child_rules = if attr_value(nodes[owner].attrs_raw, "space").trim().lower() == "shared": rules else: _web_empty_rules()
-                    val child = _simple_web_layout_compose_document(
-                        child_html, document_w, document_h,
-                        vector_fonts, animation_time_ms, 0, false, "", 0,
-                        browser_text_input_overlay_empty(), [], [], child_rules,
-                        depth + 1, child_deadline
+                val child_html = _web_iframe_child_html(nodes[owner])
+                if child_html != "":
+                    val owner_id = _html_draw_ir_component_id(nodes[owner], owner)
+                    val placeholder = draw_ir_rect_clipped(
+                        "{owner_id}:iframe-placeholder", content.x, content.y,
+                        content.width, content.height, WEB_IFRAME_PLACEHOLDER,
+                        visible
                     )
-                    _web_budget_set_deadline_us(save_deadline)
-                    if _simple_web_draw_ir_has_material_request(child.composition):
+                    val now = default_frame_clock().now_micros()
+                    if (
+                        depth + 1 > WEB_IFRAME_DEPTH_CAP or
+                        now >= _web_budget_deadline_us() or
+                        _simple_web_iframe_fractional_ancestor(nodes, styles, owner)
+                    ):
                         run_commands.push(_simple_web_opacity_place_command(
                             placeholder, cmd_root, run_root, opacity_bounds,
                             opacity_nest_texts))
                     else:
-                        # An admitted child is the only case that needs a new
-                        # flat batch boundary. Denials stay in this group.
-                        batches.push(_simple_web_layout_segment_batch(
-                            source, embedding, nodes, styles, run_root,
-                            opacity_bounds, segment_index, run_commands
-                        ))
-                        segment_index = segment_index + 1
-                        run_commands = []
-                        val embedded = draw_ir_embed_composition(
-                            child.composition, content.x, content.y,
-                            visible, "{owner_id}:iframe:{depth + 1}",
-                            owner_id, 0
+                        val save_deadline = _web_budget_deadline_us()
+                        val child_deadline = now + (save_deadline - now) / 2
+                        val child_rules = if attr_value(nodes[owner].attrs_raw, "space").trim().lower() == "shared": rules else: _web_empty_rules()
+                        val child = _simple_web_layout_compose_document(
+                            child_html, content.width, content.height,
+                            vector_fonts, animation_time_ms, 0, false, "", 0,
+                            browser_text_input_overlay_empty(), [], [], child_rules,
+                            depth + 1, child_deadline
                         )
-                        for batch in embedded:  # cpu-lane-loop-ok: appends the batches produced by one embedded iframe composition; bound is that child's batch count
-                            batches.push(batch)
-                        child_witnesses.push(child.material_witness)
+                        _web_budget_set_deadline_us(save_deadline)
+                        if _simple_web_draw_ir_has_material_request(child.composition):
+                            run_commands.push(_simple_web_opacity_place_command(
+                                placeholder, cmd_root, run_root, opacity_bounds,
+                                opacity_nest_texts))
+                        else:
+                            # An admitted child is the only case that needs a new
+                            # flat batch boundary. Denials stay in this group.
+                            batches.push(_simple_web_layout_segment_batch(
+                                source, embedding, nodes, styles, run_root,
+                                opacity_bounds, segment_index, run_commands
+                            ))
+                            segment_index = segment_index + 1
+                            run_commands = []
+                            val embedded = draw_ir_embed_composition(
+                                child.composition, content.x, content.y,
+                                visible, "{owner_id}:iframe:{depth + 1}",
+                                owner_id, 0
+                            )
+                            for batch in embedded:  # cpu-lane-loop-ok: appends the batches produced by one embedded iframe composition; bound is that child's batch count
+                                batches.push(batch)
+                            child_witnesses.push(child.material_witness)
         command_index = command_index + 1
     if run_commands.len() > 0:
         batches.push(_simple_web_layout_segment_batch(
@@ -1632,7 +1633,7 @@ fn _simple_web_layout_compose_document(
             styles, animation_time_ms, animation_instances,
             animation_frame_index
         )
-        if animation_time_ms >= 0:
+        if animation_time_ms >= 0 or animation_instances.len() > 0:
             val animation_apply = _apply_css_animations(
                 nodes, child_index, styles, animation_registry, animation_time_ms,
                 animation_instances, animation_frame_index
@@ -1748,7 +1749,7 @@ pub fn simple_web_layout_prepare_retained(
             styles, animation_time_ms, animation_instances,
             animation_frame_index
         )
-        if animation_time_ms >= 0:
+        if animation_time_ms >= 0 or animation_instances.len() > 0:
             val animation_apply = _apply_css_animations(
                 nodes, child_index, styles, animation_registry, animation_time_ms,
                 animation_instances, animation_frame_index
@@ -1878,7 +1879,7 @@ pub fn simple_web_layout_rerender_retained(
             styles, animation_time_ms, animation_instances,
             animation_frame_index
         )
-        if animation_time_ms >= 0:
+        if animation_time_ms >= 0 or animation_instances.len() > 0:
             val animation_apply = _apply_css_animations(
                 nodes, child_index, styles, prior.animation_registry, animation_time_ms,
                 animation_instances, animation_frame_index
@@ -2549,7 +2550,7 @@ fn _simple_web_compose_from_mutated_nodes(
         animation_schedule = _simple_web_layout_animation_schedule(
             styles, animation_time_ms, animation_instances, animation_frame_index
         )
-        if animation_time_ms >= 0:
+        if animation_time_ms >= 0 or animation_instances.len() > 0:
             val animation_apply = _apply_css_animations(
                 nodes, child_index, styles, prev.animation_registry, animation_time_ms,
                 animation_instances, animation_frame_index
