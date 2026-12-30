@@ -1,6 +1,6 @@
 # A private function of another module replaces a name that an import does not find
 
-**Status:** CLOSED for a private function (2026-12-30); two related points below are open.
+**Status:** fixed in source for a private function (2026-12-30), verification pending: no self-hosted run yet; two related points below are open.
 
 - Severity: P1. Silent when both functions take the same arguments.
 - Reported from rc.89: `use std.spec.{expect, fail}` and `fail("..")` ended with
