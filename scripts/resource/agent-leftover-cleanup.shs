@@ -1,0 +1,258 @@
+#!/bin/sh
+# agent-leftover-cleanup.shs -- remove finished agent worktrees and old temp
+# files. Companion of disk-retention.shs, which covers build/ only.
+#
+# Default is a DRY RUN: one line per item, nothing changes. --apply removes the
+# REMOVE lines, checking live use and age again right before each removal.
+#
+# A linked worktree is KEPT when any of these holds, in this order:
+#   locked    `git worktree lock` was used on it
+#   live      a process names it, runs from it, or has a file of it open
+#   dirty     `git status` shows changed or untracked files
+#   unmerged  its HEAD is in no --base ref (default: origin/main, origin/release/*)
+#   young     something in it changed within --min-age-hours (default 24)
+# Removal is `git worktree remove` without --force, so git refuses a tree that
+# became dirty. Files that .gitignore hides (build/ output) go with the tree.
+# The branch is never deleted.
+#
+# ORPHAN = a directory beside the main checkout whose .git file points to a
+# deleted worktree record. Git cannot say if it holds unsaved work, so it is
+# only reported. See .claude/agents/cleanup.md for the check to do by hand.
+#
+# A temp entry is a candidate only when it is directly in --tmp (default
+# ${TMPDIR:-/tmp}), belongs to this user and has a name our tools produce
+# (tmp_is_ours below). --include-generic adds mktemp names (tmp.*, .tmp*),
+# which other programs use too. Live and young entries are kept, and so is any
+# entry that holds a git worktree or clone.
+#
+# Usage: agent-leftover-cleanup.shs [--apply] [--min-age-hours=N] [--repo=DIR]
+#            [--base=REF]... [--tmp=DIR] [--include-generic]
+#            [--worktrees-only | --tmp-only]
+#        agent-leftover-cleanup.shs --selftest
+# Last line: PASS (exit 0), FAIL = a removal failed (1), ERROR = not run (2).
+set -u
+
+die() { echo "ERROR — nothing was removed ($*)"; exit 2; }
+
+SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+REPO="$(CDPATH= cd -- "$(dirname -- "$SELF")/../.." && pwd)"
+TMP_ROOT=${TMPDIR:-/tmp}
+PROC=${AGENT_CLEANUP_PROC:-/proc}
+HOURS=24 APPLY=0 GENERIC=0 DO_WT=1 DO_TMP=1 BASES='' SELFTEST=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --apply) APPLY=1 ;;
+        --min-age-hours=*) HOURS=${arg#*=} ;;
+        --repo=*) REPO=${arg#*=} ;;
+        --base=*) BASES="$BASES ${arg#*=}" ;;
+        --tmp=*) TMP_ROOT=${arg#*=} ;;
+        --include-generic) GENERIC=1 ;;
+        --worktrees-only) DO_TMP=0 ;;
+        --tmp-only) DO_WT=0 ;;
+        --selftest) SELFTEST=1 ;;
+        --help|-h) sed -n '2,32p' "$SELF"; exit 0 ;;
+        *) die "unknown argument: $arg" ;;
+    esac
+done
+case "$HOURS" in ''|*[!0-9]*) die "--min-age-hours must be a number" ;; esac
+
+# Every path a process uses, one per line: cwd, exe, open files, mapped files,
+# and all words of its command line and environment.
+index_processes() {
+    for pr in "$PROC"/[0-9]*; do
+        [ "$pr" != "$PROC/$$" ] || continue
+        readlink "$pr/cwd"
+        readlink "$pr/exe"
+        ls -l "$pr/fd" | sed -n 's/^.* -> //p'
+        awk '$6 ~ /^\// { print $6 }' "$pr/maps"
+        tr '\0' '\n' <"$pr/cmdline"
+        tr '\0' '\n' <"$pr/environ"
+    done >"$WORK/live" 2>/dev/null
+    [ -s "$WORK/live" ]
+}
+
+# $1 is used when it appears in the index and the name ends there.
+is_live() {
+    LIVE_PATH=$1 awk '
+        BEGIN { p = ENVIRON["LIVE_PATH"]; n = length(p) }
+        { s = $0
+          while ((i = index(s, p)) > 0) {
+              if (substr(s, i + n, 1) !~ /[A-Za-z0-9._-]/) { hit = 1; exit }
+              s = substr(s, i + n)
+          } }
+        END { exit !hit }' "$WORK/live"
+}
+
+# An unreadable tree counts as young: unknown age is never a reason to remove.
+is_young() {
+    iy_new=$(find "$1" -mmin "-$((HOURS * 60))" -print -quit 2>/dev/null) || return 0
+    [ -n "$iy_new" ]
+}
+
+# A git worktree or clone, also a bare one (no .git, but objects/). Unreadable counts as one.
+holds_git() {
+    hg_hit=$(find "$1" \( -name .git -o -type d -name objects \) -print -quit 2>/dev/null) || return 0
+    [ -n "$hg_hit" ]
+}
+
+tmp_is_ours() {
+    case "$1" in
+        *[!A-Za-z0-9._+-]*) return 1 ;;
+        simple[-_]*|.simple-*|scv-*|bug-db-shards-*|cachedaemon_selfcheck_*) return 0 ;;
+        per-cap-lock-*|carbon-lib-packs.*|phase-ladder-*|portable-process-lock-test.*) return 0 ;;
+        portable-lock-evidence.*|partial-link-tombstone-*|net_service_pump_clock_*) return 0 ;;
+        child-utf8-*|riscv_gen2_*|release-attempt-archive.*|release-cache-vector.*) return 0 ;;
+        unsafe-call-site.*|wave[0-9]*|vp_*|runtime_native-*.o|main[0-9]-*.o) return 0 ;;
+        tmp.*|.tmp*) [ "$GENERIC" = 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+worktree_reason() {
+    if [ "$2" = 1 ]; then echo locked; return; fi
+    if is_live "$1"; then echo live; return; fi
+    if ! wr_dirty=$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain 2>/dev/null); then echo unreadable; return; fi
+    if [ -n "$wr_dirty" ]; then echo dirty; return; fi
+    wr_merged=0
+    for wr_base in $BASES; do
+        if git -C "$1" merge-base --is-ancestor HEAD "$wr_base" 2>/dev/null; then wr_merged=1; break; fi
+    done
+    if [ "$wr_merged" = 0 ]; then echo unmerged; return; fi
+    if is_young "$1"; then echo young; fi
+}
+
+scan_worktrees() {
+    git -C "$REPO" worktree list --porcelain | awk '
+        /^worktree / { if (n++ > 1) print l, p; p = substr($0, 10); l = 0 }
+        /^locked/ { l = 1 }
+        END { if (n > 1) print l, p }' >"$WORK/worktrees"
+    while read -r sw_lock sw_path; do
+        if [ ! -d "$sw_path" ]; then echo "STALE    record    $sw_path (git worktree prune)"; continue; fi
+        sw_why=$(worktree_reason "$sw_path" "$sw_lock")
+        if [ -n "$sw_why" ]; then printf 'KEEP     %-9s %s\n' "$sw_why" "$sw_path"; continue; fi
+        echo "REMOVE   worktree  $sw_path"
+        echo "$sw_path" >>"$WORK/rm_wt"
+    done <"$WORK/worktrees"
+
+    so_main=$(git -C "$REPO" worktree list --porcelain | sed -n '1s/^worktree //p')
+    for so_dir in "$(dirname -- "$so_main")"/*/; do
+        [ -f "${so_dir}.git" ] || continue
+        so_git=$(sed -n 's/^gitdir: //p' "${so_dir}.git")
+        case "$so_git" in
+            "$so_main"/.git/worktrees/*) if [ ! -d "$so_git" ]; then echo "ORPHAN   by hand   ${so_dir%/}"; fi ;;
+        esac
+    done
+}
+
+scan_tmp() {
+    find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -user "$(id -u)" >"$WORK/tmp_all" 2>/dev/null
+    st_other=0
+    while IFS= read -r st_path; do
+        if ! tmp_is_ours "${st_path##*/}"; then st_other=$((st_other + 1)); continue; fi
+        if is_young "$st_path"; then echo young >>"$WORK/tmp_kept"; continue; fi
+        if is_live "$st_path"; then echo "KEEP     live      $st_path"; continue; fi
+        # A worktree or clone may hold unsaved work; scan_worktrees judges the linked ones.
+        if holds_git "$st_path"; then echo "KEEP     git tree  $st_path"; continue; fi
+        echo "REMOVE   temp      $st_path"
+        echo "$st_path" >>"$WORK/rm_tmp"
+    done <"$WORK/tmp_all"
+    echo "KEEP     young     $(wc -l <"$WORK/tmp_kept" | tr -d ' ') temp entries changed within ${HOURS}h"
+    echo "KEEP     unknown   $st_other temp entries with a name this tool does not own"
+}
+
+apply_removals() {
+    index_processes || die "process list unreadable"
+    while IFS= read -r ar_path; do
+        ar_why=$(worktree_reason "$ar_path" 0)
+        if [ -n "$ar_why" ]; then echo "SKIP     $ar_why  $ar_path"; continue; fi
+        if git -C "$REPO" worktree remove "$ar_path"; then done_n=$((done_n + 1)); else failed=$((failed + 1)); fi
+    done <"$WORK/rm_wt"
+    while IFS= read -r ar_path; do
+        if is_live "$ar_path" || is_young "$ar_path"; then echo "SKIP     in use    $ar_path"; continue; fi
+        if holds_git "$ar_path"; then echo "SKIP     git tree  $ar_path"; continue; fi
+        if rm -rf -- "$ar_path"; then done_n=$((done_n + 1)); else failed=$((failed + 1)); fi
+    done <"$WORK/rm_tmp"
+}
+
+selftest() {
+    st=$WORK/st; old=202001010000; bad=0
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    mkdir -p "$st/tmp/simple-old/sub" "$st/procs/1" "$st/procs/2"
+    git init -q "$st/main" || die "selftest: git init"
+    gc() { git -C "$1" -c user.name=t -c user.email=t@localhost -c core.hooksPath=/dev/null commit -q --allow-empty -m "$2"; }
+    echo 'build/' >"$st/main/.gitignore"; git -C "$st/main" add .gitignore
+    gc "$st/main" base || die "selftest: commit"
+    git -C "$st/main" update-ref refs/remotes/origin/main HEAD
+    for w in merged dirty unmerged live young locked gone livelong; do
+        git -C "$st/main" worktree add -q -b "work/$w" "$st/wt-$w" || die "selftest: worktree $w"
+    done
+    mkdir "$st/wt-merged/build"; echo x >"$st/wt-merged/build/out"
+    echo x >"$st/wt-dirty/new.txt"
+    gc "$st/wt-unmerged" extra
+    git -C "$st/main" worktree lock "$st/wt-locked"
+    rm -rf "$st/main/.git/worktrees/wt-gone"
+    for t in simple-live scv-young tmp.generic foreign.txt; do echo x >"$st/tmp/$t"; done
+    echo x >"$st/tmp/simple-old/sub/f"
+    mkdir -p "$st/tmp/simple-clone/deep"; git init -q "$st/tmp/simple-clone/deep/r"; echo x >"$st/tmp/simple-clone/deep/r/new"
+    git clone -q --mirror "$st/main" "$st/tmp/simple-mirror"
+    git -C "$st/main" worktree add -q -b work/intmp "$st/tmp/simple-wt"; echo x >"$st/tmp/simple-wt/new"
+    find "$st"/wt-* "$st/tmp" -exec touch -h -t "$old" {} +
+    touch "$st/wt-young/.gitignore" "$st/tmp/scv-young"
+    # wt-live is used; wt-livelong only shares the prefix and must not be kept.
+    printf 'run\0--lib=%s/src\0' "$st/wt-live" >"$st/procs/1/cmdline"
+    printf 'A=%s\0' "$st/tmp/simple-live" >"$st/procs/2/environ"
+
+    run() { AGENT_CLEANUP_PROC="$st/procs" sh "$SELF" --repo="$st/main" --tmp="$st/tmp" "$@"; }
+    want() { if ! grep -Eq "$1" "$WORK/out"; then echo "selftest: missing: $1"; bad=1; fi; }
+    here() { if [ ! -e "$st/$1" ]; then echo "selftest: wrongly removed: $1"; bad=1; fi; }
+    away() { if [ -e "$st/$1" ]; then echo "selftest: not removed: $1"; bad=1; fi; }
+
+    run >"$WORK/out" || bad=1
+    want 'REMOVE +worktree .*/wt-merged$'; want 'REMOVE +worktree .*/wt-livelong$'
+    for w in dirty unmerged live young locked; do want "KEEP +$w .*/wt-$w\$"; done
+    want 'ORPHAN .*/wt-gone$'; want 'REMOVE +temp .*/simple-old$'; want 'KEEP +live .*/simple-live$'
+    want "KEEP +git tree .*/simple-mirror\$"; want "KEEP +git tree .*/simple-wt\$"; want "KEEP +git tree .*/simple-clone\$"
+    here wt-merged; here tmp/simple-old
+
+    run --apply >"$WORK/out" || bad=1
+    want '^PASS .* 3 removed$'
+    away wt-merged; away wt-livelong; away tmp/simple-old
+    for w in dirty unmerged live young locked gone; do here "wt-$w"; done
+    for t in simple-live scv-young tmp.generic foreign.txt simple-wt/new simple-clone/deep/r/new simple-mirror/HEAD; do here "tmp/$t"; done
+    if ! git -C "$st/main" rev-parse -q --verify refs/heads/work/merged >/dev/null; then
+        echo 'selftest: branch lost'; bad=1
+    fi
+
+    run --apply --tmp-only --include-generic >"$WORK/out" || bad=1
+    away tmp/tmp.generic; here tmp/foreign.txt
+    AGENT_CLEANUP_PROC="$st/none" sh "$SELF" --repo="$st/main" --tmp="$st/tmp" --apply >"$WORK/out" && bad=1
+    want '^ERROR '
+    if [ "$bad" = 0 ]; then echo 'PASS — selftest'; return 0; fi
+    echo 'FAIL — selftest'; return 1
+}
+
+WORK=$(mktemp -d) || die "mktemp failed"
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 2' HUP INT TERM
+: >"$WORK/rm_wt"; : >"$WORK/rm_tmp"; : >"$WORK/tmp_kept"
+if [ "$SELFTEST" = 1 ]; then selftest; exit $?; fi
+
+# No process list (macOS, Windows) means live use is unknown: refuse to judge.
+index_processes || die "no readable process list at $PROC"
+if [ "$DO_WT" = 1 ]; then
+    git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $REPO"
+    [ -n "$BASES" ] || BASES=$(git -C "$REPO" for-each-ref --format='%(refname)' refs/remotes/origin/main refs/remotes/origin/release)
+    [ -n "$BASES" ] || die "no base ref; fetch origin or pass --base"
+    scan_worktrees
+fi
+if [ "$DO_TMP" = 1 ]; then
+    [ -d "$TMP_ROOT" ] || die "no such temp directory: $TMP_ROOT"
+    scan_tmp
+fi
+found=$(cat "$WORK/rm_wt" "$WORK/rm_tmp" | wc -l | tr -d ' ')
+done_n=0 failed=0
+[ "$APPLY" = 0 ] || apply_removals
+if [ "$failed" != 0 ]; then echo "FAIL — $found candidate(s), $done_n removed, $failed failed"; exit 1; fi
+echo "PASS — $found candidate(s), $done_n removed"
