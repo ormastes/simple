@@ -26,3 +26,38 @@ During `p3-v21/simple native-build --target aarch64-apple-darwin --backend llvm`
 
 1. Lower constant primitive `[u8]` / `[u32]` array literals directly to static LLVM constant data (`ConstantDataArray` + bulk `memcpy` / static slice header) instead of per-element instruction streams.
 2. Separate or feature-gate Vulkan SPIR-V blob modules behind target/backend feature composition so macOS builds only pull Metal/Software backends.
+
+## Fix in source, 2026-12-30 (memory not yet measured natively)
+
+A `[u8]` literal in a declared slot took three MIR instructions and three locals
+for each byte (`lower_packed_u8_array_lit_v1`: constant, cast, push call); an
+`[i64]` literal took six instructions for each element. LLVM translation of that
+one block grows about with the square of its length. A literal of 64 or more
+plain integer constants is now one value: `[u8]` is one hex text and one call of
+the existing `rt_byte_array_from_hex` (as in the seed), other integers are
+constant operands of the array aggregate, which the LLVM backend already puts in
+one `[N x i64]` global.
+
+Measured with the compiler source interpreted by the seed:
+
+| literal | MIR instructions | LLVM text | LLVM step |
+|---|---|---|---|
+| `[u8]` 2,000, before | 6,003 | 301 KB | 310 s |
+| `[u8]` 20,000, after | 2 | 64 KB | 0.7 s |
+| `[i64]` 1,000, before | 6,002 | 337 KB | 155 s |
+| `[i64]` 2,000, after | 7 | 43 KB | 5 s |
+| `[i64]` 20,000, after | 7 | 213 KB | 626 s |
+
+The last row shows that the existing table writer (`emit_const_array_with_loop`)
+is itself slower than linear when interpreted; whether a native compiler has the
+same cost was not measured. `[u8]` does not use it.
+
+These runs show nothing about the memory of a native compiler: their peak is the
+interpreter's own 2.26 GB. This record stays open until a compiler built with the
+change compiles `backend_vulkan_glass_material_spirv.spl` alone within a cap.
+The parser still makes one node for each element.
+
+Not covered, still one push for each element: `[u64]`, `[f64]`, negative and
+suffixed numbers, values from 2^60, wasm and baremetal.
+
+Spec: `test/01_unit/compiler/50.mir/constant_table_literal_spec.spl`.

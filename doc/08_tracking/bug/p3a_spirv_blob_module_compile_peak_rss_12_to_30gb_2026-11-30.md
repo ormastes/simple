@@ -100,3 +100,10 @@ How to read this:
 
 Not checked: each module alone on macOS, swap use at the peak, and which step
 holds the memory.
+
+## 2026-12-30: fix in source, peak not yet measured again
+
+The literals of these modules no longer become three MIR instructions for each
+byte. See the dated section of
+`p3_llvm_large_u8_array_literal_60gb_vm_2026_11_29.md`. The table above has to be
+measured again with a compiler that contains the change.
