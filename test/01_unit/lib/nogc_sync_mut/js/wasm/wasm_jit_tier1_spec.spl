@@ -182,3 +182,122 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         expect(hit2).to_equal(false)
         # Double-free is a safe no-op
         wasm_jit_free(jit)
+
+    it "rejects truncated branch fallthroughs in _analyze_func without OOB write":
+        # 0x04 at pc=2 with w=2, n=4 -> fall=4 == n
+        val m_if = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x04, 0])
+        var jit_if = wasm_jit_compile_module(m_if)
+        expect(jit_if.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_if)
+
+        # 0x0D at pc=2 with w=4, n=6 -> fall=6 == n
+        val m_brif = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x0D, 0, 0, 0])
+        var jit_brif = wasm_jit_compile_module(m_brif)
+        expect(jit_brif.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_brif)
+
+        # WASM_SOP_CMP_CONST_BR_IF (0x20B) at pc=0 with w=7, n=7 -> fall=7 == n
+        val m_sop = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20B, 0x48, 0, 1, 0, 0, 0])
+        var jit_sop = wasm_jit_compile_module(m_sop)
+        expect(jit_sop.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_sop)
+
+    it "rejects mismatched arg counts instead of reading stale or uninitialized arg_buf":
+        val m = _single_func_module([WASM_T_I32, WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x20, 1, 0x6A, 0x0F])
+        var jit = wasm_jit_compile_module(m)
+        expect(jit.is_compiled(0)).to_equal(true)
+        val (hit_ok, r_ok) = wasm_jit_invoke(jit, 0, [10, 20])
+        expect(hit_ok).to_equal(true)
+        expect(r_ok).to_equal(30)
+
+        val (hit_short, _) = wasm_jit_invoke(jit, 0, [7])
+        expect(hit_short).to_equal(false)
+        expect(wasm_jit_last_trap(jit)).to_equal("")
+        val (hit_long, _) = wasm_jit_invoke(jit, 0, [7, 8, 9])
+        expect(hit_long).to_equal(false)
+
+        var inst = wasm_instance_new(m)
+        val _ = wasm_instance_initialize(inst)
+        val st_short = wasm_jit_invoke_or_interp(inst, jit, 0, [7])
+        expect(st_short).to_equal(WASM_STATUS_TRAP)
+        expect(inst.trap).to_contain("wrong argument count")
+        val st_long = wasm_jit_invoke_or_interp(inst, jit, 0, [7, 8, 9])
+        expect(st_long).to_equal(WASM_STATUS_TRAP)
+        expect(inst.trap).to_contain("wrong argument count")
+        wasm_jit_free(jit)
+
+    it "rejects invalid type_index and oversized or negative stack slot counts":
+        var m_bad_type = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x0F])
+        m_bad_type.funcs[0].type_index = 99
+        var jit_bt = wasm_jit_compile_module(m_bad_type)
+        expect(jit_bt.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_bt)
+
+        var m_neg_h = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x0F])
+        m_neg_h.funcs[0].max_height = -1
+        var jit_nh = wasm_jit_compile_module(m_neg_h)
+        expect(jit_nh.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_nh)
+
+        var m_big_h = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x0F])
+        m_big_h.funcs[0].max_height = 65536
+        var jit_bh = wasm_jit_compile_module(m_big_h)
+        expect(jit_bh.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_bh)
+
+        var m_wrap_h = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x0F])
+        m_wrap_h.funcs[0].max_height = 1000000000
+        var jit_wh = wasm_jit_compile_module(m_wrap_h)
+        expect(jit_wh.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_wh)
+
+        var m_big_l = _single_func_module([WASM_T_I32], [WASM_T_I32], 70000, [0x20, 0, 0x0F])
+        var jit_bl = wasm_jit_compile_module(m_big_l)
+        expect(jit_bl.is_compiled(0)).to_equal(false)
+        wasm_jit_free(jit_bl)
+
+    it "traps cleanly on infinite backward branch loops and unbounded recursion":
+        # Tight infinite loop via br to pc=0
+        val m_inf_loop = _single_func_module([], [], 0, [0x0C, 0, 0, 0])
+        var jit_loop = wasm_jit_compile_module(m_inf_loop)
+        expect(jit_loop.is_compiled(0)).to_equal(true)
+        jit_loop.max_steps = 100
+        val (hit_l, _) = wasm_jit_invoke(jit_loop, 0, [])
+        expect(hit_l).to_equal(false)
+        expect(wasm_jit_last_trap(jit_loop)).to_equal("step budget exceeded")
+
+        var inst_l = wasm_instance_new(m_inf_loop)
+        val _ = wasm_instance_initialize(inst_l)
+        val st_l = wasm_jit_invoke_or_interp(inst_l, jit_loop, 0, [])
+        expect(st_l).to_equal(WASM_STATUS_TRAP)
+        expect(inst_l.trap).to_equal("step budget exceeded")
+        wasm_jit_free(jit_loop)
+
+        # Unbounded self-recursion with normal call frame size
+        val f_rec = WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x10, 0, 0x0F])
+        val f_ok = WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 1, 0x6A, 0x0F])
+        val t_ii = WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32])
+        val m_rec = _two_func_module(f_rec, t_ii, f_ok, t_ii)
+        var jit_rec = wasm_jit_compile_module(m_rec)
+        expect(jit_rec.is_compiled(0)).to_equal(true)
+        var inst_r = wasm_instance_new(m_rec)
+        val _ = wasm_instance_initialize(inst_r)
+        val st_r = wasm_jit_invoke_or_interp(inst_r, jit_rec, 0, [1])
+        expect(st_r).to_equal(WASM_STATUS_TRAP)
+        expect(inst_r.trap).to_equal("call stack exhausted")
+        # State resets cleanly for subsequent calls
+        val st_ok = wasm_jit_invoke_or_interp(inst_r, jit_rec, 1, [41])
+        expect(st_ok).to_equal(WASM_STATUS_OK)
+        expect(inst_r.results[0]).to_equal(42)
+        wasm_jit_free(jit_rec)
+
+        # Huge-frame self-recursion trips native stack byte budget before OS overflow
+        val m_huge_rec = _single_func_module([WASM_T_I32], [WASM_T_I32], 40000, [0x20, 0, 0x10, 0, 0x0F])
+        var jit_hr = wasm_jit_compile_module(m_huge_rec)
+        expect(jit_hr.is_compiled(0)).to_equal(true)
+        var inst_hr = wasm_instance_new(m_huge_rec)
+        val _ = wasm_instance_initialize(inst_hr)
+        val st_hr = wasm_jit_invoke_or_interp(inst_hr, jit_hr, 0, [1])
+        expect(st_hr).to_equal(WASM_STATUS_TRAP)
+        expect(inst_hr.trap).to_equal("call stack exhausted")
+        wasm_jit_free(jit_hr)
