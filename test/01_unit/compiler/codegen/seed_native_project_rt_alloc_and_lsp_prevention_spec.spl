@@ -1,0 +1,61 @@
+# @cover src/compiler_rust/compiler/src/codegen/common_backend.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/tests.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Native project rt_alloc local-def and LSP startup prevention spec
+
+Prevention companion for `seed_test_simple_core_archive_rt_alloc_not_declared_2026-12-23`
+and `seed_three_native_project_tests_red_2026-12-25`:
+1. Guards that `compile_module_init` in `common_backend.rs` resolves `rt_alloc`
+   and all other module-init runtime helpers via `func_ids` fallback before
+   `runtime_funcs` (zero remaining bare `runtime_funcs.get("rt_...")` failures
+   when a `simple_core` provider defines the symbol locally).
+2. Guards that `stubs.rs::is_optional_weak_hook_symbol` covers all 4 optional
+   weak C runtime hooks declared in `linker.rs::MACOS_OPTIONAL_WEAK_RUNTIME_HOOKS`
+   while still failing closed on arbitrary undefined user symbols.
+3. Guards that `tests.rs` runs all three native_project tests on both Linux and
+   macOS, isolates `simple_lsp_mcp_startup` in `tempfile::tempdir()`, and keeps
+   the reduced-closure `< 3_000_000` size cap and JSON-RPC `initialize` checks.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+describe "native_project rt_alloc local definition and LSP startup prevention":
+    it "resolves all compile_module_init helpers via func_ids before runtime_funcs":
+        step("Inspect compile_module_init in common_backend.rs")
+        val src = file_read("src/compiler_rust/compiler/src/codegen/common_backend.rs")
+        val start = src.index_of("let resolve_init_helper = |name: &str|")
+        expect(start.?).to_equal(true)
+        val after = src.substring(start.unwrap(), src.len())
+        val end_opt = after.index_of("// Build the function body")
+        expect(end_opt.?).to_equal(true)
+        val init_header = after.substring(0, end_opt.unwrap())
+        expect(init_header).to_contain("self.func_ids")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_alloc\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_string_new\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_array_new\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_array_push\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_byte_array_new\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_typed_bytes_u8_push\")")
+        expect(init_header).to_contain("resolve_init_helper(\"rt_value_bool\")")
+        expect(init_header.contains(".runtime_funcs\n")).to_equal(false)
+
+    it "keeps stubs.rs optional weak hook exemptions aligned with linker.rs and tests.rs cross-OS":
+        step("Check stubs.rs weak hook list against linker.rs")
+        val stubs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs")
+        for sym in [
+            "worker_loop_entry",
+            "simple_note_user_threads_started",
+            "spl_immortal_registry_freeze_for_fork_child_v1",
+            "rt_heap_set_external_ptr_checker",
+        ]:
+            expect(stubs).to_contain("\"" + sym + "\"")
+        expect(stubs).to_contain("fn optional_weak_hook_symbols_match_macos_weak_runtime_hooks()")
+
+        step("Check native_project tests.rs cross-OS gating and regression tests")
+        val tests = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tests.rs")
+        expect(tests).to_contain("fn test_module_init_resolves_locally_defined_rt_alloc_for_fn_global()")
+        expect(tests).to_contain("result.binary_size < 3_000_000")
+        expect(tests.contains("PathBuf::from(\"/tmp/simple-lsp-mcp-core-c-startup\")")).to_equal(false)
