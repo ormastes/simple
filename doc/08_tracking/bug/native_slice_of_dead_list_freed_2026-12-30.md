@@ -46,7 +46,13 @@ of every slide was lost when a presentation was opened and saved.
 
 ## Fix
 
-A list that is freed with its strings is not freed when it was sliced, copied
-or concatenated. It leaks instead. A shallow free would keep the list storage
-from leaking too. Test:
+A list that is freed with its strings is freed after the last read of the slice,
+copy or concatenation, instead of after the call that makes it. If the result
+leaves the function, the source list is not freed. One million rounds of three
+functions that split and slice or concatenate: wrong sums and 426 MB before,
+right sums and 426 MB now (1326 MB when the source is never freed). Test:
 `test/01_unit/compiler/mir/native_slice_of_dead_list_freed_repro_spec.spl`.
+
+Still open: a slice of a list inside a freed list (`rows[0][1:3]`) is judged
+like a slice of a text, so its strings may be freed too early (by reading
+`m6_borrowed_projection_ok`; not run).
