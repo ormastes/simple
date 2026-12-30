@@ -1,0 +1,147 @@
+# Purpose and audience: executable evidence for physics maintainers that applied
+# forces and torques last for the simulated time they were applied for.
+# @req REQ-SSPEC-LIB
+"""
+# Force and torque duration
+
+An applied force must change velocity by `F / m` times the simulated time,
+whatever the number of substeps and fixed steps inside one `step()`.
+
+The pulse case is the dry rig of the simulation reference kit: 2 kg, 4 N over
+[0.35 s, 1.25 s), 2 s in all. Exactly, `x = (t - 0.35)^2 - (t - 1.25)^2 = 2.16 m`
+and `v = 1.8 m/s`. Semi-implicit Euler with step `h` adds `v * h / 2` to `x`:
+at most 1.8 / 240 = 0.0075 m with h = 1/120 s, and the velocity is exact.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.engine.math2d.{Vec2}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d, default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world2d.{PhysicsWorld2D}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion}
+
+val H: f64 = 0.008333333333333333
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn near(actual: f64, expected: f64) -> bool:
+    math_abs(actual - expected) < 0.000000001
+
+# One 2 kg body with unit inertia in empty space, no damping.
+fn free_body(sub_steps: i64) -> PhysicsWorld3D:
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: 0.0, y: 0.0, z: 0.0)
+    config.sub_steps = sub_steps
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_dynamic_body(node(1), 0.0, 0.0, 0.0, 2.0)
+    world.bodies.inv_inertia_x[0] = 1.0
+    world.bodies.inv_inertia_y[0] = 1.0
+    world.bodies.inv_inertia_z[0] = 1.0
+    world.bodies.linear_damping[0] = 0.0
+    world.bodies.angular_damping[0] = 0.0
+    world
+
+describe "Force and torque duration":
+    it "gives the same velocity for one, two and four substeps":
+        step("Apply 4 N to 2 kg for one fixed step")
+        for sub_steps in [1, 2, 4]:
+            var world = free_body(sub_steps)
+            world.apply_force(node(1), 4.0, 0.0, 0.0)
+            world.step(H)
+            expect(near(world.get_velocity(node(1)).x, 2.0 * H)).to_equal(true)
+
+    it "acts through every fixed step of one step call and then ends":
+        step("Run three fixed steps in one call, then one without a force")
+        var world = free_body(2)
+        world.apply_force(node(1), 4.0, 0.0, 0.0)
+        world.step(3.5 * H)
+        expect(near(world.get_velocity(node(1)).x, 6.0 * H)).to_equal(true)
+        world.step(H)
+        expect(near(world.get_velocity(node(1)).x, 6.0 * H)).to_equal(true)
+
+    it "ends after a direct fixed step":
+        step("Step twice after one force")
+        var world = free_body(2)
+        world.apply_force(node(1), 4.0, 0.0, 0.0)
+        world.fixed_step(H)
+        world.fixed_step(H)
+        expect(near(world.get_velocity(node(1)).x, 2.0 * H)).to_equal(true)
+
+    it "waits through a step too short to run and a dt that is refused":
+        step("Apply once, then half a fixed step twice")
+        var world = free_body(2)
+        world.apply_force(node(1), 4.0, 0.0, 0.0)
+        world.fixed_step(0.0)
+        world.step(0.75 * H)
+        expect(near(world.get_velocity(node(1)).x, 0.0)).to_equal(true)
+        world.step(0.75 * H)
+        expect(near(world.get_velocity(node(1)).x, 2.0 * H)).to_equal(true)
+
+    it "ends when the body breaks apart":
+        step("Two bonded 1 kg cubes break in the first of three fixed steps")
+        var world = free_body(2)
+        world.set_breakage_pool([node(10)], 1)
+        var cluster = ChunkCluster.create()
+        val _ = cluster.add_box_chunk(0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0)
+        val _ = cluster.add_box_chunk(1.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0)
+        val _ = cluster.add_bond(0, 1, 5.0)
+        val _ = cluster.strike(1, 6.0)
+        expect(world.add_cluster_body(node(2), cluster, ClusterMotion(
+            x: 0.0, y: 0.0, z: 50.0, rot_w: 1.0, rot_x: 0.0, rot_y: 0.0, rot_z: 0.0,
+            vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, ang_x: 0.0, ang_y: 0.0, ang_z: 0.0))).to_equal(true)
+        world.clusters[0].pending = true
+        world.bodies.linear_damping[1] = 0.0
+        world.apply_force(node(2), 0.0, 4.0, 0.0)
+        world.step(3.5 * H)
+        expect(world.body_count()).to_equal(3)
+        # 4 N on 2 kg for one fixed step; both pieces leave with that velocity
+        expect(near(world.get_velocity(node(2)).y, 2.0 * H)).to_equal(true)
+        expect(near(world.get_velocity(node(10)).y, 2.0 * H)).to_equal(true)
+
+    it "follows the closed-form pulse of the reference rig":
+        step("Apply 4 N in fixed steps 42 up to 150 of 240")
+        for sub_steps in [1, 2, 4]:
+            var world = free_body(sub_steps)
+            for k in 0..240:
+                if k >= 42 and k < 150: world.apply_force(node(1), 4.0, 0.0, 0.0)
+                world.fixed_step(H)
+            expect(near(world.get_velocity(node(1)).x, 1.8)).to_equal(true)
+            val gap = world.get_position(node(1)).x - 2.16
+            expect(gap > 0.0 and gap < 0.0076 / sub_steps.to_f64()).to_equal(true)
+
+    it "turns a body by torque times time over inertia":
+        step("Apply 3 N m about z to unit inertia")
+        for sub_steps in [1, 2, 4]:
+            var world = free_body(sub_steps)
+            world.apply_torque(node(1), 0.0, 0.0, 3.0)
+            world.step(H)
+            expect(near(world.get_angular_velocity(node(1)).z, 3.0 * H)).to_equal(true)
+            expect(near(world.get_velocity(node(1)).x, 0.0)).to_equal(true)
+
+    it "adds the moment r x F of a force away from the centre":
+        step("Push along y at x = 0.5: moment is 2 N m about +z")
+        var world = free_body(2)
+        world.set_body_position(node(1), 1.0, 0.0, 0.0)
+        world.apply_force_at_point(node(1), 0.0, 4.0, 0.0, 1.5, 0.0, 0.0)
+        world.step(H)
+        expect(near(world.get_velocity(node(1)).y, 2.0 * H)).to_equal(true)
+        expect(near(world.get_angular_velocity(node(1)).z, 2.0 * H)).to_equal(true)
+        expect(near(world.get_angular_velocity(node(1)).x, 0.0)).to_equal(true)
+
+    it "holds for the 2D world too":
+        step("Apply 4 N to 2 kg for one fixed step")
+        for sub_steps in [1, 2, 4]:
+            var config = default_physics_config_2d()
+            config.gravity = Vec2(x: 0.0, y: 0.0)
+            config.sub_steps = sub_steps
+            var world = PhysicsWorld2D.create(config)
+            val _ = world.add_dynamic_body(node(1), 0.0, 0.0, 2.0)
+            world.bodies.linear_damping[0] = 0.0
+            world.apply_force(node(1), 4.0, 0.0)
+            world.step(H)
+            expect(near(world.get_velocity(node(1)).x, 2.0 * H)).to_equal(true)
+            world.step(H)
+            expect(near(world.get_velocity(node(1)).x, 2.0 * H)).to_equal(true)
