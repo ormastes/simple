@@ -2,7 +2,7 @@
 
 - **ID:** `leading_dot_after_block_value_joins_last_branch_2026-12-30`
 - **Severity:** P1 (silent wrong value)
-- **Status:** closed (fixed in the self-hosted parser)
+- **Status:** fixed in the self-hosted parser, verification pending (no self-hosted run yet)
 
 ```simple
 val at = if e > 0:
