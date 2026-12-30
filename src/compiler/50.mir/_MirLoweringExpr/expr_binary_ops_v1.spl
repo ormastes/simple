@@ -630,6 +630,81 @@ impl MirLowering:
                                 case _: ()
                         # The handles are never compared as plain words.
                         return self.negated_v1(self.emit_runtime_word_eq(left_local, right_local), eq_negate)
+                    # `Result<T, E>?` compared directly with `Ok(..)` / `Err(..)` (or reversed order):
+                    # nil/None returns false (`true` for `!=`); otherwise unwrap and compare Result contents.
+                    # Kept inline inside existing method body so compiler_mir public API stays unchanged.
+                    var opt_res_side = 0
+                    var opt_res_type = HirType(kind: HirTypeKind.Error, span: expr_value.span)
+                    if val l_inner = self.optional_inner_eq_type_v1(left, left_local):
+                        match l_inner.kind:
+                            case HirTypeKind.Result(_, _):
+                                if val r_res = self.result_eq_type_v1(right, right_local):
+                                    opt_res_side = 1
+                                    opt_res_type = l_inner
+                            case _: ()
+                    if opt_res_side == 0:
+                        if val l_held = self.find_local_hir_type(left_local.id):
+                            match l_held.kind:
+                                case HirTypeKind.Optional(l_opt_in):
+                                    match l_opt_in.kind:
+                                        case HirTypeKind.Result(_, _):
+                                            if val r_res = self.result_eq_type_v1(right, right_local):
+                                                opt_res_side = 1
+                                                opt_res_type = l_opt_in
+                                        case _: ()
+                                case _: ()
+                    if opt_res_side == 0:
+                        if val r_inner = self.optional_inner_eq_type_v1(right, right_local):
+                            match r_inner.kind:
+                                case HirTypeKind.Result(_, _):
+                                    if val l_res = self.result_eq_type_v1(left, left_local):
+                                        opt_res_side = 2
+                                        opt_res_type = r_inner
+                                case _: ()
+                    if opt_res_side == 0:
+                        if val r_held = self.find_local_hir_type(right_local.id):
+                            match r_held.kind:
+                                case HirTypeKind.Optional(r_opt_in):
+                                    match r_opt_in.kind:
+                                        case HirTypeKind.Result(_, _):
+                                            if val l_res = self.result_eq_type_v1(left, left_local):
+                                                opt_res_side = 2
+                                                opt_res_type = r_opt_in
+                                        case _: ()
+                                case _: ()
+                    if opt_res_side != 0:
+                        val opt_local = if opt_res_side == 1: left_local else: right_local
+                        val plain_res_local = if opt_res_side == 1: right_local else: left_local
+                        val opt_none = self.scalar_optional_is_none_v1(opt_local)
+                        var orb = self.builder
+                        val or_slot = orb.emit_entry_alloc(MirType.bool())
+                        val or_absent = orb.new_block(Some("opt_res_eq_absent"))
+                        val or_present = orb.new_block(Some("opt_res_eq_present"))
+                        val or_done = orb.new_block(Some("opt_res_eq_done"))
+                        orb.terminate_if(mir_operand_copy(opt_none), or_absent, or_present)
+                        orb.switch_to_block(or_absent)
+                        val or_false = orb.new_temp(MirType.bool())
+                        orb.emit_const(or_false, MirConstValue.Bool(false), MirType.bool())
+                        orb.emit_store(mir_operand_copy(or_slot), mir_operand_copy(or_false))
+                        orb.terminate_goto(or_done)
+                        orb.switch_to_block(or_present)
+                        self.builder = orb
+                        val or_unwrapped = self.option_payload_or_self(opt_local)
+                        val or_inner_eq = if self.element_needs_typed_eq_v1(opt_res_type):
+                            match opt_res_type.kind:
+                                case HirTypeKind.Result(or_ok, or_err):
+                                    self.lower_result_eq_v1(or_unwrapped, plain_res_local, or_ok, or_err, false)
+                                case _:
+                                    self.emit_runtime_word_eq(or_unwrapped, plain_res_local)
+                        else:
+                            self.emit_runtime_word_eq(or_unwrapped, plain_res_local)
+                        orb = self.builder
+                        orb.emit_store(mir_operand_copy(or_slot), mir_operand_copy(or_inner_eq))
+                        orb.terminate_goto(or_done)
+                        orb.switch_to_block(or_done)
+                        val or_result = orb.emit_load(mir_operand_copy(or_slot), MirType.bool())
+                        self.builder = orb
+                        return self.negated_v1(or_result, eq_negate)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type
