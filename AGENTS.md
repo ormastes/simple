@@ -284,7 +284,7 @@ git push origin <sha>:refs/heads/work/<topic>          # only your commits
 gh pr create --base main --head work/<topic> ...        # non-draft once complete
 gh pr diff <n>                                          # exact-head review, zero P0/P1
 gh pr review <n> --comment -b "<what you verified>"     # --approve always fails (self-authored)
-gh pr merge <n> --admin --merge                         # owner PR-only bypass
+gh pr merge <n> --admin --merge                         # required check green; owner PR-only bypass
 git push origin --delete work/<topic>
 ```
 
@@ -297,6 +297,9 @@ git push origin --delete work/<topic>
   (`gh pr view <n> --comments`). A finding that your change breaks callers or
   regresses a spec blocks the merge until you fix it or reply with evidence it
   is wrong; "someone else reviewed it" is not a reason to merge over it.
+- Before `--admin`, the required check `Code Idiom & Structural Ratchet Gates`
+  must have PASSED on the PR head (owner, 2026-12-30). Pending, cancelled,
+  skipped or missing is not green; wait for it, or rerun a cancelled one.
 - Never `--admin` over a genuinely FAILING check caused by your change, and
   never merge another session's active draft. Recipe and rules:
   `.claude/rules/vcs.md` § "Force-landing a PR".
@@ -328,7 +331,7 @@ MCP server available via npm: `@simple-lang/mcp-server`
 ## Critical Rules
 
 - **SDN by default; JSON for explicit interoperability.** Use SDN for new configuration, data, diagnostic records, manifests, and structured output. Offer JSON as an explicit format/export option when exchanging data with non-Simple tools; do not silently make JSON the default. Preserve required JSON wire protocols and immutable historical evidence.
-- **Finish = merged PR.** Push a `work/*` branch, open the PR, review it, and land it yourself with `gh pr merge <n> --admin --merge` (Step 5). Never leave a finished change as a draft or `awaiting-*` PR; never push `main`/`release/*` directly.
+- **Finish = merged PR.** Push a `work/*` branch, open the PR, review it, wait for its required check, and land it yourself with `gh pr merge <n> --admin --merge` (Step 5). Never leave a finished change as a draft or `awaiting-*` PR; never push `main`/`release/*` directly.
 - **Default build = `file -> obj` everywhere (pure-Simple AND Rust seed).** Never use phased HIR/MIR/OBJ (`--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `--hir-shards`, `--mir-parallel`, `--no-file-workers`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, or non-boolean `SIMPLE_FILE_WORKERS` like `=2`) unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`); `SIMPLE_PARSE_SHARDING` env removed.
 - **Fast local setup from GitHub RC:** Run `sh scripts/release/deploy-gh-rc-local.shs` (agent `.claude/agents/gh-rc-local-deploy.md`, skill `/gh-rc-local-deploy`) to SHA-256-verify and deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` into `bin/release/<triple>/`.
 - **Default tooling = pure-Simple self-hosted binary, not the Rust seed.** `test`/`lint`/`fmt`/`build`/`run`/MCP/LSP all run on `bin/release/<triple>/simple` (built via bootstrap). Seed (`src/compiler_rust/target/bootstrap/simple`) is bootstrap-only. Fix slowness/bugs in pure-Simple (`src/compiler`/`src/lib`/`src/app`) — don't fall back to the seed. See `.claude/rules/bootstrap.md`

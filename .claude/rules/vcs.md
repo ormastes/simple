@@ -14,7 +14,7 @@ alwaysApply: false
   actor is the owner with `bypass_mode: pull_request`
   (`admin_merge_bypass: owner_pull_request_only` in `.spipe/policy/vcs.sdn`,
   pinned by `check-github-policy-projection.shs`). So `gh pr merge <n> --admin
-  --merge` lands a reviewed PR that is `BEHIND` or has pending checks, while a
+  --merge` lands a reviewed PR that is `BEHIND`, once its required check is green, while a
   direct push to `main` stays rejected. Recipe: see § "Force-landing" below.
 - **Topic branches exist only to carry a PR.** No long-lived feature branches; the
   branch is deleted at merge. **`.spipe/policy/vcs.sdn` is the canonical source
@@ -63,7 +63,7 @@ alwaysApply: false
   `mergeStateStatus` in `{CLEAN, UNSTABLE}` per `gh pr view <n> --json
   mergeable,mergeStateStatus`, retry on a "base advanced" merge failure by
   re-running the update-branch -> dispatch -> poll loop above — or skip the
-  loop entirely with the admin PR merge (§ "Force-landing").
+  loop with the admin PR merge once the code check is green (§ "Force-landing").
   **Reviewing someone else's PR:** a stale merge snapshot can DELETE landed work
   with no merge conflict and no failing check. Detection recipe:
   `doc/07_guide/infra/vcs/stale_merge_snapshot_rewind.md`.
@@ -84,7 +84,7 @@ gh api repos/ormastes/simple/rulesets/21573643 --jq .bypass_actors   # expect ow
 gh pr diff <n>                                    # 1. real review: bugs, swept-in files, rewinds
 git fetch origin main && git diff origin/main...<head> --stat   # 2. PR's own delta only
 gh pr review <n> --comment -b "..."               # 3. self-authored: --approve always fails
-gh pr merge <n> --admin --merge                   # 4. lands past BEHIND / pending checks
+gh pr merge <n> --admin --merge                   # 4. lands past BEHIND; required check must be green
 git ls-remote origin refs/heads/main && git push origin --delete <branch>   # 5. verify + clean
 ```
 
@@ -100,7 +100,13 @@ invalidates it on ALL open PRs (`review-admission.yml` push trigger) and it
 expires after 10 min, so under parallel landing it never stays green. The owner
 reviews and overrides with `--admin` instead (first used on release PR #1863).
 
-Rules: never force-land a PR whose checks are **failing** (only stuck/behind),
+**Wait for the required check (owner, 2026-12-30).** Merge only when `Code Idiom &
+Structural Ratchet Gates` has PASSED on the PR head. Pending, cancelled, skipped or
+missing is not green; a merge cancels a waiting run, so the check never happens.
+This replaces the earlier permission to land over pending checks. `pr-fix-land.shs`
+refuses otherwise; the base merge it makes itself is not waited for.
+
+Rules: never force-land a PR whose checks are **failing** (only behind),
 never ANOTHER session's active draft (newest commit < 20 min, or its body names
 an unmet evidence precondition) — your OWN finished draft: `gh pr ready`, then
 land it; and never without step 1-2 — a

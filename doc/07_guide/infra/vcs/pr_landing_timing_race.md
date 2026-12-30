@@ -83,7 +83,9 @@ checks green is often shorter than the time it takes to earn them.
   does (measured 2026-09-06 with `bypass_actors: []`: `Required status check
   "SPipe Self Review Admission" is expected.`). **Since 2026-09-28 the owner is
   listed with `bypass_mode: pull_request`**, so `gh pr merge <n> --admin --merge`
-  now lands a reviewed PR and skips this whole loop; direct push stays rejected.
+  now lands a reviewed PR without update-branch or the admission dispatch, but only
+  after `Code Idiom & Structural Ratchet Gates` has passed on its head (owner,
+  2026-12-30); direct push stays rejected.
   Recipe and rules: `.claude/rules/vcs.md` § "Force-landing a PR". The loop below
   remains the non-admin path.
 
