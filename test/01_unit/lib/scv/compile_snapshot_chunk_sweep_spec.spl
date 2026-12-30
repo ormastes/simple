@@ -6,7 +6,7 @@ use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_acquire_v2,
-    scv_compile_snapshot_sweep_chunks_v1}
+    scv_compile_snapshot_sweep_chunks_v1, scv_compile_snapshot_retain_newest_v2}
 use compiler.driver.scv.compile_source_inventory.{
     compile_source_inventory_filesystem_event_v1,
     compile_source_inventory_apply_and_publish_v1}
@@ -15,7 +15,7 @@ use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.io_runtime.{env_set, process_run}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait}
-use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, dir_exists, dir_remove, file_exists}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, dir_exists, dir_list, dir_remove, file_exists}
 
 extern fn rt_getpid() -> i64
 
@@ -135,7 +135,7 @@ describe "SCV chunk store":
     it "waits until an eighth of the store is unused":
         val (root, orphan) = store_with_orphan("slack")
         # 16 rows allow 2 spare chunks: 2 listed files + 1 orphan + 15 more = 18.
-        val snapshot = root + "/build/scv/snapshots/rev-slack"
+        val snapshot = root + "/build/scv/snapshots/scv-revision-v2-" + sha256_text("big")
         expect(dir_create(snapshot, true)).to_equal(true)
         file_write(snapshot + "/SCV_COMPILE_SNAPSHOT", "h\nrevision=r\ncommit=c\ntree=t\ninventory=i\ncount=16")
         var rows: [text] = []
@@ -165,13 +165,51 @@ describe "SCV chunk store":
 
     it "deletes nothing when a snapshot does not say what it uses":
         val (root, orphan) = store_with_orphan("unreadable")
-        val unknown = root + "/build/scv/snapshots/rev-unknown"
+        val unknown = root + "/build/scv/snapshots/scv-revision-v2-" + sha256_text("unknown")
         expect(dir_create(unknown, true)).to_equal(true)
         expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
         file_write(unknown + "/SCV_COMPILE_SNAPSHOT", "h\nrevision=r\ncommit=c\ntree=t\ninventory=i\ncount=2")
         file_write(unknown + "/SCV_COMPILE_INVENTORY", "src/a.spl|sha256_" + sha256_text("a") + "|1")
         expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
         expect(file_exists(orphan)).to_equal(true)
+        dir_remove(root, true)
+
+    it "never deletes through a linked folder":
+        for level in ["/build/scv", "/build/scv/objects", "/build/scv/objects/chunks", "/build/scv/snapshots"]:
+            val (root, orphan) = store_with_orphan("link")
+            val (_, _, code) = process_run("/bin/sh", ["-c",
+                "mv '{root}{level}' '{root}/elsewhere' && ln -s '{root}/elsewhere' '{root}{level}'"])
+            expect(code).to_equal(0)
+            expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+            expect(file_exists(orphan)).to_equal(true)
+            # The same store without the link is swept.
+            val (_, _, back) = process_run("/bin/sh", ["-c",
+                "rm '{root}{level}' && mv '{root}/elsewhere' '{root}{level}'"])
+            expect(back).to_equal(0)
+            expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(1)
+            dir_remove(root, true)
+
+    it "removes what a killed eviction left and ignores entries that are no snapshot":
+        val (root, orphan) = store_with_orphan("leftover")
+        val snapshots = root + "/build/scv/snapshots"
+        file_write(snapshots + "/.DS_Store", "x")
+        expect(dir_create(snapshots + "/notes", true)).to_equal(true)
+        val name = "scv-revision-v2-" + sha256_text("leftover")
+        expect(dir_create(snapshots + "/" + name + "/src", true)).to_equal(true)
+        file_write(snapshots + "/" + name + "/src/a.spl", "a")
+        val kept = dir_list(snapshots).filter(\n: n.starts_with("scv-revision-") and n != name)[0]
+        # Young: it stays, and the sweep waits.
+        expect(scv_compile_snapshot_retain_newest_v2(root + "/build/scv", kept, 4, 600)).to_equal(0)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        expect(dir_exists(snapshots + "/" + name)).to_equal(true)
+        val (_, _, code) = process_run("touch", ["-d", "20 minutes ago", snapshots + "/" + name])
+        expect(code).to_equal(0)
+        expect(scv_compile_snapshot_retain_newest_v2(root + "/build/scv", kept, 4, 600)).to_equal(1)
+        expect(dir_exists(snapshots + "/" + name)).to_equal(false)
+        expect(dir_exists(snapshots + "/notes")).to_equal(true)
+        expect(dir_exists(snapshots + "/" + kept)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(1)
+        expect(file_exists(orphan)).to_equal(false)
         dir_remove(root, true)
 
     it "leaves a managed store and a store without snapshots alone":

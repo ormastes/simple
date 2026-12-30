@@ -11,7 +11,7 @@ use compiler.driver.scv.build_retention_codec_v1.{build_retention_parse_v1}
 use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1, compile_source_inventory_plain_checkout_v1}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_modified_time, file_lock, file_unlock}
 use std.io_runtime.{dir_exists, dir_list_or_empty, dir_remove, getpid}
-use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.read_only_file_view.{
     PersistentMappedFileViewV1, read_only_file_view_map_ro_size_v1}
 use std.common.crypto.sha256.{sha256_text}
@@ -812,6 +812,31 @@ fn scv_compile_snapshot_retain_newest_v2(
         cache_root, keep, legacy_cap, min_age_s, "scv-revision-v1-")
     removed_v2 + removed_v1
 
+# A snapshot has its SCV_COMPILE_SNAPSHOT before its folder gets this name. A
+# folder without one is what a killed eviction left: no build can use it, and
+# the provenance check of the eviction refuses it for ever.
+fn _scv_compile_snapshot_remove_leftovers_v1(
+    cache_root: text, keep: text, min_age_s: i64, prefix: text
+) -> i64:
+    val now = time_now_seconds()
+    var removed = 0
+    for name in dir_list_or_empty("{cache_root}/snapshots"):
+        val root = "{cache_root}/snapshots/{name}"
+        if (name == keep or (prefix != "" and not name.starts_with(prefix)) or
+                scv_compile_snapshot_header_for_revision_v1(name) == "" or
+                file_exists("{root}/SCV_COMPILE_SNAPSHOT") or
+                not dir_is_real_no_follow(root) or
+                scv_compile_snapshot_has_live_lease_v1(cache_root, name)):
+            continue
+        val used = scv_compile_snapshot_last_use_v1(cache_root, name)
+        val changed = file_modified_time(root)
+        if min_age_s > 0 and (changed <= 0 or now - changed < min_age_s or now - used < min_age_s):
+            continue
+        if dir_remove(root, true):
+            file_delete("{cache_root}/receipts/{name}.used")
+            removed = removed + 1
+    removed
+
 fn scv_compile_snapshot_retain_filtered_v1(
     cache_root: text, keep: text, max_keep: i64, min_age_s: i64, prefix: text
 ) -> i64:
@@ -819,6 +844,7 @@ fn scv_compile_snapshot_retain_filtered_v1(
     if max_keep < 0 or not dir_exists(snapshots_root) or
             file_exists("{cache_root}/.build-retention-v1.sdn"):
         return 0
+    var removed = _scv_compile_snapshot_remove_leftovers_v1(cache_root, keep, min_age_s, prefix)
     val young_after = time_now_seconds() - min_age_s
     var names: [text] = []
     var stamps: [i64] = []
@@ -830,7 +856,6 @@ fn scv_compile_snapshot_retain_filtered_v1(
         stamps.push(scv_compile_snapshot_last_use_v1(cache_root, name))
         done.push(false)
     var live = names.len()
-    var removed = 0
     while live > max_keep:
         var victim = -1
         var index = 0
@@ -876,6 +901,14 @@ fn _scv_compile_snapshot_mark_chunks_v1(snapshot_root: text, live: Dict<text, bo
         index = index + 1
     (true, marked)
 
+# The store and the folders the sweep works in are real folders, not symbolic
+# links or Windows junctions.
+fn _scv_compile_snapshot_own_folders_v1(cache_root: text) -> bool:
+    for folder in ["", "/snapshots", "/objects", "/objects/chunks"]:
+        if not dir_is_real_no_follow(cache_root + folder):
+            return false
+    true
+
 # Evicting a snapshot removes its names for the shared content chunks, not the
 # chunks: until 2026-12-30 nothing deleted those, so objects/chunks kept every
 # version of every source ever built. Deletes chunks that no published
@@ -891,11 +924,14 @@ fn _scv_compile_snapshot_mark_chunks_v1(snapshot_root: text, live: Dict<text, bo
 # Reading the inventories of a 22k-file checkout takes most of a second, and an
 # edit frees about one chunk. The sweep therefore waits until the store holds
 # an eighth more chunks than the largest snapshot has rows.
+#
+# Never through a link: a linked folder can be another store, such as the
+# repository's own .scv/objects/chunks, whose files have the same names.
 fn scv_compile_snapshot_sweep_chunks_v1(cache_root: text, min_age_s: i64) -> i64:
     val chunk_dir = "{cache_root}/objects/chunks"
     val snapshots_root = "{cache_root}/snapshots"
     if (file_exists("{cache_root}/.build-retention-v1.sdn") or
-            not dir_exists(chunk_dir) or not dir_exists(snapshots_root)):
+            not _scv_compile_snapshot_own_folders_v1(cache_root)):
         return 0
     val chunks = dir_list_or_empty(chunk_dir)
     var published: [text] = []
@@ -904,8 +940,11 @@ fn scv_compile_snapshot_sweep_chunks_v1(cache_root: text, min_age_s: i64) -> i64
         if name.starts_with(".tmp."):
             val parts = name.split(".")
             val owner_pid = if parts.len() >= 4: _scv_parse_nonneg_i64_v1(parts[2]) else: -1
-            if owner_pid <= 0 or process_exists(owner_pid):
+            if owner_pid > 0 and process_exists(owner_pid):
                 return 0
+            continue
+        # Not a snapshot (.DS_Store, a user's folder).
+        if scv_compile_snapshot_header_for_revision_v1(name) == "":
             continue
         val count = _scv_compile_snapshot_declared_count_v1("{snapshots_root}/{name}")
         if count <= 0:
@@ -937,6 +976,8 @@ fn scv_compile_snapshot_sweep_chunks_v1(cache_root: text, min_age_s: i64) -> i64
             val modified = file_modified_time(path)
             if modified <= 0 or now - modified < min_age_s:
                 continue
+        if not _scv_compile_snapshot_own_folders_v1(cache_root):
+            return removed
         if file_delete(path):
             removed = removed + 1
     removed

@@ -17,6 +17,15 @@ chunks than the largest snapshot has files, because reading the lists takes most
 nothing when another live process is making a snapshot, a snapshot's list cannot be read, or the store is a managed one.
 A lost race costs one rewrite: a snapshot has its own links, and a build that misses a chunk writes it again.
 
+The sweep never works through a link: `build/scv`, `snapshots`, `objects` and `objects/chunks` must be real folders
+(no symbolic link, no Windows junction), checked at the start and again before each deletion. A linked folder can be
+another store, such as `.scv/objects/chunks`, whose files have the same names. A checkout with a linked `build/scv` is
+therefore not swept.
+
+A killed eviction leaves a snapshot folder without `SCV_COMPILE_SNAPSHOT`. Retention now removes such a folder after the
+same age limit; before, it stayed for ever and would have stopped every sweep. Entries that are not named like a
+snapshot are ignored. A real snapshot with an unreadable list still stops the sweep.
+
 ## Measured (Linux x86_64)
 
 What one call leaves in a new checkout, before the repair:
@@ -43,6 +52,12 @@ evicted and swept kept its snapshot byte for byte and finished correctly.
 
 ## Not repaired
 
+- Windows: chunks are read-only there and the delete does not clear that, so the sweep probably frees nothing. Clearing
+  it would also unseal the snapshot files, which are the same file. Not run.
+- When the live snapshots together list an eighth more chunks than the largest one, each eviction reads all lists again
+  (0.8 s for a 22000-file checkout).
+- The chunk writer's branch for a chunk that disappears between two checks has no test of its own; only the
+  four-process run reaches it.
 - A snapshot past the age limit can be evicted between the moment a new build selects it and the moment that build
   writes its lease. Seen only with age 0, in a test that publishes without pause. A build whose snapshot file is
   missing or changed stops with an error (`entry-closure-selection-invalid`, `frozen-source-content-mismatch`).
