@@ -1,0 +1,68 @@
+# @cover src/compiler/10.frontend/core/lexer_struct.spl
+# @cover src/compiler/10.frontend/core/parser_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A line after a block value
+
+The line after `val a = if c: .. else: ..`, at the column of `val`, starts a new
+statement. A line that starts with `.` cannot be a statement: it belongs to the
+value of the whole block, not to the last line of its last branch.
+"""
+
+# @tag: unit, compiler, parser
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn value_of(body: text) -> text:
+    val source = "fn f(e: i64) -> text:\n" + body + "fn main() -> text: \"\{f(0)\}|\{f(1)\}\"\n"
+    val module = parse_full_frontend(source, "dot.spl", "dot", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("dot.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+val IF_VALUE = "    val at = if e > 0:\n        \"a  \"\n    else:\n        \"b  \"\n"
+val MATCH_VALUE = "    val at = match e:\n        case 1:\n            \"a  \"\n        case _:\n            \"b  \"\n"
+
+describe "a line after a block value":
+    it "applies a leading dot to every branch of an if":
+        expect(value_of(IF_VALUE + "    .trim()\n    at + \".\"\n")).to_equal("b.|a.")
+
+    it "applies a leading dot to every arm of a match":
+        expect(value_of(MATCH_VALUE + "    .trim()\n    at + \".\"\n")).to_equal("b.|a.")
+
+    it "applies a chain of leading dots, with a comment between":
+        expect(value_of(IF_VALUE + "    # note\n    .trim()\n    .upper()\n    at + \".\"\n")).to_equal("B.|A.")
+
+    it "applies a leading dot after nested blocks":
+        expect(value_of("    val at = if e > 0:\n        \"a  \"\n    else:\n        if e > 5:\n            \"c  \"\n        else:\n            \"b  \"\n    .trim()\n    at + \".\"\n")).to_equal("b.|a.")
+
+    it "keeps a leading dot inside a branch in that branch":
+        expect(value_of("    val at = if e > 0:\n        \"a  \"\n            .trim()\n    else:\n        \"b  \"\n        .trim()\n    at + \".\"\n")).to_equal("b.|a.")
+
+    it "keeps a chain below a plain value":
+        expect(value_of("    val at = \" b \"\n        .trim()\n        .upper()\n    at + \".\"\n")).to_equal("B.|B.")
+
+    it "refuses a leading dot after a statement block":
+        expect(value_of("    var at = \"b  \"\n    if e > 0:\n        at = \"a  \"\n    .trim()\n    at + \".\"\n")).to_equal("parse error")
+        expect(value_of("    var at = \"b  \"\n    for i in 0..1:\n        at = \"a  \"\n    .trim()\n    at + \".\"\n")).to_equal("parse error")
+
+    it "starts a new statement at a parenthesis, a bracket and a sign":
+        val num = "    val at = if e > 0:\n        5\n    else:\n        6\n"
+        expect(value_of(num + "    (at + 1).to_text()\n")).to_equal("7|6")
+        expect(value_of(num + "    [at, 1][0].to_text()\n")).to_equal("6|5")
+        expect(value_of(num + "    -at\n    at.to_text()\n")).to_equal("6|5")
+        expect(value_of(num + "    - at\n    at.to_text()\n")).to_equal("6|5")

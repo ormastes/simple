@@ -264,12 +264,19 @@ void spl_start(void) {
         check_true("trunc_c1", str_eq_bytes(rt_array_get(tchars, 1), trunc_utf8 + 1, 1), rt_string_len(rt_array_get(tchars, 1)), 1);
         check_true("trunc_c2", str_eq_bytes(rt_array_get(tchars, 2), trunc_utf8 + 2, 1), rt_string_len(rt_array_get(tchars, 2)), 1);
 
-        /* Raw rt_string_char_at at index 0, 8 (multiple of 8!), 10, out-of-range */
+        /* Raw rt_string_char_at counts code points (2026-12-30 owner decision)
+         * and returns empty text for negative / out-of-range indices. */
         check_true("char_at_0", str_eq_bytes(rt_string_char_at(s, 0), mb + 0, 1), rt_string_len(rt_string_char_at(s, 0)), 1);
-        check_true("char_at_8", str_eq_bytes(rt_string_char_at(s, 8), mb + 8, 1), rt_string_len(rt_string_char_at(s, 8)), 1);
-        check_true("char_at_10", str_eq_bytes(rt_string_char_at(s, 10), mb + 10, 1), rt_string_len(rt_string_char_at(s, 10)), 1);
-        check_true("char_at_oob", rt_string_char_at(s, 11) == SPL_NIL, rt_string_char_at(s, 11), SPL_NIL);
-        check_true("char_at_neg", rt_string_char_at(s, -1) == SPL_NIL, rt_string_char_at(s, -1), SPL_NIL);
+        check_true("char_at_1", str_eq_bytes(rt_string_char_at(s, 1), mb + 1, 2), rt_string_len(rt_string_char_at(s, 1)), 2);
+        check_true("char_at_2", str_eq_bytes(rt_string_char_at(s, 2), mb + 3, 3), rt_string_len(rt_string_char_at(s, 2)), 3);
+        check_true("char_at_3", str_eq_bytes(rt_string_char_at(s, 3), mb + 6, 4), rt_string_len(rt_string_char_at(s, 3)), 4);
+        check_true("char_at_4", str_eq_bytes(rt_string_char_at(s, 4), mb + 10, 1), rt_string_len(rt_string_char_at(s, 4)), 1);
+        check_true("char_at_oob_cp", rt_string_len(rt_string_char_at(s, 5)) == 0, rt_string_len(rt_string_char_at(s, 5)), 0);
+        check_true("char_at_oob", rt_string_len(rt_string_char_at(s, 11)) == 0, rt_string_len(rt_string_char_at(s, 11)), 0);
+        check_true("char_at_neg", rt_string_len(rt_string_char_at(s, -1)) == 0, rt_string_len(rt_string_char_at(s, -1)), 0);
+        const uint8_t asc[] = "0123456789a";
+        spl_i64 as_str = rt_string_new((spl_i64)(uintptr_t)asc, 11);
+        check_true("char_at_ascii_8", str_eq_bytes(rt_string_char_at(as_str, 8), asc + 8, 1), rt_string_len(rt_string_char_at(as_str, 8)), 1);
 
         /* Tagged rt_index_get on string at 0, 8, 10, oob */
         check_true("str_idx_0", str_eq_bytes(rt_index_get(s, SPL_INT(0)), mb + 0, 1), rt_string_len(rt_index_get(s, SPL_INT(0))), 1);

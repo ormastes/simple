@@ -2934,23 +2934,44 @@ pub fn rt_string_eq(left: i64, right: i64) -> i64:
         return 0
     return 1
 
-# rt_string_char_at — byte-indexed (not UTF-8 codepoint-indexed like the Rust
-# version).  Returns a 1-byte string for the byte at `index`, or nil (3) if
-# out of bounds.
+# rt_string_char_at — UTF-8 code-point indexed (2026-12-30 owner decision).
+# Returns a single-codepoint text for character `index`, empty text ("") if
+# `index < 0` or past the code-point count, or nil (3) if receiver is not text.
 pub fn rt_string_char_at(value: i64, index: i64) -> i64:
     val ptr = string_ptr(value)
     if ptr < 1:
         return 3
     val len = string_len_ptr(ptr)
     if index < 0 or index >= len:
-        return 3
-    val byte = _sffi_core_string_spl_load_u8(string_data_ptr_value(ptr), index)
-    val out = alloc_string(1)
-    val out_ptr = string_ptr(out)
-    if out_ptr < 1:
-        return 3
-    _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 0, byte)
-    return out
+        return alloc_string(0)
+    val data = string_data_ptr_value(ptr)
+    val held = string_metadata_enter()
+    val is_ascii = string_ascii_state(ptr)
+    string_metadata_leave(held)
+    if is_ascii == 1:
+        val byte = _sffi_core_string_spl_load_u8(data, index)
+        val out = alloc_string(1)
+        val out_ptr = string_ptr(out)
+        if out_ptr < 1:
+            return 3
+        _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 0, byte)
+        return out
+    var byte_index = 0
+    var cp_index = 0
+    while byte_index < len:
+        val lead = _sffi_core_string_spl_load_u8(data, byte_index) & 255
+        var width = 1
+        if lead >= 194 and lead <= 223 and byte_index + 2 <= len:
+            width = 2
+        elif lead >= 224 and lead <= 239 and byte_index + 3 <= len:
+            width = 3
+        elif lead >= 240 and lead <= 244 and byte_index + 4 <= len:
+            width = 4
+        if cp_index == index:
+            return rt_string_new(data + byte_index, width)
+        byte_index = byte_index + width
+        cp_index = cp_index + 1
+    return alloc_string(0)
 
 # ADR-005 / Decision 2026-12-23: per-code-point text indexing returning a
 # TAG_SPECIAL char box (((1 << 40) | cp) << 3 | 3) without heap allocation.

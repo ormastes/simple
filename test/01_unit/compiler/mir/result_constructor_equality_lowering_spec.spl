@@ -1,0 +1,175 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+"""
+# `==` / `!=` of a Result beside `Ok(..)` / `Err(..)` compares the contents
+
+Owning bug: doc/08_tracking/bug/native_equality_of_option_result_struct_payload_2026-12-30.md
+
+`err(1) == Err("E1")` was lowered to one integer `Eq` of the two enum handles, so it
+was false for equal contents. The constructor had no `Result` type of its own, and the
+typed comparison was used only when both operands had one. The checks below read the
+MIR: each program function must compare payloads, and no `Eq`/`Ne` may have two
+operands that are both `Result` handles.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val RESULT_EQ_SOURCE = r"""struct In:
+    a: text
+class C:
+    id: text
+fn err(k: i64) -> Result<i64, text>: Err("E{k}")
+fn okk(k: i64) -> Result<text, text>: Ok("E{k}")
+fn rec(t: text) -> Result<In, text>: Ok(In(a: t))
+fn list(t: text) -> Result<[text], text>: Ok([t])
+fn recs(t: text) -> Result<[In], text>: Ok([In(a: t)])
+fn opt(t: text) -> Result<text?, text>: Ok(Some(t))
+fn nest(t: text) -> Result<Result<text, text>, text>: Ok(Err(t))
+fn cls(c: C) -> Result<C, text>: Ok(c)
+fn done(k: i64) -> Result<(), text>:
+    if k == 0: return Err("no")
+    Ok(())
+fn num(k: i64) -> Result<i64, i64>: Ok(k)
+fn eq_err() -> bool: err(1) == Err("E1")
+fn ne_err() -> bool: err(1) != Err("E1")
+fn eq_ok() -> bool: okk(1) == Ok("E1")
+fn eq_left_ctor() -> bool: Ok("E1") == okk(1)
+fn eq_local() -> bool:
+    val r = okk(1)
+    r == Ok("E1")
+fn eq_param(r: Result<text, text>) -> bool: r == Err("E1")
+fn eq_two_calls() -> bool: okk(1) == okk(1)
+fn eq_two_ctors(t: text) -> bool: Err(t) == Err("E1")
+fn eq_variants(t: text) -> bool: Ok(t) == Err("E1")
+fn eq_struct(t: text) -> bool: rec(t) == Ok(In(a: "b"))
+fn eq_list(t: text) -> bool: list(t) == Ok(["b"])
+fn eq_struct_list(t: text) -> bool: recs(t) == Ok([In(a: "b")])
+fn eq_option(t: text) -> bool: opt(t) == Ok(Some("b"))
+fn eq_nested(t: text) -> bool: nest(t) == Ok(Err("b"))
+fn eq_class(c: C) -> bool: cls(c) == Ok(c)
+fn eq_unit() -> bool: done(1) == Ok(())
+fn eq_num() -> bool: num(1) == Ok(1)
+fn main() -> i64: 0
+"""
+
+class LoweredProgram:
+    mir: MirModule
+    errors: [text]
+
+fn lower_result_eq_program() -> LoweredProgram:
+    val ast = parse_full_frontend(RESULT_EQ_SOURCE, "result_eq.spl", "result_eq", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("result_eq.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["result_eq"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "result_eq")
+    val mir = mir_lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in mir_lowering.errors:
+        if not error.message.contains("(warning under profile"):
+            errors.push(error.message)
+    LoweredProgram(mir: mir, errors: errors)
+
+val PROGRAM = lower_result_eq_program()
+
+fn operand_id(operand: MirOperand) -> i64:
+    match operand.kind:
+        case MirOperandKind.Copy(local): local.id
+        case MirOperandKind.Move(local): local.id
+        case _: -1
+
+fn called_name(callee: MirOperand) -> text:
+    match callee.kind:
+        case MirOperandKind.Const(value, _):
+            match value:
+                case MirConstValue.Str(name): name
+                case _: ""
+        case _: ""
+
+fn makes_result(name: text) -> bool:
+    if name == "rt_enum_new": return true
+    for maker in ["err", "okk", "rec", "list", "recs", "opt", "nest", "cls", "done", "num"]:
+        if name == "result_eq." + maker: return true
+    false
+
+fn comparison_of(name: text) -> text:
+    """"handles" when two Result handles are compared as integers, else the runtime
+    comparisons used, in order and without repeats."""
+    for function in PROGRAM.mir.functions.values():
+        if function.name == "result_eq." + name:
+            var handles: Dict<i64, bool> = {}
+            var used: [text] = []
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(dest, callee, _):
+                            val callee_name = called_name(callee)
+                            if val made = dest:
+                                if makes_result(callee_name): handles[made.id] = true
+                            if callee_name in ["rt_enum_discriminant", "rt_text_eq_any", "rt_native_eq"] and not (callee_name in used):
+                                used.push(callee_name)
+                        case MirInstKind.Copy(dest, source):
+                            if handles.contains(source.id): handles[dest.id] = true
+                        case _: ()
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.BinOp(_, op, left, right):
+                            if op == MirBinOp.Eq or op == MirBinOp.Ne:
+                                if handles.contains(operand_id(left)) and handles.contains(operand_id(right)):
+                                    return "handles"
+                        case _: ()
+            return used.join(" ")
+    "missing"
+
+val BY_TEXT = "rt_enum_discriminant rt_text_eq_any"
+
+describe "equality of a Result beside Ok(..) / Err(..)":
+    it "lowers the program without an error":
+        expect(PROGRAM.errors.join("; ")).to_equal("")
+
+    it "compares text payloads of Err and Ok, == and !=":
+        expect(comparison_of("eq_err")).to_contain("rt_text_eq_any")
+        expect(comparison_of("ne_err")).to_contain("rt_text_eq_any")
+        expect(comparison_of("eq_ok")).to_equal(BY_TEXT)
+
+    it "does so with the constructor on the left, a local and a parameter":
+        expect(comparison_of("eq_left_ctor")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_local")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_param")).to_equal(BY_TEXT)
+
+    it "does so for two calls and for two constructors":
+        expect(comparison_of("eq_two_calls")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_two_ctors")).to_contain("rt_text_eq_any")
+        expect(comparison_of("eq_variants")).to_contain("rt_enum_discriminant")
+
+    it "compares struct, list, option and nested result payloads by content":
+        expect(comparison_of("eq_struct")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_struct_list")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_option")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_nested")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_list")).to_contain("rt_native_eq")
+
+    it "compares class, unit and number payloads by variant and word":
+        expect(comparison_of("eq_class")).to_contain("rt_native_eq")
+        expect(comparison_of("eq_unit")).to_contain("rt_enum_discriminant")
+        expect(comparison_of("eq_num")).to_equal("rt_native_eq")

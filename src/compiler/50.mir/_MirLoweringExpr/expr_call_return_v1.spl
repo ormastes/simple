@@ -95,6 +95,18 @@ use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 var _mir_last_call_result_local_v1: i64 = -1
 var _mir_last_call_symbol_id_v1: i64 = -1
 
+# Calls whose value a place needs, while that place is lowered: the span of the
+# call and the words for the place. A call that turns out to give nothing is
+# reported (unit_value_settle_v1). Module globals, so MirLowering keeps its
+# field layout.
+var _mir_value_call_keys_v1: [text] = []
+var _mir_value_call_places_v1: [text] = []
+
+fn _mir_value_call_key_v1(expr: HirExpr) -> text:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): "{expr.span.start}:{expr.span.end}"
+        case _: ""
+
 fn _lookup_qualified_param_hir_types_v1(provider_name: text, owner_mod: text, sym_name: text) -> [HirType]?:
     if provider_name != "" and provider_name != sym_name:
         if val reg = bootstrap_fn_param_hir_types_lookup(provider_name):
@@ -188,6 +200,132 @@ fn _lookup_qualified_ret_hir_type_v1(provider_name: text, owner_mod: text, sym_n
     None
 
 impl MirLowering:
+    me unit_value_expect_v1(expr: HirExpr, place: text) -> i64:
+        """`place` needs the value of `expr`. Returns the count to hand to
+        `unit_value_done_v1` once `expr` is lowered."""
+        val open = _mir_value_call_keys_v1.len()
+        val key = _mir_value_call_key_v1(expr)
+        if key != "":
+            _mir_value_call_keys_v1 = _mir_value_call_keys_v1.push(key)
+            _mir_value_call_places_v1 = _mir_value_call_places_v1.push(place)
+        open
+
+    me unit_value_expect_return_v1(expr: HirExpr, declared: HirType?) -> i64:
+        if val slot = declared:
+            if not hir_type_can_hold_unit_v1(slot): return self.unit_value_expect_v1(expr, "a return")
+        _mir_value_call_keys_v1.len()
+
+    me unit_value_expect_let_v1(symbol_id: i64, init: HirExpr, untyped: bool, declared: HirType) -> i64:
+        """`val _x = f()` says that the value is not wanted. HIR writes the type
+        of the call on a val without a type, so Unit here is no declaration."""
+        if _mir_value_call_key_v1(init) != "" and (untyped or declared.kind == HirTypeKind.Unit or not hir_type_can_hold_unit_v1(declared)):
+            if val sym = self.symbols.get_symbol_raw(symbol_id):
+                if not sym.name.starts_with("_"): return self.unit_value_expect_v1(init, "`{sym.name}`")
+        _mir_value_call_keys_v1.len()
+
+    me unit_value_done_v1(open: i64):
+        if _mir_value_call_keys_v1.len() > open:
+            _mir_value_call_keys_v1 = _mir_value_call_keys_v1[0:open]
+            _mir_value_call_places_v1 = _mir_value_call_places_v1[0:open]
+
+    me unit_value_expect_parts_v1(expr: HirExpr) -> i64:
+        """The arguments and elements of `expr` need a value."""
+        val open = _mir_value_call_keys_v1.len()
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                if not self.ctor_payload_can_hold_unit_v1(callee):
+                    for arg in args: val _ = self.unit_value_expect_v1(arg.value, "an argument")
+            case HirExprKind.MethodCall(_, _, args, _):
+                for arg in args: val _ = self.unit_value_expect_v1(arg.value, "an argument")
+            case HirExprKind.StructLit(_, fields):
+                for field in fields: val _ = self.unit_value_expect_v1(field.1, "an argument")
+            case HirExprKind.ArrayLit(elements, _):
+                for element in elements: val _ = self.unit_value_expect_v1(element, "a list element")
+            case _: ()
+        open
+
+    me ctor_payload_can_hold_unit_v1(callee: HirExpr) -> bool:
+        """`Ok(run())` is right in a function that returns `Result<(), E>`."""
+        val name = match callee.kind:
+            case HirExprKind.NamedVar(_, found): found
+            case _: ""
+        if name != "Ok" and name != "Err" and name != "Some": return false
+        match self.builder.current_function:
+            case Some(active):
+                if val declared = self.resolved_call_hir_return_type(active.symbol):
+                    match declared.kind:
+                        case HirTypeKind.Result(ok, err): return hir_type_can_hold_unit_v1(if name == "Err": err else: ok)
+                        case HirTypeKind.Optional(inner): return hir_type_can_hold_unit_v1(inner)
+                        case _: ()
+            case None: ()
+        true
+
+    me method_call_gave_nothing_v1(result: LocalId) -> bool:
+        """A method that returns nothing leaves its call without a result and a
+        constant 0 in its place."""
+        val last = self.builder.instructions.len() - 1
+        if last < 1: return false
+        val zero: MirInst = self.builder.instructions[last]
+        val placeholder = match zero.kind:
+            case MirInstKind.Const(dest, MirConstValue.Int(number), _): dest.id == result.id and number == 0
+            case _: false
+        if not placeholder: return false
+        val before: MirInst = self.builder.instructions[last - 1]
+        match before.kind:
+            case MirInstKind.Call(dest, func, _): dest.is_none() and func.call_origin != MirCallOrigin.Runtime
+            case _: false
+
+    me emitted_method_gives_nothing_v1(name: text) -> bool:
+        """Whether the call just emitted is to the method `name` and its module
+        made it a function without a result. An importer sees no return type on
+        a method declared without one, so the prescanned type decides. The call
+        is among the last few instructions; no walk over the whole block."""
+        var i = self.builder.instructions.len() - 1
+        val oldest = i - 8
+        while i >= 0 and i > oldest:
+            val inst: MirInst = self.builder.instructions[i]
+            match inst.kind:
+                case MirInstKind.Call(_, func, _):
+                    if func.call_origin != MirCallOrigin.Runtime:
+                        val called = match func.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(link), _): link
+                            case _: ""
+                        if called != name and not called.ends_with("." + name): return false
+                        if val given = bootstrap_fn_ret_hir_type_lookup(called): return given.kind == HirTypeKind.Unit
+                        return false
+                case _: ()
+            i = i - 1
+        false
+
+    me unit_value_settle_v1(expr: HirExpr, result: LocalId):
+        """Report `expr` when a place needs its value and it gave nothing
+        (native_undeclared_return_call_tail_is_unit_2026-12-30)."""
+        val key = _mir_value_call_key_v1(expr)
+        if key == "": return
+        var place = ""
+        var i = 0
+        while i < _mir_value_call_keys_v1.len():
+            if _mir_value_call_keys_v1[i] == key: place = _mir_value_call_places_v1[i]
+            i = i + 1
+        if place == "": return
+        val is_method = match expr.kind:
+            case HirExprKind.MethodCall(_, _, _, _): true
+            case _: false
+        val name = match expr.kind:
+            case HirExprKind.MethodCall(_, method, _, _): method
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, found): found.split(".").last() ?? found
+                    case HirExprKind.Var(symbol):
+                        if val sym = self.symbols.get_symbol_raw(symbol.id): sym.name else: ""
+                    case _: ""
+            case _: ""
+        # `panic` and `exit` do not return, so their value is never read.
+        if name == "" or name == "panic" or name == "exit": return
+        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        if not gave_nothing and not (is_method and (self.method_call_gave_nothing_v1(result) or self.emitted_method_gives_nothing_v1(name))): return
+        self.advisory("W-UNIT-VALUE-USED", "{place} uses the value of `{name}`, but `{name}` returns nothing; write its return type (`fn {name}(..) -> T`) or do not use the value", Some(expr.span))
+
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
         # Bare-lift accumulator + explicit tail: explicit Some(...) on return
         # and mixed return/implicit-tail are both miscompiled on the stage4
