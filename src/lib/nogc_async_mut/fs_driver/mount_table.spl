@@ -88,6 +88,7 @@ struct OpenFileBinding:
     mount_id: MountId
     mount_slot: i32
     inner_handle: FileHandle
+    writable: bool
     canonical_source_path: text
     execute_trust: ExecuteTrust?
 
@@ -175,7 +176,7 @@ fn _retired_file_binding(binding: OpenFileBinding) -> OpenFileBinding:
         generation: if terminal: binding.generation else: binding.generation + 1u32,
         virtual_handle: 0u64, mount_id: binding.mount_id,
         mount_slot: binding.mount_slot,
-        inner_handle: binding.inner_handle,
+        inner_handle: binding.inner_handle, writable: false,
         canonical_source_path: binding.canonical_source_path,
         execute_trust: None)
 
@@ -562,7 +563,21 @@ impl MountTable:
                 return true
         self.open_dirs.len() < self.dir_capacity_limit
 
-    me fn _bind_file(mount_index: i32, mount_id: MountId, inner: FileHandle) -> Result<FileHandle, FsError>:
+    fn _check_mount_writable(mount_index: i32) -> Result<(), FsError>:
+        """The one rule for a read-only mount. Every call that can change names
+        or content asks here or in _check_handle_writable before its driver."""
+        if self.mounts[mount_index].opts.read_only:
+            return Err(FsError.Permission)
+        Ok(())
+
+    fn _check_handle_writable(mount_index: i32, binding: OpenFileBinding) -> Result<(), FsError>:
+        """The same for a call by handle; the file must be open for writing."""
+        self._check_mount_writable(mount_index)?
+        if not binding.writable:
+            return Err(FsError.Permission)
+        Ok(())
+
+    me fn _bind_file(mount_index: i32, mount_id: MountId, inner: FileHandle, writable: bool) -> Result<FileHandle, FsError>:
         if mount_index < 0 or mount_index >= self.mount_slot_by_active_index.len() as i32:
             return Err(FsError.StaleHandle)
         val mount_slot = self.mount_slot_by_active_index[mount_index]
@@ -574,7 +589,7 @@ impl MountTable:
                 self.open_files[slot] = OpenFileBinding(
                     active: true, retired: false, generation: prior.generation,
                     virtual_handle: handle, mount_id: mount_id, mount_slot: mount_slot,
-                    inner_handle: inner,
+                    inner_handle: inner, writable: writable,
                     canonical_source_path: "", execute_trust: None)
                 return Ok(FileHandle(id: handle))
             slot = slot + 1
@@ -584,7 +599,7 @@ impl MountTable:
         self.open_files = self.open_files.push(OpenFileBinding(
             active: true, retired: false, generation: 1u32,
             virtual_handle: handle, mount_id: mount_id, mount_slot: mount_slot,
-            inner_handle: inner,
+            inner_handle: inner, writable: writable,
             canonical_source_path: "", execute_trust: None))
         Ok(FileHandle(id: handle))
 
@@ -976,8 +991,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == binding.mount_id.id:
-                        if self.mounts[i].opts.read_only:
-                            return Err(FsError.Permission)
+                        self._check_handle_writable(i, binding)?
                         val actual_kind = driver_positioned_kind(self.mounts[i].driver)?
                         if kind != PositionedDriverKind.Auto and kind != actual_kind:
                             return Err(FsError.Unsupported)
@@ -1057,7 +1071,7 @@ impl MountTable:
                        self.mounts[i].driver, inner, execute_observation):
                     val _ = self._wb_close_handle(i, inner)
                     return Err(FsError.StaleHandle)
-                val virtual_result = self._bind_file(i, entry.id, inner)
+                val virtual_result = self._bind_file(i, entry.id, inner, false)
                 if virtual_result.is_err():
                     val _ = self._wb_close_handle(i, inner)
                     return Err(virtual_result.unwrap_err())
@@ -1360,6 +1374,9 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == mount_id.id:
+                        # Write, read and write, create, truncate, append.
+                        if (flags.bits & (3 | 64 | 512 | 1024)) != 0:
+                            self._check_mount_writable(i)?
                         if (flags.bits & 64) != 0:
                             self._generation_available_at(i, true)?
                         if (flags.bits & 512) != 0:
@@ -1376,7 +1393,7 @@ impl MountTable:
                             case Err(e):
                                 return Err(e)
                             case Ok(inner):
-                                val bound = self._bind_file(i, mount_id, inner)
+                                val bound = self._bind_file(i, mount_id, inner, (flags.bits & 3) != 0)
                                 if bound.is_err():
                                     val _ = self._wb_close_handle(i, inner)
                                     return Err(bound.unwrap_err())
@@ -1439,7 +1456,7 @@ impl MountTable:
                         entry.content_generation
                     else:
                         execute_observation.content_generation
-                val bound = self._bind_file(i, entry.id, opened)
+                val bound = self._bind_file(i, entry.id, opened, false)
                 if bound.is_err():
                     self._wb_close_handle(i, opened)
                     return Err(bound.unwrap_err())
@@ -1740,6 +1757,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == mount_id.id:
+                        self._check_mount_writable(i)?
                         self._generation_available_at(i, true)?
                         val result = self._wb_mkdir_path(i, relpath.raw, mode)
                         self._advance_generation_at(i, true)?
@@ -1757,8 +1775,7 @@ impl MountTable:
         var i: i32 = 0
         while i < self.mounts.len() as i32:
             if self.mounts[i].id.id == resolved.mount_id.id:
-                if self.mounts[i].opts.read_only:
-                    return Err(FsError.Permission)
+                self._check_mount_writable(i)?
                 self._generation_available_at(i, true)?
                 val result = self._wb_rmdir_path_text(i, resolved.relpath.raw)
                 self._advance_generation_at(i, true)?
@@ -1785,6 +1802,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == binding.mount_id.id:
+                        self._check_handle_writable(i, binding)?
                         self._generation_available_at(i, false)?
                         val result = self._wb_write_text_handle(i, binding.inner_handle, content)
                         self._advance_generation_at(i, false)?
@@ -1803,6 +1821,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == binding.mount_id.id:
+                        self._check_handle_writable(i, binding)?
                         self._generation_available_at(i, false)?
                         val result = self._wb_pwrite_text_handle(i, binding.inner_handle, patch, offset)
                         self._advance_generation_at(i, false)?
@@ -1986,6 +2005,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == mount_id.id:
+                        self._check_mount_writable(i)?
                         self._generation_available_at(i, true)?
                         val result = self._wb_unlink_path_text(i, relpath.raw)
                         self._advance_generation_at(i, true)?
@@ -2014,8 +2034,7 @@ impl MountTable:
                                 # backend.  Keep rename aligned with ftruncate:
                                 # a read-only mount must never reach a mutating
                                 # FAT32/NVFS/DBFS driver operation.
-                                if self.mounts[i].opts.read_only:
-                                    return Err(FsError.Permission)
+                                self._check_mount_writable(i)?
                                 # An identity rename is not a namespace mutation,
                                 # but its source must still exist.  Resolve that
                                 # semantic here so backend replace algorithms
@@ -2043,8 +2062,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == binding.mount_id.id:
-                        if self.mounts[i].opts.read_only:
-                            return Err(FsError.Permission)
+                        self._check_handle_writable(i, binding)?
                         self._generation_available_at(i, false)?
                         val result = self._wb_ftruncate_handle(i, binding.inner_handle, new_size)
                         self._advance_generation_at(i, false)?
@@ -2063,6 +2081,7 @@ impl MountTable:
                 var i: i32 = 0
                 while i < self.mounts.len() as i32:
                     if self.mounts[i].id.id == binding.mount_id.id:
+                        self._check_handle_writable(i, binding)?
                         self._generation_available_at(i, false)?
                         val result = _driver_mmap_shared_writable_handle(self.mounts[i].driver, binding.inner_handle, offset, length)
                         self._advance_generation_at(i, false)?
@@ -2080,6 +2099,7 @@ impl MountTable:
         var i: i32 = 0
         while i < self.mounts.len() as i32:
             if self.mounts[i].id.id == target_resolved.mount_id.id:
+                self._check_mount_writable(i)?
                 val caps = FsCapabilitySet(bits: self.mounts[i].active_caps)
                 if not caps.has(Capability.Hardlinks):
                     return Err(FsError.Unsupported)
