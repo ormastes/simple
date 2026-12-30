@@ -5670,6 +5670,16 @@ void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor
  * the message names the buffer. */
 static FILE* rt_fopen_checked(FILE* f) {
     if (!f && errno == ENOMEM) rt_oom_panic("file open", BUFSIZ);
+#if !defined(_WIN32) && !defined(__simpleos__)
+    /* Linux opens a directory for reading and reports INT64_MAX as its end, so
+     * the readers that size from the end asked for that much memory. */
+    struct stat st;
+    if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        fclose(f);
+        errno = EISDIR;
+        return NULL;
+    }
+#endif
     return f;
 }
 
@@ -25938,6 +25948,8 @@ int64_t rt_package_host_evidence(void) {
     const char* arch = "i686";
 #elif defined(__riscv) && __riscv_xlen == 64
     const char* arch = "riscv64";
+#elif defined(__riscv) && __riscv_xlen == 32
+    const char* arch = "riscv32";
 #else
     const char* arch = NULL;
 #endif
@@ -25951,10 +25963,16 @@ int64_t rt_package_host_evidence(void) {
     const char* platform = "apple-darwin";
 #elif defined(__FreeBSD__)
     const char* platform = "unknown-freebsd";
+#elif defined(__SIMPLEOS__)
+    const char* platform = "unknown-simpleos";
+    libc = "simpleos";
 #elif defined(__linux__) && defined(__GLIBC__)
     const char* platform = "unknown-linux-gnu";
     libc = "glibc";
     libc_version = gnu_get_libc_version();
+#elif defined(__linux__) && defined(SIMPLE_TARGET_LINUX_MUSL)
+    const char* platform = "unknown-linux-musl";
+    libc = "musl";
 #else
     const char* platform = NULL;
 #endif

@@ -5115,6 +5115,70 @@ pub fn rt_file_open_under_root_read_v1(args: &[Value]) -> Result<Value, CompileE
     Ok(Value::Int(result))
 }
 
+pub fn rt_fd_stat_snapshot_v1(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 3 {
+        return Ok(Value::Int(-22));
+    }
+    let (Some(Value::Int(descriptor)), Some(Value::Int(out_addr)), Some(Value::Int(out_bytes))) =
+        (args.first(), args.get(1), args.get(2))
+    else {
+        return Ok(Value::Int(-22));
+    };
+    if *out_addr < 0 || (*out_addr != 0 && (*out_addr as usize) % std::mem::align_of::<u64>() != 0) {
+        return Ok(Value::Int(-22));
+    }
+    Ok(Value::Int(
+        simple_runtime::fd_stat_v1::rt_fd_stat_snapshot_v1(*descriptor, *out_addr, *out_bytes),
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod fd_stat_snapshot_interp_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    #[test]
+    fn rt_fd_stat_snapshot_v1_populates_regular_file_words_and_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("spool-part.bin");
+        let mut file = std::fs::File::create(&target).expect("create file");
+        file.write_all(b"0123456789abcdef01234567").expect("write 24 bytes");
+        file.sync_all().expect("sync");
+        let fd = file.as_raw_fd() as i64;
+
+        let mut words = [0u64; 10];
+        let ptr = words.as_mut_ptr() as usize as i64;
+
+        let ok = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr), Value::Int(80)])
+            .expect("call ok")
+            .as_int()
+            .expect("int status");
+        assert_eq!(ok, 0);
+        assert!(words[0] != 0 || words[1] != 0, "expected non-zero dev/ino identity");
+        assert_eq!(words[3], 24, "expected exact 24-byte size");
+        assert_eq!(words[9], 1, "expected RT_FD_STAT_KIND_V1_REGULAR == 1");
+
+        let bad_fd = rt_fd_stat_snapshot_v1(&[Value::Int(-1), Value::Int(ptr), Value::Int(80)])
+            .expect("bad fd call")
+            .as_int()
+            .expect("int status");
+        assert!(bad_fd < 0, "negative descriptor must fail closed");
+
+        let bad_len = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr), Value::Int(79)])
+            .expect("bad len call")
+            .as_int()
+            .expect("int status");
+        assert_eq!(bad_len, -22);
+
+        let unaligned = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr + 1), Value::Int(80)])
+            .expect("unaligned call")
+            .as_int()
+            .expect("int status");
+        assert_eq!(unaligned, -22);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod mem_snapshot_eexist_tests {
     use super::*;
