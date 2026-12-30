@@ -3730,7 +3730,10 @@ class FontRenderer:
         # falls through to the original path untouched.
         if _blob_len > 0 and _adv_identity != "":
             val _gw_t0 = _fr_probe_now()
-            val _gid_s = _gid_warm(_adv_identity, self.selected_outline.bytes)
+            # Ask for the warm table first: compiled code copies the whole font when
+            # `selected_outline.bytes` is passed on, and this runs for each new letter.
+            val _gid_known = _gid_slot(_adv_identity)
+            val _gid_s = if _gid_known >= 0: _gid_known else: _gid_warm(_adv_identity, self.selected_outline.bytes)
             _fr_probe_add_gadv_warm(_fr_probe_now() - _gw_t0)
             val _gid = _gid_lookup(_gid_s, codepoint)
             # Only a POSITIVE id takes the fast lane. `0` (this face has no such
@@ -3748,7 +3751,8 @@ class FontRenderer:
                 # 0 means the batch could not answer and the per-glyph path
                 # runs unchanged.
                 val _aw_t0 = _fr_probe_now()
-                val _aw_slot = _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline.bytes)
+                val _aw_known = _advw_slot(_adv_identity, font_size)
+                val _aw_slot = if _aw_known >= 0: _aw_known else: _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline.bytes)
                 val _aw_milli = _advw_lookup(_aw_slot, codepoint)
                 val _aw_px = _advw_lookup_px(_aw_slot, codepoint)
                 _fr_probe_add_gadv_batch(_fr_probe_now() - _aw_t0, _aw_px > 0)
@@ -5642,13 +5646,16 @@ fn _browser_face_line_units(spec_path: text) -> [i64]:
     val face_idx = _browser_face_ttc_index(spec_path)
     if clean_path == "" or face_idx < 0 or not file_exists(clean_path):
         return []
-    val raw_blob = file_read_bytes(clean_path)
-    if raw_blob.len() == 0:
-        return []
-    val sfnt_blob = sfnt_face_blob(raw_blob, face_idx)
-    if sfnt_blob.len() == 0:
-        return []
-    var units = _sfnt_blob_line_metric_units_for_path(clean_path, sfnt_blob)
+    # The face that will be drawn is read once: through the memo the painter uses.
+    val face = _unmanaged_face_load(spec_path)
+    var units: [i64] = []
+    if face.bytes.len() > 0:
+        units = _sfnt_blob_line_metric_units_for_path(clean_path, face.bytes)
+    else:
+        val sfnt_blob = sfnt_face_blob(file_read_bytes(clean_path), face_idx)
+        if sfnt_blob.len() == 0:
+            return []
+        units = _sfnt_blob_line_metric_units_for_path(clean_path, sfnt_blob)
     if units.len() == 0:
         return units
     if (clean_path.ends_with("/Helvetica.ttc") or clean_path.ends_with("/HelveticaNeue.ttc") or clean_path.ends_with("/Times.ttc") or clean_path.ends_with("/Courier.ttc")) and units.len() == 4 and units[2] == 0:

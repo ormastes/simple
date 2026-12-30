@@ -24,18 +24,84 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.utf8.{text_byte_len}
 use std.common.binary_inspect.{byte_to_hex}
 use std.nogc_sync_mut.io_runtime.{env_get_opt, dir_exists, dir_create_all,
-    file_delete, getpid, time_now_unix_micros}
-use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace,
+    dir_list_or_empty, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists,
+    file_modified_time, file_publish_noreplace,
     file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.shared_parse_cell.{shared_parse_cell_read_nofollow_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
-val SHARED_PARSE_CELL_VERSION_V1: text = "simple-shared-flat-pool-v1"
+# v2: the digest line names the .u006 sidecar. The text is part of the key: the parser identity is a digest of the sources
+# in the authority, not of the running compiler, so a cell of an older compiler could otherwise hold the key for good.
+val SHARED_PARSE_CELL_VERSION_V1: text = "simple-shared-flat-pool-v2"
+val SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1: text = "simple-shared-unit-conflicts-v1"
 val SHARED_PARSE_CACHE_LAYER_V1: text = "parse-cas-v1"
 val SHARED_PARSE_MAX_CELL_BYTES_V1: i64 = 33554432
+val _SHARED_PARSE_HEADER_RESERVE_BYTES_V1: i64 = 256
+val _SHARED_PARSE_U006_TAG_PREFIX_V1: text = " u006:"
 val SHARED_PARSE_MAX_ROOT_BYTES_V1: i64 = 4294967296
 val SHARED_PARSE_MAX_AUTHORITY_BYTES_V1: i64 = 67108864
 val SHARED_PARSE_MAX_SOURCE_BYTES_V1: i64 = 268435456
+
+pub struct SharedParseCellAddressV1:
+    root_path: text
+    key: text
+
+pub struct SharedParseSidecarDecodeInputV1:
+    key: text
+    sidecar: text
+
+pub struct SharedParseLookupInputV1:
+    source_sha: text
+    parse_source: text
+    target_identity: text
+    logical_path: text
+
+pub struct SharedParseStoreInputV1:
+    source_sha: text
+    parse_source: text
+    target_identity: text
+    logical_path: text
+    blob: text
+    unit_conflicts: [text]
+
+pub struct SharedParseLoadedCellV1:
+    blob: text
+    unit_conflicts: [text]
+
+pub struct SharedParseCellPairEncodeInputV1:
+    key: text
+    blob: text
+    unit_conflicts: [text]
+
+pub struct SharedParseEncodedCellPairV1:
+    spc_cell: text
+    u006_cell: text
+
+pub struct SharedParseCellPairDecodeInputV1:
+    key: text
+    spc_cell: text
+    u006_cell: text
+
+pub enum SharedParseU006CleanupDecisionV1:
+    KeepSidecar
+    DeleteUnusedSidecar
+
+pub enum SharedParseSidecarPublishStateV1:
+    OwnedNewSidecar
+    ReusedOrAbsentSidecar
+
+pub enum SharedParseSpcPublishStateV1:
+    OwnedWinnerSpc
+    ExistingSpcAtPublish
+    FailedPublishSpcPresent
+    FailedPublishSpcAbsent
+
+pub struct SharedParseWinnerCleanupInputV1:
+    sidecar_state: SharedParseSidecarPublishStateV1
+    spc_state: SharedParseSpcPublishStateV1
+    winner_u006_tag: text
+    expected_u006_tag: text
 
 var _shared_parse_stores_v1: i64 = 0
 var _shared_parse_authority_path_v1: text = ""
@@ -234,7 +300,7 @@ pub fn frontend_shared_parse_layer_digest_v1(parse_key: text) -> text:
 
 @allow(primitive_api)  # boolean predicate matching frontend_shared_parse_path_portable_v1
 pub fn frontend_shared_parse_payload_valid_v1(blob: text) -> bool:
-    if blob == "" or text_byte_len(blob) > SHARED_PARSE_MAX_CELL_BYTES_V1 - 160:
+    if blob == "" or text_byte_len(blob) > SHARED_PARSE_MAX_CELL_BYTES_V1 - _SHARED_PARSE_HEADER_RESERVE_BYTES_V1:
         return false
     if not blob.starts_with(FLAT_POOL_CODEC_VERSION + "\n"):
         return false
@@ -262,40 +328,212 @@ pub fn frontend_shared_parse_receipt_v1(logical_path: text, parse_key: text,
     "layer=" + SHARED_PARSE_CACHE_LAYER_V1 + "|path=" + logical_path +
         "|key=" + parse_key + "|hit=" + hit_str + "|implies_object_hit=false"
 
-pub fn frontend_shared_parse_cell_encode_v1(key: text, blob: text) -> text:
+struct _SharedParseDecodedEnvelopeV1:
+    payload: text
+    u006_tag: text
+
+fn _shared_parse_cell_encode_with_u006_tag_v1(key: text, blob: text,
+        u006_tag: text) -> text:
     if not _shared_parse_digest_valid_v1(key) or
             not frontend_shared_parse_payload_valid_v1(blob):
         return ""
+    if u006_tag != "0" and not _shared_parse_digest_valid_v1(u006_tag):
+        return ""
     SHARED_PARSE_CELL_VERSION_V1 + "\n" + key + "\n" +
-        sha256_text(blob) + "\n" + blob
+        sha256_text(blob) + _SHARED_PARSE_U006_TAG_PREFIX_V1 + u006_tag + "\n" + blob
 
-pub fn frontend_shared_parse_cell_decode_v1(key: text, cell: text) -> text:
+fn _shared_parse_cell_decode_envelope_v1(key: text,
+        cell: text) -> _SharedParseDecodedEnvelopeV1:
+    val empty = _SharedParseDecodedEnvelopeV1(payload: "", u006_tag: "")
     if not _shared_parse_digest_valid_v1(key) or cell == "" or
             text_byte_len(cell) > SHARED_PARSE_MAX_CELL_BYTES_V1:
-        return ""
+        return empty
     val first = cell.index_of("\n")
     if first < 0 or cell.substring(0, first) != SHARED_PARSE_CELL_VERSION_V1:
-        return ""
+        return empty
     val rest = cell.substring(first + 1, cell.byte_len())
     val second = rest.index_of("\n")
-    if second < 0 or rest.substring(0, second) != key: return ""
+    if second < 0 or rest.substring(0, second) != key:
+        return empty
     val remainder = rest.substring(second + 1, rest.byte_len())
     val third = remainder.index_of("\n")
-    if third < 0: return ""
-    val payload_digest = remainder.substring(0, third)
+    if third < 0:
+        return empty
+    val meta_line = remainder.substring(0, third)
+    val prefix_len = _SHARED_PARSE_U006_TAG_PREFIX_V1.byte_len()
+    if meta_line.byte_len() <= 64 + prefix_len:
+        return empty
+    if meta_line.substring(64, 64 + prefix_len) != _SHARED_PARSE_U006_TAG_PREFIX_V1:
+        return empty
+    val payload_digest = meta_line.substring(0, 64)
+    val u006_tag = meta_line.substring(64 + prefix_len, meta_line.byte_len())
+    if u006_tag != "0" and not _shared_parse_digest_valid_v1(u006_tag):
+        return empty
     val payload = remainder.substring(third + 1, remainder.byte_len())
     if payload == "" or not _shared_parse_digest_valid_v1(payload_digest) or
             sha256_text(payload) != payload_digest or
             not frontend_shared_parse_payload_valid_v1(payload):
-        return ""
-    payload
+        return empty
+    _SharedParseDecodedEnvelopeV1(payload: payload, u006_tag: u006_tag)
 
-fn _shared_parse_load_cell_v1(root_path: text, key: text) -> text:
-    if not _shared_parse_digest_valid_v1(key): return ""
-    val path = root_path + "/parse-v1/" + key + ".spc"
+pub fn frontend_shared_parse_cell_encode_v1(key: text, blob: text) -> text:
+    _shared_parse_cell_encode_with_u006_tag_v1(key, blob, "0")
+
+pub fn frontend_shared_parse_cell_decode_v1(key: text, cell: text) -> text:
+    val env = _shared_parse_cell_decode_envelope_v1(key, cell)
+    if env.u006_tag != "0":
+        return ""
+    env.payload
+
+pub fn frontend_shared_parse_cell_pair_encode_v1(
+        input: SharedParseCellPairEncodeInputV1) -> SharedParseEncodedCellPairV1:
+    val empty = SharedParseEncodedCellPairV1(spc_cell: "", u006_cell: "")
+    if input.unit_conflicts.len() == 0:
+        val spc = _shared_parse_cell_encode_with_u006_tag_v1(
+            input.key, input.blob, "0")
+        if spc == "":
+            return empty
+        return SharedParseEncodedCellPairV1(spc_cell: spc, u006_cell: "")
+    val u006 = frontend_shared_parse_unit_conflicts_encode_v1(
+        input.key, input.unit_conflicts)
+    if u006 == "":
+        return empty
+    val spc = _shared_parse_cell_encode_with_u006_tag_v1(
+        input.key, input.blob, sha256_text(u006))
+    if spc == "":
+        return empty
+    SharedParseEncodedCellPairV1(spc_cell: spc, u006_cell: u006)
+
+pub fn frontend_shared_parse_cell_pair_decode_v1(
+        input: SharedParseCellPairDecodeInputV1) -> SharedParseLoadedCellV1:
+    val miss = SharedParseLoadedCellV1(blob: "", unit_conflicts: [])
+    val env = _shared_parse_cell_decode_envelope_v1(input.key, input.spc_cell)
+    if env.payload == "" or env.u006_tag == "":
+        return miss
+    if env.u006_tag == "0":
+        return SharedParseLoadedCellV1(blob: env.payload, unit_conflicts: [])
+    if input.u006_cell == "" or sha256_text(input.u006_cell) != env.u006_tag:
+        return miss
+    match frontend_shared_parse_unit_conflicts_decode_v1(
+            SharedParseSidecarDecodeInputV1(
+                key: input.key, sidecar: input.u006_cell)):
+        case Some(conflicts):
+            SharedParseLoadedCellV1(blob: env.payload, unit_conflicts: conflicts)
+        case None:
+            miss
+
+pub fn frontend_shared_parse_u006_cleanup_decision_v1(
+        input: SharedParseWinnerCleanupInputV1) -> SharedParseU006CleanupDecisionV1:
+    if input.sidecar_state != SharedParseSidecarPublishStateV1.OwnedNewSidecar:
+        return SharedParseU006CleanupDecisionV1.KeepSidecar
+    if input.spc_state == SharedParseSpcPublishStateV1.OwnedWinnerSpc:
+        return SharedParseU006CleanupDecisionV1.KeepSidecar
+    if input.spc_state == SharedParseSpcPublishStateV1.FailedPublishSpcAbsent:
+        return SharedParseU006CleanupDecisionV1.DeleteUnusedSidecar
+    if input.winner_u006_tag != "" and
+            input.winner_u006_tag != input.expected_u006_tag:
+        return SharedParseU006CleanupDecisionV1.DeleteUnusedSidecar
+    SharedParseU006CleanupDecisionV1.KeepSidecar
+
+pub fn frontend_shared_parse_unit_conflicts_encode_v1(key: text,
+        messages: [text]) -> text:
+    if not _shared_parse_digest_valid_v1(key) or messages.len() == 0:
+        return ""
+    for message in messages:
+        if message == "" or message.contains("\n") or
+                message.contains("\r") or message.contains("\0"):
+            return ""
+    val payload = messages.join("\n")
+    if payload == "" or text_byte_len(payload) > SHARED_PARSE_MAX_CELL_BYTES_V1 - _SHARED_PARSE_HEADER_RESERVE_BYTES_V1:
+        return ""
+    if payload.starts_with("!<arch>\n") or payload.starts_with("\x7fELF") or
+            payload.starts_with("MZ"):
+        return ""
+    SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1 + "\n" + key + "\n" +
+        sha256_text(payload) + "\n" + payload
+
+pub fn frontend_shared_parse_unit_conflicts_decode_v1(
+        input: SharedParseSidecarDecodeInputV1) -> [text]?:
+    val key = input.key
+    val sidecar = input.sidecar
+    if not _shared_parse_digest_valid_v1(key) or sidecar == "" or
+            text_byte_len(sidecar) > SHARED_PARSE_MAX_CELL_BYTES_V1:
+        return None
+    val first = sidecar.index_of("\n")
+    if first < 0 or sidecar.substring(0, first) != SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1:
+        return None
+    val rest = sidecar.substring(first + 1, sidecar.byte_len())
+    val second = rest.index_of("\n")
+    if second < 0 or rest.substring(0, second) != key:
+        return None
+    val remainder = rest.substring(second + 1, rest.byte_len())
+    val third = remainder.index_of("\n")
+    if third < 0:
+        return None
+    val payload_digest = remainder.substring(0, third)
+    val payload = remainder.substring(third + 1, remainder.byte_len())
+    if payload == "" or text_byte_len(payload) > SHARED_PARSE_MAX_CELL_BYTES_V1 - _SHARED_PARSE_HEADER_RESERVE_BYTES_V1 or
+            payload.contains("\r") or payload.contains("\0") or
+            not _shared_parse_digest_valid_v1(payload_digest) or
+            sha256_text(payload) != payload_digest:
+        return None
+    var out: [text] = []
+    for line in payload.split("\n"):
+        if line == "":
+            return None
+        out.push(line)
+    if out.len() == 0:
+        return None
+    Some(out)
+
+pub fn frontend_shared_parse_unit_conflicts_load_v1(
+        addr: SharedParseCellAddressV1) -> [text]?:
+    if addr.root_path == "" or not _shared_parse_digest_valid_v1(addr.key):
+        return None
+    val path = addr.root_path + "/parse-v1/" + addr.key + ".u006"
     val raw = shared_parse_cell_read_nofollow_v1(path,
         SHARED_PARSE_MAX_CELL_BYTES_V1)
-    frontend_shared_parse_cell_decode_v1(key, raw)
+    if raw == "":
+        return None
+    frontend_shared_parse_unit_conflicts_decode_v1(
+        SharedParseSidecarDecodeInputV1(key: addr.key, sidecar: raw))
+
+fn _shared_parse_reap_orphan_u006_v1(dir: text) -> ():
+    val now_secs = time_now_unix_micros() / 1000000
+    for name in dir_list_or_empty(dir):
+        if not name.ends_with(".u006") or name.byte_len() <= 5:
+            continue
+        val stem = name.substring(0, name.byte_len() - 5)
+        if file_exists(dir + "/" + stem + ".spc"):
+            continue
+        val sidecar = dir + "/" + name
+        val mtime = file_modified_time(sidecar)
+        if mtime > 0 and now_secs - mtime >= 300:
+            if not file_exists(dir + "/" + stem + ".spc"):
+                val _deleted = file_delete(sidecar)
+
+fn _shared_parse_load_verified_cell_v1(root_path: text,
+        key: text) -> SharedParseLoadedCellV1:
+    val miss = SharedParseLoadedCellV1(blob: "", unit_conflicts: [])
+    if root_path == "" or not _shared_parse_digest_valid_v1(key):
+        return miss
+    val spc_path = root_path + "/parse-v1/" + key + ".spc"
+    val raw_spc = shared_parse_cell_read_nofollow_v1(spc_path,
+        SHARED_PARSE_MAX_CELL_BYTES_V1)
+    val env = _shared_parse_cell_decode_envelope_v1(key, raw_spc)
+    if env.payload == "" or env.u006_tag == "":
+        return miss
+    if env.u006_tag == "0":
+        return SharedParseLoadedCellV1(blob: env.payload, unit_conflicts: [])
+    val u006_path = root_path + "/parse-v1/" + key + ".u006"
+    val raw_u006 = shared_parse_cell_read_nofollow_v1(u006_path,
+        SHARED_PARSE_MAX_CELL_BYTES_V1)
+    frontend_shared_parse_cell_pair_decode_v1(
+        SharedParseCellPairDecodeInputV1(
+            key: key, spc_cell: raw_spc, u006_cell: raw_u006))
+
+fn _shared_parse_load_cell_v1(root_path: text, key: text) -> text:
+    _shared_parse_load_verified_cell_v1(root_path, key).blob
 
 fn _shared_parse_trace_v1(action: text, key: text, logical_path: text,
         blob: text) -> ():
@@ -307,6 +545,19 @@ fn _shared_parse_trace_v1(action: text, key: text, logical_path: text,
 
 pub fn frontend_shared_parse_cell_load_v1(root_path: text, key: text) -> text:
     _shared_parse_load_cell_v1(root_path, key)
+
+pub fn frontend_shared_parse_load_cell_with_conflicts_v1(
+        input: SharedParseLookupInputV1) -> SharedParseLoadedCellV1:
+    val key = _shared_parse_key_for_v1(input.source_sha, input.parse_source,
+        input.target_identity, input.logical_path)
+    if key == "":
+        return SharedParseLoadedCellV1(blob: "", unit_conflicts: [])
+    val root_path = env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? ""
+    val loaded = _shared_parse_load_verified_cell_v1(root_path, key)
+    if loaded.blob != "":
+        _shared_parse_trace_v1("HIT", key,
+            frontend_shared_parse_logical_path_v1(input.logical_path), loaded.blob)
+    loaded
 
 pub fn frontend_shared_parse_load_v1(source_sha: text, parse_source: text,
         target_identity: text, logical_path: text) -> text:
@@ -320,44 +571,141 @@ pub fn frontend_shared_parse_load_v1(source_sha: text, parse_source: text,
             frontend_shared_parse_logical_path_v1(logical_path), blob)
     blob
 
-pub fn frontend_shared_parse_store_v1(source_sha: text, parse_source: text,
-        target_identity: text, logical_path: text, blob: text) -> bool:
+pub fn frontend_shared_parse_store_cell_with_conflicts_v1(
+        input: SharedParseStoreInputV1) -> Result<text, text>:
     # A disabled shared cache has no destination. Avoid scanning a captured AST.
-    if (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") == "": return false
-    if _shared_parse_payload_has_host_path_v1(logical_path, blob):
-        return false
-    val key = _shared_parse_key_for_v1(source_sha, parse_source,
-        target_identity, logical_path)
-    val cell = frontend_shared_parse_cell_encode_v1(key, blob)
-    if cell == "": return false
     val root_path = env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? ""
+    if root_path == "":
+        return Err("shared-cas-disabled")
+    if _shared_parse_payload_has_host_path_v1(input.logical_path, input.blob):
+        return Err("host-path-in-payload")
+    val key = _shared_parse_key_for_v1(input.source_sha, input.parse_source,
+        input.target_identity, input.logical_path)
+    if key == "":
+        return Err("invalid-cell")
+    val has_conflicts = input.unit_conflicts.len() > 0
+    val encoded_pair = frontend_shared_parse_cell_pair_encode_v1(
+        SharedParseCellPairEncodeInputV1(
+            key: key, blob: input.blob, unit_conflicts: input.unit_conflicts))
+    val u006_cell = encoded_pair.u006_cell
+    if has_conflicts and (u006_cell == "" or
+            _shared_parse_payload_has_host_path_v1(input.logical_path, u006_cell)):
+        return Err("invalid-unit-conflicts")
+    val expected_u006_tag = if has_conflicts: sha256_text(u006_cell) else: "0"
+    val cell = encoded_pair.spc_cell
+    if cell == "":
+        return Err("invalid-cell")
     # The manager owns root creation and budget. A worker cannot substitute
     # a private root if its sealed shared authority is absent.
-    if not dir_exists(root_path): return false
+    if not dir_exists(root_path):
+        return Err("missing-shared-root")
     val dir = root_path + "/parse-v1"
-    if not dir_create_all(dir): return false
+    if not dir_create_all(dir):
+        return Err("mkdir-failed")
     val destination = dir + "/" + key + ".spc"
+    val u006_dest = dir + "/" + key + ".u006"
+    val total_bytes = text_byte_len(cell) + text_byte_len(u006_cell)
+    if not disk_publish_admitted(dir, total_bytes):
+        return Err("disk-budget-refused")
+    var unique_u006_publisher = false
+    if has_conflicts and not file_exists(u006_dest):
+        val u006_nonce = sha256_text(key + "|u006|" + getpid().to_text() + "|" +
+            time_now_unix_micros().to_text())
+        val u006_temp = dir + "/." + u006_nonce + ".tmp"
+        if not file_create_exclusive(u006_temp, u006_cell):
+            return Err("u006-temp-create-failed")
+        val u006_published = file_publish_noreplace(u006_temp, u006_dest)
+        unique_u006_publisher = match u006_published:
+            case Ok(value): value
+            case Err(_): false
+        val _removed_u006 = file_delete(u006_temp)
+    if has_conflicts:
+        val raw_u006_before = shared_parse_cell_read_nofollow_v1(u006_dest,
+            SHARED_PARSE_MAX_CELL_BYTES_V1)
+        if raw_u006_before == "" or sha256_text(raw_u006_before) != expected_u006_tag:
+            return Err("u006-winner-mismatch")
     val nonce = sha256_text(key + "|" + getpid().to_text() + "|" +
         time_now_unix_micros().to_text())
     val temp = dir + "/." + nonce + ".tmp"
-    if not disk_publish_admitted(dir, cell.len()): return false
-    if not file_create_exclusive(temp, cell): return false
+    if not file_create_exclusive(temp, cell):
+        if unique_u006_publisher and not file_exists(destination):
+            val _cleanup_u006 = file_delete(u006_dest)
+        return Err("spc-temp-create-failed")
     val published = file_publish_noreplace(temp, destination)
     val unique_publisher = match published:
         case Ok(value): value
         case Err(_): false
+    val spc_existed_at_publish = match published:
+        case Ok(value): not value
+        case Err(_): false
     val _removed = file_delete(temp)
-    # A racing publisher may have won. Admit only exact, digest-checked bytes.
-    val winner = _shared_parse_load_cell_v1(root_path, key)
-    if winner != blob: return false
+    # A racing publisher may have won. Admit only exact, digest-checked bytes
+    # and matching u006 binding. Never delete .u006 if .spc could not be read
+    # or is indeterminate on disk.
+    val raw_winner_spc = shared_parse_cell_read_nofollow_v1(destination,
+        SHARED_PARSE_MAX_CELL_BYTES_V1)
+    val winner_env = _shared_parse_cell_decode_envelope_v1(key, raw_winner_spc)
+    if winner_env.payload != input.blob or winner_env.u006_tag != expected_u006_tag:
+        val sidecar_state = if unique_u006_publisher:
+            SharedParseSidecarPublishStateV1.OwnedNewSidecar
+        else:
+            SharedParseSidecarPublishStateV1.ReusedOrAbsentSidecar
+        val spc_state = if unique_publisher:
+            SharedParseSpcPublishStateV1.OwnedWinnerSpc
+        elif spc_existed_at_publish:
+            SharedParseSpcPublishStateV1.ExistingSpcAtPublish
+        elif file_exists(destination):
+            SharedParseSpcPublishStateV1.FailedPublishSpcPresent
+        else:
+            SharedParseSpcPublishStateV1.FailedPublishSpcAbsent
+        val decision = frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: sidecar_state,
+                spc_state: spc_state,
+                winner_u006_tag: winner_env.u006_tag,
+                expected_u006_tag: expected_u006_tag))
+        if decision == SharedParseU006CleanupDecisionV1.DeleteUnusedSidecar:
+            val _cleanup_u006 = file_delete(u006_dest)
+        if not has_conflicts and not unique_publisher and
+                winner_env.payload == input.blob and winner_env.u006_tag != "":
+            return Err("u006-race-mismatch")
+        return Err("spc-winner-mismatch")
+    if has_conflicts:
+        var raw_u006_after = shared_parse_cell_read_nofollow_v1(u006_dest,
+            SHARED_PARSE_MAX_CELL_BYTES_V1)
+        if raw_u006_after == "" and not file_exists(u006_dest):
+            val heal_nonce = sha256_text(key + "|u006-heal|" + getpid().to_text() + "|" +
+                time_now_unix_micros().to_text())
+            val heal_temp = dir + "/." + heal_nonce + ".tmp"
+            if file_create_exclusive(heal_temp, u006_cell):
+                val _healed = file_publish_noreplace(heal_temp, u006_dest)
+                val _rm_heal = file_delete(heal_temp)
+            raw_u006_after = shared_parse_cell_read_nofollow_v1(u006_dest,
+                SHARED_PARSE_MAX_CELL_BYTES_V1)
+        if raw_u006_after == "" or sha256_text(raw_u006_after) != expected_u006_tag:
+            return Err("u006-winner-mismatch")
     _shared_parse_trace_v1(if unique_publisher: "STORE" else: "RACE_HIT",
-        key, frontend_shared_parse_logical_path_v1(logical_path), winner)
+        key, frontend_shared_parse_logical_path_v1(input.logical_path), winner_env.payload)
     if unique_publisher:
         _shared_parse_stores_v1 = _shared_parse_stores_v1 + 1
         if _shared_parse_stores_v1 % 32 == 0:
-            _ = cache_dir_evict_to_cap(root_path + "/parse-v1", ".spc",
+            val _evicted = cache_dir_evict_to_cap(dir, ".spc",
                 SHARED_PARSE_MAX_ROOT_BYTES_V1)
-    true
+            _shared_parse_reap_orphan_u006_v1(dir)
+    Ok(key)
+
+pub fn frontend_shared_parse_store_v1(source_sha: text, parse_source: text,
+        target_identity: text, logical_path: text, blob: text) -> bool:
+    match frontend_shared_parse_store_cell_with_conflicts_v1(
+            SharedParseStoreInputV1(
+                source_sha: source_sha,
+                parse_source: parse_source,
+                target_identity: target_identity,
+                logical_path: logical_path,
+                blob: blob,
+                unit_conflicts: [])):
+        case Ok(_): true
+        case Err(_): false
 
 # Zero-copy .spab pack slab lookup coordinated with strict persistent digest admission.
 pub fn frontend_shared_parse_pack_lookup_v1(
@@ -411,8 +759,14 @@ pub fn frontend_shared_parse_bind_file_ast_v1(
         case Some(env): Ok(env)
         case None: Err("file-ast-envelope-missing")
 
-export SHARED_PARSE_CELL_VERSION_V1, SHARED_PARSE_CACHE_LAYER_V1
-export SHARED_PARSE_MAX_CELL_BYTES_V1
+export SHARED_PARSE_CELL_VERSION_V1, SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1
+export SHARED_PARSE_CACHE_LAYER_V1, SHARED_PARSE_MAX_CELL_BYTES_V1
+export SharedParseCellAddressV1, SharedParseSidecarDecodeInputV1
+export SharedParseLookupInputV1, SharedParseStoreInputV1, SharedParseLoadedCellV1
+export SharedParseCellPairEncodeInputV1, SharedParseEncodedCellPairV1
+export SharedParseCellPairDecodeInputV1
+export SharedParseU006CleanupDecisionV1, SharedParseWinnerCleanupInputV1
+export SharedParseSidecarPublishStateV1, SharedParseSpcPublishStateV1
 export frontend_shared_parse_path_portable_v1, frontend_shared_parse_key_v1
 export frontend_shared_parse_logical_path_v1
 export frontend_shared_parse_feature_identity_v1
@@ -421,6 +775,11 @@ export frontend_shared_parse_payload_valid_v1
 export frontend_shared_parse_implies_object_hit_v1
 export frontend_shared_parse_receipt_v1
 export frontend_shared_parse_cell_encode_v1, frontend_shared_parse_cell_decode_v1
+export frontend_shared_parse_cell_pair_encode_v1, frontend_shared_parse_cell_pair_decode_v1
+export frontend_shared_parse_u006_cleanup_decision_v1
+export frontend_shared_parse_unit_conflicts_encode_v1, frontend_shared_parse_unit_conflicts_decode_v1
+export frontend_shared_parse_unit_conflicts_load_v1
 export frontend_shared_parse_cell_load_v1
+export frontend_shared_parse_load_cell_with_conflicts_v1, frontend_shared_parse_store_cell_with_conflicts_v1
 export frontend_shared_parse_load_v1, frontend_shared_parse_store_v1
 export frontend_shared_parse_pack_lookup_v1, frontend_shared_parse_bind_file_ast_v1

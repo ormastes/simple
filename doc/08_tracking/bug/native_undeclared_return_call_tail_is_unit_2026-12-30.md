@@ -142,6 +142,14 @@ and `not tail_has_bare_return_prefix_v1(...)`):
   concrete non-Unit type (including call/method arms), while `if` without
   `else`, Unit callees/mutators, disagreeing arms, and bodies with any early
   bare `return` remain `Unit`.
+- A method that a trait names without a result stays Unit, wherever the class writes
+  it: `impl Trait for T`, `class T with Trait`, or a plain `impl T` that overrides a
+  default. Inferring it made `me put(x): self.add(x)` (`add` returns bool) an error,
+  `incompatible native trait object signature`.
+  After the merge of both (2026-12-30) the module surfaces hold this rule: the owner class
+  leaves the names of its traits beside the last expression of the method, and the
+  answer is given when every module is known. Module and importer read the same
+  one, also when the trait is in a third module (`undeclared_return_driver_route_spec.spl`).
 - An untyped `main` stays Unit: it is the program entry, and the type of its tail
   call would turn that call's value into the exit code.
 

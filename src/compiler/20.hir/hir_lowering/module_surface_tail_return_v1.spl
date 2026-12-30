@@ -11,8 +11,8 @@ use std.io_runtime.{env_get_opt}
 use compiler.frontend.parser_types.{ParserFunction}
 use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies, parser_type_kind_named_name, parser_type_kind_named_args, parser_type_kind_array_element_name}
 
-# `kind`: type, unit, nil, never or unknown. `owner` is the surface in which the
-# names of the type have their meaning.
+# `kind`: type, unit, nil, never, unknown or dynamic (unknown, but no error here).
+# `owner` is the surface in which the names of the type have their meaning.
 struct TailAnswer:
     kind: text
     types: [Type] = []
@@ -173,6 +173,7 @@ class TailResolver:
             case "field": self.field_answer(index, tail)
             case "join": self.join_answer(index, tail.parts)
             case "cover": self.cover_answer(index, tail)
+            case "answers": self.trait_method_answer(index, tail)
             case _: _tail_unknown()
 
     me record_answer(owner: TailOwner) -> TailAnswer:
@@ -233,6 +234,25 @@ class TailResolver:
         for field in surface.composite_values[record].fields:
             if field.name == tail.name: return _tail_type_answer(field.type_, owner.index)
         _tail_unknown()
+
+    me trait_method_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        """A method that a trait names. The trait says that it returns nothing by
+        stating no result; a trait that is not known says so for its own block.
+        What a trait does state, the method need not repeat: no error for that."""
+        var stated = false
+        for part in tail.parts[1:]:
+            val owner = _tail_find_owner(self.registry, index, part.name, true)
+            val contract = if owner.index < 0: -1 else: module_surface_name_position(self.registry.surfaces[owner.index].trait_names, owner.name)
+            if contract < 0:
+                if part.kind == "own_trait": return TailAnswer(kind: "unit")
+                continue
+            val surface: ModuleSurface = self.registry.surfaces[owner.index]
+            for method in surface.trait_values[contract].methods:
+                if method.name == tail.name:
+                    if not method.has_return_type: return TailAnswer(kind: "unit")
+                    stated = true
+        val found = self.ref_answer(index, tail.parts[0])
+        if found.kind == "unknown" and stated: TailAnswer(kind: "dynamic") else: found
 
     me cover_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
         """A match that lists variants gives a value when it lists them all."""
@@ -325,7 +345,7 @@ class TailResolver:
             result.return_type_name = parser_type_kind_named_name(answer.types[0].kind)
             result.return_array_element_name = parser_type_kind_array_element_name(answer.types[0].kind)
             result.return_from_tail_v1 = true
-        elif answer.kind != "unit" and answer.kind != "never" and callable.tail_ref_v1[0].kind != "value" and callable.tail_ref_v1[0].kind != "dynamic":
+        elif answer.kind != "unit" and answer.kind != "never" and answer.kind != "dynamic" and callable.tail_ref_v1[0].kind != "value" and callable.tail_ref_v1[0].kind != "dynamic":
             result.return_unknown_v1 = true
         result
 

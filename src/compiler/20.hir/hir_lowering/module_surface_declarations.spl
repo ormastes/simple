@@ -1577,6 +1577,23 @@ fn module_surface_trait_from_trait_with_module_v1(trait_: ParserTrait, module_lo
 fn module_surface_trait_from_trait(trait_: ParserTrait) -> ModuleSurfaceTrait:
     module_surface_trait_from_trait_with_module_v1(trait_, None)
 
+fn _surface_trait_tail_ref_v1(tail: [ModuleSurfaceTailRef], method: text, impl_: Impl, module_: ParserModule) -> [ModuleSurfaceTailRef]:
+    """`tail` of a method that a trait may name (PR #22447: such a method returns
+    nothing when the trait states no result, also when it ends in a call). The
+    trait can be in another module, so the frozen registry answers. A trait
+    speaks for its owner through `impl Trait for T` and `class T with Trait`; the
+    body may stand in any impl block of T."""
+    if tail.len() == 0 or tail[0].kind == "dynamic": return tail
+    # What a plain value gives is read from its shape.
+    if tail[0].kind == "value": return if impl_.has_trait_: [_surface_tail_kind_v1("dynamic")] else: tail
+    val owner = parser_type_kind_named_name(impl_.type_.kind)
+    var parts = [tail[0]]
+    if impl_.has_trait_: parts = parts.push(_surface_tail_kind_v1("own_trait", parser_type_kind_named_name(impl_.trait_.kind)))
+    for other in module_.impls:
+        if (other.has_trait_ or other.with_trait_candidate) and parser_type_kind_named_name(other.type_.kind) == owner:
+            parts = parts.push(_surface_tail_kind_v1("trait", parser_type_kind_named_name(other.trait_.kind)))
+    if parts.len() == 1: tail else: [_surface_tail_kind_v1("answers", method, parts)]
+
 fn module_surface_impl_from_impl_with_module_v1(impl_: Impl, module_local_opt: ParserModule?) -> ModuleSurfaceImpl:
     var methods: Dict<text, ModuleSurfaceCallable> = {}
     val owner_generic = _surface_impl_owner_is_generic_v1(impl_, module_local_opt)
@@ -1584,9 +1601,9 @@ fn module_surface_impl_from_impl_with_module_v1(impl_: Impl, module_local_opt: P
         var callable = module_surface_callable_from_function_with_context_v1(
             impl_.methods[name], module_local_opt, owner_generic)
         if val module_local = module_local_opt:
-            # The trait types its methods; what is not written there stays unknown.
             if callable.inferred_tuple_elements_v1.len() == 0 and not callable.inferred_dynamic_tuple_return_v1:
-                callable.tail_ref_v1 = _surface_tail_ref_v1(impl_.methods[name], module_local, Some(impl_.type_), owner_generic or impl_.has_trait_)
+                val tail = _surface_tail_ref_v1(impl_.methods[name], module_local, Some(impl_.type_), owner_generic)
+                callable.tail_ref_v1 = _surface_trait_tail_ref_v1(tail, name, impl_, module_local)
         methods[name] = callable
     ModuleSurfaceImpl(
         type_: impl_.type_,

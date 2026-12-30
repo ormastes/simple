@@ -145,6 +145,22 @@ describe "a function without a return type in a build of two files":
         expect(driven("procedure_named", [m1, m2, "use m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
         expect(driven("procedure_nested", [m1, m2, "use m1.*\n\npub fn z() -> i64:\n    1\n", "use m3.*\nuse m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
 
+    it "gives a method what its trait states, for the importer too, when the trait is in a third module":
+        val m1 = "pub trait Sink:\n    me put(x: i64)\n    fn size() -> f64\n"
+        val body = "    me put(x: i64):\n        self.add(x)\n    fn size():\n        self.half()\n"
+        val helpers = "    me add(x: i64) -> bool:\n        self.n = x\n        true\n    fn half() -> f64:\n        0.5\n    me reset(x: i64):\n        self.n = x\n"
+        val user = "\n\npub fn go(n: i64) -> f64:\n    var b = Buf(n: n)\n    val k = b.put(4)\n    b.reset(1)\n    b.size()\n"
+        val split = "use m1.\{Sink\}\n\npub class Buf:\n    n: i64\n" + helpers + "\nimpl Sink for Buf:\n" + body
+        val joined = "use m1.\{Sink\}\n\npub class Buf with Sink:\n    n: i64\n" + helpers + body
+        for (name, m2) in [("trait_impl", split), ("trait_with", joined)]:
+            val driver = driven(name, [m1, m2, "use m2.\{Buf\}" + user])
+            expect(driver.ctx.error_count()).to_equal(0)
+            # Defined without a value; the importer sees what it sees of a plain procedure.
+            expect(return_types(driver, "put")[0]).to_equal("MirTypeKind::Unit")
+            expect(return_types(driver, "put")).to_equal(return_types(driver, "reset"))
+            expect(said(driver, "W-UNIT-VALUE-USED")).to_equal(1)
+            expect(return_types(driver, "size")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+
 # The registry of a unit child that lowers a file importing `box`: from its
 # summary, or (whole_source) the one built from both sources.
 fn unit_registry(name: text, box: text, leaf: text, whole_source: bool) -> ModuleSurfacesByName:

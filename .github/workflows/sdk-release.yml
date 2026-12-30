@@ -105,6 +105,11 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          # The tools release check belongs to this workflow revision: the
+          # target commit may predate it.
+          workflow_owner="$RUNNER_TEMP/workflow-owner"
+          mkdir -p "$workflow_owner"
+          git archive HEAD scripts/release/platform-wide-tools-manifest.shs scripts/lib | tar -xf - -C "$workflow_owner"
           git checkout --detach "$TARGET_COMMIT"
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
@@ -253,6 +258,19 @@ jobs:
           print(json.dumps(out))
           PY
           )
+
+          # Building several missing tools inside one assemble job does not fit
+          # its time limit, so refuse now and name them.
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p platform-wide-tools-rc-manifest.sdn -D "$RUNNER_TEMP/tools-release"
+            required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ' | tr -s ' ' ',' | sed 's/^,//; s/,$//')
+            if ! sh "$workflow_owner/scripts/release/platform-wide-tools-manifest.shs" --check-required \
+                "$RUNNER_TEMP/tools-release/platform-wide-tools-rc-manifest.sdn" "$PLATFORMS_CSV" "$required_tools"; then
+              echo "::error::Tools release $TOOLS_RC_TAG is incomplete for this SDK (see above). Publish a tools release that has these tools, or pass another tools_rc_tag."
+              exit 1
+            fi
+          fi
 
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
           echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"

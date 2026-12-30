@@ -2590,6 +2590,9 @@ impl<M: Module> CodegenBackend<M> {
                     data_desc.define_zeroinit(size);
                 }
 
+                // The slot can hold a pointer: a collector that scans data word by
+                // word only sees it on a word boundary. Unset means 1.
+                data_desc.set_align(8);
                 self.module
                     .define_data(data_id, &data_desc)
                     .map_err(|e| BackendError::ModuleError(e.to_string()))?;
@@ -3174,6 +3177,7 @@ impl<M: Module> CodegenBackend<M> {
 
             let mut data_desc = cranelift_module::DataDescription::new();
             data_desc.define(vec![0u8; n * 8].into_boxed_slice());
+            data_desc.set_align(8);
 
             // For each method slot, write a relocation pointing to the implementing
             // function — skipping slots this impl doesn't override (left zero).
@@ -3821,7 +3825,7 @@ impl<M: Module> CodegenBackend<M> {
 
     fn register_jit_value_struct_layouts(&self, mir: &MirModule) {
         use simple_runtime::value::{
-            register_value_struct_layout, unregister_value_struct_layout, ValueStructFieldKind,
+            register_class_display_layout, register_value_struct_layout, ValueStructFieldKind,
             ValueStructFieldLayout, ValueStructLayout,
         };
         fn classify_field_kind(registry: &crate::hir::TypeRegistry, ty: TypeId) -> ValueStructFieldKind {
@@ -3831,6 +3835,7 @@ impl<M: Module> CodegenBackend<M> {
                 TypeId::F64 => ValueStructFieldKind::F64,
                 TypeId::F32 => ValueStructFieldKind::F32,
                 TypeId::BOOL => ValueStructFieldKind::Bool,
+                TypeId::CHAR => ValueStructFieldKind::Char,
                 _ => match registry.get(ty) {
                     Some(crate::hir::HirType::Int { signedness, .. }) if signedness.is_signed() => {
                         ValueStructFieldKind::I64
@@ -3839,7 +3844,14 @@ impl<M: Module> CodegenBackend<M> {
                     Some(crate::hir::HirType::Float { bits: 32 }) => ValueStructFieldKind::F32,
                     Some(crate::hir::HirType::Float { .. }) => ValueStructFieldKind::F64,
                     Some(crate::hir::HirType::Bool) => ValueStructFieldKind::Bool,
+                    Some(crate::hir::HirType::Char) => ValueStructFieldKind::Char,
                     Some(crate::hir::HirType::UnitType { repr, .. }) => classify_field_kind(registry, *repr),
+                    Some(crate::hir::HirType::Enum { name, .. })
+                        if name == "Option" || name.starts_with("Option<") =>
+                    {
+                        ValueStructFieldKind::OptionalTagged
+                    }
+                    _ if registry.optional_inner(ty).is_some() => ValueStructFieldKind::OptionalTagged,
                     _ => ValueStructFieldKind::Tagged,
                 },
             }
@@ -3858,31 +3870,29 @@ impl<M: Module> CodegenBackend<M> {
                 continue;
             }
             let type_id = crate::codegen::shared::struct_runtime_type_id(name);
-            match mir.type_value_kinds.get(name).copied() {
-                Some(true) => {
-                    let vtable_shift = if self.vtable_data_ids.contains_key(name) { 8u32 } else { 0u32 };
-                    let field_layouts = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (fname, fty))| ValueStructFieldLayout {
-                            name: fname.clone(),
-                            byte_offset: vtable_shift + (index as u32) * 8,
-                            kind: classify_field_kind(&mir.type_registry, *fty),
-                        })
-                        .collect();
-                    let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
-                    register_value_struct_layout(
-                        type_id,
-                        ValueStructLayout {
-                            display_name,
-                            fields: field_layouts,
-                        },
-                    );
-                }
-                Some(false) => {
-                    unregister_value_struct_layout(type_id);
-                }
-                None => {}
+            let vtable_shift = if self.vtable_data_ids.contains_key(name) {
+                8u32
+            } else {
+                0u32
+            };
+            let field_layouts = fields
+                .iter()
+                .enumerate()
+                .map(|(index, (fname, fty))| ValueStructFieldLayout {
+                    name: fname.clone(),
+                    byte_offset: vtable_shift + (index as u32) * 8,
+                    kind: classify_field_kind(&mir.type_registry, *fty),
+                })
+                .collect();
+            let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
+            let layout = ValueStructLayout {
+                display_name,
+                fields: field_layouts,
+            };
+            if crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, name) {
+                register_value_struct_layout(type_id, layout);
+            } else {
+                register_class_display_layout(type_id, layout);
             }
         }
     }

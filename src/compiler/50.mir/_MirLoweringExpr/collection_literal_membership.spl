@@ -71,11 +71,296 @@ fn collection_sorted_distinct_ints(elements: [HirExpr]) -> [i64]:
             case _: ()
     sorted
 
+fn collection_is_tuple2_array_candidate(elements: [HirExpr]) -> bool:
+    if elements.len() == 0:
+        return false
+    match elements[0].kind:
+        case HirExprKind.TupleLit(items): items.len() == 2
+        case _: false
+
+fn collection_tuple2_array_key_contract(elements: [HirExpr]) -> text:
+    if elements.len() > 64:
+        return "literal-exceeds-64-keys"
+    for elem in elements:
+        match elem.kind:
+            case HirExprKind.TupleLit(items):
+                if items.len() != 2:
+                    return "key-type-unsupported"
+                val inner = collection_literal_key_equality_contract(items)
+                if inner != "":
+                    return inner
+            case _:
+                return "non-literal-key-order-effect-unproved"
+    ""
+
+fn collection_extract_tuple2_pairs(elements: [HirExpr]) -> [(i64, i64)]:
+    var pairs: [(i64, i64)] = []
+    for elem in elements:
+        match elem.kind:
+            case HirExprKind.TupleLit(items):
+                if items.len() == 2:
+                    var a: i64 = 0
+                    var b: i64 = 0
+                    var ok_a = false
+                    var ok_b = false
+                    match items[0].kind:
+                        case HirExprKind.IntLit(v0, _):
+                            a = v0
+                            ok_a = true
+                        case _: ()
+                    match items[1].kind:
+                        case HirExprKind.IntLit(v1, _):
+                            b = v1
+                            ok_b = true
+                        case _: ()
+                    if ok_a and ok_b:
+                        pairs.push((a, b))
+            case _: ()
+    pairs
+
+fn collection_sorted_distinct_tuple2_ints(elements: [HirExpr]) -> [(i64, i64)]:
+    val raw = collection_extract_tuple2_pairs(elements)
+    var sorted: [(i64, i64)] = []
+    for pair in raw:
+        var next: [(i64, i64)] = []
+        var placed = false
+        for cur in sorted:
+            val eq = pair.0 == cur.0 and pair.1 == cur.1
+            val lt = pair.0 < cur.0 or (pair.0 == cur.0 and pair.1 < cur.1)
+            if not placed and (lt or eq):
+                if lt:
+                    next.push(pair)
+                placed = true
+            next.push(cur)
+        if not placed:
+            next.push(pair)
+        sorted = next
+    sorted
+
+fn collection_hir_is_tuple2_i64(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Tuple(items):
+            items.len() == 2 and collection_literal_i64(items[0]) and collection_literal_i64(items[1])
+        case _: false
+
 fn collection_key_contract_line(refusal: text) -> text:
     if refusal == "": return "key_contract=admitted\n"
     "key_contract=refused:" + refusal + "\n"
 
 impl MirLowering:
+    fn collection_probe_is_tuple2_i64(probe: HirExpr) -> bool:
+        if probe.has_type_ and probe.type_ != None:
+            if collection_hir_is_tuple2_i64(probe.type_):
+                return true
+        match probe.kind:
+            case HirExprKind.TupleLit(items):
+                return items.len() == 2 and self.collection_probe_is_i64(items[0]) and self.collection_probe_is_i64(items[1])
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if val definition = self.symbols.get_symbol_raw(symbol.id):
+                    if val type_ = definition.type_:
+                        if collection_hir_is_tuple2_i64(type_):
+                            return true
+                val bound = self.find_local(symbol.id)
+                if bound.id >= 0:
+                    if val local_ty = self.find_local_hir_type(bound.id):
+                        if collection_hir_is_tuple2_i64(local_ty):
+                            return true
+            case _: ()
+        false
+
+    me lower_collection_tuple2_array_literal_membership(
+        receiver: HirExpr,
+        elements: [HirExpr],
+        probe: HirExpr,
+        receiver_local: LocalId,
+        key_local: LocalId
+    ) -> LocalId?:
+        var facts = collection_plan_unproven_facts()
+        facts.collection_kind = "set"
+        facts.policy = self.target_context.collection_policy
+        facts.memory_budget_bytes = self.target_context.collection_memory_budget_bytes
+        facts.static_size = elements.len()
+        facts.static_lookups = 1
+        facts.hard_size_bound = elements.len()
+        val lit_contract = collection_tuple2_array_key_contract(elements)
+        val probe_ok = self.collection_probe_is_tuple2_i64(probe)
+        val key_refusal = if lit_contract != "":
+            lit_contract
+        elif not probe_ok:
+            "probe-not-tuple2-i64"
+        else:
+            ""
+        val admitted = key_refusal == ""
+        val target = self.target_context
+        val known_target = mir_collection_target_is_supported(target)
+        val proof = admitted and known_target
+        facts.equality_pure = admitted
+        facts.duplicate_semantics_preserved = admitted
+        facts.order_insensitive = admitted
+        facts.mutation_epoch_stable = admitted
+        facts.key_hashable = admitted
+        facts.key_orderable = admitted
+        facts.target_has_ordered = known_target
+        facts.ordered_update_bound_proven = admitted
+        facts.p0_correctness_ready = proof and target.collection_opt_level > 0 and not target.collection_trace_active
+        if proof:
+            facts.linear_extra_memory_bytes = (6 * elements.len() + 12) * 16
+            facts.ordered_extra_memory_bytes = (6 * elements.len() + 12) * 16
+        val decision = collection_plan_select(facts)
+        var owner = "module"
+        if val function = self.builder.current_function:
+            owner = function.name
+        var shape = ""
+        for elem in elements:
+            match elem.kind:
+                case HirExprKind.TupleLit(items):
+                    if items.len() == 2:
+                        shape = shape + "/pair=(" + self.collection_expression_identity(items[0]) + "," + self.collection_expression_identity(items[1]) + ")"
+                    else:
+                        shape = shape + "/elem=" + self.collection_expression_identity(elem)
+                case _:
+                    shape = shape + "/elem=" + self.collection_expression_identity(elem)
+        val identity = "ast://" + self.builder.module.name + "/" + owner + "/tuple2-array-membership" + shape + "/probe=" + self.collection_expression_identity(probe)
+        val ordinal = self.collection_literal_ordinals.get(identity) ?? 0
+        self.collection_literal_ordinals[identity] = ordinal + 1
+        val site = identity + "/" + ordinal.to_text()
+        var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
+        report = report + "target.admitted={target.collection_target_admitted}\n"
+        report = report + "key_kind=tuple2-i64\n"
+        report = report + collection_key_contract_line(key_refusal)
+        val ordered = decision.selected == CollectionPlanAlgorithm.Ordered
+        if decision.selected != CollectionPlanAlgorithm.Linear and not ordered:
+            report = report + "\ntyped_mir=original"
+            var original_builder = self.builder
+            var original_module = original_builder.module
+            original_module.collection_plan_explanations = original_module.collection_plan_explanations.push(report)
+            original_builder.module = original_module
+            self.builder = original_builder
+            return None
+
+        val pairs = collection_extract_tuple2_pairs(elements)
+        var b = self.builder
+        val zero_i64 = b.emit_const_int(0)
+        val nil_i64 = b.emit_const_int(3)
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(receiver_local), mir_operand_copy(zero_i64), MirType.bool())
+        val non_nil = b.emit_binop(MirBinOp.Ne, mir_operand_copy(receiver_local), mir_operand_copy(nil_i64), MirType.bool())
+        val handle_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val len_local = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
+        val expected_len = b.emit_const_int(elements.len())
+        val len_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(len_local), mir_operand_copy(expected_len), MirType.bool())
+        val constructed = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(handle_ok), mir_operand_copy(len_ok), MirType.bool())
+        val p0 = b.emit_get_field(mir_operand_copy(key_local), 0, MirType.i64())
+        val p1 = b.emit_get_field(mir_operand_copy(key_local), 1, MirType.i64())
+        val fast_blk = b.new_block(Some("collection_tuple2_fast"))
+        val fallback_blk = b.new_block(Some("collection_tuple2_fallback"))
+        val done = b.new_block(Some("collection_tuple2_done"))
+        val result = b.new_temp(MirType.bool())
+        b.terminate_if(mir_operand_copy(constructed), fast_blk, fallback_blk)
+        b.switch_to_block(fast_blk)
+        if ordered:
+            val sorted = collection_sorted_distinct_tuple2_ints(elements)
+            val hit = b.new_block(Some("collection_tuple2_hit"))
+            val miss = b.new_block(Some("collection_tuple2_miss"))
+            var lows: [i64] = [0]
+            var highs: [i64] = [sorted.len() - 1]
+            var blocks: [BlockId] = [fast_blk]
+            var next = 0
+            while next < blocks.len():
+                val low = lows[next]
+                val high = highs[next]
+                b.switch_to_block(blocks[next])
+                next = next + 1
+                val middle = (low + high) / 2
+                val piv0 = b.emit_const_int(sorted[middle].0)
+                val piv1 = b.emit_const_int(sorted[middle].1)
+                val eq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p0), mir_operand_copy(piv0), MirType.bool())
+                val eq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p1), mir_operand_copy(piv1), MirType.bool())
+                val equal = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(eq0), mir_operand_copy(eq1), MirType.bool())
+                val descend = b.new_block(Some("collection_tuple2_descend"))
+                b.terminate_if(mir_operand_copy(equal), hit, descend)
+                b.switch_to_block(descend)
+                val lt0 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(p0), mir_operand_copy(piv0), MirType.bool())
+                val lt1 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(p1), mir_operand_copy(piv1), MirType.bool())
+                val eq0_lt1 = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(eq0), mir_operand_copy(lt1), MirType.bool())
+                val less = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(lt0), mir_operand_copy(eq0_lt1), MirType.bool())
+                var left = miss
+                if low <= middle - 1:
+                    left = b.new_block(Some("collection_tuple2_left"))
+                    lows.push(low)
+                    highs.push(middle - 1)
+                    blocks.push(left)
+                var right = miss
+                if middle + 1 <= high:
+                    right = b.new_block(Some("collection_tuple2_right"))
+                    lows.push(middle + 1)
+                    highs.push(high)
+                    blocks.push(right)
+                b.terminate_if(mir_operand_copy(less), left, right)
+            b.switch_to_block(hit)
+            b.emit_copy(result, b.emit_const_bool(true))
+            b.terminate_goto(done)
+            b.switch_to_block(miss)
+            b.emit_copy(result, b.emit_const_bool(false))
+            b.terminate_goto(done)
+        else:
+            var found = b.emit_const_bool(false)
+            for pair in pairs:
+                val c0 = b.emit_const_int(pair.0)
+                val c1 = b.emit_const_int(pair.1)
+                val eq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p0), mir_operand_copy(c0), MirType.bool())
+                val eq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p1), mir_operand_copy(c1), MirType.bool())
+                val both = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(eq0), mir_operand_copy(eq1), MirType.bool())
+                found = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(found), mir_operand_copy(both), MirType.bool())
+            b.emit_copy(result, found)
+            b.terminate_goto(done)
+        b.switch_to_block(fallback_blk)
+        val fb_cond = b.new_block(Some("collection_tuple2_fb_cond"))
+        val fb_body = b.new_block(Some("collection_tuple2_fb_body"))
+        val fb_next = b.new_block(Some("collection_tuple2_fb_next"))
+        val fb_hit = b.new_block(Some("collection_tuple2_fb_hit"))
+        val fb_miss = b.new_block(Some("collection_tuple2_fb_miss"))
+        val idx = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(idx, b.emit_const_int(0))
+        val one_i64 = b.emit_const_int(1)
+        val get_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_get"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.terminate_goto(fb_cond)
+        b.switch_to_block(fb_cond)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(len_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), fb_body, fb_miss)
+        b.switch_to_block(fb_body)
+        val elem_raw = b.emit_call_value(get_op, [mir_operand_copy(receiver_local), mir_operand_copy(idx)], MirType.i64())
+        val e0 = b.emit_get_field(mir_operand_copy(elem_raw), 0, MirType.i64())
+        val e1 = b.emit_get_field(mir_operand_copy(elem_raw), 1, MirType.i64())
+        val feq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p0), mir_operand_copy(e0), MirType.bool())
+        val feq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(p1), mir_operand_copy(e1), MirType.bool())
+        val feq = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(feq0), mir_operand_copy(feq1), MirType.bool())
+        b.terminate_if(mir_operand_copy(feq), fb_hit, fb_next)
+        b.switch_to_block(fb_next)
+        val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_copy(one_i64), MirType.i64())
+        b.emit_copy(idx, next_idx)
+        b.terminate_goto(fb_cond)
+        b.switch_to_block(fb_hit)
+        b.emit_copy(result, b.emit_const_bool(true))
+        b.terminate_goto(done)
+        b.switch_to_block(fb_miss)
+        b.emit_copy(result, b.emit_const_bool(false))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        report = report.replace("fallback=none-after-selection", "fallback=original-on-materialization-failure")
+        report = report + "\ntyped_mir=consumed\nmaterialization_guard=receiver-handle-valid-and-len\nscratch_bound=mir-scalar-spills-16-byte-slots"
+        if ordered:
+            report = report + "\nlowering=sorted-binary-search"
+        else:
+            report = report + "\nlowering=unrolled-tuple-linear"
+        var module = b.module
+        module.collection_plan_explanations = module.collection_plan_explanations.push(report)
+        b.module = module
+        self.builder = b
+        Some(result)
+
     fn collection_key_contract(literal: text, probe: HirExpr) -> text:
         if literal != "": return literal
         if not self.collection_probe_is_i64(probe): return "probe-not-i64"
@@ -277,6 +562,8 @@ impl MirLowering:
             case HirExprKind.ArrayLit(values, _): elements = values
             case _: return None
         if elements.len() == 0: return None
+        if collection_is_tuple2_array_candidate(elements):
+            return self.lower_collection_tuple2_array_literal_membership(receiver, elements, probe, receiver_local, key_local)
         var facts = collection_plan_unproven_facts()
         facts.collection_kind = "set"
         facts.policy = self.target_context.collection_policy

@@ -687,6 +687,10 @@ pub struct Lowerer {
     pub(super) active_fn_generic_bounds: Vec<HirGenericBound>,
     /// Active impl/struct generic parameter names (type & const generic params).
     pub(super) active_impl_generic_params: Vec<String>,
+    /// Active `(type_name, resolved_type_id)` of the enclosing `impl` block so
+    /// parameterized builtin `impl` targets (`Result<T, E>`, `Option<T>`, `[T]`)
+    /// give `self` its real `HirType` instead of falling back to `TypeId::VOID`.
+    pub(super) active_impl_target: Option<(String, TypeId)>,
     /// Expected target TypeId propagated from `let x: Target = ...` or return types.
     pub(super) expected_target_type: Option<TypeId>,
     /// Active impl associated type bindings (`Self.Item -> Type`).
@@ -911,6 +915,7 @@ impl Lowerer {
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -1082,6 +1087,7 @@ impl Lowerer {
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -1276,6 +1282,7 @@ impl Lowerer {
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -3021,11 +3028,31 @@ impl Lowerer {
             .collect()
     }
 
+    pub(super) fn resolve_builtin_impl_target_type(
+        &mut self,
+        target: &Type,
+        type_name: &str,
+    ) -> Option<TypeId> {
+        if let Some(id) = self.module.types.lookup(type_name) {
+            return Some(id);
+        }
+        match target {
+            Type::Simple(name) if matches!(name.as_str(), "Option" | "Result" | "list" | "tuple") => {
+                self.resolve_type(target).ok()
+            }
+            Type::Generic { name, .. } if matches!(name.as_str(), "Option" | "Result") => {
+                self.resolve_type(target).ok()
+            }
+            Type::Array { .. } | Type::Optional(_) => self.resolve_type(target).ok(),
+            _ => None,
+        }
+    }
+
     pub(super) fn enter_impl_signature_scope(
         &mut self,
         impl_block: &simple_parser::ast::ImplBlock,
         type_name: &str,
-    ) -> (Option<TypeId>, Vec<String>, HashMap<String, Type>) {
+    ) -> (Option<TypeId>, Vec<String>, HashMap<String, Type>, Option<(String, TypeId)>) {
         let impl_generics = self.collect_impl_generic_params(impl_block, type_name);
         let assoc_types = impl_block
             .associated_types
@@ -3033,21 +3060,27 @@ impl Lowerer {
             .map(|a| (a.name.clone(), a.ty.clone()))
             .collect();
         let prev_class = self.current_class_type;
-        if let Some(id) = self.module.types.lookup(type_name) {
-            self.current_class_type = Some(id);
-        }
         let prev_generics = std::mem::replace(&mut self.active_impl_generic_params, impl_generics);
         let prev_assoc = std::mem::replace(&mut self.active_self_assoc_types, assoc_types);
-        (prev_class, prev_generics, prev_assoc)
+        let resolved_target = self.resolve_builtin_impl_target_type(&impl_block.target_type, type_name);
+        if let Some(id) = resolved_target {
+            self.current_class_type = Some(id);
+        }
+        let prev_impl_target = std::mem::replace(
+            &mut self.active_impl_target,
+            resolved_target.map(|id| (type_name.to_string(), id)),
+        );
+        (prev_class, prev_generics, prev_assoc, prev_impl_target)
     }
 
     pub(super) fn restore_impl_signature_scope(
         &mut self,
-        saved: (Option<TypeId>, Vec<String>, HashMap<String, Type>),
+        saved: (Option<TypeId>, Vec<String>, HashMap<String, Type>, Option<(String, TypeId)>),
     ) {
         self.current_class_type = saved.0;
         self.active_impl_generic_params = saved.1;
         self.active_self_assoc_types = saved.2;
+        self.active_impl_target = saved.3;
     }
 }
 
