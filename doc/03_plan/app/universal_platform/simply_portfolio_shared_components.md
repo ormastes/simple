@@ -14,7 +14,7 @@ re-checked here.
 - Group rule: other repos import its code -> `lib`. Other repos call it as a service -> `infra`. Otherwise -> `app`.
 - Slug: `simple-<group>-<name>`. Future organisation slug: `<group>-<name>`. The package id is the repo name.
 - Existing repos keep their names.
-- Private for now: `simple-app-insurance`, `simple-app-legal`, `simple-app-public-services`. The other 15 new repos are to be public.
+- All 18 new repos are private for now. Making any of them public is an owner decision.
 
 ## Feature tracking
 
@@ -251,11 +251,11 @@ until the repo is published.
 | [simple-infra-network-management](https://github.com/ormastes/simple-infra-network-management) | infra | roles, security audit log, vault, `sample_series`, `time_series_store`, mqtt | Versioned routing, firewall and access policy, with deploy, verify and rollback, and site telemetry |
 | [simple-app-security-console](https://github.com/ormastes/simple-app-security-console) | app | `case_file`, `workflow_engine`, security audit log, redaction, log events, communications | Defensive event intake, correlation rules, alert explanation and investigator timeline |
 | [simple-app-logistics](https://github.com/ormastes/simple-app-logistics) | app | kernel, inventory, shipment, journal, FX, tax, `geo_routing`, `workflow_engine`, `pdf_core`, `provider_adapter_contract` | Carrier and customs adapters, landed cost and shipment exceptions; stock, allocation and replenishment stay in simple-erp |
-| `simple-app-insurance` (private for now) | app | kernel, quote, journal, `case_file`, `workflow_engine`, `document_repository`, `pdf_core`, payment | Policy versions, premium assumptions, coverage and claim rules |
+| `simple-app-insurance` | app | kernel, quote, journal, `case_file`, `workflow_engine`, `document_repository`, `pdf_core`, payment | Policy versions, premium assumptions, coverage and claim rules |
 | [simple-app-marketplace](https://github.com/ormastes/simple-app-marketplace) | app | kernel, `src/lib/nogc_sync_mut/enterprise_channel`, `src/lib/common/search`, `geo_core`, booking, pricing, `consent_ledger`, payment | Listing schema by vertical, feed validation, moderation and lead routing |
 | [simple-app-travel](https://github.com/ormastes/simple-app-travel) | app | kernel, booking, quote, journal, FX, `timezone_rules`, `workflow_engine`, payment, communications | Multi-segment itinerary, fare and rate-plan rules, rebooking and distribution adapters |
-| `simple-app-legal` (private for now) | app | kernel, `case_file`, `document_repository`, `calendar_recurrence`, journal, `src/lib/nogc_sync_mut/enterprise_project` time entries, `office_document_codec`, `src/lib/common/search` | Matter rules, court deadlines, trust-account limits and citation-linked research |
-| `simple-app-public-services` (private for now) | app | kernel, `case_file`, `form_schema`, `workflow_engine`, `document_repository`, `consent_ledger`, `pdf_core`, communications | Service catalog, request eligibility rules, retention schedules and the assisted path |
+| `simple-app-legal` | app | kernel, `case_file`, `document_repository`, `calendar_recurrence`, journal, `src/lib/nogc_sync_mut/enterprise_project` time entries, `office_document_codec`, `src/lib/common/search` | Matter rules, court deadlines, trust-account limits and citation-linked research |
+| `simple-app-public-services` | app | kernel, `case_file`, `form_schema`, `workflow_engine`, `document_repository`, `consent_ledger`, `pdf_core`, communications | Service catalog, request eligibility rules, retention schedules and the assisted path |
 | [simple-app-plm](https://github.com/ormastes/simple-app-plm) | app | kernel, `document_repository`, `workflow_engine`, `product_structure_contract`, units | Part revisions, effectivity, change orders and release hand-off to ERP |
 | [simple-app-industrial](https://github.com/ormastes/simple-app-industrial) | app | `sample_series`, `time_series_store`, mqtt, `workflow_engine`, security audit log, units, scene | Equipment registry, tags, alarms, batch states, historian, HMI operator screens and the first Modbus/OPC UA adapters |
 | [simple-lib-communications](https://github.com/ormastes/simple-lib-communications) | lib | `message_channel_port`, `provider_adapter_contract`, outbox, notification ledger, `consent_ledger`, `retry_policy`, vault, smtp | Mail, SMS and chat provider adapters, templates, quotas and delivery-receipt reconciliation |
