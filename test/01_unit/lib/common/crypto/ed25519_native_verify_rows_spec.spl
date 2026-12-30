@@ -1,0 +1,161 @@
+# The checks before the native Ed25519 verify, on the wrapper and on each caller.
+# A row is `name pubkey message signature` in hex. `s-` rows come from RFC 8032 section 7.1 TEST 1.
+# The pure-Simple verifier refuses every refused row as well.
+
+use std.spec
+use std.common.crypto.signature_sffi.{
+    ed25519_verify_native_checked, verify_host_key, _ed25519_point_accepted, _ed25519_scalar_accepted}
+use std.common.jwt.eddsa.{jwt_verify_signature_eddsa_v1, verify_eddsa_jwk_v1}
+use std.common.jwt.encode.{base64url_encode, base64url_encode_bytes}
+use std.common.jwt.jwks.{JwkEntryV1}
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, SessionId}
+use std.common.contracts.security.authority_descriptor_v1.{KrlSnapshotV1}
+use std.common.contracts.security.ssh_cert_v1.{SshCertificateV1, SshCertificateClassV1}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{verify_ssh_certificate}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{hex_to_bytes_strict}
+use app.package.registry.verify.{verify_signature}
+
+val ACCEPTED: [text] = [
+    "good ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f690a387680afcb17bb6650a1c41473bd5215202ed405eb58053a252868eb1ce4004",
+    "rfc8032-1 d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a - e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+]
+
+val REFUSED: [text] = [
+    "key-000000 0000000000000000000000000000000000000000000000000000000000000000 0d00 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-000080 0000000000000000000000000000000000000000000000000000000000000080 0300 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-010000 0100000000000000000000000000000000000000000000000000000000000000 0a00 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-010080 0100000000000000000000000000000000000000000000000000000000000080 0000 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-26e805 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05 0d00 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-26e885 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85 0200 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-c7177a c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a 0000 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-c717fa c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa 0400 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-ecff7f ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f 0900 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-ecffff ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 0400 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-edff7f edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f 0100 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-edffff edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 0300 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-eeff7f eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f 0300 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "key-eeffff eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 0200 7f515e5dde5ccd0868cdde91848819fde6cb3ab72aede99a9ea60a51f0a5f69009000000004d0000000000000000000000000000000000000000000000000000",
+    "r-000000 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 00000000000000000000000000000000000000000000000000000000000000006614b3a3f9d7dde42ad31b9367a5e513516fb02415f31a9f5874c7dfdace0f02",
+    "r-000080 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 000000000000000000000000000000000000000000000000000000000000008092365e15ab7ff59b8976254e699945c09f3b5e81f44068a9b5d6a40fc1163a0c",
+    "r-010000 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 010000000000000000000000000000000000000000000000000000000000000009fbeca0110a607534e93f5cbb57f39aed4909fe1ca3c6a49eeca9694fe97f05",
+    "r-010080 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 01000000000000000000000000000000000000000000000000000000000000807046ff30365faf8f366caf0e6e79568f3fffd31c94c23feca3a3feafa9133303",
+    "r-26e805 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc0539eac5636490c0a226071e6f08f7866203b9d3574ae8aad26c7014cd464a2a04",
+    "r-26e885 ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85c173782597baf4e3707bfbd6ab65d611b98661ceab7ce6c405fa4bfbcce87e05",
+    "r-c7177a ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a67ae59ae7112b87cd598c44d7f8454d3ba3357165b38915806ee07507c46fa07",
+    "r-c717fa ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa584ec70ed87effea3fac777f16f92145b1b88f39748203f37f8967604cd57203",
+    "r-ecff7f ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fbcec1a7f0647b5ce80116b3bdb12d399745b9fe3c8ee0753a8240fa085496301",
+    "r-ecffff ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff743755bad15033b6b1382c1a39240d56a5dcf1cb0148259bc7862af346b2400a",
+    "r-edff7f ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f4a560962c125a7d2c2f7db31602f4c4fadddad717e84f1a1aed34cf3d4fdd907",
+    "r-edffff ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 edfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdaa3d9adb3ec82309f75cb840bce556157e30d69e66ddc4a357df54a13ea50c",
+    "r-eeff7f ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f80da89460fd51e6c4d278656a0331c996721b244708f12434ee127f54d806804",
+    "r-eeffff ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c 0000 eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa06ba04d425552f82b8c0fd14d5c832ea13ff20fe2e015f82fbfec2f02fb3c0a",
+    "s-eq-l d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a - e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+    "s-plus-l d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a - e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b",
+]
+
+fn _hex(value: text) -> [u8]:
+    if value == "-":
+        return []
+    hex_to_bytes_strict(value).unwrap()
+
+fn _wrapper(row: text) -> text:
+    val f = row.split(" ")
+    match ed25519_verify_native_checked(_hex(f[1]), _hex(f[2]), _hex(f[3])):
+        case Ok(valid): "{f[0]} {valid}"
+        case Err(message): "{f[0]} error {message}"
+
+fn _host_key(row: text) -> text:
+    val f = row.split(" ")
+    match verify_host_key("ssh-ed25519", _hex(f[1]), _hex(f[2]), _hex(f[3])):
+        case Ok(valid): "{f[0]} {valid}"
+        case Err(message): "{f[0]} error {message}"
+
+fn _registry(row: text) -> text:
+    val f = row.split(" ")
+    val valid = verify_signature(_hex(f[2]), f[3], _hex(f[1]))
+    "{f[0]} {valid}"
+
+fn _names(rows: [text], verdict: text) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        out.push("{row.split(" ")[0]} {verdict}")
+    out
+
+# The key and signature of row key-010000, used below with other messages.
+fn _any_message_key() -> [u8]:
+    _hex("0100000000000000000000000000000000000000000000000000000000000000")
+
+fn _any_message_signature() -> text:
+    for row in REFUSED:
+        if row.starts_with("key-010000 "):
+            return row.split(" ")[3]
+    ""
+
+describe "Ed25519 native verify rows":
+    it "has all the rows":
+        expect(ACCEPTED.len()).to_equal(2)
+        expect(REFUSED.len()).to_equal(30)
+        expect(_any_message_signature().len()).to_equal(128)
+
+    it "accepts the good rows and refuses the others in the wrapper":
+        expect(ACCEPTED.map(_wrapper)).to_equal(_names(ACCEPTED, "true"))
+        expect(REFUSED.map(_wrapper)).to_equal(_names(REFUSED, "false"))
+
+    it "gives the same verdicts to an SSH host key":
+        expect(ACCEPTED.map(_host_key)).to_equal(_names(ACCEPTED, "true"))
+        expect(REFUSED.map(_host_key)).to_equal(_names(REFUSED, "false"))
+
+    it "gives the same verdicts to a package signature":
+        expect(ACCEPTED.map(_registry)).to_equal(_names(ACCEPTED, "true"))
+        expect(REFUSED.map(_registry)).to_equal(_names(REFUSED, "false"))
+
+    it "reports a wrong length as malformed input, not as an invalid signature":
+        val f = ACCEPTED[0].split(" ")
+        expect(ed25519_verify_native_checked(_hex(f[1]).slice(0, 31), _hex(f[2]), _hex(f[3])).is_err()).to_equal(true)
+        expect(ed25519_verify_native_checked(_hex(f[1]), _hex(f[2]), _hex(f[3]).slice(0, 63)).is_err()).to_equal(true)
+
+    it "refuses no neighbour of a refused encoding":
+        for value in [
+                "0200000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "0001000000000000000000000000000000000000000000000000000000000000",
+                "ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7e",
+                "25e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+                "27e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+                "c6176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+                "c8176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"]:
+            expect("{value} {_ed25519_point_accepted(_hex(value), 0)}").to_equal("{value} true")
+        val zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        val below = "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+        val above = "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+        expect(_ed25519_scalar_accepted(_hex(zeros + zeros))).to_equal(true)
+        expect(_ed25519_scalar_accepted(_hex(zeros + below))).to_equal(true)
+        expect(_ed25519_scalar_accepted(_hex(zeros + above))).to_equal(false)
+
+    it "keeps the JWT verifiers as strict":
+        val signature = _hex(_any_message_signature())
+        val signed = base64url_encode("{\"alg\":\"EdDSA\"}") + "." + base64url_encode("{\"sub\":\"a\"}")
+        val token = signed + "." + base64url_encode_bytes(signature)
+        val checked = jwt_verify_signature_eddsa_v1(token, _any_message_key())
+        expect(checked.is_err()).to_equal(true)
+        expect(checked.unwrap_err()).to_equal("EdDSA signature verification failed")
+        val entry = JwkEntryV1(kid: "k", kty: "OKP", alg: "EdDSA", use_claim: "sig", crv: "Ed25519",
+            x: base64url_encode_bytes(_any_message_key()), y: "", n: "", e: "")
+        val by_jwk = verify_eddsa_jwk_v1(signed, signature, "EdDSA", entry)
+        expect(by_jwk.is_ok()).to_equal(true)
+        expect(by_jwk.unwrap()).to_equal(false)
+
+    it "keeps the SSH certificate verifier as strict":
+        val ca = "0100000000000000000000000000000000000000000000000000000000000000"
+        val cert = SshCertificateV1(serial: 7, cert_class: SshCertificateClassV1.UserInteractive,
+            key_id: "k", subject_pubkey_hex: ACCEPTED[0].split(" ")[1], ca_pubkey_hex: ca,
+            principals: ["bob"], allow_pty: false, allow_port_forwarding: false,
+            allow_agent_forwarding: false, valid_after_sec: 1000, valid_before_sec: 2000,
+            parent_session_id: SessionId(value: "s"), parent_session_generation: 1,
+            principal_owner: PrincipalId(value: "bob"), signature_hex: _any_message_signature())
+        val krl = KrlSnapshotV1(realm: RealmId(value: "r"), revision: 1, revoked_serials: [],
+            revoked_key_fingerprints: [], issued_at_sec: 1000, signature_hex: "")
+        val checked = verify_ssh_certificate(cert, _any_message_key(), "bob", krl, 1, 1500)
+        expect(checked.is_err()).to_equal(true)
+        expect(checked.unwrap_err()).to_equal("SSH certificate CA signature verification failed")
