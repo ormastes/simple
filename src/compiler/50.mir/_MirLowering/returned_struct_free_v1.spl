@@ -1810,6 +1810,82 @@ fn rsf_m6_fn_is_pointer_identity_helper_v1(fn_name: text) -> bool:
     m6_fn_is_pointer_identity_helper_v1(fn_name)
 
 impl MirLowering:
+    me plan_struct_refill_v1(fn_: HirFunction, stmt: HirStmt, sid: i64, init: HirExpr, ix: RsfBodyIndexV1):
+        """Name the struct stores to the local `sid` (`f = e`) and to its struct fields (`h.s = e`) that may
+        refill the block of the last such store. Nothing else may be able to hold that block: every mention of
+        the local is a store into it, a field chain or a `return` of it, and for a field no expression reads
+        the whole field. A lambda, call, list, name or match that gets the whole value refuses the slot. Only structs
+        of scalars and texts: a text is stored as a field store does it, an inner struct or list would be shared."""
+        if not self.symbol_is_reassignable(sid) or self.global_symbol_ids.contains(sid):
+            return
+        # The first store takes a block: not where nothing may allocate.
+        if self.current_fn_is_no_alloc or self.nogc_strict or self.current_gpu_kernel_target != "" or self.m6_module_or_target_is_noalloc_v1():
+            return
+        var layout = self.rsf_fresh_ctor_layout_key_v1(init)
+        if layout == "":
+            layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init)
+        if layout == "" or not self.struct_field_hir_type.contains(layout):
+            return
+        ix.ensure_v1(fn_.body)
+        var allowed = 0
+        var whole_stores = 0
+        var stored: Dict<text, i64> = {}
+        var i = 0
+        while i < ix.kind.len():
+            match ix.nodes[i]:
+                case HirNode.Stmt(node):
+                    match node.kind:
+                        case HirStmtKind.Assign(target, op, _):
+                            if rsf_bare_symbol_v1(target) == sid:
+                                if op.?: return
+                                whole_stores = whole_stores + 1
+                            elif not op.? and rsf_field_chain_root_v1(target) == sid:
+                                val names = self.rsf_field_chain_names_v1(target)
+                                if names.len() == 1: stored[names[0]] = (stored.get(names[0]) ?? 0) + 1
+                        case _: ()
+                case HirNode.Expr(node):
+                    match node.kind:
+                        case HirExprKind.Return(value):
+                            if val returned = value:
+                                if rsf_bare_symbol_v1(returned) == sid: allowed = allowed + 1
+                        case _: ()
+                case _: ()
+            i = i + 1
+        if whole_stores == 0 and stored.len() == 0:
+            return
+        if fn_.body.has and rsf_bare_symbol_v1(fn_.body.value) == sid:
+            allowed = allowed + 1
+        if rsf_ix_escape_scan_v1(ix, sid, sid, false, true) != whole_stores + allowed:
+            return
+        var slots: [text] = []
+        if whole_stores > 0 and self.rsf_elem_struct_only_scalar_or_text_v1(layout): slots.push("")
+        val names = self.struct_field_order[layout]
+        val types = self.struct_field_hir_type[layout]
+        for name in stored.keys():
+            val index = rsf_name_index_v1(names, name)
+            if index >= 0 and index < types.len():
+                val inner = self.rsf_value_struct_layout_key_v1(types[index])
+                if inner != "" and self.rsf_elem_struct_only_scalar_or_text_v1(inner) and self.whole_field_reads_v1(ix, sid, name) == stored[name]:
+                    slots.push(name)
+        if slots.len() > 0: self.struct_refill_plan[sid] = slots
+
+    fn whole_field_reads_v1(ix: RsfBodyIndexV1, sid: i64, name: text) -> i64:
+        """Mentions of exactly `sid.name` in the body, the targets of its stores included."""
+        var count = 0
+        var i = 0
+        while i < ix.kind.len():
+            var next = i + 1
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(chain):
+                        val names = self.rsf_field_chain_names_v1(chain)
+                        if names.len() == 1 and names[0] == name: count = count + 1
+                    case _: ()
+                # The inner nodes of a chain are its prefixes, not further reads.
+                next = ix.end[i]
+            i = next
+        count
+
     me compute_struct_return_releases_v1(fn_: HirFunction):
         """Precompute Case (b) `val r = fresh()` locals eligible for scope/exit `rt_free`."""
         self.returned_struct_release_syms = {}
@@ -1833,6 +1909,8 @@ impl MirLowering:
         self.reset_array_field_overwrite_state_v1()
         self.push_copy_let_syms = {}
         self.literal_object_release_syms = {}
+        self.struct_refill_plan = {}
+        self.struct_refill_own = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
         val bflags = self.rsf_ensure_body_flags_v1(fn_)
@@ -1987,6 +2065,8 @@ impl MirLowering:
                 val sid = rsf_let_symbol_id_v1(stmt.kind)
                 if sid >= 0 and not param_ids.has(sid) and not _rsf_rc3_struct_overwrite_layout_v1.has(sid) and not _rsf_rc3_dead_moved_into_overwrite_v1.has(sid):
                     val init_expr = rsf_let_init_v1(stmt.kind, fallback_expr)
+                    if not rc3_temp_ok:
+                        self.plan_struct_refill_v1(fn_, stmt, sid, init_expr, body_ix)
                     val direct_link = self.rsf_expr_direct_call_link_v1(init_expr)
                     val norm_direct_link = direct_link.replace("::", ".")
                     if scan_tuples and self.fresh_scalar_tuple_returns.has(direct_link):
@@ -2530,6 +2610,7 @@ impl MirLowering:
         self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
+        self.start_struct_refill_v1(sym_id)
         # maybe_register_literal_object_let_v1 consumes the literal dest, so read it first.
         # confirm_param_bind_let_v1 clears last_array_value_copy_local, so capture it first too.
         val literal_dest = self.last_literal_object_local

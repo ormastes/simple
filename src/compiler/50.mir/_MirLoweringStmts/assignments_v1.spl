@@ -228,6 +228,106 @@ impl MirLowering:
                     self.last_literal_object_local = -1
                 self.emit_guarded_struct_free_v1(own)
 
+    me start_struct_refill_v1(sid: i64):
+        """At the `Let` of a planned local: no slot has made a block yet."""
+        for slot in self.struct_refill_plan.get(sid) ?? []:
+            var b = self.builder
+            self.struct_refill_own["{sid}.{slot}"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.builder = b
+            self.forget_own_block_v1("{sid}.{slot}")
+
+    me forget_own_block_v1(key: text):
+        var b = self.builder
+        b.emit_copy(LocalId(id: self.struct_refill_own[key]), b.emit_const_int(0))
+        self.builder = b
+
+    me store_struct_into_own_block_v1(sid: i64, slot: text, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
+        """`f = e` / `h.s = e` for a planned slot and a place `e`: fill the block again that the last such store
+        made, if the slot still holds it, else store a copy and name its block. False: not such a store, the
+        caller stores as before and the slot has no block of its own."""
+        val key = "{sid}.{slot}"
+        if slot == "":
+            # New contents of the local bring new blocks for its fields.
+            for part in self.struct_refill_plan.get(sid) ?? []:
+                if part != "": self.forget_own_block_v1("{sid}.{part}")
+        if not self.struct_refill_own.contains(key):
+            return false
+        val source = assigned_expression_v1(value_kind, span)
+        if self.struct_store_refills_v1(source, value):
+            self.emit_store_into_own_block_v1(LocalId(id: self.struct_refill_own[key]), slot == "", holder, field_index, value)
+            return true
+        self.forget_own_block_v1(key)
+        false
+
+    fn struct_store_refills_v1(source: HirExpr, value: LocalId) -> bool:
+        """`value` is a struct read from the place `source` that stays in use there."""
+        val record = self.struct_value_syms.get(value.id) ?? ""
+        if self.m6_in_pointer_identity_context_v1() or record == "" or not mir_expr_kind_is_place(source.kind) or self.m6_is_dead_store_site_v1(source):
+            return false
+        if self.option_value_locals.contains(value.id) or self.local_hir_type_isolation_state(value.id) == 1:
+            return false
+        if self.class_type_names.contains(record) or not self.struct_field_order.contains(record):
+            return false
+        if val value_type = self.find_local_hir_type(value.id):
+            if self.native_trait_value_type(value_type):
+                return false
+        true
+
+    me emit_store_into_own_block_v1(own: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId):
+        val word = MirType.i64()
+        val record = self.struct_value_syms[value.id]
+        var b = self.builder
+        val held = if is_local: holder else: b.emit_get_field(mir_operand_copy(holder), field_index, self.local_mir_type_of(value) ?? word)
+        val held_word = b.emit_bitcast(mir_operand_copy(held), word)
+        val value_word = b.emit_bitcast(mir_operand_copy(value), word)
+        val zero = b.emit_const_int(0)
+        val made = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own), mir_operand_copy(zero), MirType.bool())
+        val still = b.emit_binop(MirBinOp.Eq, mir_operand_copy(own), mir_operand_copy(held_word), MirType.bool())
+        # A nil or boxed source (an element that is not there) has no fields to read: the copy guards it.
+        val address = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(-8)), word)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(7)), word)
+        val there = b.emit_binop(MirBinOp.Ne, mir_operand_copy(address), mir_operand_copy(zero), MirType.bool())
+        # Cranelift tags a struct address with 1, LLVM does not.
+        val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+        val struct_tag = if tags_structs: b.emit_const_int(1) else: zero
+        val untagged = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(struct_tag), MirType.bool())
+        var refill = made
+        for test in [still, there, untagged]:
+            refill = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(refill), mir_operand_copy(test), MirType.bool())
+        val refill_block = b.new_block(Some("struct_refill_own"))
+        val copy_block = b.new_block(Some("struct_refill_new"))
+        val done_block = b.new_block(Some("struct_refill_done"))
+        if tags_structs:
+            # A boxed option has the same tag: the copy keeps it as it is, a refill would read its header.
+            val probe_block = b.new_block(Some("struct_refill_probe"))
+            b.terminate_if(mir_operand_copy(refill), probe_block, copy_block)
+            b.switch_to_block(probe_block)
+            val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word], return_type: word, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val enum_id = b.emit_call(enum_id_fn, [mir_operand_copy(value_word)], word) ?? zero
+            refill = b.emit_binop(MirBinOp.Lt, mir_operand_copy(enum_id), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(refill), refill_block, copy_block)
+        b.switch_to_block(refill_block)
+        self.builder = b
+        # The plan admits only scalar and text fields, so the source needs no copy of its own first.
+        self.refill_struct_v1(held, value, record, HirExprKind.NilLit)
+        var b_copy = self.builder
+        b_copy.terminate_goto(done_block)
+        b_copy.switch_to_block(copy_block)
+        self.builder = b_copy
+        val copied = self.maybe_copy_struct_value(value, Some(record), true, true) ?? value
+        self.last_struct_value_copy_local = -1
+        var b_done = self.builder
+        if is_local: b_done.emit_copy(holder, copied)
+        else: b_done.emit_set_field(mir_operand_copy(holder), field_index, mir_operand_copy(copied))
+        # Without a copy the source keeps the block: the slot made none.
+        b_done.emit_copy(own, if copied.id == value.id: zero else: b_done.emit_bitcast(mir_operand_copy(copied), word))
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+
     me lower_assign_var(symbol_id: i64, op: HirAssignOp?, value_local: LocalId, span: Span, value_kind: HirExprKind):
         self.ensure_imported_global_initialized(symbol_id)
         """Emit the write-back for an assignment to a local variable target
@@ -398,6 +498,8 @@ impl MirLowering:
                 self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
                 self.check_result_var_payload_records(value_local, symbol_id, span)
+                if self.store_struct_into_own_block_v1(symbol_id, "", local, -1, value_local, value_kind, span):
+                    return
                 var assigned_value = value_local
                 val assigned_rhs_expr = assigned_expression_v1(value_kind, span)
                 val is_mut_dict_param_assign = self.mut_param_syms.contains(symbol_id) and (match self.find_local_hir_type(local.id):
@@ -981,6 +1083,8 @@ impl MirLowering:
                 # Scoped to the plain (non-compound, `op` nil) store only --
                 # a compound `obj.f += a` combines through a binop and is
                 # never itself a place-read transfer of `a`.
+                if not op.? and self.store_struct_into_own_block_v1(self.assigned_symbol_v1(base), field, receiver, field_index, assigned_field_value, value_kind, target.span):
+                    return
                 var store_value = assigned_field_value
                 if not op.? and mir_expr_kind_is_place(value_kind) and self.local_hir_type_isolation_state(assigned_field_value.id) == 1:
                     var b_fmove = self.builder
