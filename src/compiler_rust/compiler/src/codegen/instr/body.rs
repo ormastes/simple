@@ -1737,6 +1737,14 @@ pub fn compile_function_body<M: Module>(
                 .any(|succ| sandbox_emitted_blocks.contains(succ))
             {
                 match sandbox_fuel_var {
+                    Some(fuel_var) if sandbox_regfuel_body => {
+                        super::super::jit_sandbox::emit_regfuel_entry_tick(
+                            &mut builder,
+                            sandbox_call_conv,
+                            state_addr,
+                            fuel_var,
+                        )
+                    }
                     Some(fuel_var) => super::super::jit_sandbox::emit_tick_in_register(
                         &mut builder,
                         sandbox_call_conv,
