@@ -50,7 +50,7 @@ fn result_pattern_mode_current_v1() -> i64:
     result_pattern_mode_from_env_v1(env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? "")
 
 fn result_pattern_strict_enabled() -> bool:
-    result_pattern_mode_current_v1() != 0
+    result_pattern_mode_current_v1() == 2
 
 fn hm_canonical_owner_text(raw: text) -> text:
     if raw == "":
@@ -1325,9 +1325,19 @@ impl HmInferContext:
                             ))
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
-            case Any | Error | Never | TypeParam(_, _) | Projection(_, _) | Union(_):
+            case Any | Error | Never | TypeParam(_, _) | Projection(_, _):
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
+            case Union(members):
+                if self.union_allows_option_pattern_v1(explicit_option_owner, variant, members):
+                    self.bind_pattern_payload_fresh(payload)
+                    return Ok(())
+                val shown_pat = if explicit_option_owner: "Option." + option_pattern_shown(variant) else: option_pattern_shown(variant)
+                val shown_resolved = self.nil_compare_type_name(resolved)
+                Err(TypeInferError.Other(
+                    "error[SPL-PAT-001]: pattern `{shown_pat}` expects Option<T>, found '{shown_resolved}' (Option pattern '{variant}' requires an optional scrutinee)\n  fix: the value is never nil -- bind it directly (`val j = x`) or remove the pattern; if absence is intended, make the subject `T?` and use `if val j = x:`",
+                    span
+                ))
             case _:
                 val shown_pat = if explicit_option_owner: "Option." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 val shown_resolved = self.nil_compare_type_name(resolved)
@@ -1430,9 +1440,21 @@ impl HmInferContext:
                             )
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
-            case Any | Error | Never | TypeParam(_, _) | Projection(_, _) | Union(_):
+            case Any | Error | Never | TypeParam(_, _) | Projection(_, _):
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
+            case Union(members):
+                if mode <= 0 or self.union_allows_result_pattern_v1(explicit_result_owner, variant, members):
+                    self.bind_pattern_payload_fresh(payload)
+                    return Ok(())
+                val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
+                val shown_resolved = self.nil_compare_type_name(resolved)
+                self.report_non_result_pattern_v1(
+                    mode,
+                    "pattern `{shown_pat}` expects Result<T, E>, found '{shown_resolved}' (Result pattern '{variant}' requires a Result scrutinee)",
+                    payload,
+                    span
+                )
             case _:
                 if mode <= 0:
                     self.bind_pattern_payload_fresh(payload)
@@ -1445,6 +1467,75 @@ impl HmInferContext:
                     payload,
                     span
                 )
+
+    fn union_allows_option_pattern_v1(explicit_option_owner: bool, variant: text, members: [HirType]) -> bool:
+        if members.len() == 0:
+            return true
+        for raw_m in members:
+            val m = self.resolve(raw_m)
+            match m.kind:
+                case Optional(_) | Infer(_, _) | Any | Error | Never | TypeParam(_, _) | Projection(_, _):
+                    return true
+                case Ref(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner):
+                    if self.union_allows_option_pattern_v1(explicit_option_owner, variant, [inner]):
+                        return true
+                case Union(sub_members):
+                    if self.union_allows_option_pattern_v1(explicit_option_owner, variant, sub_members):
+                        return true
+                case Named(sym, _):
+                    val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                    if sym_name == "Option":
+                        return true
+                    if not self.symbol_kinds.contains_key(sym.id):
+                        return true
+                    val sym_kind = self.symbol_kinds[sym.id]
+                    if sym_kind == "struct" or sym_kind == "class" or (sym_kind == "enum" and sym_name == "Result"):
+                        ()
+                    elif sym_kind == "enum":
+                        if not explicit_option_owner:
+                            val sym_owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                            if not self.has_known_enum_variants(sym.id, sym_owner, sym_name) or self.enum_has_variant(sym.id, sym_owner, sym_name, variant):
+                                return true
+                    else:
+                        return true
+                case _: ()
+        false
+
+    fn union_allows_result_pattern_v1(explicit_result_owner: bool, variant: text, members: [HirType]) -> bool:
+        if members.len() == 0:
+            return true
+        for raw_m in members:
+            val m = self.resolve(raw_m)
+            match m.kind:
+                case Result(_, _) | Infer(_, _) | Any | Error | Never | TypeParam(_, _) | Projection(_, _):
+                    return true
+                case Ref(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner):
+                    if self.union_allows_result_pattern_v1(explicit_result_owner, variant, [inner]):
+                        return true
+                case Union(sub_members):
+                    if self.union_allows_result_pattern_v1(explicit_result_owner, variant, sub_members):
+                        return true
+                case Named(sym, _):
+                    val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                    if sym_name == "Result":
+                        return true
+                    if sym_name == "Option":
+                        ()
+                    elif not self.symbol_kinds.contains_key(sym.id):
+                        return true
+                    else:
+                        val sym_kind = self.symbol_kinds[sym.id]
+                        if sym_kind == "struct" or sym_kind == "class":
+                            ()
+                        elif sym_kind == "enum":
+                            if not explicit_result_owner:
+                                val sym_owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                if not self.has_known_enum_variants(sym.id, sym_owner, sym_name) or self.enum_has_variant(sym.id, sym_owner, sym_name, variant):
+                                    return true
+                        else:
+                            return true
+                case _: ()
+        false
 
     me bind_pattern_payload_fresh(payload: HirPatternPayload?):
         """Bind every payload leaf in a fallback Option/Result pattern to a
