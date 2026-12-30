@@ -2466,10 +2466,11 @@ impl Lowerer {
                         });
                     }
                     let diag_file = self.body_diagnostic_file();
-                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                         None,
                         "nil",
-                        self.module.types.get(subject_ty),
+                        subject_ty,
+                        &self.module.types,
                         "expression form",
                         crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                             file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
@@ -2522,16 +2523,18 @@ impl Lowerer {
                     &self.module.types,
                     self.current_function_name.as_deref(),
                 )?;
-                // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
+                // Error by default for both Some/None on non-Option and Ok/Err on
+                // provably non-Result (`SIMPLE_DIAG_OPTION_PATTERN_SHAPE` overrides Ok/Err).
                 // Expression-form twin of the statement check in
                 // hir/lower/stmt_lowering.rs; reached for
                 // `val x = match subj: case Some(v)`. See
                 // hir/lower/option_pattern_shape_diag.rs.
                 let diag_file = self.body_diagnostic_file();
-                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                     Some(pattern_enum.as_str()),
                     variant,
-                    self.module.types.get(subject_ty),
+                    subject_ty,
+                    &self.module.types,
                     "expression form",
                     crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                         file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
@@ -5722,11 +5725,16 @@ impl Lowerer {
         let default_matches_owner = |inner: TypeId| -> bool {
             let owner_name = match self.module.types.get(inner) {
                 Some(HirType::Struct { name, .. }) => Some(name.as_str()),
-                Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result" => Some(name.as_str()),
+                Some(HirType::Enum { name, .. }) if name != "Option" => Some(name.as_str()),
                 _ => None,
             };
             let Some(owner_name) = owner_name else { return false };
             self.module.types.same_declared_type(default_hir.ty, inner)
+                || (owner_name == "Result"
+                    && default_hir.ty == TypeId::ANY
+                    && !self.is_option_type(default_hir.ty)
+                    && !Self::is_option_constructor_ast(default)
+                    && !Self::is_erased_option_expr(&default_hir))
                 || (default_hir.ty == TypeId::ANY
                     && self
                         .static_call_return_type_name_parts(default)
