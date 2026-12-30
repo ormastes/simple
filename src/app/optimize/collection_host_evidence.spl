@@ -1,0 +1,428 @@
+# Host-bound container feedback execution & resource evidence joiner (S7-I07-AC08).
+# Joins source-attributed sites, measured .sprof feedback, admission, guarded
+# selection/explanation, execution traces, and per-representation/transition
+# resource measurements across claimed hosts and backends. Fail-closed: missing
+# target selection, missing host/backend receipts, semantic divergence, or a
+# bootstrap-seed banner prevents certification and never fabricates thresholds.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write}
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.io_runtime.{process_run, env_get, env_set, host_os, host_arch}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetProfile, AdaptiveTextSet, adaptive_set_clear_feedback
+}
+use app.io.collection_profile_run.{collection_run_options, collection_run_publish}
+use app.optimize.collection_plan_cli.{collection_plan_source_sites, collection_plan_explain_file}
+use app.optimize.sprof_collection_profile.{
+    sprof_source_module_identity, sprof_collection_record_from_set,
+    sprof_collection_metrics_from_set, sprof_serialize_collection_profile_with_metrics,
+    sprof_load_and_install_collection_feedback_text
+}
+use app.optimize.collection_resource_meter.{
+    CollectionRepresentationResourceV1,
+    collection_required_resource_labels_v1, collection_algorithm_label_v1,
+    read_live_peak_rss_bytes_v1, measure_live_container_resources_v1
+}
+
+struct CollectionReviewedResourceTargetV1:
+    target_id: text
+    require_comparison_bounds: bool
+    linear_max_comparisons_per_lookup: i64
+    ordered_max_comparisons_per_lookup: i64
+    best_effort_latency_and_rss: bool
+
+struct CollectionHostChainReceiptV1:
+    host_id: text
+    backend: text
+    runtime_admitted_pure_simple: bool
+    source_module_identity: text
+    site_id: text
+    target_profile_id: text
+    workload: text
+    declared_attribute: text
+    admitted_profile: bool
+    selected_algorithm: text
+    explain_matches_execution: bool
+    execution_trace: text
+    resources: [CollectionRepresentationResourceV1]
+
+struct CollectionHostJoinVerdictV1:
+    certified: bool
+    verdict: text
+    joined_hosts: [text]
+    joined_backends: [text]
+    blocking_reasons: [text]
+
+fn _runtime_banner_is_pure_simple(binary: text) -> bool:
+    if binary == "":
+        return false
+    val (out, err, code) = process_run(binary, ["--version"])
+    val banner = out + err
+    if code != 0 or banner.trim() == "":
+        return false
+    not (banner.contains("bootstrap seed only") or banner.contains("Rust-built Simple binary"))
+
+fn _strip_sprof_header(snapshot: text) -> text:
+    var rows: [text] = []
+    for line in snapshot.split("\n"):
+        if not line.starts_with("header;"):
+            rows.push(line)
+    rows.join("\n")
+
+fn _parse_jit_resource_row(payload: text) -> CollectionRepresentationResourceV1?:
+    val fields = payload.split("|")
+    if fields.len() != 7:
+        return None
+    val label = fields[0].trim()
+    val ops = fields[1].trim().to_int() ?? -999
+    val cmps = fields[2].trim().to_int() ?? -999
+    val allocs = fields[3].trim().to_int() ?? -999
+    val cbytes = fields[4].trim().to_int() ?? -999
+    val lat = fields[5].trim().to_int() ?? -999
+    val rss = fields[6].trim().to_int() ?? -999
+    if label == "" or ops <= 0 or cmps <= 0 or allocs < 0 or cbytes <= 0 or lat < 0 or rss < -1 or rss == 0:
+        return None
+    Some(CollectionRepresentationResourceV1(
+        label: label,
+        operations: ops,
+        comparison_or_probe_count: cmps,
+        alloc_records: allocs,
+        copied_bytes: cbytes,
+        warm_latency_us: lat,
+        peak_rss_bytes: rss
+    ))
+
+fn _capture_live_jit_receipt_v1(
+    binary: text,
+    pure_simple: bool,
+    host_id: text,
+    source_path: text,
+    profile_path: text,
+    expected_identity: text,
+    site: text,
+    attr: text,
+    workload: text,
+    target_profile_id: text,
+    sample_size: i64,
+    first_trace: text,
+    explain_report: text
+) -> CollectionHostChainReceiptV1:
+    """Run the actual source/profile feedback replay and resource meter under compiled JIT."""
+    val probe_script = "src/app/optimize/collection_jit_host_probe.spl"
+    if binary == "" or not file_exists(source_path) or not file_exists(profile_path) or not file_exists(probe_script):
+        return CollectionHostChainReceiptV1(
+            host_id: host_id,
+            backend: "jit",
+            runtime_admitted_pure_simple: pure_simple,
+            source_module_identity: expected_identity,
+            site_id: site,
+            target_profile_id: target_profile_id,
+            workload: workload,
+            declared_attribute: attr,
+            admitted_profile: false,
+            selected_algorithm: "unavailable",
+            explain_matches_execution: false,
+            execution_trace: "",
+            resources: []
+        )
+
+    val cfg_payload = source_path + "\n" + profile_path + "\n" + workload + "\n" +
+        target_profile_id + "\n" + site + "\n" + attr + "\n" + sample_size.to_text()
+    val previous_mode = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val previous_cfg = env_mode_pin_save("SIMPLE_COLL_JIT_PROBE_CFG")
+    val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+    val _ = env_set("SIMPLE_COLL_JIT_PROBE_CFG", cfg_payload)
+    val (jit_out, jit_err, jit_code) = process_run(binary, ["run", probe_script])
+    env_mode_pin_restore(previous_cfg)
+    env_mode_pin_restore(previous_mode)
+
+    var jit_compiled = false
+    var jit_identity = ""
+    var jit_admitted = false
+    var jit_selected = ""
+    var jit_trace = ""
+    var jit_saw_err = jit_code != 0
+    var jit_resources: [CollectionRepresentationResourceV1] = []
+
+    for raw in (jit_out + "\n" + jit_err).split("\n"):
+        val line = raw.trim()
+        if line.starts_with("JIT_RECEIPT_COMPILED:"):
+            jit_compiled = line.replace("JIT_RECEIPT_COMPILED:", "").trim() == "true"
+        elif line.starts_with("JIT_RECEIPT_IDENTITY:"):
+            jit_identity = line.replace("JIT_RECEIPT_IDENTITY:", "").trim()
+        elif line.starts_with("JIT_RECEIPT_ADMITTED:"):
+            jit_admitted = line.replace("JIT_RECEIPT_ADMITTED:", "").trim() == "true"
+        elif line.starts_with("JIT_RECEIPT_SELECTED:"):
+            jit_selected = line.replace("JIT_RECEIPT_SELECTED:", "").trim()
+        elif line.starts_with("JIT_RECEIPT_TRACE:"):
+            jit_trace = line.replace("JIT_RECEIPT_TRACE:", "").trim()
+        elif line.starts_with("JIT_RECEIPT_RESOURCE:"):
+            val r_opt = _parse_jit_resource_row(line.replace("JIT_RECEIPT_RESOURCE:", "").trim())
+            if val r = r_opt:
+                jit_resources.push(r)
+            else:
+                jit_saw_err = true
+        elif line.starts_with("JIT_RECEIPT_ERROR:"):
+            jit_saw_err = true
+
+    if jit_saw_err or not jit_compiled or jit_identity == "" or jit_resources.len() != 6:
+        return CollectionHostChainReceiptV1(
+            host_id: host_id,
+            backend: "jit",
+            runtime_admitted_pure_simple: pure_simple,
+            source_module_identity: if jit_identity != "": jit_identity else: expected_identity,
+            site_id: site,
+            target_profile_id: target_profile_id,
+            workload: workload,
+            declared_attribute: attr,
+            admitted_profile: false,
+            selected_algorithm: if jit_selected != "": jit_selected else: "unavailable",
+            explain_matches_execution: false,
+            execution_trace: "",
+            resources: []
+        )
+
+    val jit_explain_agrees = jit_admitted and
+        jit_identity == expected_identity and
+        jit_trace != "" and
+        jit_trace == first_trace and
+        jit_selected != "" and
+        jit_selected != "unknown" and
+        explain_report.contains("selected=" + jit_selected + "\n") and
+        explain_report.contains("evidence=admitted-exact-site-profile\n")
+
+    CollectionHostChainReceiptV1(
+        host_id: host_id,
+        backend: "jit",
+        runtime_admitted_pure_simple: pure_simple,
+        source_module_identity: jit_identity,
+        site_id: site,
+        target_profile_id: target_profile_id,
+        workload: workload,
+        declared_attribute: attr,
+        admitted_profile: jit_admitted,
+        selected_algorithm: jit_selected,
+        explain_matches_execution: jit_explain_agrees,
+        execution_trace: jit_trace,
+        resources: jit_resources
+    )
+
+fn capture_live_host_collection_receipts_v1(
+    source_path: text,
+    profile_dir: text,
+    workload: text,
+    target_profile_id: text,
+    sample_size: i64
+) -> [CollectionHostChainReceiptV1]:
+    """Execute the full chain on the current host across interpreter and compiled JIT."""
+    val binary = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    val pure_simple = _runtime_banner_is_pure_simple(binary)
+    val host_id = host_os() + "-" + host_arch()
+    val source = file_read(source_path)
+    val site_info = collection_plan_source_sites(source, source_path).unwrap()[0]
+    val site = site_info.site_id
+    val attr = site_info.attribute
+    val identity = sprof_source_module_identity(source_path)
+    val profile_path = profile_dir + "/host_{workload}.sprof"
+
+    # Step 1: Measure workload & publish .sprof v2 with P6 metrics.
+    adaptive_set_clear_feedback()
+    val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true)
+    var measured = AdaptiveTextSet.attributed_at_site(
+        AdaptiveTextSet.with_site_and_target(policy, "", target_profile_id), attr, site
+    )
+    var first_trace = ""
+    for i in 0..sample_size:
+        first_trace = first_trace + "{measured.insert("k{i}")};"
+    for i in 0..(sample_size * 2):
+        first_trace = first_trace + "{measured.contains("k{i % sample_size}")};"
+    var snap_vals = measured.snapshot_values()
+    snap_vals.sort()
+    first_trace = first_trace + snap_vals.join(",") + "|{measured.observation().size}"
+
+    val options = collection_run_options([
+        source_path,
+        "--collection-profile-out=" + profile_path,
+        "--collection-workload=" + workload,
+        "--collection-target=" + target_profile_id
+    ])
+    val record = sprof_collection_record_from_set(measured)
+    val metrics = sprof_collection_metrics_from_set(measured)
+    val serialized = sprof_serialize_collection_profile_with_metrics(
+        identity, workload, [], [record], metrics
+    )
+    val published = collection_run_publish(options, identity, _strip_sprof_header(serialized))
+    val profile_body = if published: file_read(profile_path) else: ""
+    val admitted = published and sprof_load_and_install_collection_feedback_text(
+        profile_body, identity, workload, target_profile_id
+    )
+
+    # Step 2: Replay with admitted feedback & verify explain matches runtime selection.
+    var replayed = AdaptiveTextSet.attributed_at_site(
+        AdaptiveTextSet.with_site_and_target(policy, "", target_profile_id), attr, site
+    )
+    val chosen = collection_algorithm_label_v1(replayed.selected_algorithm())
+    var replay_trace = ""
+    for i in 0..sample_size:
+        replay_trace = replay_trace + "{replayed.insert("k{i}")};"
+    for i in 0..(sample_size * 2):
+        replay_trace = replay_trace + "{replayed.contains("k{i % sample_size}")};"
+    var replay_vals = replayed.snapshot_values()
+    replay_vals.sort()
+    replay_trace = replay_trace + replay_vals.join(",") + "|{replayed.observation().size}"
+    adaptive_set_clear_feedback()
+
+    val explain_report = collection_plan_explain_file(
+        source_path, profile_path, workload, target_profile_id, site
+    )
+    val explain_agrees = replay_trace == first_trace and
+        explain_report.contains("selected=" + chosen + "\n") and
+        explain_report.contains("evidence=admitted-exact-site-profile\n")
+    val resources = measure_live_container_resources_v1(sample_size)
+
+    var out: [CollectionHostChainReceiptV1] = [
+        CollectionHostChainReceiptV1(
+            host_id: host_id,
+            backend: "interpreter",
+            runtime_admitted_pure_simple: pure_simple,
+            source_module_identity: identity,
+            site_id: site,
+            target_profile_id: target_profile_id,
+            workload: workload,
+            declared_attribute: attr,
+            admitted_profile: admitted,
+            selected_algorithm: chosen,
+            explain_matches_execution: explain_agrees,
+            execution_trace: replay_trace,
+            resources: resources
+        )
+    ]
+
+    # Step 3: Strict compiled JIT backend receipt executing the actual source/profile chain.
+    val jit_receipt = _capture_live_jit_receipt_v1(
+        binary, pure_simple, host_id, source_path, profile_path,
+        identity, site, attr, workload, target_profile_id,
+        sample_size, first_trace, explain_report
+    )
+    out.push(jit_receipt)
+    out
+
+fn _verify_receipt_resources(
+    receipt: CollectionHostChainReceiptV1,
+    target: CollectionReviewedResourceTargetV1
+) -> text:
+    val required = collection_required_resource_labels_v1()
+    for label in required:
+        var found: CollectionRepresentationResourceV1? = None
+        for row in receipt.resources:
+            if row.label == label:
+                found = Some(row)
+        if not found.?:
+            return "missing-resource-row:" + label
+        val r = found.unwrap()
+        if r.operations <= 0 or r.comparison_or_probe_count <= 0 or
+                r.alloc_records < 0 or r.copied_bytes <= 0 or
+                r.warm_latency_us < 0 or (r.peak_rss_bytes < -1 or r.peak_rss_bytes == 0):
+            return "invalid-resource-measurement:" + label
+        if target.require_comparison_bounds:
+            if label == "linear" and target.linear_max_comparisons_per_lookup > 0:
+                if r.comparison_or_probe_count > r.operations * target.linear_max_comparisons_per_lookup:
+                    return "linear-comparison-bound-exceeded"
+            if label == "ordered" and target.ordered_max_comparisons_per_lookup > 0:
+                if r.comparison_or_probe_count > r.operations * target.ordered_max_comparisons_per_lookup:
+                    return "ordered-comparison-bound-exceeded"
+    ""
+
+fn join_collection_host_evidence_v1(
+    claimed_hosts: [text],
+    claimed_backends: [text],
+    expected_identity: text,
+    expected_site: text,
+    expected_workload: text,
+    reviewed_target: CollectionReviewedResourceTargetV1?,
+    receipts: [CollectionHostChainReceiptV1]
+) -> CollectionHostJoinVerdictV1:
+    """Certify only when every claimed host/backend has admitted, equivalent receipts."""
+    var reasons: [text] = []
+    if not reviewed_target.?:
+        reasons.push("missing-reviewed-resource-target")
+        return CollectionHostJoinVerdictV1(
+            certified: false,
+            verdict: "uncertified:missing-reviewed-resource-target",
+            joined_hosts: [], joined_backends: [], blocking_reasons: reasons
+        )
+    val target = reviewed_target.unwrap()
+    if target.target_id.trim() == "":
+        reasons.push("empty-reviewed-resource-target-id")
+        return CollectionHostJoinVerdictV1(
+            certified: false,
+            verdict: "uncertified:missing-reviewed-resource-target",
+            joined_hosts: [], joined_backends: [], blocking_reasons: reasons
+        )
+    if claimed_hosts.len() == 0 or claimed_backends.len() == 0:
+        reasons.push("empty-claim-matrix")
+        return CollectionHostJoinVerdictV1(
+            certified: false,
+            verdict: "uncertified:empty-claim-matrix",
+            joined_hosts: [], joined_backends: [], blocking_reasons: reasons
+        )
+
+    var joined_hosts: [text] = []
+    var joined_backends: [text] = []
+    var reference_trace = ""
+    var reference_selected = ""
+
+    for host in claimed_hosts:
+        for backend in claimed_backends:
+            var matched: CollectionHostChainReceiptV1? = None
+            for r in receipts:
+                if r.host_id == host and r.backend == backend:
+                    matched = Some(r)
+            if not matched.?:
+                reasons.push("missing-host-or-backend-evidence:" + host + ":" + backend)
+                continue
+            val rec = matched.unwrap()
+            if not joined_hosts.contains(host):
+                joined_hosts.push(host)
+            if not joined_backends.contains(backend):
+                joined_backends.push(backend)
+            if not rec.runtime_admitted_pure_simple:
+                reasons.push("bootstrap-seed-runtime-not-certified:" + host + ":" + backend)
+            if rec.source_module_identity != expected_identity or
+                    rec.site_id != expected_site or
+                    rec.workload != expected_workload:
+                reasons.push("identity-mismatch:" + host + ":" + backend)
+            if not rec.admitted_profile or not rec.explain_matches_execution:
+                reasons.push("chain-incomplete:" + host + ":" + backend)
+            if rec.execution_trace == "" or rec.selected_algorithm == "" or rec.selected_algorithm == "unknown" or rec.selected_algorithm == "unavailable":
+                reasons.push("missing-execution-trace:" + host + ":" + backend)
+            elif reference_trace == "":
+                reference_trace = rec.execution_trace
+                reference_selected = rec.selected_algorithm
+            elif rec.execution_trace != reference_trace or rec.selected_algorithm != reference_selected:
+                reasons.push("semantic-or-selection-divergence:" + host + ":" + backend)
+            val res_err = _verify_receipt_resources(rec, target)
+            if res_err != "":
+                reasons.push("resource-target-unmet:" + host + ":" + backend + ":" + res_err)
+
+    if reasons.len() > 0:
+        return CollectionHostJoinVerdictV1(
+            certified: false,
+            verdict: "uncertified:" + reasons[0],
+            joined_hosts: joined_hosts,
+            joined_backends: joined_backends,
+            blocking_reasons: reasons
+        )
+    CollectionHostJoinVerdictV1(
+        certified: true,
+        verdict: "certified",
+        joined_hosts: joined_hosts,
+        joined_backends: joined_backends,
+        blocking_reasons: []
+    )
+
+export CollectionRepresentationResourceV1, CollectionReviewedResourceTargetV1
+export CollectionHostChainReceiptV1, CollectionHostJoinVerdictV1
+export collection_required_resource_labels_v1, read_live_peak_rss_bytes_v1
+export measure_live_container_resources_v1, capture_live_host_collection_receipts_v1
+export join_collection_host_evidence_v1

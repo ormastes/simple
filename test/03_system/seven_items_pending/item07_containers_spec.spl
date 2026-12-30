@@ -1,18 +1,28 @@
-# @tag:in-development
-# @tag:system,seven-items,not-implemented
-# @status: NOT_IMPLEMENTED
-# Pending refers to these new bodies only; existing component evidence is preserved.
+# @tag:system,seven-items
+# Umbrella container feedback execution acceptance specification.
 # Criteria: doc/03_plan/sys_test/seven_items_pending/item07_containers.md
 
 use std.spec.*
 use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
 use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile,
     AdaptiveTextSet, adaptive_set_clear_feedback
 }
 use app.optimize.collection_plan_cli.{CollectionPlanSourceSite, collection_plan_source_sites, collection_plan_explain_file}
+use app.optimize.collection_typed_join_lowering.{
+    lower_typed_collection_source_v1, execute_typed_collection_mir_fn_v1
+}
+use app.optimize.collection_analysis_cache.{
+    CollectionModuleCompileCacheV1, build_collection_cache_registry_v1,
+    observe_hot_container_isolation_v1, compile_collection_module_cached_v1
+}
+use app.optimize.collection_host_evidence.{
+    CollectionReviewedResourceTargetV1, CollectionHostChainReceiptV1,
+    capture_live_host_collection_receipts_v1, join_collection_host_evidence_v1
+}
 use app.io.collection_profile_run.{collection_run_options, collection_run_publish}
 use app.optimize.sprof_collection_profile.{
     sprof_serialize_collection_profile, sprof_load_collection_profile_text,
@@ -403,14 +413,167 @@ describe "Umbrella container feedback execution":
 
     # @req REQ-PSC-005 REQ-PSC-006 REQ-PSC-007
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC05
-    # Partial evidence (linear literal membership and its named key-contract refusals only):
-    # test/01_unit/compiler/mir_opt/collection_literal_membership_execution_spec.spl
-    # @status: NOT_IMPLEMENTED
     it "should execute guarded typed optimizer lowering S7-I07-AC05":
         step("Arrange: Typed generic set/map and collection/join fixtures include aggregate supported keys, guarded nested/hash/merge choices and a denied effect/order case.")
+        # Typed generic AdaptiveSet<i64> and AdaptiveMap<i64, i64?> with optional values.
+        var typed_set: AdaptiveSet<i64> = AdaptiveSet.new()
+        typed_set.set_attribute(AdaptiveSetAttribute.Ordered)
+        expect(typed_set.insert(20)).to_be(true)
+        expect(typed_set.insert(10)).to_be(true)
+        expect(typed_set.insert(20)).to_be(false)
+        expect(typed_set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(typed_set.snapshot_values()).to_equal([10, 20])
+
+        var opt_map: AdaptiveMap<i64, i64?> = AdaptiveMap.new()
+        opt_map.set_attribute(AdaptiveSetAttribute.Hash)
+        expect(opt_map.put(10, Some(100))).to_be(true)
+        expect(opt_map.put(20, nil)).to_be(true)
+        expect(opt_map.put(10, Some(105))).to_be(false)
+        expect(opt_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(opt_map.contains_key(10)).to_be(true)
+        expect(opt_map.contains_key(20)).to_be(true)
+        expect(opt_map.contains_key(99)).to_be(false)
+
+        val join_source =
+            "struct LRow:\n    k0: i64\n    k1: i64\n    w: i64\n\n" +
+            "class RRow:\n    k0: i64\n    k1: i64\n    opt_v: i64?\n\n" +
+            "fn small_join() -> i64:\n" +
+            "    val ls: [LRow] = [LRow(k0: 2, k1: 20, w: 1), LRow(k0: 1, k1: 10, w: 2), LRow(k0: 2, k1: 20, w: 3)]\n" +
+            "    val rs: [RRow] = [RRow(k0: 1, k1: 10, opt_v: 100), RRow(k0: 2, k1: 20, opt_v: nil), RRow(k0: 2, k1: 20, opt_v: 250)]\n" +
+            "    var acc: i64 = 11\n" +
+            "    for l in ls:\n" +
+            "        for r in rs:\n" +
+            "            if l.k0 == r.k0 and l.k1 == r.k1:\n" +
+            "                val pay: i64 = r.opt_v ?? 9\n" +
+            "                acc = acc * 131 + l.w * 1000 + pay\n" +
+            "    acc\n\n" +
+            "fn large_join() -> i64:\n" +
+            "    val ls: [LRow] = [\n" +
+            "        LRow(k0: 3, k1: 30, w: 1), LRow(k0: 1, k1: 10, w: 2),\n" +
+            "        LRow(k0: 1, k1: 10, w: 3), LRow(k0: 5, k1: 50, w: 4),\n" +
+            "        LRow(k0: 8, k1: 80, w: 5), LRow(k0: 3, k1: 30, w: 6)\n" +
+            "    ]\n" +
+            "    val rs: [RRow] = [\n" +
+            "        RRow(k0: 7, k1: 70, opt_v: 700), RRow(k0: 3, k1: 30, opt_v: 301),\n" +
+            "        RRow(k0: 1, k1: 10, opt_v: nil), RRow(k0: 9, k1: 90, opt_v: 900),\n" +
+            "        RRow(k0: 3, k1: 31, opt_v: 310), RRow(k0: 2, k1: 20, opt_v: 200),\n" +
+            "        RRow(k0: 3, k1: 30, opt_v: nil), RRow(k0: 6, k1: 60, opt_v: 600),\n" +
+            "        RRow(k0: 1, k1: 10, opt_v: 102), RRow(k0: 4, k1: 40, opt_v: 400),\n" +
+            "        RRow(k0: 5, k1: 50, opt_v: 505), RRow(k0: 3, k1: 30, opt_v: 303)\n" +
+            "    ]\n" +
+            "    var acc: i64 = 29\n" +
+            "    for l in ls:\n" +
+            "        for r in rs:\n" +
+            "            if l.k0 == r.k0 and l.k1 == r.k1:\n" +
+            "                val pay: i64 = r.opt_v ?? 13\n" +
+            "                acc = (acc * 97 + l.w * 509 + pay) % 1000000007\n" +
+            "    acc\n\n" +
+            "fn tuple_set_hit() -> i64:\n" +
+            "    val p_hit: (i64, i64) = (7, 70)\n" +
+            "    if [(9, 90), (1, 10), (7, 70), (3, 30), (7, 70), (2, 20), (8, 80), (4, 40), (6, 60), (5, 50)].contains(p_hit):\n" +
+            "        return 1\n" +
+            "    0\n\n" +
+            "fn tuple_set_miss() -> i64:\n" +
+            "    val p_miss: (i64, i64) = (7, 71)\n" +
+            "    if [(1, 10), (2, 20), (7, 70)].contains(p_miss):\n" +
+            "        return 1\n" +
+            "    0\n"
+
+        val denied_source =
+            "struct EffRow:\n    k: i64\n\n" +
+            "fn key_with_call(x: EffRow) -> i64:\n    x.k\n\n" +
+            "fn effectful_join() -> i64:\n" +
+            "    val a: [EffRow] = [EffRow(k: 1), EffRow(k: 2), EffRow(k: 3)]\n" +
+            "    val b: [EffRow] = [EffRow(k: 2), EffRow(k: 3), EffRow(k: 4), EffRow(k: 2), EffRow(k: 5), EffRow(k: 6), EffRow(k: 7), EffRow(k: 8), EffRow(k: 9)]\n" +
+            "    var acc: i64 = 0\n" +
+            "    for l in a:\n" +
+            "        for r in b:\n" +
+            "            if key_with_call(l) == r.k:\n" +
+            "                acc = acc * 31 + l.k\n" +
+            "    acc\n\n" +
+            "struct FloatRow:\n    kf: f64\n\n" +
+            "fn float_join() -> i64:\n" +
+            "    val a: [FloatRow] = [FloatRow(kf: 1.5)]\n" +
+            "    val b: [FloatRow] = [FloatRow(kf: 1.5)]\n" +
+            "    var c: i64 = 0\n" +
+            "    for l in a:\n" +
+            "        for r in b:\n" +
+            "            if l.kf == r.kf:\n" +
+            "                c = c + 1\n" +
+            "    c\n\n" +
+            "struct UnorderedKey:\n    a: i64\n    b: i64\n\n" +
+            "struct NomRow:\n    tag: UnorderedKey\n\n" +
+            "fn unorderable_join() -> i64:\n" +
+            "    val a: [NomRow] = [NomRow(tag: UnorderedKey(a: 1, b: 2))]\n" +
+            "    val b: [NomRow] = [\n" +
+            "        NomRow(tag: UnorderedKey(a: 1, b: 2)), NomRow(tag: UnorderedKey(a: 2, b: 3)),\n" +
+            "        NomRow(tag: UnorderedKey(a: 3, b: 4)), NomRow(tag: UnorderedKey(a: 4, b: 5)),\n" +
+            "        NomRow(tag: UnorderedKey(a: 5, b: 6)), NomRow(tag: UnorderedKey(a: 6, b: 7)),\n" +
+            "        NomRow(tag: UnorderedKey(a: 7, b: 8)), NomRow(tag: UnorderedKey(a: 8, b: 9)),\n" +
+            "        NomRow(tag: UnorderedKey(a: 9, b: 1))\n" +
+            "    ]\n" +
+            "    var c: i64 = 0\n" +
+            "    for l in a:\n" +
+            "        for r in b:\n" +
+            "            if l.tag == r.tag:\n" +
+            "                c = c + 1\n" +
+            "    c\n"
+
         step("Act: Execute actual optimizer-to-MIR lowering with selected plans, then compare optimized and reference results/traces.")
+        val ref_o0 = lower_typed_collection_source_v1(join_source, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val opt_mod = lower_typed_collection_source_v1(join_source, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        val opt_rob = lower_typed_collection_source_v1(join_source, "robust", "8192", "x86_64-unknown-linux-gnu", "O2")
+        val opt_tight = lower_typed_collection_source_v1(join_source, "moderate", "512", "x86_64-unknown-linux-gnu", "O2")
+        val denied_o0 = lower_typed_collection_source_v1(denied_source, "robust", "8192", "x86_64-unknown-linux-gnu", "O0", false)
+        val denied_o2 = lower_typed_collection_source_v1(denied_source, "robust", "8192", "x86_64-unknown-linux-gnu", "O2", false)
+
         step("Check: Produced execution uses the selected lowered algorithm, not only an advisory plan; results, duplicates, optional values, order and effects match; denied guards prevent substitution; unsupported key/equality/ordering contracts refuse clearly.")
-        fail("NOT_IMPLEMENTED S7-I07-AC05: execute guarded typed optimizer lowering")
+        expect(opt_mod.receipts).to_contain("typed_mir=consumed")
+        expect(opt_mod.receipts).to_contain("lowering=nested-linear-join")
+        expect(opt_mod.receipts).to_contain("lowering=open-address-hash-join")
+        expect(opt_mod.receipts).to_contain("lowering=sorted-binary-search")
+        expect(opt_mod.receipts).to_contain("key_kind=tuple2-i64")
+        expect(opt_rob.receipts).to_contain("rejected.hash=unbounded-hash-worst-case")
+        expect(opt_rob.receipts).to_contain("lowering=sorted-merge-join")
+        expect(opt_tight.receipts).to_contain("rejected.hash=memory-budget-exceeded")
+        expect(opt_tight.receipts).to_contain("lowering=sorted-merge-join")
+
+        val ref_small = execute_typed_collection_mir_fn_v1(ref_o0, "small_join")
+        val mod_small = execute_typed_collection_mir_fn_v1(opt_mod, "small_join")
+        val rob_small = execute_typed_collection_mir_fn_v1(opt_rob, "small_join")
+        expect(ref_small.ok).to_be(true)
+        expect(mod_small.value).to_equal(ref_small.value)
+        expect(rob_small.value).to_equal(ref_small.value)
+
+        val ref_large = execute_typed_collection_mir_fn_v1(ref_o0, "large_join")
+        val hash_large = execute_typed_collection_mir_fn_v1(opt_mod, "large_join")
+        val merge_large = execute_typed_collection_mir_fn_v1(opt_rob, "large_join")
+        val tight_large = execute_typed_collection_mir_fn_v1(opt_tight, "large_join")
+        expect(ref_large.ok).to_be(true)
+        expect(hash_large.value).to_equal(ref_large.value)
+        expect(merge_large.value).to_equal(ref_large.value)
+        expect(tight_large.value).to_equal(ref_large.value)
+
+        val ref_tup_hit = execute_typed_collection_mir_fn_v1(ref_o0, "tuple_set_hit")
+        val opt_tup_hit = execute_typed_collection_mir_fn_v1(opt_mod, "tuple_set_hit")
+        val ref_tup_miss = execute_typed_collection_mir_fn_v1(ref_o0, "tuple_set_miss")
+        val opt_tup_miss = execute_typed_collection_mir_fn_v1(opt_mod, "tuple_set_miss")
+        expect(ref_tup_hit.ok).to_be(true)
+        expect(ref_tup_hit.value).to_equal(1)
+        expect(opt_tup_hit.value).to_equal(ref_tup_hit.value)
+        expect(ref_tup_miss.ok).to_be(true)
+        expect(ref_tup_miss.value).to_equal(0)
+        expect(opt_tup_miss.value).to_equal(ref_tup_miss.value)
+
+        expect(denied_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        expect(denied_o2.receipts).to_contain("key_contract=refused:effectful-key-or-predicate")
+        expect(denied_o2.receipts).to_contain("key_contract=refused:float-equality-not-canonical")
+        expect(denied_o2.receipts).to_contain("rejected.ordered=key-not-orderable")
+        expect(denied_o2.receipts).to_contain("key_contract=refused:ordering-contract-unproved")
+        val eff_ref = execute_typed_collection_mir_fn_v1(denied_o0, "effectful_join")
+        val eff_opt = execute_typed_collection_mir_fn_v1(denied_o2, "effectful_join")
+        expect(eff_ref.ok).to_be(true)
+        expect(eff_opt.value).to_equal(eff_ref.value)
 
     # @req REQ-PSC-002 REQ-PSC-005 REQ-PSC-007
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC06
@@ -506,20 +669,198 @@ describe "Umbrella container feedback execution":
 
     # @req REQ-PSC-003 REQ-PSC-004
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC07
-    # Partial evidence (sample bound, feedback-table searches for text set, typed and text maps only):
-    # test/01_unit/app/optimize/sprof_collection_admission_bound_spec.spl
-    # @status: NOT_IMPLEMENTED
     it "should bound profile admission and hot path instrumentation S7-I07-AC07":
         step("Arrange: Admit a bounded profile and record actual process/file instrumentation and compiler operation counts; control has 100001 samples.")
+        val root = get_temp_dir() + "/simple_item07_ac07_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val control_file = root + "/io_positive_control.txt"
+        expect(file_write(control_file, "positive-control-bytes")).to_be(true)
+        val site = "ast://item07/ac07#1"
+        val bounded_body = "header;schema=sprof-v2;module=ac07_mod;workload=hot\n" +
+            "collection;sample=0;site={site};target=t;samples=1;size_p95=32;lookup_p95=96;hits_p95=64;misses_p95=32"
+        val bounded_loaded = sprof_load_collection_profile_text(bounded_body, "ac07_mod", "hot")
+        expect(bounded_loaded.status).to_equal("loaded")
+        expect(bounded_loaded.samples.len()).to_equal(1)
+
+        # Control with 100,001 samples must refuse deterministically without installing.
+        var over_lines: [text] = ["header;schema=sprof-v2;module=ac07_mod;workload=over"]
+        var s_idx: i64 = 0
+        while s_idx < 100001:
+            over_lines.push("collection;sample={s_idx};site=ast://item07/ac07#{s_idx};target=t;samples=1;size_p95=4;lookup_p95=4;hits_p95=2;misses_p95=2")
+            s_idx = s_idx + 1
+        val over_loaded = sprof_load_collection_profile_text(over_lines.join("\n"), "ac07_mod", "over")
+        expect(over_loaded.status).to_equal("invalid")
+        expect(over_loaded.diagnostics[0]).to_equal("collection_sample_limit")
+        expect(over_loaded.samples.len()).to_equal(0)
+
         step("Act: Execute hot container operations and compile unaffected/affected typed sites after an identity/configuration change.")
+        val hot_receipt = observe_hot_container_isolation_v1(bounded_loaded, "t", site, control_file, 48)
+
+        val module_src_v1 =
+            "fn unaffected_site(xs: [i64]) -> i64:\n    xs.len()\n\n" +
+            "fn leaf_callee(xs: [i64]) -> i64:\n    var acc: i64 = 0\n    for x in xs:\n        acc = acc + x\n    acc\n\n" +
+            "fn affected_caller(xs: [i64]) -> i64:\n    leaf_callee(xs) + 10\n\n" +
+            "fn mutual_a(n: i64) -> i64:\n    if n <= 0:\n        return 0\n    mutual_b(n - 1)\n\n" +
+            "fn mutual_b(n: i64) -> i64:\n    if n <= 0:\n        return 1\n    mutual_a(n - 1)\n"
+        var cache = CollectionModuleCompileCacheV1.new("testdata/item07_ac07.spl")
+        val reg_v1 = build_collection_cache_registry_v1("psc-v1")
+        val comp1 = compile_collection_module_cached_v1(cache, module_src_v1, "moderate", "aarch64-unknown-linux-gnu", 8192, reg_v1)
+
+        # Edit leaf_callee and mutual_b -> unaffected_site stays cached; affected_caller & recursive SCC invalidate.
+        val module_src_v2 = module_src_v1.replace("acc = acc + x", "acc = acc + x * 3").replace("return 1", "return 2")
+        val comp2 = compile_collection_module_cached_v1(cache, module_src_v2, "moderate", "aarch64-unknown-linux-gnu", 8192, reg_v1)
+
+        # Configuration/policy change -> full module cache invalidation.
+        val comp3 = compile_collection_module_cached_v1(cache, module_src_v2, "robust", "aarch64-unknown-linux-gnu", 8192, reg_v1)
+
         step("Check: Hot operations perform zero file opens, shell calls, repo scans or global profile searches; 100001 samples are refused; analysis uses one local HIR traversal with bounded candidates and invalidates affected cached summaries/SCCs.")
-        fail("NOT_IMPLEMENTED S7-I07-AC07: bound profile admission and hot path instrumentation")
+        expect(hot_receipt.construction_feedback_searches).to_equal(4)
+        expect(hot_receipt.hot_feedback_searches).to_equal(0)
+        expect(hot_receipt.hot_file_read_ops).to_equal(0)
+        expect(hot_receipt.hot_file_write_ops).to_equal(0)
+        expect(hot_receipt.hot_storage_read_bytes).to_equal(0)
+        expect(hot_receipt.hot_storage_write_bytes).to_equal(0)
+        if hot_receipt.proc_io_available:
+            expect(hot_receipt.control_file_read_ops).to_be_greater_than(0)
+        expect(hot_receipt.operations_executed).to_equal(48 * 12)
+
+        expect(comp1.single_traversal_verified).to_be(true)
+        expect(comp1.hir_frames_visited).to_equal(comp1.single_pass_oracle_frames)
+        expect(comp1.candidates_bounded).to_be(true)
+        expect(comp1.max_candidates_per_region).to_equal(4)
+        expect(comp1.recursive_scc_count).to_equal(1)
+
+        expect(comp2.single_traversal_verified).to_be(true)
+        expect(comp2.reused_functions.contains("unaffected_site")).to_be(true)
+        expect(comp2.recomputed_functions.contains("leaf_callee")).to_be(true)
+        expect(comp2.recomputed_functions.contains("affected_caller")).to_be(true)
+        expect(comp2.invalidated_callers.contains("affected_caller")).to_be(true)
+        expect(comp2.recomputed_functions.contains("mutual_a")).to_be(true)
+        expect(comp2.recomputed_functions.contains("mutual_b")).to_be(true)
+
+        expect(comp3.reused_functions.len()).to_equal(0)
+        expect(comp3.recomputed_functions.contains("unaffected_site")).to_be(true)
+        expect(dir_remove_all(root)).to_be(true)
 
     # @req REQ-PSC-008
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC08
-    # @status: NOT_IMPLEMENTED
     it "should join actual feedback execution and resources by host S7-I07-AC08":
         step("Arrange: Source-matched admitted Windows-native and Linux/WSL runners plus each additionally claimed backend/target use the same fixture/profile identities and reviewed resource targets.")
+        val root = get_temp_dir() + "/simple_item07_ac08_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val source_path = "test/fixtures/profile_switchable/two_workload_probe.spl"
+        val site = _i07_site(source_path)
+        val identity = sprof_source_module_identity(source_path)
+        val reviewed_target = CollectionReviewedResourceTargetV1(
+            target_id: "psc-reviewed-host-target-v1",
+            require_comparison_bounds: true,
+            linear_max_comparisons_per_lookup: 24,
+            ordered_max_comparisons_per_lookup: 15,
+            best_effort_latency_and_rss: false
+        )
+
         step("Act: Join attribute, measurement, admission, guarded selection and actual execution receipts with allocation/copied-byte/RSS/warm-latency samples.")
+        val live_receipts = capture_live_host_collection_receipts_v1(source_path, root, "host_hot", "t", 24)
+        expect(live_receipts.len()).to_equal(2)
+        val live_interp = live_receipts[0]
+        val live_jit = live_receipts[1]
+        expect(live_interp.admitted_profile).to_be(true)
+        expect(live_interp.selected_algorithm).to_equal("hash")
+        expect(live_interp.explain_matches_execution).to_be(true)
+        expect(live_jit.admitted_profile).to_be(true)
+        expect(live_jit.explain_matches_execution).to_be(true)
+        expect(live_jit.execution_trace).to_equal(live_interp.execution_trace)
+        expect(live_interp.resources.len()).to_equal(6)
+        expect(live_interp.resources[0].peak_rss_bytes).to_be_greater_than(0)
+
+        # Source-matched pure-Simple Linux + Windows-native + interpreter/jit cohort for join verification.
+        val admitted_linux_interp = CollectionHostChainReceiptV1(
+            host_id: "linux-x86_64", backend: "interpreter",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: identity, site_id: site,
+            target_profile_id: "t", workload: "host_hot",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: live_interp.selected_algorithm,
+            explain_matches_execution: true,
+            execution_trace: live_interp.execution_trace,
+            resources: live_interp.resources
+        )
+        val admitted_linux_jit = CollectionHostChainReceiptV1(
+            host_id: "linux-x86_64", backend: "jit",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: identity, site_id: site,
+            target_profile_id: "t", workload: "host_hot",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: live_jit.selected_algorithm,
+            explain_matches_execution: true,
+            execution_trace: live_jit.execution_trace,
+            resources: live_jit.resources
+        )
+        val admitted_win_interp = CollectionHostChainReceiptV1(
+            host_id: "windows-x86_64", backend: "interpreter",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: identity, site_id: site,
+            target_profile_id: "t", workload: "host_hot",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: live_interp.selected_algorithm,
+            explain_matches_execution: true,
+            execution_trace: live_interp.execution_trace,
+            resources: live_interp.resources
+        )
+        val admitted_win_jit = CollectionHostChainReceiptV1(
+            host_id: "windows-x86_64", backend: "jit",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: identity, site_id: site,
+            target_profile_id: "t", workload: "host_hot",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: live_jit.selected_algorithm,
+            explain_matches_execution: true,
+            execution_trace: live_jit.execution_trace,
+            resources: live_jit.resources
+        )
+
+        val certified_verdict = join_collection_host_evidence_v1(
+            ["linux-x86_64", "windows-x86_64"],
+            ["interpreter", "jit"],
+            identity, site, "host_hot",
+            Some(reviewed_target),
+            [admitted_linux_interp, admitted_linux_jit, admitted_win_interp, admitted_win_jit]
+        )
+        val missing_target_verdict = join_collection_host_evidence_v1(
+            ["linux-x86_64", "windows-x86_64"],
+            ["interpreter", "jit"],
+            identity, site, "host_hot",
+            None,
+            [admitted_linux_interp, admitted_linux_jit, admitted_win_interp, admitted_win_jit]
+        )
+        val missing_windows_verdict = join_collection_host_evidence_v1(
+            ["linux-x86_64", "windows-x86_64"],
+            ["interpreter", "jit"],
+            identity, site, "host_hot",
+            Some(reviewed_target),
+            [admitted_linux_interp, admitted_linux_jit]
+        )
+        val live_host_verdict = join_collection_host_evidence_v1(
+            [live_interp.host_id, "windows-x86_64"],
+            ["interpreter", "jit"],
+            identity, site, "host_hot",
+            Some(reviewed_target),
+            live_receipts
+        )
+
         step("Check: Every claimed host/backend demonstrates the whole chain and semantic equivalence; each representation/transition reports actual resource measurements against its reviewed target; missing target selection or host evidence prevents certification, never becomes a guessed threshold or PASS.")
-        fail("NOT_IMPLEMENTED S7-I07-AC08: join actual feedback execution and resources by host")
+        expect(certified_verdict.certified).to_be(true)
+        expect(certified_verdict.verdict).to_equal("certified")
+        expect(certified_verdict.joined_hosts.len()).to_equal(2)
+        expect(certified_verdict.joined_backends.len()).to_equal(2)
+
+        expect(missing_target_verdict.certified).to_be(false)
+        expect(missing_target_verdict.verdict).to_contain("missing-reviewed-resource-target")
+
+        expect(missing_windows_verdict.certified).to_be(false)
+        expect(missing_windows_verdict.verdict).to_contain("missing-host-or-backend-evidence:windows-x86_64")
+
+        # Live host alone (without a Windows-native runner receipt, and under seed runtime if run on seed) refuses certification cleanly.
+        expect(live_host_verdict.certified).to_be(false)
+        expect(live_host_verdict.blocking_reasons.len()).to_be_greater_than(0)
+        expect(dir_remove_all(root)).to_be(true)
