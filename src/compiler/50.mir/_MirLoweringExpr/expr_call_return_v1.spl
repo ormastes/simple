@@ -183,6 +183,28 @@ impl MirLowering:
             case MirInstKind.Call(dest, func, _): dest.is_none() and func.call_origin != MirCallOrigin.Runtime
             case _: false
 
+    me emitted_method_gives_nothing_v1(name: text) -> bool:
+        """Whether the call just emitted is to the method `name` and its module
+        made it a function without a result. An importer sees no return type on
+        a method declared without one, so the prescanned type decides. The call
+        is among the last few instructions; no walk over the whole block."""
+        var i = self.builder.instructions.len() - 1
+        val oldest = i - 8
+        while i >= 0 and i > oldest:
+            val inst: MirInst = self.builder.instructions[i]
+            match inst.kind:
+                case MirInstKind.Call(_, func, _):
+                    if func.call_origin != MirCallOrigin.Runtime:
+                        val called = match func.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(link), _): link
+                            case _: ""
+                        if called != name and not called.ends_with("." + name): return false
+                        if val given = bootstrap_fn_ret_hir_type_lookup(called): return given.kind == HirTypeKind.Unit
+                        return false
+                case _: ()
+            i = i - 1
+        false
+
     me unit_value_settle_v1(expr: HirExpr, result: LocalId):
         """Report `expr` when a place needs its value and it gave nothing
         (native_undeclared_return_call_tail_is_unit_2026-12-30)."""
@@ -194,11 +216,9 @@ impl MirLowering:
             if _mir_value_call_keys_v1[i] == key: place = _mir_value_call_places_v1[i]
             i = i + 1
         if place == "": return
-        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
         val is_method = match expr.kind:
             case HirExprKind.MethodCall(_, _, _, _): true
             case _: false
-        if not gave_nothing and not (is_method and self.method_call_gave_nothing_v1(result)): return
         val name = match expr.kind:
             case HirExprKind.MethodCall(_, method, _, _): method
             case HirExprKind.Call(callee, _, _):
@@ -210,6 +230,8 @@ impl MirLowering:
             case _: ""
         # `panic` and `exit` do not return, so their value is never read.
         if name == "" or name == "panic" or name == "exit": return
+        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        if not gave_nothing and not (is_method and (self.method_call_gave_nothing_v1(result) or self.emitted_method_gives_nothing_v1(name))): return
         self.advisory("W-UNIT-VALUE-USED", "{place} uses the value of `{name}`, but `{name}` returns nothing; write its return type (`fn {name}(..) -> T`) or do not use the value", Some(expr.span))
 
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
