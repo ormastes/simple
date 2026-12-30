@@ -215,6 +215,17 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// `(ty, c)`: a value of type `ty` can hold an object of class `c` below
     /// it (through fields, elements, variants), `c` itself excluded.
     pub reaches: &'p dyn Fn(TypeId, TypeId) -> bool,
+    /// Conservative class-aliasing predicate for unaliased class-root analysis:
+    /// true for `ty == c`, `reaches(ty, c)`, closures (`Function`), trait types,
+    /// `Mixin`, `ExternClass`, `Pointer`, generic templates, `Any`, `Unknown`.
+    pub may_alias_class: &'p dyn Fn(TypeId, TypeId) -> bool,
+    /// True if any module global's type satisfies `may_alias_class(ty, c)`.
+    pub global_may_alias_class: &'p dyn Fn(TypeId) -> bool,
+    /// True if constructing `StructInit { ty, .. }` invokes a DI `@inject` `new` constructor.
+    pub has_inject_ctor: &'p dyn Fn(TypeId) -> bool,
+    /// True when the enclosing function has contracts (`old(...)` captures at entry)
+    /// or async/generator suspension points.
+    pub has_contract_or_suspension: bool,
     /// A builtin receiver (array, dict, tuple, `Option`/`Result`, scalar):
     /// only its `MUTATING_METHODS` write what it holds.
     pub builtin_receiver: &'p dyn Fn(TypeId) -> bool,
@@ -312,8 +323,12 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Monotonic statement step counter across both passes.
     step: usize,
     cur_step: usize,
-    /// Declared types of the function's locals (`HirFunction::locals`): the
-    /// type a `Let` copies as (`effective_declared_ty` in lowering_stmt.rs).
+    /// Declared types of the function's parameters (`HirFunction::params`,
+    /// local indices `0..param_count`).
+    pub param_tys: &'p [TypeId],
+    /// Declared types of the function's locals (`HirFunction::locals`,
+    /// local indices `param_count..`): the type a `Let` copies as
+    /// (`effective_declared_ty` in lowering_stmt.rs).
     pub local_tys: &'p [TypeId],
     /// Non-copied wrapper `Let` aliases (`subj = copy.items`): local -> `(root, path)`
     /// cleared when the alias or root is overwritten, used when resolving pattern
@@ -364,6 +379,18 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// function body: such locals remain observable through the closure even
     /// after `return` / `break` without a syntactic mention at the exit site.
     captured_locals: HashSet<usize>,
+    /// Class-typed locals (`is_ref`) proven to be the sole handle to their
+    /// class type in the function body: uncaptured, no global/other-local/expr
+    /// may alias that class type (including closures, traits, mixins, pointers,
+    /// generic templates, and ANY), never rebound, and only ever used as direct
+    /// `FieldAccess` receivers.
+    unaliased_class_roots: HashSet<usize>,
+    /// Addresses of direct `HirStmt::Assign { target: Local(b), value: r.f }`
+    /// statements immediately followed by `r.f = []` (with `r` in
+    /// `unaliased_class_roots`, `b != r`, not inside a loop) whose control-flow
+    /// prefix before the take executes no non-pure calls/closures/unsafe blocks
+    /// and never reads or escapes `r.f` non-scalarly.
+    clean_direct_class_field_takes: HashSet<usize>,
 }
 
 type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
@@ -404,6 +431,27 @@ enum Pat {
 impl<'p> StoredArrayCopyPlanner<'p> {
     pub fn plan(&mut self, body: &[HirStmt]) {
         self.captured_locals = collect_captured_locals(body);
+        self.unaliased_class_roots = collect_unaliased_class_roots(
+            body,
+            self.param_tys,
+            self.local_tys,
+            &self.captured_locals,
+            self.is_ref,
+            self.may_alias_class,
+            self.global_may_alias_class,
+        );
+        self.clean_direct_class_field_takes = if self.has_contract_or_suspension {
+            HashSet::new()
+        } else {
+            collect_clean_direct_class_field_takes(
+                body,
+                &self.unaliased_class_roots,
+                self.param_count,
+                &self.captured_locals,
+                self.is_array,
+                self.has_inject_ctor,
+            )
+        };
         // Pass 1 counts the store sites and exempted take windows; pass 2 decides.
         self.counting = true;
         self.walk_list(body, &mut Vec::new());
@@ -644,9 +692,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 } else if let Some(r) = self.array_local(value) {
                     // `x = x` creates no second holder.
                     if holder.is_some() && !is_local(target, r) {
+                        // Direct local field-take (`b = r.f` immediately followed
+                        // by `r.f = []`) proven clean by `collect_clean_direct_class_field_takes`:
+                        // unaliased class receiver, not inside a loop, zero sibling
+                        // sub-expressions in `stmt`, and no prior call/closure/unsafe
+                        // block or non-scalar read/escape of `r.f` in the prefix.
+                        let direct_class_field_take =
+                            self.clean_direct_class_field_takes.contains(&(stmt as *const HirStmt as usize));
                         // The holder slot is the target place itself.
                         let slot = target_place.map(|(_, p)| p).unwrap_or_default();
-                        self.decide(value, r, holder.map(|h| (h, slot)), false, rest, frames);
+                        if direct_class_field_take {
+                            self.decide_direct_class_field_take(value, r, rest, frames);
+                        } else {
+                            self.decide(value, r, holder.map(|h| (h, slot)), false, rest, frames);
+                        }
                     }
                 } else if ((self.is_array)(value.ty) || (self.is_dict)(value.ty))
                     && holder.is_some()
@@ -1186,6 +1245,34 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
         self.decide_with_src(v, r, &src, alias, holder, past_exits, rest, frames);
+    }
+
+    fn decide_direct_class_field_take(
+        &mut self,
+        v: &HirExpr,
+        r: usize,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
+        let (r, src) = self
+            .resolve_place_origin(v)
+            .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
+        let alias = self.alias_key(v);
+        let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        if self.next_site(r) {
+            return;
+        }
+        // Even for a direct field-take on an unaliased class receiver, still
+        // copy if overlapping an active take, mutated in place later, or an
+        // earlier/looping store of `r` already holds the buffer.
+        let copy = self.taken_place_overlaps(r, &src, alias)
+            || self.after(r, Probe::Changes(&src, false, alias), rest, frames)
+            || self.stores.get(&r).is_some_and(|sites| {
+                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
+            });
+        if copy {
+            self.out.insert(v as *const HirExpr as usize);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3812,7 +3899,9 @@ impl<'a> MirLowerer<'a> {
         &self,
         body: &[HirStmt],
         mut_params: &[bool],
+        param_tys: &[TypeId],
         local_tys: &[TypeId],
+        has_contract_or_suspension: bool,
     ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
             return Default::default();
@@ -3983,6 +4072,17 @@ impl<'a> MirLowerer<'a> {
                 .iter()
                 .any(|(name, t)| is_candidate_global(name, *t) && (*t == TypeId::ANY || *t == c || reaches(*t, c)))
         };
+        let may_alias_class = |ty: TypeId, c: TypeId| self.type_may_alias_class(ty, c);
+        let global_may_alias_class = |c: TypeId| -> bool {
+            self.global_types
+                .iter()
+                .any(|(name, t)| is_candidate_global(name, *t) && may_alias_class(*t, c))
+        };
+        let has_inject_ctor = |ty: TypeId| -> bool {
+            registry
+                .get_type_name(ty)
+                .map_or(true, |name| self.inject_functions.contains_key(&format!("{name}.new")))
+        };
         let reaching_global_name = |name: &str, guards: &[TypeId]| -> bool {
             self.global_types.get(name).is_some_and(|t| {
                 is_candidate_global(name, *t)
@@ -4010,6 +4110,10 @@ impl<'a> MirLowerer<'a> {
             is_dict: &is_dict,
             is_ref: &is_ref,
             reaches: &reaches,
+            may_alias_class: &may_alias_class,
+            global_may_alias_class: &global_may_alias_class,
+            has_inject_ctor: &has_inject_ctor,
+            has_contract_or_suspension,
             builtin_receiver: &|ty| {
                 is_builtin(ty)
                     || matches!(registry.get(ty), Some(HirType::Enum { name, .. })
@@ -4119,6 +4223,7 @@ impl<'a> MirLowerer<'a> {
             exempt: Vec::new(),
             step: 0,
             cur_step: 0,
+            param_tys,
             local_tys,
             alias_origins: Default::default(),
             enum_ctor: &|ty, func| self.is_enum_variant_ctor_call(ty, func),
@@ -4144,6 +4249,8 @@ impl<'a> MirLowerer<'a> {
             hoisted_by_stmt: &hoisted_by_stmt,
             cur_stmt_addr: 0,
             captured_locals: HashSet::new(),
+            unaliased_class_roots: HashSet::new(),
+            clean_direct_class_field_takes: HashSet::new(),
         };
         planner.plan(body);
         (planner.out, planner.out_struct)
@@ -6054,6 +6161,527 @@ fn stmt_may_exit(stmt: &HirStmt, in_loop: bool) -> bool {
 
 /// Collect every local index captured by a closure, generator, future, or
 /// actor anywhere in `body`.
+/// Class-typed locals (`is_ref`) proven to be the sole, uncaptured, never-rebound
+/// handle to their class type throughout `body`, appearing only as direct
+/// `FieldAccess` receivers (never passed to calls, never method receivers, and
+/// no global, other local/param, closure, trait, mixin, pointer, generic
+/// template, or non-empty expression can alias that class).
+fn collect_unaliased_class_roots(
+    body: &[HirStmt],
+    param_tys: &[TypeId],
+    local_tys: &[TypeId],
+    captured_locals: &HashSet<usize>,
+    is_ref: &dyn Fn(TypeId) -> bool,
+    may_alias_class: &dyn Fn(TypeId, TypeId) -> bool,
+    global_may_alias_class: &dyn Fn(TypeId) -> bool,
+) -> HashSet<usize> {
+    let all_tys: Vec<TypeId> = param_tys.iter().copied().chain(local_tys.iter().copied()).collect();
+    let mut candidates: Vec<(usize, TypeId)> = Vec::new();
+    for (r, &c) in all_tys.iter().enumerate() {
+        if c == TypeId::ANY || !c.is_known() || !is_ref(c) || global_may_alias_class(c) || captured_locals.contains(&r) {
+            continue;
+        }
+        let other_may_alias = all_tys
+            .iter()
+            .enumerate()
+            .any(|(j, &ty)| j != r && may_alias_class(ty, c));
+        if !other_may_alias {
+            candidates.push((r, c));
+        }
+    }
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+
+    fn scan_expr(
+        e: &HirExpr,
+        is_field_receiver: bool,
+        candidates: &mut Vec<(usize, TypeId)>,
+        may_alias_class: &dyn Fn(TypeId, TypeId) -> bool,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        match &e.kind {
+            HirExprKind::Local(idx) => {
+                if !is_field_receiver {
+                    candidates.retain(|&(r, _)| r != *idx);
+                }
+                return;
+            }
+            HirExprKind::FieldAccess { receiver, .. } => {
+                candidates.retain(|&(_, c)| !may_alias_class(e.ty, c));
+                scan_expr(receiver, true, candidates, may_alias_class);
+                return;
+            }
+            HirExprKind::Array(items) if items.is_empty() => return,
+            HirExprKind::Dict(pairs) if pairs.is_empty() => return,
+            HirExprKind::Call { func, args } if matches!(func.kind, HirExprKind::Global(_)) => {
+                // Static callee `Global(fn_name)` carries `HirType::Function`;
+                // check the call's return type and every argument, not `func.ty`.
+                candidates.retain(|&(_, c)| !may_alias_class(e.ty, c));
+                for a in args {
+                    scan_expr(a, false, candidates, may_alias_class);
+                }
+                return;
+            }
+            _ => {}
+        }
+        candidates.retain(|&(_, c)| !may_alias_class(e.ty, c));
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                for s in stmts {
+                    scan_stmt(s, candidates, may_alias_class);
+                }
+            }
+            HirExprKind::Lambda { body, .. }
+            | HirExprKind::GeneratorCreate { body }
+            | HirExprKind::FutureCreate { body }
+            | HirExprKind::ActorSpawn { body } => {
+                scan_expr(body, false, candidates, may_alias_class);
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for child in children {
+                    scan_expr(child, false, candidates, may_alias_class);
+                }
+            }
+        }
+    }
+
+    fn scan_stmt(
+        s: &HirStmt,
+        candidates: &mut Vec<(usize, TypeId)>,
+        may_alias_class: &dyn Fn(TypeId, TypeId) -> bool,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        match s {
+            HirStmt::Let { local_index, .. } => {
+                candidates.retain(|&(r, _)| r != *local_index);
+            }
+            HirStmt::Assign { target, .. } => {
+                if let HirExprKind::Local(t) = target.kind {
+                    candidates.retain(|&(r, _)| r != t);
+                }
+            }
+            _ => {}
+        }
+        for e in stmt_direct_exprs(s) {
+            scan_expr(e, false, candidates, may_alias_class);
+        }
+        for list in child_stmt_lists(s) {
+            for cs in list {
+                scan_stmt(cs, candidates, may_alias_class);
+            }
+        }
+    }
+
+    for s in body {
+        scan_stmt(s, &mut candidates, may_alias_class);
+    }
+    candidates.into_iter().map(|(r, _)| r).collect()
+}
+
+/// Collect addresses of direct local field-take statements (`b = r.f` immediately
+/// followed by `r.f = []`, `b != r`, `r` in `unaliased_class_roots`) that are NOT
+/// inside any loop and whose execution prefix before the take executes no non-pure
+/// calls/closures/unsafe blocks/defers and never reads or escapes `r.f` non-scalarly.
+fn collect_clean_direct_class_field_takes(
+    body: &[HirStmt],
+    unaliased_class_roots: &HashSet<usize>,
+    param_count: usize,
+    captured_locals: &HashSet<usize>,
+    is_array: &dyn Fn(TypeId) -> bool,
+    has_inject_ctor: &dyn Fn(TypeId) -> bool,
+) -> HashSet<usize> {
+    if unaliased_class_roots.is_empty() {
+        return HashSet::new();
+    }
+
+    fn find_candidates(
+        stmts: &[HirStmt],
+        unaliased_class_roots: &HashSet<usize>,
+        param_count: usize,
+        captured_locals: &HashSet<usize>,
+        out: &mut Vec<(usize, usize, usize)>,
+    ) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let (
+                HirStmt::Assign { target, value },
+                Some(HirStmt::Assign {
+                    target: next_target,
+                    value: next_val,
+                }),
+            ) = (stmt, stmts.get(i + 1))
+            {
+                if let (
+                    HirExprKind::Local(b),
+                    HirExprKind::FieldAccess {
+                        receiver,
+                        field_index,
+                    },
+                    HirExprKind::FieldAccess {
+                        receiver: nr,
+                        field_index: nf,
+                    },
+                    HirExprKind::Array(items),
+                ) = (&target.kind, &value.kind, &next_target.kind, &next_val.kind)
+                {
+                    if let (HirExprKind::Local(r), HirExprKind::Local(nq)) = (&receiver.kind, &nr.kind) {
+                        if *b != *r
+                            && *b >= param_count
+                            && !captured_locals.contains(b)
+                            && *r == *nq
+                            && *nf == *field_index
+                            && items.is_empty()
+                            && unaliased_class_roots.contains(r)
+                        {
+                            out.push((stmt as *const HirStmt as usize, *r, *field_index));
+                        }
+                    }
+                }
+            }
+            // Only descend into `If` branches (never loops or defers).
+            if let HirStmt::If {
+                then_block,
+                else_block,
+                ..
+            } = stmt
+            {
+                find_candidates(then_block, unaliased_class_roots, param_count, captured_locals, out);
+                if let Some(eb) = else_block {
+                    find_candidates(eb, unaliased_class_roots, param_count, captured_locals, out);
+                }
+            }
+        }
+    }
+
+    fn stmt_list_contains(stmts: &[HirStmt], target_addr: usize) -> bool {
+        for s in stmts {
+            if (s as *const HirStmt as usize) == target_addr {
+                return true;
+            }
+            for child in child_stmt_lists(s) {
+                if stmt_list_contains(child, target_addr) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_target_field(e: &HirExpr, r: usize, field_index: usize) -> bool {
+        matches!(
+            &e.kind,
+            HirExprKind::FieldAccess {
+                receiver,
+                field_index: f,
+            } if *f == field_index && matches!(receiver.kind, HirExprKind::Local(q) if q == r)
+        )
+    }
+
+    fn expr_prefix_clean(
+        e: &HirExpr,
+        r: usize,
+        field_index: usize,
+        is_array: &dyn Fn(TypeId) -> bool,
+        has_inject_ctor: &dyn Fn(TypeId) -> bool,
+    ) -> bool {
+        match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::ConstGeneric(_)
+            | HirExprKind::ContractResult
+            | HirExprKind::Global(_) => true,
+            HirExprKind::Local(idx) => *idx != r,
+            HirExprKind::FieldAccess {
+                receiver,
+                field_index: f,
+            } => {
+                if matches!(receiver.kind, HirExprKind::Local(q) if q == r) {
+                    *f != field_index
+                } else {
+                    expr_prefix_clean(receiver, r, field_index, is_array, has_inject_ctor)
+                }
+            }
+            HirExprKind::Index { receiver, index } => {
+                if !expr_prefix_clean(index, r, field_index, is_array, has_inject_ctor) {
+                    return false;
+                }
+                if is_target_field(receiver, r, field_index) {
+                    is_scalar(e.ty)
+                } else {
+                    expr_prefix_clean(receiver, r, field_index, is_array, has_inject_ctor)
+                }
+            }
+            HirExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if args.is_empty()
+                    && matches!(method.as_str(), "len" | "is_empty")
+                    && is_scalar(e.ty)
+                    && is_array(receiver.ty)
+                {
+                    if is_target_field(receiver, r, field_index) {
+                        true
+                    } else {
+                        expr_prefix_clean(receiver, r, field_index, is_array, has_inject_ctor)
+                    }
+                } else {
+                    false
+                }
+            }
+            HirExprKind::Binary { left, right, .. } => {
+                expr_prefix_clean(left, r, field_index, is_array, has_inject_ctor)
+                    && expr_prefix_clean(right, r, field_index, is_array, has_inject_ctor)
+            }
+            HirExprKind::Unary { operand, .. }
+            | HirExprKind::ContractOld(operand)
+            | HirExprKind::NeighborAccess { array: operand, .. } => {
+                expr_prefix_clean(operand, r, field_index, is_array, has_inject_ctor)
+            }
+            HirExprKind::Cast { expr: operand, .. } => {
+                is_scalar(e.ty) && expr_prefix_clean(operand, r, field_index, is_array, has_inject_ctor)
+            }
+            HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => {
+                items
+                    .iter()
+                    .all(|x| expr_prefix_clean(x, r, field_index, is_array, has_inject_ctor))
+            }
+            HirExprKind::ArrayRepeat { value, count } => {
+                expr_prefix_clean(value, r, field_index, is_array, has_inject_ctor)
+                    && expr_prefix_clean(count, r, field_index, is_array, has_inject_ctor)
+            }
+            HirExprKind::StructInit { ty, fields } => {
+                !has_inject_ctor(*ty)
+                    && fields
+                        .iter()
+                        .all(|x| expr_prefix_clean(x, r, field_index, is_array, has_inject_ctor))
+            }
+            HirExprKind::Dict(pairs) => pairs.iter().all(|(k, v)| {
+                expr_prefix_clean(k, r, field_index, is_array, has_inject_ctor)
+                    && expr_prefix_clean(v, r, field_index, is_array, has_inject_ctor)
+            }),
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                expr_prefix_clean(condition, r, field_index, is_array, has_inject_ctor)
+                    && expr_prefix_clean(then_branch, r, field_index, is_array, has_inject_ctor)
+                    && else_branch
+                        .as_deref()
+                        .map_or(true, |eb| expr_prefix_clean(eb, r, field_index, is_array, has_inject_ctor))
+            }
+            HirExprKind::LetIn { value, body, .. } => {
+                expr_prefix_clean(value, r, field_index, is_array, has_inject_ctor)
+                    && expr_prefix_clean(body, r, field_index, is_array, has_inject_ctor)
+            }
+            // Any call, builtin, block/unsafe block, pointer op, closure, async/actor,
+            // or GPU intrinsic in the prefix could read/stash `r.f` or alias `r` via
+            // cross-module globals, caller closures, or user methods.
+            HirExprKind::Call { .. }
+            | HirExprKind::TypeParamStaticCall { .. }
+            | HirExprKind::BuiltinCall { .. }
+            | HirExprKind::Block(_)
+            | HirExprKind::UnsafeBlock { .. }
+            | HirExprKind::Ref(_)
+            | HirExprKind::Deref(_)
+            | HirExprKind::PointerNew { .. }
+            | HirExprKind::Lambda { .. }
+            | HirExprKind::Yield(_)
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::Await(_)
+            | HirExprKind::ActorSpawn { .. }
+            | HirExprKind::GpuIntrinsic { .. } => false,
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrefixWalk {
+        NotFoundClean,
+        FoundClean,
+        Unsafe,
+    }
+
+    fn walk_prefix(
+        stmts: &[HirStmt],
+        take_stmt_addr: usize,
+        r: usize,
+        field_index: usize,
+        in_loop: bool,
+        is_array: &dyn Fn(TypeId) -> bool,
+        has_inject_ctor: &dyn Fn(TypeId) -> bool,
+    ) -> PrefixWalk {
+        for s in stmts {
+            if (s as *const HirStmt as usize) == take_stmt_addr {
+                return if in_loop {
+                    PrefixWalk::Unsafe
+                } else {
+                    PrefixWalk::FoundClean
+                };
+            }
+            match s {
+                HirStmt::Let { value, .. } => {
+                    if let Some(v) = value {
+                        if !expr_prefix_clean(v, r, field_index, is_array, has_inject_ctor) {
+                            return PrefixWalk::Unsafe;
+                        }
+                    }
+                }
+                HirStmt::Assign { target, value } => {
+                    if !expr_prefix_clean(value, r, field_index, is_array, has_inject_ctor) {
+                        return PrefixWalk::Unsafe;
+                    }
+                    let target_ok = match &target.kind {
+                        // Never allow overwriting the target field `r.field_index`
+                        // in the prefix (could store a non-copied alias like `c as [i64]`).
+                        HirExprKind::FieldAccess {
+                            receiver,
+                            field_index: tf,
+                        } if matches!(receiver.kind, HirExprKind::Local(q) if q == r) => *tf != field_index,
+                        HirExprKind::Index { receiver, index } if is_target_field(receiver, r, field_index) => {
+                            expr_prefix_clean(index, r, field_index, is_array, has_inject_ctor)
+                        }
+                        _ => expr_prefix_clean(target, r, field_index, is_array, has_inject_ctor),
+                    };
+                    if !target_ok {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::Return(opt) => {
+                    if let Some(v) = opt {
+                        if !expr_prefix_clean(v, r, field_index, is_array, has_inject_ctor) {
+                            return PrefixWalk::Unsafe;
+                        }
+                    }
+                }
+                HirStmt::Expr(e) => {
+                    if !expr_prefix_clean(e, r, field_index, is_array, has_inject_ctor) {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    if !expr_prefix_clean(condition, r, field_index, is_array, has_inject_ctor) {
+                        return PrefixWalk::Unsafe;
+                    }
+                    if stmt_list_contains(then_block, take_stmt_addr) {
+                        return walk_prefix(
+                            then_block,
+                            take_stmt_addr,
+                            r,
+                            field_index,
+                            in_loop,
+                            is_array,
+                            has_inject_ctor,
+                        );
+                    }
+                    if let Some(eb) = else_block {
+                        if stmt_list_contains(eb, take_stmt_addr) {
+                            return walk_prefix(
+                                eb,
+                                take_stmt_addr,
+                                r,
+                                field_index,
+                                in_loop,
+                                is_array,
+                                has_inject_ctor,
+                            );
+                        }
+                    }
+                    if walk_prefix(
+                        then_block,
+                        take_stmt_addr,
+                        r,
+                        field_index,
+                        in_loop,
+                        is_array,
+                        has_inject_ctor,
+                    ) == PrefixWalk::Unsafe
+                    {
+                        return PrefixWalk::Unsafe;
+                    }
+                    if let Some(eb) = else_block {
+                        if walk_prefix(
+                            eb,
+                            take_stmt_addr,
+                            r,
+                            field_index,
+                            in_loop,
+                            is_array,
+                            has_inject_ctor,
+                        ) == PrefixWalk::Unsafe
+                        {
+                            return PrefixWalk::Unsafe;
+                        }
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    if !expr_prefix_clean(condition, r, field_index, is_array, has_inject_ctor)
+                        || stmt_list_contains(body, take_stmt_addr)
+                        || walk_prefix(body, take_stmt_addr, r, field_index, true, is_array, has_inject_ctor)
+                            == PrefixWalk::Unsafe
+                    {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::For { iterable, body, .. } => {
+                    if !expr_prefix_clean(iterable, r, field_index, is_array, has_inject_ctor)
+                        || stmt_list_contains(body, take_stmt_addr)
+                        || walk_prefix(body, take_stmt_addr, r, field_index, true, is_array, has_inject_ctor)
+                            == PrefixWalk::Unsafe
+                    {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::Loop { body, .. } => {
+                    if stmt_list_contains(body, take_stmt_addr)
+                        || walk_prefix(body, take_stmt_addr, r, field_index, true, is_array, has_inject_ctor)
+                            == PrefixWalk::Unsafe
+                    {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::Assert { condition, .. }
+                | HirStmt::Assume { condition, .. }
+                | HirStmt::Admit { condition, .. } => {
+                    if !expr_prefix_clean(condition, r, field_index, is_array, has_inject_ctor) {
+                        return PrefixWalk::Unsafe;
+                    }
+                }
+                HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } | HirStmt::Calc { .. } => {}
+                HirStmt::InlineAsm { .. } | HirStmt::Defer { .. } => return PrefixWalk::Unsafe,
+            }
+        }
+        PrefixWalk::NotFoundClean
+    }
+
+    let mut candidates = Vec::new();
+    find_candidates(body, unaliased_class_roots, param_count, captured_locals, &mut candidates);
+    let mut clean = HashSet::new();
+    for (addr, r, field_index) in candidates {
+        if walk_prefix(body, addr, r, field_index, false, is_array, has_inject_ctor) == PrefixWalk::FoundClean {
+            clean.insert(addr);
+        }
+    }
+    clean
+}
+
 pub(super) fn collect_captured_locals(body: &[HirStmt]) -> HashSet<usize> {
     fn record_all_locals_in_expr(e: &HirExpr, out: &mut HashSet<usize>) {
         if let HirExprKind::Local(idx) = e.kind {
@@ -7250,6 +7878,10 @@ mod exit_read_after_tests {
             is_dict: &|_| false,
             is_ref: &|_| false,
             reaches: &|_, _| false,
+            may_alias_class: &|_, _| true,
+            global_may_alias_class: &|_| true,
+            has_inject_ctor: &|_| true,
+            has_contract_or_suspension: false,
             builtin_receiver: &|ty| ty == TEST_ARRAY_TY || ty == TypeId::I64,
             scalar_projection: &|_, _| false,
             ro: &|_, _, _| false,
@@ -7283,6 +7915,7 @@ mod exit_read_after_tests {
             exempt: Vec::new(),
             step: 0,
             cur_step: 0,
+            param_tys: &[],
             local_tys: &[],
             alias_origins: Default::default(),
             enum_ctor: &|_, _| false,
@@ -7304,6 +7937,8 @@ mod exit_read_after_tests {
             hoisted_by_stmt: empty_hoisted(),
             cur_stmt_addr: 0,
             captured_locals: HashSet::new(),
+            unaliased_class_roots: HashSet::new(),
+            clean_direct_class_field_takes: HashSet::new(),
         }
     }
 

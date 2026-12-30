@@ -3331,6 +3331,13 @@ impl<M: Module> CodegenBackend<M> {
         self.capture_code = None;
     }
 
+    /// Consume the backend and return the inner Cranelift module (e.g. so
+    /// `JITModule::free_memory` can reclaim finalized segments).
+    pub fn into_module(mut self) -> M {
+        self.release_compile_tables();
+        self.module
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
         self.compile_all_functions_inner(mir, None, None, None)
@@ -3418,6 +3425,11 @@ impl<M: Module> CodegenBackend<M> {
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
             super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+            for func in &functions {
+                self.function_return_types
+                    .entry(func.name.clone())
+                    .or_insert(func.return_type);
+            }
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());

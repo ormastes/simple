@@ -2677,6 +2677,105 @@ impl<'a> MirLowerer<'a> {
         hit
     }
 
+    /// True when values of type `ty` could hold or dynamically produce a handle
+    /// to class `target` (conservatively true for `target` itself, same-name
+    /// generic instantiations, trait/interface types in `trait_infos`, closures
+    /// `HirType::Function`, `Mixin`, `ExternClass`, raw `Pointer`, `Any`,
+    /// `Unknown`, generic templates, or any container transitively reaching one).
+    pub(super) fn type_may_alias_class(&self, ty: TypeId, target: TypeId) -> bool {
+        if ty == target || ty == TypeId::ANY || target == TypeId::ANY || !ty.is_known() || !target.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        let target_name = match registry.get(target) {
+            Some(crate::hir::HirType::Struct { name, .. }) => Some(name.as_str()),
+            _ => None,
+        };
+        let mut seen = HashSet::new();
+        let mut stack = vec![ty];
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if t == target || t == TypeId::ANY || !t.is_known() {
+                return true;
+            }
+            match registry.get(t) {
+                Some(crate::hir::HirType::Void)
+                | Some(crate::hir::HirType::Bool)
+                | Some(crate::hir::HirType::Char)
+                | Some(crate::hir::HirType::Int { .. })
+                | Some(crate::hir::HirType::Float { .. })
+                | Some(crate::hir::HirType::String)
+                | Some(crate::hir::HirType::Nil)
+                | Some(crate::hir::HirType::Simd { .. })
+                | Some(crate::hir::HirType::UnitType { .. })
+                | Some(crate::hir::HirType::Bitfield { .. }) => {}
+                Some(crate::hir::HirType::Struct {
+                    name,
+                    fields,
+                    is_generic_template,
+                    type_bindings,
+                    ..
+                }) => {
+                    let is_trait_or_opaque = self
+                        .trait_infos
+                        .map_or(fields.is_empty(), |ti| ti.contains_key(name.as_str()));
+                    if *is_generic_template
+                        || is_trait_or_opaque
+                        || target_name.is_some_and(|tn| tn == name.as_str())
+                    {
+                        return true;
+                    }
+                    for (_, f) in fields {
+                        stack.push(*f);
+                    }
+                    stack.extend(type_bindings.values().copied());
+                }
+                Some(crate::hir::HirType::Enum {
+                    variants,
+                    is_generic_template,
+                    type_bindings,
+                    ..
+                }) => {
+                    if *is_generic_template {
+                        return true;
+                    }
+                    for (_, payload) in variants {
+                        if let Some(tys) = payload {
+                            stack.extend(tys.iter().copied());
+                        }
+                    }
+                    stack.extend(type_bindings.values().copied());
+                }
+                Some(crate::hir::HirType::Array { element, .. }) => stack.push(*element),
+                Some(crate::hir::HirType::Dict { key, value }) => {
+                    stack.push(*key);
+                    stack.push(*value);
+                }
+                Some(crate::hir::HirType::Tuple(items)) | Some(crate::hir::HirType::Union { variants: items }) => {
+                    stack.extend(items.iter().copied());
+                }
+                Some(crate::hir::HirType::LabeledTuple(items)) => {
+                    for (_, f) in items {
+                        stack.push(*f);
+                    }
+                }
+                Some(crate::hir::HirType::Promise { inner }) => stack.push(*inner),
+                Some(crate::hir::HirType::Function { .. })
+                | Some(crate::hir::HirType::Mixin { .. })
+                | Some(crate::hir::HirType::ExternClass { .. })
+                | Some(crate::hir::HirType::Pointer { .. })
+                | Some(crate::hir::HirType::Any)
+                | Some(crate::hir::HirType::Unknown)
+                | None => return true,
+            }
+        }
+        false
+    }
+
     /// True when mutating through a `mut` parameter (or local) of type `mut_ty`
     /// could observe or alter any heap storage reachable from a value-struct
     /// parameter of type `struct_ty`.
@@ -7835,7 +7934,9 @@ impl<'a> MirLowerer<'a> {
         (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
             &func.body,
             &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
+            &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
             &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
+            func.contract.is_some() || func.has_suspension,
         );
         if self.block_array_release {
             self.augment_direct_return_param_copies(&func.body);

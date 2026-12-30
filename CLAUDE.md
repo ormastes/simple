@@ -103,7 +103,7 @@ gap** rather than filling it with a call into an external database.
 ## Detailed Rules & Reference
 - **Rules:** `.claude/rules/` — `language.md`, `testing.md`, `bootstrap.md`, `commands.md`, `structure.md`, `code-style.md`, `vcs.md`
 - **Skills:** `.claude/skills/` — invoke `/skill-name`; Codex development uses `$sp_dev` for the SPipe dev entrypoint
-- **Agents:** `.claude/agents/` — `code`, `test`, `debug`, `explore`, `docs`, `vcs`, `infra`, `build`, `gh-rc-local-deploy`, `gh-tools-release`, `ml`, `perf`, `mem`
+- **Agents:** `.claude/agents/` — `code`, `test`, `debug`, `explore`, `docs`, `vcs`, `infra`, `build`, `gh-rc-local-deploy`, `gh-tools-release`, `cleanup`, `ml`, `perf`, `mem`
 - **Memory refs:** `.claude/memory/ref_*.md` — architecture, coding, SFFI, stdlib, CUDA, etc.
 - **Syntax:** `doc/07_guide/quick_reference/syntax_quick_reference.md`
 
