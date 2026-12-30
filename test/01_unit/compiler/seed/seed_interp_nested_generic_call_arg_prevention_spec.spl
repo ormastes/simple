@@ -1,0 +1,149 @@
+"""
+# Prevention: value-named type args, shadowed builtins, and comparison chains still emit E1003
+
+Prevention spec for `seed_interpreter_refuses_nested_generic_call_argument_2026-12-24`:
+Verifies that allowing type/constructor/trait bindings in generic call arguments
+does not relax E1003 diagnostics for runtime values in type-argument position,
+shadowed builtin names bound to runtime values, comparison chains `a < xs[i] > (c)`,
+or explicit type arguments on non-generic functions in both interpreter and JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn run_case(entry: text, mode: text) -> (text, text, i64):
+    val bin = simple_binary()
+    if mode == "jit":
+        return process_run_timeout(
+            "env",
+            [
+                "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_JIT_STRICT=1",
+                "SIMPLE_LIB=src",
+                bin,
+                "run",
+                "--mode=jit",
+                "--no-session-daemon",
+                entry,
+            ],
+            60000
+        )
+    process_run_timeout(
+        "env",
+        [
+            "SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_LIB=src",
+            bin,
+            "run",
+            "--mode=interpreter",
+            "--no-session-daemon",
+            entry,
+        ],
+        60000
+    )
+
+describe "seed interpreter nested generic call argument prevention":
+    it "still rejects a local value as a direct or nested type argument with E1003 (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_prev_a_{getpid()}"
+        dir_create_all(dir)
+        file_write(
+            "{dir}/direct_val.spl",
+            "fn id<T>(x: T) -> T:\n" +
+            "    x\n" +
+            "fn main():\n" +
+            "    val xs = [1]\n" +
+            "    print id<xs>(1)\n"
+        )
+        file_write(
+            "{dir}/nested_val.spl",
+            "fn id<T>(x: T) -> T:\n" +
+            "    x\n" +
+            "fn main():\n" +
+            "    val v = 9\n" +
+            "    print id<List<v>>(1)\n"
+        )
+        for path in ["{dir}/direct_val.spl", "{dir}/nested_val.spl"]:
+            val (i_out, i_err, i_code) = run_case(path, "interpreter")
+            val i_all = "{i_out}\n{i_err}"
+            expect(i_code != 0).to_equal(true)
+            expect(i_all).to_contain("E1003")
+            expect(i_all).to_contain("names a value, not a type")
+
+            val (j_out, j_err, j_code) = run_case(path, "jit")
+            val j_all = "{j_out}\n{j_err}"
+            expect(j_code != 0).to_equal(true)
+            expect(j_all).to_contain("E1003")
+            expect(j_all).to_contain("names a value, not a type")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "still rejects a shadowed builtin type name bound to a runtime value with E1003 (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_prev_b_{getpid()}"
+        dir_create_all(dir)
+        val lb = r"{"
+        val rb = r"}"
+        file_write(
+            "{dir}/helper.spl",
+            "pub fn id<T>(x: T) -> T:\n" +
+            "    x\n\n" +
+            "pub fn bad_shadow() -> i64:\n" +
+            "    val Dict = 1\n" +
+            "    id<Dict>(1)\n"
+        )
+        file_write(
+            "{dir}/main.spl",
+            "use helper." + lb + "bad_shadow" + rb + "\n\n" +
+            "fn main():\n" +
+            "    print bad_shadow()\n"
+        )
+        val (i_out, i_err, i_code) = run_case("{dir}/main.spl", "interpreter")
+        val i_all = "{i_out}\n{i_err}"
+        expect(i_code != 0).to_equal(true)
+        expect(i_all).to_contain("E1003")
+        expect(i_all).to_contain("type argument `Dict` names a value")
+
+        val (j_out, j_err, j_code) = run_case("{dir}/main.spl", "jit")
+        val j_all = "{j_out}\n{j_err}"
+        expect(j_code != 0).to_equal(true)
+        expect(j_all).to_contain("E1003")
+        expect(j_all).to_contain("type argument `Dict` names a value")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "still rejects comparison chains and explicit type arguments on non-generic functions with E1003 (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_prev_c_{getpid()}"
+        dir_create_all(dir)
+        file_write(
+            "{dir}/cmp_chain.spl",
+            "fn main():\n" +
+            "    val a = 1\n" +
+            "    val xs = [2]\n" +
+            "    val i = 0\n" +
+            "    val c = 3\n" +
+            "    val r = a < xs[i] > (c)\n" +
+            "    print r\n"
+        )
+        file_write(
+            "{dir}/non_generic_fn.spl",
+            "fn plain(x: i64) -> i64:\n" +
+            "    x\n" +
+            "fn main():\n" +
+            "    print plain<i64>(1)\n"
+        )
+        for path in ["{dir}/cmp_chain.spl", "{dir}/non_generic_fn.spl"]:
+            val (i_out, i_err, i_code) = run_case(path, "interpreter")
+            val i_all = "{i_out}\n{i_err}"
+            expect(i_code != 0).to_equal(true)
+            expect(i_all).to_contain("E1003")
+            expect(i_all).to_contain("not a generic function or constructor")
+
+            val (j_out, j_err, j_code) = run_case(path, "jit")
+            val j_all = "{j_out}\n{j_err}"
+            expect(j_code != 0).to_equal(true)
+            expect(j_all).to_contain("E1003")
+            expect(j_all).to_contain("not a generic function or constructor")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
