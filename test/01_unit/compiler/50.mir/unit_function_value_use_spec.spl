@@ -43,6 +43,27 @@ fn reports(name: text, body: text) -> [text]:
             found.push("{line}: {advisory.message}")
     found
 
+# One "line: message" per report using lower_module_transient_scoped so the
+# transient-scope end boundary is exercised across consecutive modules.
+fn reports_scoped(name: text, body: text) -> [text]:
+    val ast = parse_full_frontend(HEAD + body, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return ["error: hir: " + error.message]
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val res = mir_lowering.lower_module_transient_scoped(hir, [], true)
+    if not res.is_ok(): return ["error: mir: scoped lowering failed"]
+    for error in mir_lowering.errors:
+        if error.fatal: return ["error: mir: " + error.message]
+    var found: [text] = []
+    for advisory in mir_lowering.mir_advisories:
+        if advisory.message.starts_with("W-UNIT-VALUE-USED"):
+            var line = 0
+            if val span = advisory.span: line = span.line
+            found.push("{line}: {advisory.message}")
+    found
+
 # HEAD has 12 lines, so the second line of a body is line 14.
 fn said(place: text) -> [text]:
     ["14: W-UNIT-VALUE-USED: {place} uses the value of `mk`, but `mk` returns nothing; write its return type (`fn mk(..) -> T`) or do not use the value"]
@@ -94,3 +115,15 @@ describe "a call that only runs":
 
     it "is not reported where the place takes nothing":
         expect(reports("nothing", "fn go() -> ():\n    return mk()\n")).to_equal([])
+
+    it "stays balanced across consecutive lowered modules with nested value places":
+        val first = reports_scoped("seq1", "fn go() -> i64:\n    take(mk())\n")
+        val second = reports_scoped("seq2", "fn go() -> i64:\n    val d = typed()\n    take(d)\n")
+        val third = reports_scoped("seq3", "fn go() -> [i64]:\n    [mk()]\n")
+        expect(first).to_equal(said("an argument"))
+        expect(second).to_equal([])
+        expect(third).to_equal(said("a list element"))
+
+    it "uses the innermost enclosing place label on nested calls":
+        val nested = reports("nested", "fn go() -> i64:\n    val d = take(mk())\n    d\n")
+        expect(nested).to_equal(said("an argument"))
