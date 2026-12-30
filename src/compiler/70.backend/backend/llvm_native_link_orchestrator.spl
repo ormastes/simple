@@ -22,7 +22,7 @@ use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_n
 use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_archive_v1, hosted_simple_core_bundle_v1, hosted_simple_core_snapshot_v1, hosted_simple_core_family_owner_v1, HostedSimpleCoreSnapshot}
-use compiler.backend.runtime_compiler.{compile_runtime_objects, runtime_object_profile_v1, runtime_select_c_profile_v1, runtime_core_c_target_os_v1, runtime_core_c_host_targeted_link_v1, runtime_core_c_platform_link_flags_v1, runtime_core_c_openssl_headers_present_v1, runtime_host_libsystemd_link_flags_v1, runtime_host_libsystemd_present_v1, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
+use compiler.backend.runtime_compiler.{compile_runtime_objects, runtime_object_profile_v1, runtime_select_c_profile_v1, runtime_core_c_target_os_v1, runtime_core_c_host_targeted_link_v1, runtime_core_c_platform_link_flags_v1, runtime_core_c_openssl_headers_present_v1, runtime_tls_owner_source_v1, runtime_tls_undefined_symbols_v1, runtime_tls_openssl_missing_v1, runtime_tls_windows_missing_v1, compile_runtime_tls_owner_v1, runtime_host_libsystemd_link_flags_v1, runtime_host_libsystemd_present_v1, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.native_runtime_authority_v1.{native_runtime_strict_archives_v1}
@@ -1100,7 +1100,39 @@ fn link_llvm_native_admitted_v2(user_objects: [text], output: text, options: Nat
         if not entry_clean or not projection_clean:
             return Err("Stage4 pure startup changed before link and input cleanup failed")
         return Err("Stage4 pure startup receipt missing or changed before link")
-    val link_result = link_to_native_with_engine(all_objects, output, link_config)
+    var link_result = link_to_native_with_engine(all_objects, output, link_config)
+    var tls_owner_obj = ""
+    # ponytail: a program that calls TLS links twice. Only the linker knows that a call is live, so a
+    # program that imports a TLS module and never calls it needs no OpenSSL. Scan the objects if the
+    # second link gets too slow.
+    if link_result.is_err() and core_c_link_profile == "ordinary" and not native_tool_strict_requested_v1():
+        val tls_names = runtime_tls_undefined_symbols_v1(link_result.unwrap_err(), runtime_tls_owner_source_v1())
+        val tls_target = if runtime_owner_target == "": "host" else: runtime_owner_target
+        val tls_os = runtime_core_c_target_os_v1(tls_target, _is_windows(), hosted_os)
+        if tls_names.len() > 0 and tls_os == "windows":
+            link_result = Err(runtime_tls_windows_missing_v1(tls_names) + "\n" + link_result.unwrap_err())
+        elif tls_names.len() > 0 and core_c_link_host and runtime_core_c_host_targeted_link_v1(tls_target, tls_os, hosted_os, hosted_arch):
+            match compile_runtime_tls_owner_v1(hosted_cc, output + ".tls_owner" + _obj_ext()):
+                case Err(reason):
+                    if reason.contains("openssl/"):
+                        link_result = Err(runtime_tls_openssl_missing_v1(tls_names, reason))
+                    else:
+                        link_result = Err("runtime_https_openssl_core.c does not compile here: " + reason + "\n" + link_result.unwrap_err())
+                case Ok(tls_object):
+                    tls_owner_obj = tls_object
+                    runtime_objects = runtime_objects.push(tls_object)
+                    all_objects = all_objects.push(tls_object)
+                    var tls_extra_flags: [text] = link_config.extra_flags
+                    for flag in runtime_core_c_platform_link_flags_v1(tls_os, true):
+                        tls_extra_flags = tls_extra_flags.push(flag)
+                    link_config.extra_flags = tls_extra_flags
+                    link_result = link_to_native_with_engine(all_objects, output, link_config)
+                    if link_result.is_err():
+                        val second_error = link_result.unwrap_err()
+                        # lld, GNU ld, mold, ld64.lld, Apple ld
+                        for missing in ["find library -lssl", "cannot find -lssl", "library not found: ssl", "library not found for -lssl", "library 'ssl' not found"]:
+                            if second_error.contains(missing):
+                                link_result = Err(runtime_tls_openssl_missing_v1(tls_names, second_error))
     if startup_receipt.is_some():
         val observed = file_hash_sha256(entry_obj_path)
         if observed.is_none() or observed.unwrap() != startup_receipt.unwrap().entry_object_digest:
@@ -1117,6 +1149,8 @@ fn link_llvm_native_admitted_v2(user_objects: [text], output: text, options: Nat
         cleanup_runtime_objects(runtime_objects)
         if bootstrap_support_obj != "":
             file_delete(bootstrap_support_obj)
+        if tls_owner_obj != "":
+            file_delete(tls_owner_obj)
     elif not link_result.is_ok():
         print "[LLVM-LINK] failed link inputs retained for replay ({runtime_objects.len()} runtime objects)"
     else:

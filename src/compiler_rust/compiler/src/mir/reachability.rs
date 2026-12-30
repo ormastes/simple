@@ -227,11 +227,30 @@ fn instruction_names(inst: &MirInst, out: &mut Vec<(String, bool)>) {
                 out.push((format!("{class_name}.{method_name}"), false));
             }
         }
+        MirInst::ConstString { value, .. } => {
+            // Preserve functions named as `"host:<name>"` or `"jir:<id>=host:<name>"`
+            // in JIT sandbox allow-lists (whose call happens indirectly through
+            // `rt_jit_sandbox_invoke` -> `host_dispatch`).
+            if value.contains("host:") {
+                for entry in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|e| !e.is_empty()) {
+                    let host_name = entry
+                        .strip_prefix("host:")
+                        .or_else(|| {
+                            entry
+                                .strip_prefix("jir:")
+                                .and_then(|rest| rest.split_once('='))
+                                .and_then(|(_, target)| target.strip_prefix("host:"))
+                        });
+                    if let Some(name) = host_name.filter(|n| !n.is_empty()) {
+                        out.push((name.to_string(), false));
+                    }
+                }
+            }
+        }
         // Hot variants and literal/data variants that carry no function-name reference.
         MirInst::ConstInt { .. }
         | MirInst::ConstFloat { .. }
         | MirInst::ConstBool { .. }
-        | MirInst::ConstString { .. }
         | MirInst::FStringFormat { .. }
         | MirInst::Copy { .. }
         | MirInst::AggregateCopy { .. }
@@ -390,8 +409,16 @@ pub fn reachable_function_names(module: &MirModule) -> HashSet<String> {
             names.push((s, false));
         }
     }
+    let hosts_jit_sandbox = module.extern_fn_names.contains("rt_jit_sandbox_create");
     for (index, func) in module.functions.iter().enumerate() {
-        if is_root(func) {
+        let is_entry_sandbox_host_candidate = hosts_jit_sandbox
+            && !func.blocks.is_empty()
+            && !func.name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX)
+            && !func
+                .attributes
+                .iter()
+                .any(|a| a.starts_with("__simple_flatten_module_owner__="));
+        if is_root(func) || is_entry_sandbox_host_candidate {
             reached[index] = true;
             worklist.push(index);
         }

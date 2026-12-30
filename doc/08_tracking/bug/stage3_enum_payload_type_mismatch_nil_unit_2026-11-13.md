@@ -1,6 +1,6 @@
 # Stage3 mir-lower: enum construction payload type mismatch family after Nil-is-unit (2026-11-13)
 
-**Status:** OPEN (observed 2026-11-13 ~05:50 KST, aarch64 Linux, s3j/J2 lane stage3, pinned 3a0aac3773a)
+**Status:** Pending Verification (source payload alignments, `bootstrap_mode` per-module enum re-registration in `module_lowering.spl`, and 3 `HirStmtKind.Let` unwrap sites in `statements.spl` landed 2026-11-13..14; full 1,650-module Stage 3 MIR run verification pending)
 **Area:** HIR type identity of Nil/Unit vs enum struct-variant payload typing in MIR lowering
 **Introduced by:** `6bfa14881e1` "fix(hir,lint): Nil is the unit type; Nil? rejected; nil admitted
 as its value" (2026-11-12 23:12) -- its own message records "Native proof (MCP build with a

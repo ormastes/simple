@@ -548,6 +548,55 @@ pub fn call_interp_function(name: &str, args: Vec<Value>) -> Result<Value, Compi
     })
 }
 
+/// Call an interpreted function from a sandbox host callback when `INTERP_ENV`
+/// is not already mutably borrowed on this thread. Returns `None` if `name` is
+/// not an interpreted function in `INTERP_FUNCTIONS` or if the thread-local
+/// interpreter state is currently borrowed by an enclosing interpreter frame.
+pub fn try_call_spliced_interp_function(
+    name: &str,
+    args: &[Value],
+) -> Option<Result<Value, CompileError>> {
+    let can_seed = INTERP_FUNCTIONS.with(|f| f.try_borrow_mut().is_ok());
+    if can_seed {
+        seed_interp_definitions_for_current_thread();
+    }
+    let func = INTERP_FUNCTIONS.with(|f| f.try_borrow().ok().and_then(|m| m.get(name).cloned()))?;
+    INTERP_ENV.with(|env_cell| {
+        let Ok(mut env) = env_cell.try_borrow_mut() else {
+            return None;
+        };
+        INTERP_FUNCTIONS.with(|funcs_cell| {
+            let Ok(mut funcs) = funcs_cell.try_borrow_mut() else {
+                return None;
+            };
+            INTERP_CLASSES.with(|classes_cell| {
+                let Ok(mut classes) = classes_cell.try_borrow_mut() else {
+                    return None;
+                };
+                INTERP_ENUMS.with(|enums_cell| {
+                    let Ok(enums) = enums_cell.try_borrow() else {
+                        return None;
+                    };
+                    INTERP_IMPL_METHODS.with(|impl_cell| {
+                        let Ok(impl_methods) = impl_cell.try_borrow() else {
+                            return None;
+                        };
+                        Some(call_interpreted_function(
+                            &func,
+                            args.to_vec(),
+                            &mut env,
+                            &mut funcs,
+                            &mut classes,
+                            &enums,
+                            &impl_methods,
+                        ))
+                    })
+                })
+            })
+        })
+    })
+}
+
 /// Evaluate an expression using interpreter state.
 pub fn eval_expr_with_state(expr: &Expr) -> Result<Value, CompileError> {
     seed_interp_definitions_for_current_thread();
@@ -689,8 +738,6 @@ unsafe extern "C" fn interp_call_handler(
 ) -> simple_runtime::RuntimeValue {
     use crate::value_bridge::{runtime_to_value, value_to_runtime};
 
-    seed_interp_definitions_for_current_thread();
-
     // Parse function name
     if func_name_ptr.is_null() {
         tracing::error!("rt_interp_call: null function name");
@@ -723,9 +770,22 @@ unsafe extern "C" fn interp_call_handler(
     };
     end_program_on_bridge_error(name);
 
+    // Dispatch JIT sandbox / JIR externs without borrowing INTERP_ENV so a
+    // compiled host callback (`host:<name>`) can re-enter `rt_interp_call`
+    // freely without double-borrowing the thread-local RefCells.
+    let direct_sandbox = if runtime_only.is_none() {
+        crate::interpreter::interpreter_extern::jit_sandbox_native::dispatch_interp_call(name, &args)
+    } else {
+        None
+    };
+
     // Look up and call the function
     let is_interpreted_function = std::cell::Cell::new(false);
-    let result = with_interp_state(|mut env, funcs, classes, enums, impl_methods| {
+    let result = if let Some(res) = direct_sandbox {
+        res
+    } else {
+        seed_interp_definitions_for_current_thread();
+        with_interp_state(|mut env, funcs, classes, enums, impl_methods| {
         if runtime_only.is_some() {
             crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
                 name, &args, env, funcs, classes, enums, impl_methods,
@@ -844,7 +904,8 @@ unsafe extern "C" fn interp_call_handler(
                 ctx,
             ))
         }
-    });
+        })
+    };
 
     match result {
         Ok(value) => {

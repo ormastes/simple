@@ -2779,6 +2779,30 @@ impl Lowerer {
         Ok(())
     }
 
+    /// A trait method's default belongs to the implementation that runs (`impl` may
+    /// declare another one), so a receiver of unknown type -- typed by the trait, by a
+    /// bound, or not at all -- cannot omit it.
+    pub(super) fn reject_default_of_unknown_receiver(
+        &self,
+        receiver: TypeId,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> LowerResult<()> {
+        match self.trait_defaulted_method_arity.get(method) {
+            Some(arity)
+                if args.len() < *arity
+                    && receiver == TypeId::ANY
+                    && !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) =>
+            {
+                Err(LowerError::Unsupported(format!(
+                    "call to `.{method}` omits an argument whose default depends on the type of the receiver, \
+                     which is not known here; pass the argument explicitly"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Named arguments on a METHOD call (`q.m(b: p, a: o)`, `Q.s(b:, a:)`):
     /// map them onto the declared slots exactly like a free function
     /// (`bind_named_call_args`). Without this the arguments were passed in
@@ -3174,10 +3198,28 @@ impl Lowerer {
         if matches!(self.module.types.get(struct_ty), Some(HirType::Bitfield { .. })) {
             return self.lower_bitfield_constructor(struct_ty, args, ctx);
         }
+        self.reject_initializer_construction(name, struct_ty, args.len())?;
         // Reorder named args to declared field slots and fill defaulted/omitted fields.
         let provided: Vec<(Option<&str>, &Expr)> = args.iter().map(|a| (a.name.as_deref(), &a.value)).collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, None, ctx)?;
         Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+    }
+
+    /// `T(args)` runs `T.__init__`, or a `new` of that arity without a return type
+    /// (`instantiate_class_with_def`). Compiled construction only stores `args` in the
+    /// fields, which skips that body and leaves its omitted parameters unset.
+    fn reject_initializer_construction(&self, name: &str, struct_ty: TypeId, arg_count: usize) -> LowerResult<()> {
+        let owner = self.module.types.get_type_name(struct_ty).unwrap_or(name);
+        let runs_new = self.initializer_new_types.contains(owner)
+            && self.method_param_names.get(&format!("{owner}.new")).is_some_and(|names| names.len() == arg_count);
+        if runs_new || self.method_param_names.contains_key(&format!("{owner}.__init__")) {
+            return Err(LowerError::Unsupported(format!(
+                "construction `{name}(...)` runs the initializer `{}` of the class, which compiled code cannot do; \
+                 use a `static fn` that returns the object",
+                if runs_new { "new" } else { "__init__" }
+            )));
+        }
+        Ok(())
     }
 
     /// Lower a PAREN-form struct-update construction `S(..base, field: v)`.

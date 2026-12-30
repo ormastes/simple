@@ -1,7 +1,7 @@
 # Linux GB10 N2: no runnable qualification executable (seed native-build stall + interpreter "value is not callable")
 
 - **Filed:** 2026-11-18
-- **Status:** open (2, 3, 4, 7 and 9 fixed; 1 diagnosed with a workaround; 8 and 10 open; 5 and 6 are interpreter-only — see the 2026-11-22 and 2026-11-23 sections)
+- **Status:** Partially Fixed (blockers 2, 3, 4, 7, 8, 9, 10 and corpus-case02 Engine2D leg fixed 2026-11-18..23; blocker 1 interpreted native-build throughput, blocker 5 seed interpreter extern, pure-Simple `host-gpu-native-all` link verification, and case02 Skia edge policy remain open)
 - **Blocks:** `doc/08_tracking/todo/simple_2d_skia_renderdoc_linux_n2_2026-09-27.md`
   (cases 01/06/02 on the NVIDIA GB10 have no worker readbacks)
 - **Host:** physical aarch64 Ubuntu 24.04.4 LTS, NVIDIA GB10. There is no

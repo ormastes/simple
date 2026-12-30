@@ -26,6 +26,10 @@ use crate::mir::MirFunction;
 
 /// Attribute prefix that marks a MIR function as sandboxed.
 pub const SANDBOX_ATTR_PREFIX: &str = "__jit_sandbox_state=";
+/// Attribute marking the synthesized register-fuel inner body of a self-recursive sandboxed function.
+pub const SANDBOX_REGFUEL_BODY_ATTR: &str = "__jit_sandbox_regfuel_body";
+/// Attribute prefix on the public entry wrapper naming its register-fuel inner body.
+pub const SANDBOX_REGFUEL_ENTRY_PREFIX: &str = "__jit_sandbox_regfuel_entry=";
 
 /// Trap codes returned to the host. 0 is "no trap".
 pub const TRAP_STEPS: i64 = 1;
@@ -170,6 +174,7 @@ pub unsafe extern "C" fn sandbox_slow_path(state: *mut SandboxState) {
     }
     let next = s.reserve.min(FUEL_SLICE);
     if next <= 0 {
+        s.reserve = 0;
         s.stop = TRAP_STEPS;
         sandbox_raise(TRAP_STEPS);
     }
@@ -178,6 +183,70 @@ pub unsafe extern "C" fn sandbox_slow_path(state: *mut SandboxState) {
     s.fuel = next - 1;
 }
 
+/// Sub-slice handed to a self-recursive register-fuel body between two stack/refill checks.
+/// Bounded-frame candidates (`<= 6` params, `<= 16` locals, `<= 32` MIR instructions ->
+/// worst-case frame with live spills + saved registers `<= 512` B, typically `32..64` B)
+/// grow the stack by at most `512 * 512 B = 256 KiB` (`<= STACK_RESERVE_BYTES / 2`),
+/// keeping at least a 2x margin (`>= 256 KiB`) inside `STACK_RESERVE_BYTES` (`512 KiB`)
+/// for `sandbox_regfuel_refill` and trap teardown before the OS guard page.
+pub const REGFUEL_SLICE: i64 = 512;
+
+/// Carve the initial register-fuel sub-slice out of `state.fuel` when entering a
+/// self-recursive register-fuel wrapper.
+///
+/// # Safety
+/// `state` must point to the live `SandboxState` owned by the running call.
+pub unsafe extern "C" fn sandbox_regfuel_enter(state: *mut SandboxState) -> i64 {
+    let s = &mut *state;
+    let take = s.fuel.clamp(0, REGFUEL_SLICE);
+    s.fuel -= take;
+    take
+}
+
+/// Refill a spent register-fuel sub-slice (when `reg_fuel` went negative to `-1`)
+/// and check `sp < state.stack_limit` once per `REGFUEL_SLICE` ticks.
+///
+/// # Safety
+/// `state` must point to the live `SandboxState` owned by the running call.
+pub unsafe extern "C" fn sandbox_regfuel_refill(state: *mut SandboxState, sp: u64) -> i64 {
+    let s = &mut *state;
+    if s.stop != 0 {
+        sandbox_raise(s.stop);
+    }
+    let take = if s.fuel > 0 {
+        let take = s.fuel.min(REGFUEL_SLICE);
+        s.fuel -= take;
+        take
+    } else {
+        if let Some(deadline) = s.deadline {
+            if std::time::Instant::now() >= deadline {
+                s.stop = TRAP_DEADLINE;
+                sandbox_raise(TRAP_DEADLINE);
+            }
+        }
+        if s.memory_limit > 0 && crate::mem_trace::live().saturating_sub(s.memory_base) > s.memory_limit {
+            s.stop = TRAP_MEMORY;
+            sandbox_raise(TRAP_MEMORY);
+        }
+        let next = s.reserve.min(FUEL_SLICE);
+        if next <= 0 {
+            s.fuel = -1;
+            s.reserve = 0;
+            s.stop = TRAP_STEPS;
+            sandbox_raise(TRAP_STEPS);
+        }
+        s.reserve -= next;
+        let take = next.min(REGFUEL_SLICE);
+        s.fuel = next - take;
+        take
+    };
+    let remaining = take - 1;
+    if sp < s.stack_limit {
+        s.fuel += remaining.max(0);
+        sandbox_raise(TRAP_STACK);
+    }
+    remaining
+}
 /// The sandbox state address of a marked function.
 pub fn sandbox_state_addr(func: &MirFunction) -> Option<i64> {
     func.attributes
@@ -186,13 +255,178 @@ pub fn sandbox_state_addr(func: &MirFunction) -> Option<i64> {
         .and_then(|addr| addr.parse::<i64>().ok())
 }
 
-/// Mark every function as sandboxed against the state at `state_addr`.
-pub fn mark_functions_sandboxed(functions: &mut [MirFunction], state_addr: i64) {
+/// True when `func` is a synthesized self-recursive inner body carrying `(fuel, stack_limit)` in registers.
+pub fn is_sandbox_regfuel_body(func: &MirFunction) -> bool {
+    func.attributes.iter().any(|attr| attr == SANDBOX_REGFUEL_BODY_ATTR)
+}
+
+/// Target inner body name when `func` is the thin entry wrapper for a register-fuel function.
+pub fn sandbox_regfuel_entry_target(func: &MirFunction) -> Option<&str> {
+    func.attributes
+        .iter()
+        .find_map(|attr| attr.strip_prefix(SANDBOX_REGFUEL_ENTRY_PREFIX))
+}
+
+/// True when `func` contains any call instruction that can grow the call stack.
+/// Leaf functions have a statically bounded frame (`<= MAX_FUNCTION_SLOTS * 8` bytes,
+/// well inside `STACK_RESERVE_BYTES`) and cannot recurse, so they need no stack check.
+pub fn func_needs_stack_check(func: &MirFunction) -> bool {
+    use crate::mir::MirInst;
+    func.blocks.iter().any(|block| {
+        block.instructions.iter().any(|inst| {
+            !matches!(
+                inst,
+                MirInst::ConstInt { .. }
+                    | MirInst::ConstFloat { .. }
+                    | MirInst::ConstBool { .. }
+                    | MirInst::Copy { .. }
+                    | MirInst::BinOp { .. }
+                    | MirInst::UnaryOp { .. }
+                    | MirInst::Cast { .. }
+                    | MirInst::LocalAddr { .. }
+                    | MirInst::Load { .. }
+                    | MirInst::Store { .. }
+            )
+        })
+    })
+}
+
+/// True when every block in `func.blocks` has a unique `BlockId` and every CFG
+/// terminator edge points strictly forward in `func.blocks` order (`succ_idx > i`).
+/// This is a strict topological order proof: the CFG is guaranteed acyclic (zero
+/// loops or self-edges) and guaranteed to have zero retreating edges during
+/// `compile_function_body`'s linear block translation.
+fn cfg_has_strict_forward_block_order(func: &MirFunction) -> bool {
+    let mut block_index = std::collections::HashMap::with_capacity(func.blocks.len());
+    for (idx, block) in func.blocks.iter().enumerate() {
+        if block_index.insert(block.id, idx).is_some() {
+            return false;
+        }
+    }
+    if !block_index.contains_key(&func.entry_block) {
+        return false;
+    }
+    for (idx, block) in func.blocks.iter().enumerate() {
+        for succ in block.terminator.successors() {
+            if !block_index.get(&succ).is_some_and(|&succ_idx| succ_idx > idx) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_self_recursive_regfuel_candidate(func: &MirFunction) -> bool {
+    use crate::hir::BinOp;
+    use crate::mir::{MirInst, Terminator};
+    if func.blocks.is_empty()
+        || func.name == "main"
+        || func.name.starts_with("__")
+        || func.params.len() > 6
+        || func.locals.len() > 16
+        || super::shared::implicit_local_param_slots(func) != 0
+        || !func.outlined_bodies.is_empty()
+        || func.generator_states.is_some()
+        || func.async_states.is_some()
+        || func.fresh_closure_call_ids.is_some()
+        || !cfg_has_strict_forward_block_order(func)
+    {
+        return false;
+    }
+    let total_insts: usize = func.blocks.iter().map(|b| b.instructions.len()).sum();
+    if total_insts > 32 {
+        return false;
+    }
+    let mut has_self_call = false;
+    for block in &func.blocks {
+        if !matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Switch { .. }
+        ) {
+            return false;
+        }
+        for inst in &block.instructions {
+            match inst {
+                MirInst::ConstInt { .. }
+                | MirInst::ConstFloat { .. }
+                | MirInst::ConstBool { .. }
+                | MirInst::Copy { .. }
+                | MirInst::UnaryOp { .. }
+                | MirInst::Cast { .. }
+                | MirInst::LocalAddr { .. }
+                | MirInst::Load { .. }
+                | MirInst::Store { .. } => {}
+                MirInst::BinOp { op, .. } if !matches!(op, BinOp::Div | BinOp::Mod) => {}
+                MirInst::Call { target, args, .. }
+                    if target.name() == func.name && args.len() == func.params.len() =>
+                {
+                    has_self_call = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    has_self_call
+}
+
+/// Mark every function as sandboxed against the state at `state_addr`, and
+/// split pure self-recursive functions into a thin memory-syncing entry wrapper
+/// plus a register-fuel inner body so recursive calls touch no memory for fuel
+/// or stack-limit checks between slices.
+pub fn mark_functions_sandboxed(functions: &mut Vec<MirFunction>, state_addr: i64) {
+    use crate::mir::{BlockId, CallTarget, MirBlock, MirInst, Terminator, VReg};
     let attr = format!("{SANDBOX_ATTR_PREFIX}{state_addr}");
-    for func in functions {
-        func.attributes.retain(|a| !a.starts_with(SANDBOX_ATTR_PREFIX));
+    for func in functions.iter_mut() {
+        func.attributes.retain(|a| {
+            !a.starts_with(SANDBOX_ATTR_PREFIX)
+                && a != SANDBOX_REGFUEL_BODY_ATTR
+                && !a.starts_with(SANDBOX_REGFUEL_ENTRY_PREFIX)
+        });
         func.attributes.push(attr.clone());
     }
+    let existing_names: std::collections::HashSet<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let mut synthesized: Vec<MirFunction> = Vec::new();
+    for func in functions.iter_mut() {
+        if !is_self_recursive_regfuel_candidate(func) {
+            continue;
+        }
+        let body_name = format!("__sandbox_regfuel__{}", func.name);
+        if existing_names.contains(&body_name) {
+            continue;
+        }
+        let orig_name = func.name.clone();
+        let mut body_func = func.clone();
+        body_func.name = body_name.clone();
+        body_func.visibility = simple_parser::ast::Visibility::Private;
+        for block in &mut body_func.blocks {
+            for inst in &mut block.instructions {
+                if let MirInst::Call { target, .. } = inst {
+                    if target.name() == orig_name {
+                        *target = CallTarget::Pure(body_name.clone());
+                    }
+                }
+            }
+        }
+        body_func.attributes.push(SANDBOX_REGFUEL_BODY_ATTR.to_string());
+
+        // Replace `func`'s MIR blocks with a 1-block reference to `body_name` so
+        // `referenced_call_names` keeps `body_name` declared; `compile_function_body`
+        // lowers `SANDBOX_REGFUEL_ENTRY_PREFIX` directly to the load-call-store wrapper.
+        let mut entry_block = MirBlock::new(BlockId(0));
+        entry_block.instructions.push(MirInst::Call {
+            dest: Some(VReg(0)),
+            target: CallTarget::Pure(body_name.clone()),
+            args: Vec::new(),
+        });
+        entry_block.terminator = Terminator::Return(Some(VReg(0)));
+        func.blocks = vec![entry_block];
+        func.entry_block = BlockId(0);
+        func.locals.clear();
+        func.attributes
+            .push(format!("{SANDBOX_REGFUEL_ENTRY_PREFIX}{body_name}"));
+        synthesized.push(body_func);
+    }
+    functions.extend(synthesized);
 }
 
 fn call_helper(builder: &mut FunctionBuilder, call_conv: CallConv, helper: usize, arg: cranelift_codegen::ir::Value) {
@@ -274,16 +508,61 @@ pub fn emit_load_fuel(builder: &mut FunctionBuilder, state_addr: i64, fuel_var: 
     builder.def_var(fuel_var, fuel);
 }
 
+/// Flush `fuel_var` back to the fuel cell `[state + 0]` on function exit or cold trap.
+pub fn emit_store_fuel(builder: &mut FunctionBuilder, state_addr: i64, fuel_var: Variable) {
+    let fuel = builder.use_var(fuel_var);
+    let state = builder.ins().iconst(types::I64, state_addr);
+    builder.ins().store(MemFlags::trusted(), fuel, state, 0);
+}
+
+/// Entry tick for a `SANDBOX_REGFUEL_BODY_ATTR` function: pure 2-instruction
+/// register decrement + branch (`subs fuel, fuel, #1; b.lt cold`), with zero
+/// memory accesses and stack-limit check amortized once per `REGFUEL_SLICE` in `cold`.
+pub fn emit_regfuel_entry_tick(
+    builder: &mut FunctionBuilder,
+    call_conv: CallConv,
+    state_addr: i64,
+    fuel_var: Variable,
+) {
+    let fuel = builder.use_var(fuel_var);
+    let fuel = builder.ins().iadd_imm(fuel, -1);
+    builder.def_var(fuel_var, fuel);
+
+    let cold = builder.create_block();
+    let cont = builder.create_block();
+    builder.set_cold_block(cold);
+
+    let spent = builder.ins().icmp_imm(IntCC::SignedLessThan, fuel, 0);
+    builder.ins().brif(spent, cold, &[], cont, &[]);
+
+    builder.switch_to_block(cold);
+    builder.seal_block(cold);
+    let state_cold = builder.ins().iconst(types::I64, state_addr);
+    let sp = builder.ins().get_stack_pointer(types::I64);
+    let mut sig = Signature::new(call_conv);
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let sig_ref = builder.import_signature(sig);
+    let callee = builder.ins().iconst(types::I64, sandbox_regfuel_refill as *const () as usize as i64);
+    let call = builder.ins().call_indirect(sig_ref, callee, &[state_cold, sp]);
+    let refilled = builder.inst_results(call)[0];
+    builder.def_var(fuel_var, refilled);
+    builder.ins().jump(cont, &[]);
+
+    builder.switch_to_block(cont);
+    builder.seal_block(cont);
+}
+
 /// A back-edge tick for a `fuel_in_register` function: decrement the
-/// register copy and store it, so the cell stays current for the slow path
-/// and for the caller. Leaves the builder in a fresh sealed block.
+/// register copy with no memory store on the hot path; the fuel cell is synced
+/// only in the cold refill block, on cold trap exits, and on function return.
+/// Leaves the builder in a fresh sealed block.
 pub fn emit_tick_in_register(builder: &mut FunctionBuilder, call_conv: CallConv, state_addr: i64, fuel_var: Variable) {
     let flags = MemFlags::trusted();
     let fuel = builder.use_var(fuel_var);
     let fuel = builder.ins().iadd_imm(fuel, -1);
     builder.def_var(fuel_var, fuel);
-    let state = builder.ins().iconst(types::I64, state_addr);
-    builder.ins().store(flags, fuel, state, 0);
 
     let cold = builder.create_block();
     let cont = builder.create_block();
@@ -294,6 +573,7 @@ pub fn emit_tick_in_register(builder: &mut FunctionBuilder, call_conv: CallConv,
     builder.switch_to_block(cold);
     builder.seal_block(cold);
     let state_cold = builder.ins().iconst(types::I64, state_addr);
+    builder.ins().store(flags, fuel, state_cold, 0);
     call_helper(builder, call_conv, sandbox_slow_path as usize, state_cold);
     emit_load_fuel(builder, state_addr, fuel_var);
     builder.ins().jump(cont, &[]);
@@ -346,6 +626,17 @@ pub fn emit_low_pointer_guard(
 /// Guard an integer divisor: a zero divisor leaves the sandbox with
 /// `TRAP_DIV_ZERO`. Leaves the builder in a fresh sealed block.
 pub fn emit_div_zero_guard(builder: &mut FunctionBuilder, call_conv: CallConv, divisor: cranelift_codegen::ir::Value) {
+    emit_div_zero_guard_with_fuel(builder, call_conv, divisor, None);
+}
+
+/// Like [`emit_div_zero_guard`], also flushing a register-carried `fuel_var`
+/// to `[state + 0]` in the cold trap block before leaving the sandbox.
+pub fn emit_div_zero_guard_with_fuel(
+    builder: &mut FunctionBuilder,
+    call_conv: CallConv,
+    divisor: cranelift_codegen::ir::Value,
+    flush_fuel: Option<(i64, Variable)>,
+) {
     let trap_block = builder.create_block();
     let ok_block = builder.create_block();
     builder.set_cold_block(trap_block);
@@ -354,6 +645,9 @@ pub fn emit_div_zero_guard(builder: &mut FunctionBuilder, call_conv: CallConv, d
 
     builder.switch_to_block(trap_block);
     builder.seal_block(trap_block);
+    if let Some((state_addr, fuel_var)) = flush_fuel {
+        emit_store_fuel(builder, state_addr, fuel_var);
+    }
     emit_raise(builder, call_conv, TRAP_DIV_ZERO);
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(15));
 
@@ -419,11 +713,156 @@ extern "C" fn sandbox_poll_hook() {
 }
 
 /// Leave the sandbox with `TRAP_DEADLINE` when `state`'s task is past it.
+#[inline]
 fn check_deadline(state: &mut SandboxState) {
     if state.deadline_ticks != 0 && now_ticks() >= state.deadline_ticks {
         state.stop = TRAP_DEADLINE;
         sandbox_raise(TRAP_DEADLINE);
     }
+}
+
+/// Poll the active sandbox task's deadline on this thread (used by linear
+/// sandbox runtime wrappers).
+#[inline]
+pub fn poll_active_deadline() {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+        unsafe { check_deadline(&mut *state) };
+    }
+}
+
+/// True when allocating `extra_bytes` more would exceed the active sandbox
+/// task's `memory_limit` on this thread (without raising yet, allowing callers
+/// to drop temporary Rust buffers before trapping).
+#[inline]
+pub fn would_exceed_active_memory_allowance(extra_bytes: usize) -> bool {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if state.is_null() {
+        return false;
+    }
+    // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+    let s = unsafe { &*state };
+    if s.memory_limit == 0 {
+        return false;
+    }
+    let live_growth = crate::mem_trace::live().saturating_sub(s.memory_base);
+    live_growth.saturating_add(extra_bytes) > s.memory_limit
+}
+
+/// Record `TRAP_MEMORY` on the active `SandboxState` (if any) and leave the sandbox.
+pub fn raise_active_memory_limit() -> ! {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+        unsafe { (*state).stop = TRAP_MEMORY };
+    }
+    sandbox_raise(TRAP_MEMORY)
+}
+
+/// Check whether allocating `extra_bytes` more (on top of `extra_non_transient`
+/// C-heap bytes already allocated during this task) would exceed the active
+/// sandbox task's `memory_limit`; if so, leave immediately with `TRAP_MEMORY`.
+#[inline]
+pub fn check_active_memory_allowance(extra_bytes: usize) {
+    if would_exceed_active_memory_allowance(extra_bytes) {
+        raise_active_memory_limit();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active host Cranelift JIT table (hybrid `simple run` sandbox callbacks)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostJitArgKind {
+    Int,
+    Float,
+    Bool,
+    Text,
+    Void,
+    Any,
+    Unsupported,
+}
+
+impl HostJitArgKind {
+    pub fn from_type_id(ty: crate::hir::TypeId) -> Self {
+        use crate::hir::TypeId;
+        match ty {
+            TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64 => Self::Int,
+            TypeId::F64 => Self::Float,
+            TypeId::BOOL => Self::Bool,
+            TypeId::STRING => Self::Text,
+            TypeId::VOID | TypeId::NIL => Self::Void,
+            TypeId::ANY => Self::Any,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostJitFnEntry {
+    pub ptr: usize,
+    pub params: Vec<HostJitArgKind>,
+    pub ret: HostJitArgKind,
+}
+
+thread_local! {
+    static ACTIVE_HOST_JITS: std::cell::RefCell<Vec<*const std::collections::HashMap<String, HostJitFnEntry>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct ActiveHostJitScope<'a> {
+    _marker: std::marker::PhantomData<&'a std::collections::HashMap<String, HostJitFnEntry>>,
+}
+
+impl Drop for ActiveHostJitScope<'_> {
+    fn drop(&mut self) {
+        let _ = ACTIVE_HOST_JITS.try_with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Push `table` as the active host JIT function directory on this thread while
+/// the returned guard lives. The `'a` lifetime ties the returned guard to the
+/// borrow of `table` so `table` cannot be dropped or mutated before `Drop` pops
+/// its pointer from `ACTIVE_HOST_JITS`.
+pub fn enter_active_host_jit<'a>(
+    table: &'a std::collections::HashMap<String, HostJitFnEntry>,
+) -> ActiveHostJitScope<'a> {
+    let ptr = table as *const std::collections::HashMap<String, HostJitFnEntry>;
+    ACTIVE_HOST_JITS.with(|stack| stack.borrow_mut().push(ptr));
+    ActiveHostJitScope {
+        _marker: std::marker::PhantomData,
+    }
+}
+
+/// True when a host `JitCompiler` scope is active on this thread.
+pub fn has_active_host_jit() -> bool {
+    ACTIVE_HOST_JITS.with(|stack| !stack.borrow().is_empty())
+}
+
+/// Look up a compiled host function in the innermost active host JIT on this thread.
+pub fn lookup_active_host_jit_fn(name: &str) -> Option<HostJitFnEntry> {
+    ACTIVE_HOST_JITS.with(|stack| {
+        for &table_ptr in stack.borrow().iter().rev() {
+            if !table_ptr.is_null() {
+                // SAFETY: `table_ptr` is pushed by `enter_active_host_jit` and popped on Drop.
+                if let Some(entry) = unsafe { (*table_ptr).get(name) } {
+                    return Some(entry.clone());
+                }
+            }
+        }
+        None
+    })
 }
 
 thread_local! {
@@ -597,9 +1036,9 @@ extern "C" fn runtime_thunk<const SLOT: usize>(a0: i64, a1: i64, a2: i64, a3: i6
     // result; unused argument registers are ignored by the callee.
     let real: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(target) };
     let result = real(a0, a1, a2, a3, a4, a5);
-    let state = ACTIVE_STATE.with(|s| s.get());
     if !state.is_null() {
-        // SAFETY: as above.
+        // SAFETY: `real` is a language-runtime function (never a host callback),
+        // so `ACTIVE_STATE` on this thread is unchanged across `real`.
         check_deadline(unsafe { &mut *state });
     }
     result
@@ -690,5 +1129,111 @@ mod tests {
         // An overspent negative fuel never reports more than step_limit.
         s.fuel = -10;
         assert_eq!(s.steps_used(), FUEL_SLICE + 3);
+    }
+
+    #[test]
+    fn regfuel_candidate_accepts_acyclic_self_recursion_and_rejects_loops() {
+        use crate::hir::{BinOp, TypeId};
+        use crate::mir::{BlockId, CallTarget, MirBlock, MirInst, MirLocal, Terminator, VReg};
+        use simple_parser::ast::Visibility;
+
+        assert_eq!(REGFUEL_SLICE, 512);
+
+        let make_param = |name: &str| MirLocal {
+            name: name.to_string(),
+            ty: TypeId::I64,
+            kind: crate::mir::LocalKind::Parameter,
+            is_ghost: false,
+        };
+
+        // Acyclic fib-like DAG: Block(0) -> Branch(Block(1), Block(2)), both return.
+        let mut dag_fn = MirFunction::new("fib_dag".to_string(), TypeId::I64, Visibility::Public);
+        dag_fn.params.push(make_param("n"));
+        dag_fn.blocks.clear();
+        let mut b0 = MirBlock::new(BlockId(0));
+        b0.instructions.push(MirInst::ConstInt {
+            dest: VReg(1),
+            value: 1,
+        });
+        b0.terminator = Terminator::Branch {
+            cond: VReg(1),
+            then_block: BlockId(1),
+            else_block: BlockId(2),
+        };
+        let mut b1 = MirBlock::new(BlockId(1));
+        b1.terminator = Terminator::Return(Some(VReg(0)));
+        let mut b2 = MirBlock::new(BlockId(2));
+        b2.instructions.push(MirInst::BinOp {
+            dest: VReg(2),
+            op: BinOp::Sub,
+            left: VReg(0),
+            right: VReg(1),
+        });
+        b2.instructions.push(MirInst::Call {
+            dest: Some(VReg(3)),
+            target: CallTarget::Pure("fib_dag".to_string()),
+            args: vec![VReg(2)],
+        });
+        b2.terminator = Terminator::Return(Some(VReg(3)));
+        dag_fn.blocks = vec![b0, b1, b2];
+        assert!(is_self_recursive_regfuel_candidate(&dag_fn));
+
+        // Self-recursive function with an internal loop back-edge Block(2) -> Block(1) MUST be rejected.
+        let mut loop_fn = dag_fn.clone();
+        loop_fn.name = "rec_with_loop".to_string();
+        loop_fn.blocks[2].instructions[1] = MirInst::Call {
+            dest: Some(VReg(3)),
+            target: CallTarget::Pure("rec_with_loop".to_string()),
+            args: vec![VReg(2)],
+        };
+        loop_fn.blocks[1].terminator = Terminator::Jump(BlockId(2));
+        loop_fn.blocks[2].terminator = Terminator::Branch {
+            cond: VReg(1),
+            then_block: BlockId(1),
+            else_block: BlockId(3),
+        };
+        let mut b3 = MirBlock::new(BlockId(3));
+        b3.terminator = Terminator::Return(Some(VReg(3)));
+        loop_fn.blocks.push(b3);
+        assert!(!is_self_recursive_regfuel_candidate(&loop_fn));
+
+        // Self-loop Block(1) -> Block(1) MUST also be rejected.
+        let mut self_loop_fn = dag_fn;
+        self_loop_fn.blocks[1].terminator = Terminator::Jump(BlockId(1));
+        assert!(!is_self_recursive_regfuel_candidate(&self_loop_fn));
+    }
+
+    #[test]
+    fn active_host_jit_scope_tracks_lifetime_and_pops_in_lifo_order() {
+        let mut outer = std::collections::HashMap::new();
+        outer.insert(
+            "host_f".to_string(),
+            HostJitFnEntry {
+                ptr: 0x1111,
+                params: vec![HostJitArgKind::Int],
+                ret: HostJitArgKind::Int,
+            },
+        );
+        assert!(!has_active_host_jit());
+        {
+            let _outer_guard = enter_active_host_jit(&outer);
+            assert!(has_active_host_jit());
+            assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x1111);
+            {
+                let mut inner = std::collections::HashMap::new();
+                inner.insert(
+                    "host_f".to_string(),
+                    HostJitFnEntry {
+                        ptr: 0x2222,
+                        params: vec![HostJitArgKind::Int],
+                        ret: HostJitArgKind::Int,
+                    },
+                );
+                let _inner_guard = enter_active_host_jit(&inner);
+                assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x2222);
+            }
+            assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x1111);
+        }
+        assert!(!has_active_host_jit());
     }
 }

@@ -1,0 +1,75 @@
+"""
+## Purpose and audience
+Purpose: Pin that a CUDA device helper (a function without @gpu_kernel) with a
+variable integer divisor compiles to PTX. MIR lowering gives such a helper a
+zero check that ends in `MirTerminator.Abort` on non-hosted targets; the CUDA
+backend must lower that to `trap;` and keep the division.
+Audience: compiler engineers working on MIR lowering or the CUDA backends.
+"""
+# @cover src/plugins/backend_cuda/cuda_backend.spl
+# @cover src/compiler/70.backend/backend/cuda_backend.spl
+# Regression: PR #22443 (todo_db row 1244) added the zero check, and both CUDA
+# backends rejected the Abort: "CUDA backend does not support terminator".
+# @manual_section: cuda-helper-div-zero-trap
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.{MirModule}
+use compiler.mir._MirLowering.module_lowering.*
+use plugins.backend_cuda.cuda_backend.{CudaBackend}
+use compiler.backend.backend.cuda_backend.{CudaBackend as CompilerCudaBackend}
+
+fn lower(src: text) -> MirModule:
+    val module = parse_full_frontend(src, "cuda_helper_div.spl", "cuda_helper_div", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("cuda_helper_div.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.lower_module(hir)
+
+fn plugin_ptx(src: text) -> text:
+    val compiled = CudaBackend.create((8, 6)).compile(lower(src))
+    if compiled.is_ok(): compiled.unwrap().ptx else: "error: " + compiled.unwrap_err().message
+
+fn compiler_ptx(src: text) -> text:
+    val compiled = CompilerCudaBackend.create((8, 6)).compile(lower(src))
+    if compiled.is_ok(): compiled.unwrap().ptx else: "error: " + compiled.unwrap_err().message
+
+fn count(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+val DIV_HELPER = "fn wrap(a: i64, b: i64) -> i64:\n    a / b\n"
+val U32_HELPER = "fn wrap(a: u32, b: u32) -> u32:\n    a / b\n"
+val COMPOUND_HELPER = "fn wrap(a: i64, b: i64) -> i64:\n    var x = a\n    x /= b\n    x\n"
+val ADD_HELPER = "fn wrap(a: i64, b: i64) -> i64:\n    a + b\n"
+
+describe "CUDA device helper with a variable divisor":
+    it "compiles a helper division to a guarded div in the plugin backend":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a / b in a helper and read the trap and the division")
+        val ptx = plugin_ptx(DIV_HELPER)
+        expect(ptx).to_contain("div.s64")
+        expect(count(ptx, "trap;")).to_equal(1)
+
+    it "compiles a helper division to a guarded div in the compiler backend":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile the same helper through the compiler-owned CUDA backend")
+        val ptx = compiler_ptx(DIV_HELPER)
+        expect(ptx).to_contain("div.s64")
+        expect(count(ptx, "trap;")).to_equal(1)
+
+    it "compiles a u32 division and a compound division in both backends":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a / b on u32 and x /= b through both backends")
+        for ptx in [plugin_ptx(U32_HELPER), compiler_ptx(U32_HELPER), plugin_ptx(COMPOUND_HELPER), compiler_ptx(COMPOUND_HELPER)]:
+            expect(ptx).to_contain("div.")
+            expect(count(ptx, "trap;")).to_equal(1)
+
+    it "adds no trap to a helper that does not divide":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a + b in a helper")
+        val ptx = plugin_ptx(ADD_HELPER)
+        expect(ptx).to_contain("add.s64")
+        expect(count(ptx, "trap;")).to_equal(0)
