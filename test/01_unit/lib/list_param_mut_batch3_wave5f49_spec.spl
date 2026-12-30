@@ -1,0 +1,123 @@
+# Regression specification for Wave 5F-49 list-parameter mut batch 3 fixes.
+# Exercises representative fixed lightweight-closure modules under both SEED and
+# self-hosted S2_V2 within MemoryMax=5G: wine_hello_fixture, xxhash, poly1305,
+# nogc_async_mut dns/wire, and sksl/parser.
+# Modules whose transitive imports pull in app.io or the compiler tree
+# (zip_writer, driver_public_shared, driver_provider_compile_wire_v1,
+# bytecode_writer, settlement/builder, effects, deprecated,
+# match_exhaustiveness, execir, superblock, multipart_response, sync dns)
+# are verified by their dedicated unit suites.
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.wine_hello_fixture.{wine_known_hello_exe_fixture_bytes}
+use std.common.crypto.xxhash.{xxhash64, xxhash64_init, xxhash64_update, xxhash64_finalize}
+use std.common.crypto.poly1305.{poly1305_mac}
+use std.nogc_async_mut.dns.wire.{
+    wire_push_u8,
+    wire_push_u16,
+    wire_push_u32,
+    dns_wire_encode_query,
+    dns_wire_decode_message
+}
+use std.skia.feature.sksl.{TokenKind, Token, AstNodeKind, parse_sksl}
+
+fn _wave5f49_seq_bytes(start: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(((start + i) & 0xff) as u8)
+        i = i + 1
+    out
+
+fn _wave5f49_tok(kind: TokenKind, text: String) -> Token:
+    Token(kind: kind, text: text, line: 1, column: 1)
+
+describe "Wave 5F-49 list parameter mut batch 3 regression suite":
+    it "builds wine_hello_fixture PE bytes through mut _put_* helpers":
+        val bytes = wine_known_hello_exe_fixture_bytes()
+        expect(bytes.len()).to_equal(1024)
+        # DOS header MZ and e_lfanew = 0x80 (written via _put_u32_le)
+        expect(bytes[0]).to_equal(0x4du8)
+        expect(bytes[1]).to_equal(0x5au8)
+        expect(bytes[0x3c]).to_equal(0x80u8)
+        # PE signature and AMD64 machine 0x8664 (written via _put_u16_le)
+        expect(bytes[0x80]).to_equal(0x50u8)
+        expect(bytes[0x81]).to_equal(0x45u8)
+        expect(bytes[0x84]).to_equal(0x64u8)
+        expect(bytes[0x85]).to_equal(0x86u8)
+        # KERNEL32.dll at 0x250 (_put_kernel32_name)
+        expect(bytes[0x250]).to_equal(0x4bu8)
+        expect(bytes[0x25b]).to_equal(0x6cu8)
+        # SIMPLE_WINE_HELLO marker at 0x300 (_put_hello_marker)
+        expect(bytes[0x300]).to_equal(0x53u8)
+        expect(bytes[0x310]).to_equal(0x4fu8)
+        # SIMPLE_WINE_STDOUT: payload at 0x320 (_put_hello_stdout_payload)
+        expect(bytes[0x320]).to_equal(0x53u8)
+        # Code prologue at 0x200 (_put_hello_code)
+        expect(bytes[0x200]).to_equal(0x48u8)
+        expect(bytes[0x205]).to_equal(0x57u8)
+
+    it "streams xxhash64_update across 32-byte stripes without mutating caller bindings":
+        val full = _wave5f49_seq_bytes(0, 100)
+        val oneshot = xxhash64(full, 7u64)
+        val s1 = xxhash64_update(xxhash64_init(7u64), _wave5f49_seq_bytes(0, 13))
+        val s2 = xxhash64_update(s1, _wave5f49_seq_bytes(13, 40))
+        val s3 = xxhash64_update(s2, _wave5f49_seq_bytes(53, 47))
+        expect(xxhash64_finalize(s3)).to_equal(oneshot)
+
+    it "finalizes poly1305 MAC tag bytes through mut _put_le_u32":
+        # RFC 8439 Section 2.5.2 test vector: a8:06:1d:c1:30:51:36:c6:c2:2b:8b:af:0c:01:27:a9
+        val key: [u8] = [
+            0x85u8, 0xd6u8, 0xbeu8, 0x78u8, 0x57u8, 0x55u8, 0x6du8, 0x33u8,
+            0x7fu8, 0x44u8, 0x52u8, 0xfeu8, 0x42u8, 0xd5u8, 0x06u8, 0xa8u8,
+            0x01u8, 0x03u8, 0x80u8, 0x8au8, 0xfbu8, 0x0du8, 0xb2u8, 0xfdu8,
+            0x4au8, 0xbfu8, 0xf6u8, 0xafu8, 0x41u8, 0x49u8, 0xf5u8, 0x1bu8
+        ]
+        val msg: [u8] = [
+            0x43u8, 0x72u8, 0x79u8, 0x70u8, 0x74u8, 0x6fu8, 0x67u8, 0x72u8,
+            0x61u8, 0x70u8, 0x68u8, 0x69u8, 0x63u8, 0x20u8, 0x46u8, 0x6fu8,
+            0x72u8, 0x75u8, 0x6du8, 0x20u8, 0x52u8, 0x65u8, 0x73u8, 0x65u8,
+            0x61u8, 0x72u8, 0x63u8, 0x68u8, 0x20u8, 0x47u8, 0x72u8, 0x6fu8,
+            0x75u8, 0x70u8
+        ]
+        val tag = poly1305_mac(key, msg)
+        expect(tag.len()).to_equal(16)
+        expect(tag[0]).to_equal(0xa8u8)
+        expect(tag[1]).to_equal(0x06u8)
+        expect(tag[14]).to_equal(0x27u8)
+        expect(tag[15]).to_equal(0xa9u8)
+
+    it "encodes async DNS wire buffers via value-preserving wire_push_* helpers":
+        val ab0 = wire_push_u8([], 0x12)
+        val ab1 = wire_push_u16(ab0, 0x3456)
+        val ab2 = wire_push_u32(ab1, 0x789abcde)
+        expect(ab2.len()).to_equal(7)
+        expect(ab2[0]).to_equal(0x12u8)
+        expect(ab2[1]).to_equal(0x34u8)
+        expect(ab2[2]).to_equal(0x56u8)
+        expect(ab2[3]).to_equal(0x78u8)
+        expect(ab2[6]).to_equal(0xdeu8)
+
+        val aq = dns_wire_encode_query(0x4321, "example.com", 1)
+        val adec = dns_wire_decode_message(aq)
+        expect(adec.valid).to_equal(true)
+        expect(adec.message.1.len()).to_equal(1)
+        expect(adec.message.0.0).to_equal(0x4321)
+
+    it "parses SkSL function body statements through mut body and errors helpers":
+        var toks: [Token] = []
+        toks.push(_wave5f49_tok(TokenKind.Keyword, "float"))
+        toks.push(_wave5f49_tok(TokenKind.Identifier, "f"))
+        toks.push(_wave5f49_tok(TokenKind.Punctuation, "("))
+        toks.push(_wave5f49_tok(TokenKind.Punctuation, ")"))
+        toks.push(_wave5f49_tok(TokenKind.Punctuation, r"{"))
+        toks.push(_wave5f49_tok(TokenKind.Keyword, "return"))
+        toks.push(_wave5f49_tok(TokenKind.IntLiteral, "42"))
+        toks.push(_wave5f49_tok(TokenKind.Punctuation, ";"))
+        toks.push(_wave5f49_tok(TokenKind.Punctuation, r"}"))
+        toks.push(_wave5f49_tok(TokenKind.Eof, ""))
+        val res = parse_sksl(toks)
+        expect(res.errors.len()).to_equal(0)
+        expect(res.ast.len()).to_equal(1)
+        expect(res.ast[0].kind).to_equal(AstNodeKind.Function)
+        expect(res.ast[0].children.len()).to_equal(1)

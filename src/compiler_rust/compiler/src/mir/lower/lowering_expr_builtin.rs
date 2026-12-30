@@ -582,12 +582,23 @@ impl<'a> MirLowerer<'a> {
                 None
             };
             let owner = owned_option.map(|value| self.emit_object_unscoped_answer(value)).transpose()?;
+            let is_erased_any = expr_ty == TypeId::ANY
+                || matches!(self.type_registry.and_then(|r| r.get(expr_ty)), Some(HirType::Any));
+            let payload_call_name = if self.signed_word_lane && is_erased_any {
+                match name {
+                    "rt_enum_payload" => "rt_enum_payload_tagged",
+                    "rt_unwrap_or_trap" => "rt_unwrap_or_trap_tagged",
+                    _ => name,
+                }
+            } else {
+                name
+            };
             let raw_result = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
                     dest: Some(dest),
-                    target: CallTarget::from_name(name),
+                    target: CallTarget::from_name(payload_call_name),
                     args: vec![arg_reg],
                 });
                 dest

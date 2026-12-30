@@ -238,40 +238,11 @@ impl MirToLlvm:
         # rt_array_new), so declare it `ptr` here to match every other
         # array-handle-returning rt_array_* function above.
         self.emit_runtime_declaration(provider_symbols, "declare ptr @rt_array_repeat(i64, i64) nounwind willreturn")
-        self.emit_runtime_declaration(provider_symbols, "declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+        # Bounds/index guards and `__simple_intrinsic_bounds_check` are emitted
+        # on demand after function translation (see core_codegen.spl) so
+        # freestanding/baremetal modules without bounds checks never pull an
+        # unreferenced relocation to `__simple_intrinsic_bounds_check`.
         if not self.debug_info:
-            # Keep this branch inside a private function so inlining cannot
-            # change the MIR block labels used to construct LLVM phi nodes.
-            self.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline nounwind {")
-            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
-            self.builder.emit("  %below = icmp slt i64 %index, %len")
-            self.builder.emit("  %valid = and i1 %nonnegative, %below")
-            self.builder.emit("  br i1 %valid, label %done, label %failed")
-            self.builder.emit("failed:")
-            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
-            self.builder.emit("  br label %done")
-            self.builder.emit("done:")
-            self.builder.emit("  ret void")
-            self.builder.emit("}")
-            # An index in range costs the same as above; -len..-1 is looked at
-            # only in the branch that leaves the fast path.
-            self.builder.emit("define private void @simple.index.guard(i64 %index, i64 %len) alwaysinline nounwind {")
-            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
-            self.builder.emit("  %below = icmp slt i64 %index, %len")
-            self.builder.emit("  %valid = and i1 %nonnegative, %below")
-            self.builder.emit("  br i1 %valid, label %done, label %outside")
-            self.builder.emit("outside:")
-            self.builder.emit("  %from_end = add i64 %index, %len")
-            self.builder.emit("  %reaches = icmp sge i64 %from_end, 0")
-            self.builder.emit("  %negative = icmp slt i64 %index, 0")
-            self.builder.emit("  %named = and i1 %negative, %reaches")
-            self.builder.emit("  br i1 %named, label %done, label %failed")
-            self.builder.emit("failed:")
-            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
-            self.builder.emit("  br label %done")
-            self.builder.emit("done:")
-            self.builder.emit("  ret void")
-            self.builder.emit("}")
             val dense_os_ok = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
             val dense_arch_ok = self.target_arch == "x86_64" or self.target_arch == "aarch64"
             if dense_os_ok and dense_arch_ok:
@@ -776,7 +747,6 @@ impl MirToLlvm:
         self.defined_func_names["rt_eprint_str"] = true
         self.defined_func_names["rt_eprintln_str"] = true
         self.defined_func_names["rt_panic"] = true
-        self.defined_func_names["__simple_intrinsic_bounds_check"] = true
         self.defined_func_names["rt_text_eq_any"] = true
         self.defined_func_names["rt_text_cmp_any"] = true
         self.defined_func_names["rt_raw_u64_to_string"] = true
@@ -799,6 +769,9 @@ impl MirToLlvm:
         # was used, and a 32-bit callee read the payload from other registers.
         self.remember_function_param_types("rt_enum_new", ["i32", "i32", "i64"])
         self.remember_function_param_types("rt_enum_new_none", ["i32", "i32", "i64"])
+        self.remember_function_param_types("rt_enum_new_raw_f64", ["i32", "i32", "i64"])
+        self.remember_function_param_types("rt_enum_payload_tagged", ["i64"])
+        self.remember_function_param_types("rt_unwrap_or_trap_tagged", ["i64"])
         self.remember_function_param_types("rt_raw_i64_to_string", ["i64"])
         self.remember_function_param_types("rt_raw_u64_to_string", ["i64"])
         self.remember_function_param_types("rt_raw_bool_to_string", ["i64"])

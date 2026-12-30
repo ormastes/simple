@@ -404,10 +404,10 @@ fn codegen_bare_unwrap_calls_rt_unwrap_or_self_not_rt_enum_payload() {
     // `unwrap_or` was moved to its own `rt_unwrap_or_value` helper later, by
     // f1f8dba2e69; see the sibling test below.
     assert!(
-        object_relocates_to_symbol(&object, "rt_unwrap_or_trap"),
-        "bare .unwrap() must compile to a call to rt_unwrap_or_trap (correct fallback: \
+        object_relocates_to_symbol(&object, "rt_unwrap_or_trap_tagged"),
+        "bare .unwrap() must compile to a call to rt_unwrap_or_trap_tagged (correct fallback: \
          returns the receiver unchanged for a non-enum/flat-nullable value, unwraps \
-         Ok/Some for Result/Option, and traps on Err/None)"
+         Ok/Some for Result/Option with raw-f64 boxing, and traps on Err/None)"
     );
     assert!(
         !object_relocates_to_symbol(&object, "rt_enum_payload"),
@@ -488,8 +488,8 @@ fn codegen_chained_unwrap_calls_use_rt_unwrap_or_self_at_every_step() {
     });
 
     assert!(
-        object_relocates_to_symbol(&object, "rt_unwrap_or_trap"),
-        "every .unwrap() call in a chain must compile to rt_unwrap_or_trap (2026-08-11: \
+        object_relocates_to_symbol(&object, "rt_unwrap_or_trap_tagged"),
+        "every .unwrap() call in a chain must compile to rt_unwrap_or_trap_tagged (2026-08-11: \
          re-routed from rt_unwrap_or_self, see \
          doc/08_tracking/bug/native_unwrap_returns_enum_wrapper_instead_of_payload_2026-08-11.md)"
     );
@@ -573,8 +573,8 @@ fn codegen_bare_enum_helpers_never_bind_to_lone_user_method() {
     let object = codegen.compile_module(&module).expect("AOT compilation failed");
 
     assert!(
-        object_relocates_to_symbol(&object, "rt_unwrap_or_trap"),
-        "bare .unwrap() must lower to rt_unwrap_or_trap, not bind to the lone Poll.unwrap"
+        object_relocates_to_symbol(&object, "rt_unwrap_or_trap_tagged"),
+        "bare .unwrap() must lower to rt_unwrap_or_trap_tagged, not bind to the lone Poll.unwrap"
     );
 }
 

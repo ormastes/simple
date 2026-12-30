@@ -3649,7 +3649,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // that operator helper silently returned the boxed `Result` enum
         // itself for `Result.Ok(v).unwrap()` instead of `v` — see
         // doc/08_tracking/bug/native_unwrap_returns_enum_wrapper_instead_of_payload_2026-08-11.md.
-        "unwrap" => "rt_unwrap_or_trap",
+        "unwrap" => if ctx.baremetal { "rt_unwrap_or_trap" } else { "rt_unwrap_or_trap_tagged" },
         // `.unwrap_or(default)` — real method-call semantics: return the
         // Ok/Some payload, or `default` on Err/None, for ANY enum receiver
         // (Result, Option, ...), never trapping. Distinct from
@@ -3660,6 +3660,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // See doc/08_tracking/bug/native_unwrap_returns_enum_wrapper_instead_of_payload_2026-08-11.md.
         "unwrap_or" => "rt_unwrap_or_value",
         "unwrap_or_else" => "rt_unwrap_or_else",
+        "unwrap_err" => if ctx.baremetal { "rt_enum_payload" } else { "rt_enum_payload_tagged" },
         // `opt.or(other)` / `opt.ok_or(err)` (interpreter_method/special/
         // types.rs): `Some` keeps the receiver / wraps its payload in `Ok`,
         // `None` yields `other` / `Err(err)`. Both sides are built eagerly and
@@ -3667,10 +3668,15 @@ fn try_compile_builtin_method_call<M: Module>(
         // raised "Function 'Option.or' not found".
         // doc/08_tracking/bug/jit_primitive_method_parity_gaps_2026-11-13.md
         "or" | "ok_or" if args.len() == 1 => {
+            let payload_fn = if ctx.baremetal {
+                "rt_enum_payload"
+            } else {
+                "rt_enum_payload_tagged"
+            };
             let needed: &[&str] = if method == "or" {
                 &["rt_is_some"]
             } else {
-                &["rt_is_some", "rt_enum_payload", "rt_enum_new"]
+                &["rt_is_some", payload_fn, "rt_enum_new"]
             };
             if needed.iter().any(|name| !ctx.runtime_funcs.contains_key(*name)) {
                 return Ok(None);
@@ -3681,7 +3687,7 @@ fn try_compile_builtin_method_call<M: Module>(
                 return Ok(Some(builder.ins().select(present, receiver_val, other)));
             }
             let disc = |name: &str| simple_runtime::value::hash_variant_discriminant(name) as i64;
-            let payload = call_runtime_1(ctx, builder, "rt_enum_payload", receiver_val);
+            let payload = call_runtime_1(ctx, builder, payload_fn, receiver_val);
             let enum_id = builder.ins().iconst(types::I32, 0);
             let ok_disc = builder.ins().iconst(types::I32, disc("Ok"));
             let err_disc = builder.ins().iconst(types::I32, disc("Err"));
