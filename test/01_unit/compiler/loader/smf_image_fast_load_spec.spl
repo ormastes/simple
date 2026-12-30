@@ -402,6 +402,67 @@ describe "SMF fast loader error parity on malformed images":
         expect(smf_image_plan_v1(damaged).is_err()).to_equal(true)
         expect(_smf_image_plan_fast_v1(damaged).is_err()).to_equal(true)
 
+fn _symbol_name_position(data: [u8], name: text) -> i64:
+    val reader = SmfReaderMemory.from_data(data).unwrap()
+    var index = 0
+    for symbol in reader.symbols_in_table_order().unwrap():
+        if symbol.name == name:
+            val entry = reader.symbols_offset + index * 56
+            return reader.string_table_offset + ((data[entry] as i64) | ((data[entry + 1] as i64) << 8))
+        index = index + 1
+    -1
+
+fn _x86_named_object(function_name: text, host_name: text) -> [u8]:
+    # main calls the host symbol; function_name is a local function no relocation names.
+    _to_u8(elf_write_object(elf_writer_config_x86_64(),
+        [ElfWriterSection(".text", 1, 6, [0xe8, 0, 0, 0, 0, 0xc3, 0x90, 0xc3], 0, 0)],
+        [ElfWriterSymbol("main", 0x12, 0, 1, 0, 6), ElfWriterSymbol(function_name, 0x12, 0, 1, 7, 1),
+            ElfWriterSymbol(host_name, 0x10, 0, 0, 0, 0)],
+        [ElfWriterReloc(1, _info(2, 4), -4, ".text")]))
+
+describe "SMF fast loader symbol name encoding":
+    it "refuses invalid UTF-8 in any symbol name, with the reference error text":
+        val smf = smf_object_image_from_bytes_v1("names", _x86_full_object(), "linux", "x86_64", _notes()).unwrap()
+        # A module initializer (once dropped silently), the entry, an ordinary
+        # data symbol and a host import; first byte and a later byte of each.
+        for name in ["__module_init_beta", "main", "greeting", "rt_println"]:
+            val at = _symbol_name_position(smf, name)
+            expect(at > 0).to_equal(true)
+            for shift in [0, 2]:
+                var damaged = _copy_bytes(smf)
+                damaged[at + shift] = 0xff as u8
+                val reference = smf_image_plan_v1(damaged).unwrap_err()
+                expect(reference).to_contain("invalid UTF-8 in name at byte offset {shift}")
+                expect(_smf_image_plan_fast_v1(damaged).unwrap_err()).to_equal(reference)
+                val packed = _roundtrip_packed(damaged, "bad_name")
+                expect(_smf_image_plan_fast_v1(packed).unwrap_err()).to_equal(reference)
+
+    it "loads valid non-ASCII names":
+        val smf = smf_object_image_from_bytes_v1("wide", _x86_named_object("größe_함수", "rt_grüße"),
+            "linux", "x86_64", _notes()).unwrap()
+        expect(_symbol_name_position(smf, "größe_함수") > 0).to_equal(true)
+        val packed = _roundtrip_packed(smf, "wide")
+        val (plan, _meta) = _smf_image_plan_fast_v1(packed).unwrap()
+        expect(plan.host_names).to_equal(["rt_grüße"])
+        _assert_full_bit_parity(smf, [0x7f0000001000], 0x7f0000009000)
+        _assert_full_bit_parity(packed, [0x7f0000001000], 0x7f0000009000)
+
+    it "refuses a name that starts inside a character of a valid string table":
+        val smf = smf_object_image_from_bytes_v1("mid", _x86_named_object("üx", "rt_a"),
+            "linux", "x86_64", _notes()).unwrap()
+        val reader = SmfReaderMemory.from_data(smf).unwrap()
+        var damaged = _copy_bytes(smf)
+        var index = 0
+        for symbol in reader.symbols_in_table_order().unwrap():
+            if symbol.name == "üx":
+                val entry = reader.symbols_offset + index * 56
+                damaged[entry] = ((damaged[entry] as i64) + 1) as u8
+            index = index + 1
+        val reference = smf_image_plan_v1(damaged).unwrap_err()
+        expect(reference).to_contain("invalid UTF-8 in name at byte offset 0")
+        expect(_smf_image_plan_fast_v1(damaged).unwrap_err()).to_equal(reference)
+        expect(_smf_image_plan_fast_v1(_roundtrip_packed(damaged, "mid")).unwrap_err()).to_equal(reference)
+
 describe "SMF fast loader multi-module scale parity":
     it "matches reference byte-for-byte on a multi-module image with many symbols and relocations":
         var names: [text] = []
