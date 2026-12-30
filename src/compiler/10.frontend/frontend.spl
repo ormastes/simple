@@ -13,7 +13,10 @@ use compiler.frontend.flat_ast_bridge.{build_module_from_flat_pool_blob, flat_po
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_load, frontend_parse_cache_store}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_phase3_immutable_v1, frontend_parse_cache_last_verify_us}
-use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_load_v1, frontend_shared_parse_store_v1}
+use compiler.frontend.frontend_shared_parse_cas_v1.{
+    SharedParseLoadedCellV1, SharedParseLookupInputV1, SharedParseStoreInputV1,
+    frontend_shared_parse_load_cell_with_conflicts_v1,
+    frontend_shared_parse_store_cell_with_conflicts_v1}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_note_hit, frontend_parse_cache_note_miss}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_unit_conflicts, frontend_parse_cache_load_unit_conflicts}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_parser_warnings, frontend_parse_cache_load_parser_warnings}
@@ -122,6 +125,38 @@ fn frontend_extract_domain_blocks(source: text) -> ([DomainBlock], text):
 # reporter wants whose entry recorded none (older entry, streaming store) is
 # treated as a miss, so a warm run prints what a cold one does. Files the
 # reporter ignores (stdlib, dependencies) keep every hit.
+pub struct FrontendSharedHitRestoreInputV1:
+    key: text
+    fpc_identity: text
+    parse_source_sha: text
+    parse_source: text
+    file_path: text
+    shared_loaded: SharedParseLoadedCellV1
+
+pub fn frontend_restore_from_shared_cas_hit_v1(
+        input: FrontendSharedHitRestoreInputV1) -> ParserModule?:
+    if input.shared_loaded.blob == "":
+        return None
+    val shared_module = build_module_from_flat_pool_blob(
+        input.shared_loaded.blob, input.parse_source, input.file_path)
+    if not shared_module.is_some():
+        return None
+    if not frontend_parse_cache_replay_parser_warnings(
+            input.key, input.file_path, input.parse_source_sha):
+        return None
+    val _hydrated = if input.fpc_identity == "":
+        false
+    else:
+        frontend_parse_cache_store_phase3_immutable_v1(
+            input.key, input.shared_loaded.blob, input.fpc_identity)
+    if input.shared_loaded.unit_conflicts.len() > 0:
+        val _hydrated_u006 = frontend_parse_cache_store_unit_conflicts(
+            input.key, input.shared_loaded.unit_conflicts)
+    frontend_parse_cache_note_hit()
+    unit_constraint_requeue_conflicts(
+        input.file_path, input.shared_loaded.unit_conflicts)
+    shared_module
+
 fn frontend_parse_cache_replay_parser_warnings(key: text, file_path: text, identity_sha: text) -> bool:
     if not parser_warning_report_wants(file_path):
         return true
@@ -191,17 +226,21 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         # The shared store is consulted only after a private miss. Its
         # target-receipted identity and bounded no-follow read are independent
         # of the per-OS private cache scope.
-        val shared_blob = frontend_shared_parse_load_v1(raw_source_sha,
-            parse_source, shared_target_identity, file_path)
-        if shared_blob != "":
-            val shared_module = build_module_from_flat_pool_blob(
-                shared_blob, parse_source, file_path)
-            if shared_module.is_some() and frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
-                val _hydrated = if fpc_identity == "": false else: frontend_parse_cache_store_phase3_immutable_v1(
-                    key, shared_blob, fpc_identity)
-                frontend_parse_cache_note_hit()
-                unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
-                return shared_module.unwrap()
+        val shared_loaded = frontend_shared_parse_load_cell_with_conflicts_v1(
+            SharedParseLookupInputV1(
+                source_sha: raw_source_sha,
+                parse_source: parse_source,
+                target_identity: shared_target_identity,
+                logical_path: file_path))
+        if val restored_shared = frontend_restore_from_shared_cas_hit_v1(
+                FrontendSharedHitRestoreInputV1(
+                    key: key,
+                    fpc_identity: fpc_identity,
+                    parse_source_sha: parse_source_sha,
+                    parse_source: parse_source,
+                    file_path: file_path,
+                    shared_loaded: shared_loaded)):
+            return restored_shared
         frontend_parse_cache_note_miss()
         val _already_captured = flat_pool_capture_already_captured(file_path, key)
         if not _already_captured:
@@ -213,11 +252,12 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         else:
             parse_and_build_module_scoped(parse_source, file_path, streaming_scope)
         val queued_after = unit_constraint_conflicts_for(file_path)
+        val fresh_unit_conflicts = queued_after[queued_before:queued_after.len()]
         # Streaming scope reclaims parse-time strings: no sidecar, so a later
         # hit on a reported file re-parses (see frontend_parse_cache_replay_parser_warnings).
         val _pwarn_stored = if streaming_scope: false else: frontend_parse_cache_store_parser_warnings(key, parse_source_sha, parser_warnings_get())
         val _u006_stored = frontend_parse_cache_store_unit_conflicts(key,
-            queued_after[queued_before:queued_after.len()])
+            fresh_unit_conflicts)
         if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
             print "[M4 parse] module={file_path} work=1 imports={fresh.imports.len()}"
         val captured_blob = if _already_captured:
@@ -239,8 +279,14 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         else:
             false
         val stored = if spab_stored: true else: frontend_parse_cache_store(key, captured_blob, fpc_identity)
-        val _shared_stored = frontend_shared_parse_store_v1(raw_source_sha,
-            parse_source, shared_target_identity, file_path, captured_blob)
+        val _shared_stored = frontend_shared_parse_store_cell_with_conflicts_v1(
+            SharedParseStoreInputV1(
+                source_sha: raw_source_sha,
+                parse_source: parse_source,
+                target_identity: shared_target_identity,
+                logical_path: file_path,
+                blob: captured_blob,
+                unit_conflicts: fresh_unit_conflicts))
         if frontend_cache_boundary_profile_enabled():
             val store_t1 = frontend_cache_boundary_profile_now()
             val spab_refusal = if not spab_enabled or spab_stored: ""
