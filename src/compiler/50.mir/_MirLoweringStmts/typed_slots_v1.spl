@@ -895,7 +895,10 @@ impl MirLowering:
         """An array literal (or `[]`) flowing into a slot DECLARED `[u8]`
         builds packed byte storage (`RT_CORE_ARRAY_FLAG_BYTES`): one
         `rt_byte_array_new` allocation plus one `rt_typed_bytes_u8_push` per
-        element, avoiding 8-byte tagged slots and 8-slot gather loads."""
+        element, avoiding 8-byte tagged slots and 8-slot gather loads. A table
+        of constants is one hex text and one `rt_byte_array_from_hex`, as in the
+        seed: a shader blob took three instructions and locals for each byte.
+        Bug: p3_llvm_large_u8_array_literal_60gb_vm_2026_11_29"""
         if not self.packed_f64_lane_target_v1():
             return None
         var element_hir = declared
@@ -917,13 +920,18 @@ impl MirLowering:
                 return None
         val u8_type = MirType(kind: MirTypeKind.U8)
         val array_type = MirType(kind: MirTypeKind.Array(u8_type, literal_elements.len()))
+        val table_hex = self.const_byte_table_hex_v1(literal_elements)
         val init_cap = if literal_elements.len() > 0: literal_elements.len() else: 16
         var b_new = self.builder
-        val capacity = b_new.emit_const_int(init_cap)
+        val new_name = if table_hex != "": "rt_byte_array_from_hex" else: "rt_byte_array_new"
+        var new_arg = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(table_hex), MirType(kind: MirTypeKind.Opaque("str"))))
+        if table_hex == "":
+            val capacity = b_new.emit_const_int(init_cap)
+            new_arg = mir_operand_copy(capacity)
         val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_byte_array_new"),
+            MirConstValue.Str(new_name),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(capacity)], array_type)
+        ), call_origin: MirCallOrigin.Runtime), [new_arg], array_type)
         val arr_local = new_call ?? b_new.new_temp(array_type)
         self.builder = b_new
         self.runtime_array_locals[arr_local.id] = true
@@ -931,7 +939,7 @@ impl MirLowering:
         self.mark_runtime_value_local(arr_local.id)
         self.remember_local_hir_type(arr_local.id,
             HirType(kind: HirTypeKind.Array(element_hir, None), span: element_hir.span), 0, 0)
-        if literal_elements.len() > 0:
+        if literal_elements.len() > 0 and table_hex == "":
             val push_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_typed_bytes_u8_push"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(u8_type, false), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
