@@ -2021,6 +2021,21 @@ impl Lowerer {
         } else {
             FunctionContext::new(return_type)
         };
+        ctx.is_gpu_kernel = f.attributes.iter().any(|attr| {
+            matches!(
+                attr.name.as_str(),
+                "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+            )
+        }) || f.decorators.iter().any(|dec| {
+            matches!(
+                &dec.name,
+                ast::Expr::Identifier(name)
+                    if matches!(
+                        name.as_str(),
+                        "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+                    )
+            )
+        });
 
         if inject_implicit_self {
             let self_ty = self.current_class_type.unwrap_or(TypeId::VOID);

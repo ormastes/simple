@@ -45,14 +45,19 @@ fn installation_current_v3(kind: HostPolicyInstallationKindV1, local: HostLocalR
     if not installation_host_supported_v3(): return Err("host-exec-install-private-host-unsupported")
     val enrollment_digest = host_enrollment_payload_digest_v1(local.binding)?
     val capacity = local.capacity.ledger.capacity
-    if (capacity.authority_id != "host-" + enrollment_digest or capacity.physical_host_id != local.scope.physical_host_id or
-            capacity.boot_id != container_scope_fence_id_v2(local.scope)? or capacity.provider_generation != local.scope.provider_generation or
-            intent.enrollment_binding_digest != enrollment_digest or
-            container_scope_fence_id_v2(intent.scope)? != container_scope_fence_id_v2(local.scope)? or
-            container_scope_fence_id_v2(simple_container_scope_v2(local.container))? != container_scope_fence_id_v2(local.scope)? or
-            simple_container_backend_v2(local.container) != "linux-podman" or
-            intent.provider_identity_digest != local.binding.provider_identity_digest or
-            simple_container_observation_v2(local.container).provider_identity_digest != local.binding.provider_identity_digest):
+    if capacity.authority_id != "host-" + enrollment_digest: return Err("host-exec-install-current-root-mismatch")
+    if capacity.physical_host_id != local.scope.physical_host_id: return Err("host-exec-install-current-root-mismatch")
+    val local_fence = container_scope_fence_id_v2(local.scope)?
+    if capacity.boot_id != local_fence: return Err("host-exec-install-current-root-mismatch")
+    if capacity.provider_generation != local.scope.provider_generation: return Err("host-exec-install-current-root-mismatch")
+    if intent.enrollment_binding_digest != enrollment_digest: return Err("host-exec-install-current-root-mismatch")
+    val intent_fence = container_scope_fence_id_v2(intent.scope)?
+    if intent_fence != local_fence: return Err("host-exec-install-current-root-mismatch")
+    val container_fence = container_scope_fence_id_v2(simple_container_scope_v2(local.container))?
+    if container_fence != local_fence: return Err("host-exec-install-current-root-mismatch")
+    if simple_container_backend_v2(local.container) != "linux-podman": return Err("host-exec-install-current-root-mismatch")
+    if intent.provider_identity_digest != local.binding.provider_identity_digest: return Err("host-exec-install-current-root-mismatch")
+    if simple_container_observation_v2(local.container).provider_identity_digest != local.binding.provider_identity_digest:
         return Err("host-exec-install-current-root-mismatch")
     val policy = local_authority_policy_load_v1(local.root, local.binding.policy_digest)?
     if policy.source_digest != local.policy.source_digest: return Err("host-exec-install-current-policy-mismatch")
@@ -61,12 +66,15 @@ fn installation_current_v3(kind: HostPolicyInstallationKindV1, local: HostLocalR
 fn installation_fresh_v3(local: HostLocalRootV1, request: HostPolicyInstallationRequestV1,
         grant: ExecutionGrantV2, before: HostReservationAuthorizationContextV1,
         after: HostReservationAuthorizationContextV1) -> Result<HostReservationAuthorizationContextV1, text>:
-    if (after.grant_clock <= 0 or after.monotonic_ms < 0 or after.grant_clock < before.grant_clock or
-            after.monotonic_ms < before.monotonic_ms): return Err("host-exec-install-clock-invalid-or-regressed")
-    if (after.policy_revision != before.policy_revision or after.revocation_epoch != before.revocation_epoch or
-            after.session_generation != before.session_generation or after.policy_revision != local.policy.snapshot.policy_revision or
-            after.revocation_epoch != local.policy.snapshot.revocation_epoch or after.session_generation != local.policy.session_generation):
-        return Err("host-exec-install-context-changed")
+    if after.grant_clock <= 0 or after.monotonic_ms < 0: return Err("host-exec-install-clock-invalid-or-regressed")
+    if after.grant_clock < before.grant_clock or after.monotonic_ms < before.monotonic_ms:
+        return Err("host-exec-install-clock-invalid-or-regressed")
+    if after.policy_revision != before.policy_revision: return Err("host-exec-install-context-changed")
+    if after.revocation_epoch != before.revocation_epoch: return Err("host-exec-install-context-changed")
+    if after.session_generation != before.session_generation: return Err("host-exec-install-context-changed")
+    if after.policy_revision != local.policy.snapshot.policy_revision: return Err("host-exec-install-context-changed")
+    if after.revocation_epoch != local.policy.snapshot.revocation_epoch: return Err("host-exec-install-context-changed")
+    if after.session_generation != local.policy.session_generation: return Err("host-exec-install-context-changed")
     if request.approval.expires_at <= after.grant_clock: return Err("APPROVAL_EXPIRED")
     val reason = distributed_grant_authorize_v2(grant, request.operation, after.grant_clock,
         after.policy_revision, after.revocation_epoch, after.session_generation)
@@ -143,95 +151,90 @@ fn installation_publication_error_v3(turn: HostExecPrivatePublicationTurnV3) -> 
     if turn.stage_path != "": turn.error + ":retainedStage=" + turn.stage_path
     else: turn.error
 
-pub fn host_policy_installation_install_v1(kind: HostPolicyInstallationKindV1, local: HostLocalRootV1, packet: text,
-        context: HostReservationAuthorizationContextV1,
-        refresh: fn() -> HostReservationAuthorizationContextV1) -> HostPolicyInstallationTurnV1:
-    var current = local
-    if not installation_host_supported_v3(): return HostPolicyInstallationTurnV1(current, nil, false, "host-exec-install-private-host-unsupported")
-    val decoded = host_policy_installation_decode_v1(kind, packet)
-    if decoded.is_err(): return HostPolicyInstallationTurnV1(current, nil, false, decoded.unwrap_err())
-    val request = decoded.unwrap()
-    val row = distributed_operation_journal_lookup_v2(current.capacity.journal, request.operation.id)
-    if row.is_err() and row.unwrap_err() != "OPERATION_NOT_FOUND": return HostPolicyInstallationTurnV1(current, nil, true, row.unwrap_err())
-    val prior_mutation = row.is_ok()
-    val pins = installation_current_v3(kind, current, request.intent)
-    if pins.is_err(): return HostPolicyInstallationTurnV1(current, nil, prior_mutation, pins.unwrap_err())
-    if not current.capacity.ledger.continuity_proven: return HostPolicyInstallationTurnV1(current, nil, true, "host-reconciliation-required")
-    val unique = installation_scope_unique_v3(kind, current, request)
-    if unique.is_err(): return HostPolicyInstallationTurnV1(current, nil, prior_mutation, unique.unwrap_err())
-    val name = sha256_text(request.operation.id) + ".sdn"
-    if row.is_ok():
-        val original = installation_packet_v3(kind, current, request.operation.id)
-        if original.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, original.unwrap_err())
-        val bytes = original.unwrap().original_bytes
-        if bytes != packet: return HostPolicyInstallationTurnV1(current, nil, true, "host-exec-install-retained-conflict")
-        val exact = daemon_operation_exact_v2(current.capacity.journal, request.operation)
-        if exact.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, exact.unwrap_err())
-        if row.unwrap().state == "completed":
-            val installed = installation_artifact_v3(kind, current, request)
-            if installed.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, installed.unwrap_err())
-            val configured = host_policy_installation_load_v1(kind, current)
-            if configured.is_ok(): return HostPolicyInstallationTurnV1(current, Some(configured.unwrap()), false, "")
-            # The exact completed transaction is historical authority for its
-            # original config; repairing only its missing scope index does not
-            # renew old grants, re-admit, rewrite artifact or mint a child lease.
-            val completed_local = current
-            val completed_guard = fn() -> Result<HostReservationAuthorizationContextV1, text>:
-                val exact = installation_artifact_v3(kind, completed_local, request)?
-                val now = refresh()
-                if (now.grant_clock <= 0 or now.monotonic_ms < 0 or
-                        now.policy_revision != completed_local.policy.snapshot.policy_revision or
-                        now.revocation_epoch != completed_local.policy.snapshot.revocation_epoch or
-                        now.session_generation != completed_local.policy.session_generation):
-                    return Err("host-exec-install-current-context-invalid")
-                Ok(now)
-            val fence = container_scope_fence_id_v2(current.scope)
-            if fence.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, fence.unwrap_err())
-            val reference = installation_reference_bytes_v3(kind, request.operation.id, installed.unwrap().artifact_digest, fence.unwrap())
-            val repair = host_exec_private_publish_v3(current.root, host_policy_installation_directory_v1(kind, "reference"), fence.unwrap() + ".sdn", reference, completed_guard)
-            if repair.error != "": return HostPolicyInstallationTurnV1(current, nil, true, installation_publication_error_v3(repair))
-            val loaded = host_policy_installation_load_v1(kind, current)
-            if loaded.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, loaded.unwrap_err())
-            return HostPolicyInstallationTurnV1(current, Some(loaded.unwrap()), false, "")
-        elif not ["admitted", "executing", "outcome-unknown"].contains(row.unwrap().state):
-            return HostPolicyInstallationTurnV1(current, nil, true, "host-exec-install-operation-state")
-    val verified = distributed_verify_grant_approval_from_snapshot_v2(current.policy.snapshot, request.signed, request.approval,
-        request.operation, context.grant_clock, current.policy.snapshot.generation, context.policy_revision,
-        context.revocation_epoch, context.session_generation)
-    if verified.is_err(): return HostPolicyInstallationTurnV1(current, nil, prior_mutation, verified.unwrap_err())
-    val grant = verified.unwrap()
-    val initial = installation_fresh_v3(current, request, grant, context, context)
-    if initial.is_err(): return HostPolicyInstallationTurnV1(current, nil, prior_mutation, initial.unwrap_err())
-    val archive_guard = fn() -> Result<HostReservationAuthorizationContextV1, text>:
+struct InstallationAdmitTurnV3:
+    local: HostLocalRootV1
+    context: HostReservationAuthorizationContextV1
+    error: text
+
+fn installation_make_publish_guard_v3(kind: HostPolicyInstallationKindV1, local: HostLocalRootV1,
+        request: HostPolicyInstallationRequestV1, grant: ExecutionGrantV2,
+        anchor: HostReservationAuthorizationContextV1,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> fn() -> Result<HostReservationAuthorizationContextV1, text>:
+    fn() -> Result<HostReservationAuthorizationContextV1, text>:
         val current_pins = installation_current_v3(kind, local, request.intent)?
-        installation_fresh_v3(local, request, grant, context, refresh())
-    val archived = host_exec_private_publish_v3(current.capacity.journal.root, host_policy_installation_directory_v1(kind, "packet"), name, packet, archive_guard)
-    if archived.error != "": return HostPolicyInstallationTurnV1(current, nil, true, installation_publication_error_v3(archived))
-    var latest = archived.context.unwrap()
+        installation_fresh_v3(local, request, grant, anchor, refresh())
+
+fn installation_make_completed_guard_v3(kind: HostPolicyInstallationKindV1, completed_local: HostLocalRootV1,
+        request: HostPolicyInstallationRequestV1,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> fn() -> Result<HostReservationAuthorizationContextV1, text>:
+    fn() -> Result<HostReservationAuthorizationContextV1, text>:
+        val exact = installation_artifact_v3(kind, completed_local, request)?
+        val now = refresh()
+        if now.grant_clock <= 0 or now.monotonic_ms < 0:
+            return Err("host-exec-install-current-context-invalid")
+        if now.policy_revision != completed_local.policy.snapshot.policy_revision:
+            return Err("host-exec-install-current-context-invalid")
+        if now.revocation_epoch != completed_local.policy.snapshot.revocation_epoch:
+            return Err("host-exec-install-current-context-invalid")
+        if now.session_generation != completed_local.policy.session_generation:
+            return Err("host-exec-install-current-context-invalid")
+        Ok(now)
+
+fn installation_repair_completed_v3(kind: HostPolicyInstallationKindV1, current: HostLocalRootV1,
+        request: HostPolicyInstallationRequestV1,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> HostPolicyInstallationTurnV1:
+    val installed = installation_artifact_v3(kind, current, request)
+    if installed.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, installed.unwrap_err())
+    val configured = host_policy_installation_load_v1(kind, current)
+    if configured.is_ok(): return HostPolicyInstallationTurnV1(current, Some(configured.unwrap()), false, "")
+    # The exact completed transaction is historical authority for its
+    # original config; repairing only its missing scope index does not
+    # renew old grants, re-admit, rewrite artifact or mint a child lease.
+    val completed_guard = installation_make_completed_guard_v3(kind, current, request, refresh)
+    val fence = container_scope_fence_id_v2(current.scope)
+    if fence.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, fence.unwrap_err())
+    val reference = installation_reference_bytes_v3(kind, request.operation.id, installed.unwrap().artifact_digest, fence.unwrap())
+    val repair = host_exec_private_publish_v3(current.root, host_policy_installation_directory_v1(kind, "reference"), fence.unwrap() + ".sdn", reference, completed_guard)
+    if repair.error != "": return HostPolicyInstallationTurnV1(current, nil, true, installation_publication_error_v3(repair))
+    val loaded = host_policy_installation_load_v1(kind, current)
+    if loaded.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, loaded.unwrap_err())
+    HostPolicyInstallationTurnV1(current, Some(loaded.unwrap()), false, "")
+
+fn installation_admit_and_begin_v3(kind: HostPolicyInstallationKindV1, current_in: HostLocalRootV1,
+        request: HostPolicyInstallationRequestV1, grant: ExecutionGrantV2,
+        latest_in: HostReservationAuthorizationContextV1,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> InstallationAdmitTurnV3:
+    var current = current_in
+    var latest = latest_in
     val admit_pins = installation_current_v3(kind, current, request.intent)
-    if admit_pins.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, admit_pins.unwrap_err())
+    if admit_pins.is_err(): return InstallationAdmitTurnV3(current, latest, admit_pins.unwrap_err())
     val fresh = installation_fresh_v3(current, request, grant, latest, refresh())
-    if fresh.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, fresh.unwrap_err())
+    if fresh.is_err(): return InstallationAdmitTurnV3(current, latest, fresh.unwrap_err())
     latest = fresh.unwrap()
     val admitted = daemon_operation_admit_v2(current.capacity.journal, request.operation)
-    if admitted.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, admitted.unwrap_err())
+    if admitted.is_err(): return InstallationAdmitTurnV3(current, latest, admitted.unwrap_err())
     current.capacity.journal = admitted.unwrap().journal
     current.capacity.ledger.revision = current.capacity.journal.sequence + 1
     if admitted.unwrap().state == "admitted":
         val begin_pins = installation_current_v3(kind, current, request.intent)
-        if begin_pins.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, begin_pins.unwrap_err())
+        if begin_pins.is_err(): return InstallationAdmitTurnV3(current, latest, begin_pins.unwrap_err())
         val before_begin = installation_fresh_v3(current, request, grant, latest, refresh())
-        if before_begin.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, before_begin.unwrap_err())
+        if before_begin.is_err(): return InstallationAdmitTurnV3(current, latest, before_begin.unwrap_err())
         latest = before_begin.unwrap()
         val begun = daemon_operation_begin_v2(current.capacity.journal, request.operation)
-        if begun.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, begun.unwrap_err())
+        if begun.is_err(): return InstallationAdmitTurnV3(current, latest, begun.unwrap_err())
         current.capacity.journal = begun.unwrap()
         current.capacity.ledger.revision = current.capacity.journal.sequence + 1
+    InstallationAdmitTurnV3(current, latest, "")
+
+fn installation_publish_artifact_and_ref_v3(kind: HostPolicyInstallationKindV1, current_in: HostLocalRootV1,
+        local: HostLocalRootV1, request: HostPolicyInstallationRequestV1, grant: ExecutionGrantV2,
+        latest_in: HostReservationAuthorizationContextV1, name: text,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> HostPolicyInstallationTurnV1:
+    var current = current_in
+    var latest = latest_in
     val artifact_bytes = request.intent.canonical_bytes
-    val artifact_context = latest
-    val artifact_guard = fn() -> Result<HostReservationAuthorizationContextV1, text>:
-        val current_pins = installation_current_v3(kind, local, request.intent)?
-        installation_fresh_v3(local, request, grant, artifact_context, refresh())
+    val artifact_guard = installation_make_publish_guard_v3(kind, local, request, grant, latest, refresh)
     val artifact = host_exec_private_publish_v3(current.capacity.journal.root, host_policy_installation_directory_v1(kind, "artifact"), name, artifact_bytes, artifact_guard)
     if artifact.error != "": return HostPolicyInstallationTurnV1(current, nil, true, installation_publication_error_v3(artifact))
     latest = artifact.context.unwrap()
@@ -243,12 +246,49 @@ pub fn host_policy_installation_install_v1(kind: HostPolicyInstallationKindV1, l
     val fence = container_scope_fence_id_v2(current.scope)
     if fence.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, fence.unwrap_err())
     val reference = installation_reference_bytes_v3(kind, request.operation.id, digest, fence.unwrap())
-    val reference_context = latest
-    val reference_guard = fn() -> Result<HostReservationAuthorizationContextV1, text>:
-        val current_pins = installation_current_v3(kind, local, request.intent)?
-        installation_fresh_v3(local, request, grant, reference_context, refresh())
+    val reference_guard = installation_make_publish_guard_v3(kind, local, request, grant, latest, refresh)
     val published = host_exec_private_publish_v3(current.root, host_policy_installation_directory_v1(kind, "reference"), fence.unwrap() + ".sdn", reference, reference_guard)
     if published.error != "": return HostPolicyInstallationTurnV1(current, nil, true, installation_publication_error_v3(published))
     val installed = host_policy_installation_load_v1(kind, current)
     if installed.is_err(): return HostPolicyInstallationTurnV1(current, nil, true, installed.unwrap_err())
     HostPolicyInstallationTurnV1(current, Some(installed.unwrap()), false, "")
+
+pub fn host_policy_installation_install_v1(kind: HostPolicyInstallationKindV1, local: HostLocalRootV1, packet: text,
+        context: HostReservationAuthorizationContextV1,
+        refresh: fn() -> HostReservationAuthorizationContextV1) -> HostPolicyInstallationTurnV1:
+    if not installation_host_supported_v3(): return HostPolicyInstallationTurnV1(local, nil, false, "host-exec-install-private-host-unsupported")
+    val decoded = host_policy_installation_decode_v1(kind, packet)
+    if decoded.is_err(): return HostPolicyInstallationTurnV1(local, nil, false, decoded.unwrap_err())
+    val request = decoded.unwrap()
+    val row = distributed_operation_journal_lookup_v2(local.capacity.journal, request.operation.id)
+    if row.is_err() and row.unwrap_err() != "OPERATION_NOT_FOUND": return HostPolicyInstallationTurnV1(local, nil, true, row.unwrap_err())
+    val prior_mutation = row.is_ok()
+    val pins = installation_current_v3(kind, local, request.intent)
+    if pins.is_err(): return HostPolicyInstallationTurnV1(local, nil, prior_mutation, pins.unwrap_err())
+    if not local.capacity.ledger.continuity_proven: return HostPolicyInstallationTurnV1(local, nil, true, "host-reconciliation-required")
+    val unique = installation_scope_unique_v3(kind, local, request)
+    if unique.is_err(): return HostPolicyInstallationTurnV1(local, nil, prior_mutation, unique.unwrap_err())
+    val name = sha256_text(request.operation.id) + ".sdn"
+    if row.is_ok():
+        val original = installation_packet_v3(kind, local, request.operation.id)
+        if original.is_err(): return HostPolicyInstallationTurnV1(local, nil, true, original.unwrap_err())
+        if original.unwrap().original_bytes != packet: return HostPolicyInstallationTurnV1(local, nil, true, "host-exec-install-retained-conflict")
+        val exact = daemon_operation_exact_v2(local.capacity.journal, request.operation)
+        if exact.is_err(): return HostPolicyInstallationTurnV1(local, nil, true, exact.unwrap_err())
+        if row.unwrap().state == "completed":
+            return installation_repair_completed_v3(kind, local, request, refresh)
+        elif not ["admitted", "executing", "outcome-unknown"].contains(row.unwrap().state):
+            return HostPolicyInstallationTurnV1(local, nil, true, "host-exec-install-operation-state")
+    val verified = distributed_verify_grant_approval_from_snapshot_v2(local.policy.snapshot, request.signed, request.approval,
+        request.operation, context.grant_clock, local.policy.snapshot.generation, context.policy_revision,
+        context.revocation_epoch, context.session_generation)
+    if verified.is_err(): return HostPolicyInstallationTurnV1(local, nil, prior_mutation, verified.unwrap_err())
+    val grant = verified.unwrap()
+    val initial = installation_fresh_v3(local, request, grant, context, context)
+    if initial.is_err(): return HostPolicyInstallationTurnV1(local, nil, prior_mutation, initial.unwrap_err())
+    val archive_guard = installation_make_publish_guard_v3(kind, local, request, grant, context, refresh)
+    val archived = host_exec_private_publish_v3(local.capacity.journal.root, host_policy_installation_directory_v1(kind, "packet"), name, packet, archive_guard)
+    if archived.error != "": return HostPolicyInstallationTurnV1(local, nil, true, installation_publication_error_v3(archived))
+    val admitted = installation_admit_and_begin_v3(kind, local, request, grant, archived.context.unwrap(), refresh)
+    if admitted.error != "": return HostPolicyInstallationTurnV1(admitted.local, nil, true, admitted.error)
+    installation_publish_artifact_and_ref_v3(kind, admitted.local, local, request, grant, admitted.context, name, refresh)

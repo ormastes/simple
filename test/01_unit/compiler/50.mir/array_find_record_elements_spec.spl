@@ -1,0 +1,135 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native MIR lowering: array.find() over struct, class, and enum elements
+
+Regression coverage for `array_find_over_record_elements_refused_native_2026-12-30`:
+`ns.find(\\n: n.position.is_none())` over `[Node]` previously failed MIR lowering
+with `unsupported in stage2: array.find() over a non-primitive element type`.
+
+Verifies:
+- MIR lowering succeeds without `rt_value_as_int_wide` pointer shifting for
+  `[Struct]`, `[Class]`, and `[Enum]` elements.
+- Linked native LLVM + C runtime execution (`native_program_output` with
+  `M_PERTURB`) produces exact results for found (`Some(elem)` with field reads,
+  method calls, function passing, and direct `Option<T>` return) and absent
+  (`None` on miss and empty arrays).
+- Primitive `[i64]` (including payload `3`), `[f64]`, `[bool]`, `[u8]`, and
+  `[text]` `find()` non-regression.
+- Fail-closed guards remain intact for `[i64?].find(...)` and non-lambda
+  predicates.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use test.helpers.native_program_run.{native_program_output}
+
+struct FindMirInspect:
+    errors: [text]
+    callees: [text]
+    labels: [text]
+
+fn inspect_find_mir(src: text) -> FindMirInspect:
+    val file = "testdata/fixture_array_find_records.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_array_find_records", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        if e.message.starts_with("[W-"): continue
+        errors.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"): continue
+        if e.message.contains("(warning under profile"): continue
+        errors.push("mir: " + e.message)
+    var callees: [text] = []
+    var labels: [text] = []
+    for function in mir.functions.values():
+        for block in function.blocks:
+            labels.push(block.label ?? "")
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: pass
+                    case _: pass
+    FindMirInspect(errors: errors, callees: callees, labels: labels)
+
+fn has_item(items: [text], wanted: text) -> bool:
+    for item in items:
+        if item == wanted:
+            return true
+    false
+
+fn has_error_containing(errors: [text], fragment: text) -> bool:
+    for err in errors:
+        if err.contains(fragment):
+            return true
+    false
+
+describe "array.find() MIR lowering over struct, class, and enum elements":
+    it "lowers the exact [Node].find reproducer without rt_value_as_int_wide":
+        val src = "struct Pt:\n" +
+            "    x: i64\n" +
+            "struct Node:\n" +
+            "    position: Pt?\n" +
+            "fn f(ns: [Node]) -> bool:\n" +
+            "    ns.find(\\n: n.position.is_none()).is_some()\n"
+        val res = inspect_find_mir(src)
+        expect(res.errors.len()).to_equal(0)
+        expect(has_item(res.labels, "find_hit")).to_equal(true)
+        expect(has_item(res.callees, "rt_value_as_int_wide")).to_equal(false)
+
+    it "lowers [Class].find and [Enum].find without rt_value_as_int_wide":
+        val src = "class Item:\n" +
+            "    id: text\n" +
+            "    weight: i64\n" +
+            "enum Kind:\n" +
+            "    Empty\n" +
+            "    Val(i64)\n" +
+            "fn find_item(items: [Item], want: i64) -> Item?:\n" +
+            "    items.find(\\it: it.weight == want)\n" +
+            "fn find_kind(ks: [Kind]) -> Kind?:\n" +
+            "    ks.find(\\k:\n" +
+            "        match k:\n" +
+            "            case Kind.Val(v): v > 10\n" +
+            "            case Kind.Empty: false\n" +
+            "    )\n"
+        val res = inspect_find_mir(src)
+        expect(res.errors.len()).to_equal(0)
+        expect(has_item(res.labels, "find_hit")).to_equal(true)
+        expect(has_item(res.callees, "rt_value_as_int_wide")).to_equal(false)
+
+    it "keeps fail-closed errors for [i64?].find and non-lambda predicates":
+        val opt_src = "fn f(ys: [i64?]) -> bool:\n" +
+            "    ys.find(\\e: true).is_some()\n"
+        val opt_res = inspect_find_mir(opt_src)
+        expect(has_error_containing(opt_res.errors, "array.find() over a non-primitive element type")).to_equal(true)
+
+        val non_lam_src = "struct Pt:\n" +
+            "    x: i64\n" +
+            "fn is_big(p: Pt) -> bool:\n" +
+            "    p.x > 5\n" +
+            "fn f(ps: [Pt]) -> bool:\n" +
+            "    ps.find(is_big).is_some()\n"
+        val non_lam_res = inspect_find_mir(non_lam_src)
+        expect(has_error_containing(non_lam_res.errors, "array.find(predicate)")).to_equal(true)
+
+describe "array.find() native LLVM + C runtime execution":
+    if host_os() == "linux":
+        it "executes [Struct].find, [Class].find, [Enum].find, and primitive find cleanly":
+            val dir = "test/fixtures/native/array_find_record_elements/"
+            expect(native_program_output(file_read(dir + "main.spl"), "array_find_record_elements")).to_equal(file_read(dir + "expected.txt"))
+    else:
+        skip("executes [Struct].find, [Class].find, [Enum].find, and primitive find cleanly", "native_program_output uses Linux linker flags")

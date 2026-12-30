@@ -1,0 +1,70 @@
+"""
+# Compiled kernel launch reproducer
+
+Reproducer for seed_compiled_kernel_launch_does_nothing_2026-12-23.
+In the pre-fix Rust seed, `Expr::KernelLaunch` fell through to the catch-all
+`HirExprKind::Nil` arm in `Lowerer::lower_expr`, so `mark<<<grid: 1, block: 2>>>(out, 7)`
+did nothing and returned nil in JIT mode while running twice in interpreter mode.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu_ops.{gpu_launch_emulated, gpu_global_id_x}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+var _seen_tags: [i64] = []
+var _seen_ids: [i64] = []
+
+fn mark(out: [i64], tag: i64):
+    _seen_tags.push(out[0] + tag)
+    _seen_ids.push(gpu_global_id_x())
+
+fn write_repro_file(label: text, source: text) -> text:
+    val dir = "build/tmp/kernel_launch_repro_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    val path = dir + "/main.spl"
+    expect(file_write(path, source)).to_equal(true)
+    path
+
+fn run_with_mode(mode: text, path: text) -> (text, i32):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    if mode == "jit":
+        val (out, err, code) = process_run_timeout(
+            "/usr/bin/env",
+            ["SIMPLE_JIT_STRICT=1", bin, "run", "--mode=jit", path],
+            60000
+        )
+        return (out.replace("\r\n", "\n"), code)
+    val (out, err, code) = process_run_timeout(
+        bin,
+        ["run", "--mode=interpreter", path],
+        60000
+    )
+    (out.replace("\r\n", "\n"), code)
+
+describe "seed_compiled_kernel_launch_does_nothing_2026-12-23 reproducer":
+    it "runs mark<<<grid: 1, block: 2>>>(out, 7) for every work-item and returns work-item count":
+        _seen_tags = []
+        _seen_ids = []
+        val out: [i64] = [100]
+        val ran = mark<<<grid: 1, block: 2>>>(out, 7)
+        expect(ran).to_equal(2)
+        expect(_seen_tags).to_equal([107, 107])
+        expect(_seen_ids).to_equal([0, 1])
+
+    it "prints identical kernel output in strict JIT and interpreter modes":
+        val src = "use std.gc_async_mut.gpu_ops.*\nfn mark(out: [i64], tag: i64):\n    print \"work tag={{tag}} base={{out[0]}} id={{gpu_global_id_x()}}\"\nfn main() -> i64:\n    val out: [i64] = [10]\n    val n = mark<<<grid: 1, block: 2>>>(out, 7)\n    print \"after launch count={{n}}\"\n    0\n"
+        val path = write_repro_file("parity", src)
+        val (interp_out, interp_code) = run_with_mode("interpreter", path)
+        val (jit_out, jit_code) = run_with_mode("jit", path)
+        expect(interp_code).to_equal(0)
+        expect(jit_code).to_equal(0)
+        expect(jit_out).to_contain("work tag=7 base=10 id=0")
+        expect(jit_out).to_contain("work tag=7 base=10 id=1")
+        expect(jit_out).to_contain("after launch count=2")
+        expect(interp_out).to_contain("work tag=7 base=10 id=0")
+        expect(interp_out).to_contain("work tag=7 base=10 id=1")
+        expect(interp_out).to_contain("after launch count=2")

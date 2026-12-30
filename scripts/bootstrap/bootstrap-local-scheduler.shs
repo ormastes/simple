@@ -1,0 +1,161 @@
+#!/bin/sh
+# Early-bootstrap coarse-grant helper for the BuildRunner local scheduler daemon.
+#
+# Acquires/releases coarse phase grants OUTSIDE the sealed Stage 2 execution
+# environment allowlist so bootstrap_stage3_stage2_canonical_env_names stays
+# unchanged. Opt-in via SIMPLE_LOCAL_SCHEDULER_DIR (zero-overhead no-op unset).
+
+BLS_GRANT_HELD=0
+BLS_GRANT_ID=''
+BLS_GRANT_GENERATION=''
+BLS_ADMITTED_JOBS=''
+BLS_START_EPOCH_S=0
+BLS_CLIENT=''
+
+bls_resolve_client() {
+  _brc_root=$1
+  BLS_CLIENT=''
+  if [ -n "${SIMPLE_LOCAL_SCHEDULER_CLIENT:-}" ] && [ -x "$SIMPLE_LOCAL_SCHEDULER_CLIENT" ]; then
+    BLS_CLIENT=$SIMPLE_LOCAL_SCHEDULER_CLIENT
+    return 0
+  fi
+  if [ -d "$_brc_root/bin/release" ]; then
+    for _brc_cand in "$_brc_root"/bin/release/*/simple_local_scheduler "$_brc_root"/bin/release/*/simple_build_runner; do
+      if [ -x "$_brc_cand" ]; then
+        BLS_CLIENT=$_brc_cand
+        return 0
+      fi
+    done
+  fi
+  for _brc_name in simple_local_scheduler simple_build_runner; do
+    if command -v "$_brc_name" >/dev/null 2>&1; then
+      BLS_CLIENT=$(command -v "$_brc_name")
+      return 0
+    fi
+  done
+  return 1
+}
+
+bls_parse_sdn_field() {
+  _bps_out=$1
+  _bps_key=$2
+  printf '%s\n' "$_bps_out" | awk -v k="${_bps_key}:" '
+    $1 == k {
+      line = $0
+      sub("^[^:]+:[ \t]*", "", line)
+      if (substr(line, 1, 1) == "\"" && substr(line, length(line), 1) == "\"") {
+        line = substr(line, 2, length(line) - 2)
+      }
+      print line
+      exit
+    }
+  '
+}
+
+bls_acquire_phase_grant() {
+  _bap_root=$1
+  _bap_phase=$2
+  _bap_class=$3
+  _bap_jobs=$4
+  _bap_ram_mib=$5
+  _bap_lock_key=${6:-}
+  _bap_receipt=${7:-}
+  _bap_wait_ms=${8:-60000}
+
+  BLS_GRANT_HELD=0
+  BLS_GRANT_ID=''
+  BLS_GRANT_GENERATION=''
+  BLS_ADMITTED_JOBS=''
+  BLS_START_EPOCH_S=0
+
+  if [ -z "${SIMPLE_LOCAL_SCHEDULER_DIR:-}" ]; then
+    return 0
+  fi
+
+  if ! bls_resolve_client "$_bap_root"; then
+    if [ "${SIMPLE_LOCAL_SCHEDULER_REQUIRED:-0}" = "1" ]; then
+      echo "local-scheduler: required client binary not found (set SIMPLE_LOCAL_SCHEDULER_CLIENT)" >&2
+      return 75
+    fi
+    echo "local-scheduler: client binary not found; proceeding without scheduler grant for $_bap_phase" >&2
+    return 0
+  fi
+
+  if ! "$BLS_CLIENT" scheduler-status --dir "$SIMPLE_LOCAL_SCHEDULER_DIR" >/dev/null 2>&1; then
+    if [ "${SIMPLE_LOCAL_SCHEDULER_REQUIRED:-0}" = "1" ]; then
+      echo "local-scheduler: daemon unreachable at $SIMPLE_LOCAL_SCHEDULER_DIR" >&2
+      return 75
+    fi
+    echo "local-scheduler: daemon unreachable at $SIMPLE_LOCAL_SCHEDULER_DIR; proceeding without grant for $_bap_phase" >&2
+    return 0
+  fi
+
+  _bap_sid="boot-${_bap_phase}-$$"
+  _bap_aid="${_bap_phase}-$$"
+  set -- "$BLS_CLIENT" scheduler-grant \
+    --dir "$SIMPLE_LOCAL_SCHEDULER_DIR" \
+    --session "$_bap_sid" \
+    --action "$_bap_aid" \
+    --class "$_bap_class" \
+    --cpu-slots "$_bap_jobs" \
+    --est-ram-mib "$_bap_ram_mib" \
+    --wait-ms "$_bap_wait_ms"
+  [ -z "$_bap_lock_key" ] || set -- "$@" --output-lock-key "$_bap_lock_key"
+
+  _bap_rc=0
+  _bap_out=$("$@" 2>&1) || _bap_rc=$?
+  _bap_outcome=$(bls_parse_sdn_field "$_bap_out" outcome)
+  if [ "$_bap_rc" -eq 0 ] && [ "$_bap_outcome" = "granted" ]; then
+    BLS_GRANT_HELD=1
+    BLS_GRANT_ID=$(bls_parse_sdn_field "$_bap_out" grant_id)
+    BLS_GRANT_GENERATION=$(bls_parse_sdn_field "$_bap_out" daemon_generation)
+    BLS_ADMITTED_JOBS=$(bls_parse_sdn_field "$_bap_out" cpu_slots)
+    case "$BLS_ADMITTED_JOBS" in ''|0|*[!0-9]*) BLS_ADMITTED_JOBS=1 ;; esac
+    BLS_START_EPOCH_S=$(date +%s 2>/dev/null || printf '0\n')
+    if [ -n "$_bap_receipt" ]; then
+      _bap_rdir=$(dirname -- "$_bap_receipt")
+      mkdir -p "$_bap_rdir" 2>/dev/null || true
+      printf '%s\n' "$_bap_out" > "$_bap_receipt" 2>/dev/null || true
+    fi
+    echo "local-scheduler: granted $_bap_phase grant_id=$BLS_GRANT_ID gen=$BLS_GRANT_GENERATION cpu_slots=$BLS_ADMITTED_JOBS est_ram_mib=$_bap_ram_mib" >&2
+    return 0
+  fi
+
+  _bap_factor=$(bls_parse_sdn_field "$_bap_out" limiting_factor)
+  _bap_reason=$(bls_parse_sdn_field "$_bap_out" reason)
+  _bap_hint=$(bls_parse_sdn_field "$_bap_out" lower_memory_hint)
+  if [ "$_bap_outcome" = "structurally_impossible" ]; then
+    echo "local-scheduler: $_bap_phase structurally impossible (factor=${_bap_factor:-structural_ram}): ${_bap_reason:-over budget}${_bap_hint:+; hint: $_bap_hint}" >&2
+    return 2
+  fi
+  echo "local-scheduler: $_bap_phase deferred (outcome=${_bap_outcome:-error} factor=${_bap_factor:-unknown}): ${_bap_reason:-unavailable}" >&2
+  return 75
+}
+
+bls_release_phase_grant() {
+  _brp_exit=${1:-0}
+  _brp_cause=${2:-exited}
+  _brp_peak_mib=${3:-0}
+  if [ "${BLS_GRANT_HELD:-0}" -ne 1 ]; then
+    return 0
+  fi
+  _brp_now=$(date +%s 2>/dev/null || printf '0\n')
+  _brp_dur_ms=0
+  if [ "$_brp_now" -ge "${BLS_START_EPOCH_S:-0}" ] 2>/dev/null; then
+    _brp_dur_ms=$(( (_brp_now - ${BLS_START_EPOCH_S:-0}) * 1000 ))
+  fi
+  if [ -n "${BLS_CLIENT:-}" ] && [ -x "$BLS_CLIENT" ] && [ -n "${SIMPLE_LOCAL_SCHEDULER_DIR:-}" ]; then
+    "$BLS_CLIENT" scheduler-release \
+      --dir "$SIMPLE_LOCAL_SCHEDULER_DIR" \
+      --generation "${BLS_GRANT_GENERATION:-1}" \
+      --grant-id "${BLS_GRANT_ID:-}" \
+      --exit-code "$_brp_exit" \
+      --termination "$_brp_cause" \
+      --peak-ram-mib "$_brp_peak_mib" \
+      --duration-ms "$_brp_dur_ms" >/dev/null 2>&1 || true
+  fi
+  BLS_GRANT_HELD=0
+  BLS_GRANT_ID=''
+  BLS_GRANT_GENERATION=''
+  return 0
+}

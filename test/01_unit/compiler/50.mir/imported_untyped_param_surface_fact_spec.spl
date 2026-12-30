@@ -1,0 +1,407 @@
+# @cover src/compiler/50.mir/mir_data.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Imported untyped parameter ABI is invariant to module names, registration order, and worker batches
+
+Reproducer & prevention for `imported_untyped_param_result_depends_on_names_and_batches_2026-12-24`:
+1. `bootstrap_fn_param_hir_types_register` must reject conflicting bare-name
+   param lists (different arity or different HIR types) instead of letting the
+   last writer silently win, while preserving distinct module-qualified keys.
+2. `resolved_call_hir_param_types` and `lower_call` must prefer the resolved
+   symbol's own surface/callable signature and canonical module-qualified
+   registry keys over bare-name prescan entries, so an unrelated batch-mate
+   defining the same bare function name can never hijack a caller's ABI.
+3. Multi-module native LLVM AOT compilation must produce identical runtime
+   behavior across registration orders, same-batch vs surface-only separate
+   lowering passes, and method/callable rows (M_PERTURB=165).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.mir.mir_data.{
+    bootstrap_fn_param_hir_types_register,
+    bootstrap_fn_param_hir_types_lookup,
+    bootstrap_fn_registries_reset_after_session_v1
+}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_mir_release_passes}
+use compiler.driver.driver_surface_call_origin_rows_v1.{
+    surface_call_origin_rows_capture_v1,
+    surface_param_rows_capture_v1
+}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+val M_PERTURB: i64 = 165
+
+fn has_bool_tag(body: text) -> bool:
+    body.contains("\"value\":-8") and body.contains("\"value\":19") and body.contains("\"op\":\"Mul\"")
+
+fn has_int_tag(body: text) -> bool:
+    body.contains("rt_value_int")
+
+fn lower_caller_with_prescan_batch(
+    all_names: [text],
+    all_sources: [text],
+    target_module: text,
+    prescan_batch: [text]
+) -> Dict<text, text>:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..all_names.len():
+        val path = all_names[i].replace(".", "/") + ".spl"
+        val ast = parse_full_frontend(all_sources[i], path, all_names[i], log)
+        modules[all_names[i]] = ast
+        files.push(SourceFile(path: path, content: all_sources[i], module_name: all_names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    val origin_rows = surface_call_origin_rows_capture_v1(surfaces)
+    val param_rows = surface_param_rows_capture_v1(surfaces)
+    var by_name: Dict<text, HirModule> = {}
+    for mod_name in all_names:
+        var hl = hirlowering_for_module(mod_name, surfaces)
+        by_name[mod_name] = hl.lower_module(modules[mod_name])
+    val target_hir = by_name[target_module]
+    var ml = MirLowering.new_for_target(
+        target_hir.symbols,
+        driver_mir_target_context(driver_core_compile_options_default())
+    )
+    ml.trait_impl_closure_complete = true
+    var providers: [HirModule] = []
+    for p_name in prescan_batch:
+        ml.prescan_module_struct_names(by_name, p_name)
+        providers.push(by_name[p_name])
+    if not prescan_batch.contains(target_module):
+        ml.prescan_module_struct_names(by_name, target_module)
+        providers.push(target_hir)
+    ml.register_surface_callable_origin_rows_v1(
+        origin_rows.owners, origin_rows.names, origin_rows.externs,
+        origin_rows.methods, origin_rows.statics, origin_rows.unmangled_abis,
+        origin_rows.extern_link_names
+    )
+    ml.register_surface_param_rows_v1(
+        param_rows.owners, param_rows.names, param_rows.param_counts,
+        param_rows.param_names_flat, param_rows.param_defaults_flat
+    )
+    val mir = ml.lower_module(target_hir, providers)
+    var bodies: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val json = serialize_mir_function(function)
+        val at = json.find("\"blocks\"") ?? 0
+        val short_name = function.name.replace(target_module + ".", "")
+        bodies[short_name] = json.substring(at, json.len())
+            .replace("\"call_origin\":\"unknown\"", "\"call_origin\":\"source\"")
+    bootstrap_fn_registries_reset_after_session_v1()
+    bodies
+
+fn native_batched_modules_output(
+    names: [text],
+    sources: [text],
+    per_module_prescan_batches: [[text]],
+    binary_name: text
+) -> text:
+    """Compile each module to LLVM IR using its own prescan batch (simulating
+    different worker batch layouts and registration orders), then link and run."""
+    bootstrap_fn_registries_reset_after_session_v1()
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            bootstrap_fn_registries_reset_after_session_v1()
+            return "parse: " + parser_get_errors().join("; ")
+        modules[names[index]] = if index + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    val origin_rows = surface_call_origin_rows_capture_v1(surfaces)
+    val param_rows = surface_param_rows_capture_v1(surfaces)
+    var hirs: [HirModule] = []
+    var by_name: Dict<text, HirModule> = {}
+    for module_name in names:
+        var hl = hirlowering_for_module(module_name, surfaces)
+        val hir = hl.lower_module(modules[module_name])
+        for error in hl.errors:
+            if error.message.starts_with("[W-"): continue
+            bootstrap_fn_registries_reset_after_session_v1()
+            return "hir " + module_name + ": " + error.message
+        hirs.push(hir)
+        by_name[module_name] = hir
+    var irs: [text] = []
+    for index in 0..names.len():
+        bootstrap_fn_registries_reset_after_session_v1()
+        val mod_name = names[index]
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        val batch = per_module_prescan_batches[index]
+        var batch_providers: [HirModule] = []
+        for p_name in batch:
+            lowering.prescan_module_struct_names(by_name, p_name)
+            batch_providers.push(by_name[p_name])
+        if not batch.contains(mod_name):
+            lowering.prescan_module_struct_names(by_name, mod_name)
+            batch_providers.push(hirs[index])
+        lowering.register_surface_callable_origin_rows_v1(
+            origin_rows.owners, origin_rows.names, origin_rows.externs,
+            origin_rows.methods, origin_rows.statics, origin_rows.unmangled_abis,
+            origin_rows.extern_link_names
+        )
+        lowering.register_surface_param_rows_v1(
+            param_rows.owners, param_rows.names, param_rows.param_counts,
+            param_rows.param_names_flat, param_rows.param_defaults_flat
+        )
+        val mir = lowering.lower_module(hirs[index], batch_providers, index + 1 == names.len())
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            bootstrap_fn_registries_reset_after_session_v1()
+            return "mir " + mod_name + ": " + error.message
+        var llvm = MirToLlvm.create(mod_name, CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            bootstrap_fn_registries_reset_after_session_v1()
+            return "llvm " + mod_name + ": " + llvm.codegen_errors[0]
+    bootstrap_fn_registries_reset_after_session_v1()
+    native_ir_output(irs, binary_name)
+
+val UNTYPED_MOD_SRC =
+    "pub fn probe(x) -> i64:\n" +
+    "    if x == true:\n" +
+    "        return 10\n" +
+    "    if x == false:\n" +
+    "        return 20\n" +
+    "    x + 1\n" +
+    "\n" +
+    "pub fn probe_no_ret(x):\n" +
+    "    print \"\{x}\"\n" +
+    "\n" +
+    "pub fn render(x) -> text:\n" +
+    "    \"u:\{x}\"\n"
+
+val TYPED_MOD_SRC =
+    "pub fn probe(x: i64) -> i64:\n" +
+    "    x + 1\n" +
+    "\n" +
+    "pub fn probe_no_ret(x: i64):\n" +
+    "    print \"\{x}\"\n" +
+    "\n" +
+    "pub fn render(x: text) -> text:\n" +
+    "    \"t:\{x}\"\n"
+
+val CALLER_UNTYPED_SRC =
+    "use batch_u.\{probe, probe_no_ret, render\}\n" +
+    "\n" +
+    "pub fn call_u_bool() -> i64:\n" +
+    "    probe(true)\n" +
+    "\n" +
+    "pub fn call_u_int(n: i64) -> i64:\n" +
+    "    probe(n)\n" +
+    "\n" +
+    "pub fn call_u_noret():\n" +
+    "    probe_no_ret(true)\n" +
+    "\n" +
+    "pub fn call_u_text(s: text) -> text:\n" +
+    "    render(s)\n"
+
+val CALLER_TYPED_SRC =
+    "use batch_t.\{probe, probe_no_ret, render\}\n" +
+    "\n" +
+    "pub fn call_t_int(n: i64) -> i64:\n" +
+    "    probe(n)\n" +
+    "\n" +
+    "pub fn call_t_noret(n: i64):\n" +
+    "    probe_no_ret(n)\n" +
+    "\n" +
+    "pub fn call_t_text(s: text) -> text:\n" +
+    "    render(s)\n"
+
+describe "imported untyped param surface facts across module names and batches":
+    it "rejects colliding bare-name param registrations instead of last-writer-wins while keeping qualified keys":
+        bootstrap_fn_registries_reset_after_session_v1()
+        val sp = Span.empty()
+        val any_ty = HirType(kind: HirTypeKind.Any, span: sp)
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val str_ty = HirType(kind: HirTypeKind.Str, span: sp)
+
+        # Bare name collision: [Any] vs [i64] in forward order
+        bootstrap_fn_param_hir_types_register("dup_f", [any_ty])
+        bootstrap_fn_param_hir_types_register("dup_f", [i64_ty])
+        expect(bootstrap_fn_param_hir_types_lookup("dup_f").is_none()).to_equal(true)
+
+        # Bare name collision: [i64] vs [Any] in reverse order
+        bootstrap_fn_param_hir_types_register("dup_f_rev", [i64_ty])
+        bootstrap_fn_param_hir_types_register("dup_f_rev", [any_ty])
+        expect(bootstrap_fn_param_hir_types_lookup("dup_f_rev").is_none()).to_equal(true)
+
+        # Bare name collision: arity mismatch [i64] vs [i64, text]
+        bootstrap_fn_param_hir_types_register("dup_arity", [i64_ty])
+        bootstrap_fn_param_hir_types_register("dup_arity", [i64_ty, str_ty])
+        expect(bootstrap_fn_param_hir_types_lookup("dup_arity").is_none()).to_equal(true)
+
+        # Module-qualified keys remain distinct and intact
+        bootstrap_fn_param_hir_types_register("mod_u.dup_f", [any_ty])
+        bootstrap_fn_param_hir_types_register("mod_t.dup_f", [i64_ty])
+        val q_u = bootstrap_fn_param_hir_types_lookup("mod_u.dup_f")
+        val q_t = bootstrap_fn_param_hir_types_lookup("mod_t.dup_f")
+        expect(q_u.is_some()).to_equal(true)
+        expect(q_t.is_some()).to_equal(true)
+        expect(q_u.unwrap().len()).to_equal(1)
+        expect(q_t.unwrap().len()).to_equal(1)
+        val u_is_any = match q_u.unwrap()[0].kind:
+            case HirTypeKind.Any: true
+            case _: false
+        val t_is_i64 = match q_t.unwrap()[0].kind:
+            case HirTypeKind.Int(64, true): true
+            case _: false
+        expect(u_is_any).to_equal(true)
+        expect(t_is_i64).to_equal(true)
+        bootstrap_fn_registries_reset_after_session_v1()
+
+    it "keeps caller MIR identical across all prescan batch layouts when two modules share bare function names":
+        val all_names = ["batch_u", "batch_t", "caller_u", "caller_t"]
+        val all_sources = [UNTYPED_MOD_SRC, TYPED_MOD_SRC, CALLER_UNTYPED_SRC, CALLER_TYPED_SRC]
+        val batches: [[text]] = [
+            ["batch_u"],
+            [],
+            ["batch_t"],
+            ["batch_u", "batch_t"],
+            ["batch_t", "batch_u"]
+        ]
+        var baseline_u_bool = ""
+        var baseline_u_noret_hir = ""
+        var baseline_u_noret_surface = ""
+        var baseline_t_int = ""
+        for idx in 0..batches.len():
+            val b_u = lower_caller_with_prescan_batch(all_names, all_sources, "caller_u", batches[idx])
+            val b_t = lower_caller_with_prescan_batch(all_names, all_sources, "caller_t", batches[idx])
+            expect(has_bool_tag(b_u["call_u_bool"])).to_equal(true)
+            expect(has_bool_tag(b_u["call_u_noret"])).to_equal(true)
+            expect(b_u["call_u_noret"].contains("\"batch_u.probe_no_ret\"")).to_equal(true)
+            expect(has_int_tag(b_t["call_t_int"])).to_equal(false)
+            expect(has_int_tag(b_t["call_t_noret"])).to_equal(false)
+            expect(b_t["call_t_noret"].contains("\"batch_t.probe_no_ret\"")).to_equal(true)
+            if idx == 0:
+                baseline_u_bool = b_u["call_u_bool"]
+                baseline_u_noret_hir = b_u["call_u_noret"]
+                baseline_t_int = b_t["call_t_int"]
+            else:
+                expect(b_u["call_u_bool"]).to_equal(baseline_u_bool)
+                expect(b_t["call_t_int"]).to_equal(baseline_t_int)
+                if batches[idx].contains("batch_u"):
+                    expect(b_u["call_u_noret"]).to_equal(baseline_u_noret_hir)
+                elif baseline_u_noret_surface == "":
+                    baseline_u_noret_surface = b_u["call_u_noret"]
+                else:
+                    expect(b_u["call_u_noret"]).to_equal(baseline_u_noret_surface)
+
+    if host_os() != "linux":
+        skip("runs multi-module native LLVM AOT binaries with identical output across registration orders and separate batches", "the link line uses Linux linker flags")
+    else:
+        it "produces identical native LLVM AOT output across registration orders and cross-batch surface-only lowering":
+            val main_src =
+                "use caller_u.\{call_u_bool, call_u_int, call_u_text\}\n" +
+                "use caller_t.\{call_t_int, call_t_text\}\n" +
+                "fn main() -> i64:\n" +
+                "    val a = call_u_bool()\n" +
+                "    val b = call_u_int(41)\n" +
+                "    val c = call_u_text(\"ok\")\n" +
+                "    val d = call_t_int(41)\n" +
+                "    val e = call_t_text(\"hi\")\n" +
+                "    print \"\{a} \{b} \{c} \{d} \{e}\"\n" +
+                "    0\n"
+            val names = ["batch_u", "batch_t", "caller_u", "caller_t", "batch_main"]
+            val sources = [UNTYPED_MOD_SRC, TYPED_MOD_SRC, CALLER_UNTYPED_SRC, CALLER_TYPED_SRC, main_src]
+            val expected = "10 42 u:ok 42 t:hi\n"
+
+            # Order 1: untyped module prescanned first, typed module second
+            val batches_u_first: [[text]] = [
+                ["batch_u", "batch_t"],
+                ["batch_u", "batch_t"],
+                ["batch_u", "batch_t"],
+                ["batch_u", "batch_t"],
+                ["batch_u", "batch_t", "caller_u", "caller_t"]
+            ]
+            expect(native_batched_modules_output(names, sources, batches_u_first, "iup_sf_u_first")).to_equal(expected)
+
+            # Order 2: typed module prescanned first, untyped module second
+            val batches_t_first: [[text]] = [
+                ["batch_t", "batch_u"],
+                ["batch_t", "batch_u"],
+                ["batch_t", "batch_u"],
+                ["batch_t", "batch_u"],
+                ["batch_t", "batch_u", "caller_u", "caller_t"]
+            ]
+            expect(native_batched_modules_output(names, sources, batches_t_first, "iup_sf_t_first")).to_equal(expected)
+
+            # Cross-batch surface-only: caller_u shares batch ONLY with batch_t (its own provider batch_u is surface-only!),
+            # and caller_t shares batch ONLY with batch_u (its own provider batch_t is surface-only!)
+            val batches_cross_surface: [[text]] = [
+                [],
+                [],
+                ["batch_t"],
+                ["batch_u"],
+                []
+            ]
+            expect(native_batched_modules_output(names, sources, batches_cross_surface, "iup_sf_cross_batch")).to_equal(expected)
+
+        it "keeps callable and method rows consistent across surface-only and perturbed batches (M_PERTURB=165)":
+            val method_lib =
+                "pub class Meter:\n" +
+                "    base: i64\n" +
+                "    fn eval_any(v) -> i64:\n" +
+                "        if v == true:\n" +
+                "            return self.base + 1\n" +
+                "        self.base + v\n" +
+                "    fn show_any(v):\n" +
+                "        print \"m:\{self.base}:\{v}\"\n" +
+                "\n" +
+                "pub fn eval_any(v) -> i64:\n" +
+                "    if v == true:\n" +
+                "        return 165\n" +
+                "    v + 165\n"
+            val colliding_lib =
+                "pub fn eval_any(v: i64) -> i64:\n" +
+                "    v * 2\n" +
+                "\n" +
+                "pub fn show_any(v: i64):\n" +
+                "    print \"c:\{v}\"\n"
+            val main_src =
+                "use m_lib.\{Meter, eval_any\}\n" +
+                "fn main() -> i64:\n" +
+                "    val m = Meter(base: {M_PERTURB})\n" +
+                "    val r1 = m.eval_any(true)\n" +
+                "    val r2 = m.eval_any(5)\n" +
+                "    val r3 = eval_any(true)\n" +
+                "    val r4 = eval_any(5)\n" +
+                "    m.show_any(true)\n" +
+                "    print \"\{r1} \{r2} \{r3} \{r4}\"\n" +
+                "    0\n"
+            val names = ["m_lib", "c_lib", "m_main"]
+            val sources = [method_lib, colliding_lib, main_src]
+            val expected = "m:165:true\n166 170 165 170\n"
+
+            val full_batches_m_first: [[text]] = [["m_lib", "c_lib"], ["m_lib", "c_lib"], ["m_lib", "c_lib"]]
+            val full_batches_c_first: [[text]] = [["c_lib", "m_lib"], ["c_lib", "m_lib"], ["c_lib", "m_lib"]]
+            val m_only_batches: [[text]] = [["m_lib"], ["c_lib"], ["m_lib"]]
+            expect(native_batched_modules_output(names, sources, full_batches_m_first, "iup_sf_method_m_first")).to_equal(expected)
+            expect(native_batched_modules_output(names, sources, full_batches_c_first, "iup_sf_method_c_first")).to_equal(expected)
+            expect(native_batched_modules_output(names, sources, m_only_batches, "iup_sf_method_only")).to_equal(expected)

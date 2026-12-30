@@ -1,0 +1,76 @@
+"""
+# Native build undefined name prevention
+
+Prevention for seed_native_build_stubs_undefined_name_2026-12-24.
+Verifies that real multi-module exports still build and run cleanly on both
+Cranelift and LLVM native backends without fabricating stubs, while a misspelled
+or missing cross-module call fails closed and names the undefined symbol.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+fn make_work_dir(label: text) -> text:
+    val dir = "build/tmp/native_undef_prev_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn run_native_build_backend(dir: text, backend: text) -> (text, i32, text):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    val out_bin = dir + "/probe_" + backend
+    val argv = [
+        "-u", "SIMPLE_NO_STUB_FALLBACK",
+        "-u", "SIMPLE_ALLOW_INTERNAL_STUBS",
+        "-u", "SIMPLE_BOOTSTRAP",
+        "SIMPLE_NATIVE_BUILD_RUST=1",
+        bin,
+        "native-build",
+        "--backend", backend,
+        "--entry", dir + "/main.spl",
+        "--entry-closure",
+        "--source", "src/lib",
+        "--source", dir,
+        "--cache-dir", dir + "/cache_" + backend,
+        "-o", out_bin
+    ]
+    val (out, err, code) = process_run_timeout("/usr/bin/env", argv, 300000)
+    ((out + err).replace("\r\n", "\n"), code, out_bin)
+
+describe "seed_native_build_stubs_undefined_name_2026-12-24 prevention":
+    it "links and runs a real cross-module definition cleanly on cranelift and llvm":
+        val dir = make_work_dir("defined_ok")
+        expect(file_write(dir + "/owner.spl", "pub fn real_answer(x: i64) -> i64:\n    x * 8 + 2\n")).to_equal(true)
+        expect(file_write(
+            dir + "/asker.spl",
+            "use owner.{{real_answer}}\npub fn ask() -> i64:\n    real_answer(5)\n"
+        )).to_equal(true)
+        expect(file_write(
+            dir + "/main.spl",
+            "use asker.{{ask}}\nfn main() -> i64:\n    print \"answer {{ask()}}\"\n    0\n"
+        )).to_equal(true)
+
+        for backend in ["cranelift", "llvm"]:
+            val (log, code, out_bin) = run_native_build_backend(dir, backend)
+            expect(code).to_equal(0)
+            expect(file_exists(out_bin)).to_equal(true)
+            val (run_out, _run_err, run_code) = process_run_timeout(out_bin, [], 30000)
+            expect(run_code).to_equal(0)
+            expect(run_out.replace("\r\n", "\n").trim()).to_equal("answer 42")
+
+    it "fails closed on an unexported nonexistent call on both cranelift and llvm":
+        val dir = make_work_dir("missing_both")
+        expect(file_write(dir + "/owner.spl", "pub fn real_answer(x: i64) -> i64:\n    x + 1\n")).to_equal(true)
+        expect(file_write(
+            dir + "/main.spl",
+            "use owner.*\nfn main() -> i64:\n    print \"{{nonexistent_helper(5)}}\"\n    0\n"
+        )).to_equal(true)
+
+        for backend in ["cranelift", "llvm"]:
+            val (log, code, out_bin) = run_native_build_backend(dir, backend)
+            expect(code).to_not_equal(0)
+            expect(log).to_contain("nonexistent_helper")
+            expect(file_exists(out_bin)).to_equal(false)

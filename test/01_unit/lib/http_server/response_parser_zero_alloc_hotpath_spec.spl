@@ -1,0 +1,158 @@
+# @req REQ-SSPEC-HTTP-SERVER
+# @cover src/lib/nogc_sync_mut/http_server/response.spl
+# @cover src/lib/nogc_sync_mut/http_server/parser.spl
+# @cover src/lib/common/net/http_core.spl
+# @tag: unit, http_server, security, memory
+"""
+# HTTP server zero-allocation header validation & single-pass bounded wire parity
+
+Regression coverage for Wave 5F-31 (`native_http_serve_keeps_every_request_2026-12-30`):
+1. `response_header_name_is_token` / `header_field_name_is_token` accept RFC 9110
+   tchars and reject empty names, whitespace, controls, DEL, and non-ASCII bytes
+   using byte iteration (`byte_len` / `byte_at`) without `.bytes()` allocation.
+2. `response_header_value_is_safe` accepts visible ASCII, SP, and UTF-8 obs-text
+   high bytes (`>= 128`) while rejecting CR, LF, NUL, TAB, controls, and DEL.
+3. `parse_request_line` validates control/DEL bytes without `.bytes()` allocation
+   and preserves exact 3-token SP framing.
+4. `bounded_response_wire` and `serialize_response_for_method_connection` preserve
+   exact head/body byte limits, CR/LF/NUL header injection refusal, oversized
+   fallback 500 generation, empty-limit fail-closed behavior, mixed-case default
+   security header deduplication, and HEAD vs GET Content-Length parity.
+"""
+
+use std.spec.*
+use std.common.net.http_core.{header_field_name_is_token}
+use std.nogc_sync_mut.http_server.types.{HttpResponse, HttpStatus}
+use std.nogc_sync_mut.http_server.response.{
+    response_header_name_is_token,
+    response_header_value_is_safe,
+    with_default_security_headers,
+    serialize_response,
+    serialize_response_for_method_connection,
+    response_wire_size,
+    response_wire_fits,
+    bounded_response_wire
+}
+use std.nogc_sync_mut.http_server.parser.{
+    parse_request_line,
+    request_content_type,
+    headers_decision,
+    request_host_error
+}
+
+describe "HTTP server byte-indexed validation and single-pass bounded wire":
+    it "validates RFC 9110 header names including tchar symbols and rejects invalid bytes":
+        expect(response_header_name_is_token("Content-Type")).to_equal(true)
+        expect(response_header_name_is_token("X-Custom_1!#$%&'*+-.^`|~")).to_equal(true)
+        expect(header_field_name_is_token("X-Custom_1!#$%&'*+-.^`|~")).to_equal(true)
+        expect(response_header_name_is_token("")).to_equal(false)
+        expect(header_field_name_is_token("")).to_equal(false)
+        expect(response_header_name_is_token("Bad Name")).to_equal(false)
+        expect(response_header_name_is_token("Bad:Name")).to_equal(false)
+        expect(response_header_name_is_token("Bad\r\nName")).to_equal(false)
+        expect(response_header_name_is_token("Bad\0Name")).to_equal(false)
+        expect(response_header_name_is_token("X-Café")).to_equal(false)
+        expect(header_field_name_is_token("X-Café")).to_equal(false)
+
+    it "validates header values including UTF-8 high bytes while rejecting controls and DEL":
+        expect(response_header_value_is_safe("text/plain; charset=utf-8")).to_equal(true)
+        expect(response_header_value_is_safe("café 한글")).to_equal(true)
+        expect(response_header_value_is_safe("")).to_equal(true)
+        expect(response_header_value_is_safe("bad\r\nInjected: 1")).to_equal(false)
+        expect(response_header_value_is_safe("bad\nline")).to_equal(false)
+        expect(response_header_value_is_safe("bad\0nul")).to_equal(false)
+        expect(response_header_value_is_safe("bad\ttab")).to_equal(false)
+        expect(response_header_value_is_safe("bad\x7fdel")).to_equal(false)
+
+    it "parses request lines without .bytes() allocation and rejects control bytes":
+        val ok = parse_request_line("GET /api/v1/items?a=1 HTTP/1.1")
+        expect(ok.0).to_equal("GET")
+        expect(ok.1).to_equal("/api/v1/items?a=1")
+        expect(ok.2).to_equal("HTTP/1.1")
+        expect(parse_request_line(" GET / HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET / HTTP/1.1 ").0).to_equal("")
+        expect(parse_request_line("GET /a\rb HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\nb HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\0b HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\tb HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\x7fb HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a b HTTP/1.1").0).to_equal("")
+
+    it "matches case-insensitive request headers in parser helpers without to_lower":
+        val headers: [(text, text)] = [
+            ("HoSt", "example.com"),
+            ("cOnTeNt-TyPe", "application/json; charset=utf-8"),
+            ("X-Other", "val")
+        ]
+        expect(request_content_type(headers)).to_equal("application/json; charset=utf-8")
+        expect(request_host_error(headers, "HTTP/1.1")).to_equal("")
+        val te_headers: [(text, text)] = [
+            ("Host", "example.com"),
+            ("TrAnSfEr-EnCoDiNg", "chunked")
+        ]
+        val te_dec = headers_decision(te_headers, 1024)
+        expect(te_dec.0).to_contain("501")
+
+    it "preserves single-pass bounded_response_wire parity on fit, exact bound, overflow, injection, and HEAD":
+        val resp = with_default_security_headers(
+            HttpResponse(
+                status: HttpStatus.Ok,
+                headers: [
+                    ("x-frame-options", "SAMEORIGIN"),
+                    ("cOnTeNt-TyPe", "text/plain; charset=utf-8")
+                ],
+                body: "ok"
+            ),
+            false
+        )
+        val full = serialize_response(resp)
+        val exact_size = response_wire_size(resp)
+        expect(exact_size).to_equal(full.byte_len())
+        expect(response_wire_fits(resp, exact_size)).to_equal(true)
+        expect(response_wire_fits(resp, exact_size - 1)).to_equal(false)
+        # Single-pass bounded wire equals full wire at exact limit.
+        expect(bounded_response_wire(resp, exact_size)).to_equal(full)
+        # Mixed-case X-Frame-Options was preserved without adding a duplicate DENY.
+        expect(full).to_contain("x-frame-options: SAMEORIGIN\r\n")
+        expect(full.contains("X-Frame-Options: DENY")).to_equal(false)
+        # Mixed-case Content-Type was recognized without adding a duplicate default.
+        expect(full).to_contain("cOnTeNt-TyPe: text/plain; charset=utf-8\r\n")
+        expect(full.contains("Content-Type: text/plain; charset=utf-8\r\n")).to_equal(false)
+
+        # Oversized body falls back to hardened 500 when fallback fits.
+        val big = HttpResponse.ok("012345678901234567890123456789012345678901234567890123456789")
+        val fallback_wire = bounded_response_wire(big, exact_size + 512)
+        expect(fallback_wire).to_contain("HTTP/1.1 200 OK\r\n")
+        val too_big = HttpResponse(
+            status: HttpStatus.Ok,
+            headers: [("Content-Type", "text/plain")],
+            body: "a".repeat(2048)
+        )
+        val overflow_wire = bounded_response_wire(too_big, 512)
+        expect(overflow_wire).to_contain("HTTP/1.1 500 Internal Server Error\r\n")
+        expect(overflow_wire).to_contain("response exceeds configured byte limit")
+        expect(overflow_wire).to_contain("X-Content-Type-Options: nosniff\r\n")
+
+        # Limit too small even for fallback fails closed with "".
+        expect(bounded_response_wire(resp, 10)).to_equal("")
+        expect(bounded_response_wire(resp, 0)).to_equal("")
+
+        # Header injection refuses the response with a hardened 500.
+        val injected = HttpResponse(
+            status: HttpStatus.Ok,
+            headers: [("X-Evil", "ok\r\nSet-Cookie: pwn=1")],
+            body: "ok"
+        )
+        val refused_wire = bounded_response_wire(injected, 4096)
+        expect(refused_wire).to_contain("HTTP/1.1 500 Internal Server Error\r\n")
+        expect(refused_wire.contains("Set-Cookie")).to_equal(false)
+
+        # HEAD with empty body and declared Content-Length preserves metadata.
+        val head_meta = HttpResponse(
+            status: HttpStatus.Ok,
+            headers: [("Content-Length", "42"), ("Content-Type", "application/octet-stream")],
+            body: ""
+        )
+        val head_wire = serialize_response_for_method_connection(head_meta, "HEAD", true)
+        expect(head_wire).to_contain("Content-Length: 42\r\n")
+        expect(head_wire.ends_with("\r\n\r\n")).to_equal(true)

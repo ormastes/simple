@@ -56,15 +56,43 @@ fn _hmac_u8_pad_concat(kp: [u8], pad: i64, tail: [u8]) -> [u8]:
         j = j + 1
     out
 
+# K' for the variants that wipe: the hashed key when the key was longer than the
+# block, else the key itself.
+fn _hmac_u8_secret_key_block(key: [u8], hashed: [u8], block_len: i64) -> [u8]:
+    if hashed.len() > 0:
+        return _hmac_u8_key_block(hashed, block_len)
+    _hmac_u8_key_block(key, block_len)
+
+# Wipes what one HMAC run made from the key: the hashed long key, K', the pad
+# blocks at the front of both messages, the inner digest and its copy in the
+# outer message. The caller's key is never touched. The copy of the caller's
+# data behind the inner pad block is not wiped: that would cost a pass over
+# every message. The fill is the volatile `Array.fill_span` that
+# std.common.crypto.secure_memory uses, without its read-back and report, which
+# made a short HMAC measurably slower.
+fn _hmac_u8_wipe(mut hashed: [u8], mut kp: [u8], mut inner_msg: [u8], mut inner: [u8], mut outer_msg: [u8],
+                 block_len: i64):
+    if hashed.len() > 0:
+        hashed.fill_span(0, hashed.len() as i64, 0u8)
+    kp.fill_span(0, block_len, 0u8)
+    inner_msg.fill_span(0, block_len, 0u8)
+    inner.fill_span(0, inner.len() as i64, 0u8)
+    outer_msg.fill_span(0, outer_msg.len() as i64, 0u8)
+
 # HMAC-SHA-256 of binary key + data. Returns 32 bytes.
 # Block size = 64 bytes, hash size = 32 bytes.
 pub fn hmac_sha256_bytes(key: [u8], data: [u8]) -> [u8]:
     val block_len = 64
-    var k = key
-    if (k.len() as i64) > block_len:
-        k = sha256_bytes(key)
-    val kp = _hmac_u8_key_block(k, block_len)
-    sha256_bytes(_hmac_u8_pad_concat(kp, 92, sha256_bytes(_hmac_u8_pad_concat(kp, 54, data))))
+    var hashed: [u8] = []
+    if (key.len() as i64) > block_len:
+        hashed = sha256_bytes(key)
+    var kp = _hmac_u8_secret_key_block(key, hashed, block_len)
+    var inner_msg = _hmac_u8_pad_concat(kp, 54, data)
+    var inner = sha256_bytes(inner_msg)
+    var outer_msg = _hmac_u8_pad_concat(kp, 92, inner)
+    val out = sha256_bytes(outer_msg)
+    _hmac_u8_wipe(hashed, kp, inner_msg, inner, outer_msg, block_len)
+    out
 
 # ============================================================================
 # HMAC-SHA-1 (RFC 2104 + RFC 2202). Block size = 64 bytes, hash size = 20 bytes.
@@ -90,11 +118,16 @@ pub fn hmac_sha1(key: text, data: text) -> [u8]:
 
 pub fn hmac_sha384_bytes(key: [u8], data: [u8]) -> [u8]:
     val block_len = 128
-    var k = key
-    if (k.len() as i64) > block_len:
-        k = sha384_bytes(key)
-    val kp = _hmac_u8_key_block(k, block_len)
-    sha384_bytes(_hmac_u8_pad_concat(kp, 92, sha384_bytes(_hmac_u8_pad_concat(kp, 54, data))))
+    var hashed: [u8] = []
+    if (key.len() as i64) > block_len:
+        hashed = sha384_bytes(key)
+    var kp = _hmac_u8_secret_key_block(key, hashed, block_len)
+    var inner_msg = _hmac_u8_pad_concat(kp, 54, data)
+    var inner = sha384_bytes(inner_msg)
+    var outer_msg = _hmac_u8_pad_concat(kp, 92, inner)
+    val out = sha384_bytes(outer_msg)
+    _hmac_u8_wipe(hashed, kp, inner_msg, inner, outer_msg, block_len)
+    out
 
 # ============================================================================
 # HMAC-SHA-512 (RFC 2104). Block size = 128 bytes, hash size = 64 bytes.
@@ -102,11 +135,16 @@ pub fn hmac_sha384_bytes(key: [u8], data: [u8]) -> [u8]:
 
 pub fn hmac_sha512_bytes(key: [u8], data: [u8]) -> [u8]:
     val block_len = 128
-    var k = key
-    if (k.len() as i64) > block_len:
-        k = sha512_bytes(key)
-    val kp = _hmac_u8_key_block(k, block_len)
-    sha512_bytes(_hmac_u8_pad_concat(kp, 92, sha512_bytes(_hmac_u8_pad_concat(kp, 54, data))))
+    var hashed: [u8] = []
+    if (key.len() as i64) > block_len:
+        hashed = sha512_bytes(key)
+    var kp = _hmac_u8_secret_key_block(key, hashed, block_len)
+    var inner_msg = _hmac_u8_pad_concat(kp, 54, data)
+    var inner = sha512_bytes(inner_msg)
+    var outer_msg = _hmac_u8_pad_concat(kp, 92, inner)
+    val out = sha512_bytes(outer_msg)
+    _hmac_u8_wipe(hashed, kp, inner_msg, inner, outer_msg, block_len)
+    out
 
 # ============================================================================
 # HMAC-SHA-512/256 (RFC 2104 over FIPS 180-4 SHA-512/256).
@@ -115,11 +153,16 @@ pub fn hmac_sha512_bytes(key: [u8], data: [u8]) -> [u8]:
 
 fn hmac_sha512_256_bytes(key: [u8], data: [u8]) -> [u8]:
     val block_len = 128
-    var k = key
-    if (k.len() as i64) > block_len:
-        k = sha512_256_bytes(key)
-    val kp = _hmac_u8_key_block(k, block_len)
-    sha512_256_bytes(_hmac_u8_pad_concat(kp, 92, sha512_256_bytes(_hmac_u8_pad_concat(kp, 54, data))))
+    var hashed: [u8] = []
+    if (key.len() as i64) > block_len:
+        hashed = sha512_256_bytes(key)
+    var kp = _hmac_u8_secret_key_block(key, hashed, block_len)
+    var inner_msg = _hmac_u8_pad_concat(kp, 54, data)
+    var inner = sha512_256_bytes(inner_msg)
+    var outer_msg = _hmac_u8_pad_concat(kp, 92, inner)
+    val out = sha512_256_bytes(outer_msg)
+    _hmac_u8_wipe(hashed, kp, inner_msg, inner, outer_msg, block_len)
+    out
 
 # ============================================================================
 # HMAC-SHA3-256 (RFC 2104 over FIPS 202). Block size = rate = 136 bytes.

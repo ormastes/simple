@@ -247,6 +247,14 @@ impl Lowerer {
         expr: HirExpr,
         slot_ty: TypeId,
     ) -> HirExpr {
+        // An un-unwrapped array accessor (`bytes.pop()`, `xs.first()`, `xs.last()`)
+        // must not be wrapped in a `Cast` before `reject_accessor_argument` /
+        // `optional_slot_value` / `narrowed_value_for_slot` inspect it: casting
+        // raw `bytes.pop()` turns an absent tagged-NIL word (`3`) into `3.0` and
+        // hides the `MethodCall` from the Decision 21 amendment 1 check.
+        if self.is_slot_yielding_array_accessor(&expr) {
+            return expr;
+        }
         if matches!(slot_ty, TypeId::F32 | TypeId::F64) {
             if integer_width(expr.ty).is_some()
                 || (matches!(expr.ty, TypeId::F32 | TypeId::F64) && expr.ty != slot_ty)
