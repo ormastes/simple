@@ -1,6 +1,6 @@
 # Self-hosted native: a function without a return type that ends in a call returns nothing
 
-- Status: open. Severity: P1. Date: 2026-12-30.
+- Status: verification_pending. Severity: P1. Date: 2026-12-30.
 - Related: `native_untyped_return_fn_drops_tail_value_2026-09-13`,
   `native_undeclared_return_tuple_shifted_2026-12-24`
 
@@ -62,3 +62,27 @@ type is Unit should be a build error.
 
 Read from LLVM IR; not run with a self-hosted compiler. That this explains the
 failures in simple-ide and simple-caret-suite is likely but was not checked there.
+
+## Resolution (2026-12-30)
+
+Under the 2026-12-30 owner decision, `tail_value_return_type_v1` in
+`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl` now performs
+full tail-call return inference (guarded by `not self.ambient_bootstrap_enabled()`
+and `not tail_has_bare_return_prefix_v1(...)`):
+
+- Same-module non-generic declared-return functions (`#local_fn_ret#<name>`),
+  own-module and imported non-generic struct/class constructors, and imported
+  functions (`SymbolKind.Function` with `HirTypeKind.Function(_, ret, _)`).
+- Method call tails on unambiguous builtin `text` / array / slice / dict methods
+  and prescanned non-generic same-module class/struct/enum/impl methods
+  (prescanned in `module_declarations_bootstrap.spl` before the `fn_keys` loop).
+- `if`/`else` and exhaustive `match` tails whose arms all agree on the same
+  concrete non-Unit type (including call/method arms), while `if` without
+  `else`, Unit callees/mutators, disagreeing arms, and bodies with any early
+  bare `return` remain `Unit`.
+- An untyped `main` stays Unit: it is the program entry, and the type of its tail
+  call would turn that call's value into the exit code.
+
+Held at `verification_pending`: verified on `rust_seed` (`--mode=interpreter`)
+across HIR+MIR specs (`66/66 PASS`); native stage-2 end-to-end verification is
+pending a fresh stage-2 binary built from this change.
