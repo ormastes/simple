@@ -1,0 +1,139 @@
+# Evicting a compile snapshot must also free the content chunks only it used.
+# Bug: scv_chunk_store_never_shrinks_2026-12-30
+# @cover src/compiler/80.driver/scv/compile_snapshot_retention_v1.spl
+# @cover src/compiler/80.driver/scv/compile_snapshot.spl
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_acquire_v2,
+    scv_compile_snapshot_sweep_chunks_v1}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_filesystem_event_v1,
+    compile_source_inventory_apply_and_publish_v1}
+use app.io.mod.{dir_create}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.io_runtime.{env_set}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, dir_exists, dir_remove, file_exists}
+
+extern fn rt_getpid() -> i64
+
+val SHARED: text = "fn shared() -> i64:\n    1\n"
+
+fn sweep_root(label: text) -> text:
+    val root = path_absolute("build/test-artifacts/scv-chunk-sweep-{rt_getpid()}-{label}").replace("\\", "/")
+    dir_remove(root, true)
+    expect(dir_create(root + "/src", true)).to_equal(true)
+    root
+
+fn chunk_path(root: text, content: text) -> text:
+    root + "/build/scv/objects/chunks/sha256_" + sha256_text(content) + ".blob"
+
+# Publishes one revision: src/shared.spl never changes, src/main.spl does.
+fn publish(root: text, content: text) -> text:
+    val cache = root + "/build/scv"
+    expect(file_write_bytes(root + "/src/shared.spl", text_to_utf8_bytes(SHARED))).to_equal(true)
+    expect(file_write_bytes(root + "/src/main.spl", text_to_utf8_bytes(content))).to_equal(true)
+    expect(compile_source_inventory_apply_and_publish_v1(cache,
+        [compile_source_inventory_filesystem_event_v1("create", "src/main.spl", content),
+         compile_source_inventory_filesystem_event_v1("create", "src/shared.spl", SHARED)]).valid).to_equal(true)
+    val acquired = scv_compile_snapshot_acquire_v2(root, cache, ["src"])
+    expect(acquired.reason).to_equal("ok")
+    acquired.snapshot_root
+
+# A store with one snapshot and one chunk that no snapshot lists.
+fn store_with_orphan(label: text) -> (text, text):
+    env_set("SIMPLE_SCV_SNAPSHOT_MAX", "4")
+    env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "600")
+    val root = sweep_root(label)
+    publish(root, "fn main() -> i64:\n    1\n")
+    val orphan = chunk_path(root, "orphan")
+    file_write(orphan, "orphan")
+    (root, orphan)
+
+describe "SCV chunk store":
+    it "frees the chunks of an evicted snapshot and keeps the shared ones":
+        env_set("SIMPLE_SCV_SNAPSHOT_MAX", "1")
+        env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "0")
+        val root = sweep_root("evict")
+        val one = "fn main() -> i64:\n    1\n"
+        val two = "fn main() -> i64:\n    2\n"
+        val first = publish(root, one)
+        expect(file_exists(chunk_path(root, one))).to_equal(true)
+        val second = publish(root, two)
+        expect(dir_exists(first)).to_equal(false)
+        expect(file_exists(chunk_path(root, one))).to_equal(false)
+        expect(file_exists(chunk_path(root, two))).to_equal(true)
+        expect(file_exists(chunk_path(root, SHARED))).to_equal(true)
+        expect(file_read(second + "/src/main.spl")).to_equal(two)
+        # Going back to the first text writes its chunk again.
+        val third = publish(root, one)
+        expect(file_read(third + "/src/main.spl")).to_equal(one)
+        expect(file_read(third + "/src/shared.spl")).to_equal(SHARED)
+        dir_remove(root, true)
+
+    it "deletes only an unlisted chunk past the minimum age":
+        val (root, orphan) = store_with_orphan("age")
+        val foreign = root + "/build/scv/objects/chunks/notes.txt"
+        file_write(foreign, "mine")
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 3600)).to_equal(0)
+        expect(file_exists(orphan)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(1)
+        expect(file_exists(orphan)).to_equal(false)
+        expect(file_exists(foreign)).to_equal(true)
+        expect(file_exists(chunk_path(root, SHARED))).to_equal(true)
+        dir_remove(root, true)
+
+    it "waits until an eighth of the store is unused":
+        val (root, orphan) = store_with_orphan("slack")
+        # 16 rows allow 2 spare chunks: 2 listed files + 1 orphan + 15 more = 18.
+        val snapshot = root + "/build/scv/snapshots/rev-slack"
+        expect(dir_create(snapshot, true)).to_equal(true)
+        file_write(snapshot + "/SCV_COMPILE_SNAPSHOT", "h\nrevision=r\ncommit=c\ntree=t\ninventory=i\ncount=16")
+        var rows: [text] = []
+        for index in 0..16:
+            rows.push("src/f{index}.spl|sha256_" + sha256_text("f{index}") + "|1")
+            if index > 0:
+                file_write(chunk_path(root, "f{index}"), "f{index}")
+        file_write(snapshot + "/SCV_COMPILE_INVENTORY", rows.join("\n"))
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        file_write(chunk_path(root, "f0"), "f0")
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(1)
+        expect(file_exists(orphan)).to_equal(false)
+        expect(file_exists(chunk_path(root, "f0"))).to_equal(true)
+        dir_remove(root, true)
+
+    it "deletes nothing while a live process stages a snapshot":
+        val (root, orphan) = store_with_orphan("staging")
+        val staging = root + "/build/scv/snapshots/.tmp.{rt_getpid()}.live"
+        expect(dir_create(staging, true)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        expect(file_exists(orphan)).to_equal(true)
+        dir_remove(staging, true)
+        # A staging folder of a killed build does not block the sweep.
+        expect(dir_create(root + "/build/scv/snapshots/.tmp.2147483000.dead", true)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(1)
+        dir_remove(root, true)
+
+    it "deletes nothing when a snapshot does not say what it uses":
+        val (root, orphan) = store_with_orphan("unreadable")
+        val unknown = root + "/build/scv/snapshots/rev-unknown"
+        expect(dir_create(unknown, true)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        file_write(unknown + "/SCV_COMPILE_SNAPSHOT", "h\nrevision=r\ncommit=c\ntree=t\ninventory=i\ncount=2")
+        file_write(unknown + "/SCV_COMPILE_INVENTORY", "src/a.spl|sha256_" + sha256_text("a") + "|1")
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        expect(file_exists(orphan)).to_equal(true)
+        dir_remove(root, true)
+
+    it "leaves a managed store and a store without snapshots alone":
+        val (root, orphan) = store_with_orphan("managed")
+        val authority = root + "/build/scv/.build-retention-v1.sdn"
+        file_write(authority, "managed")
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        file_delete(authority)
+        dir_remove(root + "/build/scv/snapshots", true)
+        expect(dir_create(root + "/build/scv/snapshots", true)).to_equal(true)
+        expect(scv_compile_snapshot_sweep_chunks_v1(root + "/build/scv", 0)).to_equal(0)
+        expect(file_exists(orphan)).to_equal(true)
+        dir_remove(root, true)
