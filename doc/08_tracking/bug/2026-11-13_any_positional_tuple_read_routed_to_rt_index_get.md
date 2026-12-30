@@ -129,6 +129,9 @@ Still open:
   "Expected true, got true", before this change too; the Rust seed passes them.
 - `any as u64` gives a wrong number in native code on rc.87. Bind the result to
   a typed local first (`val n: f64 = json_to_number(v) ?? -1.0`).
+  `src/os/tooling/clang_worker/protocol.spl` (frozen copy) still casts directly,
+  so its offsets are wrong in native code; before this change that program
+  crashed. Fixed in its home repo by ormastes/simple-os#705.
 - Under `run`, `.is_none()` on a missing `any?` stops with "unresolved method
   call: is_none (receiver kind nil)" (rc.87 and a build of the 2026-12-30
   release). The Rust seed accepts it.
