@@ -23,6 +23,10 @@ Two workflows implement the first slice of
 | freebsd-x86_64 | `ubuntu-24.04` + FreeBSD VM | native inside `vmactions/freebsd-vm` |
 | freebsd-riscv64 | none hosted | local QEMU guest; see below |
 
+Each lane takes the hosted slot of its platform, shared with the RC, tools, SDK and
+release builds, so a rung can wait for one of them. See `pr_landing_timing_race.md`
+§ "Hosted slots shared by the heavy workflows".
+
 ### Limited-CI memory policy and cross-build boundaries
 
 Hosted GitHub Actions runners carry 7–16 GB RAM, so `phase-ladder.yml` defaults `build_jobs` to `0` (automatic lane defaults in `phase-ladder-rung.yml`: `selfhost_threads: 1` on `linux-x86_64`, `linux-riscv64`, `macos-15`, `windows-x86_64-msvc`, and FreeBSD VM lanes; `2` on `linux-aarch64` (`ubuntu-24.04-arm`, verified at `peak_rss=13.24 GiB, swap=479 MiB` with 64 GiB swap headroom), `macos-15-intel`, and `windows-2025`) rather than forcing a high worker count across all lanes:
