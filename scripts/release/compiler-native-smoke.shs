@@ -1,0 +1,87 @@
+#!/bin/sh
+# Does a released compiler build and run two small programs natively?
+# One imports a module of its own, one imports std. Run this before a job that
+# spends hours with the compiler: rc.90 answered --version and then crashed.
+#
+#   sh scripts/release/compiler-native-smoke.shs <simple> [native-build options...]
+#   sh scripts/release/compiler-native-smoke.shs --selftest
+#
+# Run it from a source checkout; std comes from its src/lib.
+# Last line: PASS (exit 0), FAIL with the program and exit code (1), usage (2).
+set -u
+
+smoke_one() { # <simple> <work> <program> <expected> [options...]
+  _so_simple=$1 _so_work=$2 _so_name=$3 _so_want=$4
+  shift 4
+  _so_exe="$_so_work/$_so_name-bin.exe"
+  _so_rc=0
+  SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
+    "$_so_simple" native-build "$@" --cache-dir "$_so_work/cache" \
+    --source "$_so_work/src" --source src/lib --entry-closure \
+    --entry "$_so_work/src/$_so_name.spl" -o "$_so_exe" \
+    > "$_so_work/$_so_name.log" 2>&1 || _so_rc=$?
+  if [ "$_so_rc" -ne 0 ] || [ ! -f "$_so_exe" ]; then
+    tail -n 40 "$_so_work/$_so_name.log"
+    echo "FAIL — native-build of $_so_name.spl ended with exit code $_so_rc"
+    return 1
+  fi
+  _so_out=$("$_so_exe" 2>&1) || _so_rc=$?
+  _so_out=$(printf '%s' "$_so_out" | tr -d '\r')
+  if [ "$_so_rc" -ne 0 ] || [ "$_so_out" != "$_so_want" ]; then
+    echo "FAIL — $_so_name printed '$_so_out' (exit code $_so_rc), expected '$_so_want'"
+    return 1
+  fi
+}
+
+smoke() {
+  _s_simple=$1
+  shift
+  # Inside the checkout: the compiler takes sources from its own folder.
+  mkdir -p build || return 1
+  _s_work=$(mktemp -d build/compiler-smoke.XXXXXX) || return 1
+  mkdir -p "$_s_work/src"
+  printf 'pub fn greet(name: text) -> text:\n    "hello-{name}"\n' > "$_s_work/src/greeter.spl"
+  printf 'use greeter.{greet}\nfn main() -> i64:\n    print greet("sdk")\n    0\n' > "$_s_work/src/twomods.spl"
+  printf 'use std.common.string_core.{str_len}\nfn main() -> i64:\n    val size = str_len("four")\n    print "std-{size}"\n    0\n' > "$_s_work/src/usestd.spl"
+  _s_rc=0
+  smoke_one "$_s_simple" "$_s_work" twomods hello-sdk "$@" &&
+    smoke_one "$_s_simple" "$_s_work" usestd std-4 "$@" || _s_rc=1
+  # The work folder is deleted, so show the workers' own abort logs first.
+  [ "$_s_rc" -eq 0 ] ||
+    find "$_s_work" -name '*worker-abort*.log' -exec tail -n 20 {} \;
+  rm -rf "$_s_work"
+  [ "$_s_rc" -eq 0 ] || return 1
+  echo "PASS — 2 programs built and ran: two modules, std"
+}
+
+selftest() {
+  _t=$(mktemp -d) || return 1
+  trap 'rm -rf "$_t"' EXIT
+  cat > "$_t/mock" <<'MOCK'
+#!/bin/sh
+[ "${MOCK_CRASH:-}" = "" ] || exit 139
+out="" entry="" prev=""
+for a in "$@"; do
+  [ "$prev" != "-o" ] || out=$a
+  [ "$prev" != "--entry" ] || entry=$a
+  prev=$a
+done
+[ -f "$entry" ] || exit 3
+case "$entry" in *usestd*) say=${MOCK_STD:-std-4} ;; *) say=hello-sdk ;; esac
+printf '#!/bin/sh\necho %s\n' "$say" > "$out"
+chmod +x "$out"
+MOCK
+  chmod +x "$_t/mock"
+  _r=$(smoke "$_t/mock" --backend llvm) || { echo "SELFTEST FAIL: a working compiler was refused: $_r"; return 1; }
+  if _r=$(MOCK_CRASH=1 smoke "$_t/mock"); then echo "SELFTEST FAIL: a crashing compiler passed"; return 1; fi
+  case "$_r" in *"twomods.spl ended with exit code 139"*) ;; *) echo "SELFTEST FAIL: the crash is not named: $_r"; return 1 ;; esac
+  if _r=$(MOCK_STD=std-0 smoke "$_t/mock"); then echo "SELFTEST FAIL: wrong std output passed"; return 1; fi
+  case "$_r" in *"usestd printed 'std-0'"*) ;; *) echo "SELFTEST FAIL: the wrong output is not named: $_r"; return 1 ;; esac
+  echo "PASS — 3 selftest cases"
+}
+
+case "${1:-}" in
+  --selftest) selftest; exit $? ;;
+  ""|-*) echo "usage: compiler-native-smoke.shs <simple> [native-build options...] | --selftest" >&2; exit 2 ;;
+esac
+smoke "$@"

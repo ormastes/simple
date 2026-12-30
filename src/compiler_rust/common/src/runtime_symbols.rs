@@ -3094,6 +3094,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_insert",
     "rt_array_is_byte_packed",
     "rt_array_reserve",
+    "rt_cache_daemon_route_v1",
+    "rt_cache_daemon_serve_v1",
     "rt_cache_host_open_cas_kind_v1",
     "rt_cache_host_open_cas_leaf_v1",
     "rt_cache_host_open_cas_shard_v1",

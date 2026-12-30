@@ -1,6 +1,7 @@
 # SimpleOS and bare-metal builds box wide `[u64]` words, and a wipe does not clear the box
 
-- **Status:** open. Measured for the SimpleOS lowering; not fixed. The fix needs a compiler deploy.
+- **Status:** open. Fix (a) is in the source for 64-bit SimpleOS (2026-12-30) and needs a compiler deploy. Bare metal and
+  32-bit SimpleOS are not fixed. Steps 3 (real SimpleOS link), 4 (guest and board) and 5 below are not done.
 - **Severity:** P1 for a SimpleOS process that hashes or signs with a secret (`std.common.crypto` SHA-512, Ed25519, PBKDF2)
 - **Found:** 2026-12-29, rc-1.0.0-rc.87 linux-x86_64 (`simple-runtime` sha256 `55e1303c…bd55c`), sources at `cd57d751b6f`
 - **Follows:** [native_sha512_boxes_secret_words_unwiped_2026-12-29.md](native_sha512_boxes_secret_words_unwiped_2026-12-29.md),
@@ -94,6 +95,15 @@ to the owner of `src/lib/common/crypto/**`. Worth doing only if (a) cannot ship,
 4. Run the SHA-512 and Ed25519 known answers in a SimpleOS guest under real firmware and, per the board rule, on a
    board; `[f64]` and `[u8]` users (font rasterizer, byte buffers) must still be right, since their lanes switch too.
 5. Compare speed and binary size of a SimpleOS build before and after.
+
+### Result of steps 1 and 2 (2026-12-30, x86_64)
+
+- The object imports `rt_array_new_with_cap_u64` and `rt_typed_words_u64_{at,push,set}` and no box function.
+- Linked with `runtime_native.c` on Linux and run: each of the 4 words is found 0 times. The object of the compiler
+  before the change: 1 time each.
+- The same program appends, stores, concatenates, copies and sums `[f64]`, `[u8]` and `[u64]`; the sums are right.
+- `runtime_native.c` compiled with the SimpleOS defines for x86_64, aarch64 and riscv64 defines the packed functions
+  in all three objects. `rt_array_lookup_f64` is only in `simple_core`, and is only called with that bundle.
 
 ## Probe
 

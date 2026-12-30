@@ -1,7 +1,7 @@
 # Rust seed: the code that formats a value by a spec is unreachable
 
 - **Date:** 2026-12-23
-- **Status:** verification pending (front end removed; runtime symbol kept, see below)
+- **Status:** closed (2026-12-30, linux-x86_64: blk_format_spec_tests verified 51/51 lib filtered + 51/51 interpreter_flattened_module_globals + 14/14 and 3/3 format specs; runtime symbol kept for older objects, see below)
 - **Severity:** P3
 - **Component:** Rust seed (parser, HIR, MIR, code generation, runtime) and the C runtime
 

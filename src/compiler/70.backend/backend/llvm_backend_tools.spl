@@ -462,16 +462,152 @@ pub fn llvm_object_argv_v1(llc: text, config: LlvmTargetConfig,
         obj_path, input_path, abi,
         if bootstrap_io: OptimizationLevel.None_ else: opt_level)
 
-fn extract_symbols_nm(obj_path: text) -> [CompiledSymbol]:
-    """Extract defined symbols from an object file using nm.
+fn _elf_u16_le_v1(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8)
 
-    Parses nm output to identify function, data, and constant symbols.
+fn _elf_u32_le_v1(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8) | ((bytes[off + 2] as i64) << 16) | ((bytes[off + 3] as i64) << 24)
+
+fn _elf_u64_le_v1(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8) | ((bytes[off + 2] as i64) << 16) | ((bytes[off + 3] as i64) << 24) |
+        ((bytes[off + 4] as i64) << 32) | ((bytes[off + 5] as i64) << 40) | ((bytes[off + 6] as i64) << 48) | ((bytes[off + 7] as i64) << 56)
+
+fn _elf_ascii_name_v1(bytes: [u8], start_off: i64, end_off: i64) -> text?:
+    val ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    var parts: [text] = []
+    var i = start_off
+    while i < end_off:
+        val b = bytes[i] as i64
+        if b < 32 or b > 126:
+            return None
+        val idx = b - 32
+        parts.push(ascii_tbl.substring(idx, idx + 1))
+        i = i + 1
+    Some(parts.join(""))
+
+fn _extract_symbols_elf_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
+    """Extract defined ELF64/ELF32 little-endian symbols directly from object bytes.
+
+    Matches `extract_symbols_nm_output_v1` filtering without spawning `nm`.
+    Returns None for non-ELF (Mach-O, COFF, archives), big-endian, extended
+    section numbering, non-ASCII symbol names, or malformed tables so callers
+    fall back to `nm`.
+    """
+    val n = bytes.len()
+    if n < 52 or bytes[0] != 0x7f or bytes[1] != 0x45 or bytes[2] != 0x4c or bytes[3] != 0x46:
+        return None
+    val ei_class = bytes[4] as i64
+    val ei_data = bytes[5] as i64
+    if (ei_class != 1 and ei_class != 2) or ei_data != 1:
+        return None
+    val is_elf32 = ei_class == 1
+    if not is_elf32 and n < 64:
+        return None
+    val shdr_size = if is_elf32: 40 else: 64
+    val sym_size_ent = if is_elf32: 16 else: 24
+    val shoff = if is_elf32: _elf_u32_le_v1(bytes, 32) else: _elf_u64_le_v1(bytes, 40)
+    val shentsize = _elf_u16_le_v1(bytes, if is_elf32: 46 else: 58)
+    val shnum = _elf_u16_le_v1(bytes, if is_elf32: 48 else: 60)
+    if shentsize != shdr_size or shoff <= 0 or shnum <= 0:
+        return None
+    if shoff > n or shnum > (n - shoff) / shdr_size:
+        return None
+
+    # Pre-classify each section once: 1=Function (T/t), 2=Data (D/d/B/b), 3=Const (R/r), 0=skip
+    var sec_kinds: [i64] = []
+    var symtab_idx: i64 = -1
+    var si: i64 = 0
+    while si < shnum:
+        val base = shoff + si * shdr_size
+        val sh_type = _elf_u32_le_v1(bytes, base + 4)
+        val sh_flags = if is_elf32: _elf_u32_le_v1(bytes, base + 8) else: _elf_u64_le_v1(bytes, base + 8)
+        if sh_type == 2 and symtab_idx < 0:
+            symtab_idx = si
+        if (sh_flags & 4) != 0:
+            sec_kinds.push(1)
+        elif (sh_flags & 2) != 0 and (sh_flags & 1) != 0:
+            sec_kinds.push(2)
+        elif (sh_flags & 2) != 0:
+            sec_kinds.push(3)
+        else:
+            sec_kinds.push(0)
+        si = si + 1
+
+    if symtab_idx < 0:
+        return Some([])
+
+    val sbase = shoff + symtab_idx * shdr_size
+    val sym_off = if is_elf32: _elf_u32_le_v1(bytes, sbase + 16) else: _elf_u64_le_v1(bytes, sbase + 24)
+    val sym_size = if is_elf32: _elf_u32_le_v1(bytes, sbase + 20) else: _elf_u64_le_v1(bytes, sbase + 32)
+    val str_link = if is_elf32: _elf_u32_le_v1(bytes, sbase + 24) else: _elf_u32_le_v1(bytes, sbase + 40)
+    val entsize = if is_elf32: _elf_u32_le_v1(bytes, sbase + 36) else: _elf_u64_le_v1(bytes, sbase + 56)
+    if str_link <= 0 or str_link >= shnum or entsize != sym_size_ent or sym_size < sym_size_ent or sym_size % sym_size_ent != 0:
+        return None
+    if sym_off < 0 or sym_off > n or sym_size > n - sym_off:
+        return None
+
+    val str_base = shoff + str_link * shdr_size
+    if _elf_u32_le_v1(bytes, str_base + 4) != 3:
+        return None
+    val str_off = if is_elf32: _elf_u32_le_v1(bytes, str_base + 16) else: _elf_u64_le_v1(bytes, str_base + 24)
+    val str_size = if is_elf32: _elf_u32_le_v1(bytes, str_base + 20) else: _elf_u64_le_v1(bytes, str_base + 32)
+    if str_off < 0 or str_size <= 0 or str_off > n or str_size > n - str_off:
+        return None
+
+    var symbols: [CompiledSymbol] = []
+    val sym_count = sym_size / sym_size_ent
+    var idx: i64 = 0
+    while idx < sym_count:
+        val sb = sym_off + idx * sym_size_ent
+        val st_shndx = if is_elf32: _elf_u16_le_v1(bytes, sb + 14) else: _elf_u16_le_v1(bytes, sb + 6)
+        if st_shndx == 0xffff:
+            return None
+        if st_shndx != 0 and st_shndx < 0xff00:
+            if st_shndx >= shnum:
+                return None
+            val st_info = if is_elf32: (bytes[sb + 12] as i64) else: (bytes[sb + 4] as i64)
+            val binding = (st_info >> 4) & 0xf
+            val sym_type = st_info & 0xf
+            # Skip STB_WEAK (2), STB_GNU_UNIQUE (10), STT_SECTION (3), STT_FILE (4)
+            if binding != 2 and binding != 10 and sym_type != 3 and sym_type != 4:
+                val sk = sec_kinds[st_shndx]
+                if sk != 0:
+                    val st_name = _elf_u32_le_v1(bytes, sb)
+                    if st_name > 0 and st_name < str_size:
+                        var end_off = st_name
+                        while end_off < str_size and bytes[str_off + end_off] != 0:
+                            end_off = end_off + 1
+                        if end_off > st_name:
+                            val sym_name_opt = _elf_ascii_name_v1(bytes, str_off + st_name, str_off + end_off)
+                            if sym_name_opt.is_none():
+                                return None
+                            val sym_name = sym_name_opt.unwrap()
+                            if sym_name != "":
+                                val kind = if sk == 1:
+                                    CompiledSymbolKind.Function
+                                elif sk == 2:
+                                    CompiledSymbolKind.Data
+                                else:
+                                    CompiledSymbolKind.Const
+                                symbols.push(CompiledSymbol(name: sym_name, kind: kind, address: 0, size: 0))
+        idx = idx + 1
+    Some(symbols)
+
+fn extract_symbols_nm(obj_path: text) -> [CompiledSymbol]:
+    """Extract defined symbols from an object file (in-memory ELF fast path with nm fallback).
+
+    Identifies function, data, and constant symbols.
     Skips undefined (U) and weak (W/w) symbols.
     """
     if native_tool_strict_requested_v1():
         match extract_symbols_nm_checked_v1(obj_path):
             case Ok(symbols): return symbols
             case Err(_): return []
+    val raw_bytes = unsafe(capabilities: [ffi]):
+        rt_file_read_bytes(obj_path)
+    if val byte_arr = raw_bytes:
+        if val elf_syms = _extract_symbols_elf_bytes_v1(byte_arr):
+            return elf_syms
     val (nm_out, nm_err, nm_code) = process_run("nm", [obj_path])
     if nm_code != 0:
         return []
@@ -801,15 +937,23 @@ fn llvm_compile_ir_at_paths_v1(llvm_ir: text, config: LlvmTargetConfig, opt_leve
                     (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
 
     # Extract symbols before deleting the object file; clean intermediates if nm fails.
-    val symbols = if is_bitcode_obj:
-        []
+    var symbols: [CompiledSymbol] = []
+    if is_bitcode_obj:
+        symbols = []
     elif native_tool_strict_requested_v1():
         match extract_symbols_nm_checked_v1(obj_path):
-            case Ok(found_syms): found_syms
+            case Ok(found_syms): symbols = found_syms
             case Err(nm_err):
                 _llvm_apply_temp_cleanup_v1(fail_cleanup)
                 return Err(nm_err)
-    else: extract_symbols_nm(obj_path)
+    else:
+        var elf_parsed = false
+        if val peek_bytes = bytes:
+            if val elf_syms = _extract_symbols_elf_bytes_v1(peek_bytes):
+                symbols = elf_syms
+                elf_parsed = true
+        if not elf_parsed:
+            symbols = extract_symbols_nm(obj_path)
 
     val env_raw_203 = unsafe(capabilities: [ffi]):
         rt_env_get("SIMPLE_BOOTSTRAP")

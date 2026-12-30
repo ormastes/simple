@@ -942,25 +942,28 @@ fn _animation_computed_color(value: u32) -> CSSValue:
         ((value >> 24) & 255u32).to_i64()
     ))
 
+# None: nothing further to schedule. A document clock may be negative, so -1 is
+# a valid tick time here and cannot double as "none".
 fn _simple_web_css_animation_instance_next_ms(
     instance: BrowserCssAnimationInstance, current_time_ms: i64
-) -> i64:
+) -> i64?:
     if instance.paused:
-        return -1
+        return None
+    val next_step_ms = _css_animation_add_ms_no_wrap(current_time_ms, 16)
+    val has_step = next_step_ms > current_time_ms
     if instance.script:
-        val script_next_ms = _css_animation_next_frame_ms(current_time_ms)
-        if instance.due_ms >= 0 and instance.due_ms < script_next_ms:
-            return if instance.due_ms > current_time_ms: instance.due_ms else: -1
-        return script_next_ms
+        if instance.due_ms >= 0 and (not has_step or instance.due_ms < next_step_ms):
+            return if instance.due_ms > current_time_ms: Some(instance.due_ms) else: None
+        return if has_step: Some(next_step_ms) else: None
     if instance.duration_ms <= 0:
-        return -1
+        return None
     val start_ms = _css_animation_add_ms_no_wrap(
         instance.start_time_ms, instance.delay_ms
     )
     if current_time_ms < start_ms:
-        return start_ms
+        return Some(start_ms)
     if instance.iteration_count < 0.0:
-        return _css_animation_next_frame_ms(current_time_ms)
+        return if has_step: Some(next_step_ms) else: None
     val end_ms = (
         _css_animation_add_ms_no_wrap(
             start_ms,
@@ -970,24 +973,23 @@ fn _simple_web_css_animation_instance_next_ms(
         )
     )
     if current_time_ms < end_ms:
-        val next_frame_ms = _css_animation_next_frame_ms(current_time_ms)
-        if next_frame_ms < 0:
-            return -1
-        if next_frame_ms < end_ms:
-            return next_frame_ms
-        return end_ms
-    -1
+        if not has_step:
+            return None
+        return if next_step_ms < end_ms: Some(next_step_ms) else: Some(end_ms)
+    None
 
 pub fn simple_web_layout_animation_instances_next_ms(
     instances: [BrowserCssAnimationInstance], current_time_ms: i64
 ) -> i64:
+    var has_next = false
     var next_ms: i64 = -1
     for instance in instances:  # cpu-lane-loop-ok: min over the live animation instances' next-tick times; bound is the instance count
-        val candidate_ms = _simple_web_css_animation_instance_next_ms(
+        if val Some(candidate_ms) = _simple_web_css_animation_instance_next_ms(
             instance, current_time_ms
-        )
-        if candidate_ms >= 0 and (next_ms < 0 or candidate_ms < next_ms):
-            next_ms = candidate_ms
+        ):
+            if not has_next or candidate_ms < next_ms:
+                next_ms = candidate_ms
+                has_next = true
     next_ms
 
 fn _simple_web_layout_animation_schedule(
@@ -1051,7 +1053,7 @@ fn _simple_web_layout_animation_schedule(
                 if matched:
                     candidate = _simple_web_css_animation_instance_next_ms(
                         animation_instances[matched_index], current_time_ms
-                    )
+                    ) ?? -1
                 elif current_time_ms < animation_start:
                     candidate = animation_start
                 elif infinite:
@@ -1080,7 +1082,7 @@ fn _simple_web_layout_animation_schedule(
                 elif latest_end != -2 and instance.due_ms > latest_end:
                     latest_end = instance.due_ms
                 if current_time_ms >= 0:
-                    val script_next = _simple_web_css_animation_instance_next_ms(instance, current_time_ms)
+                    val script_next = _simple_web_css_animation_instance_next_ms(instance, current_time_ms) ?? -1
                     if script_next >= 0 and (next_change < 0 or script_next < next_change):
                         next_change = script_next
         elif instance.transition.len() > 0:
@@ -1092,7 +1094,7 @@ fn _simple_web_layout_animation_schedule(
             if current_time_ms >= 0:
                 val candidate = _simple_web_css_animation_instance_next_ms(
                     instance, current_time_ms
-                )
+                ) ?? -1
                 if candidate >= 0 and (next_change < 0 or candidate < next_change):
                     next_change = candidate
     _SimpleWebAnimationSchedule(

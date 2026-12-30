@@ -764,9 +764,14 @@ pub(super) fn process_imports_and_assignments(
     // Classes visible to module-level initializers: this module's own plus
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
-    // Only explicitly selected function definitions belong in a helper's
-    // call scope during initialization. The module environment already sees
-    // import layers, but a local function starts with its own call frame.
+    // Initializers and top-level statements run with `global_functions`, the
+    // table the eager lane uses: the callee frames inherit it, so an imported
+    // function called here reaches the helpers of its own module. A table of
+    // only this module's names made each of them "function not found".
+    // Which same-named definition a call means is decided by module owner
+    // (interpreter_call), not by this table.
+    // `init_functions` holds the names visible in this module; an AOP
+    // interceptor is looked up among them.
     let mut init_functions = InitializerFunctions::default();
     let mut selective = crate::interpreter::interpreter_eval::SelectiveFunctions::default();
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
@@ -827,7 +832,7 @@ pub(super) fn process_imports_and_assignments(
                     let evaluated = evaluate_expr(
                         init,
                         env,
-                        init_functions.view(local_functions),
+                        global_functions,
                         init_classes,
                         local_enums,
                         impl_methods,
@@ -880,7 +885,7 @@ pub(super) fn process_imports_and_assignments(
                         evaluate_expr(
                             &size_expr,
                             env,
-                            init_functions.view(local_functions),
+                            global_functions,
                             local_classes,
                             local_enums,
                             impl_methods,
@@ -903,7 +908,7 @@ pub(super) fn process_imports_and_assignments(
                     // construction, never nil. Classes/enums were registered in
                     // the first pass, so later-declared and imported types resolve.
                     if let Some(value) = crate::interpreter::node_exec_noinit_named_type_default_decl(
-                        stmt, env, init_functions.view(local_functions), local_classes, local_enums, impl_methods,
+                        stmt, env, global_functions, local_classes, local_enums, impl_methods,
                     ) {
                         env.insert(name.clone(), value.clone());
                         exports.insert(name.clone(), value.clone());
@@ -923,7 +928,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -945,7 +950,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -979,7 +984,7 @@ pub(super) fn process_imports_and_assignments(
                         evaluate_expr(
                             &stmt.value,
                             env,
-                            init_functions.view(local_functions),
+                            global_functions,
                             local_classes,
                             local_enums,
                             impl_methods,
@@ -1001,7 +1006,7 @@ pub(super) fn process_imports_and_assignments(
                     crate::interpreter::exec_node(
                         item,
                         env,
-                        init_functions.view(local_functions),
+                        global_functions,
                         init_classes,
                         local_enums,
                         impl_methods,
@@ -1026,7 +1031,7 @@ pub(super) fn process_imports_and_assignments(
                 crate::interpreter::exec_node(
                     item,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     init_classes,
                     local_enums,
                     impl_methods,

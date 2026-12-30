@@ -11,9 +11,13 @@ use std.common.crypto.blake3.{blake3_text as pure_blake3_text}
 export use std.common.crypto.hmac.{hmac_sha256, hmac_sha512, hmac}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
 use std.common.crypto.constant_time.{constant_time_compare}
-
-@unsafe(reason: "OS CSPRNG hex provider; checked for presence, exact length, encoding, and nonzero entropy", capabilities: [ffi])
-extern fn rt_random_hex(length: i64) -> text?
+use std.nogc_sync_mut.io.random_hex_sffi.{
+    entropy_hex_valid_for as leaf_entropy_hex_valid_for,
+    checked_entropy_hex as leaf_checked_entropy_hex,
+    random_hex as leaf_random_hex,
+    secure_entropy_hex_valid as leaf_secure_entropy_hex_valid,
+    random_salt as leaf_random_salt
+}
 
 fn hash_sha256(data: text) -> text:
     pure_sha256_text(data)
@@ -31,49 +35,19 @@ fn hash(data: text) -> text:
     hash_sha256(data)
 
 fn entropy_hex_valid_for(value: text, length: i64) -> bool:
-    if length < 0 or length > 4611686018427387903:
-        return false
-    if value.byte_len() != length * 2:
-        return false
-    if length == 0:
-        return true
-    var saw_nonzero = false
-    for i in 0..value.byte_len():
-        val byte = value.byte_at(i)
-        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)):
-            return false
-        if byte != 48:
-            saw_nonzero = true
-    saw_nonzero
+    leaf_entropy_hex_valid_for(value, length)
 
 fn checked_entropy_hex(raw: text?, length: i64) -> text?:
-    if raw.is_none():
-        return None
-    val value: text = raw ?? ""
-    if not entropy_hex_valid_for(value, length):
-        return None
-    value
-
-fn _random_hex_raw(length: i64) -> text?:
-    var raw: text? = None
-    unsafe(capabilities: [ffi]):
-        # The extern yields a real nil on provider failure; normalise it to
-        # None here so safe callers test Option presence, never nil.
-        val provided = rt_random_hex(length)
-        if provided != nil:
-            raw = provided
-    raw
+    leaf_checked_entropy_hex(raw, length)
 
 fn random_hex(length: i64) -> text?:
-    if length < 0:
-        return None
-    checked_entropy_hex(_random_hex_raw(length), length)
+    leaf_random_hex(length)
 
 fn secure_entropy_hex_valid(value: text) -> bool:
-    entropy_hex_valid_for(value, 16)
+    leaf_secure_entropy_hex_valid(value)
 
 fn random_salt() -> text?:
-    random_hex(16)
+    leaf_random_salt()
 
 # Compares a 64-character hex digest in constant time. A failed hash is "", which
 # must not match an empty expected value.
