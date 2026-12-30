@@ -1,0 +1,64 @@
+use std.spec.{describe, it, expect}
+use std.daemon_sdk.types.{daemon_request_new, daemon_response_new}
+use app.buildrunner.local_scheduler_ipc_v1.{
+    SCHED_IPC_MAX_FRAME_BYTES_V1,
+    local_scheduler_ipc_endpoint_path_v1,
+    local_scheduler_ipc_encode_request_v1,
+    local_scheduler_ipc_decode_request_v1,
+    local_scheduler_ipc_encode_response_v1,
+    local_scheduler_ipc_decode_response_v1,
+    local_scheduler_ipc_roundtrip_v1
+}
+
+describe "Local scheduler authenticated loopback TCP IPC codec and fallback":
+    it "roundtrips request and response frames including special characters and auth token":
+        var req = daemon_request_new(3)
+        req.set_field("session_id", "wt-a=1")
+        req.set_field("reason", "line1\nline2\r\\slash")
+        req.set_field("empty", "")
+        val enc_req = local_scheduler_ipc_encode_request_v1(req, "secret-tok-123")
+        val dec_req = local_scheduler_ipc_decode_request_v1(enc_req, "secret-tok-123")
+        expect(dec_req.is_some()).to_equal(true)
+        val r = dec_req.unwrap()
+        expect(r.id).to_equal(req.id)
+        expect(r.kind).to_equal(3)
+        expect(r.timestamp).to_equal(req.timestamp)
+        expect(r.get_field("session_id")).to_equal("wt-a=1")
+        expect(r.get_field("reason")).to_equal("line1\nline2\r\\slash")
+        expect(r.get_field("empty")).to_equal("")
+        expect(local_scheduler_ipc_decode_request_v1(enc_req, "wrong-tok").is_none()).to_equal(true)
+        val no_tok = local_scheduler_ipc_encode_request_v1(req)
+        expect(local_scheduler_ipc_decode_request_v1(no_tok, "secret-tok-123").is_none()).to_equal(true)
+
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("outcome", "granted")
+        resp.set_field("grant_id", "g-1-1")
+        resp.set_field("note", "a=b\nc\\d")
+        val enc_resp = local_scheduler_ipc_encode_response_v1(resp)
+        val dec_resp = local_scheduler_ipc_decode_response_v1(enc_resp)
+        expect(dec_resp.is_some()).to_equal(true)
+        val p = dec_resp.unwrap()
+        expect(p.request_id).to_equal(req.id)
+        expect(p.status).to_equal(0)
+        expect(p.get_field("outcome")).to_equal("granted")
+        expect(p.get_field("grant_id")).to_equal("g-1-1")
+        expect(p.get_field("note")).to_equal("a=b\nc\\d")
+
+    it "fails closed on malformed, truncated, or oversized frames":
+        expect(local_scheduler_ipc_decode_request_v1("").is_none()).to_equal(true)
+        expect(local_scheduler_ipc_decode_request_v1("BAD\nid=1\nkind=1\nts=0\nEND\n").is_none()).to_equal(true)
+        expect(local_scheduler_ipc_decode_request_v1("REQ_V1\nid=1\nkind=1\nts=0\n").is_none()).to_equal(true)
+        expect(local_scheduler_ipc_decode_request_v1("REQ_V1\nid=1\nkind=abc\nts=0\nEND\n").is_none()).to_equal(true)
+        expect(local_scheduler_ipc_decode_response_v1("RESP_V1\nid=1\nstatus=0\n").is_none()).to_equal(true)
+        var huge = "REQ_V1\nid=1\nkind=1\nts=0\nf:x="
+        for _ in 0..1030:
+            huge = huge + "0123456789012345678901234567890123456789012345678901234567890123"
+        huge = huge + "\nEND\n"
+        expect(huge.byte_len()).to_be_greater_than(SCHED_IPC_MAX_FRAME_BYTES_V1)
+        expect(local_scheduler_ipc_decode_request_v1(huge).is_none()).to_equal(true)
+
+    it "returns None cleanly when endpoint file is absent so callers fall back to file-spool":
+        expect(local_scheduler_ipc_endpoint_path_v1("/tmp/sched")).to_equal("/tmp/sched/scheduler.ipc")
+        val req = daemon_request_new(1)
+        val res = local_scheduler_ipc_roundtrip_v1("/tmp/nonexistent-bls-sock-dir-20261230", req, 200)
+        expect(res.is_none()).to_equal(true)

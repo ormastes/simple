@@ -43,6 +43,22 @@ Read-only commands (`verify`, `verify-settled`, `check`, `scheduler-status`) nev
 | **Windows** | WMI (`*MemorySize` KiB) and `MEMORYSTATUSEX` (`ull*` bytes -> KiB) with distinct physical (`ram_host`) and commit (`ram_commit`) limits | `job-object` (or `none` in interpreter) | Pending Windows host run (`unqualified_windows_pending_host_qual`) |
 | **macOS** | `vm_stat` (page size from header, `free + inactive + speculative`) and `kern.memorystatus_vm_pressure_level` (`1`/`2`/`4`) | `macos-advisory` (explicitly reports weaker non-hard containment) | Opt-in only (`unqualified_macos_advisory`) |
 
+## Low-Latency IPC (`scheduler.ipc`) & Benchmark
+
+When `scheduler-daemon` starts, it binds an authenticated loopback TCP listener on `127.0.0.1:0` and atomically writes `<dir>/scheduler.ipc` containing the bound `addr=127.0.0.1:<port>`, a per-daemon SHA-256 auth `token`, and `pid`. Requests and responses use a bounded (`65536`-byte) line-framed codec (`REQ_V1`/`RESP_V1`) with `TCP_NODELAY` and `io_tcp_accept_timeout` wakeup.
+
+- Clients automatically use `<dir>/scheduler.ipc` when present and fall back transparently to `std.daemon_sdk` file-spool IPC if the endpoint file is absent, malformed, or unreachable (including in interpreter-only environments).
+- `std.nogc_sync_mut.io.local_ipc_v1`'s `rt_local_unix_accept_v1` enforces distinct-UID peer credentials (cross-user gateway only), so same-UID local daemon IPC uses authenticated loopback TCP instead.
+- On shutdown (`scheduler-stop`), the daemon removes `<dir>/scheduler.ipc` and closes the listener cleanly.
+
+Measure round-trip grant+release latency against a running daemon:
+
+```sh
+simple_local_scheduler scheduler-bench --dir ~/.cache/simple/local_scheduler --iterations 50
+```
+
+`scheduler-bench` reports the active `transport` (`"loopback_tcp"` or `"file_spool"`) alongside `min`/`p50`/`p95`/`max` latencies in microseconds and milliseconds.
+
 ## Early-Bootstrap Coarse Grants (P1 / P2)
 
 Acquire a coarse grant before launching Cargo/seed/native-build:
