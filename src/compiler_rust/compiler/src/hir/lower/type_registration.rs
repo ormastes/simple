@@ -128,6 +128,22 @@ impl Lowerer {
         }
     }
 
+    /// Flatten owner of the declaration of `name` being registered. The import
+    /// loader registers a flattened type a second time from its own source file,
+    /// where nothing is tagged: that file is then the owner.
+    fn type_declaring_owner(&self, name: &str, attributes: &[ast::Attribute]) -> Option<String> {
+        Self::flatten_owner_of(attributes.iter().map(|a| a.name.as_str())).or_else(|| {
+            let file = crate::interpreter::normalize_path_key(self.current_file.as_deref()?);
+            let file = file.to_string_lossy();
+            self.flatten_all_type_owners
+                .get(name)?
+                .iter()
+                .flatten()
+                .find(|owner| **owner == *file)
+                .cloned()
+        })
+    }
+
     /// Register a class type and its invariant
     ///
     /// Inherited invariants: If the class extends a parent class, the child class
@@ -151,6 +167,8 @@ impl Lowerer {
             .collect();
         if !defaults.is_empty() {
             self.struct_field_defaults.insert(c.name.clone(), defaults);
+            let owner = self.type_declaring_owner(&c.name, &c.attributes);
+            self.struct_field_default_owners.insert(c.name.clone(), owner);
         }
 
         // F1/S3 — carry the declaration KIND the parser knew into HIR. `class`
@@ -229,7 +247,8 @@ impl Lowerer {
         // Add child's own invariants
         if let Some(ref invariant) = c.invariant {
             for clause in &invariant.conditions {
-                let condition = self.lower_expr(&clause.condition, &mut ctx)?;
+                let owner = self.type_declaring_owner(&c.name, &c.attributes);
+                let condition = self.lower_expr_in_owner_scope(owner, &clause.condition, &mut ctx)?;
                 hir_invariant.conditions.push(HirContractClause {
                     condition,
                     message: clause.message.clone(),
@@ -278,6 +297,8 @@ impl Lowerer {
             .collect();
         if !defaults.is_empty() {
             self.struct_field_defaults.insert(s.name.clone(), defaults);
+            let owner = self.type_declaring_owner(&s.name, &s.attributes);
+            self.struct_field_default_owners.insert(s.name.clone(), owner);
         }
 
         let mut fields = Vec::new();
@@ -317,7 +338,8 @@ impl Lowerer {
             let mut hir_invariant = HirTypeInvariant::default();
 
             for clause in &invariant.conditions {
-                let condition = self.lower_expr(&clause.condition, &mut ctx)?;
+                let owner = self.type_declaring_owner(&s.name, &s.attributes);
+                let condition = self.lower_expr_in_owner_scope(owner, &clause.condition, &mut ctx)?;
                 hir_invariant.conditions.push(HirContractClause {
                     condition,
                     message: clause.message.clone(),

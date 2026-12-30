@@ -198,10 +198,25 @@ pub(crate) fn instantiate_class_with_def(
     }
 
     let mut fields: HashMap<String, Value> = HashMap::new();
+    let declaring_module = class_def
+        .fields
+        .iter()
+        .any(|field| field.default.is_some())
+        .then(|| crate::interpreter::class_declaring_module(&class_def))
+        .flatten();
     for field in &class_def.fields {
         let (val, default_init) = if let Some(default_expr) = &field.default {
             (
-                evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?,
+                super::function_exec::evaluate_default(
+                    default_expr,
+                    declaring_module.as_ref(),
+                    None,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
                 Some(default_expr),
             )
         } else {
@@ -246,13 +261,6 @@ pub(crate) fn instantiate_class_with_def(
         if should_call_new && !already_in_new {
             let self_val = Value::aggregate(class_name.to_string(), fields.clone(), class_def.is_value_type);
 
-            let mut local_env = env.clone();
-            local_env.insert(METHOD_SELF.to_string(), self_val);
-
-            for (k, v) in &fields {
-                local_env.insert(k.clone(), v.clone());
-            }
-
             let self_mode = SelfMode::SkipSelf;
             let injected = if has_inject_attr(new_method) {
                 resolve_injected_args(
@@ -270,7 +278,8 @@ pub(crate) fn instantiate_class_with_def(
                 HashMap::new()
             };
             let bound = bind_args_with_injected(
-                &new_method.params,
+                new_method,
+                None,
                 args,
                 env,
                 functions,
@@ -280,9 +289,6 @@ pub(crate) fn instantiate_class_with_def(
                 self_mode,
                 &injected,
             ).map_err(|e| super::arg_binding::name_callee(e, new_method))?;
-            for (name, val) in bound {
-                local_env.insert(name, val);
-            }
 
             // Coverage tracking - enabled via SIMPLE_COVERAGE env var.
             // A `new` body runs through `exec_block_fn` directly rather than
@@ -299,41 +305,43 @@ pub(crate) fn instantiate_class_with_def(
 
             let _fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
             let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
-            let result = match exec_block_fn(
-                &new_method.body,
-                &mut local_env,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            ) {
-                Ok((crate::interpreter::Control::Return(v), _)) => Ok(v),
-                Ok((_, Some(value @ Value::ClassInstance(_)))) if value.aggregate_class() == Some(class_name) => {
-                    Ok(value)
+            let result = with_constructor_env(new_method, env, |local_env| {
+                bind_constructor_local(local_env, METHOD_SELF.to_string(), self_val);
+                for (k, v) in &fields {
+                    bind_constructor_local(local_env, k.clone(), v.clone());
                 }
-                // Implicit return: a `new` whose body ends in a bare expression that
-                // constructs its own type (e.g. `SymbolId(id: id)`) returns that value,
-                // like any function — previously its value was discarded and the
-                // default-field `self` returned instead (fields left nil). Restricted
-                // to an own-class object so mutation-style `new` (ending in an
-                // assignment or bare `self`) still returns the mutated `self`.
-                Ok((
-                    _,
-                    Some(Value::Object {
+                for (name, val) in bound {
+                    bind_constructor_local(local_env, name, val);
+                }
+                match exec_block_fn(&new_method.body, local_env, functions, classes, enums, impl_methods) {
+                    Ok((crate::interpreter::Control::Return(v), _)) => Ok(v),
+                    Ok((_, Some(value @ Value::ClassInstance(_)))) if value.aggregate_class() == Some(class_name) => {
+                        Ok(value)
+                    }
+                    // Implicit return: a `new` whose body ends in a bare expression that
+                    // constructs its own type (e.g. `SymbolId(id: id)`) returns that value,
+                    // like any function — previously its value was discarded and the
+                    // default-field `self` returned instead (fields left nil). Restricted
+                    // to an own-class object so mutation-style `new` (ending in an
+                    // assignment or bare `self`) still returns the mutated `self`.
+                    Ok((
+                        _,
+                        Some(Value::Object {
+                            class,
+                            fields: obj_fields,
+                        }),
+                    )) if class == class_name => Ok(Value::Object {
                         class,
                         fields: obj_fields,
                     }),
-                )) if class == class_name => Ok(Value::Object {
-                    class,
-                    fields: obj_fields,
-                }),
-                Ok((_, _)) => Ok(local_env
-                    .get("self")
-                    .cloned()
-                    .unwrap_or_else(|| Value::aggregate(class_name.to_string(), fields, class_def.is_value_type))),
-                Err(CompileError::TryError(val) | CompileError::ArmReturn(val)) => Ok(*val),
-                Err(e) => Err(e),
-            };
+                    Ok((_, _)) => Ok(local_env
+                        .get("self")
+                        .cloned()
+                        .unwrap_or_else(|| Value::aggregate(class_name.to_string(), fields, class_def.is_value_type))),
+                    Err(CompileError::TryError(val) | CompileError::ArmReturn(val)) => Ok(*val),
+                    Err(e) => Err(e),
+                }
+            });
 
             // Remove from tracking set
             IN_NEW_METHOD.with(|set| set.borrow_mut().remove(class_name));
@@ -347,14 +355,11 @@ pub(crate) fn instantiate_class_with_def(
         // Create the object with default field values first
         let self_val = Value::aggregate(class_name.to_string(), fields.clone(), class_def.is_value_type);
 
-        // Set up local environment for __init__
-        let mut local_env = env.clone();
-        local_env.insert(METHOD_SELF.to_string(), self_val);
-
         // Bind arguments to __init__ parameters (skipping self)
         let self_mode = SelfMode::SkipSelf;
         let bound = super::arg_binding::bind_args(
-            &init_method.params,
+            init_method,
+            None,
             args,
             env,
             functions,
@@ -363,28 +368,21 @@ pub(crate) fn instantiate_class_with_def(
             impl_methods,
             self_mode,
         ).map_err(|e| super::arg_binding::name_callee(e, init_method))?;
-        for (name, val) in bound {
-            local_env.insert(name, val);
-        }
-
-        // Execute __init__ body
-        match exec_block(
-            &init_method.body,
-            &mut local_env,
-            functions,
-            classes,
-            enums,
-            impl_methods,
-        ) {
-            Ok(_) | Err(CompileError::TryError(_) | CompileError::ArmReturn(_)) => {}
-            Err(e) => return Err(e),
-        }
-
-        // Return the modified self from local_env
-        return Ok(local_env
-            .get(METHOD_SELF)
-            .cloned()
-            .unwrap_or_else(|| Value::aggregate(class_name.to_string(), fields, class_def.is_value_type)));
+        // Execute __init__ body and return the modified self
+        return with_constructor_env(init_method, env, |local_env| {
+            bind_constructor_local(local_env, METHOD_SELF.to_string(), self_val);
+            for (name, val) in bound {
+                bind_constructor_local(local_env, name, val);
+            }
+            match exec_block(&init_method.body, local_env, functions, classes, enums, impl_methods) {
+                Ok(_) | Err(CompileError::TryError(_) | CompileError::ArmReturn(_)) => {}
+                Err(e) => return Err(e),
+            }
+            Ok(local_env
+                .get(METHOD_SELF)
+                .cloned()
+                .unwrap_or_else(|| Value::aggregate(class_name.to_string(), fields, class_def.is_value_type)))
+        });
     }
 
     // Field-based construction
@@ -610,6 +608,26 @@ pub(crate) fn instantiate_class_with_def(
         fields,
         class_def.is_value_type,
     ))
+}
+
+/// Runs a constructor body with a frame of the module that declares it, as any
+/// other method body runs. A class declared in a block has no declaring module:
+/// its body may name locals of the constructing frame, so it runs over a copy.
+fn with_constructor_env<R>(constructor: &FunctionDef, env: &mut Env, body: impl FnOnce(&mut Env) -> R) -> R {
+    match super::function_exec::function_module_owner(constructor) {
+        Some(owner) => super::function_exec::with_definition_env(Some(&owner), &Env::shared_empty(), env, |local_env| {
+            super::function_exec::mark_nodes_locals(&constructor.body.statements, local_env);
+            body(local_env)
+        }),
+        None => body(&mut env.clone()),
+    }
+}
+
+/// Binds a parameter, a field or `self` of a constructor. It is a local of that
+/// frame: a module variable of the same name is not written.
+fn bind_constructor_local(env: &mut Env, name: String, value: Value) {
+    env.mark_local(name.as_str());
+    env.insert(name, value);
 }
 
 fn has_inject_attr(method: &FunctionDef) -> bool {
