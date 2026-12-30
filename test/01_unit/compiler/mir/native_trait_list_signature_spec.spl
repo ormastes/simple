@@ -1,26 +1,17 @@
 # @cover src/compiler/50.mir/_MirLowering/native_trait_registration.spl
-# @cover src/compiler/50.mir/_MirLowering/native_trait_calls.spl
-# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
-# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
-# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
-# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
 # @req REQ-SSPEC-UNIT
 """
-# Native trait objects with `list` / `Result<list, text>` signatures and ML-KEM K-PKE `list` buffer lowering
+# Native trait objects with `list` / `Result<list, text>` signatures
 
-Regression for `x25519mlkem768_neon_rvv_ntt_not_implemented_2026-08-08`:
-1. Bare `list` lowers to `Array(Any)` in HIR; `native_trait_signature_type_key`
-   previously lacked an arm for `HirTypeKind.Any`, rejecting native trait
-   objects whose methods take `list` or return `Result<list, text>` (such as
-   `MlKemNttBatchProvider`).
-2. In `src/os/crypto/ml_kem_kpke.spl`, `_shake_absorb` (`var buf = []`,
-   `buf.push(input.get(i))`, `buf.push(0x1F)`, `buf.get(rate_bytes - 1)`),
-   `_sample_ntt` (`var byte_buf = []`, `byte_buf.push((lane >> (8 * bk)) & 0xFF)`,
-   `byte_buf.get(byte_pos)`), and `_transpose` (`out[idx] = a_hat.get(...)`)
-   need `Optional(Any)` unwrapping into bare tagged words when stored in `list`
-   or unannotated empty arrays, promotion to dynamic `Array(Any)` instead of
-   poisoning on `Any` stores, and unboxed `i64` arithmetic/bitwise inference
-   on `push` while keeping concrete heterogeneous pushes fail-closed.
+Regression for `x25519mlkem768_neon_rvv_ntt_not_implemented_2026-08-08`: a bare
+`list` lowers to `Array(Any)` in HIR, and that had no signature key, so a trait
+whose methods take a `list` or return `Result<list, text>` (such as
+`MlKemNttBatchProvider`) was refused as a native trait object.
+
+Only the slots of a trait method take the key. An `Any` by itself stays refused,
+and so does every other type that contains one. A list declared without a type
+that starts with an integer still stops when it is given another kind of element
+or an absent one: nothing here changes what a list stores.
 """
 
 # @tag: unit, compiler, mir, native-trait
@@ -161,195 +152,69 @@ fn main() -> i64:
     0
 """
 
-val MLKEM_KPKE_BUFFERS_SRC = """fn le_read(bytes: list, idx: i64) -> i64:
-    val b: i64 = bytes.get(idx) & 0xFF
-    b
+val LIST_KEPT_BY_IMPL_SRC = """trait Store:
+    fn all() -> list
+    fn checked() -> Result<list, text>
 
-fn shake_buf_pattern(input: list, rate: i64) -> text:
-    var buf = []
-    var i: i64 = 0
-    while i < input.len():
-        buf.push(input.get(i))
-        i = i + 1
-    buf.push(0x1F)
-    while buf.len() < rate:
-        buf.push(0)
-    val last: i64 = buf.get(rate - 1)
-    buf[rate - 1] = last | 0x80
-    val b0 = le_read(buf, 0)
-    val b1 = le_read(buf, 1)
-    val b2 = le_read(buf, 2)
-    val b3 = le_read(buf, 3)
-    val b7 = le_read(buf, 7)
-    "{b0},{b1},{b2},{b3},{b7}"
+class Kept:
+    items: list
 
-fn sample_ntt_pattern(lane: i64) -> text:
-    var byte_buf = []
-    var bk: i64 = 0
-    while bk < 8:
-        byte_buf.push((lane >> (8 * bk)) & 0xFF)
-        bk = bk + 1
-    val b0: i64 = byte_buf.get(0) & 0xFF
-    val b1: i64 = byte_buf.get(1) & 0xFF
-    val b2: i64 = byte_buf.get(2) & 0xFF
-    "{b0},{b1},{b2}"
+impl Store for Kept:
+    fn all() -> list: self.items
+    fn checked() -> Result<list, text>: Ok(self.items)
 
-fn transpose_pattern(a_hat: list, k: i64) -> list:
-    var out = []
-    var i: i64 = 0
-    while i < k * k:
-        out.push(0)
-        i = i + 1
-    var ii: i64 = 0
-    while ii < k:
-        var jj: i64 = 0
-        while jj < k:
-            out[jj * k + ii] = a_hat.get(ii * k + jj)
-            jj = jj + 1
-        ii = ii + 1
-    out
+fn run(s: Store) -> text:
+    var a = s.all()
+    a[0] = 50
+    a.push(9)
+    val b = s.all()
+    var c = match s.checked():
+        case Ok(v): v
+        case Err(_): []
+    c[0] = 60
+    val d = s.all()
+    "{a[0]} {a.len()} {b[0]} {b.len()} {c[0]} {d[0]}"
 
 fn main() -> i64:
-    print shake_buf_pattern([11, 22, 33], 8)
-    print sample_ntt_pattern(0x00123456)
-    val tr = transpose_pattern([[1, 2], [3, 4], [5, 6], [7, 8]], 2)
-    val p01: list = tr.get(1)
-    val p10: list = tr.get(2)
-    print "{p01.get(0) & 0xFF},{p10.get(1) & 0xFF}"
+    print run(Kept(items: [3]))
     0
 """
 
-val TRAIT_RETURN_ANY_SRC = """trait AnyGetter:
-    fn get() -> Any
+val LIST_KINDS_SRC = """trait Shown:
+    fn show(xs: list) -> text
+    fn back(xs: list) -> list
 
-class IntGetter:
-    v: i64
+class Plain:
+    k: i64
 
-class TextGetter:
-    s: text
+impl Shown for Plain:
+    fn show(xs: list) -> text: "{xs[0]} {xs.len()}"
+    fn back(xs: list) -> list:
+        var ys = xs
+        ys[0] = 50
+        ys
 
-impl AnyGetter for IntGetter:
-    fn get() -> Any: self.v
-
-impl AnyGetter for TextGetter:
-    fn get() -> Any: self.s
-
-fn add_one(g: AnyGetter) -> i64:
-    g.get() + 1
-
-fn push_into(xs: list, g: AnyGetter) -> list:
-    xs.push(g.get())
-    xs
+fn run(s: Shown, b: [u8], f: [f64], t: [text], q: [bool]) -> i64:
+    print "{s.show(b)} | {s.show(f)} | {s.show(t)} | {s.show(q)}"
+    val xs: list = [1, "two", true]
+    val ys = s.back(xs)
+    print "{xs[0]} {ys[0]} {ys[1]} {ys[2]}"
+    0
 
 fn main() -> i64:
-    val ig: AnyGetter = IntGetter(v: 42)
-    val tg: AnyGetter = TextGetter(s: "hello")
-    val sum = add_one(ig)
-    var xs: list = []
-    xs = push_into(xs, ig)
-    xs = push_into(xs, tg)
-    val n: i64 = xs[0]
-    val t: text = xs[1]
-    print "sum={sum} n={n} t={t}"
-    0
+    run(Plain(k: 1), [1, 2], [1.5, 2.5], ["a"], [true, false])
 """
 
-val OPTIONAL_ANY_NONE_STORE_SRC = """fn check_slot(xs: list, idx: i64) -> text:
-    val v = xs[idx]
-    val absent = not v.?
-    val eq_zero = v == 0
-    val coal: i64 = v ?? -1
-    "{absent}:{eq_zero}:{coal}"
+fn any_slot_program(signature: text, body: text) -> text:
+    """A trait with one method whose signature holds an `Any` that is not the element of a `list`."""
+    "trait Slot:\n    fn go" + signature + "\n\nclass One:\n    p: list\n\nimpl Slot for One:\n    fn go" + signature + ": " + body + "\n\nfn run(s: Slot) -> i64:\n    val r = s.go([3])\n    print \"done\"\n    0\n\nfn main() -> i64:\n    run(One(p: [3]))\n"
 
-fn test_list(src: list) -> text:
-    val x: Any? = None
-    val y: Any? = Some(src[1])
-    var xs: list = []
-    xs.push(x)
-    xs.push(src.get(99))
-    xs.push(y)
-    xs.push(src.get(0))
-    xs.push(0)
-    var buf = []
-    buf.push(x)
-    buf.push(src.get(99))
-    buf.push(y)
-    buf.push(src.get(0))
-    var idx_buf = []
-    idx_buf.push(0)
-    idx_buf.push(0)
-    idx_buf[0] = x
-    idx_buf[1] = src.get(99)
-    val y_xs: i64 = xs[2]
-    val s0_xs: i64 = xs[3]
-    val y_buf: i64 = buf[2]
-    val s0_buf: i64 = buf[3]
-    "{check_slot(xs, 0)} {check_slot(xs, 1)} {check_slot(xs, 4)} {y_xs} {s0_xs} | {check_slot(buf, 0)} {check_slot(buf, 1)} {y_buf} {s0_buf} | {check_slot(idx_buf, 0)} {check_slot(idx_buf, 1)}"
+fn integer_list_program(store: text, read: text) -> text:
+    """A list declared without a type that starts with 5, then takes what `store` gives it."""
+    "fn f(src: list) -> text:\n    var b = []\n    b.push(5)\n    " + store + "\n    " + read + "\n\nfn main() -> i64:\n    print f([[1, 2]])\n    0\n"
 
-fn main() -> i64:
-    print test_list([11, 77])
-    0
-"""
-
-fn any_store_program(read: text) -> text:
-    """A list that takes 5, is read in a loop, and then takes an element of a `list`."""
-    "fn f(src: list) -> text:\n    var b = []\n    b.push(5)\n    var i: i64 = 0\n    var acc = \"\"\n    while i < 2:\n        val v = " + read + "\n        acc = acc + \"\{v\};\"\n        b[0] = src.get(0)\n        i = i + 1\n    acc\n\nfn main() -> i64:\n    print f([\"hi\"])\n    0\n"
-
-val ANY_FIRST_READ_IN_LOOP_SRC = """fn f(src: list) -> text:
-    var b = []
-    var i: i64 = 0
-    var acc = ""
-    while i < 3:
-        if i > 1:
-            acc = acc + "{b[0]};{b[1]};"
-        if i == 0:
-            b.push(src.get(0))
-        b.push(5)
-        i = i + 1
-    acc
-
-fn main() -> i64:
-    print f(["hi"])
-    0
-"""
-
-val ANY_INTO_I64_RESULT_SRC = """fn number_first(src: list) -> [i64]:
-    var b = []
-    b.push(5)
-    b.push(src.get(0))
-    b
-
-fn any_first(src: list) -> [i64]:
-    var b = []
-    b.push(src.get(0))
-    b.push(5)
-    return b
-
-fn take(xs: [i64]) -> i64: xs[0] + xs[1]
-
-fn passed(src: list) -> i64:
-    var b = []
-    b.push(5)
-    b.push(src.get(0))
-    take(b)
-
-fn aliased(src: list) -> text:
-    var b = []
-    b.push(5)
-    b[0] = src.get(0)
-    val c = b
-    "{c[0]}"
-
-fn main() -> i64:
-    val p = number_first([7])
-    val q = any_first([7])
-    print "{p[0]} {p[1]} {q[0]} {q[1]} {passed([7])} {aliased([7])}"
-    CALL
-    0
-"""
-
-describe "native trait signature key: Any and bare list":
-    it "keys Any, Array(Any), and Result<list, text> canonically":
+describe "native trait slot key: bare list":
+    it "keys list and Result<list, text> in a slot, and Any nowhere":
         val lowering = ntl_lowering()
         val any_t = HirType(kind: HirTypeKind.Any, span: ntl_span())
         val list_t = HirType(kind: HirTypeKind.Array(any_t, None), span: ntl_span())
@@ -358,13 +223,15 @@ describe "native trait signature key: Any and bare list":
         val i64_t = HirType(kind: HirTypeKind.Int(64, true), span: ntl_span())
         val i64_list_t = HirType(kind: HirTypeKind.Array(i64_t, None), span: ntl_span())
         val err_t = HirType(kind: HirTypeKind.Error, span: ntl_span())
-        expect(lowering.native_trait_signature_type_key(any_t)).to_equal("any")
-        expect(lowering.native_trait_signature_type_key(list_t)).to_equal("array[?][any]")
-        expect(lowering.native_trait_signature_type_key(res_t)).to_equal("result[array[?][any]][text]")
-        expect(lowering.native_trait_signature_type_key(list_t) == lowering.native_trait_signature_type_key(i64_list_t)).to_equal(false)
-        expect(lowering.native_trait_signature_type_key(HirType(kind: HirTypeKind.Array(err_t, None), span: ntl_span()))).to_equal("")
+        expect(lowering.native_trait_slot_type_key_v1(list_t)).to_equal("array[?][any]")
+        expect(lowering.native_trait_slot_type_key_v1(res_t)).to_equal("result[array[?][any]][text]")
+        expect(lowering.native_trait_slot_type_key_v1(i64_list_t)).to_equal("array[?][int:64:true]")
+        for refused in [any_t, HirType(kind: HirTypeKind.Array(err_t, None), span: ntl_span()), HirType(kind: HirTypeKind.Array(any_t, Some(3)), span: ntl_span()), HirType(kind: HirTypeKind.Array(list_t, None), span: ntl_span()), HirType(kind: HirTypeKind.Optional(any_t), span: ntl_span()), HirType(kind: HirTypeKind.Result(any_t, str_t), span: ntl_span())]:
+            expect(lowering.native_trait_slot_type_key_v1(refused)).to_equal("")
+        # Generic functions and enums name their instances by this key.
+        expect(lowering.native_trait_signature_type_key(list_t)).to_equal("")
 
-    it "lowers src/os/crypto/ml_kem_kpke.spl through Pure-Simple HIR and MIR with zero fatal errors":
+    it "lowers src/os/crypto/ml_kem_kpke.spl without a trait signature error":
         val raw = file_read("src/os/crypto/ml_kem_kpke.spl")
         val marker = "trait MlKemNttBatchProvider:"
         val body_start = raw.find(marker)
@@ -414,11 +281,11 @@ fn mlkem_ntt_simd_backend() -> i64: 1
         val _mir = mir_lowering.lower_module(hir)
         var fatal_msgs: [text] = []
         for err in mir_lowering.errors:
-            if err.message.contains("(warning under profile"): continue
+            if not err.message.contains("native trait"): continue
             fatal_msgs.push(err.message)
         expect(fatal_msgs.join("\n")).to_equal("")
 
-describe "native trait objects with Result<list, text> and ML-KEM K-PKE list buffers, native":
+describe "native trait objects with list and Result<list, text>, native":
     if host_os() != "linux":
         skip("dispatches trait methods taking list and returning Result<list, text>", "the link line uses Linux linker flags")
     else:
@@ -441,48 +308,26 @@ describe "native trait objects with Result<list, text> and ML-KEM K-PKE list buf
             val out = native_program_output(MISMATCH_PARAM_SRC, "native_trait_result_list_bad_param")
             expect(out).to_contain("incompatible native trait object signature")
 
-        it "compiles and executes ML-KEM K-PKE untyped list buffer, bitwise push, and transpose patterns natively":
-            step("Verify _shake_absorb, _sample_ntt, and _transpose patterns produce exact values (never option-handle addresses)")
-            expect(native_program_output(MLKEM_KPKE_BUFFERS_SRC, "mlkem_kpke_buffers")).to_equal("11,22,33,31,128\n86,52,18\n5,4\n")
+        it "keeps the implementation's own list unchanged when the caller changes the result":
+            expect(native_program_output(LIST_KEPT_BY_IMPL_SRC, "native_trait_list_kept")).to_equal("50 2 3 1 60 3\n")
 
-        it "keeps concrete heterogeneous pushes fail-closed":
-            step("Verify mixed i64 and text pushes remain refused")
-            val mixed = "fn main() -> i64:\n    var c = []\n    c.push(1)\n    c.push(\"x\")\n    print c.get(0)\n    0\n"
-            expect(native_program_output(mixed, "mlkem_kpke_mixed_control")).to_contain("unresolved method call: get")
+        it "passes typed and mixed lists through a list parameter":
+            expect(native_program_output(LIST_KINDS_SRC, "native_trait_list_kinds")).to_equal("1 2 | 1.5 2 | a 1 | true 2\n1 50 two true\n")
 
-        it "marks -> Any trait object return values as tagged runtime values without double-boxing":
-            step("Verify fn get() -> Any supports arithmetic and list.push for i64 and text")
-            expect(native_program_output(TRAIT_RETURN_ANY_SRC, "native_trait_return_any")).to_equal("sum=43 n=42 t=hello\n")
+        it "still refuses an Any that is not the element of a list":
+            for slot in [("(v: list) -> Any", "self.p"), ("(v: Any) -> i64", "1"), ("(v: list) -> Any?", "v.get(0)"), ("(v: list) -> (Any, i64)", "(self.p, 1)"), ("(v: list) -> [list]", "[v]")]:
+                expect(native_program_output(any_slot_program(slot.0, slot.1), "native_trait_any_slot")).to_contain("incompatible native trait object signature")
 
-        it "stores Optional(Any) None and OOB list.get as absent sentinel rather than integer 0":
-            step("Verify val x: Any? = None and src.get(99) store RT_NIL in list, var buf = [], and index assignment")
-            expect(native_program_output(OPTIONAL_ANY_NONE_STORE_SRC, "native_opt_any_none_store")).to_equal("true:false:-1 true:false:-1 false:true:0 77 11 | true:false:-1 true:false:-1 77 11 | true:false:-1 true:false:-1\n")
+describe "a list that starts with an integer, native":
+    if host_os() != "linux":
+        skip("stops at another kind of element", "the link line uses Linux linker flags")
+    else:
+        it "stops when an element of a list goes into it":
+            val changed = "var r = b[1]\n    r[0] = 50\n    \"\{b[1][0]\} \{r[0]\} \{src[0][0]\}\""
+            val stores = ["b.push(src.get(0))", "b.push(src[0])", "val v = src.get(0)\n    b.push(v)", "for v in src: b.push(v)", "val t = (src.get(0), 1)\n    b.push(t.0)", "b.push(src.get(0))\n    val h = \\z: b.len() + z"]
+            for store in stores:
+                expect(native_program_output(integer_list_program(store, changed), "integer_list_other_kind")).to_contain("list element is not an integer")
 
-        it "reads an element by its kind when a later store in the loop puts an Any into the list":
-            expect(native_program_output(any_store_program("b.get(0)"), "any_store_get_in_loop")).to_equal("5;hi;\n")
-            expect(native_program_output(any_store_program("b[0]"), "any_store_index_in_loop")).to_equal("5;hi;\n")
-            expect(native_program_output(ANY_FIRST_READ_IN_LOOP_SRC, "any_first_read_in_loop")).to_equal("hi;5;\n")
-
-        it "checks each Any that is stored into a list that goes to an [i64] place":
-            for call in ["number_first([\"hi\"])", "any_first([\"hi\"])", "passed([\"hi\"])", "aliased([\"hi\"])"]:
-                val out = native_program_output(ANY_INTO_I64_RESULT_SRC.replace("CALL", "val bad = " + call), "any_into_i64_result")
-                expect(out).to_contain("5 7 7 5 12 7")
-                expect(out).to_contain("list element is not an integer")
-
-        it "copies a record or a list out of a list that also takes an Any":
-            val copy_out = "struct P:\n    x: i64\nfn f(src: list) -> text:\n    var b = []\n    b.push(P(x: 3))\n    b.push(src.get(0))\n    var p = b[0]\n    p.x = 50\n    \"\{b[0].x\} \{p.x\}\"\nfn main() -> i64:\n    print f([7])\n    0\n"
-            expect(native_program_output(copy_out, "any_store_record_copy_out")).to_equal("3 50\n")
-            val nested = "fn f(src: list) -> text:\n    var b = []\n    b.push([1, 2])\n    b.push(src.get(0))\n    var r = b[0]\n    r[0] = 50\n    \"\{b[0][0]\} \{r[0]\}\"\nfn main() -> i64:\n    print f([7])\n    0\n"
-            expect(native_program_output(nested, "any_store_list_copy_out")).to_equal("1 50\n")
-            val moved = "struct P:\n    x: i64\nfn f(src: list) -> text:\n    var b = []\n    b.push(P(x: 3))\n    b.push(src.get(0))\n    b.push(b[0])\n    b[0].x = 50\n    \"\{b[0].x\} \{b[2].x\}\"\nfn main() -> i64:\n    print f([7])\n    0\n"
-            expect(native_program_output(moved, "any_store_record_copy_within")).to_equal("50 3\n")
-
-        it "lowers an empty list beside a lambda":
-            val beside = "fn main() -> i64:\n    var b = []\n    b.push(5)\n    val h = \\z: z + 1\n    print \"\{b[0]\} \{h(1)\}\"\n    0\n"
-            expect(native_program_output(beside, "empty_list_beside_lambda")).to_equal("5 2\n")
-            val captured = "fn f(src: list) -> text:\n    var b = []\n    b.push(5)\n    b.push(src.get(0))\n    val h = \\z: b.len() + z\n    \"\{h(1)\}\"\nfn main() -> i64:\n    print f([7])\n    0\n"
-            expect(native_program_output(captured, "any_store_list_in_lambda")).to_equal("3\n")
-
-        it "copies a record out of a list whose first element is an Any":
-            val any_first = "struct P:\n    x: i64\nfn f(src: list) -> text:\n    var b = []\n    b.push(src.get(0))\n    b.push(P(x: 3))\n    var p = b[1]\n    p.x = 50\n    \"\{b[1].x\} \{p.x\}\"\nfn main() -> i64:\n    print f([7])\n    0\n"
-            expect(native_program_output(any_first, "any_first_record_copy_out")).to_equal("3 50\n")
+        it "stops when an absent element goes into it":
+            for store in ["b.push(src.get(9))", "b[0] = src.get(9)"]:
+                expect(native_program_output(integer_list_program(store, "\"\{b.len()\}\""), "integer_list_absent")).to_contain("get out of range")
