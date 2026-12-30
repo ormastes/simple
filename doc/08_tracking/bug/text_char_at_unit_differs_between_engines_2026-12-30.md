@@ -20,6 +20,12 @@ Non-text receivers stay `nil` in `rt_string_char_at`.
 - Updated `doc/04_architecture/adr/ADR-005-text-index-yields-char.md` and `doc/05_design/language/text/text_len_counts_characters_2026-11-07.md`.
 - Note on Rust seed `rt_string_char_at` (`src/compiler_rust/runtime/src/value/collections.rs:7622`): already code-point indexed with `""` on forward OOB and `NIL` on non-text; still uses Python-style negative indexing returning `NIL` below `-char_count`. Seed interpreter (`interpreter_method/string.rs`) already returns `""` on both negative and OOB.
 
+## Follow-up (2026-12-30)
+
+- C `rt_at` on text gives nil out of range again (Rust `rt_at` still gives `""`), and `text.at(i)` in the self-hosted interpreter counts characters.
+- Four callers were still wrong after a non-ASCII character: editor JSON strings, the svim word under the cursor, columns in the Simple language extension, and the Outlook form encoder, which wrote decimal escapes.
+- Specs with non-ASCII text for the migrated callers: `test/01_unit/lib/common/text_char_at_byte_offset_callers_spec.spl`, `test/01_unit/app/text_char_at_byte_offset_app_callers_spec.spl`.
+
 ## Remaining Verification
 
 - Pure-Simple native stage-2 end-to-end verification of `text.char_at(i)` on multi-byte UTF-8 and negative/OOB requires a fresh stage-2 binary built from this change.

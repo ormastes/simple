@@ -1,0 +1,46 @@
+"""
+Purpose: Pin how a native link without a runtime bundle finds out that a program
+calls TLS functions, and the error it gives without OpenSSL.
+Audience: engineers who change the native link or the TLS runtime file.
+Limit: the link itself needs a Linux, macOS or FreeBSD host with OpenSSL.
+"""
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl
+# @cover src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl
+
+use std.spec.{describe, it, expect}
+use compiler.backend.runtime_compiler.{
+    runtime_tls_owner_source_v1, runtime_tls_undefined_symbols_v1, runtime_tls_openssl_missing_v1,
+    runtime_tls_windows_missing_v1
+}
+
+describe "TLS functions in a native link without a runtime bundle":
+    it "reads the missing TLS functions from the output of each linker":
+        val owner = runtime_tls_owner_source_v1()
+        expect(owner.contains("rt_tls_client_close")).to_equal(true)
+        val lld = "ld.lld: error: undefined symbol: rt_tls_client_close\n>>> referenced by m.o:(close)\nld.lld: error: undefined symbol: rt_tls_engine_new\n"
+        expect(runtime_tls_undefined_symbols_v1(lld, owner)).to_equal(["rt_tls_client_close", "rt_tls_engine_new"])
+        val gnu = "/tmp/simple_rt_1/m.o: in function `close': undefined reference to `rt_tls_client_close'\n"
+        expect(runtime_tls_undefined_symbols_v1(gnu, owner)).to_equal(["rt_tls_client_close"])
+        val microsoft = "m.obj : error LNK2019: unresolved external symbol rt_tls_client_close referenced in function close\n"
+        expect(runtime_tls_undefined_symbols_v1(microsoft, owner)).to_equal(["rt_tls_client_close"])
+        val apple = "Undefined symbols for architecture arm64:\n  \"_rt_tls_client_close\", referenced from:\n      _close in m.o\n"
+        expect(runtime_tls_undefined_symbols_v1(apple, owner)).to_equal(["rt_tls_client_close"])
+
+    it "leaves every other link error alone":
+        val owner = runtime_tls_owner_source_v1()
+        expect(runtime_tls_undefined_symbols_v1("ld.lld: error: undefined symbol: rt_no_such_function\n", owner)).to_equal([])
+        expect(runtime_tls_undefined_symbols_v1("ld.lld: error: undefined symbol: rt_tls_client_close_v9\n", owner)).to_equal([])
+        expect(runtime_tls_undefined_symbols_v1("ld.lld: error: cannot open rt_tls_client_close\n", owner)).to_equal([])
+        expect(runtime_tls_undefined_symbols_v1("ld.lld: error: undefined symbol: rt_tls_client_close\n", "")).to_equal([])
+
+    it "names OpenSSL and the functions when OpenSSL is missing":
+        val message = runtime_tls_openssl_missing_v1(["rt_tls_client_close"], "fatal error: 'openssl/ssl.h' file not found")
+        expect(message.contains("need OpenSSL")).to_equal(true)
+        expect(message.contains("rt_tls_client_close")).to_equal(true)
+        expect(message.contains("libssl-dev")).to_equal(true)
+        expect(message.contains("'openssl/ssl.h' file not found")).to_equal(true)
+
+    it "says that Windows has no TLS functions, and does not send the user to OpenSSL":
+        val message = runtime_tls_windows_missing_v1(["rt_tls_client_close"])
+        expect(message.contains("not available in native programs on Windows yet: rt_tls_client_close")).to_equal(true)
+        expect(message.contains("OpenSSL")).to_equal(false)

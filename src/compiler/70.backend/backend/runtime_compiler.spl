@@ -727,7 +727,7 @@ fn _cc_verify_compiles(cc: text) -> bool:
         args = ["-c", "-o", obj, src]
     # A spawn that died before the compiler ran is not a verdict on the
     # compiler: retry it instead of rejecting a healthy toolchain.
-    val (out, err, code) = _cc_probe_run_retrying(cc, args, false)
+    val (out, err, code) = _cc_probe_run_retrying(cc, args)
     val ok = code == 0 and file_exists(obj)
     if runtime_compile_trace_enabled():
         print "[CC-VERIFY] {cc}: exit={code} obj_exists={ok}"
@@ -834,18 +834,18 @@ pub fn windows_clang_triple_is_msvc_v1(triple: text) -> bool:
 pub fn windows_only_msvc_llvm_diagnostic_v1(paths: [text]) -> text:
     "[cc-detect] error: only MSVC-flavoured LLVM found ({paths.join(', ')}); the default GNU lane needs llvm-mingw UCRT under ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64 (scripts/setup/bootstrap-prereqs.shs install), SIMPLE_MINGW_ROOT, SIMPLE_LLVM_MINGW_ROOT or SIMPLE_LLVM_BIN. MSVC LLVM is never used on this lane (--msvc selects the MSVC lane)."
 
-fn _windows_home_llvm_mingw_dirs() -> [text]:
+# reason: Windows C-driver probe helper exported for unit specs
+@allow(primitive_api)
+pub fn windows_home_llvm_mingw_dirs_v1() -> [text]:
+    """Installed llvm-mingw bin dirs under the home folder. Listed in process: a quoted
+    path inside one `cmd.exe /c` argument is not understood by every process runner."""
     var home = _env_text("USERPROFILE")
     if home == "":
         home = _env_text("HOME")
     if home == "":
         return []
-    val root = "{_msys_drive_path(home)}/.simple/toolchains"
-    val win_root = root.replace("/", "\\")
-    val (out, err, code) = _cc_probe_run_retrying("dir /b /ad \"{win_root}\" 2>nul", [], true)
-    if code != 0:
-        return []
-    windows_llvm_mingw_home_bin_dirs_v1(_msys_drive_path(home), out.split("\n"))
+    val base = _msys_drive_path(home)
+    windows_llvm_mingw_home_bin_dirs_v1(base, dir_list_or_empty("{base}/.simple/toolchains"))
 
 fn _windows_clang_is_msvc(cc: text) -> bool:
     val norm_cc = cc.replace("\\", "/")
@@ -866,7 +866,7 @@ fn _windows_clang_is_msvc(cc: text) -> bool:
                     val ans = lines[3] == "1"
                     _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = ans
                     return ans
-    val (out, err, code) = _cc_probe_run_retrying(cc, ["-dumpmachine"], false)
+    val (out, err, code) = _cc_probe_run_retrying(cc, ["-dumpmachine"])
     val is_msvc = code == 0 and windows_clang_triple_is_msvc_v1(out)
     if use_cache and code == 0:
         _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = is_msvc
@@ -885,20 +885,15 @@ pub fn cc_probe_exit_is_transient_v1(code: i64) -> bool:
 
 val _CC_PROBE_MAX_TRANSIENT_RETRIES = 3
 
-fn _cc_probe_run_retrying(cmd: text, args: [text], shell: bool) -> (text, text, i64):
+fn _cc_probe_run_retrying(cmd: text, args: [text]) -> (text, text, i64):
     """Run a detection probe, re-running it while it fails transiently (bounded)."""
     var attempt = 0
     while attempt < _CC_PROBE_MAX_TRANSIENT_RETRIES:
-        val (out, err, code) = _cc_probe_run_once(cmd, args, shell)
+        val (out, err, code) = process_run(cmd, args)
         if not cc_probe_exit_is_transient_v1(code):
             return (out, err, code)
         attempt = attempt + 1
         print "[cc-detect] {cmd}: transient spawn failure exit={code}; retry {attempt}/{_CC_PROBE_MAX_TRANSIENT_RETRIES}"
-    _cc_probe_run_once(cmd, args, shell)
-
-fn _cc_probe_run_once(cmd: text, args: [text], shell: bool) -> (text, text, i64):
-    if shell:
-        return backend_shell_tuple(cmd)
     process_run(cmd, args)
 
 fn _find_c_compiler_windows() -> text:
@@ -922,8 +917,10 @@ fn _find_c_compiler_windows_for_target(target: text) -> text:
                     msvc_only.push(direct)
                 elif _cc_verify_compiles(direct):
                     return direct
+                else:
+                    print "[cc-detect] {direct} was found but could not compile a test file"
         # Default: ~/.simple/toolchains llvm-mingw UCRT, newest first, before PATH.
-        for dir in _windows_home_llvm_mingw_dirs():
+        for dir in windows_home_llvm_mingw_dirs_v1():
             val direct = "{dir}/clang.exe"
             tried.push(direct)
             if file_exists(direct):
@@ -931,6 +928,8 @@ fn _find_c_compiler_windows_for_target(target: text) -> text:
                     msvc_only.push(direct)
                 elif _cc_verify_compiles(direct):
                     return direct
+                else:
+                    print "[cc-detect] {direct} was found but could not compile a test file"
 
     # MSVC lane: clang-cl BEFORE cl.exe. cl.exe passes the trivial
     # _cc_verify_compiles probe and then cannot compile the C runtime at all:
@@ -1525,6 +1524,62 @@ pub fn runtime_core_c_openssl_headers_present_v1() -> bool:
     """Host probe matching the C owner's __has_include(<openssl/ssl.h>) on the
     standard include roots."""
     file_exists("/usr/include/openssl/ssl.h") or file_exists("/usr/local/include/openssl/ssl.h")
+
+pub fn runtime_tls_undefined_symbols_v1(link_error: text, owner_source: text) -> [text]:
+    """The functions a failed link misses that `owner_source` (the text of
+    runtime_https_openssl_core.c) defines. Pure."""
+    var names: [text] = []
+    for line in link_error.split("\n"):
+        # Most linkers name the symbol after "undefined"; link.exe says "unresolved external",
+        # and Apple ld writes `"_name", referenced from:`.
+        val undefined_at = line.index_of("undefined ")
+        val word = if undefined_at >= 0: undefined_at else: line.index_of("unresolved external ")
+        if word < 0 and not line.contains("referenced from"):
+            continue
+        val found = line.slice(if word < 0: 0 else: word, line.byte_len()).index_of("rt_")
+        if found < 0:
+            continue
+        val at = found + (if word < 0: 0 else: word)
+        var stop = at
+        while stop < line.byte_len():
+            val b = line.byte_at(stop).to_i64()
+            if not (b == 95 or (b >= 48 and b <= 57) or (b >= 97 and b <= 122) or (b >= 65 and b <= 90)):
+                break
+            stop = stop + 1
+        val name = line.slice(at, stop)
+        if not names.contains(name) and runtime_c_text_defines_v1(owner_source, name):
+            names.push(name)
+    names
+
+pub fn runtime_tls_openssl_missing_v1(names: [text], detail: text) -> text:
+    """The link error of a program that calls TLS functions on a machine without OpenSSL. Pure."""
+    "this program calls TLS functions, and they need OpenSSL, which was not found on this machine: " + names.join(", ") +
+        "\n  Install the OpenSSL development files (Debian and Ubuntu: libssl-dev; Fedora: openssl-devel) or remove the calls.\n" + detail
+
+pub fn runtime_tls_windows_missing_v1(names: [text]) -> text:
+    """The link error of a native Windows program that calls TLS functions. Pure."""
+    "this program calls TLS functions, and they are not available in native programs on Windows yet: " + names.join(", ")
+
+pub fn runtime_tls_owner_source_v1() -> text:
+    val path = "{find_runtime_source_dir()}/runtime_https_openssl_core.c"
+    if file_exists(path): file_read(path) else: ""
+
+pub fn compile_runtime_tls_owner_v1(cc: text, object: text) -> Result<text, text>:
+    """Compile the OpenSSL owner of the TLS functions for the host.
+
+    SIMPLE_CORE_HAS_OPENSSL=1 turns missing headers into a compile error. The
+    file's own probe would give a stub that fails every connection at run time.
+    """
+    val rt_dir = find_runtime_source_dir()
+    val abi_defines = runtime_abi_define_args_v1(runtime_abi_policy_v1()?, false)
+    var args: [text] = ["-c", "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections",
+        "-std=gnu11", "-DSIMPLE_CORE_HAS_OPENSSL=1"]
+    for define in abi_defines: args.push(define)
+    for arg in ["-I", rt_dir, "-I", "{rt_dir}/platform", "-o", object, "{rt_dir}/runtime_https_openssl_core.c"]: args.push(arg)
+    val (out, err, code) = process_run(cc, args)
+    if code != 0:
+        return Err(out + err)
+    Ok(object)
 
 # reason: per-OS linker flag list keyed by target-os name and a host library probe bool
 @allow(primitive_api)

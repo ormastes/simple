@@ -198,3 +198,8 @@ project. The larger part is interface HIR loads (about 520 s per worker). See
 - Result: **cgroup `oom-kill`** after `54m18s` (`BUILD_EXIT=-15`, `SAMPLES=3202`, `PEAK_TREE_RSS_KIB=7400100` / `7.06 GiB`, `PEAK_PROC_RSS_KIB=6519376` / `6.22 GiB`, exceeding the `5767168 KiB` single-worker cap) at `aot:lower_to_mir:module:start idx=1592 compiler.frontend._FlatAstBridge.convert_nodes`.
 - Disposition: kept **`verification_pending`** with no `pass` receipt; `blk_vpl4_spab_worker_rss` remains open.
 - Evidence: `doc/08_tracking/evidence/rel100_spab_8g_oom_telemetry_2026-12-29.md`.
+
+
+## 2026-12-30 Lane A2 Telemetry (`spark-f0ce`, `linux_aarch64`, Stage-2 `6092edd06d1c`)
+
+- 2026-12-30 vp-a2 (linux_aarch64 spark-f0ce, Stage-2 source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97 sha256=d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81): HELD verification_pending. Note: rsf_body_flags_cache landed after 6092edd06d1c694e8d178b9288e4bdf03f578e97 (present at f192200e23c1). On main_and_help.spl --mode dynload --low-memory (MemoryMax=63500M, 1 active worker), single worker exceeded 5767168 KiB cap already at phase2:surface:registry:done (5861028 KiB / 5.59 GiB), hit 11469888 KiB (10.94 GiB) at pool_prefetch, 18109832 KiB (17.27 GiB) in ast_semantic_value MIR lowering, and peaked 42639388 KiB (40.66 GiB) in LLVM IR translation (stopped cleanly at 3946s). Blocker blk_vpl4_spab_worker_rss retained. Evidence: doc/08_tracking/bug/evidence/rel100_vp_a2_stage2_cli_rss_2026-12-30.md
