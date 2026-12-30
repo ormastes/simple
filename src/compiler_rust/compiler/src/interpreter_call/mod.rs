@@ -668,6 +668,29 @@ pub(crate) fn gate_module_namespace_handout(map: &DictMap) -> Result<(), Compile
     gate_namespace_private_entries(map)
 }
 
+/// The refusal of `m.f(..)` where the module `m` has no function `f`, in the
+/// words of the JIT (`hir/lower/expr/mod.rs`). A module is a `Value::Dict`
+/// here, but `f` never means the dictionary method of that name.
+/// Bug: seed_module_call_runs_dictionary_method_2026-12-31.
+pub(crate) fn missing_module_function(receiver: Option<&Expr>, map: &Arc<DictMap>, method: &str) -> CompileError {
+    fn spelled(expr: &Expr) -> Option<String> {
+        match expr {
+            // The scratch local of `m?.f()` is no name the program wrote.
+            Expr::Identifier(name) if !name.starts_with("__") => Some(name.clone()),
+            Expr::FieldAccess { receiver, field } => Some(format!("{}.{field}", spelled(receiver)?)),
+            _ => None,
+        }
+    }
+    let module = receiver
+        .and_then(spelled)
+        .or_else(|| crate::interpreter::module_namespace_name(map))
+        .unwrap_or_else(|| "?".to_string());
+    let ctx = ErrorContext::new()
+        .with_code(codes::UNDEFINED_FUNCTION)
+        .with_help("check the name, or import the module that defines the function");
+    CompileError::semantic_with_context(format!("module `{module}` has no function `{method}`"), ctx)
+}
+
 /// `module_dict_make_mut` for a program's `d[k] = v`: the write copies a
 /// module namespace into a plain dict, so the namespace is judged first.
 pub(crate) fn namespace_make_mut_for_write(dict: &mut Arc<DictMap>) -> Result<&mut DictMap, CompileError> {
