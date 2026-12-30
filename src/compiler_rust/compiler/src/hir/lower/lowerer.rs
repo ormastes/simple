@@ -652,6 +652,9 @@ pub struct Lowerer {
     /// a field with NO declared default keeps the `Nil` placeholder exactly as
     /// before.
     pub(super) struct_field_defaults: HashMap<String, HashMap<String, Expr>>,
+    /// Flatten owner of each type in `struct_field_defaults` (`None`: the entry,
+    /// or a unit that is not flattened). See `lower_field_default`.
+    pub(super) struct_field_default_owners: HashMap<String, Option<String>>,
     /// Authored field types and declaration provenance keyed by receiver TypeId.
     /// A reused type id from conflicting owners is tombstoned, not guessed. Preserve
     /// Optional and generic structure: only payload bindings may acquire the
@@ -888,6 +891,7 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
             enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
@@ -1056,6 +1060,7 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
             enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
@@ -1247,6 +1252,7 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
             enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,

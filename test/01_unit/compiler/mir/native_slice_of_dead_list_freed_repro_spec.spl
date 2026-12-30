@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Reproducer spec for `native_slice_of_dead_list_freed_2026-12-30`.
+
+A slice, copy or concatenation of a text list holds the same strings as the
+list. When it was the last use of the list, the list was freed together with
+its strings and the result read freed memory.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val SRC = """
+fn source() -> text:
+    "zero;" + "one;" + "two"
+
+fn slice_loop() -> text:
+    val parts = source().split(";")
+    var out = ""
+    for p in parts[1:parts.len()]:
+        val noise = "noise" + out
+        out = out + "|" + p
+    out
+
+fn slice_value() -> text:
+    val parts = source().split(";")
+    val rest = parts[1:parts.len()]
+    val noise = "noise" + source()
+    rest.join("|")
+
+fn slice_of_literal(a: text) -> text:
+    val parts = [a + "0", a + "1", a + "2"]
+    val rest = parts[1:3]
+    val noise = "noise" + source()
+    rest.join("|")
+
+fn concat_value() -> text:
+    val parts = source().split(";")
+    val all = parts + ["end"]
+    val noise = "noise" + source()
+    all.join("|")
+
+fn slice_of_slice() -> text:
+    val parts = source().split(";")
+    val rest = parts[1:3][1:2]
+    val noise = "noise" + source()
+    rest[0] + "."
+
+fn returned_slice() -> [text]:
+    val parts = source().split(";")
+    parts[1:3]
+
+fn kept_element() -> text:
+    val parts = source().split(";")
+    var last = ""
+    for p in parts[0:2]:
+        last = p
+    val noise = "noise" + source()
+    last + noise.slice(0, 5)
+
+fn slice_in_branch(n: i64) -> text:
+    val parts = source().split(";")
+    var out = ""
+    if n > 0:
+        val rest = parts[1:3]
+        val noise = "noise" + source()
+        out = out + rest[0] + rest[1]
+    out
+
+fn slice_in_loop() -> i64:
+    var total = 0
+    for i in 0..50:
+        val parts = (source() + i.to_text()).split(";")
+        val rest = parts[2:3]
+        val noise = "noise" + source()
+        if rest[0] == "two" + i.to_text():
+            total = total + 1
+    total
+
+fn main() -> i64:
+    print slice_loop()
+    print slice_value()
+    print slice_of_literal("n")
+    print concat_value()
+    print slice_of_slice()
+    val kept = returned_slice()
+    val noise = "noise" + source()
+    print kept[0] + kept[1]
+    print kept_element()
+    print slice_in_branch(1)
+    print slice_in_loop().to_text()
+    0
+"""
+
+describe "native slice of a list that is not used again":
+    it "keeps the strings the slice still holds":
+        expect(native_program_output(SRC, "slice_of_dead_list")).to_equal("|one|two\none|two\nn1|n2\nzero|one|two|end\ntwo.\nonetwo\nonenoise\nonetwo\n50\n")
+
+    it "frees the list and its strings after the last read of the slice":
+        val ir = file_read("build/test/native_program_run/slice_of_dead_list/main0.ll")
+        for name in ["slice_loop", "slice_in_loop"]:
+            val start = ir.index_of(" @slice_of_dead_list." + name + "() nounwind")
+            expect(start >= 0).to_equal(true)
+            val rest = ir.slice(start, ir.byte_len())
+            val body = rest.slice(0, rest.index_of("\n}"))
+            expect(body.contains("@rt_slice")).to_equal(true)
+            expect(body.contains("@rt_array_free_deep")).to_equal(true)

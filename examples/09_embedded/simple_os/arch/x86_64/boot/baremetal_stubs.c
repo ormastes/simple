@@ -1415,7 +1415,9 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 
 RuntimeValue rt_string_data(RuntimeValue str)
 {
-    if (!HAS_HEADER(str)) return 0;
+    if (!HAS_HEADER(str)) {
+        return _is_valid_raw_cstr_val(str) ? str : 0;
+    }
     RuntimeString *s = decode_string(str);
     if (!s) return 0;
     return (RuntimeValue)(uintptr_t)s->data;

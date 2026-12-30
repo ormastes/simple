@@ -3,20 +3,25 @@
 # bug: doc/08_tracking/bug/native_undeclared_return_call_tail_is_unit_2026-12-30.md
 
 """
-# Untyped functions ending in a same-module record constructor infer that record type
+# Untyped functions infer return types from call, method, and branch tails
 
-Option A fix for `native_undeclared_return_call_tail_is_unit_2026-12-30`:
-an untyped function ending in an own-module non-generic struct or class
-constructor call (`fn mk(): Doc(a: 7, b: 9)`) infers `HirTypeKind.Named(Doc)`,
-never `Unit` or `Any`. General function calls (`fn c(): helper()`) and
-side-effect calls (`print(...)`) remain `Unit`.
+2026-12-30 owner decision for `native_undeclared_return_call_tail_is_unit_2026-12-30`:
+an untyped function ending in an own-module or imported non-generic record
+constructor, a declared non-Unit function call, a known non-Unit method call,
+or agreeing `if`/`else` / exhaustive `match` branch arms infers that concrete
+return type whenever no bare `return` / Unit-returning path exists. Procedures
+(`print`, void helpers, Unit mutators, `if` without `else`, early bare `return`)
+remain `Unit` with zero diagnostics.
 """
 
 use std.spec
 use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind}
 use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering.MirLowering
 use compiler.mir.mir_serialization.{serialize_mir_function}
@@ -43,14 +48,33 @@ fn ret_kind_name(hir: HirModule, fn_name: text) -> text:
                 HirTypeKind.Any: "any"
                 HirTypeKind.Named(_, _): "named"
                 HirTypeKind.Int(_, _): "int"
+                HirTypeKind.Str: "text"
+                HirTypeKind.Bool: "bool"
                 _: "other"
         nil: "missing"
+
+fn mir_ret_signature(hir: HirModule, fn_name: text) -> text:
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    if mir_lowering.errors.len() != 0:
+        return "mir-error:{mir_lowering.errors.len()}:{mir_lowering.errors[0].message}"
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            val serialized = serialize_mir_function(function)
+            return if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
+    "missing"
 
 val STRUCT_CTOR_SRC = "struct Doc:\n    a: i64\n    b: i64\n\nfn mk():\n    Doc(a: 7, b: 9)\n\nfn use_doc(d: Doc) -> i64:\n    d.b\n\nfn main():\n    print(use_doc(mk()))\n"
 
 val CLASS_CTOR_SRC = "class Boxed:\n    v: i64\n\nfn mk_box():\n    Boxed(v: 3)\n"
 
-val CALL_UNIT_GUARD_SRC = "fn helper() -> i64:\n    3\n\nfn c():\n    helper()\n\nfn p():\n    print(\"x\")\n"
+val SAME_MOD_FN_SRC = "struct Doc:\n    a: i64\n    b: i64\n\nfn helper_doc() -> Doc:\n    Doc(a: 1, b: 2)\n\nfn helper_i64() -> i64:\n    42\n\nfn void_decl() -> void:\n    print(\"v\")\n\nfn void_untyped():\n    print(\"u\")\n\nfn wrap_doc():\n    helper_doc()\n\nfn wrap_i64():\n    helper_i64()\n\nfn wrap_decl_void():\n    void_decl()\n\nfn wrap_untyped_void():\n    void_untyped()\n\nfn wrap_print():\n    print(\"x\")\n"
+
+val METHOD_TAIL_SRC = "struct Doc:\n    a: i64\n    b: i64\n\n    fn get_b() -> i64:\n        self.b\n\n    me touch():\n        self.a = self.a + 1\n\n    me reset() -> void:\n        self.a = 0\n\nfn trim_lit():\n    \"  hi  \".trim()\n\nfn len_lit():\n    \"hi\".len()\n\nfn has_lit():\n    \"hi\".contains(\"h\")\n\nfn arr_len():\n    [1, 2, 3].len()\n\nfn read_doc(d: Doc):\n    d.get_b()\n\nfn touch_doc(d: Doc):\n    d.touch()\n\nfn reset_doc(d: Doc):\n    d.reset()\n"
+
+val BRANCH_TAIL_SRC = "fn one() -> i64:\n    1\n\nfn two() -> i64:\n    2\n\nfn pick_if(c: bool):\n    if c:\n        one()\n    else:\n        two()\n\nfn pick_if_no_else(c: bool):\n    if c:\n        one()\n\nfn pick_if_unit_arm(c: bool):\n    if c:\n        one()\n    else:\n        print(\"no\")\n\nfn pick_match_bool(c: bool):\n    match c:\n        case true: one()\n        case false: two()\n\nfn pick_match_wild(x: i64):\n    match x:\n        case 0: one()\n        case _: two()\n\nfn pick_match_disagree(x: i64):\n    match x:\n        case 0: one()\n        case _: \"two\"\n"
+
+val BARE_RETURN_GUARD_SRC = "fn helper() -> i64:\n    7\n\nfn guarded_if(a: bool):\n    if a:\n        return\n    helper()\n\nfn guarded_nested(xs: [i64]):\n    for x in xs:\n        if x < 0:\n            return\n    helper()\n\nfn guarded_match(x: i64):\n    match x:\n        case 0: return\n        case _: print(\"ok\")\n    helper()\n\nfn no_bare_match(x: i64):\n    match x:\n        case 0: print(\"zero\")\n        case _: print(\"other\")\n    helper()\n"
 
 val SHADOWED_CTOR_SRC = "struct Doc:\n    a: i64\n\nfn shadowed(Doc: fn() -> i64):\n    Doc()\n"
 
@@ -62,27 +86,158 @@ describe "untyped tail constructor call return inference":
 
     it "lowers mk() and use_doc(mk()) to MIR with a non-Unit return signature":
         val (hir, _) = lower_hir(STRUCT_CTOR_SRC, "struct_ctor_mir")
-        var mir_lowering = MirLowering.new(hir.symbols)
-        val mir = mir_lowering.lower_module(hir)
-        expect(mir_lowering.errors.len()).to_equal(0)
-        var signature = "missing"
-        for function in mir.functions.values():
-            if function.name == "mk" or function.name.ends_with(".mk"):
-                val serialized = serialize_mir_function(function)
-                signature = if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
-        expect(signature).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "mk")).to_equal("non-unit")
 
     it "infers a same-module class constructor tail as Named without W-RET-INFER-001":
         val (hir, lowering) = lower_hir(CLASS_CTOR_SRC, "class_ctor_tail")
         expect(ret_kind_name(hir, "mk_box")).to_equal("named")
         expect(diag_count(lowering, "W-RET-INFER-001")).to_equal(0)
 
-    it "keeps general function calls and print calls as Unit":
-        val (hir, lowering) = lower_hir(CALL_UNIT_GUARD_SRC, "call_unit_guard")
-        expect(ret_kind_name(hir, "c")).to_equal("unit")
-        expect(ret_kind_name(hir, "p")).to_equal("unit")
-        expect(diag_count(lowering, "RET-")).to_equal(0)
-
     it "does not infer a constructor type when a parameter shadows the record name":
         val (hir, _) = lower_hir(SHADOWED_CTOR_SRC, "shadowed_ctor_tail")
         expect(ret_kind_name(hir, "shadowed")).to_equal("unit")
+
+describe "untyped tail declared function call return inference":
+    it "infers same-module declared non-Unit call tails and keeps Unit callees Unit":
+        val (hir, lowering) = lower_hir(SAME_MOD_FN_SRC, "same_mod_fn_tail")
+        expect(ret_kind_name(hir, "wrap_doc")).to_equal("named")
+        expect(ret_kind_name(hir, "wrap_i64")).to_equal("int")
+        expect(ret_kind_name(hir, "wrap_decl_void")).to_equal("unit")
+        expect(ret_kind_name(hir, "wrap_untyped_void")).to_equal("unit")
+        expect(ret_kind_name(hir, "wrap_print")).to_equal("unit")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "lowers same-module declared call tail to non-Unit MIR signature":
+        val (hir, _) = lower_hir(SAME_MOD_FN_SRC, "same_mod_fn_mir")
+        expect(mir_ret_signature(hir, "wrap_doc")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "wrap_i64")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "wrap_print")).to_equal("unit")
+
+    it "infers imported function and imported struct constructor call tails from symbols":
+        val src = "fn call_imp():\n    ext_fn()\n\nfn call_imp_void():\n    ext_void()\n\nfn call_imp_ctor():\n    ExtRec()\n"
+        val parsed = parse_full_frontend(src, "testdata/imp_fn_tail.spl", "imp_fn_tail", Logger(level: 0))
+        var lowering = HirLowering.with_filename("testdata/imp_fn_tail.spl")
+        val span = Span.empty()
+        val ext_fn_ty = HirType(kind: HirTypeKind.Function([], HirType(kind: HirTypeKind.Str, span: span), []), span: span)
+        val ext_void_ty = HirType(kind: HirTypeKind.Function([], HirType(kind: HirTypeKind.Unit, span: span), []), span: span)
+        val _ = lowering.symbols.define("ext_fn", SymbolKind.Function, Some(ext_fn_ty), span, Visibility.Public, false, Some("other_mod"))
+        val _ = lowering.symbols.define("ext_void", SymbolKind.Function, Some(ext_void_ty), span, Visibility.Public, false, Some("other_mod"))
+        val _ = lowering.symbols.define("ExtRec", SymbolKind.Struct, nil, span, Visibility.Public, false, Some("other_mod"))
+        val hir = lowering.lower_module(parsed)
+        expect(ret_kind_name(hir, "call_imp")).to_equal("text")
+        expect(ret_kind_name(hir, "call_imp_void")).to_equal("unit")
+        expect(ret_kind_name(hir, "call_imp_ctor")).to_equal("named")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+describe "untyped main ending in a call":
+    it "stays Unit, so the value of the call does not become the exit code":
+        val direct = lower_hir("fn run() -> i64:\n    7\n\nfn main():\n    run()\n", "main_call_tail")
+        expect(ret_kind_name(direct.0, "main")).to_equal("unit")
+        val branch = lower_hir("fn run() -> i64:\n    7\n\nfn main():\n    if run() == 7:\n        run()\n    else:\n        run()\n", "main_if_tail")
+        expect(ret_kind_name(branch.0, "main")).to_equal("unit")
+        val method = lower_hir("fn main():\n    \"abc\".len()\n", "main_method_tail")
+        expect(ret_kind_name(method.0, "main")).to_equal("unit")
+
+describe "untyped tail method call return inference":
+    it "infers builtin text/array methods and nominal non-Unit methods while keeping Unit mutators Unit":
+        val (hir, lowering) = lower_hir(METHOD_TAIL_SRC, "method_tail")
+        expect(ret_kind_name(hir, "trim_lit")).to_equal("text")
+        expect(ret_kind_name(hir, "len_lit")).to_equal("int")
+        expect(ret_kind_name(hir, "has_lit")).to_equal("bool")
+        expect(ret_kind_name(hir, "arr_len")).to_equal("int")
+        expect(ret_kind_name(hir, "read_doc")).to_equal("int")
+        expect(ret_kind_name(hir, "touch_doc")).to_equal("unit")
+        expect(ret_kind_name(hir, "reset_doc")).to_equal("unit")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "lowers method call tails to non-Unit MIR signatures":
+        val (hir, _) = lower_hir(METHOD_TAIL_SRC, "method_tail_mir")
+        expect(mir_ret_signature(hir, "trim_lit")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "read_doc")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "reset_doc")).to_equal("unit")
+
+describe "untyped tail if/match call-arm return inference":
+    it "infers matching call arms for if/else and exhaustive match, keeping incomplete/Unit/disagreeing Unit":
+        val (hir, lowering) = lower_hir(BRANCH_TAIL_SRC, "branch_tail")
+        expect(ret_kind_name(hir, "pick_if")).to_equal("int")
+        expect(ret_kind_name(hir, "pick_if_no_else")).to_equal("unit")
+        expect(ret_kind_name(hir, "pick_if_unit_arm")).to_equal("unit")
+        expect(ret_kind_name(hir, "pick_match_bool")).to_equal("int")
+        expect(ret_kind_name(hir, "pick_match_wild")).to_equal("int")
+        expect(ret_kind_name(hir, "pick_match_disagree")).to_equal("unit")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "lowers if/else call-arm tail to non-Unit MIR signature":
+        val (hir, _) = lower_hir(BRANCH_TAIL_SRC, "branch_tail_mir")
+        expect(mir_ret_signature(hir, "pick_if")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "pick_match_wild")).to_equal("non-unit")
+        expect(mir_ret_signature(hir, "pick_if_unit_arm")).to_equal("unit")
+
+describe "early bare return keeps Unit even with trailing non-Unit call":
+    it "stays Unit for top-level, nested loop, and match bare returns":
+        val (hir, lowering) = lower_hir(BARE_RETURN_GUARD_SRC, "bare_ret_guard")
+        expect(ret_kind_name(hir, "guarded_if")).to_equal("unit")
+        expect(ret_kind_name(hir, "guarded_nested")).to_equal("unit")
+        expect(ret_kind_name(hir, "guarded_match")).to_equal("unit")
+        expect(ret_kind_name(hir, "no_bare_match")).to_equal("int")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "stays Unit for incomplete enum match, pattern binding shadow, and arm-local shadow":
+        val enum_src = "enum Color:\n    Red\n    Blue\n\nfn one() -> i64:\n    1\n\nfn inc_enum(c: Color):\n    match c:\n        case Color.Red: one()\n"
+        val (eh, _) = lower_hir(enum_src, "rev_inc_enum")
+        expect(ret_kind_name(eh, "inc_enum")).to_equal("unit")
+
+        val pat_src = "fn one() -> i64:\n    1\n\nfn pat_shadow(o: i64?):\n    val x = 1\n    match o:\n        case Some(x): x\n        case _: 0\n\nfn pat_shadow_fn(o: i64?):\n    match o:\n        case Some(one): one()\n        case _: one()\n"
+        val (ph, _) = lower_hir(pat_src, "rev_pat_shadow")
+        expect(ret_kind_name(ph, "pat_shadow")).to_equal("unit")
+        expect(ret_kind_name(ph, "pat_shadow_fn")).to_equal("unit")
+
+        val arm_src = "struct Box:\n    v: i64\n\n    fn get_v() -> i64:\n        self.v\n\nstruct Outer:\n    b: Box\n\nfn unknown():\n    print(\"u\")\n\nfn arm_shadow(c: bool):\n    val x = 1\n    if c:\n        val x = unknown()\n        x\n    else:\n        x\n\nfn arm_recv_shadow(c: bool, o: Outer):\n    if c:\n        val o = unknown()\n        o.b.get_v()\n    else:\n        o.b.get_v()\n"
+        val (ah, _) = lower_hir(arm_src, "rev_arm_shadow")
+        expect(ret_kind_name(ah, "arm_shadow")).to_equal("unit")
+        expect(ret_kind_name(ah, "arm_recv_shadow")).to_equal("unit")
+
+    it "stays Unit for bare return inside tail_expr condition/arg and prefix DictLit/StructLit/Range":
+        val sp = Span.empty()
+        val bare = Expr(kind: ExprKind.Return(None), span: sp)
+        val one_e = Expr(kind: ExprKind.IntLit(1), span: sp)
+        val key_e = Expr(kind: ExprKind.StringLit("k", None), span: sp)
+        val call_one = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("one"), span: sp), []), span: sp)
+        val one_blk = Block(stmts: [Stmt(kind: StmtKind.Expr(call_one), span: sp)], span: sp)
+        val if_cond_bare = Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(bare, one_blk, Some(one_blk)), span: sp)), span: sp)
+        val call_arg_bare = Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("id_i64"), span: sp), [CallArg(name: "", value: bare, has_name: false, span: sp)]), span: sp)), span: sp)
+        val dict_prefix_bare = Stmt(kind: StmtKind.Val("_d", None, Expr(kind: ExprKind.DictLit([(key_e, bare)]), span: sp)), span: sp)
+        val struct_prefix_bare = Stmt(kind: StmtKind.Val("_s", None, Expr(kind: ExprKind.StructLit("Doc", [("a", bare)]), span: sp)), span: sp)
+        val range_prefix_bare = Stmt(kind: StmtKind.Val("_r", None, Expr(kind: ExprKind.Range(Some(bare), Some(one_e), false, None), span: sp)), span: sp)
+        val tail_one = Stmt(kind: StmtKind.Expr(call_one), span: sp)
+
+        val base_src = "struct Doc:\n    a: i64\n\nfn one() -> i64:\n    1\n\nfn id_i64(n: i64) -> i64:\n    n\n\nfn t_cond():\n    one()\n\nfn t_arg():\n    one()\n\nfn t_dict():\n    one()\n\nfn t_struct():\n    one()\n\nfn t_range():\n    one()\n"
+        var parsed = parse_full_frontend(base_src, "testdata/rev_bare_ast.spl", "rev_bare_ast", Logger(level: 0))
+        var fns = parsed.functions
+        var f_cond = fns["t_cond"]
+        f_cond.body = Block(stmts: [if_cond_bare], span: sp)
+        fns["t_cond"] = f_cond
+        var f_arg = fns["t_arg"]
+        f_arg.body = Block(stmts: [call_arg_bare], span: sp)
+        fns["t_arg"] = f_arg
+        var f_dict = fns["t_dict"]
+        f_dict.body = Block(stmts: [dict_prefix_bare, tail_one], span: sp)
+        fns["t_dict"] = f_dict
+        var f_struct = fns["t_struct"]
+        f_struct.body = Block(stmts: [struct_prefix_bare, tail_one], span: sp)
+        fns["t_struct"] = f_struct
+        var f_range = fns["t_range"]
+        f_range.body = Block(stmts: [range_prefix_bare, tail_one], span: sp)
+        fns["t_range"] = f_range
+        parsed.functions = fns
+        var lowering = HirLowering.with_filename("testdata/rev_bare_ast.spl")
+        val bh = lowering.lower_module(parsed)
+        expect(ret_kind_name(bh, "t_cond")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_arg")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_dict")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_struct")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_range")).to_equal("unit")
+
+        val nested_if_src = "fn one() -> i64:\n    1\n\nfn nested_bare(a: bool):\n    if a:\n        if a:\n            return\n        one()\n    else:\n        one()\n"
+        val (nh, _) = lower_hir(nested_if_src, "rev_nested_bare")
+        expect(ret_kind_name(nh, "nested_bare")).to_equal("unit")
