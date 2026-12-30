@@ -1060,7 +1060,9 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
                     || discriminant == 4200179024
                     || discriminant == crate::value::objects::hash_variant_discriminant("Err");
                 let variant = if is_err { "Result::Err" } else { "Result::Ok" };
-                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                if (reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                    || crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant)
+                {
                     return format!("{variant}({})", format_float_display(f64::from_bits(payload.to_raw())));
                 }
                 return format!("{variant}({})", value_to_display_string(payload));

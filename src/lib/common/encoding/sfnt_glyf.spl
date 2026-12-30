@@ -617,14 +617,17 @@ fn _outline_bounds(commands: [SfntGlyfCommand]) -> Option<_SfntBounds>:
 # `var result = edges` alias: a second live reference makes every push copy the
 # whole array (interpreter lane, 500 edges: 6.8 ms against 3.3 ms, quadratic
 # beyond), and a curve costs 16 of these calls.
-fn _add_edge(edges: [_SfntEdge], ax: f64, ay: f64, bx: f64, by: f64) -> [_SfntEdge]:
-    if ay == by: return edges
+fn _add_edge(mut edges: [_SfntEdge], ax: f64, ay: f64, bx: f64, by: f64):
+    if ay == by: return
     if ay < by:
-        return edges.push(_SfntEdge(y_top: ay, y_bottom: by, x_top: ax, dx_dy: (bx - ax) / (by - ay), direction: 1))
+        edges.push(_SfntEdge(y_top: ay, y_bottom: by, x_top: ax, dx_dy: (bx - ax) / (by - ay), direction: 1))
+        return
     edges.push(_SfntEdge(y_top: by, y_bottom: ay, x_top: bx, dx_dy: (ax - bx) / (ay - by), direction: -1))
 
-fn _quad_edges(edges: [_SfntEdge], ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, by: f64, depth: i64) -> [_SfntEdge]:
-    if depth == 0: return _add_edge(edges, ax, ay, bx, by)
+fn _quad_edges(mut edges: [_SfntEdge], ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, by: f64, depth: i64):
+    if depth == 0:
+        _add_edge(edges, ax, ay, bx, by)
+        return
     val lx = (ax + cx) / 2.0
     val ly = (ay + cy) / 2.0
     val rx = (cx + bx) / 2.0
@@ -634,9 +637,11 @@ fn _quad_edges(edges: [_SfntEdge], ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, 
     # The last split's halves are the two chords a->m and m->b: emitted here,
     # which halves the recursive calls (31 -> 15 per curve) for the same points.
     if depth == 1:
-        return _add_edge(_add_edge(edges, ax, ay, mx, my), mx, my, bx, by)
-    val left = _quad_edges(edges, ax, ay, lx, ly, mx, my, depth - 1)
-    _quad_edges(left, mx, my, rx, ry, bx, by, depth - 1)
+        _add_edge(edges, ax, ay, mx, my)
+        _add_edge(edges, mx, my, bx, by)
+        return
+    _quad_edges(edges, ax, ay, lx, ly, mx, my, depth - 1)
+    _quad_edges(edges, mx, my, rx, ry, bx, by, depth - 1)
 
 fn _outline_edges(commands: [SfntGlyfCommand], scale: f64, left: f64, top: f64) -> [_SfntEdge]:
     _outline_edges_band(commands, scale, left, top, -1.0e300, 1.0e300)
@@ -662,19 +667,19 @@ fn _outline_edges_band(commands: [SfntGlyfCommand], scale: f64, left: f64, top: 
             move_y = y1
         elif command.verb == SFNT_GLYF_LINE:
             if not ((pen_y < y_lo and y1 < y_lo) or (pen_y > y_hi and y1 > y_hi)):
-                edges = _add_edge(edges, pen_x, pen_y, x1, y1)
+                _add_edge(edges, pen_x, pen_y, x1, y1)
             pen_x = x1
             pen_y = y1
         elif command.verb == SFNT_GLYF_QUAD:
             val x2 = command.x2 * scale - left
             val y2 = -command.y2 * scale - top
             if not ((pen_y < y_lo and y1 < y_lo and y2 < y_lo) or (pen_y > y_hi and y1 > y_hi and y2 > y_hi)):
-                edges = _quad_edges(edges, pen_x, pen_y, x1, y1, x2, y2, 4)
+                _quad_edges(edges, pen_x, pen_y, x1, y1, x2, y2, 4)
             pen_x = x2
             pen_y = y2
         elif command.verb == SFNT_GLYF_CLOSE:
             if not ((pen_y < y_lo and move_y < y_lo) or (pen_y > y_hi and move_y > y_hi)):
-                edges = _add_edge(edges, pen_x, pen_y, move_x, move_y)
+                _add_edge(edges, pen_x, pen_y, move_x, move_y)
             pen_x = move_x
             pen_y = move_y
     edges
@@ -979,11 +984,22 @@ fn rasterize_sfnt_glyf(font: OtFont, glyph_id: u32, size_px: i64) -> Option<Sfnt
 fn sfnt_glyph_advance_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
     if meta.len() < 20: return
     meta[7] = 0
-    if blob.len() == 0 or size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
+    if blob.len() == 0:
         return
     val font = match _sfnt_font_memo(blob):
         Some(value): value
         None: return
+    sfnt_font_glyph_advance_into(font, selector_kind, selector_value, size_px, meta)
+
+# The same for a parsed font. A caller that keeps the font passes no array on: compiled
+# code copies an array field that goes to a function which keeps it, as the memo does.
+# reason: the selector, the size and `meta` are those of sfnt_glyph_advance_into
+# @allow(primitive_api)
+pub fn sfnt_font_glyph_advance_into(font: OtFont, selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
+    if meta.len() < 20: return
+    meta[7] = 0
+    if size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
+        return
     var glyph_id: u32 = 0
     if selector_kind == SFNT_GLYPH_SELECTOR_CODEPOINT and selector_value >= 0 and selector_value <= 1114111:
         glyph_id = sfnt_cmap_glyph_id(font, selector_value as u32)

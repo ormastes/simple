@@ -7941,3 +7941,5 @@ Known differences from Chromium (measured in Edge, 16 px Arial, `alt=Acme`):
   empty; `simple_web_engine2d_render_html_pixels` sends a page with an `alt` to
   the Draw IR lane, unless its CSS is one only the rasteriser paints.
 Spec: `test/01_unit/browser_engine/web_renderer_no_canned_output_spec.spl`.
+- **A font's bytes never go to a function that keeps them (2026-12-30).** Compiled code copies a `[u8]` field for such a call, 16 to 25 MB for a CJK face. Pass the parsed `OtFont` or the object that holds the bytes.
+- **Page rules are kept per page (2026-12-30).** Rules that the page reader made may depend on the markup. `style/kept_sheet.spl` keeps them only for the same set (`Rules.number`) and a page with equal elements and attributes (`_tree_of`). A new thing that a selector can ask of an element has to go into `_tree_of`.

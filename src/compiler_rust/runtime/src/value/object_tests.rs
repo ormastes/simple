@@ -1166,3 +1166,203 @@ fn isolated_thread_leaf_clone_never_allocates_under_the_registry_lock() {
         .recv_timeout(std::time::Duration::from_secs(60))
         .expect("leaf clone deadlocked on its registry shard");
 }
+
+#[test]
+fn rt_enum_new_raw_f64_stamps_flag_formats_and_compares_by_float_value() {
+    use super::{
+        hash_variant_discriminant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_raw_f64,
+        rt_enum_payload, rt_enum_payload_tagged, RuntimeEnum, RESULT_ENUM_ID, RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+    use crate::value::collections::{rt_string_data, rt_string_len};
+    use crate::value::sffi::equality::{rt_value_eq, value_hash};
+    use crate::value::sffi::io_print::rt_value_to_string;
+
+    let ok_disc = hash_variant_discriminant("Ok");
+    let ok_25 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(2.5_f64.to_bits()));
+    let ok_pos0 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(0.0_f64.to_bits()));
+    let ok_neg0 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw((-0.0_f64).to_bits()));
+    let ok_nan = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(f64::NAN.to_bits()));
+    let ok_nan_2 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(f64::NAN.to_bits()));
+    let ok_int0 = rt_enum_new(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_int(0));
+    let ok_boxed_25 = rt_enum_new(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_float(2.5));
+
+    assert_eq!(rt_enum_id(ok_25), RESULT_ENUM_ID as i64);
+    assert_eq!(rt_enum_discriminant(ok_25), ok_disc as i64);
+    assert_eq!(rt_enum_payload(ok_25).to_raw(), 2.5_f64.to_bits());
+    let tagged_25 = rt_enum_payload_tagged(ok_25);
+    assert!(tagged_25.as_heap_float_ptr().is_some());
+    assert_eq!(tagged_25.as_float(), 2.5);
+    assert_eq!(rt_enum_payload_tagged(ok_int0).as_int(), 0);
+    assert_eq!(rt_enum_payload_tagged(ok_boxed_25).to_raw(), rt_enum_payload(ok_boxed_25).to_raw());
+
+    let ptr = ok_25.as_heap_ptr() as *const RuntimeEnum;
+    assert_ne!(unsafe { (*ptr).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+    let ptr_int0 = ok_int0.as_heap_ptr() as *const RuntimeEnum;
+    assert_eq!(unsafe { (*ptr_int0).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+
+    // IEEE equality & hash consistency across raw and boxed float payloads
+    assert_eq!(rt_value_eq(ok_pos0, ok_neg0), 1);
+    assert_eq!(value_hash(ok_pos0), value_hash(ok_neg0));
+    assert_eq!(rt_value_eq(ok_pos0, ok_int0), 0);
+    assert_eq!(rt_value_eq(ok_nan, ok_nan_2), 0);
+    assert_eq!(rt_value_eq(ok_25, ok_boxed_25), 1);
+    assert_eq!(value_hash(ok_25), value_hash(ok_boxed_25));
+
+    let to_str = |s: RuntimeValue| unsafe {
+        let len = rt_string_len(s).max(0) as usize;
+        let bytes = std::slice::from_raw_parts(rt_string_data(s), len);
+        std::str::from_utf8(bytes).unwrap().to_owned()
+    };
+    assert_eq!(to_str(rt_value_to_string(ok_25)), "Result::Ok(2.5)");
+    assert_eq!(to_str(rt_value_to_string(ok_int0)), "Result::Ok(0)");
+}
+
+static LAST_MAP_IN_RAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_MAP_OUT_RAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn unwrap_err_closure_identity(_closure: RuntimeValue, err: RuntimeValue) -> RuntimeValue {
+    assert!(
+        err.as_heap_float_ptr().is_some(),
+        "closure must receive a boxed HeapFloat, not raw f64 bits"
+    );
+    LAST_MAP_IN_RAW.store(err.to_raw(), std::sync::atomic::Ordering::SeqCst);
+    LAST_MAP_OUT_RAW.store(err.to_raw(), std::sync::atomic::Ordering::SeqCst);
+    err
+}
+
+extern "C" fn map_add_one_float_closure(_closure: RuntimeValue, val: RuntimeValue) -> RuntimeValue {
+    assert!(
+        val.as_heap_float_ptr().is_some(),
+        "closure must receive a boxed HeapFloat, not raw f64 bits"
+    );
+    LAST_MAP_IN_RAW.store(val.to_raw(), std::sync::atomic::Ordering::SeqCst);
+    let out = RuntimeValue::from_float(val.as_float() + 1.0);
+    LAST_MAP_OUT_RAW.store(out.to_raw(), std::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+extern "C" fn map_const_forged_float_closure(_closure: RuntimeValue, _val: RuntimeValue) -> RuntimeValue {
+    RuntimeValue::from_float(1.0_f64 + f64::EPSILON)
+}
+
+#[test]
+fn raw_f64_enum_unwrap_family_release_clone_and_rc_children() {
+    use super::{
+        hash_variant_discriminant, rt_closure_new, rt_enum_box_free, rt_enum_new_raw_f64, rt_enum_payload,
+        rt_enum_release_fresh, rt_expect_or_trap, rt_is_present, rt_option_map, rt_unwrap_or_else,
+        rt_unwrap_or_trap_tagged, rt_unwrap_or_value, RuntimeEnum, OPTION_ENUM_ID, RESULT_ENUM_ID,
+        RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+
+    let ok_disc = hash_variant_discriminant("Ok");
+    let err_disc = hash_variant_discriminant("Err");
+    // 1.0 + EPSILON has raw bits 0x3ff0_0000_0000_0001 (low 3 bits == 0b001 == TAG_HEAP!)
+    let forged_heap_float = 1.0_f64 + f64::EPSILON;
+    assert_eq!(forged_heap_float.to_bits() & 7, 1);
+    let ok_forged = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(forged_heap_float.to_bits()));
+    let err_forged = rt_enum_new_raw_f64(RESULT_ENUM_ID, err_disc, RuntimeValue::from_raw(forged_heap_float.to_bits()));
+    let ok_01 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(0.1_f64.to_bits()));
+    let ok_zero = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(0.0_f64.to_bits()));
+    // Subnormal with raw bits == 3 (SPECIAL_NIL!)
+    let ok_subnormal_3 = rt_enum_new_raw_f64(RESULT_ENUM_ID, ok_disc, RuntimeValue::from_raw(3));
+    let some_subnormal_3 = rt_enum_new_raw_f64(OPTION_ENUM_ID, 0, RuntimeValue::from_raw(3));
+
+    // Presence check (.?) must see raw f64 bits == 3 (SPECIAL_NIL) as present
+    assert!(rt_is_present(ok_subnormal_3));
+    assert!(rt_is_present(some_subnormal_3));
+    assert!(rt_is_present(ok_forged));
+
+    // Tagged unwrap helpers box raw f64 payloads into lossless HeapFloat without forging TAG_HEAP
+    let u_trap = rt_unwrap_or_trap_tagged(ok_forged);
+    assert!(u_trap.as_heap_float_ptr().is_some());
+    assert_eq!(u_trap.as_float().to_bits(), forged_heap_float.to_bits());
+
+    let u_expect = rt_expect_or_trap(ok_01, RuntimeValue::NIL);
+    assert!(u_expect.as_heap_float_ptr().is_some());
+    assert_eq!(u_expect.as_float().to_bits(), 0.1_f64.to_bits());
+
+    let u_val = rt_unwrap_or_value(ok_subnormal_3, RuntimeValue::from_float(9.0));
+    assert!(u_val.as_heap_float_ptr().is_some());
+    assert_eq!(u_val.as_float().to_bits(), 3);
+
+    let err_closure = rt_closure_new(unwrap_err_closure_identity as *const () as *const u8, 0);
+    let u_else_ok = rt_unwrap_or_else(ok_forged, err_closure);
+    assert!(u_else_ok.as_heap_float_ptr().is_some());
+    assert_eq!(u_else_ok.as_float().to_bits(), forged_heap_float.to_bits());
+
+    let u_else_err = rt_unwrap_or_else(err_forged, err_closure);
+    assert!(u_else_err.as_heap_float_ptr().is_some());
+    assert_eq!(u_else_err.as_float().to_bits(), forged_heap_float.to_bits());
+
+    // rt_option_map must box raw f64 payload before calling closure and stamp
+    // RT_ENUM_FLAG_RAW_F64_PAYLOAD on Result::Ok float outputs while keeping
+    // Option::Some outputs tagged HeapFloat (so rt_unwrap_or_self never leaks
+    // raw float bits). With ClosureCallFacts(consumes(0) | fresh_result()),
+    // temporary HeapFloats are reclaimed cleanly with zero leak or double-free.
+    let facts_both = (2 << super::CLOSURE_FACTS_ARITY_SHIFT) | 1 | super::CLOSURE_FACTS_FRESH_RESULT_BIT;
+    let facts_consume_only = (2 << super::CLOSURE_FACTS_ARITY_SHIFT) | 1;
+
+    let add_one_closure = rt_closure_new(map_add_one_float_closure as *const () as *const u8, 0);
+    super::rt_closure_set_boundary_facts(add_one_closure, facts_both);
+    let mapped_added = rt_option_map(ok_forged, add_one_closure);
+    let expected_added = forged_heap_float + 1.0;
+    assert_eq!(rt_enum_payload(mapped_added).to_raw(), expected_added.to_bits());
+    let added_in = RuntimeValue::from_raw(LAST_MAP_IN_RAW.load(std::sync::atomic::Ordering::SeqCst));
+    let added_out = RuntimeValue::from_raw(LAST_MAP_OUT_RAW.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(super::rt_float_release_fresh(added_in), 0, "consumed input HeapFloat must already be freed");
+    assert_eq!(super::rt_float_release_fresh(added_out), 0, "fresh output HeapFloat must already be freed");
+
+    // Identity closure with consumes(0)+fresh_result() must not double-free payload == result
+    let id_closure_facts = rt_closure_new(unwrap_err_closure_identity as *const () as *const u8, 0);
+    super::rt_closure_set_boundary_facts(id_closure_facts, facts_both);
+    let mapped_forged = rt_option_map(ok_forged, id_closure_facts);
+    // Check freed BEFORE allocating any new HeapFloat (avoid LIFO address reuse)
+    let id_in = RuntimeValue::from_raw(LAST_MAP_IN_RAW.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(super::rt_float_release_fresh(id_in), 0, "identity input HeapFloat freed once cleanly");
+    assert_eq!(rt_enum_payload(mapped_forged).to_raw(), forged_heap_float.to_bits());
+    let mapped_tagged = super::rt_enum_payload_tagged(mapped_forged);
+    assert!(mapped_tagged.as_heap_float_ptr().is_some());
+    assert_eq!(mapped_tagged.as_float().to_bits(), forged_heap_float.to_bits());
+
+    // Option::Some mapped to a float must stay tagged HeapFloat (no RAW_F64 flag)
+    let opt_int = super::rt_option_some(RuntimeValue::from_int(1));
+    let opt_map_closure = rt_closure_new(map_const_forged_float_closure as *const () as *const u8, 0);
+    let opt_mapped = rt_option_map(opt_int, opt_map_closure);
+    let opt_mapped_ptr = opt_mapped.as_heap_ptr() as *const RuntimeEnum;
+    assert_eq!(unsafe { (*opt_mapped_ptr).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+    let opt_unwrapped = super::rt_unwrap_or_self(opt_mapped);
+    assert!(opt_unwrapped.as_heap_float_ptr().is_some());
+    assert_eq!(opt_unwrapped.as_float().to_bits(), forged_heap_float.to_bits());
+
+    // rt_unwrap_or_else with consumes(0) releases temporary boxed_err when not returned,
+    // and keeps ownership with caller when identity returns boxed_err itself
+    let add_one_consume = rt_closure_new(map_add_one_float_closure as *const () as *const u8, 0);
+    super::rt_closure_set_boundary_facts(add_one_consume, facts_consume_only);
+    let u_else_added = rt_unwrap_or_else(err_forged, add_one_consume);
+    assert!(u_else_added.as_heap_float_ptr().is_some());
+    assert_eq!(u_else_added.as_float().to_bits(), expected_added.to_bits());
+    let err_in = RuntimeValue::from_raw(LAST_MAP_IN_RAW.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(super::rt_float_release_fresh(err_in), 0, "unwrap_or_else consumed Err HeapFloat must be freed");
+
+    let id_consume = rt_closure_new(unwrap_err_closure_identity as *const () as *const u8, 0);
+    super::rt_closure_set_boundary_facts(id_consume, facts_consume_only);
+    let u_else_id = rt_unwrap_or_else(err_forged, id_consume);
+    assert!(u_else_id.as_heap_float_ptr().is_some());
+    assert_eq!(u_else_id.as_float().to_bits(), forged_heap_float.to_bits());
+    assert_eq!(super::rt_float_release_fresh(u_else_id), 1, "returned Err HeapFloat must remain live for caller");
+
+    // Thread clone keeps raw f64 bits verbatim and preserves RT_ENUM_FLAG_RAW_F64_PAYLOAD
+    let cloned = ok_forged
+        .clone_for_isolated_thread()
+        .expect("raw f64 enum with TAG_HEAP low bit must clone cleanly");
+    assert_eq!(rt_enum_payload(cloned).to_raw(), forged_heap_float.to_bits());
+    let cloned_ptr = cloned.as_heap_ptr() as *const RuntimeEnum;
+    assert_ne!(unsafe { (*cloned_ptr).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+
+    // RC graph walk treats raw f64 payload as leaf (0 children)
+    assert_eq!(crate::value::collections::rc_graph_children(ok_forged), Some(Vec::new()));
+
+    // 0.0 and raw-bits-3 boxes are never unit singletons and must reclaim cleanly
+    assert_eq!(rt_enum_release_fresh(ok_zero), 1);
+    assert_eq!(rt_enum_box_free(ok_subnormal_3), 1);
+}

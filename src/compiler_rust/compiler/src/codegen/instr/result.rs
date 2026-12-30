@@ -14,8 +14,10 @@ fn variant_disc(name: &str) -> i64 {
     simple_runtime::value::hash_variant_discriminant(name) as i64
 }
 
-/// Create a Result/Option enum using rt_enum_new for consistent representation.
-/// This ensures rt_enum_discriminant and rt_enum_payload work correctly.
+/// Create a Result/Option enum using rt_enum_new (or rt_enum_new_raw_f64 when
+/// the payload carries raw IEEE-754 float bits) for consistent representation.
+/// This ensures rt_enum_discriminant, rt_enum_payload, and the interpreter
+/// bridge decode the value accurately.
 ///
 /// Discriminants use hashed variant names (matching pattern.rs).
 fn create_enum_value<M: Module>(
@@ -29,10 +31,25 @@ fn create_enum_value<M: Module>(
     let enum_id_val = builder.ins().iconst(types::I32, enum_id);
     let disc_val = builder.ins().iconst(types::I32, discriminant);
     // Empty payload uses tagged nil (3), not raw 0
-    let payload_val = payload
-        .map(|v| get_vreg_or_default(ctx, builder, &v))
-        .unwrap_or_else(|| builder.ins().iconst(types::I64, 3));
-    let result = call_runtime_3(ctx, builder, "rt_enum_new", enum_id_val, disc_val, payload_val);
+    let (payload_val, raw_f64) = match payload {
+        Some(v) => {
+            let val = get_vreg_or_default(ctx, builder, &v);
+            let val_ty = builder.func.dfg.value_type(val);
+            let is_raw_float = matches!(val_ty, types::F64 | types::F32)
+                || matches!(
+                    ctx.vreg_types.get(&v).copied(),
+                    Some(crate::hir::TypeId::F64 | crate::hir::TypeId::F32)
+                );
+            (val, is_raw_float)
+        }
+        None => (builder.ins().iconst(types::I64, 3), false),
+    };
+    let ctor = if !ctx.baremetal && raw_f64 {
+        "rt_enum_new_raw_f64"
+    } else {
+        "rt_enum_new"
+    };
+    let result = call_runtime_3(ctx, builder, ctor, enum_id_val, disc_val, payload_val);
     ctx.vreg_values.insert(dest, result);
 }
 

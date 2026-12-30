@@ -824,7 +824,11 @@ impl RuntimeValue {
                                 ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
                             },
                         )?;
-                    let cloned_payload = payload.clone_for_isolated_thread_depth(depth + 1, created)?;
+                    let cloned_payload = if (flags & super::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                        payload
+                    } else {
+                        payload.clone_for_isolated_thread_depth(depth + 1, created)?
+                    };
                     Some(super::objects::enum_new_with_flags(
                         enum_id,
                         discriminant,

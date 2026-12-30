@@ -54,7 +54,7 @@ Three options: (a) virtio-gpu Venus passthrough, (b) software rasterizer
 (lavapipe-class), (c) SFFI shim to host Vulkan loader.
 
 **Decision:** start with (c) SFFI shim (`vulkan_icd_sffi.spl`) because
-`src/app/io/vulkan_ffi.spl` already declares the FFI surface and compiled-mode
+`src/app/io/vulkan_sffi.spl` already declares the FFI surface and compiled-mode
 SFFI is the fastest path to a working ICD. Venus passthrough (a) is the
 production target for QEMU-hosted SimpleOS and will be added in a follow-up
 (`vulkan_icd_virtio.spl`). Software rasterizer is deferred.

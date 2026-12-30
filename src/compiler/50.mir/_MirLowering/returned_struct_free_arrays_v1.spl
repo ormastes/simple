@@ -13,6 +13,7 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.{mir_lower_env_get}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 
@@ -73,6 +74,20 @@ var _rsf_rc3_struct_overwrite_owned_slot_v1: Dict<i64, i64> = {}
 var _rsf_rc3_dead_moved_into_overwrite_v1: Dict<i64, bool> = {}
 var _rsf_rc3_borrowed_into_overwrite_v1: Dict<i64, bool> = {}
 var _rsf_owned_struct_array_fields_v1: Dict<text, text> = {}
+# A scan replaced one of the two results since the last promotion.
+var _rsf_scan_results_dirty_v1: bool = false
+
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn rsf_scan_results_promote_v1() -> bool:
+    """Call in each paused transient scope: later functions and modules read both scan results.
+    A promotion walks every entry, so it runs only after a scan."""
+    if not _rsf_scan_results_dirty_v1:
+        return true
+    val kept = promote_and_release_transient_owner_roots([_rsf_fresh_scalar_prim_array_returns_v1]) and
+        promote_and_release_transient_owner_roots([_rsf_owned_struct_array_fields_v1])
+    if kept:
+        _rsf_scan_results_dirty_v1 = false
+    kept
 
 fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
     """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
@@ -947,6 +962,7 @@ impl MirLowering:
         self.fresh_array_returns = {}
         self.fresh_array_safe_overwrite_params = {}
         _rsf_fresh_scalar_prim_array_returns_v1 = {}
+        _rsf_scan_results_dirty_v1 = true
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}
         var bad_links: Dict<text, bool> = {}

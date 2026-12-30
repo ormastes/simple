@@ -1,0 +1,53 @@
+# Regression: doc/08_tracking/bug/lint_duplicate_typed_args_method_call_matches_free_function_2026-12-31.md
+# Verifies that duplicate-typed-args lint passes do not match a receiver method
+# call (`p.emit(...)`) against a same-named free function (`fn emit(...)`),
+# while preserving true-positive warnings on free function calls and genuine
+# duplicate-typed method calls.
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.ast.{module_get_decls}
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.semantics.lint.duplicate_typed_args.{check_duplicate_typed_args}
+use std.tooling.easy_fix.rules.{check_unnamed_duplicate_typed_args}
+
+fn semantic_dtyp_warnings(source: text, path: text) -> i64:
+    val failed = parse_module_silent_checked(source, path)
+    expect(failed).to_equal(false)
+    check_duplicate_typed_args(module_get_decls()).len()
+
+describe "Duplicate typed args lint method-call vs free-function scoping":
+    it "does not warn when a method call shares a name with a free function":
+        step("Run both semantic DTYP001 and easy_fix unnamed_duplicate_typed_args on p.emit(\"a\", true)")
+        val src = "struct Printer:\n    n: i64\n\nimpl Printer:\n    fn emit(label: text, flag: bool):\n        val _ = label\n        val _ = flag\n\nfn emit(x: i64, y: i64) -> i64:\n    x + y\n\nfn main():\n    val p = Printer(n: 1)\n    p.emit(\"a\", true)\n"
+        expect(semantic_dtyp_warnings(src, "dtyp_method_repro.spl")).to_equal(0)
+        val fixes = check_unnamed_duplicate_typed_args(src, "dtyp_method_repro.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "still warns on a direct positional call to the free function":
+        step("Verify free call emit(1, 2) triggers both semantic DTYP001 and easy_fix warnings")
+        val src = "struct Printer:\n    n: i64\n\nimpl Printer:\n    fn emit(label: text, flag: bool):\n        val _ = label\n        val _ = flag\n\nfn emit(x: i64, y: i64) -> i64:\n    x + y\n\nfn main() -> i64:\n    emit(1, 2)\n"
+        expect(semantic_dtyp_warnings(src, "dtyp_free_true_pos.spl")).to_equal(2)
+        val fixes = check_unnamed_duplicate_typed_args(src, "dtyp_free_true_pos.spl")
+        expect(fixes.len()).to_equal(1)
+
+    it "still checks free calls nested inside method call arguments":
+        step("Verify receiver.consume(emit(1, 2)) still flags inner free emit(1, 2)")
+        val src = "struct Sink:\n    n: i64\n\nimpl Sink:\n    fn consume(v: i64) -> i64:\n        v\n\nfn emit(x: i64, y: i64) -> i64:\n    x + y\n\nfn main() -> i64:\n    val s = Sink(n: 0)\n    s.consume(emit(1, 2))\n"
+        expect(semantic_dtyp_warnings(src, "dtyp_nested_free_call.spl")).to_equal(2)
+        val fixes = check_unnamed_duplicate_typed_args(src, "dtyp_nested_free_call.spl")
+        expect(fixes.len()).to_equal(1)
+
+    it "still flags a method call whose own method has duplicate typed params":
+        step("Verify genuine duplicate-typed method call point.move(3, 4) still produces a fix")
+        val src = "struct Point:\n    x: i64\n    y: i64\n\nimpl Point:\n    me move(dx: i64, dy: i64):\n        self.x = self.x + dx\n        self.y = self.y + dy\n\nfn main():\n    var point = Point(x: 0, y: 0)\n    point.move(3, 4)\n"
+        val fixes = check_unnamed_duplicate_typed_args(src, "dtyp_genuine_method.spl")
+        expect(fixes.len()).to_equal(1)
+
+    it "handles enum methods and inspects nested free calls inside same-named method calls":
+        step("Verify enum method emit does not trigger on free emit and p.emit(emit(1, 2), true) flags inner emit")
+        val src = "enum Mode:\n    Fast\n    Slow\n    fn emit(v: i64, flag: bool) -> i64:\n        if flag: v else: 0\n\nfn emit(x: i64, y: i64) -> i64:\n    x + y\n\nfn main() -> i64:\n    val m = Mode.Fast\n    m.emit(emit(1, 2), true)\n"
+        expect(semantic_dtyp_warnings(src, "dtyp_enum_nested.spl")).to_equal(2)
+        val fixes = check_unnamed_duplicate_typed_args(src, "dtyp_enum_nested.spl")
+        expect(fixes.len()).to_equal(1)
+        expect(fixes[0].replacements.len()).to_equal(1)
+        expect(fixes[0].replacements[0].new_text).to_equal("x: 1, y: 2")

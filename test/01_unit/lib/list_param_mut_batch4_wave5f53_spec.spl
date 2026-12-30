@@ -1,0 +1,138 @@
+# Regression specification for Wave 5F-53 list-parameter mut batch 4 fixes.
+# Exercises representative fixed lightweight-closure modules under both SEED and
+# self-hosted S2_V2 within MemoryMax=5G: ldap/build,
+# js/engine/jobs/coroutine_types, compiler/35.semantics/layer_dag_checker,
+# compiler/90.tools/verify/mcdc_scenario_exclusion, and
+# compiler/70.backend/backend/native/riscv_encoding.
+# AES modes and compiler/lib modules with larger closures are verified by their
+# dedicated unit suites under SEED.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.ldap.build.{
+    ldap_tlv,
+    ldap_encode_text,
+    ldap_encode_message
+}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_for_init_lexical_names}
+use std.js.types.ast_types.{JsStatement, JsExpression}
+use compiler.semantics.layer_dag_checker.{LayerDagRegistry, check_layer_cycles}
+use compiler.tools.verify.mcdc_scenario_exclusion.{
+    McdcScenarioExclusionStatusV1,
+    McdcScenarioExclusionKindV1,
+    McdcScenarioExclusionExpressionV1,
+    encode_mcdc_scenario_exclusion_v1
+}
+use compiler.backend.native.riscv_encoding.{riscv_emit_u32_le}
+
+fn _wave5f53_repeat_u8(val_byte: u8, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(val_byte)
+        i = i + 1
+    out
+
+describe "Wave 5F-53 list parameter mut batch 4 regression suite":
+    it "encodes LDAP DER TLVs and long lengths through value-preserving _ldap_encode_length and _ldap_append":
+        val short_tlv = ldap_tlv(0x04u8, [0x41u8, 0x42u8], [])
+        expect(short_tlv.len()).to_equal(4)
+        expect(short_tlv[0]).to_equal(0x04u8)
+        expect(short_tlv[1]).to_equal(0x02u8)
+        expect(short_tlv[2]).to_equal(0x41u8)
+        expect(short_tlv[3]).to_equal(0x42u8)
+
+        # Length >= 128 exercises multi-byte length encoding in _ldap_encode_length
+        val long_payload = _wave5f53_repeat_u8(0x5au8, 130)
+        val long_tlv = ldap_tlv(0x04u8, long_payload, [])
+        expect(long_tlv.len()).to_equal(133)
+        expect(long_tlv[0]).to_equal(0x04u8)
+        expect(long_tlv[1]).to_equal(0x81u8)
+        expect(long_tlv[2]).to_equal(0x82u8)
+        expect(long_tlv[3]).to_equal(0x5au8)
+        expect(long_tlv[132]).to_equal(0x5au8)
+
+        val msg = ldap_encode_message(7, ldap_encode_text("ok", []))
+        expect(msg[0]).to_equal(0x30u8)
+        expect(msg.len()).to_be_greater_than(6)
+
+    it "collects JS lexical names recursively through mut out helpers":
+        val pat = JsExpression.ArrayPattern([
+            JsExpression.Identifier("alpha"),
+            JsExpression.Identifier("beta")
+        ])
+        val init = JsStatement.Block([
+            JsStatement.LetDecl("idx", JsExpression.Identifier("zero")),
+            JsStatement.ConstDecl("limit", JsExpression.Identifier("ten")),
+            JsStatement.DestructVarDecl(pat, JsExpression.Identifier("pair"), "let")
+        ])
+        val names = js_for_init_lexical_names(init)
+        expect(names).to_equal(["idx", "limit", "alpha", "beta"])
+
+    it "detects layer DAG acyclicity and cycles through mut visited/on_stack in layer_dag_dfs":
+        var acyclic = LayerDagRegistry.new()
+        acyclic.declare("core")
+        acyclic.declare("draw")
+        acyclic.declare("gui")
+        acyclic.uses("draw", "core")
+        acyclic.uses("gui", "draw")
+        acyclic.uses("gui", "core")
+        val ok_verdict = check_layer_cycles(acyclic)
+        expect(ok_verdict.ok).to_equal(true)
+
+        var cyclic = LayerDagRegistry.new()
+        cyclic.declare("a")
+        cyclic.declare("b")
+        cyclic.declare("c")
+        cyclic.uses("a", "b")
+        cyclic.uses("b", "c")
+        cyclic.uses("c", "a")
+        val bad_verdict = check_layer_cycles(cyclic)
+        expect(bad_verdict.ok).to_equal(false)
+
+    it "encodes MC/DC scenario exclusion binary rows through mut _mcdc_exclusion_write_u64/u32":
+        val expr = McdcScenarioExclusionExpressionV1(
+            status: McdcScenarioExclusionStatusV1.Accepted,
+            scenario_id: "scn-wave5f53",
+            kind: McdcScenarioExclusionKindV1.PlatformInapplicable,
+            code: "MCDC-PLAT-01",
+            predicate: "host_only",
+            producible: false,
+            reason: "host only",
+            evidence_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            observed_epoch: 1700000100,
+            owner_id: "owner-1",
+            reviewed_epoch: 1700000200,
+            expiry_epoch: 1705000000,
+            decision_id: 0x0102030405060708u64,
+            source_digest: 0x1122334455667788u64,
+            condition_mask: 0x0000000000000005u64,
+            condition_count: 3,
+            capability_id: "cap-host",
+            binding_ready: true
+        )
+        val row = encode_mcdc_scenario_exclusion_v1(expr)
+        expect(row.len()).to_equal(376)
+        # decision_id LE at offset 0..8
+        expect(row[0]).to_equal(0x08u8)
+        expect(row[1]).to_equal(0x07u8)
+        expect(row[7]).to_equal(0x01u8)
+        # source_digest LE at offset 8..16
+        expect(row[8]).to_equal(0x88u8)
+        expect(row[15]).to_equal(0x11u8)
+        # condition_count = 3 LE at offset 104..108
+        expect(row[104]).to_equal(3u8)
+        expect(row[105]).to_equal(0u8)
+        # reason length = 9 LE at offset 112..116
+        expect(row[112]).to_equal(9u8)
+
+    it "emits RISC-V instructions via value-preserving riscv_emit_u32_le without mutating prior buffers":
+        val b0 = riscv_emit_u32_le([], 0x00000013)
+        val b1 = riscv_emit_u32_le(b0, 0x00100073)
+        expect(b0.len()).to_equal(4)
+        expect(b1.len()).to_equal(8)
+        expect(b1[0]).to_equal(0x13)
+        expect(b1[1]).to_equal(0x00)
+        expect(b1[4]).to_equal(0x73)
+        expect(b1[5]).to_equal(0x00)
+        expect(b1[6]).to_equal(0x10)
+        expect(b1[7]).to_equal(0x00)

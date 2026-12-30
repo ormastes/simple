@@ -36,6 +36,22 @@ pub(crate) fn enum_constructor_symbol(enum_name: &str, variant_name: &str) -> &'
     }
 }
 
+/// Runtime constructor of an enum value whose single payload may carry raw
+/// IEEE-754 `f64` bits (`f64` or promoted `f32`). Stamps
+/// `RT_ENUM_FLAG_RAW_F64_PAYLOAD` on the object header so the interpreter
+/// bridge, equality, and display decode it without a concrete declaration.
+pub(crate) fn enum_constructor_symbol_with_raw_f64(
+    enum_name: &str,
+    variant_name: &str,
+    raw_f64: bool,
+) -> &'static str {
+    if raw_f64 {
+        "rt_enum_new_raw_f64"
+    } else {
+        enum_constructor_symbol(enum_name, variant_name)
+    }
+}
+
 /// Stable runtime type ID shared by native enum constructors and match checks.
 /// IDs 0 and 1 are reserved for the built-in Result and Option types.
 pub(crate) fn enum_runtime_type_id(runtime_name: &str) -> u32 {

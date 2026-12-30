@@ -281,7 +281,7 @@ pub(crate) use objects::{heap_pin, heap_unpin};
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
-    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_release_fresh_unless_returned, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
+    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_new_raw_f64, rt_enum_payload, rt_enum_payload_tagged, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_release_fresh_unless_returned, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
     rt_option_release_local,
     rt_try_is_absent,
     rt_option_map,
@@ -295,7 +295,7 @@ pub use objects::{
     rt_box_flat_bool_option_for_any,
     rt_box_flat_f64_option_for_any,
     rt_box_tagged_option_for_any,
-    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
+    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_trap_tagged, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
 // Re-export unique pointer SFFI functions

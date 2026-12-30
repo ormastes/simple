@@ -16,6 +16,7 @@ The programs are lowered to MIR; nothing is built or run.
 """
 
 use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable, env_set, env_unset}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -138,3 +139,61 @@ describe "a call that only runs":
     it "uses the innermost enclosing place label on nested calls":
         val nested = reports("nested", "fn go() -> i64:\n    val d = take(mk())\n    d\n")
         expect(nested).to_equal(said("an argument"))
+
+    it "stays balanced across a single module crossing the 16-function transient checkpoint":
+        var parts: [text] = []
+        var i = 1
+        while i <= 20:
+            parts.push("fn step_{i}(n: i64) -> i64:\n    take(take(n)) + take(n)\n\n")
+            i = i + 1
+        parts.push("fn go() -> i64:\n    var s: i64 = 1\n    s = step_20(s) + 1\n    take(mk())\n")
+        val found = reports_scoped("checkpoint_20fn", parts.join(""))
+        expect(found.len()).to_equal(1)
+        expect(found[0].contains("W-UNIT-VALUE-USED: an argument uses the value of `mk`")).to_equal(true)
+
+    it "crosses the intra-module 16-function checkpoint with calls as values on both sides":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        var body = ""
+        var i = 0
+        while i < 20:
+            if i == 2:
+                body = body + "fn step_{i}() -> i64:\n    take(mk())\n\n"
+            elif i == 18:
+                body = body + "fn step_{i}() -> [i64]:\n    [mk()]\n\n"
+            else:
+                body = body + "fn step_{i}() -> i64:\n    take(take(typed())) + take(typed())\n\n"
+            i = i + 1
+        val got = reports_scoped("intra_checkpoint_23_fns", body)
+        val cp_count = mir_fn_scope_checkpoint_count_v1()
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        expect(cp_count).to_be_greater_than(1)
+        expect(got).to_equal([
+            "20: W-UNIT-VALUE-USED: an argument uses the value of `mk`, but `mk` returns nothing; write its return type (`fn mk(..) -> T`) or do not use the value",
+            "68: W-UNIT-VALUE-USED: a list element uses the value of `mk`, but `mk` returns nothing; write its return type (`fn mk(..) -> T`) or do not use the value"
+        ])
+
+    it "drains any unclosed per-function call-value entries at function teardown":
+        val ast = parse_full_frontend(HEAD + "fn go() -> i64:\n    mk()\n", "teardown.spl", "teardown", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("teardown.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        var open_before = -1
+        var open_leaked = -1
+        var open_after_reset = -1
+        for fn_ in hir.functions.values():
+            if fn_.name == "go" and fn_.body.has:
+                val call_expr = fn_.body.value
+                open_before = mir_lowering.unit_value_expect_v1(call_expr, "an argument")
+                open_leaked = mir_lowering.unit_value_expect_v1(call_expr, "a list element")
+                mir_lowering.release_per_function_working_data_v1()
+                open_after_reset = mir_lowering.unit_value_expect_v1(call_expr, "a return")
+                mir_lowering.unit_value_done_v1(open_after_reset)
+        expect(open_before).to_equal(0)
+        expect(open_leaked).to_equal(1)
+        expect(open_after_reset).to_equal(0)
+        expect(reports_scoped("clean_after_teardown", "fn go() -> i64:\n    val d = typed()\n    take(d)\n")).to_equal([])
