@@ -1,0 +1,665 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/collection_join_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/collection_literal_membership.spl
+# @cover src/app/optimize/collection_typed_join_lowering.spl
+# @cover src/app/optimize/collection_analysis_cache.spl
+# @cover src/app/optimize/collection_host_evidence.spl
+# @cover src/app/optimize/collection_resource_meter.spl
+# @req REQ-PSC-003 REQ-PSC-004 REQ-PSC-005 REQ-PSC-006 REQ-PSC-007 REQ-PSC-008
+
+use std.spec.*
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.io.{time_now_unix_micros}
+use std.io_runtime.{env_set}
+use std.env.platform.{get_temp_dir}
+use app.optimize.collection_typed_join_lowering.{
+    lower_typed_collection_source_v1, execute_typed_collection_mir_fn_v1
+}
+use app.optimize.collection_analysis_cache.{
+    CollectionModuleCompileCacheV1, build_collection_cache_registry_v1,
+    compile_collection_module_cached_v1
+}
+use app.optimize.collection_host_evidence.{
+    CollectionReviewedResourceTargetV1, CollectionHostChainReceiptV1,
+    measure_live_container_resources_v1, capture_live_host_collection_receipts_v1,
+    join_collection_host_evidence_v1
+}
+
+val _TUPLE2_LITERAL_SRC: text =
+    "fn tuple_lin_hit() -> i64:\n" +
+    "    val p: (i64, i64) = (2, 20)\n" +
+    "    if [(1, 10), (2, 20), (1, 10), (9, 90)].contains(p):\n" +
+    "        return 1\n" +
+    "    0\n\n" +
+    "fn tuple_lin_miss() -> i64:\n" +
+    "    val p: (i64, i64) = (2, 21)\n" +
+    "    if [(1, 10), (2, 20), (1, 10), (9, 90)].contains(p):\n" +
+    "        return 1\n" +
+    "    0\n\n" +
+    "fn tuple_ord_hit() -> i64:\n" +
+    "    val p: (i64, i64) = (7, 70)\n" +
+    "    if [(9, 90), (1, 10), (7, 70), (3, 30), (7, 70), (2, 20), (8, 80), (4, 40), (6, 60), (5, 50)].contains(p):\n" +
+    "        return 1\n" +
+    "    0\n\n" +
+    "fn tuple_ord_miss() -> i64:\n" +
+    "    val p: (i64, i64) = (7, 71)\n" +
+    "    if [(9, 90), (1, 10), (7, 70), (3, 30), (7, 70), (2, 20), (8, 80), (4, 40), (6, 60), (5, 50)].contains(p):\n" +
+    "        return 1\n" +
+    "    0\n"
+
+# Aggregate 2-field key (k0, k1), duplicate keys on BOTH left and right,
+# optional payload (`opt_val: i64?`), and an order-sensitive hash digest
+# (`acc = acc * 131 + ...`) so any deviation from (outer_index, inner_index)
+# stable order or duplicate multiplicity immediately fails differential check.
+val _EQUIJOIN_SMALL_SRC: text =
+    "struct LRowS:\n    k0: i64\n    k1: i64\n    ltag: i64\n\n" +
+    "class RRowS:\n    k0: i64\n    k1: i64\n    opt_val: i64?\n\n" +
+    "fn run_small_join() -> i64:\n" +
+    "    val left_rows: [LRowS] = [\n" +
+    "        LRowS(k0: 2, k1: 20, ltag: 1),\n" +
+    "        LRowS(k0: 9, k1: 99, ltag: 2),\n" +
+    "        LRowS(k0: 1, k1: 10, ltag: 3),\n" +
+    "        LRowS(k0: 2, k1: 20, ltag: 4)\n" +
+    "    ]\n" +
+    "    val right_rows: [RRowS] = [\n" +
+    "        RRowS(k0: 1, k1: 10, opt_val: 100),\n" +
+    "        RRowS(k0: 2, k1: 20, opt_val: nil),\n" +
+    "        RRowS(k0: 2, k1: 21, opt_val: 999),\n" +
+    "        RRowS(k0: 2, k1: 20, opt_val: 250)\n" +
+    "    ]\n" +
+    "    var acc: i64 = 17\n" +
+    "    for l in left_rows:\n" +
+    "        for r in right_rows:\n" +
+    "            if l.k0 == r.k0 and l.k1 == r.k1:\n" +
+    "                val pay: i64 = r.opt_val ?? 7\n" +
+    "                acc = acc * 131 + l.ltag * 1000 + pay\n" +
+    "    acc\n"
+
+# 12 right rows (> 8 linear_size_limit) with unsorted aggregate keys,
+# duplicates, and optional `i64?` payloads: selects Hash under moderate policy
+# and Ordered (`sorted-merge-join`) under robust/critical or tight memory budget.
+val _EQUIJOIN_PRESSURE_SRC: text =
+    "struct LRow:\n    k0: i64\n    k1: i64\n    weight: i64\n\n" +
+    "class RRow:\n    k0: i64\n    k1: i64\n    opt_val: i64?\n\n" +
+    "fn run_pressure_join() -> i64:\n" +
+    "    val left_rows: [LRow] = [\n" +
+    "        LRow(k0: 3, k1: 30, weight: 1),\n" +
+    "        LRow(k0: 1, k1: 10, weight: 2),\n" +
+    "        LRow(k0: 1, k1: 10, weight: 3),\n" +
+    "        LRow(k0: 5, k1: 50, weight: 4),\n" +
+    "        LRow(k0: 8, k1: 80, weight: 5),\n" +
+    "        LRow(k0: 3, k1: 30, weight: 6)\n" +
+    "    ]\n" +
+    "    val right_rows: [RRow] = [\n" +
+    "        RRow(k0: 7, k1: 70, opt_val: 700),\n" +
+    "        RRow(k0: 3, k1: 30, opt_val: 301),\n" +
+    "        RRow(k0: 1, k1: 10, opt_val: nil),\n" +
+    "        RRow(k0: 9, k1: 90, opt_val: 900),\n" +
+    "        RRow(k0: 3, k1: 31, opt_val: 310),\n" +
+    "        RRow(k0: 2, k1: 20, opt_val: 200),\n" +
+    "        RRow(k0: 3, k1: 30, opt_val: nil),\n" +
+    "        RRow(k0: 6, k1: 60, opt_val: 600),\n" +
+    "        RRow(k0: 1, k1: 10, opt_val: 102),\n" +
+    "        RRow(k0: 4, k1: 40, opt_val: 400),\n" +
+    "        RRow(k0: 5, k1: 50, opt_val: 505),\n" +
+    "        RRow(k0: 3, k1: 30, opt_val: 303)\n" +
+    "    ]\n" +
+    "    var digest: i64 = 29\n" +
+    "    for l in left_rows:\n" +
+    "        for r in right_rows:\n" +
+    "            if l.k0 == r.k0 and l.k1 == r.k1:\n" +
+    "                val pay: i64 = r.opt_val ?? 13\n" +
+    "                digest = (digest * 97 + l.weight * 509 + pay) % 1000000007\n" +
+    "    digest\n"
+
+# Denied guards & key/ordering contract refusals.
+val _EQUIJOIN_DENIED_SRC: text =
+    "struct EffRow:\n    k: i64\n\n" +
+    "fn id_key(x: EffRow) -> i64:\n    x.k\n\n" +
+    "fn denied_effect_join() -> i64:\n" +
+    "    val a: [EffRow] = [EffRow(k: 1), EffRow(k: 2), EffRow(k: 3)]\n" +
+    "    val b: [EffRow] = [EffRow(k: 2), EffRow(k: 3), EffRow(k: 4), EffRow(k: 2), EffRow(k: 5), EffRow(k: 6), EffRow(k: 7), EffRow(k: 8), EffRow(k: 9)]\n" +
+    "    var hits: i64 = 0\n" +
+    "    for l in a:\n" +
+    "        for r in b:\n" +
+    "            if id_key(l) == r.k:\n" +
+    "                hits = hits + 10 + l.k\n" +
+    "    hits\n\n" +
+    "struct FloatRow:\n    kf: f64\n    v: i64\n\n" +
+    "fn denied_float_join() -> i64:\n" +
+    "    val a: [FloatRow] = [FloatRow(kf: 1.5, v: 1)]\n" +
+    "    val b: [FloatRow] = [FloatRow(kf: 1.5, v: 2)]\n" +
+    "    var s: i64 = 0\n" +
+    "    for l in a:\n" +
+    "        for r in b:\n" +
+    "            if l.kf == r.kf:\n" +
+    "                s = s + r.v\n" +
+    "    s\n\n" +
+    "struct UnorderedTag:\n    a: i64\n    b: i64\n\n" +
+    "struct TaggedRow:\n    tag: UnorderedTag\n    v: i64\n\n" +
+    "fn denied_unorderable_under_robust() -> i64:\n" +
+    "    val a: [TaggedRow] = [TaggedRow(tag: UnorderedTag(a: 1, b: 2), v: 5)]\n" +
+    "    val b: [TaggedRow] = [\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 1, b: 2), v: 10),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 2, b: 3), v: 20),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 3, b: 4), v: 30),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 4, b: 5), v: 40),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 5, b: 6), v: 50),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 6, b: 7), v: 60),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 7, b: 8), v: 70),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 8, b: 9), v: 80),\n" +
+    "        TaggedRow(tag: UnorderedTag(a: 9, b: 1), v: 90)\n" +
+    "    ]\n" +
+    "    var s: i64 = 0\n" +
+    "    for l in a:\n" +
+    "        for r in b:\n" +
+    "            if l.tag == r.tag:\n" +
+    "                s = s + r.v\n" +
+    "    s\n"
+
+describe "guarded typed optimizer-to-MIR aggregate membership and equijoin lowering":
+    it "lowers aggregate 2-tuple literal membership in linear and sorted-binary-search forms":
+        val orig = lower_typed_collection_source_v1(_TUPLE2_LITERAL_SRC, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0", false)
+        val opt = lower_typed_collection_source_v1(_TUPLE2_LITERAL_SRC, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2", false)
+        expect(opt.receipts).to_contain("key_kind=tuple2-i64")
+        expect(opt.receipts).to_contain("key_contract=admitted")
+        expect(opt.receipts).to_contain("lowering=unrolled-tuple-linear")
+        expect(opt.receipts).to_contain("lowering=sorted-binary-search")
+        for fn_name in ["tuple_lin_hit", "tuple_lin_miss", "tuple_ord_hit", "tuple_ord_miss"]:
+            val r0 = execute_typed_collection_mir_fn_v1(orig, fn_name)
+            val r2 = execute_typed_collection_mir_fn_v1(opt, fn_name)
+            expect(r0.ok).to_be(true)
+            expect(r2.ok).to_be(true)
+            expect(r2.value).to_equal(r0.value)
+
+    it "executes linear, hash, and sorted-merge equijoin MIR lowerings identically to O0":
+        val ref_small = lower_typed_collection_source_v1(_EQUIJOIN_SMALL_SRC, "moderate", "4096", "x86_64-unknown-linux-gnu", "O0")
+        val lin_small = lower_typed_collection_source_v1(_EQUIJOIN_SMALL_SRC, "moderate", "4096", "x86_64-unknown-linux-gnu", "O2")
+        expect(lin_small.receipts).to_contain("join_consumer=equijoin-v1")
+        expect(lin_small.receipts).to_contain("selected=linear")
+        expect(lin_small.receipts).to_contain("typed_mir=consumed")
+        expect(lin_small.receipts).to_contain("lowering=nested-linear-join")
+        val ref_small_out = execute_typed_collection_mir_fn_v1(ref_small, "run_small_join")
+        val lin_small_out = execute_typed_collection_mir_fn_v1(lin_small, "run_small_join")
+        expect(ref_small_out.ok).to_be(true)
+        expect(lin_small_out.ok).to_be(true)
+        expect(lin_small_out.value).to_equal(ref_small_out.value)
+
+        val ref_press = lower_typed_collection_source_v1(_EQUIJOIN_PRESSURE_SRC, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val hash_press = lower_typed_collection_source_v1(_EQUIJOIN_PRESSURE_SRC, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        val merge_robust = lower_typed_collection_source_v1(_EQUIJOIN_PRESSURE_SRC, "robust", "8192", "x86_64-unknown-linux-gnu", "O2")
+        # For m=12: ordered_extra = (4*12 + 12)*8 = 480 bytes; hash_extra = (3*12 + 32 + 16)*8 = 672 bytes.
+        # Budget 512 rejects Hash (memory-budget-exceeded) and selects Ordered (sorted-merge-join)!
+        val merge_budget = lower_typed_collection_source_v1(_EQUIJOIN_PRESSURE_SRC, "moderate", "512", "x86_64-unknown-linux-gnu", "O2")
+
+        expect(hash_press.receipts).to_contain("selected=hash")
+        expect(hash_press.receipts).to_contain("lowering=open-address-hash-join")
+        expect(merge_robust.receipts).to_contain("selected=ordered")
+        expect(merge_robust.receipts).to_contain("rejected.hash=unbounded-hash-worst-case")
+        expect(merge_robust.receipts).to_contain("lowering=sorted-merge-join")
+        expect(merge_budget.receipts).to_contain("selected=ordered")
+        expect(merge_budget.receipts).to_contain("rejected.hash=memory-budget-exceeded")
+        expect(merge_budget.receipts).to_contain("lowering=sorted-merge-join")
+
+        val ref_val = execute_typed_collection_mir_fn_v1(ref_press, "run_pressure_join")
+        val hash_val = execute_typed_collection_mir_fn_v1(hash_press, "run_pressure_join")
+        val merge_rob_val = execute_typed_collection_mir_fn_v1(merge_robust, "run_pressure_join")
+        val merge_bud_val = execute_typed_collection_mir_fn_v1(merge_budget, "run_pressure_join")
+        expect(ref_val.ok).to_be(true)
+        expect(hash_val.ok).to_be(true)
+        expect(merge_rob_val.ok).to_be(true)
+        expect(merge_bud_val.ok).to_be(true)
+        expect(hash_val.value).to_equal(ref_val.value)
+        expect(merge_rob_val.value).to_equal(ref_val.value)
+        expect(merge_bud_val.value).to_equal(ref_val.value)
+
+    it "refuses effectful predicates, float keys, unorderable nominal keys under robust policy, and starved budgets":
+        val denied_rob = lower_typed_collection_source_v1(_EQUIJOIN_DENIED_SRC, "robust", "8192", "x86_64-unknown-linux-gnu", "O2", false)
+        expect(denied_rob.receipts).to_contain("key_contract=refused:effectful-key-or-predicate")
+        expect(denied_rob.receipts).to_contain("key_contract=refused:float-equality-not-canonical")
+        expect(denied_rob.receipts).to_contain("rejected.ordered=key-not-orderable")
+        expect(denied_rob.receipts).to_contain("key_contract=refused:ordering-contract-unproved")
+        expect(denied_rob.receipts.contains("typed_mir=consumed")).to_be(false)
+
+        val ref_eff = lower_typed_collection_source_v1(_EQUIJOIN_DENIED_SRC, "robust", "8192", "x86_64-unknown-linux-gnu", "O0", false)
+        val eff0 = execute_typed_collection_mir_fn_v1(ref_eff, "denied_effect_join")
+        val eff2 = execute_typed_collection_mir_fn_v1(denied_rob, "denied_effect_join")
+        expect(eff0.ok).to_be(true)
+        expect(eff2.ok).to_be(true)
+        expect(eff2.value).to_equal(eff0.value)
+
+        val starved = lower_typed_collection_source_v1(_EQUIJOIN_PRESSURE_SRC, "moderate", "64", "x86_64-unknown-linux-gnu", "O2")
+        expect(starved.receipts).to_contain("memory-budget-exceeded")
+        expect(starved.receipts.contains("typed_mir=consumed")).to_be(false)
+
+    it "reuses unaffected cached summaries and invalidates callers and recursive SCCs on edit":
+        val src_v1 =
+            "fn leaf_unaffected(xs: [i64]) -> i64:\n    xs.len()\n\n" +
+            "fn helper_target(xs: [i64]) -> i64:\n    var s: i64 = 0\n    for x in xs:\n        s = s + x\n    s\n\n" +
+            "fn caller_fn(xs: [i64]) -> i64:\n    helper_target(xs) + 1\n\n" +
+            "fn scc_a(n: i64) -> i64:\n    if n <= 0:\n        return 0\n    scc_b(n - 1)\n\n" +
+            "fn scc_b(n: i64) -> i64:\n    if n <= 0:\n        return 1\n    scc_a(n - 1)\n"
+        var cache = CollectionModuleCompileCacheV1.new("testdata/ac07_cache.spl")
+        val reg = build_collection_cache_registry_v1("psc-v1")
+        val first = compile_collection_module_cached_v1(cache, src_v1, "moderate", "aarch64-unknown-linux-gnu", 8192, reg)
+        expect(first.single_traversal_verified).to_be(true)
+        expect(first.candidates_bounded).to_be(true)
+        expect(first.recursive_scc_count).to_equal(1)
+        expect(first.reused_functions.len()).to_equal(0)
+
+        val src_v2 = src_v1.replace("s = s + x", "s = s + x * 2")
+        val second = compile_collection_module_cached_v1(cache, src_v2, "moderate", "aarch64-unknown-linux-gnu", 8192, reg)
+        expect(second.single_traversal_verified).to_be(true)
+        expect(second.reused_functions.contains("leaf_unaffected")).to_be(true)
+        expect(second.recomputed_functions.contains("helper_target")).to_be(true)
+        expect(second.recomputed_functions.contains("caller_fn")).to_be(true)
+        expect(second.invalidated_callers.contains("caller_fn")).to_be(true)
+
+        val third = compile_collection_module_cached_v1(cache, src_v2, "robust", "aarch64-unknown-linux-gnu", 8192, reg)
+        expect(third.reused_functions.len()).to_equal(0)
+        expect(third.recomputed_functions.contains("leaf_unaffected")).to_be(true)
+
+    it "enforces fail-closed host and resource target joining":
+        val res = measure_live_container_resources_v1(24)
+        expect(res.len()).to_equal(6)
+        val target = CollectionReviewedResourceTargetV1(
+            target_id: "psc-host-v1",
+            require_comparison_bounds: true,
+            linear_max_comparisons_per_lookup: 24,
+            ordered_max_comparisons_per_lookup: 15,
+            best_effort_latency_and_rss: false
+        )
+        val r_lin = CollectionHostChainReceiptV1(
+            host_id: "linux-aarch64", backend: "interpreter",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: "mod1", site_id: "site1",
+            target_profile_id: "t1", workload: "w1",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: "hash", explain_matches_execution: true,
+            execution_trace: "ok-trace", resources: res
+        )
+        val r_win = CollectionHostChainReceiptV1(
+            host_id: "windows-x86_64", backend: "interpreter",
+            runtime_admitted_pure_simple: true,
+            source_module_identity: "mod1", site_id: "site1",
+            target_profile_id: "t1", workload: "w1",
+            declared_attribute: "auto", admitted_profile: true,
+            selected_algorithm: "hash", explain_matches_execution: true,
+            execution_trace: "ok-trace", resources: res
+        )
+        val ok_join = join_collection_host_evidence_v1(
+            ["linux-aarch64", "windows-x86_64"], ["interpreter"],
+            "mod1", "site1", "w1", Some(target), [r_lin, r_win]
+        )
+        expect(ok_join.certified).to_be(true)
+
+        val no_target = join_collection_host_evidence_v1(
+            ["linux-aarch64"], ["interpreter"],
+            "mod1", "site1", "w1", None, [r_lin]
+        )
+        expect(no_target.certified).to_be(false)
+        expect(no_target.verdict).to_contain("missing-reviewed-resource-target")
+
+        val missing_win = join_collection_host_evidence_v1(
+            ["linux-aarch64", "windows-x86_64"], ["interpreter"],
+            "mod1", "site1", "w1", Some(target), [r_lin]
+        )
+        expect(missing_win.certified).to_be(false)
+        expect(missing_win.verdict).to_contain("missing-host-or-backend-evidence")
+
+    it "fails closed on match break, loop-var key writes, inner loops, lambdas, method-arg escapes, and post-aggregate array mutations":
+        # 1. Reviewer exact repro: `break` inside a `match` arm in join body (must return 111 at both O0 and O2, never 17171).
+        val match_break_src =
+            "class R:\n    k: i64\n    v: i64\n\n" +
+            "fn run_match_break() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2), R(k: 5, v: 3)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 1), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 2), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1), R(k: 19, v: 1), R(k: 21, v: 1)]\n" +
+            "    var n: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                n = n * 10 + r.v\n" +
+            "                match r.v:\n" +
+            "                    case 1: break\n" +
+            "                    case _: n = n + 5\n" +
+            "    n\n"
+        val mb_o0 = lower_typed_collection_source_v1(match_break_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val mb_o2 = lower_typed_collection_source_v1(match_break_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        expect(mb_o2.receipts).to_contain("key_contract=refused:control-flow-exit-in-join-body")
+        expect(mb_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        val mb_r0 = execute_typed_collection_mir_fn_v1(mb_o0, "run_match_break")
+        val mb_r2 = execute_typed_collection_mir_fn_v1(mb_o2, "run_match_break")
+        expect(mb_r0.ok).to_be(true)
+        expect(mb_r2.ok).to_be(true)
+        expect(mb_r0.value).to_equal(111)
+        expect(mb_r2.value).to_equal(mb_r0.value)
+
+        # 2. Writes through right loop variable (`r.k = 0 - 1`) and left loop variable (`l.k = 0 - 1`),
+        #    inner `for`, inner `while`, `lambda`, method-call argument escape (`sink.absorb_arr(right)` /
+        #    `sink.absorb_row(r)`), and non-allowlisted method call on loop var (`r.poison()`).
+        val hazard_src =
+            "class R:\n    k: i64\n    v: i64\n" +
+            "    me poison():\n        self.k = 0 - 1\n\n" +
+            "class Sink:\n    acc: i64\n" +
+            "    me absorb_row(row: R):\n        row.k = 0 - 1\n        self.acc = self.acc + row.v\n" +
+            "    me absorb_arr(rows: [R]):\n        if rows.len() > 1:\n            rows[1].k = 0 - 1\n        self.acc = self.acc + rows.len()\n\n" +
+            "fn mutate_right_var() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 9), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                r.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn mutate_left_var() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 9), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                l.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn inner_for_body() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 6), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    val step_ids: [i64] = [1, 2]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                for st in step_ids:\n" +
+            "                    s = s + r.v * st\n" +
+            "    s\n\n" +
+            "fn inner_while_body() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 6), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                var c: i64 = 2\n" +
+            "                while c > 0:\n" +
+            "                    s = s + r.v\n" +
+            "                    c = c - 1\n" +
+            "    s\n\n" +
+            "fn lambda_in_body() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 6), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                val _f = \\x: x + 1\n" +
+            "                s = s + r.v\n" +
+            "    s\n\n" +
+            "fn method_arg_row_escape() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 9), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    var sink = Sink(acc: 0)\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                sink.absorb_row(r)\n" +
+            "    sink.acc\n\n" +
+            "fn method_arg_collection_escape() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 9), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    var sink = Sink(acc: 0)\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                sink.absorb_arr(right)\n" +
+            "    sink.acc\n\n" +
+            "fn non_readonly_method_on_var() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 1, v: 1), R(k: 3, v: 4), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 3, v: 9), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                r.poison()\n" +
+            "    s\n"
+
+        val hz_o0 = lower_typed_collection_source_v1(hazard_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val hz_o2 = lower_typed_collection_source_v1(hazard_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        expect(hz_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        for fn_name in [
+            "mutate_right_var", "mutate_left_var",
+            "inner_for_body", "inner_while_body", "lambda_in_body",
+            "method_arg_row_escape", "method_arg_collection_escape",
+            "non_readonly_method_on_var"
+        ]:
+            val r0 = execute_typed_collection_mir_fn_v1(hz_o0, fn_name)
+            val r2 = execute_typed_collection_mir_fn_v1(hz_o2, fn_name)
+            expect(r0.ok).to_be(true)
+            expect(r2.ok).to_be(true)
+            expect(r2.value).to_equal(r0.value)
+
+        # 3. Post-aggregate mutation (`var right = [2 items]; right.push(...)`): `_join_trace_static_array_len`
+        #    must NOT return 2 early on `Aggregate`; under budget 256 bytes, an unproven length fails closed.
+        val post_agg_push_src =
+            "struct PRow:\n    k: i64\n    v: i64\n\n" +
+            "fn mutated_after_aggregate() -> i64:\n" +
+            "    val left: [PRow] = [PRow(k: 3, v: 2), PRow(k: 9, v: 5)]\n" +
+            "    var right: [PRow] = [PRow(k: 1, v: 10), PRow(k: 3, v: 30)]\n" +
+            "    right.push(PRow(k: 9, v: 90))\n" +
+            "    right.push(PRow(k: 3, v: 33))\n" +
+            "    var acc: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                acc = acc * 100 + l.v + r.v\n" +
+            "    acc\n"
+        val pa_o0 = lower_typed_collection_source_v1(post_agg_push_src, "moderate", "256", "x86_64-unknown-linux-gnu", "O0")
+        val pa_o2 = lower_typed_collection_source_v1(post_agg_push_src, "moderate", "256", "x86_64-unknown-linux-gnu", "O2")
+        expect(pa_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        val pa_r0 = execute_typed_collection_mir_fn_v1(pa_o0, "mutated_after_aggregate")
+        val pa_r2 = execute_typed_collection_mir_fn_v1(pa_o2, "mutated_after_aggregate")
+        expect(pa_r0.ok).to_be(true)
+        expect(pa_r2.ok).to_be(true)
+        expect(pa_r2.value).to_equal(pa_r0.value)
+
+        # 4. Non-direct-var alias escapes (`if true: r else: r`, `right[0]`, `match r.v: case _: r`,
+        #    `match r: case alias: ...`, nested fields `l.sub`/`r.sub`, `&r`/`&mut r`, `r |> ...`,
+        #    and `r.subs + arr`): -O2 must fail closed on EVERY function (`typed_mir=consumed` absent)
+        #    and match -O0 execution.
+        val alias_escape_src =
+            "class R:\n    k: i64\n    v: i64\n\n" +
+            "class RSub:\n    k: i64\n    v: i64\n    sub: R\n\n" +
+            "class RSubs:\n    k: i64\n    v: i64\n    subs: [R]\n\n" +
+            "fn id_row(row: R) -> R:\n    row\n\n" +
+            "fn sink_row(row: R) -> i64:\n    row.k = 0 - 1\n    row.v\n\n" +
+            "fn alias_via_if_expr() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = if true: r else: r\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_collection_index() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = right[0]\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_match_expr() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = match r.v:\n" +
+            "                    case _: r\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_match_binding() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                match r:\n" +
+            "                    case alias:\n" +
+            "                        alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_sub_field() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val r_target = R(k: 3, v: 9)\n" +
+            "    val left: [RSub] = [RSub(k: 3, v: 1, sub: r_target), RSub(k: 3, v: 2, sub: dummy)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), r_target, R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = l.sub\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_right_sub_field() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val l_target = R(k: 3, v: 2)\n" +
+            "    val left: [R] = [R(k: 3, v: 1), l_target]\n" +
+            "    val right: [RSub] = [\n" +
+            "        RSub(k: 3, v: 4, sub: l_target), RSub(k: 1, v: 1, sub: dummy),\n" +
+            "        RSub(k: 3, v: 9, sub: dummy), RSub(k: 5, v: 1, sub: dummy),\n" +
+            "        RSub(k: 7, v: 1, sub: dummy), RSub(k: 9, v: 1, sub: dummy),\n" +
+            "        RSub(k: 11, v: 1, sub: dummy), RSub(k: 13, v: 1, sub: dummy),\n" +
+            "        RSub(k: 15, v: 1, sub: dummy), RSub(k: 17, v: 1, sub: dummy)\n" +
+            "    ]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                val alias = r.sub\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_ref() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                val _p = &r\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn alias_via_ref_mut() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                val _pm = &mut r\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn escape_via_pipe_stmt() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                r |> sink_row\n" +
+            "                s = s * 10 + r.v * 1\n" +
+            "    s\n\n" +
+            "fn alias_via_pipe_let() -> i64:\n" +
+            "    val left: [R] = [R(k: 3, v: 1), R(k: 3, v: 2)]\n" +
+            "    val right: [R] = [R(k: 3, v: 4), R(k: 1, v: 1), R(k: 3, v: 9), R(k: 5, v: 1), R(k: 7, v: 1), R(k: 9, v: 1), R(k: 11, v: 1), R(k: 13, v: 1), R(k: 15, v: 1), R(k: 17, v: 1)]\n" +
+            "    var alias: R = R(k: 0, v: 0)\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                alias = r |> id_row\n" +
+            "                alias.k = 0 - 1\n" +
+            "    s\n\n" +
+            "fn alias_via_sub_array_add() -> i64:\n" +
+            "    val dummy = R(k: 99, v: 0)\n" +
+            "    val l_target = R(k: 3, v: 2)\n" +
+            "    val arr: [R] = [dummy]\n" +
+            "    val left: [R] = [R(k: 3, v: 1), l_target]\n" +
+            "    val right: [RSubs] = [\n" +
+            "        RSubs(k: 3, v: 4, subs: [l_target]), RSubs(k: 1, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 3, v: 9, subs: [dummy]), RSubs(k: 5, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 7, v: 1, subs: [dummy]), RSubs(k: 9, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 11, v: 1, subs: [dummy]), RSubs(k: 13, v: 1, subs: [dummy]),\n" +
+            "        RSubs(k: 15, v: 1, subs: [dummy]), RSubs(k: 17, v: 1, subs: [dummy])\n" +
+            "    ]\n" +
+            "    var alias: [R] = [dummy]\n" +
+            "    var s: i64 = 0\n" +
+            "    for l in left:\n" +
+            "        for r in right:\n" +
+            "            if l.k == r.k:\n" +
+            "                s = s * 10 + r.v\n" +
+            "                alias = r.subs + arr\n" +
+            "                val row0: R = alias[0]\n" +
+            "                row0.k = 0 - 1\n" +
+            "    s\n"
+        val ae_fns = [
+            "alias_via_if_expr",
+            "alias_via_collection_index",
+            "alias_via_match_expr",
+            "alias_via_match_binding",
+            "alias_via_sub_field",
+            "alias_via_right_sub_field",
+            "alias_via_ref",
+            "alias_via_ref_mut",
+            "escape_via_pipe_stmt",
+            "alias_via_pipe_let",
+            "alias_via_sub_array_add"
+        ]
+        val ae_o0 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O0")
+        val ae_o2 = lower_typed_collection_source_v1(alias_escape_src, "moderate", "8192", "x86_64-unknown-linux-gnu", "O2")
+        expect(ae_o2.receipts.split("key_contract=refused:mutation-during-traversal").len() - 1).to_equal(ae_fns.len())
+        expect(ae_o2.receipts.contains("typed_mir=consumed")).to_be(false)
+        for fn_name in ae_fns:
+            val r0 = execute_typed_collection_mir_fn_v1(ae_o0, fn_name)
+            val r2 = execute_typed_collection_mir_fn_v1(ae_o2, fn_name)
+            expect(r0.ok).to_be(true)
+            expect(r2.ok).to_be(true)
+            expect(r2.value).to_equal(r0.value)
+
+    it "captures independent JIT host receipts and fails closed without copying interpreter fields when JIT binary is unavailable":
+        val root = get_temp_dir() + "/simple_join_jit_receipt_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val prev_bin = env_mode_pin_save("SIMPLE_BINARY")
+        val _ = env_set("SIMPLE_BINARY", "/nonexistent/simple_missing_jit_binary")
+        val unavailable_receipts = capture_live_host_collection_receipts_v1(
+            "test/fixtures/profile_switchable/two_workload_probe.spl",
+            root, "w_unavail", "t", 16
+        )
+        env_mode_pin_restore(prev_bin)
+        expect(unavailable_receipts.len()).to_equal(2)
+        val interp_rec = unavailable_receipts[0]
+        val jit_rec = unavailable_receipts[1]
+        expect(interp_rec.backend).to_equal("interpreter")
+        expect(interp_rec.admitted_profile).to_be(true)
+        expect(interp_rec.selected_algorithm).to_equal("hash")
+        expect(jit_rec.backend).to_equal("jit")
+        expect(jit_rec.admitted_profile).to_be(false)
+        expect(jit_rec.selected_algorithm).to_equal("unavailable")
+        expect(jit_rec.explain_matches_execution).to_be(false)
+        expect(jit_rec.execution_trace).to_equal("")
+        expect(jit_rec.resources.len()).to_equal(0)
+        expect(dir_remove_all(root)).to_be(true)

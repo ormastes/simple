@@ -30,7 +30,7 @@
 # - Cache-friendly (fits in register)
 
 use std.common.format.{format_hex}
-use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
 
 # ============================================================================
 # Tag Constants
@@ -388,8 +388,11 @@ class AtomicValue:
     Uses AtomicI64 for lock-free concurrent access.
     All operations are atomic and thread-safe.
 
+    `new` allocates one atomic cell in the runtime. It is not released by itself:
+    the owner calls `free` once, when no copy of this value is used any more.
+
     Example:
-        val atomic_val = AtomicValue(RuntimeValue.from_int(0))
+        val atomic_val = AtomicValue.new(RuntimeValue.from_int(0))
 
         # Atomic increment pattern
         var old_val = atomic_val.load(MemoryOrdering.Relaxed)
@@ -411,7 +414,7 @@ class AtomicValue:
 
     static fn new(value: RuntimeValue) -> AtomicValue:
         """Create atomic value with initial value."""
-        AtomicValue(atomic: AtomicI64(value.bits))
+        AtomicValue(atomic: atomic_i64_new(value.bits))
 
     fn load(ordering: MemoryOrdering) -> RuntimeValue:
         """Load value atomically.
@@ -465,16 +468,19 @@ class AtomicValue:
             Ok(old_value) if swap succeeded
             Err(current_value) if swap failed
         """
-        match self.atomic.compare_exchange(
-            expected.bits,
-            new.bits,
-            success_order,
-            failure_order
-        ):
-            case Ok(old_bits):
-                Ok(RuntimeValue(bits: old_bits))
-            case Err(current_bits):
-                Err(RuntimeValue(bits: current_bits))
+        # The atomic only answers yes or no, so the present value is read after a
+        # refusal. If it is the expected one again by then, the exchange is retried.
+        while not self.atomic.compare_exchange(expected.bits, new.bits, success_order, failure_order):
+            val current_bits = self.atomic.load(failure_order)
+            if current_bits != expected.bits:
+                return Err(RuntimeValue(bits: current_bits))
+        Ok(expected)
+
+    @unsafe(reason: "manual release invalidates this value; caller must prevent later use and duplicate release", capabilities: [ffi])
+    me free():
+        """Release the atomic cell. Neither this value nor a copy may be used afterwards."""
+        unsafe(capabilities: [ffi]):
+            self.atomic.free()
 
 # ============================================================================
 # Helper Functions (SFFI to Rust)
