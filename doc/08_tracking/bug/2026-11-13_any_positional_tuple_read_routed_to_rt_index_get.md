@@ -107,7 +107,9 @@ Changed in `src/lib/common/json`:
 - Readers take `any?` and read the pair through its real type
   (`val pair: (text, f64) = present`, then `pair.1`). An untyped `.1` gave raw
   float bits without the variable and nil with it.
-- `json_to_*` declare `bool?`, `f64?`, `text?`, `[any]?`, `{text: any}?`.
+- `json_to_*` keep `-> any?` (`json_to_array`: `[any]?`) and box the payload
+  before returning it. Precise results made each direct comparison with a plain
+  value a compile error (E1003) under the Rust seed.
 - `json_serialize`, `json_stringify`, `json_format` and `json_pretty` take `any?`.
   With `any`, native `json_serialize(json_parse("{\"n\":7}"))` printed `{}`.
 - `json_object_set` lost the update and `json_validate_schema` refused a matching
@@ -123,10 +125,13 @@ Still open:
   `json_to_string(json_string("Ada")) == "Ada"`. This happens under `run` and in
   both native modes, and under `run` it did so before this change too. Another
   native program got true for the same comparison, so rely on neither. Use `??`
-  first. `parsers_json_return_contract_spec` expects a plain value and stops at
-  `d < 0.0`. Returning `any` fixes that under `run`, but callers of `.is_some()`
-  stop building and native `(d ?? 0) as i64` gives a wrong number, so it was not
-  done.
+  first. Specs that compare such a result directly fail on rc.87 with
+  "Expected true, got true", before this change too; the Rust seed passes them.
+- `any as u64` gives a wrong number in native code on rc.87. Bind the result to
+  a typed local first (`val n: f64 = json_to_number(v) ?? -1.0`).
+- Under `run`, `.is_none()` on a missing `any?` stops with "unresolved method
+  call: is_none (receiver kind nil)" (rc.87 and a build of the 2026-12-30
+  release). The Rust seed accepts it.
 - An `any?` passed to an `any` parameter stays wrapped.
 - With `SIMPLE_BOOTSTRAP=1`, a function `-> any` that passes on another call's
   `any` (`fn plain() -> any: json_number(3.0)`) boxes it as an integer, and
