@@ -2107,6 +2107,17 @@ impl Lowerer {
                             .iter()
                             .map(|p| self.resolve_type_opt(&p.ty))
                             .collect::<Result<Vec<_>, _>>()?;
+                        let fn_params: Vec<TypeId> = extern_fn
+                            .params
+                            .iter()
+                            .map(|p| self.signature_param_type(p.ty.as_ref()))
+                            .collect();
+                        let fn_ty = self.module.types.register(HirType::Function {
+                            params: fn_params,
+                            ret: ret_ty,
+                        });
+                        self.imported_function_value_types
+                            .insert(extern_fn.name.clone(), fn_ty);
                         self.module.record_extern_system_abi(
                             &extern_fn.name,
                             &extern_fn.attributes,

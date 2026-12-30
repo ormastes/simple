@@ -810,3 +810,129 @@ fn wave5f47_newly_registered_caret_externs_link_natively() {
         "unexpected windows/cache_daemon output:\n{stdout}"
     );
 }
+
+const WAVE5F52_UNUSED_TRAIT_DEFAULT_FROM_ITER: &str = r#"
+trait IterLike:
+    type Item
+    me next() -> Option<Self.Item>
+    fn collect<C: FromIterLike<Self.Item>>(self) -> C:
+        return C.from_iter(self)
+
+trait FromIterLike<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self
+
+struct One:
+    n: i64
+
+impl IterLike for One:
+    type Item = i64
+    me next() -> Option<Self.Item>:
+        return None
+
+fn main():
+    print "ok"
+"#;
+
+const WAVE5F52_RAW_EXTERN_FN_VALUE: &str = r#"
+extern fn rt_file_exists(path: text) -> bool
+
+fn main():
+    val f = rt_file_exists
+    val yes = f("__P__")
+    val no = f("__P__.does_not_exist")
+    print "exists={yes},{no}"
+"#;
+
+const WAVE5F52_ALIASED_EXTERN_FN_VALUE: &str = r#"
+@extern("runtime", "rt_file_exists")
+fn file_exists(path: text) -> bool
+
+fn main():
+    val f = file_exists
+    val yes = f("__P__")
+    val no = f("__P__.does_not_exist")
+    print "exists={yes},{no}"
+"#;
+
+#[test]
+fn wave5f52_unused_generic_trait_default_from_iter_runs_strict_jit() {
+    let path = write_source("wave5f52_unused_from_iter", WAVE5F52_UNUSED_TRAIT_DEFAULT_FROM_ITER);
+    let jit = Command::new(seed())
+        .arg("run")
+        .arg(&path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let interp = run(&path, true, b"");
+    let jit_stderr = text(&jit.stderr);
+    assert!(jit.status.success(), "strict JIT run failed:\n{jit_stderr}");
+    assert!(interp.status.success(), "interpreter run failed:\n{}", text(&interp.stderr));
+    assert_eq!(text(&jit.stdout), "ok\n");
+    assert_eq!(text(&jit.stdout), text(&interp.stdout));
+    assert!(!jit_stderr.contains("array_dot_from_iter"), "{jit_stderr}");
+    assert!(!jit_stderr.contains("[engine-demotion]"), "{jit_stderr}");
+}
+
+#[test]
+fn wave5f52_extern_fn_value_preserves_function_type_and_alias_runs_strict_jit() {
+    // Raw `extern fn` bound to a local preserves its function type through HIR/MIR
+    // (no longer rejected in MIR lowering as "value is not callable"); strict JIT
+    // reaches the bare-function-pointer guard (`first_named_fn_value_load`) instead,
+    // matching `strict_jit_still_rejects_a_raw_extern_function_value`.
+    let raw_path = write_source("wave5f52_raw_extern_val", WAVE5F52_RAW_EXTERN_FN_VALUE);
+    let raw_strict = Command::new(seed())
+        .arg("run")
+        .arg(&raw_path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let raw_strict_stderr = text(&raw_strict.stderr);
+    assert!(!raw_strict.status.success(), "{raw_strict_stderr}");
+    assert!(
+        !raw_strict_stderr.contains("value is not callable"),
+        "MIR lowering must accept extern fn value call:\n{raw_strict_stderr}"
+    );
+    assert!(
+        raw_strict_stderr.contains("no tag-boxed representation for a bare function pointer"),
+        "expected bare-fn-ptr JIT guard, got:\n{raw_strict_stderr}"
+    );
+    let raw_default = run(&raw_path, false, b"");
+    let raw_interp = run(&raw_path, true, b"");
+    assert!(raw_default.status.success(), "default run failed:\n{}", text(&raw_default.stderr));
+    assert!(raw_interp.status.success(), "interp run failed:\n{}", text(&raw_interp.stderr));
+    assert_eq!(text(&raw_default.stdout), "exists=true,false\n");
+    assert_eq!(text(&raw_default.stdout), text(&raw_interp.stdout));
+    assert!(
+        !text(&raw_default.stderr).contains("value is not callable"),
+        "{}",
+        text(&raw_default.stderr)
+    );
+    assert!(
+        !text(&raw_default.stderr).contains("hybrid-interp-splice"),
+        "{}",
+        text(&raw_default.stderr)
+    );
+
+    // `@extern("runtime", "rt_file_exists")` alias bound to a local uses its typed
+    // forwarder and executes natively under `SIMPLE_JIT_STRICT_ALL=1` with zero demotion.
+    let alias_path = write_source("wave5f52_alias_extern_val", WAVE5F52_ALIASED_EXTERN_FN_VALUE);
+    let alias_strict = Command::new(seed())
+        .arg("run")
+        .arg(&alias_path)
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .output()
+        .expect("seed output");
+    let alias_interp = run(&alias_path, true, b"");
+    let alias_stderr = text(&alias_strict.stderr);
+    assert!(alias_strict.status.success(), "strict JIT alias run failed:\n{alias_stderr}");
+    assert!(alias_interp.status.success(), "interp alias run failed:\n{}", text(&alias_interp.stderr));
+    assert_eq!(text(&alias_strict.stdout), "exists=true,false\n");
+    assert_eq!(text(&alias_strict.stdout), text(&alias_interp.stdout));
+    assert!(!alias_stderr.contains("[engine-demotion]"), "{alias_stderr}");
+}
