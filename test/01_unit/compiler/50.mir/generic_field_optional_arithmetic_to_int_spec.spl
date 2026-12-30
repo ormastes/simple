@@ -1,0 +1,329 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Arithmetic on a generic field behind an optional converted to int/float/text
+
+Regression spec for
+`native_generic_field_arithmetic_behind_optional_to_int_2026-12-30`:
+
+When `b: Box<i64>?` is narrowed (`if b.is_none(): return -1`, `if val x = b:`,
+`b.unwrap()`, etc.) and `Box<T>` declares `item: T`, `(b.item + 1).to_i64()`
+must:
+1. Keep unboxing the stored `T` field word via `rt_value_as_int_wide` (never
+   treating the boxed slot itself as an unboxed plain integer).
+2. Substitute the narrowed owner's concrete type arguments into the field type
+   when proving arithmetic result types, so `.to_i64()`, `.to_i32()`,
+   `.to_int()`, `.to_f64()`, and `.to_text()` dispatch numerically rather than
+   routing through `rt_string_to_int_lenient` (which yielded 0).
+3. Keep routing `Box<text>?` arithmetic `(b.item + "0").to_i64()` through
+   `rt_string_to_int_lenient` so text parsing is never dropped.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_program_output}
+
+fn emit_llvm_ir(name: text, source: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "error: hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "error: mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "error: llvm: " + llvm.codegen_errors[0]
+    ir
+
+describe "generic field arithmetic behind optional LLVM IR lowering":
+    it "unboxes T with rt_value_as_int_wide and avoids rt_string_to_int_lenient for Box<i64>?":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.item + 1).to_i64()\n"
+        )
+        val ir = emit_llvm_ir("gen_opt_box_i64_add", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+        expect(ir.contains("rt_to_int_dynamic")).to_equal(false)
+
+    it "handles to_i32, mul, sub+to_text, unary neg, and local binding on Box<i64>?":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f_i32(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.item + 1).to_i32() as i64\n" +
+            "\n" +
+            "pub fn f_mul(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.item * 2).to_i64()\n" +
+            "\n" +
+            "pub fn f_neg(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (-b.item).to_i64()\n" +
+            "\n" +
+            "pub fn f_local(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    val n = b.item + 1\n" +
+            "    n.to_i64()\n" +
+            "\n" +
+            "pub fn f_text(b: Box<i64>?) -> text:\n" +
+            "    if b.is_none(): return \"none\"\n" +
+            "    (b.item - 1).to_text()\n"
+        )
+        val ir = emit_llvm_ir("gen_opt_box_i64_ops", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+        expect(ir.contains("rt_to_int_dynamic")).to_equal(false)
+
+    it "handles Box<f64>? arithmetic converted with to_i64 and to_f64":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f_to_i64(b: Box<f64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.item + 1.5).to_i64()\n" +
+            "\n" +
+            "pub fn f_to_f64(b: Box<f64>?) -> f64:\n" +
+            "    if b.is_none(): return -1.0\n" +
+            "    (b.item + 1.5).to_f64()\n"
+        )
+        val ir = emit_llvm_ir("gen_opt_box_f64_ops", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("fadd double")).to_equal(true)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+        expect(ir.contains("rt_string_to_float")).to_equal(false)
+
+    it "still routes Box<text>? string concat to rt_string_to_int_lenient":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f_concat(b: Box<text>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.item + \"0\").to_i64()\n" +
+            "\n" +
+            "pub fn f_direct(b: Box<text>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    b.item.to_i64()\n"
+        )
+        val ir = emit_llvm_ir("gen_opt_box_text_ctrl", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(true)
+
+    it "substitutes positional type params in multi-param Pair<A, B>? without conflating text and int":
+        val int_src = (
+            "struct Pair<A, B>:\n" +
+            "    first: A\n" +
+            "    second: B\n" +
+            "\n" +
+            "pub fn f_second(p: Pair<text, i64>?) -> i64:\n" +
+            "    if p.is_none(): return -1\n" +
+            "    (p.second + 1).to_i64()\n"
+        )
+        val int_ir = emit_llvm_ir("gen_opt_pair_second_i64", int_src)
+        expect(int_ir.starts_with("error: ")).to_equal(false)
+        expect(int_ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(int_ir.contains("rt_string_to_int_lenient")).to_equal(false)
+
+        val txt_src = (
+            "struct Pair<A, B>:\n" +
+            "    first: A\n" +
+            "    second: B\n" +
+            "\n" +
+            "pub fn f_first(p: Pair<text, i64>?) -> i64:\n" +
+            "    if p.is_none(): return -1\n" +
+            "    (p.first + \"5\").to_i64()\n"
+        )
+        val txt_ir = emit_llvm_ir("gen_opt_pair_first_text", txt_src)
+        expect(txt_ir.starts_with("error: ")).to_equal(false)
+        expect(txt_ir.contains("rt_string_to_int_lenient")).to_equal(true)
+
+    it "preserves non-optional Box<i64> and direct b.item.to_i64()":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f_plain(b: Box<i64>) -> i64:\n" +
+            "    (b.item + 1).to_i64()\n" +
+            "\n" +
+            "pub fn f_direct_opt(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    b.item.to_i64()\n"
+        )
+        val ir = emit_llvm_ir("gen_plain_and_direct", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+
+    it "handles unwrap, if val, nested Outer<Inner<i64>>?, and generic class behind optional":
+        val src = (
+            "struct Box<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "struct Outer<T>:\n" +
+            "    inner: T\n" +
+            "\n" +
+            "struct Wrap<T>:\n" +
+            "    boxed: Box<T>\n" +
+            "\n" +
+            "class CBox<T>:\n" +
+            "    item: T\n" +
+            "\n" +
+            "pub fn f_unwrap(b: Box<i64>?) -> i64:\n" +
+            "    if b.is_none(): return -1\n" +
+            "    (b.unwrap().item + 1).to_i64()\n" +
+            "\n" +
+            "pub fn f_if_val(b: Box<i64>?) -> i64:\n" +
+            "    if val x = b:\n" +
+            "        return (x.item + 1).to_i64()\n" +
+            "    -1\n" +
+            "\n" +
+            "pub fn f_nested(o: Outer<Box<i64>>?) -> i64:\n" +
+            "    if o.is_none(): return -1\n" +
+            "    (o.inner.item + 1).to_i64()\n" +
+            "\n" +
+            "pub fn f_wrap(w: Wrap<i64>?) -> i64:\n" +
+            "    if w.is_none(): return -1\n" +
+            "    (w.boxed.item + 1).to_i64()\n" +
+            "\n" +
+            "pub fn f_class(c: CBox<i64>?) -> i64:\n" +
+            "    if c.is_none(): return -1\n" +
+            "    (c.item + 1).to_i64()\n"
+        )
+        val ir = emit_llvm_ir("gen_opt_forms_and_nested", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+        expect(ir.contains("rt_to_int_dynamic")).to_equal(false)
+
+describe "generic field arithmetic behind optional native execution":
+    if host_os() == "linux":
+        it "evaluates Box<i64>?, Box<f64>?, Box<text>?, nested generics, and CBox<i64>? accurately":
+            val src = (
+                "struct Box<T>:\n" +
+                "    item: T\n" +
+                "\n" +
+                "struct Outer<T>:\n" +
+                "    inner: T\n" +
+                "\n" +
+                "struct Wrap<T>:\n" +
+                "    boxed: Box<T>\n" +
+                "\n" +
+                "struct Pair<A, B>:\n" +
+                "    first: A\n" +
+                "    second: B\n" +
+                "\n" +
+                "class CBox<T>:\n" +
+                "    item: T\n" +
+                "\n" +
+                "fn test_i64(b: Box<i64>?) -> text:\n" +
+                "    if b.is_none(): return \"none\"\n" +
+                "    val a = (b.item + 1).to_i64()\n" +
+                "    val c = (b.item + 1).to_i32() as i64\n" +
+                "    val d = (b.item * 2).to_i64()\n" +
+                "    val e = (b.item - 1).to_text()\n" +
+                "    val g = (-b.item).to_i64()\n" +
+                "    val h = (b.item + 1).to_int()\n" +
+                "    val m = (b.item / 2).to_i64()\n" +
+                "    val r = (b.item % 3).to_i64()\n" +
+                "    val n = b.item + 3\n" +
+                "    val k = n.to_i64()\n" +
+                "    val u = (b.unwrap().item + 5).to_i64()\n" +
+                "    a.to_text() + \" \" + c.to_text() + \" \" + d.to_text() + \" \" + e + \" \" + g.to_text() + \" \" + h.to_text() + \" \" + m.to_text() + \" \" + r.to_text() + \" \" + k.to_text() + \" \" + u.to_text()\n" +
+                "\n" +
+                "fn test_if_val(b: Box<i64>?) -> i64:\n" +
+                "    if val x = b:\n" +
+                "        return (x.item + 1).to_i64()\n" +
+                "    -1\n" +
+                "\n" +
+                "fn test_some_and_pair(b: Box<i64>?, p: Pair<text, i64>?) -> text:\n" +
+                "    var s1: i64 = -1\n" +
+                "    if b.is_some():\n" +
+                "        s1 = (b.item & 7).to_i64()\n" +
+                "    if p.is_none(): return \"none\"\n" +
+                "    val p_num = (p.second + 1).to_i64()\n" +
+                "    val p_txt = (p.first + \"5\").to_i64()\n" +
+                "    s1.to_text() + \" \" + p_num.to_text() + \" \" + p_txt.to_text()\n" +
+                "\n" +
+                "fn test_f64(b: Box<f64>?) -> text:\n" +
+                "    if b.is_none(): return \"none\"\n" +
+                "    val a = (b.item + 1.5).to_i64()\n" +
+                "    val c = ((b.item + 1.5).to_f64() * 10.0).to_i64()\n" +
+                "    a.to_text() + \" \" + c.to_text()\n" +
+                "\n" +
+                "fn test_text(b: Box<text>?) -> text:\n" +
+                "    if b.is_none(): return \"none\"\n" +
+                "    val a = (b.item + \"0\").to_i64()\n" +
+                "    val c = b.item.to_i64()\n" +
+                "    a.to_text() + \" \" + c.to_text()\n" +
+                "\n" +
+                "fn test_nested(o: Outer<Box<i64>>?, w: Wrap<i64>?, c: CBox<i64>?) -> text:\n" +
+                "    if o.is_none(): return \"none\"\n" +
+                "    if w.is_none(): return \"none\"\n" +
+                "    if c.is_none(): return \"none\"\n" +
+                "    val a = (o.inner.item + 1).to_i64()\n" +
+                "    val b = (w.boxed.item + 2).to_i64()\n" +
+                "    val d = (c.item + 3).to_i64()\n" +
+                "    a.to_text() + \" \" + b.to_text() + \" \" + d.to_text()\n" +
+                "\n" +
+                "fn test_plain(b: Box<i64>, bo: Box<i64>?) -> text:\n" +
+                "    val a = (b.item + 1).to_i64()\n" +
+                "    if bo.is_none(): return \"none\"\n" +
+                "    val c = bo.item.to_i64()\n" +
+                "    a.to_text() + \" \" + c.to_text()\n" +
+                "\n" +
+                "fn test_list_and_opt(bl: Box<[i64]>?, bo: Box<i64?>?) -> text:\n" +
+                "    if bl.is_none(): return \"none\"\n" +
+                "    if bo.is_none(): return \"none\"\n" +
+                "    val a = (bl.item[0] + 1).to_i64()\n" +
+                "    if bo.item.is_none(): return \"none\"\n" +
+                "    val c = (bo.item + 1).to_i64()\n" +
+                "    a.to_text() + \" \" + c.to_text()\n" +
+                "\n" +
+                "fn main():\n" +
+                "    val bi: Box<i64>? = Some(Box(item: 41))\n" +
+                "    val bf: Box<f64>? = Some(Box(item: 2.2))\n" +
+                "    val bt: Box<text>? = Some(Box(item: \"12\"))\n" +
+                "    val o: Outer<Box<i64>>? = Some(Outer(inner: Box(item: 10)))\n" +
+                "    val w: Wrap<i64>? = Some(Wrap(boxed: Box(item: 20)))\n" +
+                "    val c: CBox<i64>? = Some(CBox(item: 30))\n" +
+                "    val bl: Box<[i64]>? = Some(Box(item: [6, 9]))\n" +
+                "    val bopt: Box<i64?>? = Some(Box(item: Some(8)))\n" +
+                "    val pr: Pair<text, i64>? = Some(Pair(first: \"3\", second: 99))\n" +
+                "    print test_i64(bi)\n" +
+                "    print test_if_val(bi).to_text()\n" +
+                "    print test_some_and_pair(bi, pr)\n" +
+                "    print test_f64(bf)\n" +
+                "    print test_text(bt)\n" +
+                "    print test_nested(o, w, c)\n" +
+                "    print test_plain(Box(item: 7), bi)\n" +
+                "    print test_list_and_opt(bl, bopt)\n"
+            )
+            val expected = "42 42 82 40 -41 42 20 2 44 46\n42\n1 100 35\n3 37\n120 12\n11 22 33\n8 41\n7 9\n"
+            expect(native_program_output(src, "generic_field_optional_arithmetic_to_int")).to_equal(expected)
+    else:
+        skip("evaluates Box<i64>?, Box<f64>?, Box<text>?, nested generics, and CBox<i64>? accurately", "the link line uses Linux linker flags")

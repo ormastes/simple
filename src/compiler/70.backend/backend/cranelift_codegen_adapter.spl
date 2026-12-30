@@ -2566,7 +2566,7 @@ fn cl_translate_call(
                     val tuple_facade = if source_call: "" else: runtime_tuple_result_facade(name, arg_vals.len())
                     if tuple_facade != "":
                         return translate_runtime_import_call_i64(ctx, cl_module, tuple_facade, arg_vals)
-                    if func_op.call_origin != MirCallOrigin.Runtime:
+                    if func_op.call_origin != MirCallOrigin.Runtime and (source_call or not cl_foreign_uses_runtime_i8_or_void_abi(name, arg_vals.len())):
                         val external_name = if source_call and mir_runtime_owned_call_name(name): mir_runtime_owned_local_symbol(name) else: name
                         val abi_error = cl_import_call_abi_error(type_, args, ret_type, has_ret_dest, func)
                         if abi_error != "":
@@ -2600,7 +2600,7 @@ fn cl_translate_call(
                     if name == "rt_typed_f64_push" and arg_vals.len() == 2:
                         val raw_push_i8 = cl_call_rt_i64_f64_ret_i8(ctx, cl_module, name, arg_vals[0], arg_vals[1])
                         return cranelift_uextend(ctx, CL_TYPE_I64, raw_push_i8)
-                    if name == "rt_typed_words_u32_push" or name == "rt_typed_words_u64_push" or name == "rt_typed_words_i64_push" or name == "rt_typed_words_u32_set" or name == "rt_typed_words_u64_set" or name == "rt_typed_words_i64_set":
+                    if name == "rt_typed_bytes_u8_push" or name == "rt_typed_words_u32_push" or name == "rt_typed_words_u64_push" or name == "rt_typed_words_i64_push" or name == "rt_typed_words_u32_set" or name == "rt_typed_words_u64_set" or name == "rt_typed_words_i64_set":
                         val raw_word_i8 = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
                         return cranelift_uextend(ctx, CL_TYPE_I64, raw_word_i8)
                     if not (source_call and func_handles.has(name)):
@@ -2733,12 +2733,7 @@ fn cl_translate_call(
             cranelift_sig_set_return(sig, CL_TYPE_I64)
             cranelift_call_indirect(ctx, sig, addr, arg_vals)
 
-fn cl_runtime_returns_i8(name: text, arg_count: i64, callee_type: MirType) -> bool:
-    """True when a runtime-origin symbol returns C `bool`/`int8_t` (`I8`) in
-    the runtime provider signature table (and C runtime) rather than `I64`.
-    Declaring it as `-> i8` and zero-extending to `i64` matches both the
-    Cranelift JIT provider's exact RuntimeFuncSpec table and the C ABI on AOT
-    (bug cranelift_jit_bool_runtime_calls_refused_2026-12-24)."""
+fn cl_runtime_returns_i8_explicit(name: text, arg_count: i64) -> bool:
     if arg_count == 1:
         if name == "rt_is_none" or name == "rt_is_some" or name == "rt_is_present" or name == "rt_is_none_variant" or name == "rt_value_is_float" or name == "rt_value_is_nil" or name == "rt_value_is_int" or name == "rt_value_is_bool" or name == "rt_value_is_array" or name == "rt_value_as_bool" or name == "rt_value_truthy" or name == "rt_array_clear" or name == "rt_array_reverse" or name == "rt_array_sort" or name == "rt_dict_clear" or name == "rt_rc_share" or name == "rt_rc_retain" or name == "rt_rc_release" or name == "rt_heap_ref_wellformed" or name == "rt_utf8_validate" or name == "rt_file_unlock" or name == "rt_thread_pin_current" or name == "rt_atomic_bool_load" or name == "rt_atomic_bool_fetch_not" or name == "rt_atomic_flag_test_and_set" or name == "rt_atomic_flag_load":
             return true
@@ -2748,6 +2743,32 @@ fn cl_runtime_returns_i8(name: text, arg_count: i64, callee_type: MirType) -> bo
     elif arg_count == 3:
         if name == "rt_enum_check_variant" or name == "rt_try_is_absent" or name == "rt_dict_set" or name == "rt_dict_set_i64_raw" or name == "rt_dict_insert" or name == "rt_index_set" or name == "rt_tuple_set" or name == "rt_array_set" or name == "rt_array_set_text" or name == "rt_array_extend_i64" or name == "rt_atomic_int_compare_exchange":
             return true
+    false
+
+fn cl_foreign_uses_runtime_i8_or_void_abi(name: text, arg_count: i64) -> bool:
+    """True when an explicit `extern fn rt_*` (`MirCallOrigin.Foreign`) names a
+    C runtime helper that compiler-generated `MirCallOrigin.Runtime` lowering
+    also imports with a non-all-i64 Cranelift signature (`-> i8` or `-> void`),
+    preventing mixed `(i64, ..) -> i64` vs `(i64, ..) -> i8` declarations in
+    the same Cranelift module."""
+    if not name.starts_with("rt_"):
+        return false
+    if arg_count == 2 and (name == "rt_array_push" or name == "rt_typed_bytes_u8_push" or name == "rt_typed_words_u32_push" or name == "rt_typed_words_u64_push" or name == "rt_typed_words_i64_push"):
+        return true
+    if arg_count == 3 and (name == "rt_typed_words_u32_set" or name == "rt_typed_words_u64_set" or name == "rt_typed_words_i64_set"):
+        return true
+    if (name == "rt_free" and arg_count == 1) or name == "rt_array_free" or (name == "rt_panic" and arg_count == 2) or (name == "rt_trap_div_zero" and arg_count == 1):
+        return true
+    cl_runtime_returns_i8_explicit(name, arg_count)
+
+fn cl_runtime_returns_i8(name: text, arg_count: i64, callee_type: MirType) -> bool:
+    """True when a runtime-origin symbol returns C `bool`/`int8_t` (`I8`) in
+    the runtime provider signature table (and C runtime) rather than `I64`.
+    Declaring it as `-> i8` and zero-extending to `i64` matches both the
+    Cranelift JIT provider's exact RuntimeFuncSpec table and the C ABI on AOT
+    (bug cranelift_jit_bool_runtime_calls_refused_2026-12-24)."""
+    if cl_runtime_returns_i8_explicit(name, arg_count):
+        return true
     if cl_declared_callee_signature_known(callee_type, arg_count):
         if cl_declared_callee_return(callee_type).kind == MirTypeKind.Bool:
             var all_i64_params = true

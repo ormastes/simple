@@ -1,6 +1,6 @@
 # HIR worker V4 launch: remaining-budget gate expires before any worker claims a module (2026-11-13)
 
-**Status:** OPEN (observed 2026-11-13 ~04:30 KST, aarch64 Linux, s3j/J2 lane, stage2-compiler-tests `compiler_cli_build` row)
+**Status:** FIXED (2026-11-13: `worker_hir_remaining_budget_v1` clamps remaining budgets exceeding `PROCESS_OBSERVATION_MAX_DEADLINE_MS` to 3,600,000 ms instead of returning -1; pinned by `worker_hir_profile_v1_spec.spl`)
 **Area:** `src/app/cli/worker_hir_owner_v1.spl` (V4 process-observation launch path)
 **Previous gate:** `profile_hir_workers_linux_pin_rejects_dynamic_elf_2026-11-12.md` (FIXED — the
 `[rt-pin] dynamic ELF admitted (system-loader class, Darwin parity)` lines prove both pin fixes

@@ -1,0 +1,137 @@
+"""
+## Purpose and audience
+Purpose: Pin that an integer division by a variable compiles to the same VHDL
+with and without the zero check that MIR lowering adds on non-hosted targets.
+Hardware cannot stop, so the VHDL backend drops that check for a plain function
+and for a helper called from `@hardware`; both have no VHDL metadata, so
+lowering cannot skip it for them.
+Audience: compiler engineers working on MIR lowering or the VHDL backend.
+"""
+# @cover src/plugins/backend_vhdl/vhdl_backend.spl
+# @cover src/plugins/backend_vhdl/vhdl_codegen_helpers.spl
+# Regression: PR #22443 (todo_db row 1244) added the zero check. The expected
+# text is the output of the commit before its merge (206d9e8908d^1).
+# @manual_section: vhdl-div-zero-check
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir._MirLowering.module_lowering.*
+use plugins.backend_vhdl.vhdl_backend.{vhdl_compile_module_text}
+
+fn vhdl_lines(src: text) -> [text]:
+    val module = parse_full_frontend(src, "p.spl", "p", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("p.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    match vhdl_compile_module_text(mir_lowering.lower_module(hir)):
+        case Ok(source): source.split("\n").filter(\line: line.trim() != "")
+        case Err(error): ["error: " + error.message]
+
+fn body_of(src: text) -> text:
+    vhdl_lines(src).join("\n")
+
+val DIV = "fn wrap(a: i32, b: i32) -> i32:\n    a / b\n"
+val TOP = "\n@hardware\nfn top(a: i32, b: i32) -> i32:\n    wrap(a, b)\n"
+
+fn plain_division_vhdl() -> [text]:
+    [
+        "library ieee;",
+        "use ieee.std_logic_1164.all;",
+        "use ieee.numeric_std.all;",
+        "entity p.wrap is",
+        "    port (",
+        "        a : in signed(31 downto 0);",
+        "        b : in signed(31 downto 0);",
+        "        result_out : out signed(31 downto 0)",
+        "    );",
+        "end entity p.wrap;",
+        "architecture rtl of p.wrap is",
+        "begin",
+        "    comb: process(all)",
+        "        variable sig_3 : signed(63 downto 0);",
+        "    begin",
+        "        sig_3 := a / b;",
+        "        result_out <= resize(signed(sig_3), 32);",
+        "    end process comb;",
+        "end architecture rtl;",
+    ]
+
+fn helper_division_vhdl() -> [text]:
+    [
+        "library ieee;",
+        "use ieee.std_logic_1164.all;",
+        "use ieee.numeric_std.all;",
+        "package p_pkg is",
+        "    function p_wrap(a : signed(31 downto 0); b : signed(31 downto 0)) return signed(31 downto 0);",
+        "end package p_pkg;",
+        "library ieee;",
+        "use ieee.std_logic_1164.all;",
+        "use ieee.numeric_std.all;",
+        "package body p_pkg is",
+        "    function p_wrap(a : signed(31 downto 0); b : signed(31 downto 0)) return signed(31 downto 0) is",
+        "        variable return_value : signed(31 downto 0);",
+        "        variable v_3 : signed(63 downto 0);",
+        "        variable v_4 : signed(31 downto 0);",
+        "    begin",
+        "        v_3 := a / b;",
+        "        v_4 := resize(signed(v_3), 32);",
+        "        return v_4;",
+        "    end function p_wrap;",
+        "end package body p_pkg;",
+        "library ieee;",
+        "use ieee.std_logic_1164.all;",
+        "use ieee.numeric_std.all;",
+        "use work.p_pkg.all;",
+        "entity p.top is",
+        "    port (",
+        "        a : in signed(31 downto 0);",
+        "        b : in signed(31 downto 0);",
+        "        result_out : out signed(31 downto 0)",
+        "    );",
+        "end entity p.top;",
+        "architecture rtl of p.top is",
+        "begin",
+        "    comb: process(all)",
+        "        variable sig_3 : signed(31 downto 0);",
+        "    begin",
+        "        sig_3 := p_wrap(a, b);",
+        "        result_out <= sig_3;",
+        "    end process comb;",
+        "end architecture rtl;",
+    ]
+
+describe "VHDL division by a variable":
+    it "emits the unchecked division for a plain function":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a / b in a plain function and compare the whole output")
+        expect(vhdl_lines(DIV).join("\n")).to_equal(plain_division_vhdl().join("\n"))
+
+    it "emits the unchecked division for a helper called from @hardware":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile the helper with its @hardware caller and compare the whole output")
+        expect(vhdl_lines(DIV + TOP).join("\n")).to_equal(helper_division_vhdl().join("\n"))
+
+    it "drops every check of a function with two divisions and keeps the temp numbers":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile two divisions in a row in one function")
+        val out = body_of("fn wrap(a: i32, b: i32) -> i32:\n    val q = a / b\n    val r = q / a\n    q + r\n")
+        expect(out).to_contain("sig_3 := a / b;")
+        expect(out).to_contain("sig_7 := sig_6 / a;")
+
+    it "keeps a zero test and a cast that the program wrote":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a guarded division and a division by a cast value")
+        val guarded = body_of("fn wrap(a: i64, b: i64) -> i64:\n    if b == 0:\n        return 0\n    a / b\n")
+        expect(guarded).to_contain("b = ")
+        expect(guarded).to_contain("a / b")
+        val cast = body_of("fn wrap(a: i64, b: i32) -> i64:\n    val c = b as i64\n    a / c + c\n")
+        expect(cast).to_contain("resize(signed(b), 64)")
+        expect(cast).to_contain("a / ")
+
+    it "emits the unchecked modulo for a helper":
+        # @req REQ-COMPILER-MIR-017
+        step("Compile a % b in a helper of a hardware function")
+        expect(body_of("fn wrap(a: i32, b: i32) -> i32:\n    a % b\n" + TOP)).to_contain("v_3 := a mod b;")
