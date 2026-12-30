@@ -15,6 +15,7 @@ use std.fs_driver.mount_driver_dispatch.{_driver_name, _driver_kind_name, _drive
     _driver_dbfs_server_data_identity, _driver_dbfs_current_server_data_identity,
     _driver_fstat, _driver_file_generation_v1, _driver_execute_observation_v1,
     _driver_execute_observation_current_v1, _driver_open_path, _driver_opendir_path, _driver_readdir_handle,
+    _driver_closedir_handle, _driver_rmdir_path_text,
     _driver_read_handle, _driver_mkdir_path, _driver_write_text_handle,
     _driver_pwrite_text_handle, _driver_pread_text_handle, _driver_close_handle,
     _driver_fsync, _driver_fdatasync, _file_stat_is_directory,
@@ -1698,6 +1699,20 @@ impl MountTable:
             case None: Err(FsError.StaleHandle)
         Err(FsError.StaleHandle)
 
+    me fn closedir(handle: DirHandle) -> Result<(), FsError>:
+        """Close an open directory. The handle ends here also when the driver
+        reports an error: nobody could use or close it again."""
+        val binding = match self._dir_binding(handle):
+            case Some(found): found
+            case None: return Err(FsError.StaleHandle)
+        self._unbind_dir_handle(handle)
+        var i: i32 = 0
+        while i < self.mounts.len() as i32:
+            if self.mounts[i].id.id == binding.mount_id.id:
+                return self._wb_closedir_handle(i, binding.inner_handle)
+            i = i + 1
+        Err(FsError.StaleHandle)
+
     me fn read(handle: FileHandle, length: i64) -> Result<text, FsError>:
         """Read up to length bytes via the binding's recorded mount only."""
         if length < 0 or length > MOUNT_TABLE_MAX_IO_BYTES:
@@ -1731,6 +1746,25 @@ impl MountTable:
                         return result
                     i = i + 1
                 Err(FsError.NotFound)
+
+    me fn rmdir(path: text) -> Result<(), FsError>:
+        """Remove an empty directory. Busy for a mount point and for a
+        directory above one."""
+        val resolved = self.resolve(Path(raw: path))?
+        for entry in self.mounts:
+            if text_has_mount_prefix(entry.mount_point, path):
+                return Err(FsError.Busy)
+        var i: i32 = 0
+        while i < self.mounts.len() as i32:
+            if self.mounts[i].id.id == resolved.mount_id.id:
+                if self.mounts[i].opts.read_only:
+                    return Err(FsError.Permission)
+                self._generation_available_at(i, true)?
+                val result = self._wb_rmdir_path_text(i, resolved.relpath.raw)
+                self._advance_generation_at(i, true)?
+                return result
+            i = i + 1
+        Err(FsError.NotFound)
 
     me fn block_device_for(path: text) -> Result<text, FsError>:
         """Return a text tag identifying the block device for the mount at path."""
@@ -1818,6 +1852,18 @@ impl MountTable:
 
     me fn _wb_read_handle(index: i32, handle: FileHandle, length: i64) -> Result<text, FsError>:
         val out = _driver_read_handle(self.mounts[index].driver, handle, length)
+        self.mounts[index].driver = out.0
+        self._sync_mount_slot(index)
+        out.1
+
+    me fn _wb_closedir_handle(index: i32, handle: DirHandle) -> Result<(), FsError>:
+        val out = _driver_closedir_handle(self.mounts[index].driver, handle)
+        self.mounts[index].driver = out.0
+        self._sync_mount_slot(index)
+        out.1
+
+    me fn _wb_rmdir_path_text(index: i32, path: text) -> Result<(), FsError>:
+        val out = _driver_rmdir_path_text(self.mounts[index].driver, path)
         self.mounts[index].driver = out.0
         self._sync_mount_slot(index)
         out.1
