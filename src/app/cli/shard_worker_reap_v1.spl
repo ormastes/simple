@@ -220,18 +220,42 @@ pub const SHARD_CHILD_RSS_CAP_CODE_V1: i64 = -3
 # Poll interval (ms) between subtree RSS probes in shard_child_wait_bounded_rss_v1.
 pub const SHARD_CHILD_RSS_PROBE_MS_V1: i64 = 1000
 
+# Parse a Linux `/proc/<pid>/task/<tid>/children` whitespace-separated list
+# into deduplicated valid child PIDs (> 1).
+# reason: pure PID list parser matching shard_proc_children_v1
+@allow(primitive_api)
+pub fn shard_proc_children_from_text_v1(table: text) -> [i64]:
+    var children: [i64] = []
+    for field in table.split(" "):
+        val child = field.trim().to_int() ?? 0
+        if child > 1 and not children.contains(child):
+            children = children.push(child)
+    children
+
+# Append unseen valid child PIDs (> 1) onto a BFS `work` queue that retains
+# every visited PID from index 0..work.len(), preventing double-counting and
+# cycles when walking `/proc` subtrees.
+# reason: pure PID deduplication helper for /proc subtree walks
+@allow(primitive_api)
+pub fn shard_proc_work_append_unique_v1(work: [i64], children: [i64]) -> [i64]:
+    if children.len() == 0:
+        return work
+    var out: [i64] = []
+    for existing in work:
+        out = out.push(existing)
+    for child in children:
+        if child > 1 and not out.contains(child):
+            out = out.push(child)
+    out
+
 # Direct children of `pid` (Linux main-thread children list; [] elsewhere).
 # reason: process PID list primitive shared by native_build_main and shard_worker_reap_v1
 @allow(primitive_api)
 pub fn shard_proc_children_v1(pid: i64) -> [i64]:
-    var children: [i64] = []
     if pid <= 1:
-        return children
+        return []
     val table = file_read_nullable("/proc/{pid}/task/{pid}/children") ?? ""
-    for field in table.split(" "):
-        val child = field.trim().to_int() ?? 0
-        if child > 1: children = children.push(child)
-    children
+    shard_proc_children_from_text_v1(table)
 
 # Prefer proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) when
 # available (> 0) so shared read-only mappings are not double-counted across
@@ -531,8 +555,7 @@ pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
         val pss = proc_status_kib(smaps_rollup, "Pss:")
         val rss = if pss > 0: pss else: shard_proc_rss_or_pss_kib_from_v1(smaps_rollup, file_read_nullable("/proc/{cur}/status") ?? "")
         if rss > 0: total = total + rss
-        for child in shard_proc_children_v1(cur):
-            work = work.push(child)
+        work = shard_proc_work_append_unique_v1(work, shard_proc_children_v1(cur))
     total
 
 # Anonymous memory (KiB, `RssAnon:` of `/proc/<pid>/status`) of `pid` and its
@@ -550,8 +573,7 @@ pub fn shard_proc_subtree_anon_kib_v1(pid: i64) -> i64:
         at = at + 1
         val anon = proc_status_kib(file_read_nullable("/proc/{cur}/status") ?? "", "RssAnon:")
         if anon > 0: total = total + anon
-        for child in shard_proc_children_v1(cur):
-            work = work.push(child)
+        work = shard_proc_work_append_unique_v1(work, shard_proc_children_v1(cur))
     total
 
 # ===== confirming an over-cap subtree sum ====================================
@@ -685,13 +707,15 @@ pub fn shard_worker_kill_tree_v1(pid: i64) -> bool:
     var pids: [i64] = []
     var starts: [text] = []
     for child in shard_proc_children_v1(pid):
-        pids = pids.push(child)
-        starts = starts.push(shard_proc_start_v1(child))
-    var at: i64 = 0
-    while at < pids.len():
-        for child in shard_proc_children_v1(pids[at]):
+        if child > 1 and child != pid and not pids.contains(child):
             pids = pids.push(child)
             starts = starts.push(shard_proc_start_v1(child))
+    var at: i64 = 0
+    while at < pids.len() and at < 256:
+        for child in shard_proc_children_v1(pids[at]):
+            if child > 1 and child != pid and not pids.contains(child):
+                pids = pids.push(child)
+                starts = starts.push(shard_proc_start_v1(child))
         at = at + 1
     val killed = process_kill(pid)
     val deadline = time_now_monotonic_ms() + SHARD_TREE_KILL_WAIT_MS_V1

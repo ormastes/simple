@@ -39,6 +39,8 @@ class GraphIr3DPass:
     depth_tex_id: i64
     draw_start: i64
     draw_count: i64
+    # Draws keep the order they were added in. Blending needs that.
+    ordered: bool = false
 
 class GraphIr3DStats:
     pass_count: i64
@@ -50,9 +52,11 @@ class GraphIr3D:
     passes: [GraphIr3DPass]
     draws: [GraphIr3DDraw]
     next_pass_id: i64
+    # Keys of `resources`, so that a repeated one is found without a scan.
+    known: Dict<text, bool>
 
     static fn new() -> GraphIr3D:
-        GraphIr3D(resources: [], passes: [], draws: [], next_pass_id: 1)
+        GraphIr3D(resources: [], passes: [], draws: [], next_pass_id: 1, known: {})
 
     fn stats() -> GraphIr3DStats:
         GraphIr3DStats(
@@ -64,11 +68,20 @@ class GraphIr3D:
     me add_resource(kind: GraphIr3DResourceKind, id: i64, slot: i64):
         if id < 0:
             return
-        if _graph_ir3d_has_resource(self.resources, kind, id, slot):
+        val key = "{_graph_ir3d_kind_code(kind)}/{id}/{slot}"
+        if self.known.contains_key(key):
             return
+        self.known[key] = true
         self.resources.push(GraphIr3DResource(kind: kind, id: id, slot: slot))
 
     me begin_pass(color_tex: TextureHandle, depth_tex: TextureHandle) -> i64:
+        self._open_pass(color_tex, depth_tex, false)
+
+    # A pass whose draws are never reordered, for blended surfaces.
+    me begin_ordered_pass(color_tex: TextureHandle, depth_tex: TextureHandle) -> i64:
+        self._open_pass(color_tex, depth_tex, true)
+
+    me _open_pass(color_tex: TextureHandle, depth_tex: TextureHandle, ordered: bool) -> i64:
         val pass_id = self.next_pass_id
         self.next_pass_id = self.next_pass_id + 1
         self.add_resource(GraphIr3DResourceKind.Texture, color_tex.id, 0)
@@ -78,7 +91,8 @@ class GraphIr3D:
             color_tex_id: color_tex.id,
             depth_tex_id: depth_tex.id,
             draw_start: self.draws.len(),
-            draw_count: 0
+            draw_count: 0,
+            ordered: ordered
         ))
         pass_id
 
@@ -122,24 +136,20 @@ fn graph_ir3d_optimize_for_3d(graph: GraphIr3D) -> GraphIr3D:
         out.add_resource(res.kind, res.id, res.slot)
         ri = ri + 1
 
+    val lists = _graph_ir3d_pass_lists(graph)
     var pi = 0
     while pi < graph.passes.len():
         val src_pass = graph.passes[pi]
-        val dst_pass_id = out.begin_pass(
+        val dst_pass_id = out._open_pass(
             TextureHandle(id: src_pass.color_tex_id),
-            TextureHandle(id: src_pass.depth_tex_id)
+            TextureHandle(id: src_pass.depth_tex_id),
+            src_pass.ordered
         )
-        var pass_draws: [GraphIr3DDraw] = []
-        var di = 0
-        while di < graph.draws.len():
+        var picked = lists.order.slice(lists.starts[pi], lists.starts[pi + 1])
+        if not src_pass.ordered:
+            picked = _graph_ir3d_sorted_draws(graph.draws, picked)
+        for di in picked:
             val draw = graph.draws[di]
-            if draw.pass_id == src_pass.id:
-                pass_draws = _graph_ir3d_insert_sorted_draw(pass_draws, draw)
-            di = di + 1
-
-        di = 0
-        while di < pass_draws.len():
-            val draw = pass_draws[di]
             out.draws.push(GraphIr3DDraw(
                 pass_id: dst_pass_id,
                 vbuf_id: draw.vbuf_id,
@@ -151,12 +161,12 @@ fn graph_ir3d_optimize_for_3d(graph: GraphIr3D) -> GraphIr3D:
                 base_vertex: draw.base_vertex
             ))
             _graph_ir3d_increment_pass_draw_count(out, out.passes.len() - 1)
-            di = di + 1
         pi = pi + 1
 
     out
 
 fn graph_ir3d_execute(backend: RhiBackend3D, graph: GraphIr3D):
+    val lists = _graph_ir3d_pass_lists(graph)
     backend.begin_frame()
     var pi = 0
     while pi < graph.passes.len():
@@ -165,32 +175,85 @@ fn graph_ir3d_execute(backend: RhiBackend3D, graph: GraphIr3D):
             TextureHandle(id: render_pass.color_tex_id),
             TextureHandle(id: render_pass.depth_tex_id)
         )
-        var di = 0
-        while di < graph.draws.len():
-            val draw = graph.draws[di]
-            if draw.pass_id == render_pass.id:
-                _graph_ir3d_execute_draw(backend, rph, draw)
-            di = di + 1
+        _graph_ir3d_execute_pass(backend, rph, graph.draws, lists.order.slice(lists.starts[pi], lists.starts[pi + 1]))
         backend.end_render_pass(rph)
         pi = pi + 1
     backend.end_frame()
 
-fn _graph_ir3d_execute_draw(backend: RhiBackend3D, rph: RenderPassHandle, draw: GraphIr3DDraw):
-    backend.set_pipeline(rph, PipelineHandle(id: draw.pipeline_id))
-    backend.bind_vertex_buffer(rph, BufferHandle(id: draw.vbuf_id), 0)
-    backend.bind_index_buffer(rph, BufferHandle(id: draw.ibuf_id))
-    backend.bind_uniform_buffer(rph, BufferHandle(id: draw.uniform_id), 0)
-    if draw.texture_id >= 0:
-        backend.bind_texture(rph, TextureHandle(id: draw.texture_id), 0)
-    backend.draw_indexed(rph, draw.index_count, draw.base_vertex)
+# Backends keep bindings for the length of a pass, so a buffer or texture that is
+# already bound is not bound again. A new pipeline binds everything: DirectX takes
+# the vertex stride from the pipeline that is current at bind time.
+fn _graph_ir3d_execute_pass(backend: RhiBackend3D, rph: RenderPassHandle, draws: [GraphIr3DDraw], picked: [i64]):
+    var pipeline = -1
+    var vbuf = -1
+    var ibuf = -1
+    var uniform = -1
+    var texture = -1
+    for di in picked:
+        val draw = draws[di]
+        val fresh = draw.pipeline_id != pipeline
+        if fresh:
+            backend.set_pipeline(rph, PipelineHandle(id: draw.pipeline_id))
+            pipeline = draw.pipeline_id
+            texture = -1
+        if fresh or draw.vbuf_id != vbuf:
+            backend.bind_vertex_buffer(rph, BufferHandle(id: draw.vbuf_id), 0)
+            vbuf = draw.vbuf_id
+        if fresh or draw.ibuf_id != ibuf:
+            backend.bind_index_buffer(rph, BufferHandle(id: draw.ibuf_id))
+            ibuf = draw.ibuf_id
+        if fresh or draw.uniform_id != uniform:
+            backend.bind_uniform_buffer(rph, BufferHandle(id: draw.uniform_id), 0)
+            uniform = draw.uniform_id
+        if draw.texture_id >= 0 and draw.texture_id != texture:
+            backend.bind_texture(rph, TextureHandle(id: draw.texture_id), 0)
+            texture = draw.texture_id
+        backend.draw_indexed(rph, draw.index_count, draw.base_vertex)
 
+# The draws of every pass: `order[starts[p] .. starts[p + 1]]` are the indices of
+# the draws of pass `p`, in the order they were added.
+class _GraphIr3DPassLists:
+    starts: [i64]
+    order: [i64]
+
+# Passes may be recorded in turns, so `draw_start` and `draw_count` do not bound
+# the draws of a pass. One scan to count and one to fill replaces a scan per pass.
+fn _graph_ir3d_pass_lists(graph: GraphIr3D) -> _GraphIr3DPassLists:
+    val pass_count = graph.passes.len()
+    var owner: [i64] = []
+    var starts: [i64] = []
+    var next: [i64] = []
+    for _p in 0..pass_count + 1:
+        starts.push(0)
+        next.push(0)
+    for draw in graph.draws:
+        val p = _graph_ir3d_find_pass(graph.passes, draw.pass_id)
+        owner.push(p)
+        if p >= 0:
+            starts[p + 1] = starts[p + 1] + 1
+    for p in 0..pass_count:
+        starts[p + 1] = starts[p + 1] + starts[p]
+        next[p] = starts[p]
+    var order: [i64] = []
+    for _i in 0..starts[pass_count]: order.push(0)
+    for di in 0..owner.len():
+        val p = owner[di]
+        if p >= 0:
+            order[next[p]] = di
+            next[p] = next[p] + 1
+    _GraphIr3DPassLists(starts: starts, order: order)
+
+# Pass ids only ever grow, so a binary search finds one.
 fn _graph_ir3d_find_pass(passes: [GraphIr3DPass], pass_id: i64) -> i64:
-    var i = 0
-    while i < passes.len():
-        if passes[i].id == pass_id:
-            return i
-        i = i + 1
-    -1
+    var low = 0
+    var high = passes.len()
+    while low < high:
+        val middle = (low + high) / 2
+        if passes[middle].id < pass_id:
+            low = middle + 1
+        else:
+            high = middle
+    if low < passes.len() and passes[low].id == pass_id: low else: -1
 
 fn _graph_ir3d_increment_pass_draw_count(graph: GraphIr3D, pass_idx: i64):
     val old_pass = graph.passes[pass_idx]
@@ -199,17 +262,17 @@ fn _graph_ir3d_increment_pass_draw_count(graph: GraphIr3D, pass_idx: i64):
         color_tex_id: old_pass.color_tex_id,
         depth_tex_id: old_pass.depth_tex_id,
         draw_start: old_pass.draw_start,
-        draw_count: old_pass.draw_count + 1
+        draw_count: old_pass.draw_count + 1,
+        ordered: old_pass.ordered
     )
 
-fn _graph_ir3d_has_resource(resources: [GraphIr3DResource], kind: GraphIr3DResourceKind, id: i64, slot: i64) -> bool:
-    var i = 0
-    while i < resources.len():
-        val res = resources[i]
-        if res.kind == kind and res.id == id and res.slot == slot:
-            return true
-        i = i + 1
-    false
+fn _graph_ir3d_kind_code(kind: GraphIr3DResourceKind) -> i64:
+    match kind:
+        case GraphIr3DResourceKind.VertexBuffer: 0
+        case GraphIr3DResourceKind.IndexBuffer: 1
+        case GraphIr3DResourceKind.UniformBuffer: 2
+        case GraphIr3DResourceKind.Texture: 3
+        case GraphIr3DResourceKind.Pipeline: 4
 
 fn _graph_ir3d_draw_sort_before(a: GraphIr3DDraw, b: GraphIr3DDraw) -> bool:
     if a.pipeline_id != b.pipeline_id:
@@ -222,17 +285,29 @@ fn _graph_ir3d_draw_sort_before(a: GraphIr3DDraw, b: GraphIr3DDraw) -> bool:
         return a.ibuf_id < b.ibuf_id
     a.uniform_id < b.uniform_id
 
-fn _graph_ir3d_insert_sorted_draw(draws: [GraphIr3DDraw], draw: GraphIr3DDraw) -> [GraphIr3DDraw]:
-    var out: [GraphIr3DDraw] = []
-    var inserted = false
-    var i = 0
-    while i < draws.len():
-        if not inserted and _graph_ir3d_draw_sort_before(draw, draws[i]):
-            out.push(draw)
-            inserted = true
-        out.push(draws[i])
-        i = i + 1
-    if not inserted:
-        out.push(draw)
-    out
+# Merge sort of draw indices. Equal draws keep their order.
+fn _graph_ir3d_sorted_draws(draws: [GraphIr3DDraw], picked: [i64]) -> [i64]:
+    val n = picked.len()
+    var from = picked
+    var width = 1
+    while width < n:
+        var to: [i64] = []
+        var left = 0
+        while left < n:
+            val middle = if left + width < n: left + width else: n
+            val right = if left + 2 * width < n: left + 2 * width else: n
+            var a = left
+            var b = middle
+            while a < middle or b < right:
+                if b >= right or (a < middle and not _graph_ir3d_draw_sort_before(draws[from[b]], draws[from[a]])):
+                    to.push(from[a])
+                    a = a + 1
+                else:
+                    to.push(from[b])
+                    b = b + 1
+            left = left + 2 * width
+        from = to
+        width = 2 * width
+    from
+
 export graph_ir3d_execute, graph_ir3d_optimize_for_3d

@@ -1,0 +1,44 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/text_literal_box_v1.spl
+# @tag: unit, compiler, mir, memory, native
+"""
+Native repro and prevention for native_text_literal_copied_into_container_2026-12-31:
+storing a text literal in a list or dict made a new string each time and nothing
+freed it. The program stores two million of them and must stay below 64 MB of
+address space in a default build. A second program lets every kind of owner drop
+or change a stored literal and compares the literal with a text made at run
+time. MALLOC_PERTURB_ (glibc) overwrites freed memory, so an early free shows as
+a wrong value or a crash.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+fn build_and_run(program: text, level: text, limit: i64) -> text:
+    val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+    if compiler == "":
+        return "SIMPLE_NATIVE_COMPILER is not set"
+    val directory = "build/test/native_text_literal_in_list_{getpid()}_{time_now_unix_micros()}"
+    val output = directory + "/probe"
+    if not dir_create_all(directory):
+        return "cannot create {directory}"
+    val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC={level}",
+        compiler, "native-build", "--backend", "llvm", "--threads", "1", "-o", output,
+        "test/fixtures/native_text_literal_in_list/{program}.spl"
+    ], 1200000)
+    if build_code != 0:
+        return "build exit {build_code}"
+    val (out, err, code) = process_run_timeout("sh", ["-c",
+        "ulimit -v {limit}; MALLOC_PERTURB_=165 exec ./" + output], 120000)
+    "exit={code} {out}"
+
+describe "native text literals in containers":
+    it "keeps no copy of a literal in a default build":
+        expect(build_and_run("main", "0", 65536)).to_equal("exit=0 wrong=0 left=1 first name\n")
+
+    it "reads literals back with reference counting":
+        expect(build_and_run("main", "3", 131072)).to_equal("exit=0 wrong=0 left=1 first name\n")
+
+    it "leaves a literal whole after its owners drop or change it":
+        expect(build_and_run("owners", "0", 65536)).to_equal("exit=0 wrong=0 shared-7\n")
+        expect(build_and_run("owners", "3", 65536)).to_equal("exit=0 wrong=0 shared-7\n")

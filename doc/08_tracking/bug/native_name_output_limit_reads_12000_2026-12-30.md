@@ -1,6 +1,6 @@
 # Native: every name `OUTPUT_LIMIT` reads 12000
 
-Status: repaired in source, waiting for a self-hosted build. Severity P1: a wrong value without a message.
+Status: closed (verified on fresh Stage-2 `S2_V3` `be92862981`, `linux-x86_64`). Severity P1: a wrong value without a message.
 
 ```simple
 val OUTPUT_LIMIT = 16777216
@@ -43,3 +43,7 @@ The machine code of its x86-64 CI package holds 0x2EE0 at the call.
 Give the value another name.
 
 Spec: `test/01_unit/compiler/50.mir/value_name_never_decides_constant_spec.spl`.
+
+## Stage-2 Verification (Wave 6A-7, 2026-12-30, `linux-x86_64`)
+
+Compiled and ran the exact `OUTPUT_LIMIT` reproducer natively on fresh Stage-2 `S2_V3` (`be92862981`, sha256 `5d36def09131bb7b267ec8e75f3e39c2e267f69724b26095f232f9d55ec8365f`): `BUILD_RC=0`, `RUN_RC=0`, stdout `16777216 3 5`. Specs `value_name_never_decides_constant_spec.spl` (7/7) and `cross_import_const_no_hir_linkage_prevention_spec.spl` (2/2) PASS on `SEED`. Evidence: `doc/08_tracking/evidence/wave6a7_s2v3_tier_a1_2026-12-30.md`.

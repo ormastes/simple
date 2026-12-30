@@ -57,16 +57,283 @@ val SMF_IMAGE_AARCH64_VENEER_SIZE: i64 = 24
 # A loaded image is one program; this bounds the mapping and the plan tables.
 val SMF_IMAGE_MAX_BYTES: i64 = 268435456
 
+@unsafe(reason: "nullable sentinel pointer borrows packed byte-array storage for synchronous reads and copies; contract: 0 means the storage is not byte packed", capabilities: [ffi, raw_ptr])
+extern fn rt_array_bytes_basis_ptr(bytes: [u8]) -> i64
+@unsafe(reason: "nonnull borrowed source; written-length status reports the copy result", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_bytes_raw(addr: i64, offset: i64, src: i64, length: i64) -> i64
+@unsafe(reason: "nonnull mapped-memory byte write with caller-owned bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "nonnull mapped-memory relocation write with caller-owned bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+@unsafe(reason: "nonnull mapped-memory relocation write with caller-owned bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "nonnull borrowed byte-buffer read with caller-owned bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_u8(addr: i64, offset: i64) -> i64
+@unsafe(reason: "nonnull borrowed byte-buffer 64-bit read with caller-owned bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
+@unsafe(reason: "runtime UTF-8 byte decoder; contract: nil means bytes are not valid UTF-8", capabilities: [ffi])
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+
 fn _smf_image_entry_is_relro(data: [u8], entry: i64) -> bool:
     if entry < 0 or entry + 64 > data.len():
         return false
-    val want = ".data.rel.ro".bytes()
-    var i = 0
-    while i < want.len():
-        if data[entry + 40 + i] != want[i]:
+    val p = entry + 40
+    # ".data.rel.ro"
+    (data[p] as i64) == 46 and (data[p + 1] as i64) == 100 and
+        (data[p + 2] as i64) == 97 and (data[p + 3] as i64) == 116 and
+        (data[p + 4] as i64) == 97 and (data[p + 5] as i64) == 46 and
+        (data[p + 6] as i64) == 114 and (data[p + 7] as i64) == 101 and
+        (data[p + 8] as i64) == 108 and (data[p + 9] as i64) == 46 and
+        (data[p + 10] as i64) == 114 and (data[p + 11] as i64) == 111
+
+fn _smf_image_entry_is_note_image(data: [u8], basis: i64, data_len: i64, entry: i64) -> bool:
+    if entry < 0 or entry + 64 > data_len:
+        return false
+    val p = entry + 40
+    if basis != 0:
+        var w0: i64 = 0
+        var w1: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            w0 = rt_ptr_read_i64(basis, p)
+            w1 = rt_ptr_read_i64(basis, p + 8)
+        # "note.ima" = 0x616D692E65746F6E, "ge\0\0\0\0\0\0" = 0x0000000000006567
+        return w0 == 0x616D692E65746F6E and w1 == 0x0000000000006567
+    # "note.image" followed by 6 NUL bytes
+    (data[p] as i64) == 110 and (data[p + 1] as i64) == 111 and
+        (data[p + 2] as i64) == 116 and (data[p + 3] as i64) == 101 and
+        (data[p + 4] as i64) == 46 and (data[p + 5] as i64) == 105 and
+        (data[p + 6] as i64) == 109 and (data[p + 7] as i64) == 97 and
+        (data[p + 8] as i64) == 103 and (data[p + 9] as i64) == 101 and
+        (data[p + 10] as i64) == 0 and (data[p + 11] as i64) == 0 and
+        (data[p + 12] as i64) == 0 and (data[p + 13] as i64) == 0 and
+        (data[p + 14] as i64) == 0 and (data[p + 15] as i64) == 0
+
+fn _smf_fast_read_u8(data: [u8], basis: i64, at: i64) -> i64:
+    if basis != 0:
+        var v: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            v = rt_ptr_read_u8(basis, at)
+        return v
+    data[at] as i64
+
+fn _smf_fast_read_u32_i64(data: [u8], basis: i64, data_len: i64, at: i64) -> i64:
+    if basis != 0 and at + 8 <= data_len:
+        var raw: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            raw = rt_ptr_read_i64(basis, at)
+        return raw & 0xFFFFFFFF
+    (data[at] as i64) | ((data[at + 1] as i64) << 8) |
+        ((data[at + 2] as i64) << 16) | ((data[at + 3] as i64) << 24)
+
+fn _smf_fast_read_i64(data: [u8], basis: i64, at: i64) -> i64:
+    if basis != 0:
+        var v: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            v = rt_ptr_read_i64(basis, at)
+        return v
+    val lo = (data[at] as i64) | ((data[at + 1] as i64) << 8) |
+        ((data[at + 2] as i64) << 16) | ((data[at + 3] as i64) << 24)
+    val hi = (data[at + 4] as i64) | ((data[at + 5] as i64) << 8) |
+        ((data[at + 6] as i64) << 16) | ((data[at + 7] as i64) << 24)
+    lo | (hi << 32)
+
+fn _smf_fast_decode_sym_section(data: [u8], basis: i64, entry_off: i64, section_count: i64, sym_type: i64) -> Result<i64, text>:
+    var b41: i64 = 0
+    var b42: i64 = 0
+    var b43: i64 = 0
+    if basis != 0:
+        var w5: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            w5 = rt_ptr_read_i64(basis, entry_off + 40)
+        b41 = (w5 >> 8) & 0xFF
+        b42 = (w5 >> 16) & 0xFF
+        b43 = (w5 >> 24) & 0xFF
+    else:
+        b41 = data[entry_off + 41] as i64
+        b42 = data[entry_off + 42] as i64
+        b43 = data[entry_off + 43] as i64
+    if b43 != 0x53:
+        if sym_type == 1 or sym_type == 5:
+            return Ok(1)
+        return Ok(0)
+    val raw = b41 | (b42 << 8)
+    if raw == 65535:
+        return Ok(-1)
+    if raw >= section_count:
+        return Err("SMF symbol section index {raw} exceeds section count {section_count}")
+    Ok(raw)
+
+fn _smf_fast_utf8_valid(bytes: [u8]) -> bool:
+    val n = bytes.len()
+    var i: i64 = 0
+    while i < n:
+        val b0 = bytes[i] as i64
+        if b0 < 0x80:
+            i = i + 1
+        elif b0 >= 0xC2 and b0 <= 0xDF:
+            if i + 1 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            if b1 < 0x80 or b1 > 0xBF:
+                return false
+            i = i + 2
+        elif b0 >= 0xE0 and b0 <= 0xEF:
+            if i + 2 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+                return false
+            if b0 == 0xE0 and b1 < 0xA0:
+                return false
+            if b0 == 0xED and b1 >= 0xA0:
+                return false
+            i = i + 3
+        elif b0 >= 0xF0 and b0 <= 0xF4:
+            if i + 3 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            val b3 = bytes[i + 3] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+                return false
+            if b0 == 0xF0 and b1 < 0x90:
+                return false
+            if b0 == 0xF4 and b1 > 0x8F:
+                return false
+            i = i + 4
+        else:
             return false
-        i = i + 1
     true
+
+fn _smf_fast_read_symbol_name(data: [u8], basis: i64, abs_offset: i64, str_limit: i64) -> Result<text, text>:
+    var name_bytes: [u8] = []
+    var pos = abs_offset
+    if pos < 0:
+        pos = 0
+    while pos < str_limit:
+        val b = _smf_fast_read_u8(data, basis, pos)
+        if b == 0:
+            break
+        name_bytes.push(b as u8)
+        pos = pos + 1
+    if name_bytes.len() == 0:
+        return Ok("")
+    if not _smf_fast_utf8_valid(name_bytes):
+        return Err("SMF symbol name at offset {abs_offset}: invalid UTF-8 in name")
+    var decoded_opt: text? = None
+    unsafe(capabilities: [ffi]):
+        decoded_opt = rt_bytes_to_text(name_bytes)
+    if val decoded = decoded_opt:
+        return Ok(decoded)
+    Err("SMF symbol name at offset {abs_offset}: invalid UTF-8 in name")
+
+fn _smf_fast_read_symbol_name_by_index(data: [u8], basis: i64, data_len: i64, sym_table_off: i64, str_off: i64, str_limit: i64, sym_index: i64) -> text:
+    val entry_off = sym_table_off + sym_index * 56
+    val name_off = _smf_fast_read_u32_i64(data, basis, data_len, entry_off)
+    match _smf_fast_read_symbol_name(data, basis, str_off + name_off, str_limit):
+        case Ok(v): v
+        case Err(_): ""
+
+fn _smf_fast_name_is_main(data: [u8], basis: i64, abs_off: i64, str_limit: i64) -> bool:
+    if abs_off < 0 or abs_off + 4 > str_limit:
+        return false
+    if _smf_fast_read_u8(data, basis, abs_off) != 109:
+        return false
+    if _smf_fast_read_u8(data, basis, abs_off + 1) != 97 or
+            _smf_fast_read_u8(data, basis, abs_off + 2) != 105 or
+            _smf_fast_read_u8(data, basis, abs_off + 3) != 110:
+        return false
+    if abs_off + 4 == str_limit:
+        return true
+    _smf_fast_read_u8(data, basis, abs_off + 4) == 0
+
+fn _smf_fast_name_is_module_init(data: [u8], basis: i64, abs_off: i64, str_limit: i64) -> bool:
+    if abs_off < 0 or abs_off + 13 > str_limit:
+        return false
+    # "__module_init" = 95,95,109,111,100,117,108,101,95,105,110,105,116
+    if _smf_fast_read_u8(data, basis, abs_off) != 95 or
+            _smf_fast_read_u8(data, basis, abs_off + 1) != 95 or
+            _smf_fast_read_u8(data, basis, abs_off + 2) != 109 or
+            _smf_fast_read_u8(data, basis, abs_off + 3) != 111 or
+            _smf_fast_read_u8(data, basis, abs_off + 4) != 100 or
+            _smf_fast_read_u8(data, basis, abs_off + 5) != 117 or
+            _smf_fast_read_u8(data, basis, abs_off + 6) != 108 or
+            _smf_fast_read_u8(data, basis, abs_off + 7) != 101 or
+            _smf_fast_read_u8(data, basis, abs_off + 8) != 95 or
+            _smf_fast_read_u8(data, basis, abs_off + 9) != 105 or
+            _smf_fast_read_u8(data, basis, abs_off + 10) != 110 or
+            _smf_fast_read_u8(data, basis, abs_off + 11) != 105 or
+            _smf_fast_read_u8(data, basis, abs_off + 12) != 116:
+        return false
+    if abs_off + 13 == str_limit:
+        return true
+    val next = _smf_fast_read_u8(data, basis, abs_off + 13)
+    next == 0 or next == 95
+
+@unsafe(reason: "caller owns mapped-memory extent [base, base + total)", capabilities: [raw_ptr])
+fn _smf_mmap_read_u32(base: i64, offset: i64, total: i64) -> i64:
+    if offset + 8 <= total:
+        var raw: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            raw = rt_ptr_read_i64(base, offset)
+        return raw & 0xFFFFFFFF
+    var b0: i64 = 0
+    var b1: i64 = 0
+    var b2: i64 = 0
+    var b3: i64 = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        b0 = rt_ptr_read_u8(base, offset)
+        b1 = rt_ptr_read_u8(base, offset + 1)
+        b2 = rt_ptr_read_u8(base, offset + 2)
+        b3 = rt_ptr_read_u8(base, offset + 3)
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+@unsafe(reason: "caller owns mapped-memory extent and 4-byte write bounds", capabilities: [raw_ptr])
+fn _smf_mmap_write_u32(base: i64, offset: i64, value: i64):
+    if (offset & 3) == 0:
+        val masked = value & 0xFFFFFFFF
+        val signed32 = if masked >= 2147483648: masked - 4294967296 else: masked
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_i32(base, offset, signed32 as i32)
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(base, offset, value & 0xFF)
+        rt_ptr_write_u8(base, offset + 1, (value >> 8) & 0xFF)
+        rt_ptr_write_u8(base, offset + 2, (value >> 16) & 0xFF)
+        rt_ptr_write_u8(base, offset + 3, (value >> 24) & 0xFF)
+
+@unsafe(reason: "caller owns mapped-memory extent and 8-byte write bounds", capabilities: [raw_ptr])
+fn _smf_mmap_write_i64(base: i64, offset: i64, value: i64):
+    if (offset & 7) == 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_i64(base, offset, value)
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(base, offset, value & 0xFF)
+        rt_ptr_write_u8(base, offset + 1, (value >> 8) & 0xFF)
+        rt_ptr_write_u8(base, offset + 2, (value >> 16) & 0xFF)
+        rt_ptr_write_u8(base, offset + 3, (value >> 24) & 0xFF)
+        rt_ptr_write_u8(base, offset + 4, (value >> 32) & 0xFF)
+        rt_ptr_write_u8(base, offset + 5, (value >> 40) & 0xFF)
+        rt_ptr_write_u8(base, offset + 6, (value >> 48) & 0xFF)
+        rt_ptr_write_u8(base, offset + 7, (value >> 56) & 0xFF)
+
+@unsafe(reason: "caller owns mapped-memory extent and source byte slice bounds", capabilities: [raw_ptr])
+fn _smf_mmap_write_slice(base: i64, dst_offset: i64, src: [u8], src_basis: i64, src_offset: i64, count: i64) -> i64:
+    if count <= 0:
+        return 0
+    if src_basis != 0:
+        var written: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            written = rt_ptr_write_bytes_raw(base, dst_offset, src_basis + src_offset, count)
+        return written
+    var k = 0
+    while k < count:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(base, dst_offset + k, src[src_offset + k] as i64)
+        k = k + 1
+    count
 
 fn _smf_image_read_u32(bytes: [u8], at: i64) -> i64:
     (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) |
@@ -585,6 +852,632 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
                 put_k = put_k + 1
     Ok(image)
 
+# Fast zero-alloc planner for smf_image_execute_main_v1.
+# Scans section, symbol, and relocation tables directly in `data` without
+# allocating SmfSymbol / SmfRelocEntry arrays or decoding unreferenced symbol
+# names. Returns (SmfImagePlanV1 with empty symbols/relocs, meta[8]) where
+# meta = [sym_table_off, sym_count, str_off, str_limit, reloc_off, reloc_count,
+# reloc_mode, section_count].
+fn _smf_image_plan_fast_v1(data: [u8]) -> Result<(SmfImagePlanV1, [i64]), text>:
+    val reader = SmfReaderMemory.from_data(data)?
+    val data_len = data.len() as i64
+    var basis: i64 = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        basis = rt_array_bytes_basis_ptr(data)
+    val section_count = reader.header.section_count as i64
+    if section_count <= 0 or section_count > 65535:
+        return Err("SMF image has an invalid section count {section_count}")
+    val sections_off = reader.sections_offset
+    val smf_data_off = reader.header.smf_data_offset
+    val sym_table_off = reader.symbols_offset
+    val sym_count = reader.header.symbol_count as i64
+    if sym_count < 0 or sym_table_off < 0 or sym_table_off > data_len or sym_count > (data_len - sym_table_off) / 56:
+        return Err("SMF symbol table out of bounds")
+    val str_off = reader.string_table_offset
+    val str_limit = if reader.string_table_end < data_len: reader.string_table_end else: data_len
+
+    var kinds: [i64] = []
+    var file_offsets: [i64] = []
+    var sizes: [i64] = []
+    var aligns: [i64] = []
+    var bases: [i64] = []
+    var relro_flags: [bool] = []
+    var is_image = false
+    var reloc_off: i64 = -1
+    var reloc_count: i64 = 0
+    var reloc_mode: i64 = 0
+
+    var index = 0
+    while index < section_count:
+        val entry_off = sections_off + index * 64
+        if entry_off < 0 or entry_off + 64 > data_len:
+            return Err("Section entry {index} out of bounds")
+        val kind = _smf_fast_read_u8(data, basis, entry_off)
+        var file_offset = 0
+        var size = 0
+        var alignment = 1
+        var is_relro = false
+        if kind == 1 or kind == 2 or kind == 3:
+            val raw_offset = _smf_fast_read_i64(data, basis, entry_off + 8)
+            size = _smf_fast_read_i64(data, basis, entry_off + 16)
+            alignment = _smf_fast_read_i64(data, basis, entry_off + 32)
+            if smf_data_off > 0:
+                if raw_offset < 0 or raw_offset > data_len - smf_data_off:
+                    return Err("Section {index} range [{raw_offset},+{size}) escapes file image")
+                file_offset = smf_data_off + raw_offset
+            else:
+                file_offset = raw_offset
+            if size < 0 or file_offset < 0 or file_offset > data_len - size:
+                return Err("Section {index} range [{file_offset},+{size}) escapes file image")
+            if alignment < 1 or alignment > SMF_IMAGE_PAGE or (alignment & (alignment - 1)) != 0:
+                return Err("SMF section {index} has unsupported alignment {alignment}")
+            if size > SMF_IMAGE_MAX_BYTES:
+                return Err("SMF section {index} range [{file_offset},+{size}) escapes the file")
+            if kind == 2 and _smf_image_entry_is_relro(data, entry_off):
+                is_relro = true
+        elif kind == 5 and reloc_off < 0:
+            val raw_reloc_off = _smf_fast_read_i64(data, basis, entry_off + 8)
+            var sec_offset = raw_reloc_off
+            if smf_data_off > 0:
+                if raw_reloc_off < 0 or raw_reloc_off > data_len - smf_data_off:
+                    return Err("Reloc section extends beyond data")
+                sec_offset = smf_data_off + raw_reloc_off
+            val sec_size = _smf_fast_read_i64(data, basis, entry_off + 16)
+            if sec_offset < 0 or sec_size < 0 or sec_offset > data_len - sec_size:
+                return Err("Reloc section extends beyond data")
+            if sec_size % 24 != 0:
+                return Err("Reloc section has a partial entry")
+            val (major, minor) = reader.header.version
+            if major != 1 or minor < 1 or minor > 3:
+                return Err("Reloc section has unsupported SMF version")
+            if minor == 1:
+                reloc_mode = 0
+            elif minor == 2:
+                reloc_mode = 1
+            elif (_smf_fast_read_u8(data, basis, reader.header.header_offset + 8) & 0x80) != 0:
+                reloc_mode = 2
+            else:
+                reloc_mode = 3
+            reloc_off = sec_offset
+            reloc_count = sec_size / 24
+        if not is_image and _smf_image_entry_is_note_image(data, basis, data_len, entry_off):
+            is_image = true
+        kinds.push(kind)
+        file_offsets.push(file_offset)
+        sizes.push(size)
+        aligns.push(alignment)
+        bases.push(-1)
+        relro_flags.push(is_relro)
+        index = index + 1
+
+    if not is_image:
+        return Err("this SMF holds code only: its relocations and data were not written (older compiler or code_only mode). Compile it again to run it")
+
+    # Single raw pass over symbol table: validate section indices, prepare
+    # host/GOT slot tables, and collect only main / __module_init* candidates.
+    var host_of_symbol: [i64] = []
+    var got_of_symbol: [i64] = []
+    var main_candidates: [i64] = []
+    var init_candidates: [i64] = []
+    var sym_idx = 0
+    while sym_idx < sym_count:
+        host_of_symbol.push(-1)
+        got_of_symbol.push(-1)
+        val entry_off = sym_table_off + sym_idx * 56
+        var name_off: i64 = 0
+        var sym_type: i64 = 0
+        var binding_raw: i64 = 0
+        if basis != 0:
+            var w0: i64 = 0
+            var w1: i64 = 0
+            unsafe(capabilities: [ffi, raw_ptr]):
+                w0 = rt_ptr_read_i64(basis, entry_off)
+                w1 = rt_ptr_read_i64(basis, entry_off + 8)
+            name_off = w0 & 0xFFFFFFFF
+            sym_type = w1 & 0xFF
+            binding_raw = (w1 >> 8) & 0xFF
+        else:
+            name_off = _smf_fast_read_u32_i64(data, 0, data_len, entry_off)
+            sym_type = data[entry_off + 8] as i64
+            binding_raw = data[entry_off + 9] as i64
+        val sec_idx = _smf_fast_decode_sym_section(data, basis, entry_off, section_count, sym_type)?
+        if sec_idx >= 0:
+            val abs_name = str_off + name_off
+            if abs_name >= 0 and abs_name < str_limit:
+                val first = _smf_fast_read_u8(data, basis, abs_name)
+                if first == 109 and _smf_fast_name_is_main(data, basis, abs_name, str_limit):
+                    main_candidates.push(sym_idx)
+                elif first == 95 and binding_raw != 2 and _smf_fast_name_is_module_init(data, basis, abs_name, str_limit):
+                    init_candidates.push(sym_idx)
+        sym_idx = sym_idx + 1
+
+    # Stream raw 24-byte relocations directly from data (zero SmfRelocEntry allocs).
+    var host_names: [text] = []
+    var host_symbols: [i64] = []
+    var got_symbols: [i64] = []
+    var reloc_idx = 0
+    while reloc_idx < reloc_count:
+        val e_off = reloc_off + reloc_idx * 24
+        var r_offset: i64 = 0
+        var target: i64 = 0
+        var reloc_type: i64 = 0
+        var source_low: i64 = 0
+        var source_high: i64 = 0
+        var marker: i64 = 0
+        if basis != 0:
+            var w1: i64 = 0
+            unsafe(capabilities: [ffi, raw_ptr]):
+                r_offset = rt_ptr_read_i64(basis, e_off)
+                w1 = rt_ptr_read_i64(basis, e_off + 8)
+            target = w1 & 0xFFFFFFFF
+            reloc_type = (w1 >> 32) & 0xFF
+            source_low = (w1 >> 40) & 0xFF
+            source_high = (w1 >> 48) & 0xFF
+            marker = (w1 >> 56) & 0xFF
+        else:
+            r_offset = _smf_fast_read_i64(data, 0, e_off)
+            target = _smf_fast_read_u32_i64(data, 0, data_len, e_off + 8)
+            reloc_type = data[e_off + 12] as i64
+            source_low = data[e_off + 13] as i64
+            source_high = data[e_off + 14] as i64
+            marker = data[e_off + 15] as i64
+        var source_section: i64 = 0
+        if reloc_mode == 0:
+            if source_low != 0 or source_high != 0 or marker != 0:
+                return Err("v1.1 Reloc reserved bytes are nonzero")
+        elif reloc_mode == 1:
+            if marker != 0xA2:
+                return Err("v1.2 Reloc source marker is invalid")
+            source_section = source_low | (source_high << 8)
+        elif reloc_mode == 2:
+            if marker != 0xA2:
+                return Err("v1.3 Reloc source marker is invalid")
+            source_section = source_low | (source_high << 8)
+        else:
+            if source_low != 0 or source_high != 0 or marker != 0:
+                return Err("v1.3 Reloc reserved bytes are nonzero")
+        if source_section >= section_count:
+            return Err("Reloc source section index is invalid")
+        val source_kind = kinds[source_section]
+        if source_kind != 1 and source_kind != 2 and source_kind != 3:
+            return Err("Reloc source is not Code/Data/RoData")
+        if reloc_type < 1 or reloc_type > 15:
+            return Err("Reloc type is unsupported")
+        val width = if reloc_type == 1: 8 else: 4
+        if sizes[source_section] < width or r_offset < 0 or r_offset > sizes[source_section] - width:
+            return Err("Reloc patch exceeds source section")
+        if target < 0 or target >= sym_count:
+            return Err("SMF relocation names symbol index {target}, the table has {sym_count}")
+        val sym_entry = sym_table_off + target * 56
+        val sym_type = _smf_fast_read_u8(data, basis, sym_entry + 8)
+        val target_section = _smf_fast_decode_sym_section(data, basis, sym_entry, section_count, sym_type)?
+        val undefined = target_section < 0
+        if undefined:
+            if host_of_symbol[target] < 0:
+                val name_off = _smf_fast_read_u32_i64(data, basis, data_len, sym_entry)
+                val name = _smf_fast_read_symbol_name(data, basis, str_off + name_off, str_limit)?
+                if name == "":
+                    return Err("SMF relocation targets an unnamed undefined symbol (index {target})")
+                host_of_symbol[target] = host_symbols.len()
+                host_symbols.push(target)
+                host_names.push(name)
+        else:
+            if target_section >= section_count or (kinds[target_section] != 1 and kinds[target_section] != 2 and kinds[target_section] != 3):
+                val bad_name = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, target)
+                return Err("SMF symbol {bad_name} is in section {target_section}, which is not code or data")
+            val sym_offset = _smf_fast_read_i64(data, basis, sym_entry + 16)
+            if sym_offset < 0 or sym_offset > sizes[target_section]:
+                val bad_name = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, target)
+                return Err("SMF symbol {bad_name} offset {sym_offset} is outside section {target_section}")
+        if (undefined or reloc_type == 4 or reloc_type == 8 or reloc_type == 9) and got_of_symbol[target] < 0:
+            got_of_symbol[target] = got_symbols.len()
+            got_symbols.push(target)
+        reloc_idx = reloc_idx + 1
+
+    val arch_byte = reader.header.arch.to_u8() as i64
+    val is_x86_64 = arch_byte == 0
+    val is_aarch64 = arch_byte == 1
+    val veneer_size = if is_aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
+
+    var offset = 0
+    index = 0
+    while index < section_count:
+        if kinds[index] == 1:
+            offset = _smf_image_align(offset, aligns[index])
+            bases[index] = offset
+            offset = offset + sizes[index]
+        index = index + 1
+    if offset == 0:
+        return Err("SMF image has no code")
+    val veneer_base = _smf_image_align(offset, 16)
+    val code_end = _smf_image_align(veneer_base + host_symbols.len() * veneer_size, SMF_IMAGE_PAGE)
+    val got_base = code_end
+    offset = got_base + (got_symbols.len() + 1) * 8
+    index = 0
+    while index < section_count:
+        if kinds[index] == 3:
+            offset = _smf_image_align(offset, aligns[index])
+            bases[index] = offset
+            offset = offset + sizes[index]
+        index = index + 1
+    val names_base = offset
+    for host_name in host_names:
+        offset = offset + host_name.bytes().len() + 1
+    index = 0
+    while index < section_count:
+        if relro_flags[index]:
+            offset = _smf_image_align(offset, aligns[index])
+            bases[index] = offset
+            offset = offset + sizes[index]
+        index = index + 1
+    val rodata_end = _smf_image_align(offset, SMF_IMAGE_PAGE)
+    offset = rodata_end
+    index = 0
+    while index < section_count:
+        if kinds[index] == 2 and not relro_flags[index]:
+            offset = _smf_image_align(offset, aligns[index])
+            bases[index] = offset
+            offset = offset + sizes[index]
+        index = index + 1
+    val total = _smf_image_align(offset, SMF_IMAGE_PAGE)
+    if total > SMF_IMAGE_MAX_BYTES:
+        return Err("SMF image needs {total} bytes, the loader maps at most {SMF_IMAGE_MAX_BYTES}")
+
+    var init_names: [text] = []
+    var init_by_name: Dict<text, i64> = {}
+    for cand in init_candidates:
+        val entry_off = sym_table_off + cand * 56
+        val name_off = _smf_fast_read_u32_i64(data, basis, data_len, entry_off)
+        val init_name = _smf_fast_read_symbol_name(data, basis, str_off + name_off, str_limit)?
+        if not init_by_name.contains_key(init_name):
+            val sym_type = _smf_fast_read_u8(data, basis, entry_off + 8)
+            val init_section = _smf_fast_decode_sym_section(data, basis, entry_off, section_count, sym_type)?
+            val sym_offset = _smf_fast_read_i64(data, basis, entry_off + 16)
+            if init_section < 0 or init_section >= section_count or kinds[init_section] != 1 or sym_offset < 0 or sym_offset >= sizes[init_section]:
+                return Err("SMF module initializer {init_name} is not inside a code section")
+            init_by_name[init_name] = bases[init_section] + sym_offset
+            init_names.push(init_name)
+    init_names.sort()
+    var init_offsets: [i64] = []
+    for init_name in init_names:
+        init_offsets.push(init_by_name[init_name])
+
+    var entry_offset = -1
+    for cand in main_candidates:
+        val entry_off = sym_table_off + cand * 56
+        val sym_type = _smf_fast_read_u8(data, basis, entry_off + 8)
+        val entry_section = _smf_fast_decode_sym_section(data, basis, entry_off, section_count, sym_type)?
+        val sym_offset = _smf_fast_read_i64(data, basis, entry_off + 16)
+        val not_fn = sym_type >= 1 and sym_type <= 5
+        if entry_section < 0 or entry_section >= section_count or kinds[entry_section] != 1 or not_fn:
+            return Err("SMF entry point 'main' is not a function in a code section")
+        if sym_offset < 0 or sym_offset >= sizes[entry_section]:
+            return Err("SMF entry point 'main' offset {sym_offset} is outside its code section")
+        entry_offset = bases[entry_section] + sym_offset
+
+    val empty_symbols: [SmfSymbol] = []
+    val empty_relocs: [SmfRelocEntry] = []
+    val plan = SmfImagePlanV1(data: data, symbols: empty_symbols, relocs: empty_relocs,
+        section_base: bases, section_file_offset: file_offsets, section_size: sizes,
+        host_names: host_names, host_symbols: host_symbols, got_symbols: got_symbols,
+        host_of_symbol: host_of_symbol, got_of_symbol: got_of_symbol,
+        veneer_base: veneer_base, got_base: got_base, names_base: names_base, code_end: code_end,
+        rodata_end: rodata_end, total: total, entry_offset: entry_offset,
+        init_offsets: init_offsets,
+        x86_64: is_x86_64, platform_code: reader.header.platform.to_u8() as i64,
+        aarch64: is_aarch64)
+    val meta: [i64] = [sym_table_off, sym_count, str_off, str_limit, reloc_off, reloc_count, reloc_mode, section_count]
+    Ok((plan, meta))
+
+# Link a fast-planned image directly into a zero-filled RW mapping at `base`.
+# Eliminates the intermediate image: [u8] buffer and streams raw relocations
+# directly from plan.data into mapped memory.
+@unsafe(reason: "caller owns zero-filled RW mapping [base, base + plan.total) for direct linking", capabilities: [raw_ptr])
+fn _smf_image_link_into_mapping_v1(plan: SmfImagePlanV1, meta: [i64], base: i64, host_addrs: [i64], trap_addr: i64) -> Result<i64, text>:
+    if base <= 0 or base > 0x7FFFFFFFFFFFFFFF - plan.total:
+        return Err("SMF image base address is invalid")
+    if host_addrs.len() != plan.host_names.len():
+        return Err("SMF image needs {plan.host_names.len()} runtime addresses, got {host_addrs.len()}")
+    if not plan.x86_64 and not plan.aarch64:
+        return Err("SMF image is not built for x86_64 or aarch64: the loader runs x86_64 and aarch64 code only")
+    if meta.len() < 8:
+        return Err("SMF fast-link metadata is incomplete")
+    val sym_table_off = meta[0]
+    val sym_count = meta[1]
+    val str_off = meta[2]
+    val str_limit = meta[3]
+    val reloc_off = meta[4]
+    val reloc_count = meta[5]
+    val reloc_mode = meta[6]
+    val section_count = meta[7]
+    val data = plan.data
+    val data_len = data.len() as i64
+    var basis: i64 = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        basis = rt_array_bytes_basis_ptr(data)
+
+    # Copy each mapped section directly from data into base + at.
+    # Anonymous RW mmap is already zero-filled; no full-image zero loop needed.
+    var section = 0
+    while section < plan.section_base.len():
+        val at = plan.section_base[section]
+        val count = plan.section_size[section]
+        if at >= 0 and count > 0:
+            val from = plan.section_file_offset[section]
+            var written: i64 = 0
+            unsafe(capabilities: [raw_ptr]):
+                written = _smf_mmap_write_slice(base, at, data, basis, from, count)
+            if written != count:
+                return Err("SMF section {section} copy wrote {written} of {count} bytes")
+        section = section + 1
+
+    # GOT: the absolute address of each slot's symbol.
+    var slot = 0
+    while slot < plan.got_symbols.len():
+        val symbol_index = plan.got_symbols[slot]
+        val host = plan.host_of_symbol[symbol_index]
+        var address = 0
+        if host >= 0:
+            address = host_addrs[host]
+        else:
+            val sym_entry = sym_table_off + symbol_index * 56
+            val sym_type = _smf_fast_read_u8(data, basis, sym_entry + 8)
+            val sym_section = _smf_fast_decode_sym_section(data, basis, sym_entry, section_count, sym_type)?
+            val sym_offset = _smf_fast_read_i64(data, basis, sym_entry + 16)
+            address = base + plan.section_base[sym_section] + sym_offset
+        unsafe(capabilities: [raw_ptr]):
+            _smf_mmap_write_i64(base, plan.got_base + slot * 8, address)
+        slot = slot + 1
+    val trap_slot = plan.got_base + plan.got_symbols.len() * 8
+    unsafe(capabilities: [raw_ptr]):
+        _smf_mmap_write_i64(base, trap_slot, trap_addr)
+
+    # Veneers and NUL-terminated host names.
+    val veneer_size = if plan.aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
+    var veneer = 0
+    var name_at = plan.names_base
+    while veneer < plan.host_symbols.len():
+        val at = plan.veneer_base + veneer * veneer_size
+        val name_bytes = plan.host_names[veneer].bytes()
+        var name_basis: i64 = 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            name_basis = rt_array_bytes_basis_ptr(name_bytes)
+        unsafe(capabilities: [raw_ptr]):
+            val _nw = _smf_mmap_write_slice(base, name_at, name_bytes, name_basis, 0, name_bytes.len() as i64)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(base, name_at + (name_bytes.len() as i64), 0)
+        val host_slot = plan.got_base + plan.got_of_symbol[plan.host_symbols[veneer]] * 8
+        if plan.aarch64:
+            var fill_k = 0
+            while fill_k < veneer_size:
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, at + fill_k, 0xD4200000)
+                fill_k = fill_k + 4
+            var jump_at = at
+            var jump_slot = host_slot
+            if host_addrs[veneer] == 0:
+                if trap_addr == 0:
+                    return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
+                val name_delta = _smf_image_arm64_page_delta(base + name_at, base + at)?
+                val w_adrp_name = _smf_image_arm64_adrp_word(0, name_delta)
+                val name_lo12 = (base + name_at) & 0xFFF
+                val w_add_name = 0x91000000 | (name_lo12 << 10)
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, at, w_adrp_name)
+                    _smf_mmap_write_u32(base, at + 4, w_add_name)
+                jump_at = at + 8
+                jump_slot = trap_slot
+            val slot_delta = _smf_image_arm64_page_delta(base + jump_slot, base + jump_at)?
+            val w_adrp_slot = _smf_image_arm64_adrp_word(16, slot_delta)
+            val slot_lo12 = (base + jump_slot) & 0xFFF
+            val w_ldr_slot = 0xF9400210 | ((slot_lo12 >> 3) << 10)
+            unsafe(capabilities: [raw_ptr]):
+                _smf_mmap_write_u32(base, jump_at, w_adrp_slot)
+                _smf_mmap_write_u32(base, jump_at + 4, w_ldr_slot)
+                _smf_mmap_write_u32(base, jump_at + 8, 0xD61F0200)
+        else:
+            # 16 bytes of 0xCC (int3) written as four aligned u32 words.
+            unsafe(capabilities: [raw_ptr]):
+                _smf_mmap_write_u32(base, at, 0xCCCCCCCC)
+                _smf_mmap_write_u32(base, at + 4, 0xCCCCCCCC)
+                _smf_mmap_write_u32(base, at + 8, 0xCCCCCCCC)
+                _smf_mmap_write_u32(base, at + 12, 0xCCCCCCCC)
+            var jump_at = at
+            var jump_slot = host_slot
+            if host_addrs[veneer] == 0:
+                if trap_addr == 0:
+                    return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
+                val lea_value = name_at - (at + 7)
+                unsafe(capabilities: [ffi, raw_ptr]):
+                    rt_ptr_write_u8(base, at, 0x48)
+                    rt_ptr_write_u8(base, at + 1, 0x8d)
+                    rt_ptr_write_u8(base, at + 2, 0x3d)
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, at + 3, lea_value)
+                jump_at = at + 7
+                jump_slot = trap_slot
+            val jmp_value = jump_slot - (jump_at + 6)
+            unsafe(capabilities: [ffi, raw_ptr]):
+                rt_ptr_write_u8(base, jump_at, 0xff)
+                rt_ptr_write_u8(base, jump_at + 1, 0x25)
+            unsafe(capabilities: [raw_ptr]):
+                _smf_mmap_write_u32(base, jump_at + 2, jmp_value)
+        name_at = name_at + name_bytes.len() + 1
+        veneer = veneer + 1
+
+    # Stream raw 24-byte relocations from data and patch directly into base.
+    var reloc_idx = 0
+    while reloc_idx < reloc_count:
+        val e_off = reloc_off + reloc_idx * 24
+        var r_offset: i64 = 0
+        var symbol_index: i64 = 0
+        var rtype: i64 = 0
+        var source: i64 = 0
+        var addend: i64 = 0
+        if basis != 0:
+            var w1: i64 = 0
+            unsafe(capabilities: [ffi, raw_ptr]):
+                r_offset = rt_ptr_read_i64(basis, e_off)
+                w1 = rt_ptr_read_i64(basis, e_off + 8)
+                addend = rt_ptr_read_i64(basis, e_off + 16)
+            symbol_index = w1 & 0xFFFFFFFF
+            rtype = (w1 >> 32) & 0xFF
+            if reloc_mode == 1 or reloc_mode == 2:
+                source = ((w1 >> 40) & 0xFF) | (((w1 >> 48) & 0xFF) << 8)
+        else:
+            r_offset = _smf_fast_read_i64(data, 0, e_off)
+            symbol_index = _smf_fast_read_u32_i64(data, 0, data_len, e_off + 8)
+            rtype = data[e_off + 12] as i64
+            if reloc_mode == 1 or reloc_mode == 2:
+                source = (data[e_off + 13] as i64) | ((data[e_off + 14] as i64) << 8)
+            addend = _smf_fast_read_i64(data, 0, e_off + 16)
+        if source < 0 or source >= plan.section_base.len() or plan.section_base[source] < 0:
+            return Err("SMF relocation source section {source} is not mapped")
+        val width = if rtype == 1: 8 else: 4
+        if r_offset < 0 or r_offset > plan.section_size[source] - width:
+            return Err("SMF relocation offset {r_offset} with width {width} is outside section {source}")
+        val place_offset = plan.section_base[source] + r_offset
+        val place = base + place_offset
+        val host = plan.host_of_symbol[symbol_index]
+        if plan.aarch64:
+            if rtype == 3 or rtype == 4 or rtype == 5:
+                val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                return Err("SMF AArch64 image uses legacy ambiguous relocation type {rtype} against {sname}: compile it again")
+            val is_call = rtype == 10
+            val is_got = rtype == 8 or rtype == 9
+            if host >= 0 and host_addrs[host] == 0 and not is_call:
+                val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                return Err("SMF image uses runtime symbol {sname} by address, and it is not offered to loaded code")
+            var target = 0
+            if is_got:
+                target = base + plan.got_base + plan.got_of_symbol[symbol_index] * 8
+            elif host >= 0:
+                if rtype == 1:
+                    target = host_addrs[host]
+                elif is_call:
+                    target = base + plan.veneer_base + host * veneer_size
+                else:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF relocation type {rtype} cannot reach runtime symbol {sname}: only calls and 64-bit addresses can")
+            else:
+                val sym_entry = sym_table_off + symbol_index * 56
+                val sym_type = _smf_fast_read_u8(data, basis, sym_entry + 8)
+                val sym_section = _smf_fast_decode_sym_section(data, basis, sym_entry, section_count, sym_type)?
+                val sym_offset = _smf_fast_read_i64(data, basis, sym_entry + 16)
+                target = base + plan.section_base[sym_section] + sym_offset
+            val target_addr = target + addend
+            if rtype == 1:
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_i64(base, place_offset, target_addr)
+            elif rtype == 2:
+                val value = target_addr - place
+                if value < -2147483648 or value > 2147483647:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF relocation to {sname} is out of 32-bit range")
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, value)
+            elif rtype == 10:
+                val diff = target_addr - place
+                if (diff & 3) != 0:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF AArch64 branch relocation to {sname} is not 4-byte aligned")
+                if diff < -134217728 or diff > 134217724:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF AArch64 branch relocation to {sname} is out of 128 MiB range")
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val imm26 = (diff / 4) & 0x03FFFFFF
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, (inst & 0xFC000000) | imm26)
+            elif rtype == 6 or rtype == 8:
+                val delta = _smf_image_arm64_page_delta(target_addr, place)?
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_adrp(inst, delta)
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            elif rtype == 7 or rtype == 11:
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_lo12(inst, target_addr, 0)?
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            elif rtype == 12:
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_lo12(inst, target_addr, 1)?
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            elif rtype == 13:
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_lo12(inst, target_addr, 2)?
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            elif rtype == 9 or rtype == 14:
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_lo12(inst, target_addr, 3)?
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            elif rtype == 15:
+                var inst: i64 = 0
+                unsafe(capabilities: [raw_ptr]):
+                    inst = _smf_mmap_read_u32(base, place_offset, plan.total)
+                val patched = _smf_image_arm64_patch_lo12(inst, target_addr, 4)?
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, patched)
+            else:
+                return Err("SMF relocation type {rtype} is unknown")
+        else:
+            var target = 0
+            if host >= 0 and host_addrs[host] == 0 and rtype != 3:
+                val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                return Err("SMF image uses runtime symbol {sname} by address, and it is not offered to loaded code")
+            if rtype == 4:
+                target = base + plan.got_base + plan.got_of_symbol[symbol_index] * 8
+            elif host >= 0:
+                if rtype == 1:
+                    target = host_addrs[host]
+                elif rtype == 3:
+                    target = base + plan.veneer_base + host * veneer_size
+                else:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF relocation type {rtype} cannot reach runtime symbol {sname}: only calls and 64-bit addresses can")
+            else:
+                val sym_entry = sym_table_off + symbol_index * 56
+                val sym_type = _smf_fast_read_u8(data, basis, sym_entry + 8)
+                val sym_section = _smf_fast_decode_sym_section(data, basis, sym_entry, section_count, sym_type)?
+                val sym_offset = _smf_fast_read_i64(data, basis, sym_entry + 16)
+                target = base + plan.section_base[sym_section] + sym_offset
+            if rtype == 1:
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_i64(base, place_offset, target + addend)
+            elif rtype == 2 or rtype == 3 or rtype == 4:
+                val value = target + addend - place
+                if value < -2147483648 or value > 2147483647:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF relocation to {sname} is out of 32-bit range")
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, value)
+            elif rtype == 5:
+                val value = target + addend
+                if value < 0 or value > 4294967295:
+                    val sname = _smf_fast_read_symbol_name_by_index(data, basis, data_len, sym_table_off, str_off, str_limit, symbol_index)
+                    return Err("SMF 32-bit absolute relocation to {sname} does not fit: the image is mapped above 4 GiB")
+                unsafe(capabilities: [raw_ptr]):
+                    _smf_mmap_write_u32(base, place_offset, value)
+            else:
+                return Err("SMF relocation type {rtype} is unknown")
+        reloc_idx = reloc_idx + 1
+    Ok(plan.total)
+
 # Load `path` as a linked image and call its `main`. Ok = main's result.
 # reason: Result carries main's exit value or the loader diagnostic text
 @allow(primitive_api)
@@ -592,9 +1485,10 @@ pub fn smf_image_execute_main_v1(path: text) -> Result<i64, text>:
     val data = file_read_bytes(path)
     if data.len() == 0:
         return Err("SMF load failed for {path}: file is missing or empty")
-    val plan = match smf_image_plan_v1(data):
+    val planned = match _smf_image_plan_fast_v1(data):
         case Ok(value): value
         case Err(message): return Err("SMF load failed for {path}: {message}")
+    val (plan, meta) = planned
     if plan.entry_offset < 0:
         return Err("SMF load failed for {path}: the file defines no main (a library module); there is nothing to run")
     val host_platform = if host_os() == "linux": 1 elif host_os() == "freebsd": 4 else: -1
@@ -609,13 +1503,13 @@ pub fn smf_image_execute_main_v1(path: text) -> Result<i64, text>:
         return Err("SMF load failed for {path}: cannot map {plan.total} bytes")
     var failure = ""
     val trap_addr = if plan.host_names.len() > 0: native_host_symbol_address("spl_host_symbol_trap_v1") else: 0
-    match smf_image_link_v1(plan, base, host_addrs, trap_addr):
+    var linked: Result<i64, text> = Err("link was not attempted")
+    unsafe(capabilities: [raw_ptr]):
+        linked = _smf_image_link_into_mapping_v1(plan, meta, base, host_addrs, trap_addr)
+    match linked:
         case Err(message):
             failure = message
-        case Ok(image):
-            var written = 0
-            unsafe(capabilities: [raw_ptr]):
-                written = native_write_exec_memory(base, image, 0)
+        case Ok(written):
             if written != plan.total:
                 failure = "image copy wrote {written} of {plan.total} bytes"
             else:

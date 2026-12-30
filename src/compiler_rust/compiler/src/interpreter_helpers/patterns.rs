@@ -814,17 +814,12 @@ pub(crate) fn apply_checked_float_copy_mutation(
 /// kernel and the class-instance field fast path.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
-/// True when the dict stores a FUNCTION under `method` (own entry, or a layer of
-/// a module value). `m.remove(x)` on a module that defines `remove` is a call
-/// to that function, never the built-in dict mutator -- the functional path in
-/// `interpreter_method` already resolves it that way; the in-place fast paths
-/// below must not pre-empt it.
+/// True when `map.method(..)` is not the built-in dict mutator: the dict stores
+/// a FUNCTION under `method`, or `map` is a module, whose member (or whose lack
+/// of one) the functional path in `interpreter_method` judges. The in-place
+/// fast paths below must not pre-empt it.
 fn dict_member_is_callable(map: &Arc<DictMap>, method: &str) -> bool {
-    let is_fn = |v: &Value| matches!(v, Value::Function { .. });
-    map.get(method).map_or(false, is_fn)
-        || crate::interpreter::module_dict_layers(map)
-            .and_then(|view| view.get(method).cloned())
-            .map_or(false, |v| is_fn(&v))
+    matches!(map.get(method), Some(Value::Function { .. })) || crate::interpreter::is_module_namespace_dict(map)
 }
 
 fn eval_dict_mutator_args(
@@ -990,7 +985,7 @@ pub(crate) fn try_field_array_mutation_in_place(
         Some(Value::ClassInstance(instance)) => {
             let shape_ok = instance.field_mut(field, |v| match v {
                 Value::Array(_) | Value::ByteArray(_) => is_array_method,
-                Value::Dict(_) => is_dict_method,
+                Value::Dict(entries) => is_dict_method && !crate::interpreter::is_module_namespace_dict(entries),
                 _ => false,
             });
             match shape_ok {

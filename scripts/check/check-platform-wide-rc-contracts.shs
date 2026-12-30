@@ -13,6 +13,9 @@
 # Usage:
 #   sh scripts/check/check-platform-wide-rc-contracts.shs [--root <dir>]
 #   sh scripts/check/check-platform-wide-rc-contracts.shs --selftest
+#   sh scripts/check/check-platform-wide-rc-contracts.shs --contracts
+#     (required PR check: own self-test plus the checks of the repository files,
+#      without the self-tests of the release scripts of item 4)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -27,6 +30,30 @@ check_repo_contracts() {
 
   [ -f "$_rc_yml" ] || { echo "FAIL — missing $_rc_yml" >&2; return 1; }
   [ -f "$_tools_yml" ] || { echo "FAIL — missing $_tools_yml" >&2; return 1; }
+
+  # actions/download-artifact without a name puts a single match straight into
+  # `path`, so a run with one artifact loses its folder. A step that uses it must
+  # hold the plain line `name: <artifact>` directly under a plain `with:` line;
+  # every other spelling is refused. The full sets come through `gh run download -p`.
+  for _set in "$_rc_yml platform-rc" "$_tools_yml platform-tools"; do
+    awk '
+      function flush() { if (uses && !named) { print FILENAME ":" uses > "/dev/stderr"; bad = 1 } uses = 0; named = 0; w = -1 }
+      /^ *(#|$)/ { next }
+      { sub(/\r$/, ""); match($0, /^ */); n = RLENGTH }
+      n < 6 || /^ *- / { flush() }
+      tolower($0) ~ /actions\/download-artifact/ { uses = NR }
+      n <= w { w = -1 }
+      /^ +with:$/ { w = n; next }
+      w >= 0 && n == w + 2 && /^ +name: [A-Za-z0-9][A-Za-z0-9._-]*$/ { named = 1 }
+      END { flush(); exit bad }' "${_set% *}" || {
+      echo "FAIL — the lines above use actions/download-artifact without a plain artifact name: a run with one artifact would count as missing" >&2
+      return 1
+    }
+    grep -Eq "^ *gh run download .* -p '${_set##* }-\*' -D " "${_set% *}" || {
+      echo "FAIL — ${_set% *} does not fetch '${_set##* }-*' with gh run download -p" >&2
+      return 1
+    }
+  done
 
   for _wf in "$_rc_yml" "$_tools_yml"; do
     if grep -Eq -- '--file-workers[= ]+0([[:space:]]|\\|$)' "$_wf"; then
@@ -175,6 +202,7 @@ jobs:
         run: |
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
           gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "library_units=0"
+          gh run download "$GITHUB_RUN_ID" -p 'platform-rc-*' -D in
   linux-phase3-build:
     steps:
       - with:
@@ -202,6 +230,7 @@ jobs:
     steps:
       - run: |
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
+          gh run download "$GITHUB_RUN_ID" -p 'platform-tools-*' -D in
 EOF
   for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do
     {
@@ -258,17 +287,54 @@ EOF
     echo "SELFTEST FAIL: badp3backfill fixture missing simple-compiler-backfill build passed unexpectedly" >&2
     exit 1
   fi
+  # One case per spelling of a download that can match several artifacts. The
+  # first line is a control: the same step with a plain name passes.
+  _dl='      - name: Fetch\n        uses: actions/download-artifact@v7\n'
+  _n=0
+  while IFS= read -r _form; do
+    rm -rf "$_st_tmp/dl"; cp -R "$_st_tmp/good" "$_st_tmp/dl"
+    printf "$_dl$_form\n" >> "$_st_tmp/dl/.github/workflows/platform-wide-tools-rc.yml"
+    _rc=0; _msg=$(check_repo_contracts "$_st_tmp/dl" 2>&1) || _rc=1
+    if [ "$_n" -eq 0 ]; then
+      [ "$_rc" -eq 0 ] || { echo "SELFTEST FAIL: a download by plain name was refused: $_msg" >&2; exit 1; }
+    else
+      case "$_rc:$_msg" in 1:*"without a plain artifact name"*) ;; *) echo "SELFTEST FAIL: download form $_n was not refused for its form ($_form): $_msg" >&2; exit 1 ;; esac
+    fi
+    _n=$((_n + 1))
+  done <<'EOF'
+        with:\n          name: platform-tools-x\n          path: x
+        with:\n          pattern: platform-tools-*\n          path: x
+        with:\n          pattern: >-\n            platform-tools-*\n          path: x
+        with: { pattern: platform-tools-*, path: x }
+        with:\n          "pattern": platform-tools-*\n          path: x
+        with:\n          pattern : platform-tools-*\n          path: x
+        with:\n          pattern: "platform-*"\n          path: x
+        with:\n          path: x
+        with:\n          name: ""\n          path: x
+        with:\n          name: ${{ inputs.none }}\n          path: x
+EOF
+  [ "$_n" -eq 10 ] || { echo "SELFTEST FAIL: $_n of 10 download forms were read" >&2; exit 1; }
+  for _sf in platform-wide-rc platform-wide-tools-rc; do
+    rm -rf "$_st_tmp/dl"; cp -R "$_st_tmp/good" "$_st_tmp/dl"
+    grep -v 'gh run download' "$_st_tmp/good/.github/workflows/$_sf.yml" > "$_st_tmp/dl/.github/workflows/$_sf.yml"
+    _msg=$(check_repo_contracts "$_st_tmp/dl" 2>&1) && { echo "SELFTEST FAIL: $_sf.yml without gh run download passed" >&2; exit 1; }
+    case "$_msg" in *"with gh run download -p"*) ;; *) echo "SELFTEST FAIL: $_sf.yml refused for another reason: $_msg" >&2; exit 1 ;; esac
+  done
   if check_repo_contracts "$_st_tmp/badp3host" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: badp3host fixture testing host/simple passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (7 fixtures)"
+  echo "PASS — check-platform-wide-rc-contracts selftest (19 fixtures)"
 }
 
 case "${1:-}" in
   --selftest)
     run_self_tests
     exit 0
+    ;;
+  --contracts)
+    ( run_self_tests )
+    RUN_SELFTESTS=0
     ;;
   --root)
     ROOT=${2:?}
@@ -281,7 +347,7 @@ case "${1:-}" in
   "")
     ;;
   *)
-    echo "usage: $0 [--root <dir>] [--selftest]" >&2
+    echo "usage: $0 [--root <dir>] [--selftest|--contracts]" >&2
     exit 2
     ;;
 esac
