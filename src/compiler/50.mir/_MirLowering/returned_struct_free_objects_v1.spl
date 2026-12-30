@@ -914,7 +914,8 @@ impl MirLowering:
         kept
 
     me rsf_record_object_unscoped_v1(sym_id: i64, bound_local: LocalId):
-        """Capture rt_object_unscoped creation token for scope-safe block-end release (todo 1149 parity)."""
+        """Capture rt_object_unscoped creation token for scope-safe block-end release (todo 1149 parity).
+        A later object of the same local renews the token of the first."""
         if bound_local.id < 0 or self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
             return
         var b = self.builder
@@ -927,7 +928,7 @@ impl MirLowering:
         val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(special_mask), MirType.i64())
         val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
         val is_obj_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
-        val token_local = b.new_temp(MirType.i64())
+        val token_local = if self.returned_struct_scope_tokens.has(sym_id): LocalId(id: self.returned_struct_scope_tokens[sym_id]) else: b.new_local(None, MirType.i64(), LocalKind.Var)
         val init_zero = b.emit_const_int(0)
         b.emit_copy(token_local, init_zero)
         val probe_block = b.new_block(Some("obj_unscoped_probe"))
@@ -946,7 +947,16 @@ impl MirLowering:
         self.returned_struct_scope_tokens[sym_id] = token_local.id
 
     me emit_object_release_body_v1(sid: i64, lid: i64):
-        """Emit wrapped or guarded-struct release for `sid`/`lid`."""
+        """Emit list, wrapped or guarded-struct release for `sid`/`lid`."""
+        if self.array_release_owned.has(sid):
+            if self.array_release_syms.has(sid) and self.array_release_syms[sid] == 7:
+                self.emit_fresh_trait_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
+            else:
+                self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [], _rsf_array_release_elem_layout_v1.get(sid) ?? "")
+            return
+        if self.returned_struct_wrapped_array_syms.has(sid):
+            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
+            return
         if self.returned_struct_wrapped_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
         elif self.literal_struct_release_syms.has(sid) and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
@@ -981,15 +991,6 @@ impl MirLowering:
             return
         val lid = self.returned_struct_bound_locals[sid]
         self.object_release_emitted_syms[sid] = true
-        if self.array_release_owned.has(sid):
-            if self.array_release_syms.has(sid) and self.array_release_syms[sid] == 7:
-                self.emit_fresh_trait_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
-            else:
-                self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [], _rsf_array_release_elem_layout_v1.get(sid) ?? "")
-            return
-        if self.returned_struct_wrapped_array_syms.has(sid):
-            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
-            return
         if self.returned_struct_scope_tokens.has(sid):
             var b = self.builder
             if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:

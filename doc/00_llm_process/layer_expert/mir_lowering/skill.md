@@ -2116,6 +2116,7 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+- **List release asks for the owner token (`returned_struct_free_objects_v1.spl`, `returned_struct_free_arrays_v1.spl`):** the release of a local list, also of a list in a `Result` and of the old list on `xs = <new list>`, goes through `emit_object_release_for_sym_v1` and frees only when `rt_object_release_ok` accepts the token taken at the store. Row: `native_list_release_owner_token_spec.spl`. Checked memory (`SIMPLE_MEM_HARDEN=1`) is not given to a new owner, so run such programs without it as well.
 
 ## Narrow integer results (2026-12-22)
 
