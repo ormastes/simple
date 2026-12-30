@@ -44,14 +44,17 @@ val CL_LINKAGE_EXPORT: i64 = 0
 val WASM_JIT_MAX_PARAMS: i64 = 8
 val WASM_JIT_ARG_BUF_BYTES: i64 = 64
 # Runtime guard state block appended after the 64-byte arg buffer:
-#   +64: depth (i64)        - active native JIT call depth
+#   +64: unused
 #   +72: fuel (i64)         - remaining entry + back-edge budget
 #   +80: trapped (i64)      - 0=ok, 1=call stack exhausted, 2=step budget exceeded
-#   +88: stack_budget (i64) - remaining native frame byte budget
-val WASM_JIT_OFF_DEPTH: i64 = 64
+#   +88: stack_limit (i64)  - lowest native stack address a frame may start at,
+#                             set by the entry thunk
+# A trap sets the fuel to 0 and returns. Its callers need no check after the
+# call: compiled code has no side effect outside its frame, and their next call
+# or back edge finds no fuel.
 val WASM_JIT_OFF_FUEL: i64 = 72
 val WASM_JIT_OFF_TRAPPED: i64 = 80
-val WASM_JIT_OFF_STACK_BUDGET: i64 = 88
+val WASM_JIT_OFF_STACK_LIMIT: i64 = 88
 val WASM_JIT_TOTAL_BUF_BYTES: i64 = 96
 
 val WASM_JIT_TRAP_NONE: i64 = 0
@@ -59,9 +62,7 @@ val WASM_JIT_TRAP_DEPTH: i64 = 1
 val WASM_JIT_TRAP_STEPS: i64 = 2
 
 val WASM_JIT_MAX_STACK_SLOTS: i64 = 65536
-val WASM_JIT_MAX_CALL_DEPTH: i64 = 1024
 val WASM_JIT_MAX_STACK_BYTES: i64 = 1048576
-val WASM_JIT_FRAME_OVERHEAD_BYTES: i64 = 128
 val WASM_JIT_DEFAULT_MAX_STEPS: i64 = 20000000
 
 # Superinstruction opcodes (must match wasm_decode.spl / wasm_exec.spl).
@@ -481,13 +482,6 @@ fn _emit_branch_copy(ctx: i64, base: i64, sp: i64, arity: i64, dst: i64):
         _slot_store(ctx, base, dst + k, vals[k])
         k = k + 1
 
-fn _emit_func_return(ctx: i64, state_addr: i64, frame_bytes: i64, one: i64, ret_val: i64):
-    val cur_depth = cranelift_load(ctx, CL_TYPE_I64, state_addr, 0)
-    cranelift_store(ctx, cranelift_isub(ctx, cur_depth, one), state_addr, 0)
-    val cur_sbudget = cranelift_load(ctx, CL_TYPE_I64, state_addr, 24)
-    cranelift_store(ctx, cranelift_iadd(ctx, cur_sbudget, cranelift_iconst(ctx, CL_TYPE_I64, frame_bytes)), state_addr, 24)
-    cranelift_return(ctx, ret_val)
-
 fn _emit_backedge_guard(ctx: i64, state_addr: i64, zero: i64, one: i64, trap_steps_blk: i64, cont_blk: i64):
     val fuel = cranelift_load(ctx, CL_TYPE_I64, state_addr, 8)
     val fuel_next = cranelift_isub(ctx, fuel, one)
@@ -522,7 +516,6 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
     val slot_count = f.local_count + f.max_height + 2
     if f.local_count < 0 or f.max_height < 0 or slot_count <= 0 or slot_count > WASM_JIT_MAX_STACK_SLOTS:
         return 0
-    val frame_bytes = slot_count * 8 + WASM_JIT_FRAME_OVERHEAD_BYTES
 
     val name = "__wasm_fn_{li}"
     val ctx = cranelift_begin_function(mod_handle, name, sig)
@@ -531,12 +524,12 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
 
     val entry_blk = cranelift_create_block(ctx)
     cranelift_append_func_params(ctx, entry_blk)
-    val check_depth_blk = cranelift_create_block(ctx)
-    val check_stack_blk = cranelift_create_block(ctx)
-    val check_fuel_blk = cranelift_create_block(ctx)
+    val trap_blk = cranelift_create_block(ctx)
+    val trap_new_blk = cranelift_create_block(ctx)
     val enter_body_blk = cranelift_create_block(ctx)
     val trap_depth_blk = cranelift_create_block(ctx)
     val trap_steps_blk = cranelift_create_block(ctx)
+    val trap_steps_new_blk = cranelift_create_block(ctx)
     val trap_ret_blk = cranelift_create_block(ctx)
 
     var block_for_pc: [i64] = []
@@ -557,31 +550,29 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
     val mask31 = cranelift_iconst(ctx, CL_TYPE_I64, 31)
     val mask63 = cranelift_iconst(ctx, CL_TYPE_I64, 63)
 
-    val entry_trapped = cranelift_load(ctx, CL_TYPE_I64, state_addr, 16)
-    cranelift_brif(ctx, entry_trapped, trap_ret_blk, check_depth_blk)
+    # One branch on the sign of both rests keeps small functions cheap to call.
+    val stack_left = cranelift_isub(ctx, base, cranelift_load(ctx, CL_TYPE_I64, state_addr, 24))
+    val fuel_left = cranelift_isub(ctx, cranelift_load(ctx, CL_TYPE_I64, state_addr, 8), one)
+    val both_ok = cranelift_icmp(ctx, CL_CMP_SGE, cranelift_bor(ctx, stack_left, fuel_left), zero)
+    cranelift_brif(ctx, both_ok, enter_body_blk, trap_blk)
 
-    cranelift_switch_to_block(ctx, check_depth_blk)
-    val entry_depth = cranelift_load(ctx, CL_TYPE_I64, state_addr, 0)
-    val max_depth_v = cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_MAX_CALL_DEPTH)
-    val depth_ok = cranelift_icmp(ctx, CL_CMP_SLT, entry_depth, max_depth_v)
-    cranelift_brif(ctx, depth_ok, check_stack_blk, trap_depth_blk)
+    # The first trap keeps its code while its callers return.
+    cranelift_switch_to_block(ctx, trap_blk)
+    cranelift_brif(ctx, cranelift_load(ctx, CL_TYPE_I64, state_addr, 16), trap_ret_blk, trap_new_blk)
 
-    cranelift_switch_to_block(ctx, check_stack_blk)
-    val entry_sbudget = cranelift_load(ctx, CL_TYPE_I64, state_addr, 24)
-    val frame_cost_v = cranelift_iconst(ctx, CL_TYPE_I64, frame_bytes)
-    val stack_ok = cranelift_icmp(ctx, CL_CMP_SGE, entry_sbudget, frame_cost_v)
-    cranelift_brif(ctx, stack_ok, check_fuel_blk, trap_depth_blk)
-
-    cranelift_switch_to_block(ctx, check_fuel_blk)
-    val entry_fuel = cranelift_load(ctx, CL_TYPE_I64, state_addr, 8)
-    val fuel_ok = cranelift_icmp(ctx, CL_CMP_SGT, entry_fuel, zero)
-    cranelift_brif(ctx, fuel_ok, enter_body_blk, trap_steps_blk)
+    cranelift_switch_to_block(ctx, trap_new_blk)
+    cranelift_brif(ctx, cranelift_icmp(ctx, CL_CMP_SGE, stack_left, zero), trap_steps_new_blk, trap_depth_blk)
 
     cranelift_switch_to_block(ctx, trap_depth_blk)
     cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_TRAP_DEPTH), state_addr, 16)
+    cranelift_store(ctx, zero, state_addr, 8)
     cranelift_return(ctx, zero)
 
+    # A back edge without fuel.
     cranelift_switch_to_block(ctx, trap_steps_blk)
+    cranelift_brif(ctx, cranelift_load(ctx, CL_TYPE_I64, state_addr, 16), trap_ret_blk, trap_steps_new_blk)
+
+    cranelift_switch_to_block(ctx, trap_steps_new_blk)
     cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_TRAP_STEPS), state_addr, 16)
     cranelift_return(ctx, zero)
 
@@ -589,9 +580,7 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
     cranelift_return(ctx, zero)
 
     cranelift_switch_to_block(ctx, enter_body_blk)
-    cranelift_store(ctx, cranelift_iadd(ctx, entry_depth, one), state_addr, 0)
-    cranelift_store(ctx, cranelift_isub(ctx, entry_fuel, one), state_addr, 8)
-    cranelift_store(ctx, cranelift_isub(ctx, entry_sbudget, frame_cost_v), state_addr, 24)
+    cranelift_store(ctx, fuel_left, state_addr, 8)
 
     var p = 0
     while p < f.param_count:
@@ -619,7 +608,7 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
             var terminated = false
             while not terminated:
                 if pc >= n:
-                    _emit_func_return(ctx, state_addr, frame_bytes, one, zero)
+                    cranelift_return(ctx, zero)
                     terminated = true
                     break
                 if pc != start_pc and block_for_pc[pc] != 0:
@@ -784,10 +773,6 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
                         call_args.push(_slot_load(ctx, base, arg_base + a_idx))
                         a_idx = a_idx + 1
                     val ret_v = cranelift_call(ctx, fref, call_args)
-                    val call_trapped = cranelift_load(ctx, CL_TYPE_I64, state_addr, 16)
-                    val call_ok_blk = cranelift_create_block(ctx)
-                    cranelift_brif(ctx, call_trapped, trap_ret_blk, call_ok_blk)
-                    cranelift_switch_to_block(ctx, call_ok_blk)
                     sp = arg_base
                     if cf.result_count == 1:
                         _slot_store(ctx, base, sp, ret_v)
@@ -843,10 +828,10 @@ fn _emit_func_body(m: WasmModule, mod_handle: i64, li: i64, sig: i64, decl_handl
                     terminated = true
                 elif op == 0x0F:
                     val ret_v = if f.result_count == 1: _slot_load(ctx, base, sp - 1) else: zero
-                    _emit_func_return(ctx, state_addr, frame_bytes, one, ret_v)
+                    cranelift_return(ctx, ret_v)
                     terminated = true
                 else:
-                    _emit_func_return(ctx, state_addr, frame_bytes, one, zero)
+                    cranelift_return(ctx, zero)
                     terminated = true
         start_pc = start_pc + 1
 
@@ -869,6 +854,9 @@ fn _emit_entry_thunk(mod_handle: i64, li: i64, param_count: i64, decl_handle: i6
     cranelift_switch_to_block(ctx, blk)
     val fref = cranelift_import_function(ctx, decl_handle)
     val buf_addr = cranelift_iconst(ctx, CL_TYPE_I64, arg_buf)
+    val stack_top = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val stack_limit = cranelift_isub(ctx, stack_top, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_MAX_STACK_BYTES))
+    cranelift_store(ctx, stack_limit, buf_addr, WASM_JIT_OFF_STACK_LIMIT)
     var call_args: [i64] = []
     var i = 0
     while i < param_count:
@@ -1029,10 +1017,8 @@ fn _wasm_jit_invoke_with_steps(jit: WasmJitModule, func_index: i64, args: [i64],
         rt_ptr_write_i64(jit.arg_buf, i * 8, 0)
         i = i + 1
     val budget = if max_steps > 0: max_steps else: WASM_JIT_DEFAULT_MAX_STEPS
-    rt_ptr_write_i64(jit.arg_buf, WASM_JIT_OFF_DEPTH, 0)
     rt_ptr_write_i64(jit.arg_buf, WASM_JIT_OFF_FUEL, budget)
     rt_ptr_write_i64(jit.arg_buf, WASM_JIT_OFF_TRAPPED, WASM_JIT_TRAP_NONE)
-    rt_ptr_write_i64(jit.arg_buf, WASM_JIT_OFF_STACK_BUDGET, WASM_JIT_MAX_STACK_BYTES)
     val res = cranelift_call_function_ptr(ptr, 0, 0)
     if rt_ptr_read_i64(jit.arg_buf, WASM_JIT_OFF_TRAPPED) != WASM_JIT_TRAP_NONE:
         return (false, 0)
