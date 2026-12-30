@@ -359,6 +359,23 @@ fn _fr_units_per_em_known(identity: text) -> i64:
         _fr_upem_value = _fr_upem_memo[identity]
         return _fr_upem_value
     -1
+
+# The parsed font of a loaded face, kept under the identity that the tables above use: its
+# bytes are passed on once for each face, not once for each letter (see
+# sfnt_font_glyph_advance_into).
+val _FACE_FONTS_MAX: i64 = 8
+var _face_fonts: Dict<text, OtFont> = {}
+
+fn _face_font(identity: text, face: FontFaceBytes) -> Option<OtFont>:
+    if _face_fonts.has(identity):
+        return Some(_face_fonts[identity])
+    if val Some(font) = sfnt_glyf_parse_offset_table(face.bytes):
+        if _face_fonts.len() >= _FACE_FONTS_MAX:
+            _face_fonts = {}
+        _face_fonts[identity] = font
+        return Some(font)
+    None
+
 val _FR_TAG_HEAD: u32 = 1751474532u32
 
 fn _fr_units_per_em(identity: text, blob: [u8]) -> i64:
@@ -542,7 +559,7 @@ use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
 use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
-use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, sfnt_hinted_gray_4x4_raster, SfntLcdGlyph, SfntLcdOutline}
+use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_font_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, sfnt_hinted_gray_4x4_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
 use std.common.encoding.font_registry.{selected_font_asset_normal_identity, selected_font_identity_is_asset, FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
 use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
@@ -3730,7 +3747,10 @@ class FontRenderer:
         # falls through to the original path untouched.
         if _blob_len > 0 and _adv_identity != "":
             val _gw_t0 = _fr_probe_now()
-            val _gid_s = _gid_warm(_adv_identity, self.selected_outline.bytes)
+            # Ask for the warm table first: compiled code copies the whole font when
+            # `selected_outline.bytes` is passed on, and this runs for each new letter.
+            val _gid_known = _gid_slot(_adv_identity)
+            val _gid_s = if _gid_known >= 0: _gid_known else: _gid_warm(_adv_identity, self.selected_outline.bytes)
             _fr_probe_add_gadv_warm(_fr_probe_now() - _gw_t0)
             val _gid = _gid_lookup(_gid_s, codepoint)
             # Only a POSITIVE id takes the fast lane. `0` (this face has no such
@@ -3748,7 +3768,8 @@ class FontRenderer:
                 # 0 means the batch could not answer and the per-glyph path
                 # runs unchanged.
                 val _aw_t0 = _fr_probe_now()
-                val _aw_slot = _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline.bytes)
+                val _aw_known = _advw_slot(_adv_identity, font_size)
+                val _aw_slot = if _aw_known >= 0: _aw_known else: _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline.bytes)
                 val _aw_milli = _advw_lookup(_aw_slot, codepoint)
                 val _aw_px = _advw_lookup_px(_aw_slot, codepoint)
                 _fr_probe_add_gadv_batch(_fr_probe_now() - _aw_t0, _aw_px > 0)
@@ -3765,7 +3786,8 @@ class FontRenderer:
                     return _adv_batched
                 var index_meta: [i64] = [0; 20]
                 val _sa_t0 = _fr_probe_now()
-                sfnt_glyph_advance_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX, _gid, font_size.to_i64(), index_meta)
+                if val Some(_face_ot) = _face_font(_adv_identity, self.selected_outline):
+                    sfnt_font_glyph_advance_into(_face_ot, SFNT_GLYPH_SELECTOR_INDEX, _gid, font_size.to_i64(), index_meta)
                 _fr_probe_add_gadv_sfnt(_fr_probe_now() - _sa_t0)
                 if index_meta[7] == 310031 and index_meta[2] > 0:
                     # meta[18] is the unrounded `hmtx` advance in milli-pixels;
@@ -3786,7 +3808,8 @@ class FontRenderer:
                 # decoding in sfnt_measure_glyph_into.
                 var cp_meta: [i64] = [0; 20]
                 val _sa_cp_t0 = _fr_probe_now()
-                sfnt_glyph_advance_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), cp_meta)
+                if val Some(_face_ot) = _face_font(_adv_identity, self.selected_outline):
+                    sfnt_font_glyph_advance_into(_face_ot, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), cp_meta)
                 _fr_probe_add_gadv_sfnt(_fr_probe_now() - _sa_cp_t0)
                 if cp_meta[7] == 310031 and cp_meta[2] > 0:
                     val _adv_cp = if cp_meta[18] > 0:
@@ -5642,13 +5665,16 @@ fn _browser_face_line_units(spec_path: text) -> [i64]:
     val face_idx = _browser_face_ttc_index(spec_path)
     if clean_path == "" or face_idx < 0 or not file_exists(clean_path):
         return []
-    val raw_blob = file_read_bytes(clean_path)
-    if raw_blob.len() == 0:
-        return []
-    val sfnt_blob = sfnt_face_blob(raw_blob, face_idx)
-    if sfnt_blob.len() == 0:
-        return []
-    var units = _sfnt_blob_line_metric_units_for_path(clean_path, sfnt_blob)
+    # The face that will be drawn is read once: through the memo the painter uses.
+    val face = _unmanaged_face_load(spec_path)
+    var units: [i64] = []
+    if face.bytes.len() > 0:
+        units = _sfnt_blob_line_metric_units_for_path(clean_path, face.bytes)
+    else:
+        val sfnt_blob = sfnt_face_blob(file_read_bytes(clean_path), face_idx)
+        if sfnt_blob.len() == 0:
+            return []
+        units = _sfnt_blob_line_metric_units_for_path(clean_path, sfnt_blob)
     if units.len() == 0:
         return units
     if (clean_path.ends_with("/Helvetica.ttc") or clean_path.ends_with("/HelveticaNeue.ttc") or clean_path.ends_with("/Times.ttc") or clean_path.ends_with("/Courier.ttc")) and units.len() == 4 and units[2] == 0:

@@ -127,3 +127,15 @@ Defect 2, reached through a name the landed guard (commit `45e0e8d6`) does
 not check. File as a narrower, still-open instance of that defect rather than
 duplicating its analysis.
 
+
+## 2026-12-31: a different fault on the same values
+
+`val f = some_extern` then `f(x)` now fails MIR lowering (`value is not
+callable`) before the guard above is reached. Not the miscompile of this record.
+Filed as `db/jit_extern_function_value_typed_as_return_type_2026-12-31.sdn`.
+
+## 2026-12-31: a different fault on the same values
+
+`val f = some_extern` then `f(x)` now fails MIR lowering (`value is not
+callable`) before the guard above is reached. Not the miscompile of this record.
+Filed as `db/jit_extern_function_value_typed_as_return_type_2026-12-31.sdn`.

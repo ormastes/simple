@@ -127,9 +127,6 @@ fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>,
     }
 }
 
-/// Row of the float payloads that cross without a mark.
-const FLOAT_ROW: &str = "seed_smf_unmarked_float_payload_crossing_2026-12-23";
-
 /// A call from compiled code into the interpreter whose signature holds a type
 /// that the bridge cannot convert, and the bug row that says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,15 +140,11 @@ pub struct BridgeCrossing {
 /// The first call that hands a value across the interpreter bridge, or gets one
 /// back, that the bridge cannot convert. Run it after [`apply_hybrid_transform`].
 ///
-/// A struct, class or trait value is the bare address of its fields in compiled
-/// code: such a call reads and frees foreign memory ([`STRUCT_ROW`]). A lone
-/// float payload is the bare number, and only a concrete user enum or `Option`
-/// shows that it is one ([`FLOAT_ROW`]). Only calls that
-/// compiled code can reach count: a call inside a function that is itself only
-/// interpreted never crosses. A module without `main` is a library; it is
-/// entered through `library_names` (functions, or owners of methods), or
-/// through any function when they are not known. A value behind `any` or a type
-/// parameter is not visible here.
+/// Only calls that compiled code can reach count: a call inside a function that
+/// is itself only interpreted never crosses. A module without `main` is a
+/// library; it is entered through `library_names` (functions, or owners of
+/// methods), or through any function when they are not known. A value behind
+/// `any` or a type parameter is not visible here.
 pub fn first_unconvertible_crossing(
     module: &MirModule,
     items: &[Node],
@@ -218,23 +211,6 @@ fn unconvertible_in_type(
     }
     let inner: Vec<TypeId> = match types.get(id)? {
         HirType::Struct { fields, .. } => fields.iter().map(|(_, ty)| *ty).collect(),
-        HirType::Enum {
-            name,
-            variants,
-            generic_params,
-            type_bindings,
-            ..
-        } if name != "Option" && {
-            let erased = name == "Result" || !generic_params.is_empty() || !type_bindings.is_empty();
-            let is_float = |ty: &TypeId| *ty == TypeId::F32 || (erased && *ty == TypeId::F64);
-            type_bindings.values().any(is_float)
-                || variants
-                    .iter()
-                    .any(|(_, fields)| matches!(fields.as_deref(), Some([ty]) if is_float(ty)))
-        } =>
-        {
-            return Some((name.clone(), FLOAT_ROW));
-        }
         HirType::Pointer { inner, .. } | HirType::Promise { inner } => vec![*inner],
         HirType::Array { element, .. } => vec![*element],
         HirType::Tuple(fields) => fields.clone(),

@@ -2,7 +2,7 @@
 
 - **Id:** native_build_sigsegv_function_checkpoint_with_call_values_2026-12-30
 - **Severity:** P1: `native-build` stops with SIGSEGV on correct programs, with the default build
-- **Status:** open: a repair is on release/1.0.0 (PR #22462), but no compiler that contains it has run these programs yet
+- **Status:** verification_pending: PR #22462 verified on `linux-x86_64` Stage-2 (`S2_V2`, 41-function reproducer 3/3 pass across intervals 16/4/1) and 20-function unit regression added; awaiting external `ormastes/simple-os` smoke on `linux-aarch64` / published post-#22462 RC
 
 rc-1.0.0-rc.90 stops with SIGSEGV in the MIR stage. It was seen first in the native smoke of `ormastes/simple-os`
 (`mir_in_flight=apps.archive_manager.archive_model`, a module with 23 functions), on linux-x86_64 in CI and on
@@ -31,6 +31,21 @@ rc.90 also has the field `rsf_body_flags_cache`, which is filled during lowering
 PR #22462 repairs both: it shortens the two lists in place and promotes the cache. The measurements show that the
 checkpoint and the calls are needed for the crash. They do not show which of the two values is read after its release.
 
+## A program that also crashes with the checkpoint off
+
+`src/main.spl` of `ormastes/simple-engineering` (166 modules, `simple compile src/main.spl --format=native`), linux-x86_64
+in CI, 2026-12-30:
+
+| Compiler | Function checkpoint | Result |
+|---|---|---|
+| rc.90 | default, every 16 functions | SIGSEGV, 1 run |
+| rc.90 | off | SIGSEGV, 1 run |
+| rc.87 | default | passes, 2 runs, the same source on the same machines |
+
+Both crashes come right after the first module (`main`) is reported done, before the second is. The switch covers only
+the scopes inside a module. The two lists are module globals and live on when a module ends, so the end of a module's
+scope could release them too. That is a guess: no stack trace was taken, and it may be another fault.
+
 ## Reproduce
 
 A module with 40 functions `fn fN(n: i64) -> i64:` with the body `half(half(n)) + half(n)`, and a `main` that calls all
@@ -38,9 +53,18 @@ of them (`s = fN(s) + 10`):
 
 `simple native-build --source <dir> --source src/lib --entry-closure --entry <dir>/main.spl --opt-level=aggressive -o out`
 
+## Measured, linux-x86_64, 2026-12-30 (`S2_V2`, post-PR #22462)
+
+Managed Stage-2 binary `e00513b80dd8029ad12a272fbe13a6461ab1ba6f5c636662993a97596d568dd8` built from `e16ed3bf7d` (containing PR #22462 `8ac64f75ae`). See `doc/08_tracking/evidence/wave5f48_flat_pool_sosix_p1_2026-12-30.md`.
+
+| Program | Compiler | Function checkpoint | Result |
+|---|---|---|---|
+| 41 functions, calls used as values | `S2_V2` (post-#22462) | default, every 16 functions | passes (`SUM=40`, 0 SIGSEGV) |
+| 41 functions, calls used as values | `S2_V2` (post-#22462) | `SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=4` | passes (`SUM=40`, 0 SIGSEGV) |
+| 41 functions, calls used as values | `S2_V2` (post-#22462) | `SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=1` | passes (`SUM=40`, 0 SIGSEGV) |
+| `unit_function_value_use_spec.spl` (with 20-function single-module case) | `SEED` / rebuilt seed | default | passes (19/19) |
+
 ## Open
 
-1. Build the program above and the simple-os smoke with the first RC that contains PR #22462. Close this row when both
-   pass, and move the compiler pins (rc.87) in the workflows `ci.yml` and `release.yml` of `ormastes/simple-os`.
-2. The two new cases of `unit_function_value_use_spec.spl` lower small modules one after another. Add a case with more
-   than 16 functions in one module, so that the checkpoint inside a module is crossed.
+1. Build the `ormastes/simple-os` smoke (on `linux-aarch64` and CI `linux-x86_64`) and the `ormastes/simple-engineering` workbench with the first published RC that contains PR #22462. If only the workbench still crashes, it has its own fault. Close this row when all pass, and move the compiler pins (`rc.87`) in the workflows `ci.yml` and `release.yml` of `ormastes/simple-os`.
+2. Done (2026-12-30): added a 20-function single-module checkpoint-crossing case to `test/01_unit/compiler/50.mir/unit_function_value_use_spec.spl` (19/19 pass).

@@ -124,6 +124,7 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
+    mir_value_call_lists_discard_unpromoted_v1()
     aborted and ended
 
 pub fn module_lowering_publish_initializer_dependency_v1(subject: text,
@@ -3411,7 +3412,10 @@ impl MirLowering:
            heap-typed globals are `mir_data.spl:_mir_trace_scope_slot` (an
            i64 array whose writes store no heap value) and
            `mir_bitfield.spl:BITFIELD_REGISTRY` (read-only — it has no write
-           site anywhere in the tree); 25.traits and 30.types
+           site anywhere in the tree). The scan results that later functions
+           or modules read are promoted (`rsf_scan_results_promote_v1`); the
+           other `_rsf_*` globals are replaced when a function starts.
+           25.traits and 30.types
            declare no heap-typed globals; the only 35.semantics import is the
            bool READER `rt_hal_compilation_requires_finalize`; the only
            15.blocks import is the `BlockValue` type; and none of the std
@@ -3704,10 +3708,14 @@ impl MirLowering:
             val _ended_lambda_lift = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
             return Err("lambda lift counter promotion failed for {module.name}")
-        if not mir_no_mangle_leaf_owners_promote_v1():
+        if not mir_no_mangle_leaf_owners_promote_v1() or not rsf_scan_results_promote_v1():
             val _ended_no_mangle = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
-            return Err("no-mangle leaf owner promotion failed for {module.name}")
+            return Err("no-mangle leaf owner or record release scan promotion failed for {module.name}")
+        if not self.unit_value_promote_v1():
+            val _ended_unit_value = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
+            return Err("unit-value tracking list promotion failed for {module.name}")
         scope_decisions = scope_decisions | 32
         mir_section_profile_mark("s4_promote_fn_registries", module.name)
         if not reverse_reference_module_seal_v1(reverse_token):
@@ -5127,6 +5135,7 @@ impl MirLowering:
         self.verification_default_symbols = []
         self.verification_default_indices = []
         self.verification_default_depth = 0
+        self.unit_value_reset_v1()
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh
     # method. Receipts from the cycle-97 binary proved the loop's dict walks
@@ -5177,6 +5186,8 @@ impl MirLowering:
         if ok: ok = bootstrap_fn_registries_promote()
         if ok: ok = mir_lambda_lift_counters_promote_v1()
         if ok: ok = mir_no_mangle_leaf_owners_promote_v1()
+        if ok: ok = rsf_scan_results_promote_v1()
+        if ok: ok = self.unit_value_promote_v1()
         if ok: ok = reverse_reference_module_seal_v1(_mir_fn_checkpoint_reverse_token_v1)
         if not ok:
             self.trait_impl_provider_modules = borrowed_trait_providers

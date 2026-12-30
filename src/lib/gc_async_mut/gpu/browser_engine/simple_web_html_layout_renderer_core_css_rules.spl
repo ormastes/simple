@@ -1504,12 +1504,30 @@ class _CssExtractCacheEntry:
     rule_limit: i32
     pruned_class_probes: [text]
     markup_scoped_vars: bool
+    # The `@media` preludes that were asked, and what they said. Any window with the same
+    # answers has the same rules. Not known: only the same window has.
+    media_known: bool
+    media: [text]
+    media_answers: [bool]
     rules: Rules
 
 val _CSS_EXTRACT_CACHE_MAX: i32 = 12
 var _css_extract_cache: [_CssExtractCacheEntry] = []
 var _css_extract_cache_hits_count: i64 = 0
 var _css_extract_cache_misses_count: i64 = 0
+var _css_page_sets: i64 = 0
+
+fn _css_entry_fits_window(entry: _CssExtractCacheEntry, viewport_w: i32, viewport_h: i32) -> bool:
+    if entry.viewport_w == viewport_w and entry.viewport_h == viewport_h:
+        return true
+    if not entry.media_known:
+        return false
+    var i = 0
+    while i < entry.media.len():  # cpu-lane-loop-ok: the different `@media` preludes of one page
+        if _media_prelude_applies(entry.media[i], viewport_w, viewport_h) != entry.media_answers[i]:
+            return false
+        i = i + 1
+    true
 
 # `window.matchMedia(query).matches`: the same evaluator the cascade uses for
 # `@media` preludes, including height/orientation against the viewport height.
@@ -1702,7 +1720,8 @@ fn _css_over_limit_line(rules: i32, sheets: i32, first: text) -> text:
 fn _css_extract_cache_store(
     raw_html_len: i64, raw_html: text, style_key_len: i64, style_key: text,
     viewport_w: i32, viewport_h: i32, rule_limit: i32,
-    pruned_class_probes: [text], markup_scoped_vars: bool, rules: Rules
+    pruned_class_probes: [text], markup_scoped_vars: bool,
+    media_known: bool, media: [text], media_answers: [bool], rules: Rules
 ):
     if (_css_extract_cache.len() as i32) >= _CSS_EXTRACT_CACHE_MAX:
         var shifted: [_CssExtractCacheEntry] = []
@@ -1722,6 +1741,9 @@ fn _css_extract_cache_store(
         rule_limit: rule_limit,
         pruned_class_probes: pruned_class_probes,
         markup_scoped_vars: markup_scoped_vars,
+        media_known: media_known,
+        media: media,
+        media_answers: media_answers,
         rules: rules
     ))
 
@@ -1934,12 +1956,6 @@ pub fn css_page_has_own_rules(page: text, root_attrs: text) -> bool:
         split_class_words_trimmed(attr_value(root_attrs, "class")), "light")
     unused_class != ""
 
-# Variables are replaced rule by rule from one state for the whole page.
-fn _css_page_var_state(custom_props: text) -> CssVarResolutionState:
-    val state = CssVarResolutionState.new(custom_props)
-    state.remaining = 65536
-    state
-
 fn _extract_css_vw_with_rule_limit(
     source_html: text, viewport_w: i32, trace_stages: bool,
     requested_rule_limit: i32, viewport_h: i32 = -1
@@ -2015,12 +2031,11 @@ fn _extract_css_vw_with_rule_limit(
         while si >= 0:
             val entry = _css_extract_cache[si]
             if (entry.style_key_len == style_key_len and
-                entry.viewport_w == viewport_w and
-                entry.viewport_h == viewport_h and
                 entry.rule_limit == rule_limit and
                 entry.media_pref_tag == media_pref_tag and
                 not entry.markup_scoped_vars and
-                entry.style_key == style_key):
+                entry.style_key == style_key and
+                _css_entry_fits_window(entry, viewport_w, viewport_h)):
                 var probes_still_absent = true
                 val entry_sup_cls = entry.rules.suppressed_root_cls
                 if entry_sup_cls != "":
@@ -2052,12 +2067,15 @@ fn _extract_css_vw_with_rule_limit(
         if use_cache:
             _css_extract_cache_store(
                 raw_html_len, source_html, style_key_len, style_key,
-                viewport_w, viewport_h, rule_limit, [], false, sheet_rules)
+                viewport_w, viewport_h, rule_limit, [], false, false, [], [], sheet_rules)
         return sheet_rules
     # Single pass over pre-extracted <style> blocks: strip comments once, scan rule bounds once,
     # evaluate @media/@supports/@layer wrappers once, and harvest @property +
     # root + scoped custom properties from the admitted rules.
     var admitted_rules: [_AdmittedCssRule] = []
+    var media_seen: Dict<text, bool> = {}
+    var media: [text] = []
+    var media_answers: [bool] = []
     var layer_tree_names: [text] = [""]
     var layer_tree_children: [[i32]] = [[]]
     var layer_tree_map: Dict<text, i32> = {"": 0}
@@ -2100,6 +2118,10 @@ fn _extract_css_vw_with_rule_limit(
                 match bounds.wrapper_kinds[wrapper_i]:
                     CssWrapperKind.Media:
                         include = _media_prelude_applies(wrapper_prelude, viewport_w, viewport_h)
+                        if not media_seen.has(wrapper_prelude):
+                            media_seen[wrapper_prelude] = true
+                            media.push(wrapper_prelude)
+                            media_answers.push(include)
                     CssWrapperKind.Supports:
                         include = eval_supports_query(
                             wrapper_prelude.substring(9, wrapper_prelude.byte_len()).trim()
@@ -2328,12 +2350,12 @@ fn _extract_css_vw_with_rule_limit(
         root_tier3.join("") +
         root_inline_props
     )
-    val css_var_state = _css_page_var_state(custom_props)
+    val css_var_state = CssVarResolutionState.new(custom_props)
     var theme_states: [CssVarResolutionState] = []
     if not non_root_theme_overflow and non_root_themes.len() > 0:
         for ts in non_root_themes:
             if not root_matched_themes.has(ts.theme_val):
-                theme_states.push(_css_page_var_state(custom_props + ts.prop_entries.join("")))
+                theme_states.push(CssVarResolutionState.new(custom_props + ts.prop_entries.join("")))
             else:
                 theme_states.push(css_var_state)
     if _ppc_on:
@@ -2538,6 +2560,7 @@ fn _extract_css_vw_with_rule_limit(
         print "[web-phase] css_sub ppc_tmpl_us={_ppc_tmpl} ppc_props_us={_ppc_props}" +
             " ppc_var_us={_ppc_var} ppc_scan_us={_ppc_scan}" +
             " ppc_rules_us={_ppc_rules} ppc_append_us={_ppc_append}"
+    _css_page_sets = _css_page_sets + 1
     val result = Rules(
         group_parts: group_parts,
         group_specificities: group_specificities,
@@ -2545,6 +2568,7 @@ fn _extract_css_vw_with_rule_limit(
         important_decls: important_decls,
         custom_props: custom_props,
         page_cascade: true,
+        number: _css_page_sets,
         scoped_prop_rules: scoped_prop_rules,
         suppressed_root_cls: suppressed_root_cls,
         added_root_cls: added_root_cls)
@@ -2567,7 +2591,7 @@ fn _extract_css_vw_with_rule_limit(
         _css_extract_cache_store(
             raw_html_len, source_html, style_key_len, style_key,
             viewport_w, viewport_h, rule_limit,
-            pruned_class_probes, cache_markup_scoped, result
+            pruned_class_probes, cache_markup_scoped, true, media, media_answers, result
         )
     result
 
@@ -3031,7 +3055,7 @@ fn _apply_dom_scoped_custom_props_and_svg_stops(
                 attr_prop_list.push(slot_i)
     if not any_inline_custom_prop_or_var and not any_svg_gradient and active_prop_rules.len() == 0:
         return
-    val var_state = _css_page_var_state(eff_custom_props)
+    val var_state = CssVarResolutionState.new(eff_custom_props)
     var node_ov_slot: [i32] = [-1; nn]
     var ov_pool: [Dict<text, text>] = []
     val empty_ov: Dict<text, text> = {}
@@ -3244,13 +3268,16 @@ pub fn css_apply_page_steps(rules: Rules, filtered: Rules, nodes: [HNode]):
             rules.custom_props, [], nodes, {}, {}, own_vars, gradient,
             filtered.group_parts, filtered.group_specificities, filtered.decls, filtered.important_decls)
 
-fn _filter_page_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
+fn _filter_page_rules_for_dom(rules: Rules, nodes: [HNode], kept: [Rules]) -> Rules:
     """Prune CSS selector groups targeting classes, ids, tags, attributes, or
     `:has()`/`:checked` conditions absent from `nodes`, simplify `:not()`/`:is()`
     options, flatten `:is()`/`:where()` branches while preserving precomputed
     specificities, coalesce consecutive identical-selector rules, relocate
     universal `border: 0 solid` onto border-bearing rules, and scope universal
     or unreachable non-`content` `:before`/`:after` rules onto active hosts.
+
+    `kept` is empty, or holds the result for these rules and an equal page: then only the
+    steps that write into the nodes are done.
     """
     val eff_custom_props = rules.custom_props
     val eff_scoped_rules = rules.scoped_prop_rules
@@ -3464,6 +3491,15 @@ fn _filter_page_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
         dom_ni = dom_ni + 1
     if any_inline_box_spacing:
         present_spaced_tag_groups.push(["[style]"])
+    if kept.len() > 0:
+        val same = kept[0]
+        _normalize_dom_grid_and_bookmark_anchors(
+            nodes, has_any_content_child, same.group_parts, same.decls, same.important_decls)
+        _apply_dom_scoped_custom_props_and_svg_stops(
+            eff_custom_props, eff_scoped_rules, nodes, present_classes, present_attrs_lower,
+            any_inline_custom_prop_or_var, any_svg_gradient,
+            same.group_parts, same.group_specificities, same.decls, same.important_decls)
+        return same
     val dom_node_idx = DomNodeIndex(
         all_elems: all_elems,
         tag_id_map: tag_id_map,
@@ -3903,6 +3939,14 @@ fn _selector_group_can_match_dom(parts: [text], absent: Dict<text, bool>) -> boo
             return false
     true
 
+# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
+pub fn css_page_steps_again(rules: Rules, filtered: Rules, nodes: [HNode]):
+    """What filter_rules_for_dom writes into the nodes, for page rules that it filtered
+    before for a page with the same elements: `filtered` is what it returned."""
+    selector_states_set_live(simple_web_interaction_armed())
+    val _same = _filter_page_rules_for_dom(rules, nodes, [filtered])
+    selector_states_set_live(false)
+
 pub fn filter_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
     """Prune CSS selector groups targeting classes, ids, or tags absent from `nodes`.
 
@@ -3912,7 +3956,7 @@ pub fn filter_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
     if rules.page_cascade:
         # With a state waiting for this render, its rules are not dead ones.
         selector_states_set_live(simple_web_interaction_armed())
-        val page_rules = _filter_page_rules_for_dom(rules, nodes)
+        val page_rules = _filter_page_rules_for_dom(rules, nodes, [])
         selector_states_set_live(false)
         return page_rules
     if rules.group_parts.len() == 0:

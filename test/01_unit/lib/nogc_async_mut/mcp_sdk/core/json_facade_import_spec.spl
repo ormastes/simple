@@ -1,0 +1,74 @@
+# @cover src/lib/nogc_async_mut/mcp_sdk/core/json.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Every mcp_sdk module finds its JSON helpers in the async facade
+
+`use std.mcp_sdk.core.json.{..}` resolves to the async facade in a native
+build. The facade passes on a fixed list, so a helper that is new in the sync
+module must be added there too. If it is not, the build warns with
+W-HIR-UNDECL-IMPORT-001, and it stops with E-HIR-IMPORT-NAME-004 when a glob
+import supplies the same name. The interpreter accepts the import either way,
+so this spec lowers the real source files with the compiler's own import
+resolution.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, module_surface_canonical_path}
+
+val SYNC_JSON = "lib.nogc_sync_mut.mcp_sdk.core.json"
+val ASYNC_JSON = "lib.nogc_async_mut.mcp_sdk.core.json"
+
+val PROBE = "lib.nogc_sync_mut.mcp_sdk.probe"
+val IMPORTERS = [
+    "nogc_sync_mut/mcp_sdk/core/errors", "nogc_sync_mut/mcp_sdk/core/jsonrpc",
+    "nogc_sync_mut/mcp_sdk/core/mod", "nogc_sync_mut/mcp_sdk/core/types",
+    "nogc_sync_mut/mcp_sdk/server/app", "nogc_sync_mut/mcp_sdk/server/builder",
+    "nogc_sync_mut/mcp_sdk/server/method_detect", "nogc_sync_mut/mcp_sdk/server/pagination",
+    "nogc_sync_mut/mcp_sdk/server/registry", "nogc_sync_mut/mcp_sdk/server/router",
+    "nogc_sync_mut/mcp_sdk/server/state", "nogc_sync_mut/mcp_sdk/transport/stdio",
+    "nogc_async_mut/mcp/helpers_compat"
+]
+
+# Names the compiler could not find behind the given import lines.
+fn undeclared_imports(import_lines: text) -> [text]:
+    val log = Logger(level: 0)
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    for module_name in [SYNC_JSON, ASYNC_JSON]:
+        val path = "src/" + module_name.replace(".", "/") + ".spl"
+        val content = file_read(path)
+        val canonical = module_surface_canonical_path(path)
+        val source = SourceFile(path: path, content: content, module_name: module_name)
+        val parsed = parse_full_frontend(content, path, module_name, log)
+        expect(builder.add_parsed_canonical(parsed, source, i, canonical).is_ok()).to_equal(true)
+        # The facade names its source without the `lib.` prefix.
+        expect(builder.add_alias_canonical_identity(module_name.replace("lib.", ""), content, canonical).is_ok()).to_equal(true)
+        i = i + 1
+    val probe_src = import_lines + "\nfn probe() -> i64:\n    1\n"
+    var lowering = hirlowering_for_module(PROBE, builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(probe_src, "src/lib/nogc_sync_mut/mcp_sdk/probe.spl", PROBE, log))
+    lowering.undeclared_import_origins
+
+fn json_import_line(importer: text) -> text:
+    for line in file_read("src/lib/{importer}.spl").split("\n"):
+        if line.starts_with("use std.mcp_sdk.core.json."):
+            return line
+    ""
+
+describe "nogc_async_mut mcp_sdk JSON facade":
+    it "has every name the library imports through it":
+        step("Collect the JSON import line of each importing module")
+        var lines = ""
+        for importer in IMPORTERS:
+            val line = json_import_line(importer)
+            expect(line).to_contain("std.mcp_sdk.core.json.")
+            lines = lines + line + "\n"
+        step("Resolve them, plus one name that does not exist as a control")
+        val missing = undeclared_imports(lines + "use std.mcp_sdk.core.json.\{no_such_helper\}\n")
+        expect(missing.join(" ")).to_equal(ASYNC_JSON + ".no_such_helper")

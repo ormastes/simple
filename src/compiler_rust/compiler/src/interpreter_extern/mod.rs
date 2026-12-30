@@ -1681,6 +1681,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_crc32_text", file_io::rt_crc32_text);
     insert_simple!("rt_file_create_excl", file_io::rt_file_create_excl);
     insert_simple!("rt_file_publish_noreplace", file_io::rt_file_publish_noreplace);
+    insert_simple!("rt_shared_parse_cell_read_v1", file_io::rt_shared_parse_cell_read_v1);
     insert_simple!("rt_process_rss_kib", file_io::rt_process_rss_kib);
     insert_simple!("rt_process_hwm_kib", file_io::rt_process_hwm_kib);
     insert_simple!("rt_process_last_child_peak_rss_kib", file_io::rt_process_last_child_peak_rss_kib);
@@ -2305,6 +2306,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_sosix_darwin_snapshot_v1_ack_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_darwin_bound_image_v1_start_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_directory_pair_open_v1", system::rt_sosix_directory_pair_v1_unavailable);
+    insert_simple!("rt_sosix_directory_pair_check_v1", system::rt_sosix_directory_pair_check_v1);
     insert_simple!("rt_sosix_directory_pair_revalidate_v1", system::rt_sosix_directory_pair_v1_unavailable);
     insert_simple!("rt_sosix_directory_pair_snapshot_v1", system::rt_sosix_directory_pair_v1_unavailable);
     insert_simple!("rt_sosix_directory_pair_close_v1", system::rt_sosix_directory_pair_v1_unavailable);

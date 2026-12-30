@@ -1,0 +1,338 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.simple_lsp_mcp.lsp_query_inproc.{lsp_query_inproc_dispatch_v1}
+use app.cli.query_engine.{QueryLineV1, QueryColumnV1, engine_find_definition_at_lines, engine_find_references_at_lines}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn shadow_and_literals_fixture_v1() -> text:
+    val tq = "\"\"\""
+    var lines: [text] = []
+    lines.push("fn cb_target_v1(n: i64) -> i64:")
+    lines.push("    n + 1")
+    lines.push("")
+    lines.push("fn cb_global_caller_v1() -> i64:")
+    lines.push("    cb_target_v1(10)")
+    lines.push("")
+    lines.push("fn cb_param_shadow_v1(cb_target_v1: i64) -> i64:")
+    lines.push("    val res = cb_target_v1 + 2")
+    lines.push("    res")
+    lines.push("")
+    lines.push("fn cb_local_shadow_v1() -> i64:")
+    lines.push("    val cb_target_v1 = cb_target_v1(3)")
+    lines.push("    val text1 = \"cb_target_v1\"")
+    lines.push("    val text2 = 'cb_target_v1'")
+    lines.push("    val text3 = " + tq)
+    lines.push("cb_target_v1")
+    lines.push(tq)
+    lines.push("    # cb_target_v1 in comment")
+    lines.push("    cb_target_v1")
+    lines.push("")
+    lines.join("\n")
+
+fn nested_blocks_fixture_v1() -> text:
+    var lines: [text] = []
+    lines.push("fn cb_item_v1() -> i64:")
+    lines.push("    0")
+    lines.push("")
+    lines.push("fn cb_blocks_v1(xs: [i64]) -> i64:")
+    lines.push("    var acc = 0")
+    lines.push("    for cb_item_v1 in xs:")
+    lines.push("        acc = acc + cb_item_v1")
+    lines.push("    val base = cb_item_v1()")
+    lines.push("    if base > 0:")
+    lines.push("        val acc = 99")
+    lines.push("        return acc")
+    lines.push("    else:")
+    lines.push("        val pair = (1, 2)")
+    lines.push("        val (acc, other) = pair")
+    lines.push("        return acc + other")
+    lines.push("    acc")
+    lines.push("")
+    lines.join("\n")
+
+fn case_and_multiline_param_fixture_v1() -> text:
+    var lines: [text] = []
+    lines.push("fn cb_pat_v1() -> i64:")
+    lines.push("    1")
+    lines.push("")
+    lines.push("fn cb_multi_param_v1(")
+    lines.push("    first: i64,")
+    lines.push("    cb_pat_v1: i64,")
+    lines.push(") -> i64:")
+    lines.push("    cb_pat_v1 + first")
+    lines.push("")
+    lines.push("fn cb_case_shadow_v1(opt: i64?) -> i64:")
+    lines.push("    match opt:")
+    lines.push("        case Some(cb_pat_v1):")
+    lines.push("            cb_pat_v1 + 2")
+    lines.push("        case None:")
+    lines.push("            cb_pat_v1()")
+    lines.push("")
+    lines.join("\n")
+
+fn dotted_generic_and_typed_tuple_fixture_v1() -> text:
+    var lines: [text] = []
+    lines.push("struct CbTypeV1:")
+    lines.push("    cb_member_v1: i64")
+    lines.push("")
+    lines.push("fn cb_member_v1() -> i64:")
+    lines.push("    0")
+    lines.push("")
+    lines.push("fn cb_gparam_v1() -> i64:")
+    lines.push("    0")
+    lines.push("")
+    lines.push("fn cb_dotted_case_v1(obj: CbTypeV1, cb_member_v1: i64) -> i64:")
+    lines.push("    val prev = obj.cb_member_v1")
+    lines.push("    prev + cb_member_v1")
+    lines.push("")
+    lines.push("fn cb_generic_v1<T: Bound>(")
+    lines.push("    val cb_gparam_v1: T,")
+    lines.push(") -> T:")
+    lines.push("    cb_gparam_v1")
+    lines.push("")
+    lines.push("fn cb_typed_tuple_v1(pair: (CbTypeV1, i64)) -> CbTypeV1:")
+    lines.push("    val (first: CbTypeV1, second: i64) = pair")
+    lines.push("    val copy: CbTypeV1 = first")
+    lines.push("    copy")
+    lines.push("")
+    lines.join("\n")
+
+describe "LSP cursor-aware binding resolution and non-code filtering":
+    it "resolves param shadowing global fn and restricts param references to its function":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-param-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, shadow_and_literals_fixture_v1())).to_equal(true)
+
+        val defn = lsp_query_inproc_dispatch_v1("definition", path, 8, 15)
+        val refs = lsp_query_inproc_dispatch_v1("references", path, 8, 15)
+        dir_remove_all(root)
+
+        expect(defn.handled).to_equal(true)
+        expect(defn.code).to_equal(0)
+        expect(defn.text).to_contain(path + ":7:")
+        expect(defn.text).to_contain("[param]")
+        expect(defn.text.contains(path + ":1:")).to_equal(false)
+
+        expect(refs.handled).to_equal(true)
+        expect(refs.code).to_equal(0)
+        expect(refs.text).to_contain(path + ":7:")
+        expect(refs.text).to_contain(path + ":8:")
+        expect(refs.text.contains(path + ":1:")).to_equal(false)
+        expect(refs.text.contains(path + ":5:")).to_equal(false)
+        expect(refs.text.contains(path + ":12:")).to_equal(false)
+        expect(refs.text.contains(path + ":19:")).to_equal(false)
+
+    it "resolves local shadow vs RHS global initializer and excludes comments and all string kinds":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-local-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, shadow_and_literals_fixture_v1())).to_equal(true)
+
+        val local_def = lsp_query_inproc_dispatch_v1("definition", path, 19, 5)
+        val local_refs = lsp_query_inproc_dispatch_v1("references", path, 19, 5)
+        val rhs_def = lsp_query_inproc_dispatch_v1("definition", path, 12, 24)
+        val comment_def = lsp_query_inproc_dispatch_v1("definition", path, 18, 8)
+        val str_refs = lsp_query_inproc_dispatch_v1("references", path, 13, 19)
+        val triple_refs = lsp_query_inproc_dispatch_v1("references", path, 16, 3)
+        dir_remove_all(root)
+
+        expect(local_def.code).to_equal(0)
+        expect(local_def.text).to_contain(path + ":12:")
+        expect(local_def.text.contains(path + ":1:")).to_equal(false)
+
+        expect(local_refs.code).to_equal(0)
+        expect(local_refs.text).to_contain(path + ":12:")
+        expect(local_refs.text).to_contain(path + ":19:")
+        expect(local_refs.text.contains(path + ":1:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":5:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":7:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":8:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":13:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":14:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":16:")).to_equal(false)
+        expect(local_refs.text.contains(path + ":18:")).to_equal(false)
+
+        expect(rhs_def.code).to_equal(0)
+        expect(rhs_def.text).to_contain(path + ":1:")
+        expect(rhs_def.text.contains(path + ":12:")).to_equal(false)
+
+        expect(comment_def.code).to_equal(1)
+        expect(str_refs.code).to_equal(1)
+        expect(triple_refs.code).to_equal(1)
+
+    it "excludes shadowed function bodies, comments, and string literals from global references":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-global-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, shadow_and_literals_fixture_v1())).to_equal(true)
+
+        val global_refs = lsp_query_inproc_dispatch_v1("references", path, 5, 5)
+        dir_remove_all(root)
+
+        expect(global_refs.handled).to_equal(true)
+        expect(global_refs.code).to_equal(0)
+        expect(global_refs.text).to_contain(path + ":1:")
+        expect(global_refs.text).to_contain(path + ":5:")
+        expect(global_refs.text).to_contain(path + ":12:")
+        expect(global_refs.text.contains(path + ":7:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":8:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":13:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":14:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":16:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":18:")).to_equal(false)
+        expect(global_refs.text.contains(path + ":19:")).to_equal(false)
+
+    it "scopes for-loop variables and nested if/else and tuple-destructured bindings":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-blocks-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, nested_blocks_fixture_v1())).to_equal(true)
+
+        val loop_def = lsp_query_inproc_dispatch_v1("definition", path, 7, 21)
+        val loop_refs = lsp_query_inproc_dispatch_v1("references", path, 7, 21)
+        val after_loop_def = lsp_query_inproc_dispatch_v1("definition", path, 8, 16)
+        val after_loop_refs = lsp_query_inproc_dispatch_v1("references", path, 8, 16)
+        val if_def = lsp_query_inproc_dispatch_v1("definition", path, 11, 16)
+        val if_refs = lsp_query_inproc_dispatch_v1("references", path, 11, 16)
+        val else_def = lsp_query_inproc_dispatch_v1("definition", path, 15, 16)
+        val else_refs = lsp_query_inproc_dispatch_v1("references", path, 15, 16)
+        val outer_def = lsp_query_inproc_dispatch_v1("definition", path, 16, 5)
+        val outer_refs = lsp_query_inproc_dispatch_v1("references", path, 16, 5)
+        dir_remove_all(root)
+
+        expect(loop_def.code).to_equal(0)
+        expect(loop_def.text).to_contain(path + ":6:")
+        expect(loop_def.text.contains(path + ":1:")).to_equal(false)
+        expect(loop_refs.text).to_contain(path + ":6:")
+        expect(loop_refs.text).to_contain(path + ":7:")
+        expect(loop_refs.text.contains(path + ":1:")).to_equal(false)
+        expect(loop_refs.text.contains(path + ":8:")).to_equal(false)
+
+        expect(after_loop_def.code).to_equal(0)
+        expect(after_loop_def.text).to_contain(path + ":1:")
+        expect(after_loop_refs.text).to_contain(path + ":1:")
+        expect(after_loop_refs.text).to_contain(path + ":8:")
+        expect(after_loop_refs.text.contains(path + ":6:")).to_equal(false)
+        expect(after_loop_refs.text.contains(path + ":7:")).to_equal(false)
+
+        expect(if_def.code).to_equal(0)
+        expect(if_def.text).to_contain(path + ":10:")
+        expect(if_refs.text).to_contain(path + ":10:")
+        expect(if_refs.text).to_contain(path + ":11:")
+        expect(if_refs.text.contains(path + ":5:")).to_equal(false)
+        expect(if_refs.text.contains(path + ":14:")).to_equal(false)
+        expect(if_refs.text.contains(path + ":16:")).to_equal(false)
+
+        expect(else_def.code).to_equal(0)
+        expect(else_def.text).to_contain(path + ":14:")
+        expect(else_refs.text).to_contain(path + ":14:")
+        expect(else_refs.text).to_contain(path + ":15:")
+        expect(else_refs.text.contains(path + ":5:")).to_equal(false)
+        expect(else_refs.text.contains(path + ":10:")).to_equal(false)
+
+        expect(outer_def.code).to_equal(0)
+        expect(outer_def.text).to_contain(path + ":5:")
+        expect(outer_refs.text).to_contain(path + ":5:")
+        expect(outer_refs.text).to_contain(path + ":7:")
+        expect(outer_refs.text).to_contain(path + ":16:")
+        expect(outer_refs.text.contains(path + ":10:")).to_equal(false)
+        expect(outer_refs.text.contains(path + ":11:")).to_equal(false)
+        expect(outer_refs.text.contains(path + ":14:")).to_equal(false)
+        expect(outer_refs.text.contains(path + ":15:")).to_equal(false)
+
+    it "scopes multi-line function parameters and match case pattern bindings":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-case-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, case_and_multiline_param_fixture_v1())).to_equal(true)
+
+        val mp_def = lsp_query_inproc_dispatch_v1("definition", path, 8, 5)
+        val mp_refs = lsp_query_inproc_dispatch_v1("references", path, 8, 5)
+        val case_def = lsp_query_inproc_dispatch_v1("definition", path, 13, 13)
+        val case_refs = lsp_query_inproc_dispatch_v1("references", path, 13, 13)
+        val none_def = lsp_query_inproc_dispatch_v1("definition", path, 15, 13)
+        val none_refs = lsp_query_inproc_dispatch_v1("references", path, 15, 13)
+        dir_remove_all(root)
+
+        expect(mp_def.code).to_equal(0)
+        expect(mp_def.text).to_contain(path + ":6:")
+        expect(mp_def.text).to_contain("[param]")
+        expect(mp_def.text.contains(path + ":1:")).to_equal(false)
+        expect(mp_refs.text).to_contain(path + ":6:")
+        expect(mp_refs.text).to_contain(path + ":8:")
+        expect(mp_refs.text.contains(path + ":1:")).to_equal(false)
+        expect(mp_refs.text.contains(path + ":12:")).to_equal(false)
+
+        expect(case_def.code).to_equal(0)
+        expect(case_def.text).to_contain(path + ":12:")
+        expect(case_def.text).to_contain("[case]")
+        expect(case_def.text.contains(path + ":1:")).to_equal(false)
+        expect(case_refs.text).to_contain(path + ":12:")
+        expect(case_refs.text).to_contain(path + ":13:")
+        expect(case_refs.text.contains(path + ":1:")).to_equal(false)
+        expect(case_refs.text.contains(path + ":15:")).to_equal(false)
+
+        expect(none_def.code).to_equal(0)
+        expect(none_def.text).to_contain(path + ":1:")
+        expect(none_def.text.contains(path + ":12:")).to_equal(false)
+        expect(none_refs.text).to_contain(path + ":1:")
+        expect(none_refs.text).to_contain(path + ":15:")
+        expect(none_refs.text.contains(path + ":6:")).to_equal(false)
+        expect(none_refs.text.contains(path + ":8:")).to_equal(false)
+        expect(none_refs.text.contains(path + ":12:")).to_equal(false)
+        expect(none_refs.text.contains(path + ":13:")).to_equal(false)
+
+    it "keeps dotted member cursors out of local bindings and handles generic bounds and typed tuple patterns":
+        val root = secure_temp_dir(TMP_ROOT, "simple-lsp-cb-edge-v1-").unwrap()
+        val path = root + "/fixture.spl"
+        expect(file_write(path, dotted_generic_and_typed_tuple_fixture_v1())).to_equal(true)
+
+        # Dotted member access `obj.cb_member_v1` (line 11 col 20) vs param `cb_member_v1` (line 12 col 12)
+        val (dot_def_lines, dot_def_code) = engine_find_definition_at_lines(
+            path, QueryLineV1(value: 11), QueryColumnV1(value: 20), "cb_member_v1")
+        val (dot_ref_lines, dot_ref_code) = engine_find_references_at_lines(
+            path, QueryLineV1(value: 11), QueryColumnV1(value: 20), "cb_member_v1")
+        val (param_ref_lines, param_ref_code) = engine_find_references_at_lines(
+            path, QueryLineV1(value: 12), QueryColumnV1(value: 12), "cb_member_v1")
+
+        # Generic trait bound `fn cb_generic_v1<T: Bound>(\n    val cb_gparam_v1: T,\n)` (body use line 17 col 5)
+        val gen_def = lsp_query_inproc_dispatch_v1("definition", path, 17, 5)
+        val gen_refs = lsp_query_inproc_dispatch_v1("references", path, 17, 5)
+
+        # Typed tuple destructuring `val (first: CbTypeV1, second: i64) = pair` (type ref line 21 col 15)
+        val type_def = lsp_query_inproc_dispatch_v1("definition", path, 21, 15)
+        val type_refs = lsp_query_inproc_dispatch_v1("references", path, 21, 15)
+        dir_remove_all(root)
+
+        val dot_def_text = dot_def_lines.join("\n")
+        val dot_ref_text = dot_ref_lines.join("\n")
+        val param_ref_text = param_ref_lines.join("\n")
+
+        expect(dot_def_code).to_equal(0)
+        expect(dot_def_text.contains(path + ":10:")).to_equal(false)
+        expect(dot_ref_code).to_equal(0)
+        expect(dot_ref_text).to_contain(path + ":11:")
+        expect(dot_ref_text.contains(path + ":10:")).to_equal(false)
+        expect(dot_ref_text.contains(path + ":12:")).to_equal(false)
+
+        expect(param_ref_code).to_equal(0)
+        expect(param_ref_text).to_contain(path + ":10:")
+        expect(param_ref_text).to_contain(path + ":12:")
+        expect(param_ref_text.contains(path + ":11:")).to_equal(false)
+
+        expect(gen_def.code).to_equal(0)
+        expect(gen_def.text).to_contain(path + ":15:")
+        expect(gen_def.text).to_contain("[param]")
+        expect(gen_def.text.contains(path + ":7:")).to_equal(false)
+        expect(gen_refs.code).to_equal(0)
+        expect(gen_refs.text).to_contain(path + ":15:")
+        expect(gen_refs.text).to_contain(path + ":17:")
+        expect(gen_refs.text.contains(path + ":7:")).to_equal(false)
+
+        expect(type_def.code).to_equal(0)
+        expect(type_def.text).to_contain(path + ":1:")
+        expect(type_def.text.contains(path + ":20:")).to_equal(false)
+        expect(type_refs.code).to_equal(0)
+        expect(type_refs.text).to_contain(path + ":1:")
+        expect(type_refs.text).to_contain(path + ":19:")
+        expect(type_refs.text).to_contain(path + ":20:")
+        expect(type_refs.text).to_contain(path + ":21:")

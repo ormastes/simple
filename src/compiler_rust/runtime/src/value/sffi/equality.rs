@@ -5,7 +5,8 @@ use crate::value::collections::{RuntimeArray, RuntimeTuple};
 use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjectType, HeapUInt};
 use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
 use crate::value::value_struct_layout::{
-    lookup_raw_value_struct_info, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
+    decode_struct_char_slot, lookup_raw_value_struct_info, lookup_value_struct, read_struct_i64, read_struct_u32,
+    read_struct_u64,
     struct_field_valid, unpack_struct_layout_field_kind, ValueStructFieldKind, RT_SFIELD_BOOL, RT_SFIELD_F32,
     RT_SFIELD_F64, RT_SFIELD_RAW64, RT_STRUCT_LAYOUT_HAS_VTABLE_BIT,
 };
@@ -264,7 +265,17 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
             unsafe {
                 let mut hash = fnv1a_bits((*ep).enum_id as u64);
                 hash = hash.wrapping_mul(0x100000001b3) ^ fnv1a_bits((*ep).discriminant as u64);
-                hash.wrapping_mul(0x100000001b3) ^ value_hash_inner((*ep).payload, depth + 1)
+                let payload_hash =
+                    if ((*ep).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                        let mut d = f64::from_bits((*ep).payload.to_raw());
+                        if d == 0.0 {
+                            d = 0.0;
+                        }
+                        fnv1a_bits(d.to_bits())
+                    } else {
+                        value_hash_inner((*ep).payload, depth + 1)
+                    };
+                hash.wrapping_mul(0x100000001b3) ^ payload_hash
             }
         }
         Some(HeapObjectType::Unit) => {
@@ -370,6 +381,13 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                                 let b = read_struct_i64(base, field.byte_offset) != 0;
                                 value_hash_inner(RuntimeValue::from_bool(b), depth + 1)
                             }
+                            ValueStructFieldKind::Char => {
+                                let raw = read_struct_u64(base, field.byte_offset);
+                                match decode_struct_char_slot(raw) {
+                                    Some(ch) => value_hash_inner(RuntimeValue::from_char(ch), depth + 1),
+                                    None => fnv1a_bits(raw),
+                                }
+                            }
                             ValueStructFieldKind::F64 => {
                                 let mut d = f64::from_bits(read_struct_u64(base, field.byte_offset));
                                 if d == 0.0 {
@@ -384,7 +402,7 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                                 }
                                 fnv1a_bits(d.to_bits())
                             }
-                            ValueStructFieldKind::Tagged => {
+                            ValueStructFieldKind::Tagged | ValueStructFieldKind::OptionalTagged => {
                                 let rv = RuntimeValue::from_raw(read_struct_u64(base, field.byte_offset));
                                 value_hash_inner(rv, depth + 1)
                             }
@@ -549,6 +567,25 @@ unsafe fn heap_value_eq(
             if (*ea).enum_id != (*eb).enum_id || (*ea).discriminant != (*eb).discriminant {
                 return false;
             }
+            let raw_a = ((*ea).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            let raw_b = ((*eb).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            if raw_a || raw_b {
+                let fa = if raw_a {
+                    Some(f64::from_bits((*ea).payload.to_raw()))
+                } else if (*ea).payload.is_float() {
+                    Some((*ea).payload.as_float())
+                } else {
+                    None
+                };
+                let fb = if raw_b {
+                    Some(f64::from_bits((*eb).payload.to_raw()))
+                } else if (*eb).payload.is_float() {
+                    Some((*eb).payload.as_float())
+                } else {
+                    None
+                };
+                return matches!((fa, fb), (Some(x), Some(y)) if x == y);
+            }
             // A canonical `Option::Some` holding a tagged float (generic or
             // untyped producer) may meet one holding raw IEEE bits (explicit
             // typed `Some(x)`): compare both payloads as floats so `-0.0 ==
@@ -688,6 +725,15 @@ unsafe fn typed_value_struct_eq(
             ValueStructFieldKind::Bool => {
                 (read_struct_i64(base_a, field.byte_offset) != 0) == (read_struct_i64(base_b, field.byte_offset) != 0)
             }
+            ValueStructFieldKind::Char => {
+                let ra = read_struct_u64(base_a, field.byte_offset);
+                let rb = read_struct_u64(base_b, field.byte_offset);
+                match (decode_struct_char_slot(ra), decode_struct_char_slot(rb)) {
+                    (Some(ca), Some(cb)) => ca == cb,
+                    (None, None) => ra == rb,
+                    _ => false,
+                }
+            }
             ValueStructFieldKind::F64 => {
                 f64::from_bits(read_struct_u64(base_a, field.byte_offset))
                     == f64::from_bits(read_struct_u64(base_b, field.byte_offset))
@@ -696,7 +742,7 @@ unsafe fn typed_value_struct_eq(
                 f32::from_bits(read_struct_u32(base_a, field.byte_offset))
                     == f32::from_bits(read_struct_u32(base_b, field.byte_offset))
             }
-            ValueStructFieldKind::Tagged => {
+            ValueStructFieldKind::Tagged | ValueStructFieldKind::OptionalTagged => {
                 let fa = RuntimeValue::from_raw(read_struct_u64(base_a, field.byte_offset));
                 let fb = RuntimeValue::from_raw(read_struct_u64(base_b, field.byte_offset));
                 value_eq_inner(fa, fb, visited)

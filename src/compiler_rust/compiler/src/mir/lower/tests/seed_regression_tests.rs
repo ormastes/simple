@@ -1185,3 +1185,85 @@ fn check_opt_param_eq_none(x: Big?) -> bool:
         );
     }
 }
+
+#[test]
+fn unused_generic_trait_default_from_iter_omits_unresolved_array_from_iter_in_mir() {
+    let mir = compile_to_mir(
+        r#"trait IterLike:
+    type Item
+    me next() -> Option<Self.Item>
+    fn collect<C: FromIterLike<Self.Item>>(self) -> C:
+        return C.from_iter(self)
+
+trait FromIterLike<T>:
+    fn from_iter<I: IterLike<Item=T>>(iter: I) -> Self
+
+struct One:
+    n: i64
+
+impl IterLike for One:
+    type Item = i64
+    me next() -> Option<Self.Item>:
+        return None
+
+fn main():
+    val x = One(n: 1)
+    val _ = x.next()
+"#,
+    )
+    .expect("compile_to_mir should omit unspecialized One.collect template");
+
+    assert!(
+        !mir.functions.iter().any(|f| has_call(f, "array.from_iter")),
+        "unspecialized generic trait default must not emit array.from_iter call: {:?}",
+        mir.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(
+        !mir.vtable_impls
+            .iter()
+            .any(|(_, _, _, slots, _)| slots.iter().flatten().any(|s| s == "One.collect")),
+        "unspecialized generic trait default must not populate vtable slot: {:?}",
+        mir.vtable_impls
+    );
+}
+
+#[test]
+fn extern_fn_bound_to_local_has_function_type_and_lowers_indirect_call() {
+    let mir = compile_to_mir(
+        r#"extern fn rt_file_exists(path: text) -> bool
+
+fn probe(p: text) -> bool:
+    val f = rt_file_exists
+    return f(p)
+"#,
+    )
+    .expect("val f = rt_file_exists; f(p) must lower cleanly through HIR and MIR");
+
+    let probe = mir_fn(&mir, "probe");
+    let loaded_ty = probe
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .find_map(|inst| match inst {
+            MirInst::GlobalLoad { global_name, ty, .. } if global_name == "rt_file_exists" => Some(*ty),
+            _ => None,
+        })
+        .expect("probe must emit GlobalLoad for rt_file_exists");
+    assert!(
+        matches!(
+            mir.type_registry.get(loaded_ty),
+            Some(crate::hir::HirType::Function { params, ret })
+                if params.as_slice() == [crate::hir::TypeId::STRING] && *ret == crate::hir::TypeId::BOOL
+        ),
+        "expected fn(text) -> bool for rt_file_exists GlobalLoad, got {:?}",
+        mir.type_registry.get(loaded_ty)
+    );
+    assert!(
+        probe
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::IndirectCall { .. })),
+        "probe must emit IndirectCall for f(p)"
+    );
+}

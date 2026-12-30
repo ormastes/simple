@@ -2365,3 +2365,109 @@ fn scratch_finish_to_string_leaves_scratch_unborrowed_across_memory_trap() {
     assert_eq!(call1(h, "run_replace", 5), (0, 8 * 1024 * 1024 + 5));
     cleanup(h);
 }
+
+fn has_jit_symbol(handle: i64, sym: &str) -> bool {
+    let sb = lock_unpoisoned(&SANDBOXES).get(&handle).cloned().expect("live handle");
+    let inner = lock_unpoisoned(&sb.inner);
+    inner.jit.as_ref().and_then(|j| j.get_function_ptr(sym)).is_some()
+}
+
+#[test]
+fn regfuel_exact_step_count_and_boundary_trap_across_slices() {
+    let h = compiled("", FIB);
+    // Verify the sandbox JIT compiled `__sandbox_regfuel__fib` while keeping it
+    // hidden from public `rt_jit_sandbox_has_function` / `rt_jit_sandbox_invoke`.
+    assert!(has_jit_symbol(h, "__sandbox_regfuel__fib"));
+    assert_eq!(
+        rt_jit_sandbox_has_function(&[Value::Int(h), Value::text("__sandbox_regfuel__fib")]).unwrap(),
+        Value::Bool(false)
+    );
+
+    // fib(15) = 610, exact steps = 2 * F(16) - 1 = 2 * 987 - 1 = 1,973 (> 3 * REGFUEL_SLICE).
+    for (n, expected_val, exact_steps) in [(15i64, 610i64, 1_973i64), (20i64, 6_765i64, 21_891i64)] {
+        set_budget(h, exact_steps, 0);
+        assert_eq!(call1(h, "fib", n), (0, expected_val));
+        assert_eq!(steps_used(h), exact_steps);
+
+        set_budget(h, exact_steps - 1, 0);
+        assert_eq!(call1(h, "fib", n).0, TRAP_STEPS);
+        assert_eq!(steps_used(h), exact_steps - 1);
+    }
+
+    // Exact REGFUEL_SLICE (512) and FUEL_SLICE (16,384) boundary traps.
+    for boundary in [0i64, 1, 511, 512, 513, 16_383, 16_384, 16_385] {
+        set_budget(h, boundary, 0);
+        assert_eq!(call1(h, "fib", 20).0, TRAP_STEPS, "boundary={boundary}");
+        assert_eq!(steps_used(h), boundary, "boundary={boundary}");
+    }
+    cleanup(h);
+}
+
+#[test]
+fn regfuel_unbounded_if_recursion_traps_with_stack_overflow() {
+    let source = concat!(
+        "fn deep_if(n: i64) -> i64:\n",
+        "    if n < 0:\n",
+        "        return 0\n",
+        "    deep_if(n + 1) + 1\n"
+    );
+    let h = compiled("", source);
+    assert!(has_jit_symbol(h, "__sandbox_regfuel__deep_if"));
+    assert_eq!(
+        rt_jit_sandbox_has_function(&[Value::Int(h), Value::text("__sandbox_regfuel__deep_if")]).unwrap(),
+        Value::Bool(false)
+    );
+    set_budget(h, 100_000_000, 0);
+    assert_eq!(call1(h, "deep_if", 0), (TRAP_STACK, 0));
+    assert_eq!(error_text(h), "stack overflow");
+    // Base-case invocation on the same instance after stack trap recovers cleanly.
+    assert_eq!(call1(h, "deep_if", -1), (0, 0));
+    assert_eq!(steps_used(h), 1);
+    cleanup(h);
+}
+
+#[test]
+fn regfuel_self_recursion_stops_promptly_at_deadline() {
+    let h = compiled("", FIB);
+    set_budget(h, 9_000_000_000_000_000_000, 15_000);
+    let start = std::time::Instant::now();
+    assert_eq!(call1(h, "fib", 45).0, TRAP_DEADLINE);
+    let elapsed = start.elapsed();
+    assert_eq!(error_text(h), "script execution deadline reached");
+    assert!(
+        elapsed < std::time::Duration::from_millis(150),
+        "regfuel fib(45) overran 15ms deadline: {elapsed:?}"
+    );
+    cleanup(h);
+}
+
+#[test]
+fn regfuel_rejects_text_and_pow_self_recursion_preserving_traps() {
+    let source = concat!(
+        "fn pow_neg(n: i64) -> i64:\n",
+        "    if n <= 0:\n",
+        "        return 2 ** (n - 1)\n",
+        "    pow_neg(n - 1)\n\n",
+        "fn text_rec(n: i64, a: text, b: text) -> i64:\n",
+        "    if n <= 0:\n",
+        "        if a == b:\n",
+        "            return 1\n",
+        "        return 0\n",
+        "    text_rec(n - 1, a, b)\n"
+    );
+    let h = compiled("", source);
+    assert!(!has_jit_symbol(h, "__sandbox_regfuel__pow_neg"));
+    assert!(!has_jit_symbol(h, "__sandbox_regfuel__text_rec"));
+    set_budget(h, 100, 0);
+    assert_eq!(call1(h, "pow_neg", 3), (TRAP_CODE, 0));
+    assert_eq!(steps_used(h), 4);
+
+    let mut host = Host::new("");
+    arg_i64(h, 5);
+    arg_text(h, "same");
+    arg_text(h, "same");
+    assert_eq!(host.invoke(h, "text_rec"), 0);
+    assert_eq!(result_i64(h), 1);
+    assert_eq!(steps_used(h), 6);
+    cleanup(h);
+}

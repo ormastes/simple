@@ -36,6 +36,12 @@ fn key_for(target: text, path: text) -> text:
     frontend_shared_parse_key_v1(SOURCE_SHA, sha256_text(PARSE_SOURCE),
         PARSER_ID, target, path, frontend_shared_parse_feature_identity_v1())
 
+fn v1_key_for(target: text, path: text) -> text:
+    """The key that a compiler with the v1 cell form (no .u006 digest) gives the same source."""
+    sha256_text("simple-shared-flat-pool-v1\n" + SOURCE_SHA + "\n" + sha256_text(PARSE_SOURCE) + "\n" +
+        PARSER_ID + "\n" + FLAT_POOL_CODEC_VERSION + "\n" + target + "\n" +
+        frontend_shared_parse_feature_identity_v1() + "\n" + path + "\n")
+
 describe("shared parse CAS v1", fn():
     it("binds exact source, target preprocessing, parser/codec and logical path", fn():
         val feature = sha256_text("features")
@@ -93,6 +99,8 @@ describe("shared parse CAS v1", fn():
             "traversal cannot select a logical source")
         assert_equal(key_for("", "src/example.spl"), "",
             "host-default parse has no target cfg authority")
+        assert_true(key_for(TARGET_ID, "src/example.spl") != v1_key_for(TARGET_ID, "src/example.spl"),
+            "a cell in the v1 form cannot hold the key of a v2 cell")
     )
 
     it("rejects corrupt payload, wrong key, and truncated cell", fn():
@@ -188,6 +196,13 @@ describe("shared parse CAS v1", fn():
         val key = key_for(TARGET_ID, logical)
         val cell_path = shared + "/parse-v1/" + key + ".spc"
         val _clean_old = file_delete(cell_path)
+        # An older compiler left its cell for the same source. It must not stop this one from publishing.
+        val v1_key = v1_key_for(TARGET_ID, logical)
+        val _v1_dir = dir_create_all(shared + "/parse-v1")
+        val _v1_cell = file_write_exact(shared + "/parse-v1/" + v1_key + ".spc",
+            "simple-shared-flat-pool-v1\n" + v1_key + "\n" + sha256_text(BLOB_A) + "\n" + BLOB_A)
+        assert_equal(frontend_shared_parse_load_v1(SOURCE_SHA, PARSE_SOURCE,
+            TARGET_ID, path), "", "an old cell is a miss")
         assert_true(frontend_shared_parse_store_v1(SOURCE_SHA, PARSE_SOURCE,
             TARGET_ID, path, BLOB_A), "first publisher wins")
         assert_false(frontend_shared_parse_store_v1(SOURCE_SHA, PARSE_SOURCE,
@@ -296,6 +311,17 @@ describe("shared parse CAS v1", fn():
             "blob-only load also rejects conflict-bearing .spc missing its .u006")
         assert_equal(frontend_shared_parse_cell_load_v1(shared, key), "",
             "direct cell load also rejects conflict-bearing .spc missing its .u006")
+
+        # The next publisher that parses the module again writes the lost sidecar back.
+        val republished = match frontend_shared_parse_store_cell_with_conflicts_v1(
+                SharedParseStoreInputV1(
+                    source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                    target_identity: TARGET_ID, logical_path: path,
+                    blob: BLOB_A, unit_conflicts: [cmsg])):
+            case Ok(_): true
+            case Err(_): false
+        assert_true(republished, "publisher heals the missing .u006")
+        assert_true(file_exists(u006_path), ".u006 sidecar is back")
 
         # spc-winner-mismatch when .spc exists on disk in an unreadable/indeterminate state
         # MUST NOT delete <key>.u006.

@@ -59,6 +59,26 @@ fn build_jit_sandbox_trampoline() {
         .compile("simple_jit_sandbox_trampoline");
 }
 
+/// Compile the canonical SOSIX directory-pair admission header for the
+/// interpreter behind a private symbol name (no collision with runtime_native.c).
+fn build_sosix_directory_pair_bridge() {
+    println!("cargo:rerun-if-changed=csrc/sosix_directory_pair_bridge.c");
+    println!("cargo:rerun-if-changed=../../runtime/runtime_sosix_directory_roots_v1.h");
+    println!("cargo:rerun-if-env-changed=CC");
+    let mut build = cc::Build::new();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env != "msvc" {
+        build.flag_if_supported("-std=gnu11");
+    } else {
+        build.flag_if_supported("/std:c11");
+    }
+    build
+        .file("csrc/sosix_directory_pair_bridge.c")
+        .opt_level(2)
+        .warnings(false)
+        .compile("simple_sosix_directory_pair_bridge");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LLVM_SYS_231_PREFIX");
@@ -66,6 +86,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", PathBuf::from(p).display());
     }
     build_jit_sandbox_trampoline();
+    build_sosix_directory_pair_bridge();
     println!("cargo::rustc-check-cfg=cfg(llvm_has_arm)");
     println!("cargo::rustc-check-cfg=cfg(llvm_has_riscv)");
     println!("cargo::rustc-check-cfg=cfg(llvm_has_aarch64)");

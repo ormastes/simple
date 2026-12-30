@@ -1,6 +1,6 @@
 # Stage 2 (Windows) frontend/HIR wall time: where it goes — 2026-10-16
 
-Status: OPEN (two partial fixes landed with this record; main costs remain)
+Status: Partially Fixed (2026-10-16 phase-trace ABI gate + canon_seq join, 2026-10-18 decl-owner pair chains + heap-registry thread cache, and 2026-11-07 reader-owned cold-HIR inventory admission landed; per-row hir_abi_interface_encoded_v1 re-encode, heap-registry lifetime growth, and rebuilt Stage 2 profile verification remain open)
 Binary: `stage2-admitted/simple.exe` sha256 `14e1e40e9769…ffe59` (release_phase3 lane, Windows 11, 24 cores)
 
 ## Measured
