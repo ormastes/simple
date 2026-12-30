@@ -1,0 +1,169 @@
+# Browser Wave 5D — Compositing Layerization & Trigger Classification Spec
+#
+# Verifies CSS compositing trigger parsing (`backface-visibility`,
+# `perspective`, `overflow-x`/`overflow-y`, `will-change`, `transform-style`),
+# 3D transform 4x4 matrix evaluation (`rotate3d`, `rotateY` + `translateZ`,
+# trivial `translateZ(0)`), Blink/cc promotion-reason classification, active
+# keyframe animation promotion, geometric overlap promotion, negative controls,
+# and multi-batch `DrawIrComposition` emission.
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir,
+    simple_web_layout_render_html_draw_ir_result,
+    simple_web_layout_render_html_software_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_compose_support.{
+    SimpleWebNodeCompositingPlan,
+    simple_web_classify_compositing_layers,
+    simple_web_compositing_component_id,
+    simple_web_eval_transform_3d,
+    simple_web_style_has_3d_transform_syntax
+}
+
+val LB: text = "{"
+val RB: text = "}"
+
+fn css_rule(sel: text, body: text) -> text:
+    sel + " " + LB + " " + body + " " + RB
+
+fn find_node_by_id(html: text, target_id: text) -> (i32, [SimpleWebNodeCompositingPlan]):
+    val res = simple_web_layout_render_html_draw_ir_result(html, 800, 600)
+    val nodes = res.hit_index.nodes
+    val styles = res.hit_index.styles
+    val boxes = res.raw_boxes
+    var cid_map: Dict<text, i32> = {}
+    var ni: i32 = 0
+    while ni < (nodes.len() as i32):  # cpu-lane-loop-ok: indexes test fixture DOM nodes by component_id
+        cid_map[simple_web_compositing_component_id(nodes[ni], ni)] = ni
+        ni = ni + 1
+    var owners: [i32] = []
+    for batch in res.composition.batches:  # cpu-lane-loop-ok: collects paint owners across test composition batches
+        for cmd in batch.commands:  # cpu-lane-loop-ok: collects paint owners across test batch commands
+            val own = cid_map.get(cmd.component_id) ?? -1
+            if own >= 0:
+                owners.push(own)
+    val plans = simple_web_classify_compositing_layers(
+        nodes, styles,
+        boxes.bx, boxes.by, boxes.bw, boxes.bh,
+        res.animation_registry, owners, 800, 600
+    )
+    var found: i32 = -1
+    var idx: i32 = 0
+    while idx < (nodes.len() as i32):  # cpu-lane-loop-ok: finds target id in test DOM nodes
+        if nodes[idx].id_attr == target_id:
+            found = idx
+            break
+        idx = idx + 1
+    (found, plans)
+
+describe "Browser Wave 5D compositing trigger parsing and layerization":
+    it "retains backface-visibility, perspective, and computed overflow-x/y on Style":
+        val css = (
+            css_rule("html, body", "margin: 0; padding: 0;") +
+            css_rule("#card", "width: 100px; height: 100px; backface-visibility: hidden; perspective: 600px; overflow-y: scroll;")
+        )
+        val html = "<!DOCTYPE html><html><head><style>" + css + "</style></head><body><div id='card'></div></body></html>"
+        val res = simple_web_layout_render_html_draw_ir_result(html, 800, 600)
+        var card_idx: i32 = -1
+        var i: i32 = 0
+        while i < (res.hit_index.nodes.len() as i32):  # cpu-lane-loop-ok: locates #card node in test fixture
+            if res.hit_index.nodes[i].id_attr == "card":
+                card_idx = i
+                break
+            i = i + 1
+        expect(card_idx > 0).to_equal(true)
+        val st = res.hit_index.styles[card_idx]
+        expect(st.backface_visibility).to_equal("hidden")
+        expect(st.perspective_raw).to_equal("600px")
+        expect(st.overflow_y_raw).to_equal("scroll")
+        expect(st.overflow_x_raw).to_equal("auto")
+
+    it "evaluates 3D transform matrices matching Chrome 161 and distinguishes trivial translateZ(0)":
+        val css = (
+            css_rule("html, body", "margin: 0; padding: 0;") +
+            css_rule("#rot", "width: 100px; height: 100px; transform: rotate3d(0, 1, 0, 25deg);") +
+            css_rule("#triv", "width: 100px; height: 100px; transform: translateZ(0);")
+        )
+        val html = "<!DOCTYPE html><html><head><style>" + css + "</style></head><body><div id='rot'></div><div id='triv'></div></body></html>"
+        val res = simple_web_layout_render_html_draw_ir_result(html, 800, 600)
+        var rot_idx: i32 = -1
+        var triv_idx: i32 = -1
+        var i: i32 = 0
+        while i < (res.hit_index.nodes.len() as i32):  # cpu-lane-loop-ok: locates #rot and #triv in test fixture
+            val id_v = res.hit_index.nodes[i].id_attr
+            if id_v == "rot":
+                rot_idx = i
+            elif id_v == "triv":
+                triv_idx = i
+            i = i + 1
+        val rot_t3d = simple_web_eval_transform_3d(res.hit_index.styles[rot_idx], 100, 100)
+        expect(rot_t3d.present).to_equal(true)
+        expect(rot_t3d.has_3d).to_equal(true)
+        expect(rot_t3d.matrix.len()).to_equal(16)
+        expect(rot_t3d.matrix[0]).to_equal(0.906)
+        expect(rot_t3d.matrix[2]).to_equal(-0.423)
+        expect(rot_t3d.matrix[12]).to_equal(4.685)
+        expect(rot_t3d.matrix[14]).to_equal(21.131)
+
+        val triv_t3d = simple_web_eval_transform_3d(res.hit_index.styles[triv_idx], 100, 100)
+        expect(triv_t3d.present).to_equal(false)
+        expect(triv_t3d.has_3d).to_equal(false)
+        expect(simple_web_style_has_3d_transform_syntax(res.hit_index.styles[triv_idx])).to_equal(true)
+
+    it "classifies preserve-3d scene + 3D leaf, active animations, and overlap promotions":
+        val css = (
+            css_rule("html, body", "margin: 0; padding: 0;") +
+            "@keyframes fade " + LB + " from " + LB + " opacity: 1; " + RB + " to " + LB + " opacity: 0.2; " + RB + " " + RB +
+            css_rule("#scene", "transform-style: preserve-3d; width: 120px; height: 120px;") +
+            css_rule("#leaf", "width: 100px; height: 100px; background: #6633aa; transform: rotateY(30deg) translateZ(20px);") +
+            css_rule("#anim", "width: 80px; height: 80px; background: #227788; animation: fade 4s infinite;") +
+            css_rule("#overlap", "width: 80px; height: 80px; background: #3333cc; margin-top: -40px; position: relative;")
+        )
+        val html = (
+            "<!DOCTYPE html><html><head><style>" + css + "</style></head><body>" +
+            "<div id='scene'><div id='leaf'></div></div>" +
+            "<div id='anim'></div><div id='overlap'></div>" +
+            "</body></html>"
+        )
+        val (scene_idx, plans) = find_node_by_id(html, "scene")
+        val (leaf_idx, _) = find_node_by_id(html, "leaf")
+        val (anim_idx, _) = find_node_by_id(html, "anim")
+        val (ov_idx, _) = find_node_by_id(html, "overlap")
+
+        expect(plans[scene_idx].promoted).to_equal(true)
+        expect(plans[scene_idx].reasons.contains("Preserve3DWith3DDescendants")).to_equal(true)
+
+        expect(plans[leaf_idx].promoted).to_equal(true)
+        expect(plans[leaf_idx].reasons.contains("3DTransform")).to_equal(true)
+        expect(plans[leaf_idx].reasons.contains("Transform3DSceneLeaf")).to_equal(true)
+
+        expect(plans[anim_idx].promoted).to_equal(true)
+        expect(plans[anim_idx].reasons.contains("ActiveOpacityAnimation")).to_equal(true)
+
+        expect(plans[ov_idx].promoted).to_equal(true)
+        expect(plans[ov_idx].reasons.contains("Overlap")).to_equal(true)
+
+    it "emits distinct composited DrawIrBatches for promoted elements while keeping negative controls unpromoted":
+        val promoted_css = (
+            css_rule("html, body", "margin: 0; padding: 0;") +
+            css_rule("#a", "width: 60px; height: 60px; background: #cc3333; will-change: transform;") +
+            css_rule("#b", "width: 60px; height: 60px; background: #3333cc; will-change: opacity;")
+        )
+        val promoted_html = "<!DOCTYPE html><html><head><style>" + promoted_css + "</style></head><body><div id='a'></div><div id='b'></div></body></html>"
+        val promoted_comp = simple_web_layout_render_html_draw_ir(promoted_html, 200, 200)
+        expect(promoted_comp.batches.len()).to_equal(3)
+        expect(promoted_comp.batches[1].embedding.surface_id.starts_with("html-composited-layer-")).to_equal(true)
+        expect(promoted_comp.batches[2].embedding.surface_id.starts_with("html-composited-layer-")).to_equal(true)
+
+        val z_only_css = (
+            css_rule("html, body", "margin: 0; padding: 0;") +
+            css_rule("#z1", "position: relative; z-index: 5; width: 60px; height: 60px; background: #cc3333;") +
+            css_rule("#z2", "position: relative; z-index: 1; width: 60px; height: 60px; background: #3333cc; margin-top: -30px;")
+        )
+        val z_only_html = "<!DOCTYPE html><html><head><style>" + z_only_css + "</style></head><body><div id='z1'></div><div id='z2'></div></body></html>"
+        val z_only_comp = simple_web_layout_render_html_draw_ir(z_only_html, 200, 200)
+        expect(z_only_comp.batches.len()).to_equal(1)
+
+        val pixels = simple_web_layout_render_html_software_pixels(promoted_html, 200, 200)
+        expect(pixels.len()).to_equal(40000)

@@ -1,0 +1,614 @@
+# Pure-Simple Delta Debugging (ddmin) HTML / CSS / JS Test-Case Minimizer.
+#
+# Shrinks crashing or invariant-failing live web pages into minimal standalone
+# WPT-style regression tests while strictly decreasing byte length and preserving
+# the caller-supplied failure predicate `is_failing_fn: fn(text) -> bool`.
+#
+# Layering: src/lib/common/browser_verify — pure logic only, zero OS/IO/FFI imports.
+
+# reason: Minimizer outcome reports byte counts, reduction percentage, evaluation steps, and minimized HTML strings
+@allow(primitive_api)
+pub struct MinimizeResult:
+    original_bytes: i64
+    minimized_bytes: i64
+    reduction_pct: f64
+    steps: i64
+    preserved_failure: bool
+    minimized_html: text
+    wpt_repro_html: text
+
+struct _MinimizerState:
+    best_html: text
+    steps_used: i64
+    max_steps: i64
+
+# ============================================================================
+# Internal byte-safe scanning helpers (zero .len() on text)
+# ============================================================================
+
+fn _find_from(haystack: text, needle: text, start_pos: i64) -> i64:
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    if n_len == 0:
+        return start_pos
+    if start_pos < 0 or n_len > h_len:
+        return -1
+    val last = h_len - n_len
+    var i = start_pos
+    while i <= last:
+        if haystack.substring(i, i + n_len) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn _is_name_byte(b: u8) -> bool:
+    ((b >= 65 and b <= 90) or
+     (b >= 97 and b <= 122) or
+     (b >= 48 and b <= 57) or
+     b == 45 or b == 95)
+
+fn _is_ws_byte(b: u8) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _is_structural_block_tag(tag_lower: text) -> bool:
+    (tag_lower == "style" or tag_lower == "script" or
+     tag_lower == "div" or tag_lower == "section" or
+     tag_lower == "article" or tag_lower == "header" or
+     tag_lower == "footer" or tag_lower == "nav" or
+     tag_lower == "aside" or tag_lower == "main" or
+     tag_lower == "p" or tag_lower == "li" or
+     tag_lower == "tr" or tag_lower == "table" or
+     tag_lower == "ul" or tag_lower == "ol" or
+     tag_lower == "form" or tag_lower == "details")
+
+fn _is_shell_wrapper_chunk(chunk: text) -> bool:
+    val t = chunk.trim().lower()
+    if t == "":
+        return false
+    (t.starts_with("<!doctype") or
+     t.starts_with("<html") or t == "</html>" or
+     t.starts_with("<head") or t == "</head>" or
+     t.starts_with("<body") or t == "</body>")
+
+# Find balanced closing tag `</tag>` starting from `open_start` (handling nested same-name tags).
+fn _find_balanced_block_end(html: text, lower_html: text, open_start: i64, tag_lower: text) -> i64:
+    val total = html.byte_len()
+    val tag_len = tag_lower.byte_len()
+    val first_gt = _find_from(lower_html, ">", open_start)
+    if first_gt < 0:
+        return -1
+    # Self-closing `<div .../>`
+    if first_gt > open_start and lower_html.byte_at(first_gt - 1) == 47:
+        return first_gt + 1
+    val close_pat = "</" + tag_lower
+    val close_pat_len = close_pat.byte_len()
+    # Raw-text elements (<script>, <style>) close at the very first matching closing tag.
+    if tag_lower == "script" or tag_lower == "style":
+        var search_pos = first_gt + 1
+        while search_pos < total:
+            val c_idx = _find_from(lower_html, close_pat, search_pos)
+            if c_idx < 0:
+                return -1
+            val after_c = c_idx + close_pat_len
+            if after_c < total:
+                val nb = lower_html.byte_at(after_c)
+                if nb == 62 or _is_ws_byte(nb):
+                    val end_gt = _find_from(lower_html, ">", after_c)
+                    if end_gt >= 0:
+                        return end_gt + 1
+            search_pos = after_c
+        return -1
+
+    val open_pat = "<" + tag_lower
+    val open_pat_len = open_pat.byte_len()
+    var depth: i64 = 1
+    var cursor = first_gt + 1
+    while cursor < total and depth > 0:
+        val next_lt = _find_from(lower_html, "<", cursor)
+        if next_lt < 0:
+            return -1
+        if next_lt + close_pat_len <= total and lower_html.substring(next_lt, next_lt + close_pat_len) == close_pat:
+            val after_close = next_lt + close_pat_len
+            if after_close < total and (lower_html.byte_at(after_close) == 62 or _is_ws_byte(lower_html.byte_at(after_close))):
+                val close_gt = _find_from(lower_html, ">", after_close)
+                if close_gt < 0:
+                    return -1
+                depth = depth - 1
+                cursor = close_gt + 1
+                if depth == 0:
+                    return cursor
+                continue
+        if next_lt + open_pat_len <= total and lower_html.substring(next_lt, next_lt + open_pat_len) == open_pat:
+            val after_open = next_lt + open_pat_len
+            if after_open < total:
+                val ob = lower_html.byte_at(after_open)
+                if ob == 62 or ob == 47 or _is_ws_byte(ob):
+                    val open_gt = _find_from(lower_html, ">", after_open)
+                    if open_gt < 0:
+                        return -1
+                    if lower_html.byte_at(open_gt - 1) != 47:
+                        depth = depth + 1
+                    cursor = open_gt + 1
+                    continue
+        cursor = next_lt + 1
+    -1
+
+# Split an HTML document into ordered structural tokens (preserving shell tags and balanced content blocks).
+fn _split_structural_tokens(html: text) -> [text]:
+    var tokens: [text] = []
+    val lower_html = html.lower()
+    val total = html.byte_len()
+    var pos: i64 = 0
+    while pos < total:
+        val lt = _find_from(lower_html, "<", pos)
+        if lt < 0:
+            val tail = html.substring(pos, total)
+            if tail.trim() != "":
+                tokens.push(tail)
+            break
+        if lt > pos:
+            val pre = html.substring(pos, lt)
+            if pre.trim() != "":
+                tokens.push(pre)
+        # HTML comment `<!-- ... -->`
+        if lt + 4 <= total and lower_html.substring(lt, lt + 4) == "<!--":
+            val end_c = _find_from(lower_html, "-->", lt + 4)
+            if end_c < 0:
+                tokens.push(html.substring(lt, total))
+                break
+            tokens.push(html.substring(lt, end_c + 3))
+            pos = end_c + 3
+            continue
+        # Read tag identifier
+        var name_start = lt + 1
+        var is_closing_or_bang = false
+        if name_start < total and (lower_html.byte_at(name_start) == 47 or lower_html.byte_at(name_start) == 33):
+            is_closing_or_bang = true
+        var name_end = name_start
+        if not is_closing_or_bang:
+            while name_end < total and _is_name_byte(lower_html.byte_at(name_end)):
+                name_end = name_end + 1
+        val tag_name = if not is_closing_or_bang and name_end > name_start:
+            lower_html.substring(name_start, name_end)
+        else:
+            ""
+        if tag_name != "" and _is_structural_block_tag(tag_name):
+            val block_end = _find_balanced_block_end(html, lower_html, lt, tag_name)
+            if block_end > lt:
+                tokens.push(html.substring(lt, block_end))
+                pos = block_end
+                continue
+        val gt = _find_from(lower_html, ">", lt + 1)
+        if gt < 0:
+            tokens.push(html.substring(lt, total))
+            break
+        tokens.push(html.substring(lt, gt + 1))
+        pos = gt + 1
+    tokens
+
+fn _join_chunks_with_newline(chunks: [text]) -> text:
+    var out = ""
+    var first = true
+    for c in chunks:
+        val trimmed = c.trim()
+        if trimmed == "":
+            continue
+        if not first:
+            out = out + "\n"
+        first = false
+        out = out + trimmed
+    out
+
+# Evaluate candidate strictly monotonically within step budget.
+fn _try_candidate(
+    state: _MinimizerState,
+    candidate: text,
+    is_failing_fn: fn(text) -> bool
+) -> (_MinimizerState, bool):
+    if state.steps_used >= state.max_steps:
+        return (state, false)
+    val cand_trimmed = candidate.trim()
+    val cand_bytes = cand_trimmed.byte_len()
+    val cur_bytes = state.best_html.byte_len()
+    if cand_bytes == 0 or cand_bytes >= cur_bytes:
+        return (state, false)
+    val next_steps = state.steps_used + 1
+    if is_failing_fn(cand_trimmed):
+        return (_MinimizerState(
+            best_html: cand_trimmed,
+            steps_used: next_steps,
+            max_steps: state.max_steps
+        ), true)
+    (_MinimizerState(
+        best_html: state.best_html,
+        steps_used: next_steps,
+        max_steps: state.max_steps
+    ), false)
+
+fn _slice_unit_range(units: [text], start_idx: i64, end_idx: i64) -> [text]:
+    var out: [text] = []
+    var i = start_idx
+    while i < end_idx:
+        out.push(units[i])
+        i = i + 1
+    out
+
+fn _complement_unit_range(units: [text], drop_start: i64, drop_end: i64) -> [text]:
+    var out: [text] = []
+    var i: i64 = 0
+    val total = units.len()
+    while i < total:
+        if i < drop_start or i >= drop_end:
+            out.push(units[i])
+        i = i + 1
+    out
+
+# Zeller's ddmin binary chunk elimination (granularity n = 2 -> 4 -> 8 -> ... -> m)
+fn _ddmin_units(
+    initial_units: [text],
+    assemble_fn: fn([text]) -> text,
+    state_in: _MinimizerState,
+    is_failing_fn: fn(text) -> bool
+) -> (_MinimizerState, [text]):
+    var units = initial_units
+    var state = state_in
+    var n: i64 = 2
+    while units.len() >= 2 and state.steps_used < state.max_steps:
+        val m = units.len()
+        if n > m:
+            n = m
+        var reduced = false
+
+        # 1. Subset pass: test single chunks (bisects 25 -> 12 -> 6 -> 3 -> 1 in O(log M) steps!)
+        var c_idx: i64 = 0
+        while c_idx < n and state.steps_used < state.max_steps:
+            val start_i = (c_idx * m) / n
+            val end_i = ((c_idx + 1) * m) / n
+            if end_i > start_i and (end_i - start_i) < m:
+                val sub = _slice_unit_range(units, start_i, end_i)
+                val cand = assemble_fn(sub)
+                val res = _try_candidate(state, cand, is_failing_fn)
+                state = res.0
+                if res.1:
+                    units = sub
+                    n = 2
+                    reduced = true
+                    break
+            c_idx = c_idx + 1
+        if reduced:
+            continue
+
+        # 2. Complement pass: test removing one chunk at a time (handles multi-block interactions)
+        var d_idx: i64 = 0
+        while d_idx < n and state.steps_used < state.max_steps:
+            val start_i = (d_idx * m) / n
+            val end_i = ((d_idx + 1) * m) / n
+            if end_i > start_i:
+                val comp = _complement_unit_range(units, start_i, end_i)
+                if comp.len() > 0:
+                    val cand = assemble_fn(comp)
+                    val res = _try_candidate(state, cand, is_failing_fn)
+                    state = res.0
+                    if res.1:
+                        units = comp
+                        n = if n > 2: n - 1 else: 2
+                        reduced = true
+                        break
+            d_idx = d_idx + 1
+        if reduced:
+            continue
+
+        if n >= m:
+            break
+        val doubled = n * 2
+        n = if doubled > m: m else: doubled
+    (state, units)
+
+# Split CSS stylesheet body into individual top-level rules `selector { ... }`
+fn _split_css_rules(css_body: text) -> [text]:
+    var rules: [text] = []
+    val total = css_body.byte_len()
+    var start: i64 = 0
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < total:
+        val b = css_body.byte_at(i)
+        if b == 123:
+            depth = depth + 1
+        elif b == 125:
+            if depth > 0:
+                depth = depth - 1
+            if depth == 0:
+                val rule = css_body.substring(start, i + 1).trim()
+                if rule != "":
+                    rules.push(rule)
+                start = i + 1
+        i = i + 1
+    if start < total:
+        val rem = css_body.substring(start, total).trim()
+        if rem != "":
+            rules.push(rem)
+    rules
+
+# Prune CSS rules inside `<style>...</style>` blocks using ddmin
+fn _prune_style_rules_pass(
+    state_in: _MinimizerState,
+    is_failing_fn: fn(text) -> bool
+) -> _MinimizerState:
+    var state = state_in
+    val html = state.best_html
+    val low = html.lower()
+    val s_open = low.index_of("<style")
+    if s_open < 0:
+        return state
+    val s_gt = _find_from(low, ">", s_open)
+    if s_gt < 0:
+        return state
+    val s_close = _find_from(low, "</style>", s_gt + 1)
+    if s_close < 0:
+        return state
+    val prefix = html.substring(0, s_gt + 1)
+    val css_body = html.substring(s_gt + 1, s_close)
+    val suffix = html.substring(s_close, html.byte_len())
+
+    # First check if the entire <style>...</style> block can be removed
+    val without_style = (html.substring(0, s_open) + html.substring(s_close + 8, html.byte_len())).trim()
+    val drop_all = _try_candidate(state, without_style, is_failing_fn)
+    state = drop_all.0
+    if drop_all.1:
+        return state
+
+    val rules = _split_css_rules(css_body)
+    if rules.len() >= 2:
+        val dd_res = _ddmin_units(
+            rules,
+            \sub_rules: prefix + "\n" + _join_chunks_with_newline(sub_rules) + "\n" + suffix,
+            state,
+            is_failing_fn
+        )
+        state = dd_res.0
+    state
+
+# Prune JS statements/lines inside `<script>...</script>` blocks using ddmin
+fn _prune_script_lines_pass(
+    state_in: _MinimizerState,
+    is_failing_fn: fn(text) -> bool
+) -> _MinimizerState:
+    var state = state_in
+    val html = state.best_html
+    val low = html.lower()
+    val sc_open = low.index_of("<script")
+    if sc_open < 0:
+        return state
+    val sc_gt = _find_from(low, ">", sc_open)
+    if sc_gt < 0:
+        return state
+    val sc_close = _find_from(low, "</script>", sc_gt + 1)
+    if sc_close < 0:
+        return state
+    val prefix = html.substring(0, sc_gt + 1)
+    val js_body = html.substring(sc_gt + 1, sc_close)
+    val suffix = html.substring(sc_close, html.byte_len())
+
+    val without_script = (html.substring(0, sc_open) + html.substring(sc_close + 9, html.byte_len())).trim()
+    val drop_all = _try_candidate(state, without_script, is_failing_fn)
+    state = drop_all.0
+    if drop_all.1:
+        return state
+
+    var stmts: [text] = []
+    for raw_line in js_body.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed != "":
+            stmts.push(trimmed)
+    if stmts.len() >= 2:
+        val dd_res = _ddmin_units(
+            stmts,
+            \sub_stmts: prefix + "\n" + _join_chunks_with_newline(sub_stmts) + "\n" + suffix,
+            state,
+            is_failing_fn
+        )
+        state = dd_res.0
+    state
+
+# Prune non-essential HTML attributes (`attr="value"` / `attr='value'`) on surviving tags
+fn _prune_attributes_pass(
+    state_in: _MinimizerState,
+    is_failing_fn: fn(text) -> bool
+) -> _MinimizerState:
+    var state = state_in
+    var scan_offset: i64 = 0
+    while state.steps_used < state.max_steps:
+        val html = state.best_html
+        val total = html.byte_len()
+        if scan_offset >= total:
+            break
+        val lt = _find_from(html, "<", scan_offset)
+        if lt < 0 or lt + 2 >= total:
+            break
+        val first_after = html.byte_at(lt + 1)
+        if first_after == 47 or first_after == 33:
+            val skip_gt = _find_from(html, ">", lt + 1)
+            if skip_gt < 0:
+                break
+            scan_offset = skip_gt + 1
+            continue
+        val gt = _find_from(html, ">", lt + 1)
+        if gt < 0:
+            break
+        # Scan attributes inside `<tag ...>`
+        var tag_end_name = lt + 1
+        while tag_end_name < gt and _is_name_byte(html.byte_at(tag_end_name)):
+            tag_end_name = tag_end_name + 1
+        var attr_cursor = tag_end_name
+        var removed_in_tag = false
+        while attr_cursor < gt and state.steps_used < state.max_steps:
+            while attr_cursor < gt and _is_ws_byte(html.byte_at(attr_cursor)):
+                attr_cursor = attr_cursor + 1
+            if attr_cursor >= gt or html.byte_at(attr_cursor) == 47:
+                break
+            val attr_start = attr_cursor
+            while attr_cursor < gt and _is_name_byte(html.byte_at(attr_cursor)):
+                attr_cursor = attr_cursor + 1
+            if attr_cursor == attr_start:
+                attr_cursor = attr_cursor + 1
+                continue
+            while attr_cursor < gt and _is_ws_byte(html.byte_at(attr_cursor)):
+                attr_cursor = attr_cursor + 1
+            if attr_cursor < gt and html.byte_at(attr_cursor) == 61:
+                attr_cursor = attr_cursor + 1
+                while attr_cursor < gt and _is_ws_byte(html.byte_at(attr_cursor)):
+                    attr_cursor = attr_cursor + 1
+                if attr_cursor < gt:
+                    val qb = html.byte_at(attr_cursor)
+                    if qb == 34 or qb == 39:
+                        val q_str = html.substring(attr_cursor, attr_cursor + 1)
+                        val q_end = _find_from(html, q_str, attr_cursor + 1)
+                        if q_end > attr_cursor and q_end < gt:
+                            attr_cursor = q_end + 1
+                        else:
+                            break
+                    else:
+                        while attr_cursor < gt and not _is_ws_byte(html.byte_at(attr_cursor)):
+                            attr_cursor = attr_cursor + 1
+            val attr_end = attr_cursor
+            val cut_start = if attr_start > tag_end_name and _is_ws_byte(html.byte_at(attr_start - 1)):
+                attr_start - 1
+            else:
+                attr_start
+            val candidate = html.substring(0, cut_start) + html.substring(attr_end, total)
+            val res = _try_candidate(state, candidate, is_failing_fn)
+            state = res.0
+            if res.1:
+                removed_in_tag = true
+                break
+        if not removed_in_tag:
+            scan_offset = gt + 1
+    state
+
+fn _format_wpt_repro(minimized: text) -> text:
+    val trimmed = minimized.trim()
+    val low = trimmed.lower()
+    if low.starts_with("<!doctype html>") and low.contains("<link rel=\"help\""):
+        return trimmed
+    var inner = trimmed
+    if low.starts_with("<!doctype html>"):
+        inner = inner.substring(15, inner.byte_len()).trim()
+    "<!DOCTYPE html>\n" +
+    "<meta charset=\"utf-8\">\n" +
+    "<title>Minimized Browser Verification Repro</title>\n" +
+    "<link rel=\"help\" href=\"about:browser-verify-minimizer\">\n" +
+    inner + "\n"
+
+# reason: Executes delta-debugging HTML/CSS/JS test-case minimization using caller predicate and integer step budget
+@allow(primitive_api)
+pub fn minimize_html_repro(
+    html: text,
+    is_failing_fn: fn(text) -> bool,
+    max_steps: i64
+) -> MinimizeResult:
+    """Minimize a failing HTML/CSS/JS document via structural splitting, Zeller ddmin, and rule/attribute pruning."""
+    val orig_bytes = html.byte_len()
+    val budget = if max_steps > 0: max_steps else: 256
+    if orig_bytes == 0:
+        return MinimizeResult(
+            original_bytes: 0,
+            minimized_bytes: 0,
+            reduction_pct: 0.0,
+            steps: 0,
+            preserved_failure: false,
+            minimized_html: "",
+            wpt_repro_html: _format_wpt_repro("")
+        )
+
+    # Verify initial input reproduces the failure predicate
+    if not is_failing_fn(html):
+        return MinimizeResult(
+            original_bytes: orig_bytes,
+            minimized_bytes: orig_bytes,
+            reduction_pct: 0.0,
+            steps: 1,
+            preserved_failure: false,
+            minimized_html: html,
+            wpt_repro_html: _format_wpt_repro(html)
+        )
+
+    var state = _MinimizerState(
+        best_html: html,
+        steps_used: 1,
+        max_steps: budget
+    )
+
+    # Phase 1: Structural block extraction + Zeller ddmin on removable blocks
+    val all_tokens = _split_structural_tokens(state.best_html)
+    var content_blocks: [text] = []
+    var has_html_shell = false
+    for tok in all_tokens:
+        if _is_shell_wrapper_chunk(tok):
+            has_html_shell = true
+        elif tok.trim() != "":
+            content_blocks.push(tok)
+
+    if content_blocks.len() >= 2:
+        # First try direct block assembly (fastest path; drops outer wrapper boilerplate too when allowed)
+        val direct_res = _ddmin_units(
+            content_blocks,
+            \sub: _join_chunks_with_newline(sub),
+            state,
+            is_failing_fn
+        )
+        val prev_len = state.best_html.byte_len()
+        state = direct_res.0
+        if state.best_html.byte_len() == prev_len and has_html_shell:
+            # Predicate requires valid <html><body> wrapper shell; run ddmin preserving wrapper
+            val wrapped_res = _ddmin_units(
+                content_blocks,
+                \sub: "<!DOCTYPE html>\n<html>\n<body>\n" + _join_chunks_with_newline(sub) + "\n</body>\n</html>",
+                state,
+                is_failing_fn
+            )
+            state = wrapped_res.0
+    elif content_blocks.len() == 1:
+        val single_res = _try_candidate(state, content_blocks[0], is_failing_fn)
+        state = single_res.0
+
+    # Phase 2: CSS rule & JS statement pruning inside surviving <style> / <script> blocks
+    state = _prune_style_rules_pass(state, is_failing_fn)
+    state = _prune_script_lines_pass(state, is_failing_fn)
+
+    # Phase 3: Line-level ddmin refinement on remaining document lines
+    var lines: [text] = []
+    for raw_line in state.best_html.split("\n"):
+        val tl = raw_line.trim()
+        if tl != "":
+            lines.push(tl)
+    if lines.len() >= 2:
+        val line_res = _ddmin_units(
+            lines,
+            \sub_lines: _join_chunks_with_newline(sub_lines),
+            state,
+            is_failing_fn
+        )
+        state = line_res.0
+
+    # Phase 4: HTML attribute pruning pass
+    state = _prune_attributes_pass(state, is_failing_fn)
+
+    val final_html = state.best_html
+    val min_bytes = final_html.byte_len()
+    val saved = orig_bytes - min_bytes
+    val pct = if orig_bytes > 0 and saved > 0:
+        (saved.to_f64() * 100.0) / orig_bytes.to_f64()
+    else:
+        0.0
+    val wpt_doc = _format_wpt_repro(final_html)
+
+    MinimizeResult(
+        original_bytes: orig_bytes,
+        minimized_bytes: min_bytes,
+        reduction_pct: pct,
+        steps: state.steps_used,
+        preserved_failure: true,
+        minimized_html: final_html,
+        wpt_repro_html: wpt_doc
+    )

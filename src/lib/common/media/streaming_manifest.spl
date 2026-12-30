@@ -1,0 +1,2054 @@
+#![allow(primitive_api)]
+# Streaming Manifest & Segment Index Parsers — Pure Simple
+#
+# Implements Item 1a of the YouTube Rendering & Adaptive Streaming Carbon Plan:
+# - MPEG-DASH (.mpd) bounded O(N) byte-indexed XML parser:
+#   <MPD>, <Period>, <AdaptationSet>, <Representation>, <BaseURL>,
+#   <SegmentBase indexRange="..."> + <Initialization range="..."> (YouTube single-file DASH),
+#   <SegmentTemplate> ($RepresentationID$, $Number$, $Time$, $Bandwidth$, %0Nd width + <SegmentTimeline>),
+#   and <SegmentList>/<SegmentURL>.
+# - HLS (.m3u8) bounded master + media playlist parser:
+#   #EXT-X-STREAM-INF, #EXT-X-MEDIA, #EXT-X-TARGETDURATION, #EXT-X-MEDIA-SEQUENCE,
+#   #EXT-X-MAP:URI=...,BYTERANGE=..., #EXTINF, #EXT-X-BYTERANGE, #EXT-X-ENDLIST, live vs VOD.
+# - ISO BMFF `sidx` (Segment Index Box, ISO/IEC 14496-12 §8.16.3) bounded parser (v0 & v1)
+#   with O(log N) binary-search timestamp -> byte-range resolution.
+#
+# Pure Simple: ZERO OS/IO/FFI imports, zero `nil`, strict `.byte_len()`/`.byte_at()`/`.substring()` discipline.
+
+pub val MAX_STREAMING_MANIFEST_BYTES: i64 = 4194304
+pub val MAX_STREAMING_REPRESENTATIONS: i64 = 1024
+pub val MAX_STREAMING_SEGMENTS: i64 = 16384
+
+# ============================================================================
+# Common Streaming Enums, Errors & Byte Ranges
+# ============================================================================
+
+pub enum StreamingMediaKind:
+    Video
+    Audio
+    Subtitles
+    Unknown
+
+pub enum ManifestPresentationType:
+    StaticVod
+    DynamicLive
+
+pub enum StreamingManifestError:
+    ManifestTooLarge(actual_bytes: i64, max_bytes: i64)
+    TooManyRepresentations(actual_count: i64, max_count: i64)
+    TooManySegments(actual_count: i64, max_count: i64)
+    MalformedXml(detail: text)
+    MalformedHls(detail: text)
+    MalformedSidx(detail: text)
+    InvalidByteRange(detail: text)
+    UnsupportedFormat(detail: text)
+
+# reason: error diagnostic message formatting
+@allow(primitive_api)
+impl StreamingManifestError:
+    # reason: returns diagnostic error kind tag
+    @allow(primitive_api)
+    pub fn kind() -> text:
+        match self:
+            case StreamingManifestError.ManifestTooLarge(_, _): "ManifestTooLarge"
+            case StreamingManifestError.TooManyRepresentations(_, _): "TooManyRepresentations"
+            case StreamingManifestError.TooManySegments(_, _): "TooManySegments"
+            case StreamingManifestError.MalformedXml(_): "MalformedXml"
+            case StreamingManifestError.MalformedHls(_): "MalformedHls"
+            case StreamingManifestError.MalformedSidx(_): "MalformedSidx"
+            case StreamingManifestError.InvalidByteRange(_): "InvalidByteRange"
+            case StreamingManifestError.UnsupportedFormat(_): "UnsupportedFormat"
+
+    # reason: returns human-readable diagnostic summary
+    @allow(primitive_api)
+    pub fn message() -> text:
+        match self:
+            case StreamingManifestError.ManifestTooLarge(actual, limit):
+                "manifest byte length {actual} exceeds limit {limit}"
+            case StreamingManifestError.TooManyRepresentations(actual, limit):
+                "representation count {actual} exceeds limit {limit}"
+            case StreamingManifestError.TooManySegments(actual, limit):
+                "segment count {actual} exceeds limit {limit}"
+            case StreamingManifestError.MalformedXml(d):
+                "malformed DASH MPD XML: {d}"
+            case StreamingManifestError.MalformedHls(d):
+                "malformed HLS M3U8 playlist: {d}"
+            case StreamingManifestError.MalformedSidx(d):
+                "malformed ISO BMFF sidx box: {d}"
+            case StreamingManifestError.InvalidByteRange(d):
+                "invalid HTTP/media byte range: {d}"
+            case StreamingManifestError.UnsupportedFormat(d):
+                "unsupported streaming manifest format: {d}"
+
+# reason: inclusive HTTP RFC 9110 Range byte bounds (start..end_inclusive)
+@allow(primitive_api)
+pub struct StreamingByteRange:
+    start: i64
+    end_inclusive: i64
+
+# reason: byte range arithmetic and RFC 9110 header formatting
+@allow(primitive_api)
+impl StreamingByteRange:
+    # reason: total bytes spanned by inclusive byte range
+    @allow(primitive_api)
+    pub fn byte_count() -> i64:
+        if self.end_inclusive < self.start:
+            return 0
+        self.end_inclusive - self.start + 1
+
+    # reason: formats HTTP Range header value
+    @allow(primitive_api)
+    pub fn to_http_range_header() -> text:
+        "bytes={self.start}-{self.end_inclusive}"
+
+# ============================================================================
+# Low-Level Pure-Simple Byte-Indexed Text & Number Scanners
+# ============================================================================
+
+fn _is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _is_digit_byte(b: i64) -> bool:
+    b >= 48 and b <= 57
+
+fn _to_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90:
+        return b + 32
+    b
+
+fn _ascii_eq_ignore_case(a: text, b: text) -> bool:
+    val na = a.byte_len()
+    val nb = b.byte_len()
+    if na != nb:
+        return false
+    var i: i64 = 0
+    # cpu-lane-loop-ok: bounded ASCII case-insensitive token compare
+    while i < na:
+        if _to_lower_byte(a.byte_at(i)) != _to_lower_byte(b.byte_at(i)):
+            return false
+        i = i + 1
+    true
+
+fn _find_byte_from(s: text, target: i64, start: i64) -> i64:
+    val n = s.byte_len()
+    var i = start
+    if i < 0:
+        i = 0
+    # cpu-lane-loop-ok: O(N) single-byte forward scan
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
+fn _find_last_byte(s: text, target: i64) -> i64:
+    var i = s.byte_len() - 1
+    # cpu-lane-loop-ok: O(N) single-byte reverse scan
+    while i >= 0:
+        if s.byte_at(i) == target:
+            return i
+        i = i - 1
+    -1
+
+fn _find_sub_from(haystack: text, needle: text, start: i64) -> i64:
+    val hlen = haystack.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return start
+    var i = start
+    if i < 0:
+        i = 0
+    if nlen > hlen - i:
+        return -1
+    val first = needle.byte_at(0)
+    val limit = hlen - nlen
+    # cpu-lane-loop-ok: O(N) bounded byte substring scan
+    while i <= limit:
+        if haystack.byte_at(i) == first:
+            var j: i64 = 1
+            var matched = true
+            while j < nlen:
+                if haystack.byte_at(i + j) != needle.byte_at(j):
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return i
+        i = i + 1
+    -1
+
+fn _parse_i64_ascii(raw: text) -> Option<i64>:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return None
+    var i: i64 = 0
+    var neg = false
+    val first = s.byte_at(0)
+    if first == 45:
+        neg = true
+        i = 1
+    elif first == 43:
+        i = 1
+    if i >= n:
+        return None
+    val max_div10: i64 = 922337203685477580
+    var acc: i64 = 0
+    # cpu-lane-loop-ok: bounded decimal integer parse
+    while i < n:
+        val b = s.byte_at(i)
+        if not _is_digit_byte(b):
+            return None
+        val d = b - 48
+        if acc > max_div10 or (acc == max_div10 and d > 7):
+            return None
+        acc = acc * 10 + d
+        i = i + 1
+    if neg:
+        return Some(-acc)
+    Some(acc)
+
+fn _parse_f64_ascii(raw: text) -> Option<f64>:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return None
+    var i: i64 = 0
+    var sign = 1.0
+    val first = s.byte_at(0)
+    if first == 45:
+        sign = -1.0
+        i = 1
+    elif first == 43:
+        i = 1
+    if i >= n:
+        return None
+    var int_part = 0.0
+    var frac_part = 0.0
+    var frac_scale = 1.0
+    var in_frac = false
+    var saw_digit = false
+    # cpu-lane-loop-ok: bounded decimal float parse
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 46:
+            if in_frac:
+                return None
+            in_frac = true
+        elif _is_digit_byte(b):
+            saw_digit = true
+            val d = (b - 48) as f64
+            if in_frac:
+                frac_scale = frac_scale * 10.0
+                frac_part = frac_part + (d / frac_scale)
+            else:
+                int_part = int_part * 10.0 + d
+        else:
+            return None
+        i = i + 1
+    if not saw_digit:
+        return None
+    Some(sign * (int_part + frac_part))
+
+fn _format_i64_padded(value: i64, min_width: i64) -> text:
+    var v = value
+    var prefix = ""
+    if v < 0:
+        prefix = "-"
+        v = -v
+    val raw = "{v}"
+    val rlen = raw.byte_len()
+    if min_width <= rlen:
+        return prefix + raw
+    var pad = ""
+    var k = rlen
+    while k < min_width:
+        pad = pad + "0"
+        k = k + 1
+    prefix + pad + raw
+
+fn _xml_unescape(s: text) -> text:
+    if _find_byte_from(s, 38, 0) < 0:
+        return s
+    var out = s
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&apos;", "'")
+    out = out.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&amp;", "&")
+    out
+
+# reason: URL resolution takes protocol base and relative text paths
+@allow(primitive_api)
+pub fn resolve_manifest_url(base_url: text, rel_url: text) -> text:
+    """Resolve a manifest segment/playlist relative URI against a BaseURL."""
+    val rel = rel_url.trim()
+    val base = base_url.trim()
+    if rel.byte_len() == 0:
+        return base
+    if base.byte_len() == 0:
+        return rel
+    if rel.starts_with("http://") or rel.starts_with("https://"):
+        return rel
+    if rel.starts_with("//"):
+        val colon = _find_byte_from(base, 58, 0)
+        if colon > 0:
+            return base.substring(0, colon + 1) + rel
+        return "https:" + rel
+    if rel.starts_with("/"):
+        val scheme_pos = _find_sub_from(base, "://", 0)
+        if scheme_pos >= 0:
+            val path_slash = _find_byte_from(base, 47, scheme_pos + 3)
+            if path_slash >= 0:
+                return base.substring(0, path_slash) + rel
+            return base + rel
+        return rel
+    if base.ends_with("/"):
+        return base + rel
+    val scheme_pos = _find_sub_from(base, "://", 0)
+    val min_slash = if scheme_pos >= 0: scheme_pos + 3 else: 0
+    val last_slash = _find_last_byte(base, 47)
+    if last_slash >= min_slash:
+        return base.substring(0, last_slash + 1) + rel
+    base + "/" + rel
+
+# reason: parses ISO-8601 duration text into integer milliseconds
+@allow(primitive_api)
+pub fn parse_iso8601_duration_ms(raw: text) -> Result<i64, StreamingManifestError>:
+    """Parse DASH ISO-8601 duration (e.g. PT240.5S, PT1H2M3.500S, P1DT2H) to ms."""
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n < 2 or (s.byte_at(0) != 80 and s.byte_at(0) != 112):
+        return Err(StreamingManifestError.MalformedXml("invalid ISO-8601 duration '{raw}'"))
+    var i: i64 = 1
+    var in_time = false
+    var total_ms: i64 = 0
+    var num_start: i64 = -1
+    var saw_any_unit = false
+
+    # cpu-lane-loop-ok: O(N) scan of short ISO-8601 duration string
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 84 or b == 116:
+            if num_start >= 0:
+                return Err(StreamingManifestError.MalformedXml("dangling number before T in '{raw}'"))
+            in_time = true
+            i = i + 1
+            continue
+        if _is_digit_byte(b) or b == 46:
+            if num_start < 0:
+                num_start = i
+            i = i + 1
+            continue
+        if num_start < 0:
+            return Err(StreamingManifestError.MalformedXml("missing number before unit in '{raw}'"))
+        val num_str = s.substring(num_start, i)
+        num_start = -1
+        val val_opt = _parse_f64_ascii(num_str)
+        if val_opt.is_none():
+            return Err(StreamingManifestError.MalformedXml("bad numeric field '{num_str}' in '{raw}'"))
+        val v = val_opt.unwrap()
+        val u = _to_lower_byte(b)
+        if not in_time:
+            if u == 121:
+                total_ms = total_ms + ((v * 31536000000.0 + 0.5) as i64)
+                saw_any_unit = true
+            elif u == 109:
+                total_ms = total_ms + ((v * 2592000000.0 + 0.5) as i64)
+                saw_any_unit = true
+            elif u == 100:
+                total_ms = total_ms + ((v * 86400000.0 + 0.5) as i64)
+                saw_any_unit = true
+            else:
+                return Err(StreamingManifestError.MalformedXml("unexpected date unit in '{raw}'"))
+        else:
+            if u == 104:
+                total_ms = total_ms + ((v * 3600000.0 + 0.5) as i64)
+                saw_any_unit = true
+            elif u == 109:
+                total_ms = total_ms + ((v * 60000.0 + 0.5) as i64)
+                saw_any_unit = true
+            elif u == 115:
+                total_ms = total_ms + ((v * 1000.0 + 0.5) as i64)
+                saw_any_unit = true
+            else:
+                return Err(StreamingManifestError.MalformedXml("unexpected time unit in '{raw}'"))
+        i = i + 1
+
+    if not saw_any_unit or num_start >= 0:
+        return Err(StreamingManifestError.MalformedXml("incomplete ISO-8601 duration '{raw}'"))
+    Ok(total_ms)
+
+# reason: parses DASH frameRate attribute text into f64 frames/sec
+@allow(primitive_api)
+pub fn parse_dash_frame_rate(raw: text) -> f64:
+    """Parse DASH frameRate ('30', '60', '30000/1001', '29.97') to f64."""
+    val s = raw.trim()
+    if s.byte_len() == 0:
+        return 0.0
+    val slash = _find_byte_from(s, 47, 0)
+    if slash > 0:
+        val num_s = s.substring(0, slash)
+        val den_s = s.substring(slash + 1, s.byte_len())
+        val num_opt = _parse_f64_ascii(num_s)
+        val den_opt = _parse_f64_ascii(den_s)
+        if num_opt.is_some() and den_opt.is_some():
+            val den = den_opt.unwrap()
+            if den > 0.0:
+                return num_opt.unwrap() / den
+        return 0.0
+    val direct = _parse_f64_ascii(s)
+    if direct.is_some():
+        return direct.unwrap()
+    0.0
+
+# reason: parses DASH byte range attribute text 'start-end'
+@allow(primitive_api)
+pub fn parse_dash_byte_range(raw: text) -> Result<StreamingByteRange, StreamingManifestError>:
+    """Parse DASH inclusive byte range string 'start-end' (e.g. '0-741')."""
+    val s = raw.trim()
+    val dash = _find_byte_from(s, 45, 0)
+    if dash <= 0 or dash >= s.byte_len() - 1:
+        return Err(StreamingManifestError.InvalidByteRange("expected 'start-end', got '{raw}'"))
+    val start_s = s.substring(0, dash)
+    val end_s = s.substring(dash + 1, s.byte_len())
+    val start_opt = _parse_i64_ascii(start_s)
+    val end_opt = _parse_i64_ascii(end_s)
+    if start_opt.is_none() or end_opt.is_none():
+        return Err(StreamingManifestError.InvalidByteRange("non-numeric byte range '{raw}'"))
+    val start_v = start_opt.unwrap()
+    val end_v = end_opt.unwrap()
+    if start_v < 0 or end_v < start_v:
+        return Err(StreamingManifestError.InvalidByteRange("invalid range bounds {start_v}-{end_v}"))
+    Ok(StreamingByteRange(start: start_v, end_inclusive: end_v))
+
+# reason: classifies MIME type and contentType text into StreamingMediaKind
+@allow(primitive_api)
+pub fn infer_streaming_media_kind(mime_type: text, content_type: text) -> StreamingMediaKind:
+    val ct = content_type.trim()
+    if _ascii_eq_ignore_case(ct, "video"):
+        return StreamingMediaKind.Video
+    if _ascii_eq_ignore_case(ct, "audio"):
+        return StreamingMediaKind.Audio
+    if _ascii_eq_ignore_case(ct, "text") or _ascii_eq_ignore_case(ct, "subtitles"):
+        return StreamingMediaKind.Subtitles
+    val mt = mime_type.trim()
+    if mt.starts_with("video/") or mt.starts_with("VIDEO/"):
+        return StreamingMediaKind.Video
+    if mt.starts_with("audio/") or mt.starts_with("AUDIO/"):
+        return StreamingMediaKind.Audio
+    if mt.starts_with("text/") or mt.contains("vtt") or mt.contains("ttml"):
+        return StreamingMediaKind.Subtitles
+    StreamingMediaKind.Unknown
+
+# ============================================================================
+# MPEG-DASH Data Model & Template Expansion
+# ============================================================================
+
+pub enum DashAddressingMode:
+    SingleBase
+    Template
+    ExplicitList
+
+# reason: DASH SegmentBase protocol fields
+@allow(primitive_api)
+pub struct DashSegmentBase:
+    index_range: Option<StreamingByteRange>
+    init_range: Option<StreamingByteRange>
+    init_source_url: text
+    timescale: i64
+    presentation_time_offset: i64
+
+# reason: DASH SegmentTimeline <S t d r/> protocol fields
+@allow(primitive_api)
+pub struct DashTimelineEntry:
+    start_ticks: i64
+    duration_ticks: i64
+    repeat_count: i64
+
+# reason: DASH SegmentTemplate protocol fields
+@allow(primitive_api)
+pub struct DashSegmentTemplate:
+    media_pattern: text
+    initialization_pattern: text
+    timescale: i64
+    duration_ticks: i64
+    start_number: i64
+    presentation_time_offset: i64
+    timeline: [DashTimelineEntry]
+
+# reason: DASH SegmentURL protocol fields
+@allow(primitive_api)
+pub struct DashSegmentUrl:
+    media_url: text
+    media_range: Option<StreamingByteRange>
+    index_range: Option<StreamingByteRange>
+
+# reason: DASH SegmentList protocol fields
+@allow(primitive_api)
+pub struct DashSegmentList:
+    timescale: i64
+    duration_ticks: i64
+    start_number: i64
+    init_source_url: text
+    init_range: Option<StreamingByteRange>
+    segments: [DashSegmentUrl]
+
+# reason: DASH Representation protocol fields
+@allow(primitive_api)
+pub struct DashRepresentation:
+    id: text
+    bandwidth_bps: i64
+    width: i64
+    height: i64
+    frame_rate: f64
+    codecs: text
+    mime_type: text
+    media_kind: StreamingMediaKind
+    base_url: text
+    addressing_mode: DashAddressingMode
+    segment_base: Option<DashSegmentBase>
+    segment_template: Option<DashSegmentTemplate>
+    segment_list: Option<DashSegmentList>
+
+# reason: DASH AdaptationSet protocol fields
+@allow(primitive_api)
+pub struct DashAdaptationSet:
+    id: text
+    mime_type: text
+    content_type: text
+    media_kind: StreamingMediaKind
+    lang: text
+    codecs: text
+    base_url: text
+    representations: [DashRepresentation]
+
+# reason: DASH Period protocol fields
+@allow(primitive_api)
+pub struct DashPeriod:
+    id: text
+    start_ms: i64
+    duration_ms: i64
+    base_url: text
+    adaptation_sets: [DashAdaptationSet]
+
+# reason: DASH MPD root manifest fields
+@allow(primitive_api)
+pub struct DashManifest:
+    presentation_type: ManifestPresentationType
+    media_presentation_duration_ms: i64
+    min_buffer_time_ms: i64
+    base_url: text
+    periods: [DashPeriod]
+    total_representations: i64
+
+# reason: expanded DASH media segment record
+@allow(primitive_api)
+pub struct DashExpandedSegment:
+    segment_number: i64
+    url: text
+    pts_ms: i64
+    duration_ms: i64
+    byte_range: Option<StreamingByteRange>
+
+# reason: expands DASH template identifiers ($RepresentationID$, $Number$, $Time$, $Bandwidth$)
+@allow(primitive_api)
+pub fn expand_dash_template(
+    pattern: text,
+    rep_id: text,
+    number: i64,
+    time_ticks: i64,
+    bandwidth: i64
+) -> text:
+    """Substitute ISO/IEC 23009-1 §5.3.9.4.4 SegmentTemplate identifiers."""
+    val n = pattern.byte_len()
+    var out = ""
+    var i: i64 = 0
+    # cpu-lane-loop-ok: O(N) scan of short URL template pattern
+    while i < n:
+        val dollar = _find_byte_from(pattern, 36, i)
+        if dollar < 0:
+            out = out + pattern.substring(i, n)
+            break
+        if dollar > i:
+            out = out + pattern.substring(i, dollar)
+        val close = _find_byte_from(pattern, 36, dollar + 1)
+        if close < 0:
+            out = out + pattern.substring(dollar, n)
+            break
+        if close == dollar + 1:
+            out = out + "$"
+            i = close + 1
+            continue
+        val token = pattern.substring(dollar + 1, close)
+        val pct = _find_byte_from(token, 37, 0)
+        var var_name = token
+        var pad_width: i64 = 0
+        if pct > 0:
+            var_name = token.substring(0, pct)
+            val fmt = token.substring(pct + 1, token.byte_len())
+            val flen = fmt.byte_len()
+            if flen >= 2 and fmt.byte_at(flen - 1) == 100:
+                val w_str = if fmt.byte_at(0) == 48 and flen > 2: fmt.substring(1, flen - 1) else: fmt.substring(0, flen - 1)
+                val w_opt = _parse_i64_ascii(w_str)
+                if w_opt.is_some():
+                    pad_width = w_opt.unwrap()
+        if var_name == "RepresentationID":
+            out = out + rep_id
+        elif var_name == "Number":
+            out = out + _format_i64_padded(number, pad_width)
+        elif var_name == "Time":
+            out = out + _format_i64_padded(time_ticks, pad_width)
+        elif var_name == "Bandwidth":
+            out = out + _format_i64_padded(bandwidth, pad_width)
+        else:
+            out = out + "$" + token + "$"
+        i = close + 1
+    out
+
+# reason: materializes bounded segments from a DASH representation
+@allow(primitive_api)
+pub fn materialize_dash_segments(
+    rep: DashRepresentation,
+    period_duration_ms: i64
+) -> Result<[DashExpandedSegment], StreamingManifestError>:
+    """Expand a SegmentTemplate or SegmentList representation into concrete segments."""
+    var out: [DashExpandedSegment] = []
+    match rep.addressing_mode:
+        case DashAddressingMode.SingleBase:
+            return Ok(out)
+        case DashAddressingMode.ExplicitList:
+            if rep.segment_list.is_none():
+                return Ok(out)
+            val sl = rep.segment_list.unwrap()
+            val ts = if sl.timescale > 0: sl.timescale else: 1
+            val seg_dur_ms = if sl.duration_ticks > 0: (sl.duration_ticks * 1000) / ts else: 4000
+            val count = sl.segments.len()
+            if count > MAX_STREAMING_SEGMENTS:
+                return Err(StreamingManifestError.TooManySegments(count, MAX_STREAMING_SEGMENTS))
+            var idx: i64 = 0
+            while idx < count:
+                val item = sl.segments[idx]
+                val resolved_url = resolve_manifest_url(rep.base_url, item.media_url)
+                out.push(DashExpandedSegment(
+                    segment_number: sl.start_number + idx,
+                    url: resolved_url,
+                    pts_ms: idx * seg_dur_ms,
+                    duration_ms: seg_dur_ms,
+                    byte_range: item.media_range
+                ))
+                idx = idx + 1
+            return Ok(out)
+        case DashAddressingMode.Template:
+            if rep.segment_template.is_none():
+                return Ok(out)
+            val st = rep.segment_template.unwrap()
+            val ts = if st.timescale > 0: st.timescale else: 1
+            val pto = st.presentation_time_offset
+            if st.timeline.len() > 0:
+                var cur_ticks: i64 = 0
+                var seg_num = st.start_number
+                var ti: i64 = 0
+                while ti < st.timeline.len():
+                    val entry = st.timeline[ti]
+                    if entry.start_ticks >= 0:
+                        cur_ticks = entry.start_ticks
+                    val repeats = if entry.repeat_count >= 0: entry.repeat_count + 1 else: 1
+                    var r: i64 = 0
+                    # cpu-lane-loop-ok: bounded by MAX_STREAMING_SEGMENTS check inside loop
+                    while r < repeats:
+                        if out.len() >= MAX_STREAMING_SEGMENTS:
+                            return Err(StreamingManifestError.TooManySegments(out.len() + 1, MAX_STREAMING_SEGMENTS))
+                        val rel_url = expand_dash_template(st.media_pattern, rep.id, seg_num, cur_ticks, rep.bandwidth_bps)
+                        val adj_ticks = if cur_ticks >= pto: cur_ticks - pto else: 0
+                        val pts_ms = (adj_ticks * 1000) / ts
+                        val dur_ms = (entry.duration_ticks * 1000) / ts
+                        out.push(DashExpandedSegment(
+                            segment_number: seg_num,
+                            url: resolve_manifest_url(rep.base_url, rel_url),
+                            pts_ms: pts_ms,
+                            duration_ms: dur_ms,
+                            byte_range: None
+                        ))
+                        cur_ticks = cur_ticks + entry.duration_ticks
+                        seg_num = seg_num + 1
+                        r = r + 1
+                    ti = ti + 1
+                return Ok(out)
+
+            if st.duration_ticks <= 0 or period_duration_ms <= 0:
+                return Ok(out)
+            val seg_dur_ms = (st.duration_ticks * 1000) / ts
+            if seg_dur_ms <= 0:
+                return Ok(out)
+            val count = (period_duration_ms + seg_dur_ms - 1) / seg_dur_ms
+            if count > MAX_STREAMING_SEGMENTS:
+                return Err(StreamingManifestError.TooManySegments(count, MAX_STREAMING_SEGMENTS))
+            var idx: i64 = 0
+            # cpu-lane-loop-ok: bounded by MAX_STREAMING_SEGMENTS above
+            while idx < count:
+                val seg_num = st.start_number + idx
+                val cur_ticks = pto + idx * st.duration_ticks
+                val rel_url = expand_dash_template(st.media_pattern, rep.id, seg_num, cur_ticks, rep.bandwidth_bps)
+                val pts_ms = (idx * st.duration_ticks * 1000) / ts
+                var dur_ms = seg_dur_ms
+                if pts_ms + dur_ms > period_duration_ms:
+                    dur_ms = period_duration_ms - pts_ms
+                out.push(DashExpandedSegment(
+                    segment_number: seg_num,
+                    url: resolve_manifest_url(rep.base_url, rel_url),
+                    pts_ms: pts_ms,
+                    duration_ms: dur_ms,
+                    byte_range: None
+                ))
+                idx = idx + 1
+            return Ok(out)
+
+# ============================================================================
+# MPEG-DASH Bounded O(N) XML Scanner
+# ============================================================================
+
+struct _XmlAttr:
+    key: text
+    value: text
+
+struct _XmlTagToken:
+    name: text
+    is_closing: bool
+    is_self_closing: bool
+    attrs: [_XmlAttr]
+    next_pos: i64
+
+fn _strip_xml_ns(name: text) -> text:
+    val colon = _find_byte_from(name, 58, 0)
+    if colon >= 0 and colon + 1 < name.byte_len():
+        return name.substring(colon + 1, name.byte_len())
+    name
+
+fn _get_xml_attr(attrs: [_XmlAttr], key: text) -> Option<text>:
+    var i: i64 = 0
+    while i < attrs.len():
+        if attrs[i].key == key:
+            return Some(attrs[i].value)
+        i = i + 1
+    None
+
+fn _is_xml_name_stop(b: i64) -> bool:
+    _is_ws_byte(b) or b == 47 or b == 62 or b == 61
+
+fn _scan_xml_tag(xml: text, lt_pos: i64) -> Result<_XmlTagToken, StreamingManifestError>:
+    val n = xml.byte_len()
+    var i = lt_pos + 1
+    if i >= n:
+        return Err(StreamingManifestError.MalformedXml("unexpected EOF after '<'"))
+    var is_closing = false
+    if xml.byte_at(i) == 47:
+        is_closing = true
+        i = i + 1
+    while i < n and _is_ws_byte(xml.byte_at(i)):
+        i = i + 1
+    val name_start = i
+    while i < n and not _is_xml_name_stop(xml.byte_at(i)):
+        i = i + 1
+    if i == name_start:
+        return Err(StreamingManifestError.MalformedXml("empty XML tag name at byte {lt_pos}"))
+    val raw_name = xml.substring(name_start, i)
+    val clean_name = _strip_xml_ns(raw_name)
+
+    var attrs: [_XmlAttr] = []
+    var is_self_closing = false
+
+    # cpu-lane-loop-ok: O(tag_bytes) bounded XML attribute scan
+    while i < n:
+        while i < n and _is_ws_byte(xml.byte_at(i)):
+            i = i + 1
+        if i >= n:
+            return Err(StreamingManifestError.MalformedXml("unclosed tag <{clean_name}>"))
+        val b = xml.byte_at(i)
+        if b == 62:
+            return Ok(_XmlTagToken(
+                name: clean_name,
+                is_closing: is_closing,
+                is_self_closing: is_self_closing,
+                attrs: attrs,
+                next_pos: i + 1
+            ))
+        if b == 47:
+            is_self_closing = true
+            i = i + 1
+            while i < n and _is_ws_byte(xml.byte_at(i)):
+                i = i + 1
+            if i >= n or xml.byte_at(i) != 62:
+                return Err(StreamingManifestError.MalformedXml("expected '>' after '/' in <{clean_name}/>"))
+            return Ok(_XmlTagToken(
+                name: clean_name,
+                is_closing: is_closing,
+                is_self_closing: true,
+                attrs: attrs,
+                next_pos: i + 1
+            ))
+        val k_start = i
+        while i < n and not _is_xml_name_stop(xml.byte_at(i)):
+            i = i + 1
+        if i == k_start:
+            return Err(StreamingManifestError.MalformedXml("unexpected byte in <{clean_name}> attributes"))
+        val attr_key = _strip_xml_ns(xml.substring(k_start, i))
+        while i < n and _is_ws_byte(xml.byte_at(i)):
+            i = i + 1
+        if i >= n or xml.byte_at(i) != 61:
+            return Err(StreamingManifestError.MalformedXml("expected '=' after attribute '{attr_key}' in <{clean_name}>"))
+        i = i + 1
+        while i < n and _is_ws_byte(xml.byte_at(i)):
+            i = i + 1
+        if i >= n:
+            return Err(StreamingManifestError.MalformedXml("missing value for attribute '{attr_key}'"))
+        val quote = xml.byte_at(i)
+        if quote != 34 and quote != 39:
+            return Err(StreamingManifestError.MalformedXml("unquoted value for attribute '{attr_key}'"))
+        val v_start = i + 1
+        val v_end = _find_byte_from(xml, quote, v_start)
+        if v_end < 0:
+            return Err(StreamingManifestError.MalformedXml("unterminated attribute '{attr_key}' in <{clean_name}>"))
+        val raw_val = xml.substring(v_start, v_end)
+        attrs.push(_XmlAttr(key: attr_key, value: _xml_unescape(raw_val)))
+        i = v_end + 1
+
+    Err(StreamingManifestError.MalformedXml("unterminated XML tag <{clean_name}>"))
+
+fn _parse_segment_base_attrs(attrs: [_XmlAttr]) -> Result<DashSegmentBase, StreamingManifestError>:
+    var idx_range: Option<StreamingByteRange> = None
+    val idx_opt = _get_xml_attr(attrs, "indexRange")
+    if idx_opt.is_some():
+        idx_range = Some(parse_dash_byte_range(idx_opt.unwrap())?)
+    var ts: i64 = 1
+    val ts_opt = _get_xml_attr(attrs, "timescale")
+    if ts_opt.is_some():
+        val parsed = _parse_i64_ascii(ts_opt.unwrap())
+        if parsed.is_some() and parsed.unwrap() > 0:
+            ts = parsed.unwrap()
+    var pto: i64 = 0
+    val pto_opt = _get_xml_attr(attrs, "presentationTimeOffset")
+    if pto_opt.is_some():
+        val parsed = _parse_i64_ascii(pto_opt.unwrap())
+        if parsed.is_some() and parsed.unwrap() >= 0:
+            pto = parsed.unwrap()
+    Ok(DashSegmentBase(
+        index_range: idx_range,
+        init_range: None,
+        init_source_url: "",
+        timescale: ts,
+        presentation_time_offset: pto
+    ))
+
+fn _parse_segment_template_attrs(attrs: [_XmlAttr], inherited: Option<DashSegmentTemplate>) -> DashSegmentTemplate:
+    var media = ""
+    var init_pat = ""
+    var ts: i64 = 1
+    var dur: i64 = 0
+    var start_num: i64 = 1
+    var pto: i64 = 0
+    var tl: [DashTimelineEntry] = []
+    if inherited.is_some():
+        val base = inherited.unwrap()
+        media = base.media_pattern
+        init_pat = base.initialization_pattern
+        ts = base.timescale
+        dur = base.duration_ticks
+        start_num = base.start_number
+        pto = base.presentation_time_offset
+        tl = base.timeline
+    val m_opt = _get_xml_attr(attrs, "media")
+    if m_opt.is_some():
+        media = m_opt.unwrap()
+    val i_opt = _get_xml_attr(attrs, "initialization")
+    if i_opt.is_some():
+        init_pat = i_opt.unwrap()
+    val ts_opt = _get_xml_attr(attrs, "timescale")
+    if ts_opt.is_some():
+        val p = _parse_i64_ascii(ts_opt.unwrap())
+        if p.is_some() and p.unwrap() > 0:
+            ts = p.unwrap()
+    val d_opt = _get_xml_attr(attrs, "duration")
+    if d_opt.is_some():
+        val p = _parse_i64_ascii(d_opt.unwrap())
+        if p.is_some() and p.unwrap() >= 0:
+            dur = p.unwrap()
+    val s_opt = _get_xml_attr(attrs, "startNumber")
+    if s_opt.is_some():
+        val p = _parse_i64_ascii(s_opt.unwrap())
+        if p.is_some():
+            start_num = p.unwrap()
+    val pto_opt = _get_xml_attr(attrs, "presentationTimeOffset")
+    if pto_opt.is_some():
+        val p = _parse_i64_ascii(pto_opt.unwrap())
+        if p.is_some() and p.unwrap() >= 0:
+            pto = p.unwrap()
+    DashSegmentTemplate(
+        media_pattern: media,
+        initialization_pattern: init_pat,
+        timescale: ts,
+        duration_ticks: dur,
+        start_number: start_num,
+        presentation_time_offset: pto,
+        timeline: tl
+    )
+
+fn _parse_segment_list_attrs(attrs: [_XmlAttr]) -> DashSegmentList:
+    var ts: i64 = 1
+    var dur: i64 = 0
+    var start_num: i64 = 1
+    val ts_opt = _get_xml_attr(attrs, "timescale")
+    if ts_opt.is_some():
+        val p = _parse_i64_ascii(ts_opt.unwrap())
+        if p.is_some() and p.unwrap() > 0:
+            ts = p.unwrap()
+    val d_opt = _get_xml_attr(attrs, "duration")
+    if d_opt.is_some():
+        val p = _parse_i64_ascii(d_opt.unwrap())
+        if p.is_some() and p.unwrap() >= 0:
+            dur = p.unwrap()
+    val s_opt = _get_xml_attr(attrs, "startNumber")
+    if s_opt.is_some():
+        val p = _parse_i64_ascii(s_opt.unwrap())
+        if p.is_some():
+            start_num = p.unwrap()
+    DashSegmentList(
+        timescale: ts,
+        duration_ticks: dur,
+        start_number: start_num,
+        init_source_url: "",
+        init_range: None,
+        segments: []
+    )
+
+# reason: parses raw MPEG-DASH MPD XML text into DashManifest
+@allow(primitive_api)
+pub fn parse_dash_mpd(xml: text) -> Result<DashManifest, StreamingManifestError>:
+    """Parse an MPEG-DASH `.mpd` manifest with O(N) byte scanning and hard bounds."""
+    val n = xml.byte_len()
+    if n > MAX_STREAMING_MANIFEST_BYTES:
+        return Err(StreamingManifestError.ManifestTooLarge(n, MAX_STREAMING_MANIFEST_BYTES))
+
+    var saw_mpd = false
+    var mpd_closed = false
+    var pres_type = ManifestPresentationType.StaticVod
+    var mpd_duration_ms: i64 = 0
+    var min_buffer_ms: i64 = 2000
+    var mpd_base_url = ""
+    var periods: [DashPeriod] = []
+    var total_reps: i64 = 0
+    var total_segs: i64 = 0
+
+    var in_period = false
+    var p_id = ""
+    var p_start_ms: i64 = 0
+    var p_dur_ms: i64 = 0
+    var p_base_url = ""
+    var p_adapt_sets: [DashAdaptationSet] = []
+
+    var in_as = false
+    var as_id = ""
+    var as_mime = ""
+    var as_content = ""
+    var as_lang = ""
+    var as_codecs = ""
+    var as_width: i64 = 0
+    var as_height: i64 = 0
+    var as_fps = 0.0
+    var as_base_url = ""
+    var as_seg_base: Option<DashSegmentBase> = None
+    var as_seg_tmpl: Option<DashSegmentTemplate> = None
+    var as_seg_list: Option<DashSegmentList> = None
+    var as_reps: [DashRepresentation] = []
+
+    var in_rep = false
+    var r_id = ""
+    var r_bw: i64 = 0
+    var r_width: i64 = 0
+    var r_height: i64 = 0
+    var r_fps = 0.0
+    var r_codecs = ""
+    var r_mime = ""
+    var r_base_url = ""
+    var r_seg_base: Option<DashSegmentBase> = None
+    var r_seg_tmpl: Option<DashSegmentTemplate> = None
+    var r_seg_list: Option<DashSegmentList> = None
+
+    var active_seg_owner = 0    # 0 = none, 1 = AdaptationSet, 2 = Representation
+    var active_seg_kind = 0     # 0 = none, 1 = SegmentBase, 2 = SegmentTemplate, 3 = SegmentList
+    var in_base_url = false
+    var base_url_text_start: i64 = 0
+
+    var pos: i64 = 0
+    # cpu-lane-loop-ok: O(N) single-pass byte scan over bounded <= 4 MiB MPD XML
+    while pos < n:
+        val lt = _find_byte_from(xml, 60, pos)
+        if lt < 0:
+            break
+        if in_base_url:
+            val chunk = _xml_unescape(xml.substring(base_url_text_start, lt).trim())
+            if in_rep:
+                r_base_url = resolve_manifest_url(r_base_url, chunk)
+            elif in_as:
+                as_base_url = resolve_manifest_url(as_base_url, chunk)
+            elif in_period:
+                p_base_url = resolve_manifest_url(p_base_url, chunk)
+            elif saw_mpd:
+                mpd_base_url = resolve_manifest_url(mpd_base_url, chunk)
+            in_base_url = false
+
+        if lt + 3 < n and xml.byte_at(lt + 1) == 33 and xml.byte_at(lt + 2) == 45 and xml.byte_at(lt + 3) == 45:
+            val end_c = _find_sub_from(xml, "-->", lt + 4)
+            if end_c < 0:
+                return Err(StreamingManifestError.MalformedXml("unterminated XML comment"))
+            pos = end_c + 3
+            continue
+
+        if lt + 1 < n and xml.byte_at(lt + 1) == 63:
+            val end_pi = _find_sub_from(xml, "?>", lt + 2)
+            if end_pi < 0:
+                return Err(StreamingManifestError.MalformedXml("unterminated XML processing instruction"))
+            pos = end_pi + 2
+            continue
+
+        if lt + 8 < n and xml.substring(lt, lt + 9) == "<![CDATA[":
+            val end_cd = _find_sub_from(xml, "]]>", lt + 9)
+            if end_cd < 0:
+                return Err(StreamingManifestError.MalformedXml("unterminated CDATA section"))
+            pos = end_cd + 3
+            continue
+
+        if lt + 1 < n and xml.byte_at(lt + 1) == 33:
+            val end_decl = _find_byte_from(xml, 62, lt + 2)
+            if end_decl < 0:
+                return Err(StreamingManifestError.MalformedXml("unterminated XML declaration"))
+            pos = end_decl + 1
+            continue
+
+        val tok = _scan_xml_tag(xml, lt)?
+        pos = tok.next_pos
+
+        if not tok.is_closing:
+            if tok.name == "MPD":
+                saw_mpd = true
+                val t_opt = _get_xml_attr(tok.attrs, "type")
+                if t_opt.is_some() and _ascii_eq_ignore_case(t_opt.unwrap().trim(), "dynamic"):
+                    pres_type = ManifestPresentationType.DynamicLive
+                val dur_opt = _get_xml_attr(tok.attrs, "mediaPresentationDuration")
+                if dur_opt.is_some():
+                    mpd_duration_ms = parse_iso8601_duration_ms(dur_opt.unwrap())?
+                val mbt_opt = _get_xml_attr(tok.attrs, "minBufferTime")
+                if mbt_opt.is_some():
+                    min_buffer_ms = parse_iso8601_duration_ms(mbt_opt.unwrap())?
+                if tok.is_self_closing:
+                    mpd_closed = true
+
+            elif tok.name == "Period":
+                if not saw_mpd:
+                    return Err(StreamingManifestError.MalformedXml("<Period> outside <MPD>"))
+                in_period = true
+                p_id = _get_xml_attr(tok.attrs, "id").unwrap_or("")
+                p_start_ms = 0
+                val st_opt = _get_xml_attr(tok.attrs, "start")
+                if st_opt.is_some():
+                    p_start_ms = parse_iso8601_duration_ms(st_opt.unwrap())?
+                p_dur_ms = mpd_duration_ms
+                val pd_opt = _get_xml_attr(tok.attrs, "duration")
+                if pd_opt.is_some():
+                    p_dur_ms = parse_iso8601_duration_ms(pd_opt.unwrap())?
+                p_base_url = mpd_base_url
+                p_adapt_sets = []
+                if tok.is_self_closing:
+                    periods.push(DashPeriod(
+                        id: p_id,
+                        start_ms: p_start_ms,
+                        duration_ms: p_dur_ms,
+                        base_url: p_base_url,
+                        adaptation_sets: p_adapt_sets
+                    ))
+                    in_period = false
+
+            elif tok.name == "AdaptationSet":
+                if not in_period:
+                    in_period = true
+                    p_id = "0"
+                    p_start_ms = 0
+                    p_dur_ms = mpd_duration_ms
+                    p_base_url = mpd_base_url
+                    p_adapt_sets = []
+                in_as = true
+                as_id = _get_xml_attr(tok.attrs, "id").unwrap_or("")
+                as_mime = _get_xml_attr(tok.attrs, "mimeType").unwrap_or("")
+                as_content = _get_xml_attr(tok.attrs, "contentType").unwrap_or("")
+                as_lang = _get_xml_attr(tok.attrs, "lang").unwrap_or("")
+                as_codecs = _get_xml_attr(tok.attrs, "codecs").unwrap_or("")
+                as_width = 0
+                val aw_opt = _get_xml_attr(tok.attrs, "width")
+                if aw_opt.is_some():
+                    as_width = _parse_i64_ascii(aw_opt.unwrap()).unwrap_or(0)
+                as_height = 0
+                val ah_opt = _get_xml_attr(tok.attrs, "height")
+                if ah_opt.is_some():
+                    as_height = _parse_i64_ascii(ah_opt.unwrap()).unwrap_or(0)
+                as_fps = 0.0
+                val af_opt = _get_xml_attr(tok.attrs, "frameRate")
+                if af_opt.is_some():
+                    as_fps = parse_dash_frame_rate(af_opt.unwrap())
+                as_base_url = p_base_url
+                as_seg_base = None
+                as_seg_tmpl = None
+                as_seg_list = None
+                as_reps = []
+                if tok.is_self_closing:
+                    val mk = infer_streaming_media_kind(as_mime, as_content)
+                    p_adapt_sets.push(DashAdaptationSet(
+                        id: as_id,
+                        mime_type: as_mime,
+                        content_type: as_content,
+                        media_kind: mk,
+                        lang: as_lang,
+                        codecs: as_codecs,
+                        base_url: as_base_url,
+                        representations: as_reps
+                    ))
+                    in_as = false
+
+            elif tok.name == "Representation":
+                if not in_as:
+                    return Err(StreamingManifestError.MalformedXml("<Representation> outside <AdaptationSet>"))
+                total_reps = total_reps + 1
+                if total_reps > MAX_STREAMING_REPRESENTATIONS:
+                    return Err(StreamingManifestError.TooManyRepresentations(total_reps, MAX_STREAMING_REPRESENTATIONS))
+                in_rep = true
+                r_id = _get_xml_attr(tok.attrs, "id").unwrap_or("{total_reps}")
+                r_bw = 0
+                val bw_opt = _get_xml_attr(tok.attrs, "bandwidth")
+                if bw_opt.is_some():
+                    r_bw = _parse_i64_ascii(bw_opt.unwrap()).unwrap_or(0)
+                r_width = as_width
+                val rw_opt = _get_xml_attr(tok.attrs, "width")
+                if rw_opt.is_some():
+                    r_width = _parse_i64_ascii(rw_opt.unwrap()).unwrap_or(as_width)
+                r_height = as_height
+                val rh_opt = _get_xml_attr(tok.attrs, "height")
+                if rh_opt.is_some():
+                    r_height = _parse_i64_ascii(rh_opt.unwrap()).unwrap_or(as_height)
+                r_fps = as_fps
+                val rf_opt = _get_xml_attr(tok.attrs, "frameRate")
+                if rf_opt.is_some():
+                    r_fps = parse_dash_frame_rate(rf_opt.unwrap())
+                r_codecs = _get_xml_attr(tok.attrs, "codecs").unwrap_or(as_codecs)
+                r_mime = _get_xml_attr(tok.attrs, "mimeType").unwrap_or(as_mime)
+                r_base_url = as_base_url
+                r_seg_base = as_seg_base
+                r_seg_tmpl = as_seg_tmpl
+                r_seg_list = as_seg_list
+                if tok.is_self_closing:
+                    val final_rep = _finalize_dash_rep(
+                        r_id, r_bw, r_width, r_height, r_fps, r_codecs, r_mime, as_content,
+                        r_base_url, r_seg_base, r_seg_tmpl, r_seg_list
+                    )
+                    val seg_delta = _estimate_rep_segment_count(final_rep, p_dur_ms)?
+                    total_segs = total_segs + seg_delta
+                    if total_segs > MAX_STREAMING_SEGMENTS:
+                        return Err(StreamingManifestError.TooManySegments(total_segs, MAX_STREAMING_SEGMENTS))
+                    as_reps.push(final_rep)
+                    in_rep = false
+
+            elif tok.name == "BaseURL":
+                if not tok.is_self_closing:
+                    in_base_url = true
+                    base_url_text_start = pos
+
+            elif tok.name == "SegmentBase":
+                val sb = _parse_segment_base_attrs(tok.attrs)?
+                if in_rep:
+                    r_seg_base = Some(sb)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 2
+                        active_seg_kind = 1
+                elif in_as:
+                    as_seg_base = Some(sb)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 1
+                        active_seg_kind = 1
+
+            elif tok.name == "SegmentTemplate":
+                val inherited = if in_rep: r_seg_tmpl else: as_seg_tmpl
+                val st = _parse_segment_template_attrs(tok.attrs, inherited)
+                if in_rep:
+                    r_seg_tmpl = Some(st)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 2
+                        active_seg_kind = 2
+                elif in_as:
+                    as_seg_tmpl = Some(st)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 1
+                        active_seg_kind = 2
+
+            elif tok.name == "SegmentList":
+                val sl = _parse_segment_list_attrs(tok.attrs)
+                if in_rep:
+                    r_seg_list = Some(sl)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 2
+                        active_seg_kind = 3
+                elif in_as:
+                    as_seg_list = Some(sl)
+                    if not tok.is_self_closing:
+                        active_seg_owner = 1
+                        active_seg_kind = 3
+
+            elif tok.name == "Initialization":
+                var init_rng: Option<StreamingByteRange> = None
+                val rng_opt = _get_xml_attr(tok.attrs, "range")
+                if rng_opt.is_some():
+                    init_rng = Some(parse_dash_byte_range(rng_opt.unwrap())?)
+                val src_url = _get_xml_attr(tok.attrs, "sourceURL").unwrap_or("")
+                if active_seg_kind == 1:
+                    if active_seg_owner == 2 and r_seg_base.is_some():
+                        val prev = r_seg_base.unwrap()
+                        r_seg_base = Some(DashSegmentBase(
+                            index_range: prev.index_range,
+                            init_range: init_rng,
+                            init_source_url: src_url,
+                            timescale: prev.timescale,
+                            presentation_time_offset: prev.presentation_time_offset
+                        ))
+                    elif active_seg_owner == 1 and as_seg_base.is_some():
+                        val prev = as_seg_base.unwrap()
+                        as_seg_base = Some(DashSegmentBase(
+                            index_range: prev.index_range,
+                            init_range: init_rng,
+                            init_source_url: src_url,
+                            timescale: prev.timescale,
+                            presentation_time_offset: prev.presentation_time_offset
+                        ))
+                elif active_seg_kind == 3:
+                    if active_seg_owner == 2 and r_seg_list.is_some():
+                        val prev = r_seg_list.unwrap()
+                        r_seg_list = Some(DashSegmentList(
+                            timescale: prev.timescale,
+                            duration_ticks: prev.duration_ticks,
+                            start_number: prev.start_number,
+                            init_source_url: src_url,
+                            init_range: init_rng,
+                            segments: prev.segments
+                        ))
+                    elif active_seg_owner == 1 and as_seg_list.is_some():
+                        val prev = as_seg_list.unwrap()
+                        as_seg_list = Some(DashSegmentList(
+                            timescale: prev.timescale,
+                            duration_ticks: prev.duration_ticks,
+                            start_number: prev.start_number,
+                            init_source_url: src_url,
+                            init_range: init_rng,
+                            segments: prev.segments
+                        ))
+
+            elif tok.name == "S" and active_seg_kind == 2:
+                var t_val: i64 = -1
+                val t_opt = _get_xml_attr(tok.attrs, "t")
+                if t_opt.is_some():
+                    t_val = _parse_i64_ascii(t_opt.unwrap()).unwrap_or(-1)
+                var d_val: i64 = 0
+                val d_opt = _get_xml_attr(tok.attrs, "d")
+                if d_opt.is_some():
+                    d_val = _parse_i64_ascii(d_opt.unwrap()).unwrap_or(0)
+                if d_val <= 0:
+                    return Err(StreamingManifestError.MalformedXml("SegmentTimeline <S> missing positive duration d"))
+                var r_val: i64 = 0
+                val r_opt = _get_xml_attr(tok.attrs, "r")
+                if r_opt.is_some():
+                    r_val = _parse_i64_ascii(r_opt.unwrap()).unwrap_or(0)
+                if r_val < 0:
+                    return Err(StreamingManifestError.MalformedXml("negative SegmentTimeline repeat r unsupported without explicit duration"))
+                if r_val + 1 > MAX_STREAMING_SEGMENTS:
+                    return Err(StreamingManifestError.TooManySegments(r_val + 1, MAX_STREAMING_SEGMENTS))
+                val entry = DashTimelineEntry(start_ticks: t_val, duration_ticks: d_val, repeat_count: r_val)
+                if active_seg_owner == 2 and r_seg_tmpl.is_some():
+                    val prev = r_seg_tmpl.unwrap()
+                    var tl = prev.timeline
+                    tl.push(entry)
+                    r_seg_tmpl = Some(DashSegmentTemplate(
+                        media_pattern: prev.media_pattern,
+                        initialization_pattern: prev.initialization_pattern,
+                        timescale: prev.timescale,
+                        duration_ticks: prev.duration_ticks,
+                        start_number: prev.start_number,
+                        presentation_time_offset: prev.presentation_time_offset,
+                        timeline: tl
+                    ))
+                elif active_seg_owner == 1 and as_seg_tmpl.is_some():
+                    val prev = as_seg_tmpl.unwrap()
+                    var tl = prev.timeline
+                    tl.push(entry)
+                    as_seg_tmpl = Some(DashSegmentTemplate(
+                        media_pattern: prev.media_pattern,
+                        initialization_pattern: prev.initialization_pattern,
+                        timescale: prev.timescale,
+                        duration_ticks: prev.duration_ticks,
+                        start_number: prev.start_number,
+                        presentation_time_offset: prev.presentation_time_offset,
+                        timeline: tl
+                    ))
+
+            elif tok.name == "SegmentURL" and active_seg_kind == 3:
+                val m_url = _get_xml_attr(tok.attrs, "media").unwrap_or("")
+                var m_rng: Option<StreamingByteRange> = None
+                val mr_opt = _get_xml_attr(tok.attrs, "mediaRange")
+                if mr_opt.is_some():
+                    m_rng = Some(parse_dash_byte_range(mr_opt.unwrap())?)
+                var i_rng: Option<StreamingByteRange> = None
+                val ir_opt = _get_xml_attr(tok.attrs, "indexRange")
+                if ir_opt.is_some():
+                    i_rng = Some(parse_dash_byte_range(ir_opt.unwrap())?)
+                val seg_item = DashSegmentUrl(media_url: m_url, media_range: m_rng, index_range: i_rng)
+                if active_seg_owner == 2 and r_seg_list.is_some():
+                    val prev = r_seg_list.unwrap()
+                    var segs = prev.segments
+                    if segs.len() + 1 > MAX_STREAMING_SEGMENTS:
+                        return Err(StreamingManifestError.TooManySegments(segs.len() + 1, MAX_STREAMING_SEGMENTS))
+                    segs.push(seg_item)
+                    r_seg_list = Some(DashSegmentList(
+                        timescale: prev.timescale,
+                        duration_ticks: prev.duration_ticks,
+                        start_number: prev.start_number,
+                        init_source_url: prev.init_source_url,
+                        init_range: prev.init_range,
+                        segments: segs
+                    ))
+                elif active_seg_owner == 1 and as_seg_list.is_some():
+                    val prev = as_seg_list.unwrap()
+                    var segs = prev.segments
+                    if segs.len() + 1 > MAX_STREAMING_SEGMENTS:
+                        return Err(StreamingManifestError.TooManySegments(segs.len() + 1, MAX_STREAMING_SEGMENTS))
+                    segs.push(seg_item)
+                    as_seg_list = Some(DashSegmentList(
+                        timescale: prev.timescale,
+                        duration_ticks: prev.duration_ticks,
+                        start_number: prev.start_number,
+                        init_source_url: prev.init_source_url,
+                        init_range: prev.init_range,
+                        segments: segs
+                    ))
+        else:
+            if tok.name == "SegmentBase" or tok.name == "SegmentTemplate" or tok.name == "SegmentList":
+                active_seg_owner = 0
+                active_seg_kind = 0
+            elif tok.name == "Representation" and in_rep:
+                val final_rep = _finalize_dash_rep(
+                    r_id, r_bw, r_width, r_height, r_fps, r_codecs, r_mime, as_content,
+                    r_base_url, r_seg_base, r_seg_tmpl, r_seg_list
+                )
+                val seg_delta = _estimate_rep_segment_count(final_rep, p_dur_ms)?
+                total_segs = total_segs + seg_delta
+                if total_segs > MAX_STREAMING_SEGMENTS:
+                    return Err(StreamingManifestError.TooManySegments(total_segs, MAX_STREAMING_SEGMENTS))
+                as_reps.push(final_rep)
+                in_rep = false
+            elif tok.name == "AdaptationSet" and in_as:
+                var eff_mime = as_mime
+                if eff_mime.byte_len() == 0 and as_reps.len() > 0:
+                    eff_mime = as_reps[0].mime_type
+                val mk = infer_streaming_media_kind(eff_mime, as_content)
+                p_adapt_sets.push(DashAdaptationSet(
+                    id: as_id,
+                    mime_type: eff_mime,
+                    content_type: as_content,
+                    media_kind: mk,
+                    lang: as_lang,
+                    codecs: as_codecs,
+                    base_url: as_base_url,
+                    representations: as_reps
+                ))
+                in_as = false
+            elif tok.name == "Period" and in_period:
+                periods.push(DashPeriod(
+                    id: p_id,
+                    start_ms: p_start_ms,
+                    duration_ms: p_dur_ms,
+                    base_url: p_base_url,
+                    adaptation_sets: p_adapt_sets
+                ))
+                in_period = false
+            elif tok.name == "MPD":
+                mpd_closed = true
+
+    if not saw_mpd or not mpd_closed:
+        return Err(StreamingManifestError.MalformedXml("missing or unclosed <MPD> root element"))
+    if in_period or in_as or in_rep:
+        return Err(StreamingManifestError.MalformedXml("unclosed <Period>, <AdaptationSet>, or <Representation>"))
+
+    Ok(DashManifest(
+        presentation_type: pres_type,
+        media_presentation_duration_ms: mpd_duration_ms,
+        min_buffer_time_ms: min_buffer_ms,
+        base_url: mpd_base_url,
+        periods: periods,
+        total_representations: total_reps
+    ))
+
+fn _finalize_dash_rep(
+    r_id: text,
+    r_bw: i64,
+    r_width: i64,
+    r_height: i64,
+    r_fps: f64,
+    r_codecs: text,
+    r_mime: text,
+    as_content: text,
+    r_base_url: text,
+    r_seg_base: Option<DashSegmentBase>,
+    r_seg_tmpl: Option<DashSegmentTemplate>,
+    r_seg_list: Option<DashSegmentList>
+) -> DashRepresentation:
+    var mode = DashAddressingMode.SingleBase
+    if r_seg_list.is_some():
+        mode = DashAddressingMode.ExplicitList
+    elif r_seg_tmpl.is_some():
+        mode = DashAddressingMode.Template
+    val mk = infer_streaming_media_kind(r_mime, as_content)
+    DashRepresentation(
+        id: r_id,
+        bandwidth_bps: r_bw,
+        width: r_width,
+        height: r_height,
+        frame_rate: r_fps,
+        codecs: r_codecs,
+        mime_type: r_mime,
+        media_kind: mk,
+        base_url: r_base_url,
+        addressing_mode: mode,
+        segment_base: r_seg_base,
+        segment_template: r_seg_tmpl,
+        segment_list: r_seg_list
+    )
+
+fn _estimate_rep_segment_count(rep: DashRepresentation, period_dur_ms: i64) -> Result<i64, StreamingManifestError>:
+    match rep.addressing_mode:
+        case DashAddressingMode.SingleBase:
+            return Ok(0)
+        case DashAddressingMode.ExplicitList:
+            if rep.segment_list.is_none():
+                return Ok(0)
+            val cnt = rep.segment_list.unwrap().segments.len()
+            if cnt > MAX_STREAMING_SEGMENTS:
+                return Err(StreamingManifestError.TooManySegments(cnt, MAX_STREAMING_SEGMENTS))
+            return Ok(cnt)
+        case DashAddressingMode.Template:
+            if rep.segment_template.is_none():
+                return Ok(0)
+            val st = rep.segment_template.unwrap()
+            if st.timeline.len() > 0:
+                var cnt: i64 = 0
+                var i: i64 = 0
+                while i < st.timeline.len():
+                    val r = st.timeline[i].repeat_count
+                    cnt = cnt + (if r >= 0: r + 1 else: 1)
+                    if cnt > MAX_STREAMING_SEGMENTS:
+                        return Err(StreamingManifestError.TooManySegments(cnt, MAX_STREAMING_SEGMENTS))
+                    i = i + 1
+                return Ok(cnt)
+            if st.duration_ticks > 0 and st.timescale > 0 and period_dur_ms > 0:
+                val seg_ms = (st.duration_ticks * 1000) / st.timescale
+                if seg_ms > 0:
+                    val cnt = (period_dur_ms + seg_ms - 1) / seg_ms
+                    if cnt > MAX_STREAMING_SEGMENTS:
+                        return Err(StreamingManifestError.TooManySegments(cnt, MAX_STREAMING_SEGMENTS))
+                    return Ok(cnt)
+            return Ok(0)
+
+# ============================================================================
+# HLS (.m3u8) Master & Media Playlist Parser (RFC 8216)
+# ============================================================================
+
+# reason: HLS #EXT-X-MEDIA audio rendition fields
+@allow(primitive_api)
+pub struct HlsAudioRendition:
+    group_id: text
+    name: text
+    language: text
+    uri: text
+    is_default: bool
+    autoselect: bool
+    channels: text
+
+# reason: HLS #EXT-X-STREAM-INF variant stream fields
+@allow(primitive_api)
+pub struct HlsVariantStream:
+    uri: text
+    bandwidth_bps: i64
+    average_bandwidth_bps: i64
+    width: i64
+    height: i64
+    frame_rate: f64
+    codecs: text
+    audio_group_id: text
+
+# reason: HLS master playlist fields
+@allow(primitive_api)
+pub struct HlsMasterPlaylist:
+    variants: [HlsVariantStream]
+    audio_renditions: [HlsAudioRendition]
+
+# reason: HLS #EXT-X-MAP initialization map fields
+@allow(primitive_api)
+pub struct HlsInitMap:
+    uri: text
+    byte_range: Option<StreamingByteRange>
+
+# reason: HLS media segment fields
+@allow(primitive_api)
+pub struct HlsMediaSegment:
+    sequence_number: i64
+    uri: text
+    duration_ms: i64
+    pts_ms: i64
+    byte_range: Option<StreamingByteRange>
+    init_map: Option<HlsInitMap>
+    discontinuity: bool
+
+# reason: HLS media playlist fields
+@allow(primitive_api)
+pub struct HlsMediaPlaylist:
+    presentation_type: ManifestPresentationType
+    target_duration_ms: i64
+    media_sequence: i64
+    is_endlist: bool
+    init_map: Option<HlsInitMap>
+    segments: [HlsMediaSegment]
+    total_duration_ms: i64
+
+pub enum HlsPlaylist:
+    Master(playlist: HlsMasterPlaylist)
+    Media(playlist: HlsMediaPlaylist)
+
+fn _parse_hls_attr_list(raw: text) -> [_XmlAttr]:
+    """Parse RFC 8216 comma-separated KEY=VALUE / KEY=\"QUOTED,VALUE\" attribute list."""
+    val n = raw.byte_len()
+    var attrs: [_XmlAttr] = []
+    var i: i64 = 0
+    # cpu-lane-loop-ok: O(N) scan of single HLS tag attribute line
+    while i < n:
+        while i < n and (_is_ws_byte(raw.byte_at(i)) or raw.byte_at(i) == 44):
+            i = i + 1
+        if i >= n:
+            break
+        val eq = _find_byte_from(raw, 61, i)
+        if eq < 0:
+            break
+        val key = raw.substring(i, eq).trim()
+        i = eq + 1
+        if i < n and raw.byte_at(i) == 34:
+            val v_start = i + 1
+            val v_end = _find_byte_from(raw, 34, v_start)
+            if v_end < 0:
+                attrs.push(_XmlAttr(key: key, value: raw.substring(v_start, n)))
+                break
+            attrs.push(_XmlAttr(key: key, value: raw.substring(v_start, v_end)))
+            i = v_end + 1
+        else:
+            val comma = _find_byte_from(raw, 44, i)
+            val v_end = if comma >= 0: comma else: n
+            attrs.push(_XmlAttr(key: key, value: raw.substring(i, v_end).trim()))
+            i = v_end
+    attrs
+
+fn _parse_hls_byterange_spec(
+    raw: text,
+    implicit_next_offset: i64
+) -> Result<StreamingByteRange, StreamingManifestError>:
+    """Parse HLS BYTERANGE 'length[@offset]' (RFC 8216 §4.3.2.2)."""
+    val s = raw.trim()
+    val at_pos = _find_byte_from(s, 64, 0)
+    var len_s = s
+    var start_v = implicit_next_offset
+    if at_pos >= 0:
+        len_s = s.substring(0, at_pos)
+        val off_s = s.substring(at_pos + 1, s.byte_len())
+        val off_opt = _parse_i64_ascii(off_s)
+        if off_opt.is_none():
+            return Err(StreamingManifestError.InvalidByteRange("bad HLS byterange offset '{raw}'"))
+        start_v = off_opt.unwrap()
+    val len_opt = _parse_i64_ascii(len_s)
+    if len_opt.is_none():
+        return Err(StreamingManifestError.InvalidByteRange("bad HLS byterange length '{raw}'"))
+    val length_v = len_opt.unwrap()
+    if start_v < 0 or length_v <= 0:
+        return Err(StreamingManifestError.InvalidByteRange("non-positive HLS byterange '{raw}'"))
+    Ok(StreamingByteRange(start: start_v, end_inclusive: start_v + length_v - 1))
+
+fn _parse_hls_resolution(raw: text) -> (i64, i64):
+    val s = raw.trim()
+    var x_pos = _find_byte_from(s, 120, 0)
+    if x_pos < 0:
+        x_pos = _find_byte_from(s, 88, 0)
+    if x_pos <= 0 or x_pos >= s.byte_len() - 1:
+        return (0, 0)
+    val w = _parse_i64_ascii(s.substring(0, x_pos)).unwrap_or(0)
+    val h = _parse_i64_ascii(s.substring(x_pos + 1, s.byte_len())).unwrap_or(0)
+    (w, h)
+
+# reason: parses HLS M3U8 text (master or media playlist) against a BaseURL
+@allow(primitive_api)
+pub fn parse_hls_m3u8(playlist: text, base_url: text) -> Result<HlsPlaylist, StreamingManifestError>:
+    """Parse an RFC 8216 HLS `.m3u8` Master or Media playlist with hard bounds."""
+    val n = playlist.byte_len()
+    if n > MAX_STREAMING_MANIFEST_BYTES:
+        return Err(StreamingManifestError.ManifestTooLarge(n, MAX_STREAMING_MANIFEST_BYTES))
+
+    var lines: [text] = []
+    var pos: i64 = 0
+    # cpu-lane-loop-ok: O(N) single-pass line splitter over <= 4 MiB playlist
+    while pos < n:
+        val nl = _find_byte_from(playlist, 10, pos)
+        val line_end = if nl >= 0: nl else: n
+        val line = playlist.substring(pos, line_end).trim()
+        if line.byte_len() > 0:
+            lines.push(line)
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    if lines.len() == 0 or not lines[0].starts_with("#EXTM3U"):
+        return Err(StreamingManifestError.MalformedHls("missing #EXTM3U header"))
+
+    var is_master = false
+    var li: i64 = 1
+    while li < lines.len():
+        val ln = lines[li]
+        if ln.starts_with("#EXT-X-STREAM-INF:") or ln.starts_with("#EXT-X-MEDIA:"):
+            is_master = true
+            break
+        li = li + 1
+
+    if is_master:
+        val master = _parse_hls_master_lines(lines, base_url)?
+        return Ok(HlsPlaylist.Master(playlist: master))
+    val media = _parse_hls_media_lines(lines, base_url)?
+    Ok(HlsPlaylist.Media(playlist: media))
+
+fn _parse_hls_master_lines(
+    lines: [text],
+    base_url: text
+) -> Result<HlsMasterPlaylist, StreamingManifestError>:
+    var variants: [HlsVariantStream] = []
+    var audios: [HlsAudioRendition] = []
+    var pending_stream_attrs: Option<[_XmlAttr]> = None
+
+    var i: i64 = 1
+    # cpu-lane-loop-ok: O(lines) bounded master playlist parse
+    while i < lines.len():
+        val ln = lines[i]
+        if ln.starts_with("#EXT-X-MEDIA:"):
+            val attrs = _parse_hls_attr_list(ln.substring(13, ln.byte_len()))
+            val media_type = _get_xml_attr(attrs, "TYPE").unwrap_or("")
+            if _ascii_eq_ignore_case(media_type, "AUDIO"):
+                if variants.len() + audios.len() + 1 > MAX_STREAMING_REPRESENTATIONS:
+                    return Err(StreamingManifestError.TooManyRepresentations(
+                        variants.len() + audios.len() + 1,
+                        MAX_STREAMING_REPRESENTATIONS
+                    ))
+                val raw_uri = _get_xml_attr(attrs, "URI").unwrap_or("")
+                val resolved_uri = if raw_uri.byte_len() > 0: resolve_manifest_url(base_url, raw_uri) else: ""
+                val def_s = _get_xml_attr(attrs, "DEFAULT").unwrap_or("NO")
+                val auto_s = _get_xml_attr(attrs, "AUTOSELECT").unwrap_or("NO")
+                audios.push(HlsAudioRendition(
+                    group_id: _get_xml_attr(attrs, "GROUP-ID").unwrap_or(""),
+                    name: _get_xml_attr(attrs, "NAME").unwrap_or(""),
+                    language: _get_xml_attr(attrs, "LANGUAGE").unwrap_or(""),
+                    uri: resolved_uri,
+                    is_default: _ascii_eq_ignore_case(def_s, "YES"),
+                    autoselect: _ascii_eq_ignore_case(auto_s, "YES"),
+                    channels: _get_xml_attr(attrs, "CHANNELS").unwrap_or("")
+                ))
+        elif ln.starts_with("#EXT-X-STREAM-INF:"):
+            val attrs = _parse_hls_attr_list(ln.substring(18, ln.byte_len()))
+            pending_stream_attrs = Some(attrs)
+        elif not ln.starts_with("#"):
+            if pending_stream_attrs.is_some():
+                if variants.len() + audios.len() + 1 > MAX_STREAMING_REPRESENTATIONS:
+                    return Err(StreamingManifestError.TooManyRepresentations(
+                        variants.len() + audios.len() + 1,
+                        MAX_STREAMING_REPRESENTATIONS
+                    ))
+                val attrs = pending_stream_attrs.unwrap()
+                pending_stream_attrs = None
+                val bw_s = _get_xml_attr(attrs, "BANDWIDTH").unwrap_or("")
+                val bw_opt = _parse_i64_ascii(bw_s)
+                if bw_opt.is_none() or bw_opt.unwrap() <= 0:
+                    return Err(StreamingManifestError.MalformedHls("#EXT-X-STREAM-INF missing positive BANDWIDTH"))
+                val bw = bw_opt.unwrap()
+                val avg_s = _get_xml_attr(attrs, "AVERAGE-BANDWIDTH").unwrap_or("")
+                val avg_bw = _parse_i64_ascii(avg_s).unwrap_or(bw)
+                val res_s = _get_xml_attr(attrs, "RESOLUTION").unwrap_or("")
+                val (w, h) = _parse_hls_resolution(res_s)
+                val fps_s = _get_xml_attr(attrs, "FRAME-RATE").unwrap_or("")
+                val fps = _parse_f64_ascii(fps_s).unwrap_or(0.0)
+                variants.push(HlsVariantStream(
+                    uri: resolve_manifest_url(base_url, ln),
+                    bandwidth_bps: bw,
+                    average_bandwidth_bps: avg_bw,
+                    width: w,
+                    height: h,
+                    frame_rate: fps,
+                    codecs: _get_xml_attr(attrs, "CODECS").unwrap_or(""),
+                    audio_group_id: _get_xml_attr(attrs, "AUDIO").unwrap_or("")
+                ))
+        i = i + 1
+
+    if pending_stream_attrs.is_some():
+        return Err(StreamingManifestError.MalformedHls("dangling #EXT-X-STREAM-INF without variant URI"))
+
+    Ok(HlsMasterPlaylist(variants: variants, audio_renditions: audios))
+
+fn _parse_hls_media_lines(
+    lines: [text],
+    base_url: text
+) -> Result<HlsMediaPlaylist, StreamingManifestError>:
+    var target_duration_ms: i64 = 0
+    var media_seq: i64 = 0
+    var is_endlist = false
+    var is_vod_tag = false
+    var current_map: Option<HlsInitMap> = None
+    var first_map: Option<HlsInitMap> = None
+    var segments: [HlsMediaSegment] = []
+
+    var pending_dur_ms: Option<i64> = None
+    var pending_range: Option<StreamingByteRange> = None
+    var pending_discont = false
+    var next_byterange_offset: i64 = 0
+    var next_map_offset: i64 = 0
+    var running_pts_ms: i64 = 0
+
+    var i: i64 = 1
+    # cpu-lane-loop-ok: O(lines) bounded media playlist parse
+    while i < lines.len():
+        val ln = lines[i]
+        if ln.starts_with("#EXT-X-TARGETDURATION:"):
+            val v_str = ln.substring(22, ln.byte_len())
+            val v_opt = _parse_f64_ascii(v_str)
+            if v_opt.is_none() or v_opt.unwrap() <= 0.0:
+                return Err(StreamingManifestError.MalformedHls("invalid #EXT-X-TARGETDURATION"))
+            target_duration_ms = (v_opt.unwrap() * 1000.0 + 0.5) as i64
+        elif ln.starts_with("#EXT-X-MEDIA-SEQUENCE:"):
+            val v_str = ln.substring(22, ln.byte_len())
+            val v_opt = _parse_i64_ascii(v_str)
+            if v_opt.is_none() or v_opt.unwrap() < 0:
+                return Err(StreamingManifestError.MalformedHls("invalid #EXT-X-MEDIA-SEQUENCE"))
+            media_seq = v_opt.unwrap()
+        elif ln.starts_with("#EXT-X-PLAYLIST-TYPE:"):
+            val pt = ln.substring(21, ln.byte_len()).trim()
+            if _ascii_eq_ignore_case(pt, "VOD"):
+                is_vod_tag = true
+        elif ln.starts_with("#EXT-X-MAP:"):
+            val attrs = _parse_hls_attr_list(ln.substring(11, ln.byte_len()))
+            val raw_uri = _get_xml_attr(attrs, "URI").unwrap_or("")
+            if raw_uri.byte_len() == 0:
+                return Err(StreamingManifestError.MalformedHls("#EXT-X-MAP missing URI"))
+            var map_rng: Option<StreamingByteRange> = None
+            val br_opt = _get_xml_attr(attrs, "BYTERANGE")
+            if br_opt.is_some():
+                val rng = _parse_hls_byterange_spec(br_opt.unwrap(), next_map_offset)?
+                next_map_offset = rng.end_inclusive + 1
+                if next_byterange_offset == 0:
+                    next_byterange_offset = next_map_offset
+                map_rng = Some(rng)
+            val imap = HlsInitMap(uri: resolve_manifest_url(base_url, raw_uri), byte_range: map_rng)
+            current_map = Some(imap)
+            if first_map.is_none():
+                first_map = Some(imap)
+        elif ln.starts_with("#EXTINF:"):
+            val body = ln.substring(8, ln.byte_len())
+            val comma = _find_byte_from(body, 44, 0)
+            val dur_s = if comma >= 0: body.substring(0, comma) else: body
+            val dur_opt = _parse_f64_ascii(dur_s)
+            if dur_opt.is_none() or dur_opt.unwrap() < 0.0:
+                return Err(StreamingManifestError.MalformedHls("invalid #EXTINF duration '{dur_s}'"))
+            pending_dur_ms = Some((dur_opt.unwrap() * 1000.0 + 0.5) as i64)
+        elif ln.starts_with("#EXT-X-BYTERANGE:"):
+            val spec = ln.substring(17, ln.byte_len())
+            val rng = _parse_hls_byterange_spec(spec, next_byterange_offset)?
+            next_byterange_offset = rng.end_inclusive + 1
+            pending_range = Some(rng)
+        elif ln == "#EXT-X-DISCONTINUITY":
+            pending_discont = true
+        elif ln == "#EXT-X-ENDLIST":
+            is_endlist = true
+        elif not ln.starts_with("#"):
+            if pending_dur_ms.is_none():
+                return Err(StreamingManifestError.MalformedHls("media segment URI '{ln}' missing preceding #EXTINF"))
+            if segments.len() + 1 > MAX_STREAMING_SEGMENTS:
+                return Err(StreamingManifestError.TooManySegments(segments.len() + 1, MAX_STREAMING_SEGMENTS))
+            val dur_ms = pending_dur_ms.unwrap()
+            val seq = media_seq + segments.len()
+            segments.push(HlsMediaSegment(
+                sequence_number: seq,
+                uri: resolve_manifest_url(base_url, ln),
+                duration_ms: dur_ms,
+                pts_ms: running_pts_ms,
+                byte_range: pending_range,
+                init_map: current_map,
+                discontinuity: pending_discont
+            ))
+            running_pts_ms = running_pts_ms + dur_ms
+            pending_dur_ms = None
+            pending_range = None
+            pending_discont = false
+        i = i + 1
+
+    val pres = if is_endlist or is_vod_tag: ManifestPresentationType.StaticVod else: ManifestPresentationType.DynamicLive
+    Ok(HlsMediaPlaylist(
+        presentation_type: pres,
+        target_duration_ms: target_duration_ms,
+        media_sequence: media_seq,
+        is_endlist: is_endlist,
+        init_map: first_map,
+        segments: segments,
+        total_duration_ms: running_pts_ms
+    ))
+
+# ============================================================================
+# ISO BMFF `sidx` (Segment Index Box, ISO/IEC 14496-12 §8.16.3) Bounded Parser
+# ============================================================================
+
+# reason: ISO BMFF sidx subsegment reference entry fields
+@allow(primitive_api)
+pub struct BmffSidxEntry:
+    subsegment_index: i64
+    reference_type: i64
+    reference_size: i64
+    range_start: i64
+    range_end: i64
+    start_time_ticks: i64
+    duration_ticks: i64
+    pts_ms: i64
+    duration_ms: i64
+    starts_with_sap: bool
+    sap_type: i64
+    sap_delta_ticks: i64
+
+# reason: ISO BMFF sidx box index table fields
+@allow(primitive_api)
+pub struct BmffSidxIndex:
+    version: i64
+    reference_id: i64
+    timescale: i64
+    earliest_presentation_time: i64
+    first_offset: i64
+    anchor_byte_offset: i64
+    entries: [BmffSidxEntry]
+
+fn _sidx_read_u16_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 8) | (data[off + 1] as i64)
+
+fn _sidx_read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) |
+        ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) |
+        (data[off + 3] as i64)
+
+fn _sidx_read_u64_be(data: [u8], off: i64) -> i64:
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = (out << 8) | (data[off + i] as i64)
+        i = i + 1
+    out
+
+# reason: decodes full ISO BMFF sidx box bytes fetched from an indexRange
+@allow(primitive_api)
+pub fn bmff_decode_sidx_bounded(
+    data: [u8],
+    box_file_offset: i64,
+    max_references: i64
+) -> Result<BmffSidxIndex, StreamingManifestError>:
+    """Decode a full ISO BMFF `sidx` box (32-bit or 64-bit largesize header + FullBox payload).
+
+    `box_file_offset` is the byte offset of the `sidx` box in the media file
+    (i.e. `index_range.start` from YouTube DASH `<SegmentBase indexRange="start-end">`).
+    """
+    if box_file_offset < 0:
+        return Err(StreamingManifestError.MalformedSidx("negative box_file_offset {box_file_offset}"))
+    if max_references < 0:
+        return Err(StreamingManifestError.MalformedSidx("negative max_references {max_references}"))
+    if data.len() < 12:
+        return Err(StreamingManifestError.MalformedSidx("truncated sidx box header ({data.len()} bytes)"))
+
+    val size32 = _sidx_read_u32_be(data, 0)
+    val is_sidx_tag = data[4] == 115u8 and data[5] == 105u8 and data[6] == 100u8 and data[7] == 120u8
+    if not is_sidx_tag:
+        return Err(StreamingManifestError.MalformedSidx("expected 'sidx' FourCC tag"))
+
+    var header_len: i64 = 8
+    var total_box_size = size32
+    if size32 == 1:
+        if data.len() < 20:
+            return Err(StreamingManifestError.MalformedSidx("truncated 64-bit largesize sidx header"))
+        if data[8] >= 128u8:
+            return Err(StreamingManifestError.MalformedSidx("64-bit largesize exceeds signed i64"))
+        header_len = 16
+        total_box_size = _sidx_read_u64_be(data, 8)
+    elif size32 == 0:
+        total_box_size = data.len()
+
+    if total_box_size < header_len or total_box_size > data.len():
+        return Err(StreamingManifestError.MalformedSidx("sidx box size {total_box_size} out of bounds for {data.len()} bytes"))
+
+    var payload: [u8] = []
+    var p = header_len
+    while p < total_box_size:
+        payload.push(data[p])
+        p = p + 1
+
+    val anchor_offset = box_file_offset + total_box_size
+    bmff_decode_sidx_payload_bounded(payload, anchor_offset, max_references)
+
+# reason: decodes unwrapped sidx FullBox payload given the post-box anchor byte offset
+@allow(primitive_api)
+pub fn bmff_decode_sidx_payload_bounded(
+    payload: [u8],
+    anchor_byte_offset: i64,
+    max_references: i64
+) -> Result<BmffSidxIndex, StreamingManifestError>:
+    """Decode an unwrapped `sidx` FullBox payload where `anchor_byte_offset` is the first byte after `sidx`."""
+    if anchor_byte_offset < 0 or max_references < 0:
+        return Err(StreamingManifestError.MalformedSidx("negative anchor offset or reference budget"))
+    if payload.len() < 24:
+        return Err(StreamingManifestError.MalformedSidx("truncated sidx FullBox payload ({payload.len()} bytes)"))
+
+    val version = payload[0] as i64
+    if version != 0 and version != 1:
+        return Err(StreamingManifestError.MalformedSidx("unsupported sidx version {version}"))
+    if payload[1] != 0u8 or payload[2] != 0u8 or payload[3] != 0u8:
+        return Err(StreamingManifestError.MalformedSidx("sidx FullBox flags must be zero"))
+
+    val ref_id = _sidx_read_u32_be(payload, 4)
+    val timescale = _sidx_read_u32_be(payload, 8)
+    if timescale <= 0:
+        return Err(StreamingManifestError.MalformedSidx("sidx timescale must be > 0"))
+
+    var earliest_pts: i64 = 0
+    var first_offset: i64 = 0
+    var cursor: i64 = 12
+    if version == 0:
+        earliest_pts = _sidx_read_u32_be(payload, 12)
+        first_offset = _sidx_read_u32_be(payload, 16)
+        cursor = 20
+    else:
+        if payload.len() < 32:
+            return Err(StreamingManifestError.MalformedSidx("truncated version 1 sidx header"))
+        if payload[12] >= 128u8 or payload[20] >= 128u8:
+            return Err(StreamingManifestError.MalformedSidx("version 1 sidx 64-bit field exceeds signed i64"))
+        earliest_pts = _sidx_read_u64_be(payload, 12)
+        first_offset = _sidx_read_u64_be(payload, 20)
+        cursor = 28
+
+    val ref_count = _sidx_read_u16_be(payload, cursor + 2)
+    cursor = cursor + 4
+    if ref_count > max_references:
+        return Err(StreamingManifestError.TooManySegments(ref_count, max_references))
+    if ref_count > MAX_STREAMING_SEGMENTS:
+        return Err(StreamingManifestError.TooManySegments(ref_count, MAX_STREAMING_SEGMENTS))
+    if payload.len() < cursor + ref_count * 12:
+        return Err(StreamingManifestError.MalformedSidx("sidx payload truncated for {ref_count} references"))
+
+    var entries: [BmffSidxEntry] = []
+    var cur_byte = anchor_byte_offset + first_offset
+    var cur_ticks = earliest_pts
+    var idx: i64 = 0
+    # cpu-lane-loop-ok: bounded by ref_count <= min(max_references, MAX_STREAMING_SEGMENTS)
+    while idx < ref_count:
+        val w0 = _sidx_read_u32_be(payload, cursor)
+        val w1 = _sidx_read_u32_be(payload, cursor + 4)
+        val w2 = _sidx_read_u32_be(payload, cursor + 8)
+        cursor = cursor + 12
+
+        val ref_type = (w0 >> 31) & 1
+        val ref_size = w0 & 0x7FFFFFFF
+        if ref_size <= 0:
+            return Err(StreamingManifestError.MalformedSidx("non-positive reference_size at sidx entry {idx}"))
+        val dur_ticks = w1
+        val starts_sap = ((w2 >> 31) & 1) == 1
+        val sap_type = (w2 >> 28) & 0x7
+        val sap_delta = w2 & 0x0FFFFFFF
+
+        val start_b = cur_byte
+        val end_b = cur_byte + ref_size - 1
+        val pts_ms = (cur_ticks * 1000) / timescale
+        val next_ticks = cur_ticks + dur_ticks
+        val next_pts_ms = (next_ticks * 1000) / timescale
+        val dur_ms = next_pts_ms - pts_ms
+
+        entries.push(BmffSidxEntry(
+            subsegment_index: idx,
+            reference_type: ref_type,
+            reference_size: ref_size,
+            range_start: start_b,
+            range_end: end_b,
+            start_time_ticks: cur_ticks,
+            duration_ticks: dur_ticks,
+            pts_ms: pts_ms,
+            duration_ms: dur_ms,
+            starts_with_sap: starts_sap,
+            sap_type: sap_type,
+            sap_delta_ticks: sap_delta
+        ))
+        cur_byte = end_b + 1
+        cur_ticks = next_ticks
+        idx = idx + 1
+
+    Ok(BmffSidxIndex(
+        version: version,
+        reference_id: ref_id,
+        timescale: timescale,
+        earliest_presentation_time: earliest_pts,
+        first_offset: first_offset,
+        anchor_byte_offset: anchor_byte_offset,
+        entries: entries
+    ))
+
+# reason: O(log N) binary search timestamp lookup in ms
+@allow(primitive_api)
+pub fn sidx_lookup_timestamp_ms(sidx: BmffSidxIndex, target_ms: i64) -> Option<BmffSidxEntry>:
+    """Resolve the subsegment containing `target_ms` in O(log N) binary search."""
+    val count = sidx.entries.len()
+    if count == 0:
+        return None
+    if target_ms <= sidx.entries[0].pts_ms:
+        return Some(sidx.entries[0])
+    val last = sidx.entries[count - 1]
+    if target_ms >= last.pts_ms:
+        return Some(last)
+
+    var lo: i64 = 0
+    var hi: i64 = count - 1
+    var best: i64 = 0
+    # cpu-lane-loop-ok: O(log N) binary search over monotonic sidx pts_ms table
+    while lo <= hi:
+        val mid = lo + ((hi - lo) / 2)
+        val entry = sidx.entries[mid]
+        if entry.pts_ms <= target_ms:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    Some(sidx.entries[best])
+
+# reason: O(log N) binary search + SAP keyframe walkback for seek alignment
+@allow(primitive_api)
+pub fn sidx_lookup_keyframe_aligned_ms(sidx: BmffSidxIndex, target_ms: i64) -> Option<BmffSidxEntry>:
+    """Resolve the SAP keyframe-aligned subsegment at or immediately preceding `target_ms`."""
+    val found_opt = sidx_lookup_timestamp_ms(sidx, target_ms)
+    if found_opt.is_none():
+        return None
+    val found = found_opt.unwrap()
+    var k = found.subsegment_index
+    # cpu-lane-loop-ok: bounded walkback to preceding SAP keyframe subsegment
+    while k > 0:
+        if sidx.entries[k].starts_with_sap:
+            return Some(sidx.entries[k])
+        k = k - 1
+    Some(sidx.entries[0])

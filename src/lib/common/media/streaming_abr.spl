@@ -1,0 +1,644 @@
+#![allow(primitive_api)]
+# Adaptive Bitrate (ABR) Controller — Dual-EWMA + BOLA + YouTube Hybrid Safeguards
+#
+# Implements Item 1b of the YouTube Rendering & Adaptive Streaming Carbon Plan:
+# - Pure-Simple deterministic transcendental helpers (`abr_ln`, `abr_exp`) with zero FFI/OS imports
+# - Shaka/YouTube-style Dual-EWMA Throughput Estimator (fast 3.0s + slow 8.0s half-lives,
+#   zero-bias weight normalization, conservative `min(fast, slow)` + 0.85 safety factor)
+# - BOLA (Spiteri et al., IEEE/ACM ToN) Lyapunov Buffer-Occupancy Utility Selector:
+#   `utility_m = ln(bitrate_m / bitrate_min)`, exact `(V, gamma_p)` derived from
+#   `[min_buffer_ms, max_buffer_ms]`, maximizing `(V * (utility_m + gamma_p) - Q) / S_m`
+# - Hybrid YouTube ABR State Machine:
+#   * Startup fast ramp on EWMA throughput while buffer < `min_buffer_ms`
+#   * Steady-state BOLA clamped by safe throughput ceiling (`0.85 * estimated_bps`)
+#   * Anti-oscillation hysteresis (minimum dwell + consecutive upward candidates before upgrade;
+#     immediate emergency downgrade when buffer drops below `rebuffer_guard_ms`)
+#   * Viewport resolution cap (`max_viewport_width` / `max_viewport_height`) & memory-budget cap
+
+val _ABR_LN2: f64 = 0.6931471805599453
+val _ABR_SQRT2: f64 = 1.4142135623730951
+val _ABR_INV_SQRT2: f64 = 0.7071067811865476
+
+# ============================================================================
+# Pure-Simple Transcendental Math (Zero FFI, Interpreter + Native Identical)
+# ============================================================================
+
+# reason: pure-Simple natural logarithm scalar math
+@allow(primitive_api)
+pub fn abr_ln(x: f64) -> f64:
+    """Natural logarithm ln(x) via base-2 exponent reduction and artanh series."""
+    if x <= 0.0:
+        return -1000.0
+    var m = x
+    var k: i64 = 0
+    var guard: i64 = 0
+    # cpu-lane-loop-ok: <= 1075 IEEE-754 exponent halving steps
+    while m > _ABR_SQRT2 and guard < 1100:
+        m = m * 0.5
+        k = k + 1
+        guard = guard + 1
+    guard = 0
+    # cpu-lane-loop-ok: <= 1075 IEEE-754 exponent doubling steps
+    while m < _ABR_INV_SQRT2 and guard < 1100:
+        m = m * 2.0
+        k = k - 1
+        guard = guard + 1
+
+    val z = (m - 1.0) / (m + 1.0)
+    val z2 = z * z
+    var term = z
+    var sum = z
+    var denom = 3.0
+    var step: i64 = 0
+    # cpu-lane-loop-ok: fixed 8-term series (|z| <= 0.1716 -> >15 digits precision)
+    while step < 8:
+        term = term * z2
+        sum = sum + (term / denom)
+        denom = denom + 2.0
+        step = step + 1
+
+    (2.0 * sum) + ((k as f64) * _ABR_LN2)
+
+# reason: pure-Simple exponential scalar math
+@allow(primitive_api)
+pub fn abr_exp(x: f64) -> f64:
+    """Exponential exp(x) via ln(2) range reduction and 14-term Taylor series."""
+    if x <= -700.0:
+        return 0.0
+    if x >= 700.0:
+        return 1.0e300
+
+    val k_float = x / _ABR_LN2
+    val k = if k_float >= 0.0: ((k_float + 0.5) as i64) else: ((k_float - 0.5) as i64)
+    val r = x - ((k as f64) * _ABR_LN2)
+
+    var term = 1.0
+    var sum = 1.0
+    var i: i64 = 1
+    # cpu-lane-loop-ok: fixed 14-term Taylor series on |r| <= 0.3466
+    while i <= 14:
+        term = (term * r) / (i as f64)
+        sum = sum + term
+        i = i + 1
+
+    var scale = 1.0
+    var base = 2.0
+    var exp_rem = k
+    if exp_rem < 0:
+        base = 0.5
+        exp_rem = -exp_rem
+    # cpu-lane-loop-ok: O(log |k|) <= 11 binary exponentiation steps
+    while exp_rem > 0:
+        if (exp_rem % 2) == 1:
+            scale = scale * base
+        exp_rem = exp_rem / 2
+        if exp_rem > 0:
+            base = base * base
+
+    sum * scale
+
+# ============================================================================
+# Dual-EWMA Throughput Estimator
+# ============================================================================
+
+# reason: stateful dual-EWMA bandwidth estimator uses protocol bps and half-life scalars
+@allow(primitive_api)
+pub class DualEwmaEstimator:
+    fast_half_life_s: f64
+    slow_half_life_s: f64
+    safety_factor: f64
+    min_sample_bytes: i64
+    default_estimate_bps: f64
+    fast_ewma: f64
+    slow_ewma: f64
+    fast_total_weight: f64
+    slow_total_weight: f64
+    last_instant_bps: f64
+    sample_count: i64
+
+    # reason: factory with standard YouTube/Shaka 3s/8s half-lives and 0.85 safety margin
+    @allow(primitive_api)
+    pub static fn youtube_default(initial_bps: f64) -> DualEwmaEstimator:
+        val init_v = if initial_bps > 0.0: initial_bps else: 800000.0
+        DualEwmaEstimator(
+            fast_half_life_s: 3.0,
+            slow_half_life_s: 8.0,
+            safety_factor: 0.85,
+            min_sample_bytes: 1024,
+            default_estimate_bps: init_v,
+            fast_ewma: 0.0,
+            slow_ewma: 0.0,
+            fast_total_weight: 0.0,
+            slow_total_weight: 0.0,
+            last_instant_bps: init_v,
+            sample_count: 0
+        )
+
+    # reason: customizable EWMA half-lives and safety factor constructor
+    @allow(primitive_api)
+    pub static fn new(
+        fast_half_life_s: f64,
+        slow_half_life_s: f64,
+        safety_factor: f64,
+        initial_bps: f64
+    ) -> DualEwmaEstimator:
+        val fh = if fast_half_life_s > 0.05: fast_half_life_s else: 3.0
+        val sh = if slow_half_life_s > fh: slow_half_life_s else: 8.0
+        val sf = if safety_factor > 0.0 and safety_factor <= 1.0: safety_factor else: 0.85
+        val init_v = if initial_bps > 0.0: initial_bps else: 800000.0
+        DualEwmaEstimator(
+            fast_half_life_s: fh,
+            slow_half_life_s: sh,
+            safety_factor: sf,
+            min_sample_bytes: 1024,
+            default_estimate_bps: init_v,
+            fast_ewma: 0.0,
+            slow_ewma: 0.0,
+            fast_total_weight: 0.0,
+            slow_total_weight: 0.0,
+            last_instant_bps: init_v,
+            sample_count: 0
+        )
+
+    # reason: ingests observed HTTP segment transfer byte count and elapsed ms
+    @allow(primitive_api)
+    pub me observe_transfer(bytes_transferred: i64, duration_ms: i64):
+        """Record a completed segment or chunk download sample."""
+        if bytes_transferred < self.min_sample_bytes or duration_ms <= 0:
+            return
+        val weight_s = (duration_ms as f64) / 1000.0
+        val instant_bps = ((bytes_transferred as f64) * 8.0 * 1000.0) / (duration_ms as f64)
+        self.last_instant_bps = instant_bps
+
+        val fast_alpha = abr_exp((-_ABR_LN2 * weight_s) / self.fast_half_life_s)
+        val slow_alpha = abr_exp((-_ABR_LN2 * weight_s) / self.slow_half_life_s)
+        val fast_adj = 1.0 - fast_alpha
+        val slow_adj = 1.0 - slow_alpha
+
+        self.fast_ewma = (instant_bps * fast_adj) + (fast_alpha * self.fast_ewma)
+        self.fast_total_weight = fast_adj + (fast_alpha * self.fast_total_weight)
+
+        self.slow_ewma = (instant_bps * slow_adj) + (slow_alpha * self.slow_ewma)
+        self.slow_total_weight = slow_adj + (slow_alpha * self.slow_total_weight)
+
+        self.sample_count = self.sample_count + 1
+
+    # reason: returns zero-bias-corrected fast EWMA estimate in bps
+    @allow(primitive_api)
+    pub fn fast_estimate_bps() -> f64:
+        if self.sample_count == 0 or self.fast_total_weight <= 1.0e-12:
+            return self.default_estimate_bps
+        self.fast_ewma / self.fast_total_weight
+
+    # reason: returns zero-bias-corrected slow EWMA estimate in bps
+    @allow(primitive_api)
+    pub fn slow_estimate_bps() -> f64:
+        if self.sample_count == 0 or self.slow_total_weight <= 1.0e-12:
+            return self.default_estimate_bps
+        self.slow_ewma / self.slow_total_weight
+
+    # reason: returns conservative min(fast, slow) raw bandwidth estimate in bps
+    @allow(primitive_api)
+    pub fn estimated_bps() -> f64:
+        val f_bps = self.fast_estimate_bps()
+        val s_bps = self.slow_estimate_bps()
+        if f_bps < s_bps:
+            return f_bps
+        s_bps
+
+    # reason: returns safety-discounted usable throughput ceiling in bps
+    @allow(primitive_api)
+    pub fn safe_throughput_bps() -> f64:
+        self.estimated_bps() * self.safety_factor
+
+# ============================================================================
+# BOLA (Buffer Occupancy based Lyapunov Algorithm) Utility Selector
+# ============================================================================
+
+# reason: representation rung properties on the ABR ladder
+@allow(primitive_api)
+pub struct AbrLadderRung:
+    representation_id: text
+    bitrate_bps: i64
+    width: i64
+    height: i64
+    frame_rate: f64
+    codecs: text
+
+# reason: derived BOLA Lyapunov control parameters and optimal rung score
+@allow(primitive_api)
+pub struct BolaSelection:
+    chosen_index: i64
+    v_param: f64
+    gamma_p: f64
+    best_score: f64
+    should_pause: bool
+
+# reason: computes BOLA Lyapunov parameters (V, gamma_p) from buffer bounds and sorted ladder
+@allow(primitive_api)
+pub fn compute_bola_parameters(
+    sorted_rungs: [AbrLadderRung],
+    min_buffer_ms: i64,
+    max_buffer_ms: i64
+) -> (f64, f64):
+    """Derive Spiteri et al. Equations (9)-(10) Lyapunov `(V, gamma_p)` in seconds."""
+    val count = sorted_rungs.len()
+    val b_min_s = if min_buffer_ms > 0: (min_buffer_ms as f64) / 1000.0 else: 5.0
+    var b_max_s = if max_buffer_ms > min_buffer_ms: (max_buffer_ms as f64) / 1000.0 else: b_min_s + 10.0
+    if b_max_s <= b_min_s + 0.5:
+        b_max_s = b_min_s + 0.5
+
+    if count <= 1:
+        return (b_max_s - b_min_s, b_min_s / (b_max_s - b_min_s))
+
+    val s0 = if sorted_rungs[0].bitrate_bps > 0: (sorted_rungs[0].bitrate_bps as f64) else: 1.0
+    val s_max = if sorted_rungs[count - 1].bitrate_bps > 0: (sorted_rungs[count - 1].bitrate_bps as f64) else: s0
+    if s_max <= s0:
+        return (b_max_s - b_min_s, b_min_s / (b_max_s - b_min_s))
+
+    val u_max = abr_ln(s_max / s0)
+    var alpha = 0.0
+    var i: i64 = 1
+    # cpu-lane-loop-ok: O(R) scan over bounded representation ladder
+    while i < count:
+        val sm = sorted_rungs[i].bitrate_bps as f64
+        if sm > s0:
+            val um = abr_ln(sm / s0)
+            val cand = (s0 * um) / (sm - s0)
+            if cand > alpha:
+                alpha = cand
+        i = i + 1
+    if alpha <= 0.0:
+        alpha = 1.0
+
+    val v_param = (b_max_s - b_min_s) / (u_max + alpha)
+    val gamma_p = ((u_max * b_min_s) + (alpha * b_max_s)) / (b_max_s - b_min_s)
+    (v_param, gamma_p)
+
+# reason: evaluates BOLA objective across sorted representation ladder
+@allow(primitive_api)
+pub fn select_bola_rung(
+    sorted_rungs: [AbrLadderRung],
+    buffer_level_ms: i64,
+    min_buffer_ms: i64,
+    max_buffer_ms: i64,
+    segment_duration_ms: i64
+) -> BolaSelection:
+    """Maximize `(V * (utility_m + gamma_p) - buffer_level_s) / segment_size_m`."""
+    val count = sorted_rungs.len()
+    if count == 0:
+        return BolaSelection(chosen_index: 0, v_param: 1.0, gamma_p: 1.0, best_score: 0.0, should_pause: false)
+
+    val (v_param, gamma_p) = compute_bola_parameters(sorted_rungs, min_buffer_ms, max_buffer_ms)
+    if count == 1:
+        val q_s = if buffer_level_ms > 0: (buffer_level_ms as f64) / 1000.0 else: 0.0
+        val seg_s = if segment_duration_ms > 0: (segment_duration_ms as f64) / 1000.0 else: 4.0
+        val sz_bits = (sorted_rungs[0].bitrate_bps as f64) * seg_s
+        val score0 = if sz_bits > 0.0: ((v_param * gamma_p) - q_s) / sz_bits else: 0.0
+        return BolaSelection(chosen_index: 0, v_param: v_param, gamma_p: gamma_p, best_score: score0, should_pause: score0 < 0.0)
+
+    val q_s = if buffer_level_ms > 0: (buffer_level_ms as f64) / 1000.0 else: 0.0
+    val seg_s = if segment_duration_ms > 0: (segment_duration_ms as f64) / 1000.0 else: 4.0
+    val min_br = if sorted_rungs[0].bitrate_bps > 0: (sorted_rungs[0].bitrate_bps as f64) else: 1.0
+
+    var best_idx: i64 = 0
+    var best_score = -1.0e300
+    var m: i64 = 0
+    # cpu-lane-loop-ok: O(R) BOLA utility evaluation over bounded representation ladder
+    while m < count:
+        val br = if sorted_rungs[m].bitrate_bps > 0: (sorted_rungs[m].bitrate_bps as f64) else: min_br
+        val utility_m = if br > min_br: abr_ln(br / min_br) else: 0.0
+        val segment_size_bits = br * seg_s
+        val score = ((v_param * (utility_m + gamma_p)) - q_s) / segment_size_bits
+        if score >= best_score:
+            best_score = score
+            best_idx = m
+        m = m + 1
+
+    val pause = best_score < 0.0
+    if pause:
+        best_idx = count - 1
+
+    BolaSelection(
+        chosen_index: best_idx,
+        v_param: v_param,
+        gamma_p: gamma_p,
+        best_score: best_score,
+        should_pause: pause
+    )
+
+# ============================================================================
+# Hybrid YouTube ABR Controller (Startup + BOLA + Throughput + Hysteresis + Caps)
+# ============================================================================
+
+pub enum AbrPhase:
+    Startup
+    SteadyState
+    RebufferRecovery
+
+pub enum AbrReason:
+    StartupRamp
+    SteadyStateHold
+    SteadyStateUpgrade
+    SteadyStateDowngrade
+    HysteresisHold
+    RebufferGuardDowngrade
+    ViewportCapped
+    MemoryCapped
+
+# reason: ABR policy configuration thresholds, half-lives, and viewport/memory budgets
+@allow(primitive_api)
+pub struct AbrConfig:
+    min_buffer_ms: i64
+    max_buffer_ms: i64
+    rebuffer_guard_ms: i64
+    segment_duration_ms: i64
+    safety_factor: f64
+    fast_half_life_s: f64
+    slow_half_life_s: f64
+    initial_bandwidth_bps: f64
+    min_upgrade_dwell_segments: i64
+    min_consecutive_upward_steps: i64
+    max_upgrade_step_rungs: i64
+    max_viewport_width: i64
+    max_viewport_height: i64
+    max_buffer_memory_bytes: i64
+
+# reason: factory presets for AbrConfig
+@allow(primitive_api)
+impl AbrConfig:
+    # reason: standard desktop YouTube ABR tuning
+    @allow(primitive_api)
+    pub static fn youtube_default() -> AbrConfig:
+        AbrConfig(
+            min_buffer_ms: 5000,
+            max_buffer_ms: 30000,
+            rebuffer_guard_ms: 2500,
+            segment_duration_ms: 4000,
+            safety_factor: 0.85,
+            fast_half_life_s: 3.0,
+            slow_half_life_s: 8.0,
+            initial_bandwidth_bps: 1500000.0,
+            min_upgrade_dwell_segments: 2,
+            min_consecutive_upward_steps: 2,
+            max_upgrade_step_rungs: 2,
+            max_viewport_width: 0,
+            max_viewport_height: 0,
+            max_buffer_memory_bytes: 50331648
+        )
+
+# reason: per-segment ABR decision telemetry record
+@allow(primitive_api)
+pub struct AbrDecision:
+    chosen_index: i64
+    representation_id: text
+    bitrate_bps: i64
+    width: i64
+    height: i64
+    estimated_bps: f64
+    safe_bps: f64
+    bola_utility_score: f64
+    bola_v: f64
+    bola_gamma_p: f64
+    phase: AbrPhase
+    reason: AbrReason
+    viewport_capped: bool
+    memory_capped: bool
+
+fn _sort_rungs_ascending(rungs: [AbrLadderRung]) -> [AbrLadderRung]:
+    var sorted: [AbrLadderRung] = []
+    var i: i64 = 0
+    while i < rungs.len():
+        sorted.push(rungs[i])
+        i = i + 1
+    var a: i64 = 1
+    # cpu-lane-loop-ok: insertion sort over small representation ladder (<= 1024 rungs)
+    while a < sorted.len():
+        val key = sorted[a]
+        var b = a - 1
+        while b >= 0 and sorted[b].bitrate_bps > key.bitrate_bps:
+            sorted[b + 1] = sorted[b]
+            b = b - 1
+        sorted[b + 1] = key
+        a = a + 1
+    sorted
+
+# reason: stateful Hybrid YouTube ABR controller over a representation ladder
+@allow(primitive_api)
+pub class HybridAbrController:
+    config: AbrConfig
+    ladder: [AbrLadderRung]
+    estimator: DualEwmaEstimator
+    current_index: i64
+    in_startup: bool
+    dwell_segments: i64
+    consecutive_upward_steps: i64
+    viewport_width: i64
+    viewport_height: i64
+    decision_count: i64
+
+    # reason: constructs a HybridAbrController sorting the ladder by ascending bitrate
+    @allow(primitive_api)
+    pub static fn new(config: AbrConfig, rungs: [AbrLadderRung]) -> HybridAbrController:
+        val sorted = _sort_rungs_ascending(rungs)
+        val est = DualEwmaEstimator.new(
+            config.fast_half_life_s,
+            config.slow_half_life_s,
+            config.safety_factor,
+            config.initial_bandwidth_bps
+        )
+        HybridAbrController(
+            config: config,
+            ladder: sorted,
+            estimator: est,
+            current_index: 0,
+            in_startup: true,
+            dwell_segments: 0,
+            consecutive_upward_steps: 0,
+            viewport_width: config.max_viewport_width,
+            viewport_height: config.max_viewport_height,
+            decision_count: 0
+        )
+
+    # reason: dynamically updates player viewport bounds (e.g. window resize / fullscreen)
+    @allow(primitive_api)
+    pub me set_viewport(max_width: i64, max_height: i64):
+        self.viewport_width = max_width
+        self.viewport_height = max_height
+
+    # reason: records completed HTTP segment transfer sample into the Dual-EWMA estimator
+    @allow(primitive_api)
+    pub me observe_transfer(bytes_transferred: i64, duration_ms: i64):
+        self.estimator.observe_transfer(bytes_transferred, duration_ms)
+
+    # reason: resets startup ramp state on hard seek or stream switch
+    @allow(primitive_api)
+    pub me notify_seek():
+        self.consecutive_upward_steps = 0
+        self.dwell_segments = 1
+
+    # reason: chooses optimal ABR ladder rung in O(R) time given buffer occupancy and memory usage
+    @allow(primitive_api)
+    pub me select_rung(buffer_level_ms: i64, current_buffered_bytes: i64) -> Result<AbrDecision, text>:
+        val total = self.ladder.len()
+        if total == 0:
+            return Err("abr: representation ladder is empty")
+
+        val est_bps = self.estimator.estimated_bps()
+        val safe_bps = self.estimator.safe_throughput_bps()
+        val seg_dur_ms = if self.config.segment_duration_ms > 0: self.config.segment_duration_ms else: 4000
+
+        # 1. Determine highest index permitted by viewport resolution cap & memory budget
+        var max_allowed_idx = total - 1
+        var was_viewport_capped = false
+        var was_memory_capped = false
+
+        if self.viewport_width > 0 or self.viewport_height > 0:
+            var highest_vp: i64 = -1
+            var i: i64 = 0
+            # cpu-lane-loop-ok: O(R) viewport cap filter
+            while i < total:
+                val rung = self.ladder[i]
+                val w_ok = self.viewport_width <= 0 or rung.width <= 0 or rung.width <= self.viewport_width
+                val h_ok = self.viewport_height <= 0 or rung.height <= 0 or rung.height <= self.viewport_height
+                if w_ok and h_ok:
+                    highest_vp = i
+                i = i + 1
+            if highest_vp < 0:
+                highest_vp = 0
+            if highest_vp < max_allowed_idx:
+                max_allowed_idx = highest_vp
+                was_viewport_capped = true
+
+        if self.config.max_buffer_memory_bytes > 0:
+            val remaining_mem = self.config.max_buffer_memory_bytes - current_buffered_bytes
+            var highest_mem: i64 = -1
+            var i: i64 = 0
+            # cpu-lane-loop-ok: O(R) memory budget cap filter
+            while i <= max_allowed_idx:
+                val seg_bytes = (self.ladder[i].bitrate_bps * seg_dur_ms) / 8000
+                if seg_bytes <= remaining_mem:
+                    highest_mem = i
+                i = i + 1
+            if highest_mem < 0:
+                highest_mem = 0
+            if highest_mem < max_allowed_idx:
+                max_allowed_idx = highest_mem
+                was_memory_capped = true
+
+        # 2. Compute throughput ceiling index (`bitrate <= 0.85 * min(fast, slow)`)
+        var tput_idx: i64 = 0
+        var ti: i64 = 0
+        # cpu-lane-loop-ok: O(R) throughput ceiling scan
+        while ti <= max_allowed_idx:
+            if (self.ladder[ti].bitrate_bps as f64) <= safe_bps:
+                tput_idx = ti
+            ti = ti + 1
+
+        # Build capped sub-ladder for BOLA
+        var eligible: [AbrLadderRung] = []
+        var ei: i64 = 0
+        while ei <= max_allowed_idx:
+            eligible.push(self.ladder[ei])
+            ei = ei + 1
+        val bola = select_bola_rung(
+            eligible,
+            buffer_level_ms,
+            self.config.min_buffer_ms,
+            self.config.max_buffer_ms,
+            seg_dur_ms
+        )
+
+        # Transition startup -> steady-state once buffer reaches min_buffer_ms
+        if self.in_startup and buffer_level_ms >= self.config.min_buffer_ms:
+            self.in_startup = false
+
+        var chosen = self.current_index
+        if chosen > max_allowed_idx:
+            chosen = max_allowed_idx
+        var phase = AbrPhase.SteadyState
+        var reason = AbrReason.SteadyStateHold
+
+        if self.in_startup:
+            # Startup fast ramp: track EWMA throughput ceiling directly while building initial buffer
+            phase = AbrPhase.Startup
+            chosen = tput_idx
+            reason = AbrReason.StartupRamp
+            self.dwell_segments = 1
+            self.consecutive_upward_steps = 0
+        elif buffer_level_ms < self.config.rebuffer_guard_ms:
+            # Emergency rebuffer guard: immediate downgrade without waiting for dwell
+            phase = AbrPhase.RebufferRecovery
+            var dropped = if self.current_index > 0: self.current_index - 1 else: 0
+            if tput_idx < dropped:
+                dropped = tput_idx
+            chosen = dropped
+            reason = AbrReason.RebufferGuardDowngrade
+            self.dwell_segments = 1
+            self.consecutive_upward_steps = 0
+        else:
+            # Steady-state Hybrid BOLA + throughput ceiling + anti-oscillation hysteresis
+            phase = AbrPhase.SteadyState
+            var candidate = bola.chosen_index
+            if tput_idx < candidate:
+                candidate = tput_idx
+
+            if candidate < chosen:
+                chosen = candidate
+                reason = AbrReason.SteadyStateDowngrade
+                self.dwell_segments = 1
+                self.consecutive_upward_steps = 0
+            elif candidate > chosen:
+                self.consecutive_upward_steps = self.consecutive_upward_steps + 1
+                val dwell_ok = self.dwell_segments >= self.config.min_upgrade_dwell_segments
+                val steps_ok = self.consecutive_upward_steps >= self.config.min_consecutive_upward_steps
+                if dwell_ok and steps_ok:
+                    val max_step = if self.config.max_upgrade_step_rungs > 0: self.config.max_upgrade_step_rungs else: 1
+                    var next_idx = candidate
+                    if next_idx > chosen + max_step:
+                        next_idx = chosen + max_step
+                    chosen = next_idx
+                    reason = AbrReason.SteadyStateUpgrade
+                    self.dwell_segments = 1
+                    self.consecutive_upward_steps = 0
+                else:
+                    self.dwell_segments = self.dwell_segments + 1
+                    reason = AbrReason.HysteresisHold
+            else:
+                self.dwell_segments = self.dwell_segments + 1
+                self.consecutive_upward_steps = 0
+                reason = AbrReason.SteadyStateHold
+
+        # Annotate reason when an unrestricted throughput/BOLA target was clamped by viewport or memory
+        var unclamped_tput: i64 = 0
+        var ut: i64 = 0
+        while ut < total:
+            if (self.ladder[ut].bitrate_bps as f64) <= safe_bps:
+                unclamped_tput = ut
+            ut = ut + 1
+        if unclamped_tput > max_allowed_idx and chosen == max_allowed_idx:
+            if was_memory_capped:
+                reason = AbrReason.MemoryCapped
+            elif was_viewport_capped:
+                reason = AbrReason.ViewportCapped
+
+        self.current_index = chosen
+        self.decision_count = self.decision_count + 1
+        val picked = self.ladder[chosen]
+
+        Ok(AbrDecision(
+            chosen_index: chosen,
+            representation_id: picked.representation_id,
+            bitrate_bps: picked.bitrate_bps,
+            width: picked.width,
+            height: picked.height,
+            estimated_bps: est_bps,
+            safe_bps: safe_bps,
+            bola_utility_score: bola.best_score,
+            bola_v: bola.v_param,
+            bola_gamma_p: bola.gamma_p,
+            phase: phase,
+            reason: reason,
+            viewport_capped: was_viewport_capped,
+            memory_capped: was_memory_capped
+        ))
