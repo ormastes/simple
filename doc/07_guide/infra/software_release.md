@@ -347,6 +347,8 @@ version; otherwise the retry fails.
 
 Use `simple release withdraw-check`. Redeployment may select a prior valid release. Do not delete/move a tag, replace assets under the same identity, or reuse a version. Publish an advisory and create a new beta/RC/patch correction.
 
+To withdraw a release candidate, put `WITHDRAWN` (upper case) and the reason in the title of its GitHub release, for example `rc-1.0.0-rc.91 (WITHDRAWN: slow programs, high memory)`, and write the advisory in its notes. The title is what the scripts and workflows read: those that pick the newest release skip it, and report an error when no other is left. A tag named explicitly still works, with a warning, and the number is never used again.
+
 ## Spipe inspection
 
 `spipe release-guide` prints the plugin semantic source. `spipe release-capabilities` reports the session/release/candidate schemas and planning capabilities. These are read-only surfaces; they do not grant protected mutation authority.
