@@ -5,7 +5,7 @@ Two workflows implement the first slice of
 
 | Workflow | What it does | Triggers |
 |---|---|---|
-| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung, then publishes what each lane reached as the next numbered RC | push to `release/**` and `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual |
+| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung, then publishes what each lane reached as the next numbered RC | push to `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual |
 | `component-build.yml` | Builds only the kernels, plugins, providers and SIMD variants a change touches, using an already-proven compiler | push and PR on `main`, `release/**`, `release_phase3`; manual |
 
 ## Phase ladder
@@ -22,6 +22,10 @@ Two workflows implement the first slice of
 | windows-x86_64 | `windows-2025` | native |
 | freebsd-x86_64 | `ubuntu-24.04` + FreeBSD VM | native inside `vmactions/freebsd-vm` |
 | freebsd-riscv64 | none hosted | local QEMU guest; see below |
+
+Each lane takes the hosted slot of its platform, shared with the RC, tools, SDK and
+release builds, so a rung can wait for one of them. See `pr_landing_timing_race.md`
+§ "Hosted slots shared by the heavy workflows".
 
 ### Limited-CI memory policy and cross-build boundaries
 
