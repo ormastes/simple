@@ -31,11 +31,12 @@ lifts the hold and defines the rollout.
 | `s[a..b]`, `s[a:b]`, `s[a..=b]` | **code points** | bytes (interp + JIT, `rt_slice`) | code points |
 | `s.substring(a, b)`, `s.slice(a, b)` | bytes | bytes | unchanged (explicit byte API) |
 | `s.byte_at(i)`, `s.index_of(..)`, `s.to_bytes()` | bytes | bytes | unchanged |
+| `s.char_at(i)` | **code points** | code points (2026-12-30 owner decision; `""` on negative/OOB) | code points |
 | `s.char_code_at(i)` | code points | code points (4-lane parity: Rust interpreter, Rust runtime, C runtime, pure-Simple `core_string`/interpreter) | unchanged (code-point accessor; `s.byte_at(i)` is the byte accessor) |
 | `s.chars()` | code points | code points | unchanged |
 
 One rule: **the index/slice/len/char-code family (`s[i]`, `s[a..b]`, `len()`,
-`char_code_at`) is character-based (code points); the named byte family
+`char_at`, `char_code_at`) is character-based (code points); the named byte family
 (`byte_len`, `byte_at`, `substring`, `slice`, `index_of`, `to_bytes`) is
 byte-based.** A caller never mixes a `len()` with a `byte_at()` on the same
 receiver. (`s.char_code_at(i)` matches the 4-lane code-point implementation and
@@ -61,6 +62,9 @@ its documentation.
   `0..=n` exactly as array slices are (negative from the end, `a >= b` gives
   `""`). A slice never splits a code point, so the result is always valid
   UTF-8 and never needs `StrBytes`.
+- `s.char_at(i)`: valid for `0 <= i < n` where `n = s.len()` (code points); returns
+  the single-codepoint `text`. Negative (`i < 0`) and out-of-range (`i >= n`)
+  indices return `""` (2026-12-30 owner decision).
 - `substring(a, b)` / `slice(a, b)`: byte offsets, unchanged (clamp to
   `0..=byte_len()`; a split code point yields raw bytes as today).
 
