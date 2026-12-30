@@ -76,6 +76,7 @@
 #define VK_PIPELINE_BIND_POINT_COMPUTE 1u
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x00000002u
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001u
+#define VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR 0x00000001u
 
 typedef void *VkInstanceH;
 typedef void *VkPhysicalDeviceH;
@@ -353,7 +354,11 @@ static void *lib_open(const char *path) { return (void *)LoadLibraryExA(path, NU
 static void *lib_symbol(void *lib, const char *name) { return (void *)(uintptr_t)GetProcAddress((HMODULE)lib, name); }
 static int lib_close(void *lib) { return FreeLibrary((HMODULE)lib) ? 0 : 1; }
 #elif defined(__APPLE__)
-static const char *const vk_loader_candidates[] = {"libvulkan.1.dylib", "libvulkan.dylib"};
+static const char *const vk_loader_candidates[] = {
+    "libvulkan.1.dylib", "libvulkan.dylib",
+    "/opt/homebrew/lib/libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.dylib",
+    "/usr/local/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.dylib"
+};
 static void *lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 static void *lib_symbol(void *lib, const char *name) { return dlsym(lib, name); }
 static int lib_close(void *lib) { return dlclose(lib); }
@@ -745,6 +750,34 @@ static int select_physical_device(
     return 1;
 }
 
+static int32_t create_vk_instance(struct vk_loader_table *ldr,
+                                  const VkApplicationInfoRaw *app,
+                                  VkInstanceH *out_inst) {
+    VkInstanceCreateInfoRaw ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = app;
+
+    *out_inst = NULL;
+#if defined(__APPLE__)
+    const char *portability_ext = "VK_KHR_portability_enumeration";
+    ici.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    ici.enabledExtensionCount = 1u;
+    ici.ppEnabledExtensionNames = &portability_ext;
+    int32_t rc = ldr->CreateInstance(&ici, NULL, out_inst);
+    if (rc != VK_SUCCESS || !*out_inst) {
+        ici.flags = 0u;
+        ici.enabledExtensionCount = 0u;
+        ici.ppEnabledExtensionNames = NULL;
+        *out_inst = NULL;
+        rc = ldr->CreateInstance(&ici, NULL, out_inst);
+    }
+    return rc;
+#else
+    return ldr->CreateInstance(&ici, NULL, out_inst);
+#endif
+}
+
 static int init_locked(int *was_cold) {
     if (atomic_load_explicit(&force_unavailable_flag, memory_order_acquire) != 0) {
         set_error("Vulkan lexical provider forced unavailable via test seam");
@@ -770,12 +803,8 @@ static int init_locked(int *was_cold) {
     app.engineVersion = 1u;
     app.apiVersion = VK_API_VERSION_1_1;
 
-    VkInstanceCreateInfoRaw ici;
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ici.pApplicationInfo = &app;
-
-    if (ldr->CreateInstance(&ici, NULL, &g_vk.instance) != VK_SUCCESS || !g_vk.instance) {
+    int32_t ci_rc = create_vk_instance(ldr, &app, &g_vk.instance);
+    if (ci_rc != VK_SUCCESS || !g_vk.instance) {
         memset(&g_vk, 0, sizeof(g_vk));
         set_error("VULKAN-E003: vkCreateInstance failed");
         return LEX_UNAVAILABLE;
@@ -836,7 +865,21 @@ static int init_locked(int *was_cold) {
     dci.queueCreateInfoCount = 1u;
     dci.pQueueCreateInfos = &qci;
 
-    if (g_vk.CreateDevice(g_vk.phys, &dci, NULL, &g_vk.device) != VK_SUCCESS || !g_vk.device) {
+#if defined(__APPLE__)
+    const char *portability_subset_ext = "VK_KHR_portability_subset";
+    dci.enabledExtensionCount = 1u;
+    dci.ppEnabledExtensionNames = &portability_subset_ext;
+    int32_t cd_rc = g_vk.CreateDevice(g_vk.phys, &dci, NULL, &g_vk.device);
+    if (cd_rc != VK_SUCCESS || !g_vk.device) {
+        dci.enabledExtensionCount = 0u;
+        dci.ppEnabledExtensionNames = NULL;
+        g_vk.device = NULL;
+        cd_rc = g_vk.CreateDevice(g_vk.phys, &dci, NULL, &g_vk.device);
+    }
+#else
+    int32_t cd_rc = g_vk.CreateDevice(g_vk.phys, &dci, NULL, &g_vk.device);
+#endif
+    if (cd_rc != VK_SUCCESS || !g_vk.device) {
         set_error("VULKAN-E004: vkCreateDevice failed");
         shutdown_locked();
         return LEX_FAILED;
@@ -1121,12 +1164,8 @@ int64_t simple_gpu_lexical_is_available(void) {
     memset(&app, 0, sizeof(app));
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfoRaw ici;
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ici.pApplicationInfo = &app;
     VkInstanceH inst = NULL;
-    if (ldr->CreateInstance(&ici, NULL, &inst) != VK_SUCCESS || !inst) {
+    if (create_vk_instance(ldr, &app, &inst) != VK_SUCCESS || !inst) {
         unlock_state();
         return 0;
     }
