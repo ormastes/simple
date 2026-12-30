@@ -433,7 +433,7 @@ fn default_of_a_library_trait_method_parameter() {
         "pub trait Plus:\n    fn base() -> i64\n    fn plus(m: i64 = CAP) -> i64:\n        self.base() + m\npub struct Box:\n    n: i64\nimpl Plus for Box:\n    fn base() -> i64:\n        self.n\n",
         "Box, Plus",
         "Box(n: 1).plus()",
-        6, Jit::Unrelated);
+        6, Jit::Value);
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn library_constructor_default_and_body() {
         "Made",
         "Made(1).n",
         6,
-        Jit::Unrelated,
+        Jit::Refuses,
     );
 }
 
@@ -535,7 +535,7 @@ fn library_init_default_and_body() {
         "Made",
         "Made().n",
         10,
-        Jit::Unrelated,
+        Jit::Refuses,
     );
 }
 
@@ -756,7 +756,7 @@ fn trait_default_method_used_by_an_impl_in_the_entry() {
         "trait",
         &[("names.spl", NAMES_SPL), ("quarry.spl", lib), ("main.spl", main)],
         11,
-        Jit::Unrelated,
+        Jit::Value,
     );
 }
 
