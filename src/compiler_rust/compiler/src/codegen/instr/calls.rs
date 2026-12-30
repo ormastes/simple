@@ -398,6 +398,22 @@ mod tests {
     }
 
     #[test]
+    fn private_provider_text_crosses_as_pointer_and_length() {
+        for (name, texts, machine_args) in [
+            ("rt_shared_parse_cell_read_v1", &[0][..], 3),
+            ("rt_cache_daemon_route_v1", &[0][..], 2),
+            ("rt_cache_daemon_serve_v1", &[0][..], 2),
+            ("rt_counterpart_open", &[0, 1][..], 4),
+            ("rt_counterpart_probe_abi", &[0][..], 3),
+            ("rt_counterpart_invoke", &[1, 2][..], 5),
+        ] {
+            assert_eq!(text_arg_indices(name), Some(texts), "{name}");
+            let spec = crate::codegen::runtime_sffi::RUNTIME_FUNCS.iter().find(|spec| spec.name == name);
+            assert_eq!(spec.map(|spec| spec.params.len()), Some(machine_args), "{name}");
+        }
+    }
+
+    #[test]
     fn atomic_publication_retains_tagged_text_and_scalar_mode() {
         assert_eq!(boxed_text_arg_indices("rt_file_atomic_write"), Some(&[0, 1][..]));
         assert_eq!(boxed_text_arg_indices("rt_file_atomic_write_mode"), Some(&[0, 1][..]));
@@ -4422,6 +4438,11 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cache_host_publish_noreplace_v1" => Some(&[1]),
         "rt_cache_host_publish_retained_noreplace_v2" => Some(&[1]),
         "rt_cache_host_quarantine_v1" => Some(&[2]),
+        "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" => Some(&[0]),
+        "rt_shared_parse_cell_read_v1" => Some(&[0]),
+        "rt_counterpart_open" => Some(&[0, 1]),
+        "rt_counterpart_probe_abi" => Some(&[0]),
+        "rt_counterpart_invoke" => Some(&[1, 2]),
 
         // Host dynamic-library loader (runtime/src/value/wsffi_native.rs): the
         // path and symbol name cross as (ptr, len). Absent here, the JIT passed

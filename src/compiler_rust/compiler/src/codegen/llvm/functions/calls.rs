@@ -172,6 +172,11 @@ fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cache_host_publish_noreplace_v1" => Some(&[1]),
         "rt_cache_host_publish_retained_noreplace_v2" => Some(&[1]),
         "rt_cache_host_quarantine_v1" => Some(&[2]),
+        "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" => Some(&[0]),
+        "rt_shared_parse_cell_read_v1" => Some(&[0]),
+        "rt_counterpart_open" => Some(&[0, 1]),
+        "rt_counterpart_probe_abi" => Some(&[0]),
+        "rt_counterpart_invoke" => Some(&[1, 2]),
         // Host dynamic-library loader: path / symbol name are (ptr, len).
         // Mirrors codegen/instr/calls.rs; see doc/08_tracking/bug/
         // seed_jit_host_dynlib_open_text_arg_not_split_2026-11-06.md
