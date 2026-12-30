@@ -30958,6 +30958,28 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     }
     n = rt_array_len(s);
     if (count >= 0 && count < n) n = count;
+    if (count == RT_ARRAY_EXTEND_STEAL_EMPTY_DST &&
+        da != sa && da->len == 0 && sa->len > 0 &&
+        da->data && sa->data &&
+        da->flags == sa->flags &&
+        !(da->flags & RT_CORE_ARRAY_FLAG_TUPLE) &&
+        !core_rc_is_rooted(sa)) {
+        /* O(1) buffer move for freshly-owned mut-list replacement: swap
+         * backing storage (data, cap, len) so dst assumes ownership of src's
+         * elements without O(N) allocation, element copies, or num-box RC
+         * retain/release churn, while src keeps dst's old empty buffer for
+         * its subsequent rt_array_clear + rt_array_free. Aux byte totals stay
+         * invariant because da and sa share the same element width/flags. */
+        void* old_data = da->data;
+        int64_t old_cap = da->cap;
+        da->data = sa->data;
+        da->cap = sa->cap;
+        da->len = sa->len;
+        sa->data = old_data;
+        sa->cap = old_cap;
+        sa->len = 0;
+        return 1;
+    }
     {
         /* Packed byte arrays: copy raw bytes, like the Rust runtime
          * (collections.rs rt_array_extend_i64). rt_array_get answers a raw

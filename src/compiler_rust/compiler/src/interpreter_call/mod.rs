@@ -22,7 +22,7 @@ pub(crate) use bdd::{
 pub(crate) use core::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
     reject_accessor_args, reject_accessor_payload, reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self,
-    captured_env_with_live_globals,
+    captured_env_with_live_globals, evaluate_default, with_definition_env,
     exec_function,
     exec_function_with_captured_env, exec_function_with_values,
     exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,

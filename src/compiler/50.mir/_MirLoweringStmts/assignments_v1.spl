@@ -127,11 +127,7 @@ impl MirLowering:
 
     me refill_list_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val flag = MirType(kind: MirTypeKind.I8)
-        _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
-        var b = self.builder
-        val all = b.emit_const_int(-1)
-        self.builder = b
-        _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, all], flag)
+        var can_steal = false
         if not self.local_is_symbol_bound(source):
             val call_link = self.rsf_kind_array_call_link_v1(value_kind)
             val fresh_call = call_link != "" and self.last_plain_struct_call_local == source.id and self.last_plain_struct_call_name == call_link
@@ -139,12 +135,25 @@ impl MirLowering:
                 case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
                 case _: false)
             val fresh_copy = self.m6_copied_array_locals.has(source.id)
-            if fresh_lit or fresh_call or fresh_copy:
-                # Clear before shallow rt_array_free so source's Wave 5C num-RC
-                # counts on boxed numbers are released (target owns its own +1
-                # from rt_array_extend_i64) without touching non-numeric elements.
-                _ = self.emit_word_call_v1("rt_array_clear", [source], flag)
-                _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
+            can_steal = fresh_lit or fresh_call or fresh_copy
+        _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
+        var b = self.builder
+        # Pass RT_ARRAY_EXTEND_STEAL_EMPTY_DST (-2147483647) when source is an
+        # unshared fresh list that we are about to free: matching runtimes swap
+        # (data, cap, len) in O(1) without O(N) element copies or num-RC churn,
+        # and fall back to copying all elements (count < 0) if layouts differ or
+        # source is RC-rooted.
+        val extend_count = if can_steal: b.emit_const_int(-2147483647) else: b.emit_const_int(-1)
+        self.builder = b
+        _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, extend_count], flag)
+        if can_steal:
+            # When steal succeeded, source.len is already 0 so rt_array_clear is
+            # an O(1) no-op and rt_array_free releases source's header + target's
+            # old empty buffer. When steal fell back to copying (e.g. layout
+            # mismatch or RC-rooted source), rt_array_clear releases source's
+            # Wave 5C num-RC counts before shallow rt_array_free.
+            _ = self.emit_word_call_v1("rt_array_clear", [source], flag)
+            _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
 
     me refill_dict_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val word = MirType.i64()

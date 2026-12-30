@@ -1,0 +1,279 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/runtime/runtime.h
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/simple_core/core_array_ops.spl
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""
+# Native mut list replacement O(1) buffer steal reproducer
+
+Reproducer for `native_mut_list_handed_back_new_copies_all_elements_2026-12-25`:
+1. MIR lowering (`refill_list_v1`) must pass `RT_ARRAY_EXTEND_STEAL_EMPTY_DST`
+   (`-2147483647`) to `rt_array_extend_i64` when replacing a `mut` list parameter
+   with a fresh unshared helper result, array literal, or array repeat, followed
+   by `rt_array_clear(source)` and `rt_array_free(source)`.
+2. Live C runtime (`src/runtime/runtime_native.c`) must move `src`'s backing
+   buffer into `dst` in O(1) (`rt_array_data_ptr(dst) == old_src_data_ptr`)
+   across tagged (including boxed wide-int/float Wave 5C num-RC elements),
+   packed `[u8]`, packed `[u64]`, and packed `[f64]` arrays without copying
+   elements or corrupting RC counts over repeated replacement loops.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val STEAL_SENTINEL: i64 = -2147483647
+
+fn lower_mir_module(src: text) -> MirModule:
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC")
+    env_unset("SIMPLE_NATIVE_TEXT_RC")
+    val ast: ParserModule = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if prev != "":
+        env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    mir
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn callee_name(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn const_ints_in_block(bb: MirBasicBlock) -> Dict<i64, i64>:
+    var vals: Dict<i64, i64> = {}
+    for inst in bb.instructions:
+        match inst.kind:
+            case Const(dest, MirConstValue.Int(v), _):
+                vals[dest.id] = v
+            case _: ()
+    vals
+
+fn extend_counts_in_refill_blocks(f: MirFunction) -> [i64]:
+    var counts: [i64] = []
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("mut_param_refill"):
+            val consts = const_ints_in_block(bb)
+            for inst in bb.instructions:
+                if callee_name(inst) == "rt_array_extend_i64":
+                    match inst.kind:
+                        case Call(_, _, args):
+                            if args.len() >= 3:
+                                match args[2].kind:
+                                    case Const(MirConstValue.Int(v), _):
+                                        counts.push(v)
+                                    case Copy(loc) | Move(loc):
+                                        if consts.has(loc.id):
+                                            counts.push(consts[loc.id])
+                                    case _: ()
+                        case _: ()
+    counts
+
+fn count_calls_in_refill_blocks(f: MirFunction, target: text) -> i64:
+    var total = 0
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("mut_param_refill"):
+            for inst in bb.instructions:
+                if callee_name(inst) == target:
+                    total = total + 1
+    total
+
+describe "Native mut list replacement O(1) steal reproducer":
+    it "emits RT_ARRAY_EXTEND_STEAL_EMPTY_DST for fresh helper, literal, and repeat replacements":
+        step("Lower mut list replacements from a fresh helper call, literal, and repeat")
+        val src = """fn build_next(xs: [i64], extra: i64) -> [i64]:
+    var out: [i64] = []
+    for x in xs:
+        out.push(x)
+    out.push(extra)
+    out
+
+fn replace_via_helper(mut buf: [i64], extra: i64):
+    buf = build_next(buf, extra)
+
+fn replace_via_lit(mut buf: [i64], x: i64):
+    buf = [x, x + 1, x + 2]
+
+fn replace_via_repeat(mut buf: [i64], x: i64):
+    buf = [x; 8]
+"""
+        val mir = lower_mir_module(src)
+
+        val f_helper = find_mir_fn(mir, "replace_via_helper").unwrap()
+        val helper_counts = extend_counts_in_refill_blocks(f_helper)
+        expect(helper_counts.len()).to_equal(1)
+        expect(helper_counts[0]).to_equal(STEAL_SENTINEL)
+        expect(count_calls_in_refill_blocks(f_helper, "rt_array_clear")).to_equal(2)
+        expect(count_calls_in_refill_blocks(f_helper, "rt_array_free")).to_equal(1)
+
+        val f_lit = find_mir_fn(mir, "replace_via_lit").unwrap()
+        val lit_counts = extend_counts_in_refill_blocks(f_lit)
+        expect(lit_counts.len()).to_equal(1)
+        expect(lit_counts[0]).to_equal(STEAL_SENTINEL)
+        expect(count_calls_in_refill_blocks(f_lit, "rt_array_clear")).to_equal(2)
+        expect(count_calls_in_refill_blocks(f_lit, "rt_array_free")).to_equal(1)
+
+        val f_rep = find_mir_fn(mir, "replace_via_repeat").unwrap()
+        val rep_counts = extend_counts_in_refill_blocks(f_rep)
+        expect(rep_counts.len()).to_equal(1)
+        expect(rep_counts[0]).to_equal(STEAL_SENTINEL)
+        expect(count_calls_in_refill_blocks(f_rep, "rt_array_clear")).to_equal(2)
+        expect(count_calls_in_refill_blocks(f_rep, "rt_array_free")).to_equal(1)
+
+    it "moves backing buffers in O(1) across tagged, byte, u64, and f64 arrays in the C runtime":
+        step("Compile and execute a standalone C runtime O(1) steal probe")
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.mut_list_steal_repro_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "runtime.h"
+
+static int64_t H(SplArray* a) { return (int64_t)(intptr_t)a; }
+
+int main(void) {
+    __simple_runtime_init();
+
+    /* 1. Tagged array with small ints + Wave 5C boxed wide ints & floats */
+    SplArray* dst = rt_array_new(4);
+    if (!dst || !rt_array_push(dst, rt_value_int(1))) return 10;
+    for (int iter = 0; iter < 5000; iter++) {
+        SplArray* src = rt_array_new(8);
+        if (!src) return 11;
+        int64_t wide = rt_value_int((1LL << 61) + (int64_t)iter);
+        int64_t flt = rt_value_float((double)iter + 0.25);
+        if (!rt_array_push(src, rt_value_int(iter)) ||
+            !rt_array_push(src, wide) ||
+            !rt_array_push(src, flt)) return 12;
+        int64_t old_dst_ptr = rt_array_data_ptr(dst);
+        int64_t old_src_ptr = rt_array_data_ptr(src);
+        if (old_dst_ptr == 0 || old_src_ptr == 0 || old_dst_ptr == old_src_ptr) return 13;
+
+        if (!rt_array_clear(dst)) return 14;
+        if (!rt_array_extend_i64(H(dst), H(src), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 15;
+        if (rt_array_data_ptr(dst) != old_src_ptr) return 16;
+        if (rt_array_data_ptr(src) != old_dst_ptr) return 17;
+        if (rt_array_len(dst) != 3 || rt_array_len(src) != 0) return 18;
+        if (!rt_array_clear(src)) return 19;
+        rt_array_free(src);
+
+        if (rt_value_as_int(rt_array_get(dst, 0)) != iter) return 20;
+        if (rt_value_as_int(rt_array_get(dst, 1)) != (1LL << 61) + (int64_t)iter) return 21;
+        if (rt_value_as_float(rt_array_get(dst, 2)) != (double)iter + 0.25) return 22;
+    }
+    rt_array_clear(dst);
+    rt_array_free(dst);
+
+    /* 2. Packed [u8] array */
+    SplArray* dst_b = rt_byte_array_new(4);
+    SplArray* src_b = rt_byte_array_new(16);
+    for (int i = 0; i < 12; i++) {
+        if (!rt_typed_bytes_u8_push(src_b, 20 + i)) return 30;
+    }
+    int64_t old_src_b = rt_array_data_ptr(src_b);
+    if (!rt_array_clear(dst_b)) return 31;
+    if (!rt_array_extend_i64(H(dst_b), H(src_b), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 32;
+    if (rt_array_data_ptr(dst_b) != old_src_b || rt_array_len(dst_b) != 12 || rt_array_len(src_b) != 0) return 33;
+    rt_array_clear(src_b);
+    rt_array_free(src_b);
+    for (int i = 0; i < 12; i++) {
+        if (rt_bytes_u8_at(dst_b, i) != 20 + i) return 34;
+    }
+    rt_array_free(dst_b);
+
+    /* 3. Packed [u64] array */
+    SplArray* dst_u = rt_array_new_with_cap_u64(4);
+    SplArray* src_u = rt_array_new_with_cap_u64(8);
+    for (int i = 0; i < 6; i++) {
+        if (!rt_typed_words_u64_push(src_u, (1LL << 45) + i)) return 40;
+    }
+    int64_t old_src_u = rt_array_data_ptr(src_u);
+    if (!rt_array_clear(dst_u)) return 41;
+    if (!rt_array_extend_i64(H(dst_u), H(src_u), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 42;
+    if (rt_array_data_ptr(dst_u) != old_src_u || rt_array_len(dst_u) != 6 || rt_array_len(src_u) != 0) return 43;
+    rt_array_clear(src_u);
+    rt_array_free(src_u);
+    for (int i = 0; i < 6; i++) {
+        if (rt_typed_words_u64_at(dst_u, i) != (1LL << 45) + i) return 44;
+    }
+    rt_array_free(dst_u);
+
+    /* 4. Packed [f64] array */
+    SplArray* dst_f = rt_array_new_with_cap_f64(4);
+    SplArray* src_f = rt_array_new_with_cap_f64(8);
+    for (int i = 0; i < 5; i++) {
+        if (!rt_array_push(src_f, rt_value_float((double)i + 1.5))) return 50;
+    }
+    int64_t old_src_f = rt_array_data_ptr(src_f);
+    if (!rt_array_clear(dst_f)) return 51;
+    if (!rt_array_extend_i64(H(dst_f), H(src_f), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 52;
+    if (rt_array_data_ptr(dst_f) != old_src_f || rt_array_len(dst_f) != 5 || rt_array_len(src_f) != 0) return 53;
+    rt_array_clear(src_f);
+    rt_array_free(src_f);
+    for (int i = 0; i < 5; i++) {
+        if (rt_value_as_float(rt_array_get(dst_f, i)) != (double)i + 1.5) return 54;
+    }
+    rt_array_free(dst_f);
+
+    printf("STEAL_OK\n");
+    __simple_runtime_shutdown();
+    return 0;
+}
+EOF
+CC_BIN=$(command -v clang || command -v cc)
+PIE_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  UNDEF_FLAG="-Wl,-undefined,dynamic_lookup"
+else
+  PIE_FLAGS="-fno-pie -no-pie"
+  UNDEF_FLAG="-Wl,--unresolved-symbols=ignore-all"
+fi
+"$CC_BIN" $PIE_FLAGS -std=gnu11 -O1 -D_GNU_SOURCE -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -w \
+  "$WORK/probe.c" \
+  src/runtime/runtime_native.c src/runtime/runtime_any_ops.c src/runtime/runtime_memory.c \
+  src/runtime/runtime_legacy_core.c src/runtime/runtime_memtrack.c src/runtime/runtime_simd_utf8.c \
+  src/runtime/runtime_db.c \
+  -lm -lpthread -ldl "$UNDEF_FLAG" -o "$WORK/probe"
+MallocScribble=1 MallocGuardEdges=1 "$WORK/probe"
+""")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("STEAL_OK\n")

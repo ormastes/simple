@@ -5788,3 +5788,159 @@ fn transient_untrack_pops_trailing_nil_tombstones_without_indexing_tail() {
     assert!(older_cleared);
     super::rt_transient_array_scope_end();
 }
+
+#[test]
+fn array_extend_steal_empty_dst_moves_buffer_in_o1_across_layouts() {
+    let steal = super::RT_ARRAY_EXTEND_STEAL_EMPTY_DST;
+
+    // 1) Tagged array: empty dst steals src's backing pointer verbatim (0 copies).
+    let dst = rt_array_new(4);
+    assert!(rt_array_push(dst, RuntimeValue::from_int(99)));
+    assert!(rt_array_clear(dst));
+    let src = rt_array_new(8);
+    for i in 0..8 {
+        assert!(rt_array_push(src, RuntimeValue::from_int(100 + i)));
+    }
+    let old_dst_ptr = rt_array_data_ptr(dst);
+    let old_src_ptr = rt_array_data_ptr(src);
+    assert_ne!(old_dst_ptr, 0);
+    assert_ne!(old_src_ptr, 0);
+    assert_ne!(old_dst_ptr, old_src_ptr);
+
+    assert!(rt_array_extend_i64(dst, src, steal));
+    assert_eq!(rt_array_data_ptr(dst), old_src_ptr, "dst must take src's buffer pointer in O(1)");
+    assert_eq!(rt_array_data_ptr(src), old_dst_ptr, "src must receive dst's old empty buffer");
+    assert_eq!(rt_array_len(dst), 8);
+    assert_eq!(rt_array_len(src), 0);
+    for i in 0..8 {
+        assert_eq!(rt_array_get(dst, i).as_int(), 100 + i);
+    }
+    assert!(rt_array_clear(src));
+    rt_array_free(src);
+    for i in 0..8 {
+        assert_eq!(rt_array_get(dst, i).as_int(), 100 + i);
+    }
+    rt_array_free(dst);
+
+    // 2) Packed [u8] array: empty dst steals src's byte buffer verbatim.
+    let dst_b = rt_byte_array_new(4);
+    assert!(rt_typed_bytes_u8_push(dst_b, 1));
+    assert!(rt_array_clear(dst_b));
+    let src_b = rt_byte_array_new(8);
+    for i in 0..6 {
+        assert!(rt_typed_bytes_u8_push(src_b, 10 + i));
+    }
+    let old_src_b_ptr = rt_array_data_ptr(src_b);
+    assert!(rt_array_extend_i64(dst_b, src_b, steal));
+    assert_eq!(rt_array_data_ptr(dst_b), old_src_b_ptr);
+    assert_eq!(rt_array_len(dst_b), 6);
+    assert_eq!(rt_array_len(src_b), 0);
+    assert!(rt_array_clear(src_b));
+    rt_array_free(src_b);
+    for i in 0..6 {
+        assert_eq!(rt_bytes_u8_at(dst_b, i), 10 + i);
+    }
+    rt_array_free(dst_b);
+
+    // 3) Packed [u64] array: empty dst steals src's word buffer verbatim.
+    let dst_u = rt_array_new_with_cap_u64(4);
+    let src_u = rt_array_new_with_cap_u64(8);
+    for i in 0..5 {
+        assert!(rt_typed_words_u64_push(src_u, (1_i64 << 40) + i));
+    }
+    let old_src_u_ptr = rt_array_data_ptr(src_u);
+    assert!(rt_array_extend_i64(dst_u, src_u, steal));
+    assert_eq!(rt_array_data_ptr(dst_u), old_src_u_ptr);
+    assert_eq!(rt_array_len(dst_u), 5);
+    assert_eq!(rt_array_len(src_u), 0);
+    assert!(rt_array_clear(src_u));
+    rt_array_free(src_u);
+    for i in 0..5 {
+        assert_eq!(rt_typed_words_u64_at(dst_u, i), (1_i64 << 40) + i);
+    }
+    rt_array_free(dst_u);
+
+    // 4) Packed [f64] array: empty dst steals src's double buffer verbatim.
+    let dst_f = super::rt_array_new_with_cap_f64(4);
+    let src_f = super::rt_array_new_with_cap_f64(8);
+    for i in 0..4 {
+        assert!(rt_array_push(src_f, RuntimeValue::from_float((i as f64) + 0.5)));
+    }
+    let old_src_f_ptr = rt_array_data_ptr(src_f);
+    assert!(rt_array_extend_i64(dst_f, src_f, steal));
+    assert_eq!(rt_array_data_ptr(dst_f), old_src_f_ptr);
+    assert_eq!(rt_array_len(dst_f), 4);
+    assert_eq!(rt_array_len(src_f), 0);
+    assert!(rt_array_clear(src_f));
+    rt_array_free(src_f);
+    for i in 0..4 {
+        assert_eq!(rt_array_get(dst_f, i).as_float(), (i as f64) + 0.5);
+    }
+    rt_array_free(dst_f);
+}
+
+#[test]
+fn array_extend_steal_falls_back_when_unsafe_or_normal_sentinel() {
+    let steal = super::RT_ARRAY_EXTEND_STEAL_EMPTY_DST;
+
+    // 1) Normal -1 sentinel copies and leaves src untouched.
+    let dst = rt_array_new(4);
+    let src = rt_array_new(4);
+    assert!(rt_array_push(src, RuntimeValue::from_int(7)));
+    assert!(rt_array_push(src, RuntimeValue::from_int(8)));
+    let src_ptr = rt_array_data_ptr(src);
+    assert!(rt_array_extend_i64(dst, src, -1));
+    assert_ne!(rt_array_data_ptr(dst), src_ptr);
+    assert_eq!(rt_array_len(src), 2);
+    assert_eq!(rt_array_len(dst), 2);
+    rt_array_free(dst);
+    rt_array_free(src);
+
+    // 2) RC-rooted src must NOT be stolen (copies instead; src stays live and intact).
+    let dst_rc = rt_array_new(4);
+    let src_rc = rt_array_new(4);
+    assert!(rt_array_push(src_rc, RuntimeValue::from_int(11)));
+    assert!(rt_array_push(src_rc, RuntimeValue::from_int(22)));
+    assert!(super::super::rc_graph::rt_rc_share(src_rc));
+    let src_rc_ptr = rt_array_data_ptr(src_rc);
+    assert!(rt_array_extend_i64(dst_rc, src_rc, steal));
+    assert_ne!(rt_array_data_ptr(dst_rc), src_rc_ptr, "RC-rooted src must not be stolen");
+    assert_eq!(rt_array_len(src_rc), 2);
+    assert_eq!(rt_array_get(src_rc, 0).as_int(), 11);
+    assert_eq!(rt_array_len(dst_rc), 2);
+    assert_eq!(rt_array_get(dst_rc, 1).as_int(), 22);
+    assert!(super::super::rc_graph::rt_rc_release(src_rc));
+    rt_array_free(dst_rc);
+
+    // 3) Non-empty dst appends without stealing.
+    let dst_ne = rt_array_new(4);
+    assert!(rt_array_push(dst_ne, RuntimeValue::from_int(1)));
+    let src_ne = rt_array_new(4);
+    assert!(rt_array_push(src_ne, RuntimeValue::from_int(2)));
+    let src_ne_ptr = rt_array_data_ptr(src_ne);
+    assert!(rt_array_extend_i64(dst_ne, src_ne, steal));
+    assert_ne!(rt_array_data_ptr(dst_ne), src_ne_ptr);
+    assert_eq!(rt_array_len(dst_ne), 2);
+    assert_eq!(rt_array_len(src_ne), 1);
+    rt_array_free(dst_ne);
+    rt_array_free(src_ne);
+
+    // 4) Layout mismatch ([u8] dst <- tagged [i64] src) falls back to element copy.
+    let dst_m = rt_byte_array_new(4);
+    let src_m = rt_array_new(4);
+    assert!(rt_array_push(src_m, RuntimeValue::from_int(42)));
+    assert!(rt_array_push(src_m, RuntimeValue::from_int(43)));
+    assert!(rt_array_extend_i64(dst_m, src_m, steal));
+    assert_eq!(rt_array_len(dst_m), 2);
+    assert_eq!(rt_bytes_u8_at(dst_m, 0), 42);
+    assert_eq!(rt_bytes_u8_at(dst_m, 1), 43);
+    assert_eq!(rt_array_len(src_m), 2);
+    rt_array_free(dst_m);
+    rt_array_free(src_m);
+
+    // 5) Self-extend (dst == src, empty) is a safe no-op.
+    let self_arr = rt_array_new(4);
+    assert!(rt_array_extend_i64(self_arr, self_arr, steal));
+    assert_eq!(rt_array_len(self_arr), 0);
+    rt_array_free(self_arr);
+}

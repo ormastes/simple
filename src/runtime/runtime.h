@@ -885,6 +885,11 @@ int64_t  spl_wffi_call_i64_with_bytes(int64_t fptr, int64_t prefix_args,
 int64_t  spl_wffi_call_bool0_checked(int64_t fptr, int8_t* out_value);
 int64_t  spl_wffi_call_bool1_checked(int64_t fptr, int64_t arg0,
                                      int8_t* out_value);
+/* Negative count sentinel for rt_array_extend_i64: like any count < 0 it appends
+ * all elements of src, and when dst is empty, layouts match, neither is a tuple,
+ * and src is not RC-rooted, moves src's backing buffer into dst in O(1) by
+ * swapping (data, cap, len) so dst assumes ownership without O(N) copying. */
+#define RT_ARRAY_EXTEND_STEAL_EMPTY_DST (-2147483647LL)
 int8_t   rt_array_extend_i64(int64_t dst, int64_t src, int64_t count); /* append count (<0 = all) elems of src onto dst */
 int64_t  rt_array_get_i64_raw(SplArray* array, int64_t index);
 /* Closure-invoking collection ops. rt_array_reduce takes `init` BEFORE the
