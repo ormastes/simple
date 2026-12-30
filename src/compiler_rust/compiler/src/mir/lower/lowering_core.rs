@@ -5653,16 +5653,28 @@ impl<'a> MirLowerer<'a> {
             }
             HirExprKind::Unary { operand, .. } => !plain(operand),
             HirExprKind::Cast { expr, target } => expr.ty != *target && !plain(expr),
-            HirExprKind::Index { receiver, index } => !self.is_builtin_container(receiver.ty) || !plain(index),
+            // A dict compares its keys.
+            HirExprKind::Index { receiver, index } => {
+                !self.is_builtin_container(receiver.ty) || !(plain(index) || self.equality_runs_no_code(index.ty))
+            }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } => {
-                // A method of a user type is a visible call. These builtin ones
-                // only move elements, they never look into one.
-                let moves_only = matches!(method.as_str(), "len" | "is_empty" | "push" | "append" | "pop" | "clear");
-                let data = |e: &HirExpr| self.holds_only_plain_data(e.ty) || (moves_only && self.is_struct_value(e.ty));
+                // A method of a user type is a visible call. The first builtin
+                // ones only move elements, the second compare them.
+                let moves = matches!(method.as_str(), "len" | "is_empty" | "push" | "append" | "pop" | "clear");
+                let compares = matches!(method.as_str(), "contains" | "contains_key" | "index_of" | "get");
+                let compared = |ty: TypeId| self.holds_only_plain_data(ty) || self.equality_runs_no_code(ty);
+                let data = |e: &HirExpr| {
+                    plain(e) || (moves && self.is_struct_value(e.ty)) || (compares && compared(e.ty))
+                };
+                let elements = || match self.type_registry.and_then(|r| r.get(receiver.ty)) {
+                    Some(crate::hir::HirType::Array { element, .. }) => compared(*element),
+                    Some(crate::hir::HirType::Dict { key, .. }) => compared(*key),
+                    _ => false,
+                };
                 !self.is_user_type(receiver.ty)
-                    && (!args.iter().all(data) || !(plain(receiver) || moves_only))
+                    && (!args.iter().all(data) || !(plain(receiver) || moves || (compares && elements())))
             }
             HirExprKind::BuiltinCall { name, args } => {
                 // Tag tests and payload reads of an Option, Result or enum.

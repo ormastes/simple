@@ -108,6 +108,7 @@ const HIDDEN: &[(&str, &str)] = &[
     ("option_map", "val y = x.map(bump)"),
     ("eq", "val y = k == K(k: 1)"),
     ("ne", "val y = k != K(k: 1)"),
+    ("list_eq_option", "val y = (Some(k) == Some(K(k: 1))) == true"),
     ("option_eq", "val y = Some(k) == Some(k)"),
     ("getter", "val y = k.dbl"),
     ("own_len", "val y = k.len()"),
@@ -123,6 +124,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("tuple", "val y = (1, \"a\") == (1, \"b\")"),
     ("structs", "val y = ks.len()"),
     ("struct_equality", "val y = h.s == h.s"),
+    ("struct_lookup", "val y = h.xs.contains(h.s)"),
     ("enum_equality", "val y = Kind.A == h.kind"),
 ];
 
