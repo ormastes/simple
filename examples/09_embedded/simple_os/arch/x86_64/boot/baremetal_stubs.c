@@ -18887,6 +18887,23 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue idx)
     return (RuntimeValue)(word & 0xFFFFFFFFULL);
 }
 
+RuntimeValue rt_typed_words_u64_at(RuntimeValue array, RuntimeValue idx)
+{
+    if (!HAS_HEADER(array)) return 0;
+    RuntimeArray *a = runtime_array_from_abi(array);
+    if (!a) return 0;
+    if (a->hdr.gc_flags & BYTE_PACKED) return 0;
+    RuntimeValue *items = runtime_array_items(a);
+    if (!items) return 0;
+    int64_t len = (int64_t)a->len;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i = len + i;
+    if (i < 0 || i >= len) return 0;
+    uint64_t word;
+    if (!_array_word(a, (uint64_t)i, &word)) word = (uint64_t)rt_value_as_u64(items[i]);
+    return (RuntimeValue)word;
+}
+
 /* Audio wire adapter with a non-intrinsic symbol name. The compiler has a
  * specialized lowering for rt_typed_words_u32_at that can apply an extra
  * scalar decode on freestanding calls; this ABI wrapper forces the validated
