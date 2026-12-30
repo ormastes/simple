@@ -228,6 +228,80 @@ fn main() -> i64:
     )
 }
 
+/// Reads of an `Option` payload that must neither copy it nor keep the wrapper.
+fn payload_read_source(iters: usize, read: &str) -> String {
+    format!(
+        r#"struct Memo:
+    a: i64
+    b: i64
+    name: text
+
+fn make_memo(n: i64) -> Memo:
+    Memo(a: n, b: 1, name: "m")
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    var opt: Option<Memo> = None
+    while i < {iters}:
+        opt = Some(make_memo(1))
+{read}
+        i = i + 1
+    print "{{total}}"
+    0
+"#
+    )
+}
+
+const PAYLOAD_READS: &[(&str, &str)] = &[
+    (
+        "is-some-unused",
+        "        if opt.is_some():\n            total = total + 1",
+    ),
+    (
+        "is-some-read",
+        "        if opt.is_some():\n            total = total + opt.a",
+    ),
+    ("if-val", "        if val m = opt:\n            total = total + m.b"),
+];
+
+fn run_payload_read_bounded_rss(backend: &str) {
+    let mut grew = Vec::new();
+    for (label, read) in PAYLOAD_READS {
+        let small = run_native_with_rss(
+            backend,
+            &format!("{label}-200k"),
+            &payload_read_source(200_000, read),
+            "200000",
+        );
+        let large = run_native_with_rss(
+            backend,
+            &format!("{label}-1m"),
+            &payload_read_source(1_000_000, read),
+            "1000000",
+        );
+        eprintln!("[{backend}] {label}: 200k={small} KiB, 1M={large} KiB");
+        if small > 0 && large.saturating_sub(small) >= 16 * 1024 {
+            grew.push((label, small, large));
+        }
+    }
+    assert!(
+        grew.is_empty(),
+        "[{backend}] a payload read keeps memory (KiB at 200k, 1M): {grew:?}"
+    );
+}
+
+#[test]
+fn payload_read_bounded_rss_cranelift() {
+    run_payload_read_bounded_rss("cranelift");
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn payload_read_bounded_rss_llvm() {
+    run_payload_read_bounded_rss("llvm");
+}
+
 const ESCAPED_OWNERS_SOURCE: &str = r#"extern fn rt_transient_array_scope_begin() -> bool
 extern fn rt_transient_array_scope_end() -> bool
 
