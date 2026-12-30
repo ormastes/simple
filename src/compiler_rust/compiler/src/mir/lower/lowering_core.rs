@@ -561,6 +561,9 @@ pub struct MirLowerer<'a> {
     /// scalar field chains, never mutated or handed out, and its source
     /// storage root is not mutated after the `Let`.
     pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Expression statements (by address) whose value nothing reads: they are
+    /// not converted to the function's return type.
+    pub(super) dead_value_stmts: HashSet<usize>,
     /// Unmutated pure-scalar value-struct `Index` arguments (`HirExpr` address)
     /// passed to `.push()`/`.append()` whose copy is elided so key identity holds.
     pub(super) struct_push_elided_args: HashSet<usize>,
@@ -942,6 +945,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -1103,6 +1107,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -8609,6 +8614,13 @@ impl<'a> MirLowerer<'a> {
             .filter(|(_, p)| p.is_mutable() && self.copies_as_value_struct(p.ty))
             .map(|(i, _)| i)
             .collect();
+        self.dead_value_stmts.clear();
+        super::returned_struct_free::collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|_| true,
+            &mut self.dead_value_stmts,
+        );
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(func.params.len(), &func.body);
         self.struct_push_elided_args = self.plan_struct_push_elided_args(&func.body);
         self.single_place_array_struct_copies = self.plan_single_place_array_struct_copies(func);

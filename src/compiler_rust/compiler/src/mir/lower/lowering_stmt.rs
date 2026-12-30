@@ -2659,6 +2659,11 @@ impl<'a> MirLowerer<'a> {
                 // rescue it. `return 42` was already correct, which is what
                 // pinned the defect to this path.
                 // See doc/08_tracking/bug/jit_optional_i64_payload_reinterpreted_2026-08-17.md
+                if self.dead_value_stmts.contains(&stmt_key) {
+                    self.release_stmt_temp_structs_from(stmt_temp_base)?;
+                    self.last_expr_value = Some(vreg);
+                    return Ok(());
+                }
                 let ret_ty = self.expr_stmt_tail_ty()?;
                 // `fn tail3() -> f64: 3` — the tail literal is a float constant.
                 let vreg = self.float_slot_from_int_literal(ret_ty, expr, vreg)?;
