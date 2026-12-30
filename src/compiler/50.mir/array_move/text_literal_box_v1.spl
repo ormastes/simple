@@ -1,0 +1,125 @@
+# Store a text literal in a list, tuple, dict or `any` without copying it.
+#
+# Boxing a text for such a slot emits
+#     p = rt_interp_cstr(lit);  n = rt_strlen(p);  r = rt_string_new(p, n)
+# which makes a new string each time, and nothing frees it. A literal of type
+# `str` is already boxed: codegen makes it with rt_string_new_literal, which
+# returns one shared string for each literal and never frees it. `r` is that
+# value here.
+#
+# This runs after the passes that free or count texts. They still see
+# rt_string_new, which already returns a shared string for a text of 0 or 1
+# bytes, so each of them accepts one. The exception is a deep free, which keeps
+# the whole container when an element is shared: a function that has one is left
+# as it is.
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.array_move.rc_retain_v1.{rcs_inst_shape, rcs_term_reads}
+
+val TLB_DEEP_FREE_FNS: [text] = ["rt_array_free_deep", "rt_free_deep", "rt_dict_free_deep"]
+
+fn tlb_runtime_callee(callee: MirOperand) -> text:
+    if callee.call_origin != MirCallOrigin.Runtime:
+        return ""
+    match callee.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn tlb_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn tlb_add(counts: Dict<i64, i64>, id: i64, by: i64):
+    counts[id] = (counts.get(id) ?? 0) + by
+
+fn text_literal_box_v1(func: MirFunction) -> MirFunction:
+    var literals: Dict<i64, bool> = {}
+    var bytes_of: Dict<i64, i64> = {}
+    var length_of: Dict<i64, i64> = {}
+    var makes_text = false
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Const(dest, Str(_), type_):
+                    match type_.kind:
+                        case Opaque(name): if name == "str": literals[dest.id] = true
+                        case _: ()
+                case Call(dest, callee, args):
+                    val name = tlb_runtime_callee(callee)
+                    if TLB_DEEP_FREE_FNS.contains(name):
+                        return func
+                    if val d = dest:
+                        if name == "rt_interp_cstr" and args.len() == 1:
+                            bytes_of[d.id] = tlb_local(args[0])
+                        elif name == "rt_strlen" and args.len() == 1:
+                            length_of[d.id] = tlb_local(args[0])
+                        elif name == "rt_string_new" and args.len() == 2:
+                            makes_text = true
+                case _: ()
+    if literals.len() == 0 or not makes_text:
+        return func
+
+    var defs: Dict<i64, i64> = {}
+    var reads: Dict<i64, i64> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            if not shape.modelled:
+                return func
+            tlb_add(defs, shape.def_id, 1)
+            for id in shape.reads:
+                tlb_add(reads, id, 1)
+        match rcs_term_reads(block.terminator):
+            case Some(ids):
+                for id in ids:
+                    tlb_add(reads, id, 1)
+            case None: return func
+
+    var boxed: Dict<i64, i64> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(Some(dest), callee, args):
+                    if tlb_runtime_callee(callee) == "rt_string_new" and args.len() == 2 and defs[dest.id] == 1:
+                        val bytes = tlb_local(args[0])
+                        val length = tlb_local(args[1])
+                        val literal = bytes_of.get(bytes) ?? -1
+                        if literals.contains(literal) and length_of.get(length) == Some(bytes) and defs[literal] == 1 and defs[bytes] == 1 and defs[length] == 1:
+                            boxed[dest.id] = literal
+                            tlb_add(reads, bytes, -1)
+                            tlb_add(reads, length, -1)
+                            if reads[length] == 0:
+                                tlb_add(reads, bytes, -1)
+                case _: ()
+    if boxed.len() == 0:
+        return func
+
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var insts: [MirInst] = []
+        for inst in block.instructions:
+            var kept = true
+            var out = inst
+            match inst.kind:
+                case Call(Some(dest), callee, _):
+                    val name = tlb_runtime_callee(callee)
+                    if boxed.contains(dest.id):
+                        val literal = LocalId(id: boxed[dest.id])
+                        out = MirInst(kind: MirInstKind.Bitcast(dest, mir_operand_copy(literal), MirType.i64()), span: inst.span)
+                    elif (name == "rt_interp_cstr" or name == "rt_strlen") and defs[dest.id] == 1 and reads.get(dest.id) == Some(0):
+                        kept = false
+                case _: ()
+            if kept:
+                insts.push(out)
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    var result = func
+    result.blocks = blocks
+    result
+
+export text_literal_box_v1
