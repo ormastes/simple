@@ -340,6 +340,33 @@ impl HirLowering:
         self.lowered_traits[trait_.name] = hir_trait
         hir_trait
 
+    me record_trait_unit_methods_v1(impls: [Impl], module_traits: Dict<text, ParserTrait>):
+        """Fill `trait_unit_methods` before any method of this module is typed.
+        A trait answers for an owner through `impl Trait for T` and through
+        `class T with Trait`; the body may stand in any impl block of T. A trait
+        that is not known here speaks for every method of its own impl block."""
+        self.trait_unit_methods = {}
+        for impl_ in impls:
+            if not impl_.has_trait_ and not impl_.with_trait_candidate: continue
+            val owner_name = parser_type_kind_named_name(impl_.type_.kind)
+            val trait_name = parser_type_kind_named_name(impl_.trait_.kind)
+            var known = false
+            var trait_methods: [ParserFunction] = []
+            if module_traits.contains_key(trait_name):
+                val local_trait: ParserTrait = module_traits[trait_name]
+                trait_methods = local_trait.methods
+                known = true
+            elif self.imported_traits.contains_key(trait_name):
+                val imported_trait: ParserTrait = self.imported_traits[trait_name]
+                trait_methods = imported_trait.methods
+                known = true
+            for method in trait_methods:
+                if not method.has_return_type:
+                    self.trait_unit_methods["{owner_name}::{method.name}"] = true
+            if not known and impl_.has_trait_:
+                for method_name in impl_.methods.keys():
+                    self.trait_unit_methods["{owner_name}::{method_name}"] = true
+
     me with_trait_candidate_conforms(impl_: Impl) -> bool:
         """A `class X with Trait:` candidate (exactly one `with` name, see
         fn_struct_decls.spl) is a trait impl when the name is a trait known
@@ -523,7 +550,7 @@ impl HirLowering:
             val fn_ = impl_.methods[name]
             val primitive_method_name = hir_primitive_impl_method_name(
                 self.symbols, type_, trait_, has_trait, self.module_filename, name)
-            self.typing_trait_method = impl_.has_trait_
+            self.typing_trait_method = self.trait_unit_methods.contains_key("{impl_owner_name}::{name}")
             var hir_fn = self.lower_function(fn_, primitive_method_name, type_params)
             self.typing_trait_method = false
             if owner_is_unit and hir_fn.is_mutable and not hir_fn.is_static:

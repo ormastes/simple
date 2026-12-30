@@ -80,9 +80,10 @@ and `not tail_has_bare_return_prefix_v1(...)`):
   concrete non-Unit type (including call/method arms), while `if` without
   `else`, Unit callees/mutators, disagreeing arms, and bodies with any early
   bare `return` remain `Unit`.
-- A method of a trait or of `impl Trait for T` stays Unit without `->`: the trait
-  states the result. Inferring it made `impl Sink for Buf` with `me put(x): self.add(x)`
-  (`add` returns bool) an error, `incompatible native trait object signature`.
+- A method that a trait names without a result stays Unit, wherever the class writes
+  it: `impl Trait for T`, `class T with Trait`, or a plain `impl T` that overrides a
+  default. Inferring it made `me put(x): self.add(x)` (`add` returns bool) an error,
+  `incompatible native trait object signature`.
 - An untyped `main` stays Unit: it is the program entry, and the type of its tail
   call would turn that call's value into the exit code.
 
