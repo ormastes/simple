@@ -1,0 +1,88 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# bug: doc/08_tracking/bug/native_undeclared_return_call_tail_is_unit_2026-12-30.md
+
+"""
+# Untyped functions ending in a same-module record constructor infer that record type
+
+Option A fix for `native_undeclared_return_call_tail_is_unit_2026-12-30`:
+an untyped function ending in an own-module non-generic struct or class
+constructor call (`fn mk(): Doc(a: 7, b: 9)`) infers `HirTypeKind.Named(Doc)`,
+never `Unit` or `Any`. General function calls (`fn c(): helper()`) and
+side-effect calls (`print(...)`) remain `Unit`.
+"""
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_serialization.{serialize_mir_function}
+
+fn lower_hir(src: text, name: text) -> (HirModule, HirLowering):
+    val parsed = parse_full_frontend(src, "testdata/{name}.spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/{name}.spl")
+    val hir = lowering.lower_module(parsed)
+    (hir, lowering)
+
+fn diag_count(lowering: HirLowering, needle: text) -> i64:
+    var n = 0
+    for m in lowering.diagnostic_messages:
+        if m.contains(needle):
+            n = n + 1
+    n
+
+fn ret_kind_name(hir: HirModule, fn_name: text) -> text:
+    match hir.symbols.lookup(fn_name):
+        Some(symbol):
+            val fn_ = hir.functions[symbol]
+            match fn_.return_type.kind:
+                HirTypeKind.Unit: "unit"
+                HirTypeKind.Any: "any"
+                HirTypeKind.Named(_, _): "named"
+                HirTypeKind.Int(_, _): "int"
+                _: "other"
+        nil: "missing"
+
+val STRUCT_CTOR_SRC = "struct Doc:\n    a: i64\n    b: i64\n\nfn mk():\n    Doc(a: 7, b: 9)\n\nfn use_doc(d: Doc) -> i64:\n    d.b\n\nfn main():\n    print(use_doc(mk()))\n"
+
+val CLASS_CTOR_SRC = "class Boxed:\n    v: i64\n\nfn mk_box():\n    Boxed(v: 3)\n"
+
+val CALL_UNIT_GUARD_SRC = "fn helper() -> i64:\n    3\n\nfn c():\n    helper()\n\nfn p():\n    print(\"x\")\n"
+
+val SHADOWED_CTOR_SRC = "struct Doc:\n    a: i64\n\nfn shadowed(Doc: fn() -> i64):\n    Doc()\n"
+
+describe "untyped tail constructor call return inference":
+    it "infers a same-module struct constructor tail as Named without W-RET-INFER-001":
+        val (hir, lowering) = lower_hir(STRUCT_CTOR_SRC, "struct_ctor_tail")
+        expect(ret_kind_name(hir, "mk")).to_equal("named")
+        expect(diag_count(lowering, "W-RET-INFER-001")).to_equal(0)
+
+    it "lowers mk() and use_doc(mk()) to MIR with a non-Unit return signature":
+        val (hir, _) = lower_hir(STRUCT_CTOR_SRC, "struct_ctor_mir")
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var signature = "missing"
+        for function in mir.functions.values():
+            if function.name == "mk" or function.name.ends_with(".mk"):
+                val serialized = serialize_mir_function(function)
+                signature = if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
+        expect(signature).to_equal("non-unit")
+
+    it "infers a same-module class constructor tail as Named without W-RET-INFER-001":
+        val (hir, lowering) = lower_hir(CLASS_CTOR_SRC, "class_ctor_tail")
+        expect(ret_kind_name(hir, "mk_box")).to_equal("named")
+        expect(diag_count(lowering, "W-RET-INFER-001")).to_equal(0)
+
+    it "keeps general function calls and print calls as Unit":
+        val (hir, lowering) = lower_hir(CALL_UNIT_GUARD_SRC, "call_unit_guard")
+        expect(ret_kind_name(hir, "c")).to_equal("unit")
+        expect(ret_kind_name(hir, "p")).to_equal("unit")
+        expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "does not infer a constructor type when a parameter shadows the record name":
+        val (hir, _) = lower_hir(SHADOWED_CTOR_SRC, "shadowed_ctor_tail")
+        expect(ret_kind_name(hir, "shadowed")).to_equal("unit")
