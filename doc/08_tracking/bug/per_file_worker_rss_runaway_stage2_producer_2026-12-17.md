@@ -173,3 +173,8 @@ session.
 
 No build was run in this session. A long owner-approved build was running in
 the only Linux distro, and only one heavy process is allowed at a time.
+
+
+## 2026-12-30 Lane A2 Telemetry (`spark-f0ce`, `linux_aarch64`, Stage-2 `6092edd06d1c`)
+
+- 2026-12-30 vp-a2 (linux_aarch64 spark-f0ce, Stage-2 source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97 sha256=d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81): HELD verification_pending. Single worker (5 units picked, batch=64, MemoryMax=63500M) peaked 42639388 KiB (40.66 GiB, 2.54x over 16777216 KiB cap) during LLVM IR translation of compiler.frontend.generated.ast_semantic_value (tree peak 43873336 KiB / 41.84 GiB, cgroup memory.peak=45086232576 B / 41.99 GiB, 0 RSS-CAP events). Stopped cleanly at 3946s (242/4701 .o). Blocker blk_vpl4_producer_worker_rss retained. Evidence: doc/08_tracking/bug/evidence/rel100_vp_a2_stage2_cli_rss_2026-12-30.md

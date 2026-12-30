@@ -119,6 +119,8 @@ cannot leak), C runtime `rt_string_char_at`, the riscv64 freestanding C runtime
 `simple_core/core_string.spl` (using memoized `string_ascii_state`), and both
 self-hosted interpreters (`access_literal_assign_eval.spl`,
 `interpreter_control.spl`, using `s[i:i + 1]`) share this single contract.
+`text.at(i)` counts characters too; out of range it is nil in the C runtime and
+the self-hosted interpreter, and still `""` in the Rust runtime.
 Record: `doc/08_tracking/bug/text_char_at_unit_differs_between_engines_2026-12-30.md`.
 
 | item | now | after phase 3 passes once |

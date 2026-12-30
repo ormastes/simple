@@ -3,10 +3,14 @@
 """
 # Using the value of a function that returns nothing is reported
 
-Guard for `native_undeclared_return_call_tail_is_unit_2026-12-30`: a function
-without `-> T` whose last expression is a call returns nothing, and a caller
-that used its value got null without a word. Lowering now records the advisory
-W-UNIT-VALUE-USED with the name of the function, the place and the fix.
+Guard for `native_undeclared_return_call_tail_is_unit_2026-12-30`: a caller that
+used the value of a function that returns nothing got null without a word.
+Lowering now records the advisory W-UNIT-VALUE-USED with the name of the
+function, the place and the fix.
+
+A function without `-> T` that ends in a call returns the value of that call, so
+`mk` ends in an `if` without `else`, which has no value. `made` ends in the call
+itself and is not reported.
 
 The programs are lowered to MIR; nothing is built or run.
 """
@@ -22,7 +26,7 @@ use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
-val HEAD = "struct Doc:\n    a: i64\n\nfn typed() -> i64:\n    7\n\nfn mk():\n    typed()\n\nfn take(n: i64) -> i64:\n    n\n\n"
+val HEAD = "struct Doc:\n    a: i64\n\nfn typed() -> i64:\n    7\n\nfn mk():\n    if typed() > 0: typed()\n\nfn take(n: i64) -> i64:\n    n\n\n"
 
 # One "line: message" per report; "error: .." when the program does not lower.
 fn reports(name: text, body: text) -> [text]:
@@ -94,7 +98,7 @@ describe "the value of a function that returns nothing":
         expect(reports("element", "fn go() -> [i64]:\n    [mk()]\n")).to_equal(said("a list element"))
 
     it "is reported for a method":
-        val got = reports("method", "impl Doc:\n    fn pick():\n        typed()\n\nfn go(d: Doc) -> i64:\n    take(d.pick())\n")
+        val got = reports("method", "impl Doc:\n    fn pick():\n        if self.a > 0: typed()\n\nfn go(d: Doc) -> i64:\n    take(d.pick())\n")
         expect(got).to_equal(["18: W-UNIT-VALUE-USED: an argument uses the value of `pick`, but `pick` returns nothing; write its return type (`fn pick(..) -> T`) or do not use the value"])
 
 describe "a call that only runs":
@@ -112,6 +116,13 @@ describe "a call that only runs":
 
     it "is not reported for a function with a return type":
         expect(reports("value", "fn go() -> i64:\n    val d = typed()\n    take(typed())\n")).to_equal([])
+
+    it "is not reported for a function that returns the value of its last call":
+        val made = "fn made():\n    typed()\n\n"
+        expect(reports("made_arg", made + "fn go() -> i64:\n    take(made())\n")).to_equal([])
+        expect(reports("made_bind", made + "fn go() -> i64:\n    val d: i64 = made()\n    d\n")).to_equal([])
+        expect(reports("made_ret", made + "fn go() -> i64:\n    return made()\n")).to_equal([])
+        expect(reports("made_method", "impl Doc:\n    fn pick():\n        typed()\n\nfn go(d: Doc) -> i64:\n    take(d.pick())\n")).to_equal([])
 
     it "is not reported where the place takes nothing":
         expect(reports("nothing", "fn go() -> ():\n    return mk()\n")).to_equal([])

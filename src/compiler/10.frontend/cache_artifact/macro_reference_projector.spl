@@ -141,6 +141,7 @@ struct _CandidateV1:
 class _KeyCtxV1:
     src: MacroModuleSourceV1
     imported: [MacroModuleProjectionV1]
+    local_entries: [MacroDefinitionEntryV1]
     names: [text]
     keys: [text]
     guard_root: ActiveGuardRootV1
@@ -209,14 +210,15 @@ fn _entry_without_keys(src: MacroModuleSourceV1, imported: [MacroModuleProjectio
             val cands = _imported_candidates(imported, n, bindings)
             if cands.len() == 1: deps.push(cands[0].def_id)
     val members = macro_def_generated_public_names(d.def)
+    val member_root = _member_root(members)
     val contract = macro_def_contract_canonical_text(d.def)
     MacroDefinitionEntryV1(def_id: _local_def_id(src, d), macro_name: d.def.name, generation: 1,
         contract_digest: macro_content_digest_v1(contract), body_digest: macro_content_digest_v1(d.body_text),
         hygiene_schema: "macro-hygiene/v1", declared_effects: _mrp_sorted_unique(d.declared_effects),
         dependent_macros: _mrp_sorted_unique(deps), guard_ids: _guard_digests(d.guard_ids),
         is_public: d.is_public, generated_member_names: members,
-        generated_member_root: _member_root(members),
-        exported_surface_digest: macro_hash_v1("macro-exported-surface/v1", [contract, _member_root(members)]))
+        generated_member_root: member_root,
+        exported_surface_digest: macro_hash_v1("macro-exported-surface/v1", [contract, member_root]))
 
 # MacroDefKey with the TRANSITIVE nested read root: a nested macro's key
 # change propagates into every macro that expands it. Cycles get a
@@ -246,7 +248,7 @@ fn _key_of_local(ctx: _KeyCtxV1, idx: i64) -> text:
             else:
                 reads.push("absent:" + macro_absence_witness_v1(n, ctx.scope_root))
     val root = macro_hash_v1("macro-nested-read/v1", _mrp_sorted_unique(reads))
-    val key = macro_def_key_v1(_entry_without_keys(ctx.src, ctx.imported, d, ctx.bindings), root)
+    val key = macro_def_key_v1(ctx.local_entries[idx], root)
     ctx.visiting.pop()
     ctx.names.push(d.def.name)
     ctx.keys.push(key)
@@ -283,25 +285,28 @@ fn _project_active_v1(src: MacroModuleSourceV1,
     # Definitions, imports and bindings are fixed for this guarded projection.
     # Missing nested reads and invocation witnesses share the same scope root.
     val scope_root = _scope_root(src, imported, bindings)
-    var ctx = _KeyCtxV1(src: src, imported: imported, names: [], keys: [], visiting: [],
-        cyclic: [], guard_root: active_guard_root_v1(profile_digest, evals), scope_root: scope_root, evals: evals, bindings: bindings)
-    # Definitions, sorted by canonical scoped id.
+    var local_entries: [MacroDefinitionEntryV1] = []
     var ids: [text] = []
     for d in src.defs:
-        ids.push(macro_def_id_canonical_v1(_local_def_id(src, d)))
+        val e = _entry_without_keys(src, imported, d, bindings)
+        local_entries.push(e)
+        ids.push(macro_def_id_canonical_v1(e.def_id))
+    var ctx = _KeyCtxV1(src: src, imported: imported, local_entries: local_entries, names: [], keys: [], visiting: [],
+        cyclic: [], guard_root: active_guard_root_v1(profile_digest, evals), scope_root: scope_root, evals: evals, bindings: bindings)
+    # Definitions, sorted by canonical scoped id.
     val sorted_ids = _mrp_sorted_unique(ids)
     var entries: [MacroDefinitionEntryV1] = []
     var def_keys: [MacroDefKeyEntryV1] = []
     for sid in sorted_ids:
         val idx = _index_of(ids, sid)
         val d = src.defs[idx]
-        entries.push(_entry_without_keys(src, imported, d, bindings))
+        entries.push(local_entries[idx])
         def_keys.push(MacroDefKeyEntryV1(def_id: sid, macro_name: d.def.name,
             key: _key_of_local(ctx, idx)))
     val uncacheable = _uncacheable_names(src, imported, ctx)
     var uncacheable_ids: [text] = []
     for n in uncacheable:
-        uncacheable_ids.push(macro_def_id_canonical_v1(_local_def_id(src, src.defs[_local_index(src, n)])))
+        uncacheable_ids.push(ids[_local_index(src, n)])
     # Uses, sorted by (source, region).
     var use_ids: [text] = []
     var uses: [MacroUseV1] = []
@@ -314,7 +319,7 @@ fn _project_active_v1(src: MacroModuleSourceV1,
         use_ids.push(macro_use_identity_v1(u))
         uses.push(u)
         if macro_use_status_tag_v1(u.status) == "resolved":
-            for n in _members_of(src, imported, inv.requested_name, bindings):
+            for n in _members_of_ctx(ctx, inv.requested_name):
                 generated.push(n)
     var sorted_uses: [MacroUseV1] = []
     for uid in _mrp_sorted_unique(use_ids):
@@ -332,11 +337,10 @@ fn _project_active_v1(src: MacroModuleSourceV1,
         diagnostics: _module_diagnostics(src, ctx, sorted_uses, imported),
         uncacheable_def_ids: _mrp_sorted_unique(uncacheable_ids))
 
-fn _members_of(src: MacroModuleSourceV1, imported: [MacroModuleProjectionV1], name: text,
-        bindings: [MacroImportBindingV2]? = None) -> [text]:
-    val li = _local_index(src, name)
-    if li >= 0: return macro_def_generated_public_names(src.defs[li].def)
-    val cands = _imported_candidates(imported, name, bindings)
+fn _members_of_ctx(ctx: _KeyCtxV1, name: text) -> [text]:
+    val li = _local_index(ctx.src, name)
+    if li >= 0: return ctx.local_entries[li].generated_member_names
+    val cands = _imported_candidates(ctx.imported, name, ctx.bindings)
     if cands.len() == 1: return cands[0].member_names
     []
 
@@ -362,9 +366,9 @@ fn _use_of(src: MacroModuleSourceV1, imported: [MacroModuleProjectionV1], ctx: _
         val li = _local_index(src, inv.requested_name)
         if li >= 0:
             candidates = 1
-            def_id = macro_def_id_canonical_v1(_local_def_id(src, src.defs[li]))
+            def_id = macro_def_id_canonical_v1(ctx.local_entries[li].def_id)
             key = _key_of_local(ctx, li)
-            member_root = _member_root(macro_def_generated_public_names(src.defs[li].def))
+            member_root = ctx.local_entries[li].generated_member_root
         else:
             val cands = _imported_candidates(imported, inv.requested_name, ctx.bindings)
             candidates = cands.len()
@@ -538,7 +542,7 @@ fn _module_diagnostics(src: MacroModuleSourceV1, ctx: _KeyCtxV1, uses: [MacroUse
     var owner: [text] = []
     for u in uses:
         if not u.has_resolved_def: continue
-        for n in _members_of(src, imported, u.requested_scoped_name, ctx.bindings):
+        for n in _members_of_ctx(ctx, u.requested_scoped_name):
             val i = _index_of(seen, n)
             if i < 0:
                 seen.push(n)
@@ -632,13 +636,16 @@ fn _project_macro_module_bound_v2(src: MacroModuleSourceV1,
 # Build the exact visible macro namespace while preserving canonical origins.
 pub fn macro_bound_name_index_v2(package: text, bindings: [MacroImportBindingV2]) -> PackageMacroNameIndexV1:
     var names: [text] = []
-    for binding in bindings: names.push(binding.visible_name)
+    var by_name: Dict<text, [text]> = {}
+    for binding in bindings:
+        val name = binding.visible_name
+        if not by_name.has(name): names.push(name)
+        var ids: [text] = if by_name.has(name): by_name[name] else: []
+        ids = ids.push(binding.origin_def_id)
+        by_name[name] = ids
     var entries: [MacroNameMembershipV1] = []
     for name in _mrp_sorted_unique(names):
-        var ids: [text] = []
-        for binding in bindings:
-            if binding.visible_name == name: ids.push(binding.origin_def_id)
-        entries.push(MacroNameMembershipV1(scoped_name: name, def_ids: _mrp_sorted_unique(ids)))
+        entries.push(MacroNameMembershipV1(scoped_name: name, def_ids: _mrp_sorted_unique(by_name[name])))
     package_macro_name_index_build_v1(package, entries)
 
 # Conservative V2 admission before the legacy recursive/key/name-index owner.

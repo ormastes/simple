@@ -5043,6 +5043,23 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     drop(heap);
 }
 
+/// Set or clear `RT_STRING_FLAG_SHARED` on a per-sandbox-instance cached literal
+/// string so `rt_string_free` refuses to drop it while the instance lives, while
+/// `rt_jit_sandbox_cleanup` can clear the flag right before `sandbox_heap_free`
+/// sweeps and reclaims all instance-owned objects.
+pub fn sandbox_string_set_shared(value: RuntimeValue, shared: bool) {
+    let Some(ptr) = get_typed_ptr_mut::<RuntimeString>(value, HeapObjectType::String) else {
+        return;
+    };
+    unsafe {
+        if shared {
+            (*ptr).header.reserved |= RT_STRING_FLAG_SHARED;
+        } else {
+            (*ptr).header.reserved &= !RT_STRING_FLAG_SHARED;
+        }
+    }
+}
+
 /// Move the module-owned part of `value`'s graph to the live session: nodes
 /// the ACTIVE paused module scope owns leave its list and join the session;
 /// the walk stops at any node the module scope does not own (I2), so the cost

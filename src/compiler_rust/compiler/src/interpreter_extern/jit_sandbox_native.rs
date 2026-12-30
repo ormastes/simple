@@ -192,6 +192,9 @@ struct Inner {
     raw_bytes_live: usize,
     /// Unfinished `rt_string_builder_new` handles owned by this instance.
     string_builders: HashSet<i64>,
+    /// Per-instance interned string literals keyed by `(rodata_addr, byte_len)`,
+    /// avoiding process-global `STRING_LITERAL_INTERN` pollution across `JITModule::free_memory`.
+    literal_cache: HashMap<(usize, u64), RuntimeValue>,
 }
 
 /// Target resolved for a JIR `SECTION_IMPORTS` `op_id` from the sandbox allow-list.
@@ -242,6 +245,7 @@ struct ActiveNonTransient {
     raw_bytes_base: usize,
     raw_bytes_live: usize,
     string_builders: HashSet<i64>,
+    literal_cache: HashMap<(usize, u64), RuntimeValue>,
 }
 
 thread_local! {
@@ -370,6 +374,8 @@ extern "C" fn sandbox_fatal_runtime() -> ! {
 
 const LINEAR_POLL_BYTES: usize = 256 * 1024;
 const LINEAR_POLL_ITEMS: usize = 4096;
+const LINEAR_ALLOC_FAST_BYTES: usize = 4096;
+const LINEAR_MEM_POLL_ITEMS: usize = 1024;
 
 #[inline]
 fn unpack_struct_alloc_bytes(size: i64) -> Option<usize> {
@@ -495,47 +501,154 @@ extern "C" fn sandbox_rt_free(ptr: *mut u8) {
     }
 }
 
+#[inline]
+fn owns_string_builder(handle: i64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let _hold = simple_runtime::sandbox_exit::hold_raise();
+    ACTIVE_NON_TRANSIENT.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .is_some_and(|frame| frame.string_builders.contains(&handle))
+    })
+}
+
+#[inline]
+fn take_owned_string_builder(handle: i64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let _hold = simple_runtime::sandbox_exit::hold_raise();
+    ACTIVE_NON_TRANSIENT.with(|stack| {
+        stack
+            .borrow_mut()
+            .last_mut()
+            .is_some_and(|frame| frame.string_builders.remove(&handle))
+    })
+}
+
+extern "C" fn sandbox_rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeValue {
+    if bytes.is_null() && len > 0 {
+        return RuntimeValue::NIL;
+    }
+    if len <= 1 {
+        // Process-wide SHORT_STRING_CACHE is indexed by byte value, never by rodata pointer.
+        return simple_runtime::value::rt_string_new(bytes, len);
+    }
+    let key = (bytes as usize, len);
+    let cached = {
+        let _hold = simple_runtime::sandbox_exit::hold_raise();
+        ACTIVE_NON_TRANSIENT.with(|stack| {
+            stack
+                .borrow()
+                .last()
+                .and_then(|frame| frame.literal_cache.get(&key).copied())
+        })
+    };
+    if let Some(rv) = cached {
+        return rv;
+    }
+    check_sandbox_memory_with_c_raw(len as usize);
+    let _hold = simple_runtime::sandbox_exit::hold_raise();
+    let rv = simple_runtime::value::rt_string_new(bytes, len);
+    ACTIVE_NON_TRANSIENT.with(|stack| {
+        if let Some(frame) = stack.borrow_mut().last_mut() {
+            if rv.is_heap() {
+                simple_runtime::value::sandbox_string_set_shared(rv, true);
+                frame.literal_cache.insert(key, rv);
+            }
+        }
+    });
+    drop(_hold);
+    check_sandbox_memory_with_c_raw(0);
+    rv
+}
+
 extern "C" fn sandbox_rt_string_builder_new() -> i64 {
     crate::codegen::jit_sandbox::poll_active_deadline();
     check_sandbox_memory_with_c_raw(64);
     let handle = simple_runtime::value::string_builder::rt_string_builder_new();
     if handle != 0 {
-        let _hold = simple_runtime::sandbox_exit::hold_raise();
-        ACTIVE_NON_TRANSIENT.with(|stack| {
-            if let Some(frame) = stack.borrow_mut().last_mut() {
-                frame.string_builders.insert(handle);
-            }
-        });
+        let recorded = {
+            let _hold = simple_runtime::sandbox_exit::hold_raise();
+            ACTIVE_NON_TRANSIENT.with(|stack| {
+                if let Some(frame) = stack.borrow_mut().last_mut() {
+                    frame.string_builders.insert(handle);
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if !recorded {
+            let _hold = simple_runtime::sandbox_exit::hold_raise();
+            unsafe { simple_runtime::value::string_builder::rt_string_builder_free(handle) };
+            return 0;
+        }
     }
     handle
 }
 
+extern "C" fn sandbox_rt_string_builder_push(handle: i64, s: RuntimeValue) -> i64 {
+    crate::codegen::jit_sandbox::poll_active_deadline();
+    if !owns_string_builder(handle) {
+        return 0;
+    }
+    let add_len = rv_string_bytes(s).map_or(0, |b| b.len());
+    check_sandbox_memory_with_c_raw(add_len);
+    let res = {
+        let _hold = simple_runtime::sandbox_exit::hold_raise();
+        // SAFETY: `owns_string_builder(handle)` verified `handle` is a live builder
+        // created by this sandbox instance and not yet finished or freed.
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_push(handle, s) }
+    };
+    check_sandbox_memory_with_c_raw(0);
+    crate::codegen::jit_sandbox::poll_active_deadline();
+    res
+}
+
+extern "C" fn sandbox_rt_string_builder_len(handle: i64) -> i64 {
+    crate::codegen::jit_sandbox::poll_active_deadline();
+    if !owns_string_builder(handle) {
+        return -1;
+    }
+    // SAFETY: `owns_string_builder(handle)` verified `handle` belongs to this instance.
+    unsafe { simple_runtime::value::string_builder::rt_string_builder_len(handle) }
+}
+
 extern "C" fn sandbox_rt_string_builder_finish(handle: i64) -> RuntimeValue {
     crate::codegen::jit_sandbox::poll_active_deadline();
-    let res = unsafe { simple_runtime::value::string_builder::rt_string_builder_finish(handle) };
-    if handle != 0 {
-        let _hold = simple_runtime::sandbox_exit::hold_raise();
-        ACTIVE_NON_TRANSIENT.with(|stack| {
-            if let Some(frame) = stack.borrow_mut().last_mut() {
-                frame.string_builders.remove(&handle);
-            }
-        });
+    if !owns_string_builder(handle) {
+        return RuntimeValue::NIL;
     }
+    // SAFETY: `owns_string_builder(handle)` verified `handle` belongs to this instance.
+    let len = unsafe { simple_runtime::value::string_builder::rt_string_builder_len(handle) }.max(0) as usize;
+    // Check memory allowance BEFORE removing `handle` from `frame.string_builders`
+    // so a trap here leaves `handle` tracked for `rt_jit_sandbox_cleanup`.
+    check_sandbox_memory_with_c_raw(len);
+    if !take_owned_string_builder(handle) {
+        return RuntimeValue::NIL;
+    }
+    let res = {
+        let _hold = simple_runtime::sandbox_exit::hold_raise();
+        // SAFETY: `take_owned_string_builder(handle)` atomically claimed ownership of `handle`.
+        unsafe { simple_runtime::value::string_builder::rt_string_builder_finish(handle) }
+    };
+    check_sandbox_memory_with_c_raw(0);
     crate::codegen::jit_sandbox::poll_active_deadline();
     res
 }
 
 extern "C" fn sandbox_rt_string_builder_free(handle: i64) {
     crate::codegen::jit_sandbox::poll_active_deadline();
-    unsafe { simple_runtime::value::string_builder::rt_string_builder_free(handle) };
-    if handle != 0 {
-        let _hold = simple_runtime::sandbox_exit::hold_raise();
-        ACTIVE_NON_TRANSIENT.with(|stack| {
-            if let Some(frame) = stack.borrow_mut().last_mut() {
-                frame.string_builders.remove(&handle);
-            }
-        });
+    if !take_owned_string_builder(handle) {
+        return;
     }
+    let _hold = simple_runtime::sandbox_exit::hold_raise();
+    // SAFETY: `take_owned_string_builder(handle)` atomically claimed ownership of `handle`.
+    unsafe { simple_runtime::value::string_builder::rt_string_builder_free(handle) };
 }
 
 fn free_raw_alloc_list(raw_allocs: Vec<(usize, usize)>) {
@@ -615,16 +728,36 @@ fn scratch_push_bytes(bytes: &[u8]) {
 
 #[inline]
 fn scratch_finish_to_string() -> RuntimeValue {
-    let len = SANDBOX_SCRATCH.with(|s| s.borrow().len());
-    check_sandbox_memory_with_c_raw(len.saturating_mul(2));
-    let rv = SANDBOX_SCRATCH.with(|s| {
-        let buf = s.borrow();
-        simple_runtime::value::rt_string_new(buf.as_ptr(), buf.len() as u64)
-    });
+    // Move `buf` out of `SANDBOX_SCRATCH` under `hold_raise` first so the
+    // thread-local `RefCell` is never borrowed across a memory trap / `_longjmp`.
+    let buf = {
+        let _hold = simple_runtime::sandbox_exit::hold_raise();
+        SANDBOX_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    };
+    let len = buf.len();
+    // When `TrackingAlloc` is active (`simple` binary), `buf` (`len` bytes) is
+    // already counted in `mem_trace::live()` and `rt_string_new` temporarily adds
+    // `len` more bytes; when `TrackingAlloc` is inactive (embedded / lib tests),
+    // account for both `buf` and the target string (`2 * len`).
+    let peak_extra = if crate::mem_trace::is_active() {
+        len
+    } else {
+        len.saturating_mul(2)
+    };
+    if crate::codegen::jit_sandbox::would_exceed_active_memory_allowance(
+        active_c_raw_growth().saturating_add(peak_extra),
+    ) {
+        {
+            let _hold = simple_runtime::sandbox_exit::hold_raise();
+            drop(buf);
+        }
+        crate::codegen::jit_sandbox::raise_active_memory_limit();
+    }
     let _hold = simple_runtime::sandbox_exit::hold_raise();
-    SANDBOX_SCRATCH.with(|s| {
-        *s.borrow_mut() = Vec::new();
-    });
+    let rv = simple_runtime::value::rt_string_new(buf.as_ptr(), len as u64);
+    drop(buf);
+    drop(_hold);
+    check_sandbox_memory_with_c_raw(if crate::mem_trace::is_active() { 0 } else { len });
     rv
 }
 
@@ -833,11 +966,13 @@ extern "C" fn sandbox_rt_string_count(string: RuntimeValue, delimiter: RuntimeVa
 
 extern "C" fn sandbox_rt_string_find_all(string: RuntimeValue, needle: RuntimeValue) -> RuntimeValue {
     crate::codegen::jit_sandbox::poll_active_deadline();
+    check_sandbox_memory_with_c_raw(0);
     let (Some(h), Some(n)) = (rv_string_bytes(string), rv_string_bytes(needle)) else {
         return simple_runtime::value::rt_array_new(0);
     };
-    if h.len() <= LINEAR_POLL_BYTES {
+    if h.len() <= LINEAR_ALLOC_FAST_BYTES {
         let res = simple_runtime::value::rt_string_find_all(string, needle);
+        check_sandbox_memory_with_c_raw(0);
         crate::codegen::jit_sandbox::poll_active_deadline();
         return res;
     }
@@ -845,16 +980,23 @@ extern "C" fn sandbox_rt_string_find_all(string: RuntimeValue, needle: RuntimeVa
         return simple_runtime::value::rt_array_new(0);
     }
     let result = simple_runtime::value::rt_array_new(0);
+    let tracked = crate::mem_trace::is_active();
+    let mut loop_bytes = 0usize;
     let mut start = 0usize;
     let mut items = 0usize;
     while let Some(found) = polled_find_from(h, n, start) {
         simple_runtime::value::rt_array_push(result, RuntimeValue::from_int(found as i64));
         items += 1;
+        loop_bytes = loop_bytes.saturating_add(std::mem::size_of::<RuntimeValue>());
+        if items % LINEAR_MEM_POLL_ITEMS == 0 {
+            check_sandbox_memory_with_c_raw(if tracked { 0 } else { loop_bytes });
+        }
         if items % LINEAR_POLL_ITEMS == 0 {
             crate::codegen::jit_sandbox::poll_active_deadline();
         }
         start = found + n.len();
     }
+    check_sandbox_memory_with_c_raw(if tracked { 0 } else { loop_bytes });
     crate::codegen::jit_sandbox::poll_active_deadline();
     result
 }
@@ -1039,34 +1181,54 @@ extern "C" fn sandbox_rt_string_repeat(string: RuntimeValue, count: i64) -> Runt
 
 extern "C" fn sandbox_rt_string_split(string: RuntimeValue, delimiter: RuntimeValue) -> RuntimeValue {
     crate::codegen::jit_sandbox::poll_active_deadline();
+    check_sandbox_memory_with_c_raw(0);
     let (Some(s_bytes), Some(d_bytes)) = (rv_string_bytes(string), rv_string_bytes(delimiter)) else {
         return simple_runtime::value::rt_array_new(0);
     };
-    if s_bytes.len() <= LINEAR_POLL_BYTES || d_bytes.is_empty() {
-        if s_bytes.len() > LINEAR_POLL_BYTES {
+    if s_bytes.len() <= LINEAR_ALLOC_FAST_BYTES || d_bytes.is_empty() {
+        if d_bytes.is_empty() && s_bytes.len() > LINEAR_ALLOC_FAST_BYTES {
             // Empty-delimiter split produces one element per character.
             check_sandbox_memory_with_c_raw(s_bytes.len().saturating_mul(24));
         }
         let res = simple_runtime::value::rt_string_split(string, delimiter);
+        check_sandbox_memory_with_c_raw(0);
         crate::codegen::jit_sandbox::poll_active_deadline();
         return res;
     }
     let result = simple_runtime::value::rt_array_new(0);
+    let tracked = crate::mem_trace::is_active();
+    let mut loop_bytes = 0usize;
     let mut start = 0usize;
     let mut parts = 0usize;
     while let Some(found) = polled_find_from(s_bytes, d_bytes, start) {
         let part = &s_bytes[start..found];
+        let extra = if tracked {
+            part.len()
+        } else {
+            loop_bytes.saturating_add(part.len())
+        };
+        if part.len() >= LINEAR_ALLOC_FAST_BYTES || parts % LINEAR_MEM_POLL_ITEMS == 0 {
+            check_sandbox_memory_with_c_raw(extra);
+        }
         let part_rv = simple_runtime::value::rt_string_new(part.as_ptr(), part.len() as u64);
         simple_runtime::value::rt_array_push(result, part_rv);
         parts += 1;
+        loop_bytes = loop_bytes.saturating_add(32usize.saturating_add(part.len()));
         if parts % LINEAR_POLL_ITEMS == 0 {
             crate::codegen::jit_sandbox::poll_active_deadline();
         }
         start = found + d_bytes.len();
     }
     let tail = &s_bytes[start..];
+    check_sandbox_memory_with_c_raw(if tracked {
+        tail.len()
+    } else {
+        loop_bytes.saturating_add(tail.len())
+    });
     let tail_rv = simple_runtime::value::rt_string_new(tail.as_ptr(), tail.len() as u64);
     simple_runtime::value::rt_array_push(result, tail_rv);
+    loop_bytes = loop_bytes.saturating_add(32usize.saturating_add(tail.len()));
+    check_sandbox_memory_with_c_raw(if tracked { 0 } else { loop_bytes });
     crate::codegen::jit_sandbox::poll_active_deadline();
     result
 }
@@ -1080,15 +1242,25 @@ extern "C" fn sandbox_rt_string_split_limit(
         return sandbox_rt_string_split(string, delimiter);
     }
     crate::codegen::jit_sandbox::poll_active_deadline();
+    check_sandbox_memory_with_c_raw(0);
     let (Some(s_bytes), Some(d_bytes)) = (rv_string_bytes(string), rv_string_bytes(delimiter)) else {
         return simple_runtime::value::rt_array_new(0);
     };
-    if s_bytes.len() <= LINEAR_POLL_BYTES || d_bytes.is_empty() || limit == 1 {
+    if s_bytes.len() <= LINEAR_ALLOC_FAST_BYTES || d_bytes.is_empty() || limit == 1 {
+        if limit == 1 {
+            check_sandbox_memory_with_c_raw(s_bytes.len());
+        } else if d_bytes.is_empty() && s_bytes.len() > LINEAR_ALLOC_FAST_BYTES {
+            let est = s_bytes.len().min(limit as usize);
+            check_sandbox_memory_with_c_raw(est.saturating_mul(24).saturating_add(s_bytes.len()));
+        }
         let res = simple_runtime::value::rt_string_split_limit(string, delimiter, limit);
+        check_sandbox_memory_with_c_raw(0);
         crate::codegen::jit_sandbox::poll_active_deadline();
         return res;
     }
     let result = simple_runtime::value::rt_array_new((limit as usize).min(1024) as u64);
+    let tracked = crate::mem_trace::is_active();
+    let mut loop_bytes = 0usize;
     let mut start = 0usize;
     let mut count = 1i64;
     while count < limit {
@@ -1096,10 +1268,19 @@ extern "C" fn sandbox_rt_string_split_limit(
             break;
         };
         let part = &s_bytes[start..end];
+        let extra = if tracked {
+            part.len()
+        } else {
+            loop_bytes.saturating_add(part.len())
+        };
+        if part.len() >= LINEAR_ALLOC_FAST_BYTES || (count as usize) % LINEAR_MEM_POLL_ITEMS == 0 {
+            check_sandbox_memory_with_c_raw(extra);
+        }
         simple_runtime::value::rt_array_push(
             result,
             simple_runtime::value::rt_string_new(part.as_ptr(), part.len() as u64),
         );
+        loop_bytes = loop_bytes.saturating_add(32usize.saturating_add(part.len()));
         start = end + d_bytes.len();
         count += 1;
         if (count as usize) % LINEAR_POLL_ITEMS == 0 {
@@ -1107,25 +1288,36 @@ extern "C" fn sandbox_rt_string_split_limit(
         }
     }
     let tail = &s_bytes[start..];
+    check_sandbox_memory_with_c_raw(if tracked {
+        tail.len()
+    } else {
+        loop_bytes.saturating_add(tail.len())
+    });
     simple_runtime::value::rt_array_push(
         result,
         simple_runtime::value::rt_string_new(tail.as_ptr(), tail.len() as u64),
     );
+    loop_bytes = loop_bytes.saturating_add(32usize.saturating_add(tail.len()));
+    check_sandbox_memory_with_c_raw(if tracked { 0 } else { loop_bytes });
     crate::codegen::jit_sandbox::poll_active_deadline();
     result
 }
 
 extern "C" fn sandbox_rt_string_lines(string: RuntimeValue) -> RuntimeValue {
     crate::codegen::jit_sandbox::poll_active_deadline();
+    check_sandbox_memory_with_c_raw(0);
     let Some(bytes) = rv_string_bytes(string) else {
         return simple_runtime::value::rt_array_new(0);
     };
-    if bytes.len() <= LINEAR_POLL_BYTES {
+    if bytes.len() <= LINEAR_ALLOC_FAST_BYTES {
         let res = simple_runtime::value::rt_string_lines(string);
+        check_sandbox_memory_with_c_raw(0);
         crate::codegen::jit_sandbox::poll_active_deadline();
         return res;
     }
     let result = simple_runtime::value::rt_array_new(0);
+    let tracked = crate::mem_trace::is_active();
+    let mut loop_bytes = 0usize;
     let mut start = 0usize;
     let mut lines = 0usize;
     while start < bytes.len() {
@@ -1141,31 +1333,43 @@ extern "C" fn sandbox_rt_string_lines(string: RuntimeValue) -> RuntimeValue {
             }
             scan = end;
         };
-        match nl {
+        let slice = match nl {
             Some(pos) => {
                 let mut line_end = pos;
                 if line_end > start && bytes[line_end - 1] == b'\r' {
                     line_end -= 1;
                 }
-                let slice = &bytes[start..line_end];
-                let cow = String::from_utf8_lossy(slice);
-                let rv = simple_runtime::value::rt_string_new(cow.as_ptr(), cow.len() as u64);
-                simple_runtime::value::rt_array_push(result, rv);
+                let s = &bytes[start..line_end];
                 start = pos + 1;
+                s
             }
             None => {
-                let slice = &bytes[start..];
-                let cow = String::from_utf8_lossy(slice);
-                let rv = simple_runtime::value::rt_string_new(cow.as_ptr(), cow.len() as u64);
-                simple_runtime::value::rt_array_push(result, rv);
+                let s = &bytes[start..];
                 start = bytes.len();
+                s
             }
+        };
+        let extra = if tracked {
+            slice.len()
+        } else {
+            loop_bytes.saturating_add(slice.len())
+        };
+        if slice.len() >= LINEAR_ALLOC_FAST_BYTES || lines % LINEAR_MEM_POLL_ITEMS == 0 {
+            check_sandbox_memory_with_c_raw(extra);
         }
+        let rv = {
+            let _hold = simple_runtime::sandbox_exit::hold_raise();
+            let cow = String::from_utf8_lossy(slice);
+            simple_runtime::value::rt_string_new(cow.as_ptr(), cow.len() as u64)
+        };
+        simple_runtime::value::rt_array_push(result, rv);
+        loop_bytes = loop_bytes.saturating_add(32usize.saturating_add(slice.len()));
         lines += 1;
         if lines % LINEAR_POLL_ITEMS == 0 {
             crate::codegen::jit_sandbox::poll_active_deadline();
         }
     }
+    check_sandbox_memory_with_c_raw(if tracked { 0 } else { loop_bytes });
     crate::codegen::jit_sandbox::poll_active_deadline();
     result
 }
@@ -1270,7 +1474,10 @@ const SANDBOX_RUNTIME_OVERRIDES: &[(&str, *const u8)] = &[
     ("rt_alloc", sandbox_rt_alloc as *const u8),
     ("rt_struct_alloc", sandbox_rt_struct_alloc as *const u8),
     ("rt_struct_alloc_typed", sandbox_rt_struct_alloc_typed as *const u8),
+    ("rt_string_new_literal", sandbox_rt_string_new_literal as *const u8),
     ("rt_string_builder_new", sandbox_rt_string_builder_new as *const u8),
+    ("rt_string_builder_push", sandbox_rt_string_builder_push as *const u8),
+    ("rt_string_builder_len", sandbox_rt_string_builder_len as *const u8),
     ("rt_string_builder_finish", sandbox_rt_string_builder_finish as *const u8),
     ("rt_string_builder_free", sandbox_rt_string_builder_free as *const u8),
     ("rt_string_find", sandbox_rt_string_find as *const u8),
@@ -1313,6 +1520,7 @@ impl Drop for HostCallGuard<'_> {
                 raw_bytes_base: inner.raw_bytes_live,
                 raw_bytes_live: inner.raw_bytes_live,
                 string_builders: std::mem::take(&mut inner.string_builders),
+                literal_cache: std::mem::take(&mut inner.literal_cache),
             };
             (inner.heap.take(), frame)
         };
@@ -1456,6 +1664,28 @@ fn call_compiled_host_jit_fn(
     raw_to_value_checked(raw_ret, ret_kind).map_err(|msg| CompileError::runtime(format!("host function '{name}': {msg}")))
 }
 
+/// Temporarily clears `HOST_CONTEXT` while an interpreted host callback runs so
+/// any nested JIT -> `rt_interp_call("rt_jit_sandbox_invoke")` ->
+/// `rt_jit_sandbox_invoke_from_jit` re-entry cannot alias the live `&mut`
+/// borrows held by `exec_function_with_value_args`.
+struct ClearHostContextGuard {
+    previous: *const HostContext,
+}
+
+impl ClearHostContextGuard {
+    fn new() -> Self {
+        Self {
+            previous: HOST_CONTEXT.with(|c| c.replace(std::ptr::null())),
+        }
+    }
+}
+
+impl Drop for ClearHostContextGuard {
+    fn drop(&mut self) {
+        let _ = HOST_CONTEXT.try_with(|c| c.set(self.previous));
+    }
+}
+
 /// What a host call produced: the raw return word, or a trap code after every
 /// owned value has been dropped (raising skips this frame).
 fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
@@ -1499,6 +1729,7 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
             inner.raw_allocs = nt.raw_allocs;
             inner.raw_bytes_live = nt.raw_bytes_live;
             inner.string_builders = nt.string_builders;
+            inner.literal_cache = nt.literal_cache;
             if c_raw_delta > 0 {
                 inner.memory_charged = inner.memory_charged.saturating_add(c_raw_delta as i64);
                 PROCESS_MEMORY_CHARGED.fetch_add(c_raw_delta as i64, std::sync::atomic::Ordering::Relaxed);
@@ -1517,6 +1748,10 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
         None
     };
     let result = if let Some(function) = interp_fn {
+        let _clear_host_ctx = ClearHostContextGuard::new();
+        // SAFETY: `_clear_host_ctx` nulled `HOST_CONTEXT` for the duration of
+        // `exec_function_with_value_args`, preventing nested `rt_jit_sandbox_invoke_from_jit`
+        // calls from aliasing `&mut *ctx.env`, `&mut *ctx.functions`, or `&mut *ctx.classes`.
         unsafe {
             let ctx = &*ctx;
             crate::interpreter::exec_function_with_value_args(
@@ -2393,6 +2628,7 @@ impl Drop for InvokeGuard<'_> {
                 inner.raw_allocs = nt.raw_allocs;
                 inner.raw_bytes_live = nt.raw_bytes_live;
                 inner.string_builders = nt.string_builders;
+                inner.literal_cache = nt.literal_cache;
                 if c_raw_delta > 0 {
                     inner.memory_charged = inner.memory_charged.saturating_add(c_raw_delta as i64);
                     PROCESS_MEMORY_CHARGED.fetch_add(c_raw_delta as i64, std::sync::atomic::Ordering::Relaxed);
@@ -2462,6 +2698,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
             raw_bytes_base: inner.raw_bytes_live,
             raw_bytes_live: inner.raw_bytes_live,
             string_builders: std::mem::take(&mut inner.string_builders),
+            literal_cache: std::mem::take(&mut inner.literal_cache),
         };
         ACTIVE_NON_TRANSIENT.with(|stack| stack.borrow_mut().push(active_nt));
         let init = if inner.module_init_ran { None } else { inner.module_init };
@@ -2909,6 +3146,7 @@ pub(crate) fn sandbox_call_jir(
             raw_bytes_base: inner.raw_bytes_live,
             raw_bytes_live: inner.raw_bytes_live,
             string_builders: std::mem::take(&mut inner.string_builders),
+            literal_cache: std::mem::take(&mut inner.literal_cache),
         };
         ACTIVE_NON_TRANSIENT.with(|stack| stack.borrow_mut().push(active_nt));
         let top_level = inner.depth == 0;
@@ -3424,7 +3662,7 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
             "rt_jit_sandbox_cleanup: invalid sandbox handle {handle}"
         )));
     };
-    let (heap, raw_allocs, raw_bytes, builders, jit, charged) = {
+    let (heap, raw_allocs, raw_bytes, builders, literals, jit, charged) = {
         let mut inner = lock_unpoisoned(&sandbox.inner);
         if inner.depth != 0 {
             return Ok(Value::Int(-1));
@@ -3440,6 +3678,7 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
             std::mem::take(&mut inner.raw_allocs),
             std::mem::take(&mut inner.raw_bytes_live),
             std::mem::take(&mut inner.string_builders),
+            std::mem::take(&mut inner.literal_cache),
             inner.jit.take(),
             std::mem::take(&mut inner.memory_charged),
         )
@@ -3448,8 +3687,15 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     drop(sandboxes);
     super::jit_jir::forget_handle(handle);
     let before = crate::mem_trace::live();
+    for (_, rv) in &literals {
+        simple_runtime::value::sandbox_string_set_shared(*rv, false);
+    }
     if let Some(heap) = heap {
         simple_runtime::value::sandbox_heap_free(heap);
+    } else {
+        for (_, rv) in literals {
+            simple_runtime::value::rt_string_free(rv);
+        }
     }
     for sb in builders {
         unsafe { simple_runtime::value::string_builder::rt_string_builder_free(sb) };

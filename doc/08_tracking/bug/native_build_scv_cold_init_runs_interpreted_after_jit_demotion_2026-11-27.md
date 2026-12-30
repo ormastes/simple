@@ -1,7 +1,7 @@
 # native-build SCV cold init crawls: coordinator module is JIT-demoted to pure interpretation (todo 478)
 
 - **Date:** 2026-11-27
-- **Status:** PARTIAL — the three source-fixable demotion causes are fixed (see "Fix log"); smoke result recorded below
+- **Status:** FIXED (RESOLVED 2026-11-28: coordinator and worker JIT demotions and `Codegen` alias dispatch gap fixed; `dir_sync` native-build smoke exe verified and Todo 478 closed; underlying seed alias defect tracked separately in `seed_jit_type_alias_captures_same_named_trait_dispatch_2026-11-28.md`)
 - **Host:** Windows 11, seed `C:/dev/keep/seeds/simple-local-20261127h.exe`, worktree `C:/dev/lanes/c27-race` (release/1.0.0 tip 2cc4149be75)
 - **Todo:** 478 (`dir_sync` native-link smoke)
 
