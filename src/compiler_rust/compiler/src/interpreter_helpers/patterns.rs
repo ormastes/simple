@@ -330,7 +330,88 @@ fn apply_array_mutation_on_data(
     second: Option<Value>,
 ) -> Result<Option<Value>, CompileError> {
     let float_kind = arr.float_kind();
-    apply_array_mutation_with_float_kind(method, arr, float_kind, item, idx, second)
+    let check_float = |v: Value| -> Result<Value, CompileError> {
+        match float_kind {
+            Some(kind) => kind.check_runtime_float_value(v),
+            None => Ok(v),
+        }
+    };
+    match method {
+        "push" | "append" => {
+            let val = check_float(item.unwrap_or(Value::Nil))?;
+            arr.push_value(val);
+            Ok(None)
+        }
+        "pop" => Ok(Some(arr.pop_value().unwrap_or(Value::Nil))),
+        "set" => {
+            let val = check_float(second.unwrap_or(Value::Nil))?;
+            let raw = idx.unwrap_or(0) as i64;
+            let len = arr.len() as i64;
+            let i = if raw < 0 { len + raw } else { raw };
+            if i < 0 || i >= len {
+                return Ok(Some(Value::Bool(false)));
+            }
+            arr.set_value(i as usize, val);
+            Ok(Some(Value::Bool(true)))
+        }
+        "insert" => {
+            let val = check_float(second.unwrap_or(Value::Nil))?;
+            let i = idx.unwrap_or(0);
+            if i > arr.len() {
+                return Err(index_out_of_bounds(i as i64, arr.len()));
+            }
+            arr.insert_value(i, val);
+            Ok(None)
+        }
+        "remove" => {
+            let i = idx.unwrap_or(0);
+            if i >= arr.len() {
+                return Err(index_out_of_bounds(i as i64, arr.len()));
+            }
+            Ok(Some(arr.remove_value(i)))
+        }
+        "extend" | "merge" => {
+            match item {
+                Some(Value::Array(other)) => {
+                    if let Some(kind) = float_kind {
+                        let checked = other
+                            .iter()
+                            .cloned()
+                            .map(|v| kind.check_runtime_float_value(v))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        arr.extend_from_values(checked);
+                    } else {
+                        arr.extend_from_array_data(&other);
+                    }
+                }
+                Some(Value::ByteArray(other)) | Some(Value::FrozenByteArray(other)) => {
+                    if let Some(kind) = float_kind {
+                        let vals = Value::byte_array_values(&other);
+                        if let Some(first) = vals.into_iter().next() {
+                            kind.check_runtime_float_value(first)?;
+                        }
+                    } else {
+                        arr.extend_from_values(Value::byte_array_values(&other));
+                    }
+                }
+                _ => {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::TYPE_MISMATCH)
+                        .with_help("concat/extend/merge expects an array argument");
+                    return Err(CompileError::semantic_with_context(
+                        "concat/extend/merge expects array argument",
+                        ctx,
+                    ));
+                }
+            }
+            Ok(None)
+        }
+        "clear" => {
+            arr.clear_values();
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn apply_array_mutation_with_float_kind(

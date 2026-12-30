@@ -302,6 +302,57 @@ pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
         || matches!(&resolved, Type::Tuple(elems) if elems.iter().any(|e| Env::narrow_signed_width_of(Some(e)).is_some()))
 }
 
+/// Map a declared array element type to its `ArrayData::clean_mask` bit, or `0`
+/// if the element type is compound and cannot be represented in the bitmask.
+fn clean_bit_for_declared_element(element: &Type) -> u32 {
+    use crate::value::{
+        ARRAY_CLEAN_BOOL, ARRAY_CLEAN_F32, ARRAY_CLEAN_F64, ARRAY_CLEAN_I16, ARRAY_CLEAN_I32, ARRAY_CLEAN_I64,
+        ARRAY_CLEAN_I8, ARRAY_CLEAN_OPT_NO_ENUM, ARRAY_CLEAN_OPT_SHIFT, ARRAY_CLEAN_TEXT, ARRAY_CLEAN_U16,
+        ARRAY_CLEAN_U32, ARRAY_CLEAN_U64, ARRAY_CLEAN_U8,
+    };
+    let simple_bit = |name: &str| -> u32 {
+        match name {
+            "bool" => ARRAY_CLEAN_BOOL,
+            "i8" => ARRAY_CLEAN_I8,
+            "i16" => ARRAY_CLEAN_I16,
+            "i32" => ARRAY_CLEAN_I32,
+            "i64" => ARRAY_CLEAN_I64,
+            "u8" => ARRAY_CLEAN_U8,
+            "u16" => ARRAY_CLEAN_U16,
+            "u32" => ARRAY_CLEAN_U32,
+            "u64" => ARRAY_CLEAN_U64,
+            "f32" => ARRAY_CLEAN_F32,
+            "f64" => ARRAY_CLEAN_F64,
+            "text" => ARRAY_CLEAN_TEXT,
+            _ => 0,
+        }
+    };
+    if let Some(mut inner) = flat_optional_inner(element) {
+        while let Type::Capability { inner: next, .. } = inner {
+            inner = next.as_ref();
+        }
+        return match inner {
+            Type::Simple(name) => {
+                let b = simple_bit(name);
+                if b != 0 {
+                    b << ARRAY_CLEAN_OPT_SHIFT
+                } else {
+                    ARRAY_CLEAN_OPT_NO_ENUM
+                }
+            }
+            _ => 0,
+        };
+    }
+    let mut ty = element;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    match ty {
+        Type::Simple(name) => simple_bit(name),
+        _ => 0,
+    }
+}
+
 fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
     let mut ty = ty;
     while let Type::Capability { inner, .. } = ty {
@@ -350,11 +401,19 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
         }
         Type::Array { element, .. } => match value {
             Value::Array(items) => {
+                let clean_bit = clean_bit_for_declared_element(element);
                 if let Some(inner) = flat_optional_inner(element) {
-                    return items.iter().any(|elem| {
+                    if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                        return false;
+                    }
+                    let needs = items.iter().any(|elem| {
                         matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
                             || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
                     });
+                    if !needs && clean_bit != 0 {
+                        items.mark_coercion_clean(clean_bit);
+                    }
+                    return needs;
                 }
                 if let Type::Simple(name) = element.as_ref() {
                     if matches!(name.as_str(), "f32" | "f64") && items.float_kind().is_none() {
@@ -364,7 +423,14 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
                         return false;
                     }
                 }
-                items.iter().any(|elem| value_needs_declared_coercion(elem, element))
+                if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                    return false;
+                }
+                let needs = items.iter().any(|elem| value_needs_declared_coercion(elem, element));
+                if !needs && clean_bit != 0 {
+                    items.mark_coercion_clean(clean_bit);
+                }
+                needs
             }
             Value::FixedSizeArray { data, .. } => {
                 if let Some(inner) = flat_optional_inner(element) {
@@ -432,19 +498,31 @@ fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
     let flat_opt_inner = flat_optional_inner(element);
     match value {
         Value::Array(items) => {
+            let clean_bit = clean_bit_for_declared_element(element);
             if let Some(inner) = flat_opt_inner {
+                if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                    return Value::Array(items);
+                }
                 let needs = items.iter().any(|elem| {
                     matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
                         || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
                 });
                 if !needs {
+                    if clean_bit != 0 {
+                        items.mark_coercion_clean(clean_bit);
+                    }
                     return Value::Array(items);
                 }
+                let mut mask = crate::value::ARRAY_CLEAN_ALL;
                 let coerced: Vec<Value> = items
                     .iter()
-                    .map(|elem| normalize_optional_array_element(elem.clone(), inner))
+                    .map(|elem| {
+                        let out = normalize_optional_array_element(elem.clone(), inner);
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
+                    })
                     .collect();
-                return Value::Array(Arc::new(coerced.into()));
+                return Value::Array(Arc::new(crate::value::ArrayData::from(coerced).with_clean_mask(mask)));
             }
             if let Type::Simple(name) = element {
                 if items.is_packed_all(name) {
@@ -452,12 +530,19 @@ fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
                 }
             }
             let needs_float_tag = float_kind.is_some() && items.float_kind() != float_kind;
+            if !needs_float_tag && clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                return Value::Array(items);
+            }
             if !needs_float_tag && !items.iter().any(|elem| value_needs_declared_coercion(elem, element)) {
+                if clean_bit != 0 {
+                    items.mark_coercion_clean(clean_bit);
+                }
                 return Value::Array(items);
             }
             // For `[f32]` / `[f64]`, preserve existing elements without silently
             // converting erased integers — static literals already widened in
             // `Expr::Array` — and attach the runtime `float_kind` guard.
+            let mut mask = crate::value::ARRAY_CLEAN_ALL;
             let coerced: Vec<Value> = if float_kind.is_some() {
                 items
                     .iter()
@@ -475,20 +560,30 @@ fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
                             }
                             other => other,
                         };
-                        match (float_kind, inner) {
+                        let out = match (float_kind, inner) {
                             (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
                             (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
                             _ => inner.clone(),
-                        }
+                        };
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
                     })
                     .collect()
             } else {
                 items
                     .iter()
-                    .map(|elem| coerce_to_declared_type(elem.clone(), Some(element)))
+                    .map(|elem| {
+                        let out = coerce_to_declared_type(elem.clone(), Some(element));
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
+                    })
                     .collect()
             };
-            Value::Array(Arc::new(crate::value::ArrayData::from(coerced).with_float_kind(float_kind)))
+            Value::Array(Arc::new(
+                crate::value::ArrayData::from(coerced)
+                    .with_float_kind(float_kind)
+                    .with_clean_mask(mask),
+            ))
         }
         Value::FixedSizeArray { size, data } => {
             if let Some(inner) = flat_opt_inner {
@@ -6268,5 +6363,190 @@ main = probe()
             err.to_string().contains("out of bounds"),
             "unexpected u64::MAX error: {err}"
         );
+    }
+
+    #[test]
+    fn array_coercion_clean_mask_matches_predicate_exhaustively() {
+        use crate::value::ArrayData;
+        let sample_values: Vec<Value> = vec![
+            Value::Int(0),
+            Value::Int(127),
+            Value::Int(-128),
+            Value::Int(128),
+            Value::Int(32767),
+            Value::Int(40000),
+            Value::Int(i32::MAX as i64),
+            Value::Int(i32::MAX as i64 + 1),
+            Value::Int(i64::MIN),
+            Value::UInt { value: 7, width: 8 },
+            Value::UInt { value: 7, width: 16 },
+            Value::UInt { value: 7, width: 32 },
+            Value::UInt { value: 7, width: 64 },
+            Value::Float(1.5),
+            Value::Float32(1.5),
+            Value::Bool(true),
+            Value::Nil,
+            Value::Symbol("sym".into()),
+            Value::text("hello"),
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: Some(Box::new(Value::Int(3))),
+            },
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "None".into(),
+                payload: None,
+            },
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: None,
+            },
+            Value::Enum {
+                enum_name: "Color".into(),
+                variant: "Red".into(),
+                payload: None,
+            },
+            Value::array(vec![Value::Int(1)]),
+        ];
+        let scalar_names = [
+            "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "text",
+        ];
+        for v in &sample_values {
+            let mask = ArrayData::elem_clean_mask(v);
+            for name in scalar_names {
+                let ty = Type::Simple(name.to_string());
+                let bit = clean_bit_for_declared_element(&ty);
+                assert_ne!(bit, 0, "expected bit for {name}");
+                let expected_clean = !value_needs_declared_coercion(v, &ty);
+                assert_eq!(
+                    (mask & bit) == bit,
+                    expected_clean,
+                    "scalar mismatch for value={v:?}, type={name}, mask={mask:#x}, bit={bit:#x}"
+                );
+
+                let opt_ty = Type::Optional(Box::new(ty.clone()));
+                let opt_bit = clean_bit_for_declared_element(&opt_ty);
+                assert_ne!(opt_bit, 0, "expected opt bit for {name}?");
+                let inner = flat_optional_inner(&opt_ty).expect("flat optional");
+                let expected_opt_clean = !(matches!(v, Value::Enum { enum_name, .. } if enum_name == "Option")
+                    || (!matches!(v, Value::Nil) && value_needs_declared_coercion(v, inner)));
+                assert_eq!(
+                    (mask & opt_bit) == opt_bit,
+                    expected_opt_clean,
+                    "optional mismatch for value={v:?}, type={name}?, mask={mask:#x}, bit={opt_bit:#x}"
+                );
+            }
+            // Non-scalar optional `[Point?]` uses ARRAY_CLEAN_OPT_NO_ENUM.
+            let point_opt = Type::Optional(Box::new(Type::Simple("Point".to_string())));
+            let point_bit = clean_bit_for_declared_element(&point_opt);
+            assert_eq!(point_bit, crate::value::ARRAY_CLEAN_OPT_NO_ENUM);
+            let expected_point_clean = !matches!(v, Value::Enum { enum_name, .. } if enum_name == "Option");
+            assert_eq!(
+                (mask & point_bit) == point_bit,
+                expected_point_clean,
+                "non-scalar optional mismatch for value={v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_coercion_clean_mask_caches_and_invalidates_soundly() {
+        use crate::value::{
+            ArrayData, FloatArrayKind, ARRAY_CLEAN_BOOL, ARRAY_CLEAN_F64, ARRAY_CLEAN_I32, ARRAY_CLEAN_I64,
+            ARRAY_CLEAN_OPT_SHIFT,
+        };
+        let opt_i64_bit = ARRAY_CLEAN_I64 << ARRAY_CLEAN_OPT_SHIFT;
+        let i64_ty = Type::Simple("i64".to_string());
+        let i32_ty = Type::Simple("i32".to_string());
+        let f64_ty = Type::Simple("f64".to_string());
+        let opt_i64_ty = Type::Optional(Box::new(i64_ty.clone()));
+
+        // First coercion marks CLEAN_I64 in-place without cloning the Arc.
+        let arc = Arc::new(ArrayData::from(vec![Value::Int(1), Value::Int(2)]));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        let coerced = coerce_to_declared_array(Value::Array(Arc::clone(&arc)), &i64_ty);
+        let Value::Array(mut arc) = coerced else {
+            panic!("expected Array");
+        };
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // Matching push_value preserves CLEAN_I64.
+        Arc::make_mut(&mut arc).push_value(Value::Int(3));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // Pushing a wide i64 preserves CLEAN_I64 but clears CLEAN_I32.
+        let coerced32 = coerce_to_declared_array(Value::Array(arc), &i32_ty);
+        let Value::Array(mut arc) = coerced32 else {
+            panic!("expected Array");
+        };
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I32));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        Arc::make_mut(&mut arc).push_value(Value::Int(5_000_000_000));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I32));
+
+        // Coercing as `[i32]` now rescans and truncates the wide element.
+        let Value::Array(arc) = coerce_to_declared_array(Value::Array(arc), &i32_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(arc.get_value(3), Some(Value::Int((5_000_000_000i64 as i32) as i64)));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I32));
+
+        // Pushing a float clears CLEAN_I64; subsequent `[i64]` coercion converts it.
+        let mut arc = arc;
+        Arc::make_mut(&mut arc).push_value(Value::Float(9.75));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        let Value::Array(mut arc) = coerce_to_declared_array(Value::Array(arc), &i64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(arc.get_value(4), Some(Value::Int(9)));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // assign_index with gap pads Nil: clears CLEAN_BOOL while keeping CLEAN_I64 & opt_i64_bit.
+        arc.mark_coercion_clean(ARRAY_CLEAN_BOOL | opt_i64_bit);
+        Arc::make_mut(&mut arc).assign_index(7, Value::Int(42));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_BOOL));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        assert!(arc.is_coercion_clean(opt_i64_bit));
+
+        // Arbitrary DerefMut clears clean_mask conservatively.
+        Arc::make_mut(&mut arc).push(Value::Int(99));
+        assert_eq!(arc.clean_mask_bits(), 0);
+
+        // Float array tag (`needs_float_tag`) is still attached even if CLEAN_F64 is set.
+        let f_arc = Arc::new(ArrayData::from(vec![Value::Float(1.0)]));
+        f_arc.mark_coercion_clean(ARRAY_CLEAN_F64);
+        assert_eq!(f_arc.float_kind(), None);
+        let Value::Array(tagged) = coerce_to_declared_array(Value::Array(f_arc), &f64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(tagged.float_kind(), Some(FloatArrayKind::F64));
+        assert!(tagged.is_coercion_clean(ARRAY_CLEAN_F64));
+
+        // Erased integer preserved in `[f64]` must NOT be marked CLEAN_F64.
+        let mixed_f = Arc::new(ArrayData::from(vec![Value::Int(1), Value::Float(2.0)]));
+        let Value::Array(tagged_mixed) = coerce_to_declared_array(Value::Array(mixed_f), &f64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(tagged_mixed.float_kind(), Some(FloatArrayKind::F64));
+        assert!(!tagged_mixed.is_coercion_clean(ARRAY_CLEAN_F64));
+
+        // Optional `[i64?]` normalizes `Some(7)` and caches CLEAN_OPT_I64.
+        let opt_arc = Arc::new(ArrayData::from(vec![
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: Some(Box::new(Value::Int(7))),
+            },
+            Value::Nil,
+        ]));
+        let Value::Array(norm_opt) = coerce_to_declared_array(Value::Array(opt_arc), &opt_i64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(norm_opt.get_value(0), Some(Value::Int(7)));
+        assert_eq!(norm_opt.get_value(1), Some(Value::Nil));
+        assert!(norm_opt.is_coercion_clean(opt_i64_bit));
     }
 }

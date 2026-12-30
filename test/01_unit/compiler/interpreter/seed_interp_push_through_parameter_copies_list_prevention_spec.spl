@@ -1,0 +1,98 @@
+# Prevention spec for seed_interp_push_through_parameter_copies_list_2026-12-25
+#
+# Verifies that ArrayData::clean_mask caching never suppresses required
+# coercions after mutations through untyped helpers, index writes, extends,
+# narrow integer overflows, optional normalization, or float array tagging.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, file_write, dir_create_all, dir_remove_all, getpid}
+
+val PREVENTION_SRC = """fn touch_i64(a: [i64]) -> i64:
+    a[a.len() - 1]
+
+fn touch_i32(a: [i32]) -> i64:
+    a[a.len() - 1]
+
+fn touch_f64_int(a: [f64]) -> i64:
+    val s = a[0] + a[a.len() - 1]
+    s as i64
+
+fn touch_f32(a: [f32]) -> i64:
+    a.len()
+
+fn touch_opt_i64(a: [i64?]) -> i64:
+    var total = 0
+    for item in a:
+        if item != nil:
+            total = total + item
+    total
+
+fn push_untyped(a, v):
+    a.push(v)
+
+fn set_untyped(a, idx, v):
+    a[idx] = v
+
+fn extend_untyped(a, b):
+    a.extend(b)
+
+fn main():
+    # 1. [i64] stays clean across matching pushes, then invalidates on float push.
+    var ints: [i64] = [10, 20]
+    val r1 = touch_i64(ints)
+    ints.push(30)
+    val r2 = touch_i64(ints)
+    push_untyped(ints, 42.9)
+    val r3 = touch_i64(ints)
+
+    # 2. [i32] stays clean across in-range pushes, then invalidates on wide i64 push.
+    var i32s: [i32] = [1, 2]
+    val r4 = touch_i32(i32s)
+    push_untyped(i32s, 4294967297)
+    val r5 = touch_i32(i32s)
+
+    # 3. [i64] index overwrite with float invalidates clean mask.
+    var idx_ints: [i64] = [5, 6]
+    val _ = touch_i64(idx_ints)
+    set_untyped(idx_ints, 1, 77.8)
+    val r6 = touch_i64(idx_ints)
+
+    # 4. [i64] extend with an untyped float array invalidates clean mask.
+    var ext_ints: [i64] = [1, 2]
+    val _ = touch_i64(ext_ints)
+    extend_untyped(ext_ints, [88.9])
+    val r7 = touch_i64(ext_ints)
+
+    # 5. [i64?] normalizes Some(x)/None and re-normalizes after untyped Some push.
+    var opts: [i64?] = [Some(1), nil]
+    val r8 = touch_opt_i64(opts)
+    push_untyped(opts, Some(9))
+    val r9 = touch_opt_i64(opts)
+
+    # 6. [f64] and [f32] preserve float values and clean checks.
+    var fs: [f64] = [1.5, 2.5]
+    val r10 = touch_f64_int(fs)
+    fs.push(3.5)
+    val r11 = touch_f64_int(fs)
+    var f32s: [f32] = [1.0, 2.0]
+    val r12 = touch_f32(f32s)
+
+    print "R={r1},{r2},{r3},{r4},{r5},{r6},{r7},{r8},{r9},{r10},{r11},{r12}"
+"""
+
+describe "seed interpreter typed list coercion cache invalidation prevention":
+    it "invalidates clean_mask on mismatching push, index-write, extend, narrow int, and optional stores":
+        val tmp = "/tmp/simple_interp_list_scan_prev_{getpid()}"
+        dir_create_all(tmp)
+        val probe = "{tmp}/prevention.spl"
+        file_write(probe, PREVENTION_SRC)
+        val bin = simple_binary()
+        val (out, err, code) = process_run_timeout(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", probe],
+            120000
+        )
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("R=20,30,42,2,1,77,88,1,10,4,5,2")
