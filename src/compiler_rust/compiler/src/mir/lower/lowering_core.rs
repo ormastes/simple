@@ -5390,7 +5390,8 @@ impl<'a> MirLowerer<'a> {
                     Some(&is_builtin_container),
                     Some(&global_reaches),
                     Some(&is_shareable),
-                ) {
+                ) || self.stmts_run_hidden_code(&list[i + 1..])
+                {
                     continue;
                 }
                 out.insert(stmt as *const HirStmt as usize);
@@ -5592,7 +5593,7 @@ impl<'a> MirLowerer<'a> {
     /// but scalars and text run no code, and a type this module does not know
     /// counts as one that does.
     /// Bug: doc/08_tracking/bug/db/seed_struct_read_in_place_across_hidden_call_2026-12-31.sdn
-    fn stmts_run_hidden_code(&self, stmts: &[HirStmt]) -> bool {
+    pub(super) fn stmts_run_hidden_code(&self, stmts: &[HirStmt]) -> bool {
         let mut hidden = false;
         super::returned_struct_free::visit_lists(stmts, &mut |list| {
             for stmt in list {

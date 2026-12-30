@@ -8,7 +8,7 @@ mod common;
 use common::lower_to_mir;
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::interpreter;
-use simple_compiler::mir::MirInst;
+use simple_compiler::mir::{CallTarget, MirInst};
 use simple_compiler::pipeline::{NativeBuildConfig, NativeProjectBuilder};
 use simple_parser::Parser;
 use std::path::PathBuf;
@@ -88,6 +88,9 @@ const SHAPES: &[(&str, &str)] = &[
     ("if_val", "    if val m = o:\n        @\n        t = m.n\n"),
     ("is_some", "    if o.is_some():\n        @\n        t = o.n\n"),
     ("case_some", "    match o:\n        case Some(m):\n            @\n            t = m.n\n        case None: t = 9\n"),
+    ("field", "    val m = h.s\n    @\n    t = m.n\n"),
+    ("element", "    val m = h.xs[0]\n    @\n    t = m.n\n"),
+    ("for_each", "    for m in h.xs:\n        @\n        t = t + m.n\n"),
 ];
 
 /// Statements that run `hit` without a call of it, or of an own function, in
@@ -249,4 +252,16 @@ fn a_statement_that_runs_no_code_keeps_the_read_in_place() {
         .map(|(name, _)| name)
         .collect();
     assert!(copied.is_empty(), "copies the struct: {copied:?}");
+    // A loop over a field walks the list itself, not a snapshot of it.
+    let snapshots: Vec<_> = all
+        .iter()
+        .filter(|(name, _)| {
+            let f = m.functions.iter().find(|f| f.name == *name).expect("fixture function");
+            f.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+                matches!(i, MirInst::Call { target, .. } if *target == CallTarget::from_name("rt_array_copy"))
+            })
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(snapshots.is_empty(), "copies the list: {snapshots:?}");
 }

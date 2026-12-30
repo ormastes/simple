@@ -3392,6 +3392,12 @@ impl<'a> MirLowerer<'a> {
                 };
                 let can_snapshot_for_array =
                     (self.block_array_release || self.snapshot_captured_arrays) && self.struct_releases;
+                // Code that runs without a call in the text writes what it
+                // likes, but not a list that only a local of this function names.
+                let body_runs_hidden_code = matches!(
+                    iterable.kind,
+                    HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
+                ) && self.stmts_run_hidden_code(body);
                 let struct_alias_write = self.copies_as_value_struct(element_ty) && {
                     let summary = &self.borrow_summary;
                     let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
@@ -3406,10 +3412,10 @@ impl<'a> MirLowerer<'a> {
                         &|ty| self.is_builtin_container(ty),
                         Some(&global_reaches),
                         Some(&is_shareable),
-                    )
+                    ) || body_runs_hidden_code
                 };
                 let body_may_change_iterable = can_snapshot_for_array && iterable_is_array_place && {
-                    struct_alias_write || {
+                    struct_alias_write || body_runs_hidden_code || {
                         let summary = &self.borrow_summary;
                         let root_captured = super::array_move::place_root_local_pub(iterable)
                             .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
