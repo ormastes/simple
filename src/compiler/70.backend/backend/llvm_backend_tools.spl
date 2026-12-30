@@ -485,6 +485,18 @@ fn _elf_ascii_name_v1(bytes: [u8], start_off: i64, end_off: i64) -> text?:
         i = i + 1
     Some(parts.join(""))
 
+fn _elf_mapping_symbol_v1(machine: i64, name: text) -> bool:
+    """True for the `$x`/`$d` code and data markers that `nm` leaves out on
+    ARM (40), AArch64 (183) and RISC-V (243, where an ISA name may follow)."""
+    if machine == 243:
+        return name.starts_with("$x") or name.starts_with("$d")
+    if machine == 183:
+        return name == "$x" or name == "$d" or name.starts_with("$x.") or name.starts_with("$d.")
+    if machine == 40:
+        return (name == "$a" or name == "$t" or name == "$d" or
+            name.starts_with("$a.") or name.starts_with("$t.") or name.starts_with("$d."))
+    false
+
 fn _extract_symbols_elf_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
     """Extract defined ELF64/ELF32 little-endian symbols directly from object bytes.
 
@@ -501,6 +513,7 @@ fn _extract_symbols_elf_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
     if (ei_class != 1 and ei_class != 2) or ei_data != 1:
         return None
     val is_elf32 = ei_class == 1
+    val machine = _elf_u16_le_v1(bytes, 18)
     if not is_elf32 and n < 64:
         return None
     val shdr_size = if is_elf32: 40 else: 64
@@ -582,7 +595,8 @@ fn _extract_symbols_elf_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
                             if sym_name_opt.is_none():
                                 return None
                             val sym_name = sym_name_opt.unwrap()
-                            if sym_name != "":
+                            val is_mapping = st_info == 0 and _elf_mapping_symbol_v1(machine, sym_name)
+                            if sym_name != "" and not is_mapping:
                                 val kind = if sk == 1:
                                     CompiledSymbolKind.Function
                                 elif sk == 2:
