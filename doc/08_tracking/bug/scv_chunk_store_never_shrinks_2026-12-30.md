@@ -37,7 +37,15 @@ Four processes that publish 150 snapshots each into one store (limit 1, age 2 s)
 moments: no wrong file, no failed publication, abandoned staging folders removed, 138 to 306 chunks left. Without the
 sweep the same work leaves about 3600.
 
+A compiler with the repair, builds after changing 3000 files each (limit 1, age 0): 24940 to 27942 chunks, 33.4 to
+39.2 s. The compiler without it adds 3000 chunks per build, 36.9 to 40.1 s. A build that was stopped while others
+evicted and swept kept its snapshot byte for byte and finished correctly.
+
 ## Not repaired
+
+- A snapshot past the age limit can be evicted between the moment a new build selects it and the moment that build
+  writes its lease. Seen only with age 0, in a test that publishes without pause. A build whose snapshot file is
+  missing or changed stops with an error (`entry-closure-selection-invalid`, `frozen-source-content-mismatch`).
 
 - A one-line program still gets a snapshot of all of `src` (22342 files, 273 MB for the first one).
 - `file_worker_incremental_dirs_never_removed_2026-12-30`,
