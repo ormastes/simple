@@ -19,6 +19,7 @@ use compiler.common.config.{Logger}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_lowering.items.*
@@ -171,3 +172,63 @@ describe "early bare return keeps Unit even with trailing non-Unit call":
         expect(ret_kind_name(hir, "guarded_match")).to_equal("unit")
         expect(ret_kind_name(hir, "no_bare_match")).to_equal("int")
         expect(diag_count(lowering, "RET-")).to_equal(0)
+
+    it "stays Unit for incomplete enum match, pattern binding shadow, and arm-local shadow":
+        val enum_src = "enum Color:\n    Red\n    Blue\n\nfn one() -> i64:\n    1\n\nfn inc_enum(c: Color):\n    match c:\n        case Color.Red: one()\n"
+        val (eh, _) = lower_hir(enum_src, "rev_inc_enum")
+        expect(ret_kind_name(eh, "inc_enum")).to_equal("unit")
+
+        val pat_src = "fn one() -> i64:\n    1\n\nfn pat_shadow(o: i64?):\n    val x = 1\n    match o:\n        case Some(x): x\n        case _: 0\n\nfn pat_shadow_fn(o: i64?):\n    match o:\n        case Some(one): one()\n        case _: one()\n"
+        val (ph, _) = lower_hir(pat_src, "rev_pat_shadow")
+        expect(ret_kind_name(ph, "pat_shadow")).to_equal("unit")
+        expect(ret_kind_name(ph, "pat_shadow_fn")).to_equal("unit")
+
+        val arm_src = "struct Box:\n    v: i64\n\n    fn get_v() -> i64:\n        self.v\n\nstruct Outer:\n    b: Box\n\nfn unknown():\n    print(\"u\")\n\nfn arm_shadow(c: bool):\n    val x = 1\n    if c:\n        val x = unknown()\n        x\n    else:\n        x\n\nfn arm_recv_shadow(c: bool, o: Outer):\n    if c:\n        val o = unknown()\n        o.b.get_v()\n    else:\n        o.b.get_v()\n"
+        val (ah, _) = lower_hir(arm_src, "rev_arm_shadow")
+        expect(ret_kind_name(ah, "arm_shadow")).to_equal("unit")
+        expect(ret_kind_name(ah, "arm_recv_shadow")).to_equal("unit")
+
+    it "stays Unit for bare return inside tail_expr condition/arg and prefix DictLit/StructLit/Range":
+        val sp = Span.empty()
+        val bare = Expr(kind: ExprKind.Return(None), span: sp)
+        val one_e = Expr(kind: ExprKind.IntLit(1), span: sp)
+        val key_e = Expr(kind: ExprKind.StringLit("k", None), span: sp)
+        val call_one = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("one"), span: sp), []), span: sp)
+        val one_blk = Block(stmts: [Stmt(kind: StmtKind.Expr(call_one), span: sp)], span: sp)
+        val if_cond_bare = Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(bare, one_blk, Some(one_blk)), span: sp)), span: sp)
+        val call_arg_bare = Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("id_i64"), span: sp), [CallArg(name: "", value: bare, has_name: false, span: sp)]), span: sp)), span: sp)
+        val dict_prefix_bare = Stmt(kind: StmtKind.Val("_d", None, Expr(kind: ExprKind.DictLit([(key_e, bare)]), span: sp)), span: sp)
+        val struct_prefix_bare = Stmt(kind: StmtKind.Val("_s", None, Expr(kind: ExprKind.StructLit("Doc", [("a", bare)]), span: sp)), span: sp)
+        val range_prefix_bare = Stmt(kind: StmtKind.Val("_r", None, Expr(kind: ExprKind.Range(Some(bare), Some(one_e), false, None), span: sp)), span: sp)
+        val tail_one = Stmt(kind: StmtKind.Expr(call_one), span: sp)
+
+        val base_src = "struct Doc:\n    a: i64\n\nfn one() -> i64:\n    1\n\nfn id_i64(n: i64) -> i64:\n    n\n\nfn t_cond():\n    one()\n\nfn t_arg():\n    one()\n\nfn t_dict():\n    one()\n\nfn t_struct():\n    one()\n\nfn t_range():\n    one()\n"
+        var parsed = parse_full_frontend(base_src, "testdata/rev_bare_ast.spl", "rev_bare_ast", Logger(level: 0))
+        var fns = parsed.functions
+        var f_cond = fns["t_cond"]
+        f_cond.body = Block(stmts: [if_cond_bare], span: sp)
+        fns["t_cond"] = f_cond
+        var f_arg = fns["t_arg"]
+        f_arg.body = Block(stmts: [call_arg_bare], span: sp)
+        fns["t_arg"] = f_arg
+        var f_dict = fns["t_dict"]
+        f_dict.body = Block(stmts: [dict_prefix_bare, tail_one], span: sp)
+        fns["t_dict"] = f_dict
+        var f_struct = fns["t_struct"]
+        f_struct.body = Block(stmts: [struct_prefix_bare, tail_one], span: sp)
+        fns["t_struct"] = f_struct
+        var f_range = fns["t_range"]
+        f_range.body = Block(stmts: [range_prefix_bare, tail_one], span: sp)
+        fns["t_range"] = f_range
+        parsed.functions = fns
+        var lowering = HirLowering.with_filename("testdata/rev_bare_ast.spl")
+        val bh = lowering.lower_module(parsed)
+        expect(ret_kind_name(bh, "t_cond")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_arg")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_dict")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_struct")).to_equal("unit")
+        expect(ret_kind_name(bh, "t_range")).to_equal("unit")
+
+        val nested_if_src = "fn one() -> i64:\n    1\n\nfn nested_bare(a: bool):\n    if a:\n        if a:\n            return\n        one()\n    else:\n        one()\n"
+        val (nh, _) = lower_hir(nested_if_src, "rev_nested_bare")
+        expect(ret_kind_name(nh, "nested_bare")).to_equal("unit")

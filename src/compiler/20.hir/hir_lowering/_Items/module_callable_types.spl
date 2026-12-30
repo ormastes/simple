@@ -383,11 +383,11 @@ impl HirLowering:
                         if val tail_tuple = self.tuple_literal_hir_type_v1(tail_items, fn_body_stmts, tail_index, fn_params, 0, fn_decl.span):
                             return Some(tail_tuple)
                 case ExprKind.Call(_, _):
-                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index):
+                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
                         if val call_ret = self.tail_call_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span):
                             return Some(call_ret)
                 case ExprKind.MethodCall(_, _, _):
-                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index):
+                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
                         if val meth_ret = self.tail_method_call_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span, 0):
                             return Some(meth_ret)
                 case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.StructLit(_, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
@@ -403,7 +403,7 @@ impl HirLowering:
                     # Owner decision 2026-12-30: when all arms (including else /
                     # exhaustive match) agree on the same concrete non-Unit type
                     # and no bare `return` exists, infer that type.
-                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index):
+                    if not self.ambient_bootstrap_enabled() and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
                         if val tail_br_ret = self.tail_branch_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span, 0):
                             return Some(tail_br_ret)
                 case _: ()
@@ -672,6 +672,8 @@ impl HirLowering:
                         return None
                     for raw_arm in arms:
                         val arm: MatchArm = raw_arm
+                        if not tail_match_pattern_is_binding_free_v1(arm.pattern):
+                            return None
                         arm_blocks.push(arm.body)
                 case _:
                     return None
@@ -687,6 +689,8 @@ impl HirLowering:
                 return None
             val arm_expr_opt: Expr? = hir_ast_expr_statement_payload_v1(arm_stmts[arm_tail].kind)
             if val arm_expr = arm_expr_opt:
+                if tail_has_bare_return_expr_v1(arm_expr, 0):
+                    return None
                 val arm_ty_opt: HirType? = self.tail_branch_concrete_expr_type_v1(arm_expr, arm_stmts, arm_tail, fn_body_stmts, tail_index, fn_params, span, depth + 1)
                 if val arm_ty = arm_ty_opt:
                     if not has_type:
@@ -727,14 +731,13 @@ impl HirLowering:
                 match e.kind:
                     case ExprKind.MethodCall(recv, _, _):
                         val recv_e: Expr = recv
-                        match recv_e.kind:
-                            case ExprKind.Ident(rname):
-                                if tail_stmts_bind_name_v1(arm_stmts, arm_tail, rname):
-                                    return self.tail_method_call_return_type_v1(e, arm_stmts, arm_tail, params, span, depth + 1)
-                            case _: ()
+                        if tail_expr_references_bound_name_v1(recv_e, arm_stmts, arm_tail, 0):
+                            return self.tail_method_call_return_type_v1(e, arm_stmts, arm_tail, params, span, depth + 1)
                     case _: ()
                 return self.tail_method_call_return_type_v1(e, outer_stmts, outer_bound, params, span, depth + 1)
             case ExprKind.IfChain(_, _) | ExprKind.If(_, _, _) | ExprKind.MatchCase(_, _):
+                if tail_expr_references_bound_name_v1(e, arm_stmts, arm_tail, 0):
+                    return None
                 return self.tail_branch_return_type_v1(e, outer_stmts, outer_bound, params, span, depth + 1)
             case ExprKind.StructLit(sname, _):
                 if not tuple_name_is_locally_shadowed_v1(sname, outer_stmts, outer_bound, params) and not tail_stmts_bind_name_v1(arm_stmts, arm_tail, sname):
@@ -743,6 +746,8 @@ impl HirLowering:
             case _:
                 if val br_ty = self.tail_branch_arm_hir_type_v1(e, arm_stmts, arm_tail, outer_stmts, outer_bound, params, depth):
                     return self.tail_concrete_non_unit_return_v1(br_ty)
+                if tail_expr_references_bound_name_v1(e, arm_stmts, arm_tail, 0):
+                    return None
                 return self.tail_simple_receiver_hir_type_v1(e, outer_stmts, outer_bound, params, depth + 1)
 
     me tail_binding_simple_type_name_v1(stmts: [Stmt], tail_index: i64, name: text, params: [Param]) -> text:
@@ -2487,15 +2492,13 @@ fn tail_tuple_prefix_stays_v1(stmts: [Stmt], end_index: i64) -> bool:
     true
 
 fn tail_match_arms_cover_v1(arms: [MatchArm]) -> bool:
-    """Conservative check that a tail `match` covers all inputs (wildcard,
-    both bool literals, or all-enum-variant arms)."""
+    """Conservative check that a tail `match` covers all inputs (unguarded
+    wildcard or both `true` and `false` bool literals)."""
     var has_true = false
     var has_false = false
-    var all_enum = arms.len() > 0
     for raw_arm in arms:
         val arm: MatchArm = raw_arm
         if arm.has_guard:
-            all_enum = false
             continue
         match arm.pattern.kind:
             case PatternKind.Wildcard:
@@ -2505,10 +2508,16 @@ fn tail_match_arms_cover_v1(arms: [MatchArm]) -> bool:
                     val sub: Pattern = raw_sub
                     match sub.kind:
                         case PatternKind.Wildcard: return true
-                        case PatternKind.Enum(_, _, _): ()
-                        case _: all_enum = false
+                        case PatternKind.Literal(lit):
+                            match lit.kind:
+                                case ExprKind.BoolLit(b):
+                                    if b:
+                                        has_true = true
+                                    else:
+                                        has_false = true
+                                case _: ()
+                        case _: ()
             case PatternKind.Literal(lit):
-                all_enum = false
                 match lit.kind:
                     case ExprKind.BoolLit(b):
                         if b:
@@ -2516,10 +2525,97 @@ fn tail_match_arms_cover_v1(arms: [MatchArm]) -> bool:
                         else:
                             has_false = true
                     case _: ()
-            case PatternKind.Enum(_, _, _): ()
-            case _:
-                all_enum = false
-    (has_true and has_false) or all_enum
+            case _: ()
+    has_true and has_false
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_expr_references_bound_name_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn tail_expr_references_bound_name_v1(e: Expr, stmts: [Stmt], bound_before: i64, depth: i64) -> bool:
+    """True if any identifier referenced inside `e` is bound in `stmts[0..bound_before)`."""
+    if bound_before <= 0 or depth > 16:
+        return bound_before > 0 and depth > 16
+    val e_is_nil = unsafe(capabilities: [ffi]):
+        e == nil
+    if e_is_nil:
+        return false
+    val e_kind = e.kind
+    val if_exemplar = ExprKind.If(Expr(kind: ExprKind.NilLit, span: e.span),
+        Block(stmts: [], span: e.span), None)
+    if rt_enum_discriminant(e_kind) == rt_enum_discriminant(if_exemplar):
+        return true
+    match e_kind:
+        case ExprKind.Ident(name):
+            tail_stmts_bind_name_v1(stmts, bound_before, name)
+        case ExprKind.Field(base, _) | ExprKind.OptionalChain(base, _) | ExprKind.Unary(_, base) | ExprKind.Cast(base, _) | ExprKind.ExistsCheck(base) | ExprKind.ForceUnwrap(base) | ExprKind.Await(base) | ExprKind.Try(base) | ExprKind.New(_, base):
+            val b: Expr = base
+            tail_expr_references_bound_name_v1(b, stmts, bound_before, depth + 1)
+        case ExprKind.Index(left, right) | ExprKind.Binary(_, left, right) | ExprKind.NullCoalesce(left, right) | ExprKind.ArrayRepeat(left, right):
+            val l: Expr = left
+            val r: Expr = right
+            tail_expr_references_bound_name_v1(l, stmts, bound_before, depth + 1) or tail_expr_references_bound_name_v1(r, stmts, bound_before, depth + 1)
+        case ExprKind.Call(callee, args):
+            val ce: Expr = callee
+            if tail_expr_references_bound_name_v1(ce, stmts, bound_before, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_expr_references_bound_name_v1(a.value, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.MethodCall(recv, _, args):
+            val re: Expr = recv
+            if tail_expr_references_bound_name_v1(re, stmts, bound_before, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_expr_references_bound_name_v1(a.value, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.ArrayLit(items) | ExprKind.TupleLit(items) | ExprKind.SetLit(items):
+            for raw_it in items:
+                val it: Expr = raw_it
+                if tail_expr_references_bound_name_v1(it, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for raw_f in fields:
+                val f: (text, Expr) = raw_f
+                if tail_expr_references_bound_name_v1(f.1, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.DictLit(entries):
+            for raw_en in entries:
+                val en: (Expr, Expr) = raw_en
+                if tail_expr_references_bound_name_v1(en.0, stmts, bound_before, depth + 1) or tail_expr_references_bound_name_v1(en.1, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.IfChain(_, _) | ExprKind.MatchCase(_, _) | ExprKind.Block(_) | ExprKind.LossBlock(_) | ExprKind.NogradBlock(_) | ExprKind.UnsafeBlock(_, _):
+            true
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            false
+        case ExprKind.StringLit(_, parts):
+            val parts_opt: [Interpolation]? = parts
+            if val held = parts_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    if tail_expr_references_bound_name_v1(part.expr, stmts, bound_before, depth + 1):
+                        return true
+            false
+        case _:
+            true
+
+fn tail_has_bare_return_comp_clauses_v1(clauses: [ComprehensionClause], depth: i64) -> bool:
+    for raw_clause in clauses:
+        val clause: ComprehensionClause = raw_clause
+        match clause.kind:
+            case ComprehensionKind.For(_, iter):
+                val it: Expr = iter
+                if tail_has_bare_return_expr_v1(it, depth + 1):
+                    return true
+            case ComprehensionKind.If(cond):
+                val c: Expr = cond
+                if tail_has_bare_return_expr_v1(c, depth + 1):
+                    return true
+    false
 
 fn tail_has_bare_return_prefix_v1(stmts: [Stmt], end_index: i64) -> bool:
     """True if any statement in `stmts[0..end_index)` contains a bare/Unit `return`."""
@@ -2678,6 +2774,43 @@ fn tail_has_bare_return_expr_v1(e: Expr, depth: i64) -> bool:
                 if tail_has_bare_return_expr_v1(it, depth + 1):
                     return true
             false
+        case ExprKind.DictLit(entries):
+            for raw_entry in entries:
+                val entry: (Expr, Expr) = raw_entry
+                if tail_has_bare_return_expr_v1(entry.0, depth + 1) or tail_has_bare_return_expr_v1(entry.1, depth + 1):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for raw_field in fields:
+                val field: (text, Expr) = raw_field
+                if tail_has_bare_return_expr_v1(field.1, depth + 1):
+                    return true
+            false
+        case ExprKind.Range(start, end, _, step):
+            val start_opt: Expr? = start
+            if val s = start_opt:
+                if tail_has_bare_return_expr_v1(s, depth + 1):
+                    return true
+            val end_opt: Expr? = end
+            if val en = end_opt:
+                if tail_has_bare_return_expr_v1(en, depth + 1):
+                    return true
+            val step_opt: Expr? = step
+            if val st = step_opt:
+                if tail_has_bare_return_expr_v1(st, depth + 1):
+                    return true
+            false
+        case ExprKind.ListComprehension(expr, clauses):
+            val body_e: Expr = expr
+            if tail_has_bare_return_expr_v1(body_e, depth + 1):
+                return true
+            tail_has_bare_return_comp_clauses_v1(clauses, depth + 1)
+        case ExprKind.DictComprehension(key, val_e, clauses):
+            val k: Expr = key
+            val v: Expr = val_e
+            if tail_has_bare_return_expr_v1(k, depth + 1) or tail_has_bare_return_expr_v1(v, depth + 1):
+                return true
+            tail_has_bare_return_comp_clauses_v1(clauses, depth + 1)
         case ExprKind.StringLit(_, parts):
             val parts_opt: [Interpolation]? = parts
             if val held = parts_opt:
