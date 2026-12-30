@@ -34,7 +34,8 @@ fields whose block nothing else can hold: every mention is a store, a field chai
 whole field. A field counts only when this function made the holder with a struct literal and never stores it as a whole:
 a holder from a call, a place or a class may have another name, and the plan sees no reader that comes through it. (The
 readers tried through a second name do copy today, native and JIT: `val k = other.s`, `return other.s`, a struct literal
-and a call argument, and natively `list.push(other.s)`. So the narrower rule guards no known wrong value; it keeps the
+and a call argument. `list.push(other.s)` copies natively but shares with the JIT passes, see
+native_struct_assignment_shares_value_2026-12-30.md, open 2. The narrower rule keeps the
 refill from depending on every reader copying.)
 Only structs of scalars and texts: an inner struct, list or dict would be shared. Such a slot gets a hidden word that names the block its last store made. The next store from a place copies
 the fields into that block when the slot still holds it; otherwise it takes a new block, as before. A text field is stored as an ordinary
