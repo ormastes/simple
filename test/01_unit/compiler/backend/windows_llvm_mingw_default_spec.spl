@@ -1,5 +1,7 @@
 use std.spec.*
-use compiler.backend.runtime_compiler.{windows_llvm_mingw_home_bin_dirs_v1, windows_clang_triple_is_msvc_v1, windows_only_msvc_llvm_diagnostic_v1}
+use compiler.backend.runtime_compiler.{windows_llvm_mingw_home_bin_dirs_v1, windows_clang_triple_is_msvc_v1, windows_only_msvc_llvm_diagnostic_v1, windows_home_llvm_mingw_dirs_v1}
+use compiler.backend.linker.mold.{create_temp_dir, cleanup_temp_dir}
+use std.io_runtime.{cwd, dir_create_all, dir_exists, dir_remove_all, env_get, env_set, file_write, getpid, host_os}
 
 # Bug native_build_windows_link_phase_hang_runtime_cache_batch_2026-11-22:
 # with SIMPLE_LLVM_MINGW_ROOT / SIMPLE_LLVM_BIN unset the GNU lane picked
@@ -38,3 +40,37 @@ describe "Windows default llvm-mingw toolchain selection":
         expect(msg.contains("C:\\Program Files\\LLVM\\bin\\clang.exe")).to_be(true)
         expect(msg.contains("llvm-mingw")).to_be(true)
         expect(msg.contains("SIMPLE_LLVM_MINGW_ROOT")).to_be(true)
+
+# Bug native_windows_llvm_mingw_folder_not_found_2026-12-30: the folders were listed through
+# `cmd.exe /c dir /b "<path>"`; a runner that escapes the inner quotes lists nothing.
+describe "Windows folders with a space in the path":
+    it "finds the installed toolchains in the home folder":
+        # @req REQ-SSPEC-COMPILER
+        val home = "{cwd().replace("\\", "/")}/build/llvm mingw home {getpid()}"
+        expect(dir_create_all("{home}/.simple/toolchains/llvm-mingw-20250101-ucrt-x86_64/bin")).to_equal(true)
+        expect(dir_create_all("{home}/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin")).to_equal(true)
+        val saved = env_get("USERPROFILE")
+        env_set("USERPROFILE", home)
+        val dirs = windows_home_llvm_mingw_dirs_v1()
+        env_set("USERPROFILE", saved)
+        dir_remove_all(home)
+        expect(dirs).to_equal(["{home}/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin",
+            "{home}/.simple/toolchains/llvm-mingw-20250101-ucrt-x86_64/bin"])
+
+    it "makes and removes the temporary link folder":
+        # @req REQ-SSPEC-COMPILER
+        if host_os() == "windows":
+            val base = "{cwd().replace("\\", "/")}/build/link temp {getpid()}"
+            expect(dir_create_all(base)).to_equal(true)
+            val saved = env_get("TMP")
+            env_set("TMP", base)
+            val made = create_temp_dir()
+            env_set("TMP", saved)
+            expect(made.is_ok()).to_equal(true)
+            val dir = made.unwrap()
+            expect(dir.starts_with(base)).to_equal(true)
+            expect(file_write("{dir}/a.o", "x")).to_equal(true)
+            cleanup_temp_dir(dir)
+            val left = dir_exists(dir)
+            dir_remove_all(base)
+            expect(left).to_equal(false)

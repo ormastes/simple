@@ -727,7 +727,7 @@ fn _cc_verify_compiles(cc: text) -> bool:
         args = ["-c", "-o", obj, src]
     # A spawn that died before the compiler ran is not a verdict on the
     # compiler: retry it instead of rejecting a healthy toolchain.
-    val (out, err, code) = _cc_probe_run_retrying(cc, args, false)
+    val (out, err, code) = _cc_probe_run_retrying(cc, args)
     val ok = code == 0 and file_exists(obj)
     if runtime_compile_trace_enabled():
         print "[CC-VERIFY] {cc}: exit={code} obj_exists={ok}"
@@ -834,18 +834,18 @@ pub fn windows_clang_triple_is_msvc_v1(triple: text) -> bool:
 pub fn windows_only_msvc_llvm_diagnostic_v1(paths: [text]) -> text:
     "[cc-detect] error: only MSVC-flavoured LLVM found ({paths.join(', ')}); the default GNU lane needs llvm-mingw UCRT under ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64 (scripts/setup/bootstrap-prereqs.shs install), SIMPLE_MINGW_ROOT, SIMPLE_LLVM_MINGW_ROOT or SIMPLE_LLVM_BIN. MSVC LLVM is never used on this lane (--msvc selects the MSVC lane)."
 
-fn _windows_home_llvm_mingw_dirs() -> [text]:
+# reason: Windows C-driver probe helper exported for unit specs
+@allow(primitive_api)
+pub fn windows_home_llvm_mingw_dirs_v1() -> [text]:
+    """Installed llvm-mingw bin dirs under the home folder. Listed in process: a quoted
+    path inside one `cmd.exe /c` argument is not understood by every process runner."""
     var home = _env_text("USERPROFILE")
     if home == "":
         home = _env_text("HOME")
     if home == "":
         return []
-    val root = "{_msys_drive_path(home)}/.simple/toolchains"
-    val win_root = root.replace("/", "\\")
-    val (out, err, code) = _cc_probe_run_retrying("dir /b /ad \"{win_root}\" 2>nul", [], true)
-    if code != 0:
-        return []
-    windows_llvm_mingw_home_bin_dirs_v1(_msys_drive_path(home), out.split("\n"))
+    val base = _msys_drive_path(home)
+    windows_llvm_mingw_home_bin_dirs_v1(base, dir_list_or_empty("{base}/.simple/toolchains"))
 
 fn _windows_clang_is_msvc(cc: text) -> bool:
     val norm_cc = cc.replace("\\", "/")
@@ -866,7 +866,7 @@ fn _windows_clang_is_msvc(cc: text) -> bool:
                     val ans = lines[3] == "1"
                     _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = ans
                     return ans
-    val (out, err, code) = _cc_probe_run_retrying(cc, ["-dumpmachine"], false)
+    val (out, err, code) = _cc_probe_run_retrying(cc, ["-dumpmachine"])
     val is_msvc = code == 0 and windows_clang_triple_is_msvc_v1(out)
     if use_cache and code == 0:
         _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = is_msvc
@@ -885,20 +885,15 @@ pub fn cc_probe_exit_is_transient_v1(code: i64) -> bool:
 
 val _CC_PROBE_MAX_TRANSIENT_RETRIES = 3
 
-fn _cc_probe_run_retrying(cmd: text, args: [text], shell: bool) -> (text, text, i64):
+fn _cc_probe_run_retrying(cmd: text, args: [text]) -> (text, text, i64):
     """Run a detection probe, re-running it while it fails transiently (bounded)."""
     var attempt = 0
     while attempt < _CC_PROBE_MAX_TRANSIENT_RETRIES:
-        val (out, err, code) = _cc_probe_run_once(cmd, args, shell)
+        val (out, err, code) = process_run(cmd, args)
         if not cc_probe_exit_is_transient_v1(code):
             return (out, err, code)
         attempt = attempt + 1
         print "[cc-detect] {cmd}: transient spawn failure exit={code}; retry {attempt}/{_CC_PROBE_MAX_TRANSIENT_RETRIES}"
-    _cc_probe_run_once(cmd, args, shell)
-
-fn _cc_probe_run_once(cmd: text, args: [text], shell: bool) -> (text, text, i64):
-    if shell:
-        return backend_shell_tuple(cmd)
     process_run(cmd, args)
 
 fn _find_c_compiler_windows() -> text:
@@ -922,8 +917,10 @@ fn _find_c_compiler_windows_for_target(target: text) -> text:
                     msvc_only.push(direct)
                 elif _cc_verify_compiles(direct):
                     return direct
+                else:
+                    print "[cc-detect] {direct} was found but could not compile a test file"
         # Default: ~/.simple/toolchains llvm-mingw UCRT, newest first, before PATH.
-        for dir in _windows_home_llvm_mingw_dirs():
+        for dir in windows_home_llvm_mingw_dirs_v1():
             val direct = "{dir}/clang.exe"
             tried.push(direct)
             if file_exists(direct):
@@ -931,6 +928,8 @@ fn _find_c_compiler_windows_for_target(target: text) -> text:
                     msvc_only.push(direct)
                 elif _cc_verify_compiles(direct):
                     return direct
+                else:
+                    print "[cc-detect] {direct} was found but could not compile a test file"
 
     # MSVC lane: clang-cl BEFORE cl.exe. cl.exe passes the trivial
     # _cc_verify_compiles probe and then cannot compile the C runtime at all:
