@@ -51,12 +51,27 @@ Native build of the JSON test program, one process per file, 6 GB limit:
 Before the fix, with all modules in one process: 5 of 8. That mode was not run
 with the fix.
 
-## Not fixed here
+## The same flaw in a module table, fixed 2026-12-30
 
 `_rsf_fresh_scalar_prim_array_returns_v1` (`returned_struct_free_arrays_v1.spl`)
-has the same pattern. It is filled before the functions of a module are lowered
-and read while they are lowered. A module with more than 16 functions ends the
-scope between the two, and nothing promotes the table. This comes from reading
-the code; no failure was observed. A reset is not a fix there, because the
-table is still needed: it must be promoted at the checkpoint.
-`_rsf_owned_struct_array_fields_v1` is the same with `SIMPLE_NATIVE_TEXT_RC=3`.
+is filled before the functions of a module are lowered and read while they are
+lowered. A module with more than 16 functions ends the scope between the two,
+and nothing promoted the table. Counted with gdb in the release compiler
+(1c3b393158c, one process) on a program with 24 functions that each store a
+fresh `[i64]` into a `list` field: 24 reads, the last 9 after the first
+checkpoint, on a freed table (length -1).
+
+Effect: functions after the checkpoint do not free the replaced boxed numbers.
+4.2 M stores of two floats kept 388 MB; the same loops in functions before the
+checkpoint kept 1 MB. No crash was observed.
+
+Fix: `rsf_module_tables_promote_v1`, called at the function checkpoint. With the
+fix all 24 reads see the live table.
+
+Still open: `_rsf_owned_struct_array_fields_v1` (`SIMPLE_NATIVE_TEXT_RC=3` only)
+is filled in the prescan scope of the driver (`driver_pipeline_lowering.spl`),
+which ends without keeping it, so it is freed before any module is lowered. Found
+by reading in the review, not measured. The checkpoint is too late to keep it.
+
+Test: `sh test/01_unit/compiler/50.mir/native/peak_memory.shs <simple>`, program
+`peak_list_field_numbers_late_function`: 98 MB before, 1.6 MB after.
