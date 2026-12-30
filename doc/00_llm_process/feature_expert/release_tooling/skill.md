@@ -19,6 +19,7 @@ Maintain feature-specific process knowledge for Release and Tooling. Use this sk
 - [Version](../../../VERSION)
 - [Changelog](../../../CHANGELOG.md)
 - [Windows SDK handover](../../../03_plan/release/1.0.0/windows_sdk_handover_2026-12-25.md): state, evidence and next steps
+- `sdk-release.yml` refuses early instead of building for hours: `simple_rc_tag` must be named, the commit must hold every script the workflow runs, the tools release must hold the SDK's tools, and the named compiler must first build two small programs (`scripts/release/compiler-native-smoke.shs`)
 
 ## Update Rule
 
