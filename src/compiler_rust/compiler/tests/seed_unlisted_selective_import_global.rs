@@ -783,3 +783,22 @@ fn nested_function_returned_by_a_library() {
     assert_eq!(run_interp_flattened(&files, "main.spl"), Ok(89950));
     assert_eq!(run_interp_unflattened(&files, "main.spl"), Ok(89950));
 }
+
+/// A default that names a variable reads its value of the moment of the call,
+/// also right after the caller wrote it.
+#[test]
+fn default_that_names_a_variable_reads_the_last_write() {
+    let lib = "pub var count: i64 = 1\npub fn bump():\n    count = count + 1\npub fn take(n: i64 = count) -> i64:\n    n\npub fn own() -> i64:\n    count = 8\n    take()\n";
+    let body = "count = 5\nval a: i64 = take()\nbump()\nval b: i64 = take()\nval c: i64 = own()\n";
+    let sum = "a * 100 + b * 10 + c";
+    let in_main = format!(
+        "use quarry.{{count, bump, take, own}}\nfn main() -> i64:\n    {}\n    {sum}\n",
+        body.trim_end().replace('\n', "\n    ")
+    );
+    let top_level = format!("use quarry.{{count, bump, take, own}}\n{body}val r: i64 = {sum}\nreturn r.to_i32()\n");
+    for main in [in_main, top_level] {
+        let files = [("quarry.spl", lib), ("main.spl", main.as_str())];
+        assert_eq!(run_interp_flattened(&files, "main.spl"), Ok(568), "{main}");
+        assert_eq!(run_interp_unflattened(&files, "main.spl"), Ok(568), "{main}");
+    }
+}

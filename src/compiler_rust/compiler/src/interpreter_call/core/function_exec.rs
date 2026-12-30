@@ -348,6 +348,25 @@ fn default_names_nothing(expr: &Expr) -> bool {
     }
 }
 
+/// The value of a default that only names a scalar of `owner`, or one that it
+/// imports: what the frame of `with_definition_env` would find, without the
+/// frame. `None` when that is not certain, as while the caller holds a write to
+/// a module variable that it has not published.
+fn named_scalar_default(expr: &Expr, owner: &Arc<str>, caller_env: &Env) -> Option<Value> {
+    let Expr::Identifier(name) = expr else {
+        return None;
+    };
+    if caller_env.nonlocal_overlay_len() != 0 {
+        return None;
+    }
+    let value = owned_global(owner, name).or_else(|| {
+        let bindings = owner_bindings(owner)?;
+        let (source, source_name) = bindings.get(name)?.into_owned();
+        owned_global(&source, &source_name)
+    })?;
+    matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)).then_some(value)
+}
+
 /// Evaluates the default of a parameter or a field, written in module `owner`.
 /// `captured_env` is what a function without an owner closed over; with neither
 /// (a type declared in a block) the default sees the constructing frame.
@@ -364,6 +383,9 @@ pub(crate) fn evaluate_default(
 ) -> Result<Value, CompileError> {
     if default_names_nothing(default) || (owner.is_none() && captured_env.is_none()) {
         return evaluate_expr(default, caller_env, functions, classes, enums, impl_methods);
+    }
+    if let Some(value) = owner.and_then(|owner| named_scalar_default(default, owner, caller_env)) {
+        return Ok(value);
     }
     let empty = Env::shared_empty();
     with_definition_env(owner, captured_env.unwrap_or(&empty), caller_env, |env| {
