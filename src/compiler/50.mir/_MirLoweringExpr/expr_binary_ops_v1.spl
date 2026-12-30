@@ -212,13 +212,13 @@ impl MirLowering:
         non-zero literal divisors; a divisor lowered to a non-zero constant
         (module `val`) is skipped here (todo 1108).
 
-        Non-hosted targets (freestanding, wasm, GPU kernel, VHDL, and unknown
-        OS such as the SimpleOS in-guest compiler) have no runtime defining
-        rt_trap_div_zero, so the runtime trap cannot be emitted there. Fail
-        closed instead: a divisor lowered to a constant zero (literal 0 or a
-        folded `val ZERO = 0`) is a compile-time error on those targets,
-        not an unchecked Div/Rem (todo 1244). A variable divisor still
-        lowers bare -- no non-hosted runtime check exists yet."""
+        Non-hosted targets (freestanding, wasm, and unknown OS such as the
+        SimpleOS in-guest compiler) have no runtime defining rt_trap_div_zero.
+        They get the same zero check with `terminate_abort` alone, which every
+        backend lowers like `panic()` (rt_panic or a hardware trap). A divisor
+        lowered to a constant zero is a compile-time error there. A GPU kernel
+        or VHDL lowering cannot diverge, so a variable divisor stays bare on
+        those two (todo 1244)."""
         if self.divisor_is_nonzero_int_const_v1(divisor):
             return
         if not self.int_div_zero_trap_target_v1():
@@ -227,7 +227,9 @@ impl MirLowering:
                 val target_os = self.get_target_os()
                 val target_arch = self.get_target_arch()
                 self.error_fatal("E-MIR-DIV-ZERO: {op_name} by a constant zero divisor on a non-hosted target (os={target_os} arch={target_arch}) has no runtime trap (rt_trap_div_zero is hosted-only); refusing to lower this to an unchecked Div/Rem (todo 1244)", None)
-            return
+                return
+            if self.current_gpu_lowering_caps.is_gpu_kernel or self.current_has_vhdl_metadata:
+                return
         var b = self.builder
         var divisor_word = divisor
         if val divisor_type = self.local_mir_type_of(divisor):
@@ -241,11 +243,12 @@ impl MirLowering:
         val ok_block = b.new_block(Some("{block_label}_ok"))
         b.terminate_if(mir_operand_copy(divisor_is_zero), fail_block, ok_block)
         b.switch_to_block(fail_block)
-        val trap_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_trap_div_zero"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        b.emit_call(trap_op, [mir_operand_const_int(if is_modulo: 1 else: 0)], MirType.unit())
+        if self.int_div_zero_trap_target_v1():
+            val trap_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_trap_div_zero"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            b.emit_call(trap_op, [mir_operand_const_int(if is_modulo: 1 else: 0)], MirType.unit())
         b.terminate_abort(if is_modulo: "modulo by zero" else: "division by zero")
         b.switch_to_block(ok_block)
         self.builder = b
