@@ -1,0 +1,155 @@
+"""
+# Reproducer: HIR interpreter module val initializer runs twice on retry
+
+Reproducer for `interp_failing_val_initializer_runs_twice_2026-12-23`.
+
+Verifies that module `val` initializers that read a later `val` (through a
+local function, cross-module callback, or cross-module import cycle) or fail
+with a runtime error evaluate their side effects once rather than repeating
+across retry and error-reporting passes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val PROBE_ENV_KEY = "SIMPLE_INTERP_VAL_INIT_REPRO_PROBE"
+
+fn run_sources(sources: [SourceFile]) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        modules[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, log)
+        if parser_has_errors():
+            return "parse error in {s.module_name}: {parser_get_errors().join("; ")}"
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        var lowering = hirlowering_for_module(s.path, surfaces)
+        val m = lowering.lower_parser_module_unstub(modules[s.module_name], lowered.len() == 0)
+        for err in lowering.errors:
+            match err.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return "hir error in {s.module_name}: {err.message}"
+        lowered[s.module_name] = m
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): "ok:" + v
+        case Ok(BackendResult.Value(Value.Int(n))): "ok_int:{n}"
+        case Ok(BackendResult.Value(v)): "ok_val:" + v.to_text()
+        case Ok(_): "ok_other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter module val initializer single-evaluation reproducer":
+    it "evaluates a same-module val referencing a later val through a function once":
+        val src = """var log = ""
+fn note(t: text):
+    log = log + t
+fn shout() -> i64:
+    note("shout;")
+    part
+val loud = shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        expect(run_sources([SourceFile(path: "vinit_same.spl", content: src, module_name: "vinit_same")])).to_equal("ok:shout;:41")
+
+    it "evaluates a cross-module callback val reading a later local val once":
+        val prov_src = """use vinit_cb_entry.{read_part, note}
+pub fn prov_shout() -> i64:
+    note("prov;")
+    read_part()
+"""
+        val entry_src = """use vinit_cb_prov.{prov_shout}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn read_part() -> i64:
+    note("cb;")
+    part
+val loud = prov_shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got = run_sources([
+            SourceFile(path: "vinit_cb_entry.spl", content: entry_src, module_name: "vinit_cb_entry"),
+            SourceFile(path: "vinit_cb_prov.spl", content: prov_src, module_name: "vinit_cb_prov")
+        ])
+        expect(got).to_equal("ok:prov;cb;:41")
+
+    it "evaluates acyclic vals across mutually-importing modules once":
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val first_src = """use vinit_mc_journal.{note}
+use vinit_mc_second.{second_read}
+fn shout_seen() -> i64:
+    note("seen;")
+    second_read()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val second_src = """use vinit_mc_journal.{note}
+use vinit_mc_first.{seen, first_seen}
+fn nine() -> i64:
+    9
+val late = nine()
+fn shout_echo() -> i64:
+    note("echo;")
+    first_seen()
+val echo = shout_echo()
+pub fn second_read() -> i64:
+    late
+pub fn second_echo() -> i64:
+    echo
+"""
+        val main_src = """use vinit_mc_journal.{journal}
+use vinit_mc_first.{first_seen}
+use vinit_mc_second.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got = run_sources([
+            SourceFile(path: "vinit_mc_main.spl", content: main_src, module_name: "vinit_mc_main"),
+            SourceFile(path: "vinit_mc_first.spl", content: first_src, module_name: "vinit_mc_first"),
+            SourceFile(path: "vinit_mc_second.spl", content: second_src, module_name: "vinit_mc_second"),
+            SourceFile(path: "vinit_mc_journal.spl", content: journal_src, module_name: "vinit_mc_journal")
+        ])
+        expect(got).to_equal("ok:seen;echo;:99")
+
+    it "evaluates a failing val initializer with a runtime error once":
+        val _reset = env_set(PROBE_ENV_KEY, "")
+        val src = """extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+fn bad() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_REPRO_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_REPRO_PROBE", cur + "B")
+    val z = 0
+    1 / z
+val broken = bad()
+val ok = 1
+fn main() -> i64:
+    ok
+"""
+        val got = run_sources([SourceFile(path: "vinit_div0.spl", content: src, module_name: "vinit_div0")])
+        val seen = env_get_opt(PROBE_ENV_KEY) ?? ""
+        val _clean = env_set(PROBE_ENV_KEY, "")
+        expect(got).to_equal("err:vinit_div0.broken: division by zero")
+        expect(seen).to_equal("B")
