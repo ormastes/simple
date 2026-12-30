@@ -91,25 +91,27 @@ var _cff_cached_face: _CffParsedFace = _CffParsedFace(
 fn _cff_empty_index(pos: i64) -> _CffIndexView:
     _CffIndexView(ok: false, count: 0, off_size: 0, offsets_pos: 0, data_base: 0, next_pos: pos)
 
-fn _cff_read_be(blob: [u8], pos: i64, nbytes: i64) -> i64:
-    if pos < 0 or nbytes <= 0 or nbytes > 4 or pos > blob.len() or nbytes > blob.len() - pos:
+# These helpers take the font, not `font.blob`: compiled code copies an array field that
+# is passed on, which was the whole font three times per glyph.
+fn _cff_read_be(font: OtFont, pos: i64, nbytes: i64) -> i64:
+    if pos < 0 or nbytes <= 0 or nbytes > 4 or pos > font.blob.len() or nbytes > font.blob.len() - pos:
         return -1
     var acc: i64 = 0
     var i: i64 = 0
     while i < nbytes:
-        acc = (acc << 8) | (blob[pos + i] as i64)
+        acc = (acc << 8) | (font.blob[pos + i] as i64)
         i = i + 1
     acc
 
-fn _cff_parse_index(blob: [u8], pos: i64, limit: i64) -> _CffIndexView:
+fn _cff_parse_index(font: OtFont, pos: i64, limit: i64) -> _CffIndexView:
     if pos < 0 or limit < pos or limit - pos < 2:
         return _cff_empty_index(pos)
-    val count = read_u16_be(blob, pos) as i64
+    val count = read_u16_be(font.blob, pos) as i64
     if count == 0:
         return _CffIndexView(ok: true, count: 0, off_size: 0, offsets_pos: 0, data_base: pos + 2, next_pos: pos + 2)
     if limit - pos < 3:
         return _cff_empty_index(pos)
-    val off_size = blob[pos + 2] as i64
+    val off_size = font.blob[pos + 2] as i64
     if off_size < 1 or off_size > 4:
         return _cff_empty_index(pos)
     val offsets_pos = pos + 3
@@ -117,7 +119,7 @@ fn _cff_parse_index(blob: [u8], pos: i64, limit: i64) -> _CffIndexView:
         return _cff_empty_index(pos)
     val offsets_end = offsets_pos + (count + 1) * off_size
     val data_base = offsets_end - 1
-    val last_off = _cff_read_be(blob, offsets_pos + count * off_size, off_size)
+    val last_off = _cff_read_be(font, offsets_pos + count * off_size, off_size)
     if last_off < 1 or last_off > limit - data_base:
         return _cff_empty_index(pos)
     _CffIndexView(
@@ -129,11 +131,11 @@ fn _cff_parse_index(blob: [u8], pos: i64, limit: i64) -> _CffIndexView:
         next_pos: data_base + last_off
     )
 
-fn _cff_index_span(blob: [u8], view: _CffIndexView, idx: i64, limit: i64) -> _CffSpan:
+fn _cff_index_span(font: OtFont, view: _CffIndexView, idx: i64, limit: i64) -> _CffSpan:
     if not view.ok or idx < 0 or idx >= view.count:
         return _CffSpan(ok: false, start: 0, end_pos: 0)
-    val o0 = _cff_read_be(blob, view.offsets_pos + idx * view.off_size, view.off_size)
-    val o1 = _cff_read_be(blob, view.offsets_pos + (idx + 1) * view.off_size, view.off_size)
+    val o0 = _cff_read_be(font, view.offsets_pos + idx * view.off_size, view.off_size)
+    val o1 = _cff_read_be(font, view.offsets_pos + (idx + 1) * view.off_size, view.off_size)
     if o0 < 1 or o1 < o0:
         return _CffSpan(ok: false, start: 0, end_pos: 0)
     val start = view.data_base + o0
@@ -142,19 +144,19 @@ fn _cff_index_span(blob: [u8], view: _CffIndexView, idx: i64, limit: i64) -> _Cf
         return _CffSpan(ok: false, start: 0, end_pos: 0)
     _CffSpan(ok: true, start: start, end_pos: end_pos)
 
-fn _cff_parse_dict(blob: [u8], start: i64, end_pos: i64) -> [_CffDictEntry]:
+fn _cff_parse_dict(font: OtFont, start: i64, end_pos: i64) -> [_CffDictEntry]:
     var out: [_CffDictEntry] = []
     var operands: [i64] = []
     var i = start
     while i < end_pos:
         if out.len() >= 1024:
             return out
-        val b0 = blob[i] as i64
+        val b0 = font.blob[i] as i64
         if b0 <= 21:
             if b0 == 12:
                 if i + 1 >= end_pos:
                     return out
-                val b1 = blob[i + 1] as i64
+                val b1 = font.blob[i + 1] as i64
                 out.push(_CffDictEntry(op0: 12, op1: b1, operands: operands))
                 operands = []
                 i = i + 2
@@ -165,12 +167,12 @@ fn _cff_parse_dict(blob: [u8], start: i64, end_pos: i64) -> [_CffDictEntry]:
         elif b0 == 28:
             if end_pos - i < 3 or operands.len() >= _CFF_MAX_DICT_OPERANDS:
                 return out
-            operands.push(read_i16_be(blob, i + 1) as i64)
+            operands.push(read_i16_be(font.blob, i + 1) as i64)
             i = i + 3
         elif b0 == 29:
             if end_pos - i < 5 or operands.len() >= _CFF_MAX_DICT_OPERANDS:
                 return out
-            val raw = read_u32_be(blob, i + 1) as i64
+            val raw = read_u32_be(font.blob, i + 1) as i64
             val signed = if raw >= 2147483648: raw - 4294967296 else: raw
             operands.push(signed)
             i = i + 5
@@ -179,7 +181,7 @@ fn _cff_parse_dict(blob: [u8], start: i64, end_pos: i64) -> [_CffDictEntry]:
                 return out
             i = i + 1
             while i < end_pos:
-                val nib = blob[i] as i64
+                val nib = font.blob[i] as i64
                 i = i + 1
                 if (nib >> 4) == 15 or (nib & 15) == 15:
                     break
@@ -192,12 +194,12 @@ fn _cff_parse_dict(blob: [u8], start: i64, end_pos: i64) -> [_CffDictEntry]:
         elif b0 >= 247 and b0 <= 250:
             if end_pos - i < 2 or operands.len() >= _CFF_MAX_DICT_OPERANDS:
                 return out
-            operands.push((b0 - 247) * 256 + (blob[i + 1] as i64) + 108)
+            operands.push((b0 - 247) * 256 + (font.blob[i + 1] as i64) + 108)
             i = i + 2
         elif b0 >= 251 and b0 <= 254:
             if end_pos - i < 2 or operands.len() >= _CFF_MAX_DICT_OPERANDS:
                 return out
-            operands.push(0 - (b0 - 251) * 256 - (blob[i + 1] as i64) - 108)
+            operands.push(0 - (b0 - 251) * 256 - (font.blob[i + 1] as i64) - 108)
             i = i + 2
         else:
             i = i + 1
@@ -209,7 +211,7 @@ fn _cff_dict_find(entries: [_CffDictEntry], op0: i64, op1: i64) -> Option<[i64]>
             return Some(entry.operands)
     None
 
-fn _cff_parse_private_subrs(blob: [u8], cff_start: i64, cff_end: i64, dict_entries: [_CffDictEntry]) -> _CffFdSubrs:
+fn _cff_parse_private_subrs(font: OtFont, cff_start: i64, cff_end: i64, dict_entries: [_CffDictEntry]) -> _CffFdSubrs:
     val priv_ops = match _cff_dict_find(dict_entries, 18, -1):
         Some(v): v
         None: return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
@@ -222,7 +224,7 @@ fn _cff_parse_private_subrs(blob: [u8], cff_start: i64, cff_end: i64, dict_entri
     val priv_off = cff_start + priv_rel
     if priv_size > cff_end - priv_off:
         return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
-    val pdict = _cff_parse_dict(blob, priv_off, priv_off + priv_size)
+    val pdict = _cff_parse_dict(font, priv_off, priv_off + priv_size)
     val subr_ops = match _cff_dict_find(pdict, 19, -1):
         Some(v): v
         None: return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
@@ -232,7 +234,7 @@ fn _cff_parse_private_subrs(blob: [u8], cff_start: i64, cff_end: i64, dict_entri
     if subr_rel < 0 or subr_rel > cff_end - priv_off:
         return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
     val lsubr_pos = priv_off + subr_rel
-    val view = _cff_parse_index(blob, lsubr_pos, cff_end)
+    val view = _cff_parse_index(font, lsubr_pos, cff_end)
     _CffFdSubrs(has_subrs: view.ok and view.count > 0, lsubrs: view)
 
 fn _cff_get_face(font: OtFont, cff_table: OtTable) -> Option<_CffParsedFace>:
@@ -251,29 +253,29 @@ fn _cff_get_face(font: OtFont, cff_table: OtTable) -> Option<_CffParsedFace>:
     val hdr_size = font.blob[cff_start + 2] as i64
     if major != 1 or hdr_size < 4 or hdr_size > cff_len:
         return None
-    val name_idx = _cff_parse_index(font.blob, cff_start + hdr_size, cff_end)
+    val name_idx = _cff_parse_index(font, cff_start + hdr_size, cff_end)
     if not name_idx.ok:
         return None
-    val top_idx = _cff_parse_index(font.blob, name_idx.next_pos, cff_end)
+    val top_idx = _cff_parse_index(font, name_idx.next_pos, cff_end)
     if not top_idx.ok or top_idx.count < 1:
         return None
-    val top_span = _cff_index_span(font.blob, top_idx, 0, cff_end)
+    val top_span = _cff_index_span(font, top_idx, 0, cff_end)
     if not top_span.ok:
         return None
-    val top_dict = _cff_parse_dict(font.blob, top_span.start, top_span.end_pos)
-    val str_idx = _cff_parse_index(font.blob, top_idx.next_pos, cff_end)
+    val top_dict = _cff_parse_dict(font, top_span.start, top_span.end_pos)
+    val str_idx = _cff_parse_index(font, top_idx.next_pos, cff_end)
     if not str_idx.ok:
         return None
-    val gsubrs = _cff_parse_index(font.blob, str_idx.next_pos, cff_end)
+    val gsubrs = _cff_parse_index(font, str_idx.next_pos, cff_end)
     val cs_ops = match _cff_dict_find(top_dict, 17, -1):
         Some(v): v
         None: return None
     if cs_ops.len() < 1 or cs_ops[0] < 0 or cs_ops[0] > cff_len:
         return None
-    val charstrings = _cff_parse_index(font.blob, cff_start + cs_ops[0], cff_end)
+    val charstrings = _cff_parse_index(font, cff_start + cs_ops[0], cff_end)
     if not charstrings.ok or charstrings.count <= 0:
         return None
-    val top_priv = _cff_parse_private_subrs(font.blob, cff_start, cff_end, top_dict)
+    val top_priv = _cff_parse_private_subrs(font, cff_start, cff_end, top_dict)
     var fdselect_pos: i64 = -1
     if val Some(fds_ops) = _cff_dict_find(top_dict, 12, 37):
         if fds_ops.len() >= 1 and fds_ops[0] >= 0 and fds_ops[0] <= cff_len:
@@ -281,14 +283,14 @@ fn _cff_get_face(font: OtFont, cff_table: OtTable) -> Option<_CffParsedFace>:
     var fd_subrs: [_CffFdSubrs] = []
     if val Some(fda_ops) = _cff_dict_find(top_dict, 12, 36):
         if fda_ops.len() >= 1 and fda_ops[0] >= 0 and fda_ops[0] <= cff_len:
-            val fda_view = _cff_parse_index(font.blob, cff_start + fda_ops[0], cff_end)
+            val fda_view = _cff_parse_index(font, cff_start + fda_ops[0], cff_end)
             if fda_view.ok and fda_view.count <= _CFF_MAX_FDS:
                 var fi: i64 = 0
                 while fi < fda_view.count:
-                    val fspan = _cff_index_span(font.blob, fda_view, fi, cff_end)
+                    val fspan = _cff_index_span(font, fda_view, fi, cff_end)
                     if fspan.ok:
-                        val fdict = _cff_parse_dict(font.blob, fspan.start, fspan.end_pos)
-                        fd_subrs.push(_cff_parse_private_subrs(font.blob, cff_start, cff_end, fdict))
+                        val fdict = _cff_parse_dict(font, fspan.start, fspan.end_pos)
+                        fd_subrs.push(_cff_parse_private_subrs(font, cff_start, cff_end, fdict))
                     else:
                         fd_subrs.push(_CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0)))
                     fi = fi + 1
@@ -309,19 +311,19 @@ fn _cff_get_face(font: OtFont, cff_table: OtTable) -> Option<_CffParsedFace>:
     _cff_cached_face = parsed
     Some(parsed)
 
-fn _cff_lookup_fd(blob: [u8], face: _CffParsedFace, gid: i64) -> i64:
+fn _cff_lookup_fd(font: OtFont, face: _CffParsedFace, gid: i64) -> i64:
     val pos = face.fdselect_pos
     if gid < 0 or pos < face.cff_start or pos >= face.cff_end:
         return -1
-    val fmt = blob[pos] as i64
+    val fmt = font.blob[pos] as i64
     if fmt == 0:
         if gid >= face.cff_end - pos - 1:
             return -1
-        return blob[pos + 1 + gid] as i64
+        return font.blob[pos + 1 + gid] as i64
     if fmt == 3:
         if pos + 3 > face.cff_end:
             return -1
-        val n_ranges = read_u16_be(blob, pos + 1) as i64
+        val n_ranges = read_u16_be(font.blob, pos + 1) as i64
         if n_ranges <= 0 or pos + 3 + n_ranges * 3 + 2 > face.cff_end:
             return -1
         var lo: i64 = 0
@@ -329,14 +331,14 @@ fn _cff_lookup_fd(blob: [u8], face: _CffParsedFace, gid: i64) -> i64:
         while lo <= hi:
             val mid = (lo + hi) / 2
             val rpos = pos + 3 + mid * 3
-            val first = read_u16_be(blob, rpos) as i64
-            val next_first = read_u16_be(blob, rpos + 3) as i64
+            val first = read_u16_be(font.blob, rpos) as i64
+            val next_first = read_u16_be(font.blob, rpos + 3) as i64
             if gid < first:
                 hi = mid - 1
             elif gid >= next_first:
                 lo = mid + 1
             else:
-                return blob[rpos + 2] as i64
+                return font.blob[rpos + 2] as i64
     -1
 
 fn _cff_subr_bias(count: i64) -> i64:
@@ -416,7 +418,7 @@ fn _cff_consume_stems(mut st: _CffExecState):
     st.stack = []
 
 fn _cff_exec_span(
-    blob: [u8],
+    font: OtFont,
     face: _CffParsedFace,
     lsubrs: _CffIndexView,
     has_lsubrs: bool,
@@ -434,18 +436,18 @@ fn _cff_exec_span(
             st.abort = true
             return
         st.ops_left = st.ops_left - 1
-        val b0 = blob[pos] as i64
+        val b0 = font.blob[pos] as i64
         if b0 == 28:
             if end_pos - pos < 3 or st.stack.len() >= _CFF_MAX_STACK:
                 st.abort = true
                 return
-            st.stack.push(read_i16_be(blob, pos + 1) as f64)
+            st.stack.push(read_i16_be(font.blob, pos + 1) as f64)
             pos = pos + 3
         elif b0 == 255:
             if end_pos - pos < 5 or st.stack.len() >= _CFF_MAX_STACK:
                 st.abort = true
                 return
-            val raw = read_u32_be(blob, pos + 1) as i64
+            val raw = read_u32_be(font.blob, pos + 1) as i64
             val signed = if raw >= 2147483648: raw - 4294967296 else: raw
             st.stack.push((signed as f64) / 65536.0)
             pos = pos + 5
@@ -459,13 +461,13 @@ fn _cff_exec_span(
             if end_pos - pos < 2 or st.stack.len() >= _CFF_MAX_STACK:
                 st.abort = true
                 return
-            st.stack.push(((b0 - 247) * 256 + (blob[pos + 1] as i64) + 108) as f64)
+            st.stack.push(((b0 - 247) * 256 + (font.blob[pos + 1] as i64) + 108) as f64)
             pos = pos + 2
         elif b0 >= 251 and b0 <= 254:
             if end_pos - pos < 2 or st.stack.len() >= _CFF_MAX_STACK:
                 st.abort = true
                 return
-            st.stack.push((0 - (b0 - 251) * 256 - (blob[pos + 1] as i64) - 108) as f64)
+            st.stack.push((0 - (b0 - 251) * 256 - (font.blob[pos + 1] as i64) - 108) as f64)
             pos = pos + 2
         elif b0 == 10:
             # callsubr
@@ -477,11 +479,11 @@ fn _cff_exec_span(
                 st.abort = true
                 return
             val idx = (s_num as i64) + _cff_subr_bias(lsubrs.count)
-            val span = _cff_index_span(blob, lsubrs, idx, face.cff_end)
+            val span = _cff_index_span(font, lsubrs, idx, face.cff_end)
             if not span.ok:
                 st.abort = true
                 return
-            _cff_exec_span(blob, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
+            _cff_exec_span(font, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
             pos = pos + 1
         elif b0 == 29:
             # callgsubr
@@ -493,11 +495,11 @@ fn _cff_exec_span(
                 st.abort = true
                 return
             val idx = (g_num as i64) + _cff_subr_bias(face.gsubrs.count)
-            val span = _cff_index_span(blob, face.gsubrs, idx, face.cff_end)
+            val span = _cff_index_span(font, face.gsubrs, idx, face.cff_end)
             if not span.ok:
                 st.abort = true
                 return
-            _cff_exec_span(blob, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
+            _cff_exec_span(font, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
             pos = pos + 1
         elif b0 == 11:
             return
@@ -666,7 +668,7 @@ fn _cff_exec_span(
             if pos + 1 >= end_pos:
                 st.abort = true
                 return
-            val esc = blob[pos + 1] as i64
+            val esc = font.blob[pos + 1] as i64
             val n = st.stack.len()
             if esc == 34 and n >= 7:
                 # hflex: dx1, dx2, dy2, dx3, dx4, dx5, dx6
@@ -710,13 +712,13 @@ pub fn parse_sfnt_cff_outline_commands(font: OtFont, glyph_id: u32) -> Option<[S
     val gid = glyph_id as i64
     if gid < 0 or gid >= face.charstrings.count:
         return None
-    val span = _cff_index_span(font.blob, face.charstrings, gid, face.cff_end)
+    val span = _cff_index_span(font, face.charstrings, gid, face.cff_end)
     if not span.ok:
         return None
     var use_has_lsubrs = face.has_lsubrs
     var use_lsubrs = face.lsubrs
     if face.fdselect_pos >= 0 and face.fd_subrs.len() > 0:
-        val fd = _cff_lookup_fd(font.blob, face, gid)
+        val fd = _cff_lookup_fd(font, face, gid)
         if fd >= 0 and fd < face.fd_subrs.len():
             use_has_lsubrs = face.fd_subrs[fd].has_subrs
             use_lsubrs = face.fd_subrs[fd].lsubrs
@@ -732,7 +734,7 @@ pub fn parse_sfnt_cff_outline_commands(font: OtFont, glyph_id: u32) -> Option<[S
         stack: [],
         cmds: []
     )
-    _cff_exec_span(font.blob, face, use_lsubrs, use_has_lsubrs, span.start, span.end_pos, 0, st)
+    _cff_exec_span(font, face, use_lsubrs, use_has_lsubrs, span.start, span.end_pos, 0, st)
     if st.abort:
         return None
     _cff_close_if_open(st)

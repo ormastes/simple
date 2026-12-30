@@ -115,10 +115,10 @@ pub use objects::jit_literal_index_reader;
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
 pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 pub use value_struct_layout::{
-    alloc_typed_struct_raw, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
-    register_value_struct_layout, rt_struct_type_id_of, unregister_value_struct_layout,
-    write_struct_i64, write_struct_u32, write_struct_u64, ValueStructFieldKind, ValueStructFieldLayout,
-    ValueStructLayout,
+    alloc_typed_struct_raw, decode_struct_char_slot, lookup_struct_display_layout, lookup_value_struct,
+    read_struct_i64, read_struct_u32, read_struct_u64, register_class_display_layout, register_value_struct_layout,
+    rt_struct_type_id_of, unregister_value_struct_layout, write_struct_i64, write_struct_u32, write_struct_u64,
+    ValueStructFieldKind, ValueStructFieldLayout, ValueStructLayout,
 };
 
 // Re-export SFFI object types

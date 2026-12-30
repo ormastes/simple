@@ -79,3 +79,9 @@ origin/main` with the seed symlinked into `bin/`. Agents fix only mechanical
 failures (imports, exports, annotations, fixtures, obvious lib bugs) and land
 with `--no-verify`; everything else goes into a dated `doc/08_tracking/bug/`
 record — latest `unit_sweep_language_and_interpreter_gaps_2026-08-26.md`.
+
+## Portfolio shared components
+
+- Design: [`doc/03_plan/app/universal_platform/simply_portfolio_shared_components.md`](../../03_plan/app/universal_platform/simply_portfolio_shared_components.md)
+- Group rule: other repos import its code -> `lib`; other repos call it as a service -> `infra`; otherwise -> `app`.
+- Shared logic goes to the SDK or a lib repo first, never copied into an app repo.

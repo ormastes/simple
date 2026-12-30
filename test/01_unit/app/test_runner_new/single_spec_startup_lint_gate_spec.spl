@@ -10,8 +10,9 @@ and P0 in-process frozen trace worker identity regression:
    `trace_qualification_main`, or `compiler.driver.*`.
 2. `trace_lazy_seams.spl` uses function-local `use` statements so:
    - ordinary source-mode runs skip loading the 350+ compiler-driver modules;
-   - native AOT closure discovery (`_driver_entry_import_module_paths`) still links
-     both `trace_worker_dispatch` and `trace_qualification_main` into `simple_test_runner`;
+   - native AOT closure discovery (`_driver_entry_import_module_paths`) links
+     both `trace_worker_dispatch` and `trace_qualification_main` into
+     `simple_trace_runner`, and neither into `simple_test_runner`;
    - frozen trace worker dispatch and public trace qualification execute 100% IN-PROCESS
      inside the pinned worker/parent PID, preserving exact `/proc/self/exe` and `argv[0]`
      without spawning a child `run` command.
@@ -43,6 +44,7 @@ val RUNNER_ENTRY = "src/app/test_runner_new/main.spl"
 val RUNNER_MAIN = "src/app/test_runner_new/test_runner_main.spl"
 val NATIVE_STAGE = "src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl"
 val TRACE_LAZY_SEAMS = "src/app/test_runner_new/trace_lazy_seams.spl"
+val TRACE_RUNNER_ENTRY = "src/app/test_runner_new/trace_runner_main.spl"
 
 fn _hex_nibble(b: i64) -> i64:
     if b >= 48 and b <= 57:
@@ -105,6 +107,13 @@ describe "single-spec test runner startup closure gate":
         val aot_imports = _driver_entry_import_module_paths(seam_src)
         expect(_any_line_contains(aot_imports, "app.test_runner_new.trace_worker_dispatch")).to_equal(true)
         expect(_any_line_contains(aot_imports, "app.test_runner_new.trace_qualification_main")).to_equal(true)
+        val tool_imports = _driver_entry_import_module_paths(file_read(TRACE_RUNNER_ENTRY) ?? "")
+        expect(_any_line_contains(tool_imports, "app.test_runner_new.trace_lazy_seams")).to_equal(true)
+        for path in [RUNNER_ENTRY, RUNNER_MAIN]:
+            val runner_imports = _driver_entry_import_module_paths(file_read(path) ?? "")
+            expect(_any_line_contains(runner_imports, "app.test_runner_new.trace_public_admission")).to_equal(true)
+            for compiler_seam in ["trace_lazy_seams", "trace_worker_dispatch", "trace_qualification_main"]:
+                expect(_any_line_contains(runner_imports, compiler_seam)).to_equal(false)
 
     it "dispatches frozen trace worker and qualification parent in-process preserving pinned executable digest and argv[0]":
         val pinned_worker = "/opt/pinned/simple_test_runner"

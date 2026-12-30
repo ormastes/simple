@@ -171,10 +171,12 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
             result[i++] = rt_oom_strdup("directory listing", ent->d_name);
         }
     }
-    result[count] = NULL;
+    /* Another process can remove entries between the two passes: report what
+     * the second one found, never the uninitialized rest of the array. */
+    result[i] = NULL;
     closedir(dir);
     
-    *out_count = count;
+    *out_count = i;
     return result;
 }
 
