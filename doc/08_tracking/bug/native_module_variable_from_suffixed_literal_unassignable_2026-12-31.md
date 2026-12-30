@@ -23,8 +23,7 @@ number, and `bool` for `not`.
 39 small native programs, before and after: 22 failed before, 21 of them print the
 right values now, and none of the 17 others changed.
 
-Still open: `var x: char = 'c'` at module level. The static gets the text `"c"` where a
-character is declared, and clang refuses the module ("constant expression type
-mismatch"). Without the written type it works. No wrong value is possible.
+Still open: `var x: char = 'c'` at module level does not build, see
+`native_module_char_variable_does_not_build_2026-12-31.md`.
 
 Spec: `test/01_unit/compiler/50.mir/module_variable_suffix_type_spec.spl`.
