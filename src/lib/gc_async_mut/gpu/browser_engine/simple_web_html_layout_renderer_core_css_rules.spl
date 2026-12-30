@@ -65,6 +65,53 @@ fn _css_root_prefix_is_preamble(prefix: text) -> bool:
 fn _css_strip_comments(css: text) -> text:
     css_strip_comments(css)
 
+fn _css_wrapper_stack_applies(stack: [text], depth: i32, viewport_w: i32, viewport_h: i32) -> bool:
+    var d = 0
+    while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
+        val anc = stack[d].trim()
+        val lanc = anc.lower()
+        if lanc.starts_with("@"):
+            if (
+                lanc == "@media" or
+                lanc.starts_with("@media ") or
+                lanc.starts_with("@media\t") or
+                lanc.starts_with("@media\n") or
+                lanc.starts_with("@media(")
+            ):
+                if not _media_prelude_applies(anc, viewport_w, viewport_h):
+                    return false
+            elif (
+                lanc == "@supports" or
+                lanc.starts_with("@supports ") or
+                lanc.starts_with("@supports\t") or
+                lanc.starts_with("@supports\n") or
+                lanc.starts_with("@supports(")
+            ):
+                if not eval_supports_query(anc.substring(9, anc.byte_len()).trim()):
+                    return false
+            elif (
+                lanc == "@layer" or
+                lanc.starts_with("@layer ") or
+                lanc.starts_with("@layer\t") or
+                lanc.starts_with("@layer\n") or
+                lanc.starts_with("@layer(")
+            ):
+                val _layer_ok = true
+            elif (
+                lanc == "@container" or
+                lanc.starts_with("@container ") or
+                lanc.starts_with("@container\t") or
+                lanc.starts_with("@container\n") or
+                lanc.starts_with("@container(")
+            ):
+                val norm_c = _normalize_container_to_media_prelude(anc)
+                if norm_c == "" or not _media_prelude_applies(norm_c, viewport_w, viewport_h):
+                    return false
+            else:
+                return false
+        d = d + 1
+    true
+
 # How far the walk of _css_root_enclosing_wrappers_apply over one sheet has come. The
 # `:root` blocks are asked for in the order of the sheet, so each walk goes on where
 # the last one stopped; from the start each time, n blocks cost n * n steps.
@@ -130,38 +177,62 @@ fn _css_root_enclosing_wrappers_apply(css: text, walk: _CssWrapperWalk, rp: i64,
     walk.depth = depth
     walk.cursor = cursor
     walk.stmt_start = stmt_start
-    var d = 0
-    while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
-        val anc = stack[d].trim()
-        val lanc = anc.lower()
-        if lanc.starts_with("@"):
-            if (
-                lanc == "@media" or
-                lanc.starts_with("@media ") or
-                lanc.starts_with("@media\t") or
-                lanc.starts_with("@media\n") or
-                lanc.starts_with("@media(")
-            ):
-                if not _media_prelude_applies(anc, viewport_w, viewport_h):
-                    return false
-            elif (
-                lanc == "@supports" or
-                lanc.starts_with("@supports ") or
-                lanc.starts_with("@supports\t") or
-                lanc.starts_with("@supports\n") or
-                lanc.starts_with("@supports(")
-            ):
-                if not eval_supports_query(anc.substring(9, anc.byte_len()).trim()):
-                    return false
-            elif (
-                lanc == "@layer" or
-                lanc.starts_with("@layer ") or
-                lanc.starts_with("@layer\t") or
-                lanc.starts_with("@layer\n") or
-                lanc.starts_with("@layer(")
-            ):
-                val _layer_ok = true
-    true
+    _css_wrapper_stack_applies(stack, depth, viewport_w, viewport_h)
+
+fn _css_split_top_level_decls(body: text) -> [text]:
+    if (
+        find_from(body, "(", 0) < 0 and
+        find_from(body, "\"", 0) < 0 and
+        find_from(body, "'", 0) < 0
+    ):
+        return body.split(";")
+    val n = body.byte_len()
+    var out: [text] = []
+    var quote: i64 = 0
+    var paren = 0
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: quote/paren-aware declaration split of ONE rule body
+        val b = body.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 1
+            elif b == quote:
+                quote = 0
+        elif b == 92:
+            i = i + 1
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41 and paren > 0:
+            paren = paren - 1
+        elif b == 59 and paren == 0:
+            out.push(body.substring(seg_start, i))
+            seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        out.push(body.substring(seg_start, n))
+    out
+
+fn _css_extract_custom_prop_entries(decl_body: text) -> [text]:
+    if find_from(decl_body, "--", 0) < 0:
+        return []
+    var out: [text] = []
+    for item in _css_split_top_level_decls(decl_body):
+        val trimmed = item.trim()
+        val tlen = trimmed.byte_len()
+        if tlen > 3 and trimmed.starts_with("--"):
+            val colon = find_from(trimmed, ":", 2)
+            if colon > 2:
+                val name = trimmed.substring(0, colon).trim()
+                var prop_val = trimmed.substring(colon + 1, tlen).trim()
+                val imp = css_important_marker_start(prop_val)
+                if imp >= 0:
+                    prop_val = prop_val.substring(0, imp).trim()
+                if name.byte_len() > 2 and find_from(name, " ", 0) < 0:
+                    out.push(name + ":" + prop_val + "\n")
+    out
 
 fn _css_collect_at_property_defaults(css: text) -> text:
     if find_from(css, "@property", 0) < 0:
@@ -1237,7 +1308,7 @@ fn _css_scan_rules_simple(css: text, requested_rule_cap: i32) -> CssRuleScan:
 # @allow(primitive_api)
 pub fn extract_css_vw(html: text, viewport_w: i32, trace_stages: bool = false, viewport_h: i32 = -1) -> Rules:
     _extract_css_vw_with_rule_limit(
-        html, viewport_w, trace_stages, CSS_SCAN_CANDIDATE_CAP, viewport_h
+        html, viewport_w, trace_stages, WEB_STYLE_RULE_QUOTA, viewport_h
     )
 
 fn _is_html_space_byte(b: i64) -> bool:
@@ -1713,8 +1784,8 @@ fn _extract_css_vw_with_rule_limit(
 ) -> Rules:
     val rule_limit = if requested_rule_limit < 0:
         0
-    elif requested_rule_limit > CSS_SCAN_CANDIDATE_CAP:
-        CSS_SCAN_CANDIDATE_CAP
+    elif requested_rule_limit > WEB_STYLE_RULE_QUOTA:
+        WEB_STYLE_RULE_QUOTA
     else:
         requested_rule_limit
     if (rule_limit == 0 or not _simple_web_html_source_admitted(
@@ -1941,7 +2012,6 @@ fn _css_read(
         val _ppc_tr = if _ppc_on: default_frame_clock().now_micros() else: 0
         while bi < candidate_count and out_i < remaining_rules:  # cpu-lane-loop-ok: walks the candidate rules _css_scan_rules_simple produced for ONE <style> block; bound is that block's rule count, capped by remaining_rules; once per style invalidation
             var include = true
-            var rule_layer_parts: [text] = []
             val wrapper_start = bounds.wrapper_starts[bi]
             val wrapper_end = (
                 wrapper_start + bounds.wrapper_counts[bi]
@@ -1963,12 +2033,7 @@ fn _css_read(
                             wrapper_prelude.substring(9, wrapper_prelude.byte_len()).trim()
                         )
                     CssWrapperKind.Layer:
-                        val lname = wrapper_prelude.substring(6, wrapper_prelude.byte_len()).trim()
-                        if lname.byte_len() > 0:
-                            rule_layer_parts.push(lname)
-                        else:
-                            anon_layer_seq = anon_layer_seq + 1
-                            rule_layer_parts.push("@anon_" + anon_layer_seq.to_text())
+                        include = true
                     CssWrapperKind.Unsupported:
                         include = false
                 wrapper_i = wrapper_i + 1
@@ -2026,11 +2091,7 @@ fn _css_read(
         group_parts: group_parts,
         group_specificities: group_specificities,
         decls: decls,
-        important_decls: important_decls,
-        custom_props: custom_props,
-        scoped_prop_rules: [],
-        suppressed_root_cls: "",
-        added_root_cls: "")
+        important_decls: important_decls)
     if trace_stages:
         print "[layout-trace] css_result rules={result.group_parts.len()} decls={result.decls.len()}"
     if dropped_rules > 0 or guard < style_count:
