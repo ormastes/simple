@@ -1,0 +1,83 @@
+# @tag:unix
+# Prevention spec for seed_test_core_c_abi_probe_panics_out_of_memory_2026-12-23:
+# verifies that over-cap string allocation rt_string_new("x", UINT64_MAX) also
+# stops with exit code 1 and "panic: out of memory: text:" without aborting the
+# main ABI probe, and that mixed packed-u64 + boxed rt_array_concat preserves
+# exact values across both core_c and simple_core contracts.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.io_runtime.{file_read}
+
+describe "core-C ABI probe OOM and mixed-concat contract prevention":
+    it "verifies over-cap string OOM stop separately from mixed u64+boxed concat":
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.core_c_abi_oom_prev_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+#include "runtime.h"
+
+int main(int argc, char** argv) {
+    __simple_runtime_init();
+    if (argc > 1 && strcmp(argv[1], "--oom-string") == 0) {
+        if (rt_string_new((const uint8_t*)"x", UINT64_MAX) != rt_value_nil()) return 58;
+        __simple_runtime_shutdown();
+        return 0;
+    }
+    SplArray* words = rt_array_new_with_cap_u64(2);
+    SplArray* boxed = rt_array_new(2);
+    if (!words || !boxed) return 10;
+    if (!rt_typed_words_u64_push(words, 0x100000000LL)) return 11;
+    if (!rt_typed_words_u64_push(words, -5LL)) return 12;
+    if (!rt_array_push(boxed, rt_value_int(30))) return 13;
+    SplArray* joined = rt_array_concat(words, boxed);
+    if (!joined || rt_array_len(joined) != 3) return 14;
+    if (rt_value_as_int(rt_array_get(joined, 0)) != 0x100000000LL) return 15;
+    if (rt_value_as_int(rt_array_get(joined, 1)) != -5LL) return 16;
+    if (rt_array_get(joined, 2) != rt_value_int(30)) return 17;
+    int64_t ok = rt_string_new((const uint8_t*)"MIXED_OK", 8);
+    rt_stdout_write(ok);
+    rt_stdout_flush();
+    __simple_runtime_shutdown();
+    return 0;
+}
+EOF
+CC_BIN=$(command -v clang || command -v cc)
+PIE_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  UNDEF_FLAG="-Wl,-undefined,dynamic_lookup"
+else
+  PIE_FLAGS="-fno-pie -no-pie"
+  UNDEF_FLAG="-Wl,--unresolved-symbols=ignore-all"
+fi
+"$CC_BIN" $PIE_FLAGS -std=gnu11 -O1 -D_GNU_SOURCE -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -w \
+  "$WORK/probe.c" \
+  src/runtime/runtime_native.c src/runtime/runtime_any_ops.c src/runtime/runtime_memory.c \
+  src/runtime/runtime_legacy_core.c src/runtime/runtime_memtrack.c src/runtime/runtime_simd_utf8.c \
+  src/runtime/runtime_db.c \
+  -lm -lpthread -ldl "$UNDEF_FLAG" -o "$WORK/probe"
+
+OUT_NORMAL=$("$WORK/probe")
+set +e
+OUT_OOM=$("$WORK/probe" --oom-string 2>"$WORK/oom.err")
+RC_OOM=$?
+set -e
+ERR_OOM=$(cat "$WORK/oom.err")
+printf 'NORMAL=%s\nRC_OOM=%d\nOUT_OOM=%s\nERR_OOM=%s\n' "$OUT_NORMAL" "$RC_OOM" "$OUT_OOM" "$ERR_OOM"
+""")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("NORMAL=MIXED_OK\n")
+        expect(res.stdout).to_contain("RC_OOM=1\n")
+        expect(res.stdout).to_contain("OUT_OOM=\n")
+        expect(res.stdout).to_contain("panic: out of memory: text:")
+
+    it "keeps run_required_abi_probe isolating --oom-array and --oom-string child probes":
+        val src = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tests.rs")
+        expect(src).to_contain("--oom-array")
+        expect(src).to_contain("--oom-string")
+        expect(src).to_contain("panic: out of memory: array: 100000001 x 8 bytes")
+        expect(src).to_contain("panic: out of memory: text:")
