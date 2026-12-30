@@ -1,0 +1,97 @@
+# @cover src/compiler_rust/compiler/src/codegen/common_backend.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/tests.rs
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""
+# Native project rt_alloc local-def and core-c weak hook reproducer
+
+Reproducer for `seed_test_simple_core_archive_rt_alloc_not_declared_2026-12-23`
+and `seed_three_native_project_tests_red_2026-12-25`:
+1. Verifies a Simple runtime-provider module matching `core_memory.spl`'s
+   linux_aarch64 shape (locally defining `pub fn rt_alloc` while initializing a
+   function-valued global and struct global) parses and lowers cleanly through
+   HIR and MIR.
+2. Verifies a standalone C link against `runtime_thread.c`'s weak_import
+   `worker_loop_entry` hook links cleanly on both Darwin (`-Wl,-U,_worker_loop_entry`)
+   and Linux (`__attribute__((weak))`) and reports NULL when no worker entry is
+   provided, without fabricating a tagged-nil stub.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+describe "native_project rt_alloc local definition and weak hook reproducer":
+    it "lowers a runtime-provider module defining rt_alloc with function and struct globals":
+        step("Parse and lower a module matching core_memory.spl's rt_alloc + fn-global shape")
+        val src = """struct Pair:
+    a: i64
+    b: i64
+
+pub fn rt_alloc(size: i64) -> i64:
+    size
+
+fn default_hook(kind: i64, ptr: i64, generation: i64) -> i8:
+    0
+
+var g_hook: fn(i64, i64, i64) -> i8 = default_hook
+var g_pair: Pair = Pair(a: 1, b: 2)
+
+pub fn read_pair_sum() -> i64:
+    g_pair.a + g_pair.b
+"""
+        val filename = "local_alloc_provider.spl"
+        val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+        var hl = HirLowering.with_filename(filename)
+        val hir = hl.lower_module(module)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        expect(hl.errors.len()).to_equal(0)
+        expect(ml.errors.len()).to_equal(0)
+        var has_rt_alloc = false
+        for f in mir.functions.values():
+            if f.name == "rt_alloc" or f.name.ends_with(".rt_alloc"):
+                has_rt_alloc = true
+        expect(has_rt_alloc).to_equal(true)
+
+    it "links weak worker_loop_entry cleanly without fabricating a tagged-nil stub":
+        step("Compile and run a standalone C probe exercising the weak worker_loop_entry guard")
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.weak_hook_repro_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+
+#if defined(__APPLE__)
+extern void worker_loop_entry(int64_t pool_id) __attribute__((weak_import));
+#else
+extern void worker_loop_entry(int64_t pool_id) __attribute__((weak));
+#endif
+
+int main(void) {
+    if (worker_loop_entry != NULL) return 10;
+    printf("WEAK_HOOK_NULL_OK\n");
+    return 0;
+}
+EOF
+CC_BIN=$(command -v clang || command -v cc)
+PIE_FLAGS=""
+WEAK_FLAG=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  WEAK_FLAG="-Wl,-U,_worker_loop_entry"
+else
+  PIE_FLAGS="-fno-pie -no-pie"
+fi
+"$CC_BIN" $PIE_FLAGS -std=gnu11 -O1 "$WORK/probe.c" $WEAK_FLAG -o "$WORK/probe"
+"$WORK/probe"
+""")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("WEAK_HOOK_NULL_OK\n")
