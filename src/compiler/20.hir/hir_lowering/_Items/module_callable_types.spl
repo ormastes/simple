@@ -338,6 +338,8 @@ impl HirLowering:
         reported as W-RET-INFER-001.
         """
         val fn_body_stmts: [Stmt] = fn_decl.body.stmts
+        if fn_decl.name == "main":
+            return None
         if fn_body_stmts.len() == 0:
             return None
         val tail_index: i64 = fn_body_stmts.len() - 1
@@ -379,22 +381,101 @@ impl HirLowering:
                     if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
                         if val tail_tuple = self.tuple_literal_hir_type_v1(tail_items, fn_body_stmts, tail_index, fn_params, 0, fn_decl.span):
                             return Some(tail_tuple)
-                case ExprKind.Call(callee, _):
-                    # Bug native_undeclared_return_call_tail_is_unit_2026-12-30 (Option A):
-                    # an untyped function ending in an own-module non-generic record
-                    # constructor call (`Doc(...)`) always returns that record, never Unit.
-                    # General function/method call tails keep the Unit default (calls may
-                    # be procedures; see untyped_tail_return_infer_spec.spl).
-                    if not self.ambient_bootstrap_enabled() and tail_expr.explicit_call_types.len() == 0:
+                case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
+                    value_shape = true
+                case ExprKind.StructLit(sname, _):
+                    value_shape = true
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0) and not tuple_name_is_locally_shadowed_v1(sname, fn_body_stmts, tail_index, fn_params):
+                        var s_sym = SymbolId(id: -1)
+                        if self.module_filename != "":
+                            val sqraw = self.symbols.lookup_qualified_type_raw(self.module_filename, sname)
+                            if sqraw >= 0:
+                                s_sym = SymbolId(id: sqraw)
+                        if not s_sym.is_valid():
+                            val slooked = self.symbols.lookup_or_invalid(sname)
+                            if slooked.is_valid():
+                                s_sym = slooked
+                        if s_sym.is_valid() and self.nongeneric_record_owners.has(s_sym.id):
+                            return Some(HirType(kind: HirTypeKind.Named(s_sym, []), span: fn_decl.span))
+                case ExprKind.Call(callee, args):
+                    # Bug native_undeclared_return_call_tail_is_unit_2026-12-30:
+                    # unambiguous constructors (`Doc(...)`, `Some(x)`, `Ok(...)`,
+                    # `Err(...)`) always produce a value and must never fall back
+                    # to a silent Unit signature.
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
                         val callee_expr: Expr = callee
+                        val call_args: [CallArg] = args
                         match callee_expr.kind:
                             case ExprKind.Ident(cname):
                                 if not tuple_name_is_locally_shadowed_v1(cname, fn_body_stmts, tail_index, fn_params):
-                                    if val record_ty = self.tuple_own_nongeneric_record_type_v1(cname, fn_decl.span):
-                                        return Some(record_ty)
+                                    if cname == "Some":
+                                        if call_args.len() == 1:
+                                            val arg0: CallArg = call_args[0]
+                                            if val inner_ty = self.tuple_element_hir_type_v1(arg0.value, fn_body_stmts, tail_index, fn_params, 0):
+                                                if self.hir_collect_type_param_names(inner_ty, []).len() == 0:
+                                                    return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: fn_decl.span))
+                                        value_shape = true
+                                    elif cname == "Ok" or cname == "Err":
+                                        value_shape = true
+                                    else:
+                                        var sym_id = SymbolId(id: -1)
+                                        if self.module_filename != "":
+                                            val qraw = self.symbols.lookup_qualified_type_raw(self.module_filename, cname)
+                                            if qraw >= 0:
+                                                sym_id = SymbolId(id: qraw)
+                                        if not sym_id.is_valid():
+                                            val looked = self.symbols.lookup_or_invalid(cname)
+                                            if looked.is_valid():
+                                                sym_id = looked
+                                        if sym_id.is_valid():
+                                            if self.nongeneric_record_owners.has(sym_id.id) and tail_expr.explicit_call_types.len() == 0:
+                                                return Some(HirType(kind: HirTypeKind.Named(sym_id, []), span: fn_decl.span))
+                                            if val sym_info = self.symbols.get_symbol_raw(sym_id.id):
+                                                val s_info: HirSymbol = sym_info
+                                                if s_info.kind == SymbolKind.Struct or s_info.kind == SymbolKind.Class:
+                                                    value_shape = true
                             case _: ()
-                case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.StructLit(_, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
-                    value_shape = true
+                case ExprKind.MethodCall(receiver, method, _):
+                    # Bug native_undeclared_return_call_tail_is_unit_2026-12-30:
+                    # infer non-generic enum variant constructors (`Enum.Variant(...)`)
+                    # and pure builtin value methods on known-type receivers; keep
+                    # enum static methods, mutating methods (`xs.push(1)`), and
+                    # procedures as Unit.
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
+                        val recv_expr: Expr = receiver
+                        var handled_enum = false
+                        match recv_expr.kind:
+                            case ExprKind.Ident(ename):
+                                if not tuple_name_is_locally_shadowed_v1(ename, fn_body_stmts, tail_index, fn_params):
+                                    var esym = SymbolId(id: -1)
+                                    if self.module_filename != "":
+                                        val eqraw = self.symbols.lookup_qualified_type_raw(self.module_filename, ename)
+                                        if eqraw >= 0:
+                                            esym = SymbolId(id: eqraw)
+                                    if not esym.is_valid():
+                                        val elooked = self.symbols.lookup_or_invalid(ename)
+                                        if elooked.is_valid():
+                                            esym = elooked
+                                    if esym.is_valid():
+                                        if val esym_info = self.symbols.get_symbol_raw(esym.id):
+                                            val ei: HirSymbol = esym_info
+                                            if ei.kind == SymbolKind.Enum:
+                                                val enum_vkey = "{esym.id}"
+                                                var is_declared_variant = false
+                                                if self.enum_declared_variants.contains_key(enum_vkey):
+                                                    val known_variants: [text] = self.enum_declared_variants[enum_vkey]
+                                                    is_declared_variant = known_variants.contains(method)
+                                                if is_declared_variant:
+                                                    handled_enum = true
+                                                    if self.generic_enum_constructor_owners.contains_key(esym.id) and not self.generic_enum_constructor_owners[esym.id]:
+                                                        return Some(HirType(kind: HirTypeKind.Named(esym, []), span: fn_decl.span))
+                                                    value_shape = true
+                            case _: ()
+                        if not handled_enum:
+                            if val recv_ty = self.tuple_element_hir_type_v1(recv_expr, fn_body_stmts, tail_index, fn_params, 0):
+                                if val mret = tail_pure_builtin_method_return_type_v1(recv_ty, method, fn_decl.span):
+                                    if self.hir_collect_type_param_names(mret, []).len() == 0:
+                                        return Some(mret)
                 case ExprKind.IfChain(_, _) | ExprKind.If(_, _, _) | ExprKind.MatchCase(_, _):
                     # Bug native_undeclared_word_beside_nil_reads_three_as_nil_2026-12-26:
                     # an untyped function whose tail `if`/`match` joins a known
@@ -456,6 +537,8 @@ impl HirLowering:
         nil so the caller keeps the Unit default -- never a guess.
         """
         val fn_body_stmts: [Stmt] = fn_decl.body.stmts
+        if fn_decl.name == "main":
+            return None
         if fn_body_stmts.len() == 0:
             return None
         val tail_index: i64 = fn_body_stmts.len() - 1
@@ -643,22 +726,70 @@ impl HirLowering:
                 return tuple_known_hir_type_v1(self.lower_type(target_type))
             case ExprKind.StructLit(sname, _):
                 if not tuple_name_is_locally_shadowed_v1(sname, stmts, bound_before, params):
-                    return self.tuple_own_nongeneric_record_type_v1(sname, e.span)
+                    if val own_ty = self.tuple_own_nongeneric_record_type_v1(sname, e.span):
+                        return Some(own_ty)
+                    val slooked = self.symbols.lookup_or_invalid(sname)
+                    if slooked.is_valid() and self.nongeneric_record_owners.has(slooked.id):
+                        return Some(HirType(kind: HirTypeKind.Named(slooked, []), span: e.span))
                 return None
-            case ExprKind.Call(callee, _):
+            case ExprKind.Call(callee, args):
                 if e.explicit_call_types.len() == 0:
                     val callee_expr: Expr = callee
+                    val call_args: [CallArg] = args
                     match callee_expr.kind:
                         case ExprKind.Ident(cname):
                             if not tuple_name_is_locally_shadowed_v1(cname, stmts, bound_before, params):
+                                if cname == "Some":
+                                    if call_args.len() == 1:
+                                        val arg0: CallArg = call_args[0]
+                                        if val inner_ty = self.tuple_element_hir_type_v1(arg0.value, stmts, bound_before, params, depth + 1):
+                                            if self.hir_collect_type_param_names(inner_ty, []).len() == 0:
+                                                return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: e.span))
+                                    return None
                                 if val record_ty = self.tuple_own_nongeneric_record_type_v1(cname, e.span):
                                     return Some(record_ty)
+                                val clooked = self.symbols.lookup_or_invalid(cname)
+                                if clooked.is_valid() and self.nongeneric_record_owners.has(clooked.id):
+                                    return Some(HirType(kind: HirTypeKind.Named(clooked, []), span: e.span))
                                 val fn_ret_key = "#local_fn_ret#" + cname
                                 if self.class_method_return_types_by_name.has(fn_ret_key):
                                     val local_ret: HirType = self.class_method_return_types_by_name[fn_ret_key]
                                     if self.hir_collect_type_param_names(local_ret, []).len() == 0:
                                         return tuple_known_hir_type_v1(local_ret)
                         case _: ()
+                return None
+            case ExprKind.MethodCall(receiver, method, _):
+                val recv_expr: Expr = receiver
+                match recv_expr.kind:
+                    case ExprKind.Ident(ename):
+                        if not tuple_name_is_locally_shadowed_v1(ename, stmts, bound_before, params):
+                            var esym = SymbolId(id: -1)
+                            if self.module_filename != "":
+                                val eqraw = self.symbols.lookup_qualified_type_raw(self.module_filename, ename)
+                                if eqraw >= 0:
+                                    esym = SymbolId(id: eqraw)
+                            if not esym.is_valid():
+                                val elooked = self.symbols.lookup_or_invalid(ename)
+                                if elooked.is_valid():
+                                    esym = elooked
+                            if esym.is_valid():
+                                if val esym_info = self.symbols.get_symbol_raw(esym.id):
+                                    val ei: HirSymbol = esym_info
+                                    if ei.kind == SymbolKind.Enum:
+                                        val enum_vkey = "{esym.id}"
+                                        var is_declared_variant = false
+                                        if self.enum_declared_variants.contains_key(enum_vkey):
+                                            val known_variants: [text] = self.enum_declared_variants[enum_vkey]
+                                            is_declared_variant = known_variants.contains(method)
+                                        if is_declared_variant:
+                                            if self.generic_enum_constructor_owners.contains_key(esym.id) and not self.generic_enum_constructor_owners[esym.id]:
+                                                return Some(HirType(kind: HirTypeKind.Named(esym, []), span: e.span))
+                                        return None
+                    case _: ()
+                if val recv_ty = self.tuple_element_hir_type_v1(recv_expr, stmts, bound_before, params, depth + 1):
+                    if val mret = tail_pure_builtin_method_return_type_v1(recv_ty, method, e.span):
+                        if self.hir_collect_type_param_names(mret, []).len() == 0:
+                            return Some(mret)
                 return None
             case _: ()
         if not self.tuple_operand_names_are_params_v1(e, stmts, bound_before, params):
@@ -1678,6 +1809,8 @@ impl HirLowering:
         # expression read off the array (the hir_module_has_rt_hal class);
         # the Stmt is never named.
         val fn_body_stmts: [Stmt] = fn_decl.body.stmts
+        if fn_decl.name == "main":
+            return None
         if fn_body_stmts.len() == 0:
             return None
         val tail_index: i64 = fn_body_stmts.len() - 1
@@ -2143,6 +2276,35 @@ fn tuple_known_hir_type_v1(t: HirType) -> HirType?:
         case _: ()
     Some(t)
 
+fn tail_pure_builtin_method_return_type_v1(recv_ty: HirType, method: text, span: Span) -> HirType?:
+    """Return type for pure, non-mutating builtin value methods on known receivers."""
+    match recv_ty.kind:
+        case HirTypeKind.Str:
+            match method:
+                case "trim" | "trim_start" | "trim_end" | "to_lower" | "to_upper" | "replace" | "substring":
+                    Some(HirType(kind: HirTypeKind.Str, span: span))
+                case "len" | "byte_len":
+                    Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                case "is_empty" | "contains" | "starts_with" | "ends_with":
+                    Some(HirType(kind: HirTypeKind.Bool, span: span))
+                case _: None
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+            match method:
+                case "len":
+                    Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                case "is_empty":
+                    Some(HirType(kind: HirTypeKind.Bool, span: span))
+                case _: None
+        case HirTypeKind.Optional(inner):
+            match method:
+                case "unwrap":
+                    val inner_t: HirType = inner
+                    tuple_known_hir_type_v1(inner_t)
+                case "is_some" | "is_none":
+                    Some(HirType(kind: HirTypeKind.Bool, span: span))
+                case _: None
+        case _: None
+
 
 # The tail tuple of an untyped function is its only result when nothing in the
 # body can end the function earlier. Only shapes that are known to have no
@@ -2354,6 +2516,12 @@ fn tail_tuple_expr_stays_v1(e: Expr, depth: i64) -> bool:
             tail_tuple_expr_stays_v1(base_expr, depth + 1) and tail_tuple_expr_stays_v1(index_expr, depth + 1)
         case ExprKind.TupleLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
         case ExprKind.ArrayLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
+        case ExprKind.StructLit(_, fields):
+            for raw_field in fields:
+                val field_entry: (text, Expr) = raw_field
+                if not tail_tuple_expr_stays_v1(field_entry.1, depth + 1):
+                    return false
+            true
         case ExprKind.Call(callee, args):
             val callee_expr: Expr = callee
             tail_tuple_expr_stays_v1(callee_expr, depth + 1) and tail_tuple_args_stay_v1(args, depth + 1)

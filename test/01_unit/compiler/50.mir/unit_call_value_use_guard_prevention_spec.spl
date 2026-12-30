@@ -1,0 +1,281 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention Spec: Fail-closed MIR guard E-UNIT-VALUE-USE
+
+Consuming the result of a Unit-returning call or method call in value position
+must fail closed at compile time with `E-UNIT-VALUE-USE` instead of silently
+passing null or reading undefined memory:
+- call arguments (`use_doc(void_fn())`, `holder.take(void_fn())`)
+- `val` / `var` bindings (`val d = void_fn()`, `val d: Doc = void_fn()`)
+- explicit `return` and implicit tail return (`return void_fn()` in `-> Doc`)
+- array, tuple, and struct literal elements (`[void_fn()]`, `(void_fn(), 1)`, `Box(x: void_fn())`)
+
+Valid Unit patterns must remain accepted with zero errors:
+- discard bindings (`val _ = void_fn()`)
+- explicit `Unit`/`()` or `any` slots (`val u: () = void_fn()`, `val a: any = void_fn()`)
+- `()` unit literal (`Ok(())`, `Some(())`, `val u = ()`, `return ()`)
+- generic `T = ()` arguments (`id(void_fn())`)
+- statement-position calls (`if cond: void_fn()`) and diverging calls (`panic(...)`).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn mir_errors_text(src: text, name: text) -> text:
+    rt_env_set("SIMPLE_BOOTSTRAP", "")
+    val parsed = parse_full_frontend(src, "testdata/{name}.spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename("testdata/{name}.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var msgs: [text] = []
+    for e in ml.errors:
+        if not e.message.contains("(warning under profile"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+describe "MIR E-UNIT-VALUE-USE fail-closed guard across all value sinks":
+    it "rejects passing a Unit-call result as a direct or method call argument":
+        step("Direct call argument use_doc(void_fn())")
+        val direct_src = """struct Doc:
+    b: i64
+
+fn void_fn():
+    print("hi")
+
+fn use_doc(d: Doc) -> i64:
+    d.b
+
+fn main():
+    val x = use_doc(void_fn())
+    print "{x}"
+"""
+        expect(mir_errors_text(direct_src, "unit_arg_direct")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Method call argument holder.take(void_fn())")
+        val method_src = """struct Holder:
+    n: i64
+
+impl Holder:
+    fn take(x: i64) -> i64:
+        self.n + x
+
+fn void_fn():
+    print("hi")
+
+fn main():
+    val h = Holder(n: 1)
+    val x = h.take(void_fn())
+    print "{x}"
+"""
+        expect(mir_errors_text(method_src, "unit_arg_method")).to_contain("E-UNIT-VALUE-USE")
+
+    it "rejects binding a Unit-call or Unit-method result to val or var":
+        step("Unannotated val d = void_fn()")
+        val val_unann = """fn void_fn():
+    print("hi")
+
+fn main():
+    val d = void_fn()
+    pass
+"""
+        expect(mir_errors_text(val_unann, "unit_val_unann")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Annotated val d: Doc = void_fn()")
+        val val_ann = """struct Doc:
+    b: i64
+
+fn void_fn():
+    print("hi")
+
+fn main():
+    val d: Doc = void_fn()
+    print "{d.b}"
+"""
+        expect(mir_errors_text(val_ann, "unit_val_ann")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Mutable var x = void_fn() and Unit-returning method call")
+        val var_meth = """struct Svc:
+    n: i64
+
+impl Svc:
+    fn ping():
+        print("ping")
+
+fn main():
+    val s = Svc(n: 1)
+    var r = s.ping()
+    pass
+"""
+        expect(mir_errors_text(var_meth, "unit_var_meth")).to_contain("E-UNIT-VALUE-USE")
+
+    it "rejects explicit return and implicit tail return of a Unit-call in a value function":
+        step("Explicit return void_fn() from -> Doc")
+        val ret_src = """struct Doc:
+    b: i64
+
+fn void_fn():
+    print("hi")
+
+fn bad_ret() -> Doc:
+    return void_fn()
+
+fn main():
+    pass
+"""
+        expect(mir_errors_text(ret_src, "unit_ret_explicit")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Implicit tail void_fn() from -> Doc")
+        val tail_src = """struct Doc:
+    b: i64
+
+fn void_fn():
+    print("hi")
+
+fn bad_tail() -> Doc:
+    void_fn()
+
+fn main():
+    pass
+"""
+        expect(mir_errors_text(tail_src, "unit_ret_tail")).to_contain("E-UNIT-VALUE-USE")
+
+    it "rejects Unit-call results inside array, tuple, and struct literals":
+        step("Array literal [void_fn()]")
+        val arr_src = """fn void_fn():
+    print("hi")
+
+fn main():
+    val xs = [void_fn()]
+    print "{xs.len()}"
+"""
+        expect(mir_errors_text(arr_src, "unit_lit_arr")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Tuple literal (void_fn(), 1)")
+        val tup_src = """fn void_fn():
+    print("hi")
+
+fn main():
+    val p = (void_fn(), 1)
+    print "{p.1}"
+"""
+        expect(mir_errors_text(tup_src, "unit_lit_tup")).to_contain("E-UNIT-VALUE-USE")
+
+        step("Struct literal Box(x: void_fn())")
+        val ctor_src = """struct Box:
+    x: i64
+
+fn void_fn():
+    print("hi")
+
+fn main():
+    val b = Box(x: void_fn())
+    print "{b.x}"
+"""
+        expect(mir_errors_text(ctor_src, "unit_lit_ctor")).to_contain("E-UNIT-VALUE-USE")
+
+    it "permits discard bindings, Unit literals, Ok(()), Any/Unit/generic sinks, and diverging calls":
+        step("Verify all legitimate Unit patterns lower with zero MIR errors")
+        val ok_src = """fn void_fn():
+    print("hi")
+
+fn take_any(x: any):
+    pass
+
+fn take_any_two(x: any, y: i64):
+    pass
+
+fn take_unit(x: ()):
+    pass
+
+fn id<T>(x: T) -> T:
+    x
+
+fn ret_unit_fn():
+    return void_fn()
+
+fn ret_ok_unit() -> Result<(), text>:
+    Ok(())
+
+fn ret_some_unit() -> any:
+    Some(())
+
+fn diverge_init(c: bool) -> i64:
+    if c:
+        val x: i64 = panic("boom")
+        return x
+    42
+
+fn main():
+    val _ = void_fn()
+    val u: () = void_fn()
+    val a: any = void_fn()
+    val lit = ()
+    take_any(void_fn())
+    take_any_two(y: 1, x: void_fn())
+    take_unit(void_fn())
+    match void_fn():
+        case ():
+            pass
+    val _ = id(void_fn())
+    if true:
+        void_fn()
+    val _ = ret_ok_unit()
+    val _ = ret_some_unit()
+    val n = diverge_init(false)
+    print "{n}"
+"""
+        expect(mir_errors_text(ok_src, "unit_valid_patterns")).to_equal("")
+
+    it "produces zero E-UNIT-VALUE-USE false positives across real stdlib and compiler modules":
+        step("Lower representative src/lib and src/compiler modules through HIR and MIR")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val paths = [
+            "src/lib/common/text/text.spl",
+            "src/lib/common/math.spl",
+            "src/lib/common/result.spl",
+            "src/lib/common/json/parser.spl",
+            "src/lib/common/crypto/sha256_core.spl",
+            "src/lib/nogc_async_mut/array.spl",
+            "src/lib/nogc_sync_mut/array.spl",
+            "src/lib/gc_async_mut/array.spl",
+            "src/compiler/80.driver/cache/gc/fast_gc.spl",
+            "src/compiler/00.common/diagnostics/span.spl",
+            "src/compiler/10.frontend/core/tokens.spl",
+            "src/compiler/20.hir/binding_annotation_provenance.spl",
+            "src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl",
+            "src/compiler/50.mir/mir_types.spl",
+            "src/compiler/50.mir/_MirLoweringExpr/mixed_array_literal_v1.spl"
+        ]
+        var checked = 0
+        var false_positives: [text] = []
+        for path in paths:
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            val parsed = parse_full_frontend(src, path, path, Logger(level: 0))
+            var hl = HirLowering.with_filename(path)
+            val hir = hl.lower_module(parsed)
+            var ml = MirLowering.new(hir.symbols)
+            val _ = ml.lower_module(hir)
+            checked = checked + 1
+            for err in ml.errors:
+                if err.message.contains("E-UNIT-VALUE-USE"):
+                    false_positives.push("{path}: {err.message}")
+        expect(checked).to_equal(paths.len())
+        expect(false_positives.join("\n")).to_equal("")

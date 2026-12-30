@@ -1753,6 +1753,31 @@ impl MirLowering:
                 # Stage4 can enter that arm without copying its LocalId payload.
                 val tail_local = result ?? LocalId(id: 0)
                 var returned_tail_local = tail_local
+                if fn_.name != "main" and fn_.body.has:
+                    val tail_is_call_u = match fn_.body.value.kind:
+                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): true
+                        case _: false
+                    if tail_is_call_u:
+                        var tail_mir_is_unit = false
+                        var tail_hir_is_infer = false
+                        if val th_u = self.find_local_hir_type(tail_local.id):
+                            if th_u != None:
+                                match th_u.kind:
+                                    case HirTypeKind.Unit: tail_mir_is_unit = true
+                                    case HirTypeKind.Infer(_, _): tail_hir_is_infer = true
+                                    case _: ()
+                        if not tail_mir_is_unit and not tail_hir_is_infer:
+                            if val tm_u = self.local_mir_type_of(tail_local):
+                                match tm_u.kind:
+                                    case MirTypeKind.Unit: tail_mir_is_unit = true
+                                    case _: ()
+                        if tail_mir_is_unit:
+                            val tail_sink_accepts_unit = match tail_return_type.kind:
+                                case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): true
+                                case HirTypeKind.Tuple(items): items.len() == 0
+                                case _: false
+                            if not tail_sink_accepts_unit:
+                                self.error_fatal("E-UNIT-VALUE-USE: function '{fn_.name}' tail expression uses the result of a Unit-returning call where a value is expected; add a return type '-> T' to the callee", Some(fn_.body.value.span))
                 self.check_result_slot_payload_records(tail_local, tail_plain_expected, "Result return", if fn_.body.has: fn_.body.value.span else: fn_.span)
                 if fn_.body.has:
                     returned_tail_local = self.coerce_native_trait_object(tail_local, fn_.body.value, tail_return_type)

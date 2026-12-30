@@ -114,6 +114,36 @@ fn _mir_is_gpu_intrinsic_name_v1(name: text) -> bool:
         case "gpu.tiles" | "gpu.fragment" | "gpu.pipeline" | "gpu.gemm": true
         case _: false
 
+fn _unit_call_expr_v1(expr: HirExpr) -> bool:
+    if expr == None:
+        return false
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): true
+        case _: false
+
+fn _unit_mir_type_opt_v1(ty: MirType?, hir_ty: HirType?) -> bool:
+    if val ht = hir_ty:
+        if ht != None:
+            match ht.kind:
+                case HirTypeKind.Unit: return true
+                case HirTypeKind.Infer(_, _): return false
+                case _: ()
+    if val t = ty:
+        match t.kind:
+            case MirTypeKind.Unit: return true
+            case _: ()
+    false
+
+fn _unit_sink_accepts_v1(expected: HirType) -> bool:
+    if expected == None:
+        return false
+    match expected.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_):
+            true
+        case HirTypeKind.Tuple(items):
+            items.len() == 0
+        case _:
+            false
 impl MirLowering:
     me direct_call_extern_name(func: MirOperand) -> text:
         """Extract the callee's symbol name from a direct-call `func`
@@ -1464,6 +1494,9 @@ impl MirLowering:
             else:
                 self.lower_expr(arg_value)
             if current_arg_index < call_param_types.len():
+                val unit_arg_param_ty = mir_hir_type_at_v1(call_param_types, current_arg_index)
+                if not self.builder.current_block_is_dead() and not self.builder.current_block_has_explicit_terminator() and _unit_call_expr_v1(arg_value) and _unit_mir_type_opt_v1(self.local_mir_type_of(arg_local), self.find_local_hir_type(arg_local.id)) and not _unit_sink_accepts_v1(unit_arg_param_ty):
+                    self.error_fatal("E-UNIT-VALUE-USE: call argument uses the result of a Unit-returning call where a value is expected; add a return type '-> T' to the callee", Some(arg_value.span))
                 if hir_unsuffixed_int_literal_value(arg_value) != None and hir_type_is_declared_float_slot(mir_hir_type_at_v1(call_param_types, current_arg_index)):
                     int_literal_coerced_arg_indices = int_literal_coerced_arg_indices.push(current_arg_index)
                 # Before option_scalar_payload_of below erases the evidence.
@@ -1930,6 +1963,22 @@ impl MirLowering:
             self.release_call_temp_objects_v1(resolved_name, args, call_temp_positions, call_temp_regs, call_temp_syms, final_call_result)
             self.release_literal_arg_temps_v1(resolved_name, args, lit_temp_positions, lit_temp_regs, lit_temp_layouts, lit_temp_inners, final_call_result)
             self.confirm_param_copy_lends_v1(resolved_name, args, lend_positions, lend_regs, lend_sids, final_call_result)
+            if return_type.kind == MirTypeKind.Unit:
+                if val d_sym = self.symbols.get_symbol_raw(direct_symbol.id):
+                    if d_sym.type_ == None:
+                        val d_mod = d_sym.defining_module ?? ""
+                        val d_bare = d_sym.name
+                        var is_untyped_generic = false
+                        if d_mod != "" and bootstrap_fn_ret_err_shape_lookup(d_mod + "|" + d_bare + "#type-params").is_some():
+                            is_untyped_generic = true
+                        elif self.current_module_id != "" and bootstrap_fn_ret_err_shape_lookup(self.current_module_id + "|" + d_bare + "#type-params").is_some():
+                            is_untyped_generic = true
+                        elif resolved_name != "" and bootstrap_fn_ret_err_shape_lookup(resolved_name + "#type-params").is_some():
+                            is_untyped_generic = true
+                        elif d_bare != "" and bootstrap_fn_ret_err_shape_lookup(d_bare + "#type-params").is_some():
+                            is_untyped_generic = true
+                        if is_untyped_generic:
+                            self.remember_local_hir_type(final_call_result.id, HirType(kind: HirTypeKind.Infer(0, 0), span: callee.span), 0, 0)
             return final_call_result
 
         # Field-method fallback can supply the projected callable so its

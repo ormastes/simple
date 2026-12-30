@@ -800,6 +800,36 @@ fn mir_hir_let_type(k: HirStmtKind, fallback: HirType) -> HirType:
         case HirStmtKind.Let(_, type_, _): type_ ?? fallback
         case _: fallback
 
+fn _unit_call_expr_stmt_v1(expr: HirExpr) -> bool:
+    if expr == None:
+        return false
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): true
+        case _: false
+
+fn _unit_mir_type_opt_stmt_v1(ty: MirType?, hir_ty: HirType?) -> bool:
+    if val ht = hir_ty:
+        if ht != None:
+            match ht.kind:
+                case HirTypeKind.Unit: return true
+                case HirTypeKind.Infer(_, _): return false
+                case _: ()
+    if val t = ty:
+        if mir_join_slot_is_unit(t):
+            return true
+    false
+
+fn _unit_sink_accepts_stmt_v1(expected: HirType) -> bool:
+    if expected == None:
+        return false
+    match expected.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_):
+            true
+        case HirTypeKind.Tuple(items):
+            items.len() == 0
+        case _:
+            false
+
 # Rank-4 caller-of-lower_expr probe (stage3 self-host blocker, 2026-08-05:
 # doc/08_tracking/bug/stage3_selfhost_nil_receiver_sigill_in_lower_expr_caller_2026-08-05.md).
 # lower_expr itself was proven to complete cleanly on every crashing run to
@@ -1252,6 +1282,15 @@ impl MirLowering:
                         if self.builder.current_block_is_dead():
                             self.builder.terminate_abort("unreachable after diverging let initializer")
                             return
+                        val let_unit_sym_name = self.symbols.symbol_name_scalar_raw(symbol_value_id)
+                        val let_unit_is_exempt = let_unit_sym_name == "_" or let_unit_sym_name.starts_with("__named_arg_") or let_unit_sym_name.starts_with("__mp_")
+                        if not let_unit_is_exempt and _unit_call_expr_stmt_v1(let_init) and _unit_mir_type_opt_stmt_v1(self.local_mir_type_of(init_local), self.find_local_hir_type(init_local.id)):
+                            var let_accepts_unit = false
+                            if not let_type_is_unannotated and let_type.?:
+                                val declared_let_u: HirType = let_type ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
+                                let_accepts_unit = _unit_sink_accepts_stmt_v1(declared_let_u)
+                            if not let_accepts_unit:
+                                self.error_fatal("E-UNIT-VALUE-USE: binding '{let_unit_sym_name}' uses the result of a Unit-returning call; use 'val _ = ...' to discard or add a return type '-> T' to the callee", Some(span))
                         self.record_if_val_u64_exists_binding_v1(let_init, init_local)
                         self.note_kept_exists_join_v1(let_init, init_local)
                         if val trait_expected = let_type:
@@ -2112,6 +2151,15 @@ impl MirLowering:
                             if self.builder.current_block_is_dead():
                                 self.builder.terminate_abort("unreachable after diverging let initializer")
                                 return
+                            val let_unit_sym_name2 = self.symbols.symbol_name_scalar_raw(symbol_id)
+                            val let_unit_is_exempt2 = let_unit_sym_name2 == "_" or let_unit_sym_name2.starts_with("__named_arg_") or let_unit_sym_name2.starts_with("__mp_")
+                            if not let_unit_is_exempt2 and _unit_call_expr_stmt_v1(init_expr) and _unit_mir_type_opt_stmt_v1(self.local_mir_type_of(init_local), self.find_local_hir_type(init_local.id)):
+                                var let_accepts_unit2 = false
+                                if not var_type_is_unannotated and type_ != None:
+                                    val declared_let_u2: HirType = type_
+                                    let_accepts_unit2 = _unit_sink_accepts_stmt_v1(declared_let_u2)
+                                if not let_accepts_unit2:
+                                    self.error_fatal("E-UNIT-VALUE-USE: binding '{let_unit_sym_name2}' uses the result of a Unit-returning call; use 'val _ = ...' to discard or add a return type '-> T' to the callee", Some(span))
                             has_init = true
                             init_is_place = mir_expr_kind_may_alias_place(init_expr.kind)
                             init_src_sym = am_var_symbol(init_expr)

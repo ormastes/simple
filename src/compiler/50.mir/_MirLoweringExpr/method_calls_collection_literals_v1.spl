@@ -62,6 +62,37 @@ struct MirWbLoadedV1:
     base: LocalId
     recv: LocalId
 
+fn _unit_call_expr_lit_v1(expr: HirExpr) -> bool:
+    if expr == None:
+        return false
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): true
+        case _: false
+
+fn _unit_mir_type_opt_lit_v1(ty: MirType?, hir_ty: HirType?) -> bool:
+    if val ht = hir_ty:
+        if ht != None:
+            match ht.kind:
+                case HirTypeKind.Unit: return true
+                case HirTypeKind.Infer(_, _): return false
+                case _: ()
+    if val t = ty:
+        match t.kind:
+            case MirTypeKind.Unit: return true
+            case _: ()
+    false
+
+fn _unit_sink_accepts_lit_v1(expected: HirType) -> bool:
+    if expected == None:
+        return false
+    match expected.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_):
+            true
+        case HirTypeKind.Tuple(items):
+            items.len() == 0
+        case _:
+            false
+
 struct MirWbPreparedV1:
     kind: i64
     base: LocalId
@@ -802,6 +833,14 @@ impl MirLowering:
                 self.error_fatal("unsupported array element (cannot lower to a value)", None)
                 operands = operands.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())))
             else:
+                val arr_accepts_unit = if val ec_u = element_context:
+                    _unit_sink_accepts_lit_v1(ec_u)
+                elif val se_u = slot_element:
+                    _unit_sink_accepts_lit_v1(se_u)
+                else:
+                    false
+                if not arr_accepts_unit and not self.builder.current_block_is_dead() and not self.builder.current_block_has_explicit_terminator() and _unit_call_expr_lit_v1(elem) and _unit_mir_type_opt_lit_v1(self.local_mir_type_of(local), self.find_local_hir_type(local.id)):
+                    self.error_fatal("E-UNIT-VALUE-USE: array literal element uses the result of a Unit-returning call; add a return type '-> T' to the callee", Some(elem.span))
                 # #14249 twin: a value struct place the literal REPEATS is snapshotted (a single-mention place
                 # aliases the original and is not owned); the parameter entry copy moves on its last mention
                 # in a returned literal.
@@ -2020,6 +2059,12 @@ impl MirLowering:
                 self.presence_optional_value_handle(self.lower_expr(elem))
             val current_slot_idx = slot_elem_idx
             slot_elem_idx = slot_elem_idx + 1
+            val tup_accepts_unit = if current_slot_idx < slot_types.len():
+                _unit_sink_accepts_lit_v1(slot_types[current_slot_idx])
+            else:
+                false
+            if not tup_accepts_unit and not self.builder.current_block_is_dead() and not self.builder.current_block_has_explicit_terminator() and _unit_call_expr_lit_v1(elem) and _unit_mir_type_opt_lit_v1(self.local_mir_type_of(local), self.find_local_hir_type(local.id)):
+                self.error_fatal("E-UNIT-VALUE-USE: tuple literal element uses the result of a Unit-returning call; add a return type '-> T' to the callee", Some(elem.span))
             if current_slot_idx < slot_types.len():
                 self.check_result_slot_payload_records(local, slot_types[current_slot_idx], "Result tuple element", elem.span)
             # An erased generic scalar call (`(id(5), s)`) returns a tagged

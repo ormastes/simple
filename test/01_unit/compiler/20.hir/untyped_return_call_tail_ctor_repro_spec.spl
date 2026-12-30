@@ -1,0 +1,399 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped functions ending in unambiguous constructors or pure builtin methods
+
+Reproducer and regression spec for `native_undeclared_return_call_tail_is_unit_2026-12-30`:
+- Same-module and imported non-generic struct/class/enum constructors (`Doc(...)`,
+  `BoxCls(...)`, `Color.Rgb(...)`, `Some(42)`) infer their exact nominal/optional type.
+- Generic constructors (`Wrap(v: 1)`, `GenEnum.Val(1)`) and `Ok`/`Err` infer `Any`
+  with `W-RET-INFER-001` (never silent `Unit`).
+- Pure, non-mutating builtin value methods (`"x".trim()`, `xs.len()`, `opt.unwrap()`)
+  infer their concrete result type; mutating methods (`xs.push(1)`) and real procedures
+  (`main`, `print`, bare early `return`, arbitrary helper calls) stay `Unit`.
+- Exact bug reproducer lowers to non-void MIR and LLVM IR (never `define void @mk`
+  or `ptr null`) and executes natively when run on Linux.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_serialization.{serialize_mir_function}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn hir_type_tag(t: HirType, symbols: SymbolTable) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Unit: "unit"
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Named(sym, args):
+            val name = symbols.symbol_name_scalar_raw(sym.id)
+            if args.len() == 0: "named:{name}" else: "named:{name}<generic>"
+        case HirTypeKind.Optional(inner): "opt:" + hir_type_tag(inner, symbols)
+        case HirTypeKind.Tuple(elems):
+            var parts: [text] = []
+            for e in elems:
+                parts.push(hir_type_tag(e, symbols))
+            "(" + parts.join(",") + ")"
+        case _: "other"
+
+fn single_ret_tag(src: text, mod_name: text, fn_name: text) -> (text, i64):
+    val parsed = parse_full_frontend(src, "testdata/{mod_name}.spl", mod_name, Logger(level: 0))
+    var hl = HirLowering.with_filename("testdata/{mod_name}.spl")
+    val hir = hl.lower_module(parsed)
+    var warn_count = 0
+    for m in hl.diagnostic_messages:
+        if m.contains("W-RET-INFER-001"):
+            warn_count = warn_count + 1
+    match hir.symbols.lookup(fn_name):
+        Some(symbol):
+            val fn_ = hir.functions[symbol]
+            (hir_type_tag(fn_.return_type, hir.symbols), warn_count)
+        None: ("missing", warn_count)
+
+fn multi_ret_tag(names: [text], sources: [text], target_mod: text, fn_name: text) -> (text, i64):
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for idx in 0..names.len():
+        val path = names[idx].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[idx], path, names[idx], Logger(level: 0))
+        modules[names[idx]] = parsed
+        files.push(SourceFile(path: path, content: sources[idx], module_name: names[idx]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hl = hirlowering_for_module(target_mod, surfaces)
+    val hir = hl.lower_module(modules[target_mod])
+    var warn_count = 0
+    for m in hl.diagnostic_messages:
+        if m.contains("W-RET-INFER-001"):
+            warn_count = warn_count + 1
+    match hir.symbols.lookup(fn_name):
+        Some(symbol):
+            val fn_ = hir.functions[symbol]
+            (hir_type_tag(fn_.return_type, hir.symbols), warn_count)
+        None: ("missing", warn_count)
+
+fn compile_single_to_mir_and_ir(src: text, mod_name: text) -> (text, text, i64):
+    val parsed = parse_full_frontend(src, "testdata/{mod_name}.spl", mod_name, Logger(level: 0))
+    var hl = HirLowering.with_filename("testdata/{mod_name}.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    var err_count = 0
+    for e in ml.errors:
+        if not e.message.contains("(warning under profile"):
+            err_count = err_count + 1
+    var mk_mir = "missing"
+    for f in mir.functions.values():
+        if f.name == "mk" or f.name.ends_with(".mk"):
+            mk_mir = serialize_mir_function(f)
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    (mk_mir, ir, err_count)
+
+fn native_run_single(src: text, label: text) -> text:
+    val parsed = parse_full_frontend(src, "testdata/{label}.spl", label, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename("testdata/{label}.spl")
+    val hir = hl.lower_module(parsed)
+    for err in hl.errors:
+        if err.message.starts_with("[W-"): continue
+        return "hir: " + err.message
+    var ml = MirLowering.new(hir.symbols)
+    ml.trait_impl_closure_complete = true
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    val mir = ml.lower_module(hir, [hir], true)
+    for err in ml.errors:
+        if err.message.contains("(warning under profile"): continue
+        return "mir: " + err.message
+    var llvm = MirToLlvm.create(label, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    native_ir_output([ir], label)
+
+val REPRO_SRC = """struct Doc:
+    a: i64
+    b: i64
+
+fn mk():
+    Doc(a: 7, b: 9)
+
+fn use_doc(d: Doc) -> i64:
+    d.b
+
+fn forward_doc() -> Doc:
+    return mk()
+
+fn main():
+    val r1 = use_doc(mk())
+    val d = mk()
+    val r2 = d.b
+    val d2: Doc = mk()
+    val r3 = d2.b
+    val r4 = forward_doc().b
+    val ds = [mk()]
+    val r5 = ds[0].b
+    print "{r1} {r2} {r3} {r4} {r5}"
+"""
+
+describe "Untyped return inference for unambiguous constructors and pure builtin methods":
+    it "infers Doc on the exact bug reproducer with non-void MIR and LLVM IR":
+        step("Check HIR, MIR, and LLVM IR for fn mk(): Doc(a: 7, b: 9)")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val (ret_tag, warns) = single_ret_tag(REPRO_SRC, "repro_doc", "mk")
+        expect(ret_tag).to_equal("named:Doc")
+        expect(warns).to_equal(0)
+        val (mk_mir, ir, mir_errs) = compile_single_to_mir_and_ir(REPRO_SRC, "repro_doc_mir")
+        expect(mir_errs).to_equal(0)
+        expect(mk_mir).to_not_equal("missing")
+        expect(mk_mir).to_not_contain("\"return_type\":\"Unit\"")
+        expect(ir).to_not_contain("define void @mk(")
+        expect(ir).to_not_contain("call i64 @use_doc(ptr null)")
+
+    if host_os() != "linux":
+        skip("executes the exact reproducer and all four caller sinks natively", "the link line uses Linux linker flags")
+    else:
+        it "executes the exact reproducer and all caller sinks natively":
+            step("Compile and execute REPRO_SRC through LLVM")
+            rt_env_set("SIMPLE_BOOTSTRAP", "")
+            expect(native_run_single(REPRO_SRC, "untyped_ctor_repro_run")).to_equal("9 9 9 9 9\n")
+
+    it "infers same-module and imported non-generic struct, class, enum, and Some constructors":
+        step("Verify same-module constructors")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val same_src = """struct Doc:
+    a: i64
+
+class BoxCls:
+    x: i64
+
+enum Color:
+    Rgb(i64, i64, i64)
+
+fn mk_struct():
+    Doc(a: 1)
+
+fn mk_class():
+    BoxCls(x: 2)
+
+fn mk_enum():
+    Color.Rgb(1, 2, 3)
+
+fn mk_some():
+    Some(42)
+
+fn mk_some_doc():
+    Some(Doc(a: 3))
+"""
+        val (s_tag, s_w) = single_ret_tag(same_src, "same_ctors", "mk_struct")
+        expect(s_tag).to_equal("named:Doc")
+        expect(s_w).to_equal(0)
+        val (c_tag, c_w) = single_ret_tag(same_src, "same_ctors_c", "mk_class")
+        expect(c_tag).to_equal("named:BoxCls")
+        expect(c_w).to_equal(0)
+        val (e_tag, e_w) = single_ret_tag(same_src, "same_ctors_e", "mk_enum")
+        expect(e_tag).to_equal("named:Color")
+        expect(e_w).to_equal(0)
+        val (o_tag, o_w) = single_ret_tag(same_src, "same_ctors_o", "mk_some")
+        expect(o_tag).to_equal("opt:i64")
+        expect(o_w).to_equal(0)
+        val (od_tag, od_w) = single_ret_tag(same_src, "same_ctors_od", "mk_some_doc")
+        expect(od_tag).to_equal("opt:named:Doc")
+        expect(od_w).to_equal(0)
+
+        step("Verify imported constructors across modules")
+        val defs_src = """pub struct ImpDoc:
+    v: i64
+
+pub enum ImpColor:
+    Rgb(i64, i64, i64)
+"""
+        val app_src = """use pkg.defs.{ImpDoc, ImpColor}
+
+fn mk_imp_doc():
+    ImpDoc(v: 7)
+
+fn mk_imp_enum():
+    ImpColor.Rgb(1, 2, 3)
+"""
+        val (id_tag, id_w) = multi_ret_tag(["pkg.defs", "pkg.app"], [defs_src, app_src], "pkg.app", "mk_imp_doc")
+        expect(id_tag).to_equal("named:ImpDoc")
+        expect(id_w).to_equal(0)
+        val (ie_tag, ie_w) = multi_ret_tag(["pkg.defs", "pkg.app"], [defs_src, app_src], "pkg.app", "mk_imp_enum")
+        expect(ie_tag).to_equal("named:ImpColor")
+        expect(ie_w).to_equal(0)
+
+    it "returns Any with W-RET-INFER-001 (never Unit) for generic constructors and Ok/Err":
+        step("Check generic struct, generic enum, Ok, and Err tails")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val gen_src = """struct Box<T>:
+    v: T
+
+enum GenE<T>:
+    Val(T)
+
+fn mk_box():
+    Box(v: 1)
+
+fn mk_gen_enum():
+    GenE.Val(1)
+
+fn mk_ok():
+    Ok(7)
+
+fn mk_err():
+    Err("bad")
+"""
+        val (b_tag, b_w) = single_ret_tag(gen_src, "gen_box", "mk_box")
+        expect(b_tag).to_equal("any")
+        expect(b_w).to_equal(4)
+        val (ge_tag, _) = single_ret_tag(gen_src, "gen_enum", "mk_gen_enum")
+        expect(ge_tag).to_equal("any")
+        val (ok_tag, _) = single_ret_tag(gen_src, "gen_ok", "mk_ok")
+        expect(ok_tag).to_equal("any")
+        val (err_tag, _) = single_ret_tag(gen_src, "gen_err", "mk_err")
+        expect(err_tag).to_equal("any")
+
+    it "infers pure builtin value methods and propagates them into tuples and optional branches":
+        step("Check Str, Array, Optional pure builtin methods")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val meth_src = """struct Doc:
+    a: i64
+
+fn trim_it(s: text):
+    s.trim()
+
+fn lit_trim():
+    "  hi  ".trim()
+
+fn str_len(s: text):
+    s.len()
+
+fn str_empty(s: text):
+    s.is_empty()
+
+fn arr_len(xs: [i64]):
+    xs.len()
+
+fn arr_empty(xs: [i64]):
+    xs.is_empty()
+
+fn opt_unwrap(x: i64?):
+    x.unwrap()
+
+fn opt_some(x: i64?):
+    x.is_some()
+
+fn maybe_doc(c: bool):
+    if c: Doc(a: 1) else: nil
+
+fn maybe_trim(c: bool):
+    if c: "x".trim() else: nil
+
+fn pair_ctor_meth(xs: [i64]):
+    (Doc(a: 1), "x".trim(), xs.len())
+"""
+        val (t1, w1) = single_ret_tag(meth_src, "m1", "trim_it")
+        expect(t1).to_equal("text")
+        expect(w1).to_equal(0)
+        expect(single_ret_tag(meth_src, "m2", "lit_trim").0).to_equal("text")
+        expect(single_ret_tag(meth_src, "m3", "str_len").0).to_equal("i64")
+        expect(single_ret_tag(meth_src, "m4", "str_empty").0).to_equal("bool")
+        expect(single_ret_tag(meth_src, "m5", "arr_len").0).to_equal("i64")
+        expect(single_ret_tag(meth_src, "m6", "arr_empty").0).to_equal("bool")
+        expect(single_ret_tag(meth_src, "m7", "opt_unwrap").0).to_equal("i64")
+        expect(single_ret_tag(meth_src, "m8", "opt_some").0).to_equal("bool")
+        expect(single_ret_tag(meth_src, "m9", "maybe_doc").0).to_equal("opt:named:Doc")
+        expect(single_ret_tag(meth_src, "m10", "maybe_trim").0).to_equal("opt:text")
+        expect(single_ret_tag(meth_src, "m11", "pair_ctor_meth").0).to_equal("(named:Doc,text,i64)")
+
+    it "keeps real procedures, main, mutating methods, and early bare returns as Unit":
+        step("Verify procedures stay Unit with zero W-RET-INFER-001")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val proc_src = """struct Doc:
+    a: i64
+
+fn helper() -> i64:
+    3
+
+fn main():
+    Doc(a: 1)
+
+fn log():
+    print("hi")
+
+fn push_one(xs: [i64]):
+    xs.push(1)
+
+fn early_ret(c: bool):
+    if c:
+        return
+    Doc(a: 1)
+
+fn call_helper():
+    helper()
+"""
+        val (m_tag, m_w) = single_ret_tag(proc_src, "procs", "main")
+        expect(m_tag).to_equal("unit")
+        expect(m_w).to_equal(0)
+        expect(single_ret_tag(proc_src, "procs_l", "log").0).to_equal("unit")
+        expect(single_ret_tag(proc_src, "procs_p", "push_one").0).to_equal("unit")
+        expect(single_ret_tag(proc_src, "procs_e", "early_ret").0).to_equal("unit")
+        expect(single_ret_tag(proc_src, "procs_h", "call_helper").0).to_equal("unit")
+
+    it "does not mis-infer enum static methods as enum variant constructors":
+        step("Verify impl Enum static methods stay Unit while real variants infer Enum")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        val enum_static_src = """enum Color:
+    Rgb(i64, i64, i64)
+
+impl Color:
+    static fn static_void():
+        print("hi")
+
+    static fn from_text(s: text) -> i64:
+        s.len()
+
+fn call_variant():
+    Color.Rgb(1, 2, 3)
+
+fn call_static_void():
+    Color.static_void()
+
+fn call_static_method():
+    Color.from_text("red")
+"""
+        val (v_tag, v_w) = single_ret_tag(enum_static_src, "enum_static_v", "call_variant")
+        expect(v_tag).to_equal("named:Color")
+        expect(v_w).to_equal(0)
+        val (sv_tag, sv_w) = single_ret_tag(enum_static_src, "enum_static_sv", "call_static_void")
+        expect(sv_tag).to_equal("unit")
+        expect(sv_w).to_equal(0)
+        val (sm_tag, sm_w) = single_ret_tag(enum_static_src, "enum_static_sm", "call_static_method")
+        expect(sm_tag).to_equal("unit")
+        expect(sm_w).to_equal(0)
