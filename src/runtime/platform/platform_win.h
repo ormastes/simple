@@ -196,8 +196,9 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     } while (FindNextFileA(hFind, &find_data));
     FindClose(hFind);
 
-    result[count] = NULL;
-    *out_count = count;
+    /* Entries can disappear between the two passes (see unix_common.h). */
+    result[i] = NULL;
+    *out_count = i;
     return result;
 }
 
