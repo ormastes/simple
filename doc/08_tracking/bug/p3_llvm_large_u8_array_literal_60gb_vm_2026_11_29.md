@@ -46,11 +46,15 @@ Measured with the compiler source interpreted by the seed:
 | `[u8]` 20,000, after | 2 | 64 KB | 0.7 s |
 | `[i64]` 1,000, before | 6,002 | 337 KB | 155 s |
 | `[i64]` 2,000, after | 7 | 43 KB | 5 s |
-| `[i64]` 20,000, after | 7 | 213 KB | 626 s |
+| `[i64]` 20,000, after | 7 | 213 KB | 626 s, now 7 s |
 
-The last row shows that the existing table writer (`emit_const_array_with_loop`)
-is itself slower than linear when interpreted; whether a native compiler has the
-same cost was not measured. `[u8]` does not use it.
+The 626 s came from the table writer (`emit_const_array_with_loop`): it passed the
+whole operand list to a function once for each element, and the interpreter copies
+a list argument at each call. It now passes the one element; the LLVM text is
+byte-identical. A native compiler was not measured. `[u8]` does not use this writer.
+
+A number that does not fit a narrow element (`[i8]`, `[i32]`, `[u8]`) is refused
+with E1003 at every length, so no such table is built.
 
 These runs show nothing about the memory of a native compiler: their peak is the
 interpreter's own 2.26 GB. This record stays open until a compiler built with the

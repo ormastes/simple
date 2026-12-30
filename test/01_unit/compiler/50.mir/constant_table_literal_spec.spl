@@ -30,8 +30,12 @@ fn numbers(count: i64, last: text) -> text:
     parts.push(last)
     parts.join(", ")
 
-fn lowered_with_errors(source: text) -> (MirModule, i64):
-    """The module as an LLVM release build lowers it, and its error count."""
+fn small_numbers(count: i64, last: text) -> text:
+    """`1, 1, 1, ...`, `count` of them with `last` at the end."""
+    "1, ".repeat(count - 1) + last
+
+fn lowered_with_messages(source: text) -> (MirModule, [text]):
+    """The module as an LLVM release build lowers it, and its error messages."""
     var hir_lowering = HirLowering.with_filename("table.spl")
     val hir = hir_lowering.lower_module(parse_full_frontend(source, "table.spl", "table", Logger(level: 0)))
     var options = CompileOptions.default()
@@ -40,7 +44,17 @@ fn lowered_with_errors(source: text) -> (MirModule, i64):
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.use_release_passes(driver_mir_release_passes(options))
     val mir = mir_lowering.lower_module(hir)
-    (mir, mir_lowering.errors.len())
+    var messages: [text] = []
+    for problem in mir_lowering.errors: messages.push(problem.message)
+    (mir, messages)
+
+fn lowering_errors(source: text) -> [text]:
+    val (_mir, messages) = lowered_with_messages(source)
+    messages
+
+fn lowered_with_errors(source: text) -> (MirModule, i64):
+    val (mir, messages) = lowered_with_messages(source)
+    (mir, messages.len())
 
 fn lowered(source: text) -> MirModule:
     val (mir, errors) = lowered_with_errors(source)
@@ -185,6 +199,15 @@ describe "a literal of integer constants as a table":
             expect(calls_of(long, "rt_byte_array_from_hex")).to_equal(0)
             expect(calls_of(short, "rt_typed_bytes_u8_push")).to_equal(63)
             expect(calls_of(long, "rt_typed_bytes_u8_push")).to_equal(64)
+
+    it "refuses a number too large for a narrow element at both lengths":
+        for slot in ["i8 300", "i32 5000000000", "u8 300"]:
+            val parts = slot.split(" ")
+            for count in [63, 64]:
+                val source = if parts[0] == "u8": "val TABLE: [u8] = [{numbers(count, parts[1])}]\nfn size() -> i64: TABLE.len()\n" else: "fn table() -> [{parts[0]}]:\n    [{small_numbers(count, parts[1])}]\n"
+                val messages = lowering_errors(source)
+                expect(messages.len()).to_equal(1)
+                expect(messages[0]).to_equal("E1003: literal {parts[1]} is out of range for {parts[0]}")
 
     it "reads hex, binary and underscore spellings as the same bytes":
         val hex = table_hex(table_module("u8", "0xff, 0b1010, 1_0, 0xF_0, " + numbers(60, "7")))
