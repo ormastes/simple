@@ -423,18 +423,23 @@ fn bnr_is_noalloc_source_callee(op: MirOperand, noalloc_callees: Dict<text, bool
         return true
     false
 
-fn bnr_call_inst(name: text, target: i64, span: Span?) -> MirInst:
-    val callee = MirOperand(kind: MirOperandKind.Const(
-        MirConstValue.Str(name),
+fn _bnr_callee_op_v1(fn_name: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(fn_name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(
             params: [MirType.i64()],
             return_type: MirType.i64(),
             is_variadic: false
         )))
     ), call_origin: MirCallOrigin.Runtime)
+
+fn _bnr_call_inst_op_v1(callee_op: MirOperand, target: i64, span: Span?) -> MirInst:
     # WORKAROUND(stage2-optmerge-void): bind empty dest to typed local.
     val no_dest: LocalId? = None
-    MirInst(kind: MirInstKind.Call(no_dest, callee, [mir_operand_copy(LocalId(id: target))]), span: span)
+    MirInst(kind: MirInstKind.Call(no_dest, callee_op, [mir_operand_copy(LocalId(id: target))]), span: span)
+
+fn bnr_call_inst(name: text, target: i64, span: Span?) -> MirInst:
+    _bnr_call_inst_op_v1(_bnr_callee_op_v1(name), target, span)
 
 fn bnr_opt_dest(dest: LocalId?) -> i64:
     if val d = dest:
@@ -645,7 +650,24 @@ fn bnr_operand_type(op: MirOperand, local_types: Dict<i64, MirType>) -> MirType?
         case Const(_, ty): Some(ty)
         case _: None
 
-fn bnr_types_compat_for_epilogue(a: MirType, b: MirType) -> bool:
+fn _bnr_is_unit_type_v1(t: MirType) -> bool:
+    match t.kind:
+        case Unit: true
+        case _: false
+
+fn _bnr_type_list_compat_v1(as_: [MirType], bs: [MirType], depth: i64) -> bool:
+    if depth <= 0 or as_.len() != bs.len():
+        return false
+    var i: i64 = 0
+    while i < as_.len():
+        if not _bnr_types_compat_depth_v1(as_[i], bs[i], depth - 1):
+            return false
+        i = i + 1
+    true
+
+fn _bnr_types_compat_depth_v1(a: MirType, b: MirType, depth: i64) -> bool:
+    if depth <= 0:
+        return false
     match a.kind:
         case I8:
             match b.kind:
@@ -703,6 +725,42 @@ fn bnr_types_compat_for_epilogue(a: MirType, b: MirType) -> bool:
             match b.kind:
                 case Never: true
                 case _: false
+        case Nil:
+            match b.kind:
+                case Nil: true
+                case _: false
+        case Vec4f:
+            match b.kind:
+                case Vec4f: true
+                case _: false
+        case Vec8f:
+            match b.kind:
+                case Vec8f: true
+                case _: false
+        case Vec4d:
+            match b.kind:
+                case Vec4d: true
+                case _: false
+        case Vec4i:
+            match b.kind:
+                case Vec4i: true
+                case _: false
+        case Vec8i:
+            match b.kind:
+                case Vec8i: true
+                case _: false
+        case Vec16f:
+            match b.kind:
+                case Vec16f: true
+                case _: false
+        case Vec8d:
+            match b.kind:
+                case Vec8d: true
+                case _: false
+        case Vec16i:
+            match b.kind:
+                case Vec16i: true
+                case _: false
         case Struct(sa):
             match b.kind:
                 case Struct(sb): sa.id == sb.id
@@ -715,7 +773,67 @@ fn bnr_types_compat_for_epilogue(a: MirType, b: MirType) -> bool:
             match b.kind:
                 case Opaque(nb): na == nb
                 case _: false
+        case Bits(wa, sa):
+            match b.kind:
+                case Bits(wb, sb): wa == wb and sa == sb
+                case _: false
+        case Ptr(pa, ma):
+            match b.kind:
+                case Ptr(pb, mb): ma == mb and _bnr_types_compat_depth_v1(pa, pb, depth - 1)
+                case _: false
+        case Ref(ra, ma):
+            match b.kind:
+                case Ref(rb, mb): ma == mb and _bnr_types_compat_depth_v1(ra, rb, depth - 1)
+                case _: false
+        case FuncPtr(sa):
+            match b.kind:
+                case FuncPtr(sb):
+                    sa.is_variadic == sb.is_variadic and _bnr_types_compat_depth_v1(sa.return_type, sb.return_type, depth - 1) and _bnr_type_list_compat_v1(sa.params, sb.params, depth)
+                case _: false
+        case Array(ea, sa):
+            match b.kind:
+                case Array(eb, sb): sa == sb and _bnr_types_compat_depth_v1(ea, eb, depth - 1)
+                case _: false
+        case Slice(ea):
+            match b.kind:
+                case Slice(eb): _bnr_types_compat_depth_v1(ea, eb, depth - 1)
+                case _: false
+        case Dict(ka, va):
+            match b.kind:
+                case Dict(kb, vb): _bnr_types_compat_depth_v1(ka, kb, depth - 1) and _bnr_types_compat_depth_v1(va, vb, depth - 1)
+                case _: false
+        case Tuple(ea):
+            match b.kind:
+                case Tuple(eb): _bnr_type_list_compat_v1(ea, eb, depth)
+                case _: false
+        case Result(oka, erra):
+            match b.kind:
+                case Result(okb, errb): _bnr_types_compat_depth_v1(oka, okb, depth - 1) and _bnr_types_compat_depth_v1(erra, errb, depth - 1)
+                case _: false
+        case Union(ma):
+            match b.kind:
+                case Union(mb): _bnr_type_list_compat_v1(ma, mb, depth)
+                case _: false
+        case ScalableVec(ea, ma):
+            match b.kind:
+                case ScalableVec(eb, mb): ma == mb and _bnr_types_compat_depth_v1(ea, eb, depth - 1)
+                case _: false
+        case Promise(ia):
+            match b.kind:
+                case Promise(ib): _bnr_types_compat_depth_v1(ia, ib, depth - 1)
+                case _: false
+        case Generator(ya, ra):
+            match b.kind:
+                case Generator(yb, rb): _bnr_types_compat_depth_v1(ya, yb, depth - 1) and _bnr_types_compat_depth_v1(ra, rb, depth - 1)
+                case _: false
+        case ActorType(ma):
+            match b.kind:
+                case ActorType(mb): _bnr_types_compat_depth_v1(ma, mb, depth - 1)
+                case _: false
         case _: false
+
+fn bnr_types_compat_for_epilogue(a: MirType, b: MirType) -> bool:
+    _bnr_types_compat_depth_v1(a, b, 16)
 
 fn bnr_compute_block_in_loop(succs: [[i64]]) -> [bool]:
     # Iterative Tarjan SCC: a block lies on a directed cycle iff it has a
@@ -1092,7 +1210,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
     var val_ret_count: i64 = 0
     var void_ret_count: i64 = 0
     var epilogue_ret_ty: MirType = func.signature.return_type
-    var have_epilogue_ret_ty: bool = epilogue_ret_ty.kind != MirTypeKind.Unit
+    var have_epilogue_ret_ty: bool = not _bnr_is_unit_type_v1(epilogue_ret_ty)
     var val_ret_types_ok: bool = true
     for b_scan in func.blocks:
         if b_scan.id.id > max_block_id:
@@ -1104,7 +1222,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                     val op_ty_opt = bnr_operand_type(rv, local_types)
                     if val op_ty = op_ty_opt:
                         if not have_epilogue_ret_ty:
-                            if op_ty.kind != MirTypeKind.Unit:
+                            if not _bnr_is_unit_type_v1(op_ty):
                                 epilogue_ret_ty = op_ty
                                 have_epilogue_ret_ty = true
                             else:
@@ -1140,6 +1258,13 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
         void_epilogue_id = next_bid
         next_bid = next_bid + 1
 
+    # Hoist immutable runtime callee operands once per function so every
+    # emitted RC call reuses them instead of allocating a fresh MirSignature
+    # and parameter type array per instruction.
+    val share_callee_op = _bnr_callee_op_v1(BNR_SHARE_FN)
+    val retain_callee_op = _bnr_callee_op_v1(BNR_RETAIN_FN)
+    val release_callee_op = _bnr_callee_op_v1(BNR_RELEASE_FN)
+
     var changed = false
     var new_blocks: [MirBlock] = []
 
@@ -1151,7 +1276,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
 
         if block.id.id == func.entry_block.id:
             for aid in owned_args:
-                insts.push(bnr_call_inst(BNR_RETAIN_FN, aid, first_span))
+                insts.push(_bnr_call_inst_op_v1(retain_callee_op, aid, first_span))
                 changed = true
             for nid in owned_non_args:
                 val single_in_entry = (def_count.get(nid) ?? 0) == 1 and (def_block.get(nid) ?? -1) == entry_bi and not block_in_loop[entry_bi]
@@ -1186,9 +1311,9 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                         insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: old_id), bnr_base_copy(base), field), span: inst.span))
                         val vid = bnr_operand_local(v)
                         if vid >= 0 and word_locals.contains(vid):
-                            insts.push(bnr_call_inst(BNR_RETAIN_FN, vid, inst.span))
+                            insts.push(_bnr_call_inst_op_v1(retain_callee_op, vid, inst.span))
                         insts.push(inst)
-                        insts.push(bnr_call_inst(BNR_RELEASE_FN, old_id, inst.span))
+                        insts.push(_bnr_call_inst_op_v1(release_callee_op, old_id, inst.span))
                         changed = true
                         handled_set_field = true
                 case _: ()
@@ -1214,13 +1339,13 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                             insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: old_id), LocalId(id: sh_id)), span: inst.span))
                             val vid = bnr_operand_local(v)
                             if vid >= 0 and may_box.contains(vid):
-                                insts.push(bnr_call_inst(BNR_RETAIN_FN, vid, inst.span))
+                                insts.push(_bnr_call_inst_op_v1(retain_callee_op, vid, inst.span))
                                 insts.push(MirInst(kind: MirInstKind.Cast(LocalId(id: sh_id), mir_operand_copy(LocalId(id: vid)), MirType.i64()), span: inst.span))
                                 insts.push(inst)
                             else:
                                 insts.push(inst)
                                 insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: sh_id), MirConstValue.Zero, MirType.i64()), span: inst.span))
-                            insts.push(bnr_call_inst(BNR_RELEASE_FN, old_id, inst.span))
+                            insts.push(_bnr_call_inst_op_v1(release_callee_op, old_id, inst.span))
                             changed = true
                             handled_local_store = true
                     case _: ()
@@ -1230,7 +1355,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                 # runtime calls, Intrinsic, Yield/Spawn/Send).
                 for ev in bnr_escaping_locals(inst):
                     if may_box.contains(ev):
-                        insts.push(bnr_call_inst(BNR_RETAIN_FN, ev, inst.span))
+                        insts.push(_bnr_call_inst_op_v1(retain_callee_op, ev, inst.span))
                         changed = true
 
                 val info = bnr_inst_info(inst)
@@ -1252,22 +1377,22 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                         insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: old_id), LocalId(id: dest)), span: inst.span))
                     insts.push(inst)
                     if bnr_is_birth_call(inst):
-                        insts.push(bnr_call_inst(BNR_SHARE_FN, dest, inst.span))
+                        insts.push(_bnr_call_inst_op_v1(share_callee_op, dest, inst.span))
                         changed = true
                     elif bnr_is_adopting_call(inst, noalloc_callees):
                         # Instrumented Source callee / CallIndirect / rt_collection_remove /
                         # rt_dict_remove (Rust) already transferred +1.
                         ()
                     elif bnr_is_borrow_read_inst(inst, noalloc_callees):
-                        insts.push(bnr_call_inst(BNR_RETAIN_FN, dest, inst.span))
+                        insts.push(_bnr_call_inst_op_v1(retain_callee_op, dest, inst.span))
                         changed = true
                     else:
                         val pt_src = bnr_is_pass_through_src(inst)
                         if pt_src >= 0 and may_box.contains(pt_src):
-                            insts.push(bnr_call_inst(BNR_RETAIN_FN, dest, inst.span))
+                            insts.push(_bnr_call_inst_op_v1(retain_callee_op, dest, inst.span))
                             changed = true
                     if old_id >= 0:
-                        insts.push(bnr_call_inst(BNR_RELEASE_FN, old_id, inst.span))
+                        insts.push(_bnr_call_inst_op_v1(release_callee_op, old_id, inst.span))
                         changed = true
                 else:
                     insts.push(inst)
@@ -1283,7 +1408,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                                 for op in ops:
                                     val vid = bnr_operand_local(op)
                                     if vid >= 0 and word_locals.contains(vid):
-                                        insts.push(bnr_call_inst(BNR_RETAIN_FN, vid, inst.span))
+                                        insts.push(_bnr_call_inst_op_v1(retain_callee_op, vid, inst.span))
                                         changed = true
                     case _: ()
             ii = ii + 1
@@ -1306,7 +1431,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                                 insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: ret_val_id), LocalId(id: r)), span: end_span))
                                 insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: r), MirConstValue.Zero, r_ty), span: end_span))
                             else:
-                                insts.push(bnr_call_inst(BNR_RETAIN_FN, r, end_span))
+                                insts.push(_bnr_call_inst_op_v1(retain_callee_op, r, end_span))
                                 insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: ret_val_id), LocalId(id: r)), span: end_span))
                         else:
                             match v.kind:
@@ -1326,11 +1451,11 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                             if owned_locals.contains(r):
                                 transfer_id = r
                             else:
-                                insts.push(bnr_call_inst(BNR_RETAIN_FN, r, end_span))
+                                insts.push(_bnr_call_inst_op_v1(retain_callee_op, r, end_span))
                                 changed = true
                         for oid in owned_all:
                             if oid != transfer_id:
-                                insts.push(bnr_call_inst(BNR_RELEASE_FN, oid, end_span))
+                                insts.push(_bnr_call_inst_op_v1(release_callee_op, oid, end_span))
                                 changed = true
                 else:
                     if use_void_epilogue:
@@ -1340,7 +1465,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                         changed = true
                     else:
                         for oid in owned_all:
-                            insts.push(bnr_call_inst(BNR_RELEASE_FN, oid, end_span))
+                            insts.push(_bnr_call_inst_op_v1(release_callee_op, oid, end_span))
                             changed = true
             case _: ()
 
@@ -1355,7 +1480,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
     if use_val_epilogue:
         var epi_insts: [MirInst] = []
         for oid in owned_all:
-            epi_insts.push(bnr_call_inst(BNR_RELEASE_FN, oid, val_epilogue_span))
+            epi_insts.push(_bnr_call_inst_op_v1(release_callee_op, oid, val_epilogue_span))
         new_blocks.push(MirBlock(
             id: BlockId(id: val_epilogue_id),
             label: Some("bnr_epilogue_ret"),
@@ -1366,7 +1491,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
     if use_void_epilogue:
         var void_epi_insts: [MirInst] = []
         for oid in owned_all:
-            void_epi_insts.push(bnr_call_inst(BNR_RELEASE_FN, oid, void_epilogue_span))
+            void_epi_insts.push(_bnr_call_inst_op_v1(release_callee_op, oid, void_epilogue_span))
         new_blocks.push(MirBlock(
             id: BlockId(id: void_epilogue_id),
             label: Some("bnr_epilogue_void"),

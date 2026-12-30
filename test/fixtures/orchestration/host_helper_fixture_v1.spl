@@ -33,13 +33,31 @@ pub fn host_helper_clock_v1() -> HostReservationAuthorizationContextV1:
     HostReservationAuthorizationContextV1(grant_clock: 100, monotonic_ms: 10,
         policy_revision: 4, revocation_epoch: 2, session_generation: 3)
 
+# The policy snapshot refuses shared key material, so each of the four authority
+# identities signs with its own test key. The helper pair keeps the seeds of the
+# verification fixture, which other specs sign with.
+pub fn host_helper_fixture_seed_v1(identity: text) -> [u8]:
+    if identity == "budget_issuer": return verification_seed(129)
+    if identity == "budget_approver": return verification_seed(193)
+    if identity == "helper_approver": return verification_seed(65)
+    verification_seed(1)
+
+# Memo of the two budget public keys: each pure Ed25519 sign costs ~0.9 s interpreted.
+var HOST_HELPER_BUDGET_PUBLIC_V1: [[u8]] = []
+
+fn helper_fixture_budget_public_v1(identity: text) -> [u8]:
+    if HOST_HELPER_BUDGET_PUBLIC_V1.len() == 0:
+        for name in ["budget_issuer", "budget_approver"]:
+            HOST_HELPER_BUDGET_PUBLIC_V1.push(pure_ed25519_sign_from_seed_v1(host_helper_fixture_seed_v1(name), []).public_key)
+    verification_copy(HOST_HELPER_BUDGET_PUBLIC_V1[if identity == "budget_issuer": 0 else: 1])
+
 fn helper_fixture_signed_v1(operation: OperationEnvelopeV2, issuer: text, grant_id: text) -> DistributedSignedGrantV2:
     var grant = verification_fixture().signed.grant
     grant.id = grant_id
     grant.host_id = operation.host_id
     grant.operations = [operation.operation]
     var signed = DistributedSignedGrantV2(grant: grant, issuer_id: issuer, key_revision: 1, signature: [])
-    signed.signature = pure_ed25519_sign_from_seed_v1(verification_seed(1), distributed_grant_signature_message_v2(signed).unwrap()).signature
+    signed.signature = pure_ed25519_sign_from_seed_v1(host_helper_fixture_seed_v1(issuer), distributed_grant_signature_message_v2(signed).unwrap()).signature
     signed
 
 fn helper_fixture_approval_v1(operation: OperationEnvelopeV2, signed: DistributedSignedGrantV2, approver: text) -> DistributedSignedApprovalV2:
@@ -47,13 +65,14 @@ fn helper_fixture_approval_v1(operation: OperationEnvelopeV2, signed: Distribute
     approval.approver_id = approver
     approval.grant_digest = sha256_text(distributed_encode_grant_v2(signed.grant).unwrap())
     approval.request_digest = sha256_text(distributed_encode_operation_v2(operation).unwrap())
-    approval.signature = pure_ed25519_sign_from_seed_v1(verification_seed(65), distributed_approval_signature_message_v2(approval).unwrap()).signature
+    approval.signature = pure_ed25519_sign_from_seed_v1(host_helper_fixture_seed_v1(approver), distributed_approval_signature_message_v2(approval).unwrap()).signature
     approval
 
 fn helper_fixture_key_v1(identity: text, role: text, host: text, operations: [text]) -> DistributedAuthorityKeyV2:
     val base = verification_fixture()
     var key = if role == "grant-issuer": base.issuer else: base.approver
     key.identity = identity
+    if identity.starts_with("budget_"): key.public_key = helper_fixture_budget_public_v1(identity)
     key.host_id = host
     key.operations = operations
     key

@@ -1,0 +1,60 @@
+# Prevention spec for seed_smf_unmarked_float_payload_crossing_2026-12-23
+# Verifies lone float payloads in Result, generic enums, concrete f32 enums,
+# multi-field float enums, and type-aliased float enums cross between compiled
+# and interpreted functions in both directions without corrupting erased `any`
+# or integer payloads, including non-dyadic floats (0.1, 1+eps), NaN, and
+# unwrap/expect/unwrap_or/unwrap_or_else.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/smf_interpreted_values/"
+
+fn runner() -> text: "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn interpreted(name: text) -> text:
+    shell(runner() + " run --mode=interpreter " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+fn compiled(name: text) -> text:
+    val module = "build/test/smf_float_enum_crossing_" + name + ".smf"
+    val built = shell("mkdir -p build/test && rm -f " + module + " && " + runner() +
+        " compile " + DIR + name + ".spl -o " + module + " 2>&1; echo \"exit=$?\"")
+    expect(built.stdout).to_contain("exit=0")
+    shell(runner() + " run " + module + " 2>&1; echo \"exit=$?\"").stdout
+
+val EXPECTED = """c2i res_f64 ok 2.5 | ok -0.0 | ok 0.0 | ok 0.1 | err no
+i2c res_f64 ok 2.5 | ok -0.0 | ok 0.0 | ok 0.1 | err bad
+c2i special eps eq=true ne1=true | nan=true
+i2c special eps eq=true ne1=true | nan=true
+c2i res_f32 ok 1.5 | err no32
+i2c res_f32 ok 1.5 | err bad32
+c2i res_err_f64 err 2.5 | ok 7
+i2c res_err_f64 err 2.5 | ok 7
+c2i boxed_f64 val 2.5 | empty
+i2c boxed_f64 val 3.25 | val 0.1 | empty
+c2i boxed_f32 val 1.5 | empty
+i2c boxed_f32 val 1.5 | empty
+c2i measure exact 6.25 | small 0.5 | pair 0.1 1.5 | none
+i2c measure exact 6.25 | small 0.5 | pair 0.1 1.5 | none
+c2i res_any ok 2.5 | ok 42 | err e
+i2c res_any ok 2.5 | ok 42 | ok hi
+c2i opt_any some 2.5 | some 0.1 | none
+i2c opt_any some 0.1 | some 42 | none
+c2i boxed_any val 2.5 | val 42
+i2c boxed_any val 4.5 | val 9
+c2i boxed_i64 val 11
+i2c boxed_i64 val 11
+c2c boxed_f64 val 2.5 | boxed_f32 val 1.5
+c2c res_any_lit ok 2.5
+unwrap f64 0.1 | expect 0.1 | or 0.1 | or_err 9.0
+unwrap_else ok 0.1 | err_i64 11 | err_f64 1.1
+unwrap any eps eq_u=true eq_e=true eq_o=true eq_oe=true erased_eq=true erased_ne1=true
+map f64 Result::Ok(1.1) | unwrap 1.1 | opt_erased match=true coalesce=true ne1=true
+display Result::Ok(2.5) | Boxed::Val(3.25)
+exit=0
+"""
+
+describe "float payloads in Result, generic, f32, and aliased enums across SMF boundary":
+    it "preserve raw float, non-dyadic, unwrap, and erased any payloads in both directions":
+        expect(interpreted("float_enum_crossings")).to_equal(EXPECTED)
+        expect(compiled("float_enum_crossings")).to_equal(EXPECTED)

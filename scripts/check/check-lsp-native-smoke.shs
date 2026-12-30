@@ -14,7 +14,7 @@
 # server itself when its first argument is "lsp".
 # LSP_SMOKE_TIMEOUT: seconds for the whole talk (default 120).
 #
-# Exit codes: 0 PASS, 1 FAIL, 2 nothing was checked.
+# Exit codes: 0 PASS, 1 FAIL, 2 nothing was checked, 130 interrupted.
 set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -24,10 +24,49 @@ error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
 
 frame() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
 
-# One answer per line. A body holds no raw line break.
+# answer FILE ID [KEY...]: the answer to request ID, or the value under KEY... in
+# its result. Prints nothing when there is no such answer, when it is an error,
+# or when the key is absent. Only the "id" of the message itself counts.
 answer() {
-  tr -d '\r\n' < "$1" | sed 's/Content-Length: *[0-9][0-9]*/\
-/g' | grep -E "\"id\": *$2[,}]" | head -n 1
+  _a_file=$1
+  _a_id=$2
+  shift 2
+  tr -d '\r\n' < "$_a_file" | sed 's/Content-Length: *[0-9][0-9]*/\
+/g' | LC_ALL=C awk -v id="$_a_id" -v path="$*" '
+    # Raw value of one key of the object s.
+    function get(s, key,    i, n, c, depth, quoted, name, from, at) {
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (quoted) {
+          if (c == "\\") i++
+          else if (c == "\"") { quoted = 0; if (depth == 1 && !at) name = substr(s, from, i - from) }
+        } else if (c == "\"") { quoted = 1; from = i + 1 }
+        else if (c == ":" && depth == 1 && !at) at = i + 1
+        else if ((c == "," || c == "}") && depth == 1) {
+          if (at && name == key) { s = substr(s, at, i - at); gsub(/^ +| +$/, "", s); return s }
+          if (c == "}") return ""
+          at = 0
+        }
+        else if (c == "{" || c == "[") { if (depth == 0 && c == "[") return ""; depth++ }
+        else if (c == "}" || c == "]") depth--
+      }
+      return ""
+    }
+    get($0, "id") == id && get($0, "method") == "" {
+      if (get($0, "error") != "") exit
+      value = get($0, "result")
+      n = split(path, keys, " ")
+      for (i = 1; i <= n; i++) value = get(value, keys[i])
+      print value
+      exit
+    }'
+}
+
+server_pid=""
+stop_server() {
+  [ -z "$server_pid" ] || host_kill_group "$server_pid"
+  server_pid=""
 }
 
 lsp_smoke() {
@@ -39,29 +78,46 @@ lsp_smoke() {
   case "$_l_path" in /*) ;; *) _l_path="/$_l_path" ;; esac
   _l_uri="file://$_l_path"
   _l_doc="\"textDocument\":{\"uri\":\"$_l_uri\"}"
+  # Random ids: a server that does not read its input cannot answer them.
+  _l_id=$(od -An -N3 -tu4 /dev/urandom | tr -d ' \r\n')
+  [ -n "$_l_id" ] || error "no random number"
+  _l_id=$((_l_id + 1000))
+  _l_def=$((_l_id + 1))
+  _l_end=$((_l_id + 2))
   {
-    frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}'
+    frame "{\"jsonrpc\":\"2.0\",\"id\":$_l_id,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
     frame '{"jsonrpc":"2.0","method":"initialized","params":{}}'
     frame "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$_l_uri\",\"languageId\":\"simple\",\"version\":1,\"text\":\"# sample\\nfn smoke_target() -> i64:\\n    1\\n\\nfn main() -> i64:\\n    smoke_target()\\n\"}}}"
-    frame "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{$_l_doc,\"position\":{\"line\":5,\"character\":6}}}"
-    frame '{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}'
+    frame "{\"jsonrpc\":\"2.0\",\"id\":$_l_def,\"method\":\"textDocument/definition\",\"params\":{$_l_doc,\"position\":{\"line\":5,\"character\":6}}}"
+    frame "{\"jsonrpc\":\"2.0\",\"id\":$_l_end,\"method\":\"shutdown\",\"params\":null}"
     frame '{"jsonrpc":"2.0","method":"exit"}'
   } > "$_l_work/in"
 
-  host_timeout "${LSP_SMOKE_TIMEOUT:-120}" "$@" < "$_l_work/in" > "$_l_work/out" 2> "$_l_work/err"
+  perl "$root/scripts/check/lib/portable-session-exec.pl" "$@" < "$_l_work/in" > "$_l_work/out" 2> "$_l_work/err" &
+  server_pid=$!
+  _l_left=$((limit * 5))
+  while [ "$_l_left" -gt 0 ] && kill -0 "$server_pid" 2> /dev/null; do
+    sleep 0.2
+    _l_left=$((_l_left - 1))
+  done
+  _l_bad=""
+  if kill -0 "$server_pid" 2> /dev/null; then _l_bad="the server did not end within $limit seconds"; fi
+  _l_pid=$server_pid
+  stop_server
+  wait "$_l_pid" 2> /dev/null
   _l_rc=$?
 
-  _l_bad=""
-  _l_answer=$(answer "$_l_work/out" 1)
-  case "$_l_answer" in *'"definitionProvider"'*) ;; *) _l_bad="initialize does not offer definitions: ${_l_answer:-no answer}" ;; esac
   if [ -z "$_l_bad" ]; then
-    _l_answer=$(answer "$_l_work/out" 2)
-    printf '%s\n' "$_l_answer" | grep -Eq '"start": *\{ *"line": *1[,}]' &&
-      printf '%s\n' "$_l_answer" | grep -q 'sample\.spl"' ||
-      _l_bad="definition is not sample.spl line 1 (counted from 0): ${_l_answer:-no answer}"
+    _l_got=$(answer "$_l_work/out" "$_l_id" capabilities definitionProvider)
+    case "$_l_got" in true|"{"*) ;; *) _l_bad="initialize does not offer definitions: ${_l_got:-no answer}" ;; esac
   fi
-  [ -n "$_l_bad" ] || [ -n "$(answer "$_l_work/out" 3)" ] || _l_bad="no answer to shutdown"
-  [ -n "$_l_bad" ] || [ "$_l_rc" -eq 0 ] || _l_bad="the server ended with exit code $_l_rc"
+  if [ -z "$_l_bad" ]; then
+    _l_got="$(answer "$_l_work/out" "$_l_def" uri) line $(answer "$_l_work/out" "$_l_def" range start line)"
+    [ "$_l_got" = "\"$_l_uri\" line 1" ] ||
+      _l_bad="definition is not \"$_l_uri\" line 1 (counted from 0): $(answer "$_l_work/out" "$_l_def")"
+  fi
+  [ -n "$_l_bad" ] || [ -n "$(answer "$_l_work/out" "$_l_end")" ] || _l_bad="no answer to shutdown"
+  [ -n "$_l_bad" ] || [ "$_l_rc" -eq 0 ] || _l_bad="the server ended with an error"
   if [ -n "$_l_bad" ]; then
     tail -n 20 "$_l_work/err" >&2
     echo "FAIL — $_l_bad (exit code $_l_rc)"
@@ -70,36 +126,98 @@ lsp_smoke() {
   echo "PASS — 3 answers checked: initialize, definition at the right line, shutdown"
 }
 
+# The child that a hanging mock left behind must be gone.
+child_gone() {
+  _g_n=0
+  while kill -0 "$(cat "$1")" 2> /dev/null; do
+    _g_n=$((_g_n + 1))
+    [ "$_g_n" -lt 10 ] || return 1
+    sleep 1
+  done
+}
+
 selftest() {
   _t=$1
   cat > "$_t/mock" <<'MOCK'
 #!/bin/sh
-cat > /dev/null
 say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
-say '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"definitionProvider":true}}}'
-[ "$1" = silent ] || say '{"jsonrpc":"2.0","method":"window/logMessage","params":{"message":"x"}}'
+uri=file:///x/sample.spl
+set -- "$1" "$2" 1 2 3
+if [ "$1" != canned ]; then
+  in=$(cat)
+  uri=$(printf '%s' "$in" | grep -o 'file://[^"]*' | head -n 1)
+  set -- "$1" "$2" $(printf '%s' "$in" | tr -d '\r' | grep -o '"id":[0-9]*' | sed 's/"id"://')
+fi
+if [ "$1" = hang ]; then
+  sleep 300 &
+  echo $! > "$2.child"
+  printf '%s\n' "$uri" > "$2.uri"
+  wait
+fi
+offer=true
+[ "$1" != notoffered ] || offer=false
+say "{\"jsonrpc\":\"2.0\",\"id\":$3,\"result\":{\"capabilities\":{\"definitionProvider\":$offer}}}"
+good="{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":3}}}"
 case "$1" in
   silent) ;;
-  null) say '{"jsonrpc":"2.0","id":2,"result":null}' ;;
-  swapped) say '{"jsonrpc":"2.0","id":9,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":1,"character":3}}}}' ;;
-  line) say '{"jsonrpc":"2.0","id":2,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":10,"character":3}}}}' ;;
-  *) say '{"jsonrpc":"2.0","id":2,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":1,"character":3}}}}' ;;
+  null) say "{\"jsonrpc\":\"2.0\",\"id\":$4,\"result\":null}" ;;
+  notice)
+    say "{\"jsonrpc\":\"2.0\",\"method\":\"x/y\",\"params\":{\"id\":$4,\"result\":$good}}"
+    say "{\"jsonrpc\":\"2.0\",\"id\":$4,\"result\":null}" ;;
+  swapped) say "{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":$good}" ;;
+  line) say "{\"jsonrpc\":\"2.0\",\"id\":$4,\"result\":$(printf '%s' "$good" | sed 's/"line":1,/"line":10,/')}" ;;
+  file) say "{\"jsonrpc\":\"2.0\",\"id\":$4,\"result\":$(printf '%s' "$good" | sed 's/sample/notsample/')}" ;;
+  *) say "{\"jsonrpc\":\"2.0\",\"result\":$good,\"id\":$4}" ;;
 esac
-say '{"jsonrpc":"2.0","id":3,"result":null}'
+if [ "$1" = noshutdown ]; then say "{\"jsonrpc\":\"2.0\",\"id\":$5,\"error\":{\"code\":-32603,\"message\":\"x\"}}"
+else say "{\"jsonrpc\":\"2.0\",\"id\":$5,\"result\":null}"; fi
 [ "$1" != crash ] || exit 139
 MOCK
   chmod +x "$_t/mock"
-  _r=$(lsp_smoke "$_t" "$_t/mock" good) || { echo "SELFTEST FAIL: a working server was refused: $_r"; return 1; }
-  for _c in silent null swapped line crash; do
-    if _r=$(lsp_smoke "$_t" "$_t/mock" "$_c" 2> /dev/null); then echo "SELFTEST FAIL: accepted: $_c"; return 1; fi
+  limit=60
+  _r=$(lsp_smoke "$_t" "$_t/mock" good "$_t/m") || { echo "SELFTEST FAIL: a working server was refused: $_r"; return 1; }
+  _n=1
+  for _c in canned silent null notice notoffered swapped line file noshutdown crash; do
+    if _r=$(lsp_smoke "$_t" "$_t/mock" "$_c" "$_t/m" 2> /dev/null); then echo "SELFTEST FAIL: accepted: $_c"; return 1; fi
+    [ -z "${LSP_SMOKE_SHOW:-}" ] || echo "$_c: $_r"
+    _n=$((_n + 1))
   done
-  echo "PASS — 6 selftest cases"
+
+  # Time limit: the server's child ends too.
+  limit=3
+  if _r=$(lsp_smoke "$_t" "$_t/mock" hang "$_t/limit" 2> /dev/null); then echo "SELFTEST FAIL: accepted: hang"; return 1; fi
+  case "$_r" in *"did not end within 3 seconds"*) ;; *) echo "SELFTEST FAIL: the time limit is not named: $_r"; return 1 ;; esac
+  child_gone "$_t/limit.child" || { echo "SELFTEST FAIL: the time limit left a child of the server"; return 1; }
+
+  # Interrupt: the child ends and the work folder is removed.
+  SIMPLE_BINARY=none sh "$root/scripts/check/check-lsp-native-smoke.shs" "$_t/mock" hang "$_t/int" > /dev/null 2>&1 &
+  _i_pid=$!
+  _i_n=0
+  while [ ! -s "$_t/int.uri" ] && [ "$_i_n" -lt 30 ]; do sleep 1; _i_n=$((_i_n + 1)); done
+  _i_dir="$root/build/$(sed 's|.*/\(lsp-smoke\.[^/]*\)/sample\.spl|\1|' "$_t/int.uri")"
+  [ -d "$_i_dir" ] || { echo "SELFTEST FAIL: the interrupted run has no work folder: $_i_dir"; return 1; }
+  kill -TERM "$_i_pid"
+  wait "$_i_pid"
+  [ "$?" -eq 130 ] || { echo "SELFTEST FAIL: an interrupted run does not say so"; return 1; }
+  child_gone "$_t/int.child" || { echo "SELFTEST FAIL: an interrupt left a child of the server"; return 1; }
+  [ ! -d "$_i_dir" ] || { echo "SELFTEST FAIL: an interrupt left the work folder"; return 1; }
+  echo "PASS — $((_n + 2)) selftest cases"
 }
+
+cleanup() {
+  stop_server
+  [ -z "$work" ] || rm -rf "$work"
+}
+work=""
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+limit=${LSP_SMOKE_TIMEOUT:-120}
+case "$limit" in ""|*[!0-9]*|0*) error "LSP_SMOKE_TIMEOUT is not a number of seconds: $limit" ;; esac
+command -v perl > /dev/null 2>&1 || error "perl is missing"
 
 case "${1:-}" in
   --selftest)
     work=$(mktemp -d) || error "no temporary folder"
-    trap 'rm -rf "$work"' EXIT
     selftest "$work"
     exit $? ;;
   ""|-*) error "usage: check-lsp-native-smoke.shs <server> [server arguments...]" ;;
@@ -113,5 +231,4 @@ fi
 
 mkdir -p "$root/build" || error "no build folder"
 work=$(mktemp -d "$root/build/lsp-smoke.XXXXXX") || error "no work folder"
-trap 'rm -rf "$work"' EXIT
 lsp_smoke "$work" "$@"

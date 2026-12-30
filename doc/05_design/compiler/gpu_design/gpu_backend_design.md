@@ -467,7 +467,7 @@ fn cuda_alloc(size: i64) -> CudaPtr:
 
 ### CUDA FFI
 
-Location: `src/app/io/cuda_ffi.spl`
+Location: `src/app/io/cuda_sffi.spl`
 
 Categories:
 - Device management: `rt_cuda_device_count`, `rt_cuda_set_device`
@@ -477,7 +477,7 @@ Categories:
 
 ### Vulkan FFI
 
-Location: `src/app/io/vulkan_ffi.spl`
+Location: `src/app/io/vulkan_sffi.spl`
 
 Categories:
 - Instance/device: `rt_vulkan_init`, `rt_vulkan_select_device`
@@ -580,8 +580,8 @@ kernel fn loss_kernel(pred: [f32]_gpu, target: [f32]_gpu) -> f32:
 | CudaBackend | `src/compiler/backend/cuda_backend.spl` |
 | VulkanBackend | `src/compiler/backend/vulkan_backend.spl` |
 | GPU intrinsics | `src/compiler/gpu_intrinsics.spl` |
-| CUDA FFI | `src/app/io/cuda_ffi.spl` |
-| Vulkan FFI | `src/app/io/vulkan_ffi.spl` |
+| CUDA FFI | `src/app/io/cuda_sffi.spl` |
+| Vulkan FFI | `src/app/io/vulkan_sffi.spl` |
 | GPU stdlib | `src/lib/gpu/*.spl` |
 | GPU test helpers | `src/lib/src/testing/gpu_helpers.spl` |
 | GPU tests | `test/03_system/features/gpu/*.spl` |

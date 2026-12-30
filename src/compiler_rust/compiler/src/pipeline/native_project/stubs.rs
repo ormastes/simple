@@ -168,6 +168,7 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
         sym,
         "rt_enum_new"
             | "rt_enum_new_none"
+            | "rt_enum_new_raw_f64"
             | "rt_is_none_variant"
             | "rt_enum_check_discriminant"
             | "rt_enum_check_variant"
@@ -175,6 +176,8 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_enum_id"
             | "rt_enum_discriminant"
             | "rt_enum_payload"
+            | "rt_enum_payload_tagged"
+            | "rt_unwrap_or_trap_tagged"
             | "rt_enum_box_free"
             | "rt_option_release_local"
             | "rt_enum_release_fresh"

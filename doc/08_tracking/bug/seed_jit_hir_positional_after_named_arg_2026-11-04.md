@@ -1,7 +1,7 @@
 # Seed JIT HIR rejects a positional argument after a named one; interpreter accepts it
 
 - **Filed:** 2026-11-04 (libbug coordinator)
-- **Status:** open (compiler); call sites fixed in lib/app
+- **Status:** FIXED (2026-11-05, PR #6890: JIT HIR bind_named_call_args fills lowest unfilled slots matching interpreter; pinned by positional_args_after_named_fill_lowest_unfilled_slots, 61/61 named-arg tests PASS; lib/app call sites also fixed)
 - **Symptom:** `run_test_file_jit(file_path: file_path, options, arch: arch, target: target)`
   makes the seed JIT HIR report `call to run_test_file_jit passes parameter 1 more than once
   or beyond its arity` and drops the whole `src/app/test_runner_new/main.spl` module to the

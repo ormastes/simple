@@ -1,0 +1,90 @@
+"""Regression guard for jit_extern_function_value_typed_as_return_type_2026-12-31.
+
+Verifies that binding an extern fn to a local preserves its function type
+(instead of its return type), so MIR lowering accepts the indirect call,
+unregistered extern values emit the hybrid-interp-splice receipt, and aliased
+extern values execute natively under strict JIT.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val UNKNOWN_EXTERN_VAL_PROGRAM = """extern fn rt_caret_w3_gate_fn_value(x: i64) -> i64
+
+fn main():
+    print "before"
+    val f = rt_caret_w3_gate_fn_value
+    val v = f(1)
+    print "after={v}"
+"""
+
+val REGISTERED_EXTERN_VAL_TEMPLATE = """extern fn rt_file_exists(path: text) -> bool
+
+fn main():
+    val f = rt_file_exists
+    val yes = f("__P__")
+    val no = f("__P__.missing")
+    print "exists={yes},{no}"
+"""
+
+val ALIASED_EXTERN_VAL_TEMPLATE = """@extern("runtime", "rt_file_exists")
+fn file_exists(path: text) -> bool
+
+fn main():
+    val f = file_exists
+    val yes = f("__P__")
+    val no = f("__P__.missing")
+    print "exists={yes},{no}"
+"""
+
+fn _with_env(name: text, value: text, body: fn() -> (text, text, i64)) -> (text, text, i64):
+    val prev = env_get(name) ?? ""
+    env_set(name, value)
+    val result = body()
+    if prev == "":
+        val _ = env_remove_process(name)
+    else:
+        env_set(name, prev)
+    result
+
+fn _fixture(tag: text, source: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_extern_val_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val probe = dir + "/probe.txt"
+    val _ = file_write(probe, "probe")
+    val path = dir + "/main.spl"
+    val _ = file_write(path, source.replace("__P__", probe))
+    (dir, path)
+
+describe "extern fn bound to a local preserves its function type":
+    it "emits hybrid-interp-splice receipt for unregistered extern fn value":
+        val (dir, path) = _fixture("unknown", UNKNOWN_EXTERN_VAL_PROGRAM)
+        val (out, err, rc) = run_under_engine(path, "jit")
+        val _ = dir_remove_all(dir)
+        expect(rc != 0).to_equal(true)
+        expect(err.contains("value is not callable")).to_equal(false)
+        expect(err.contains("reason=hybrid-interp-splice")).to_equal(true)
+        expect(err.contains("rt_caret_w3_gate_fn_value")).to_equal(true)
+        expect(err.contains("unknown extern function")).to_equal(true)
+        expect(out.contains("after=")).to_equal(false)
+
+    it "passes MIR lowering for registered raw extern fn value and runs aliased value under strict JIT":
+        val (rdir, rpath) = _fixture("raw", REGISTERED_EXTERN_VAL_TEMPLATE)
+        val (rout, rerr, rrc) = run_under_engine(rpath, "jit")
+        val (_sout, serr, src) = _with_env("SIMPLE_JIT_STRICT_ALL", "1", \: run_under_engine(rpath, "jit"))
+        val _ = dir_remove_all(rdir)
+        expect(rrc).to_equal(0)
+        expect(rout.trim()).to_equal("exists=true,false")
+        expect(rerr.contains("value is not callable")).to_equal(false)
+        expect(src != 0).to_equal(true)
+        expect(serr.contains("value is not callable")).to_equal(false)
+        expect(serr.contains("no tag-boxed representation for a bare function pointer")).to_equal(true)
+
+        val (adir, apath) = _fixture("alias", ALIASED_EXTERN_VAL_TEMPLATE)
+        val (aout, aerr, arc) = _with_env("SIMPLE_JIT_STRICT_ALL", "1", \: run_under_engine(apath, "jit"))
+        val _ = dir_remove_all(adir)
+        expect(arc).to_equal(0)
+        expect(aout.trim()).to_equal("exists=true,false")
+        expect(aerr.contains("[engine-demotion]")).to_equal(false)

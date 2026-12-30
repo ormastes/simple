@@ -124,6 +124,7 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
+    mir_value_call_lists_discard_unpromoted_v1()
     aborted and ended
 
 pub fn module_lowering_publish_initializer_dependency_v1(subject: text,
@@ -3711,6 +3712,10 @@ impl MirLowering:
             val _ended_no_mangle = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
             return Err("no-mangle leaf owner or record release scan promotion failed for {module.name}")
+        if not self.unit_value_promote_v1():
+            val _ended_unit_value = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
+            return Err("unit-value tracking list promotion failed for {module.name}")
         scope_decisions = scope_decisions | 32
         mir_section_profile_mark("s4_promote_fn_registries", module.name)
         if not reverse_reference_module_seal_v1(reverse_token):
@@ -5130,6 +5135,7 @@ impl MirLowering:
         self.verification_default_symbols = []
         self.verification_default_indices = []
         self.verification_default_depth = 0
+        self.unit_value_reset_v1()
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh
     # method. Receipts from the cycle-97 binary proved the loop's dict walks
@@ -5181,6 +5187,7 @@ impl MirLowering:
         if ok: ok = mir_lambda_lift_counters_promote_v1()
         if ok: ok = mir_no_mangle_leaf_owners_promote_v1()
         if ok: ok = rsf_scan_results_promote_v1()
+        if ok: ok = self.unit_value_promote_v1()
         if ok: ok = reverse_reference_module_seal_v1(_mir_fn_checkpoint_reverse_token_v1)
         if not ok:
             self.trait_impl_provider_modules = borrowed_trait_providers
@@ -5263,10 +5270,15 @@ impl MirLowering:
             eprint("[enum-reg] fn-keys: module={self.current_module_id} values_len={fn_values_count}")
         val cp_interval = mir_fn_scope_checkpoint_interval_v1(
             mir_lower_env_get("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL") ?? "")
-        val use_checkpoint = cp_interval > 0 and fn_values_count > cp_interval
+        val cp_max_insts: i64 = 16384
+        val cp_max_blocks: i64 = 512
+        val use_checkpoint = cp_interval > 0 and fn_values_count > 1
         var persisted_fns: [MirFunction] = []
         var emit_fns_persisted = false
         var emitted_since_cp: i64 = 0
+        var chunk_insts: i64 = 0
+        var chunk_blocks: i64 = 0
+        var counted_fn_syms: Dict<i64, bool> = {}
         var fni = 0
         while fni < fn_values_count:
             # workaround(p2_add): values() draws corrupt PER READ (smoke8: the
@@ -5279,8 +5291,37 @@ impl MirLowering:
                 self.lower_module_emit_fn_named_v1(self.current_module_id, emit_fn,
                         no_archive_symbols, bootstrap_trace, trace_enabled, fni)
                 emitted_since_cp = emitted_since_cp + 1
+                if use_checkpoint and emitted_since_cp < cp_interval and fni + 1 < fn_values_count:
+                    val emit_sym = emit_fn.symbol
+                    val emit_sym_id = emit_sym.id
+                    val fn_map_len = self.builder.module.functions.len()
+                    if fn_map_len == counted_fn_syms.len() + 1 and not counted_fn_syms.contains_key(emit_sym_id) and self.builder.module.functions.contains_key(emit_sym):
+                        val cf: MirFunction = self.builder.module.functions[emit_sym]
+                        val bcount = cf.blocks.len()
+                        chunk_blocks = chunk_blocks + bcount
+                        var bi: i64 = 0
+                        while bi < bcount and chunk_insts < cp_max_insts:
+                            chunk_insts = chunk_insts + cf.blocks[bi].instructions.len()
+                            bi = bi + 1
+                        counted_fn_syms[emit_sym_id] = true
+                    elif fn_map_len > counted_fn_syms.len():
+                        val chunk_fns: [MirFunction] = self.builder.module.functions.values()
+                        var cfi: i64 = 0
+                        while cfi < chunk_fns.len() and chunk_blocks < cp_max_blocks and chunk_insts < cp_max_insts:
+                            val cf_opt: MirFunction? = chunk_fns[cfi]
+                            if val cf = cf_opt:
+                                val cf_sym_id = cf.symbol.id
+                                if not counted_fn_syms.contains_key(cf_sym_id):
+                                    val bcount = cf.blocks.len()
+                                    chunk_blocks = chunk_blocks + bcount
+                                    var bi: i64 = 0
+                                    while bi < bcount and chunk_insts < cp_max_insts:
+                                        chunk_insts = chunk_insts + cf.blocks[bi].instructions.len()
+                                        bi = bi + 1
+                                    counted_fn_syms[cf_sym_id] = true
+                            cfi = cfi + 1
             fni = fni + 1
-            if use_checkpoint and emitted_since_cp >= cp_interval and fni < fn_values_count:
+            if use_checkpoint and (emitted_since_cp >= cp_interval or chunk_insts >= cp_max_insts or chunk_blocks >= cp_max_blocks) and fni < fn_values_count:
                 val (next_persisted, cp_ok) = self.checkpoint_fn_transient_scope_v1(
                     emit_fns_persisted, persisted_fns)
                 persisted_fns = next_persisted
@@ -5290,6 +5331,9 @@ impl MirLowering:
                     return false
                 emit_fns_persisted = true
                 emitted_since_cp = 0
+                chunk_insts = 0
+                chunk_blocks = 0
+                counted_fn_syms = {}
         self.generic_spec_drain_v1()
         if use_checkpoint and emit_fns_persisted:
             val (all_persisted, final_ok) = self.checkpoint_fn_transient_scope_v1(

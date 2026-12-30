@@ -37,6 +37,9 @@ thread_local! {
     /// Enum definitions
     static INTERP_ENUMS: RefCell<Enums> = RefCell::new(HashMap::new());
 
+    /// Type aliases (from `type Alias = Target` and `alias Alias = Target`)
+    static INTERP_TYPE_ALIASES: RefCell<HashMap<String, Type>> = RefCell::new(HashMap::new());
+
     /// Impl block methods
     static INTERP_IMPL_METHODS: RefCell<ImplMethods> = RefCell::new(HashMap::new());
 
@@ -54,6 +57,7 @@ struct InterpDefinitionsSnapshot {
     functions: HashMap<String, Arc<FunctionDef>>,
     classes: HashMap<String, Arc<ClassDef>>,
     enums: Enums,
+    type_aliases: HashMap<String, Type>,
     impl_methods: ImplMethods,
 }
 
@@ -177,6 +181,26 @@ pub fn init_interpreter_state(items: &[Node]) {
         }
     });
 
+    INTERP_TYPE_ALIASES.with(|aliases| {
+        let mut aliases = aliases.borrow_mut();
+        aliases.clear();
+        for item in items {
+            match item {
+                Node::TypeAlias(alias) => {
+                    aliases.insert(alias.name.clone(), alias.ty.clone());
+                }
+                Node::ClassAlias(alias) => {
+                    let target = alias
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| Type::Simple(alias.target.clone()));
+                    aliases.insert(alias.name.clone(), target);
+                }
+                _ => {}
+            }
+        }
+    });
+
     INTERP_IMPL_METHODS.with(|impl_methods| {
         let mut impl_methods = impl_methods.borrow_mut();
         impl_methods.clear();
@@ -215,6 +239,35 @@ pub(crate) fn interp_enum_definition(name: &str) -> Option<Arc<EnumDef>> {
     INTERP_ENUMS.with(|enums| enums.borrow().get(name).cloned())
 }
 
+/// The class or struct the hybrid interpreter knows as `name`.
+pub(crate) fn interp_class_definition(name: &str) -> Option<Arc<ClassDef>> {
+    let tail = name.rsplit(['.', ':']).next().unwrap_or(name);
+    let short = crate::interpreter::flatten_owner_source_name(tail);
+    INTERP_CLASSES.with(|classes| {
+        let classes = classes.borrow();
+        classes
+            .get(name)
+            .or_else(|| classes.get(tail))
+            .or_else(|| classes.get(short))
+            .cloned()
+    })
+}
+
+/// The target type of a `type Alias = Target` or `alias Alias = Target`
+/// declaration known to the hybrid interpreter.
+pub(crate) fn interp_type_alias(name: &str) -> Option<Type> {
+    let tail = name.rsplit(['.', ':']).next().unwrap_or(name);
+    let short = crate::interpreter::flatten_owner_source_name(tail);
+    INTERP_TYPE_ALIASES.with(|aliases| {
+        let aliases = aliases.borrow();
+        aliases
+            .get(name)
+            .or_else(|| aliases.get(tail))
+            .or_else(|| aliases.get(short))
+            .cloned()
+    })
+}
+
 /// The enum the hybrid interpreter knows under this runtime identity.
 pub(crate) fn interp_enum_by_runtime_id(enum_id: u32) -> Option<(String, Arc<EnumDef>)> {
     let generation = INTERP_STATE_GENERATION.with(|g| *g.borrow());
@@ -243,6 +296,7 @@ pub fn clear_interpreter_state() {
     INTERP_FUNCTIONS.with(|f| f.borrow_mut().clear());
     INTERP_CLASSES.with(|c| c.borrow_mut().clear());
     INTERP_ENUMS.with(|e| e.borrow_mut().clear());
+    INTERP_TYPE_ALIASES.with(|a| a.borrow_mut().clear());
     INTERP_IMPL_METHODS.with(|i| i.borrow_mut().clear());
     INTERP_ENV.with(|e| e.borrow_mut().clear());
     INTERP_STATE_GENERATION.with(|g| *g.borrow_mut() = 0);
@@ -296,12 +350,15 @@ fn publish_interp_definitions_snapshot() {
     let snapshot = INTERP_FUNCTIONS.with(|funcs| {
         INTERP_CLASSES.with(|classes| {
             INTERP_ENUMS.with(|enums| {
-                INTERP_IMPL_METHODS.with(|impl_methods| InterpDefinitionsSnapshot {
-                    generation,
-                    functions: funcs.borrow().clone(),
-                    classes: classes.borrow().clone(),
-                    enums: enums.borrow().clone(),
-                    impl_methods: impl_methods.borrow().clone(),
+                INTERP_TYPE_ALIASES.with(|aliases| {
+                    INTERP_IMPL_METHODS.with(|impl_methods| InterpDefinitionsSnapshot {
+                        generation,
+                        functions: funcs.borrow().clone(),
+                        classes: classes.borrow().clone(),
+                        enums: enums.borrow().clone(),
+                        type_aliases: aliases.borrow().clone(),
+                        impl_methods: impl_methods.borrow().clone(),
+                    })
                 })
             })
         })
@@ -323,6 +380,7 @@ fn seed_interp_definitions_for_current_thread() {
             INTERP_FUNCTIONS.with(|f| *f.borrow_mut() = snapshot.functions.clone());
             INTERP_CLASSES.with(|c| *c.borrow_mut() = snapshot.classes.clone());
             INTERP_ENUMS.with(|e| *e.borrow_mut() = snapshot.enums.clone());
+            INTERP_TYPE_ALIASES.with(|a| *a.borrow_mut() = snapshot.type_aliases.clone());
             INTERP_IMPL_METHODS.with(|i| *i.borrow_mut() = snapshot.impl_methods.clone());
             INTERP_STATE_GENERATION.with(|g| *g.borrow_mut() = snapshot.generation);
         }
@@ -335,6 +393,7 @@ fn seed_interp_definitions_for_current_thread() {
             INTERP_FUNCTIONS.with(|f| f.borrow_mut().clear());
             INTERP_CLASSES.with(|c| c.borrow_mut().clear());
             INTERP_ENUMS.with(|e| e.borrow_mut().clear());
+            INTERP_TYPE_ALIASES.with(|a| a.borrow_mut().clear());
             INTERP_IMPL_METHODS.with(|i| i.borrow_mut().clear());
             INTERP_STATE_GENERATION.with(|g| *g.borrow_mut() = 0);
         }
@@ -781,6 +840,7 @@ unsafe extern "C" fn interp_call_handler(
 
     // Look up and call the function
     let is_interpreted_function = std::cell::Cell::new(false);
+    let mut expected_return_type: Option<Type> = None;
     let result = if let Some(res) = direct_sandbox {
         res
     } else {
@@ -792,6 +852,7 @@ unsafe extern "C" fn interp_call_handler(
             )
         } else if let Some(func) = funcs.get(name).cloned() {
             is_interpreted_function.set(true);
+            expected_return_type = func.return_type.clone();
             call_interpreted_function(&func, args.clone(), env, funcs, classes, enums, impl_methods)
         } else if name.starts_with("rt_host_gpu_lane_") {
             match name {
@@ -911,7 +972,7 @@ unsafe extern "C" fn interp_call_handler(
         Ok(value) => {
             UNBACKED_EXTERN.with(|f| f.set(false));
             crate::runtime_bridge::take_bridge_error();
-            let result = value_to_runtime(&value);
+            let result = crate::runtime_bridge::value_to_runtime_with_type(&value, expected_return_type.as_ref());
             end_program_on_bridge_error(name);
             result
         }
