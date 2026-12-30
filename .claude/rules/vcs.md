@@ -63,7 +63,7 @@ alwaysApply: false
   `mergeStateStatus` in `{CLEAN, UNSTABLE}` per `gh pr view <n> --json
   mergeable,mergeStateStatus`, retry on a "base advanced" merge failure by
   re-running the update-branch -> dispatch -> poll loop above — or skip the
-  loop entirely with the admin PR merge (§ "Force-landing").
+  loop with the admin PR merge once the code check is green (§ "Force-landing").
   **Reviewing someone else's PR:** a stale merge snapshot can DELETE landed work
   with no merge conflict and no failing check. Detection recipe:
   `doc/07_guide/infra/vcs/stale_merge_snapshot_rewind.md`.
