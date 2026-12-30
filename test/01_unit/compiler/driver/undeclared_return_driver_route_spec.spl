@@ -127,6 +127,24 @@ describe "a function without a return type in a build of two files":
         val m2 = "use m1.\{part, Side\}\n\npub fn go(s: Side) -> i64:\n    val k = part(s)\n    1\n"
         expect(said(driven("part", [m1, m2]), "E-RET-INFER-002")).to_equal(1)
 
+    it "reads the variants of the enum that is matched, also when they are called Some and None":
+        val m1 = "pub enum Slot:\n    Some(i64)\n    None\n    Busy\n\npub fn one() -> f64:\n    1.0\n\npub fn part(s: Slot):\n    match s:\n        case Slot.Some(_): one()\n        case Slot.None: one()\n\npub fn whole(s: Slot):\n    match s:\n        case Slot.Some(_): one()\n        case Slot.None: one()\n        case Slot.Busy: one()\n\npub fn bare(s: Slot):\n    match s:\n        case Some(_): one()\n        case None: one()\n        case Busy: one()\n\npub fn plain(n: i64?):\n    match n:\n        case Some(_): one()\n        case None: one()\n"
+        val m2 = "use m1.\{part, whole, bare, plain, Slot\}\n\npub fn go(s: Slot, n: i64?) -> f64:\n    whole(s) + bare(s) + plain(n)\n"
+        val good = driven("slots", [m1, m2])
+        expect(good.ctx.error_count()).to_equal(0)
+        expect(return_types(good, ".whole")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        expect(return_types(good, ".plain")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        expect(return_types(good, ".bare")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        val used = "use m1.\{part, Slot\}\n\npub fn go(s: Slot) -> i64:\n    val k = part(s)\n    1\n"
+        expect(said(driven("slots_part", [m1, used]), "E-RET-INFER-002")).to_equal(1)
+
+    it "is no error for a procedure whose last call gives a type that this module cannot name":
+        val m1 = "pub struct T:\n    a: i64\n\npub fn mk() -> T:\n    T(a: 1)\n"
+        val m2 = "pub struct T:\n    b: text\n"
+        val user = "\n\npub fn a():\n    mk()\n\npub fn go() -> i64:\n    a()\n    1\n"
+        expect(driven("procedure_named", [m1, m2, "use m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
+        expect(driven("procedure_nested", [m1, m2, "use m1.*\n\npub fn z() -> i64:\n    1\n", "use m3.*\nuse m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
+
 # The registry of a unit child that lowers a file importing `box`: from its
 # summary, or (whole_source) the one built from both sources.
 fn unit_registry(name: text, box: text, leaf: text, whole_source: bool) -> ModuleSurfacesByName:

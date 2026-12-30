@@ -1244,8 +1244,8 @@ fn _surface_match_shapes_v1(pattern: Pattern, enum_name: text) -> (text, [text])
     it takes whole. `true`, `false` and `nil` count as variants."""
     match pattern.kind:
         case PatternKind.Wildcard: ("all", [])
-        # A bare capitalised name may be a variant that is written alone.
-        case PatternKind.Binding(name, _): (if name.substring(0, 1) == name.substring(0, 1).to_lower(): "all" else: enum_name, [])
+        # A bare capitalised name is a variant that is written alone (`None`, `Red`).
+        case PatternKind.Binding(name, _): if name.substring(0, 1) == name.substring(0, 1).to_lower(): ("all", []) else: (enum_name, [name])
         case PatternKind.Literal(raw_literal):
             val literal: Expr = raw_literal
             match literal.kind:
@@ -1277,9 +1277,10 @@ fn _surface_match_shapes_v1(pattern: Pattern, enum_name: text) -> (text, [text])
             (name, taken)
         case _: (enum_name, [])
 
-fn _surface_match_join_v1(arms: [MatchArm], parts: [ModuleSurfaceTailRef]) -> ModuleSurfaceTailRef:
-    """The arms of a match joined. When they may not take every value, a `cover`
-    ref names the enum and the variants taken; the enum may be another module's."""
+fn _surface_match_join_v1(subject: ModuleSurfaceTailRef, arms: [MatchArm], parts: [ModuleSurfaceTailRef]) -> ModuleSurfaceTailRef:
+    """The arms of a match joined. When they list variants, a `cover` ref keeps what
+    is matched, the enum that the arms name and the variants taken: whether that
+    is all of them depends on the enum, which may be another module's."""
     val join = _surface_tail_kind_v1("join", "", parts)
     var enum_name = ""
     var taken: [text] = []
@@ -1291,8 +1292,7 @@ fn _surface_match_join_v1(arms: [MatchArm], parts: [ModuleSurfaceTailRef]) -> Mo
             enum_name = found
             taken = taken + more
     if taken.contains("true") and taken.contains("false"): return join
-    if (taken.contains("Some") and taken.contains("None")) or (taken.contains("Ok") and taken.contains("Err")): return join
-    var refs = [join]
+    var refs = [join, subject]
     for variant in taken: refs = refs.push(_surface_tail_kind_v1("variant", variant))
     _surface_tail_kind_v1("cover", enum_name, refs)
 
@@ -1345,14 +1345,15 @@ fn _surface_tail_expr_ref_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: 
             if val else_block = else_opt:
                 return _surface_tail_kind_v1("join", "", parts.push(_surface_tail_block_ref_v1(else_block, stmts, bound_before, params, owner, module_, depth)))
             return _surface_tail_kind_v1("unit")
-        case ExprKind.MatchCase(_, arms):
+        case ExprKind.MatchCase(scrutinee, arms):
+            val matched: Expr = scrutinee
             var parts: [ModuleSurfaceTailRef] = []
             for raw_arm in arms:
                 val arm: MatchArm = raw_arm
                 var part = _surface_tail_block_ref_v1(arm.body, stmts, bound_before, params, owner, module_, depth)
                 if _surface_tail_uses_bound_name_v1(arm.body, arm.pattern): part = _surface_tail_kind_v1("unknown")
                 parts = parts.push(part)
-            return _surface_match_join_v1(arms, parts)
+            return _surface_match_join_v1(_surface_tail_expr_ref_v1(matched, stmts, bound_before, params, owner, module_, depth + 1), arms, parts)
         case ExprKind.UnsafeBlock(block, _) | ExprKind.Block(block):
             return _surface_tail_block_ref_v1(block, stmts, bound_before, params, owner, module_, depth)
         case ExprKind.TupleLit(items):
