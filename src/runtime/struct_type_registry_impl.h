@@ -133,6 +133,7 @@ typedef struct RtStructNominalLayoutEntry {
 } RtStructNominalLayoutEntry;
 
 #define RT_STRUCT_TYPE_TOMBSTONE ((uintptr_t)1)
+#define RT_STRUCT_TYPE_MIN_SHRINK_CAP ((size_t)4096)
 
 static RtStructTypeEntry* rt_struct_types = NULL;
 static size_t rt_struct_type_cap = 0;
@@ -301,10 +302,13 @@ static int rt_struct_type_insert_raw(uintptr_t ptr, uint64_t type_id, size_t byt
 
 static int rt_struct_type_resize(size_t next_cap) {
     const size_t max_entries = SIZE_MAX / sizeof(RtStructTypeEntry);
-    if (next_cap == 0 || next_cap > max_entries) return 0;
+    if (next_cap == 0 || (next_cap & (next_cap - 1)) != 0 ||
+        next_cap > max_entries || next_cap <= rt_struct_type_len) {
+        return 0;
+    }
     RtStructTypeEntry* fresh = (RtStructTypeEntry*)calloc(next_cap, sizeof(RtStructTypeEntry));
-    rt_huge_pages(fresh, next_cap * sizeof(RtStructTypeEntry));
     if (!fresh) return 0;
+    rt_huge_pages(fresh, next_cap * sizeof(RtStructTypeEntry));
     RtStructTypeEntry* old = rt_struct_types;
     size_t old_cap = rt_struct_type_cap;
     size_t old_len = rt_struct_type_len;
@@ -330,6 +334,50 @@ static int rt_struct_type_resize(size_t next_cap) {
     return 1;
 }
 
+static size_t rt_struct_type_shrink_target(size_t live_count, size_t cur_cap) {
+    const size_t max_entries = SIZE_MAX / sizeof(RtStructTypeEntry);
+    size_t target_cap = RT_STRUCT_TYPE_MIN_SHRINK_CAP;
+    /* Target 25%-50% load after shrink: max(MIN_SHRINK_CAP, next_pow2(live * 4)). */
+    size_t desired = live_count <= (max_entries / 4) ? live_count * 4 : max_entries;
+    while (target_cap < desired && target_cap < cur_cap && target_cap <= max_entries / 2) {
+        target_cap *= 2;
+    }
+    return target_cap;
+}
+
+/* Caller holds rt_struct_type_wrlock().
+ * Fail-safe: if resize allocation fails, keeps the existing table intact. */
+static void rt_struct_type_maybe_shrink_or_compact_locked(void) {
+    if (rt_struct_type_cap == 0) return;
+    if (rt_struct_type_cap > RT_STRUCT_TYPE_MIN_SHRINK_CAP) {
+        if (rt_struct_type_len == 0) {
+            free(rt_struct_types);
+            rt_struct_types = NULL;
+            rt_struct_type_cap = 0;
+            rt_struct_type_tombs = 0;
+            return;
+        }
+        /* Hysteresis: shrink only when live load drops below 12.5% (len * 8 < cap). */
+        if (rt_struct_type_len < rt_struct_type_cap / 8) {
+            size_t target_cap = rt_struct_type_shrink_target(rt_struct_type_len, rt_struct_type_cap);
+            if (target_cap < rt_struct_type_cap) {
+                (void)rt_struct_type_resize(target_cap);
+                return;
+            }
+        }
+    }
+    /* Tombstone compaction: purge tombstones when they occupy >= 50% of slots.
+     * Amortized O(1) because at least cap/2 unregisters occur between compactions. */
+    if (rt_struct_type_tombs >= rt_struct_type_cap / 2) {
+        if (rt_struct_type_len == 0) {
+            memset(rt_struct_types, 0, rt_struct_type_cap * sizeof(RtStructTypeEntry));
+            rt_struct_type_tombs = 0;
+        } else {
+            (void)rt_struct_type_resize(rt_struct_type_cap);
+        }
+    }
+}
+
 static int rt_struct_type_needs_rehash(size_t cap) {
     size_t limit = cap - (cap / 4);
     if (limit >= cap && cap > 0) limit = cap - 1;
@@ -339,7 +387,7 @@ static int rt_struct_type_needs_rehash(size_t cap) {
 }
 
 static int rt_struct_type_register_ptr_full(void* ptr, uint64_t type_id, size_t bytes, uint64_t layout) {
-    if (!ptr || type_id == 0) return 0;
+    if (!ptr || (uintptr_t)ptr == RT_STRUCT_TYPE_TOMBSTONE || type_id == 0) return 0;
     uint64_t nominal_id = RT_BASIC_NOMINAL_ID(type_id);
     rt_struct_type_wrlock();
     int ok = 1;
@@ -347,12 +395,23 @@ static int rt_struct_type_register_ptr_full(void* ptr, uint64_t type_id, size_t 
         ok = rt_struct_type_resize(256);
     } else if (rt_struct_type_needs_rehash(rt_struct_type_cap)) {
         if ((rt_struct_type_len + 1) * 10 < rt_struct_type_cap * 6) {
-            ok = rt_struct_type_resize(rt_struct_type_cap);
+            size_t target_cap = rt_struct_type_cap;
+            if (rt_struct_type_cap > RT_STRUCT_TYPE_MIN_SHRINK_CAP &&
+                (rt_struct_type_len + 1) < rt_struct_type_cap / 8) {
+                target_cap = rt_struct_type_shrink_target(rt_struct_type_len + 1, rt_struct_type_cap);
+            }
+            ok = rt_struct_type_resize(target_cap);
         } else {
             size_t grown = rt_struct_type_cap <= (SIZE_MAX / sizeof(RtStructTypeEntry)) / 2
                 ? rt_struct_type_cap * 2
                 : 0;
-            if (grown != 0) ok = rt_struct_type_resize(grown);
+            if (grown != 0) {
+                ok = rt_struct_type_resize(grown);
+            } else if (rt_struct_type_tombs > 0 && rt_struct_type_len + 1 < rt_struct_type_cap) {
+                ok = rt_struct_type_resize(rt_struct_type_cap);
+            } else {
+                ok = 0;
+            }
         }
     }
     if (ok && rt_struct_type_len + 1 >= rt_struct_type_cap) ok = 0;
@@ -382,8 +441,11 @@ static int rt_struct_type_register_ptr(void* ptr, uint64_t type_id) {
     return rt_struct_type_register_ptr_full(ptr, type_id, 0, 0);
 }
 
-static void rt_struct_type_unregister_locked(void* ptr) {
-    if (!ptr || rt_struct_type_cap == 0 || rt_struct_type_len == 0) return;
+static int rt_struct_type_unregister_locked(void* ptr) {
+    if (!ptr || (uintptr_t)ptr == RT_STRUCT_TYPE_TOMBSTONE ||
+        rt_struct_type_cap == 0 || rt_struct_type_len == 0) {
+        return 0;
+    }
     size_t mask = rt_struct_type_cap - 1;
     size_t index = STRUCT_TYPE_REGISTRY_HASH((uintptr_t)ptr) & mask;
     for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
@@ -393,16 +455,19 @@ static void rt_struct_type_unregister_locked(void* ptr) {
             rt_struct_types[index] = (RtStructTypeEntry){RT_STRUCT_TYPE_TOMBSTONE, 0, 0, 0};
             rt_struct_type_len--;
             rt_struct_type_tombs++;
-            break;
+            return 1;
         }
         index = (index + 1) & mask;
     }
+    return 0;
 }
 
 static void rt_struct_type_unregister_ptr(void* ptr) {
     if (!ptr || !rt_struct_type_is_used()) return;
     rt_struct_type_wrlock();
-    rt_struct_type_unregister_locked(ptr);
+    if (rt_struct_type_unregister_locked(ptr)) {
+        rt_struct_type_maybe_shrink_or_compact_locked();
+    }
     rt_struct_type_wrunlock();
 }
 
@@ -411,25 +476,10 @@ static void rt_struct_type_unregister_batch(uint8_t** ptrs, size_t count) {
     rt_struct_type_wrlock();
     if (rt_struct_type_cap != 0 && rt_struct_type_len != 0) {
         for (size_t i = 0; i < count; i++) {
-            rt_struct_type_unregister_locked(ptrs[i]);
+            (void)rt_struct_type_unregister_locked(ptrs[i]);
         }
     }
-    if (rt_struct_type_cap > 4096) {
-        if (rt_struct_type_len == 0) {
-            free(rt_struct_types);
-            rt_struct_types = NULL;
-            rt_struct_type_cap = 0;
-            rt_struct_type_tombs = 0;
-        } else if ((rt_struct_type_len + 1) * 8 < rt_struct_type_cap) {
-            size_t target_cap = 4096;
-            while (target_cap < rt_struct_type_len * 4 && target_cap < rt_struct_type_cap) {
-                target_cap *= 2;
-            }
-            if (target_cap < rt_struct_type_cap) {
-                (void)rt_struct_type_resize(target_cap);
-            }
-        }
-    }
+    rt_struct_type_maybe_shrink_or_compact_locked();
     rt_struct_type_wrunlock();
 }
 
