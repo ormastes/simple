@@ -1,5 +1,10 @@
 use std.spec.{describe, it, expect}
 use std.daemon_sdk.types.{daemon_request_new, daemon_response_new}
+use std.common.fs.host_path.{host_is_windows_host}
+use std.io_runtime.{file_read_nullable, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_mode_bits_opt}
+use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_mode, directory_remove}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_connect_timeout, io_tcp_write_text, io_tcp_close}
 use app.buildrunner.local_scheduler_ipc_v1.{
     SCHED_IPC_MAX_FRAME_BYTES_V1,
     local_scheduler_ipc_endpoint_path_v1,
@@ -7,7 +12,10 @@ use app.buildrunner.local_scheduler_ipc_v1.{
     local_scheduler_ipc_decode_request_v1,
     local_scheduler_ipc_encode_response_v1,
     local_scheduler_ipc_decode_response_v1,
-    local_scheduler_ipc_roundtrip_v1
+    local_scheduler_ipc_roundtrip_v1,
+    local_scheduler_ipc_listen_v1,
+    local_scheduler_ipc_close_v1,
+    local_scheduler_ipc_accept_and_read_v1
 }
 
 describe "Local scheduler authenticated loopback TCP IPC codec and fallback":
@@ -58,7 +66,71 @@ describe "Local scheduler authenticated loopback TCP IPC codec and fallback":
         expect(local_scheduler_ipc_decode_request_v1(huge).is_none()).to_equal(true)
 
     it "returns None cleanly when endpoint file is absent so callers fall back to file-spool":
-        expect(local_scheduler_ipc_endpoint_path_v1("/tmp/sched")).to_equal("/tmp/sched/scheduler.ipc")
+        expect(local_scheduler_ipc_endpoint_path_v1("/tmp/sched")).to_equal("/tmp/sched/ipc/scheduler.ipc")
         val req = daemon_request_new(1)
         val res = local_scheduler_ipc_roundtrip_v1("/tmp/nonexistent-bls-sock-dir-20261230", req, 200)
         expect(res.is_none()).to_equal(true)
+
+    it "keeps non-ASCII field text and a backslash before a letter":
+        var req = daemon_request_new(1)
+        req.set_field("path", "/tmp/빌드/é")
+        req.set_field("win", "C:\\new\\")
+        val back = local_scheduler_ipc_decode_request_v1(local_scheduler_ipc_encode_request_v1(req, "t"), "t")
+        expect(back.is_some()).to_equal(true)
+        expect(back.unwrap().get_field("path")).to_equal("/tmp/빌드/é")
+        expect(back.unwrap().get_field("win")).to_equal("C:\\new\\")
+
+fn _endpoint_value(text_: text, key: text) -> text:
+    for line in text_.split("\n"):
+        if line.starts_with(key): return line.substring(key.byte_len())
+    ""
+
+fn _send_with_token(addr: text, token: text) -> i64:
+    val fd = io_tcp_connect_timeout(addr, 1000)
+    val _ = io_tcp_write_text(fd, local_scheduler_ipc_encode_request_v1(daemon_request_new(1), token))
+    fd
+
+describe "Local scheduler endpoint file":
+    it "is readable by the owner only and carries a fresh random token":
+        if not host_is_windows_host():
+            val dir = "/tmp/bls_ipc_{getpid()}_{time_now_unix_micros()}"
+            val first = local_scheduler_ipc_listen_v1(dir)
+            expect(first.is_some()).to_equal(true)
+            val path = local_scheduler_ipc_endpoint_path_v1(dir)
+            expect((file_mode_bits_opt(path) ?? 0o777) & 0o077).to_equal(0)
+            expect((file_mode_bits_opt(dir + "/ipc") ?? 0o777) & 0o077).to_equal(0)
+            val token = _endpoint_value(file_read_nullable(path) ?? "", "token=")
+            expect(token.byte_len()).to_equal(64)
+            expect(local_scheduler_ipc_close_v1(first)).to_equal(true)
+            val second = local_scheduler_ipc_listen_v1(dir)
+            expect(_endpoint_value(file_read_nullable(path) ?? "", "token=") == token).to_equal(false)
+            expect(local_scheduler_ipc_close_v1(second)).to_equal(true)
+            val _ = directory_remove(dir + "/ipc")
+            val _ = directory_remove(dir)
+
+    it "accepts the token of the file and refuses another one":
+        if not host_is_windows_host():
+            val dir = "/tmp/bls_ipc_{getpid()}_{time_now_unix_micros()}"
+            val listener = local_scheduler_ipc_listen_v1(dir)
+            expect(listener.is_some()).to_equal(true)
+            val l = listener.unwrap()
+            val good = _send_with_token(l.addr, l.token)
+            val accepted = local_scheduler_ipc_accept_and_read_v1(l, 1000)
+            expect(accepted.1.is_some()).to_equal(true)
+            val _ = io_tcp_close(accepted.0.unwrap().fd)
+            val _ = io_tcp_close(good)
+            val bad = _send_with_token(l.addr, "0" + l.token.substring(1) + "0")
+            expect(local_scheduler_ipc_accept_and_read_v1(l, 1000).1.is_none()).to_equal(true)
+            val _ = io_tcp_close(bad)
+            expect(local_scheduler_ipc_close_v1(listener)).to_equal(true)
+            val _ = directory_remove(dir + "/ipc")
+            val _ = directory_remove(dir)
+
+    it "does not listen in a folder that others can enter":
+        if not host_is_windows_host():
+            val dir = "/tmp/bls_ipc_{getpid()}_{time_now_unix_micros()}"
+            val _ = directory_create_mode(dir, 0o755)
+            val _ = directory_create_mode(dir + "/ipc", 0o755)
+            expect(local_scheduler_ipc_listen_v1(dir).is_none()).to_equal(true)
+            val _ = directory_remove(dir + "/ipc")
+            val _ = directory_remove(dir)
