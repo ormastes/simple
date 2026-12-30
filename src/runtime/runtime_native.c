@@ -17658,7 +17658,10 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     if (rt_core_as_array(receiver)) {
         return rt_array_at((SplArray*)(uintptr_t)receiver, index);
     }
-    return rt_string_char_at(receiver, index);
+    /* `match s.at(i)`: out of range is nil here, where char_at gives "". */
+    int64_t character = rt_string_char_at(receiver, index);
+    RtCoreString* s = rt_core_as_string(character);
+    return s && s->len ? character : rt_core_nil();
 }
 
 static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t flags, uint16_t text_word) {
