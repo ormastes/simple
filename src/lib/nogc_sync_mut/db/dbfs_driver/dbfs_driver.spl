@@ -147,6 +147,7 @@ struct DbFsDriver:
     trim_supported   — backing namespace supports discard/deallocate.
     write_zeroes_supported — backing namespace supports write-zeroes.
     direct_io        — present only for a SimpleOS NVMe lease-backed mount.
+    read_only        — set by the mount table from the options of the mount.
     """
     name:             text
     inst_id:          i64
@@ -161,6 +162,7 @@ struct DbFsDriver:
     trim_supported:   bool
     write_zeroes_supported: bool
     direct_io:        Option<DirectIoExt>
+    read_only:        bool
 
 # --- Module-level store helpers ---
 
@@ -396,7 +398,7 @@ impl DbFsDriver:
                 next_fd: 0, wal: SharedWal.new(), flush_count: 0,
                 arena_base: -1, arena_block_count: 0, io_unit_bytes: 512,
                 batch_bytes: 4096, trim_supported: false,
-                write_zeroes_supported: false, direct_io: None)
+                write_zeroes_supported: false, direct_io: None, read_only: false)
         val iid = _alloc_inst_id_locked()
         if iid <= 0:
             val _ = dbfs_owner_transaction_end()
@@ -405,7 +407,7 @@ impl DbFsDriver:
                 next_fd: 0, wal: SharedWal.new(), flush_count: 0,
                 arena_base: -1, arena_block_count: 0, io_unit_bytes: 512,
                 batch_bytes: 4096, trim_supported: false,
-                write_zeroes_supported: false, direct_io: None)
+                write_zeroes_supported: false, direct_io: None, read_only: false)
         # Install root inode
         _dbfs_inodes.push(DbFsInode(
             inst_id:  iid,
@@ -433,6 +435,7 @@ impl DbFsDriver:
             trim_supported:    false,
             write_zeroes_supported: false,
             direct_io:         None,
+            read_only:         false,
         )
         if not dbfs_owner_transaction_end():
             driver.inst_id = -1
@@ -494,6 +497,7 @@ impl DbFsDriver:
             trim_supported:    false,
             write_zeroes_supported: false,
             direct_io:         None,
+            read_only:         false,
         )))
 
     static fn open_on_device_with_direct_io(dev: BlockDevice, base_block: i64, block_count: i64, direct_io: DirectIoExt) -> Result<DbFsDriver, FsError>:
@@ -646,6 +650,7 @@ impl DbFsDriver:
         Returns Ok(bytes_written) on success, Err(FsError.Unsupported) when
         the driver is in-memory only (arena_base == -1).
         """
+        self._check_change()?
         if self.arena_base < 0:
             return Err(FsError.Unsupported)
         dbfs_device_append_unbound(
