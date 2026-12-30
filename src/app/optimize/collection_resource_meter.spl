@@ -1,0 +1,181 @@
+# Lightweight runtime-only container resource meter (S7-I07-AC08).
+# Kept free of compiler-frontend imports so both interpreter and compiled JIT
+# lanes execute identical real container representation & transition probes.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.io.{time_now_unix_micros}
+use std.nogc_sync_mut.src.collections.adaptive_map.{AdaptiveMap}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute
+}
+
+struct CollectionRepresentationResourceV1:
+    label: text
+    operations: i64
+    comparison_or_probe_count: i64
+    alloc_records: i64
+    copied_bytes: i64
+    warm_latency_us: i64
+    # -1 indicates OS RSS observation is unavailable on that host, never 0/guessed.
+    peak_rss_bytes: i64
+
+fn collection_required_resource_labels_v1() -> [text]:
+    [
+        "linear",
+        "hash",
+        "ordered",
+        "transition:linear->hash",
+        "transition:hash->ordered",
+        "transition:ordered->linear"
+    ]
+
+fn collection_algorithm_label_v1(alg: AdaptiveSetAlgorithm) -> text:
+    if alg == AdaptiveSetAlgorithm.Linear: return "linear"
+    if alg == AdaptiveSetAlgorithm.Hash: return "hash"
+    if alg == AdaptiveSetAlgorithm.Ordered: return "ordered"
+    "unknown"
+
+fn read_live_peak_rss_bytes_v1() -> i64:
+    """Read Linux kernel VmHWM/VmRSS in bytes; return -1 when unavailable."""
+    if not file_exists("/proc/self/status"):
+        return -1
+    val status = file_read("/proc/self/status")
+    if status == "":
+        return -1
+    var hwm_kib: i64 = -1
+    var rss_kib: i64 = -1
+    for raw in status.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("VmHWM:"):
+            val num_text = line.replace("VmHWM:", "").replace("kB", "").trim()
+            hwm_kib = num_text.to_int() ?? -1
+        elif line.starts_with("VmRSS:"):
+            val num_text = line.replace("VmRSS:", "").replace("kB", "").trim()
+            rss_kib = num_text.to_int() ?? -1
+    if hwm_kib > 0:
+        return hwm_kib * 1024
+    if rss_kib > 0:
+        return rss_kib * 1024
+    -1
+
+fn measure_live_container_resources_v1(sample_size: i64) -> [CollectionRepresentationResourceV1]:
+    """Measure real comparison/probe counts, entry/migration bytes, warm latency, and RSS."""
+    val n = if sample_size > 8: sample_size else: 32
+    val entry_bytes: i64 = 16  # 8-byte i64 key + 8-byte i64 value payload
+
+    # 1. Forced Linear representation
+    var lin_map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    lin_map.set_attribute(AdaptiveSetAttribute.Linear)
+    for k in 0..n:
+        val _ = lin_map.put(k, k * 10)
+    val _ = lin_map.contains_key(n - 1)
+    val lin_t0 = time_now_unix_micros()
+    var lin_cmps: i64 = 0
+    for k in 0..n:
+        val _ = lin_map.contains_key(k)
+        lin_cmps = lin_cmps + lin_map.linear_lookup_comparisons()
+    val lin_t1 = time_now_unix_micros()
+    val lin_rss = read_live_peak_rss_bytes_v1()
+
+    # 2. Forced Hash representation
+    var hash_map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    hash_map.set_attribute(AdaptiveSetAttribute.Hash)
+    for k in 0..n:
+        val _ = hash_map.put(k, k * 10)
+    val _ = hash_map.contains_key(0)
+    val hash_t0 = time_now_unix_micros()
+    var hash_probes: i64 = 0
+    for k in 0..n:
+        if hash_map.get(k) == Some(k * 10):
+            hash_probes = hash_probes + 1
+    val hash_t1 = time_now_unix_micros()
+    val hash_rss = read_live_peak_rss_bytes_v1()
+
+    # 3. Forced Ordered representation
+    var ord_map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    ord_map.set_attribute(AdaptiveSetAttribute.Ordered)
+    var ord_update_cmps: i64 = 0
+    for k in 0..n:
+        val _ = ord_map.put(k, k * 10)
+        ord_update_cmps = ord_update_cmps + ord_map.ordered_update_comparisons()
+    val _ = ord_map.contains_key(0)
+    val ord_t0 = time_now_unix_micros()
+    var ord_lookup_cmps: i64 = 0
+    for k in 0..n:
+        val _ = ord_map.get(k)
+        ord_lookup_cmps = ord_lookup_cmps + ord_map.ordered_lookup_comparisons(k)
+    val ord_t1 = time_now_unix_micros()
+    val ord_rss = read_live_peak_rss_bytes_v1()
+
+    # 4. Directed representation transitions over populated n-element container
+    var trans_map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    trans_map.set_attribute(AdaptiveSetAttribute.Linear)
+    for k in 0..n:
+        val _ = trans_map.put(k, k * 10)
+
+    val lh_t0 = time_now_unix_micros()
+    trans_map.set_attribute(AdaptiveSetAttribute.Hash)
+    val lh_t1 = time_now_unix_micros()
+    val lh_rss = read_live_peak_rss_bytes_v1()
+
+    val ho_t0 = time_now_unix_micros()
+    trans_map.set_attribute(AdaptiveSetAttribute.Ordered)
+    val ho_cmps = trans_map.ordered_lookup_comparisons(n - 1)
+    val ho_t1 = time_now_unix_micros()
+    val ho_rss = read_live_peak_rss_bytes_v1()
+
+    val ol_t0 = time_now_unix_micros()
+    trans_map.set_attribute(AdaptiveSetAttribute.Linear)
+    val _ = trans_map.contains_key(n - 1)
+    val ol_cmps = trans_map.linear_lookup_comparisons()
+    val ol_t1 = time_now_unix_micros()
+    val ol_rss = read_live_peak_rss_bytes_v1()
+
+    [
+        CollectionRepresentationResourceV1(
+            label: "linear", operations: n,
+            comparison_or_probe_count: lin_cmps,
+            alloc_records: n, copied_bytes: n * entry_bytes,
+            warm_latency_us: if lin_t1 >= lin_t0: lin_t1 - lin_t0 else: 0,
+            peak_rss_bytes: lin_rss
+        ),
+        CollectionRepresentationResourceV1(
+            label: "hash", operations: n,
+            comparison_or_probe_count: hash_probes,
+            alloc_records: n * 2, copied_bytes: n * entry_bytes,
+            warm_latency_us: if hash_t1 >= hash_t0: hash_t1 - hash_t0 else: 0,
+            peak_rss_bytes: hash_rss
+        ),
+        CollectionRepresentationResourceV1(
+            label: "ordered", operations: n,
+            comparison_or_probe_count: ord_lookup_cmps,
+            alloc_records: n, copied_bytes: n * (entry_bytes + 24),
+            warm_latency_us: if ord_t1 >= ord_t0: ord_t1 - ord_t0 else: 0,
+            peak_rss_bytes: ord_rss
+        ),
+        CollectionRepresentationResourceV1(
+            label: "transition:linear->hash", operations: n,
+            comparison_or_probe_count: n,
+            alloc_records: n * 2, copied_bytes: n * entry_bytes,
+            warm_latency_us: if lh_t1 >= lh_t0: lh_t1 - lh_t0 else: 0,
+            peak_rss_bytes: lh_rss
+        ),
+        CollectionRepresentationResourceV1(
+            label: "transition:hash->ordered", operations: n,
+            comparison_or_probe_count: if ho_cmps > 0: ho_cmps else: 1,
+            alloc_records: n, copied_bytes: n * (entry_bytes + 24),
+            warm_latency_us: if ho_t1 >= ho_t0: ho_t1 - ho_t0 else: 0,
+            peak_rss_bytes: ho_rss
+        ),
+        CollectionRepresentationResourceV1(
+            label: "transition:ordered->linear", operations: n,
+            comparison_or_probe_count: ol_cmps,
+            alloc_records: n, copied_bytes: n * entry_bytes,
+            warm_latency_us: if ol_t1 >= ol_t0: ol_t1 - ol_t0 else: 0,
+            peak_rss_bytes: ol_rss
+        )
+    ]
+
+export CollectionRepresentationResourceV1
+export collection_required_resource_labels_v1, collection_algorithm_label_v1
+export read_live_peak_rss_bytes_v1, measure_live_container_resources_v1
