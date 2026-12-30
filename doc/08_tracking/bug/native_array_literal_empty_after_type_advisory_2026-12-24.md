@@ -24,3 +24,13 @@ Likely cause, read and not proven by a change: `lower_array_lit` (method_calls_l
 to that list. Eight more places in 50.mir compare the length in the same way.
 
 Repair: compare the number of fatal errors, or keep advisories in the list of their own that mir_lowering_types.spl already has.
+
+## 2026-12-30: reported again from rc.89
+
+`[mk(1, 5), mk(1, 6)]` with `fn mk(root, n: i64) -> i64` was an empty list in a
+native build with rc.89: the untyped parameter records the same kind of
+advisory. rc.89 does not contain the repair (`8b47c7bda27`); the release tip is
+right for lists, nested lists, a field, an argument, a return and dictionaries.
+With the old comparison put back, 7 of the 8 cases of
+`test/01_unit/compiler/50.mir/literal_with_untyped_param_call_spec.spl` fail.
+An element that cannot be lowered is a build error.

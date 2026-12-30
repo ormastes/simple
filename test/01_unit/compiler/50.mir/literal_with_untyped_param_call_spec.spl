@@ -1,0 +1,88 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A literal keeps its elements when one calls a function with an untyped parameter
+
+rc.89 built `[mk(1, 5), mk(1, 6)]` as an empty list, without a message: the
+untyped parameter of `mk` records an advisory (a type `any`), and the literal
+took any new message for an error and gave the constant 0. Only a fatal error
+may stop a literal now, and a fatal error stops the build.
+
+The programs are lowered to MIR; the size of each literal is read from it.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val HEAD = "struct Box:\n    xs: [i64]\n\nfn mk(root, n: i64) -> i64:\n    n + 1\n\nfn res(root, n: i64) -> Result<i64, text>:\n    Ok(n)\n\nfn take(xs: [i64]) -> i64:\n    xs.len()\n\n"
+
+# What `go` builds: "array 2" for a list of two, each dictionary call, the words
+# that show a Result, or the first fatal error.
+fn built(name: text, body: text) -> [text]:
+    val ast = parse_full_frontend(HEAD + body, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors: return ["error: hir: " + error.message]
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    for error in lowering.errors:
+        if error.fatal: return ["error: mir: " + error.message]
+    var found: [text] = []
+    for fn_ in mir.functions.values():
+        if fn_.name == "go" or fn_.name.ends_with(".go"):
+            for block in fn_.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Array(_), parts): found.push("array {parts.len()}")
+                        case MirInstKind.Const(_, MirConstValue.Str(shown), _):
+                            if shown.starts_with("Result"): found.push(shown)
+                        case MirInstKind.Call(_, func, _):
+                            match func.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(called), _):
+                                    if called.starts_with("rt_dict_"): found.push(called)
+                                case _: ()
+                        case _: ()
+    found
+
+describe "a list literal with a call to a function with an untyped parameter":
+    it "keeps every element":
+        expect(built("both", "fn go() -> i64:\n    val a = [mk(1, 5), mk(1, 6)]\n    a.len()\n")).to_equal(["array 2"])
+
+    it "keeps the constant beside the call":
+        expect(built("mixed", "fn go() -> i64:\n    val a = [7, mk(1, 5)]\n    a.len()\n")).to_equal(["array 2"])
+
+    it "keeps the element of a list with a type":
+        expect(built("typed", "fn go() -> i64:\n    val b: [i64] = [mk(1, 6)]\n    b.len()\n")).to_equal(["array 1"])
+
+    it "keeps the lists of a list":
+        expect(built("nested", "fn go() -> i64:\n    val a = [[mk(1, 5)], [7, mk(1, 6)]]\n    a.len()\n")).to_equal(["array 1", "array 2", "array 2"])
+
+    it "keeps the elements in a field, an argument and a return":
+        expect(built("field", "fn go() -> Box:\n    Box(xs: [7, mk(1, 5)])\n")).to_equal(["array 2"])
+        expect(built("arg", "fn go() -> i64:\n    take([mk(1, 5), 7, 8])\n")).to_equal(["array 3"])
+        expect(built("ret", "fn go() -> [i64]:\n    return [mk(1, 5), 7]\n")).to_equal(["array 2"])
+
+    it "is an error when an element cannot be built":
+        expect(built("bad", "fn go() -> i64:\n    val a = [7, \"a\".nothing_like_it.b]\n    a.len()\n")[0]).to_start_with("error: ")
+
+describe "a dictionary and a text with such a call":
+    it "stores every value of a dictionary":
+        val with_call = built("dict", "fn go() -> i64:\n    val d = \{\"a\": mk(1, 5), \"b\": 7\}\n    d.len()\n")
+        val plain = built("dict_plain", "fn go() -> i64:\n    val d = \{\"a\": 6, \"b\": 7\}\n    d.len()\n")
+        expect(with_call.len()).to_be_greater_than(2)
+        expect(with_call).to_equal(plain)
+
+    it "shows a Result as one":
+        val with_call = built("shown", "fn go() -> text:\n    \"\{res(1, 5)\}\"\n")
+        val plain = built("shown_plain", "fn typed(n: i64) -> Result<i64, text>:\n    Ok(n)\n\nfn go() -> text:\n    \"\{typed(5)\}\"\n")
+        expect(plain.len()).to_be_greater_than(0)
+        expect(with_call).to_equal(plain)
