@@ -155,18 +155,6 @@ void rv64_stack_guard_check(void);
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
-#ifdef SIMPLE_LLVM_CSTR_ABI
-/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
- * rt_string_new allocates one trailing NUL and the bump heap is stable. */
-const char *rt_interp_cstr(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return NULL;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return NULL;
-    return s->data;
-}
-#endif
-
 #include "../../common/riscv_common.h"
 
 /* Raw UART printers, defined further down; declared here because the
@@ -232,9 +220,9 @@ static uint64_t simpleos_raw_or_encoded_int(RuntimeValue v)
  * the riscv64 build-and-run row's failure read for a whole session. One line,
  * emitted once, turns that into a diagnosis. It does not change the return
  * value: callers still see NULL and fail exactly as before. */
-/* serial_puts is defined below and writes the UART directly. It is the only
- * printer usable here: serial_println() takes a RuntimeValue and would have to
- * ALLOCATE a RuntimeString to report that allocation just failed. */
+/* serial_puts is defined below and writes the UART directly. It takes a
+ * C string in every build and allocates nothing, so it can report that an
+ * allocation just failed. */
 
 void *malloc(size_t size)
 {
@@ -908,39 +896,12 @@ RuntimeValue rt_string_to_int(RuntimeValue value);
 int64_t rt_to_int_dynamic(int64_t value)
 {
     RuntimeValue v = (RuntimeValue)value;
-    if (IS_HEAP(v)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
-        if (h && h->type == HEAP_STRING) return (int64_t)rt_string_to_int(v);
-    }
-    return value;
+    return riscv_heap_string(v) ? (int64_t)rt_string_to_int(v) : value;
 }
 
-/* Full-width u64 boxing for erased slots. Values that fit the 61-bit tagged
- * int lane stay tagged; larger ones are boxed so no high bits are lost. */
-#define HEAP_WIDE_UINT 21U
-typedef struct { HeapHeader hdr; uint64_t value; } RuntimeWideUInt;
-
-RuntimeValue rt_value_u64(RuntimeValue bits)
-{
-    uint64_t value = (uint64_t)bits;
-    if (value <= (uint64_t)(INT64_MAX >> 3)) return ENCODE_INT((int64_t)value);
-    RuntimeWideUInt *u = (RuntimeWideUInt *)rv_alloc(sizeof(RuntimeWideUInt));
-    if (!u) return ENCODE_INT((int64_t)value);
-    u->hdr.type = HEAP_WIDE_UINT;
-    u->hdr.size = (uint32_t)sizeof(RuntimeWideUInt);
-    u->value = value;
-    return ENCODE_PTR(u);
-}
-
-RuntimeValue rt_value_as_u64(RuntimeValue value)
-{
-    if (IS_HEAP(value)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
-        if (h && h->type == HEAP_WIDE_UINT) return (RuntimeValue)((RuntimeWideUInt *)h)->value;
-    }
-    if (IS_INT(value)) return (RuntimeValue)((uint64_t)value >> 3);
-    return value;
-}
+/* Full-width u64 boxing (rt_value_u64, rt_value_as_u64, rt_value_u64_compact)
+ * is defined in rv64_value_abi.inc.h included above so both RV64 boot TUs
+ * share a single definition. */
 
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 {
@@ -1141,6 +1102,15 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 
 #include "rv64_codegen_calls.inc.h"
 #include "rv64_dict.inc.h"
+
+/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
+ * rt_string_new allocates one trailing NUL and the bump heap is stable.
+ * A literal is a C string already and is returned as it is, as on arm64 and
+ * in the hosted runtime; NULL for a word that is no text. */
+const char *rt_interp_cstr(RuntimeValue value)
+{
+    return rv64_text_view(value).data;
+}
 
 RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix)
 {

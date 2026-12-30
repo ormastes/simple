@@ -711,6 +711,20 @@ fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_
     if runtime_code != 0:
         return Err("SimpleOS RISC-V runtime compilation failed for {runtime_source}: {runtime_out}{runtime_err}")
 
+    val display_source = "examples/09_embedded/simple_os/arch/riscv64/boot/rv64_display_backend.c"
+    val display_o = "build/os/simpleos_riscv64_display_backend.o"
+    var extra_runtime_objs: [text] = []
+    if not uses_freestanding_runtime and file_exists(display_source):
+        val (display_out, display_err, display_code) = process_run("clang", [
+            "--target=riscv64-unknown-elf",
+            "-c", "-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-ffreestanding", "-nostdlib",
+            "-DSIMPLE_BOOT_MINIMAL=1", "-DSIMPLE_RUNTIME_NO_ENTRY=1", "-DSIMPLE_RUNTIME_NO_WEAK_HEAP=1",
+            "-o", display_o, display_source
+        ])
+        if display_code != 0:
+            return Err("SimpleOS RISC-V display backend compilation failed for {display_source}: {display_out}{display_err}")
+        extra_runtime_objs.push(display_o)
+
     # Always compiled because boot.spl's `__simple_call_module_inits()` call is an
     # unconditional (non-weak) extern reference. `-mcmodel=medany` matches
     # the Rust seed's generate_init_caller (linker.rs:882-891): the
@@ -741,7 +755,9 @@ fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_
     # channel 2 (trivial bodies) is the only channel that applies -- which is
     # precisely why the classifier had to be fixed first rather than the call
     # site added first.
-    val riscv_real_objects: [text] = [entry_o, runtime_o, init_o]
+    var riscv_real_objects: [text] = [entry_o, runtime_o, init_o]
+    for obj in extra_runtime_objs:
+        riscv_real_objects.push(obj)
     match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, riscv_real_objects):
         case Err(e): return Err(e)
         case Ok(_): pass
@@ -765,8 +781,12 @@ fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_
     for obj in user_objects:
         args = args.push(obj)
     args = args.push(runtime_o)
+    for obj in extra_runtime_objs:
+        args = args.push(obj)
     args = args.push(init_o)
     var rv64_objs: [text] = [entry_o, runtime_o, init_o]
+    for obj in extra_runtime_objs:
+        rv64_objs.push(obj)
     for obj in user_objects: rv64_objs.push(obj)
     for dflag in simpleos_qualified_to_bare_defsyms(rv64_objs):
         args = args.push(dflag)
