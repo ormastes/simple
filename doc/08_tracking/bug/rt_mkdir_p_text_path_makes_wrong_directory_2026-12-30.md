@@ -14,5 +14,5 @@ and a stray `RTS` before, "saved true" and no stray directory after (linux aarch
 Repair: every Simple caller uses `std.io_runtime.mkdir_p`, which calls `rt_dir_create_all`. That one takes pointer and length in all
 three runtimes and returns false when a part of the path cannot be made. The unused private `mkdir_p` of
 `std.nogc_sync_mut.sffi.host` is removed. No Simple code declares `rt_mkdir_p` any more; the runtime functions are still
-there (`runtime_native.c`, `runtime.h`, `runtime_alloc_observer.c` row 669, `simple_core/core_fs.spl`, `file_io/directory.rs`,
+there (`runtime_native.c`, `runtime.h`, `simple_core/core_fs.spl`, `file_io/directory.rs`,
 the interpreter's table in `interpreter_extern/mod.rs`, `runtime_symbols.rs`).

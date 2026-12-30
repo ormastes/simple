@@ -763,950 +763,949 @@ SPL_HOST_SYMBOL_DECL(665, rt_mem_snapshot_record)
 SPL_HOST_SYMBOL_DECL(666, rt_memcpy)
 SPL_HOST_SYMBOL_DECL(667, rt_memory_barrier)
 SPL_HOST_SYMBOL_DECL(668, rt_memset)
-SPL_HOST_SYMBOL_DECL(669, rt_mkdir_p)
-SPL_HOST_SYMBOL_DECL(670, rt_mlkem_ntt_simd_backend)
-SPL_HOST_SYMBOL_DECL(671, rt_mlkem_ntt_simd_batch)
-SPL_HOST_SYMBOL_DECL(672, rt_mlkem_ntt_simd_hits)
-SPL_HOST_SYMBOL_DECL(673, rt_mlkem_ntt_simd_observed_rvv_vlen_bits)
-SPL_HOST_SYMBOL_DECL(674, rt_mlkem_ntt_simd_reset)
-SPL_HOST_SYMBOL_DECL(675, rt_mlock)
-SPL_HOST_SYMBOL_DECL(676, rt_mmap)
-SPL_HOST_SYMBOL_DECL(677, rt_mmap_create)
-SPL_HOST_SYMBOL_DECL(678, rt_mmap_raw)
-SPL_HOST_SYMBOL_DECL(679, rt_mprotect)
-SPL_HOST_SYMBOL_DECL(680, rt_msync)
-SPL_HOST_SYMBOL_DECL(681, rt_msync_flags)
-SPL_HOST_SYMBOL_DECL(682, rt_munlock)
-SPL_HOST_SYMBOL_DECL(683, rt_munmap)
-SPL_HOST_SYMBOL_DECL(684, rt_munmap_raw)
-SPL_HOST_SYMBOL_DECL(685, rt_mutex_lock)
-SPL_HOST_SYMBOL_DECL(686, rt_mutex_new)
-SPL_HOST_SYMBOL_DECL(687, rt_mutex_try_lock)
-SPL_HOST_SYMBOL_DECL(688, rt_mutex_unlock)
-SPL_HOST_SYMBOL_DECL(689, rt_native_eq)
-SPL_HOST_SYMBOL_DECL(690, rt_num_box_rc_release)
-SPL_HOST_SYMBOL_DECL(691, rt_num_box_rc_retain)
-SPL_HOST_SYMBOL_DECL(692, rt_num_box_rc_share_fresh)
-SPL_HOST_SYMBOL_DECL(693, rt_object_field_get)
-SPL_HOST_SYMBOL_DECL(694, rt_object_release_ok)
-SPL_HOST_SYMBOL_DECL(695, rt_object_unscoped)
-SPL_HOST_SYMBOL_DECL(696, rt_oneapi_compile_opencl)
-SPL_HOST_SYMBOL_DECL(697, rt_oneapi_compile_spirv)
-SPL_HOST_SYMBOL_DECL(698, rt_oneapi_create_queue)
-SPL_HOST_SYMBOL_DECL(699, rt_oneapi_destroy_queue)
-SPL_HOST_SYMBOL_DECL(700, rt_oneapi_device_count)
-SPL_HOST_SYMBOL_DECL(701, rt_oneapi_free)
-SPL_HOST_SYMBOL_DECL(702, rt_oneapi_get_function)
-SPL_HOST_SYMBOL_DECL(703, rt_oneapi_init)
-SPL_HOST_SYMBOL_DECL(704, rt_oneapi_is_available)
-SPL_HOST_SYMBOL_DECL(705, rt_oneapi_malloc_device)
-SPL_HOST_SYMBOL_DECL(706, rt_oneapi_memset)
-SPL_HOST_SYMBOL_DECL(707, rt_oneapi_queue_wait)
-SPL_HOST_SYMBOL_DECL(708, rt_oneapi_submit_kernel)
-SPL_HOST_SYMBOL_DECL(709, rt_oneapi_unload_module)
-SPL_HOST_SYMBOL_DECL(710, rt_opencl_build_program)
-SPL_HOST_SYMBOL_DECL(711, rt_opencl_create_context)
-SPL_HOST_SYMBOL_DECL(712, rt_opencl_create_kernel)
-SPL_HOST_SYMBOL_DECL(713, rt_opencl_create_program)
-SPL_HOST_SYMBOL_DECL(714, rt_opencl_create_queue)
-SPL_HOST_SYMBOL_DECL(715, rt_opencl_enqueue_ndrange)
-SPL_HOST_SYMBOL_DECL(716, rt_opencl_finish)
-SPL_HOST_SYMBOL_DECL(717, rt_opencl_is_available)
-SPL_HOST_SYMBOL_DECL(718, rt_opencl_mem_alloc)
-SPL_HOST_SYMBOL_DECL(719, rt_opencl_mem_free)
-SPL_HOST_SYMBOL_DECL(720, rt_opencl_platform_count)
-SPL_HOST_SYMBOL_DECL(721, rt_opencl_read_buffer)
-SPL_HOST_SYMBOL_DECL(722, rt_opencl_release_context)
-SPL_HOST_SYMBOL_DECL(723, rt_opencl_release_kernel)
-SPL_HOST_SYMBOL_DECL(724, rt_opencl_release_program)
-SPL_HOST_SYMBOL_DECL(725, rt_opencl_release_queue)
-SPL_HOST_SYMBOL_DECL(726, rt_opencl_set_kernel_arg_buffer)
-SPL_HOST_SYMBOL_DECL(727, rt_opencl_set_kernel_arg_i64)
-SPL_HOST_SYMBOL_DECL(728, rt_opencl_write_buffer)
-SPL_HOST_SYMBOL_DECL(729, rt_opencl_write_buffer_at)
-SPL_HOST_SYMBOL_DECL(730, rt_opengl_bind_fbo)
-SPL_HOST_SYMBOL_DECL(731, rt_opengl_clear)
-SPL_HOST_SYMBOL_DECL(732, rt_opengl_clear_scissor)
-SPL_HOST_SYMBOL_DECL(733, rt_opengl_create_fbo)
-SPL_HOST_SYMBOL_DECL(734, rt_opengl_destroy)
-SPL_HOST_SYMBOL_DECL(735, rt_opengl_destroy_fbo)
-SPL_HOST_SYMBOL_DECL(736, rt_opengl_draw_circle)
-SPL_HOST_SYMBOL_DECL(737, rt_opengl_draw_gradient_rect)
-SPL_HOST_SYMBOL_DECL(738, rt_opengl_draw_image)
-SPL_HOST_SYMBOL_DECL(739, rt_opengl_draw_line)
-SPL_HOST_SYMBOL_DECL(740, rt_opengl_draw_rect)
-SPL_HOST_SYMBOL_DECL(741, rt_opengl_draw_rounded_rect)
-SPL_HOST_SYMBOL_DECL(742, rt_opengl_draw_triangle)
-SPL_HOST_SYMBOL_DECL(743, rt_opengl_flush)
-SPL_HOST_SYMBOL_DECL(744, rt_opengl_init)
-SPL_HOST_SYMBOL_DECL(745, rt_opengl_is_available)
-SPL_HOST_SYMBOL_DECL(746, rt_opengl_read_pixels)
-SPL_HOST_SYMBOL_DECL(747, rt_opengl_set_scissor)
-SPL_HOST_SYMBOL_DECL(748, rt_opt_value_to_string)
-SPL_HOST_SYMBOL_DECL(749, rt_option_none)
-SPL_HOST_SYMBOL_DECL(750, rt_option_release_local)
-SPL_HOST_SYMBOL_DECL(751, rt_option_some)
-SPL_HOST_SYMBOL_DECL(752, rt_package_chmod)
-SPL_HOST_SYMBOL_DECL(753, rt_package_copy_file)
-SPL_HOST_SYMBOL_DECL(754, rt_package_create_symlink)
-SPL_HOST_SYMBOL_DECL(755, rt_package_create_tarball)
-SPL_HOST_SYMBOL_DECL(756, rt_package_exists)
-SPL_HOST_SYMBOL_DECL(757, rt_package_extract_tarball)
-SPL_HOST_SYMBOL_DECL(758, rt_package_file_size)
-SPL_HOST_SYMBOL_DECL(759, rt_package_host_evidence)
-SPL_HOST_SYMBOL_DECL(760, rt_package_is_dir)
-SPL_HOST_SYMBOL_DECL(761, rt_package_mkdir_all)
-SPL_HOST_SYMBOL_DECL(762, rt_package_remove_dir_all)
-SPL_HOST_SYMBOL_DECL(763, rt_package_sha256)
-SPL_HOST_SYMBOL_DECL(764, rt_packed_span_v1_flags_bits)
-SPL_HOST_SYMBOL_DECL(765, rt_packed_span_v1_last_rejection)
-SPL_HOST_SYMBOL_DECL(766, rt_packed_span_v1_last_verdict)
-SPL_HOST_SYMBOL_DECL(767, rt_packed_span_v1_probe_verdict)
-SPL_HOST_SYMBOL_DECL(768, rt_packed_span_v1_rejected_count)
-SPL_HOST_SYMBOL_DECL(769, rt_packed_span_v1_resolve_base)
-SPL_HOST_SYMBOL_DECL(770, rt_packed_span_v1_struct_size)
-SPL_HOST_SYMBOL_DECL(771, rt_panic)
-SPL_HOST_SYMBOL_DECL(772, rt_par_atomic_add_i64)
-SPL_HOST_SYMBOL_DECL(773, rt_par_atomic_cmpxchg_i64)
-SPL_HOST_SYMBOL_DECL(774, rt_par_atomic_i64_is_lock_free)
-SPL_HOST_SYMBOL_DECL(775, rt_par_atomic_load_i64)
-SPL_HOST_SYMBOL_DECL(776, rt_par_atomic_xchg_i64)
-SPL_HOST_SYMBOL_DECL(777, rt_parent_watchdog_start)
-SPL_HOST_SYMBOL_DECL(778, rt_path_absolute)
-SPL_HOST_SYMBOL_DECL(779, rt_path_basename)
-SPL_HOST_SYMBOL_DECL(780, rt_path_dirname)
-SPL_HOST_SYMBOL_DECL(781, rt_path_ext)
-SPL_HOST_SYMBOL_DECL(782, rt_path_extension)
-SPL_HOST_SYMBOL_DECL(783, rt_path_filename)
-SPL_HOST_SYMBOL_DECL(784, rt_path_join)
-SPL_HOST_SYMBOL_DECL(785, rt_path_normalize)
-SPL_HOST_SYMBOL_DECL(786, rt_path_parent)
-SPL_HOST_SYMBOL_DECL(787, rt_path_separator)
-SPL_HOST_SYMBOL_DECL(788, rt_pbkdf2_hmac_sha512)
-SPL_HOST_SYMBOL_DECL(789, rt_perf_dump_sdn)
-SPL_HOST_SYMBOL_DECL(790, rt_phase_cell_wait_u32_v1)
-SPL_HOST_SYMBOL_DECL(791, rt_phase_cell_wake_v1)
-SPL_HOST_SYMBOL_DECL(792, rt_pinned_archive_open_beneath_v1)
-SPL_HOST_SYMBOL_DECL(793, rt_platform_name)
-SPL_HOST_SYMBOL_DECL(794, rt_pool_blocked_count)
-SPL_HOST_SYMBOL_DECL(795, rt_pool_busy_count)
-SPL_HOST_SYMBOL_DECL(796, rt_pool_completed_count)
-SPL_HOST_SYMBOL_DECL(797, rt_pool_get_parallelism)
-SPL_HOST_SYMBOL_DECL(798, rt_pool_is_done)
-SPL_HOST_SYMBOL_DECL(799, rt_pool_join)
-SPL_HOST_SYMBOL_DECL(800, rt_pool_native_i64_0_abi_v1)
-SPL_HOST_SYMBOL_DECL(801, rt_pool_pending_count)
-SPL_HOST_SYMBOL_DECL(802, rt_pool_safepoint)
-SPL_HOST_SYMBOL_DECL(803, rt_pool_set_parallelism)
-SPL_HOST_SYMBOL_DECL(804, rt_pool_state_close_v1)
-SPL_HOST_SYMBOL_DECL(805, rt_pool_state_completed_v1)
-SPL_HOST_SYMBOL_DECL(806, rt_pool_state_create_v1)
-SPL_HOST_SYMBOL_DECL(807, rt_pool_state_destroy_v1)
-SPL_HOST_SYMBOL_DECL(808, rt_pool_state_join_idle_v1)
-SPL_HOST_SYMBOL_DECL(809, rt_pool_state_outstanding_v1)
-SPL_HOST_SYMBOL_DECL(810, rt_pool_state_pending_v1)
-SPL_HOST_SYMBOL_DECL(811, rt_pool_state_running_v1)
-SPL_HOST_SYMBOL_DECL(812, rt_pool_state_try_submit_i64_v1)
-SPL_HOST_SYMBOL_DECL(813, rt_pool_submit)
-SPL_HOST_SYMBOL_DECL(814, rt_pool_submitted_count)
-SPL_HOST_SYMBOL_DECL(815, rt_pool_task_join_i64_v1)
-SPL_HOST_SYMBOL_DECL(816, rt_pool_task_release_i64_v1)
-SPL_HOST_SYMBOL_DECL(817, rt_pool_task_status_i64_v1)
-SPL_HOST_SYMBOL_DECL(818, rt_pool_uses_global_fifo_queue)
-SPL_HOST_SYMBOL_DECL(819, rt_pool_uses_work_stealing)
-SPL_HOST_SYMBOL_DECL(820, rt_print)
-SPL_HOST_SYMBOL_DECL(821, rt_print_err)
-SPL_HOST_SYMBOL_DECL(822, rt_print_str)
-SPL_HOST_SYMBOL_DECL(823, rt_println)
-SPL_HOST_SYMBOL_DECL(824, rt_println_str)
-SPL_HOST_SYMBOL_DECL(825, rt_println_value)
-SPL_HOST_SYMBOL_DECL(826, rt_privcred_add_group_v1)
-SPL_HOST_SYMBOL_DECL(827, rt_privcred_drop_self_v1)
-SPL_HOST_SYMBOL_DECL(828, rt_privcred_free_v1)
-SPL_HOST_SYMBOL_DECL(829, rt_privcred_from_user_v1)
-SPL_HOST_SYMBOL_DECL(830, rt_privcred_gid_v1)
-SPL_HOST_SYMBOL_DECL(831, rt_privcred_group_at_v1)
-SPL_HOST_SYMBOL_DECL(832, rt_privcred_group_count_v1)
-SPL_HOST_SYMBOL_DECL(833, rt_privcred_new_v1)
-SPL_HOST_SYMBOL_DECL(834, rt_privcred_uid_v1)
-SPL_HOST_SYMBOL_DECL(835, rt_privdrop_jail_v1)
-SPL_HOST_SYMBOL_DECL(836, rt_privspawn_arg_v1)
-SPL_HOST_SYMBOL_DECL(837, rt_privspawn_cred_v1)
-SPL_HOST_SYMBOL_DECL(838, rt_privspawn_env_v1)
-SPL_HOST_SYMBOL_DECL(839, rt_privspawn_free_v1)
-SPL_HOST_SYMBOL_DECL(840, rt_privspawn_join_procs_v1)
-SPL_HOST_SYMBOL_DECL(841, rt_privspawn_new_session_v1)
-SPL_HOST_SYMBOL_DECL(842, rt_privspawn_new_v1)
-SPL_HOST_SYMBOL_DECL(843, rt_privspawn_run_v1)
-SPL_HOST_SYMBOL_DECL(844, rt_privspawn_socket_v1)
-SPL_HOST_SYMBOL_DECL(845, rt_privspawn_stop_v1)
-SPL_HOST_SYMBOL_DECL(846, rt_privspawn_wait_v1)
-SPL_HOST_SYMBOL_DECL(847, rt_privspawn_worker_v1)
-SPL_HOST_SYMBOL_DECL(848, rt_process_acquire_pinned_executable)
-SPL_HOST_SYMBOL_DECL(849, rt_process_byte_endpoint_state_v1)
-SPL_HOST_SYMBOL_DECL(850, rt_process_close_byte_endpoint_v1)
-SPL_HOST_SYMBOL_DECL(851, rt_process_close_pinned_executable)
-SPL_HOST_SYMBOL_DECL(852, rt_process_close_pinned_executable_owned)
-SPL_HOST_SYMBOL_DECL(853, rt_process_close_pinned_executable_owned_value)
-SPL_HOST_SYMBOL_DECL(854, rt_process_close_piped)
-SPL_HOST_SYMBOL_DECL(855, rt_process_close_piped_ref_v1)
-SPL_HOST_SYMBOL_DECL(856, rt_process_close_stdin_v1)
-SPL_HOST_SYMBOL_DECL(857, rt_process_exists)
-SPL_HOST_SYMBOL_DECL(858, rt_process_hwm_kib)
-SPL_HOST_SYMBOL_DECL(859, rt_process_input_enable_v1)
-SPL_HOST_SYMBOL_DECL(860, rt_process_input_install_v1)
-SPL_HOST_SYMBOL_DECL(861, rt_process_input_revoke_v1)
-SPL_HOST_SYMBOL_DECL(862, rt_process_input_state_v1)
-SPL_HOST_SYMBOL_DECL(863, rt_process_input_write_some_v1)
-SPL_HOST_SYMBOL_DECL(864, rt_process_inspection_v1_input_receipt_value)
-SPL_HOST_SYMBOL_DECL(865, rt_process_inspection_v1_start_pinned_value)
-SPL_HOST_SYMBOL_DECL(866, rt_process_is_alive)
-SPL_HOST_SYMBOL_DECL(867, rt_process_is_piped_alive_ref_v1)
-SPL_HOST_SYMBOL_DECL(868, rt_process_is_running)
-SPL_HOST_SYMBOL_DECL(869, rt_process_kill)
-SPL_HOST_SYMBOL_DECL(870, rt_process_kill_tree)
-SPL_HOST_SYMBOL_DECL(871, rt_process_last_child_cpu_ms)
-SPL_HOST_SYMBOL_DECL(872, rt_process_last_child_peak_commit_kib)
-SPL_HOST_SYMBOL_DECL(873, rt_process_last_child_peak_rss_kib)
-SPL_HOST_SYMBOL_DECL(874, rt_process_observation_v4_ack_collect_value)
-SPL_HOST_SYMBOL_DECL(875, rt_process_observation_v4_cancel_value)
-SPL_HOST_SYMBOL_DECL(876, rt_process_observation_v4_capabilities_value)
-SPL_HOST_SYMBOL_DECL(877, rt_process_observation_v4_close_cwd_value)
-SPL_HOST_SYMBOL_DECL(878, rt_process_observation_v4_collect_value)
-SPL_HOST_SYMBOL_DECL(879, rt_process_observation_v4_cwd_digest_value)
-SPL_HOST_SYMBOL_DECL(880, rt_process_observation_v4_pin_cwd_value)
-SPL_HOST_SYMBOL_DECL(881, rt_process_observation_v4_poll_value)
-SPL_HOST_SYMBOL_DECL(882, rt_process_observation_v4_reserve_value)
-SPL_HOST_SYMBOL_DECL(883, rt_process_observation_v4_reserved_abandon_value)
-SPL_HOST_SYMBOL_DECL(884, rt_process_observation_v4_reserved_ack_value)
-SPL_HOST_SYMBOL_DECL(885, rt_process_observation_v4_reserved_confirm_release_value)
-SPL_HOST_SYMBOL_DECL(886, rt_process_observation_v4_reserved_matches_value)
-SPL_HOST_SYMBOL_DECL(887, rt_process_observation_v4_reserved_observe_value)
-SPL_HOST_SYMBOL_DECL(888, rt_process_observation_v4_reserved_start_pinned_value)
-SPL_HOST_SYMBOL_DECL(889, rt_process_observation_v4_reserved_state_value)
-SPL_HOST_SYMBOL_DECL(890, rt_process_observation_v4_start_pinned_value)
-SPL_HOST_SYMBOL_DECL(891, rt_process_observation_v4_start_value)
-SPL_HOST_SYMBOL_DECL(892, rt_process_observation_v5_reserved_start_admitted_value)
-SPL_HOST_SYMBOL_DECL(893, rt_process_observation_v6_reserved_poll_launch_value)
-SPL_HOST_SYMBOL_DECL(894, rt_process_observation_v6_reserved_start_deferred_admitted_value)
-SPL_HOST_SYMBOL_DECL(895, rt_process_output)
-SPL_HOST_SYMBOL_DECL(896, rt_process_owned_child_state)
-SPL_HOST_SYMBOL_DECL(897, rt_process_owned_v2_last_receipt_value)
-SPL_HOST_SYMBOL_DECL(898, rt_process_owned_v2_set_pending_limits)
-SPL_HOST_SYMBOL_DECL(899, rt_process_owned_v3_cancel_value)
-SPL_HOST_SYMBOL_DECL(900, rt_process_owned_v3_capabilities_value)
-SPL_HOST_SYMBOL_DECL(901, rt_process_owned_v3_collect_value)
-SPL_HOST_SYMBOL_DECL(902, rt_process_owned_v3_input_value)
-SPL_HOST_SYMBOL_DECL(903, rt_process_owned_v3_observation_value)
-SPL_HOST_SYMBOL_DECL(904, rt_process_owned_v3_poll_tuple)
-SPL_HOST_SYMBOL_DECL(905, rt_process_owned_v3_poll_value)
-SPL_HOST_SYMBOL_DECL(906, rt_process_owned_v3_release_value)
-SPL_HOST_SYMBOL_DECL(907, rt_process_owned_v3_result_value)
-SPL_HOST_SYMBOL_DECL(908, rt_process_owned_v3_set_capture_limits_value)
-SPL_HOST_SYMBOL_DECL(909, rt_process_owned_v3_start_pinned_value)
-SPL_HOST_SYMBOL_DECL(910, rt_process_owned_v3_start_value)
-SPL_HOST_SYMBOL_DECL(911, rt_process_pin_executable)
-SPL_HOST_SYMBOL_DECL(912, rt_process_pin_executable_owned)
-SPL_HOST_SYMBOL_DECL(913, rt_process_pin_executable_owned_value)
-SPL_HOST_SYMBOL_DECL(914, rt_process_pinned_executable_producer_sha256_value)
-SPL_HOST_SYMBOL_DECL(915, rt_process_pinned_executable_sha256_value)
-SPL_HOST_SYMBOL_DECL(916, rt_process_piped_exit_status_value)
-SPL_HOST_SYMBOL_DECL(917, rt_process_piped_pid_for_generation_v1)
-SPL_HOST_SYMBOL_DECL(918, rt_process_read_byte_endpoint_v1)
-SPL_HOST_SYMBOL_DECL(919, rt_process_read_stderr)
-SPL_HOST_SYMBOL_DECL(920, rt_process_read_stderr_bytes_v1)
-SPL_HOST_SYMBOL_DECL(921, rt_process_read_stdout)
-SPL_HOST_SYMBOL_DECL(922, rt_process_read_stdout_bytes_v1)
-SPL_HOST_SYMBOL_DECL(923, rt_process_read_stdout_owned_v2)
-SPL_HOST_SYMBOL_DECL(924, rt_process_read_stdout_ref_v1)
-SPL_HOST_SYMBOL_DECL(925, rt_process_rss_kib)
-SPL_HOST_SYMBOL_DECL(926, rt_process_run)
-SPL_HOST_SYMBOL_DECL(927, rt_process_run_bounded)
-SPL_HOST_SYMBOL_DECL(928, rt_process_run_bounded_admitted_tuple_v1)
-SPL_HOST_SYMBOL_DECL(929, rt_process_run_bounded_bytes)
-SPL_HOST_SYMBOL_DECL(930, rt_process_run_bounded_bytes_tuple)
-SPL_HOST_SYMBOL_DECL(931, rt_process_run_bounded_environment_tuple_v1)
-SPL_HOST_SYMBOL_DECL(932, rt_process_run_bounded_observed_tuple_v1)
-SPL_HOST_SYMBOL_DECL(933, rt_process_run_bounded_tuple)
-SPL_HOST_SYMBOL_DECL(934, rt_process_run_inherit)
-SPL_HOST_SYMBOL_DECL(935, rt_process_run_owned_bounded_value)
-SPL_HOST_SYMBOL_DECL(936, rt_process_run_owned_contained_bounded_v2_text)
-SPL_HOST_SYMBOL_DECL(937, rt_process_run_owned_contained_bounded_v2_value)
-SPL_HOST_SYMBOL_DECL(938, rt_process_run_owned_observed_bounded_text)
-SPL_HOST_SYMBOL_DECL(939, rt_process_run_owned_observed_bounded_value)
-SPL_HOST_SYMBOL_DECL(940, rt_process_run_timeout)
-SPL_HOST_SYMBOL_DECL(941, rt_process_run_timeout_tuple)
-SPL_HOST_SYMBOL_DECL(942, rt_process_run_tuple)
-SPL_HOST_SYMBOL_DECL(943, rt_process_run_with_limits)
-SPL_HOST_SYMBOL_DECL(944, rt_process_run_with_limits_tuple)
-SPL_HOST_SYMBOL_DECL(945, rt_process_session_is_running)
-SPL_HOST_SYMBOL_DECL(946, rt_process_session_wait)
-SPL_HOST_SYMBOL_DECL(947, rt_process_spawn_async)
-SPL_HOST_SYMBOL_DECL(948, rt_process_spawn_async_env_v1)
-SPL_HOST_SYMBOL_DECL(949, rt_process_spawn_async_environment_v1)
-SPL_HOST_SYMBOL_DECL(950, rt_process_spawn_async_value)
-SPL_HOST_SYMBOL_DECL(951, rt_process_spawn_guarded)
-SPL_HOST_SYMBOL_DECL(952, rt_process_spawn_guarded_value)
-SPL_HOST_SYMBOL_DECL(953, rt_process_spawn_inherit)
-SPL_HOST_SYMBOL_DECL(954, rt_process_spawn_pinned_piped)
-SPL_HOST_SYMBOL_DECL(955, rt_process_spawn_piped)
-SPL_HOST_SYMBOL_DECL(956, rt_process_spawn_piped_environment_v1)
-SPL_HOST_SYMBOL_DECL(957, rt_process_spawn_piped_generation_v1)
-SPL_HOST_SYMBOL_DECL(958, rt_process_spawn_piped_split_v1)
-SPL_HOST_SYMBOL_DECL(959, rt_process_spawn_session_value)
-SPL_HOST_SYMBOL_DECL(960, rt_process_start_identity)
-SPL_HOST_SYMBOL_DECL(961, rt_process_stderr_state_v1)
-SPL_HOST_SYMBOL_DECL(962, rt_process_stdout_state)
-SPL_HOST_SYMBOL_DECL(963, rt_process_stdout_state_owned_v2)
-SPL_HOST_SYMBOL_DECL(964, rt_process_stdout_state_ref_v1)
-SPL_HOST_SYMBOL_DECL(965, rt_process_stream_abandon_unlaunched_v2)
-SPL_HOST_SYMBOL_DECL(966, rt_process_stream_bind_v2)
-SPL_HOST_SYMBOL_DECL(967, rt_process_stream_claim_launch_v2)
-SPL_HOST_SYMBOL_DECL(968, rt_process_stream_launch_not_started_v2)
-SPL_HOST_SYMBOL_DECL(969, rt_process_stream_pid_v2)
-SPL_HOST_SYMBOL_DECL(970, rt_process_stream_publish_broker_v2)
-SPL_HOST_SYMBOL_DECL(971, rt_process_stream_reserve_v2)
-SPL_HOST_SYMBOL_DECL(972, rt_process_stream_retire_v2)
-SPL_HOST_SYMBOL_DECL(973, rt_process_tree_support)
-SPL_HOST_SYMBOL_DECL(974, rt_process_validate_byte_endpoint_v1)
-SPL_HOST_SYMBOL_DECL(975, rt_process_validate_piped_owned_v2)
-SPL_HOST_SYMBOL_DECL(976, rt_process_validate_piped_ref_v1)
-SPL_HOST_SYMBOL_DECL(977, rt_process_wait)
-SPL_HOST_SYMBOL_DECL(978, rt_process_wait_readable_v1)
-SPL_HOST_SYMBOL_DECL(979, rt_process_write_stdin)
-SPL_HOST_SYMBOL_DECL(980, rt_process_write_stdin_bytes_some_v1)
-SPL_HOST_SYMBOL_DECL(981, rt_process_write_stdin_some)
-SPL_HOST_SYMBOL_DECL(982, rt_process_write_stdin_some_owned_v2)
-SPL_HOST_SYMBOL_DECL(983, rt_process_write_stdin_some_ref_v1)
-SPL_HOST_SYMBOL_DECL(984, rt_progress_clock_now_nanos)
-SPL_HOST_SYMBOL_DECL(985, rt_progress_tls_clear)
-SPL_HOST_SYMBOL_DECL(986, rt_progress_tls_is_initialized)
-SPL_HOST_SYMBOL_DECL(987, rt_progress_tls_start_nanos)
-SPL_HOST_SYMBOL_DECL(988, rt_progress_tls_store_start_nanos)
-SPL_HOST_SYMBOL_DECL(989, rt_ptr_read_i32)
-SPL_HOST_SYMBOL_DECL(990, rt_ptr_read_i64)
-SPL_HOST_SYMBOL_DECL(991, rt_ptr_read_u8)
-SPL_HOST_SYMBOL_DECL(992, rt_ptr_write_i32)
-SPL_HOST_SYMBOL_DECL(993, rt_ptr_write_i64)
-SPL_HOST_SYMBOL_DECL(994, rt_ptr_write_u8)
-SPL_HOST_SYMBOL_DECL(995, rt_pty_close)
-SPL_HOST_SYMBOL_DECL(996, rt_pty_exit_code_v1)
-SPL_HOST_SYMBOL_DECL(997, rt_pty_hangup)
-SPL_HOST_SYMBOL_DECL(998, rt_pty_is_running)
-SPL_HOST_SYMBOL_DECL(999, rt_pty_open)
-SPL_HOST_SYMBOL_DECL(1000, rt_pty_read)
-SPL_HOST_SYMBOL_DECL(1001, rt_pty_resize)
-SPL_HOST_SYMBOL_DECL(1002, rt_pty_spawn)
-SPL_HOST_SYMBOL_DECL(1003, rt_pty_spawn_exec_v1)
-SPL_HOST_SYMBOL_DECL(1004, rt_pty_write)
-SPL_HOST_SYMBOL_DECL(1005, rt_pty_write_bytes_v1)
-SPL_HOST_SYMBOL_DECL(1006, rt_random_bytes_c)
-SPL_HOST_SYMBOL_DECL(1007, rt_random_hex)
-SPL_HOST_SYMBOL_DECL(1008, rt_random_randint)
-SPL_HOST_SYMBOL_DECL(1009, rt_random_random)
-SPL_HOST_SYMBOL_DECL(1010, rt_random_uniform)
-SPL_HOST_SYMBOL_DECL(1011, rt_raw_bool_to_string)
-SPL_HOST_SYMBOL_DECL(1012, rt_raw_f32_to_string)
-SPL_HOST_SYMBOL_DECL(1013, rt_raw_f64_to_string)
-SPL_HOST_SYMBOL_DECL(1014, rt_raw_i64_to_string)
-SPL_HOST_SYMBOL_DECL(1015, rt_raw_u64_to_string)
-SPL_HOST_SYMBOL_DECL(1016, rt_rc_count)
-SPL_HOST_SYMBOL_DECL(1017, rt_rc_release)
-SPL_HOST_SYMBOL_DECL(1018, rt_rc_release_value)
-SPL_HOST_SYMBOL_DECL(1019, rt_rc_retain)
-SPL_HOST_SYMBOL_DECL(1020, rt_rc_retain_value)
-SPL_HOST_SYMBOL_DECL(1021, rt_rc_share)
-SPL_HOST_SYMBOL_DECL(1022, rt_rc_share_fresh_value)
-SPL_HOST_SYMBOL_DECL(1023, rt_read_cr3)
-SPL_HOST_SYMBOL_DECL(1024, rt_read_stdin_line)
-SPL_HOST_SYMBOL_DECL(1025, rt_readline)
-SPL_HOST_SYMBOL_DECL(1026, rt_realloc)
-SPL_HOST_SYMBOL_DECL(1027, rt_remove)
-SPL_HOST_SYMBOL_DECL(1028, rt_reverse)
-SPL_HOST_SYMBOL_DECL(1029, rt_reverse_mut)
-SPL_HOST_SYMBOL_DECL(1030, rt_rsa_pss_sha256_verify_checked)
-SPL_HOST_SYMBOL_DECL(1031, rt_rsa_pss_sha384_verify_checked)
-SPL_HOST_SYMBOL_DECL(1032, rt_rsa_pss_sha512_verify_checked)
-SPL_HOST_SYMBOL_DECL(1033, rt_rsa_sha256_sign_checked)
-SPL_HOST_SYMBOL_DECL(1034, rt_rsa_sha256_verify_checked)
-SPL_HOST_SYMBOL_DECL(1035, rt_rsa_sha512_sign_checked)
-SPL_HOST_SYMBOL_DECL(1036, rt_rsa_sha512_verify_checked)
-SPL_HOST_SYMBOL_DECL(1037, rt_rwlock_new)
-SPL_HOST_SYMBOL_DECL(1038, rt_rwlock_read)
-SPL_HOST_SYMBOL_DECL(1039, rt_rwlock_set)
-SPL_HOST_SYMBOL_DECL(1040, rt_rwlock_try_read)
-SPL_HOST_SYMBOL_DECL(1041, rt_rwlock_try_write)
-SPL_HOST_SYMBOL_DECL(1042, rt_rwlock_write)
-SPL_HOST_SYMBOL_DECL(1043, rt_secure_temp_dir)
-SPL_HOST_SYMBOL_DECL(1044, rt_secure_temp_dir_make)
-SPL_HOST_SYMBOL_DECL(1045, rt_secure_temp_dir_set_parent)
-SPL_HOST_SYMBOL_DECL(1046, rt_secure_temp_dir_set_prefix)
-SPL_HOST_SYMBOL_DECL(1047, rt_serial_close)
-SPL_HOST_SYMBOL_DECL(1048, rt_serial_flush)
-SPL_HOST_SYMBOL_DECL(1049, rt_serial_open)
-SPL_HOST_SYMBOL_DECL(1050, rt_serial_read)
-SPL_HOST_SYMBOL_DECL(1051, rt_serial_relay)
-SPL_HOST_SYMBOL_DECL(1052, rt_serial_set_timeout)
-SPL_HOST_SYMBOL_DECL(1053, rt_serial_write)
-SPL_HOST_SYMBOL_DECL(1054, rt_session_alloc_begin)
-SPL_HOST_SYMBOL_DECL(1055, rt_session_alloc_end)
-SPL_HOST_SYMBOL_DECL(1056, rt_session_heap_begin)
-SPL_HOST_SYMBOL_DECL(1057, rt_session_heap_end)
-SPL_HOST_SYMBOL_DECL(1058, rt_session_heap_id)
-SPL_HOST_SYMBOL_DECL(1059, rt_set_args)
-SPL_HOST_SYMBOL_DECL(1060, rt_set_current_dir)
-SPL_HOST_SYMBOL_DECL(1061, rt_set_debug_mode)
-SPL_HOST_SYMBOL_DECL(1062, rt_set_macro_trace)
-SPL_HOST_SYMBOL_DECL(1063, rt_sha256_file_raw_v1)
-SPL_HOST_SYMBOL_DECL(1064, rt_sha256_finish)
-SPL_HOST_SYMBOL_DECL(1065, rt_sha256_new)
-SPL_HOST_SYMBOL_DECL(1066, rt_sha256_write)
-SPL_HOST_SYMBOL_DECL(1067, rt_sha384_digest)
-SPL_HOST_SYMBOL_DECL(1068, rt_sha512_digest)
-SPL_HOST_SYMBOL_DECL(1069, rt_shared_parse_cell_read_v1)
-SPL_HOST_SYMBOL_DECL(1070, rt_shell)
-SPL_HOST_SYMBOL_DECL(1071, rt_shell_exec)
-SPL_HOST_SYMBOL_DECL(1072, rt_shell_exec_tuple)
-SPL_HOST_SYMBOL_DECL(1073, rt_shell_exit_code)
-SPL_HOST_SYMBOL_DECL(1074, rt_signal_check)
-SPL_HOST_SYMBOL_DECL(1075, rt_signal_install)
-SPL_HOST_SYMBOL_DECL(1076, rt_simd_add_f32x4)
-SPL_HOST_SYMBOL_DECL(1077, rt_simd_add_f32x8)
-SPL_HOST_SYMBOL_DECL(1078, rt_simd_add_f64x4)
-SPL_HOST_SYMBOL_DECL(1079, rt_simd_add_i32x4)
-SPL_HOST_SYMBOL_DECL(1080, rt_simd_add_i32x8)
-SPL_HOST_SYMBOL_DECL(1081, rt_simd_add_i64x4)
-SPL_HOST_SYMBOL_DECL(1082, rt_simd_add_u32x4)
-SPL_HOST_SYMBOL_DECL(1083, rt_simd_add_u8x16)
-SPL_HOST_SYMBOL_DECL(1084, rt_simd_aes_round_last_u8x16)
-SPL_HOST_SYMBOL_DECL(1085, rt_simd_aes_round_u8x16)
-SPL_HOST_SYMBOL_DECL(1086, rt_simd_and_i32x4)
-SPL_HOST_SYMBOL_DECL(1087, rt_simd_and_i32x8)
-SPL_HOST_SYMBOL_DECL(1088, rt_simd_and_u32x4)
-SPL_HOST_SYMBOL_DECL(1089, rt_simd_and_u64x4)
-SPL_HOST_SYMBOL_DECL(1090, rt_simd_bytes_equal_span)
-SPL_HOST_SYMBOL_DECL(1091, rt_simd_clmul_hi_u64)
-SPL_HOST_SYMBOL_DECL(1092, rt_simd_clmul_lo_u64)
-SPL_HOST_SYMBOL_DECL(1093, rt_simd_detect_profile)
-SPL_HOST_SYMBOL_DECL(1094, rt_simd_div_f32x4)
-SPL_HOST_SYMBOL_DECL(1095, rt_simd_div_f32x8)
-SPL_HOST_SYMBOL_DECL(1096, rt_simd_div_f64x4)
-SPL_HOST_SYMBOL_DECL(1097, rt_simd_engine2d_neon_hits)
-SPL_HOST_SYMBOL_DECL(1098, rt_simd_engine2d_neon_reset)
-SPL_HOST_SYMBOL_DECL(1099, rt_simd_find_byte_span)
-SPL_HOST_SYMBOL_DECL(1100, rt_simd_fma_f32x4)
-SPL_HOST_SYMBOL_DECL(1101, rt_simd_fma_f32x8)
-SPL_HOST_SYMBOL_DECL(1102, rt_simd_fma_f64x4)
-SPL_HOST_SYMBOL_DECL(1103, rt_simd_hadd_f32x4)
-SPL_HOST_SYMBOL_DECL(1104, rt_simd_has_avx)
-SPL_HOST_SYMBOL_DECL(1105, rt_simd_has_avx2)
-SPL_HOST_SYMBOL_DECL(1106, rt_simd_has_neon)
-SPL_HOST_SYMBOL_DECL(1107, rt_simd_has_rvv)
-SPL_HOST_SYMBOL_DECL(1108, rt_simd_has_sse)
-SPL_HOST_SYMBOL_DECL(1109, rt_simd_hmax_f32x4)
-SPL_HOST_SYMBOL_DECL(1110, rt_simd_hmin_f32x4)
-SPL_HOST_SYMBOL_DECL(1111, rt_simd_mul_f32x4)
-SPL_HOST_SYMBOL_DECL(1112, rt_simd_mul_f32x8)
-SPL_HOST_SYMBOL_DECL(1113, rt_simd_mul_f64x4)
-SPL_HOST_SYMBOL_DECL(1114, rt_simd_mul_i32x4)
-SPL_HOST_SYMBOL_DECL(1115, rt_simd_mul_i32x8)
-SPL_HOST_SYMBOL_DECL(1116, rt_simd_or_i32x4)
-SPL_HOST_SYMBOL_DECL(1117, rt_simd_or_i32x8)
-SPL_HOST_SYMBOL_DECL(1118, rt_simd_or_u32x4)
-SPL_HOST_SYMBOL_DECL(1119, rt_simd_or_u64x4)
-SPL_HOST_SYMBOL_DECL(1120, rt_simd_profile_name)
-SPL_HOST_SYMBOL_DECL(1121, rt_simd_shl_i32x4)
-SPL_HOST_SYMBOL_DECL(1122, rt_simd_shl_i32x8)
-SPL_HOST_SYMBOL_DECL(1123, rt_simd_shl_u64x4)
-SPL_HOST_SYMBOL_DECL(1124, rt_simd_shr_i32x4)
-SPL_HOST_SYMBOL_DECL(1125, rt_simd_shr_i32x8)
-SPL_HOST_SYMBOL_DECL(1126, rt_simd_shr_u64x4)
-SPL_HOST_SYMBOL_DECL(1127, rt_simd_shuffle_u8x16)
-SPL_HOST_SYMBOL_DECL(1128, rt_simd_str_equal)
-SPL_HOST_SYMBOL_DECL(1129, rt_simd_str_last_index_of)
-SPL_HOST_SYMBOL_DECL(1130, rt_simd_str_search)
-SPL_HOST_SYMBOL_DECL(1131, rt_simd_sub_f32x4)
-SPL_HOST_SYMBOL_DECL(1132, rt_simd_sub_f32x8)
-SPL_HOST_SYMBOL_DECL(1133, rt_simd_sub_f64x4)
-SPL_HOST_SYMBOL_DECL(1134, rt_simd_sub_i32x4)
-SPL_HOST_SYMBOL_DECL(1135, rt_simd_sub_i32x8)
-SPL_HOST_SYMBOL_DECL(1136, rt_simd_sub_i64x4)
-SPL_HOST_SYMBOL_DECL(1137, rt_simd_sub_u32x4)
-SPL_HOST_SYMBOL_DECL(1138, rt_simd_vec4u64_get)
-SPL_HOST_SYMBOL_DECL(1139, rt_simd_xor_i32x4)
-SPL_HOST_SYMBOL_DECL(1140, rt_simd_xor_i32x8)
-SPL_HOST_SYMBOL_DECL(1141, rt_simd_xor_u32x4)
-SPL_HOST_SYMBOL_DECL(1142, rt_simd_xor_u64x2)
-SPL_HOST_SYMBOL_DECL(1143, rt_simd_xor_u64x4)
-SPL_HOST_SYMBOL_DECL(1144, rt_simd_xor_u8x16)
-SPL_HOST_SYMBOL_DECL(1145, rt_sleep_ms)
-SPL_HOST_SYMBOL_DECL(1146, rt_sleep_ms_native)
-SPL_HOST_SYMBOL_DECL(1147, rt_sleep_nanos)
-SPL_HOST_SYMBOL_DECL(1148, rt_sleep_secs)
-SPL_HOST_SYMBOL_DECL(1149, rt_slice)
-SPL_HOST_SYMBOL_DECL(1150, rt_slice_text_bytes)
-SPL_HOST_SYMBOL_DECL(1151, rt_snapshot_readonly_nofollow_v1)
-SPL_HOST_SYMBOL_DECL(1152, rt_snapshot_symlink_create_nofollow_v1)
-SPL_HOST_SYMBOL_DECL(1153, rt_snapshot_symlink_match_nofollow_v1)
-SPL_HOST_SYMBOL_DECL(1154, rt_socket_nonblock_commit)
-SPL_HOST_SYMBOL_DECL(1155, rt_socket_nonblock_mask)
-SPL_HOST_SYMBOL_DECL(1156, rt_socket_nonblock_prepare)
-SPL_HOST_SYMBOL_DECL(1157, rt_sort)
-SPL_HOST_SYMBOL_DECL(1158, rt_sosix_darwin_bound_image_v1_start_value)
-SPL_HOST_SYMBOL_DECL(1159, rt_sosix_darwin_snapshot_v1_ack_value)
-SPL_HOST_SYMBOL_DECL(1160, rt_sosix_darwin_snapshot_v1_cancel_value)
-SPL_HOST_SYMBOL_DECL(1161, rt_sosix_darwin_snapshot_v1_capabilities_value)
-SPL_HOST_SYMBOL_DECL(1162, rt_sosix_darwin_snapshot_v1_output_value)
-SPL_HOST_SYMBOL_DECL(1163, rt_sosix_darwin_snapshot_v1_poll_value)
-SPL_HOST_SYMBOL_DECL(1164, rt_sosix_darwin_snapshot_v1_start_value)
-SPL_HOST_SYMBOL_DECL(1165, rt_sosix_directory_pair_check_v1)
-SPL_HOST_SYMBOL_DECL(1166, rt_sosix_directory_pair_close_v1)
-SPL_HOST_SYMBOL_DECL(1167, rt_sosix_directory_pair_open_v1)
-SPL_HOST_SYMBOL_DECL(1168, rt_sosix_directory_pair_revalidate_v1)
-SPL_HOST_SYMBOL_DECL(1169, rt_sosix_directory_pair_snapshot_v1)
-SPL_HOST_SYMBOL_DECL(1170, rt_stderr_flush)
-SPL_HOST_SYMBOL_DECL(1171, rt_stderr_write)
-SPL_HOST_SYMBOL_DECL(1172, rt_stdin_read)
-SPL_HOST_SYMBOL_DECL(1173, rt_stdin_read_all)
-SPL_HOST_SYMBOL_DECL(1174, rt_stdin_read_byte)
-SPL_HOST_SYMBOL_DECL(1175, rt_stdin_read_line)
-SPL_HOST_SYMBOL_DECL(1176, rt_stdin_read_timeout_v1)
-SPL_HOST_SYMBOL_DECL(1177, rt_stdout_flush)
-SPL_HOST_SYMBOL_DECL(1178, rt_stdout_write)
-SPL_HOST_SYMBOL_DECL(1179, rt_store_barrier)
-SPL_HOST_SYMBOL_DECL(1180, rt_strcat)
-SPL_HOST_SYMBOL_DECL(1181, rt_strcat_tagged)
-SPL_HOST_SYMBOL_DECL(1182, rt_strcmp)
-SPL_HOST_SYMBOL_DECL(1183, rt_string_builder_finish)
-SPL_HOST_SYMBOL_DECL(1184, rt_string_builder_free)
-SPL_HOST_SYMBOL_DECL(1185, rt_string_builder_len)
-SPL_HOST_SYMBOL_DECL(1186, rt_string_builder_new)
-SPL_HOST_SYMBOL_DECL(1187, rt_string_builder_push)
-SPL_HOST_SYMBOL_DECL(1188, rt_string_byte_at)
-SPL_HOST_SYMBOL_DECL(1189, rt_string_bytes)
-SPL_HOST_SYMBOL_DECL(1190, rt_string_char_at)
-SPL_HOST_SYMBOL_DECL(1191, rt_string_char_code_at)
-SPL_HOST_SYMBOL_DECL(1192, rt_string_char_count)
-SPL_HOST_SYMBOL_DECL(1193, rt_string_chars)
-SPL_HOST_SYMBOL_DECL(1194, rt_string_concat)
-SPL_HOST_SYMBOL_DECL(1195, rt_string_contains)
-SPL_HOST_SYMBOL_DECL(1196, rt_string_count)
-SPL_HOST_SYMBOL_DECL(1197, rt_string_data)
-SPL_HOST_SYMBOL_DECL(1198, rt_string_ends_with)
-SPL_HOST_SYMBOL_DECL(1199, rt_string_eq)
-SPL_HOST_SYMBOL_DECL(1200, rt_string_find)
-SPL_HOST_SYMBOL_DECL(1201, rt_string_free)
-SPL_HOST_SYMBOL_DECL(1202, rt_string_from_byte_array)
-SPL_HOST_SYMBOL_DECL(1203, rt_string_hash)
-SPL_HOST_SYMBOL_DECL(1204, rt_string_index_char)
-SPL_HOST_SYMBOL_DECL(1205, rt_string_index_of)
-SPL_HOST_SYMBOL_DECL(1206, rt_string_len)
-SPL_HOST_SYMBOL_DECL(1207, rt_string_lines)
-SPL_HOST_SYMBOL_DECL(1208, rt_string_new)
-SPL_HOST_SYMBOL_DECL(1209, rt_string_new_literal)
-SPL_HOST_SYMBOL_DECL(1210, rt_string_parse_int)
-SPL_HOST_SYMBOL_DECL(1211, rt_string_partition)
-SPL_HOST_SYMBOL_DECL(1212, rt_string_release_fresh)
-SPL_HOST_SYMBOL_DECL(1213, rt_string_repeat)
-SPL_HOST_SYMBOL_DECL(1214, rt_string_replace)
-SPL_HOST_SYMBOL_DECL(1215, rt_string_rfind)
-SPL_HOST_SYMBOL_DECL(1216, rt_string_rpartition)
-SPL_HOST_SYMBOL_DECL(1217, rt_string_slice_fresh)
-SPL_HOST_SYMBOL_DECL(1218, rt_string_split)
-SPL_HOST_SYMBOL_DECL(1219, rt_string_split_limit)
-SPL_HOST_SYMBOL_DECL(1220, rt_string_starts_with)
-SPL_HOST_SYMBOL_DECL(1221, rt_string_substr_from)
-SPL_HOST_SYMBOL_DECL(1222, rt_string_to_byte_array)
-SPL_HOST_SYMBOL_DECL(1223, rt_string_to_float)
-SPL_HOST_SYMBOL_DECL(1224, rt_string_to_int)
-SPL_HOST_SYMBOL_DECL(1225, rt_string_to_int_any)
-SPL_HOST_SYMBOL_DECL(1226, rt_string_to_int_lenient)
-SPL_HOST_SYMBOL_DECL(1227, rt_string_to_lower)
-SPL_HOST_SYMBOL_DECL(1228, rt_string_to_upper)
-SPL_HOST_SYMBOL_DECL(1229, rt_string_trim)
-SPL_HOST_SYMBOL_DECL(1230, rt_string_trim_end)
-SPL_HOST_SYMBOL_DECL(1231, rt_string_trim_end_matches)
-SPL_HOST_SYMBOL_DECL(1232, rt_string_trim_start)
-SPL_HOST_SYMBOL_DECL(1233, rt_string_trim_start_matches)
-SPL_HOST_SYMBOL_DECL(1234, rt_string_unscoped)
-SPL_HOST_SYMBOL_DECL(1235, rt_strlen)
-SPL_HOST_SYMBOL_DECL(1236, rt_struct_alloc_typed)
-SPL_HOST_SYMBOL_DECL(1237, rt_sysctlbyname_i32)
-SPL_HOST_SYMBOL_DECL(1238, rt_tagged_add)
-SPL_HOST_SYMBOL_DECL(1239, rt_term_enable_ansi)
-SPL_HOST_SYMBOL_DECL(1240, rt_term_flush)
-SPL_HOST_SYMBOL_DECL(1241, rt_term_write)
-SPL_HOST_SYMBOL_DECL(1242, rt_terminal_disable_raw_mode)
-SPL_HOST_SYMBOL_DECL(1243, rt_terminal_enable_raw_mode)
-SPL_HOST_SYMBOL_DECL(1244, rt_terminal_get_size)
-SPL_HOST_SYMBOL_DECL(1245, rt_terminal_is_tty)
-SPL_HOST_SYMBOL_DECL(1246, rt_terminal_stdout_is_tty)
-SPL_HOST_SYMBOL_DECL(1247, rt_text_cmp_any)
-SPL_HOST_SYMBOL_DECL(1248, rt_text_count_codepoints)
-SPL_HOST_SYMBOL_DECL(1249, rt_text_count_codepoints_cached)
-SPL_HOST_SYMBOL_DECL(1250, rt_text_eq_any)
-SPL_HOST_SYMBOL_DECL(1251, rt_text_find)
-SPL_HOST_SYMBOL_DECL(1252, rt_text_is_ascii)
-SPL_HOST_SYMBOL_DECL(1253, rt_text_slice_audit_level)
-SPL_HOST_SYMBOL_DECL(1254, rt_text_slice_audit_note)
-SPL_HOST_SYMBOL_DECL(1255, rt_text_to_bytes)
-SPL_HOST_SYMBOL_DECL(1256, rt_text_to_lower_ascii)
-SPL_HOST_SYMBOL_DECL(1257, rt_text_to_upper_ascii)
-SPL_HOST_SYMBOL_DECL(1258, rt_text_validate_utf8)
-SPL_HOST_SYMBOL_DECL(1259, rt_thread_available_parallelism)
-SPL_HOST_SYMBOL_DECL(1260, rt_thread_current_cpu)
-SPL_HOST_SYMBOL_DECL(1261, rt_thread_error)
-SPL_HOST_SYMBOL_DECL(1262, rt_thread_free)
-SPL_HOST_SYMBOL_DECL(1263, rt_thread_id)
-SPL_HOST_SYMBOL_DECL(1264, rt_thread_is_done)
-SPL_HOST_SYMBOL_DECL(1265, rt_thread_join)
-SPL_HOST_SYMBOL_DECL(1266, rt_thread_local_free)
-SPL_HOST_SYMBOL_DECL(1267, rt_thread_local_get)
-SPL_HOST_SYMBOL_DECL(1268, rt_thread_local_get_i64)
-SPL_HOST_SYMBOL_DECL(1269, rt_thread_local_new)
-SPL_HOST_SYMBOL_DECL(1270, rt_thread_local_set)
-SPL_HOST_SYMBOL_DECL(1271, rt_thread_local_set_i64)
-SPL_HOST_SYMBOL_DECL(1272, rt_thread_pin_current)
-SPL_HOST_SYMBOL_DECL(1273, rt_thread_sleep)
-SPL_HOST_SYMBOL_DECL(1274, rt_thread_spawn_isolated)
-SPL_HOST_SYMBOL_DECL(1275, rt_thread_spawn_isolated_with_args)
-SPL_HOST_SYMBOL_DECL(1276, rt_thread_yield)
-SPL_HOST_SYMBOL_DECL(1277, rt_time_day)
-SPL_HOST_SYMBOL_DECL(1278, rt_time_format)
-SPL_HOST_SYMBOL_DECL(1279, rt_time_hour)
-SPL_HOST_SYMBOL_DECL(1280, rt_time_millis)
-SPL_HOST_SYMBOL_DECL(1281, rt_time_minute)
-SPL_HOST_SYMBOL_DECL(1282, rt_time_monotonic_ns)
-SPL_HOST_SYMBOL_DECL(1283, rt_time_month)
-SPL_HOST_SYMBOL_DECL(1284, rt_time_ms)
-SPL_HOST_SYMBOL_DECL(1285, rt_time_now)
-SPL_HOST_SYMBOL_DECL(1286, rt_time_now_iso)
-SPL_HOST_SYMBOL_DECL(1287, rt_time_now_micros)
-SPL_HOST_SYMBOL_DECL(1288, rt_time_now_monotonic_ms)
-SPL_HOST_SYMBOL_DECL(1289, rt_time_now_nanos)
-SPL_HOST_SYMBOL_DECL(1290, rt_time_now_seconds)
-SPL_HOST_SYMBOL_DECL(1291, rt_time_now_seconds_f64)
-SPL_HOST_SYMBOL_DECL(1292, rt_time_now_unix_micros)
-SPL_HOST_SYMBOL_DECL(1293, rt_time_now_unix_millis)
-SPL_HOST_SYMBOL_DECL(1294, rt_time_second)
-SPL_HOST_SYMBOL_DECL(1295, rt_time_year)
-SPL_HOST_SYMBOL_DECL(1296, rt_timestamp_diff_seconds)
-SPL_HOST_SYMBOL_DECL(1297, rt_timestamp_from_iso)
-SPL_HOST_SYMBOL_DECL(1298, rt_timestamp_parse)
-SPL_HOST_SYMBOL_DECL(1299, rt_timestamp_to_iso)
-SPL_HOST_SYMBOL_DECL(1300, rt_timestamp_to_string)
-SPL_HOST_SYMBOL_DECL(1301, rt_tls13_sha256)
-SPL_HOST_SYMBOL_DECL(1302, rt_tls_wire_from_bytes)
-SPL_HOST_SYMBOL_DECL(1303, rt_to_int_dynamic)
-SPL_HOST_SYMBOL_DECL(1304, rt_to_string)
-SPL_HOST_SYMBOL_DECL(1305, rt_transient_array_scope_begin)
-SPL_HOST_SYMBOL_DECL(1306, rt_transient_array_scope_end)
-SPL_HOST_SYMBOL_DECL(1307, rt_transient_array_scope_identity_v1)
-SPL_HOST_SYMBOL_DECL(1308, rt_transient_array_scope_pause)
-SPL_HOST_SYMBOL_DECL(1309, rt_transient_array_scope_state_v1)
-SPL_HOST_SYMBOL_DECL(1310, rt_transient_heap_adopt)
-SPL_HOST_SYMBOL_DECL(1311, rt_transient_heap_promote)
-SPL_HOST_SYMBOL_DECL(1312, rt_transient_heap_promote_share_begin)
-SPL_HOST_SYMBOL_DECL(1313, rt_transient_heap_promote_share_end)
-SPL_HOST_SYMBOL_DECL(1314, rt_trap_div_zero)
-SPL_HOST_SYMBOL_DECL(1315, rt_trap_negative_exponent)
-SPL_HOST_SYMBOL_DECL(1316, rt_try_is_absent)
-SPL_HOST_SYMBOL_DECL(1317, rt_tuple_get)
-SPL_HOST_SYMBOL_DECL(1318, rt_tuple_len)
-SPL_HOST_SYMBOL_DECL(1319, rt_tuple_new)
-SPL_HOST_SYMBOL_DECL(1320, rt_tuple_set)
-SPL_HOST_SYMBOL_DECL(1321, rt_typed_bytes_u32_le_at)
-SPL_HOST_SYMBOL_DECL(1322, rt_typed_bytes_u64_le_at)
-SPL_HOST_SYMBOL_DECL(1323, rt_typed_bytes_u64_le_unchecked)
-SPL_HOST_SYMBOL_DECL(1324, rt_typed_bytes_u8_data_at)
-SPL_HOST_SYMBOL_DECL(1325, rt_typed_bytes_u8_push)
-SPL_HOST_SYMBOL_DECL(1326, rt_typed_bytes_u8_unchecked)
-SPL_HOST_SYMBOL_DECL(1327, rt_typed_f64_at)
-SPL_HOST_SYMBOL_DECL(1328, rt_typed_f64_push)
-SPL_HOST_SYMBOL_DECL(1329, rt_typed_f64_set)
-SPL_HOST_SYMBOL_DECL(1330, rt_typed_f64_store_type_trap)
-SPL_HOST_SYMBOL_DECL(1331, rt_typed_words_i64_at)
-SPL_HOST_SYMBOL_DECL(1332, rt_typed_words_i64_push)
-SPL_HOST_SYMBOL_DECL(1333, rt_typed_words_i64_set)
-SPL_HOST_SYMBOL_DECL(1334, rt_typed_words_u32_at)
-SPL_HOST_SYMBOL_DECL(1335, rt_typed_words_u32_push)
-SPL_HOST_SYMBOL_DECL(1336, rt_typed_words_u32_set)
-SPL_HOST_SYMBOL_DECL(1337, rt_typed_words_u64_at)
-SPL_HOST_SYMBOL_DECL(1338, rt_typed_words_u64_push)
-SPL_HOST_SYMBOL_DECL(1339, rt_typed_words_u64_raw_data_at)
-SPL_HOST_SYMBOL_DECL(1340, rt_typed_words_u64_set)
-SPL_HOST_SYMBOL_DECL(1341, rt_typed_words_u64_store_known_data_at)
-SPL_HOST_SYMBOL_DECL(1342, rt_u32s_from_raw)
-SPL_HOST_SYMBOL_DECL(1343, rt_unit_inner)
-SPL_HOST_SYMBOL_DECL(1344, rt_unit_type_id)
-SPL_HOST_SYMBOL_DECL(1345, rt_unix_socket_connect)
-SPL_HOST_SYMBOL_DECL(1346, rt_unwrap_or_self)
-SPL_HOST_SYMBOL_DECL(1347, rt_unwrap_or_trap)
-SPL_HOST_SYMBOL_DECL(1348, rt_unwrap_or_value)
-SPL_HOST_SYMBOL_DECL(1349, rt_utf8_count_codepoints)
-SPL_HOST_SYMBOL_DECL(1350, rt_utf8_find_invalid)
-SPL_HOST_SYMBOL_DECL(1351, rt_utf8_validate)
-SPL_HOST_SYMBOL_DECL(1352, rt_uuid_v4)
-SPL_HOST_SYMBOL_DECL(1353, rt_value_add)
-SPL_HOST_SYMBOL_DECL(1354, rt_value_as_bool)
-SPL_HOST_SYMBOL_DECL(1355, rt_value_as_float)
-SPL_HOST_SYMBOL_DECL(1356, rt_value_as_int)
-SPL_HOST_SYMBOL_DECL(1357, rt_value_as_int_wide)
-SPL_HOST_SYMBOL_DECL(1358, rt_value_as_u64)
-SPL_HOST_SYMBOL_DECL(1359, rt_value_bool)
-SPL_HOST_SYMBOL_DECL(1360, rt_value_cmp)
-SPL_HOST_SYMBOL_DECL(1361, rt_value_div)
-SPL_HOST_SYMBOL_DECL(1362, rt_value_eq)
-SPL_HOST_SYMBOL_DECL(1363, rt_value_float)
-SPL_HOST_SYMBOL_DECL(1364, rt_value_format)
-SPL_HOST_SYMBOL_DECL(1365, rt_value_format_string)
-SPL_HOST_SYMBOL_DECL(1366, rt_value_ge)
-SPL_HOST_SYMBOL_DECL(1367, rt_value_gt)
-SPL_HOST_SYMBOL_DECL(1368, rt_value_hash)
-SPL_HOST_SYMBOL_DECL(1369, rt_value_int)
-SPL_HOST_SYMBOL_DECL(1370, rt_value_int_wide)
-SPL_HOST_SYMBOL_DECL(1371, rt_value_is_array)
-SPL_HOST_SYMBOL_DECL(1372, rt_value_is_bool)
-SPL_HOST_SYMBOL_DECL(1373, rt_value_is_float)
-SPL_HOST_SYMBOL_DECL(1374, rt_value_is_int)
-SPL_HOST_SYMBOL_DECL(1375, rt_value_is_nil)
-SPL_HOST_SYMBOL_DECL(1376, rt_value_is_u64)
-SPL_HOST_SYMBOL_DECL(1377, rt_value_is_uint)
-SPL_HOST_SYMBOL_DECL(1378, rt_value_is_unit)
-SPL_HOST_SYMBOL_DECL(1379, rt_value_le)
-SPL_HOST_SYMBOL_DECL(1380, rt_value_lt)
-SPL_HOST_SYMBOL_DECL(1381, rt_value_mod)
-SPL_HOST_SYMBOL_DECL(1382, rt_value_mul)
-SPL_HOST_SYMBOL_DECL(1383, rt_value_ne)
-SPL_HOST_SYMBOL_DECL(1384, rt_value_neg)
-SPL_HOST_SYMBOL_DECL(1385, rt_value_nil)
-SPL_HOST_SYMBOL_DECL(1386, rt_value_sub)
-SPL_HOST_SYMBOL_DECL(1387, rt_value_to_string)
-SPL_HOST_SYMBOL_DECL(1388, rt_value_truthy)
-SPL_HOST_SYMBOL_DECL(1389, rt_value_u64)
-SPL_HOST_SYMBOL_DECL(1390, rt_value_u64_compact)
-SPL_HOST_SYMBOL_DECL(1391, rt_value_unbox_int)
-SPL_HOST_SYMBOL_DECL(1392, rt_value_unit)
-SPL_HOST_SYMBOL_DECL(1393, rt_volatile_read_u16)
-SPL_HOST_SYMBOL_DECL(1394, rt_volatile_read_u32)
-SPL_HOST_SYMBOL_DECL(1395, rt_volatile_read_u64)
-SPL_HOST_SYMBOL_DECL(1396, rt_volatile_read_u8)
-SPL_HOST_SYMBOL_DECL(1397, rt_volatile_write_u16)
-SPL_HOST_SYMBOL_DECL(1398, rt_volatile_write_u32)
-SPL_HOST_SYMBOL_DECL(1399, rt_volatile_write_u64)
-SPL_HOST_SYMBOL_DECL(1400, rt_volatile_write_u8)
-SPL_HOST_SYMBOL_DECL(1401, rt_vulkan_copy_u32_slots)
-SPL_HOST_SYMBOL_DECL(1402, rt_vulkan_dependency_quarantine_lock)
-SPL_HOST_SYMBOL_DECL(1403, rt_vulkan_dependency_quarantine_unlock)
-SPL_HOST_SYMBOL_DECL(1404, rt_webgpu_compute_draw)
-SPL_HOST_SYMBOL_DECL(1405, rt_webgpu_create_surface)
-SPL_HOST_SYMBOL_DECL(1406, rt_webgpu_destroy_surface)
-SPL_HOST_SYMBOL_DECL(1407, rt_webgpu_init)
-SPL_HOST_SYMBOL_DECL(1408, rt_webgpu_is_available)
-SPL_HOST_SYMBOL_DECL(1409, rt_webgpu_present)
-SPL_HOST_SYMBOL_DECL(1410, rt_webgpu_shutdown)
-SPL_HOST_SYMBOL_DECL(1411, rt_webgpu_upload_pixels)
-SPL_HOST_SYMBOL_DECL(1412, rt_win32_dib_create)
-SPL_HOST_SYMBOL_DECL(1413, rt_win32_dib_fill_rect)
-SPL_HOST_SYMBOL_DECL(1414, rt_win32_dib_free)
-SPL_HOST_SYMBOL_DECL(1415, rt_win32_dib_present)
-SPL_HOST_SYMBOL_DECL(1416, rt_win32_dib_present_rect)
-SPL_HOST_SYMBOL_DECL(1417, rt_win32_dib_read_pixel)
-SPL_HOST_SYMBOL_DECL(1418, rt_win32_dib_resize)
-SPL_HOST_SYMBOL_DECL(1419, rt_win32_event_lparam)
-SPL_HOST_SYMBOL_DECL(1420, rt_win32_event_poll)
-SPL_HOST_SYMBOL_DECL(1421, rt_win32_event_wparam)
-SPL_HOST_SYMBOL_DECL(1422, rt_win32_message_pump)
-SPL_HOST_SYMBOL_DECL(1423, rt_win32_window_close)
-SPL_HOST_SYMBOL_DECL(1424, rt_win32_window_raw_hwnd)
-SPL_HOST_SYMBOL_DECL(1425, rt_win32_window_resize)
-SPL_HOST_SYMBOL_DECL(1426, rt_win_compare_object_handles)
-SPL_HOST_SYMBOL_DECL(1427, rt_win_https_get_bounded_v1)
-SPL_HOST_SYMBOL_DECL(1428, rt_win_https_stream_close_v1)
-SPL_HOST_SYMBOL_DECL(1429, rt_win_https_stream_open_v1)
-SPL_HOST_SYMBOL_DECL(1430, rt_win_https_stream_read_v1)
-SPL_HOST_SYMBOL_DECL(1431, rt_windows_journal_close_v1)
-SPL_HOST_SYMBOL_DECL(1432, rt_windows_journal_compare_replace_v1)
-SPL_HOST_SYMBOL_DECL(1433, rt_windows_journal_consumption_claim_v1)
-SPL_HOST_SYMBOL_DECL(1434, rt_windows_journal_live_v1)
-SPL_HOST_SYMBOL_DECL(1435, rt_windows_journal_open_v1)
-SPL_HOST_SYMBOL_DECL(1436, rt_windows_journal_publish_v1)
-SPL_HOST_SYMBOL_DECL(1437, rt_windows_journal_read_v1)
-SPL_HOST_SYMBOL_DECL(1438, rt_windows_journal_replace_v1)
-SPL_HOST_SYMBOL_DECL(1439, rt_windows_pipe_file_mode_v1)
-SPL_HOST_SYMBOL_DECL(1440, rt_windows_private_adopt_published_read_v2)
-SPL_HOST_SYMBOL_DECL(1441, rt_windows_private_alloc_v1)
-SPL_HOST_SYMBOL_DECL(1442, rt_windows_private_check_v1)
-SPL_HOST_SYMBOL_DECL(1443, rt_windows_private_directory_v1)
-SPL_HOST_SYMBOL_DECL(1444, rt_windows_private_file_close_v1)
-SPL_HOST_SYMBOL_DECL(1445, rt_windows_private_file_read_v1)
-SPL_HOST_SYMBOL_DECL(1446, rt_windows_private_file_seal_v1)
-SPL_HOST_SYMBOL_DECL(1447, rt_windows_private_file_size_v1)
-SPL_HOST_SYMBOL_DECL(1448, rt_windows_private_file_v1)
-SPL_HOST_SYMBOL_DECL(1449, rt_windows_private_file_write_v1)
-SPL_HOST_SYMBOL_DECL(1450, rt_windows_private_free_v1)
-SPL_HOST_SYMBOL_DECL(1451, rt_windows_private_publish_v1)
-SPL_HOST_SYMBOL_DECL(1452, rt_windows_private_read_directory_v2)
-SPL_HOST_SYMBOL_DECL(1453, rt_windows_private_read_file_check_v2)
-SPL_HOST_SYMBOL_DECL(1454, rt_windows_private_read_file_close_v2)
-SPL_HOST_SYMBOL_DECL(1455, rt_windows_private_read_file_open_v2)
-SPL_HOST_SYMBOL_DECL(1456, rt_windows_private_read_file_read_v2)
-SPL_HOST_SYMBOL_DECL(1457, rt_windows_private_read_file_size_v2)
-SPL_HOST_SYMBOL_DECL(1458, rt_windows_private_read_root_close_v2)
-SPL_HOST_SYMBOL_DECL(1459, rt_windows_private_read_root_open_v2)
-SPL_HOST_SYMBOL_DECL(1460, rt_windows_private_read_root_ready_v2)
-SPL_HOST_SYMBOL_DECL(1461, rt_windows_private_root_close_v1)
-SPL_HOST_SYMBOL_DECL(1462, rt_windows_private_root_open_v1)
-SPL_HOST_SYMBOL_DECL(1463, rt_windows_private_root_ready_v1)
-SPL_HOST_SYMBOL_DECL(1464, rt_windows_private_roots_same_directory_v2)
-SPL_HOST_SYMBOL_DECL(1465, rt_windows_private_stage_discard_v2)
-SPL_HOST_SYMBOL_DECL(1466, rt_windows_pty_owner_thread_guard_v1)
-SPL_HOST_SYMBOL_DECL(1467, rt_winit_buffer_blend_rect)
-SPL_HOST_SYMBOL_DECL(1468, rt_winit_buffer_blur)
-SPL_HOST_SYMBOL_DECL(1469, rt_winit_buffer_create)
-SPL_HOST_SYMBOL_DECL(1470, rt_winit_buffer_fill_rect)
-SPL_HOST_SYMBOL_DECL(1471, rt_winit_buffer_free)
-SPL_HOST_SYMBOL_DECL(1472, rt_winit_buffer_gradient_v)
-SPL_HOST_SYMBOL_DECL(1473, rt_winit_buffer_present)
-SPL_HOST_SYMBOL_DECL(1474, rt_winit_buffer_read_pixel)
-SPL_HOST_SYMBOL_DECL(1475, rt_winit_event_free)
-SPL_HOST_SYMBOL_DECL(1476, rt_winit_event_get_type)
-SPL_HOST_SYMBOL_DECL(1477, rt_winit_event_key_keycode)
-SPL_HOST_SYMBOL_DECL(1478, rt_winit_event_key_packed)
-SPL_HOST_SYMBOL_DECL(1479, rt_winit_event_key_pressed)
-SPL_HOST_SYMBOL_DECL(1480, rt_winit_event_key_scancode)
-SPL_HOST_SYMBOL_DECL(1481, rt_winit_event_key_shifted)
-SPL_HOST_SYMBOL_DECL(1482, rt_winit_event_loop_free)
-SPL_HOST_SYMBOL_DECL(1483, rt_winit_event_loop_new)
-SPL_HOST_SYMBOL_DECL(1484, rt_winit_event_loop_poll_events)
-SPL_HOST_SYMBOL_DECL(1485, rt_winit_event_loop_wait_events)
-SPL_HOST_SYMBOL_DECL(1486, rt_winit_event_mouse_button)
-SPL_HOST_SYMBOL_DECL(1487, rt_winit_event_mouse_pressed)
-SPL_HOST_SYMBOL_DECL(1488, rt_winit_event_mouse_x_milli)
-SPL_HOST_SYMBOL_DECL(1489, rt_winit_event_mouse_y_milli)
-SPL_HOST_SYMBOL_DECL(1490, rt_winit_event_text_byte)
-SPL_HOST_SYMBOL_DECL(1491, rt_winit_event_text_len)
-SPL_HOST_SYMBOL_DECL(1492, rt_winit_event_wheel_x_milli)
-SPL_HOST_SYMBOL_DECL(1493, rt_winit_event_wheel_y_milli)
-SPL_HOST_SYMBOL_DECL(1494, rt_winit_event_window_x)
-SPL_HOST_SYMBOL_DECL(1495, rt_winit_event_window_y)
-SPL_HOST_SYMBOL_DECL(1496, rt_winit_window_free)
-SPL_HOST_SYMBOL_DECL(1497, rt_winit_window_inner_height)
-SPL_HOST_SYMBOL_DECL(1498, rt_winit_window_inner_width)
-SPL_HOST_SYMBOL_DECL(1499, rt_winit_window_is_fullscreen)
-SPL_HOST_SYMBOL_DECL(1500, rt_winit_window_new)
-SPL_HOST_SYMBOL_DECL(1501, rt_winit_window_position_x)
-SPL_HOST_SYMBOL_DECL(1502, rt_winit_window_position_y)
-SPL_HOST_SYMBOL_DECL(1503, rt_winit_window_present_staged)
-SPL_HOST_SYMBOL_DECL(1504, rt_winit_window_scale_factor_milli)
-SPL_HOST_SYMBOL_DECL(1505, rt_winit_window_set_fullscreen)
-SPL_HOST_SYMBOL_DECL(1506, rt_winit_window_set_position)
-SPL_HOST_SYMBOL_DECL(1507, rt_winit_window_stage_clear)
-SPL_HOST_SYMBOL_DECL(1508, rt_winit_window_staging_ptr)
-SPL_HOST_SYMBOL_DECL(1509, rt_winit_window_surface_display)
-SPL_HOST_SYMBOL_DECL(1510, rt_winit_window_surface_kind)
-SPL_HOST_SYMBOL_DECL(1511, rt_winit_window_surface_window)
-SPL_HOST_SYMBOL_DECL(1512, rt_workspace_storage_close_retained_v1)
-SPL_HOST_SYMBOL_DECL(1513, rt_workspace_storage_forget_released_v1)
-SPL_HOST_SYMBOL_DECL(1514, rt_workspace_storage_observe_v1)
-SPL_HOST_SYMBOL_DECL(1515, rt_workspace_storage_open_v1)
-SPL_HOST_SYMBOL_DECL(1516, rt_workspace_storage_prepare_executable_v1)
-SPL_HOST_SYMBOL_DECL(1517, rt_workspace_storage_release_if_absent_v1)
-SPL_HOST_SYMBOL_DECL(1518, rt_write_cr3)
-SPL_HOST_SYMBOL_DECL(1519, rt_write_fill_u32s_to_raw_checksum)
-SPL_HOST_SYMBOL_DECL(1520, rt_write_u32s_strided_to_raw)
-SPL_HOST_SYMBOL_DECL(1521, rt_write_u32s_to_raw)
-SPL_HOST_SYMBOL_DECL(1522, rt_x86_avx512_os_state_usable)
-SPL_HOST_SYMBOL_DECL(1523, rt_xgetbv)
-SPL_HOST_SYMBOL_DECL(1524, rt_xxh3_128_text)
-SPL_HOST_SYMBOL_DECL(1525, sin)
-SPL_HOST_SYMBOL_DECL(1526, spl_bits_to_f64)
-SPL_HOST_SYMBOL_DECL(1527, spl_collection_capture_abort)
-SPL_HOST_SYMBOL_DECL(1528, spl_collection_capture_begin)
-SPL_HOST_SYMBOL_DECL(1529, spl_collection_capture_finish)
-SPL_HOST_SYMBOL_DECL(1530, spl_collection_capture_note_filter)
-SPL_HOST_SYMBOL_DECL(1531, spl_collection_capture_note_hash_probe)
-SPL_HOST_SYMBOL_DECL(1532, spl_collection_capture_note_lookup)
-SPL_HOST_SYMBOL_DECL(1533, spl_collection_capture_note_loop)
-SPL_HOST_SYMBOL_DECL(1534, spl_collection_capture_note_materialization)
-SPL_HOST_SYMBOL_DECL(1535, spl_collection_capture_note_size)
-SPL_HOST_SYMBOL_DECL(1536, spl_condvar_broadcast)
-SPL_HOST_SYMBOL_DECL(1537, spl_condvar_create)
-SPL_HOST_SYMBOL_DECL(1538, spl_condvar_destroy)
-SPL_HOST_SYMBOL_DECL(1539, spl_condvar_signal)
-SPL_HOST_SYMBOL_DECL(1540, spl_condvar_wait)
-SPL_HOST_SYMBOL_DECL(1541, spl_condvar_wait_timeout)
-SPL_HOST_SYMBOL_DECL(1542, spl_erased_key_hash)
-SPL_HOST_SYMBOL_DECL(1543, spl_f64_to_bits)
-SPL_HOST_SYMBOL_DECL(1544, spl_fonts_call_init_blob)
-SPL_HOST_SYMBOL_DECL(1545, spl_fonts_call_init_path)
-SPL_HOST_SYMBOL_DECL(1546, spl_fonts_call_layout_text)
-SPL_HOST_SYMBOL_DECL(1547, spl_i64_is_zero)
-SPL_HOST_SYMBOL_DECL(1548, spl_memtrack_bytes_since)
-SPL_HOST_SYMBOL_DECL(1549, spl_memtrack_clear_listener)
-SPL_HOST_SYMBOL_DECL(1550, spl_memtrack_count_since)
-SPL_HOST_SYMBOL_DECL(1551, spl_memtrack_disable)
-SPL_HOST_SYMBOL_DECL(1552, spl_memtrack_dump_since)
-SPL_HOST_SYMBOL_DECL(1553, spl_memtrack_enable)
-SPL_HOST_SYMBOL_DECL(1554, spl_memtrack_is_enabled)
-SPL_HOST_SYMBOL_DECL(1555, spl_memtrack_live_bytes)
-SPL_HOST_SYMBOL_DECL(1556, spl_memtrack_live_count)
-SPL_HOST_SYMBOL_DECL(1557, spl_memtrack_reset)
-SPL_HOST_SYMBOL_DECL(1558, spl_memtrack_set_listener)
-SPL_HOST_SYMBOL_DECL(1559, spl_memtrack_snapshot)
-SPL_HOST_SYMBOL_DECL(1560, spl_mutex_create)
-SPL_HOST_SYMBOL_DECL(1561, spl_mutex_destroy)
-SPL_HOST_SYMBOL_DECL(1562, spl_mutex_lock)
-SPL_HOST_SYMBOL_DECL(1563, spl_mutex_try_lock)
-SPL_HOST_SYMBOL_DECL(1564, spl_mutex_unlock)
-SPL_HOST_SYMBOL_DECL(1565, spl_ordered_key_cmp)
-SPL_HOST_SYMBOL_DECL(1566, spl_rdma_alloc_pd)
-SPL_HOST_SYMBOL_DECL(1567, spl_rdma_connect_loopback)
-SPL_HOST_SYMBOL_DECL(1568, spl_rdma_create_cq)
-SPL_HOST_SYMBOL_DECL(1569, spl_rdma_create_qp)
-SPL_HOST_SYMBOL_DECL(1570, spl_rdma_dealloc_pd)
-SPL_HOST_SYMBOL_DECL(1571, spl_rdma_dereg_mr)
-SPL_HOST_SYMBOL_DECL(1572, spl_rdma_destroy_cq)
-SPL_HOST_SYMBOL_DECL(1573, spl_rdma_destroy_qp)
-SPL_HOST_SYMBOL_DECL(1574, spl_rdma_has_rdmacm_library)
-SPL_HOST_SYMBOL_DECL(1575, spl_rdma_has_verbs_library)
-SPL_HOST_SYMBOL_DECL(1576, spl_rdma_mr_lkey)
-SPL_HOST_SYMBOL_DECL(1577, spl_rdma_mr_rkey)
-SPL_HOST_SYMBOL_DECL(1578, spl_rdma_pd_is_hardware)
-SPL_HOST_SYMBOL_DECL(1579, spl_rdma_poll_byte_len)
-SPL_HOST_SYMBOL_DECL(1580, spl_rdma_poll_cq)
-SPL_HOST_SYMBOL_DECL(1581, spl_rdma_poll_status)
-SPL_HOST_SYMBOL_DECL(1582, spl_rdma_poll_wr_id)
-SPL_HOST_SYMBOL_DECL(1583, spl_rdma_post_recv)
-SPL_HOST_SYMBOL_DECL(1584, spl_rdma_post_send)
-SPL_HOST_SYMBOL_DECL(1585, spl_rdma_probe_devices)
-SPL_HOST_SYMBOL_DECL(1586, spl_rdma_reg_mr)
-SPL_HOST_SYMBOL_DECL(1587, spl_scv_wasm_parse_blob_copy)
-SPL_HOST_SYMBOL_DECL(1588, spl_str_ptr)
-SPL_HOST_SYMBOL_DECL(1589, spl_str_slice)
-SPL_HOST_SYMBOL_DECL(1590, spl_thread_cpu_count)
-SPL_HOST_SYMBOL_DECL(1591, spl_thread_create)
-SPL_HOST_SYMBOL_DECL(1592, spl_thread_current_id)
-SPL_HOST_SYMBOL_DECL(1593, spl_thread_detach)
-SPL_HOST_SYMBOL_DECL(1594, spl_thread_join)
-SPL_HOST_SYMBOL_DECL(1595, spl_thread_pool_spawn_worker)
-SPL_HOST_SYMBOL_DECL(1596, spl_thread_sleep)
-SPL_HOST_SYMBOL_DECL(1597, spl_thread_yield)
-SPL_HOST_SYMBOL_DECL(1598, spl_wffi_call_bool1_checked)
-SPL_HOST_SYMBOL_DECL(1599, spl_wffi_call_i32_i64_u32_u32_f64_bits)
-SPL_HOST_SYMBOL_DECL(1600, spl_wffi_call_i64)
-SPL_HOST_SYMBOL_DECL(1601, spl_wffi_call_i64_checked)
-SPL_HOST_SYMBOL_DECL(1602, spl_wffi_call_i64_with_bytes)
-SPL_HOST_SYMBOL_DECL(1603, spl_wffi_call_i64_with_bytes_checked)
-SPL_HOST_SYMBOL_DECL(1604, spl_wffi_cutlass_gemm_inspect_v1)
-SPL_HOST_SYMBOL_DECL(1605, spl_wffi_cutlass_gemm_submit_v1)
-SPL_HOST_SYMBOL_DECL(1606, spl_wffi_tile_aot_executor_prepare_v1)
-SPL_HOST_SYMBOL_DECL(1607, spl_wffi_tile_aot_executor_retire_v1)
-SPL_HOST_SYMBOL_DECL(1608, spl_wffi_try_call_i64_out)
-SPL_HOST_SYMBOL_DECL(1609, sqrt)
-SPL_HOST_SYMBOL_DECL(1610, sys_get_args)
-SPL_HOST_SYMBOL_DECL(1611, tan)
-SPL_HOST_SYMBOL_DECL(1612, trunc)
+SPL_HOST_SYMBOL_DECL(669, rt_mlkem_ntt_simd_backend)
+SPL_HOST_SYMBOL_DECL(670, rt_mlkem_ntt_simd_batch)
+SPL_HOST_SYMBOL_DECL(671, rt_mlkem_ntt_simd_hits)
+SPL_HOST_SYMBOL_DECL(672, rt_mlkem_ntt_simd_observed_rvv_vlen_bits)
+SPL_HOST_SYMBOL_DECL(673, rt_mlkem_ntt_simd_reset)
+SPL_HOST_SYMBOL_DECL(674, rt_mlock)
+SPL_HOST_SYMBOL_DECL(675, rt_mmap)
+SPL_HOST_SYMBOL_DECL(676, rt_mmap_create)
+SPL_HOST_SYMBOL_DECL(677, rt_mmap_raw)
+SPL_HOST_SYMBOL_DECL(678, rt_mprotect)
+SPL_HOST_SYMBOL_DECL(679, rt_msync)
+SPL_HOST_SYMBOL_DECL(680, rt_msync_flags)
+SPL_HOST_SYMBOL_DECL(681, rt_munlock)
+SPL_HOST_SYMBOL_DECL(682, rt_munmap)
+SPL_HOST_SYMBOL_DECL(683, rt_munmap_raw)
+SPL_HOST_SYMBOL_DECL(684, rt_mutex_lock)
+SPL_HOST_SYMBOL_DECL(685, rt_mutex_new)
+SPL_HOST_SYMBOL_DECL(686, rt_mutex_try_lock)
+SPL_HOST_SYMBOL_DECL(687, rt_mutex_unlock)
+SPL_HOST_SYMBOL_DECL(688, rt_native_eq)
+SPL_HOST_SYMBOL_DECL(689, rt_num_box_rc_release)
+SPL_HOST_SYMBOL_DECL(690, rt_num_box_rc_retain)
+SPL_HOST_SYMBOL_DECL(691, rt_num_box_rc_share_fresh)
+SPL_HOST_SYMBOL_DECL(692, rt_object_field_get)
+SPL_HOST_SYMBOL_DECL(693, rt_object_release_ok)
+SPL_HOST_SYMBOL_DECL(694, rt_object_unscoped)
+SPL_HOST_SYMBOL_DECL(695, rt_oneapi_compile_opencl)
+SPL_HOST_SYMBOL_DECL(696, rt_oneapi_compile_spirv)
+SPL_HOST_SYMBOL_DECL(697, rt_oneapi_create_queue)
+SPL_HOST_SYMBOL_DECL(698, rt_oneapi_destroy_queue)
+SPL_HOST_SYMBOL_DECL(699, rt_oneapi_device_count)
+SPL_HOST_SYMBOL_DECL(700, rt_oneapi_free)
+SPL_HOST_SYMBOL_DECL(701, rt_oneapi_get_function)
+SPL_HOST_SYMBOL_DECL(702, rt_oneapi_init)
+SPL_HOST_SYMBOL_DECL(703, rt_oneapi_is_available)
+SPL_HOST_SYMBOL_DECL(704, rt_oneapi_malloc_device)
+SPL_HOST_SYMBOL_DECL(705, rt_oneapi_memset)
+SPL_HOST_SYMBOL_DECL(706, rt_oneapi_queue_wait)
+SPL_HOST_SYMBOL_DECL(707, rt_oneapi_submit_kernel)
+SPL_HOST_SYMBOL_DECL(708, rt_oneapi_unload_module)
+SPL_HOST_SYMBOL_DECL(709, rt_opencl_build_program)
+SPL_HOST_SYMBOL_DECL(710, rt_opencl_create_context)
+SPL_HOST_SYMBOL_DECL(711, rt_opencl_create_kernel)
+SPL_HOST_SYMBOL_DECL(712, rt_opencl_create_program)
+SPL_HOST_SYMBOL_DECL(713, rt_opencl_create_queue)
+SPL_HOST_SYMBOL_DECL(714, rt_opencl_enqueue_ndrange)
+SPL_HOST_SYMBOL_DECL(715, rt_opencl_finish)
+SPL_HOST_SYMBOL_DECL(716, rt_opencl_is_available)
+SPL_HOST_SYMBOL_DECL(717, rt_opencl_mem_alloc)
+SPL_HOST_SYMBOL_DECL(718, rt_opencl_mem_free)
+SPL_HOST_SYMBOL_DECL(719, rt_opencl_platform_count)
+SPL_HOST_SYMBOL_DECL(720, rt_opencl_read_buffer)
+SPL_HOST_SYMBOL_DECL(721, rt_opencl_release_context)
+SPL_HOST_SYMBOL_DECL(722, rt_opencl_release_kernel)
+SPL_HOST_SYMBOL_DECL(723, rt_opencl_release_program)
+SPL_HOST_SYMBOL_DECL(724, rt_opencl_release_queue)
+SPL_HOST_SYMBOL_DECL(725, rt_opencl_set_kernel_arg_buffer)
+SPL_HOST_SYMBOL_DECL(726, rt_opencl_set_kernel_arg_i64)
+SPL_HOST_SYMBOL_DECL(727, rt_opencl_write_buffer)
+SPL_HOST_SYMBOL_DECL(728, rt_opencl_write_buffer_at)
+SPL_HOST_SYMBOL_DECL(729, rt_opengl_bind_fbo)
+SPL_HOST_SYMBOL_DECL(730, rt_opengl_clear)
+SPL_HOST_SYMBOL_DECL(731, rt_opengl_clear_scissor)
+SPL_HOST_SYMBOL_DECL(732, rt_opengl_create_fbo)
+SPL_HOST_SYMBOL_DECL(733, rt_opengl_destroy)
+SPL_HOST_SYMBOL_DECL(734, rt_opengl_destroy_fbo)
+SPL_HOST_SYMBOL_DECL(735, rt_opengl_draw_circle)
+SPL_HOST_SYMBOL_DECL(736, rt_opengl_draw_gradient_rect)
+SPL_HOST_SYMBOL_DECL(737, rt_opengl_draw_image)
+SPL_HOST_SYMBOL_DECL(738, rt_opengl_draw_line)
+SPL_HOST_SYMBOL_DECL(739, rt_opengl_draw_rect)
+SPL_HOST_SYMBOL_DECL(740, rt_opengl_draw_rounded_rect)
+SPL_HOST_SYMBOL_DECL(741, rt_opengl_draw_triangle)
+SPL_HOST_SYMBOL_DECL(742, rt_opengl_flush)
+SPL_HOST_SYMBOL_DECL(743, rt_opengl_init)
+SPL_HOST_SYMBOL_DECL(744, rt_opengl_is_available)
+SPL_HOST_SYMBOL_DECL(745, rt_opengl_read_pixels)
+SPL_HOST_SYMBOL_DECL(746, rt_opengl_set_scissor)
+SPL_HOST_SYMBOL_DECL(747, rt_opt_value_to_string)
+SPL_HOST_SYMBOL_DECL(748, rt_option_none)
+SPL_HOST_SYMBOL_DECL(749, rt_option_release_local)
+SPL_HOST_SYMBOL_DECL(750, rt_option_some)
+SPL_HOST_SYMBOL_DECL(751, rt_package_chmod)
+SPL_HOST_SYMBOL_DECL(752, rt_package_copy_file)
+SPL_HOST_SYMBOL_DECL(753, rt_package_create_symlink)
+SPL_HOST_SYMBOL_DECL(754, rt_package_create_tarball)
+SPL_HOST_SYMBOL_DECL(755, rt_package_exists)
+SPL_HOST_SYMBOL_DECL(756, rt_package_extract_tarball)
+SPL_HOST_SYMBOL_DECL(757, rt_package_file_size)
+SPL_HOST_SYMBOL_DECL(758, rt_package_host_evidence)
+SPL_HOST_SYMBOL_DECL(759, rt_package_is_dir)
+SPL_HOST_SYMBOL_DECL(760, rt_package_mkdir_all)
+SPL_HOST_SYMBOL_DECL(761, rt_package_remove_dir_all)
+SPL_HOST_SYMBOL_DECL(762, rt_package_sha256)
+SPL_HOST_SYMBOL_DECL(763, rt_packed_span_v1_flags_bits)
+SPL_HOST_SYMBOL_DECL(764, rt_packed_span_v1_last_rejection)
+SPL_HOST_SYMBOL_DECL(765, rt_packed_span_v1_last_verdict)
+SPL_HOST_SYMBOL_DECL(766, rt_packed_span_v1_probe_verdict)
+SPL_HOST_SYMBOL_DECL(767, rt_packed_span_v1_rejected_count)
+SPL_HOST_SYMBOL_DECL(768, rt_packed_span_v1_resolve_base)
+SPL_HOST_SYMBOL_DECL(769, rt_packed_span_v1_struct_size)
+SPL_HOST_SYMBOL_DECL(770, rt_panic)
+SPL_HOST_SYMBOL_DECL(771, rt_par_atomic_add_i64)
+SPL_HOST_SYMBOL_DECL(772, rt_par_atomic_cmpxchg_i64)
+SPL_HOST_SYMBOL_DECL(773, rt_par_atomic_i64_is_lock_free)
+SPL_HOST_SYMBOL_DECL(774, rt_par_atomic_load_i64)
+SPL_HOST_SYMBOL_DECL(775, rt_par_atomic_xchg_i64)
+SPL_HOST_SYMBOL_DECL(776, rt_parent_watchdog_start)
+SPL_HOST_SYMBOL_DECL(777, rt_path_absolute)
+SPL_HOST_SYMBOL_DECL(778, rt_path_basename)
+SPL_HOST_SYMBOL_DECL(779, rt_path_dirname)
+SPL_HOST_SYMBOL_DECL(780, rt_path_ext)
+SPL_HOST_SYMBOL_DECL(781, rt_path_extension)
+SPL_HOST_SYMBOL_DECL(782, rt_path_filename)
+SPL_HOST_SYMBOL_DECL(783, rt_path_join)
+SPL_HOST_SYMBOL_DECL(784, rt_path_normalize)
+SPL_HOST_SYMBOL_DECL(785, rt_path_parent)
+SPL_HOST_SYMBOL_DECL(786, rt_path_separator)
+SPL_HOST_SYMBOL_DECL(787, rt_pbkdf2_hmac_sha512)
+SPL_HOST_SYMBOL_DECL(788, rt_perf_dump_sdn)
+SPL_HOST_SYMBOL_DECL(789, rt_phase_cell_wait_u32_v1)
+SPL_HOST_SYMBOL_DECL(790, rt_phase_cell_wake_v1)
+SPL_HOST_SYMBOL_DECL(791, rt_pinned_archive_open_beneath_v1)
+SPL_HOST_SYMBOL_DECL(792, rt_platform_name)
+SPL_HOST_SYMBOL_DECL(793, rt_pool_blocked_count)
+SPL_HOST_SYMBOL_DECL(794, rt_pool_busy_count)
+SPL_HOST_SYMBOL_DECL(795, rt_pool_completed_count)
+SPL_HOST_SYMBOL_DECL(796, rt_pool_get_parallelism)
+SPL_HOST_SYMBOL_DECL(797, rt_pool_is_done)
+SPL_HOST_SYMBOL_DECL(798, rt_pool_join)
+SPL_HOST_SYMBOL_DECL(799, rt_pool_native_i64_0_abi_v1)
+SPL_HOST_SYMBOL_DECL(800, rt_pool_pending_count)
+SPL_HOST_SYMBOL_DECL(801, rt_pool_safepoint)
+SPL_HOST_SYMBOL_DECL(802, rt_pool_set_parallelism)
+SPL_HOST_SYMBOL_DECL(803, rt_pool_state_close_v1)
+SPL_HOST_SYMBOL_DECL(804, rt_pool_state_completed_v1)
+SPL_HOST_SYMBOL_DECL(805, rt_pool_state_create_v1)
+SPL_HOST_SYMBOL_DECL(806, rt_pool_state_destroy_v1)
+SPL_HOST_SYMBOL_DECL(807, rt_pool_state_join_idle_v1)
+SPL_HOST_SYMBOL_DECL(808, rt_pool_state_outstanding_v1)
+SPL_HOST_SYMBOL_DECL(809, rt_pool_state_pending_v1)
+SPL_HOST_SYMBOL_DECL(810, rt_pool_state_running_v1)
+SPL_HOST_SYMBOL_DECL(811, rt_pool_state_try_submit_i64_v1)
+SPL_HOST_SYMBOL_DECL(812, rt_pool_submit)
+SPL_HOST_SYMBOL_DECL(813, rt_pool_submitted_count)
+SPL_HOST_SYMBOL_DECL(814, rt_pool_task_join_i64_v1)
+SPL_HOST_SYMBOL_DECL(815, rt_pool_task_release_i64_v1)
+SPL_HOST_SYMBOL_DECL(816, rt_pool_task_status_i64_v1)
+SPL_HOST_SYMBOL_DECL(817, rt_pool_uses_global_fifo_queue)
+SPL_HOST_SYMBOL_DECL(818, rt_pool_uses_work_stealing)
+SPL_HOST_SYMBOL_DECL(819, rt_print)
+SPL_HOST_SYMBOL_DECL(820, rt_print_err)
+SPL_HOST_SYMBOL_DECL(821, rt_print_str)
+SPL_HOST_SYMBOL_DECL(822, rt_println)
+SPL_HOST_SYMBOL_DECL(823, rt_println_str)
+SPL_HOST_SYMBOL_DECL(824, rt_println_value)
+SPL_HOST_SYMBOL_DECL(825, rt_privcred_add_group_v1)
+SPL_HOST_SYMBOL_DECL(826, rt_privcred_drop_self_v1)
+SPL_HOST_SYMBOL_DECL(827, rt_privcred_free_v1)
+SPL_HOST_SYMBOL_DECL(828, rt_privcred_from_user_v1)
+SPL_HOST_SYMBOL_DECL(829, rt_privcred_gid_v1)
+SPL_HOST_SYMBOL_DECL(830, rt_privcred_group_at_v1)
+SPL_HOST_SYMBOL_DECL(831, rt_privcred_group_count_v1)
+SPL_HOST_SYMBOL_DECL(832, rt_privcred_new_v1)
+SPL_HOST_SYMBOL_DECL(833, rt_privcred_uid_v1)
+SPL_HOST_SYMBOL_DECL(834, rt_privdrop_jail_v1)
+SPL_HOST_SYMBOL_DECL(835, rt_privspawn_arg_v1)
+SPL_HOST_SYMBOL_DECL(836, rt_privspawn_cred_v1)
+SPL_HOST_SYMBOL_DECL(837, rt_privspawn_env_v1)
+SPL_HOST_SYMBOL_DECL(838, rt_privspawn_free_v1)
+SPL_HOST_SYMBOL_DECL(839, rt_privspawn_join_procs_v1)
+SPL_HOST_SYMBOL_DECL(840, rt_privspawn_new_session_v1)
+SPL_HOST_SYMBOL_DECL(841, rt_privspawn_new_v1)
+SPL_HOST_SYMBOL_DECL(842, rt_privspawn_run_v1)
+SPL_HOST_SYMBOL_DECL(843, rt_privspawn_socket_v1)
+SPL_HOST_SYMBOL_DECL(844, rt_privspawn_stop_v1)
+SPL_HOST_SYMBOL_DECL(845, rt_privspawn_wait_v1)
+SPL_HOST_SYMBOL_DECL(846, rt_privspawn_worker_v1)
+SPL_HOST_SYMBOL_DECL(847, rt_process_acquire_pinned_executable)
+SPL_HOST_SYMBOL_DECL(848, rt_process_byte_endpoint_state_v1)
+SPL_HOST_SYMBOL_DECL(849, rt_process_close_byte_endpoint_v1)
+SPL_HOST_SYMBOL_DECL(850, rt_process_close_pinned_executable)
+SPL_HOST_SYMBOL_DECL(851, rt_process_close_pinned_executable_owned)
+SPL_HOST_SYMBOL_DECL(852, rt_process_close_pinned_executable_owned_value)
+SPL_HOST_SYMBOL_DECL(853, rt_process_close_piped)
+SPL_HOST_SYMBOL_DECL(854, rt_process_close_piped_ref_v1)
+SPL_HOST_SYMBOL_DECL(855, rt_process_close_stdin_v1)
+SPL_HOST_SYMBOL_DECL(856, rt_process_exists)
+SPL_HOST_SYMBOL_DECL(857, rt_process_hwm_kib)
+SPL_HOST_SYMBOL_DECL(858, rt_process_input_enable_v1)
+SPL_HOST_SYMBOL_DECL(859, rt_process_input_install_v1)
+SPL_HOST_SYMBOL_DECL(860, rt_process_input_revoke_v1)
+SPL_HOST_SYMBOL_DECL(861, rt_process_input_state_v1)
+SPL_HOST_SYMBOL_DECL(862, rt_process_input_write_some_v1)
+SPL_HOST_SYMBOL_DECL(863, rt_process_inspection_v1_input_receipt_value)
+SPL_HOST_SYMBOL_DECL(864, rt_process_inspection_v1_start_pinned_value)
+SPL_HOST_SYMBOL_DECL(865, rt_process_is_alive)
+SPL_HOST_SYMBOL_DECL(866, rt_process_is_piped_alive_ref_v1)
+SPL_HOST_SYMBOL_DECL(867, rt_process_is_running)
+SPL_HOST_SYMBOL_DECL(868, rt_process_kill)
+SPL_HOST_SYMBOL_DECL(869, rt_process_kill_tree)
+SPL_HOST_SYMBOL_DECL(870, rt_process_last_child_cpu_ms)
+SPL_HOST_SYMBOL_DECL(871, rt_process_last_child_peak_commit_kib)
+SPL_HOST_SYMBOL_DECL(872, rt_process_last_child_peak_rss_kib)
+SPL_HOST_SYMBOL_DECL(873, rt_process_observation_v4_ack_collect_value)
+SPL_HOST_SYMBOL_DECL(874, rt_process_observation_v4_cancel_value)
+SPL_HOST_SYMBOL_DECL(875, rt_process_observation_v4_capabilities_value)
+SPL_HOST_SYMBOL_DECL(876, rt_process_observation_v4_close_cwd_value)
+SPL_HOST_SYMBOL_DECL(877, rt_process_observation_v4_collect_value)
+SPL_HOST_SYMBOL_DECL(878, rt_process_observation_v4_cwd_digest_value)
+SPL_HOST_SYMBOL_DECL(879, rt_process_observation_v4_pin_cwd_value)
+SPL_HOST_SYMBOL_DECL(880, rt_process_observation_v4_poll_value)
+SPL_HOST_SYMBOL_DECL(881, rt_process_observation_v4_reserve_value)
+SPL_HOST_SYMBOL_DECL(882, rt_process_observation_v4_reserved_abandon_value)
+SPL_HOST_SYMBOL_DECL(883, rt_process_observation_v4_reserved_ack_value)
+SPL_HOST_SYMBOL_DECL(884, rt_process_observation_v4_reserved_confirm_release_value)
+SPL_HOST_SYMBOL_DECL(885, rt_process_observation_v4_reserved_matches_value)
+SPL_HOST_SYMBOL_DECL(886, rt_process_observation_v4_reserved_observe_value)
+SPL_HOST_SYMBOL_DECL(887, rt_process_observation_v4_reserved_start_pinned_value)
+SPL_HOST_SYMBOL_DECL(888, rt_process_observation_v4_reserved_state_value)
+SPL_HOST_SYMBOL_DECL(889, rt_process_observation_v4_start_pinned_value)
+SPL_HOST_SYMBOL_DECL(890, rt_process_observation_v4_start_value)
+SPL_HOST_SYMBOL_DECL(891, rt_process_observation_v5_reserved_start_admitted_value)
+SPL_HOST_SYMBOL_DECL(892, rt_process_observation_v6_reserved_poll_launch_value)
+SPL_HOST_SYMBOL_DECL(893, rt_process_observation_v6_reserved_start_deferred_admitted_value)
+SPL_HOST_SYMBOL_DECL(894, rt_process_output)
+SPL_HOST_SYMBOL_DECL(895, rt_process_owned_child_state)
+SPL_HOST_SYMBOL_DECL(896, rt_process_owned_v2_last_receipt_value)
+SPL_HOST_SYMBOL_DECL(897, rt_process_owned_v2_set_pending_limits)
+SPL_HOST_SYMBOL_DECL(898, rt_process_owned_v3_cancel_value)
+SPL_HOST_SYMBOL_DECL(899, rt_process_owned_v3_capabilities_value)
+SPL_HOST_SYMBOL_DECL(900, rt_process_owned_v3_collect_value)
+SPL_HOST_SYMBOL_DECL(901, rt_process_owned_v3_input_value)
+SPL_HOST_SYMBOL_DECL(902, rt_process_owned_v3_observation_value)
+SPL_HOST_SYMBOL_DECL(903, rt_process_owned_v3_poll_tuple)
+SPL_HOST_SYMBOL_DECL(904, rt_process_owned_v3_poll_value)
+SPL_HOST_SYMBOL_DECL(905, rt_process_owned_v3_release_value)
+SPL_HOST_SYMBOL_DECL(906, rt_process_owned_v3_result_value)
+SPL_HOST_SYMBOL_DECL(907, rt_process_owned_v3_set_capture_limits_value)
+SPL_HOST_SYMBOL_DECL(908, rt_process_owned_v3_start_pinned_value)
+SPL_HOST_SYMBOL_DECL(909, rt_process_owned_v3_start_value)
+SPL_HOST_SYMBOL_DECL(910, rt_process_pin_executable)
+SPL_HOST_SYMBOL_DECL(911, rt_process_pin_executable_owned)
+SPL_HOST_SYMBOL_DECL(912, rt_process_pin_executable_owned_value)
+SPL_HOST_SYMBOL_DECL(913, rt_process_pinned_executable_producer_sha256_value)
+SPL_HOST_SYMBOL_DECL(914, rt_process_pinned_executable_sha256_value)
+SPL_HOST_SYMBOL_DECL(915, rt_process_piped_exit_status_value)
+SPL_HOST_SYMBOL_DECL(916, rt_process_piped_pid_for_generation_v1)
+SPL_HOST_SYMBOL_DECL(917, rt_process_read_byte_endpoint_v1)
+SPL_HOST_SYMBOL_DECL(918, rt_process_read_stderr)
+SPL_HOST_SYMBOL_DECL(919, rt_process_read_stderr_bytes_v1)
+SPL_HOST_SYMBOL_DECL(920, rt_process_read_stdout)
+SPL_HOST_SYMBOL_DECL(921, rt_process_read_stdout_bytes_v1)
+SPL_HOST_SYMBOL_DECL(922, rt_process_read_stdout_owned_v2)
+SPL_HOST_SYMBOL_DECL(923, rt_process_read_stdout_ref_v1)
+SPL_HOST_SYMBOL_DECL(924, rt_process_rss_kib)
+SPL_HOST_SYMBOL_DECL(925, rt_process_run)
+SPL_HOST_SYMBOL_DECL(926, rt_process_run_bounded)
+SPL_HOST_SYMBOL_DECL(927, rt_process_run_bounded_admitted_tuple_v1)
+SPL_HOST_SYMBOL_DECL(928, rt_process_run_bounded_bytes)
+SPL_HOST_SYMBOL_DECL(929, rt_process_run_bounded_bytes_tuple)
+SPL_HOST_SYMBOL_DECL(930, rt_process_run_bounded_environment_tuple_v1)
+SPL_HOST_SYMBOL_DECL(931, rt_process_run_bounded_observed_tuple_v1)
+SPL_HOST_SYMBOL_DECL(932, rt_process_run_bounded_tuple)
+SPL_HOST_SYMBOL_DECL(933, rt_process_run_inherit)
+SPL_HOST_SYMBOL_DECL(934, rt_process_run_owned_bounded_value)
+SPL_HOST_SYMBOL_DECL(935, rt_process_run_owned_contained_bounded_v2_text)
+SPL_HOST_SYMBOL_DECL(936, rt_process_run_owned_contained_bounded_v2_value)
+SPL_HOST_SYMBOL_DECL(937, rt_process_run_owned_observed_bounded_text)
+SPL_HOST_SYMBOL_DECL(938, rt_process_run_owned_observed_bounded_value)
+SPL_HOST_SYMBOL_DECL(939, rt_process_run_timeout)
+SPL_HOST_SYMBOL_DECL(940, rt_process_run_timeout_tuple)
+SPL_HOST_SYMBOL_DECL(941, rt_process_run_tuple)
+SPL_HOST_SYMBOL_DECL(942, rt_process_run_with_limits)
+SPL_HOST_SYMBOL_DECL(943, rt_process_run_with_limits_tuple)
+SPL_HOST_SYMBOL_DECL(944, rt_process_session_is_running)
+SPL_HOST_SYMBOL_DECL(945, rt_process_session_wait)
+SPL_HOST_SYMBOL_DECL(946, rt_process_spawn_async)
+SPL_HOST_SYMBOL_DECL(947, rt_process_spawn_async_env_v1)
+SPL_HOST_SYMBOL_DECL(948, rt_process_spawn_async_environment_v1)
+SPL_HOST_SYMBOL_DECL(949, rt_process_spawn_async_value)
+SPL_HOST_SYMBOL_DECL(950, rt_process_spawn_guarded)
+SPL_HOST_SYMBOL_DECL(951, rt_process_spawn_guarded_value)
+SPL_HOST_SYMBOL_DECL(952, rt_process_spawn_inherit)
+SPL_HOST_SYMBOL_DECL(953, rt_process_spawn_pinned_piped)
+SPL_HOST_SYMBOL_DECL(954, rt_process_spawn_piped)
+SPL_HOST_SYMBOL_DECL(955, rt_process_spawn_piped_environment_v1)
+SPL_HOST_SYMBOL_DECL(956, rt_process_spawn_piped_generation_v1)
+SPL_HOST_SYMBOL_DECL(957, rt_process_spawn_piped_split_v1)
+SPL_HOST_SYMBOL_DECL(958, rt_process_spawn_session_value)
+SPL_HOST_SYMBOL_DECL(959, rt_process_start_identity)
+SPL_HOST_SYMBOL_DECL(960, rt_process_stderr_state_v1)
+SPL_HOST_SYMBOL_DECL(961, rt_process_stdout_state)
+SPL_HOST_SYMBOL_DECL(962, rt_process_stdout_state_owned_v2)
+SPL_HOST_SYMBOL_DECL(963, rt_process_stdout_state_ref_v1)
+SPL_HOST_SYMBOL_DECL(964, rt_process_stream_abandon_unlaunched_v2)
+SPL_HOST_SYMBOL_DECL(965, rt_process_stream_bind_v2)
+SPL_HOST_SYMBOL_DECL(966, rt_process_stream_claim_launch_v2)
+SPL_HOST_SYMBOL_DECL(967, rt_process_stream_launch_not_started_v2)
+SPL_HOST_SYMBOL_DECL(968, rt_process_stream_pid_v2)
+SPL_HOST_SYMBOL_DECL(969, rt_process_stream_publish_broker_v2)
+SPL_HOST_SYMBOL_DECL(970, rt_process_stream_reserve_v2)
+SPL_HOST_SYMBOL_DECL(971, rt_process_stream_retire_v2)
+SPL_HOST_SYMBOL_DECL(972, rt_process_tree_support)
+SPL_HOST_SYMBOL_DECL(973, rt_process_validate_byte_endpoint_v1)
+SPL_HOST_SYMBOL_DECL(974, rt_process_validate_piped_owned_v2)
+SPL_HOST_SYMBOL_DECL(975, rt_process_validate_piped_ref_v1)
+SPL_HOST_SYMBOL_DECL(976, rt_process_wait)
+SPL_HOST_SYMBOL_DECL(977, rt_process_wait_readable_v1)
+SPL_HOST_SYMBOL_DECL(978, rt_process_write_stdin)
+SPL_HOST_SYMBOL_DECL(979, rt_process_write_stdin_bytes_some_v1)
+SPL_HOST_SYMBOL_DECL(980, rt_process_write_stdin_some)
+SPL_HOST_SYMBOL_DECL(981, rt_process_write_stdin_some_owned_v2)
+SPL_HOST_SYMBOL_DECL(982, rt_process_write_stdin_some_ref_v1)
+SPL_HOST_SYMBOL_DECL(983, rt_progress_clock_now_nanos)
+SPL_HOST_SYMBOL_DECL(984, rt_progress_tls_clear)
+SPL_HOST_SYMBOL_DECL(985, rt_progress_tls_is_initialized)
+SPL_HOST_SYMBOL_DECL(986, rt_progress_tls_start_nanos)
+SPL_HOST_SYMBOL_DECL(987, rt_progress_tls_store_start_nanos)
+SPL_HOST_SYMBOL_DECL(988, rt_ptr_read_i32)
+SPL_HOST_SYMBOL_DECL(989, rt_ptr_read_i64)
+SPL_HOST_SYMBOL_DECL(990, rt_ptr_read_u8)
+SPL_HOST_SYMBOL_DECL(991, rt_ptr_write_i32)
+SPL_HOST_SYMBOL_DECL(992, rt_ptr_write_i64)
+SPL_HOST_SYMBOL_DECL(993, rt_ptr_write_u8)
+SPL_HOST_SYMBOL_DECL(994, rt_pty_close)
+SPL_HOST_SYMBOL_DECL(995, rt_pty_exit_code_v1)
+SPL_HOST_SYMBOL_DECL(996, rt_pty_hangup)
+SPL_HOST_SYMBOL_DECL(997, rt_pty_is_running)
+SPL_HOST_SYMBOL_DECL(998, rt_pty_open)
+SPL_HOST_SYMBOL_DECL(999, rt_pty_read)
+SPL_HOST_SYMBOL_DECL(1000, rt_pty_resize)
+SPL_HOST_SYMBOL_DECL(1001, rt_pty_spawn)
+SPL_HOST_SYMBOL_DECL(1002, rt_pty_spawn_exec_v1)
+SPL_HOST_SYMBOL_DECL(1003, rt_pty_write)
+SPL_HOST_SYMBOL_DECL(1004, rt_pty_write_bytes_v1)
+SPL_HOST_SYMBOL_DECL(1005, rt_random_bytes_c)
+SPL_HOST_SYMBOL_DECL(1006, rt_random_hex)
+SPL_HOST_SYMBOL_DECL(1007, rt_random_randint)
+SPL_HOST_SYMBOL_DECL(1008, rt_random_random)
+SPL_HOST_SYMBOL_DECL(1009, rt_random_uniform)
+SPL_HOST_SYMBOL_DECL(1010, rt_raw_bool_to_string)
+SPL_HOST_SYMBOL_DECL(1011, rt_raw_f32_to_string)
+SPL_HOST_SYMBOL_DECL(1012, rt_raw_f64_to_string)
+SPL_HOST_SYMBOL_DECL(1013, rt_raw_i64_to_string)
+SPL_HOST_SYMBOL_DECL(1014, rt_raw_u64_to_string)
+SPL_HOST_SYMBOL_DECL(1015, rt_rc_count)
+SPL_HOST_SYMBOL_DECL(1016, rt_rc_release)
+SPL_HOST_SYMBOL_DECL(1017, rt_rc_release_value)
+SPL_HOST_SYMBOL_DECL(1018, rt_rc_retain)
+SPL_HOST_SYMBOL_DECL(1019, rt_rc_retain_value)
+SPL_HOST_SYMBOL_DECL(1020, rt_rc_share)
+SPL_HOST_SYMBOL_DECL(1021, rt_rc_share_fresh_value)
+SPL_HOST_SYMBOL_DECL(1022, rt_read_cr3)
+SPL_HOST_SYMBOL_DECL(1023, rt_read_stdin_line)
+SPL_HOST_SYMBOL_DECL(1024, rt_readline)
+SPL_HOST_SYMBOL_DECL(1025, rt_realloc)
+SPL_HOST_SYMBOL_DECL(1026, rt_remove)
+SPL_HOST_SYMBOL_DECL(1027, rt_reverse)
+SPL_HOST_SYMBOL_DECL(1028, rt_reverse_mut)
+SPL_HOST_SYMBOL_DECL(1029, rt_rsa_pss_sha256_verify_checked)
+SPL_HOST_SYMBOL_DECL(1030, rt_rsa_pss_sha384_verify_checked)
+SPL_HOST_SYMBOL_DECL(1031, rt_rsa_pss_sha512_verify_checked)
+SPL_HOST_SYMBOL_DECL(1032, rt_rsa_sha256_sign_checked)
+SPL_HOST_SYMBOL_DECL(1033, rt_rsa_sha256_verify_checked)
+SPL_HOST_SYMBOL_DECL(1034, rt_rsa_sha512_sign_checked)
+SPL_HOST_SYMBOL_DECL(1035, rt_rsa_sha512_verify_checked)
+SPL_HOST_SYMBOL_DECL(1036, rt_rwlock_new)
+SPL_HOST_SYMBOL_DECL(1037, rt_rwlock_read)
+SPL_HOST_SYMBOL_DECL(1038, rt_rwlock_set)
+SPL_HOST_SYMBOL_DECL(1039, rt_rwlock_try_read)
+SPL_HOST_SYMBOL_DECL(1040, rt_rwlock_try_write)
+SPL_HOST_SYMBOL_DECL(1041, rt_rwlock_write)
+SPL_HOST_SYMBOL_DECL(1042, rt_secure_temp_dir)
+SPL_HOST_SYMBOL_DECL(1043, rt_secure_temp_dir_make)
+SPL_HOST_SYMBOL_DECL(1044, rt_secure_temp_dir_set_parent)
+SPL_HOST_SYMBOL_DECL(1045, rt_secure_temp_dir_set_prefix)
+SPL_HOST_SYMBOL_DECL(1046, rt_serial_close)
+SPL_HOST_SYMBOL_DECL(1047, rt_serial_flush)
+SPL_HOST_SYMBOL_DECL(1048, rt_serial_open)
+SPL_HOST_SYMBOL_DECL(1049, rt_serial_read)
+SPL_HOST_SYMBOL_DECL(1050, rt_serial_relay)
+SPL_HOST_SYMBOL_DECL(1051, rt_serial_set_timeout)
+SPL_HOST_SYMBOL_DECL(1052, rt_serial_write)
+SPL_HOST_SYMBOL_DECL(1053, rt_session_alloc_begin)
+SPL_HOST_SYMBOL_DECL(1054, rt_session_alloc_end)
+SPL_HOST_SYMBOL_DECL(1055, rt_session_heap_begin)
+SPL_HOST_SYMBOL_DECL(1056, rt_session_heap_end)
+SPL_HOST_SYMBOL_DECL(1057, rt_session_heap_id)
+SPL_HOST_SYMBOL_DECL(1058, rt_set_args)
+SPL_HOST_SYMBOL_DECL(1059, rt_set_current_dir)
+SPL_HOST_SYMBOL_DECL(1060, rt_set_debug_mode)
+SPL_HOST_SYMBOL_DECL(1061, rt_set_macro_trace)
+SPL_HOST_SYMBOL_DECL(1062, rt_sha256_file_raw_v1)
+SPL_HOST_SYMBOL_DECL(1063, rt_sha256_finish)
+SPL_HOST_SYMBOL_DECL(1064, rt_sha256_new)
+SPL_HOST_SYMBOL_DECL(1065, rt_sha256_write)
+SPL_HOST_SYMBOL_DECL(1066, rt_sha384_digest)
+SPL_HOST_SYMBOL_DECL(1067, rt_sha512_digest)
+SPL_HOST_SYMBOL_DECL(1068, rt_shared_parse_cell_read_v1)
+SPL_HOST_SYMBOL_DECL(1069, rt_shell)
+SPL_HOST_SYMBOL_DECL(1070, rt_shell_exec)
+SPL_HOST_SYMBOL_DECL(1071, rt_shell_exec_tuple)
+SPL_HOST_SYMBOL_DECL(1072, rt_shell_exit_code)
+SPL_HOST_SYMBOL_DECL(1073, rt_signal_check)
+SPL_HOST_SYMBOL_DECL(1074, rt_signal_install)
+SPL_HOST_SYMBOL_DECL(1075, rt_simd_add_f32x4)
+SPL_HOST_SYMBOL_DECL(1076, rt_simd_add_f32x8)
+SPL_HOST_SYMBOL_DECL(1077, rt_simd_add_f64x4)
+SPL_HOST_SYMBOL_DECL(1078, rt_simd_add_i32x4)
+SPL_HOST_SYMBOL_DECL(1079, rt_simd_add_i32x8)
+SPL_HOST_SYMBOL_DECL(1080, rt_simd_add_i64x4)
+SPL_HOST_SYMBOL_DECL(1081, rt_simd_add_u32x4)
+SPL_HOST_SYMBOL_DECL(1082, rt_simd_add_u8x16)
+SPL_HOST_SYMBOL_DECL(1083, rt_simd_aes_round_last_u8x16)
+SPL_HOST_SYMBOL_DECL(1084, rt_simd_aes_round_u8x16)
+SPL_HOST_SYMBOL_DECL(1085, rt_simd_and_i32x4)
+SPL_HOST_SYMBOL_DECL(1086, rt_simd_and_i32x8)
+SPL_HOST_SYMBOL_DECL(1087, rt_simd_and_u32x4)
+SPL_HOST_SYMBOL_DECL(1088, rt_simd_and_u64x4)
+SPL_HOST_SYMBOL_DECL(1089, rt_simd_bytes_equal_span)
+SPL_HOST_SYMBOL_DECL(1090, rt_simd_clmul_hi_u64)
+SPL_HOST_SYMBOL_DECL(1091, rt_simd_clmul_lo_u64)
+SPL_HOST_SYMBOL_DECL(1092, rt_simd_detect_profile)
+SPL_HOST_SYMBOL_DECL(1093, rt_simd_div_f32x4)
+SPL_HOST_SYMBOL_DECL(1094, rt_simd_div_f32x8)
+SPL_HOST_SYMBOL_DECL(1095, rt_simd_div_f64x4)
+SPL_HOST_SYMBOL_DECL(1096, rt_simd_engine2d_neon_hits)
+SPL_HOST_SYMBOL_DECL(1097, rt_simd_engine2d_neon_reset)
+SPL_HOST_SYMBOL_DECL(1098, rt_simd_find_byte_span)
+SPL_HOST_SYMBOL_DECL(1099, rt_simd_fma_f32x4)
+SPL_HOST_SYMBOL_DECL(1100, rt_simd_fma_f32x8)
+SPL_HOST_SYMBOL_DECL(1101, rt_simd_fma_f64x4)
+SPL_HOST_SYMBOL_DECL(1102, rt_simd_hadd_f32x4)
+SPL_HOST_SYMBOL_DECL(1103, rt_simd_has_avx)
+SPL_HOST_SYMBOL_DECL(1104, rt_simd_has_avx2)
+SPL_HOST_SYMBOL_DECL(1105, rt_simd_has_neon)
+SPL_HOST_SYMBOL_DECL(1106, rt_simd_has_rvv)
+SPL_HOST_SYMBOL_DECL(1107, rt_simd_has_sse)
+SPL_HOST_SYMBOL_DECL(1108, rt_simd_hmax_f32x4)
+SPL_HOST_SYMBOL_DECL(1109, rt_simd_hmin_f32x4)
+SPL_HOST_SYMBOL_DECL(1110, rt_simd_mul_f32x4)
+SPL_HOST_SYMBOL_DECL(1111, rt_simd_mul_f32x8)
+SPL_HOST_SYMBOL_DECL(1112, rt_simd_mul_f64x4)
+SPL_HOST_SYMBOL_DECL(1113, rt_simd_mul_i32x4)
+SPL_HOST_SYMBOL_DECL(1114, rt_simd_mul_i32x8)
+SPL_HOST_SYMBOL_DECL(1115, rt_simd_or_i32x4)
+SPL_HOST_SYMBOL_DECL(1116, rt_simd_or_i32x8)
+SPL_HOST_SYMBOL_DECL(1117, rt_simd_or_u32x4)
+SPL_HOST_SYMBOL_DECL(1118, rt_simd_or_u64x4)
+SPL_HOST_SYMBOL_DECL(1119, rt_simd_profile_name)
+SPL_HOST_SYMBOL_DECL(1120, rt_simd_shl_i32x4)
+SPL_HOST_SYMBOL_DECL(1121, rt_simd_shl_i32x8)
+SPL_HOST_SYMBOL_DECL(1122, rt_simd_shl_u64x4)
+SPL_HOST_SYMBOL_DECL(1123, rt_simd_shr_i32x4)
+SPL_HOST_SYMBOL_DECL(1124, rt_simd_shr_i32x8)
+SPL_HOST_SYMBOL_DECL(1125, rt_simd_shr_u64x4)
+SPL_HOST_SYMBOL_DECL(1126, rt_simd_shuffle_u8x16)
+SPL_HOST_SYMBOL_DECL(1127, rt_simd_str_equal)
+SPL_HOST_SYMBOL_DECL(1128, rt_simd_str_last_index_of)
+SPL_HOST_SYMBOL_DECL(1129, rt_simd_str_search)
+SPL_HOST_SYMBOL_DECL(1130, rt_simd_sub_f32x4)
+SPL_HOST_SYMBOL_DECL(1131, rt_simd_sub_f32x8)
+SPL_HOST_SYMBOL_DECL(1132, rt_simd_sub_f64x4)
+SPL_HOST_SYMBOL_DECL(1133, rt_simd_sub_i32x4)
+SPL_HOST_SYMBOL_DECL(1134, rt_simd_sub_i32x8)
+SPL_HOST_SYMBOL_DECL(1135, rt_simd_sub_i64x4)
+SPL_HOST_SYMBOL_DECL(1136, rt_simd_sub_u32x4)
+SPL_HOST_SYMBOL_DECL(1137, rt_simd_vec4u64_get)
+SPL_HOST_SYMBOL_DECL(1138, rt_simd_xor_i32x4)
+SPL_HOST_SYMBOL_DECL(1139, rt_simd_xor_i32x8)
+SPL_HOST_SYMBOL_DECL(1140, rt_simd_xor_u32x4)
+SPL_HOST_SYMBOL_DECL(1141, rt_simd_xor_u64x2)
+SPL_HOST_SYMBOL_DECL(1142, rt_simd_xor_u64x4)
+SPL_HOST_SYMBOL_DECL(1143, rt_simd_xor_u8x16)
+SPL_HOST_SYMBOL_DECL(1144, rt_sleep_ms)
+SPL_HOST_SYMBOL_DECL(1145, rt_sleep_ms_native)
+SPL_HOST_SYMBOL_DECL(1146, rt_sleep_nanos)
+SPL_HOST_SYMBOL_DECL(1147, rt_sleep_secs)
+SPL_HOST_SYMBOL_DECL(1148, rt_slice)
+SPL_HOST_SYMBOL_DECL(1149, rt_slice_text_bytes)
+SPL_HOST_SYMBOL_DECL(1150, rt_snapshot_readonly_nofollow_v1)
+SPL_HOST_SYMBOL_DECL(1151, rt_snapshot_symlink_create_nofollow_v1)
+SPL_HOST_SYMBOL_DECL(1152, rt_snapshot_symlink_match_nofollow_v1)
+SPL_HOST_SYMBOL_DECL(1153, rt_socket_nonblock_commit)
+SPL_HOST_SYMBOL_DECL(1154, rt_socket_nonblock_mask)
+SPL_HOST_SYMBOL_DECL(1155, rt_socket_nonblock_prepare)
+SPL_HOST_SYMBOL_DECL(1156, rt_sort)
+SPL_HOST_SYMBOL_DECL(1157, rt_sosix_darwin_bound_image_v1_start_value)
+SPL_HOST_SYMBOL_DECL(1158, rt_sosix_darwin_snapshot_v1_ack_value)
+SPL_HOST_SYMBOL_DECL(1159, rt_sosix_darwin_snapshot_v1_cancel_value)
+SPL_HOST_SYMBOL_DECL(1160, rt_sosix_darwin_snapshot_v1_capabilities_value)
+SPL_HOST_SYMBOL_DECL(1161, rt_sosix_darwin_snapshot_v1_output_value)
+SPL_HOST_SYMBOL_DECL(1162, rt_sosix_darwin_snapshot_v1_poll_value)
+SPL_HOST_SYMBOL_DECL(1163, rt_sosix_darwin_snapshot_v1_start_value)
+SPL_HOST_SYMBOL_DECL(1164, rt_sosix_directory_pair_check_v1)
+SPL_HOST_SYMBOL_DECL(1165, rt_sosix_directory_pair_close_v1)
+SPL_HOST_SYMBOL_DECL(1166, rt_sosix_directory_pair_open_v1)
+SPL_HOST_SYMBOL_DECL(1167, rt_sosix_directory_pair_revalidate_v1)
+SPL_HOST_SYMBOL_DECL(1168, rt_sosix_directory_pair_snapshot_v1)
+SPL_HOST_SYMBOL_DECL(1169, rt_stderr_flush)
+SPL_HOST_SYMBOL_DECL(1170, rt_stderr_write)
+SPL_HOST_SYMBOL_DECL(1171, rt_stdin_read)
+SPL_HOST_SYMBOL_DECL(1172, rt_stdin_read_all)
+SPL_HOST_SYMBOL_DECL(1173, rt_stdin_read_byte)
+SPL_HOST_SYMBOL_DECL(1174, rt_stdin_read_line)
+SPL_HOST_SYMBOL_DECL(1175, rt_stdin_read_timeout_v1)
+SPL_HOST_SYMBOL_DECL(1176, rt_stdout_flush)
+SPL_HOST_SYMBOL_DECL(1177, rt_stdout_write)
+SPL_HOST_SYMBOL_DECL(1178, rt_store_barrier)
+SPL_HOST_SYMBOL_DECL(1179, rt_strcat)
+SPL_HOST_SYMBOL_DECL(1180, rt_strcat_tagged)
+SPL_HOST_SYMBOL_DECL(1181, rt_strcmp)
+SPL_HOST_SYMBOL_DECL(1182, rt_string_builder_finish)
+SPL_HOST_SYMBOL_DECL(1183, rt_string_builder_free)
+SPL_HOST_SYMBOL_DECL(1184, rt_string_builder_len)
+SPL_HOST_SYMBOL_DECL(1185, rt_string_builder_new)
+SPL_HOST_SYMBOL_DECL(1186, rt_string_builder_push)
+SPL_HOST_SYMBOL_DECL(1187, rt_string_byte_at)
+SPL_HOST_SYMBOL_DECL(1188, rt_string_bytes)
+SPL_HOST_SYMBOL_DECL(1189, rt_string_char_at)
+SPL_HOST_SYMBOL_DECL(1190, rt_string_char_code_at)
+SPL_HOST_SYMBOL_DECL(1191, rt_string_char_count)
+SPL_HOST_SYMBOL_DECL(1192, rt_string_chars)
+SPL_HOST_SYMBOL_DECL(1193, rt_string_concat)
+SPL_HOST_SYMBOL_DECL(1194, rt_string_contains)
+SPL_HOST_SYMBOL_DECL(1195, rt_string_count)
+SPL_HOST_SYMBOL_DECL(1196, rt_string_data)
+SPL_HOST_SYMBOL_DECL(1197, rt_string_ends_with)
+SPL_HOST_SYMBOL_DECL(1198, rt_string_eq)
+SPL_HOST_SYMBOL_DECL(1199, rt_string_find)
+SPL_HOST_SYMBOL_DECL(1200, rt_string_free)
+SPL_HOST_SYMBOL_DECL(1201, rt_string_from_byte_array)
+SPL_HOST_SYMBOL_DECL(1202, rt_string_hash)
+SPL_HOST_SYMBOL_DECL(1203, rt_string_index_char)
+SPL_HOST_SYMBOL_DECL(1204, rt_string_index_of)
+SPL_HOST_SYMBOL_DECL(1205, rt_string_len)
+SPL_HOST_SYMBOL_DECL(1206, rt_string_lines)
+SPL_HOST_SYMBOL_DECL(1207, rt_string_new)
+SPL_HOST_SYMBOL_DECL(1208, rt_string_new_literal)
+SPL_HOST_SYMBOL_DECL(1209, rt_string_parse_int)
+SPL_HOST_SYMBOL_DECL(1210, rt_string_partition)
+SPL_HOST_SYMBOL_DECL(1211, rt_string_release_fresh)
+SPL_HOST_SYMBOL_DECL(1212, rt_string_repeat)
+SPL_HOST_SYMBOL_DECL(1213, rt_string_replace)
+SPL_HOST_SYMBOL_DECL(1214, rt_string_rfind)
+SPL_HOST_SYMBOL_DECL(1215, rt_string_rpartition)
+SPL_HOST_SYMBOL_DECL(1216, rt_string_slice_fresh)
+SPL_HOST_SYMBOL_DECL(1217, rt_string_split)
+SPL_HOST_SYMBOL_DECL(1218, rt_string_split_limit)
+SPL_HOST_SYMBOL_DECL(1219, rt_string_starts_with)
+SPL_HOST_SYMBOL_DECL(1220, rt_string_substr_from)
+SPL_HOST_SYMBOL_DECL(1221, rt_string_to_byte_array)
+SPL_HOST_SYMBOL_DECL(1222, rt_string_to_float)
+SPL_HOST_SYMBOL_DECL(1223, rt_string_to_int)
+SPL_HOST_SYMBOL_DECL(1224, rt_string_to_int_any)
+SPL_HOST_SYMBOL_DECL(1225, rt_string_to_int_lenient)
+SPL_HOST_SYMBOL_DECL(1226, rt_string_to_lower)
+SPL_HOST_SYMBOL_DECL(1227, rt_string_to_upper)
+SPL_HOST_SYMBOL_DECL(1228, rt_string_trim)
+SPL_HOST_SYMBOL_DECL(1229, rt_string_trim_end)
+SPL_HOST_SYMBOL_DECL(1230, rt_string_trim_end_matches)
+SPL_HOST_SYMBOL_DECL(1231, rt_string_trim_start)
+SPL_HOST_SYMBOL_DECL(1232, rt_string_trim_start_matches)
+SPL_HOST_SYMBOL_DECL(1233, rt_string_unscoped)
+SPL_HOST_SYMBOL_DECL(1234, rt_strlen)
+SPL_HOST_SYMBOL_DECL(1235, rt_struct_alloc_typed)
+SPL_HOST_SYMBOL_DECL(1236, rt_sysctlbyname_i32)
+SPL_HOST_SYMBOL_DECL(1237, rt_tagged_add)
+SPL_HOST_SYMBOL_DECL(1238, rt_term_enable_ansi)
+SPL_HOST_SYMBOL_DECL(1239, rt_term_flush)
+SPL_HOST_SYMBOL_DECL(1240, rt_term_write)
+SPL_HOST_SYMBOL_DECL(1241, rt_terminal_disable_raw_mode)
+SPL_HOST_SYMBOL_DECL(1242, rt_terminal_enable_raw_mode)
+SPL_HOST_SYMBOL_DECL(1243, rt_terminal_get_size)
+SPL_HOST_SYMBOL_DECL(1244, rt_terminal_is_tty)
+SPL_HOST_SYMBOL_DECL(1245, rt_terminal_stdout_is_tty)
+SPL_HOST_SYMBOL_DECL(1246, rt_text_cmp_any)
+SPL_HOST_SYMBOL_DECL(1247, rt_text_count_codepoints)
+SPL_HOST_SYMBOL_DECL(1248, rt_text_count_codepoints_cached)
+SPL_HOST_SYMBOL_DECL(1249, rt_text_eq_any)
+SPL_HOST_SYMBOL_DECL(1250, rt_text_find)
+SPL_HOST_SYMBOL_DECL(1251, rt_text_is_ascii)
+SPL_HOST_SYMBOL_DECL(1252, rt_text_slice_audit_level)
+SPL_HOST_SYMBOL_DECL(1253, rt_text_slice_audit_note)
+SPL_HOST_SYMBOL_DECL(1254, rt_text_to_bytes)
+SPL_HOST_SYMBOL_DECL(1255, rt_text_to_lower_ascii)
+SPL_HOST_SYMBOL_DECL(1256, rt_text_to_upper_ascii)
+SPL_HOST_SYMBOL_DECL(1257, rt_text_validate_utf8)
+SPL_HOST_SYMBOL_DECL(1258, rt_thread_available_parallelism)
+SPL_HOST_SYMBOL_DECL(1259, rt_thread_current_cpu)
+SPL_HOST_SYMBOL_DECL(1260, rt_thread_error)
+SPL_HOST_SYMBOL_DECL(1261, rt_thread_free)
+SPL_HOST_SYMBOL_DECL(1262, rt_thread_id)
+SPL_HOST_SYMBOL_DECL(1263, rt_thread_is_done)
+SPL_HOST_SYMBOL_DECL(1264, rt_thread_join)
+SPL_HOST_SYMBOL_DECL(1265, rt_thread_local_free)
+SPL_HOST_SYMBOL_DECL(1266, rt_thread_local_get)
+SPL_HOST_SYMBOL_DECL(1267, rt_thread_local_get_i64)
+SPL_HOST_SYMBOL_DECL(1268, rt_thread_local_new)
+SPL_HOST_SYMBOL_DECL(1269, rt_thread_local_set)
+SPL_HOST_SYMBOL_DECL(1270, rt_thread_local_set_i64)
+SPL_HOST_SYMBOL_DECL(1271, rt_thread_pin_current)
+SPL_HOST_SYMBOL_DECL(1272, rt_thread_sleep)
+SPL_HOST_SYMBOL_DECL(1273, rt_thread_spawn_isolated)
+SPL_HOST_SYMBOL_DECL(1274, rt_thread_spawn_isolated_with_args)
+SPL_HOST_SYMBOL_DECL(1275, rt_thread_yield)
+SPL_HOST_SYMBOL_DECL(1276, rt_time_day)
+SPL_HOST_SYMBOL_DECL(1277, rt_time_format)
+SPL_HOST_SYMBOL_DECL(1278, rt_time_hour)
+SPL_HOST_SYMBOL_DECL(1279, rt_time_millis)
+SPL_HOST_SYMBOL_DECL(1280, rt_time_minute)
+SPL_HOST_SYMBOL_DECL(1281, rt_time_monotonic_ns)
+SPL_HOST_SYMBOL_DECL(1282, rt_time_month)
+SPL_HOST_SYMBOL_DECL(1283, rt_time_ms)
+SPL_HOST_SYMBOL_DECL(1284, rt_time_now)
+SPL_HOST_SYMBOL_DECL(1285, rt_time_now_iso)
+SPL_HOST_SYMBOL_DECL(1286, rt_time_now_micros)
+SPL_HOST_SYMBOL_DECL(1287, rt_time_now_monotonic_ms)
+SPL_HOST_SYMBOL_DECL(1288, rt_time_now_nanos)
+SPL_HOST_SYMBOL_DECL(1289, rt_time_now_seconds)
+SPL_HOST_SYMBOL_DECL(1290, rt_time_now_seconds_f64)
+SPL_HOST_SYMBOL_DECL(1291, rt_time_now_unix_micros)
+SPL_HOST_SYMBOL_DECL(1292, rt_time_now_unix_millis)
+SPL_HOST_SYMBOL_DECL(1293, rt_time_second)
+SPL_HOST_SYMBOL_DECL(1294, rt_time_year)
+SPL_HOST_SYMBOL_DECL(1295, rt_timestamp_diff_seconds)
+SPL_HOST_SYMBOL_DECL(1296, rt_timestamp_from_iso)
+SPL_HOST_SYMBOL_DECL(1297, rt_timestamp_parse)
+SPL_HOST_SYMBOL_DECL(1298, rt_timestamp_to_iso)
+SPL_HOST_SYMBOL_DECL(1299, rt_timestamp_to_string)
+SPL_HOST_SYMBOL_DECL(1300, rt_tls13_sha256)
+SPL_HOST_SYMBOL_DECL(1301, rt_tls_wire_from_bytes)
+SPL_HOST_SYMBOL_DECL(1302, rt_to_int_dynamic)
+SPL_HOST_SYMBOL_DECL(1303, rt_to_string)
+SPL_HOST_SYMBOL_DECL(1304, rt_transient_array_scope_begin)
+SPL_HOST_SYMBOL_DECL(1305, rt_transient_array_scope_end)
+SPL_HOST_SYMBOL_DECL(1306, rt_transient_array_scope_identity_v1)
+SPL_HOST_SYMBOL_DECL(1307, rt_transient_array_scope_pause)
+SPL_HOST_SYMBOL_DECL(1308, rt_transient_array_scope_state_v1)
+SPL_HOST_SYMBOL_DECL(1309, rt_transient_heap_adopt)
+SPL_HOST_SYMBOL_DECL(1310, rt_transient_heap_promote)
+SPL_HOST_SYMBOL_DECL(1311, rt_transient_heap_promote_share_begin)
+SPL_HOST_SYMBOL_DECL(1312, rt_transient_heap_promote_share_end)
+SPL_HOST_SYMBOL_DECL(1313, rt_trap_div_zero)
+SPL_HOST_SYMBOL_DECL(1314, rt_trap_negative_exponent)
+SPL_HOST_SYMBOL_DECL(1315, rt_try_is_absent)
+SPL_HOST_SYMBOL_DECL(1316, rt_tuple_get)
+SPL_HOST_SYMBOL_DECL(1317, rt_tuple_len)
+SPL_HOST_SYMBOL_DECL(1318, rt_tuple_new)
+SPL_HOST_SYMBOL_DECL(1319, rt_tuple_set)
+SPL_HOST_SYMBOL_DECL(1320, rt_typed_bytes_u32_le_at)
+SPL_HOST_SYMBOL_DECL(1321, rt_typed_bytes_u64_le_at)
+SPL_HOST_SYMBOL_DECL(1322, rt_typed_bytes_u64_le_unchecked)
+SPL_HOST_SYMBOL_DECL(1323, rt_typed_bytes_u8_data_at)
+SPL_HOST_SYMBOL_DECL(1324, rt_typed_bytes_u8_push)
+SPL_HOST_SYMBOL_DECL(1325, rt_typed_bytes_u8_unchecked)
+SPL_HOST_SYMBOL_DECL(1326, rt_typed_f64_at)
+SPL_HOST_SYMBOL_DECL(1327, rt_typed_f64_push)
+SPL_HOST_SYMBOL_DECL(1328, rt_typed_f64_set)
+SPL_HOST_SYMBOL_DECL(1329, rt_typed_f64_store_type_trap)
+SPL_HOST_SYMBOL_DECL(1330, rt_typed_words_i64_at)
+SPL_HOST_SYMBOL_DECL(1331, rt_typed_words_i64_push)
+SPL_HOST_SYMBOL_DECL(1332, rt_typed_words_i64_set)
+SPL_HOST_SYMBOL_DECL(1333, rt_typed_words_u32_at)
+SPL_HOST_SYMBOL_DECL(1334, rt_typed_words_u32_push)
+SPL_HOST_SYMBOL_DECL(1335, rt_typed_words_u32_set)
+SPL_HOST_SYMBOL_DECL(1336, rt_typed_words_u64_at)
+SPL_HOST_SYMBOL_DECL(1337, rt_typed_words_u64_push)
+SPL_HOST_SYMBOL_DECL(1338, rt_typed_words_u64_raw_data_at)
+SPL_HOST_SYMBOL_DECL(1339, rt_typed_words_u64_set)
+SPL_HOST_SYMBOL_DECL(1340, rt_typed_words_u64_store_known_data_at)
+SPL_HOST_SYMBOL_DECL(1341, rt_u32s_from_raw)
+SPL_HOST_SYMBOL_DECL(1342, rt_unit_inner)
+SPL_HOST_SYMBOL_DECL(1343, rt_unit_type_id)
+SPL_HOST_SYMBOL_DECL(1344, rt_unix_socket_connect)
+SPL_HOST_SYMBOL_DECL(1345, rt_unwrap_or_self)
+SPL_HOST_SYMBOL_DECL(1346, rt_unwrap_or_trap)
+SPL_HOST_SYMBOL_DECL(1347, rt_unwrap_or_value)
+SPL_HOST_SYMBOL_DECL(1348, rt_utf8_count_codepoints)
+SPL_HOST_SYMBOL_DECL(1349, rt_utf8_find_invalid)
+SPL_HOST_SYMBOL_DECL(1350, rt_utf8_validate)
+SPL_HOST_SYMBOL_DECL(1351, rt_uuid_v4)
+SPL_HOST_SYMBOL_DECL(1352, rt_value_add)
+SPL_HOST_SYMBOL_DECL(1353, rt_value_as_bool)
+SPL_HOST_SYMBOL_DECL(1354, rt_value_as_float)
+SPL_HOST_SYMBOL_DECL(1355, rt_value_as_int)
+SPL_HOST_SYMBOL_DECL(1356, rt_value_as_int_wide)
+SPL_HOST_SYMBOL_DECL(1357, rt_value_as_u64)
+SPL_HOST_SYMBOL_DECL(1358, rt_value_bool)
+SPL_HOST_SYMBOL_DECL(1359, rt_value_cmp)
+SPL_HOST_SYMBOL_DECL(1360, rt_value_div)
+SPL_HOST_SYMBOL_DECL(1361, rt_value_eq)
+SPL_HOST_SYMBOL_DECL(1362, rt_value_float)
+SPL_HOST_SYMBOL_DECL(1363, rt_value_format)
+SPL_HOST_SYMBOL_DECL(1364, rt_value_format_string)
+SPL_HOST_SYMBOL_DECL(1365, rt_value_ge)
+SPL_HOST_SYMBOL_DECL(1366, rt_value_gt)
+SPL_HOST_SYMBOL_DECL(1367, rt_value_hash)
+SPL_HOST_SYMBOL_DECL(1368, rt_value_int)
+SPL_HOST_SYMBOL_DECL(1369, rt_value_int_wide)
+SPL_HOST_SYMBOL_DECL(1370, rt_value_is_array)
+SPL_HOST_SYMBOL_DECL(1371, rt_value_is_bool)
+SPL_HOST_SYMBOL_DECL(1372, rt_value_is_float)
+SPL_HOST_SYMBOL_DECL(1373, rt_value_is_int)
+SPL_HOST_SYMBOL_DECL(1374, rt_value_is_nil)
+SPL_HOST_SYMBOL_DECL(1375, rt_value_is_u64)
+SPL_HOST_SYMBOL_DECL(1376, rt_value_is_uint)
+SPL_HOST_SYMBOL_DECL(1377, rt_value_is_unit)
+SPL_HOST_SYMBOL_DECL(1378, rt_value_le)
+SPL_HOST_SYMBOL_DECL(1379, rt_value_lt)
+SPL_HOST_SYMBOL_DECL(1380, rt_value_mod)
+SPL_HOST_SYMBOL_DECL(1381, rt_value_mul)
+SPL_HOST_SYMBOL_DECL(1382, rt_value_ne)
+SPL_HOST_SYMBOL_DECL(1383, rt_value_neg)
+SPL_HOST_SYMBOL_DECL(1384, rt_value_nil)
+SPL_HOST_SYMBOL_DECL(1385, rt_value_sub)
+SPL_HOST_SYMBOL_DECL(1386, rt_value_to_string)
+SPL_HOST_SYMBOL_DECL(1387, rt_value_truthy)
+SPL_HOST_SYMBOL_DECL(1388, rt_value_u64)
+SPL_HOST_SYMBOL_DECL(1389, rt_value_u64_compact)
+SPL_HOST_SYMBOL_DECL(1390, rt_value_unbox_int)
+SPL_HOST_SYMBOL_DECL(1391, rt_value_unit)
+SPL_HOST_SYMBOL_DECL(1392, rt_volatile_read_u16)
+SPL_HOST_SYMBOL_DECL(1393, rt_volatile_read_u32)
+SPL_HOST_SYMBOL_DECL(1394, rt_volatile_read_u64)
+SPL_HOST_SYMBOL_DECL(1395, rt_volatile_read_u8)
+SPL_HOST_SYMBOL_DECL(1396, rt_volatile_write_u16)
+SPL_HOST_SYMBOL_DECL(1397, rt_volatile_write_u32)
+SPL_HOST_SYMBOL_DECL(1398, rt_volatile_write_u64)
+SPL_HOST_SYMBOL_DECL(1399, rt_volatile_write_u8)
+SPL_HOST_SYMBOL_DECL(1400, rt_vulkan_copy_u32_slots)
+SPL_HOST_SYMBOL_DECL(1401, rt_vulkan_dependency_quarantine_lock)
+SPL_HOST_SYMBOL_DECL(1402, rt_vulkan_dependency_quarantine_unlock)
+SPL_HOST_SYMBOL_DECL(1403, rt_webgpu_compute_draw)
+SPL_HOST_SYMBOL_DECL(1404, rt_webgpu_create_surface)
+SPL_HOST_SYMBOL_DECL(1405, rt_webgpu_destroy_surface)
+SPL_HOST_SYMBOL_DECL(1406, rt_webgpu_init)
+SPL_HOST_SYMBOL_DECL(1407, rt_webgpu_is_available)
+SPL_HOST_SYMBOL_DECL(1408, rt_webgpu_present)
+SPL_HOST_SYMBOL_DECL(1409, rt_webgpu_shutdown)
+SPL_HOST_SYMBOL_DECL(1410, rt_webgpu_upload_pixels)
+SPL_HOST_SYMBOL_DECL(1411, rt_win32_dib_create)
+SPL_HOST_SYMBOL_DECL(1412, rt_win32_dib_fill_rect)
+SPL_HOST_SYMBOL_DECL(1413, rt_win32_dib_free)
+SPL_HOST_SYMBOL_DECL(1414, rt_win32_dib_present)
+SPL_HOST_SYMBOL_DECL(1415, rt_win32_dib_present_rect)
+SPL_HOST_SYMBOL_DECL(1416, rt_win32_dib_read_pixel)
+SPL_HOST_SYMBOL_DECL(1417, rt_win32_dib_resize)
+SPL_HOST_SYMBOL_DECL(1418, rt_win32_event_lparam)
+SPL_HOST_SYMBOL_DECL(1419, rt_win32_event_poll)
+SPL_HOST_SYMBOL_DECL(1420, rt_win32_event_wparam)
+SPL_HOST_SYMBOL_DECL(1421, rt_win32_message_pump)
+SPL_HOST_SYMBOL_DECL(1422, rt_win32_window_close)
+SPL_HOST_SYMBOL_DECL(1423, rt_win32_window_raw_hwnd)
+SPL_HOST_SYMBOL_DECL(1424, rt_win32_window_resize)
+SPL_HOST_SYMBOL_DECL(1425, rt_win_compare_object_handles)
+SPL_HOST_SYMBOL_DECL(1426, rt_win_https_get_bounded_v1)
+SPL_HOST_SYMBOL_DECL(1427, rt_win_https_stream_close_v1)
+SPL_HOST_SYMBOL_DECL(1428, rt_win_https_stream_open_v1)
+SPL_HOST_SYMBOL_DECL(1429, rt_win_https_stream_read_v1)
+SPL_HOST_SYMBOL_DECL(1430, rt_windows_journal_close_v1)
+SPL_HOST_SYMBOL_DECL(1431, rt_windows_journal_compare_replace_v1)
+SPL_HOST_SYMBOL_DECL(1432, rt_windows_journal_consumption_claim_v1)
+SPL_HOST_SYMBOL_DECL(1433, rt_windows_journal_live_v1)
+SPL_HOST_SYMBOL_DECL(1434, rt_windows_journal_open_v1)
+SPL_HOST_SYMBOL_DECL(1435, rt_windows_journal_publish_v1)
+SPL_HOST_SYMBOL_DECL(1436, rt_windows_journal_read_v1)
+SPL_HOST_SYMBOL_DECL(1437, rt_windows_journal_replace_v1)
+SPL_HOST_SYMBOL_DECL(1438, rt_windows_pipe_file_mode_v1)
+SPL_HOST_SYMBOL_DECL(1439, rt_windows_private_adopt_published_read_v2)
+SPL_HOST_SYMBOL_DECL(1440, rt_windows_private_alloc_v1)
+SPL_HOST_SYMBOL_DECL(1441, rt_windows_private_check_v1)
+SPL_HOST_SYMBOL_DECL(1442, rt_windows_private_directory_v1)
+SPL_HOST_SYMBOL_DECL(1443, rt_windows_private_file_close_v1)
+SPL_HOST_SYMBOL_DECL(1444, rt_windows_private_file_read_v1)
+SPL_HOST_SYMBOL_DECL(1445, rt_windows_private_file_seal_v1)
+SPL_HOST_SYMBOL_DECL(1446, rt_windows_private_file_size_v1)
+SPL_HOST_SYMBOL_DECL(1447, rt_windows_private_file_v1)
+SPL_HOST_SYMBOL_DECL(1448, rt_windows_private_file_write_v1)
+SPL_HOST_SYMBOL_DECL(1449, rt_windows_private_free_v1)
+SPL_HOST_SYMBOL_DECL(1450, rt_windows_private_publish_v1)
+SPL_HOST_SYMBOL_DECL(1451, rt_windows_private_read_directory_v2)
+SPL_HOST_SYMBOL_DECL(1452, rt_windows_private_read_file_check_v2)
+SPL_HOST_SYMBOL_DECL(1453, rt_windows_private_read_file_close_v2)
+SPL_HOST_SYMBOL_DECL(1454, rt_windows_private_read_file_open_v2)
+SPL_HOST_SYMBOL_DECL(1455, rt_windows_private_read_file_read_v2)
+SPL_HOST_SYMBOL_DECL(1456, rt_windows_private_read_file_size_v2)
+SPL_HOST_SYMBOL_DECL(1457, rt_windows_private_read_root_close_v2)
+SPL_HOST_SYMBOL_DECL(1458, rt_windows_private_read_root_open_v2)
+SPL_HOST_SYMBOL_DECL(1459, rt_windows_private_read_root_ready_v2)
+SPL_HOST_SYMBOL_DECL(1460, rt_windows_private_root_close_v1)
+SPL_HOST_SYMBOL_DECL(1461, rt_windows_private_root_open_v1)
+SPL_HOST_SYMBOL_DECL(1462, rt_windows_private_root_ready_v1)
+SPL_HOST_SYMBOL_DECL(1463, rt_windows_private_roots_same_directory_v2)
+SPL_HOST_SYMBOL_DECL(1464, rt_windows_private_stage_discard_v2)
+SPL_HOST_SYMBOL_DECL(1465, rt_windows_pty_owner_thread_guard_v1)
+SPL_HOST_SYMBOL_DECL(1466, rt_winit_buffer_blend_rect)
+SPL_HOST_SYMBOL_DECL(1467, rt_winit_buffer_blur)
+SPL_HOST_SYMBOL_DECL(1468, rt_winit_buffer_create)
+SPL_HOST_SYMBOL_DECL(1469, rt_winit_buffer_fill_rect)
+SPL_HOST_SYMBOL_DECL(1470, rt_winit_buffer_free)
+SPL_HOST_SYMBOL_DECL(1471, rt_winit_buffer_gradient_v)
+SPL_HOST_SYMBOL_DECL(1472, rt_winit_buffer_present)
+SPL_HOST_SYMBOL_DECL(1473, rt_winit_buffer_read_pixel)
+SPL_HOST_SYMBOL_DECL(1474, rt_winit_event_free)
+SPL_HOST_SYMBOL_DECL(1475, rt_winit_event_get_type)
+SPL_HOST_SYMBOL_DECL(1476, rt_winit_event_key_keycode)
+SPL_HOST_SYMBOL_DECL(1477, rt_winit_event_key_packed)
+SPL_HOST_SYMBOL_DECL(1478, rt_winit_event_key_pressed)
+SPL_HOST_SYMBOL_DECL(1479, rt_winit_event_key_scancode)
+SPL_HOST_SYMBOL_DECL(1480, rt_winit_event_key_shifted)
+SPL_HOST_SYMBOL_DECL(1481, rt_winit_event_loop_free)
+SPL_HOST_SYMBOL_DECL(1482, rt_winit_event_loop_new)
+SPL_HOST_SYMBOL_DECL(1483, rt_winit_event_loop_poll_events)
+SPL_HOST_SYMBOL_DECL(1484, rt_winit_event_loop_wait_events)
+SPL_HOST_SYMBOL_DECL(1485, rt_winit_event_mouse_button)
+SPL_HOST_SYMBOL_DECL(1486, rt_winit_event_mouse_pressed)
+SPL_HOST_SYMBOL_DECL(1487, rt_winit_event_mouse_x_milli)
+SPL_HOST_SYMBOL_DECL(1488, rt_winit_event_mouse_y_milli)
+SPL_HOST_SYMBOL_DECL(1489, rt_winit_event_text_byte)
+SPL_HOST_SYMBOL_DECL(1490, rt_winit_event_text_len)
+SPL_HOST_SYMBOL_DECL(1491, rt_winit_event_wheel_x_milli)
+SPL_HOST_SYMBOL_DECL(1492, rt_winit_event_wheel_y_milli)
+SPL_HOST_SYMBOL_DECL(1493, rt_winit_event_window_x)
+SPL_HOST_SYMBOL_DECL(1494, rt_winit_event_window_y)
+SPL_HOST_SYMBOL_DECL(1495, rt_winit_window_free)
+SPL_HOST_SYMBOL_DECL(1496, rt_winit_window_inner_height)
+SPL_HOST_SYMBOL_DECL(1497, rt_winit_window_inner_width)
+SPL_HOST_SYMBOL_DECL(1498, rt_winit_window_is_fullscreen)
+SPL_HOST_SYMBOL_DECL(1499, rt_winit_window_new)
+SPL_HOST_SYMBOL_DECL(1500, rt_winit_window_position_x)
+SPL_HOST_SYMBOL_DECL(1501, rt_winit_window_position_y)
+SPL_HOST_SYMBOL_DECL(1502, rt_winit_window_present_staged)
+SPL_HOST_SYMBOL_DECL(1503, rt_winit_window_scale_factor_milli)
+SPL_HOST_SYMBOL_DECL(1504, rt_winit_window_set_fullscreen)
+SPL_HOST_SYMBOL_DECL(1505, rt_winit_window_set_position)
+SPL_HOST_SYMBOL_DECL(1506, rt_winit_window_stage_clear)
+SPL_HOST_SYMBOL_DECL(1507, rt_winit_window_staging_ptr)
+SPL_HOST_SYMBOL_DECL(1508, rt_winit_window_surface_display)
+SPL_HOST_SYMBOL_DECL(1509, rt_winit_window_surface_kind)
+SPL_HOST_SYMBOL_DECL(1510, rt_winit_window_surface_window)
+SPL_HOST_SYMBOL_DECL(1511, rt_workspace_storage_close_retained_v1)
+SPL_HOST_SYMBOL_DECL(1512, rt_workspace_storage_forget_released_v1)
+SPL_HOST_SYMBOL_DECL(1513, rt_workspace_storage_observe_v1)
+SPL_HOST_SYMBOL_DECL(1514, rt_workspace_storage_open_v1)
+SPL_HOST_SYMBOL_DECL(1515, rt_workspace_storage_prepare_executable_v1)
+SPL_HOST_SYMBOL_DECL(1516, rt_workspace_storage_release_if_absent_v1)
+SPL_HOST_SYMBOL_DECL(1517, rt_write_cr3)
+SPL_HOST_SYMBOL_DECL(1518, rt_write_fill_u32s_to_raw_checksum)
+SPL_HOST_SYMBOL_DECL(1519, rt_write_u32s_strided_to_raw)
+SPL_HOST_SYMBOL_DECL(1520, rt_write_u32s_to_raw)
+SPL_HOST_SYMBOL_DECL(1521, rt_x86_avx512_os_state_usable)
+SPL_HOST_SYMBOL_DECL(1522, rt_xgetbv)
+SPL_HOST_SYMBOL_DECL(1523, rt_xxh3_128_text)
+SPL_HOST_SYMBOL_DECL(1524, sin)
+SPL_HOST_SYMBOL_DECL(1525, spl_bits_to_f64)
+SPL_HOST_SYMBOL_DECL(1526, spl_collection_capture_abort)
+SPL_HOST_SYMBOL_DECL(1527, spl_collection_capture_begin)
+SPL_HOST_SYMBOL_DECL(1528, spl_collection_capture_finish)
+SPL_HOST_SYMBOL_DECL(1529, spl_collection_capture_note_filter)
+SPL_HOST_SYMBOL_DECL(1530, spl_collection_capture_note_hash_probe)
+SPL_HOST_SYMBOL_DECL(1531, spl_collection_capture_note_lookup)
+SPL_HOST_SYMBOL_DECL(1532, spl_collection_capture_note_loop)
+SPL_HOST_SYMBOL_DECL(1533, spl_collection_capture_note_materialization)
+SPL_HOST_SYMBOL_DECL(1534, spl_collection_capture_note_size)
+SPL_HOST_SYMBOL_DECL(1535, spl_condvar_broadcast)
+SPL_HOST_SYMBOL_DECL(1536, spl_condvar_create)
+SPL_HOST_SYMBOL_DECL(1537, spl_condvar_destroy)
+SPL_HOST_SYMBOL_DECL(1538, spl_condvar_signal)
+SPL_HOST_SYMBOL_DECL(1539, spl_condvar_wait)
+SPL_HOST_SYMBOL_DECL(1540, spl_condvar_wait_timeout)
+SPL_HOST_SYMBOL_DECL(1541, spl_erased_key_hash)
+SPL_HOST_SYMBOL_DECL(1542, spl_f64_to_bits)
+SPL_HOST_SYMBOL_DECL(1543, spl_fonts_call_init_blob)
+SPL_HOST_SYMBOL_DECL(1544, spl_fonts_call_init_path)
+SPL_HOST_SYMBOL_DECL(1545, spl_fonts_call_layout_text)
+SPL_HOST_SYMBOL_DECL(1546, spl_i64_is_zero)
+SPL_HOST_SYMBOL_DECL(1547, spl_memtrack_bytes_since)
+SPL_HOST_SYMBOL_DECL(1548, spl_memtrack_clear_listener)
+SPL_HOST_SYMBOL_DECL(1549, spl_memtrack_count_since)
+SPL_HOST_SYMBOL_DECL(1550, spl_memtrack_disable)
+SPL_HOST_SYMBOL_DECL(1551, spl_memtrack_dump_since)
+SPL_HOST_SYMBOL_DECL(1552, spl_memtrack_enable)
+SPL_HOST_SYMBOL_DECL(1553, spl_memtrack_is_enabled)
+SPL_HOST_SYMBOL_DECL(1554, spl_memtrack_live_bytes)
+SPL_HOST_SYMBOL_DECL(1555, spl_memtrack_live_count)
+SPL_HOST_SYMBOL_DECL(1556, spl_memtrack_reset)
+SPL_HOST_SYMBOL_DECL(1557, spl_memtrack_set_listener)
+SPL_HOST_SYMBOL_DECL(1558, spl_memtrack_snapshot)
+SPL_HOST_SYMBOL_DECL(1559, spl_mutex_create)
+SPL_HOST_SYMBOL_DECL(1560, spl_mutex_destroy)
+SPL_HOST_SYMBOL_DECL(1561, spl_mutex_lock)
+SPL_HOST_SYMBOL_DECL(1562, spl_mutex_try_lock)
+SPL_HOST_SYMBOL_DECL(1563, spl_mutex_unlock)
+SPL_HOST_SYMBOL_DECL(1564, spl_ordered_key_cmp)
+SPL_HOST_SYMBOL_DECL(1565, spl_rdma_alloc_pd)
+SPL_HOST_SYMBOL_DECL(1566, spl_rdma_connect_loopback)
+SPL_HOST_SYMBOL_DECL(1567, spl_rdma_create_cq)
+SPL_HOST_SYMBOL_DECL(1568, spl_rdma_create_qp)
+SPL_HOST_SYMBOL_DECL(1569, spl_rdma_dealloc_pd)
+SPL_HOST_SYMBOL_DECL(1570, spl_rdma_dereg_mr)
+SPL_HOST_SYMBOL_DECL(1571, spl_rdma_destroy_cq)
+SPL_HOST_SYMBOL_DECL(1572, spl_rdma_destroy_qp)
+SPL_HOST_SYMBOL_DECL(1573, spl_rdma_has_rdmacm_library)
+SPL_HOST_SYMBOL_DECL(1574, spl_rdma_has_verbs_library)
+SPL_HOST_SYMBOL_DECL(1575, spl_rdma_mr_lkey)
+SPL_HOST_SYMBOL_DECL(1576, spl_rdma_mr_rkey)
+SPL_HOST_SYMBOL_DECL(1577, spl_rdma_pd_is_hardware)
+SPL_HOST_SYMBOL_DECL(1578, spl_rdma_poll_byte_len)
+SPL_HOST_SYMBOL_DECL(1579, spl_rdma_poll_cq)
+SPL_HOST_SYMBOL_DECL(1580, spl_rdma_poll_status)
+SPL_HOST_SYMBOL_DECL(1581, spl_rdma_poll_wr_id)
+SPL_HOST_SYMBOL_DECL(1582, spl_rdma_post_recv)
+SPL_HOST_SYMBOL_DECL(1583, spl_rdma_post_send)
+SPL_HOST_SYMBOL_DECL(1584, spl_rdma_probe_devices)
+SPL_HOST_SYMBOL_DECL(1585, spl_rdma_reg_mr)
+SPL_HOST_SYMBOL_DECL(1586, spl_scv_wasm_parse_blob_copy)
+SPL_HOST_SYMBOL_DECL(1587, spl_str_ptr)
+SPL_HOST_SYMBOL_DECL(1588, spl_str_slice)
+SPL_HOST_SYMBOL_DECL(1589, spl_thread_cpu_count)
+SPL_HOST_SYMBOL_DECL(1590, spl_thread_create)
+SPL_HOST_SYMBOL_DECL(1591, spl_thread_current_id)
+SPL_HOST_SYMBOL_DECL(1592, spl_thread_detach)
+SPL_HOST_SYMBOL_DECL(1593, spl_thread_join)
+SPL_HOST_SYMBOL_DECL(1594, spl_thread_pool_spawn_worker)
+SPL_HOST_SYMBOL_DECL(1595, spl_thread_sleep)
+SPL_HOST_SYMBOL_DECL(1596, spl_thread_yield)
+SPL_HOST_SYMBOL_DECL(1597, spl_wffi_call_bool1_checked)
+SPL_HOST_SYMBOL_DECL(1598, spl_wffi_call_i32_i64_u32_u32_f64_bits)
+SPL_HOST_SYMBOL_DECL(1599, spl_wffi_call_i64)
+SPL_HOST_SYMBOL_DECL(1600, spl_wffi_call_i64_checked)
+SPL_HOST_SYMBOL_DECL(1601, spl_wffi_call_i64_with_bytes)
+SPL_HOST_SYMBOL_DECL(1602, spl_wffi_call_i64_with_bytes_checked)
+SPL_HOST_SYMBOL_DECL(1603, spl_wffi_cutlass_gemm_inspect_v1)
+SPL_HOST_SYMBOL_DECL(1604, spl_wffi_cutlass_gemm_submit_v1)
+SPL_HOST_SYMBOL_DECL(1605, spl_wffi_tile_aot_executor_prepare_v1)
+SPL_HOST_SYMBOL_DECL(1606, spl_wffi_tile_aot_executor_retire_v1)
+SPL_HOST_SYMBOL_DECL(1607, spl_wffi_try_call_i64_out)
+SPL_HOST_SYMBOL_DECL(1608, sqrt)
+SPL_HOST_SYMBOL_DECL(1609, sys_get_args)
+SPL_HOST_SYMBOL_DECL(1610, tan)
+SPL_HOST_SYMBOL_DECL(1611, trunc)
 static const SplHostSymbolEntry spl_host_symbol_table[] = {
     SPL_HOST_SYMBOL_ROW(1, __simple_intrinsic_bounds_check),
     SPL_HOST_SYMBOL_ROW(2, __simple_rt_string_byte_at),
@@ -2376,950 +2375,949 @@ static const SplHostSymbolEntry spl_host_symbol_table[] = {
     SPL_HOST_SYMBOL_ROW(666, rt_memcpy),
     SPL_HOST_SYMBOL_ROW(667, rt_memory_barrier),
     SPL_HOST_SYMBOL_ROW(668, rt_memset),
-    SPL_HOST_SYMBOL_ROW(669, rt_mkdir_p),
-    SPL_HOST_SYMBOL_ROW(670, rt_mlkem_ntt_simd_backend),
-    SPL_HOST_SYMBOL_ROW(671, rt_mlkem_ntt_simd_batch),
-    SPL_HOST_SYMBOL_ROW(672, rt_mlkem_ntt_simd_hits),
-    SPL_HOST_SYMBOL_ROW(673, rt_mlkem_ntt_simd_observed_rvv_vlen_bits),
-    SPL_HOST_SYMBOL_ROW(674, rt_mlkem_ntt_simd_reset),
-    SPL_HOST_SYMBOL_ROW(675, rt_mlock),
-    SPL_HOST_SYMBOL_ROW(676, rt_mmap),
-    SPL_HOST_SYMBOL_ROW(677, rt_mmap_create),
-    SPL_HOST_SYMBOL_ROW(678, rt_mmap_raw),
-    SPL_HOST_SYMBOL_ROW(679, rt_mprotect),
-    SPL_HOST_SYMBOL_ROW(680, rt_msync),
-    SPL_HOST_SYMBOL_ROW(681, rt_msync_flags),
-    SPL_HOST_SYMBOL_ROW(682, rt_munlock),
-    SPL_HOST_SYMBOL_ROW(683, rt_munmap),
-    SPL_HOST_SYMBOL_ROW(684, rt_munmap_raw),
-    SPL_HOST_SYMBOL_ROW(685, rt_mutex_lock),
-    SPL_HOST_SYMBOL_ROW(686, rt_mutex_new),
-    SPL_HOST_SYMBOL_ROW(687, rt_mutex_try_lock),
-    SPL_HOST_SYMBOL_ROW(688, rt_mutex_unlock),
-    SPL_HOST_SYMBOL_ROW(689, rt_native_eq),
-    SPL_HOST_SYMBOL_ROW(690, rt_num_box_rc_release),
-    SPL_HOST_SYMBOL_ROW(691, rt_num_box_rc_retain),
-    SPL_HOST_SYMBOL_ROW(692, rt_num_box_rc_share_fresh),
-    SPL_HOST_SYMBOL_ROW(693, rt_object_field_get),
-    SPL_HOST_SYMBOL_ROW(694, rt_object_release_ok),
-    SPL_HOST_SYMBOL_ROW(695, rt_object_unscoped),
-    SPL_HOST_SYMBOL_ROW(696, rt_oneapi_compile_opencl),
-    SPL_HOST_SYMBOL_ROW(697, rt_oneapi_compile_spirv),
-    SPL_HOST_SYMBOL_ROW(698, rt_oneapi_create_queue),
-    SPL_HOST_SYMBOL_ROW(699, rt_oneapi_destroy_queue),
-    SPL_HOST_SYMBOL_ROW(700, rt_oneapi_device_count),
-    SPL_HOST_SYMBOL_ROW(701, rt_oneapi_free),
-    SPL_HOST_SYMBOL_ROW(702, rt_oneapi_get_function),
-    SPL_HOST_SYMBOL_ROW(703, rt_oneapi_init),
-    SPL_HOST_SYMBOL_ROW(704, rt_oneapi_is_available),
-    SPL_HOST_SYMBOL_ROW(705, rt_oneapi_malloc_device),
-    SPL_HOST_SYMBOL_ROW(706, rt_oneapi_memset),
-    SPL_HOST_SYMBOL_ROW(707, rt_oneapi_queue_wait),
-    SPL_HOST_SYMBOL_ROW(708, rt_oneapi_submit_kernel),
-    SPL_HOST_SYMBOL_ROW(709, rt_oneapi_unload_module),
-    SPL_HOST_SYMBOL_ROW(710, rt_opencl_build_program),
-    SPL_HOST_SYMBOL_ROW(711, rt_opencl_create_context),
-    SPL_HOST_SYMBOL_ROW(712, rt_opencl_create_kernel),
-    SPL_HOST_SYMBOL_ROW(713, rt_opencl_create_program),
-    SPL_HOST_SYMBOL_ROW(714, rt_opencl_create_queue),
-    SPL_HOST_SYMBOL_ROW(715, rt_opencl_enqueue_ndrange),
-    SPL_HOST_SYMBOL_ROW(716, rt_opencl_finish),
-    SPL_HOST_SYMBOL_ROW(717, rt_opencl_is_available),
-    SPL_HOST_SYMBOL_ROW(718, rt_opencl_mem_alloc),
-    SPL_HOST_SYMBOL_ROW(719, rt_opencl_mem_free),
-    SPL_HOST_SYMBOL_ROW(720, rt_opencl_platform_count),
-    SPL_HOST_SYMBOL_ROW(721, rt_opencl_read_buffer),
-    SPL_HOST_SYMBOL_ROW(722, rt_opencl_release_context),
-    SPL_HOST_SYMBOL_ROW(723, rt_opencl_release_kernel),
-    SPL_HOST_SYMBOL_ROW(724, rt_opencl_release_program),
-    SPL_HOST_SYMBOL_ROW(725, rt_opencl_release_queue),
-    SPL_HOST_SYMBOL_ROW(726, rt_opencl_set_kernel_arg_buffer),
-    SPL_HOST_SYMBOL_ROW(727, rt_opencl_set_kernel_arg_i64),
-    SPL_HOST_SYMBOL_ROW(728, rt_opencl_write_buffer),
-    SPL_HOST_SYMBOL_ROW(729, rt_opencl_write_buffer_at),
-    SPL_HOST_SYMBOL_ROW(730, rt_opengl_bind_fbo),
-    SPL_HOST_SYMBOL_ROW(731, rt_opengl_clear),
-    SPL_HOST_SYMBOL_ROW(732, rt_opengl_clear_scissor),
-    SPL_HOST_SYMBOL_ROW(733, rt_opengl_create_fbo),
-    SPL_HOST_SYMBOL_ROW(734, rt_opengl_destroy),
-    SPL_HOST_SYMBOL_ROW(735, rt_opengl_destroy_fbo),
-    SPL_HOST_SYMBOL_ROW(736, rt_opengl_draw_circle),
-    SPL_HOST_SYMBOL_ROW(737, rt_opengl_draw_gradient_rect),
-    SPL_HOST_SYMBOL_ROW(738, rt_opengl_draw_image),
-    SPL_HOST_SYMBOL_ROW(739, rt_opengl_draw_line),
-    SPL_HOST_SYMBOL_ROW(740, rt_opengl_draw_rect),
-    SPL_HOST_SYMBOL_ROW(741, rt_opengl_draw_rounded_rect),
-    SPL_HOST_SYMBOL_ROW(742, rt_opengl_draw_triangle),
-    SPL_HOST_SYMBOL_ROW(743, rt_opengl_flush),
-    SPL_HOST_SYMBOL_ROW(744, rt_opengl_init),
-    SPL_HOST_SYMBOL_ROW(745, rt_opengl_is_available),
-    SPL_HOST_SYMBOL_ROW(746, rt_opengl_read_pixels),
-    SPL_HOST_SYMBOL_ROW(747, rt_opengl_set_scissor),
-    SPL_HOST_SYMBOL_ROW(748, rt_opt_value_to_string),
-    SPL_HOST_SYMBOL_ROW(749, rt_option_none),
-    SPL_HOST_SYMBOL_ROW(750, rt_option_release_local),
-    SPL_HOST_SYMBOL_ROW(751, rt_option_some),
-    SPL_HOST_SYMBOL_ROW(752, rt_package_chmod),
-    SPL_HOST_SYMBOL_ROW(753, rt_package_copy_file),
-    SPL_HOST_SYMBOL_ROW(754, rt_package_create_symlink),
-    SPL_HOST_SYMBOL_ROW(755, rt_package_create_tarball),
-    SPL_HOST_SYMBOL_ROW(756, rt_package_exists),
-    SPL_HOST_SYMBOL_ROW(757, rt_package_extract_tarball),
-    SPL_HOST_SYMBOL_ROW(758, rt_package_file_size),
-    SPL_HOST_SYMBOL_ROW(759, rt_package_host_evidence),
-    SPL_HOST_SYMBOL_ROW(760, rt_package_is_dir),
-    SPL_HOST_SYMBOL_ROW(761, rt_package_mkdir_all),
-    SPL_HOST_SYMBOL_ROW(762, rt_package_remove_dir_all),
-    SPL_HOST_SYMBOL_ROW(763, rt_package_sha256),
-    SPL_HOST_SYMBOL_ROW(764, rt_packed_span_v1_flags_bits),
-    SPL_HOST_SYMBOL_ROW(765, rt_packed_span_v1_last_rejection),
-    SPL_HOST_SYMBOL_ROW(766, rt_packed_span_v1_last_verdict),
-    SPL_HOST_SYMBOL_ROW(767, rt_packed_span_v1_probe_verdict),
-    SPL_HOST_SYMBOL_ROW(768, rt_packed_span_v1_rejected_count),
-    SPL_HOST_SYMBOL_ROW(769, rt_packed_span_v1_resolve_base),
-    SPL_HOST_SYMBOL_ROW(770, rt_packed_span_v1_struct_size),
-    SPL_HOST_SYMBOL_ROW(771, rt_panic),
-    SPL_HOST_SYMBOL_ROW(772, rt_par_atomic_add_i64),
-    SPL_HOST_SYMBOL_ROW(773, rt_par_atomic_cmpxchg_i64),
-    SPL_HOST_SYMBOL_ROW(774, rt_par_atomic_i64_is_lock_free),
-    SPL_HOST_SYMBOL_ROW(775, rt_par_atomic_load_i64),
-    SPL_HOST_SYMBOL_ROW(776, rt_par_atomic_xchg_i64),
-    SPL_HOST_SYMBOL_ROW(777, rt_parent_watchdog_start),
-    SPL_HOST_SYMBOL_ROW(778, rt_path_absolute),
-    SPL_HOST_SYMBOL_ROW(779, rt_path_basename),
-    SPL_HOST_SYMBOL_ROW(780, rt_path_dirname),
-    SPL_HOST_SYMBOL_ROW(781, rt_path_ext),
-    SPL_HOST_SYMBOL_ROW(782, rt_path_extension),
-    SPL_HOST_SYMBOL_ROW(783, rt_path_filename),
-    SPL_HOST_SYMBOL_ROW(784, rt_path_join),
-    SPL_HOST_SYMBOL_ROW(785, rt_path_normalize),
-    SPL_HOST_SYMBOL_ROW(786, rt_path_parent),
-    SPL_HOST_SYMBOL_ROW(787, rt_path_separator),
-    SPL_HOST_SYMBOL_ROW(788, rt_pbkdf2_hmac_sha512),
-    SPL_HOST_SYMBOL_ROW(789, rt_perf_dump_sdn),
-    SPL_HOST_SYMBOL_ROW(790, rt_phase_cell_wait_u32_v1),
-    SPL_HOST_SYMBOL_ROW(791, rt_phase_cell_wake_v1),
-    SPL_HOST_SYMBOL_ROW(792, rt_pinned_archive_open_beneath_v1),
-    SPL_HOST_SYMBOL_ROW(793, rt_platform_name),
-    SPL_HOST_SYMBOL_ROW(794, rt_pool_blocked_count),
-    SPL_HOST_SYMBOL_ROW(795, rt_pool_busy_count),
-    SPL_HOST_SYMBOL_ROW(796, rt_pool_completed_count),
-    SPL_HOST_SYMBOL_ROW(797, rt_pool_get_parallelism),
-    SPL_HOST_SYMBOL_ROW(798, rt_pool_is_done),
-    SPL_HOST_SYMBOL_ROW(799, rt_pool_join),
-    SPL_HOST_SYMBOL_ROW(800, rt_pool_native_i64_0_abi_v1),
-    SPL_HOST_SYMBOL_ROW(801, rt_pool_pending_count),
-    SPL_HOST_SYMBOL_ROW(802, rt_pool_safepoint),
-    SPL_HOST_SYMBOL_ROW(803, rt_pool_set_parallelism),
-    SPL_HOST_SYMBOL_ROW(804, rt_pool_state_close_v1),
-    SPL_HOST_SYMBOL_ROW(805, rt_pool_state_completed_v1),
-    SPL_HOST_SYMBOL_ROW(806, rt_pool_state_create_v1),
-    SPL_HOST_SYMBOL_ROW(807, rt_pool_state_destroy_v1),
-    SPL_HOST_SYMBOL_ROW(808, rt_pool_state_join_idle_v1),
-    SPL_HOST_SYMBOL_ROW(809, rt_pool_state_outstanding_v1),
-    SPL_HOST_SYMBOL_ROW(810, rt_pool_state_pending_v1),
-    SPL_HOST_SYMBOL_ROW(811, rt_pool_state_running_v1),
-    SPL_HOST_SYMBOL_ROW(812, rt_pool_state_try_submit_i64_v1),
-    SPL_HOST_SYMBOL_ROW(813, rt_pool_submit),
-    SPL_HOST_SYMBOL_ROW(814, rt_pool_submitted_count),
-    SPL_HOST_SYMBOL_ROW(815, rt_pool_task_join_i64_v1),
-    SPL_HOST_SYMBOL_ROW(816, rt_pool_task_release_i64_v1),
-    SPL_HOST_SYMBOL_ROW(817, rt_pool_task_status_i64_v1),
-    SPL_HOST_SYMBOL_ROW(818, rt_pool_uses_global_fifo_queue),
-    SPL_HOST_SYMBOL_ROW(819, rt_pool_uses_work_stealing),
-    SPL_HOST_SYMBOL_ROW(820, rt_print),
-    SPL_HOST_SYMBOL_ROW(821, rt_print_err),
-    SPL_HOST_SYMBOL_ROW(822, rt_print_str),
-    SPL_HOST_SYMBOL_ROW(823, rt_println),
-    SPL_HOST_SYMBOL_ROW(824, rt_println_str),
-    SPL_HOST_SYMBOL_ROW(825, rt_println_value),
-    SPL_HOST_SYMBOL_ROW(826, rt_privcred_add_group_v1),
-    SPL_HOST_SYMBOL_ROW(827, rt_privcred_drop_self_v1),
-    SPL_HOST_SYMBOL_ROW(828, rt_privcred_free_v1),
-    SPL_HOST_SYMBOL_ROW(829, rt_privcred_from_user_v1),
-    SPL_HOST_SYMBOL_ROW(830, rt_privcred_gid_v1),
-    SPL_HOST_SYMBOL_ROW(831, rt_privcred_group_at_v1),
-    SPL_HOST_SYMBOL_ROW(832, rt_privcred_group_count_v1),
-    SPL_HOST_SYMBOL_ROW(833, rt_privcred_new_v1),
-    SPL_HOST_SYMBOL_ROW(834, rt_privcred_uid_v1),
-    SPL_HOST_SYMBOL_ROW(835, rt_privdrop_jail_v1),
-    SPL_HOST_SYMBOL_ROW(836, rt_privspawn_arg_v1),
-    SPL_HOST_SYMBOL_ROW(837, rt_privspawn_cred_v1),
-    SPL_HOST_SYMBOL_ROW(838, rt_privspawn_env_v1),
-    SPL_HOST_SYMBOL_ROW(839, rt_privspawn_free_v1),
-    SPL_HOST_SYMBOL_ROW(840, rt_privspawn_join_procs_v1),
-    SPL_HOST_SYMBOL_ROW(841, rt_privspawn_new_session_v1),
-    SPL_HOST_SYMBOL_ROW(842, rt_privspawn_new_v1),
-    SPL_HOST_SYMBOL_ROW(843, rt_privspawn_run_v1),
-    SPL_HOST_SYMBOL_ROW(844, rt_privspawn_socket_v1),
-    SPL_HOST_SYMBOL_ROW(845, rt_privspawn_stop_v1),
-    SPL_HOST_SYMBOL_ROW(846, rt_privspawn_wait_v1),
-    SPL_HOST_SYMBOL_ROW(847, rt_privspawn_worker_v1),
-    SPL_HOST_SYMBOL_ROW(848, rt_process_acquire_pinned_executable),
-    SPL_HOST_SYMBOL_ROW(849, rt_process_byte_endpoint_state_v1),
-    SPL_HOST_SYMBOL_ROW(850, rt_process_close_byte_endpoint_v1),
-    SPL_HOST_SYMBOL_ROW(851, rt_process_close_pinned_executable),
-    SPL_HOST_SYMBOL_ROW(852, rt_process_close_pinned_executable_owned),
-    SPL_HOST_SYMBOL_ROW(853, rt_process_close_pinned_executable_owned_value),
-    SPL_HOST_SYMBOL_ROW(854, rt_process_close_piped),
-    SPL_HOST_SYMBOL_ROW(855, rt_process_close_piped_ref_v1),
-    SPL_HOST_SYMBOL_ROW(856, rt_process_close_stdin_v1),
-    SPL_HOST_SYMBOL_ROW(857, rt_process_exists),
-    SPL_HOST_SYMBOL_ROW(858, rt_process_hwm_kib),
-    SPL_HOST_SYMBOL_ROW(859, rt_process_input_enable_v1),
-    SPL_HOST_SYMBOL_ROW(860, rt_process_input_install_v1),
-    SPL_HOST_SYMBOL_ROW(861, rt_process_input_revoke_v1),
-    SPL_HOST_SYMBOL_ROW(862, rt_process_input_state_v1),
-    SPL_HOST_SYMBOL_ROW(863, rt_process_input_write_some_v1),
-    SPL_HOST_SYMBOL_ROW(864, rt_process_inspection_v1_input_receipt_value),
-    SPL_HOST_SYMBOL_ROW(865, rt_process_inspection_v1_start_pinned_value),
-    SPL_HOST_SYMBOL_ROW(866, rt_process_is_alive),
-    SPL_HOST_SYMBOL_ROW(867, rt_process_is_piped_alive_ref_v1),
-    SPL_HOST_SYMBOL_ROW(868, rt_process_is_running),
-    SPL_HOST_SYMBOL_ROW(869, rt_process_kill),
-    SPL_HOST_SYMBOL_ROW(870, rt_process_kill_tree),
-    SPL_HOST_SYMBOL_ROW(871, rt_process_last_child_cpu_ms),
-    SPL_HOST_SYMBOL_ROW(872, rt_process_last_child_peak_commit_kib),
-    SPL_HOST_SYMBOL_ROW(873, rt_process_last_child_peak_rss_kib),
-    SPL_HOST_SYMBOL_ROW(874, rt_process_observation_v4_ack_collect_value),
-    SPL_HOST_SYMBOL_ROW(875, rt_process_observation_v4_cancel_value),
-    SPL_HOST_SYMBOL_ROW(876, rt_process_observation_v4_capabilities_value),
-    SPL_HOST_SYMBOL_ROW(877, rt_process_observation_v4_close_cwd_value),
-    SPL_HOST_SYMBOL_ROW(878, rt_process_observation_v4_collect_value),
-    SPL_HOST_SYMBOL_ROW(879, rt_process_observation_v4_cwd_digest_value),
-    SPL_HOST_SYMBOL_ROW(880, rt_process_observation_v4_pin_cwd_value),
-    SPL_HOST_SYMBOL_ROW(881, rt_process_observation_v4_poll_value),
-    SPL_HOST_SYMBOL_ROW(882, rt_process_observation_v4_reserve_value),
-    SPL_HOST_SYMBOL_ROW(883, rt_process_observation_v4_reserved_abandon_value),
-    SPL_HOST_SYMBOL_ROW(884, rt_process_observation_v4_reserved_ack_value),
-    SPL_HOST_SYMBOL_ROW(885, rt_process_observation_v4_reserved_confirm_release_value),
-    SPL_HOST_SYMBOL_ROW(886, rt_process_observation_v4_reserved_matches_value),
-    SPL_HOST_SYMBOL_ROW(887, rt_process_observation_v4_reserved_observe_value),
-    SPL_HOST_SYMBOL_ROW(888, rt_process_observation_v4_reserved_start_pinned_value),
-    SPL_HOST_SYMBOL_ROW(889, rt_process_observation_v4_reserved_state_value),
-    SPL_HOST_SYMBOL_ROW(890, rt_process_observation_v4_start_pinned_value),
-    SPL_HOST_SYMBOL_ROW(891, rt_process_observation_v4_start_value),
-    SPL_HOST_SYMBOL_ROW(892, rt_process_observation_v5_reserved_start_admitted_value),
-    SPL_HOST_SYMBOL_ROW(893, rt_process_observation_v6_reserved_poll_launch_value),
-    SPL_HOST_SYMBOL_ROW(894, rt_process_observation_v6_reserved_start_deferred_admitted_value),
-    SPL_HOST_SYMBOL_ROW(895, rt_process_output),
-    SPL_HOST_SYMBOL_ROW(896, rt_process_owned_child_state),
-    SPL_HOST_SYMBOL_ROW(897, rt_process_owned_v2_last_receipt_value),
-    SPL_HOST_SYMBOL_ROW(898, rt_process_owned_v2_set_pending_limits),
-    SPL_HOST_SYMBOL_ROW(899, rt_process_owned_v3_cancel_value),
-    SPL_HOST_SYMBOL_ROW(900, rt_process_owned_v3_capabilities_value),
-    SPL_HOST_SYMBOL_ROW(901, rt_process_owned_v3_collect_value),
-    SPL_HOST_SYMBOL_ROW(902, rt_process_owned_v3_input_value),
-    SPL_HOST_SYMBOL_ROW(903, rt_process_owned_v3_observation_value),
-    SPL_HOST_SYMBOL_ROW(904, rt_process_owned_v3_poll_tuple),
-    SPL_HOST_SYMBOL_ROW(905, rt_process_owned_v3_poll_value),
-    SPL_HOST_SYMBOL_ROW(906, rt_process_owned_v3_release_value),
-    SPL_HOST_SYMBOL_ROW(907, rt_process_owned_v3_result_value),
-    SPL_HOST_SYMBOL_ROW(908, rt_process_owned_v3_set_capture_limits_value),
-    SPL_HOST_SYMBOL_ROW(909, rt_process_owned_v3_start_pinned_value),
-    SPL_HOST_SYMBOL_ROW(910, rt_process_owned_v3_start_value),
-    SPL_HOST_SYMBOL_ROW(911, rt_process_pin_executable),
-    SPL_HOST_SYMBOL_ROW(912, rt_process_pin_executable_owned),
-    SPL_HOST_SYMBOL_ROW(913, rt_process_pin_executable_owned_value),
-    SPL_HOST_SYMBOL_ROW(914, rt_process_pinned_executable_producer_sha256_value),
-    SPL_HOST_SYMBOL_ROW(915, rt_process_pinned_executable_sha256_value),
-    SPL_HOST_SYMBOL_ROW(916, rt_process_piped_exit_status_value),
-    SPL_HOST_SYMBOL_ROW(917, rt_process_piped_pid_for_generation_v1),
-    SPL_HOST_SYMBOL_ROW(918, rt_process_read_byte_endpoint_v1),
-    SPL_HOST_SYMBOL_ROW(919, rt_process_read_stderr),
-    SPL_HOST_SYMBOL_ROW(920, rt_process_read_stderr_bytes_v1),
-    SPL_HOST_SYMBOL_ROW(921, rt_process_read_stdout),
-    SPL_HOST_SYMBOL_ROW(922, rt_process_read_stdout_bytes_v1),
-    SPL_HOST_SYMBOL_ROW(923, rt_process_read_stdout_owned_v2),
-    SPL_HOST_SYMBOL_ROW(924, rt_process_read_stdout_ref_v1),
-    SPL_HOST_SYMBOL_ROW(925, rt_process_rss_kib),
-    SPL_HOST_SYMBOL_ROW(926, rt_process_run),
-    SPL_HOST_SYMBOL_ROW(927, rt_process_run_bounded),
-    SPL_HOST_SYMBOL_ROW(928, rt_process_run_bounded_admitted_tuple_v1),
-    SPL_HOST_SYMBOL_ROW(929, rt_process_run_bounded_bytes),
-    SPL_HOST_SYMBOL_ROW(930, rt_process_run_bounded_bytes_tuple),
-    SPL_HOST_SYMBOL_ROW(931, rt_process_run_bounded_environment_tuple_v1),
-    SPL_HOST_SYMBOL_ROW(932, rt_process_run_bounded_observed_tuple_v1),
-    SPL_HOST_SYMBOL_ROW(933, rt_process_run_bounded_tuple),
-    SPL_HOST_SYMBOL_ROW(934, rt_process_run_inherit),
-    SPL_HOST_SYMBOL_ROW(935, rt_process_run_owned_bounded_value),
-    SPL_HOST_SYMBOL_ROW(936, rt_process_run_owned_contained_bounded_v2_text),
-    SPL_HOST_SYMBOL_ROW(937, rt_process_run_owned_contained_bounded_v2_value),
-    SPL_HOST_SYMBOL_ROW(938, rt_process_run_owned_observed_bounded_text),
-    SPL_HOST_SYMBOL_ROW(939, rt_process_run_owned_observed_bounded_value),
-    SPL_HOST_SYMBOL_ROW(940, rt_process_run_timeout),
-    SPL_HOST_SYMBOL_ROW(941, rt_process_run_timeout_tuple),
-    SPL_HOST_SYMBOL_ROW(942, rt_process_run_tuple),
-    SPL_HOST_SYMBOL_ROW(943, rt_process_run_with_limits),
-    SPL_HOST_SYMBOL_ROW(944, rt_process_run_with_limits_tuple),
-    SPL_HOST_SYMBOL_ROW(945, rt_process_session_is_running),
-    SPL_HOST_SYMBOL_ROW(946, rt_process_session_wait),
-    SPL_HOST_SYMBOL_ROW(947, rt_process_spawn_async),
-    SPL_HOST_SYMBOL_ROW(948, rt_process_spawn_async_env_v1),
-    SPL_HOST_SYMBOL_ROW(949, rt_process_spawn_async_environment_v1),
-    SPL_HOST_SYMBOL_ROW(950, rt_process_spawn_async_value),
-    SPL_HOST_SYMBOL_ROW(951, rt_process_spawn_guarded),
-    SPL_HOST_SYMBOL_ROW(952, rt_process_spawn_guarded_value),
-    SPL_HOST_SYMBOL_ROW(953, rt_process_spawn_inherit),
-    SPL_HOST_SYMBOL_ROW(954, rt_process_spawn_pinned_piped),
-    SPL_HOST_SYMBOL_ROW(955, rt_process_spawn_piped),
-    SPL_HOST_SYMBOL_ROW(956, rt_process_spawn_piped_environment_v1),
-    SPL_HOST_SYMBOL_ROW(957, rt_process_spawn_piped_generation_v1),
-    SPL_HOST_SYMBOL_ROW(958, rt_process_spawn_piped_split_v1),
-    SPL_HOST_SYMBOL_ROW(959, rt_process_spawn_session_value),
-    SPL_HOST_SYMBOL_ROW(960, rt_process_start_identity),
-    SPL_HOST_SYMBOL_ROW(961, rt_process_stderr_state_v1),
-    SPL_HOST_SYMBOL_ROW(962, rt_process_stdout_state),
-    SPL_HOST_SYMBOL_ROW(963, rt_process_stdout_state_owned_v2),
-    SPL_HOST_SYMBOL_ROW(964, rt_process_stdout_state_ref_v1),
-    SPL_HOST_SYMBOL_ROW(965, rt_process_stream_abandon_unlaunched_v2),
-    SPL_HOST_SYMBOL_ROW(966, rt_process_stream_bind_v2),
-    SPL_HOST_SYMBOL_ROW(967, rt_process_stream_claim_launch_v2),
-    SPL_HOST_SYMBOL_ROW(968, rt_process_stream_launch_not_started_v2),
-    SPL_HOST_SYMBOL_ROW(969, rt_process_stream_pid_v2),
-    SPL_HOST_SYMBOL_ROW(970, rt_process_stream_publish_broker_v2),
-    SPL_HOST_SYMBOL_ROW(971, rt_process_stream_reserve_v2),
-    SPL_HOST_SYMBOL_ROW(972, rt_process_stream_retire_v2),
-    SPL_HOST_SYMBOL_ROW(973, rt_process_tree_support),
-    SPL_HOST_SYMBOL_ROW(974, rt_process_validate_byte_endpoint_v1),
-    SPL_HOST_SYMBOL_ROW(975, rt_process_validate_piped_owned_v2),
-    SPL_HOST_SYMBOL_ROW(976, rt_process_validate_piped_ref_v1),
-    SPL_HOST_SYMBOL_ROW(977, rt_process_wait),
-    SPL_HOST_SYMBOL_ROW(978, rt_process_wait_readable_v1),
-    SPL_HOST_SYMBOL_ROW(979, rt_process_write_stdin),
-    SPL_HOST_SYMBOL_ROW(980, rt_process_write_stdin_bytes_some_v1),
-    SPL_HOST_SYMBOL_ROW(981, rt_process_write_stdin_some),
-    SPL_HOST_SYMBOL_ROW(982, rt_process_write_stdin_some_owned_v2),
-    SPL_HOST_SYMBOL_ROW(983, rt_process_write_stdin_some_ref_v1),
-    SPL_HOST_SYMBOL_ROW(984, rt_progress_clock_now_nanos),
-    SPL_HOST_SYMBOL_ROW(985, rt_progress_tls_clear),
-    SPL_HOST_SYMBOL_ROW(986, rt_progress_tls_is_initialized),
-    SPL_HOST_SYMBOL_ROW(987, rt_progress_tls_start_nanos),
-    SPL_HOST_SYMBOL_ROW(988, rt_progress_tls_store_start_nanos),
-    SPL_HOST_SYMBOL_ROW(989, rt_ptr_read_i32),
-    SPL_HOST_SYMBOL_ROW(990, rt_ptr_read_i64),
-    SPL_HOST_SYMBOL_ROW(991, rt_ptr_read_u8),
-    SPL_HOST_SYMBOL_ROW(992, rt_ptr_write_i32),
-    SPL_HOST_SYMBOL_ROW(993, rt_ptr_write_i64),
-    SPL_HOST_SYMBOL_ROW(994, rt_ptr_write_u8),
-    SPL_HOST_SYMBOL_ROW(995, rt_pty_close),
-    SPL_HOST_SYMBOL_ROW(996, rt_pty_exit_code_v1),
-    SPL_HOST_SYMBOL_ROW(997, rt_pty_hangup),
-    SPL_HOST_SYMBOL_ROW(998, rt_pty_is_running),
-    SPL_HOST_SYMBOL_ROW(999, rt_pty_open),
-    SPL_HOST_SYMBOL_ROW(1000, rt_pty_read),
-    SPL_HOST_SYMBOL_ROW(1001, rt_pty_resize),
-    SPL_HOST_SYMBOL_ROW(1002, rt_pty_spawn),
-    SPL_HOST_SYMBOL_ROW(1003, rt_pty_spawn_exec_v1),
-    SPL_HOST_SYMBOL_ROW(1004, rt_pty_write),
-    SPL_HOST_SYMBOL_ROW(1005, rt_pty_write_bytes_v1),
-    SPL_HOST_SYMBOL_ROW(1006, rt_random_bytes_c),
-    SPL_HOST_SYMBOL_ROW(1007, rt_random_hex),
-    SPL_HOST_SYMBOL_ROW(1008, rt_random_randint),
-    SPL_HOST_SYMBOL_ROW(1009, rt_random_random),
-    SPL_HOST_SYMBOL_ROW(1010, rt_random_uniform),
-    SPL_HOST_SYMBOL_ROW(1011, rt_raw_bool_to_string),
-    SPL_HOST_SYMBOL_ROW(1012, rt_raw_f32_to_string),
-    SPL_HOST_SYMBOL_ROW(1013, rt_raw_f64_to_string),
-    SPL_HOST_SYMBOL_ROW(1014, rt_raw_i64_to_string),
-    SPL_HOST_SYMBOL_ROW(1015, rt_raw_u64_to_string),
-    SPL_HOST_SYMBOL_ROW(1016, rt_rc_count),
-    SPL_HOST_SYMBOL_ROW(1017, rt_rc_release),
-    SPL_HOST_SYMBOL_ROW(1018, rt_rc_release_value),
-    SPL_HOST_SYMBOL_ROW(1019, rt_rc_retain),
-    SPL_HOST_SYMBOL_ROW(1020, rt_rc_retain_value),
-    SPL_HOST_SYMBOL_ROW(1021, rt_rc_share),
-    SPL_HOST_SYMBOL_ROW(1022, rt_rc_share_fresh_value),
-    SPL_HOST_SYMBOL_ROW(1023, rt_read_cr3),
-    SPL_HOST_SYMBOL_ROW(1024, rt_read_stdin_line),
-    SPL_HOST_SYMBOL_ROW(1025, rt_readline),
-    SPL_HOST_SYMBOL_ROW(1026, rt_realloc),
-    SPL_HOST_SYMBOL_ROW(1027, rt_remove),
-    SPL_HOST_SYMBOL_ROW(1028, rt_reverse),
-    SPL_HOST_SYMBOL_ROW(1029, rt_reverse_mut),
-    SPL_HOST_SYMBOL_ROW(1030, rt_rsa_pss_sha256_verify_checked),
-    SPL_HOST_SYMBOL_ROW(1031, rt_rsa_pss_sha384_verify_checked),
-    SPL_HOST_SYMBOL_ROW(1032, rt_rsa_pss_sha512_verify_checked),
-    SPL_HOST_SYMBOL_ROW(1033, rt_rsa_sha256_sign_checked),
-    SPL_HOST_SYMBOL_ROW(1034, rt_rsa_sha256_verify_checked),
-    SPL_HOST_SYMBOL_ROW(1035, rt_rsa_sha512_sign_checked),
-    SPL_HOST_SYMBOL_ROW(1036, rt_rsa_sha512_verify_checked),
-    SPL_HOST_SYMBOL_ROW(1037, rt_rwlock_new),
-    SPL_HOST_SYMBOL_ROW(1038, rt_rwlock_read),
-    SPL_HOST_SYMBOL_ROW(1039, rt_rwlock_set),
-    SPL_HOST_SYMBOL_ROW(1040, rt_rwlock_try_read),
-    SPL_HOST_SYMBOL_ROW(1041, rt_rwlock_try_write),
-    SPL_HOST_SYMBOL_ROW(1042, rt_rwlock_write),
-    SPL_HOST_SYMBOL_ROW(1043, rt_secure_temp_dir),
-    SPL_HOST_SYMBOL_ROW(1044, rt_secure_temp_dir_make),
-    SPL_HOST_SYMBOL_ROW(1045, rt_secure_temp_dir_set_parent),
-    SPL_HOST_SYMBOL_ROW(1046, rt_secure_temp_dir_set_prefix),
-    SPL_HOST_SYMBOL_ROW(1047, rt_serial_close),
-    SPL_HOST_SYMBOL_ROW(1048, rt_serial_flush),
-    SPL_HOST_SYMBOL_ROW(1049, rt_serial_open),
-    SPL_HOST_SYMBOL_ROW(1050, rt_serial_read),
-    SPL_HOST_SYMBOL_ROW(1051, rt_serial_relay),
-    SPL_HOST_SYMBOL_ROW(1052, rt_serial_set_timeout),
-    SPL_HOST_SYMBOL_ROW(1053, rt_serial_write),
-    SPL_HOST_SYMBOL_ROW(1054, rt_session_alloc_begin),
-    SPL_HOST_SYMBOL_ROW(1055, rt_session_alloc_end),
-    SPL_HOST_SYMBOL_ROW(1056, rt_session_heap_begin),
-    SPL_HOST_SYMBOL_ROW(1057, rt_session_heap_end),
-    SPL_HOST_SYMBOL_ROW(1058, rt_session_heap_id),
-    SPL_HOST_SYMBOL_ROW(1059, rt_set_args),
-    SPL_HOST_SYMBOL_ROW(1060, rt_set_current_dir),
-    SPL_HOST_SYMBOL_ROW(1061, rt_set_debug_mode),
-    SPL_HOST_SYMBOL_ROW(1062, rt_set_macro_trace),
-    SPL_HOST_SYMBOL_ROW(1063, rt_sha256_file_raw_v1),
-    SPL_HOST_SYMBOL_ROW(1064, rt_sha256_finish),
-    SPL_HOST_SYMBOL_ROW(1065, rt_sha256_new),
-    SPL_HOST_SYMBOL_ROW(1066, rt_sha256_write),
-    SPL_HOST_SYMBOL_ROW(1067, rt_sha384_digest),
-    SPL_HOST_SYMBOL_ROW(1068, rt_sha512_digest),
-    SPL_HOST_SYMBOL_ROW(1069, rt_shared_parse_cell_read_v1),
-    SPL_HOST_SYMBOL_ROW(1070, rt_shell),
-    SPL_HOST_SYMBOL_ROW(1071, rt_shell_exec),
-    SPL_HOST_SYMBOL_ROW(1072, rt_shell_exec_tuple),
-    SPL_HOST_SYMBOL_ROW(1073, rt_shell_exit_code),
-    SPL_HOST_SYMBOL_ROW(1074, rt_signal_check),
-    SPL_HOST_SYMBOL_ROW(1075, rt_signal_install),
-    SPL_HOST_SYMBOL_ROW(1076, rt_simd_add_f32x4),
-    SPL_HOST_SYMBOL_ROW(1077, rt_simd_add_f32x8),
-    SPL_HOST_SYMBOL_ROW(1078, rt_simd_add_f64x4),
-    SPL_HOST_SYMBOL_ROW(1079, rt_simd_add_i32x4),
-    SPL_HOST_SYMBOL_ROW(1080, rt_simd_add_i32x8),
-    SPL_HOST_SYMBOL_ROW(1081, rt_simd_add_i64x4),
-    SPL_HOST_SYMBOL_ROW(1082, rt_simd_add_u32x4),
-    SPL_HOST_SYMBOL_ROW(1083, rt_simd_add_u8x16),
-    SPL_HOST_SYMBOL_ROW(1084, rt_simd_aes_round_last_u8x16),
-    SPL_HOST_SYMBOL_ROW(1085, rt_simd_aes_round_u8x16),
-    SPL_HOST_SYMBOL_ROW(1086, rt_simd_and_i32x4),
-    SPL_HOST_SYMBOL_ROW(1087, rt_simd_and_i32x8),
-    SPL_HOST_SYMBOL_ROW(1088, rt_simd_and_u32x4),
-    SPL_HOST_SYMBOL_ROW(1089, rt_simd_and_u64x4),
-    SPL_HOST_SYMBOL_ROW(1090, rt_simd_bytes_equal_span),
-    SPL_HOST_SYMBOL_ROW(1091, rt_simd_clmul_hi_u64),
-    SPL_HOST_SYMBOL_ROW(1092, rt_simd_clmul_lo_u64),
-    SPL_HOST_SYMBOL_ROW(1093, rt_simd_detect_profile),
-    SPL_HOST_SYMBOL_ROW(1094, rt_simd_div_f32x4),
-    SPL_HOST_SYMBOL_ROW(1095, rt_simd_div_f32x8),
-    SPL_HOST_SYMBOL_ROW(1096, rt_simd_div_f64x4),
-    SPL_HOST_SYMBOL_ROW(1097, rt_simd_engine2d_neon_hits),
-    SPL_HOST_SYMBOL_ROW(1098, rt_simd_engine2d_neon_reset),
-    SPL_HOST_SYMBOL_ROW(1099, rt_simd_find_byte_span),
-    SPL_HOST_SYMBOL_ROW(1100, rt_simd_fma_f32x4),
-    SPL_HOST_SYMBOL_ROW(1101, rt_simd_fma_f32x8),
-    SPL_HOST_SYMBOL_ROW(1102, rt_simd_fma_f64x4),
-    SPL_HOST_SYMBOL_ROW(1103, rt_simd_hadd_f32x4),
-    SPL_HOST_SYMBOL_ROW(1104, rt_simd_has_avx),
-    SPL_HOST_SYMBOL_ROW(1105, rt_simd_has_avx2),
-    SPL_HOST_SYMBOL_ROW(1106, rt_simd_has_neon),
-    SPL_HOST_SYMBOL_ROW(1107, rt_simd_has_rvv),
-    SPL_HOST_SYMBOL_ROW(1108, rt_simd_has_sse),
-    SPL_HOST_SYMBOL_ROW(1109, rt_simd_hmax_f32x4),
-    SPL_HOST_SYMBOL_ROW(1110, rt_simd_hmin_f32x4),
-    SPL_HOST_SYMBOL_ROW(1111, rt_simd_mul_f32x4),
-    SPL_HOST_SYMBOL_ROW(1112, rt_simd_mul_f32x8),
-    SPL_HOST_SYMBOL_ROW(1113, rt_simd_mul_f64x4),
-    SPL_HOST_SYMBOL_ROW(1114, rt_simd_mul_i32x4),
-    SPL_HOST_SYMBOL_ROW(1115, rt_simd_mul_i32x8),
-    SPL_HOST_SYMBOL_ROW(1116, rt_simd_or_i32x4),
-    SPL_HOST_SYMBOL_ROW(1117, rt_simd_or_i32x8),
-    SPL_HOST_SYMBOL_ROW(1118, rt_simd_or_u32x4),
-    SPL_HOST_SYMBOL_ROW(1119, rt_simd_or_u64x4),
-    SPL_HOST_SYMBOL_ROW(1120, rt_simd_profile_name),
-    SPL_HOST_SYMBOL_ROW(1121, rt_simd_shl_i32x4),
-    SPL_HOST_SYMBOL_ROW(1122, rt_simd_shl_i32x8),
-    SPL_HOST_SYMBOL_ROW(1123, rt_simd_shl_u64x4),
-    SPL_HOST_SYMBOL_ROW(1124, rt_simd_shr_i32x4),
-    SPL_HOST_SYMBOL_ROW(1125, rt_simd_shr_i32x8),
-    SPL_HOST_SYMBOL_ROW(1126, rt_simd_shr_u64x4),
-    SPL_HOST_SYMBOL_ROW(1127, rt_simd_shuffle_u8x16),
-    SPL_HOST_SYMBOL_ROW(1128, rt_simd_str_equal),
-    SPL_HOST_SYMBOL_ROW(1129, rt_simd_str_last_index_of),
-    SPL_HOST_SYMBOL_ROW(1130, rt_simd_str_search),
-    SPL_HOST_SYMBOL_ROW(1131, rt_simd_sub_f32x4),
-    SPL_HOST_SYMBOL_ROW(1132, rt_simd_sub_f32x8),
-    SPL_HOST_SYMBOL_ROW(1133, rt_simd_sub_f64x4),
-    SPL_HOST_SYMBOL_ROW(1134, rt_simd_sub_i32x4),
-    SPL_HOST_SYMBOL_ROW(1135, rt_simd_sub_i32x8),
-    SPL_HOST_SYMBOL_ROW(1136, rt_simd_sub_i64x4),
-    SPL_HOST_SYMBOL_ROW(1137, rt_simd_sub_u32x4),
-    SPL_HOST_SYMBOL_ROW(1138, rt_simd_vec4u64_get),
-    SPL_HOST_SYMBOL_ROW(1139, rt_simd_xor_i32x4),
-    SPL_HOST_SYMBOL_ROW(1140, rt_simd_xor_i32x8),
-    SPL_HOST_SYMBOL_ROW(1141, rt_simd_xor_u32x4),
-    SPL_HOST_SYMBOL_ROW(1142, rt_simd_xor_u64x2),
-    SPL_HOST_SYMBOL_ROW(1143, rt_simd_xor_u64x4),
-    SPL_HOST_SYMBOL_ROW(1144, rt_simd_xor_u8x16),
-    SPL_HOST_SYMBOL_ROW(1145, rt_sleep_ms),
-    SPL_HOST_SYMBOL_ROW(1146, rt_sleep_ms_native),
-    SPL_HOST_SYMBOL_ROW(1147, rt_sleep_nanos),
-    SPL_HOST_SYMBOL_ROW(1148, rt_sleep_secs),
-    SPL_HOST_SYMBOL_ROW(1149, rt_slice),
-    SPL_HOST_SYMBOL_ROW(1150, rt_slice_text_bytes),
-    SPL_HOST_SYMBOL_ROW(1151, rt_snapshot_readonly_nofollow_v1),
-    SPL_HOST_SYMBOL_ROW(1152, rt_snapshot_symlink_create_nofollow_v1),
-    SPL_HOST_SYMBOL_ROW(1153, rt_snapshot_symlink_match_nofollow_v1),
-    SPL_HOST_SYMBOL_ROW(1154, rt_socket_nonblock_commit),
-    SPL_HOST_SYMBOL_ROW(1155, rt_socket_nonblock_mask),
-    SPL_HOST_SYMBOL_ROW(1156, rt_socket_nonblock_prepare),
-    SPL_HOST_SYMBOL_ROW(1157, rt_sort),
-    SPL_HOST_SYMBOL_ROW(1158, rt_sosix_darwin_bound_image_v1_start_value),
-    SPL_HOST_SYMBOL_ROW(1159, rt_sosix_darwin_snapshot_v1_ack_value),
-    SPL_HOST_SYMBOL_ROW(1160, rt_sosix_darwin_snapshot_v1_cancel_value),
-    SPL_HOST_SYMBOL_ROW(1161, rt_sosix_darwin_snapshot_v1_capabilities_value),
-    SPL_HOST_SYMBOL_ROW(1162, rt_sosix_darwin_snapshot_v1_output_value),
-    SPL_HOST_SYMBOL_ROW(1163, rt_sosix_darwin_snapshot_v1_poll_value),
-    SPL_HOST_SYMBOL_ROW(1164, rt_sosix_darwin_snapshot_v1_start_value),
-    SPL_HOST_SYMBOL_ROW(1165, rt_sosix_directory_pair_check_v1),
-    SPL_HOST_SYMBOL_ROW(1166, rt_sosix_directory_pair_close_v1),
-    SPL_HOST_SYMBOL_ROW(1167, rt_sosix_directory_pair_open_v1),
-    SPL_HOST_SYMBOL_ROW(1168, rt_sosix_directory_pair_revalidate_v1),
-    SPL_HOST_SYMBOL_ROW(1169, rt_sosix_directory_pair_snapshot_v1),
-    SPL_HOST_SYMBOL_ROW(1170, rt_stderr_flush),
-    SPL_HOST_SYMBOL_ROW(1171, rt_stderr_write),
-    SPL_HOST_SYMBOL_ROW(1172, rt_stdin_read),
-    SPL_HOST_SYMBOL_ROW(1173, rt_stdin_read_all),
-    SPL_HOST_SYMBOL_ROW(1174, rt_stdin_read_byte),
-    SPL_HOST_SYMBOL_ROW(1175, rt_stdin_read_line),
-    SPL_HOST_SYMBOL_ROW(1176, rt_stdin_read_timeout_v1),
-    SPL_HOST_SYMBOL_ROW(1177, rt_stdout_flush),
-    SPL_HOST_SYMBOL_ROW(1178, rt_stdout_write),
-    SPL_HOST_SYMBOL_ROW(1179, rt_store_barrier),
-    SPL_HOST_SYMBOL_ROW(1180, rt_strcat),
-    SPL_HOST_SYMBOL_ROW(1181, rt_strcat_tagged),
-    SPL_HOST_SYMBOL_ROW(1182, rt_strcmp),
-    SPL_HOST_SYMBOL_ROW(1183, rt_string_builder_finish),
-    SPL_HOST_SYMBOL_ROW(1184, rt_string_builder_free),
-    SPL_HOST_SYMBOL_ROW(1185, rt_string_builder_len),
-    SPL_HOST_SYMBOL_ROW(1186, rt_string_builder_new),
-    SPL_HOST_SYMBOL_ROW(1187, rt_string_builder_push),
-    SPL_HOST_SYMBOL_ROW(1188, rt_string_byte_at),
-    SPL_HOST_SYMBOL_ROW(1189, rt_string_bytes),
-    SPL_HOST_SYMBOL_ROW(1190, rt_string_char_at),
-    SPL_HOST_SYMBOL_ROW(1191, rt_string_char_code_at),
-    SPL_HOST_SYMBOL_ROW(1192, rt_string_char_count),
-    SPL_HOST_SYMBOL_ROW(1193, rt_string_chars),
-    SPL_HOST_SYMBOL_ROW(1194, rt_string_concat),
-    SPL_HOST_SYMBOL_ROW(1195, rt_string_contains),
-    SPL_HOST_SYMBOL_ROW(1196, rt_string_count),
-    SPL_HOST_SYMBOL_ROW(1197, rt_string_data),
-    SPL_HOST_SYMBOL_ROW(1198, rt_string_ends_with),
-    SPL_HOST_SYMBOL_ROW(1199, rt_string_eq),
-    SPL_HOST_SYMBOL_ROW(1200, rt_string_find),
-    SPL_HOST_SYMBOL_ROW(1201, rt_string_free),
-    SPL_HOST_SYMBOL_ROW(1202, rt_string_from_byte_array),
-    SPL_HOST_SYMBOL_ROW(1203, rt_string_hash),
-    SPL_HOST_SYMBOL_ROW(1204, rt_string_index_char),
-    SPL_HOST_SYMBOL_ROW(1205, rt_string_index_of),
-    SPL_HOST_SYMBOL_ROW(1206, rt_string_len),
-    SPL_HOST_SYMBOL_ROW(1207, rt_string_lines),
-    SPL_HOST_SYMBOL_ROW(1208, rt_string_new),
-    SPL_HOST_SYMBOL_ROW(1209, rt_string_new_literal),
-    SPL_HOST_SYMBOL_ROW(1210, rt_string_parse_int),
-    SPL_HOST_SYMBOL_ROW(1211, rt_string_partition),
-    SPL_HOST_SYMBOL_ROW(1212, rt_string_release_fresh),
-    SPL_HOST_SYMBOL_ROW(1213, rt_string_repeat),
-    SPL_HOST_SYMBOL_ROW(1214, rt_string_replace),
-    SPL_HOST_SYMBOL_ROW(1215, rt_string_rfind),
-    SPL_HOST_SYMBOL_ROW(1216, rt_string_rpartition),
-    SPL_HOST_SYMBOL_ROW(1217, rt_string_slice_fresh),
-    SPL_HOST_SYMBOL_ROW(1218, rt_string_split),
-    SPL_HOST_SYMBOL_ROW(1219, rt_string_split_limit),
-    SPL_HOST_SYMBOL_ROW(1220, rt_string_starts_with),
-    SPL_HOST_SYMBOL_ROW(1221, rt_string_substr_from),
-    SPL_HOST_SYMBOL_ROW(1222, rt_string_to_byte_array),
-    SPL_HOST_SYMBOL_ROW(1223, rt_string_to_float),
-    SPL_HOST_SYMBOL_ROW(1224, rt_string_to_int),
-    SPL_HOST_SYMBOL_ROW(1225, rt_string_to_int_any),
-    SPL_HOST_SYMBOL_ROW(1226, rt_string_to_int_lenient),
-    SPL_HOST_SYMBOL_ROW(1227, rt_string_to_lower),
-    SPL_HOST_SYMBOL_ROW(1228, rt_string_to_upper),
-    SPL_HOST_SYMBOL_ROW(1229, rt_string_trim),
-    SPL_HOST_SYMBOL_ROW(1230, rt_string_trim_end),
-    SPL_HOST_SYMBOL_ROW(1231, rt_string_trim_end_matches),
-    SPL_HOST_SYMBOL_ROW(1232, rt_string_trim_start),
-    SPL_HOST_SYMBOL_ROW(1233, rt_string_trim_start_matches),
-    SPL_HOST_SYMBOL_ROW(1234, rt_string_unscoped),
-    SPL_HOST_SYMBOL_ROW(1235, rt_strlen),
-    SPL_HOST_SYMBOL_ROW(1236, rt_struct_alloc_typed),
-    SPL_HOST_SYMBOL_ROW(1237, rt_sysctlbyname_i32),
-    SPL_HOST_SYMBOL_ROW(1238, rt_tagged_add),
-    SPL_HOST_SYMBOL_ROW(1239, rt_term_enable_ansi),
-    SPL_HOST_SYMBOL_ROW(1240, rt_term_flush),
-    SPL_HOST_SYMBOL_ROW(1241, rt_term_write),
-    SPL_HOST_SYMBOL_ROW(1242, rt_terminal_disable_raw_mode),
-    SPL_HOST_SYMBOL_ROW(1243, rt_terminal_enable_raw_mode),
-    SPL_HOST_SYMBOL_ROW(1244, rt_terminal_get_size),
-    SPL_HOST_SYMBOL_ROW(1245, rt_terminal_is_tty),
-    SPL_HOST_SYMBOL_ROW(1246, rt_terminal_stdout_is_tty),
-    SPL_HOST_SYMBOL_ROW(1247, rt_text_cmp_any),
-    SPL_HOST_SYMBOL_ROW(1248, rt_text_count_codepoints),
-    SPL_HOST_SYMBOL_ROW(1249, rt_text_count_codepoints_cached),
-    SPL_HOST_SYMBOL_ROW(1250, rt_text_eq_any),
-    SPL_HOST_SYMBOL_ROW(1251, rt_text_find),
-    SPL_HOST_SYMBOL_ROW(1252, rt_text_is_ascii),
-    SPL_HOST_SYMBOL_ROW(1253, rt_text_slice_audit_level),
-    SPL_HOST_SYMBOL_ROW(1254, rt_text_slice_audit_note),
-    SPL_HOST_SYMBOL_ROW(1255, rt_text_to_bytes),
-    SPL_HOST_SYMBOL_ROW(1256, rt_text_to_lower_ascii),
-    SPL_HOST_SYMBOL_ROW(1257, rt_text_to_upper_ascii),
-    SPL_HOST_SYMBOL_ROW(1258, rt_text_validate_utf8),
-    SPL_HOST_SYMBOL_ROW(1259, rt_thread_available_parallelism),
-    SPL_HOST_SYMBOL_ROW(1260, rt_thread_current_cpu),
-    SPL_HOST_SYMBOL_ROW(1261, rt_thread_error),
-    SPL_HOST_SYMBOL_ROW(1262, rt_thread_free),
-    SPL_HOST_SYMBOL_ROW(1263, rt_thread_id),
-    SPL_HOST_SYMBOL_ROW(1264, rt_thread_is_done),
-    SPL_HOST_SYMBOL_ROW(1265, rt_thread_join),
-    SPL_HOST_SYMBOL_ROW(1266, rt_thread_local_free),
-    SPL_HOST_SYMBOL_ROW(1267, rt_thread_local_get),
-    SPL_HOST_SYMBOL_ROW(1268, rt_thread_local_get_i64),
-    SPL_HOST_SYMBOL_ROW(1269, rt_thread_local_new),
-    SPL_HOST_SYMBOL_ROW(1270, rt_thread_local_set),
-    SPL_HOST_SYMBOL_ROW(1271, rt_thread_local_set_i64),
-    SPL_HOST_SYMBOL_ROW(1272, rt_thread_pin_current),
-    SPL_HOST_SYMBOL_ROW(1273, rt_thread_sleep),
-    SPL_HOST_SYMBOL_ROW(1274, rt_thread_spawn_isolated),
-    SPL_HOST_SYMBOL_ROW(1275, rt_thread_spawn_isolated_with_args),
-    SPL_HOST_SYMBOL_ROW(1276, rt_thread_yield),
-    SPL_HOST_SYMBOL_ROW(1277, rt_time_day),
-    SPL_HOST_SYMBOL_ROW(1278, rt_time_format),
-    SPL_HOST_SYMBOL_ROW(1279, rt_time_hour),
-    SPL_HOST_SYMBOL_ROW(1280, rt_time_millis),
-    SPL_HOST_SYMBOL_ROW(1281, rt_time_minute),
-    SPL_HOST_SYMBOL_ROW(1282, rt_time_monotonic_ns),
-    SPL_HOST_SYMBOL_ROW(1283, rt_time_month),
-    SPL_HOST_SYMBOL_ROW(1284, rt_time_ms),
-    SPL_HOST_SYMBOL_ROW(1285, rt_time_now),
-    SPL_HOST_SYMBOL_ROW(1286, rt_time_now_iso),
-    SPL_HOST_SYMBOL_ROW(1287, rt_time_now_micros),
-    SPL_HOST_SYMBOL_ROW(1288, rt_time_now_monotonic_ms),
-    SPL_HOST_SYMBOL_ROW(1289, rt_time_now_nanos),
-    SPL_HOST_SYMBOL_ROW(1290, rt_time_now_seconds),
-    SPL_HOST_SYMBOL_ROW(1291, rt_time_now_seconds_f64),
-    SPL_HOST_SYMBOL_ROW(1292, rt_time_now_unix_micros),
-    SPL_HOST_SYMBOL_ROW(1293, rt_time_now_unix_millis),
-    SPL_HOST_SYMBOL_ROW(1294, rt_time_second),
-    SPL_HOST_SYMBOL_ROW(1295, rt_time_year),
-    SPL_HOST_SYMBOL_ROW(1296, rt_timestamp_diff_seconds),
-    SPL_HOST_SYMBOL_ROW(1297, rt_timestamp_from_iso),
-    SPL_HOST_SYMBOL_ROW(1298, rt_timestamp_parse),
-    SPL_HOST_SYMBOL_ROW(1299, rt_timestamp_to_iso),
-    SPL_HOST_SYMBOL_ROW(1300, rt_timestamp_to_string),
-    SPL_HOST_SYMBOL_ROW(1301, rt_tls13_sha256),
-    SPL_HOST_SYMBOL_ROW(1302, rt_tls_wire_from_bytes),
-    SPL_HOST_SYMBOL_ROW(1303, rt_to_int_dynamic),
-    SPL_HOST_SYMBOL_ROW(1304, rt_to_string),
-    SPL_HOST_SYMBOL_ROW(1305, rt_transient_array_scope_begin),
-    SPL_HOST_SYMBOL_ROW(1306, rt_transient_array_scope_end),
-    SPL_HOST_SYMBOL_ROW(1307, rt_transient_array_scope_identity_v1),
-    SPL_HOST_SYMBOL_ROW(1308, rt_transient_array_scope_pause),
-    SPL_HOST_SYMBOL_ROW(1309, rt_transient_array_scope_state_v1),
-    SPL_HOST_SYMBOL_ROW(1310, rt_transient_heap_adopt),
-    SPL_HOST_SYMBOL_ROW(1311, rt_transient_heap_promote),
-    SPL_HOST_SYMBOL_ROW(1312, rt_transient_heap_promote_share_begin),
-    SPL_HOST_SYMBOL_ROW(1313, rt_transient_heap_promote_share_end),
-    SPL_HOST_SYMBOL_ROW(1314, rt_trap_div_zero),
-    SPL_HOST_SYMBOL_ROW(1315, rt_trap_negative_exponent),
-    SPL_HOST_SYMBOL_ROW(1316, rt_try_is_absent),
-    SPL_HOST_SYMBOL_ROW(1317, rt_tuple_get),
-    SPL_HOST_SYMBOL_ROW(1318, rt_tuple_len),
-    SPL_HOST_SYMBOL_ROW(1319, rt_tuple_new),
-    SPL_HOST_SYMBOL_ROW(1320, rt_tuple_set),
-    SPL_HOST_SYMBOL_ROW(1321, rt_typed_bytes_u32_le_at),
-    SPL_HOST_SYMBOL_ROW(1322, rt_typed_bytes_u64_le_at),
-    SPL_HOST_SYMBOL_ROW(1323, rt_typed_bytes_u64_le_unchecked),
-    SPL_HOST_SYMBOL_ROW(1324, rt_typed_bytes_u8_data_at),
-    SPL_HOST_SYMBOL_ROW(1325, rt_typed_bytes_u8_push),
-    SPL_HOST_SYMBOL_ROW(1326, rt_typed_bytes_u8_unchecked),
-    SPL_HOST_SYMBOL_ROW(1327, rt_typed_f64_at),
-    SPL_HOST_SYMBOL_ROW(1328, rt_typed_f64_push),
-    SPL_HOST_SYMBOL_ROW(1329, rt_typed_f64_set),
-    SPL_HOST_SYMBOL_ROW(1330, rt_typed_f64_store_type_trap),
-    SPL_HOST_SYMBOL_ROW(1331, rt_typed_words_i64_at),
-    SPL_HOST_SYMBOL_ROW(1332, rt_typed_words_i64_push),
-    SPL_HOST_SYMBOL_ROW(1333, rt_typed_words_i64_set),
-    SPL_HOST_SYMBOL_ROW(1334, rt_typed_words_u32_at),
-    SPL_HOST_SYMBOL_ROW(1335, rt_typed_words_u32_push),
-    SPL_HOST_SYMBOL_ROW(1336, rt_typed_words_u32_set),
-    SPL_HOST_SYMBOL_ROW(1337, rt_typed_words_u64_at),
-    SPL_HOST_SYMBOL_ROW(1338, rt_typed_words_u64_push),
-    SPL_HOST_SYMBOL_ROW(1339, rt_typed_words_u64_raw_data_at),
-    SPL_HOST_SYMBOL_ROW(1340, rt_typed_words_u64_set),
-    SPL_HOST_SYMBOL_ROW(1341, rt_typed_words_u64_store_known_data_at),
-    SPL_HOST_SYMBOL_ROW(1342, rt_u32s_from_raw),
-    SPL_HOST_SYMBOL_ROW(1343, rt_unit_inner),
-    SPL_HOST_SYMBOL_ROW(1344, rt_unit_type_id),
-    SPL_HOST_SYMBOL_ROW(1345, rt_unix_socket_connect),
-    SPL_HOST_SYMBOL_ROW(1346, rt_unwrap_or_self),
-    SPL_HOST_SYMBOL_ROW(1347, rt_unwrap_or_trap),
-    SPL_HOST_SYMBOL_ROW(1348, rt_unwrap_or_value),
-    SPL_HOST_SYMBOL_ROW(1349, rt_utf8_count_codepoints),
-    SPL_HOST_SYMBOL_ROW(1350, rt_utf8_find_invalid),
-    SPL_HOST_SYMBOL_ROW(1351, rt_utf8_validate),
-    SPL_HOST_SYMBOL_ROW(1352, rt_uuid_v4),
-    SPL_HOST_SYMBOL_ROW(1353, rt_value_add),
-    SPL_HOST_SYMBOL_ROW(1354, rt_value_as_bool),
-    SPL_HOST_SYMBOL_ROW(1355, rt_value_as_float),
-    SPL_HOST_SYMBOL_ROW(1356, rt_value_as_int),
-    SPL_HOST_SYMBOL_ROW(1357, rt_value_as_int_wide),
-    SPL_HOST_SYMBOL_ROW(1358, rt_value_as_u64),
-    SPL_HOST_SYMBOL_ROW(1359, rt_value_bool),
-    SPL_HOST_SYMBOL_ROW(1360, rt_value_cmp),
-    SPL_HOST_SYMBOL_ROW(1361, rt_value_div),
-    SPL_HOST_SYMBOL_ROW(1362, rt_value_eq),
-    SPL_HOST_SYMBOL_ROW(1363, rt_value_float),
-    SPL_HOST_SYMBOL_ROW(1364, rt_value_format),
-    SPL_HOST_SYMBOL_ROW(1365, rt_value_format_string),
-    SPL_HOST_SYMBOL_ROW(1366, rt_value_ge),
-    SPL_HOST_SYMBOL_ROW(1367, rt_value_gt),
-    SPL_HOST_SYMBOL_ROW(1368, rt_value_hash),
-    SPL_HOST_SYMBOL_ROW(1369, rt_value_int),
-    SPL_HOST_SYMBOL_ROW(1370, rt_value_int_wide),
-    SPL_HOST_SYMBOL_ROW(1371, rt_value_is_array),
-    SPL_HOST_SYMBOL_ROW(1372, rt_value_is_bool),
-    SPL_HOST_SYMBOL_ROW(1373, rt_value_is_float),
-    SPL_HOST_SYMBOL_ROW(1374, rt_value_is_int),
-    SPL_HOST_SYMBOL_ROW(1375, rt_value_is_nil),
-    SPL_HOST_SYMBOL_ROW(1376, rt_value_is_u64),
-    SPL_HOST_SYMBOL_ROW(1377, rt_value_is_uint),
-    SPL_HOST_SYMBOL_ROW(1378, rt_value_is_unit),
-    SPL_HOST_SYMBOL_ROW(1379, rt_value_le),
-    SPL_HOST_SYMBOL_ROW(1380, rt_value_lt),
-    SPL_HOST_SYMBOL_ROW(1381, rt_value_mod),
-    SPL_HOST_SYMBOL_ROW(1382, rt_value_mul),
-    SPL_HOST_SYMBOL_ROW(1383, rt_value_ne),
-    SPL_HOST_SYMBOL_ROW(1384, rt_value_neg),
-    SPL_HOST_SYMBOL_ROW(1385, rt_value_nil),
-    SPL_HOST_SYMBOL_ROW(1386, rt_value_sub),
-    SPL_HOST_SYMBOL_ROW(1387, rt_value_to_string),
-    SPL_HOST_SYMBOL_ROW(1388, rt_value_truthy),
-    SPL_HOST_SYMBOL_ROW(1389, rt_value_u64),
-    SPL_HOST_SYMBOL_ROW(1390, rt_value_u64_compact),
-    SPL_HOST_SYMBOL_ROW(1391, rt_value_unbox_int),
-    SPL_HOST_SYMBOL_ROW(1392, rt_value_unit),
-    SPL_HOST_SYMBOL_ROW(1393, rt_volatile_read_u16),
-    SPL_HOST_SYMBOL_ROW(1394, rt_volatile_read_u32),
-    SPL_HOST_SYMBOL_ROW(1395, rt_volatile_read_u64),
-    SPL_HOST_SYMBOL_ROW(1396, rt_volatile_read_u8),
-    SPL_HOST_SYMBOL_ROW(1397, rt_volatile_write_u16),
-    SPL_HOST_SYMBOL_ROW(1398, rt_volatile_write_u32),
-    SPL_HOST_SYMBOL_ROW(1399, rt_volatile_write_u64),
-    SPL_HOST_SYMBOL_ROW(1400, rt_volatile_write_u8),
-    SPL_HOST_SYMBOL_ROW(1401, rt_vulkan_copy_u32_slots),
-    SPL_HOST_SYMBOL_ROW(1402, rt_vulkan_dependency_quarantine_lock),
-    SPL_HOST_SYMBOL_ROW(1403, rt_vulkan_dependency_quarantine_unlock),
-    SPL_HOST_SYMBOL_ROW(1404, rt_webgpu_compute_draw),
-    SPL_HOST_SYMBOL_ROW(1405, rt_webgpu_create_surface),
-    SPL_HOST_SYMBOL_ROW(1406, rt_webgpu_destroy_surface),
-    SPL_HOST_SYMBOL_ROW(1407, rt_webgpu_init),
-    SPL_HOST_SYMBOL_ROW(1408, rt_webgpu_is_available),
-    SPL_HOST_SYMBOL_ROW(1409, rt_webgpu_present),
-    SPL_HOST_SYMBOL_ROW(1410, rt_webgpu_shutdown),
-    SPL_HOST_SYMBOL_ROW(1411, rt_webgpu_upload_pixels),
-    SPL_HOST_SYMBOL_ROW(1412, rt_win32_dib_create),
-    SPL_HOST_SYMBOL_ROW(1413, rt_win32_dib_fill_rect),
-    SPL_HOST_SYMBOL_ROW(1414, rt_win32_dib_free),
-    SPL_HOST_SYMBOL_ROW(1415, rt_win32_dib_present),
-    SPL_HOST_SYMBOL_ROW(1416, rt_win32_dib_present_rect),
-    SPL_HOST_SYMBOL_ROW(1417, rt_win32_dib_read_pixel),
-    SPL_HOST_SYMBOL_ROW(1418, rt_win32_dib_resize),
-    SPL_HOST_SYMBOL_ROW(1419, rt_win32_event_lparam),
-    SPL_HOST_SYMBOL_ROW(1420, rt_win32_event_poll),
-    SPL_HOST_SYMBOL_ROW(1421, rt_win32_event_wparam),
-    SPL_HOST_SYMBOL_ROW(1422, rt_win32_message_pump),
-    SPL_HOST_SYMBOL_ROW(1423, rt_win32_window_close),
-    SPL_HOST_SYMBOL_ROW(1424, rt_win32_window_raw_hwnd),
-    SPL_HOST_SYMBOL_ROW(1425, rt_win32_window_resize),
-    SPL_HOST_SYMBOL_ROW(1426, rt_win_compare_object_handles),
-    SPL_HOST_SYMBOL_ROW(1427, rt_win_https_get_bounded_v1),
-    SPL_HOST_SYMBOL_ROW(1428, rt_win_https_stream_close_v1),
-    SPL_HOST_SYMBOL_ROW(1429, rt_win_https_stream_open_v1),
-    SPL_HOST_SYMBOL_ROW(1430, rt_win_https_stream_read_v1),
-    SPL_HOST_SYMBOL_ROW(1431, rt_windows_journal_close_v1),
-    SPL_HOST_SYMBOL_ROW(1432, rt_windows_journal_compare_replace_v1),
-    SPL_HOST_SYMBOL_ROW(1433, rt_windows_journal_consumption_claim_v1),
-    SPL_HOST_SYMBOL_ROW(1434, rt_windows_journal_live_v1),
-    SPL_HOST_SYMBOL_ROW(1435, rt_windows_journal_open_v1),
-    SPL_HOST_SYMBOL_ROW(1436, rt_windows_journal_publish_v1),
-    SPL_HOST_SYMBOL_ROW(1437, rt_windows_journal_read_v1),
-    SPL_HOST_SYMBOL_ROW(1438, rt_windows_journal_replace_v1),
-    SPL_HOST_SYMBOL_ROW(1439, rt_windows_pipe_file_mode_v1),
-    SPL_HOST_SYMBOL_ROW(1440, rt_windows_private_adopt_published_read_v2),
-    SPL_HOST_SYMBOL_ROW(1441, rt_windows_private_alloc_v1),
-    SPL_HOST_SYMBOL_ROW(1442, rt_windows_private_check_v1),
-    SPL_HOST_SYMBOL_ROW(1443, rt_windows_private_directory_v1),
-    SPL_HOST_SYMBOL_ROW(1444, rt_windows_private_file_close_v1),
-    SPL_HOST_SYMBOL_ROW(1445, rt_windows_private_file_read_v1),
-    SPL_HOST_SYMBOL_ROW(1446, rt_windows_private_file_seal_v1),
-    SPL_HOST_SYMBOL_ROW(1447, rt_windows_private_file_size_v1),
-    SPL_HOST_SYMBOL_ROW(1448, rt_windows_private_file_v1),
-    SPL_HOST_SYMBOL_ROW(1449, rt_windows_private_file_write_v1),
-    SPL_HOST_SYMBOL_ROW(1450, rt_windows_private_free_v1),
-    SPL_HOST_SYMBOL_ROW(1451, rt_windows_private_publish_v1),
-    SPL_HOST_SYMBOL_ROW(1452, rt_windows_private_read_directory_v2),
-    SPL_HOST_SYMBOL_ROW(1453, rt_windows_private_read_file_check_v2),
-    SPL_HOST_SYMBOL_ROW(1454, rt_windows_private_read_file_close_v2),
-    SPL_HOST_SYMBOL_ROW(1455, rt_windows_private_read_file_open_v2),
-    SPL_HOST_SYMBOL_ROW(1456, rt_windows_private_read_file_read_v2),
-    SPL_HOST_SYMBOL_ROW(1457, rt_windows_private_read_file_size_v2),
-    SPL_HOST_SYMBOL_ROW(1458, rt_windows_private_read_root_close_v2),
-    SPL_HOST_SYMBOL_ROW(1459, rt_windows_private_read_root_open_v2),
-    SPL_HOST_SYMBOL_ROW(1460, rt_windows_private_read_root_ready_v2),
-    SPL_HOST_SYMBOL_ROW(1461, rt_windows_private_root_close_v1),
-    SPL_HOST_SYMBOL_ROW(1462, rt_windows_private_root_open_v1),
-    SPL_HOST_SYMBOL_ROW(1463, rt_windows_private_root_ready_v1),
-    SPL_HOST_SYMBOL_ROW(1464, rt_windows_private_roots_same_directory_v2),
-    SPL_HOST_SYMBOL_ROW(1465, rt_windows_private_stage_discard_v2),
-    SPL_HOST_SYMBOL_ROW(1466, rt_windows_pty_owner_thread_guard_v1),
-    SPL_HOST_SYMBOL_ROW(1467, rt_winit_buffer_blend_rect),
-    SPL_HOST_SYMBOL_ROW(1468, rt_winit_buffer_blur),
-    SPL_HOST_SYMBOL_ROW(1469, rt_winit_buffer_create),
-    SPL_HOST_SYMBOL_ROW(1470, rt_winit_buffer_fill_rect),
-    SPL_HOST_SYMBOL_ROW(1471, rt_winit_buffer_free),
-    SPL_HOST_SYMBOL_ROW(1472, rt_winit_buffer_gradient_v),
-    SPL_HOST_SYMBOL_ROW(1473, rt_winit_buffer_present),
-    SPL_HOST_SYMBOL_ROW(1474, rt_winit_buffer_read_pixel),
-    SPL_HOST_SYMBOL_ROW(1475, rt_winit_event_free),
-    SPL_HOST_SYMBOL_ROW(1476, rt_winit_event_get_type),
-    SPL_HOST_SYMBOL_ROW(1477, rt_winit_event_key_keycode),
-    SPL_HOST_SYMBOL_ROW(1478, rt_winit_event_key_packed),
-    SPL_HOST_SYMBOL_ROW(1479, rt_winit_event_key_pressed),
-    SPL_HOST_SYMBOL_ROW(1480, rt_winit_event_key_scancode),
-    SPL_HOST_SYMBOL_ROW(1481, rt_winit_event_key_shifted),
-    SPL_HOST_SYMBOL_ROW(1482, rt_winit_event_loop_free),
-    SPL_HOST_SYMBOL_ROW(1483, rt_winit_event_loop_new),
-    SPL_HOST_SYMBOL_ROW(1484, rt_winit_event_loop_poll_events),
-    SPL_HOST_SYMBOL_ROW(1485, rt_winit_event_loop_wait_events),
-    SPL_HOST_SYMBOL_ROW(1486, rt_winit_event_mouse_button),
-    SPL_HOST_SYMBOL_ROW(1487, rt_winit_event_mouse_pressed),
-    SPL_HOST_SYMBOL_ROW(1488, rt_winit_event_mouse_x_milli),
-    SPL_HOST_SYMBOL_ROW(1489, rt_winit_event_mouse_y_milli),
-    SPL_HOST_SYMBOL_ROW(1490, rt_winit_event_text_byte),
-    SPL_HOST_SYMBOL_ROW(1491, rt_winit_event_text_len),
-    SPL_HOST_SYMBOL_ROW(1492, rt_winit_event_wheel_x_milli),
-    SPL_HOST_SYMBOL_ROW(1493, rt_winit_event_wheel_y_milli),
-    SPL_HOST_SYMBOL_ROW(1494, rt_winit_event_window_x),
-    SPL_HOST_SYMBOL_ROW(1495, rt_winit_event_window_y),
-    SPL_HOST_SYMBOL_ROW(1496, rt_winit_window_free),
-    SPL_HOST_SYMBOL_ROW(1497, rt_winit_window_inner_height),
-    SPL_HOST_SYMBOL_ROW(1498, rt_winit_window_inner_width),
-    SPL_HOST_SYMBOL_ROW(1499, rt_winit_window_is_fullscreen),
-    SPL_HOST_SYMBOL_ROW(1500, rt_winit_window_new),
-    SPL_HOST_SYMBOL_ROW(1501, rt_winit_window_position_x),
-    SPL_HOST_SYMBOL_ROW(1502, rt_winit_window_position_y),
-    SPL_HOST_SYMBOL_ROW(1503, rt_winit_window_present_staged),
-    SPL_HOST_SYMBOL_ROW(1504, rt_winit_window_scale_factor_milli),
-    SPL_HOST_SYMBOL_ROW(1505, rt_winit_window_set_fullscreen),
-    SPL_HOST_SYMBOL_ROW(1506, rt_winit_window_set_position),
-    SPL_HOST_SYMBOL_ROW(1507, rt_winit_window_stage_clear),
-    SPL_HOST_SYMBOL_ROW(1508, rt_winit_window_staging_ptr),
-    SPL_HOST_SYMBOL_ROW(1509, rt_winit_window_surface_display),
-    SPL_HOST_SYMBOL_ROW(1510, rt_winit_window_surface_kind),
-    SPL_HOST_SYMBOL_ROW(1511, rt_winit_window_surface_window),
-    SPL_HOST_SYMBOL_ROW(1512, rt_workspace_storage_close_retained_v1),
-    SPL_HOST_SYMBOL_ROW(1513, rt_workspace_storage_forget_released_v1),
-    SPL_HOST_SYMBOL_ROW(1514, rt_workspace_storage_observe_v1),
-    SPL_HOST_SYMBOL_ROW(1515, rt_workspace_storage_open_v1),
-    SPL_HOST_SYMBOL_ROW(1516, rt_workspace_storage_prepare_executable_v1),
-    SPL_HOST_SYMBOL_ROW(1517, rt_workspace_storage_release_if_absent_v1),
-    SPL_HOST_SYMBOL_ROW(1518, rt_write_cr3),
-    SPL_HOST_SYMBOL_ROW(1519, rt_write_fill_u32s_to_raw_checksum),
-    SPL_HOST_SYMBOL_ROW(1520, rt_write_u32s_strided_to_raw),
-    SPL_HOST_SYMBOL_ROW(1521, rt_write_u32s_to_raw),
-    SPL_HOST_SYMBOL_ROW(1522, rt_x86_avx512_os_state_usable),
-    SPL_HOST_SYMBOL_ROW(1523, rt_xgetbv),
-    SPL_HOST_SYMBOL_ROW(1524, rt_xxh3_128_text),
-    SPL_HOST_SYMBOL_ROW(1525, sin),
-    SPL_HOST_SYMBOL_ROW(1526, spl_bits_to_f64),
-    SPL_HOST_SYMBOL_ROW(1527, spl_collection_capture_abort),
-    SPL_HOST_SYMBOL_ROW(1528, spl_collection_capture_begin),
-    SPL_HOST_SYMBOL_ROW(1529, spl_collection_capture_finish),
-    SPL_HOST_SYMBOL_ROW(1530, spl_collection_capture_note_filter),
-    SPL_HOST_SYMBOL_ROW(1531, spl_collection_capture_note_hash_probe),
-    SPL_HOST_SYMBOL_ROW(1532, spl_collection_capture_note_lookup),
-    SPL_HOST_SYMBOL_ROW(1533, spl_collection_capture_note_loop),
-    SPL_HOST_SYMBOL_ROW(1534, spl_collection_capture_note_materialization),
-    SPL_HOST_SYMBOL_ROW(1535, spl_collection_capture_note_size),
-    SPL_HOST_SYMBOL_ROW(1536, spl_condvar_broadcast),
-    SPL_HOST_SYMBOL_ROW(1537, spl_condvar_create),
-    SPL_HOST_SYMBOL_ROW(1538, spl_condvar_destroy),
-    SPL_HOST_SYMBOL_ROW(1539, spl_condvar_signal),
-    SPL_HOST_SYMBOL_ROW(1540, spl_condvar_wait),
-    SPL_HOST_SYMBOL_ROW(1541, spl_condvar_wait_timeout),
-    SPL_HOST_SYMBOL_ROW(1542, spl_erased_key_hash),
-    SPL_HOST_SYMBOL_ROW(1543, spl_f64_to_bits),
-    SPL_HOST_SYMBOL_ROW(1544, spl_fonts_call_init_blob),
-    SPL_HOST_SYMBOL_ROW(1545, spl_fonts_call_init_path),
-    SPL_HOST_SYMBOL_ROW(1546, spl_fonts_call_layout_text),
-    SPL_HOST_SYMBOL_ROW(1547, spl_i64_is_zero),
-    SPL_HOST_SYMBOL_ROW(1548, spl_memtrack_bytes_since),
-    SPL_HOST_SYMBOL_ROW(1549, spl_memtrack_clear_listener),
-    SPL_HOST_SYMBOL_ROW(1550, spl_memtrack_count_since),
-    SPL_HOST_SYMBOL_ROW(1551, spl_memtrack_disable),
-    SPL_HOST_SYMBOL_ROW(1552, spl_memtrack_dump_since),
-    SPL_HOST_SYMBOL_ROW(1553, spl_memtrack_enable),
-    SPL_HOST_SYMBOL_ROW(1554, spl_memtrack_is_enabled),
-    SPL_HOST_SYMBOL_ROW(1555, spl_memtrack_live_bytes),
-    SPL_HOST_SYMBOL_ROW(1556, spl_memtrack_live_count),
-    SPL_HOST_SYMBOL_ROW(1557, spl_memtrack_reset),
-    SPL_HOST_SYMBOL_ROW(1558, spl_memtrack_set_listener),
-    SPL_HOST_SYMBOL_ROW(1559, spl_memtrack_snapshot),
-    SPL_HOST_SYMBOL_ROW(1560, spl_mutex_create),
-    SPL_HOST_SYMBOL_ROW(1561, spl_mutex_destroy),
-    SPL_HOST_SYMBOL_ROW(1562, spl_mutex_lock),
-    SPL_HOST_SYMBOL_ROW(1563, spl_mutex_try_lock),
-    SPL_HOST_SYMBOL_ROW(1564, spl_mutex_unlock),
-    SPL_HOST_SYMBOL_ROW(1565, spl_ordered_key_cmp),
-    SPL_HOST_SYMBOL_ROW(1566, spl_rdma_alloc_pd),
-    SPL_HOST_SYMBOL_ROW(1567, spl_rdma_connect_loopback),
-    SPL_HOST_SYMBOL_ROW(1568, spl_rdma_create_cq),
-    SPL_HOST_SYMBOL_ROW(1569, spl_rdma_create_qp),
-    SPL_HOST_SYMBOL_ROW(1570, spl_rdma_dealloc_pd),
-    SPL_HOST_SYMBOL_ROW(1571, spl_rdma_dereg_mr),
-    SPL_HOST_SYMBOL_ROW(1572, spl_rdma_destroy_cq),
-    SPL_HOST_SYMBOL_ROW(1573, spl_rdma_destroy_qp),
-    SPL_HOST_SYMBOL_ROW(1574, spl_rdma_has_rdmacm_library),
-    SPL_HOST_SYMBOL_ROW(1575, spl_rdma_has_verbs_library),
-    SPL_HOST_SYMBOL_ROW(1576, spl_rdma_mr_lkey),
-    SPL_HOST_SYMBOL_ROW(1577, spl_rdma_mr_rkey),
-    SPL_HOST_SYMBOL_ROW(1578, spl_rdma_pd_is_hardware),
-    SPL_HOST_SYMBOL_ROW(1579, spl_rdma_poll_byte_len),
-    SPL_HOST_SYMBOL_ROW(1580, spl_rdma_poll_cq),
-    SPL_HOST_SYMBOL_ROW(1581, spl_rdma_poll_status),
-    SPL_HOST_SYMBOL_ROW(1582, spl_rdma_poll_wr_id),
-    SPL_HOST_SYMBOL_ROW(1583, spl_rdma_post_recv),
-    SPL_HOST_SYMBOL_ROW(1584, spl_rdma_post_send),
-    SPL_HOST_SYMBOL_ROW(1585, spl_rdma_probe_devices),
-    SPL_HOST_SYMBOL_ROW(1586, spl_rdma_reg_mr),
-    SPL_HOST_SYMBOL_ROW(1587, spl_scv_wasm_parse_blob_copy),
-    SPL_HOST_SYMBOL_ROW(1588, spl_str_ptr),
-    SPL_HOST_SYMBOL_ROW(1589, spl_str_slice),
-    SPL_HOST_SYMBOL_ROW(1590, spl_thread_cpu_count),
-    SPL_HOST_SYMBOL_ROW(1591, spl_thread_create),
-    SPL_HOST_SYMBOL_ROW(1592, spl_thread_current_id),
-    SPL_HOST_SYMBOL_ROW(1593, spl_thread_detach),
-    SPL_HOST_SYMBOL_ROW(1594, spl_thread_join),
-    SPL_HOST_SYMBOL_ROW(1595, spl_thread_pool_spawn_worker),
-    SPL_HOST_SYMBOL_ROW(1596, spl_thread_sleep),
-    SPL_HOST_SYMBOL_ROW(1597, spl_thread_yield),
-    SPL_HOST_SYMBOL_ROW(1598, spl_wffi_call_bool1_checked),
-    SPL_HOST_SYMBOL_ROW(1599, spl_wffi_call_i32_i64_u32_u32_f64_bits),
-    SPL_HOST_SYMBOL_ROW(1600, spl_wffi_call_i64),
-    SPL_HOST_SYMBOL_ROW(1601, spl_wffi_call_i64_checked),
-    SPL_HOST_SYMBOL_ROW(1602, spl_wffi_call_i64_with_bytes),
-    SPL_HOST_SYMBOL_ROW(1603, spl_wffi_call_i64_with_bytes_checked),
-    SPL_HOST_SYMBOL_ROW(1604, spl_wffi_cutlass_gemm_inspect_v1),
-    SPL_HOST_SYMBOL_ROW(1605, spl_wffi_cutlass_gemm_submit_v1),
-    SPL_HOST_SYMBOL_ROW(1606, spl_wffi_tile_aot_executor_prepare_v1),
-    SPL_HOST_SYMBOL_ROW(1607, spl_wffi_tile_aot_executor_retire_v1),
-    SPL_HOST_SYMBOL_ROW(1608, spl_wffi_try_call_i64_out),
-    SPL_HOST_SYMBOL_ROW(1609, sqrt),
-    SPL_HOST_SYMBOL_ROW(1610, sys_get_args),
-    SPL_HOST_SYMBOL_ROW(1611, tan),
-    SPL_HOST_SYMBOL_ROW(1612, trunc),
+    SPL_HOST_SYMBOL_ROW(669, rt_mlkem_ntt_simd_backend),
+    SPL_HOST_SYMBOL_ROW(670, rt_mlkem_ntt_simd_batch),
+    SPL_HOST_SYMBOL_ROW(671, rt_mlkem_ntt_simd_hits),
+    SPL_HOST_SYMBOL_ROW(672, rt_mlkem_ntt_simd_observed_rvv_vlen_bits),
+    SPL_HOST_SYMBOL_ROW(673, rt_mlkem_ntt_simd_reset),
+    SPL_HOST_SYMBOL_ROW(674, rt_mlock),
+    SPL_HOST_SYMBOL_ROW(675, rt_mmap),
+    SPL_HOST_SYMBOL_ROW(676, rt_mmap_create),
+    SPL_HOST_SYMBOL_ROW(677, rt_mmap_raw),
+    SPL_HOST_SYMBOL_ROW(678, rt_mprotect),
+    SPL_HOST_SYMBOL_ROW(679, rt_msync),
+    SPL_HOST_SYMBOL_ROW(680, rt_msync_flags),
+    SPL_HOST_SYMBOL_ROW(681, rt_munlock),
+    SPL_HOST_SYMBOL_ROW(682, rt_munmap),
+    SPL_HOST_SYMBOL_ROW(683, rt_munmap_raw),
+    SPL_HOST_SYMBOL_ROW(684, rt_mutex_lock),
+    SPL_HOST_SYMBOL_ROW(685, rt_mutex_new),
+    SPL_HOST_SYMBOL_ROW(686, rt_mutex_try_lock),
+    SPL_HOST_SYMBOL_ROW(687, rt_mutex_unlock),
+    SPL_HOST_SYMBOL_ROW(688, rt_native_eq),
+    SPL_HOST_SYMBOL_ROW(689, rt_num_box_rc_release),
+    SPL_HOST_SYMBOL_ROW(690, rt_num_box_rc_retain),
+    SPL_HOST_SYMBOL_ROW(691, rt_num_box_rc_share_fresh),
+    SPL_HOST_SYMBOL_ROW(692, rt_object_field_get),
+    SPL_HOST_SYMBOL_ROW(693, rt_object_release_ok),
+    SPL_HOST_SYMBOL_ROW(694, rt_object_unscoped),
+    SPL_HOST_SYMBOL_ROW(695, rt_oneapi_compile_opencl),
+    SPL_HOST_SYMBOL_ROW(696, rt_oneapi_compile_spirv),
+    SPL_HOST_SYMBOL_ROW(697, rt_oneapi_create_queue),
+    SPL_HOST_SYMBOL_ROW(698, rt_oneapi_destroy_queue),
+    SPL_HOST_SYMBOL_ROW(699, rt_oneapi_device_count),
+    SPL_HOST_SYMBOL_ROW(700, rt_oneapi_free),
+    SPL_HOST_SYMBOL_ROW(701, rt_oneapi_get_function),
+    SPL_HOST_SYMBOL_ROW(702, rt_oneapi_init),
+    SPL_HOST_SYMBOL_ROW(703, rt_oneapi_is_available),
+    SPL_HOST_SYMBOL_ROW(704, rt_oneapi_malloc_device),
+    SPL_HOST_SYMBOL_ROW(705, rt_oneapi_memset),
+    SPL_HOST_SYMBOL_ROW(706, rt_oneapi_queue_wait),
+    SPL_HOST_SYMBOL_ROW(707, rt_oneapi_submit_kernel),
+    SPL_HOST_SYMBOL_ROW(708, rt_oneapi_unload_module),
+    SPL_HOST_SYMBOL_ROW(709, rt_opencl_build_program),
+    SPL_HOST_SYMBOL_ROW(710, rt_opencl_create_context),
+    SPL_HOST_SYMBOL_ROW(711, rt_opencl_create_kernel),
+    SPL_HOST_SYMBOL_ROW(712, rt_opencl_create_program),
+    SPL_HOST_SYMBOL_ROW(713, rt_opencl_create_queue),
+    SPL_HOST_SYMBOL_ROW(714, rt_opencl_enqueue_ndrange),
+    SPL_HOST_SYMBOL_ROW(715, rt_opencl_finish),
+    SPL_HOST_SYMBOL_ROW(716, rt_opencl_is_available),
+    SPL_HOST_SYMBOL_ROW(717, rt_opencl_mem_alloc),
+    SPL_HOST_SYMBOL_ROW(718, rt_opencl_mem_free),
+    SPL_HOST_SYMBOL_ROW(719, rt_opencl_platform_count),
+    SPL_HOST_SYMBOL_ROW(720, rt_opencl_read_buffer),
+    SPL_HOST_SYMBOL_ROW(721, rt_opencl_release_context),
+    SPL_HOST_SYMBOL_ROW(722, rt_opencl_release_kernel),
+    SPL_HOST_SYMBOL_ROW(723, rt_opencl_release_program),
+    SPL_HOST_SYMBOL_ROW(724, rt_opencl_release_queue),
+    SPL_HOST_SYMBOL_ROW(725, rt_opencl_set_kernel_arg_buffer),
+    SPL_HOST_SYMBOL_ROW(726, rt_opencl_set_kernel_arg_i64),
+    SPL_HOST_SYMBOL_ROW(727, rt_opencl_write_buffer),
+    SPL_HOST_SYMBOL_ROW(728, rt_opencl_write_buffer_at),
+    SPL_HOST_SYMBOL_ROW(729, rt_opengl_bind_fbo),
+    SPL_HOST_SYMBOL_ROW(730, rt_opengl_clear),
+    SPL_HOST_SYMBOL_ROW(731, rt_opengl_clear_scissor),
+    SPL_HOST_SYMBOL_ROW(732, rt_opengl_create_fbo),
+    SPL_HOST_SYMBOL_ROW(733, rt_opengl_destroy),
+    SPL_HOST_SYMBOL_ROW(734, rt_opengl_destroy_fbo),
+    SPL_HOST_SYMBOL_ROW(735, rt_opengl_draw_circle),
+    SPL_HOST_SYMBOL_ROW(736, rt_opengl_draw_gradient_rect),
+    SPL_HOST_SYMBOL_ROW(737, rt_opengl_draw_image),
+    SPL_HOST_SYMBOL_ROW(738, rt_opengl_draw_line),
+    SPL_HOST_SYMBOL_ROW(739, rt_opengl_draw_rect),
+    SPL_HOST_SYMBOL_ROW(740, rt_opengl_draw_rounded_rect),
+    SPL_HOST_SYMBOL_ROW(741, rt_opengl_draw_triangle),
+    SPL_HOST_SYMBOL_ROW(742, rt_opengl_flush),
+    SPL_HOST_SYMBOL_ROW(743, rt_opengl_init),
+    SPL_HOST_SYMBOL_ROW(744, rt_opengl_is_available),
+    SPL_HOST_SYMBOL_ROW(745, rt_opengl_read_pixels),
+    SPL_HOST_SYMBOL_ROW(746, rt_opengl_set_scissor),
+    SPL_HOST_SYMBOL_ROW(747, rt_opt_value_to_string),
+    SPL_HOST_SYMBOL_ROW(748, rt_option_none),
+    SPL_HOST_SYMBOL_ROW(749, rt_option_release_local),
+    SPL_HOST_SYMBOL_ROW(750, rt_option_some),
+    SPL_HOST_SYMBOL_ROW(751, rt_package_chmod),
+    SPL_HOST_SYMBOL_ROW(752, rt_package_copy_file),
+    SPL_HOST_SYMBOL_ROW(753, rt_package_create_symlink),
+    SPL_HOST_SYMBOL_ROW(754, rt_package_create_tarball),
+    SPL_HOST_SYMBOL_ROW(755, rt_package_exists),
+    SPL_HOST_SYMBOL_ROW(756, rt_package_extract_tarball),
+    SPL_HOST_SYMBOL_ROW(757, rt_package_file_size),
+    SPL_HOST_SYMBOL_ROW(758, rt_package_host_evidence),
+    SPL_HOST_SYMBOL_ROW(759, rt_package_is_dir),
+    SPL_HOST_SYMBOL_ROW(760, rt_package_mkdir_all),
+    SPL_HOST_SYMBOL_ROW(761, rt_package_remove_dir_all),
+    SPL_HOST_SYMBOL_ROW(762, rt_package_sha256),
+    SPL_HOST_SYMBOL_ROW(763, rt_packed_span_v1_flags_bits),
+    SPL_HOST_SYMBOL_ROW(764, rt_packed_span_v1_last_rejection),
+    SPL_HOST_SYMBOL_ROW(765, rt_packed_span_v1_last_verdict),
+    SPL_HOST_SYMBOL_ROW(766, rt_packed_span_v1_probe_verdict),
+    SPL_HOST_SYMBOL_ROW(767, rt_packed_span_v1_rejected_count),
+    SPL_HOST_SYMBOL_ROW(768, rt_packed_span_v1_resolve_base),
+    SPL_HOST_SYMBOL_ROW(769, rt_packed_span_v1_struct_size),
+    SPL_HOST_SYMBOL_ROW(770, rt_panic),
+    SPL_HOST_SYMBOL_ROW(771, rt_par_atomic_add_i64),
+    SPL_HOST_SYMBOL_ROW(772, rt_par_atomic_cmpxchg_i64),
+    SPL_HOST_SYMBOL_ROW(773, rt_par_atomic_i64_is_lock_free),
+    SPL_HOST_SYMBOL_ROW(774, rt_par_atomic_load_i64),
+    SPL_HOST_SYMBOL_ROW(775, rt_par_atomic_xchg_i64),
+    SPL_HOST_SYMBOL_ROW(776, rt_parent_watchdog_start),
+    SPL_HOST_SYMBOL_ROW(777, rt_path_absolute),
+    SPL_HOST_SYMBOL_ROW(778, rt_path_basename),
+    SPL_HOST_SYMBOL_ROW(779, rt_path_dirname),
+    SPL_HOST_SYMBOL_ROW(780, rt_path_ext),
+    SPL_HOST_SYMBOL_ROW(781, rt_path_extension),
+    SPL_HOST_SYMBOL_ROW(782, rt_path_filename),
+    SPL_HOST_SYMBOL_ROW(783, rt_path_join),
+    SPL_HOST_SYMBOL_ROW(784, rt_path_normalize),
+    SPL_HOST_SYMBOL_ROW(785, rt_path_parent),
+    SPL_HOST_SYMBOL_ROW(786, rt_path_separator),
+    SPL_HOST_SYMBOL_ROW(787, rt_pbkdf2_hmac_sha512),
+    SPL_HOST_SYMBOL_ROW(788, rt_perf_dump_sdn),
+    SPL_HOST_SYMBOL_ROW(789, rt_phase_cell_wait_u32_v1),
+    SPL_HOST_SYMBOL_ROW(790, rt_phase_cell_wake_v1),
+    SPL_HOST_SYMBOL_ROW(791, rt_pinned_archive_open_beneath_v1),
+    SPL_HOST_SYMBOL_ROW(792, rt_platform_name),
+    SPL_HOST_SYMBOL_ROW(793, rt_pool_blocked_count),
+    SPL_HOST_SYMBOL_ROW(794, rt_pool_busy_count),
+    SPL_HOST_SYMBOL_ROW(795, rt_pool_completed_count),
+    SPL_HOST_SYMBOL_ROW(796, rt_pool_get_parallelism),
+    SPL_HOST_SYMBOL_ROW(797, rt_pool_is_done),
+    SPL_HOST_SYMBOL_ROW(798, rt_pool_join),
+    SPL_HOST_SYMBOL_ROW(799, rt_pool_native_i64_0_abi_v1),
+    SPL_HOST_SYMBOL_ROW(800, rt_pool_pending_count),
+    SPL_HOST_SYMBOL_ROW(801, rt_pool_safepoint),
+    SPL_HOST_SYMBOL_ROW(802, rt_pool_set_parallelism),
+    SPL_HOST_SYMBOL_ROW(803, rt_pool_state_close_v1),
+    SPL_HOST_SYMBOL_ROW(804, rt_pool_state_completed_v1),
+    SPL_HOST_SYMBOL_ROW(805, rt_pool_state_create_v1),
+    SPL_HOST_SYMBOL_ROW(806, rt_pool_state_destroy_v1),
+    SPL_HOST_SYMBOL_ROW(807, rt_pool_state_join_idle_v1),
+    SPL_HOST_SYMBOL_ROW(808, rt_pool_state_outstanding_v1),
+    SPL_HOST_SYMBOL_ROW(809, rt_pool_state_pending_v1),
+    SPL_HOST_SYMBOL_ROW(810, rt_pool_state_running_v1),
+    SPL_HOST_SYMBOL_ROW(811, rt_pool_state_try_submit_i64_v1),
+    SPL_HOST_SYMBOL_ROW(812, rt_pool_submit),
+    SPL_HOST_SYMBOL_ROW(813, rt_pool_submitted_count),
+    SPL_HOST_SYMBOL_ROW(814, rt_pool_task_join_i64_v1),
+    SPL_HOST_SYMBOL_ROW(815, rt_pool_task_release_i64_v1),
+    SPL_HOST_SYMBOL_ROW(816, rt_pool_task_status_i64_v1),
+    SPL_HOST_SYMBOL_ROW(817, rt_pool_uses_global_fifo_queue),
+    SPL_HOST_SYMBOL_ROW(818, rt_pool_uses_work_stealing),
+    SPL_HOST_SYMBOL_ROW(819, rt_print),
+    SPL_HOST_SYMBOL_ROW(820, rt_print_err),
+    SPL_HOST_SYMBOL_ROW(821, rt_print_str),
+    SPL_HOST_SYMBOL_ROW(822, rt_println),
+    SPL_HOST_SYMBOL_ROW(823, rt_println_str),
+    SPL_HOST_SYMBOL_ROW(824, rt_println_value),
+    SPL_HOST_SYMBOL_ROW(825, rt_privcred_add_group_v1),
+    SPL_HOST_SYMBOL_ROW(826, rt_privcred_drop_self_v1),
+    SPL_HOST_SYMBOL_ROW(827, rt_privcred_free_v1),
+    SPL_HOST_SYMBOL_ROW(828, rt_privcred_from_user_v1),
+    SPL_HOST_SYMBOL_ROW(829, rt_privcred_gid_v1),
+    SPL_HOST_SYMBOL_ROW(830, rt_privcred_group_at_v1),
+    SPL_HOST_SYMBOL_ROW(831, rt_privcred_group_count_v1),
+    SPL_HOST_SYMBOL_ROW(832, rt_privcred_new_v1),
+    SPL_HOST_SYMBOL_ROW(833, rt_privcred_uid_v1),
+    SPL_HOST_SYMBOL_ROW(834, rt_privdrop_jail_v1),
+    SPL_HOST_SYMBOL_ROW(835, rt_privspawn_arg_v1),
+    SPL_HOST_SYMBOL_ROW(836, rt_privspawn_cred_v1),
+    SPL_HOST_SYMBOL_ROW(837, rt_privspawn_env_v1),
+    SPL_HOST_SYMBOL_ROW(838, rt_privspawn_free_v1),
+    SPL_HOST_SYMBOL_ROW(839, rt_privspawn_join_procs_v1),
+    SPL_HOST_SYMBOL_ROW(840, rt_privspawn_new_session_v1),
+    SPL_HOST_SYMBOL_ROW(841, rt_privspawn_new_v1),
+    SPL_HOST_SYMBOL_ROW(842, rt_privspawn_run_v1),
+    SPL_HOST_SYMBOL_ROW(843, rt_privspawn_socket_v1),
+    SPL_HOST_SYMBOL_ROW(844, rt_privspawn_stop_v1),
+    SPL_HOST_SYMBOL_ROW(845, rt_privspawn_wait_v1),
+    SPL_HOST_SYMBOL_ROW(846, rt_privspawn_worker_v1),
+    SPL_HOST_SYMBOL_ROW(847, rt_process_acquire_pinned_executable),
+    SPL_HOST_SYMBOL_ROW(848, rt_process_byte_endpoint_state_v1),
+    SPL_HOST_SYMBOL_ROW(849, rt_process_close_byte_endpoint_v1),
+    SPL_HOST_SYMBOL_ROW(850, rt_process_close_pinned_executable),
+    SPL_HOST_SYMBOL_ROW(851, rt_process_close_pinned_executable_owned),
+    SPL_HOST_SYMBOL_ROW(852, rt_process_close_pinned_executable_owned_value),
+    SPL_HOST_SYMBOL_ROW(853, rt_process_close_piped),
+    SPL_HOST_SYMBOL_ROW(854, rt_process_close_piped_ref_v1),
+    SPL_HOST_SYMBOL_ROW(855, rt_process_close_stdin_v1),
+    SPL_HOST_SYMBOL_ROW(856, rt_process_exists),
+    SPL_HOST_SYMBOL_ROW(857, rt_process_hwm_kib),
+    SPL_HOST_SYMBOL_ROW(858, rt_process_input_enable_v1),
+    SPL_HOST_SYMBOL_ROW(859, rt_process_input_install_v1),
+    SPL_HOST_SYMBOL_ROW(860, rt_process_input_revoke_v1),
+    SPL_HOST_SYMBOL_ROW(861, rt_process_input_state_v1),
+    SPL_HOST_SYMBOL_ROW(862, rt_process_input_write_some_v1),
+    SPL_HOST_SYMBOL_ROW(863, rt_process_inspection_v1_input_receipt_value),
+    SPL_HOST_SYMBOL_ROW(864, rt_process_inspection_v1_start_pinned_value),
+    SPL_HOST_SYMBOL_ROW(865, rt_process_is_alive),
+    SPL_HOST_SYMBOL_ROW(866, rt_process_is_piped_alive_ref_v1),
+    SPL_HOST_SYMBOL_ROW(867, rt_process_is_running),
+    SPL_HOST_SYMBOL_ROW(868, rt_process_kill),
+    SPL_HOST_SYMBOL_ROW(869, rt_process_kill_tree),
+    SPL_HOST_SYMBOL_ROW(870, rt_process_last_child_cpu_ms),
+    SPL_HOST_SYMBOL_ROW(871, rt_process_last_child_peak_commit_kib),
+    SPL_HOST_SYMBOL_ROW(872, rt_process_last_child_peak_rss_kib),
+    SPL_HOST_SYMBOL_ROW(873, rt_process_observation_v4_ack_collect_value),
+    SPL_HOST_SYMBOL_ROW(874, rt_process_observation_v4_cancel_value),
+    SPL_HOST_SYMBOL_ROW(875, rt_process_observation_v4_capabilities_value),
+    SPL_HOST_SYMBOL_ROW(876, rt_process_observation_v4_close_cwd_value),
+    SPL_HOST_SYMBOL_ROW(877, rt_process_observation_v4_collect_value),
+    SPL_HOST_SYMBOL_ROW(878, rt_process_observation_v4_cwd_digest_value),
+    SPL_HOST_SYMBOL_ROW(879, rt_process_observation_v4_pin_cwd_value),
+    SPL_HOST_SYMBOL_ROW(880, rt_process_observation_v4_poll_value),
+    SPL_HOST_SYMBOL_ROW(881, rt_process_observation_v4_reserve_value),
+    SPL_HOST_SYMBOL_ROW(882, rt_process_observation_v4_reserved_abandon_value),
+    SPL_HOST_SYMBOL_ROW(883, rt_process_observation_v4_reserved_ack_value),
+    SPL_HOST_SYMBOL_ROW(884, rt_process_observation_v4_reserved_confirm_release_value),
+    SPL_HOST_SYMBOL_ROW(885, rt_process_observation_v4_reserved_matches_value),
+    SPL_HOST_SYMBOL_ROW(886, rt_process_observation_v4_reserved_observe_value),
+    SPL_HOST_SYMBOL_ROW(887, rt_process_observation_v4_reserved_start_pinned_value),
+    SPL_HOST_SYMBOL_ROW(888, rt_process_observation_v4_reserved_state_value),
+    SPL_HOST_SYMBOL_ROW(889, rt_process_observation_v4_start_pinned_value),
+    SPL_HOST_SYMBOL_ROW(890, rt_process_observation_v4_start_value),
+    SPL_HOST_SYMBOL_ROW(891, rt_process_observation_v5_reserved_start_admitted_value),
+    SPL_HOST_SYMBOL_ROW(892, rt_process_observation_v6_reserved_poll_launch_value),
+    SPL_HOST_SYMBOL_ROW(893, rt_process_observation_v6_reserved_start_deferred_admitted_value),
+    SPL_HOST_SYMBOL_ROW(894, rt_process_output),
+    SPL_HOST_SYMBOL_ROW(895, rt_process_owned_child_state),
+    SPL_HOST_SYMBOL_ROW(896, rt_process_owned_v2_last_receipt_value),
+    SPL_HOST_SYMBOL_ROW(897, rt_process_owned_v2_set_pending_limits),
+    SPL_HOST_SYMBOL_ROW(898, rt_process_owned_v3_cancel_value),
+    SPL_HOST_SYMBOL_ROW(899, rt_process_owned_v3_capabilities_value),
+    SPL_HOST_SYMBOL_ROW(900, rt_process_owned_v3_collect_value),
+    SPL_HOST_SYMBOL_ROW(901, rt_process_owned_v3_input_value),
+    SPL_HOST_SYMBOL_ROW(902, rt_process_owned_v3_observation_value),
+    SPL_HOST_SYMBOL_ROW(903, rt_process_owned_v3_poll_tuple),
+    SPL_HOST_SYMBOL_ROW(904, rt_process_owned_v3_poll_value),
+    SPL_HOST_SYMBOL_ROW(905, rt_process_owned_v3_release_value),
+    SPL_HOST_SYMBOL_ROW(906, rt_process_owned_v3_result_value),
+    SPL_HOST_SYMBOL_ROW(907, rt_process_owned_v3_set_capture_limits_value),
+    SPL_HOST_SYMBOL_ROW(908, rt_process_owned_v3_start_pinned_value),
+    SPL_HOST_SYMBOL_ROW(909, rt_process_owned_v3_start_value),
+    SPL_HOST_SYMBOL_ROW(910, rt_process_pin_executable),
+    SPL_HOST_SYMBOL_ROW(911, rt_process_pin_executable_owned),
+    SPL_HOST_SYMBOL_ROW(912, rt_process_pin_executable_owned_value),
+    SPL_HOST_SYMBOL_ROW(913, rt_process_pinned_executable_producer_sha256_value),
+    SPL_HOST_SYMBOL_ROW(914, rt_process_pinned_executable_sha256_value),
+    SPL_HOST_SYMBOL_ROW(915, rt_process_piped_exit_status_value),
+    SPL_HOST_SYMBOL_ROW(916, rt_process_piped_pid_for_generation_v1),
+    SPL_HOST_SYMBOL_ROW(917, rt_process_read_byte_endpoint_v1),
+    SPL_HOST_SYMBOL_ROW(918, rt_process_read_stderr),
+    SPL_HOST_SYMBOL_ROW(919, rt_process_read_stderr_bytes_v1),
+    SPL_HOST_SYMBOL_ROW(920, rt_process_read_stdout),
+    SPL_HOST_SYMBOL_ROW(921, rt_process_read_stdout_bytes_v1),
+    SPL_HOST_SYMBOL_ROW(922, rt_process_read_stdout_owned_v2),
+    SPL_HOST_SYMBOL_ROW(923, rt_process_read_stdout_ref_v1),
+    SPL_HOST_SYMBOL_ROW(924, rt_process_rss_kib),
+    SPL_HOST_SYMBOL_ROW(925, rt_process_run),
+    SPL_HOST_SYMBOL_ROW(926, rt_process_run_bounded),
+    SPL_HOST_SYMBOL_ROW(927, rt_process_run_bounded_admitted_tuple_v1),
+    SPL_HOST_SYMBOL_ROW(928, rt_process_run_bounded_bytes),
+    SPL_HOST_SYMBOL_ROW(929, rt_process_run_bounded_bytes_tuple),
+    SPL_HOST_SYMBOL_ROW(930, rt_process_run_bounded_environment_tuple_v1),
+    SPL_HOST_SYMBOL_ROW(931, rt_process_run_bounded_observed_tuple_v1),
+    SPL_HOST_SYMBOL_ROW(932, rt_process_run_bounded_tuple),
+    SPL_HOST_SYMBOL_ROW(933, rt_process_run_inherit),
+    SPL_HOST_SYMBOL_ROW(934, rt_process_run_owned_bounded_value),
+    SPL_HOST_SYMBOL_ROW(935, rt_process_run_owned_contained_bounded_v2_text),
+    SPL_HOST_SYMBOL_ROW(936, rt_process_run_owned_contained_bounded_v2_value),
+    SPL_HOST_SYMBOL_ROW(937, rt_process_run_owned_observed_bounded_text),
+    SPL_HOST_SYMBOL_ROW(938, rt_process_run_owned_observed_bounded_value),
+    SPL_HOST_SYMBOL_ROW(939, rt_process_run_timeout),
+    SPL_HOST_SYMBOL_ROW(940, rt_process_run_timeout_tuple),
+    SPL_HOST_SYMBOL_ROW(941, rt_process_run_tuple),
+    SPL_HOST_SYMBOL_ROW(942, rt_process_run_with_limits),
+    SPL_HOST_SYMBOL_ROW(943, rt_process_run_with_limits_tuple),
+    SPL_HOST_SYMBOL_ROW(944, rt_process_session_is_running),
+    SPL_HOST_SYMBOL_ROW(945, rt_process_session_wait),
+    SPL_HOST_SYMBOL_ROW(946, rt_process_spawn_async),
+    SPL_HOST_SYMBOL_ROW(947, rt_process_spawn_async_env_v1),
+    SPL_HOST_SYMBOL_ROW(948, rt_process_spawn_async_environment_v1),
+    SPL_HOST_SYMBOL_ROW(949, rt_process_spawn_async_value),
+    SPL_HOST_SYMBOL_ROW(950, rt_process_spawn_guarded),
+    SPL_HOST_SYMBOL_ROW(951, rt_process_spawn_guarded_value),
+    SPL_HOST_SYMBOL_ROW(952, rt_process_spawn_inherit),
+    SPL_HOST_SYMBOL_ROW(953, rt_process_spawn_pinned_piped),
+    SPL_HOST_SYMBOL_ROW(954, rt_process_spawn_piped),
+    SPL_HOST_SYMBOL_ROW(955, rt_process_spawn_piped_environment_v1),
+    SPL_HOST_SYMBOL_ROW(956, rt_process_spawn_piped_generation_v1),
+    SPL_HOST_SYMBOL_ROW(957, rt_process_spawn_piped_split_v1),
+    SPL_HOST_SYMBOL_ROW(958, rt_process_spawn_session_value),
+    SPL_HOST_SYMBOL_ROW(959, rt_process_start_identity),
+    SPL_HOST_SYMBOL_ROW(960, rt_process_stderr_state_v1),
+    SPL_HOST_SYMBOL_ROW(961, rt_process_stdout_state),
+    SPL_HOST_SYMBOL_ROW(962, rt_process_stdout_state_owned_v2),
+    SPL_HOST_SYMBOL_ROW(963, rt_process_stdout_state_ref_v1),
+    SPL_HOST_SYMBOL_ROW(964, rt_process_stream_abandon_unlaunched_v2),
+    SPL_HOST_SYMBOL_ROW(965, rt_process_stream_bind_v2),
+    SPL_HOST_SYMBOL_ROW(966, rt_process_stream_claim_launch_v2),
+    SPL_HOST_SYMBOL_ROW(967, rt_process_stream_launch_not_started_v2),
+    SPL_HOST_SYMBOL_ROW(968, rt_process_stream_pid_v2),
+    SPL_HOST_SYMBOL_ROW(969, rt_process_stream_publish_broker_v2),
+    SPL_HOST_SYMBOL_ROW(970, rt_process_stream_reserve_v2),
+    SPL_HOST_SYMBOL_ROW(971, rt_process_stream_retire_v2),
+    SPL_HOST_SYMBOL_ROW(972, rt_process_tree_support),
+    SPL_HOST_SYMBOL_ROW(973, rt_process_validate_byte_endpoint_v1),
+    SPL_HOST_SYMBOL_ROW(974, rt_process_validate_piped_owned_v2),
+    SPL_HOST_SYMBOL_ROW(975, rt_process_validate_piped_ref_v1),
+    SPL_HOST_SYMBOL_ROW(976, rt_process_wait),
+    SPL_HOST_SYMBOL_ROW(977, rt_process_wait_readable_v1),
+    SPL_HOST_SYMBOL_ROW(978, rt_process_write_stdin),
+    SPL_HOST_SYMBOL_ROW(979, rt_process_write_stdin_bytes_some_v1),
+    SPL_HOST_SYMBOL_ROW(980, rt_process_write_stdin_some),
+    SPL_HOST_SYMBOL_ROW(981, rt_process_write_stdin_some_owned_v2),
+    SPL_HOST_SYMBOL_ROW(982, rt_process_write_stdin_some_ref_v1),
+    SPL_HOST_SYMBOL_ROW(983, rt_progress_clock_now_nanos),
+    SPL_HOST_SYMBOL_ROW(984, rt_progress_tls_clear),
+    SPL_HOST_SYMBOL_ROW(985, rt_progress_tls_is_initialized),
+    SPL_HOST_SYMBOL_ROW(986, rt_progress_tls_start_nanos),
+    SPL_HOST_SYMBOL_ROW(987, rt_progress_tls_store_start_nanos),
+    SPL_HOST_SYMBOL_ROW(988, rt_ptr_read_i32),
+    SPL_HOST_SYMBOL_ROW(989, rt_ptr_read_i64),
+    SPL_HOST_SYMBOL_ROW(990, rt_ptr_read_u8),
+    SPL_HOST_SYMBOL_ROW(991, rt_ptr_write_i32),
+    SPL_HOST_SYMBOL_ROW(992, rt_ptr_write_i64),
+    SPL_HOST_SYMBOL_ROW(993, rt_ptr_write_u8),
+    SPL_HOST_SYMBOL_ROW(994, rt_pty_close),
+    SPL_HOST_SYMBOL_ROW(995, rt_pty_exit_code_v1),
+    SPL_HOST_SYMBOL_ROW(996, rt_pty_hangup),
+    SPL_HOST_SYMBOL_ROW(997, rt_pty_is_running),
+    SPL_HOST_SYMBOL_ROW(998, rt_pty_open),
+    SPL_HOST_SYMBOL_ROW(999, rt_pty_read),
+    SPL_HOST_SYMBOL_ROW(1000, rt_pty_resize),
+    SPL_HOST_SYMBOL_ROW(1001, rt_pty_spawn),
+    SPL_HOST_SYMBOL_ROW(1002, rt_pty_spawn_exec_v1),
+    SPL_HOST_SYMBOL_ROW(1003, rt_pty_write),
+    SPL_HOST_SYMBOL_ROW(1004, rt_pty_write_bytes_v1),
+    SPL_HOST_SYMBOL_ROW(1005, rt_random_bytes_c),
+    SPL_HOST_SYMBOL_ROW(1006, rt_random_hex),
+    SPL_HOST_SYMBOL_ROW(1007, rt_random_randint),
+    SPL_HOST_SYMBOL_ROW(1008, rt_random_random),
+    SPL_HOST_SYMBOL_ROW(1009, rt_random_uniform),
+    SPL_HOST_SYMBOL_ROW(1010, rt_raw_bool_to_string),
+    SPL_HOST_SYMBOL_ROW(1011, rt_raw_f32_to_string),
+    SPL_HOST_SYMBOL_ROW(1012, rt_raw_f64_to_string),
+    SPL_HOST_SYMBOL_ROW(1013, rt_raw_i64_to_string),
+    SPL_HOST_SYMBOL_ROW(1014, rt_raw_u64_to_string),
+    SPL_HOST_SYMBOL_ROW(1015, rt_rc_count),
+    SPL_HOST_SYMBOL_ROW(1016, rt_rc_release),
+    SPL_HOST_SYMBOL_ROW(1017, rt_rc_release_value),
+    SPL_HOST_SYMBOL_ROW(1018, rt_rc_retain),
+    SPL_HOST_SYMBOL_ROW(1019, rt_rc_retain_value),
+    SPL_HOST_SYMBOL_ROW(1020, rt_rc_share),
+    SPL_HOST_SYMBOL_ROW(1021, rt_rc_share_fresh_value),
+    SPL_HOST_SYMBOL_ROW(1022, rt_read_cr3),
+    SPL_HOST_SYMBOL_ROW(1023, rt_read_stdin_line),
+    SPL_HOST_SYMBOL_ROW(1024, rt_readline),
+    SPL_HOST_SYMBOL_ROW(1025, rt_realloc),
+    SPL_HOST_SYMBOL_ROW(1026, rt_remove),
+    SPL_HOST_SYMBOL_ROW(1027, rt_reverse),
+    SPL_HOST_SYMBOL_ROW(1028, rt_reverse_mut),
+    SPL_HOST_SYMBOL_ROW(1029, rt_rsa_pss_sha256_verify_checked),
+    SPL_HOST_SYMBOL_ROW(1030, rt_rsa_pss_sha384_verify_checked),
+    SPL_HOST_SYMBOL_ROW(1031, rt_rsa_pss_sha512_verify_checked),
+    SPL_HOST_SYMBOL_ROW(1032, rt_rsa_sha256_sign_checked),
+    SPL_HOST_SYMBOL_ROW(1033, rt_rsa_sha256_verify_checked),
+    SPL_HOST_SYMBOL_ROW(1034, rt_rsa_sha512_sign_checked),
+    SPL_HOST_SYMBOL_ROW(1035, rt_rsa_sha512_verify_checked),
+    SPL_HOST_SYMBOL_ROW(1036, rt_rwlock_new),
+    SPL_HOST_SYMBOL_ROW(1037, rt_rwlock_read),
+    SPL_HOST_SYMBOL_ROW(1038, rt_rwlock_set),
+    SPL_HOST_SYMBOL_ROW(1039, rt_rwlock_try_read),
+    SPL_HOST_SYMBOL_ROW(1040, rt_rwlock_try_write),
+    SPL_HOST_SYMBOL_ROW(1041, rt_rwlock_write),
+    SPL_HOST_SYMBOL_ROW(1042, rt_secure_temp_dir),
+    SPL_HOST_SYMBOL_ROW(1043, rt_secure_temp_dir_make),
+    SPL_HOST_SYMBOL_ROW(1044, rt_secure_temp_dir_set_parent),
+    SPL_HOST_SYMBOL_ROW(1045, rt_secure_temp_dir_set_prefix),
+    SPL_HOST_SYMBOL_ROW(1046, rt_serial_close),
+    SPL_HOST_SYMBOL_ROW(1047, rt_serial_flush),
+    SPL_HOST_SYMBOL_ROW(1048, rt_serial_open),
+    SPL_HOST_SYMBOL_ROW(1049, rt_serial_read),
+    SPL_HOST_SYMBOL_ROW(1050, rt_serial_relay),
+    SPL_HOST_SYMBOL_ROW(1051, rt_serial_set_timeout),
+    SPL_HOST_SYMBOL_ROW(1052, rt_serial_write),
+    SPL_HOST_SYMBOL_ROW(1053, rt_session_alloc_begin),
+    SPL_HOST_SYMBOL_ROW(1054, rt_session_alloc_end),
+    SPL_HOST_SYMBOL_ROW(1055, rt_session_heap_begin),
+    SPL_HOST_SYMBOL_ROW(1056, rt_session_heap_end),
+    SPL_HOST_SYMBOL_ROW(1057, rt_session_heap_id),
+    SPL_HOST_SYMBOL_ROW(1058, rt_set_args),
+    SPL_HOST_SYMBOL_ROW(1059, rt_set_current_dir),
+    SPL_HOST_SYMBOL_ROW(1060, rt_set_debug_mode),
+    SPL_HOST_SYMBOL_ROW(1061, rt_set_macro_trace),
+    SPL_HOST_SYMBOL_ROW(1062, rt_sha256_file_raw_v1),
+    SPL_HOST_SYMBOL_ROW(1063, rt_sha256_finish),
+    SPL_HOST_SYMBOL_ROW(1064, rt_sha256_new),
+    SPL_HOST_SYMBOL_ROW(1065, rt_sha256_write),
+    SPL_HOST_SYMBOL_ROW(1066, rt_sha384_digest),
+    SPL_HOST_SYMBOL_ROW(1067, rt_sha512_digest),
+    SPL_HOST_SYMBOL_ROW(1068, rt_shared_parse_cell_read_v1),
+    SPL_HOST_SYMBOL_ROW(1069, rt_shell),
+    SPL_HOST_SYMBOL_ROW(1070, rt_shell_exec),
+    SPL_HOST_SYMBOL_ROW(1071, rt_shell_exec_tuple),
+    SPL_HOST_SYMBOL_ROW(1072, rt_shell_exit_code),
+    SPL_HOST_SYMBOL_ROW(1073, rt_signal_check),
+    SPL_HOST_SYMBOL_ROW(1074, rt_signal_install),
+    SPL_HOST_SYMBOL_ROW(1075, rt_simd_add_f32x4),
+    SPL_HOST_SYMBOL_ROW(1076, rt_simd_add_f32x8),
+    SPL_HOST_SYMBOL_ROW(1077, rt_simd_add_f64x4),
+    SPL_HOST_SYMBOL_ROW(1078, rt_simd_add_i32x4),
+    SPL_HOST_SYMBOL_ROW(1079, rt_simd_add_i32x8),
+    SPL_HOST_SYMBOL_ROW(1080, rt_simd_add_i64x4),
+    SPL_HOST_SYMBOL_ROW(1081, rt_simd_add_u32x4),
+    SPL_HOST_SYMBOL_ROW(1082, rt_simd_add_u8x16),
+    SPL_HOST_SYMBOL_ROW(1083, rt_simd_aes_round_last_u8x16),
+    SPL_HOST_SYMBOL_ROW(1084, rt_simd_aes_round_u8x16),
+    SPL_HOST_SYMBOL_ROW(1085, rt_simd_and_i32x4),
+    SPL_HOST_SYMBOL_ROW(1086, rt_simd_and_i32x8),
+    SPL_HOST_SYMBOL_ROW(1087, rt_simd_and_u32x4),
+    SPL_HOST_SYMBOL_ROW(1088, rt_simd_and_u64x4),
+    SPL_HOST_SYMBOL_ROW(1089, rt_simd_bytes_equal_span),
+    SPL_HOST_SYMBOL_ROW(1090, rt_simd_clmul_hi_u64),
+    SPL_HOST_SYMBOL_ROW(1091, rt_simd_clmul_lo_u64),
+    SPL_HOST_SYMBOL_ROW(1092, rt_simd_detect_profile),
+    SPL_HOST_SYMBOL_ROW(1093, rt_simd_div_f32x4),
+    SPL_HOST_SYMBOL_ROW(1094, rt_simd_div_f32x8),
+    SPL_HOST_SYMBOL_ROW(1095, rt_simd_div_f64x4),
+    SPL_HOST_SYMBOL_ROW(1096, rt_simd_engine2d_neon_hits),
+    SPL_HOST_SYMBOL_ROW(1097, rt_simd_engine2d_neon_reset),
+    SPL_HOST_SYMBOL_ROW(1098, rt_simd_find_byte_span),
+    SPL_HOST_SYMBOL_ROW(1099, rt_simd_fma_f32x4),
+    SPL_HOST_SYMBOL_ROW(1100, rt_simd_fma_f32x8),
+    SPL_HOST_SYMBOL_ROW(1101, rt_simd_fma_f64x4),
+    SPL_HOST_SYMBOL_ROW(1102, rt_simd_hadd_f32x4),
+    SPL_HOST_SYMBOL_ROW(1103, rt_simd_has_avx),
+    SPL_HOST_SYMBOL_ROW(1104, rt_simd_has_avx2),
+    SPL_HOST_SYMBOL_ROW(1105, rt_simd_has_neon),
+    SPL_HOST_SYMBOL_ROW(1106, rt_simd_has_rvv),
+    SPL_HOST_SYMBOL_ROW(1107, rt_simd_has_sse),
+    SPL_HOST_SYMBOL_ROW(1108, rt_simd_hmax_f32x4),
+    SPL_HOST_SYMBOL_ROW(1109, rt_simd_hmin_f32x4),
+    SPL_HOST_SYMBOL_ROW(1110, rt_simd_mul_f32x4),
+    SPL_HOST_SYMBOL_ROW(1111, rt_simd_mul_f32x8),
+    SPL_HOST_SYMBOL_ROW(1112, rt_simd_mul_f64x4),
+    SPL_HOST_SYMBOL_ROW(1113, rt_simd_mul_i32x4),
+    SPL_HOST_SYMBOL_ROW(1114, rt_simd_mul_i32x8),
+    SPL_HOST_SYMBOL_ROW(1115, rt_simd_or_i32x4),
+    SPL_HOST_SYMBOL_ROW(1116, rt_simd_or_i32x8),
+    SPL_HOST_SYMBOL_ROW(1117, rt_simd_or_u32x4),
+    SPL_HOST_SYMBOL_ROW(1118, rt_simd_or_u64x4),
+    SPL_HOST_SYMBOL_ROW(1119, rt_simd_profile_name),
+    SPL_HOST_SYMBOL_ROW(1120, rt_simd_shl_i32x4),
+    SPL_HOST_SYMBOL_ROW(1121, rt_simd_shl_i32x8),
+    SPL_HOST_SYMBOL_ROW(1122, rt_simd_shl_u64x4),
+    SPL_HOST_SYMBOL_ROW(1123, rt_simd_shr_i32x4),
+    SPL_HOST_SYMBOL_ROW(1124, rt_simd_shr_i32x8),
+    SPL_HOST_SYMBOL_ROW(1125, rt_simd_shr_u64x4),
+    SPL_HOST_SYMBOL_ROW(1126, rt_simd_shuffle_u8x16),
+    SPL_HOST_SYMBOL_ROW(1127, rt_simd_str_equal),
+    SPL_HOST_SYMBOL_ROW(1128, rt_simd_str_last_index_of),
+    SPL_HOST_SYMBOL_ROW(1129, rt_simd_str_search),
+    SPL_HOST_SYMBOL_ROW(1130, rt_simd_sub_f32x4),
+    SPL_HOST_SYMBOL_ROW(1131, rt_simd_sub_f32x8),
+    SPL_HOST_SYMBOL_ROW(1132, rt_simd_sub_f64x4),
+    SPL_HOST_SYMBOL_ROW(1133, rt_simd_sub_i32x4),
+    SPL_HOST_SYMBOL_ROW(1134, rt_simd_sub_i32x8),
+    SPL_HOST_SYMBOL_ROW(1135, rt_simd_sub_i64x4),
+    SPL_HOST_SYMBOL_ROW(1136, rt_simd_sub_u32x4),
+    SPL_HOST_SYMBOL_ROW(1137, rt_simd_vec4u64_get),
+    SPL_HOST_SYMBOL_ROW(1138, rt_simd_xor_i32x4),
+    SPL_HOST_SYMBOL_ROW(1139, rt_simd_xor_i32x8),
+    SPL_HOST_SYMBOL_ROW(1140, rt_simd_xor_u32x4),
+    SPL_HOST_SYMBOL_ROW(1141, rt_simd_xor_u64x2),
+    SPL_HOST_SYMBOL_ROW(1142, rt_simd_xor_u64x4),
+    SPL_HOST_SYMBOL_ROW(1143, rt_simd_xor_u8x16),
+    SPL_HOST_SYMBOL_ROW(1144, rt_sleep_ms),
+    SPL_HOST_SYMBOL_ROW(1145, rt_sleep_ms_native),
+    SPL_HOST_SYMBOL_ROW(1146, rt_sleep_nanos),
+    SPL_HOST_SYMBOL_ROW(1147, rt_sleep_secs),
+    SPL_HOST_SYMBOL_ROW(1148, rt_slice),
+    SPL_HOST_SYMBOL_ROW(1149, rt_slice_text_bytes),
+    SPL_HOST_SYMBOL_ROW(1150, rt_snapshot_readonly_nofollow_v1),
+    SPL_HOST_SYMBOL_ROW(1151, rt_snapshot_symlink_create_nofollow_v1),
+    SPL_HOST_SYMBOL_ROW(1152, rt_snapshot_symlink_match_nofollow_v1),
+    SPL_HOST_SYMBOL_ROW(1153, rt_socket_nonblock_commit),
+    SPL_HOST_SYMBOL_ROW(1154, rt_socket_nonblock_mask),
+    SPL_HOST_SYMBOL_ROW(1155, rt_socket_nonblock_prepare),
+    SPL_HOST_SYMBOL_ROW(1156, rt_sort),
+    SPL_HOST_SYMBOL_ROW(1157, rt_sosix_darwin_bound_image_v1_start_value),
+    SPL_HOST_SYMBOL_ROW(1158, rt_sosix_darwin_snapshot_v1_ack_value),
+    SPL_HOST_SYMBOL_ROW(1159, rt_sosix_darwin_snapshot_v1_cancel_value),
+    SPL_HOST_SYMBOL_ROW(1160, rt_sosix_darwin_snapshot_v1_capabilities_value),
+    SPL_HOST_SYMBOL_ROW(1161, rt_sosix_darwin_snapshot_v1_output_value),
+    SPL_HOST_SYMBOL_ROW(1162, rt_sosix_darwin_snapshot_v1_poll_value),
+    SPL_HOST_SYMBOL_ROW(1163, rt_sosix_darwin_snapshot_v1_start_value),
+    SPL_HOST_SYMBOL_ROW(1164, rt_sosix_directory_pair_check_v1),
+    SPL_HOST_SYMBOL_ROW(1165, rt_sosix_directory_pair_close_v1),
+    SPL_HOST_SYMBOL_ROW(1166, rt_sosix_directory_pair_open_v1),
+    SPL_HOST_SYMBOL_ROW(1167, rt_sosix_directory_pair_revalidate_v1),
+    SPL_HOST_SYMBOL_ROW(1168, rt_sosix_directory_pair_snapshot_v1),
+    SPL_HOST_SYMBOL_ROW(1169, rt_stderr_flush),
+    SPL_HOST_SYMBOL_ROW(1170, rt_stderr_write),
+    SPL_HOST_SYMBOL_ROW(1171, rt_stdin_read),
+    SPL_HOST_SYMBOL_ROW(1172, rt_stdin_read_all),
+    SPL_HOST_SYMBOL_ROW(1173, rt_stdin_read_byte),
+    SPL_HOST_SYMBOL_ROW(1174, rt_stdin_read_line),
+    SPL_HOST_SYMBOL_ROW(1175, rt_stdin_read_timeout_v1),
+    SPL_HOST_SYMBOL_ROW(1176, rt_stdout_flush),
+    SPL_HOST_SYMBOL_ROW(1177, rt_stdout_write),
+    SPL_HOST_SYMBOL_ROW(1178, rt_store_barrier),
+    SPL_HOST_SYMBOL_ROW(1179, rt_strcat),
+    SPL_HOST_SYMBOL_ROW(1180, rt_strcat_tagged),
+    SPL_HOST_SYMBOL_ROW(1181, rt_strcmp),
+    SPL_HOST_SYMBOL_ROW(1182, rt_string_builder_finish),
+    SPL_HOST_SYMBOL_ROW(1183, rt_string_builder_free),
+    SPL_HOST_SYMBOL_ROW(1184, rt_string_builder_len),
+    SPL_HOST_SYMBOL_ROW(1185, rt_string_builder_new),
+    SPL_HOST_SYMBOL_ROW(1186, rt_string_builder_push),
+    SPL_HOST_SYMBOL_ROW(1187, rt_string_byte_at),
+    SPL_HOST_SYMBOL_ROW(1188, rt_string_bytes),
+    SPL_HOST_SYMBOL_ROW(1189, rt_string_char_at),
+    SPL_HOST_SYMBOL_ROW(1190, rt_string_char_code_at),
+    SPL_HOST_SYMBOL_ROW(1191, rt_string_char_count),
+    SPL_HOST_SYMBOL_ROW(1192, rt_string_chars),
+    SPL_HOST_SYMBOL_ROW(1193, rt_string_concat),
+    SPL_HOST_SYMBOL_ROW(1194, rt_string_contains),
+    SPL_HOST_SYMBOL_ROW(1195, rt_string_count),
+    SPL_HOST_SYMBOL_ROW(1196, rt_string_data),
+    SPL_HOST_SYMBOL_ROW(1197, rt_string_ends_with),
+    SPL_HOST_SYMBOL_ROW(1198, rt_string_eq),
+    SPL_HOST_SYMBOL_ROW(1199, rt_string_find),
+    SPL_HOST_SYMBOL_ROW(1200, rt_string_free),
+    SPL_HOST_SYMBOL_ROW(1201, rt_string_from_byte_array),
+    SPL_HOST_SYMBOL_ROW(1202, rt_string_hash),
+    SPL_HOST_SYMBOL_ROW(1203, rt_string_index_char),
+    SPL_HOST_SYMBOL_ROW(1204, rt_string_index_of),
+    SPL_HOST_SYMBOL_ROW(1205, rt_string_len),
+    SPL_HOST_SYMBOL_ROW(1206, rt_string_lines),
+    SPL_HOST_SYMBOL_ROW(1207, rt_string_new),
+    SPL_HOST_SYMBOL_ROW(1208, rt_string_new_literal),
+    SPL_HOST_SYMBOL_ROW(1209, rt_string_parse_int),
+    SPL_HOST_SYMBOL_ROW(1210, rt_string_partition),
+    SPL_HOST_SYMBOL_ROW(1211, rt_string_release_fresh),
+    SPL_HOST_SYMBOL_ROW(1212, rt_string_repeat),
+    SPL_HOST_SYMBOL_ROW(1213, rt_string_replace),
+    SPL_HOST_SYMBOL_ROW(1214, rt_string_rfind),
+    SPL_HOST_SYMBOL_ROW(1215, rt_string_rpartition),
+    SPL_HOST_SYMBOL_ROW(1216, rt_string_slice_fresh),
+    SPL_HOST_SYMBOL_ROW(1217, rt_string_split),
+    SPL_HOST_SYMBOL_ROW(1218, rt_string_split_limit),
+    SPL_HOST_SYMBOL_ROW(1219, rt_string_starts_with),
+    SPL_HOST_SYMBOL_ROW(1220, rt_string_substr_from),
+    SPL_HOST_SYMBOL_ROW(1221, rt_string_to_byte_array),
+    SPL_HOST_SYMBOL_ROW(1222, rt_string_to_float),
+    SPL_HOST_SYMBOL_ROW(1223, rt_string_to_int),
+    SPL_HOST_SYMBOL_ROW(1224, rt_string_to_int_any),
+    SPL_HOST_SYMBOL_ROW(1225, rt_string_to_int_lenient),
+    SPL_HOST_SYMBOL_ROW(1226, rt_string_to_lower),
+    SPL_HOST_SYMBOL_ROW(1227, rt_string_to_upper),
+    SPL_HOST_SYMBOL_ROW(1228, rt_string_trim),
+    SPL_HOST_SYMBOL_ROW(1229, rt_string_trim_end),
+    SPL_HOST_SYMBOL_ROW(1230, rt_string_trim_end_matches),
+    SPL_HOST_SYMBOL_ROW(1231, rt_string_trim_start),
+    SPL_HOST_SYMBOL_ROW(1232, rt_string_trim_start_matches),
+    SPL_HOST_SYMBOL_ROW(1233, rt_string_unscoped),
+    SPL_HOST_SYMBOL_ROW(1234, rt_strlen),
+    SPL_HOST_SYMBOL_ROW(1235, rt_struct_alloc_typed),
+    SPL_HOST_SYMBOL_ROW(1236, rt_sysctlbyname_i32),
+    SPL_HOST_SYMBOL_ROW(1237, rt_tagged_add),
+    SPL_HOST_SYMBOL_ROW(1238, rt_term_enable_ansi),
+    SPL_HOST_SYMBOL_ROW(1239, rt_term_flush),
+    SPL_HOST_SYMBOL_ROW(1240, rt_term_write),
+    SPL_HOST_SYMBOL_ROW(1241, rt_terminal_disable_raw_mode),
+    SPL_HOST_SYMBOL_ROW(1242, rt_terminal_enable_raw_mode),
+    SPL_HOST_SYMBOL_ROW(1243, rt_terminal_get_size),
+    SPL_HOST_SYMBOL_ROW(1244, rt_terminal_is_tty),
+    SPL_HOST_SYMBOL_ROW(1245, rt_terminal_stdout_is_tty),
+    SPL_HOST_SYMBOL_ROW(1246, rt_text_cmp_any),
+    SPL_HOST_SYMBOL_ROW(1247, rt_text_count_codepoints),
+    SPL_HOST_SYMBOL_ROW(1248, rt_text_count_codepoints_cached),
+    SPL_HOST_SYMBOL_ROW(1249, rt_text_eq_any),
+    SPL_HOST_SYMBOL_ROW(1250, rt_text_find),
+    SPL_HOST_SYMBOL_ROW(1251, rt_text_is_ascii),
+    SPL_HOST_SYMBOL_ROW(1252, rt_text_slice_audit_level),
+    SPL_HOST_SYMBOL_ROW(1253, rt_text_slice_audit_note),
+    SPL_HOST_SYMBOL_ROW(1254, rt_text_to_bytes),
+    SPL_HOST_SYMBOL_ROW(1255, rt_text_to_lower_ascii),
+    SPL_HOST_SYMBOL_ROW(1256, rt_text_to_upper_ascii),
+    SPL_HOST_SYMBOL_ROW(1257, rt_text_validate_utf8),
+    SPL_HOST_SYMBOL_ROW(1258, rt_thread_available_parallelism),
+    SPL_HOST_SYMBOL_ROW(1259, rt_thread_current_cpu),
+    SPL_HOST_SYMBOL_ROW(1260, rt_thread_error),
+    SPL_HOST_SYMBOL_ROW(1261, rt_thread_free),
+    SPL_HOST_SYMBOL_ROW(1262, rt_thread_id),
+    SPL_HOST_SYMBOL_ROW(1263, rt_thread_is_done),
+    SPL_HOST_SYMBOL_ROW(1264, rt_thread_join),
+    SPL_HOST_SYMBOL_ROW(1265, rt_thread_local_free),
+    SPL_HOST_SYMBOL_ROW(1266, rt_thread_local_get),
+    SPL_HOST_SYMBOL_ROW(1267, rt_thread_local_get_i64),
+    SPL_HOST_SYMBOL_ROW(1268, rt_thread_local_new),
+    SPL_HOST_SYMBOL_ROW(1269, rt_thread_local_set),
+    SPL_HOST_SYMBOL_ROW(1270, rt_thread_local_set_i64),
+    SPL_HOST_SYMBOL_ROW(1271, rt_thread_pin_current),
+    SPL_HOST_SYMBOL_ROW(1272, rt_thread_sleep),
+    SPL_HOST_SYMBOL_ROW(1273, rt_thread_spawn_isolated),
+    SPL_HOST_SYMBOL_ROW(1274, rt_thread_spawn_isolated_with_args),
+    SPL_HOST_SYMBOL_ROW(1275, rt_thread_yield),
+    SPL_HOST_SYMBOL_ROW(1276, rt_time_day),
+    SPL_HOST_SYMBOL_ROW(1277, rt_time_format),
+    SPL_HOST_SYMBOL_ROW(1278, rt_time_hour),
+    SPL_HOST_SYMBOL_ROW(1279, rt_time_millis),
+    SPL_HOST_SYMBOL_ROW(1280, rt_time_minute),
+    SPL_HOST_SYMBOL_ROW(1281, rt_time_monotonic_ns),
+    SPL_HOST_SYMBOL_ROW(1282, rt_time_month),
+    SPL_HOST_SYMBOL_ROW(1283, rt_time_ms),
+    SPL_HOST_SYMBOL_ROW(1284, rt_time_now),
+    SPL_HOST_SYMBOL_ROW(1285, rt_time_now_iso),
+    SPL_HOST_SYMBOL_ROW(1286, rt_time_now_micros),
+    SPL_HOST_SYMBOL_ROW(1287, rt_time_now_monotonic_ms),
+    SPL_HOST_SYMBOL_ROW(1288, rt_time_now_nanos),
+    SPL_HOST_SYMBOL_ROW(1289, rt_time_now_seconds),
+    SPL_HOST_SYMBOL_ROW(1290, rt_time_now_seconds_f64),
+    SPL_HOST_SYMBOL_ROW(1291, rt_time_now_unix_micros),
+    SPL_HOST_SYMBOL_ROW(1292, rt_time_now_unix_millis),
+    SPL_HOST_SYMBOL_ROW(1293, rt_time_second),
+    SPL_HOST_SYMBOL_ROW(1294, rt_time_year),
+    SPL_HOST_SYMBOL_ROW(1295, rt_timestamp_diff_seconds),
+    SPL_HOST_SYMBOL_ROW(1296, rt_timestamp_from_iso),
+    SPL_HOST_SYMBOL_ROW(1297, rt_timestamp_parse),
+    SPL_HOST_SYMBOL_ROW(1298, rt_timestamp_to_iso),
+    SPL_HOST_SYMBOL_ROW(1299, rt_timestamp_to_string),
+    SPL_HOST_SYMBOL_ROW(1300, rt_tls13_sha256),
+    SPL_HOST_SYMBOL_ROW(1301, rt_tls_wire_from_bytes),
+    SPL_HOST_SYMBOL_ROW(1302, rt_to_int_dynamic),
+    SPL_HOST_SYMBOL_ROW(1303, rt_to_string),
+    SPL_HOST_SYMBOL_ROW(1304, rt_transient_array_scope_begin),
+    SPL_HOST_SYMBOL_ROW(1305, rt_transient_array_scope_end),
+    SPL_HOST_SYMBOL_ROW(1306, rt_transient_array_scope_identity_v1),
+    SPL_HOST_SYMBOL_ROW(1307, rt_transient_array_scope_pause),
+    SPL_HOST_SYMBOL_ROW(1308, rt_transient_array_scope_state_v1),
+    SPL_HOST_SYMBOL_ROW(1309, rt_transient_heap_adopt),
+    SPL_HOST_SYMBOL_ROW(1310, rt_transient_heap_promote),
+    SPL_HOST_SYMBOL_ROW(1311, rt_transient_heap_promote_share_begin),
+    SPL_HOST_SYMBOL_ROW(1312, rt_transient_heap_promote_share_end),
+    SPL_HOST_SYMBOL_ROW(1313, rt_trap_div_zero),
+    SPL_HOST_SYMBOL_ROW(1314, rt_trap_negative_exponent),
+    SPL_HOST_SYMBOL_ROW(1315, rt_try_is_absent),
+    SPL_HOST_SYMBOL_ROW(1316, rt_tuple_get),
+    SPL_HOST_SYMBOL_ROW(1317, rt_tuple_len),
+    SPL_HOST_SYMBOL_ROW(1318, rt_tuple_new),
+    SPL_HOST_SYMBOL_ROW(1319, rt_tuple_set),
+    SPL_HOST_SYMBOL_ROW(1320, rt_typed_bytes_u32_le_at),
+    SPL_HOST_SYMBOL_ROW(1321, rt_typed_bytes_u64_le_at),
+    SPL_HOST_SYMBOL_ROW(1322, rt_typed_bytes_u64_le_unchecked),
+    SPL_HOST_SYMBOL_ROW(1323, rt_typed_bytes_u8_data_at),
+    SPL_HOST_SYMBOL_ROW(1324, rt_typed_bytes_u8_push),
+    SPL_HOST_SYMBOL_ROW(1325, rt_typed_bytes_u8_unchecked),
+    SPL_HOST_SYMBOL_ROW(1326, rt_typed_f64_at),
+    SPL_HOST_SYMBOL_ROW(1327, rt_typed_f64_push),
+    SPL_HOST_SYMBOL_ROW(1328, rt_typed_f64_set),
+    SPL_HOST_SYMBOL_ROW(1329, rt_typed_f64_store_type_trap),
+    SPL_HOST_SYMBOL_ROW(1330, rt_typed_words_i64_at),
+    SPL_HOST_SYMBOL_ROW(1331, rt_typed_words_i64_push),
+    SPL_HOST_SYMBOL_ROW(1332, rt_typed_words_i64_set),
+    SPL_HOST_SYMBOL_ROW(1333, rt_typed_words_u32_at),
+    SPL_HOST_SYMBOL_ROW(1334, rt_typed_words_u32_push),
+    SPL_HOST_SYMBOL_ROW(1335, rt_typed_words_u32_set),
+    SPL_HOST_SYMBOL_ROW(1336, rt_typed_words_u64_at),
+    SPL_HOST_SYMBOL_ROW(1337, rt_typed_words_u64_push),
+    SPL_HOST_SYMBOL_ROW(1338, rt_typed_words_u64_raw_data_at),
+    SPL_HOST_SYMBOL_ROW(1339, rt_typed_words_u64_set),
+    SPL_HOST_SYMBOL_ROW(1340, rt_typed_words_u64_store_known_data_at),
+    SPL_HOST_SYMBOL_ROW(1341, rt_u32s_from_raw),
+    SPL_HOST_SYMBOL_ROW(1342, rt_unit_inner),
+    SPL_HOST_SYMBOL_ROW(1343, rt_unit_type_id),
+    SPL_HOST_SYMBOL_ROW(1344, rt_unix_socket_connect),
+    SPL_HOST_SYMBOL_ROW(1345, rt_unwrap_or_self),
+    SPL_HOST_SYMBOL_ROW(1346, rt_unwrap_or_trap),
+    SPL_HOST_SYMBOL_ROW(1347, rt_unwrap_or_value),
+    SPL_HOST_SYMBOL_ROW(1348, rt_utf8_count_codepoints),
+    SPL_HOST_SYMBOL_ROW(1349, rt_utf8_find_invalid),
+    SPL_HOST_SYMBOL_ROW(1350, rt_utf8_validate),
+    SPL_HOST_SYMBOL_ROW(1351, rt_uuid_v4),
+    SPL_HOST_SYMBOL_ROW(1352, rt_value_add),
+    SPL_HOST_SYMBOL_ROW(1353, rt_value_as_bool),
+    SPL_HOST_SYMBOL_ROW(1354, rt_value_as_float),
+    SPL_HOST_SYMBOL_ROW(1355, rt_value_as_int),
+    SPL_HOST_SYMBOL_ROW(1356, rt_value_as_int_wide),
+    SPL_HOST_SYMBOL_ROW(1357, rt_value_as_u64),
+    SPL_HOST_SYMBOL_ROW(1358, rt_value_bool),
+    SPL_HOST_SYMBOL_ROW(1359, rt_value_cmp),
+    SPL_HOST_SYMBOL_ROW(1360, rt_value_div),
+    SPL_HOST_SYMBOL_ROW(1361, rt_value_eq),
+    SPL_HOST_SYMBOL_ROW(1362, rt_value_float),
+    SPL_HOST_SYMBOL_ROW(1363, rt_value_format),
+    SPL_HOST_SYMBOL_ROW(1364, rt_value_format_string),
+    SPL_HOST_SYMBOL_ROW(1365, rt_value_ge),
+    SPL_HOST_SYMBOL_ROW(1366, rt_value_gt),
+    SPL_HOST_SYMBOL_ROW(1367, rt_value_hash),
+    SPL_HOST_SYMBOL_ROW(1368, rt_value_int),
+    SPL_HOST_SYMBOL_ROW(1369, rt_value_int_wide),
+    SPL_HOST_SYMBOL_ROW(1370, rt_value_is_array),
+    SPL_HOST_SYMBOL_ROW(1371, rt_value_is_bool),
+    SPL_HOST_SYMBOL_ROW(1372, rt_value_is_float),
+    SPL_HOST_SYMBOL_ROW(1373, rt_value_is_int),
+    SPL_HOST_SYMBOL_ROW(1374, rt_value_is_nil),
+    SPL_HOST_SYMBOL_ROW(1375, rt_value_is_u64),
+    SPL_HOST_SYMBOL_ROW(1376, rt_value_is_uint),
+    SPL_HOST_SYMBOL_ROW(1377, rt_value_is_unit),
+    SPL_HOST_SYMBOL_ROW(1378, rt_value_le),
+    SPL_HOST_SYMBOL_ROW(1379, rt_value_lt),
+    SPL_HOST_SYMBOL_ROW(1380, rt_value_mod),
+    SPL_HOST_SYMBOL_ROW(1381, rt_value_mul),
+    SPL_HOST_SYMBOL_ROW(1382, rt_value_ne),
+    SPL_HOST_SYMBOL_ROW(1383, rt_value_neg),
+    SPL_HOST_SYMBOL_ROW(1384, rt_value_nil),
+    SPL_HOST_SYMBOL_ROW(1385, rt_value_sub),
+    SPL_HOST_SYMBOL_ROW(1386, rt_value_to_string),
+    SPL_HOST_SYMBOL_ROW(1387, rt_value_truthy),
+    SPL_HOST_SYMBOL_ROW(1388, rt_value_u64),
+    SPL_HOST_SYMBOL_ROW(1389, rt_value_u64_compact),
+    SPL_HOST_SYMBOL_ROW(1390, rt_value_unbox_int),
+    SPL_HOST_SYMBOL_ROW(1391, rt_value_unit),
+    SPL_HOST_SYMBOL_ROW(1392, rt_volatile_read_u16),
+    SPL_HOST_SYMBOL_ROW(1393, rt_volatile_read_u32),
+    SPL_HOST_SYMBOL_ROW(1394, rt_volatile_read_u64),
+    SPL_HOST_SYMBOL_ROW(1395, rt_volatile_read_u8),
+    SPL_HOST_SYMBOL_ROW(1396, rt_volatile_write_u16),
+    SPL_HOST_SYMBOL_ROW(1397, rt_volatile_write_u32),
+    SPL_HOST_SYMBOL_ROW(1398, rt_volatile_write_u64),
+    SPL_HOST_SYMBOL_ROW(1399, rt_volatile_write_u8),
+    SPL_HOST_SYMBOL_ROW(1400, rt_vulkan_copy_u32_slots),
+    SPL_HOST_SYMBOL_ROW(1401, rt_vulkan_dependency_quarantine_lock),
+    SPL_HOST_SYMBOL_ROW(1402, rt_vulkan_dependency_quarantine_unlock),
+    SPL_HOST_SYMBOL_ROW(1403, rt_webgpu_compute_draw),
+    SPL_HOST_SYMBOL_ROW(1404, rt_webgpu_create_surface),
+    SPL_HOST_SYMBOL_ROW(1405, rt_webgpu_destroy_surface),
+    SPL_HOST_SYMBOL_ROW(1406, rt_webgpu_init),
+    SPL_HOST_SYMBOL_ROW(1407, rt_webgpu_is_available),
+    SPL_HOST_SYMBOL_ROW(1408, rt_webgpu_present),
+    SPL_HOST_SYMBOL_ROW(1409, rt_webgpu_shutdown),
+    SPL_HOST_SYMBOL_ROW(1410, rt_webgpu_upload_pixels),
+    SPL_HOST_SYMBOL_ROW(1411, rt_win32_dib_create),
+    SPL_HOST_SYMBOL_ROW(1412, rt_win32_dib_fill_rect),
+    SPL_HOST_SYMBOL_ROW(1413, rt_win32_dib_free),
+    SPL_HOST_SYMBOL_ROW(1414, rt_win32_dib_present),
+    SPL_HOST_SYMBOL_ROW(1415, rt_win32_dib_present_rect),
+    SPL_HOST_SYMBOL_ROW(1416, rt_win32_dib_read_pixel),
+    SPL_HOST_SYMBOL_ROW(1417, rt_win32_dib_resize),
+    SPL_HOST_SYMBOL_ROW(1418, rt_win32_event_lparam),
+    SPL_HOST_SYMBOL_ROW(1419, rt_win32_event_poll),
+    SPL_HOST_SYMBOL_ROW(1420, rt_win32_event_wparam),
+    SPL_HOST_SYMBOL_ROW(1421, rt_win32_message_pump),
+    SPL_HOST_SYMBOL_ROW(1422, rt_win32_window_close),
+    SPL_HOST_SYMBOL_ROW(1423, rt_win32_window_raw_hwnd),
+    SPL_HOST_SYMBOL_ROW(1424, rt_win32_window_resize),
+    SPL_HOST_SYMBOL_ROW(1425, rt_win_compare_object_handles),
+    SPL_HOST_SYMBOL_ROW(1426, rt_win_https_get_bounded_v1),
+    SPL_HOST_SYMBOL_ROW(1427, rt_win_https_stream_close_v1),
+    SPL_HOST_SYMBOL_ROW(1428, rt_win_https_stream_open_v1),
+    SPL_HOST_SYMBOL_ROW(1429, rt_win_https_stream_read_v1),
+    SPL_HOST_SYMBOL_ROW(1430, rt_windows_journal_close_v1),
+    SPL_HOST_SYMBOL_ROW(1431, rt_windows_journal_compare_replace_v1),
+    SPL_HOST_SYMBOL_ROW(1432, rt_windows_journal_consumption_claim_v1),
+    SPL_HOST_SYMBOL_ROW(1433, rt_windows_journal_live_v1),
+    SPL_HOST_SYMBOL_ROW(1434, rt_windows_journal_open_v1),
+    SPL_HOST_SYMBOL_ROW(1435, rt_windows_journal_publish_v1),
+    SPL_HOST_SYMBOL_ROW(1436, rt_windows_journal_read_v1),
+    SPL_HOST_SYMBOL_ROW(1437, rt_windows_journal_replace_v1),
+    SPL_HOST_SYMBOL_ROW(1438, rt_windows_pipe_file_mode_v1),
+    SPL_HOST_SYMBOL_ROW(1439, rt_windows_private_adopt_published_read_v2),
+    SPL_HOST_SYMBOL_ROW(1440, rt_windows_private_alloc_v1),
+    SPL_HOST_SYMBOL_ROW(1441, rt_windows_private_check_v1),
+    SPL_HOST_SYMBOL_ROW(1442, rt_windows_private_directory_v1),
+    SPL_HOST_SYMBOL_ROW(1443, rt_windows_private_file_close_v1),
+    SPL_HOST_SYMBOL_ROW(1444, rt_windows_private_file_read_v1),
+    SPL_HOST_SYMBOL_ROW(1445, rt_windows_private_file_seal_v1),
+    SPL_HOST_SYMBOL_ROW(1446, rt_windows_private_file_size_v1),
+    SPL_HOST_SYMBOL_ROW(1447, rt_windows_private_file_v1),
+    SPL_HOST_SYMBOL_ROW(1448, rt_windows_private_file_write_v1),
+    SPL_HOST_SYMBOL_ROW(1449, rt_windows_private_free_v1),
+    SPL_HOST_SYMBOL_ROW(1450, rt_windows_private_publish_v1),
+    SPL_HOST_SYMBOL_ROW(1451, rt_windows_private_read_directory_v2),
+    SPL_HOST_SYMBOL_ROW(1452, rt_windows_private_read_file_check_v2),
+    SPL_HOST_SYMBOL_ROW(1453, rt_windows_private_read_file_close_v2),
+    SPL_HOST_SYMBOL_ROW(1454, rt_windows_private_read_file_open_v2),
+    SPL_HOST_SYMBOL_ROW(1455, rt_windows_private_read_file_read_v2),
+    SPL_HOST_SYMBOL_ROW(1456, rt_windows_private_read_file_size_v2),
+    SPL_HOST_SYMBOL_ROW(1457, rt_windows_private_read_root_close_v2),
+    SPL_HOST_SYMBOL_ROW(1458, rt_windows_private_read_root_open_v2),
+    SPL_HOST_SYMBOL_ROW(1459, rt_windows_private_read_root_ready_v2),
+    SPL_HOST_SYMBOL_ROW(1460, rt_windows_private_root_close_v1),
+    SPL_HOST_SYMBOL_ROW(1461, rt_windows_private_root_open_v1),
+    SPL_HOST_SYMBOL_ROW(1462, rt_windows_private_root_ready_v1),
+    SPL_HOST_SYMBOL_ROW(1463, rt_windows_private_roots_same_directory_v2),
+    SPL_HOST_SYMBOL_ROW(1464, rt_windows_private_stage_discard_v2),
+    SPL_HOST_SYMBOL_ROW(1465, rt_windows_pty_owner_thread_guard_v1),
+    SPL_HOST_SYMBOL_ROW(1466, rt_winit_buffer_blend_rect),
+    SPL_HOST_SYMBOL_ROW(1467, rt_winit_buffer_blur),
+    SPL_HOST_SYMBOL_ROW(1468, rt_winit_buffer_create),
+    SPL_HOST_SYMBOL_ROW(1469, rt_winit_buffer_fill_rect),
+    SPL_HOST_SYMBOL_ROW(1470, rt_winit_buffer_free),
+    SPL_HOST_SYMBOL_ROW(1471, rt_winit_buffer_gradient_v),
+    SPL_HOST_SYMBOL_ROW(1472, rt_winit_buffer_present),
+    SPL_HOST_SYMBOL_ROW(1473, rt_winit_buffer_read_pixel),
+    SPL_HOST_SYMBOL_ROW(1474, rt_winit_event_free),
+    SPL_HOST_SYMBOL_ROW(1475, rt_winit_event_get_type),
+    SPL_HOST_SYMBOL_ROW(1476, rt_winit_event_key_keycode),
+    SPL_HOST_SYMBOL_ROW(1477, rt_winit_event_key_packed),
+    SPL_HOST_SYMBOL_ROW(1478, rt_winit_event_key_pressed),
+    SPL_HOST_SYMBOL_ROW(1479, rt_winit_event_key_scancode),
+    SPL_HOST_SYMBOL_ROW(1480, rt_winit_event_key_shifted),
+    SPL_HOST_SYMBOL_ROW(1481, rt_winit_event_loop_free),
+    SPL_HOST_SYMBOL_ROW(1482, rt_winit_event_loop_new),
+    SPL_HOST_SYMBOL_ROW(1483, rt_winit_event_loop_poll_events),
+    SPL_HOST_SYMBOL_ROW(1484, rt_winit_event_loop_wait_events),
+    SPL_HOST_SYMBOL_ROW(1485, rt_winit_event_mouse_button),
+    SPL_HOST_SYMBOL_ROW(1486, rt_winit_event_mouse_pressed),
+    SPL_HOST_SYMBOL_ROW(1487, rt_winit_event_mouse_x_milli),
+    SPL_HOST_SYMBOL_ROW(1488, rt_winit_event_mouse_y_milli),
+    SPL_HOST_SYMBOL_ROW(1489, rt_winit_event_text_byte),
+    SPL_HOST_SYMBOL_ROW(1490, rt_winit_event_text_len),
+    SPL_HOST_SYMBOL_ROW(1491, rt_winit_event_wheel_x_milli),
+    SPL_HOST_SYMBOL_ROW(1492, rt_winit_event_wheel_y_milli),
+    SPL_HOST_SYMBOL_ROW(1493, rt_winit_event_window_x),
+    SPL_HOST_SYMBOL_ROW(1494, rt_winit_event_window_y),
+    SPL_HOST_SYMBOL_ROW(1495, rt_winit_window_free),
+    SPL_HOST_SYMBOL_ROW(1496, rt_winit_window_inner_height),
+    SPL_HOST_SYMBOL_ROW(1497, rt_winit_window_inner_width),
+    SPL_HOST_SYMBOL_ROW(1498, rt_winit_window_is_fullscreen),
+    SPL_HOST_SYMBOL_ROW(1499, rt_winit_window_new),
+    SPL_HOST_SYMBOL_ROW(1500, rt_winit_window_position_x),
+    SPL_HOST_SYMBOL_ROW(1501, rt_winit_window_position_y),
+    SPL_HOST_SYMBOL_ROW(1502, rt_winit_window_present_staged),
+    SPL_HOST_SYMBOL_ROW(1503, rt_winit_window_scale_factor_milli),
+    SPL_HOST_SYMBOL_ROW(1504, rt_winit_window_set_fullscreen),
+    SPL_HOST_SYMBOL_ROW(1505, rt_winit_window_set_position),
+    SPL_HOST_SYMBOL_ROW(1506, rt_winit_window_stage_clear),
+    SPL_HOST_SYMBOL_ROW(1507, rt_winit_window_staging_ptr),
+    SPL_HOST_SYMBOL_ROW(1508, rt_winit_window_surface_display),
+    SPL_HOST_SYMBOL_ROW(1509, rt_winit_window_surface_kind),
+    SPL_HOST_SYMBOL_ROW(1510, rt_winit_window_surface_window),
+    SPL_HOST_SYMBOL_ROW(1511, rt_workspace_storage_close_retained_v1),
+    SPL_HOST_SYMBOL_ROW(1512, rt_workspace_storage_forget_released_v1),
+    SPL_HOST_SYMBOL_ROW(1513, rt_workspace_storage_observe_v1),
+    SPL_HOST_SYMBOL_ROW(1514, rt_workspace_storage_open_v1),
+    SPL_HOST_SYMBOL_ROW(1515, rt_workspace_storage_prepare_executable_v1),
+    SPL_HOST_SYMBOL_ROW(1516, rt_workspace_storage_release_if_absent_v1),
+    SPL_HOST_SYMBOL_ROW(1517, rt_write_cr3),
+    SPL_HOST_SYMBOL_ROW(1518, rt_write_fill_u32s_to_raw_checksum),
+    SPL_HOST_SYMBOL_ROW(1519, rt_write_u32s_strided_to_raw),
+    SPL_HOST_SYMBOL_ROW(1520, rt_write_u32s_to_raw),
+    SPL_HOST_SYMBOL_ROW(1521, rt_x86_avx512_os_state_usable),
+    SPL_HOST_SYMBOL_ROW(1522, rt_xgetbv),
+    SPL_HOST_SYMBOL_ROW(1523, rt_xxh3_128_text),
+    SPL_HOST_SYMBOL_ROW(1524, sin),
+    SPL_HOST_SYMBOL_ROW(1525, spl_bits_to_f64),
+    SPL_HOST_SYMBOL_ROW(1526, spl_collection_capture_abort),
+    SPL_HOST_SYMBOL_ROW(1527, spl_collection_capture_begin),
+    SPL_HOST_SYMBOL_ROW(1528, spl_collection_capture_finish),
+    SPL_HOST_SYMBOL_ROW(1529, spl_collection_capture_note_filter),
+    SPL_HOST_SYMBOL_ROW(1530, spl_collection_capture_note_hash_probe),
+    SPL_HOST_SYMBOL_ROW(1531, spl_collection_capture_note_lookup),
+    SPL_HOST_SYMBOL_ROW(1532, spl_collection_capture_note_loop),
+    SPL_HOST_SYMBOL_ROW(1533, spl_collection_capture_note_materialization),
+    SPL_HOST_SYMBOL_ROW(1534, spl_collection_capture_note_size),
+    SPL_HOST_SYMBOL_ROW(1535, spl_condvar_broadcast),
+    SPL_HOST_SYMBOL_ROW(1536, spl_condvar_create),
+    SPL_HOST_SYMBOL_ROW(1537, spl_condvar_destroy),
+    SPL_HOST_SYMBOL_ROW(1538, spl_condvar_signal),
+    SPL_HOST_SYMBOL_ROW(1539, spl_condvar_wait),
+    SPL_HOST_SYMBOL_ROW(1540, spl_condvar_wait_timeout),
+    SPL_HOST_SYMBOL_ROW(1541, spl_erased_key_hash),
+    SPL_HOST_SYMBOL_ROW(1542, spl_f64_to_bits),
+    SPL_HOST_SYMBOL_ROW(1543, spl_fonts_call_init_blob),
+    SPL_HOST_SYMBOL_ROW(1544, spl_fonts_call_init_path),
+    SPL_HOST_SYMBOL_ROW(1545, spl_fonts_call_layout_text),
+    SPL_HOST_SYMBOL_ROW(1546, spl_i64_is_zero),
+    SPL_HOST_SYMBOL_ROW(1547, spl_memtrack_bytes_since),
+    SPL_HOST_SYMBOL_ROW(1548, spl_memtrack_clear_listener),
+    SPL_HOST_SYMBOL_ROW(1549, spl_memtrack_count_since),
+    SPL_HOST_SYMBOL_ROW(1550, spl_memtrack_disable),
+    SPL_HOST_SYMBOL_ROW(1551, spl_memtrack_dump_since),
+    SPL_HOST_SYMBOL_ROW(1552, spl_memtrack_enable),
+    SPL_HOST_SYMBOL_ROW(1553, spl_memtrack_is_enabled),
+    SPL_HOST_SYMBOL_ROW(1554, spl_memtrack_live_bytes),
+    SPL_HOST_SYMBOL_ROW(1555, spl_memtrack_live_count),
+    SPL_HOST_SYMBOL_ROW(1556, spl_memtrack_reset),
+    SPL_HOST_SYMBOL_ROW(1557, spl_memtrack_set_listener),
+    SPL_HOST_SYMBOL_ROW(1558, spl_memtrack_snapshot),
+    SPL_HOST_SYMBOL_ROW(1559, spl_mutex_create),
+    SPL_HOST_SYMBOL_ROW(1560, spl_mutex_destroy),
+    SPL_HOST_SYMBOL_ROW(1561, spl_mutex_lock),
+    SPL_HOST_SYMBOL_ROW(1562, spl_mutex_try_lock),
+    SPL_HOST_SYMBOL_ROW(1563, spl_mutex_unlock),
+    SPL_HOST_SYMBOL_ROW(1564, spl_ordered_key_cmp),
+    SPL_HOST_SYMBOL_ROW(1565, spl_rdma_alloc_pd),
+    SPL_HOST_SYMBOL_ROW(1566, spl_rdma_connect_loopback),
+    SPL_HOST_SYMBOL_ROW(1567, spl_rdma_create_cq),
+    SPL_HOST_SYMBOL_ROW(1568, spl_rdma_create_qp),
+    SPL_HOST_SYMBOL_ROW(1569, spl_rdma_dealloc_pd),
+    SPL_HOST_SYMBOL_ROW(1570, spl_rdma_dereg_mr),
+    SPL_HOST_SYMBOL_ROW(1571, spl_rdma_destroy_cq),
+    SPL_HOST_SYMBOL_ROW(1572, spl_rdma_destroy_qp),
+    SPL_HOST_SYMBOL_ROW(1573, spl_rdma_has_rdmacm_library),
+    SPL_HOST_SYMBOL_ROW(1574, spl_rdma_has_verbs_library),
+    SPL_HOST_SYMBOL_ROW(1575, spl_rdma_mr_lkey),
+    SPL_HOST_SYMBOL_ROW(1576, spl_rdma_mr_rkey),
+    SPL_HOST_SYMBOL_ROW(1577, spl_rdma_pd_is_hardware),
+    SPL_HOST_SYMBOL_ROW(1578, spl_rdma_poll_byte_len),
+    SPL_HOST_SYMBOL_ROW(1579, spl_rdma_poll_cq),
+    SPL_HOST_SYMBOL_ROW(1580, spl_rdma_poll_status),
+    SPL_HOST_SYMBOL_ROW(1581, spl_rdma_poll_wr_id),
+    SPL_HOST_SYMBOL_ROW(1582, spl_rdma_post_recv),
+    SPL_HOST_SYMBOL_ROW(1583, spl_rdma_post_send),
+    SPL_HOST_SYMBOL_ROW(1584, spl_rdma_probe_devices),
+    SPL_HOST_SYMBOL_ROW(1585, spl_rdma_reg_mr),
+    SPL_HOST_SYMBOL_ROW(1586, spl_scv_wasm_parse_blob_copy),
+    SPL_HOST_SYMBOL_ROW(1587, spl_str_ptr),
+    SPL_HOST_SYMBOL_ROW(1588, spl_str_slice),
+    SPL_HOST_SYMBOL_ROW(1589, spl_thread_cpu_count),
+    SPL_HOST_SYMBOL_ROW(1590, spl_thread_create),
+    SPL_HOST_SYMBOL_ROW(1591, spl_thread_current_id),
+    SPL_HOST_SYMBOL_ROW(1592, spl_thread_detach),
+    SPL_HOST_SYMBOL_ROW(1593, spl_thread_join),
+    SPL_HOST_SYMBOL_ROW(1594, spl_thread_pool_spawn_worker),
+    SPL_HOST_SYMBOL_ROW(1595, spl_thread_sleep),
+    SPL_HOST_SYMBOL_ROW(1596, spl_thread_yield),
+    SPL_HOST_SYMBOL_ROW(1597, spl_wffi_call_bool1_checked),
+    SPL_HOST_SYMBOL_ROW(1598, spl_wffi_call_i32_i64_u32_u32_f64_bits),
+    SPL_HOST_SYMBOL_ROW(1599, spl_wffi_call_i64),
+    SPL_HOST_SYMBOL_ROW(1600, spl_wffi_call_i64_checked),
+    SPL_HOST_SYMBOL_ROW(1601, spl_wffi_call_i64_with_bytes),
+    SPL_HOST_SYMBOL_ROW(1602, spl_wffi_call_i64_with_bytes_checked),
+    SPL_HOST_SYMBOL_ROW(1603, spl_wffi_cutlass_gemm_inspect_v1),
+    SPL_HOST_SYMBOL_ROW(1604, spl_wffi_cutlass_gemm_submit_v1),
+    SPL_HOST_SYMBOL_ROW(1605, spl_wffi_tile_aot_executor_prepare_v1),
+    SPL_HOST_SYMBOL_ROW(1606, spl_wffi_tile_aot_executor_retire_v1),
+    SPL_HOST_SYMBOL_ROW(1607, spl_wffi_try_call_i64_out),
+    SPL_HOST_SYMBOL_ROW(1608, sqrt),
+    SPL_HOST_SYMBOL_ROW(1609, sys_get_args),
+    SPL_HOST_SYMBOL_ROW(1610, tan),
+    SPL_HOST_SYMBOL_ROW(1611, trunc),
 };
 /* END GENERATED host symbol table */
 
