@@ -2,7 +2,7 @@
 
 - **Id:** native_equality_of_option_result_struct_payload_2026-12-30
 - **Severity:** P1: a wrong result without any message
-- **Status:** verification_pending (both `Result` and `Result?` fixed in source 2026-12-30, awaiting native run on fresh Stage-2 rebuild)
+- **Status:** closed: both `Result` and `Result?` fixed in source 2026-12-30, shown natively on linux-x86_64 and linux-aarch64 (rows in the .sdn record)
 
 `f() == Err("E1")` was false for an equal `Err`, and `!=` was true. rc.89 (Linux, `compile --format=native`) was wrong for
 `Ok(text)`, `Err(text)`, `Some(struct)`, `[struct]` and `dict.get(k) == Some(struct)`. The interpreter was right for all.
@@ -13,7 +13,7 @@
 |---|---|
 | `Some(struct)`, `[struct]`, `dict.get(k) == Some(struct)` | already right; the commits are newer than rc.89 (4ccabadacfb and its neighbours) |
 | `Ok(..)` / `Err(..)`, `==` and `!=` | still wrong; fixed with this record |
-| `Result<T, E>?` vs `Ok(..)` / `Err(..)`, `==` and `!=`, both orders | fixed in source 2026-12-30 (Lane F1); awaiting native Stage-2 proof |
+| `Result<T, E>?` vs `Ok(..)` / `Err(..)`, `==` and `!=`, both orders | fixed in source 2026-12-30 (Lane F1); shown natively, see the .sdn record |
 
 This was read from the MIR that the release tip makes for each form. Nothing was run natively.
 
@@ -39,7 +39,7 @@ that as an integer compare.
   - Fail-before: 6 of 9 passed, 3 failed (all new `Result?` examples returned `"handles"`).
   - Pass-after: 9 of 9 passed, 0 failed (covers `==`/`!=`, both operand orders, params, struct/numeric payloads, typed `Option<Result> == Option<Result>`, `Result? == nil`, and `opt_res_eq_absent` storing `false` with `MirUnaryOp.Not` for `!=`).
   - Run on bootstrap seed test runner (interpreter) because cached Stage-2 slim-core (`/home/yoon/.cache/vp-close-20261230/stage2/bin/simple`) lacks `simple_test_runner` and hits pre-existing `E-HIR-IMPORT-NAME-003` compiling `result_constructor_equality_lowering_spec.spl` natively.
-- Not run natively: awaiting fresh Stage-2 rebuild proof.
+- Native proof: rows of 2026-12-30 and 2026-12-31 in the .sdn record.
 
 ## Repair (Result? corner case, 2026-12-30)
 
