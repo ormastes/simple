@@ -89,6 +89,8 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_alloc_probe_count_v1", "allocation-observer probe; C provider only, JIT links it natively"),
     ("rt_alloc_probe_coverage_v1", "see rt_alloc_probe_count_v1"),
     ("rt_alloc_probe_reset_v1", "see rt_alloc_probe_count_v1"),
+    ("rt_cache_daemon_route_v1", "host cache-daemon process authority (cache_daemon_process_v1.rs); JIT links natively, no interpreter handler yet"),
+    ("rt_cache_daemon_serve_v1", "see rt_cache_daemon_route_v1"),
     ("rt_cache_host_open_cas_kind_v1", "host cache-authority handle family (cache_host_authority_v1.rs); JIT links natively, no interpreter handler yet"),
     ("rt_cache_host_open_cas_leaf_v1", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_open_cas_shard_v1", "see rt_cache_host_open_cas_kind_v1"),
