@@ -567,6 +567,8 @@ fn sfnt_ttc_extract_face(blob: [u8], index: i64) -> [u8]:
     if directory_end > blob.len() - face: return []
     # Pass 1: validate every record, reject overlaps/duplicates within face, total padded payload.
     var payload: i64 = 0
+    var largest: i64 = 0
+    var largest_size: i64 = 0
     var seen_tags: [u32] = []
     var seen_starts: [i64] = []
     var seen_ends: [i64] = []
@@ -592,32 +594,43 @@ fn sfnt_ttc_extract_face(blob: [u8], index: i64) -> [u8]:
         val padded = ((size + 3) / 4) * 4
         if payload > 268435456 - directory_end - padded: return []
         payload = payload + padded
+        if size > largest_size:
+            largest = i
+            largest_size = size
         i = i + 1
     val total = directory_end + payload
     if total <= 0 or total > 268435456: return []
-    var out: [u8] = [0; total]
+    # The largest table first, in one copy with room for the directory before it; the
+    # others are small and follow. Byte by byte a CJK face costs the interpreter minutes.
+    val largest_start = read_u32_be(blob, face + 12 + largest * 16 + 8) as i64
+    var out: [u8] = []
+    if largest_size > 0 and largest_start >= directory_end:
+        out = blob[largest_start - directory_end:largest_start + largest_size]
+    else:
+        out = [0; directory_end]
+        out.extend(blob[largest_start:largest_start + largest_size])
     # sfnt header: the face's own scaler type and directory shape, copied.
     _sfnt_put_u32_be(out, 0, read_u32_be(blob, face) as i64)
     _sfnt_put_u16_be(out, 4, table_count)
     _sfnt_put_u16_be(out, 6, read_u16_be(blob, face + 6) as i64)
     _sfnt_put_u16_be(out, 8, read_u16_be(blob, face + 8) as i64)
     _sfnt_put_u16_be(out, 10, read_u16_be(blob, face + 10) as i64)
-    var cursor = directory_end
     i = 0
     while i < table_count:
         val record = face + 12 + i * 16
         val start = read_u32_be(blob, record + 8) as i64
         val size = read_u32_be(blob, record + 12) as i64
         val dest = 12 + i * 16
+        var offset = directory_end
+        if i != largest:
+            while out.len() % 4 != 0:
+                out.push(0)
+            offset = out.len()
+            out.extend(blob[start:start + size])
         _sfnt_put_u32_be(out, dest, read_u32_be(blob, record) as i64)
         _sfnt_put_u32_be(out, dest + 4, read_u32_be(blob, record + 4) as i64)
-        _sfnt_put_u32_be(out, dest + 8, cursor)
+        _sfnt_put_u32_be(out, dest + 8, offset)
         _sfnt_put_u32_be(out, dest + 12, size)
-        var k: i64 = 0
-        while k < size:
-            out[cursor + k] = blob[start + k]
-            k = k + 1
-        cursor = cursor + ((size + 3) / 4) * 4
         i = i + 1
     out
 

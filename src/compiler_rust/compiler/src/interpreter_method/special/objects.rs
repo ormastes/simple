@@ -339,6 +339,21 @@ pub fn handle_constructor_methods(
                     .map(|m| m.as_ref()),
             );
         }
+        // The owner table can hold the definition as it was before a separate
+        // `impl` block, and the threaded `impl_methods` is empty while a module
+        // loaded at first use runs its initializers: fall back to the
+        // process-wide impl table, as instance dispatch does.
+        let global_impls: Vec<Arc<FunctionDef>> = if candidates.is_empty() {
+            GLOBAL_IMPL_METHODS.with(|cell| cell.borrow().get(&class_def.name).cloned().unwrap_or_default())
+        } else {
+            Vec::new()
+        };
+        candidates.extend(
+            global_impls
+                .iter()
+                .map(|m| m.as_ref())
+                .filter(|m| m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == "self"))),
+        );
         let (mut positional_values, mut arg_places) = evaluate_arguments_with_places_for_candidates(
             args,
             &candidates,

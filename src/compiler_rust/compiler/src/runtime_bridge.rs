@@ -623,8 +623,8 @@ mod compiled_struct_bridge {
     use std::sync::{Arc, LazyLock, RwLock};
 
     use simple_runtime::value::{
-        alloc_typed_struct_raw, read_struct_i64, read_struct_u32, read_struct_u64, register_value_struct_layout,
-        rt_struct_type_id_of, unregister_value_struct_layout, write_struct_i64, write_struct_u32, write_struct_u64,
+        alloc_typed_struct_raw, read_struct_i64, read_struct_u32, read_struct_u64, register_class_display_layout,
+        register_value_struct_layout, rt_struct_type_id_of, write_struct_i64, write_struct_u32, write_struct_u64,
         ValueStructFieldKind, ValueStructFieldLayout, ValueStructLayout,
     };
     use simple_runtime::RuntimeValue;
@@ -676,32 +676,31 @@ mod compiled_struct_bridge {
             if layout.type_id == 0 || layout.validate().is_err() {
                 continue;
             }
-            if !layout.is_class {
-                let rt_fields = layout
-                    .fields
-                    .iter()
-                    .map(|f| ValueStructFieldLayout {
-                        name: f.name.clone(),
-                        byte_offset: f.byte_offset,
-                        kind: match f.kind {
-                            CompiledFieldKind::I64 => ValueStructFieldKind::I64,
-                            CompiledFieldKind::U64 | CompiledFieldKind::Char => ValueStructFieldKind::U64,
-                            CompiledFieldKind::F64 => ValueStructFieldKind::F64,
-                            CompiledFieldKind::F32 => ValueStructFieldKind::F32,
-                            CompiledFieldKind::Bool => ValueStructFieldKind::Bool,
-                            CompiledFieldKind::Tagged => ValueStructFieldKind::Tagged,
-                        },
-                    })
-                    .collect();
-                register_value_struct_layout(
-                    layout.type_id,
-                    ValueStructLayout {
-                        display_name: layout.display_name.clone(),
-                        fields: rt_fields,
+            let rt_fields = layout
+                .fields
+                .iter()
+                .map(|f| ValueStructFieldLayout {
+                    name: f.name.clone(),
+                    byte_offset: f.byte_offset,
+                    kind: match f.kind {
+                        CompiledFieldKind::I64 => ValueStructFieldKind::I64,
+                        CompiledFieldKind::U64 => ValueStructFieldKind::U64,
+                        CompiledFieldKind::Char => ValueStructFieldKind::Char,
+                        CompiledFieldKind::F64 => ValueStructFieldKind::F64,
+                        CompiledFieldKind::F32 => ValueStructFieldKind::F32,
+                        CompiledFieldKind::Bool => ValueStructFieldKind::Bool,
+                        CompiledFieldKind::Tagged => ValueStructFieldKind::Tagged,
                     },
-                );
+                })
+                .collect();
+            let rt_layout = ValueStructLayout {
+                display_name: layout.display_name.clone(),
+                fields: rt_fields,
+            };
+            if !layout.is_class {
+                register_value_struct_layout(layout.type_id, rt_layout);
             } else {
-                unregister_value_struct_layout(layout.type_id);
+                register_class_display_layout(layout.type_id, rt_layout);
             }
             let arc = Arc::new(layout);
             reg.by_type_id.insert(arc.type_id, arc.clone());

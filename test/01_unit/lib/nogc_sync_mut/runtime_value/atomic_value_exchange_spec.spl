@@ -1,0 +1,61 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+#
+# AtomicValue.compare_exchange answers with the value that was really there:
+# Ok(old value) after an exchange, Err(present value) when nothing was changed.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.runtime_value.{RuntimeValue, AtomicValue}
+use std.nogc_sync_mut.atomic.{MemoryOrdering}
+use std.nogc_async_mut.runtime_value.{RuntimeValue as AsyncRuntimeValue, AtomicValue as AsyncAtomicValue}
+use std.gc_async_mut.runtime_value.{RuntimeValue as GcRuntimeValue, AtomicValue as GcAtomicValue}
+
+fn exchange(cell: AtomicValue, expected: i64, next: i64) -> text:
+    match cell.compare_exchange(RuntimeValue.from_int(expected), RuntimeValue.from_int(next), MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        case Ok(old): "ok {old.as_int()}"
+        case Err(present): "err {present.as_int()}"
+
+describe "AtomicValue":
+    it "keeps two values apart":
+        val one = AtomicValue.new(RuntimeValue.from_int(5))
+        val two = AtomicValue.new(RuntimeValue.from_int(6))
+        one.store(RuntimeValue.from_int(9), MemoryOrdering.SeqCst)
+        expect(one.load(MemoryOrdering.SeqCst).as_int()).to_equal(9)
+        expect(two.load(MemoryOrdering.SeqCst).as_int()).to_equal(6)
+
+    it "returns the old value of an exchange that took place":
+        val cell = AtomicValue.new(RuntimeValue.from_int(5))
+        expect(exchange(cell, 5, 7)).to_equal("ok 5")
+        expect(cell.load(MemoryOrdering.SeqCst).as_int()).to_equal(7)
+
+    it "returns the present value of an exchange that failed and changes nothing":
+        val cell = AtomicValue.new(RuntimeValue.from_int(5))
+        expect(exchange(cell, 4, 7)).to_equal("err 5")
+        expect(cell.load(MemoryOrdering.SeqCst).as_int()).to_equal(5)
+
+    it "gives the cell back once":
+        val cell = AtomicValue.new(RuntimeValue.from_int(5))
+        val other = AtomicValue.new(RuntimeValue.from_int(6))
+        unsafe(capabilities: [ffi]):
+            cell.free()
+        expect(other.load(MemoryOrdering.SeqCst).as_int()).to_equal(6)
+
+    it "answers the same in the async family":
+        val cell = AsyncAtomicValue.new(AsyncRuntimeValue.from_int(5))
+        var seen = ""
+        for expected in [4, 5]:
+            match cell.compare_exchange(AsyncRuntimeValue.from_int(expected), AsyncRuntimeValue.from_int(7), MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+                case Ok(old): seen = seen + "ok {old.as_int()};"
+                case Err(present): seen = seen + "err {present.as_int()};"
+        expect(seen).to_equal("err 5;ok 5;")
+        expect(cell.load(MemoryOrdering.SeqCst).as_int()).to_equal(7)
+
+    it "answers the same in the gc family":
+        val cell = GcAtomicValue.new(GcRuntimeValue.from_int(5))
+        var seen = ""
+        for expected in [4, 5]:
+            match cell.compare_exchange(GcRuntimeValue.from_int(expected), GcRuntimeValue.from_int(7), MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+                case Ok(old): seen = seen + "ok {old.as_int()};"
+                case Err(present): seen = seen + "err {present.as_int()};"
+        expect(seen).to_equal("err 5;ok 5;")
+        expect(cell.load(MemoryOrdering.SeqCst).as_int()).to_equal(7)
