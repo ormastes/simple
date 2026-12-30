@@ -853,11 +853,14 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_tuple_set"
             | "rt_enum_new"
             | "rt_enum_new_none"
+            | "rt_enum_new_raw_f64"
             | "rt_enum_register_name"
             | "rt_enum_register_raw_f64_payload"
             | "rt_enum_discriminant"
             | "rt_enum_id"
             | "rt_enum_payload"
+            | "rt_enum_payload_tagged"
+            | "rt_unwrap_or_trap_tagged"
             // P1 fix (2026-09-06): the `.is_some()` / `.is_none()` /
             // `.is_ok()` / `.is_err()` arms in
             // codegen/instr/closures_structs.rs::try_compile_builtin_method_call
