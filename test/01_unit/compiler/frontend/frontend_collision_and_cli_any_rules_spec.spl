@@ -1,0 +1,168 @@
+# Regression & prevention spec for TODO #955 Wave 4:
+# 1. All 10 remaining non-main/non-test_interp intra-10.frontend same-signature
+#    function collisions are replaced by canonical `export use` re-exports so
+#    existing module import paths keep working without duplicate definitions.
+# 2. 5 cross-layer file-private helper collisions in 10.frontend cache_artifact
+#    and aop_log_policy modules use module-prefixed names.
+# 3. `app.cli.check.run_check` (the compiled self-hosted `simple check` entry)
+#    honours `SIMPLE_ANY_RULES` + `SIMPLE_ANY_RULES_OUT` via
+#    `check_semantic_with_module_surfaces`, writing the `any-rules: checked`
+#    sentinel required by `simple lint` and `check-any-warn-rules-ratchet.shs`.
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{
+    cwd, dir_create_all, dir_remove_all, env_get_opt, env_remove_process,
+    env_set, file_exists, file_read, file_write_exact, getpid}
+use compiler.frontend.frontend.{preprocess_conditionals}
+use compiler.frontend.core.parser_asm.{
+    parse_asm_target_spec, parse_int_text, parse_asm_match, parse_asm_assert_expr}
+use compiler.frontend.core.parser_decls_types.{parse_enum_decl, parse_bitfield_decl}
+use compiler.frontend.core.parser_decls_fn.{
+    parse_type_param_constraint_list, parse_type_params, parse_extern_fn_decl,
+    file_generic_constraint_state_take, file_generic_constraint_state_install}
+use compiler.frontend.core.parser.{parse_module_silent, parser_has_errors}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.tools.lint.any_rules.{any_rules_for_hir, any_rules_parse_check_output}
+use app.cli.check.{run_check}
+
+fn _restore_opt_env(name: text, prior: text?):
+    if val saved = prior:
+        val _ok = env_set(name, saved)
+    else:
+        val _rm = env_remove_process(name)
+
+describe "10.frontend symbol-collision elimination and re-export compatibility (#955)":
+    it "preserves preprocess_conditionals re-export from compiler.frontend.frontend without duplicate fn":
+        val src = (
+            "val kept = 1\n" +
+            "@cfg(false)\nval hidden1 = 1\n" +
+            "@cfg(true)\nval shown = 2"
+        )
+        val out = preprocess_conditionals(src)
+        expect(out).to_equal("val kept = 1\n\n\n\nval shown = 2")
+        expect(out.split("\n").len()).to_equal(src.split("\n").len())
+        val frontend_src = file_read("src/compiler/10.frontend/frontend.spl")
+        expect(frontend_src).to_contain(r"export use compiler.core.parser_preprocessor.{preprocess_conditionals}")
+        expect(frontend_src.contains("fn preprocess_conditionals(")).to_equal(false)
+
+    it "preserves parser_asm, parser_decls_types, and parser_decls_fn compatibility facades without duplicate fns":
+        expect(parse_int_text("109")).to_equal(109)
+        expect(parse_int_text("1x9")).to_equal(19)
+
+        val saved_state = file_generic_constraint_state_take()
+        file_generic_constraint_state_install(saved_state)
+
+        parse_module_silent("enum SampleEnum:\n    Alpha\n    Beta(i64)\n\nbitfield SampleBits(u8):\n    flag: bool\n    rest: u7\n\nextern fn sample_ext<T>(x: T) -> i64\n", "compat_facade_probe.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+        val asm_src = file_read("src/compiler/10.frontend/core/parser_asm.spl")
+        expect(asm_src.contains("fn parse_asm_target_spec(")).to_equal(false)
+        expect(asm_src.contains("fn parse_int_text(")).to_equal(false)
+        expect(asm_src.contains("fn parse_asm_match(")).to_equal(false)
+        expect(asm_src.contains("fn parse_asm_assert_expr(")).to_equal(false)
+
+        val types_src = file_read("src/compiler/10.frontend/core/parser_decls_types.spl")
+        expect(types_src.contains("fn parse_enum_decl(")).to_equal(false)
+        expect(types_src.contains("fn parse_bitfield_decl(")).to_equal(false)
+
+        val fn_src = file_read("src/compiler/10.frontend/core/parser_decls_fn.spl")
+        expect(fn_src.contains("fn parse_type_param_constraint_list(")).to_equal(false)
+        expect(fn_src.contains("fn parse_type_params(")).to_equal(false)
+        expect(fn_src.contains("fn parse_extern_fn_decl(")).to_equal(false)
+
+    it "keeps 10.frontend private helper names module-prefixed across co-compiled layers":
+        val mrp = file_read("src/compiler/10.frontend/cache_artifact/macro_reference_projector.spl")
+        expect(mrp.contains("\nfn _contains(")).to_equal(false)
+        expect(mrp.contains("\nfn _index_of(")).to_equal(false)
+        expect(mrp).to_contain("fn _mrp_contains(")
+        expect(mrp).to_contain("fn _mrp_index_of(")
+
+        val msfp = file_read("src/compiler/10.frontend/cache_artifact/macro_source_from_parse_v1.spl")
+        expect(msfp.contains("\nfn _indent_of(")).to_equal(false)
+        expect(msfp).to_contain("fn _msfp_indent_of(")
+
+        val gtp = file_read("src/compiler/10.frontend/cache_artifact/generic_tldr_projector.spl")
+        expect(gtp.contains("\nfn _is_ident(")).to_equal(false)
+        expect(gtp).to_contain("fn _gtp_is_ident(")
+
+        val aop = file_read("src/compiler/10.frontend/core/aop_log_policy.spl")
+        expect(aop.contains("\nfn _contains_any(")).to_equal(false)
+        expect(aop).to_contain("fn _aop_log_contains_any(")
+
+describe "app.cli.check.run_check Any-rule transport (#955)":
+    it "emits Any-rule findings and the checked sentinel to SIMPLE_ANY_RULES_OUT":
+        val prior_rules = env_get_opt("SIMPLE_ANY_RULES")
+        val prior_out = env_get_opt("SIMPLE_ANY_RULES_OUT")
+        val base = cwd().replace("\\", "/") + "/build/test_cli_check_any_rules_{getpid()}"
+        val fixture_dir = base + "/src/compiler/99.fixture"
+        val fixture_path = fixture_dir + "/any_probe.spl"
+        val report_path = base + "/any_report.out"
+        val fixture_src = "fn probe(items: Any) -> i64:\n    items.len()\n"
+
+        expect(dir_create_all(fixture_dir)).to_be(true)
+        expect(file_write_exact(fixture_path, fixture_src)).to_be(true)
+
+        val _r = env_set("SIMPLE_ANY_RULES", "dfr")
+        val _o = env_set("SIMPLE_ANY_RULES_OUT", report_path)
+        val rc = run_check(["--quiet", fixture_path])
+        _restore_opt_env("SIMPLE_ANY_RULES", prior_rules)
+        _restore_opt_env("SIMPLE_ANY_RULES_OUT", prior_out)
+
+        expect(rc).to_equal(0)
+        expect(file_exists(report_path)).to_be(true)
+        val relay = any_rules_parse_check_output(file_read(report_path))
+        expect(relay.checked).to_be(true)
+        expect(relay.findings.len()).to_equal(2)
+        var saw_decl = false
+        var saw_use = false
+        for finding in relay.findings:
+            if finding.code == "W-ANY-DECL-001":
+                saw_decl = true
+            if finding.code == "W-ANY-USE-002":
+                saw_use = true
+        expect(saw_decl).to_be(true)
+        expect(saw_use).to_be(true)
+
+        val _cleaned = dir_remove_all(base)
+
+    it "resolves imported HashMap class surface with zero false-positive Any findings":
+        val prior_rules = env_get_opt("SIMPLE_ANY_RULES")
+        val prior_out = env_get_opt("SIMPLE_ANY_RULES_OUT")
+        val base = cwd().replace("\\", "/") + "/build/test_cli_check_cf_any_{getpid()}"
+        val lib_dir = base + "/src/lib"
+        val comp_dir = base + "/src/compiler/99.fixture"
+        val hm_path = lib_dir + "/mini_hashmap.spl"
+        val consumer_path = comp_dir + "/use_hashmap.spl"
+        val report_path = base + "/cf_report.out"
+        expect(dir_create_all(lib_dir)).to_be(true)
+        expect(dir_create_all(comp_dir)).to_be(true)
+
+        val hm_src = "pub class HashMap:\n    size: i64\n    static fn new() -> HashMap:\n        HashMap(size: 0)\n    pub me insert_if_absent(k: text, v: text) -> bool:\n        true\n"
+        val consumer_src = r"use std.mini_hashmap.{HashMap}" + "\n\nfn track_label(label: text) -> bool:\n    var labels: HashMap = HashMap.new()\n    labels.insert_if_absent(label, \"1\")\n"
+        expect(file_write_exact(hm_path, hm_src)).to_be(true)
+        expect(file_write_exact(consumer_path, consumer_src)).to_be(true)
+
+        val _r = env_set("SIMPLE_ANY_RULES", "dfr")
+        val _o = env_set("SIMPLE_ANY_RULES_OUT", report_path)
+        val rc = run_check(["--quiet", "--source-root", base + "/src", consumer_path])
+        _restore_opt_env("SIMPLE_ANY_RULES", prior_rules)
+        _restore_opt_env("SIMPLE_ANY_RULES_OUT", prior_out)
+
+        expect(rc).to_equal(0)
+        expect(file_exists(report_path)).to_be(true)
+        val relay = any_rules_parse_check_output(file_read(report_path))
+        expect(relay.checked).to_be(true)
+        expect(relay.findings.len()).to_equal(0)
+
+        val _cleaned = dir_remove_all(base)
+
+    it "keeps 10.frontend desugar/poll_generator.spl free of W-HIR-INFER-003 Any-fallback warnings":
+        val path = "src/compiler/10.frontend/desugar/poll_generator.spl"
+        val src = file_read(path)
+        val parsed = parse_and_build_module(src, path)
+        var lowering = HirLowering.with_filename(path)
+        val hir = lowering.lower_module(parsed)
+        val any_run = any_rules_for_hir(path, src, hir, "dfr")
+        expect(any_run.findings.len()).to_equal(0)

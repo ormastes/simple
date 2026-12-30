@@ -153,6 +153,62 @@ hits an unrelated S2 `text.to_bytes` method lookup and
 passing under `SEED`; `packed_completion_authority_v1_spec.spl` has a
 pre-existing unrelated `E-IMPORT-UNLISTED` error on `DRAW_IR_V3_CAP_DEVICE_GENERATED_COMMANDS`).
 
+## Fixed in Wave 5F-44 and Wave 5F-49 (2026-12-30..2026-12-31)
+
+- Wave 5F-44 (PR #22503, `test/01_unit/lib/list_param_mut_batch2_wave5f44_spec.spl`):
+  added `mut` to 88 private list-mutating helpers across 10 files from group `(a)`:
+  `common/encoding/sfnt_glyf.spl` (`_aaa_*`, `_lcd_aaa_mask`),
+  `common/render_scene/executor.spl` (`put_pixel`, `put_pixel_blend`, `draw_fill_rect`, `_put_pixel_i64`, `_put_pixel_blend_i64`, `apply_box_blur`),
+  `gc_async_mut/gpu/browser_engine/dom.spl` (`_debug_walk_bedom2`),
+  `gc_async_mut/gpu/browser_engine/dom_identity_index.spl` (`_dom_idx_bucket_push`),
+  `gc_async_mut/gpu/browser_engine/html_tree_builder.spl` (`_debug_walk_bedom`),
+  `gc_async_mut/gpu/browser_engine/layout_table.spl` (`_m14_accumulate_row`),
+  `gc_async_mut/gpu/browser_engine/script/canvas_api.spl` (`_stroke_*`),
+  `gc_async_mut/gpu/browser_engine/script/simple_script_jir_lower.spl` (all 12 `_ss_jir_*` helpers),
+  `gc_async_mut/gpu/browser_engine/script/simple_script_vm.spl` (`_ss_replace_node_by_id_inner`), and
+  `gc_async_mut/gpu/engine3d/font_hud_material.spl` (`_font_hud_push_vertex`).
+- Wave 5F-49 (PR #22540, `test/01_unit/lib/list_param_mut_batch3_wave5f49_spec.spl`):
+  fixed 47 list-mutating helpers across compiler and library modules, including
+  group `(a)` entries in `nogc_async_mut/http_server/multipart_response.spl`
+  (`push_u16_le`, `push_u32_le`, `tar_write_field`, `tar_write_exact`),
+  `nogc_sync_mut/archive/zip_writer.spl` (`write_u16_le`, `write_u32_le`, `append_bytes`),
+  and `skia/feature/sksl/parser.spl` (`_parse_expr`, `_parse_function_body`).
+
+## Fixed in Release 1.0.0 Private Helper Batch 2 (2026-12-31)
+
+`mut` was added to 18 private (non-`pub`, non-exported) list-mutating helpers
+across 12 files from group `(a)` (16 census helpers plus 2 transitive private
+wrappers forwarding the same list buffer), together with 6 local `val` -> `var`
+bindings in the 3 `allocator.spl` files. Zero `pub fn`, exported function, or
+class method signatures changed (`version_bump_required: 0` across all 16 carbon
+library packs).
+
+| File | Private functions updated |
+| --- | --- |
+| `nogc_sync_mut/js/engine/jobs/coroutine_types.spl` | `_js_collect_pattern_names`, `_js_collect_stmt_lexical_names` |
+| `nogc_sync_mut/js/engine/js_regexp.spl` | `_split_chars_and_cps` (`out_chars`, `out_cps`) |
+| `nogc_sync_mut/js/wasm/wasm_exec.spl` | `_wasm_exec_ext` (`trap_out`) |
+| `nogc_sync_mut/replay/codec.spl` | `_push_i64_le`, `_push_i32_le`, `_encode_entry_into` (transitive private wrapper) |
+| `nogc_sync_mut/sffi/dynamic_versioned.spl` | `_entry_push_u16`, `_entry_push_u32` (transitive private wrapper), `_entry_push_text` |
+| `nogc_sync_mut/terminal/power/relay_power.spl` | `_push_relay_env` |
+| `skia/feature/path_op/boolean.spl` | `_subdiv_quad`, `_subdiv_cubic` |
+| `nogc_sync_mut/src/testing/benchmark.spl` | `sort_f64_in_place` |
+| `nogc_async_mut/src/testing/benchmark.spl` | `sort_f64_in_place` |
+| `gc_async_mut/allocator.spl` | `memory_copy` (plus `val new_ptr` -> `var new_ptr` in 2 callers) |
+| `nogc_async_mut/allocator.spl` | `memory_copy` (plus `val new_ptr` -> `var new_ptr` in 2 callers) |
+| `nogc_sync_mut/allocator.spl` | `memory_copy` (plus `val new_ptr` -> `var new_ptr` in 2 callers) |
+
+17 newly-fixed exact rows were removed from `scripts/check/plain_param_mutation_baseline.txt`.
+Regression test added: `test/01_unit/lib/list_param_mut_batch_rel100_spec.spl` (9 examples).
+Left untouched in group `(a)` to preserve `version_bump_required: 0` and avoid
+altering re-exported signatures:
+- `nogc_sync_mut/coverage.spl` (`_find_or_add` is re-exported by `nogc_async_mut/coverage.spl`)
+- `nogc_sync_mut/gpu/engine3d/simd_kernels3d.spl` (`_scalar_mat4_mul` and `_scalar_transform_vertices` are re-exported by `nogc_async_mut/gpu/engine3d/simd_kernels3d.spl`, and their callers `simd_mat4_mul` / `simd_transform_vertices` are non-`mut` exported functions)
+- `nogc_sync_mut/replay/process/trace_io.spl` (`encode_i64` and `encode_i32` are re-exported by `gc_sync_mut` / `nogc_async_mut` replay facades)
+- `gc_async_mut/cli/cli_util.spl`, `nogc_async_mut/cli/cli_util.spl`, `nogc_sync_mut/cli/cli_util.spl` (`parse_dependency_entry` exported via `cli/__init__.spl`)
+- `nogc_async_immut/persistent_vec/rrb_node.spl` (`rrb_collect_elements` exported via `persistent_vec/__init__.spl`)
+- `nogc_sync_mut/test_runner/test_runner_coverage.spl` (`find_or_add_file` exported in file)
+
 ## Not fixed: census of `src/lib` and `src/app`
 
 Vendor code and the products in `config/check/frozen_migrated_sources.sdn` are
@@ -165,42 +221,16 @@ commit before this one.
 
 ### (a) The caller uses the list afterwards: `run` is probably wrong
 
-- `common/encoding/sfnt_glyf.spl`: `_aaa_update_quad`:2628, `_aaa_set_quad`:2721, `_aaa_combine_vertical`:2771, `_aaa_push_line`:2805, `_aaa_update_line`:2905, `_aaa_update_cubic`:2935, `_aaa_set_cubic`:2983, `_aaa_so`:3148, `_aaa_flush`:3161, `_aaa_check_y`:3188, `_aaa_acc`:3193, `_aaa_madd`:3209, `_aaa_put`:3248, `_aaa_alpha_above`:3275, `_aaa_alpha_below`:3295, `_aaa_trap_row_general`:3315, `_aaa_trap_row`:3396, `_aaa_trap_row_gray`:3648, `_aaa_go_y`:3838, `_aaa_walk`:3860 (e, rec), `_aaa_walk_convex`:4097, `_aaa_cvx_vec`:4197, `_aaa_cvx_pt`:4215, `_lcd_aaa_mask`:4414
-- `common/render_scene/executor.spl`: `put_pixel`:191, `put_pixel_blend`:200, `draw_fill_rect`:239, `_put_pixel_i64`:368, `_put_pixel_blend_i64`:379, `apply_box_blur`:1050
-- `gc_async_mut/allocator.spl`: `memory_copy`:619
-- `gc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:184
-- `gc_async_mut/gpu/browser_engine/dom.spl`: `_debug_walk_bedom2`:1552
-- `gc_async_mut/gpu/browser_engine/dom_identity_index.spl`: `_dom_idx_bucket_push`:81
-- `gc_async_mut/gpu/browser_engine/html_tree_builder.spl`: `_debug_walk_bedom`:757
-- `gc_async_mut/gpu/browser_engine/layout_table.spl`: `_m14_accumulate_row`:510 (col_min, col_max)
-- `gc_async_mut/gpu/browser_engine/script/canvas_api.spl`: `_stroke_accumulate`:1252, `_stroke_collect`:1292, `_stroke_dot`:1339, `_stroke_cap`:1508, `_stroke_join`:1519
-- `gc_async_mut/gpu/browser_engine/script/simple_script_jir_lower.spl`: `_ss_jir_infer_stmt_list`:935, `_ss_jir_record_body_param_use`:1164, `_ss_jir_scan_expr`:1191, `_ss_jir_scan_stmts`:1261, `_ss_jir_prop_bind_param`:1437, `_ss_jir_propagate_value_block`:1466, `_ss_jir_propagate_arms_value`:1500, `_ss_jir_propagate_assign`:1529, `_ss_jir_propagate_expr`:1573, `_ss_jir_propagate_stmts`:1757 (out_ret_ty, flags), `_ss_jir_collect_vars_expr`:2305 (reads, writes), `_ss_jir_collect_vars_stmts`:2383 (reads, writes, locals)
-- `gc_async_mut/gpu/browser_engine/script/simple_script_vm.spl`: `_ss_replace_node_by_id_inner`:306
-- `gc_async_mut/gpu/engine3d/font_hud_material.spl`: `_font_hud_push_vertex`:14
-- `nogc_async_immut/persistent_vec/rrb_node.spl`: `rrb_collect_elements`:379
-- `nogc_async_mut/allocator.spl`: `memory_copy`:617
-- `nogc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:204
-- `nogc_async_mut/http_server/multipart_response.spl`: `push_u16_le`:501, `push_u32_le`:506, `tar_write_field`:526, `tar_write_exact`:536
-- `nogc_async_mut/src/testing/benchmark.spl`: `sort_f64_in_place`:338
-- `nogc_sync_mut/allocator.spl`: `memory_copy`:619
-- `nogc_sync_mut/archive/zip_writer.spl`: `write_u16_le`:254, `write_u32_le`:259, `append_bytes`:294
-- `nogc_sync_mut/cli/cli_util.spl`: `parse_dependency_entry`:160
-- `nogc_sync_mut/coverage.spl`: `_find_or_add`:137 (paths, totals, covered)
-- `nogc_sync_mut/gpu/engine3d/simd_kernels3d.spl`: `_scalar_mat4_mul`:98, `_scalar_transform_vertices`:133
-- `nogc_sync_mut/js/engine/jobs/coroutine_types.spl`: `_js_collect_pattern_names`:163, `_js_collect_stmt_lexical_names`:179
-- `nogc_sync_mut/js/engine/js_regexp.spl`: `_split_chars_and_cps`:25 (out_chars, out_cps)
-- `nogc_sync_mut/js/wasm/wasm_exec.spl`: `_wasm_exec_ext`:1030
-- `nogc_sync_mut/replay/codec.spl`: `_push_i64_le`:20, `_push_i32_le`:30
-- `nogc_sync_mut/replay/process/trace_io.spl`: `encode_i64`:65, `encode_i32`:75
-- `nogc_sync_mut/sffi/dynamic_versioned.spl`: `_entry_push_u16`:84, `_entry_push_text`:92
-- `nogc_sync_mut/src/testing/benchmark.spl`: `sort_f64_in_place`:323
-- `nogc_sync_mut/terminal/power/relay_power.spl`: `_push_relay_env`:27
-- `nogc_sync_mut/test_runner/test_runner_coverage.spl`: `find_or_add_file`:619 (paths, dec_t, dec_c, cond_t, cond_c)
-- `skia/feature/path_op/boolean.spl`: `_subdiv_quad`:142, `_subdiv_cubic`:158
-- `skia/feature/sksl/parser.spl`: `_parse_expr`:261, `_parse_function_body`:484 (body, errors)
+Remaining unfixed items (all are exported or re-exported via compatibility facades and deferred to a semver-bump wave):
 
-`archive/zip_writer.spl` imports `app.io`, which loads about 1,940 modules, so
-its check did not finish on this host. It was left alone for that reason.
+- `gc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:184
+- `nogc_async_immut/persistent_vec/rrb_node.spl`: `rrb_collect_elements`:379
+- `nogc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:204
+- `nogc_sync_mut/cli/cli_util.spl`: `parse_dependency_entry`:160
+- `nogc_sync_mut/coverage.spl`: `_find_or_add`:137 (paths, totals, covered; re-exported by `nogc_async_mut/coverage.spl`)
+- `nogc_sync_mut/gpu/engine3d/simd_kernels3d.spl`: `_scalar_mat4_mul`:98, `_scalar_transform_vertices`:133 (re-exported by `nogc_async_mut/gpu/engine3d/simd_kernels3d.spl`; callers `simd_mat4_mul`/`simd_transform_vertices` are non-`mut` exported functions)
+- `nogc_sync_mut/replay/process/trace_io.spl`: `encode_i64`:65, `encode_i32`:75 (re-exported by `gc_sync_mut`/`nogc_async_mut` replay facades)
+- `nogc_sync_mut/test_runner/test_runner_coverage.spl`: `find_or_add_file`:619 (paths, dec_t, dec_c, cond_t, cond_c; exported in file)
 
 ### (c) Unclear
 

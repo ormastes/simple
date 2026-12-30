@@ -1,6 +1,6 @@
 # A large style sheet that sets variables on a class is read again for every page
 
-- **Status:** open, P2 (speed only; no wrong drawing seen)
+- **Status:** fixed, P2 (speed only; no wrong drawing seen). All 15 examples of the spec pass
 - **Where:** `css_sheet_stands_alone` in `src/lib/gc_async_mut/gpu/browser_engine/`, used by `style/kept_sheet.spl`
 
 ## What happens
@@ -21,6 +21,10 @@ The theme sheets tracked here are not affected: all 9 tracked `.css` files in th
 ## Do not
 
 Do not just drop the check. The rules of the page reader depend on the markup, and its filter changes the nodes: one page would get the rules of another.
+
+## Repair
+
+Way 1 below. The page reader still reads each page (it keeps its last sets and numbers them). `web_kept_page_rules` keeps the filtered rules under that number and all elements of the page with their attributes, and repeats the steps that write into the nodes. The reader also remembers what each `@media` prelude said, so another window with the same answers gets the same set.
 
 ## Ways to repair
 

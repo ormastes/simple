@@ -1,0 +1,180 @@
+# Regression specification for Wave 5F-54 list-parameter mut batch 5 fixes.
+# Exercises representative migrated private/internal helpers across stdlib and
+# compiler modules verifying caller-visible mutations with real behavioral
+# assertions: brotli/decoder, compress/zstd + zstd/fse, mcdc/analyzer,
+# package/lockfile, semantic_api/package_manifest, assurance/trust_audit,
+# and blocks/ui_element_profile.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read_bytes}
+use std.nogc_sync_mut.compression.brotli.decoder.{brotli_decode}
+use std.common.compress.lz4.{CompressionOptions, CompressionLevel}
+use std.common.compress.zstd.{zstd_compress_frame, zstd_decompress_frame}
+use std.nogc_sync_mut.compression.zstd.fse.{fse_build_table}
+use std.common.mcdc.model.{McdcEvaluation}
+use std.nogc_sync_mut.mcdc.analyzer.{analyze_mcdc_unique_cause, McdcCoverageClassification}
+use std.nogc_sync_mut.package.lockfile.{parse_lockfile_string, validate_lockfile_detailed}
+use compiler.semantics.lint.semantic_api.package_manifest.{
+    semantic_api_manifest_parse,
+    semantic_api_manifest_governs,
+    semantic_api_manifest_names
+}
+use compiler.common.assurance.trust_audit.{TrustAuditStatus, audit_lean_axiom_report}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.ui_element_profile.{
+    UiCapturedNode,
+    UiCapturedProp,
+    ui_cross_tree_callback,
+    ui_rules_default
+}
+
+fn _wave5f54_make_eval(seq: i64, outcome: bool, eval_m: i64, true_m: i64) -> McdcEvaluation:
+    McdcEvaluation(
+        decision_id: 42,
+        owner_id: 1,
+        sequence: seq,
+        outcome: outcome,
+        evaluated_mask0: eval_m,
+        evaluated_mask1: 0,
+        evaluated_mask2: 0,
+        evaluated_mask3: 0,
+        true_mask0: true_m,
+        true_mask1: 0,
+        true_mask2: 0,
+        true_mask3: 0,
+        masked_mask0: 0,
+        masked_mask1: 0,
+        masked_mask2: 0,
+        masked_mask3: 0
+    )
+
+fn _wave5f54_pattern_bytes(count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(((i * 7 + 3) % 251) as u8)
+        i = i + 1
+    out
+
+describe "Wave 5F-54 list parameter mut batch 5 regression suite":
+    it "decodes brotli compressed streams and reports errors via mut BrotliDec helpers":
+        val want = file_read_bytes("test/fixtures/compress/brotli/10x10y")
+        val comp = file_read_bytes("test/fixtures/compress/brotli/10x10y.compressed")
+        val decoded = brotli_decode(comp)
+        expect(decoded.is_ok()).to_equal(true)
+        val got = decoded.unwrap()
+        expect(got.len()).to_equal(want.len())
+        var i = 0
+        while i < want.len():
+            expect(got[i]).to_equal(want[i])
+            i = i + 1
+
+        val empty_err = brotli_decode([])
+        expect(empty_err.is_err()).to_equal(true)
+
+    it "round-trips zstd frames via mut _zstd_append_content_size and builds FSE tables via mut _fse_set":
+        val opts = CompressionOptions(level: CompressionLevel(value: 1), checksum: true)
+        val small_in = _wave5f54_pattern_bytes(48)
+        val small_frame = zstd_compress_frame(small_in, opts)
+        val small_out = zstd_decompress_frame(small_frame)
+        expect(small_out.is_ok()).to_equal(true)
+        expect(small_out.unwrap().len()).to_equal(48)
+        expect(small_out.unwrap()[0]).to_equal(small_in[0])
+        expect(small_out.unwrap()[47]).to_equal(small_in[47])
+
+        val med_in = _wave5f54_pattern_bytes(300)
+        val med_frame = zstd_compress_frame(med_in, opts)
+        val med_out = zstd_decompress_frame(med_frame)
+        expect(med_out.is_ok()).to_equal(true)
+        expect(med_out.unwrap().len()).to_equal(300)
+        expect(med_out.unwrap()[299]).to_equal(med_in[299])
+
+        # accuracy_log = 3 -> table_size = 8; norm sums to |-1| + 3 + 4 = 8
+        val fse_res = fse_build_table([-1, 3, 4], 2, 3)
+        expect(fse_res.is_ok()).to_equal(true)
+        val tbl = fse_res.unwrap()
+        expect(tbl.entries.len()).to_equal(8)
+        # prob=-1 symbol 0 occupies tail slot 7
+        expect(tbl.entries[7].symbol).to_equal(0)
+
+    it "computes MC/DC unique-cause pairs and caller-visible table counters via mut table":
+        # Decision (A and B): rows (T,T)->T, (F,T)->F, (T,F)->F cover both conditions
+        val evals = [
+            _wave5f54_make_eval(1, true, 3, 3),
+            _wave5f54_make_eval(2, false, 3, 2),
+            _wave5f54_make_eval(3, false, 3, 1)
+        ]
+        val res = analyze_mcdc_unique_cause(evals, 2, 64)
+        expect(res.decision_count).to_equal(1)
+        expect(res.condition_count).to_equal(2)
+        expect(res.covered_count).to_equal(2)
+        expect(res.evaluated_rows).to_equal(6)
+        expect(res.signature_count).to_be_greater_than(0)
+        expect(res.conditions[0].classification).to_equal(McdcCoverageClassification.CoveredUniqueCause)
+        expect(res.conditions[1].classification).to_equal(McdcCoverageClassification.CoveredUniqueCause)
+
+    it "validates acyclic diamond lockfiles and rejects cyclic graphs via mut color in _dfs_check_cycle":
+        val sha = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val diamond_sdn = "lockfile_version: 1\ngenerated: 2026-12-30T00:00:00Z\npackages |name, version, source, checksum, deps|\n  app, 1.0.0, registry, " + sha + ", [left, right]\n  left, 1.0.0, registry, " + sha + ", [leaf]\n  right, 1.0.0, registry, " + sha + ", [leaf]\n  leaf, 1.0.0, registry, " + sha + ", []\n"
+        val diamond_parsed = parse_lockfile_string(diamond_sdn)
+        expect(diamond_parsed.is_ok()).to_equal(true)
+        val diamond_ok = validate_lockfile_detailed(diamond_parsed.unwrap())
+        expect(diamond_ok.is_ok()).to_equal(true)
+
+        val cycle_sdn = "lockfile_version: 1\ngenerated: 2026-12-30T00:00:00Z\npackages |name, version, source, checksum, deps|\n  alpha, 1.0.0, registry, " + sha + ", [beta]\n  beta, 1.0.0, registry, " + sha + ", [gamma]\n  gamma, 1.0.0, registry, " + sha + ", [alpha]\n"
+        val cycle_parsed = parse_lockfile_string(cycle_sdn)
+        expect(cycle_parsed.is_ok()).to_equal(true)
+        val cycle_res = validate_lockfile_detailed(cycle_parsed.unwrap())
+        expect(cycle_res.is_err()).to_equal(true)
+
+    it "populates SemanticApiManifest export tables through mut _note_export":
+        val manifest_src = "mod internal_mod\nexport use internal_mod.{alpha, beta}\nexport use single_mod.gamma\nexport use glob_mod.*\n"
+        val manifest = semantic_api_manifest_parse(manifest_src)
+        expect(semantic_api_manifest_governs(manifest, "internal_mod")).to_equal(true)
+        expect(semantic_api_manifest_governs(manifest, "single_mod")).to_equal(true)
+        expect(semantic_api_manifest_governs(manifest, "glob_mod")).to_equal(false)
+        val names = semantic_api_manifest_names(manifest, "internal_mod")
+        expect(names.contains_key("alpha")).to_equal(true)
+        expect(names.contains_key("beta")).to_equal(true)
+        expect(names.contains_key("missing")).to_equal(false)
+
+    it "deduplicates audited roots and axioms via mut _audit_push_unique":
+        val report = "declaration Demo.proof depends on axioms: [Custom.ax1, Custom.ax1, Custom.bad]\ndeclaration Demo.proof depends on axioms: [Custom.ax1]\n"
+        val audit = audit_lean_axiom_report(report, ["Demo.proof"], ["Custom.ax1"])
+        expect(audit.status).to_equal(TrustAuditStatus.Rejected)
+        expect(audit.audited_root_count).to_equal(1)
+        expect(audit.approved_axioms.len()).to_equal(1)
+        expect(audit.approved_axioms[0]).to_equal("Custom.ax1")
+        expect(audit.rejected_axioms.len()).to_equal(1)
+        expect(audit.rejected_axioms[0]).to_equal("Custom.bad")
+
+    it "detects duplicate widget IDs across nested sibling subtrees via mut seen_ids and mut diags":
+        val sp1 = Span(start: 0, end: 10, line: 3, col: 1, file: "ui.spl", length: 10)
+        val sp2 = Span(start: 20, end: 30, line: 9, col: 1, file: "ui.spl", length: 10)
+        val left_child = UiCapturedNode(
+            canonical_symbol: "element",
+            tag: "button",
+            properties: [UiCapturedProp(name: "id", value_kind: "text", literal_value: "submit_btn", span: sp1)],
+            children: [],
+            surface: "call",
+            span: sp1
+        )
+        val right_child = UiCapturedNode(
+            canonical_symbol: "element",
+            tag: "button",
+            properties: [UiCapturedProp(name: "id", value_kind: "text", literal_value: "submit_btn", span: sp2)],
+            children: [],
+            surface: "call",
+            span: sp2
+        )
+        val root = UiCapturedNode(
+            canonical_symbol: "element",
+            tag: "vbox",
+            properties: [],
+            children: [left_child, right_child],
+            surface: "call",
+            span: sp1
+        )
+        val diags = ui_cross_tree_callback([root], ui_rules_default())
+        expect(diags.len()).to_equal(1)
+        expect(diags[0].code_text).to_equal("UI-E-DUPLICATE-ID")

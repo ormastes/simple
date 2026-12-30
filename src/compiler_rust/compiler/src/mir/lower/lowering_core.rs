@@ -803,6 +803,12 @@ pub struct MirLowerer<'a> {
     pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
+    /// Generic HIR functions whose unspecialized bodies contain an unresolved
+    /// `TypeParamStaticCall` (e.g., `C.from_iter(self)` in a trait default).
+    /// They stay in `hir_functions_by_name` for `$__spec_*` specialization,
+    /// but their unspecialized bodies are omitted from MIR and vtable slots so
+    /// unused/specialized templates do not leak unresolved external symbols.
+    pub(super) unspecialized_template_fns: HashSet<String>,
     /// Queue of specialized HIR functions discovered while lowering call sites.
     pub(super) pending_specializations: Vec<PendingSpecialization>,
     /// Cache of specialization key -> emitted specialized MIR function name.
@@ -1012,6 +1018,7 @@ impl<'a> MirLowerer<'a> {
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
+            unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
             specialization_targets: HashMap::new(),
@@ -1173,6 +1180,7 @@ impl<'a> MirLowerer<'a> {
             block_expr_tail: None,
             current_decision_span: None,
             hir_functions_by_name: HashMap::new(),
+            unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
             specialization_targets: HashMap::new(),
@@ -7158,6 +7166,7 @@ impl<'a> MirLowerer<'a> {
         self.imported_readonly_params = hir.imported_readonly_params.clone();
         self.extern_link_names = hir.extern_link_names.keys().cloned().collect();
         self.hir_functions_by_name.clear();
+        self.unspecialized_template_fns.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
         self.specialization_targets.clear();
@@ -7793,8 +7802,18 @@ impl<'a> MirLowerer<'a> {
 
         self.param_struct_escapes = self.compute_param_struct_escapes();
 
+        self.unspecialized_template_fns = hir
+            .functions
+            .iter()
+            .filter(|func| hir_func_has_unresolved_type_param_static_call(func, &self.available_functions))
+            .map(|func| func.name.clone())
+            .collect();
+
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
+            if self.unspecialized_template_fns.contains(func.name.as_str()) {
+                continue;
+            }
             let mut mir_func = self.lower_function(func)?;
             if self.snapshot_captured_arrays && self.struct_releases && hir.aop_advices.is_empty()
                 && self.capture_snapshot_release && !func.inject && func.contract.is_none()
@@ -7960,6 +7979,7 @@ impl<'a> MirLowerer<'a> {
                                 hir_impl
                                     .methods
                                     .get(method_name)
+                                    .filter(|fn_name| !self.unspecialized_template_fns.contains(fn_name.as_str()))
                                     .map(|fn_name| (sig.vtable_slot, fn_name.clone()))
                             })
                             .collect();
@@ -9107,7 +9127,8 @@ impl<'a> MirLowerer<'a> {
             || !const_values.is_empty()
             || !local_overrides.is_empty()
             || (!type_targets.is_empty()
-                && (base_func.name.ends_with(".new")
+                && (self.unspecialized_template_fns.contains(base_name)
+                    || base_func.name.ends_with(".new")
                     || base_func.name.ends_with(".from_iter")
                     || base_func.name.ends_with(".default")));
 
@@ -9335,4 +9356,183 @@ fn compute_single_assignment_class_types(
         }
     }
     out
+}
+
+/// Returns true when a generic HIR function's unspecialized body contains a
+/// `TypeParamStaticCall` (such as `C.from_iter(self)`) whose receiver is one
+/// of `func.generic_params` and whose unspecialized fallback callee does not
+/// exist in `available_functions`.
+///
+/// Such bodies are specialization-only templates: lowering them unspecialized
+/// emits a dangling external call (e.g., `array.from_iter` ->
+/// `array_dot_from_iter`), and rooting them in a trait vtable defeats
+/// reachability pruning even when `main` never calls the method or only calls
+/// monomorphized `$__spec_*` instances.
+fn hir_func_has_unresolved_type_param_static_call(func: &HirFunction, available: &HashSet<String>) -> bool {
+    if func.generic_params.is_empty() {
+        return false;
+    }
+    stmts_have_unresolved_type_param_static_call(&func.body, &func.generic_params, available)
+}
+
+fn stmts_have_unresolved_type_param_static_call(
+    stmts: &[HirStmt],
+    generic_params: &[String],
+    available: &HashSet<String>,
+) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        HirStmt::Let { value, .. } => value
+            .as_ref()
+            .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available)),
+        HirStmt::Assign { target, value } => {
+            expr_has_unresolved_type_param_static_call(target, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(value, generic_params, available)
+        }
+        HirStmt::Return(value) => value
+            .as_ref()
+            .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available)),
+        HirStmt::Expr(expr)
+        | HirStmt::Assert { condition: expr, .. }
+        | HirStmt::Assume { condition: expr, .. }
+        | HirStmt::Admit { condition: expr, .. } => {
+            expr_has_unresolved_type_param_static_call(expr, generic_params, available)
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(then_block, generic_params, available)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| stmts_have_unresolved_type_param_static_call(b, generic_params, available))
+        }
+        HirStmt::While { condition, body, .. } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::For { iterable, body, .. } => {
+            expr_has_unresolved_type_param_static_call(iterable, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
+            stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::InlineAsm { operands, .. } => operands
+            .iter()
+            .any(|op| expr_has_unresolved_type_param_static_call(&op.expr, generic_params, available)),
+        HirStmt::Calc { steps } => steps
+            .iter()
+            .any(|s| expr_has_unresolved_type_param_static_call(&s.expr, generic_params, available)),
+        HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => false,
+    })
+}
+
+fn expr_has_unresolved_type_param_static_call(
+    expr: &HirExpr,
+    generic_params: &[String],
+    available: &HashSet<String>,
+) -> bool {
+    match &expr.kind {
+        HirExprKind::TypeParamStaticCall {
+            type_param,
+            method,
+            args,
+            ..
+        } => {
+            if method != "default" && generic_params.iter().any(|gp| gp == type_param) {
+                let fallback = if method == "from_iter" {
+                    "array.from_iter"
+                } else {
+                    method.as_str()
+                };
+                if !available.contains(fallback) {
+                    return true;
+                }
+            }
+            args.iter()
+                .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::Binary { left, right, .. } => {
+            expr_has_unresolved_type_param_static_call(left, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(right, generic_params, available)
+        }
+        HirExprKind::Unary { operand, .. }
+        | HirExprKind::FieldAccess { receiver: operand, .. }
+        | HirExprKind::Ref(operand)
+        | HirExprKind::Deref(operand)
+        | HirExprKind::PointerNew { value: operand, .. }
+        | HirExprKind::Cast { expr: operand, .. }
+        | HirExprKind::Lambda { body: operand, .. }
+        | HirExprKind::Yield(operand)
+        | HirExprKind::GeneratorCreate { body: operand }
+        | HirExprKind::FutureCreate { body: operand }
+        | HirExprKind::Await(operand)
+        | HirExprKind::ActorSpawn { body: operand }
+        | HirExprKind::ContractOld(operand)
+        | HirExprKind::NeighborAccess { array: operand, .. } => {
+            expr_has_unresolved_type_param_static_call(operand, generic_params, available)
+        }
+        HirExprKind::Call { func, args } => {
+            expr_has_unresolved_type_param_static_call(func, generic_params, available)
+                || args
+                    .iter()
+                    .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_unresolved_type_param_static_call(receiver, generic_params, available)
+                || args
+                    .iter()
+                    .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::Index { receiver, index } => {
+            expr_has_unresolved_type_param_static_call(receiver, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(index, generic_params, available)
+        }
+        HirExprKind::Tuple(items)
+        | HirExprKind::Array(items)
+        | HirExprKind::VecLiteral(items)
+        | HirExprKind::StructInit { fields: items, .. }
+        | HirExprKind::BuiltinCall { args: items, .. }
+        | HirExprKind::GpuIntrinsic { args: items, .. } => items
+            .iter()
+            .any(|item| expr_has_unresolved_type_param_static_call(item, generic_params, available)),
+        HirExprKind::ArrayRepeat { value, count } => {
+            expr_has_unresolved_type_param_static_call(value, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(count, generic_params, available)
+        }
+        HirExprKind::Dict(pairs) => pairs.iter().any(|(k, v)| {
+            expr_has_unresolved_type_param_static_call(k, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(v, generic_params, available)
+        }),
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(then_branch, generic_params, available)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available))
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_have_unresolved_type_param_static_call(stmts, generic_params, available)
+        }
+        HirExprKind::LetIn { value, body, .. } => {
+            expr_has_unresolved_type_param_static_call(value, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirExprKind::Integer(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::String(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Nil
+        | HirExprKind::Local(_)
+        | HirExprKind::Global(_)
+        | HirExprKind::ConstGeneric(_)
+        | HirExprKind::ContractResult => false,
+    }
 }

@@ -370,6 +370,10 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 size_t rt_transient_raw_capacity_for_testing(void) { return rt_transient_raw_cap; }
 #endif
 
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+static int rt_mem_harden_enabled(void);
+#endif
+
 int32_t rt_transient_raw_scope_end(void) {
     if (!rt_transient_raw_active) return 0;
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -382,6 +386,19 @@ int32_t rt_transient_raw_scope_end(void) {
      * and a table much larger than this scope's use is released so the next
      * scope regrows it in proportion to its own allocations. */
     const size_t used = rt_transient_raw_len + rt_transient_raw_tombs;
+    const int detach_table = used != 0 && !rt_mem_harden_enabled();
+    RtTransientRawAlloc* old_allocs = rt_transient_raw_allocs;
+    size_t old_cap = rt_transient_raw_cap;
+    if (detach_table) {
+        /* Skip redundant per-entry hash lookups and tombstone writes while
+         * tearing down a table that is immediately cleared or freed. When
+         * SIMPLE_MEM_HARDEN=1 is active, keep the table attached so
+         * rt_mem_harden_require_tracked() still validates each entry. */
+        rt_transient_raw_allocs = NULL;
+        rt_transient_raw_cap = 0;
+        rt_transient_raw_len = 0;
+        rt_transient_raw_tombs = 0;
+    }
     if (used != 0) {
         /* Reclaim through spl_free_batch_v1: the same per-pointer rt_free
          * work, but the struct-registry write lock is taken once per batch
@@ -390,8 +407,8 @@ int32_t rt_transient_raw_scope_end(void) {
          * walked; the table never resizes here. */
         uint8_t* batch[RT_TRANSIENT_RAW_RECLAIM_BATCH];
         size_t batched = 0;
-        for (size_t i = 0; i < rt_transient_raw_cap; i++) {
-            RtTransientRawAlloc* entry = &rt_transient_raw_allocs[i];
+        for (size_t i = 0; i < old_cap; i++) {
+            RtTransientRawAlloc* entry = &old_allocs[i];
             if (entry->ptr == 0 || entry->ptr == RT_TRANSIENT_RAW_TOMBSTONE) continue;
             if (entry->bytes & RT_TRANSIENT_RAW_OWNED_BIT) {
                 batch[batched++] = (uint8_t*)entry->ptr;
@@ -405,14 +422,16 @@ int32_t rt_transient_raw_scope_end(void) {
     }
     /* Shrink check runs for empty scopes too: an empty successor of one huge
      * scope must release the oversized index without visiting its slots. */
-    if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
-            used * 8 < rt_transient_raw_cap) {
-        free(rt_transient_raw_allocs);
+    if (old_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
+            used * 8 < old_cap) {
+        free(old_allocs);
         rt_transient_raw_allocs = NULL;
         rt_transient_raw_cap = 0;
     } else if (used != 0) {
-        memset(rt_transient_raw_allocs, 0,
-            rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
+        memset(old_allocs, 0,
+            old_cap * sizeof(RtTransientRawAlloc));
+        rt_transient_raw_allocs = old_allocs;
+        rt_transient_raw_cap = old_cap;
     }
     rt_transient_raw_len = 0;
     rt_transient_raw_tombs = 0;

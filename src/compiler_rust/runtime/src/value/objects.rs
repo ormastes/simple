@@ -814,8 +814,10 @@ pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeV
 /// writers take any heap header.
 pub const RT_ENUM_FLAG_NONE_VARIANT: u16 = 1 << 15;
 
-/// Enum header flag (`HeapHeader.reserved`): `Option::Some` carries raw
-/// IEEE-754 `f64` bits directly in `payload` rather than a tagged `RuntimeValue`.
+/// Enum header flag (`HeapHeader.reserved`): the enum variant carries raw
+/// IEEE-754 `f64` bits directly in `payload` rather than a tagged
+/// `RuntimeValue` (used for `Option::Some`, `Result::Ok`/`Err`, and single-field
+/// user/generic enum float payloads).
 pub const RT_ENUM_FLAG_RAW_F64_PAYLOAD: u16 = 1 << 14;
 
 /// Enum header flag (`HeapHeader.reserved`): an `Option` box that
@@ -845,6 +847,18 @@ pub extern "C" fn rt_enum_new_none(enum_id: u32, discriminant: u32, payload: Run
     enum_new_with_flags(enum_id, discriminant, payload, RT_ENUM_FLAG_NONE_VARIANT)
 }
 
+/// `rt_enum_new` for a single-field enum variant (`Result::Ok`/`Err`, generic
+/// enum, concrete `f64`/`f32` or type-aliased float field) whose `payload`
+/// holds raw IEEE-754 `f64` bits rather than a tagged `RuntimeValue`.
+/// Stamping `RT_ENUM_FLAG_RAW_F64_PAYLOAD` on the object header lets the
+/// interpreter bridge, equality, hashing, and display decode the payload
+/// without needing a monomorphic declaration table.
+/// seed_smf_unmarked_float_payload_crossing_2026-12-23
+#[no_mangle]
+pub extern "C" fn rt_enum_new_raw_f64(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {
+    enum_new_with_flags(enum_id, discriminant, payload, RT_ENUM_FLAG_RAW_F64_PAYLOAD)
+}
+
 /// Free the box of an enum value the compiler proved the caller drops (a
 /// `Result`/`Option` a call returned). Twin of `rt_enum_release_fresh` in
 /// src/runtime/runtime_native.c, with the same fail-closed contract: returns
@@ -864,7 +878,9 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
         return 0;
     }
     let (payload, flags) = unsafe { ((*ptr).payload, (*ptr).header.reserved) };
-    if (flags & RT_ENUM_FLAG_PER_CALL_OPTION) == 0 && (payload.is_nil() || payload.to_raw() == 0 || payload.is_bool()) {
+    if (flags & (RT_ENUM_FLAG_PER_CALL_OPTION | RT_ENUM_FLAG_RAW_F64_PAYLOAD)) == 0
+        && (payload.is_nil() || payload.to_raw() == 0 || payload.is_bool())
+    {
         return 0;
     }
     if super::collections::transient_or_session_heap_live() {
@@ -900,8 +916,10 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
     let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
         return 0;
     };
-    let payload = unsafe { (*ptr).payload };
-    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+    let (payload, flags) = unsafe { ((*ptr).payload, (*ptr).header.reserved) };
+    if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) == 0
+        && (payload.is_nil() || payload.to_raw() == 0 || payload.is_bool())
+    {
         return 0;
     }
     release_owned_enum_box(ptr)
@@ -1479,6 +1497,59 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
     value
 }
 
+#[inline]
+fn enum_payload_tagged_value(payload: RuntimeValue, reserved: u16) -> RuntimeValue {
+    if (reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+        RuntimeValue::from_float(f64::from_bits(payload.to_raw()))
+    } else {
+        payload
+    }
+}
+
+/// Checked `.unwrap()` for erased (`any` / unmonomorphized generic) slots:
+/// identical to `rt_unwrap_or_trap`, except a `Result::Ok` / `Option::Some`
+/// stamped with `RT_ENUM_FLAG_RAW_F64_PAYLOAD` is boxed into a lossless
+/// `HeapFloat` so raw IEEE-754 bits never escape into a tagged `RuntimeValue`.
+#[no_mangle]
+pub extern "C" fn rt_unwrap_or_trap_tagged(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        eprintln!("error: called unwrap on None");
+        crate::sandbox_exit::before_fatal();
+        std::process::abort();
+    }
+    let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return value;
+    };
+    let (enum_id, discriminant, payload, reserved) = unsafe {
+        ((*p).enum_id, (*p).discriminant, (*p).payload, (*p).header.reserved)
+    };
+
+    if enum_id == OPTION_ENUM_ID {
+        if discriminant == 0 || discriminant == hash_variant_discriminant("Some") {
+            return enum_payload_tagged_value(payload, reserved);
+        }
+        if discriminant == 1 || discriminant == hash_variant_discriminant("None") {
+            eprintln!("error: called unwrap on None");
+            crate::sandbox_exit::before_fatal();
+            std::process::abort();
+        }
+        return value;
+    }
+
+    if is_result_enum_id(enum_id) {
+        if discriminant == 0 || discriminant == 2405352012 || discriminant == hash_variant_discriminant("Ok") {
+            return enum_payload_tagged_value(payload, reserved);
+        }
+        if discriminant == 1 || discriminant == 4200179024 || discriminant == hash_variant_discriminant("Err") {
+            eprintln!("error: called unwrap on Err");
+            crate::sandbox_exit::before_fatal();
+            std::process::abort();
+        }
+    }
+
+    value
+}
+
 /// Unwrap the payload of a present `Result.Ok`/`Option.Some` value; return
 /// `default` (never trap) if the receiver is a genuine `Result.Err`/
 /// `Option.None`. This is `.unwrap_or(default)` METHOD-CALL semantics —
@@ -1506,11 +1577,13 @@ pub extern "C" fn rt_unwrap_or_value(value: RuntimeValue, default: RuntimeValue)
         // the raw value unchanged (matches `rt_unwrap_or_self`/`rt_unwrap_or_trap`).
         return value;
     };
-    let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+    let (enum_id, discriminant, payload, reserved) = unsafe {
+        ((*p).enum_id, (*p).discriminant, (*p).payload, (*p).header.reserved)
+    };
 
     if enum_id == OPTION_ENUM_ID {
         if discriminant == 0 || discriminant == hash_variant_discriminant("Some") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == 1 || discriminant == hash_variant_discriminant("None") {
             return default;
@@ -1520,7 +1593,7 @@ pub extern "C" fn rt_unwrap_or_value(value: RuntimeValue, default: RuntimeValue)
 
     if is_result_enum_id(enum_id) {
         if discriminant == hash_variant_discriminant("Ok") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == hash_variant_discriminant("Err") {
             return default;
@@ -1565,11 +1638,13 @@ pub extern "C" fn rt_unwrap_or_else(value: RuntimeValue, closure: RuntimeValue) 
         // Bare/flat-nullable present payload (including 0, false, ""): return without calling closure.
         return value;
     };
-    let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+    let (enum_id, discriminant, payload, reserved) = unsafe {
+        ((*p).enum_id, (*p).discriminant, (*p).payload, (*p).header.reserved)
+    };
 
     if enum_id == OPTION_ENUM_ID {
         if discriminant == 0 || discriminant == hash_variant_discriminant("Some") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == 1 || discriminant == hash_variant_discriminant("None") {
             return call_zero(closure);
@@ -1579,10 +1654,23 @@ pub extern "C" fn rt_unwrap_or_else(value: RuntimeValue, closure: RuntimeValue) 
 
     if is_result_enum_id(enum_id) {
         if discriminant == 0 || discriminant == 2405352012 || discriminant == hash_variant_discriminant("Ok") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == 1 || discriminant == 4200179024 || discriminant == hash_variant_discriminant("Err") {
-            return call_one(closure, payload);
+            let was_raw_f64 = (reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
+            let boxed_err = enum_payload_tagged_value(payload, reserved);
+            let facts = ClosureCallFacts::of(closure, 1);
+            let err_token = if was_raw_f64 && facts.consumes(0) {
+                let tok = rt_float_unscoped_token(boxed_err);
+                (tok.to_raw() != 0).then_some(tok)
+            } else {
+                None
+            };
+            let res = call_one(closure, boxed_err);
+            if let Some(tok) = err_token {
+                rt_float_release_fresh_unless_returned(tok, res);
+            }
+            return res;
         }
     }
 
@@ -1624,11 +1712,13 @@ pub extern "C" fn rt_expect_or_trap(value: RuntimeValue, msg: RuntimeValue) -> R
         // the raw value unchanged (matches `rt_unwrap_or_trap`).
         return value;
     };
-    let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+    let (enum_id, discriminant, payload, reserved) = unsafe {
+        ((*p).enum_id, (*p).discriminant, (*p).payload, (*p).header.reserved)
+    };
 
     if enum_id == OPTION_ENUM_ID {
         if discriminant == hash_variant_discriminant("Some") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == hash_variant_discriminant("None") {
             trap();
@@ -1638,7 +1728,7 @@ pub extern "C" fn rt_expect_or_trap(value: RuntimeValue, msg: RuntimeValue) -> R
 
     if is_result_enum_id(enum_id) {
         if discriminant == hash_variant_discriminant("Ok") {
-            return payload;
+            return enum_payload_tagged_value(payload, reserved);
         }
         if discriminant == hash_variant_discriminant("Err") {
             trap();
@@ -1682,6 +1772,20 @@ pub extern "C" fn rt_try_is_absent(value: RuntimeValue, expected_enum_id: i64, e
 #[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_payload(value: RuntimeValue) -> RuntimeValue {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(RuntimeValue::NIL, |p| unsafe { (*p).payload })
+}
+
+/// Extract an enum payload as a tagged `RuntimeValue` for erased (`any` /
+/// unmonomorphized generic) consumers: if the enum header carries
+/// `RT_ENUM_FLAG_RAW_F64_PAYLOAD`, box the raw IEEE-754 `f64` bits into a
+/// lossless `HeapFloat`; otherwise return the payload word unchanged.
+#[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_enum_payload_tagged(value: RuntimeValue) -> RuntimeValue {
+    let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return RuntimeValue::NIL;
+    };
+    let (payload, reserved) = unsafe { ((*p).payload, (*p).header.reserved) };
+    enum_payload_tagged_value(payload, reserved)
 }
 
 /// Check if a value is None/nil.
@@ -1777,8 +1881,13 @@ pub extern "C" fn rt_is_present(value: RuntimeValue) -> bool {
     let mut is_explicit_some = false;
     let mut result_ok_payload = None;
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
-        let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+        let (enum_id, discriminant, flags, payload) =
+            unsafe { ((*p).enum_id, (*p).discriminant, (*p).header.reserved, (*p).payload) };
+        let is_raw_f64 = (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
         if enum_id == OPTION_ENUM_ID {
+            if is_raw_f64 {
+                return true;
+            }
             is_explicit_some = true;
         } else if is_result_enum_id(enum_id) {
             if discriminant == 1
@@ -1791,6 +1900,9 @@ pub extern "C" fn rt_is_present(value: RuntimeValue) -> bool {
                 || discriminant == 2405352012
                 || discriminant == hash_variant_discriminant("Ok")
             {
+                if is_raw_f64 {
+                    return true;
+                }
                 result_ok_payload = Some(payload);
             }
         }
@@ -1818,36 +1930,77 @@ pub extern "C" fn rt_option_map(value: RuntimeValue, closure: RuntimeValue) -> R
     }
 
     let mut result_ok = None;
+    let mut was_raw_f64 = false;
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
-        let (enum_id, discriminant) = unsafe { ((*p).enum_id, (*p).discriminant) };
+        let (enum_id, discriminant, reserved) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).header.reserved) };
+        was_raw_f64 = (reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0;
         if is_result_enum_id(enum_id) {
-            if discriminant == hash_variant_discriminant("Err") {
+            if discriminant == 1
+                || discriminant == 4200179024
+                || discriminant == hash_variant_discriminant("Err")
+            {
                 return value;
             }
-            if discriminant == hash_variant_discriminant("Ok") {
+            if discriminant == 0
+                || discriminant == 2405352012
+                || discriminant == hash_variant_discriminant("Ok")
+            {
                 result_ok = Some((enum_id, discriminant));
             }
         }
     }
 
-    // Extract the payload from Some(x) or Ok(x)
-    let payload = rt_enum_payload(value);
-
-    // Get function pointer from closure
+    // Get function pointer from closure before allocating any temporary HeapFloat
     let func_ptr = rt_closure_func_ptr(closure);
     if func_ptr.is_null() {
         return RuntimeValue::NIL;
     }
+
+    // Extract the payload from Some(x) or Ok(x), boxing raw f64 payloads into
+    // HeapFloat so the closure receives a valid tagged RuntimeValue.
+    let payload = rt_enum_payload_tagged(value);
+    let facts = ClosureCallFacts::of(closure, 1);
+    let payload_token = if was_raw_f64 && facts.consumes(0) {
+        let tok = rt_float_unscoped_token(payload);
+        (tok.to_raw() != 0).then_some(tok)
+    } else {
+        None
+    };
 
     // Call the closure: fn(closure, payload) -> RuntimeValue
     // Closures are called with the closure itself as first arg (for captures) and the value as second
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
     let result = func(closure, payload);
 
-    match result_ok {
-        Some((enum_id, discriminant)) => rt_enum_new(enum_id, discriminant, result),
-        None => rt_option_some(result),
+    if let Some((enum_id, discriminant)) = result_ok {
+        // On Result::Ok, store float outputs (both HeapFloat and inline TAG_FLOAT)
+        // as raw f64 bits stamped with RT_ENUM_FLAG_RAW_F64_PAYLOAD so typed
+        // Result<f64, _> consumers read raw bits directly while erased/tagged
+        // consumers re-box. Keep Option::Some outputs tagged so erased Option
+        // consumers reading via rt_unwrap_or_self never see raw float bits.
+        if result.is_float() {
+            let raw_bits = RuntimeValue::from_raw(result.as_float().to_bits());
+            let out = rt_enum_new_raw_f64(enum_id, discriminant, raw_bits);
+            if let Some(tok) = payload_token {
+                rt_float_release_fresh(tok);
+            }
+            if facts.fresh_result() && payload_token.map_or(true, |tok| tok.to_raw() != result.to_raw()) {
+                rt_float_release_fresh(result);
+            }
+            return out;
+        }
+        let out = rt_enum_new(enum_id, discriminant, result);
+        if let Some(tok) = payload_token {
+            rt_float_release_fresh_unless_returned(tok, result);
+        }
+        return out;
     }
+
+    let out = rt_option_some(result);
+    if let Some(tok) = payload_token {
+        rt_float_release_fresh_unless_returned(tok, result);
+    }
+    out
 }
 
 // ============================================================================
