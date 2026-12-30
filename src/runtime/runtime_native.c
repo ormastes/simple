@@ -5670,6 +5670,16 @@ void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor
  * the message names the buffer. */
 static FILE* rt_fopen_checked(FILE* f) {
     if (!f && errno == ENOMEM) rt_oom_panic("file open", BUFSIZ);
+#if !defined(_WIN32) && !defined(__simpleos__)
+    /* Linux opens a directory for reading and reports INT64_MAX as its end, so
+     * the readers that size from the end asked for that much memory. */
+    struct stat st;
+    if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        fclose(f);
+        errno = EISDIR;
+        return NULL;
+    }
+#endif
     return f;
 }
 
