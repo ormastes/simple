@@ -343,20 +343,20 @@ fn keeps_reassigned_var() {
 
 #[test]
 fn keeps_returned_local() {
-    let src = "fn mk(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    p\n";
-    assert_eq!(frees_in(&lower(src, true), "mk"), 0);
+    let src = "fn mk_unshared_local(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    p\n";
+    assert_eq!(frees_in(&lower(src, true), "mk_unshared_local"), 0);
 }
 
 #[test]
 fn keeps_explicitly_returned_local() {
-    let src = "fn mk(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    if i > 3:\n        return p\n    p\n";
-    assert_eq!(frees_in(&lower(src, true), "mk"), 0);
+    let src = "fn mk_unshared_local(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    if i > 3:\n        return p\n    p\n";
+    assert_eq!(frees_in(&lower(src, true), "mk_unshared_local"), 0);
 }
 
 #[test]
 fn keeps_local_bound_to_call_result() {
     // Not a literal: the callee may have retained it.
-    let src = "fn mk(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    g_last = p\n    p\nfn f(n: i64) -> i64:\n    val p = mk(n)\n    p.x\n";
+    let src = "fn mk_unshared_local(i: i64) -> Pt:\n    val p = Pt(x: i, y: 2)\n    g_last = p\n    p\nfn f(n: i64) -> i64:\n    val p = mk_unshared_local(n)\n    p.x\n";
     assert_eq!(frees_in(&lower(src, true), "f"), 0);
 }
 
