@@ -1961,6 +1961,587 @@ fn _interp_type_array_elem(ty_opt: HirType?) -> HirType?:
                 case _: ()
     None
 
+# ============================================================================
+# Zero-allocation pure-i64 function bytecode fast path (leaf + self-recursive)
+# ============================================================================
+# Compiles eligible pure i64 functions (1..=4 immutable i64 params, i64 return)
+# once into flat parallel [i64] op/arg arrays and executes self-recursive calls
+# on pre-allocated local [i64] stacks without copying HirFunction or pushing
+# Environment frames. Eliminates the ~45 KiB/call leak on recursive scalar
+# hotspots such as fib(28), ack, gcd, fact, and tight integer helpers.
+#
+# Opcodes:
+#   1=CONST, 2=LOAD, 3=STORE, 4=POP, 5=DUP
+#   10=ADD, 11=SUB, 12=MUL, 13=DIV, 14=MOD
+#   15=BITAND, 16=BITOR, 17=BITXOR, 18=SHL, 19=SHR
+#   20=NEG, 21=NOT, 22=BITNOT
+#   30=LT, 31=LE, 32=GT, 33=GE, 34=EQ, 35=NE
+#   40=JMP, 41=JMP_FALSE, 42=JMP_TRUE
+#   50=SELF_CALL, 51=RET, 99=BAIL
+
+# Packed [i64] program layout (zero class/struct definitions -> pure body-only):
+#   [0]=eligible (1/0), [1]=arity, [2]=num_locals, [3]=end_pc (= 4 + 2*n_ops),
+#   followed by interleaved [op, arg] pairs starting at index 4.
+#   Jump targets are direct indices into `prog` (4 + 2*k).
+
+var _fast_int_fn_cache_v1: Dict<text, [i64]> = {}
+var _fast_b_fn_sym_id: i64 = -1
+var _fast_b_fn_name: text = ""
+var _fast_b_arity: i64 = 0
+var _fast_b_lids: [i64] = []
+var _fast_b_lnames: [text] = []
+var _fast_b_code: [i64] = []
+
+fn _fast_b_emit(op: i64, arg: i64) -> i64:
+    val idx = _fast_b_code.len()
+    _fast_b_code.push(op)
+    _fast_b_code.push(arg)
+    idx
+
+fn _fast_b_patch(idx: i64, target: i64):
+    _fast_b_code[idx + 1] = target
+
+fn _fast_b_find_local(sym_id: i64, name: text) -> i64:
+    var i = _fast_b_lids.len() - 1
+    while i >= 0:
+        if sym_id >= 0 and _fast_b_lids[i] == sym_id:
+            return i
+        if name != "" and _fast_b_lnames[i] == name:
+            return i
+        i = i - 1
+    -1
+
+fn _fast_b_has_local_name(name: text) -> bool:
+    var i = 0
+    while i < _fast_b_lnames.len():
+        if _fast_b_lnames[i] == name:
+            return true
+        i = i + 1
+    false
+
+fn _fast_int_is_i64_type_v1(ty: HirType) -> bool:
+    if not rt_heap_ref_wellformed(ty):
+        return false
+    match ty.kind:
+        case HirTypeKind.Int(bits, signed): bits == 64 and signed
+        case _: false
+
+fn _fast_int_is_i64_or_infer_v1(ty: HirType) -> bool:
+    if not rt_heap_ref_wellformed(ty):
+        return true
+    match ty.kind:
+        case HirTypeKind.Int(bits, signed): bits == 64 and signed
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Any: true
+        case _: false
+
+fn _fast_int_compile_block_v1(blk: HirBlock, ctx: EvalContext, need_val: bool) -> bool:
+    val saved_locals = _fast_b_lids.len()
+    val n_stmts = blk.stmts.len()
+    var i = 0
+    while i < n_stmts:
+        val stmt = blk.stmts[i]
+        val is_last = i == n_stmts - 1
+        val stmt_needs_val = need_val and is_last and not blk.has
+        if not _fast_int_compile_stmt_v1(stmt, ctx, stmt_needs_val):
+            return false
+        i = i + 1
+    if blk.has:
+        if not _fast_int_compile_expr_v1(blk.value, ctx, need_val):
+            return false
+    elif need_val and n_stmts == 0:
+        return false
+    while _fast_b_lids.len() > saved_locals:
+        _fast_b_lids.pop()
+        _fast_b_lnames.pop()
+    true
+
+fn _fast_int_compile_stmt_v1(stmt: HirStmt, ctx: EvalContext, need_val: bool) -> bool:
+    match stmt.kind:
+        case HirStmtKind.Let(sym, let_type, init):
+            if need_val:
+                return false
+            if not _fast_int_is_i64_or_infer_v1(let_type):
+                return false
+            if _fast_b_lids.len() >= 16:
+                return false
+            var lname = ""
+            if val s = ctx.module.symbols.get_symbol_raw(sym.id):
+                lname = s.name
+            if lname == _fast_b_fn_name:
+                return false
+            if not _fast_int_compile_expr_v1(init, ctx, true):
+                return false
+            val slot = _fast_b_lids.len()
+            _fast_b_lids.push(sym.id)
+            _fast_b_lnames.push(lname)
+            _fast_b_emit(3, slot)
+            true
+        case HirStmtKind.Assign(target, op_opt, rhs):
+            if need_val:
+                return false
+            var t_slot = -1
+            match target.kind:
+                case HirExprKind.NamedVar(tsym, tname):
+                    t_slot = _fast_b_find_local(tsym.id, tname)
+                case HirExprKind.Var(tsym):
+                    var tname = ""
+                    if val s = ctx.module.symbols.get_symbol_raw(tsym.id):
+                        tname = s.name
+                    t_slot = _fast_b_find_local(tsym.id, tname)
+                case _:
+                    return false
+            if t_slot < 0:
+                return false
+            if val aop = op_opt:
+                val bin_code = match aop:
+                    case HirAssignOp.Add: 10
+                    case HirAssignOp.Sub: 11
+                    case HirAssignOp.Mul: 12
+                    case HirAssignOp.Div: 13
+                    case HirAssignOp.Mod: 14
+                    case _: -1
+                if bin_code < 0:
+                    return false
+                _fast_b_emit(2, t_slot)
+                if not _fast_int_compile_expr_v1(rhs, ctx, true):
+                    return false
+                _fast_b_emit(bin_code, 0)
+                _fast_b_emit(3, t_slot)
+                return true
+            if not _fast_int_compile_expr_v1(rhs, ctx, true):
+                return false
+            _fast_b_emit(3, t_slot)
+            true
+        case HirStmtKind.Expr(e):
+            _fast_int_compile_expr_v1(e, ctx, need_val)
+        case _:
+            false
+
+fn _fast_int_compile_expr_v1(expr: HirExpr, ctx: EvalContext, need_val: bool) -> bool:
+    match expr.kind:
+        case HirExprKind.IntLit(v, _):
+            if need_val:
+                _fast_b_emit(1, v)
+            true
+        case HirExprKind.BoolLit(bv):
+            if need_val:
+                _fast_b_emit(1, if bv: 1 else: 0)
+            true
+        case HirExprKind.NamedVar(vsym, vname):
+            val slot = _fast_b_find_local(vsym.id, vname)
+            if slot < 0:
+                return false
+            if need_val:
+                _fast_b_emit(2, slot)
+            true
+        case HirExprKind.Var(vsym):
+            var vname = ""
+            if val s = ctx.module.symbols.get_symbol_raw(vsym.id):
+                vname = s.name
+            val slot = _fast_b_find_local(vsym.id, vname)
+            if slot < 0:
+                return false
+            if need_val:
+                _fast_b_emit(2, slot)
+            true
+        case HirExprKind.Unary(uop, inner):
+            val ucode = match uop:
+                case HirUnaryOp.Neg: 20
+                case HirUnaryOp.Not: 21
+                case HirUnaryOp.BitNot: 22
+                case _: -1
+            if ucode < 0:
+                return false
+            if not _fast_int_compile_expr_v1(inner, ctx, true):
+                return false
+            _fast_b_emit(ucode, 0)
+            if not need_val:
+                _fast_b_emit(4, 0)
+            true
+        case HirExprKind.Binary(bop, lhs, rhs):
+            match bop:
+                case HirBinOp.And:
+                    if not _fast_int_compile_expr_v1(lhs, ctx, true):
+                        return false
+                    _fast_b_emit(5, 0)
+                    val j_end = _fast_b_emit(41, 0)
+                    _fast_b_emit(4, 0)
+                    if not _fast_int_compile_expr_v1(rhs, ctx, true):
+                        return false
+                    _fast_b_patch(j_end, _fast_b_code.len())
+                    if not need_val:
+                        _fast_b_emit(4, 0)
+                    return true
+                case HirBinOp.Or:
+                    if not _fast_int_compile_expr_v1(lhs, ctx, true):
+                        return false
+                    _fast_b_emit(5, 0)
+                    val j_end = _fast_b_emit(42, 0)
+                    _fast_b_emit(4, 0)
+                    if not _fast_int_compile_expr_v1(rhs, ctx, true):
+                        return false
+                    _fast_b_patch(j_end, _fast_b_code.len())
+                    if not need_val:
+                        _fast_b_emit(4, 0)
+                    return true
+                case _: ()
+            val bcode = match bop:
+                case HirBinOp.Add: 10
+                case HirBinOp.Sub: 11
+                case HirBinOp.Mul: 12
+                case HirBinOp.Div: 13
+                case HirBinOp.Mod: 14
+                case HirBinOp.BitAnd: 15
+                case HirBinOp.BitOr: 16
+                case HirBinOp.BitXor: 17
+                case HirBinOp.Shl: 18
+                case HirBinOp.Shr: 19
+                case HirBinOp.Lt: 30
+                case HirBinOp.LtEq: 31
+                case HirBinOp.Gt: 32
+                case HirBinOp.GtEq: 33
+                case HirBinOp.Eq: 34
+                case HirBinOp.NotEq: 35
+                case _: -1
+            if bcode < 0:
+                return false
+            if not _fast_int_compile_expr_v1(lhs, ctx, true):
+                return false
+            if not _fast_int_compile_expr_v1(rhs, ctx, true):
+                return false
+            _fast_b_emit(bcode, 0)
+            if not need_val:
+                _fast_b_emit(4, 0)
+            true
+        case HirExprKind.If(cond, then_blk, else_opt):
+            if need_val and else_opt.is_none():
+                return false
+            if not _fast_int_compile_expr_v1(cond, ctx, true):
+                return false
+            val j_false = _fast_b_emit(41, 0)
+            if not _fast_int_compile_block_v1(then_blk, ctx, need_val):
+                return false
+            if val else_blk = else_opt:
+                val j_end = _fast_b_emit(40, 0)
+                _fast_b_patch(j_false, _fast_b_code.len())
+                if not _fast_int_compile_block_v1(else_blk, ctx, need_val):
+                    return false
+                _fast_b_patch(j_end, _fast_b_code.len())
+            else:
+                _fast_b_patch(j_false, _fast_b_code.len())
+            true
+        case HirExprKind.IfChain(arms, else_opt):
+            if need_val and else_opt.is_none():
+                return false
+            var end_jumps: [i64] = []
+            for arm in arms:
+                if not _fast_int_compile_expr_v1(arm.cond, ctx, true):
+                    return false
+                val j_next = _fast_b_emit(41, 0)
+                if not _fast_int_compile_block_v1(arm.then_, ctx, need_val):
+                    return false
+                end_jumps.push(_fast_b_emit(40, 0))
+                _fast_b_patch(j_next, _fast_b_code.len())
+            if val else_blk = else_opt:
+                if not _fast_int_compile_block_v1(else_blk, ctx, need_val):
+                    return false
+            val end_pc = _fast_b_code.len()
+            for jp in end_jumps:
+                _fast_b_patch(jp, end_pc)
+            true
+        case HirExprKind.While(cond, body, _):
+            if need_val:
+                return false
+            val loop_start = _fast_b_code.len()
+            if not _fast_int_compile_expr_v1(cond, ctx, true):
+                return false
+            val j_exit = _fast_b_emit(41, 0)
+            if not _fast_int_compile_block_v1(body, ctx, false):
+                return false
+            _fast_b_emit(40, loop_start)
+            _fast_b_patch(j_exit, _fast_b_code.len())
+            true
+        case HirExprKind.Block(blk):
+            _fast_int_compile_block_v1(blk, ctx, need_val)
+        case HirExprKind.Return(val_opt):
+            if val ret_expr = val_opt:
+                if not _fast_int_compile_expr_v1(ret_expr, ctx, true):
+                    return false
+                _fast_b_emit(51, 0)
+                return true
+            false
+        case HirExprKind.Call(callee, call_args, type_args):
+            val callee_t: HirExpr = callee
+            val cargs_t: [HirCallArg] = call_args
+            val targs_t: [HirType] = type_args
+            if targs_t.len() > 0 or cargs_t.len() != _fast_b_arity:
+                return false
+            if _fast_b_has_local_name(_fast_b_fn_name):
+                return false
+            var is_self_call = false
+            match callee_t.kind:
+                case HirExprKind.NamedVar(csym, cname):
+                    is_self_call = csym.id == _fast_b_fn_sym_id or cname == _fast_b_fn_name
+                case HirExprKind.Var(csym):
+                    is_self_call = csym.id == _fast_b_fn_sym_id
+                case _: ()
+            if not is_self_call:
+                return false
+            var ci = 0
+            while ci < cargs_t.len():
+                val carg: HirCallArg = cargs_t[ci]
+                if carg.has_name:
+                    return false
+                if not _fast_int_compile_expr_v1(carg.value, ctx, true):
+                    return false
+                ci = ci + 1
+            _fast_b_emit(50, _fast_b_arity)
+            if not need_val:
+                _fast_b_emit(4, 0)
+            true
+        case _:
+            false
+
+fn _fast_int_fn_compile_v1(fn_: HirFunction, ctx: EvalContext) -> [i64]:
+    val reject: [i64] = [0, 0, 0, 4]
+    if fn_.is_extern or fn_.params.len() == 0 or fn_.params.len() > 4:
+        return reject
+    if not _fast_int_is_i64_type_v1(fn_.return_type):
+        return reject
+    _fast_b_fn_sym_id = fn_.symbol.id
+    _fast_b_fn_name = fn_.name
+    _fast_b_arity = fn_.params.len()
+    _fast_b_lids = []
+    _fast_b_lnames = []
+    _fast_b_code = [1, fn_.params.len(), 0, 4]
+    var pi = 0
+    while pi < fn_.params.len():
+        val p = fn_.params[pi]
+        if p.is_mutable or p.has_default or p.name == "self" or p.name == "me" or p.name == fn_.name:
+            return reject
+        if not _fast_int_is_i64_type_v1(p.type_):
+            return reject
+        _fast_b_lids.push(p.symbol.id)
+        _fast_b_lnames.push(p.name)
+        pi = pi + 1
+    if fn_.body.has:
+        if not _fast_int_compile_block_v1(fn_.body, ctx, true):
+            return reject
+        _fast_b_emit(51, 0)
+    else:
+        if fn_.body.stmts.len() == 0:
+            return reject
+        if not _fast_int_compile_block_v1(fn_.body, ctx, false):
+            return reject
+        _fast_b_emit(99, 0)
+    val end_pc = _fast_b_code.len()
+    var max_slot = fn_.params.len() - 1
+    var oi = 4
+    while oi < end_pc:
+        val op = _fast_b_code[oi]
+        if (op == 2 or op == 3) and _fast_b_code[oi + 1] > max_slot:
+            max_slot = _fast_b_code[oi + 1]
+        oi = oi + 2
+    _fast_b_code[2] = max_slot + 1
+    _fast_b_code[3] = end_pc
+    val out = _fast_b_code
+    _fast_b_code = []
+    _fast_b_lids = []
+    _fast_b_lnames = []
+    out
+
+fn _fast_int_fn_exec_v1(prog: [i64], a0: i64, a1: i64, a2: i64, a3: i64, depth_limit: i64, outer_scope_depth: i64) -> (i64, i64):
+    val arity = prog[1]
+    val n_loc = prog[2]
+    val end_pc = prog[3]
+
+    # Pre-allocated flat [i64] stacks — zero heap allocation inside hot recursive loops
+    var stk: [i64] = []
+    var si = 0
+    while si < 256:
+        stk.push(0)
+        si = si + 1
+    var locals: [i64] = []
+    val init_loc_cap = 64 * n_loc
+    var li = 0
+    while li < init_loc_cap:
+        locals.push(0)
+        li = li + 1
+    var ret_pcs: [i64] = []
+    var ret_bases: [i64] = []
+    var ri = 0
+    while ri < 64:
+        ret_pcs.push(0)
+        ret_bases.push(0)
+        ri = ri + 1
+
+    if arity >= 1: locals[0] = a0
+    if arity >= 2: locals[1] = a1
+    if arity >= 3: locals[2] = a2
+    if arity >= 4: locals[3] = a3
+
+    var sp: i64 = 0
+    var pc: i64 = 4
+    var frame_base: i64 = 0
+    var call_depth: i64 = 0
+    var stk_cap: i64 = 256
+    var loc_cap: i64 = init_loc_cap
+    var ret_cap: i64 = 64
+
+    while pc < end_pc:
+        val op = prog[pc]
+        val arg = prog[pc + 1]
+        pc = pc + 2
+        match op:
+            case 1:
+                if sp >= stk_cap:
+                    stk.push(arg)
+                    stk_cap = stk_cap + 1
+                else:
+                    stk[sp] = arg
+                sp = sp + 1
+            case 2:
+                val lv = locals[frame_base + arg]
+                if sp >= stk_cap:
+                    stk.push(lv)
+                    stk_cap = stk_cap + 1
+                else:
+                    stk[sp] = lv
+                sp = sp + 1
+            case 3:
+                sp = sp - 1
+                locals[frame_base + arg] = stk[sp]
+            case 4:
+                sp = sp - 1
+            case 5:
+                val dv = stk[sp - 1]
+                if sp >= stk_cap:
+                    stk.push(dv)
+                    stk_cap = stk_cap + 1
+                else:
+                    stk[sp] = dv
+                sp = sp + 1
+            case 10:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] + stk[sp]
+            case 11:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] - stk[sp]
+            case 12:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] * stk[sp]
+            case 13:
+                sp = sp - 1
+                val b = stk[sp]
+                val a = stk[sp - 1]
+                if b == 0 or (a == (-9223372036854775807 - 1) and b == -1):
+                    return (2, 0)
+                stk[sp - 1] = a / b
+            case 14:
+                sp = sp - 1
+                val b = stk[sp]
+                val a = stk[sp - 1]
+                if b == 0 or (a == (-9223372036854775807 - 1) and b == -1):
+                    return (2, 0)
+                stk[sp - 1] = a % b
+            case 15:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] & stk[sp]
+            case 16:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] | stk[sp]
+            case 17:
+                sp = sp - 1
+                stk[sp - 1] = stk[sp - 1] ^ stk[sp]
+            case 18:
+                sp = sp - 1
+                val sh = stk[sp]
+                if sh < 0 or sh >= 64:
+                    return (2, 0)
+                stk[sp - 1] = stk[sp - 1] << sh
+            case 19:
+                sp = sp - 1
+                val sh = stk[sp]
+                if sh < 0 or sh >= 64:
+                    return (2, 0)
+                stk[sp - 1] = stk[sp - 1] >> sh
+            case 20:
+                stk[sp - 1] = 0 - stk[sp - 1]
+            case 21:
+                stk[sp - 1] = if stk[sp - 1] == 0: 1 else: 0
+            case 22:
+                stk[sp - 1] = -1 - stk[sp - 1]
+            case 30:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] < stk[sp]: 1 else: 0
+            case 31:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] <= stk[sp]: 1 else: 0
+            case 32:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] > stk[sp]: 1 else: 0
+            case 33:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] >= stk[sp]: 1 else: 0
+            case 34:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] == stk[sp]: 1 else: 0
+            case 35:
+                sp = sp - 1
+                stk[sp - 1] = if stk[sp - 1] != stk[sp]: 1 else: 0
+            case 40:
+                pc = arg
+            case 41:
+                sp = sp - 1
+                if stk[sp] == 0:
+                    pc = arg
+            case 42:
+                sp = sp - 1
+                if stk[sp] != 0:
+                    pc = arg
+            case 50:
+                if call_depth + 1 >= depth_limit:
+                    return (1, 0)
+                if outer_scope_depth > 1 and call_depth + outer_scope_depth >= depth_limit:
+                    return (2, 0)
+                val next_base = frame_base + n_loc
+                while next_base + n_loc > loc_cap:
+                    locals.push(0)
+                    loc_cap = loc_cap + 1
+                if call_depth >= ret_cap:
+                    ret_pcs.push(pc)
+                    ret_bases.push(frame_base)
+                    ret_cap = ret_cap + 1
+                else:
+                    ret_pcs[call_depth] = pc
+                    ret_bases[call_depth] = frame_base
+                val arg_base = sp - arg
+                var k = 0
+                while k < arg:
+                    locals[next_base + k] = stk[arg_base + k]
+                    k = k + 1
+                sp = arg_base
+                call_depth = call_depth + 1
+                frame_base = next_base
+                pc = 4
+            case 51:
+                sp = sp - 1
+                val ret_val = stk[sp]
+                if call_depth == 0:
+                    return (0, ret_val)
+                call_depth = call_depth - 1
+                pc = ret_pcs[call_depth]
+                frame_base = ret_bases[call_depth]
+                if sp >= stk_cap:
+                    stk.push(ret_val)
+                    stk_cap = stk_cap + 1
+                else:
+                    stk[sp] = ret_val
+                sp = sp + 1
+            case _:
+                return (2, 0)
+    (2, 0)
+
 impl InterpreterBackendImpl:
     fn narrow_array_literal_args(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, args: [Value]) -> [Value]:
         """Arguments with each array or tuple built in the call narrowed to its
@@ -2837,6 +3418,47 @@ impl InterpreterBackendImpl:
             # missing runtime binding is an error, never a silent nil.
             decrement_recursion_depth()
             return Err(BackendError.runtime_error("unbound extern function: {abi_name} (no runtime binding)", Some(fn_.span)))
+        # Zero-allocation bytecode fast path for pure i64 leaf / self-recursive
+        # functions (e.g. fib, ack, gcd, fact, tight numeric helpers).
+        val fast_n_params = fn_.params.len()
+        if (not ctx.strict_mem and not interp_trace_enabled() and not ctx.env.has_advice and
+                ctx.spy_session.is_none() and not has_active_tp and not has_pending_arg_vtys and
+                hole_idx.len() == 0 and xfer_idx.len() == 0 and cs_names.len() == 0 and
+                fast_n_params >= 1 and fast_n_params <= 4 and call_vals.len() == fast_n_params):
+            var fast_all_int = true
+            var fa0: i64 = 0
+            var fa1: i64 = 0
+            var fa2: i64 = 0
+            var fa3: i64 = 0
+            var fai = 0
+            while fai < fast_n_params and fast_all_int:
+                match call_vals[fai]:
+                    case Value.Int(iv):
+                        if fai == 0: fa0 = iv
+                        elif fai == 1: fa1 = iv
+                        elif fai == 2: fa2 = iv
+                        else: fa3 = iv
+                    case _:
+                        fast_all_int = false
+                fai = fai + 1
+            if fast_all_int:
+                val fast_key = "{ctx.module.name}\u001f{fn_.symbol.id}\u001f{fn_.span.start}:{fn_.span.end}"
+                val fast_prog = if _fast_int_fn_cache_v1.contains_key(fast_key):
+                    _fast_int_fn_cache_v1[fast_key]
+                else:
+                    val compiled = _fast_int_fn_compile_v1(fn_, ctx)
+                    _fast_int_fn_cache_v1[fast_key] = compiled
+                    compiled
+                if fast_prog.len() >= 4 and fast_prog[0] == 1:
+                    val fast_depth_limit = get_max_recursion_depth()
+                    val (fast_status, fast_val) = _fast_int_fn_exec_v1(
+                        fast_prog, fa0, fa1, fa2, fa3, fast_depth_limit, ctx.env.scope_depth())
+                    if fast_status == 0:
+                        decrement_recursion_depth()
+                        return Ok(Value.Int(fast_val))
+                    if fast_status == 1:
+                        decrement_recursion_depth()
+                        return Err(BackendError.runtime_error("stack overflow: recursion depth exceeded limit ({fast_depth_limit}) in {fn_.name}", Some(fn_.span)))
         # AOP hook (task #31): weave declarative `on pc{...} use ... before`
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()

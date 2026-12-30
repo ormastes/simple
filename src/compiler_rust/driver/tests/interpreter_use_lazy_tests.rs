@@ -617,3 +617,135 @@ fn init_preload_of_failed_sibling_keeps_importer_lenient() {
     assert!(out.contains("2 examples, 1 failure"), "only the broken sibling fails; got {out}");
     assert!(out.contains("undefined_sib_zz"), "sibling error reported; got {out}");
 }
+
+/// A module whose public functions reach every kind of definition of their own
+/// module and, through an import, a private helper of a third module.
+const INIT_HELPERS: &str = "use init_dep.{dep_pub}\n\n\
+struct Box:\n    n: i64\n\n    static fn make(n: i64) -> Box:\n        Box(n: _wrap(n))\n\n    fn get() -> i64:\n        _wrap(self.n)\n\n\
+fn _wrap(n: i64) -> i64:\n    n + 1\n\n\
+fn _apply(f: fn(i64) -> i64, n: i64) -> i64:\n    f(n)\n\n\
+pub fn b_plain(n: i64) -> i64:\n    _wrap(n)\n\n\
+pub fn b_other_pub(n: i64) -> i64:\n    b_plain(n)\n\n\
+pub fn b_import(n: i64) -> i64:\n    dep_pub(n)\n\n\
+pub fn b_fn_value(n: i64) -> i64:\n    _apply(_wrap, n)\n\n\
+pub fn b_static(n: i64) -> i64:\n    Box.make(n).n\n\n\
+pub fn b_method(n: i64) -> i64:\n    val b = Box(n: n)\n    b.get()\n\n\
+pub fn b_ufcs(n: i64) -> i64:\n    n._wrap()\n\n\
+pub fn b_pipe(n: i64) -> i64:\n    n |> _wrap\n";
+
+const INIT_DEP: &str = "fn _dep_hidden(n: i64) -> i64:\n    n * 2\n\npub fn dep_pub(n: i64) -> i64:\n    _dep_hidden(n)\n";
+
+/// A global initializer of a module loaded at first use (`use lazy`, or a
+/// `use` inside a function) calls an imported function. That function's body
+/// must reach the definitions of ITS OWN module. The initializer used to run
+/// with a function table of only the names the loading module imports, so every
+/// helper was "function `_wrap` not found" -- raised for `use lazy`, swallowed
+/// (the global stayed unbound) for a function-scope `use`.
+#[test]
+fn deferred_module_initializer_reaches_helpers_of_the_imported_function() {
+    for shape in ["plain", "other_pub", "import", "fn_value", "static", "method", "ufcs", "pipe"] {
+        for (how, entry_src) in [
+            ("use lazy", "use lazy init_svc.{svc_value}\n\nfn main() -> i64:\n    svc_value()\n"),
+            ("use in a function", "fn main() -> i64:\n    use init_svc.{svc_value}\n    svc_value()\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "init_dep.spl", INIT_DEP);
+            write(dir.path(), "init_helpers.spl", INIT_HELPERS);
+            write(
+                dir.path(),
+                "init_svc.spl",
+                &format!(
+                    "use init_helpers.{{b_{shape}}}\n\nvar SVC: i64 = b_{shape}(1)\n\npub fn svc_value() -> i64:\n    SVC\n"
+                ),
+            );
+            let entry = write(dir.path(), "entry.spl", entry_src);
+            // One process per case: `Box` of an earlier directory stays registered.
+            assert_eq!(run_exit_code(&entry), Some(2), "{shape} through `{how}`");
+        }
+    }
+}
+
+/// The initializer sees every loaded function, but a same-named private helper
+/// of the loading module and of the imported one stay apart, and `main` of the
+/// entry is not the `main` of the loaded module.
+#[test]
+fn deferred_module_initializer_keeps_same_named_helpers_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "init_far.spl",
+        "fn _pick() -> i64:\n    30\n\npub fn far() -> i64:\n    _pick()\n",
+    );
+    write(
+        dir.path(),
+        "init_near.spl",
+        "use init_far.{far}\n\nfn _pick() -> i64:\n    4\n\nfn main() -> i64:\n    1\n\n\
+         var OWN: i64 = _pick()\nvar FAR: i64 = far()\nvar OWN_MAIN: i64 = main()\n\n\
+         pub fn near() -> i64:\n    OWN + FAR + OWN_MAIN + _pick()\n",
+    );
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy init_near.{near}\n\nfn _pick() -> i64:\n    100\n\nfn main() -> i64:\n    near()\n",
+    );
+    assert_eq!(run_interpreted(&entry), Ok(39));
+}
+
+/// The entry imports a struct whose statics are in a separate `impl` block; a
+/// module loaded at first use calls such a static from a global initializer.
+/// It was "unknown static method empty on class Reg". A second module's
+/// same-named struct keeps its own static.
+#[test]
+fn deferred_module_initializer_calls_a_static_of_an_impl_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = |n: i64| {
+        format!(
+            "struct Reg:\n    n: i64\n\nimpl Reg:\n    static fn empty(n: i64) -> Reg:\n        Reg(n: n + {n})\n\n    fn get() -> i64:\n        self.n\n"
+        )
+    };
+    write(dir.path(), "reg_a.spl", &reg(1));
+    write(dir.path(), "reg_b.spl", &reg(20));
+    for m in ["a", "b"] {
+        write(
+            dir.path(),
+            &format!("reg_svc_{m}.spl"),
+            &format!("use reg_{m}.{{Reg}}\n\nvar R: Reg = Reg.empty(1)\n\npub fn value_{m}() -> i64:\n    R.get()\n"),
+        );
+    }
+    let one = write(
+        dir.path(),
+        "one.spl",
+        "use reg_a.{Reg}\nuse lazy reg_svc_a.{value_a}\n\nfn main() -> i64:\n    value_a() + Reg.empty(4).get()\n",
+    );
+    assert_eq!(run_exit_code(&one), Some(7));
+    let two = write(
+        dir.path(),
+        "two.spl",
+        "use reg_a.{Reg}\nuse reg_b.{Reg as RegB}\nuse lazy reg_svc_a.{value_a}\nuse lazy reg_svc_b.{value_b}\n\n\
+         fn main() -> i64:\n    value_a() + value_b() + Reg.empty(4).get() + RegB.empty(4).get()\n",
+    );
+    assert_eq!(run_exit_code(&two), Some(2 + 21 + 5 + 24));
+}
+
+/// An initializer may call its own module's `main` when the entry has none,
+/// and that `main` still does not become the program entry.
+#[test]
+fn deferred_module_initializer_calls_its_own_main() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "init_main.spl",
+        "fn main() -> i64:\n    print(\"init-main\")\n    1\n\nvar M: i64 = main()\n\npub fn value() -> i64:\n    M\n",
+    );
+    let entry = write(dir.path(), "entry.spl", "use lazy init_main.{value}\n\nprint(\"got {value()}\")\n");
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .env("SIMPLE_EXECUTION_MODE", "interpret")
+        .arg("run")
+        .arg(&entry)
+        .output()
+        .expect("spawn simple run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("init-main").count(), 1, "{stdout}");
+    assert!(stdout.contains("got 1"), "{stdout}");
+}
