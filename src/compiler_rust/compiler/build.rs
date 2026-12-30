@@ -67,6 +67,9 @@ fn build_sosix_directory_pair_bridge() {
     println!("cargo:rerun-if-env-changed=CC");
     let mut build = cc::Build::new();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if std::env::var_os("CC").is_none() && target_env != "msvc" {
+        build.compiler("clang");
+    }
     if target_env != "msvc" {
         build.flag_if_supported("-std=gnu11");
     } else {

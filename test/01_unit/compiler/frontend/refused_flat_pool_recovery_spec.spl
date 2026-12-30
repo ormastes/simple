@@ -25,6 +25,14 @@ fn extract_answer(module: ParserModule) -> i64:
                 case _: panic("expected IntLit")
         case _: panic("expected Expr statement")
 
+# True when some expression of the parsed functions has type arguments. The source below writes none.
+fn has_call_type_arguments(source: text) -> bool:
+    val module = parse_and_build_module_scoped(source, "src/after_refusal.spl", false)
+    expect(module.functions.len()).to_equal(2)
+    val shown = "{module.functions}"
+    expect(shown.contains("explicit_call_types: []")).to_be(true)
+    shown.replace("explicit_call_types: []", "").contains("explicit_call_types:")
+
 fn capture_valid_blob() -> text:
     flat_pool_capture_arm()
     val parsed = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
@@ -66,3 +74,22 @@ describe "refused flat pool recovery":
         val reparsed_b = parse_and_build_module_scoped(
             "fn answer() -> i64:\n    99\n", "src/second_probe.spl", false)
         expect(extract_answer(reparsed_b)).to_equal(99)
+
+    it "gives the next module no type arguments after a blob cut inside any empty list":
+        # Each blob ends in a one-element list where the valid blob has an empty one. The shared empty lists that new
+        # nodes start from (expr_empty_i64) kept that element, and the next module got it as a type argument.
+        val source = "fn one() -> i64:\n    1\n\nfn call_it(n: i64) -> i64:\n    if n > 2:\n        return one() * 3\n    one()\n"
+        val lines = capture_valid_blob().split("\n")
+        var tried = 0
+        var wrong: [i64] = []
+        var cut = 1
+        while cut < lines.len():
+            if lines[cut] == "0":
+                val damaged = lines[0:cut].join("\n") + "\n1\n7\n"
+                expect(build_module_from_flat_pool_blob(damaged, SAMPLE_SOURCE, SAMPLE_PATH).is_none()).to_be(true)
+                if has_call_type_arguments(source):
+                    wrong.push(cut)
+                tried = tried + 1
+            cut = cut + 1
+        expect(tried).to_be_greater_than(50)
+        expect(wrong.len()).to_equal(0)
