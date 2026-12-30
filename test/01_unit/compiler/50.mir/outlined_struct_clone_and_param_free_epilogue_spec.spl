@@ -181,6 +181,71 @@ fn loop_overwrite_big(n: i64) -> i64:
     acc.a
 """
 
+val NESTED_SOURCE = """
+struct InstRec:
+    k: i64
+    a: i64
+    b: i64
+    c: i64
+
+struct BlockRec:
+    id: i64
+    label: text
+    insts: [InstRec]
+    t: i64
+
+struct FnRec:
+    name: text
+    n: i64
+    blocks: [BlockRec]
+    v: i64
+
+struct ModRec:
+    name: text
+    n: i64
+    v: i64
+    fns: Dict<i64, FnRec>
+
+fn copy_mod(m: ModRec) -> i64:
+    var c = m
+    c.v = 1
+    c.v
+
+fn copy_fn(f: FnRec) -> i64:
+    var c = f
+    c.v = 1
+    c.v
+"""
+
+fn lower_nested_fixture() -> MirModule:
+    val ast = parse_full_frontend(NESTED_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: NESTED_SOURCE, module_name: "app.main")]
+    var hl = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.m6_release_drops_enabled = true
+    ml.prescan_module_struct_names({"app.main": hir}, "app.main")
+    ml.lower_module(hir)
+
+fn clone_helper_chain(mir: MirModule, name: text, seen: i64) -> i64:
+    """Longest chain of clone helpers that starts at the function `name`."""
+    var longest = 0
+    if seen < 12:
+        for b in find_fn(mir, name).unwrap().blocks:
+            for inst in b.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                if target.starts_with("__simple_m6_clone_"):
+                                    val below = 1 + clone_helper_chain(mir, target, seen + 1)
+                                    if below > longest: longest = below
+                            case _: ()
+                    case _: ()
+    longest
+
 fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_returned: bool, free_boxed: bool, rc_level: text) -> (MirModule, text):
     val had_rc = env_has("SIMPLE_NATIVE_TEXT_RC")
     val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
@@ -329,6 +394,13 @@ describe "outlined value-struct deep-clone helpers":
                 if count_blocks_with_label(f, "m6_arrfield_clone") > 0:
                     found_bag_helper_loop = true
         expect(found_bag_helper_loop).to_equal(true)
+
+    it "stops at two container levels, as the inline copy does":
+        # ModRec > {FnRec} > [BlockRec] > [InstRec]: a copy of the module must not clone every instruction.
+        val mir = lower_nested_fixture()
+        expect(clone_helper_chain(mir, "copy_mod", 0)).to_equal(2)
+        # The same FnRec copied on its own starts at level 0: its helper is not the one used inside the module copy.
+        expect(clone_helper_chain(mir, "copy_fn", 0)).to_equal(2)
 
     it "preserves exact copied_inner_tree parity between outlined and inline paths":
         val ast = parse_full_frontend(OUTLINE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
