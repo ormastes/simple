@@ -18,6 +18,7 @@ Unit verification for TODO #787:
 
 use std.spec.*
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageHostCompatibility, collect_package_archive_host}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection}
 use app.pkg.archive_spool.{
     PackageArchiveSpoolPhaseV1,
@@ -40,7 +41,7 @@ use std.common.storage_roots.{CanonicalPath}
 use std.io_runtime.{cwd, dir_create_all, dir_remove_all, file_exists, host_os}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_size_raw, secure_temp_dir}
-use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_sync}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at, retained_file_sync}
 use std.nogc_sync_mut.package.resumable_stream.{ResumableSpoolTransfer}
 
 class _BinBuilder:
@@ -280,6 +281,222 @@ fn _build_elf64_fixture(e_type: i64, e_machine: i64, interp: text, runpath: text
     out.pad_to(512)
     out.data
 
+fn _build_elf32_fixture(e_type: i64, e_machine: i64, interp: text, runpath: text, needed: text) -> [u8]:
+    var out = _BinBuilder.create()
+    out.u8_val(127)
+    out.u8_val(69)
+    out.u8_val(76)
+    out.u8_val(70)
+    out.u8_val(1) # ELFCLASS32
+    out.u8_val(1) # ELFDATA2LSB
+    out.u8_val(1) # EV_CURRENT
+    out.pad_to(16)
+    val phnum = if interp != "": 3 else: 2
+    out.u16_le(e_type)
+    out.u16_le(e_machine)
+    out.u32_le(1)      # e_version
+    out.u32_le(4096)   # e_entry
+    out.u32_le(52)     # e_phoff
+    out.u32_le(0)      # e_shoff
+    out.u32_le(0)      # e_flags
+    out.u16_le(52)     # e_ehsize
+    out.u16_le(32)     # e_phentsize
+    out.u16_le(phnum)  # e_phnum
+    out.u16_le(0)      # e_shentsize
+    out.u16_le(0)      # e_shnum
+    out.u16_le(0)      # e_shstrndx
+
+    # Program header 0: PT_LOAD (1) mapping 0..512 at vaddr 0 (Elf32_Phdr = 32 bytes)
+    out.u32_le(1)      # p_type
+    out.u32_le(0)      # p_offset
+    out.u32_le(0)      # p_vaddr
+    out.u32_le(0)      # p_paddr
+    out.u32_le(512)    # p_filesz
+    out.u32_le(512)    # p_memsz
+    out.u32_le(5)      # p_flags
+    out.u32_le(4096)   # p_align
+
+    if interp != "":
+        val ilen = interp.byte_len() + 1
+        out.u32_le(3)      # PT_INTERP
+        out.u32_le(160)    # p_offset
+        out.u32_le(160)    # p_vaddr
+        out.u32_le(160)    # p_paddr
+        out.u32_le(ilen)   # p_filesz
+        out.u32_le(ilen)   # p_memsz
+        out.u32_le(4)      # p_flags
+        out.u32_le(1)      # p_align
+
+    # Program header last: PT_DYNAMIC (2) at offset 224, size 48 (6 x 8-byte Elf32_Dyn)
+    out.u32_le(2)      # PT_DYNAMIC
+    out.u32_le(224)    # p_offset
+    out.u32_le(224)    # p_vaddr
+    out.u32_le(224)    # p_paddr
+    out.u32_le(48)     # p_filesz
+    out.u32_le(48)     # p_memsz
+    out.u32_le(6)      # p_flags
+    out.u32_le(4)      # p_align
+
+    out.pad_to(160)
+    if interp != "":
+        out.ascii_nul_padded(interp, 1)
+    out.pad_to(224)
+
+    var dynstr = _BinBuilder.create()
+    dynstr.u8_val(0)
+    val rp_off: i64 = 1
+    dynstr.ascii_nul_padded(runpath, 1)
+    val needed_off: i64 = dynstr.data.len() as i64
+    dynstr.ascii_nul_padded(needed, 1)
+    val strsz = dynstr.data.len() as i64
+
+    out.u32_le(5)          # DT_STRTAB
+    out.u32_le(272)
+    out.u32_le(10)         # DT_STRSZ
+    out.u32_le(strsz)
+    if runpath != "":
+        out.u32_le(29)     # DT_RUNPATH
+        out.u32_le(rp_off)
+    if needed != "":
+        out.u32_le(1)      # DT_NEEDED
+        out.u32_le(needed_off)
+    out.u32_le(0)          # DT_NULL
+    out.u32_le(0)
+    out.pad_to(272)
+    out.push_all(dynstr.data)
+    out.pad_to(512)
+    out.data
+
+fn _write_large_elf64_retained_fixture(path: text, e_machine: i64, interp: text,
+        runpath: text, needed: text) -> i64:
+    """Write an ELF64 PIE whose PT_DYNAMIC (offset 70000) and DT_STRTAB (offset 70256)
+    both reside strictly beyond the initial 64 KiB (65536-byte) header window."""
+    val total_len: i64 = 71680
+    val dyn_off: i64 = 70000
+    val dyn_sz: i64 = 96
+    val str_off: i64 = 70256
+    val str_vaddr: i64 = 135792 # vaddr base 65536 + (70256 - 70000) + 65280 => PT_LOAD[1] maps file 69632..71680 at vaddr 135168
+
+    var head = _BinBuilder.create()
+    head.u8_val(127)
+    head.u8_val(69)
+    head.u8_val(76)
+    head.u8_val(70)
+    head.u8_val(2) # ELFCLASS64
+    head.u8_val(1) # ELFDATA2LSB
+    head.u8_val(1) # EV_CURRENT
+    head.pad_to(16)
+    head.u16_le(3)         # ET_DYN
+    head.u16_le(e_machine)
+    head.u32_le(1)
+    head.u64_le(4096)
+    head.u64_le(64)        # e_phoff
+    head.u64_le(0)
+    head.u32_le(0)
+    head.u16_le(64)
+    head.u16_le(56)
+    head.u16_le(4)         # 4 phdrs: PT_LOAD[0], PT_LOAD[1], PT_INTERP, PT_DYNAMIC
+    head.u16_le(0)
+    head.u16_le(0)
+    head.u16_le(0)
+
+    # PT_LOAD[0]: file 0..4096 -> vaddr 0..4096
+    head.u32_le(1)
+    head.u32_le(5)
+    head.u64_le(0)
+    head.u64_le(0)
+    head.u64_le(0)
+    head.u64_le(4096)
+    head.u64_le(4096)
+    head.u64_le(4096)
+
+    # PT_LOAD[1]: file 69632..71680 (size 2048) -> vaddr 135168..137216
+    head.u32_le(1)
+    head.u32_le(6)
+    head.u64_le(69632)
+    head.u64_le(135168)
+    head.u64_le(135168)
+    head.u64_le(2048)
+    head.u64_le(2048)
+    head.u64_le(4096)
+
+    # PT_INTERP at offset 320
+    val ilen = interp.byte_len() + 1
+    head.u32_le(3)
+    head.u32_le(4)
+    head.u64_le(320)
+    head.u64_le(320)
+    head.u64_le(320)
+    head.u64_le(ilen)
+    head.u64_le(ilen)
+    head.u64_le(1)
+
+    # PT_DYNAMIC at file offset 70000 (> 65536), vaddr 135536
+    head.u32_le(2)
+    head.u32_le(6)
+    head.u64_le(dyn_off)
+    head.u64_le(135536)
+    head.u64_le(135536)
+    head.u64_le(dyn_sz)
+    head.u64_le(dyn_sz)
+    head.u64_le(8)
+
+    head.pad_to(320)
+    head.ascii_nul_padded(interp, 1)
+    head.pad_to(512)
+
+    var tail = _BinBuilder.create()
+    var dynstr = _BinBuilder.create()
+    dynstr.u8_val(0)
+    val rp_off: i64 = 1
+    dynstr.ascii_nul_padded(runpath, 1)
+    val needed_off: i64 = dynstr.data.len() as i64
+    dynstr.ascii_nul_padded(needed, 1)
+    val strsz = dynstr.data.len() as i64
+
+    # Tail chunk starts at file offset 70000 (dyn_off); DT_STRTAB is at file 70256 -> vaddr 135792.
+    tail.u64_le(5)          # DT_STRTAB
+    tail.u64_le(str_vaddr)
+    tail.u64_le(10)         # DT_STRSZ
+    tail.u64_le(strsz)
+    if runpath != "":
+        tail.u64_le(29)     # DT_RUNPATH
+        tail.u64_le(rp_off)
+    if needed != "":
+        tail.u64_le(1)      # DT_NEEDED
+        tail.u64_le(needed_off)
+    tail.u64_le(0)
+    tail.u64_le(0)
+    tail.pad_to(str_off - dyn_off)
+    tail.push_all(dynstr.data)
+    tail.pad_to(total_len - dyn_off)
+
+    var wf = retained_file_open(path, total_len as u64, true).unwrap()
+    expect(wf.write(head.data).unwrap()).to_equal(true)
+    var zero_chunk: [u8] = []
+    var zi = 0
+    while zi < 1024:
+        zero_chunk.push(0u8)
+        zi = zi + 1
+    var written: i64 = head.data.len() as i64
+    while written < dyn_off:
+        val rem = dyn_off - written
+        if rem >= 1024:
+            expect(wf.write(zero_chunk).unwrap()).to_equal(true)
+            written = written + 1024
+        else:
+            var rem_buf: [u8] = []
+            var ri = 0
+            while ri < rem:
+                rem_buf.push(0u8)
+                ri = ri + 1
+            expect(wf.write(rem_buf).unwrap()).to_equal(true)
+            written = written + rem
+    expect(wf.write(tail.data).unwrap()).to_equal(true)
+    expect(retained_file_sync(wf)).to_equal(true)
+    expect(wf.close()).to_equal(true)
+    total_len
+
 fn _spool_scratch_root() -> text:
     val base = cwd().replace("\\", "/") + "/build/test-artifacts"
     assert(dir_create_all(base))
@@ -498,15 +715,69 @@ describe "TODO #787: macOS streaming spool provider & cross-OS payload relocatio
             val bad_elf = _build_elf64_fixture(3, 183, "/lib/ld-linux-aarch64.so.1", bad_rp, "libc.so.6")
             expect(verify_payload_bytes_relocation_v1(bad_elf, bad_elf.len() as i64, linux_arm_gnu, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
 
-        step("Inspect an actual regular host executable through RetainedFile bounded positional slices")
+        step("Inspect an actual regular host executable through RetainedFile bounded positional slices using host-derived variant")
         expect(payload_abi_contract_for_host_v1("riscv64-unknown-linux-gnu").unwrap().expected_machine_code).to_equal(243)
         if host_os() == "linux":
+            val live_host = collect_package_archive_host(PackageHostCompatibility(
+                package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9)
+            )).unwrap()
+            val live_variant = _variant_for(live_host.triple, live_host.libc)
             var candidate_bin = "/usr/bin/env"
             if not file_is_regular_no_follow(candidate_bin):
                 candidate_bin = "/bin/true"
             if file_is_regular_no_follow(candidate_bin):
                 val sz = file_size_raw(candidate_bin)
                 var rf = retained_file_open(candidate_bin, (sz + 4096) as u64, false).unwrap()
-                val live_rcpt = verify_retained_payload_relocation_v1(rf, linux_arm_gnu, PayloadRoleKindV1.Executable)
+                val live_rcpt = verify_retained_payload_relocation_v1(rf, live_variant, PayloadRoleKindV1.Executable)
                 expect(rf.close()).to_equal(true)
                 expect(live_rcpt.is_ok()).to_equal(true)
+                expect(live_rcpt.unwrap().dependency_paths.len() > 0).to_equal(true)
+
+    it "inspects >64 KiB ELF64 PT_DYNAMIC/DT_STRTAB by position and validates 32-bit ELF dynamic tables":
+        step("Validate >64 KiB ELF64 whose PT_DYNAMIC and DT_STRTAB reside at 70000+ bytes (beyond 64 KiB window)")
+        val scratch = _spool_scratch_root()
+        val linux_arm_gnu = _variant_for("aarch64-unknown-linux-gnu", Some("glibc"))
+        val ok_large_path = scratch + "/large-ok-70k.elf"
+        val bad_large_path = scratch + "/large-bad-70k.elf"
+        val ok_sz = _write_large_elf64_retained_fixture(
+            ok_large_path, 183, "/lib/ld-linux-aarch64.so.1", "$ORIGIN/../lib", "libc.so.6"
+        )
+        val bad_sz = _write_large_elf64_retained_fixture(
+            bad_large_path, 183, "/lib/ld-linux-aarch64.so.1", "/home/builder/nonreloc/lib", "libc.so.6"
+        )
+
+        var ok_rf = retained_file_open(ok_large_path, (ok_sz + 4096) as u64, false).unwrap()
+        val head_only = retained_file_read_exact_at(ok_rf, 0u64, 65536).unwrap()
+        expect(verify_payload_bytes_relocation_v1(head_only, ok_sz, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("outside inspected byte window")
+        val ok_large_rcpt = verify_retained_payload_relocation_v1(ok_rf, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap()
+        expect(ok_rf.close()).to_equal(true)
+        expect(ok_large_rcpt.rpaths).to_equal(["$ORIGIN/../lib"])
+        expect(ok_large_rcpt.dependency_paths).to_equal(["libc.so.6"])
+
+        var bad_rf = retained_file_open(bad_large_path, (bad_sz + 4096) as u64, false).unwrap()
+        val bad_large_res = verify_retained_payload_relocation_v1(bad_rf, linux_arm_gnu, PayloadRoleKindV1.Executable)
+        expect(bad_rf.close()).to_equal(true)
+        expect(bad_large_res.is_err()).to_equal(true)
+        expect(bad_large_res.unwrap_err()).to_contain("Non-relocatable ELF DT_RPATH/DT_RUNPATH")
+
+        dir_remove_all(scratch)
+        expect(file_exists(scratch)).to_equal(false)
+
+        step("Validate 32-bit ELF (i686 and riscv32) PT_DYNAMIC, DT_RUNPATH, and DT_NEEDED contracts")
+        val linux_i686_gnu = _variant_for("i686-unknown-linux-gnu", Some("glibc"))
+        val linux_rv32_gnu = _variant_for("riscv32-unknown-linux-gnu", Some("glibc"))
+        val valid_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "$ORIGIN/../lib", "libc.so.6")
+        val rcpt32 = verify_payload_bytes_relocation_v1(valid_elf32, valid_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap()
+        expect(rcpt32.is_64bit).to_equal(false)
+        expect(rcpt32.machine_code).to_equal(3)
+        expect(rcpt32.rpaths).to_equal(["$ORIGIN/../lib"])
+        expect(rcpt32.dependency_paths).to_equal(["libc.so.6"])
+
+        val valid_rv32 = _build_elf32_fixture(3, 243, "/lib/ld-linux-riscv32-ilp32d.so.1", "$ORIGIN", "libc.so.6")
+        expect(verify_payload_bytes_relocation_v1(valid_rv32, valid_rv32.len() as i64, linux_rv32_gnu, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+
+        val bad_rp_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "/home/builder/out/lib", "libc.so.6")
+        expect(verify_payload_bytes_relocation_v1(bad_rp_elf32, bad_rp_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("Non-relocatable ELF DT_RPATH/DT_RUNPATH")
+
+        val bad_dep_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "$ORIGIN", "/usr/local/lib/evil.so")
+        expect(verify_payload_bytes_relocation_v1(bad_dep_elf32, bad_dep_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("Non-relocatable ELF DT_NEEDED")

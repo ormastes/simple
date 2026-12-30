@@ -4,9 +4,11 @@
 # invariants across Windows (PE32/PE32+ MSVC/GNU), macOS (thin Mach-O 64
 # arm64/x86_64 with @executable_path/@loader_path/@rpath and Apple Silicon
 # LC_CODE_SIGNATURE), and Linux/FreeBSD (ELF32/ELF64 with PT_INTERP libc ABI
-# agreement and $ORIGIN DT_RPATH/DT_RUNPATH relocation).
-# Retained-file inspection reads bounded positional slices (<= 64 KiB) via
-# pread/SetFilePointerEx and never loads full multi-megabyte binaries into RAM.
+# agreement and $ORIGIN DT_RPATH/DT_RUNPATH/DT_NEEDED relocation).
+# Retained-file inspection reads bounded positional slices via pread /
+# SetFilePointerEx (including PT_INTERP, PT_DYNAMIC, and DT_STRTAB located
+# beyond the initial 64 KiB header window) and never loads full multi-megabyte
+# binaries into RAM.
 
 use app.pkg.archive_descriptor.{PackageDescriptorVariant}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_identity_unchanged, retained_file_read_exact_at}
@@ -44,8 +46,19 @@ pub struct PayloadRelocationReceiptV1:
     rpaths: [text]
     dependency_paths: [text]
 
+struct _ElfDynamicSummaryV1:
+    strtab_vaddr: i64
+    strtab_sz: i64
+    rpath_stroffs: [i64]
+    needed_stroffs: [i64]
+
 const PAYLOAD_HEADER_WINDOW_MAX: i64 = 65536
+const PAYLOAD_ELF_DYNAMIC_MAX_BYTES: i64 = 65536
+const PAYLOAD_ELF_DYNSTR_MAX_BYTES: i64 = 262144
 const _PAYLOAD_PRINTABLE_ASCII: text = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~"
+
+fn _range_within(off: i64, sz: i64, limit: i64) -> bool:
+    off >= 0 and sz >= 0 and limit >= 0 and off <= limit and sz <= limit - off
 
 pub fn payload_abi_contract_for_host_v1(host_triple: text) -> Result<PayloadAbiContractV1, text>:
     var arch = ""
@@ -144,14 +157,14 @@ pub fn verify_payload_member_path_contract_v1(host_triple: text, role: PayloadRo
     Ok(())
 
 fn _u16_le(bytes: [u8], off: i64) -> Result<i64, text>:
-    if off < 0 or off + 2 > (bytes.len() as i64):
+    if not _range_within(off, 2, bytes.len() as i64):
         return Err("Truncated binary header (u16)")
     val b0 = bytes[off] as i64
     val b1 = bytes[off + 1] as i64
     Ok(b0 | (b1 << 8))
 
 fn _u32_le(bytes: [u8], off: i64) -> Result<i64, text>:
-    if off < 0 or off + 4 > (bytes.len() as i64):
+    if not _range_within(off, 4, bytes.len() as i64):
         return Err("Truncated binary header (u32)")
     val b0 = bytes[off] as i64
     val b1 = bytes[off + 1] as i64
@@ -160,7 +173,7 @@ fn _u32_le(bytes: [u8], off: i64) -> Result<i64, text>:
     Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
 
 fn _u64_le(bytes: [u8], off: i64) -> Result<i64, text>:
-    if off < 0 or off + 8 > (bytes.len() as i64):
+    if not _range_within(off, 8, bytes.len() as i64):
         return Err("Truncated binary header (u64)")
     val lo = _u32_le(bytes, off)?
     val hi = _u32_le(bytes, off + 4)?
@@ -292,7 +305,7 @@ fn _verify_macho_relocation(bytes: [u8], total_file_size: i64, contract: Payload
 
     if ncmds < 0 or ncmds > 512 or sizeofcmds < 0 or sizeofcmds > PAYLOAD_HEADER_WINDOW_MAX - 32:
         return Err("Mach-O load commands exceed bounded inspection budget")
-    if 32 + sizeofcmds > (bytes.len() as i64) or 32 + sizeofcmds > total_file_size:
+    if not _range_within(32, sizeofcmds, bytes.len() as i64) or not _range_within(32, sizeofcmds, total_file_size):
         return Err("Mach-O load commands truncated beyond file/header bounds")
 
     var cursor: i64 = 32
@@ -304,11 +317,11 @@ fn _verify_macho_relocation(bytes: [u8], total_file_size: i64, contract: Payload
     var deps: [text] = []
 
     while idx < ncmds:
-        if cursor + 8 > cmds_end:
+        if not _range_within(cursor, 8, cmds_end):
             return Err("Truncated Mach-O load command header")
         val cmd = _u32_le(bytes, cursor)?
         val cmdsize = _u32_le(bytes, cursor + 4)?
-        if cmdsize < 8 or (cmdsize % 4) != 0 or cursor + cmdsize > cmds_end:
+        if cmdsize < 8 or (cmdsize % 4) != 0 or not _range_within(cursor, cmdsize, cmds_end):
             return Err("Malformed Mach-O load command size")
         val cmd_end = cursor + cmdsize
 
@@ -320,7 +333,7 @@ fn _verify_macho_relocation(bytes: [u8], total_file_size: i64, contract: Payload
             if cmdsize < 24:
                 return Err("Truncated Mach-O dylib_command")
             val str_off = _u32_le(bytes, cursor + 8)?
-            if str_off < 24 or cursor + str_off >= cmd_end:
+            if str_off < 24 or str_off >= cmdsize:
                 return Err("Invalid Mach-O dylib_command lc_str offset")
             val dep_path = _read_cstring_bounded(bytes, cursor + str_off, cmd_end)?
             val allow_sdk = cmd != 13
@@ -333,7 +346,7 @@ fn _verify_macho_relocation(bytes: [u8], total_file_size: i64, contract: Payload
             if cmdsize < 12:
                 return Err("Truncated Mach-O rpath_command")
             val str_off = _u32_le(bytes, cursor + 8)?
-            if str_off < 12 or cursor + str_off >= cmd_end:
+            if str_off < 12 or str_off >= cmdsize:
                 return Err("Invalid Mach-O rpath_command lc_str offset")
             val rp = _read_cstring_bounded(bytes, cursor + str_off, cmd_end)?
             _validate_darwin_relocatable_path(rp, false, false)?
@@ -344,7 +357,7 @@ fn _verify_macho_relocation(bytes: [u8], total_file_size: i64, contract: Payload
                 return Err("Invalid Mach-O LC_CODE_SIGNATURE command size")
             val dataoff = _u32_le(bytes, cursor + 8)?
             val datasize = _u32_le(bytes, cursor + 12)?
-            if dataoff < cmds_end or datasize <= 0 or dataoff + datasize > total_file_size:
+            if dataoff < cmds_end or datasize <= 0 or not _range_within(dataoff, datasize, total_file_size):
                 return Err("Mach-O LC_CODE_SIGNATURE range outside payload bounds")
             has_codesign = true
 
@@ -377,7 +390,7 @@ fn _verify_pe_coff_relocation(bytes: [u8], total_file_size: i64, contract: Paylo
     if bytes[0] != 77u8 or bytes[1] != 90u8:
         return Err("Invalid PE MZ signature for " + contract.host_triple)
     val pe_off = _u32_le(bytes, 60)?
-    if pe_off < 64 or pe_off + 24 > (bytes.len() as i64) or pe_off + 24 > total_file_size:
+    if pe_off < 64 or not _range_within(pe_off, 24, bytes.len() as i64) or not _range_within(pe_off, 24, total_file_size):
         return Err("Invalid or out-of-bounds PE e_lfanew header offset")
     # "PE\0\0" = 0x00004550 = 17744
     if _u32_le(bytes, pe_off)? != 17744:
@@ -403,7 +416,7 @@ fn _verify_pe_coff_relocation(bytes: [u8], total_file_size: i64, contract: Paylo
                 return Err("PE shared-library payload lacks IMAGE_FILE_DLL")
 
     val opt_off = coff_off + 20
-    if opt_size < 96 or opt_off + opt_size > (bytes.len() as i64):
+    if opt_size < 96 or not _range_within(opt_off, opt_size, bytes.len() as i64):
         return Err("Truncated PE OptionalHeader")
     val opt_magic = _u16_le(bytes, opt_off)?
     val expected_magic = if contract.is_64bit: 523 else: 267
@@ -420,11 +433,11 @@ fn _verify_pe_coff_relocation(bytes: [u8], total_file_size: i64, contract: Paylo
 
     val rva_count_off = if contract.is_64bit: opt_off + 108 else: opt_off + 92
     val data_dir_off = if contract.is_64bit: opt_off + 112 else: opt_off + 96
-    if rva_count_off + 4 > opt_off + opt_size:
+    if not _range_within(rva_count_off, 4, opt_off + opt_size):
         return Err("PE OptionalHeader missing NumberOfRvaAndSizes")
     val num_rvas = _u32_le(bytes, rva_count_off)?
     var has_reloc_dir = false
-    if num_rvas > 5 and data_dir_off + 48 <= opt_off + opt_size:
+    if num_rvas > 5 and _range_within(data_dir_off, 48, opt_off + opt_size):
         val reloc_rva = _u32_le(bytes, data_dir_off + 40)?
         val reloc_sz = _u32_le(bytes, data_dir_off + 44)?
         has_reloc_dir = reloc_rva > 0 and reloc_sz > 0
@@ -447,8 +460,67 @@ fn _verify_pe_coff_relocation(bytes: [u8], total_file_size: i64, contract: Paylo
         dependency_paths: []
     ))
 
+fn _parse_elf_dynamic_entries(dyn_bytes: [u8], dyn_start: i64, dyn_filesz: i64,
+        is_64bit: bool) -> Result<_ElfDynamicSummaryV1, text>:
+    val entsz = if is_64bit: 16 else: 8
+    if dyn_filesz < entsz or dyn_filesz > PAYLOAD_ELF_DYNAMIC_MAX_BYTES:
+        return Err("ELF PT_DYNAMIC section size invalid or exceeds bounded inspection limit")
+    if not _range_within(dyn_start, dyn_filesz, dyn_bytes.len() as i64):
+        return Err("ELF PT_DYNAMIC section lies outside inspected byte window")
+
+    var strtab_vaddr: i64 = -1
+    var strtab_sz: i64 = 0
+    var rpath_stroffs: [i64] = []
+    var needed_stroffs: [i64] = []
+    var dcur = dyn_start
+    val dend = dyn_start + dyn_filesz
+    while _range_within(dcur, entsz, dend):
+        val d_tag = if is_64bit: _u64_le(dyn_bytes, dcur)? else: _u32_le(dyn_bytes, dcur)?
+        val d_val = if is_64bit: _u64_le(dyn_bytes, dcur + 8)? else: _u32_le(dyn_bytes, dcur + 4)?
+        if d_tag == 0:
+            break
+        elif d_tag == 5:
+            # DT_STRTAB
+            strtab_vaddr = d_val
+        elif d_tag == 10:
+            # DT_STRSZ
+            strtab_sz = d_val
+        elif d_tag == 15 or d_tag == 29:
+            # DT_RPATH (15) or DT_RUNPATH (29)
+            rpath_stroffs.push(d_val)
+        elif d_tag == 1:
+            # DT_NEEDED
+            needed_stroffs.push(d_val)
+        dcur = dcur + entsz
+
+    Ok(_ElfDynamicSummaryV1(
+        strtab_vaddr: strtab_vaddr,
+        strtab_sz: strtab_sz,
+        rpath_stroffs: rpath_stroffs,
+        needed_stroffs: needed_stroffs
+    ))
+
+fn _resolve_elf_vaddr_to_file_offset(vaddr: i64, sz: i64, load_segs: [(i64, i64, i64)],
+        total_file_size: i64) -> Result<i64, text>:
+    if vaddr < 0 or sz <= 0 or sz > PAYLOAD_ELF_DYNSTR_MAX_BYTES:
+        return Err("ELF DT_STRTAB range invalid or exceeds bounded inspection limit")
+    for seg in load_segs:
+        val seg_vaddr = seg.0
+        val seg_off = seg.1
+        val seg_filesz = seg.2
+        if vaddr >= seg_vaddr:
+            val delta = vaddr - seg_vaddr
+            if delta < seg_filesz and sz <= seg_filesz - delta:
+                val mapped_off = seg_off + delta
+                if _range_within(mapped_off, sz, total_file_size):
+                    return Ok(mapped_off)
+    if load_segs.len() == 0 and _range_within(vaddr, sz, total_file_size):
+        return Ok(vaddr)
+    Err("ELF DT_STRTAB virtual address does not map within PT_LOAD payload bounds")
+
 fn _verify_elf_relocation(bytes: [u8], total_file_size: i64, contract: PayloadAbiContractV1,
-        role: PayloadRoleKindV1, external_interp: text?) -> Result<PayloadRelocationReceiptV1, text>:
+        role: PayloadRoleKindV1, external_interp: text?,
+        external_dynamic: [u8]?, external_dynstr: [u8]?) -> Result<PayloadRelocationReceiptV1, text>:
     val min_hdr = if contract.is_64bit: 64 else: 52
     if (bytes.len() as i64) < min_hdr:
         return Err("Truncated ELF header")
@@ -487,8 +559,9 @@ fn _verify_elf_relocation(bytes: [u8], total_file_size: i64, contract: PayloadAb
         val min_phent = if contract.is_64bit: 56 else: 32
         if e_phnum > 128 or e_phentsize < min_phent or e_phoff < min_hdr:
             return Err("Invalid ELF program header table geometry")
-        val ph_end = e_phoff + (e_phnum * e_phentsize)
-        if ph_end > (bytes.len() as i64) or ph_end > total_file_size:
+        val ph_table_bytes = e_phnum * e_phentsize
+        if not _range_within(e_phoff, ph_table_bytes, bytes.len() as i64) or
+                not _range_within(e_phoff, ph_table_bytes, total_file_size):
             return Err("ELF program header table exceeds bounded header window")
 
         var dyn_off: i64 = -1
@@ -502,7 +575,7 @@ fn _verify_elf_relocation(bytes: [u8], total_file_size: i64, contract: PayloadAb
             val p_vaddr = if contract.is_64bit: _u64_le(bytes, ph + 16)? else: _u32_le(bytes, ph + 8)?
             val p_filesz = if contract.is_64bit: _u64_le(bytes, ph + 32)? else: _u32_le(bytes, ph + 16)?
 
-            if p_offset < 0 or p_filesz < 0 or p_offset + p_filesz > total_file_size:
+            if not _range_within(p_offset, p_filesz, total_file_size):
                 return Err("ELF segment range exceeds payload file size")
             if p_type == 1:
                 # PT_LOAD
@@ -515,7 +588,7 @@ fn _verify_elf_relocation(bytes: [u8], total_file_size: i64, contract: PayloadAb
                     case Some(ext):
                         interp_path = ext
                     case None:
-                        if p_offset + p_filesz > (bytes.len() as i64):
+                        if not _range_within(p_offset, p_filesz, bytes.len() as i64):
                             return Err("ELF PT_INTERP lies outside inspected byte window")
                         interp_path = _read_cstring_bounded(bytes, p_offset, p_offset + p_filesz)?
                 _validate_elf_interp_for_abi(interp_path, contract.abi_family)?
@@ -525,55 +598,48 @@ fn _verify_elf_relocation(bytes: [u8], total_file_size: i64, contract: PayloadAb
                 dyn_filesz = p_filesz
             i = i + 1
 
-        if contract.is_64bit and dyn_off >= 0 and dyn_filesz >= 16 and dyn_off + dyn_filesz <= (bytes.len() as i64):
-            var strtab_vaddr: i64 = -1
-            var strtab_sz: i64 = 0
-            var rpath_stroffs: [i64] = []
-            var needed_stroffs: [i64] = []
-            var dcur = dyn_off
-            val dend = dyn_off + dyn_filesz
-            while dcur + 16 <= dend:
-                val d_tag = _u64_le(bytes, dcur)?
-                val d_val = _u64_le(bytes, dcur + 8)?
-                if d_tag == 0:
-                    break
-                elif d_tag == 5:
-                    # DT_STRTAB
-                    strtab_vaddr = d_val
-                elif d_tag == 10:
-                    # DT_STRSZ
-                    strtab_sz = d_val
-                elif d_tag == 15 or d_tag == 29:
-                    # DT_RPATH (15) or DT_RUNPATH (29)
-                    rpath_stroffs.push(d_val)
-                elif d_tag == 1:
-                    # DT_NEEDED
-                    needed_stroffs.push(d_val)
-                dcur = dcur + 16
+        if dyn_off >= 0:
+            val dyn_summary = match external_dynamic:
+                case Some(ext_dyn):
+                    _parse_elf_dynamic_entries(ext_dyn, 0, dyn_filesz, contract.is_64bit)?
+                case None:
+                    _parse_elf_dynamic_entries(bytes, dyn_off, dyn_filesz, contract.is_64bit)?
 
-            if strtab_vaddr >= 0 and strtab_sz > 0:
-                var strtab_off: i64 = -1
-                for seg in load_segs:
-                    if strtab_vaddr >= seg.0 and strtab_vaddr < seg.0 + seg.2:
-                        strtab_off = seg.1 + (strtab_vaddr - seg.0)
-                if strtab_off < 0 and strtab_vaddr + strtab_sz <= (bytes.len() as i64):
-                    strtab_off = strtab_vaddr
-                if strtab_off >= 0 and strtab_off + strtab_sz <= (bytes.len() as i64):
-                    val str_end = strtab_off + strtab_sz
-                    for roff in rpath_stroffs:
-                        if roff < 0 or strtab_off + roff >= str_end:
-                            return Err("ELF DT_RPATH/DT_RUNPATH offset outside DT_STRTAB")
-                        val raw_rp = _read_cstring_bounded(bytes, strtab_off + roff, str_end)?
-                        val parsed_rps = _validate_elf_runpath_list(raw_rp)?
-                        for item in parsed_rps:
-                            rpaths.push(item)
-                    for noff in needed_stroffs:
-                        if noff < 0 or strtab_off + noff >= str_end:
-                            return Err("ELF DT_NEEDED offset outside DT_STRTAB")
-                        val soname = _read_cstring_bounded(bytes, strtab_off + noff, str_end)?
-                        if soname == "" or soname.starts_with("/") or soname.contains(".."):
-                            return Err("Non-relocatable ELF DT_NEEDED soname refused: " + soname)
-                        deps.push(soname)
+            val needs_strtab = dyn_summary.rpath_stroffs.len() > 0 or dyn_summary.needed_stroffs.len() > 0
+            if needs_strtab and (dyn_summary.strtab_vaddr < 0 or dyn_summary.strtab_sz <= 0):
+                return Err("ELF PT_DYNAMIC references DT_RPATH/DT_RUNPATH/DT_NEEDED without valid DT_STRTAB/DT_STRSZ")
+
+            if dyn_summary.strtab_vaddr >= 0 and dyn_summary.strtab_sz > 0:
+                val strtab_off = _resolve_elf_vaddr_to_file_offset(
+                    dyn_summary.strtab_vaddr, dyn_summary.strtab_sz, load_segs, total_file_size
+                )?
+                var str_buf = bytes
+                var str_base = strtab_off
+                match external_dynstr:
+                    case Some(ext_str):
+                        if (ext_str.len() as i64) != dyn_summary.strtab_sz:
+                            return Err("ELF external DT_STRTAB slice size mismatch")
+                        str_buf = ext_str
+                        str_base = 0
+                    case None:
+                        if not _range_within(strtab_off, dyn_summary.strtab_sz, bytes.len() as i64):
+                            return Err("ELF DT_STRTAB lies outside inspected byte window")
+                val str_end = str_base + dyn_summary.strtab_sz
+
+                for roff in dyn_summary.rpath_stroffs:
+                    if roff < 0 or roff >= dyn_summary.strtab_sz:
+                        return Err("ELF DT_RPATH/DT_RUNPATH offset outside DT_STRTAB")
+                    val raw_rp = _read_cstring_bounded(str_buf, str_base + roff, str_end)?
+                    val parsed_rps = _validate_elf_runpath_list(raw_rp)?
+                    for item in parsed_rps:
+                        rpaths.push(item)
+                for noff in dyn_summary.needed_stroffs:
+                    if noff < 0 or noff >= dyn_summary.strtab_sz:
+                        return Err("ELF DT_NEEDED offset outside DT_STRTAB")
+                    val soname = _read_cstring_bounded(str_buf, str_base + noff, str_end)?
+                    if soname == "" or soname.starts_with("/") or soname.contains(".."):
+                        return Err("Non-relocatable ELF DT_NEEDED soname refused: " + soname)
+                    deps.push(soname)
 
     # Dynamically linked executables (carrying PT_INTERP) on Linux/FreeBSD must be ET_DYN PIE for ASLR relocation.
     if contract.requires_relocatable_pie and interp_path != "" and not is_reloc:
@@ -611,12 +677,13 @@ pub fn verify_payload_bytes_relocation_v1(bytes: [u8], total_file_size: i64,
         case PayloadBinaryFormatV1.PeCoff:
             _verify_pe_coff_relocation(bytes, total_file_size, contract, role)
         case PayloadBinaryFormatV1.Elf:
-            _verify_elf_relocation(bytes, total_file_size, contract, role, None)
+            _verify_elf_relocation(bytes, total_file_size, contract, role, None, None, None)
 
 pub fn verify_retained_payload_relocation_v1(file: RetainedFile, variant: PackageDescriptorVariant,
         role: PayloadRoleKindV1) -> Result<PayloadRelocationReceiptV1, text>:
-    """Inspect a RetainedFile binary payload using bounded positional pread slices (<= 64 KiB)
-    without loading the full executable or library into memory."""
+    """Inspect a RetainedFile binary payload using bounded positional pread slices
+    (header window + bounded PT_INTERP / PT_DYNAMIC / DT_STRTAB windows when located
+    beyond 64 KiB) without loading the full executable or library into memory."""
     val total = file.size as i64
     if total < 32:
         return Err("Retained payload binary is smaller than minimum header length")
@@ -625,24 +692,59 @@ pub fn verify_retained_payload_relocation_v1(file: RetainedFile, variant: Packag
     val contract = payload_abi_contract_for_host_v1(variant.host)?
 
     var external_interp: text? = None
+    var external_dynamic: [u8]? = None
+    var external_dynstr: [u8]? = None
     if contract.format == PayloadBinaryFormatV1.Elf:
         val min_hdr = if contract.is_64bit: 64 else: 52
+        val min_phent = if contract.is_64bit: 56 else: 32
+        val dyn_entsz = if contract.is_64bit: 16 else: 8
         if (head.len() as i64) >= min_hdr and head[0] == 127u8 and head[1] == 69u8 and head[2] == 76u8 and head[3] == 70u8:
             val e_phoff = if contract.is_64bit: _u64_le(head, 32)? else: _u32_le(head, 28)?
             val e_phentsize = if contract.is_64bit: _u16_le(head, 54)? else: _u16_le(head, 42)?
             val e_phnum = if contract.is_64bit: _u16_le(head, 56)? else: _u16_le(head, 44)?
-            if e_phnum > 0 and e_phnum <= 128 and e_phoff >= min_hdr and e_phoff + e_phnum * e_phentsize <= (head.len() as i64):
+            if e_phnum > 0 and e_phnum <= 128 and e_phentsize >= min_phent and e_phoff >= min_hdr and
+                    _range_within(e_phoff, e_phnum * e_phentsize, head.len() as i64):
+                var dyn_off: i64 = -1
+                var dyn_filesz: i64 = 0
+                var load_segs: [(i64, i64, i64)] = []
                 var idx: i64 = 0
                 while idx < e_phnum:
                     val ph = e_phoff + idx * e_phentsize
                     val p_type = _u32_le(head, ph)?
-                    if p_type == 3:
-                        val p_offset = if contract.is_64bit: _u64_le(head, ph + 8)? else: _u32_le(head, ph + 4)?
-                        val p_filesz = if contract.is_64bit: _u64_le(head, ph + 32)? else: _u32_le(head, ph + 16)?
-                        if p_filesz >= 2 and p_filesz <= 512 and p_offset + p_filesz <= total and p_offset + p_filesz > (head.len() as i64):
-                            val interp_bytes = retained_file_read_exact_at(file, p_offset as u64, p_filesz)?
-                            external_interp = Some(_read_cstring_bounded(interp_bytes, 0, p_filesz)?)
+                    val p_offset = if contract.is_64bit: _u64_le(head, ph + 8)? else: _u32_le(head, ph + 4)?
+                    val p_vaddr = if contract.is_64bit: _u64_le(head, ph + 16)? else: _u32_le(head, ph + 8)?
+                    val p_filesz = if contract.is_64bit: _u64_le(head, ph + 32)? else: _u32_le(head, ph + 16)?
+                    if _range_within(p_offset, p_filesz, total):
+                        if p_type == 1:
+                            load_segs.push((p_vaddr, p_offset, p_filesz))
+                        elif p_type == 3:
+                            if p_filesz >= 2 and p_filesz <= 512 and not _range_within(p_offset, p_filesz, head.len() as i64):
+                                val interp_bytes = retained_file_read_exact_at(file, p_offset as u64, p_filesz)?
+                                external_interp = Some(_read_cstring_bounded(interp_bytes, 0, p_filesz)?)
+                        elif p_type == 2:
+                            dyn_off = p_offset
+                            dyn_filesz = p_filesz
                     idx = idx + 1
+
+                if dyn_off >= 0:
+                    if dyn_filesz < dyn_entsz or dyn_filesz > PAYLOAD_ELF_DYNAMIC_MAX_BYTES or
+                            not _range_within(dyn_off, dyn_filesz, total):
+                        return Err("ELF PT_DYNAMIC section size invalid or exceeds bounded inspection limit")
+                    var dyn_summary: _ElfDynamicSummaryV1
+                    if _range_within(dyn_off, dyn_filesz, head.len() as i64):
+                        dyn_summary = _parse_elf_dynamic_entries(head, dyn_off, dyn_filesz, contract.is_64bit)?
+                    else:
+                        val dyn_slice = retained_file_read_exact_at(file, dyn_off as u64, dyn_filesz)?
+                        dyn_summary = _parse_elf_dynamic_entries(dyn_slice, 0, dyn_filesz, contract.is_64bit)?
+                        external_dynamic = Some(dyn_slice)
+
+                    if dyn_summary.strtab_vaddr >= 0 and dyn_summary.strtab_sz > 0:
+                        val strtab_off = _resolve_elf_vaddr_to_file_offset(
+                            dyn_summary.strtab_vaddr, dyn_summary.strtab_sz, load_segs, total
+                        )?
+                        if not _range_within(strtab_off, dyn_summary.strtab_sz, head.len() as i64):
+                            val str_slice = retained_file_read_exact_at(file, strtab_off as u64, dyn_summary.strtab_sz)?
+                            external_dynstr = Some(str_slice)
 
     val receipt = match contract.format:
         case PayloadBinaryFormatV1.Elf:
@@ -652,7 +754,7 @@ pub fn verify_retained_payload_relocation_v1(file: RetainedFile, variant: Packag
                     return Err("Variant host '" + variant.host + "' conflicts with declared libc '" + declared_libc + "'")
                 if contract.abi_family == "musl" and declared_libc != "musl":
                     return Err("Variant host '" + variant.host + "' conflicts with declared libc '" + declared_libc + "'")
-            _verify_elf_relocation(head, total, contract, role, external_interp)?
+            _verify_elf_relocation(head, total, contract, role, external_interp, external_dynamic, external_dynstr)?
         case _:
             verify_payload_bytes_relocation_v1(head, total, variant, role)?
 
