@@ -1024,6 +1024,7 @@ impl Lowerer {
                 let ret_ty = self.resolve_type_opt(&e.return_type)?;
                 self.globals.insert(e.name.clone(), ret_ty);
                 let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
+                let has_owner = owner.is_some();
                 self.flatten_extern_owner_returns
                     .entry(e.name.clone())
                     .or_default()
@@ -1045,6 +1046,25 @@ impl Lowerer {
                     .iter()
                     .map(|p| self.resolve_type_opt(&p.ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                // Preserve the extern's function value type (`fn(params) -> ret`)
+                // so `val f = some_extern; f(x)` types `f` as a function instead
+                // of falling back to `self.globals` (which stores `ret_ty`).
+                let fn_params: Vec<TypeId> = e
+                    .params
+                    .iter()
+                    .map(|p| self.signature_param_type(p.ty.as_ref()))
+                    .collect();
+                let fn_ty = self.module.types.register(HirType::Function {
+                    params: fn_params,
+                    ret: ret_ty,
+                });
+                if !has_owner {
+                    self.declared_function_value_types.insert(e.name.clone(), fn_ty);
+                } else {
+                    self.declared_function_value_types
+                        .entry(e.name.clone())
+                        .or_insert(fn_ty);
+                }
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
