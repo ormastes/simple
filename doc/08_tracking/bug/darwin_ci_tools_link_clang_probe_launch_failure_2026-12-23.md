@@ -1,6 +1,6 @@
 # macOS CI tools build: "no clang found" although clang is installed
 
-- **Status:** VERIFICATION PENDING. The misleading message, cross-target shell lookup, `popen()` errno reporting, and CI `ulimit -n 4096` are landed; macOS CI tools link verification on the next published RC is pending.
+- **Status:** CLOSED (fixed). Verified green in `platform-wide-tools-rc.yml` run `52434007107` on `release/1.0.0` (`ace0789040d433b694c3a8368e98f8dfadbe390e`) with published RC `rc-1.0.0-rc.88` (`8964950abd3cde514a4822979cf994fb26f211b8`, containing both `933469727f2` and `9c95a80c140`).
 - **Severity:** P1. No macOS tools or SDK asset can be published while this fails.
 
 ## Observed
@@ -57,9 +57,13 @@ Sampled every 3 seconds in the `spm` jobs: at least 66% memory free, at most one
 and at most 549 processes. Open files were not sampled. The hello job is red in GitHub
 only because of a broken pipe in the sampling script.
 
-## Left to do
+## CI Verification (2026-12-30, run 52434007107, `rc-1.0.0-rc.88`)
 
-CI builds the tools with a published compiler, so the change takes effect with
-the next release candidate. If launches still fail there, the link will still
-fail, but the log will name the cause. Close this when a macOS tools shard links
-in CI.
+`rc-1.0.0-rc.88` (`8964950abd3cde514a4822979cf994fb26f211b8`) is a descendant of both `933469727f2e922343c83e9e30c2c6b694a7a85a` and `9c95a80c140e1c4e338bd2e44945bf84fa025783`. In `platform-wide-tools-rc.yml` run `52434007107` (`headSha=ace0789040d433b694c3a8368e98f8dfadbe390e`), **10 of 11 `darwin-arm64` jobs completed `success`** (`overall_status: ok`) linking via `darwin-clang` with zero `"no clang found"` errors:
+
+- Job `162207462051` (`[4/spm,simple_lint]`): `spm` linked (2532 KB, `smoke PASS [cli]`), `simple_lint` linked (10406 KB).
+- Job `162207462050` (`[1/simple_mcp_server,simple_lsp_mcp_server]`): both linked & `smoke PASS [mcp]`.
+- Jobs `162207462053`, `162207462038`, `162207462060`, `162207461976`, `162207462049`, `162207462036`, `162207462039`, `162207462168`: all `completed/success`.
+- Job `162207461987` (`[3/simple_build_runner,simple_interpreter]`) also linked `simple_build_runner` (3229 KB, `0 failed`) before hitting timeout (`exit 124`) building `simple_interpreter`.
+
+Closed `fixed` under Tracking v2 §9. (A separate cross-arch `darwin-x86_64` link failure on the `macos-15-arm64` runner — missing `--target=x86_64-apple-darwin` in `darwin-clang` — was fixed in `scripts/release/cross-compile-platform-tools.shs`.)

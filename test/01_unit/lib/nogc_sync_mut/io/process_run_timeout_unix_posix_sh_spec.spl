@@ -1,0 +1,102 @@
+# @req REQ-SSPEC-LIB
+# Regression spec for process_run_timeout_unix POSIX /bin/sh (dash) compatibility
+# and native_build_main self_exe() /proc/self/exe fast-path resolution.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_exists, file_delete}
+use std.io_runtime.{host_os, env_get}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+fn _posix_sh_run_case(script: text, out_file: text, err_file: text, cmd: text, extra: [text]) -> (text, text, i64):
+    var argv: [text] = ["-c", script, "_", out_file, err_file, cmd]
+    for a in extra:
+        argv.push(a)
+    val (_so, _se, code) = process_run_bounded("/bin/sh", argv, 10000, 65536)
+    var out = ""
+    var err = ""
+    if file_exists(out_file):
+        out = file_read_text(out_file)
+        val _ = file_delete(out_file)
+    if file_exists(err_file):
+        err = file_read_text(err_file)
+        val _ = file_delete(err_file)
+    (out, err, code)
+
+describe "process_run_timeout_unix POSIX sh compatibility":
+    it "does not use non-POSIX exec -- in process_ops.spl":
+        val src = file_read_text("src/lib/nogc_sync_mut/io/process_ops.spl")
+        expect(src.contains('exec -- \"$@\"')).to_equal(false)
+        expect(src.contains('-|-*=*) exit 127 ;;')).to_equal(true)
+        expect(src.contains('exec env -- \"$@\"')).to_equal(true)
+        expect(src.contains('*) exec \"$@\" ;;')).to_equal(true)
+
+    it "executes normal commands and fails closed on empty, leading-dash, and -*=* under /bin/sh":
+        if host_os() != "windows":
+            var tmp_dir = env_get("TMPDIR") ?? ""
+            if tmp_dir == "":
+                tmp_dir = "/tmp"
+            val pid_s = "{getpid()}"
+            val ts = "{time_now_unix_micros()}"
+            val out_file = "{tmp_dir}/simple_posix_exec_out_{pid_s}_{ts}.txt"
+            val err_file = "{tmp_dir}/simple_posix_exec_err_{pid_s}_{ts}.txt"
+            val script = "out=\"$1\"; err=\"$2\"; shift 2; exec > \"$out\" 2> \"$err\"; case \"$1\" in \"\") exit 127 ;; -*/*) c=\"./$1\"; shift; exec \"$c\" \"$@\" ;; -|-*=*) exit 127 ;; -*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac"
+
+            # Normal command with arguments containing spaces and shell metacharacters
+            val (o1, e1, c1) = _posix_sh_run_case(script, out_file, err_file, "printf", ["%s|%s", "hello world", "$HOME;id"])
+            expect(c1).to_equal(0)
+            expect(o1).to_equal("hello world|$HOME;id")
+            expect(e1).to_equal("")
+
+            # Empty command fails closed with exit 127
+            val (o2, _e2, c2) = _posix_sh_run_case(script, out_file, err_file, "", [])
+            expect(c2).to_equal(127)
+            expect(o2).to_equal("")
+
+            # Leading-dash command without = is routed via env -- (never parsed as exec option)
+            val (_o3, e3, c3) = _posix_sh_run_case(script, out_file, err_file, "-nonexistent-dash-flag-cmd", [])
+            expect(c3).to_equal(127)
+            expect(e3.contains("exec: --: not found")).to_equal(false)
+
+            # Leading-dash assignment -a=1 with args must NOT execute args[0] via env
+            val (o4, _e4, c4) = _posix_sh_run_case(script, out_file, err_file, "-a=1", ["printf", "INJECTED"])
+            expect(c4).to_equal(127)
+            expect(o4).to_equal("")
+
+            # Leading-dash assignment -a=1 with empty args must NOT dump process env
+            val (o5, _e5, c5) = _posix_sh_run_case(script, out_file, err_file, "-a=1", [])
+            expect(c5).to_equal(127)
+            expect(o5).to_equal("")
+
+            # Relative path starting with leading dash (-dir=1/nonexistent) fails closed without env parsing
+            val (o6, _e6, c6) = _posix_sh_run_case(script, out_file, err_file, "-nonexistent-dir=1/prog", ["printf", "INJECTED"])
+            expect(c6).to_equal(127)
+            expect(o6).to_equal("")
+
+            # Historic POSIX env `-` operand (synonym for -i) must NOT execute args[0] or exit 0
+            val (o7, _e7, c7) = _posix_sh_run_case(script, out_file, err_file, "-", ["printf", "INJECTED"])
+            expect(c7).to_equal(127)
+            expect(o7).to_equal("")
+
+            val (o8, _e8, c8) = _posix_sh_run_case(script, out_file, err_file, "-", [])
+            expect(c8).to_equal(127)
+            expect(o8).to_equal("")
+
+    it "runs process_run_timeout successfully on the host":
+        if host_os() != "windows":
+            val (out, err, code) = process_run_timeout("printf", ["%s", "ok-timeout"], 10000)
+            expect(code).to_equal(0)
+            expect(out).to_equal("ok-timeout")
+            expect(err).to_equal("")
+
+describe "native_build_main self_exe /proc/self/exe fast path":
+    it "resolves /proc/self/exe before shelling out to readlink":
+        val src = file_read_text("src/app/cli/native_build_main.spl")
+        val fn_pos = src.find("fn self_exe() -> text:")
+        expect(fn_pos >= 0).to_equal(true)
+        val body = src.slice(fn_pos, fn_pos + 2600)
+        val proc_pos = body.find("path_absolute(\"/proc/self/exe\")")
+        val readlink_pos = body.find("process_run_timeout(\"readlink\"")
+        expect(proc_pos >= 0).to_equal(true)
+        expect(readlink_pos >= 0).to_equal(true)
+        expect(proc_pos < readlink_pos).to_equal(true)

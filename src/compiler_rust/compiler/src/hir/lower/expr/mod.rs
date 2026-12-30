@@ -3010,6 +3010,7 @@ impl Lowerer {
 
         self.reject_unknown_result_method(receiver_hir.ty, method)?;
         self.reject_optional_len_method(receiver_hir.ty, method)?;
+        self.reject_default_of_unknown_receiver(receiver_hir.ty, method, args)?;
 
         // Lower arguments for generic method call
         // A lambda passed positionally to a `fn(...)`-typed METHOD parameter
