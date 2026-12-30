@@ -48,3 +48,13 @@ grep -aoE 'resident_kib=[0-9]+|phase=native_staged .*done=[0-9]+ total=[0-9]+'
 Give it a memory limit (`systemd-run --user --scope -p MemoryMax=8G`), or it can
 push other programs out. An empty `--cache-dir` matters: finished modules are
 taken from there and need no memory.
+
+## A hint: the older compiler needs less
+
+The same day the published compiler 1.0.0-rc.87 went through nearly the same
+closure (241 modules, other file-writing function) with at most 5.2 GB in the
+`resident_kib` lines, where the Stage 2 above was at 7.4 GB after 152 modules.
+It handed 209 modules to an external clang, which failed for want of a RISC-V
+target, so the two runs are not a clean comparison: rc.87 made no object, and
+memory of clang itself is not in these lines. If a finished run confirms it,
+compare what changed between the two versions first.
