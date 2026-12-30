@@ -186,3 +186,94 @@ fn main() -> i64:
 "#,
     );
 }
+
+#[test]
+fn erased_runtime_payload_accessors_are_accepted_while_genuine_scalars_stay_rejected() {
+    assert_accepted(
+        "rt_enum_payload direct and via unannotated local into struct slot",
+        r#"
+struct Inner:
+    n: i64
+
+extern fn rt_enum_payload<T>(value: T) -> i64
+
+fn unpack(kind: i64) -> Inner:
+    val payload = rt_enum_payload(kind)
+    val inner: Inner = payload
+    inner
+"#,
+    );
+    assert_accepted(
+        "rt_tuple_get direct into struct binding and typed call arg",
+        r#"
+struct LocalId:
+    id: i64
+
+extern fn rt_tuple_get(tuple: i64, index: i64) -> i64
+
+fn use_local(l: LocalId) -> i64:
+    l.id
+
+fn unpack(payload: i64) -> i64:
+    val dest: LocalId = rt_tuple_get(payload, 0)
+    use_local(dest) + use_local(rt_tuple_get(payload, 1))
+"#,
+    );
+    assert_accepted(
+        "thin SFFI wrappers around rt_enum_payload and rt_tuple_get",
+        r#"
+struct LocalId:
+    id: i64
+
+extern fn rt_enum_payload<T>(value: T) -> i64
+extern fn rt_tuple_get(tuple: i64, index: i64) -> i64
+
+fn _sffi_enum_payload<T>(value: T) -> i64:
+    unsafe:
+        rt_enum_payload(value)
+
+fn _sffi_tuple_get_i64(tuple: i64, index: i64) -> i64:
+    unsafe:
+        rt_tuple_get(tuple, index)
+
+fn take_local(l: LocalId) -> i64:
+    l.id
+
+fn unpack(kind: i64) -> i64:
+    val payload = _sffi_enum_payload<i64>(kind)
+    val local: LocalId = payload
+    val dest: LocalId = _sffi_tuple_get_i64(payload, 0)
+    local.id + dest.id + take_local(_sffi_tuple_get_i64(payload, 1))
+"#,
+    );
+    assert_rejected(
+        "literal 0 into single-field struct LocalId binding still rejected",
+        "struct LocalId:\n    id: i64\n\nfn main() -> i64:\n    var x: LocalId = 0\n    x.id\n",
+        "binding `x`",
+        "LocalId",
+    );
+    assert_rejected(
+        "arithmetic on rt_enum_payload result is genuine scalar and rejected",
+        "struct Inner:\n    n: i64\n\nextern fn rt_enum_payload<T>(value: T) -> i64\n\nfn bad(kind: i64) -> i64:\n    val x = rt_enum_payload(kind) + 1\n    val inner: Inner = x\n    inner.n\n",
+        "binding `inner`",
+        "Inner",
+    );
+    assert_rejected(
+        "erased payload local reassigned to literal scalar is rejected",
+        "struct Inner:\n    n: i64\n\nextern fn rt_enum_payload<T>(value: T) -> i64\n\nfn bad(kind: i64) -> i64:\n    var payload = rt_enum_payload(kind)\n    payload = 5\n    val inner: Inner = payload\n    inner.n\n",
+        "binding `inner`",
+        "Inner",
+    );
+    assert_rejected(
+        "ordinary i64 helper function result into struct param still rejected",
+        "struct Ctx:\n    handle: i64\n    alive: bool\n\nfn make_handle() -> i64:\n    1\n\nfn take_ctx(c: Ctx) -> i64:\n    c.handle\n\nfn main() -> i64:\n    val h = make_handle()\n    take_ctx(h)\n",
+        "argument 1",
+        "Ctx",
+    );
+    assert_rejected(
+        "plain i64 parameter into struct binding still rejected",
+        "struct Inner:\n    n: i64\n\nfn bad(raw: i64) -> i64:\n    val inner: Inner = raw\n    inner.n\n",
+        "binding `inner`",
+        "Inner",
+    );
+}

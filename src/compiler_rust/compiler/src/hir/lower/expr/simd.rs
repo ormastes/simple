@@ -481,7 +481,7 @@ impl Lowerer {
                                 self.reject_out_of_range_literal(ty, arg, &slot)?;
                             }
                             if has_rebound_scalar_arg {
-                                self.reject_scalar_for_struct_slot(ty, arg, &slot)?;
+                                self.reject_scalar_for_struct_slot(ty, arg, &slot, Some(ctx))?;
                             }
                         }
                     }

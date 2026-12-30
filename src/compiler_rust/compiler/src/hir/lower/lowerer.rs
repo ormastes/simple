@@ -528,6 +528,9 @@ pub struct Lowerer {
     pub(super) lenient_globals: LenientGlobalCollector,
     /// Names of extern function declarations for codegen
     pub(super) extern_fn_names: HashSet<String>,
+    /// Function names whose `i64` return word carries an erased tagged
+    /// `RuntimeValue` (thin wrappers around `rt_enum_payload` / `rt_tuple_get` / etc.).
+    pub(super) erased_runtime_value_fns: HashSet<String>,
     /// Function names imported via `use` statements (should not become globals in MIR)
     pub(super) imported_function_names: HashSet<String>,
     pub(super) imported_readonly_params: HashMap<String, Vec<bool>>,
@@ -857,6 +860,7 @@ impl Lowerer {
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
@@ -1023,6 +1027,7 @@ impl Lowerer {
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
@@ -1212,6 +1217,7 @@ impl Lowerer {
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
