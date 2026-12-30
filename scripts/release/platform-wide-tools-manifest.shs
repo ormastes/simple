@@ -14,12 +14,58 @@
 #   sh scripts/release/platform-wide-tools-manifest.shs \
 #     <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all|stable> \
 #     <inputs-dir> <packages-dir> <manifest.sdn> [variant]
+#   sh scripts/release/platform-wide-tools-manifest.shs \
+#     --check-required <manifest.sdn> <platforms-csv> <required-tools-csv>
 #   sh scripts/release/platform-wide-tools-manifest.shs --selftest
+#
+# release_status: ready    every selected platform built every planned tool
+#                 partial  at least one tool is missing; missing_tools names it
+#                 blocked  nothing usable, or failed integrity/provenance (exit 1)
+# --check-required refuses (exit 1) when the release says that a required tool
+# is missing for a listed platform. A platform without a tools archive is not
+# judged here: the caller decides about its fallback.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$SCRIPT_DIR/../lib/host.shs"
+
+# Tools of a receipt that did not end "ok", comma separated, or "none".
+receipt_missing_tools() {
+  awk '
+    $1 == "-" && $2 == "tool:" { tool = $3; next }
+    $1 == "status:" && tool != "" { if ($2 != "ok") out = out (out == "" ? "" : ",") tool; tool = "" }
+    END { print (out == "" ? "none" : out) }' "$1"
+}
+
+check_required() {
+  [ -f "$1" ] && [ -s "$1" ] || { echo "tools release check: no manifest: $1" >&2; exit 2; }
+  _cr_bad=0
+  for _cr_platform in $(printf '%s' "$2" | tr ',' ' '); do
+    _cr_row=$(awk -v p="$_cr_platform" '
+      $1 == "-" && $2 == "platform:" { on = ($3 == p); next }
+      on && $1 == "status:" { s = $2 }
+      on && $1 == "missing_tools:" { m = $2 }
+      END { print s "|" m }' "$1")
+    _cr_status=${_cr_row%%|*}
+    _cr_missing=${_cr_row#*|}
+    [ "$_cr_status" = partial ] || continue
+    if [ -z "$_cr_missing" ] || [ "$_cr_missing" = none ]; then
+      echo "tools release check: $_cr_platform is partial and the release does not say which tools are missing" >&2
+      _cr_bad=1
+      continue
+    fi
+    _cr_hit=""
+    for _cr_tool in $(printf '%s' "$3" | tr ',' ' '); do
+      case ",$_cr_missing," in *",$_cr_tool,"*) _cr_hit="${_cr_hit:+$_cr_hit,}$_cr_tool" ;; esac
+    done
+    if [ -n "$_cr_hit" ]; then
+      echo "tools release check: $_cr_platform lacks required tools: $_cr_hit" >&2
+      _cr_bad=1
+    fi
+  done
+  exit "$_cr_bad"
+}
 
 run_selftest() {
   _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pwtm-st.XXXXXX")
@@ -64,6 +110,38 @@ EOF
     fi
     grep -Fq 'release_status: ready' "$_out" || { echo "SELFTEST FAIL: expected release_status: ready for $_t" >&2; exit 1; }
   done
+  # A release that lacks a tool must say so and name it.
+  mkdir -p "$_st_tmp/part/platform-tools-linux-x86_64"
+  cat > "$_st_tmp/part/platform-tools-linux-x86_64/receipt.sdn" <<EOF
+schema: simple-platform-tools-rc-receipt-v1
+source_revision: $_sha
+platform: linux-x86_64
+overall_status: partial
+tool_ok_count: 1
+tool_total_count: 3
+tools:
+  - tool: simple_lint
+    status: ok
+  - tool: spm
+    status: missing_shard_receipt
+  - tool: serial_mcp
+    status: failed_build
+EOF
+  _part="$_st_tmp/partial.sdn"
+  sh "$0" "tools-v1.0.0-rc.1" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/part" "$_st_tmp/pkg" "$_part" release >/dev/null 2>&1 || { echo "SELFTEST FAIL: partial release was blocked" >&2; exit 1; }
+  grep -Fxq 'release_status: partial' "$_part" || { echo "SELFTEST FAIL: a release with missing tools is not partial" >&2; exit 1; }
+  grep -Fxq '    missing_tools: spm,serial_mcp' "$_part" || { echo "SELFTEST FAIL: missing tools are not named" >&2; exit 1; }
+  # One selected platform that never reported is partial too.
+  sh "$0" "tools-v1.0.0-rc.1" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64,windows-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/absent.sdn" release >/dev/null 2>&1 || { echo "SELFTEST FAIL: absent platform blocked the release" >&2; exit 1; }
+  grep -Fxq 'release_status: partial' "$_st_tmp/absent.sdn" || { echo "SELFTEST FAIL: a release with an absent platform is not partial" >&2; exit 1; }
+  if _msg=$(sh "$0" --check-required "$_part" linux-x86_64 simple_lint,spm 2>&1); then echo "SELFTEST FAIL: missing spm was accepted" >&2; exit 1; fi
+  case "$_msg" in *"linux-x86_64 lacks required tools: spm") ;; *) echo "SELFTEST FAIL: refusal does not name spm: $_msg" >&2; exit 1 ;; esac
+  sh "$0" --check-required "$_part" linux-x86_64 simple_lint >/dev/null 2>&1 || { echo "SELFTEST FAIL: a missing optional tool was refused" >&2; exit 1; }
+  sh "$0" --check-required "$_out" linux-x86_64 simple_lint,spm >/dev/null 2>&1 || { echo "SELFTEST FAIL: a complete release was refused" >&2; exit 1; }
+  # Releases made before missing_tools existed.
+  sed '/missing_tools:/d' "$_part" > "$_st_tmp/old.sdn"
+  if sh "$0" --check-required "$_st_tmp/old.sdn" linux-x86_64 spm >/dev/null 2>&1; then echo "SELFTEST FAIL: partial release without a list was accepted" >&2; exit 1; fi
+  if sh "$0" --check-required "$_st_tmp/none.sdn" linux-x86_64 spm >/dev/null 2>&1; then echo "SELFTEST FAIL: absent manifest was accepted" >&2; exit 1; fi
   printf 'corrupt\n' > "$_st_tmp/pkg/simple-libs-1.0.0-noarch.tar.gz"
   if sh "$0" "tools-v1.0.0" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad-libs.sdn" release >/dev/null 2>&1; then
     echo "SELFTEST FAIL: tampered simple-libs-noarch was accepted" >&2
@@ -78,12 +156,16 @@ EOF
     echo "SELFTEST FAIL: invalid tag bad-tag was accepted" >&2
     exit 1
   fi
-  echo "PASS — platform-wide-tools-manifest selftest (tools-* + tools-v* + libs/backends integrity + invalid tag rejected)"
+  echo "PASS — platform-wide-tools-manifest selftest (tools-* + tools-v* + libs/backends integrity + invalid tag rejected + missing tools named)"
   exit 0
 }
 
 if [ "${1:-}" = "--selftest" ]; then
   run_selftest
+fi
+if [ "${1:-}" = "--check-required" ]; then
+  [ "$#" -eq 4 ] || { echo "usage: $0 --check-required <manifest.sdn> <platforms-csv> <required-tools-csv>" >&2; exit 2; }
+  check_required "$2" "$3" "$4"
 fi
 
 if [ "$#" -lt 7 ] || [ "$#" -gt 8 ]; then
@@ -160,6 +242,7 @@ trap 'rm -f "$rows" "$tmp"' EXIT HUP INT TERM
 qualified=0
 qualified_stable=0
 qualified_experimental=0
+incomplete=0
 fatal=0
 
 libs_noarch_name="simple-libs-$version-noarch.tar.gz"
@@ -208,6 +291,7 @@ for platform in $all_platforms; do
       echo "    tier: $tier"
       echo "    selection: not_selected"
       echo "    status: not_selected"
+      echo "    missing_tools: not_selected"
       echo "    source_revision: $source_revision"
       echo "    tool_ok_count: 0"
       echo "    tool_total_count: 0"
@@ -226,11 +310,13 @@ for platform in $all_platforms; do
   receipt="$inputs_dir/platform-tools-$platform/receipt.sdn"
   [ -f "$receipt" ] || receipt="$inputs_dir/$platform/receipt.sdn"
   if [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+    incomplete=$((incomplete + 1))
     {
       echo "  - platform: $platform"
       echo "    tier: $tier"
       echo "    selection: selected"
       echo "    status: missing"
+      echo "    missing_tools: all"
       echo "    source_revision: $source_revision"
       echo "    tool_ok_count: 0"
       echo "    tool_total_count: 0"
@@ -318,11 +404,13 @@ for platform in $all_platforms; do
     fi
   fi
 
+  [ "$status" = "qualified" ] || incomplete=$((incomplete + 1))
   {
     echo "  - platform: $platform"
     echo "    tier: $tier"
     echo "    selection: selected"
     echo "    status: $status"
+    echo "    missing_tools: $(receipt_missing_tools "$receipt")"
     echo "    source_revision: $source_revision"
     echo "    tool_ok_count: ${r_ok:-0}"
     echo "    tool_total_count: ${r_tot:-0}"
@@ -338,6 +426,7 @@ for platform in $all_platforms; do
 done
 
 release_status="ready"
+[ "$incomplete" -eq 0 ] || release_status="partial"
 if [ "$qualified" -lt 1 ] || [ "$fatal" -ne 0 ]; then
   release_status="blocked"
 fi
@@ -361,7 +450,10 @@ fi
 } > "$tmp"
 mv "$tmp" "$manifest"
 cat "$manifest"
-if [ "$release_status" != "ready" ]; then
+if [ "$release_status" = "partial" ]; then
+  echo "platform-wide-tools-manifest: PARTIAL, $incomplete selected platform(s) lack tools; see missing_tools" >&2
+fi
+if [ "$release_status" = "blocked" ]; then
   echo "platform-wide-tools-manifest: blocked (qualified=$qualified, fatal=$fatal)" >&2
   exit 1
 fi
