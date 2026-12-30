@@ -580,8 +580,8 @@ bin/simple task ci              # Full CI check
 
 ## See Also
 
-- [CLI Reference](cli.md) -- command-line arguments and subcommands
-- [Getting Started](getting_started.md) -- installation and first program
+- [CLI Reference](../app/tools/cli.md) -- command-line arguments and subcommands
+- [Getting Started](../app/getting_started.md) -- installation and first program
 # Bootstrap diagnostic sweep
 
 When a staged bootstrap stops at the first broken module, run the check-only
