@@ -2,7 +2,7 @@
 
 - **Id:** damaged_flat_pool_index_crashes_rebuild_2026-12-31
 - **Severity:** P3
-- **Status:** open
+- **Status:** fixed
 
 `build_module_from_flat_pool_blob` promises None for a blob it cannot use. A blob with all its lines, but with one number
 changed, stops the process instead: "array index out of bounds: index is 11 but length is 2".
@@ -44,3 +44,9 @@ fn main():
 
 Repair: check the indexes of the restored pools before `flat_ast_to_module` uses them, and refuse the blob if one is outside
 its pool.
+
+## Resolution (2026-12-31)
+
+- **Root cause:** Line 696 of `spl-flatpool-v21-join-point-names-v1` is `stmt_body_offsets[7]` (value `2`, mutated to `0`), which redirected `STMT_MATCH` to slice `[11, 3]` from `stmt_body_flat` instead of `[0, 1]` and index `arm_pattern` (length `2`) at `11`.
+- **Fix (commit `bf9b578a99438ba27a0d4d37b0afa78dac5eaa62`):** Added O(N) per-family validation across all 8 flat-pool families (decl/arm/elif, expr/asm_arm with all non-match `expr_args`, empty `expr_stmts` on non-container tags, `expr_tag` upper bound, and `EXPR_SLICE` `extra >= 0`, stmt, type/span/token/symbol/unit/wrapper with non-colliding `#oob_named_` sentinel preserving `struct named_0`, parser, extend, pending, lock_level), tag-aware cross-pool validation with `arm_pattern` reachability rejecting `EXPR_MATCH`/`EXPR_ASM_MATCH` and unified 3-color DFS cycle detection in `flat_pools_restore_reader_v1`, defense-in-depth guards in `expr_get`/`cw_declare_pattern`/accessors, and full 8-family pool reset on every refusal path including codec version mismatch.
+- **Verification:** Reproducer prints `refused=true` with exit 0; `test/01_unit/compiler/frontend/damaged_flat_pool_index_repro_spec.spl` (2/2) and `test/01_unit/compiler/frontend/flat_pool_index_bounds_prevention_spec.spl` (9/9) pass in both interpreter and JIT modes on `simple.837e5e97`, existing flat-pool/bridge specs pass, and Carbon library pack check reports `version_bump_required: 0`.

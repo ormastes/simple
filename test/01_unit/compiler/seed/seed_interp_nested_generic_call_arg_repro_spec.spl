@@ -1,0 +1,177 @@
+"""
+# Reproducer: seed interpreter accepts nested and imported generic call arguments
+
+Reproducer spec for `seed_interpreter_refuses_nested_generic_call_argument_2026-12-24`:
+Verifies that explicit nested builtin generic type arguments (`Dict<text, text>`,
+`List<i64>`, `Option<i64>`, `Array<i64>`), trait type arguments, aliased imported
+struct/enum type arguments, and explicit generic type arguments on builtin/aliased
+constructors (`Option<i64>.Some(...)`, `WrapAlias<i64>(...)`) inside imported modules
+execute cleanly in both interpreter and strict JIT without spurious E1003 errors.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn run_case(entry: text, mode: text) -> (text, text, i64):
+    val bin = simple_binary()
+    if mode == "jit":
+        return process_run_timeout(
+            "env",
+            [
+                "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_JIT_STRICT=1",
+                "SIMPLE_LIB=src",
+                bin,
+                "run",
+                "--mode=jit",
+                "--no-session-daemon",
+                entry,
+            ],
+            60000
+        )
+    process_run_timeout(
+        "env",
+        [
+            "SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_LIB=src",
+            bin,
+            "run",
+            "--mode=interpreter",
+            "--no-session-daemon",
+            entry,
+        ],
+        60000
+    )
+
+describe "seed interpreter nested generic call argument reproducer":
+    it "accepts nested builtin generic call arguments in imported modules (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_repro_a_{getpid()}"
+        dir_create_all(dir)
+        val lb = r"{"
+        val rb = r"}"
+        file_write(
+            "{dir}/helper.spl",
+            "pub fn id<T>(x: T) -> T:\n" +
+            "    x\n\n" +
+            "pub fn pass_dict(d: Dict<text, text>) -> Dict<text, text>:\n" +
+            "    id<Dict<text, text>>(d)\n\n" +
+            "pub fn pass_list(xs: [i64]) -> [i64]:\n" +
+            "    id<List<i64>>(xs)\n\n" +
+            "pub fn pass_array(xs: [i64]) -> [i64]:\n" +
+            "    id<Array<i64>>(xs)\n\n" +
+            "pub fn pass_option(v: i64?) -> i64?:\n" +
+            "    id<Option<i64>>(v)\n"
+        )
+        file_write(
+            "{dir}/main.spl",
+            "use helper." + lb + "pass_dict, pass_list, pass_array, pass_option" + rb + "\n\n" +
+            "fn main():\n" +
+            "    val d: Dict<text, text> = " + lb + "\"k\": \"val_ok\"" + rb + "\n" +
+            "    val d2 = pass_dict(d)\n" +
+            "    val xs = pass_list([10, 20])\n" +
+            "    val ys = pass_array([30, 40, 50])\n" +
+            "    val opt = pass_option(Some(7))\n" +
+            "    val ov = opt ?? 0\n" +
+            "    print \"" + lb + "d2[\"k\"]" + rb + ":" + lb + "xs[1]" + rb + ":" + lb + "ys.len()" + rb + ":" + lb + "ov" + rb + "\"\n"
+        )
+        val (i_out, i_err, i_code) = run_case("{dir}/main.spl", "interpreter")
+        expect(i_code).to_equal(0)
+        expect(i_err).to_equal("")
+        expect(i_out.trim()).to_equal("val_ok:20:3:7")
+
+        val (j_out, _, j_code) = run_case("{dir}/main.spl", "jit")
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal("val_ok:20:3:7")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "accepts trait and aliased imported struct/enum type arguments (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_repro_b_{getpid()}"
+        dir_create_all(dir)
+        val lb = r"{"
+        val rb = r"}"
+        file_write(
+            "{dir}/types.spl",
+            "pub struct Boxed:\n" +
+            "    v: i64\n\n" +
+            "pub enum Tag:\n" +
+            "    Alpha\n" +
+            "    Beta\n\n" +
+            "pub trait Marker:\n" +
+            "    fn mark() -> i64\n"
+        )
+        file_write(
+            "{dir}/helper.spl",
+            "use types." + lb + "Boxed as BoxAlias, Tag, Tag as TagAlias, Marker as MarkerAlias" + rb + "\n\n" +
+            "pub trait LocalTrait:\n" +
+            "    fn local_mark() -> i64\n\n" +
+            "pub fn id<T>(x: T) -> T:\n" +
+            "    x\n\n" +
+            "pub fn run_all() -> text:\n" +
+            "    val a = id<LocalTrait>(11)\n" +
+            "    val b = id<MarkerAlias>(22)\n" +
+            "    val c = id<BoxAlias>(BoxAlias(v: 33)).v\n" +
+            "    val t = id<TagAlias>(Tag.Alpha)\n" +
+            "    val ok = match t:\n" +
+            "        case Tag.Alpha: \"alpha\"\n" +
+            "        case Tag.Beta: \"beta\"\n" +
+            "    \"" + lb + "a" + rb + ":" + lb + "b" + rb + ":" + lb + "c" + rb + ":" + lb + "ok" + rb + "\"\n"
+        )
+        file_write(
+            "{dir}/main.spl",
+            "use helper." + lb + "run_all" + rb + "\n\n" +
+            "fn main():\n" +
+            "    print run_all()\n"
+        )
+        val (i_out, i_err, i_code) = run_case("{dir}/main.spl", "interpreter")
+        expect(i_code).to_equal(0)
+        expect(i_err).to_equal("")
+        expect(i_out.trim()).to_equal("11:22:33:alpha")
+
+        val (j_out, _, j_code) = run_case("{dir}/main.spl", "jit")
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal("11:22:33:alpha")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "accepts explicit generic args on builtin Option and aliased imported constructors (interpreter and JIT)":
+        val dir = "build/test/seed_nested_gen_repro_c_{getpid()}"
+        dir_create_all(dir)
+        val lb = r"{"
+        val rb = r"}"
+        file_write(
+            "{dir}/types.spl",
+            "pub struct Wrapper<T>:\n" +
+            "    v: T\n"
+        )
+        file_write(
+            "{dir}/helper.spl",
+            "use types." + lb + "Wrapper as WrapAlias" + rb + "\n\n" +
+            "pub fn id<T>(x: T) -> T:\n" +
+            "    x\n\n" +
+            "pub fn run_ctors() -> text:\n" +
+            "    val w = WrapAlias<i64>(v: 99)\n" +
+            "    val w2 = id<WrapAlias<i64>>(w)\n" +
+            "    val o = Option<i64>.Some(55)\n" +
+            "    val ov = o ?? 0\n" +
+            "    \"" + lb + "w2.v" + rb + ":" + lb + "ov" + rb + "\"\n"
+        )
+        file_write(
+            "{dir}/main.spl",
+            "use helper." + lb + "run_ctors" + rb + "\n\n" +
+            "fn main():\n" +
+            "    print run_ctors()\n"
+        )
+        val (i_out, i_err, i_code) = run_case("{dir}/main.spl", "interpreter")
+        expect(i_code).to_equal(0)
+        expect(i_err).to_equal("")
+        expect(i_out.trim()).to_equal("99:55")
+
+        val (j_out, _, j_code) = run_case("{dir}/main.spl", "jit")
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal("99:55")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
