@@ -1525,6 +1525,63 @@ pub fn runtime_core_c_openssl_headers_present_v1() -> bool:
     standard include roots."""
     file_exists("/usr/include/openssl/ssl.h") or file_exists("/usr/local/include/openssl/ssl.h")
 
+pub fn runtime_tls_undefined_symbols_v1(link_error: text, owner_source: text) -> [text]:
+    """The functions a failed link misses that `owner_source` (the text of
+    runtime_https_openssl_core.c) defines. Pure."""
+    var names: [text] = []
+    for line in link_error.split("\n"):
+        # Most linkers name the symbol after "undefined"; link.exe says "unresolved external",
+        # and Apple ld writes `"_name", referenced from:`.
+        val undefined_at = line.index_of("undefined ")
+        val word = if undefined_at >= 0: undefined_at else: line.index_of("unresolved external ")
+        if word < 0 and not line.contains("referenced from"):
+            continue
+        val found = line.slice(if word < 0: 0 else: word, line.byte_len()).index_of("rt_")
+        if found < 0:
+            continue
+        val at = found + (if word < 0: 0 else: word)
+        var stop = at
+        while stop < line.byte_len():
+            val b = line.byte_at(stop).to_i64()
+            if not (b == 95 or (b >= 48 and b <= 57) or (b >= 97 and b <= 122) or (b >= 65 and b <= 90)):
+                break
+            stop = stop + 1
+        val name = line.slice(at, stop)
+        if not names.contains(name) and runtime_c_text_defines_v1(owner_source, name):
+            names.push(name)
+    names
+
+pub fn runtime_tls_openssl_missing_v1(names: [text], detail: text) -> text:
+    """The link error of a program that calls TLS functions on a machine without OpenSSL. Pure."""
+    "this program calls TLS functions, and they need OpenSSL, which was not found on this machine: " + names.join(", ") +
+        "\n  Install the OpenSSL development files (Debian and Ubuntu: libssl-dev; Fedora: openssl-devel) or remove the calls.\n" + detail
+
+pub fn runtime_tls_windows_missing_v1(names: [text]) -> text:
+    """The link error of a native Windows program that calls TLS functions. Pure."""
+    "this program calls TLS functions, and they are not available in native programs on Windows yet: " + names.join(", ")
+
+pub fn runtime_tls_owner_source_v1() -> text:
+    val path = "{find_runtime_source_dir()}/runtime_https_openssl_core.c"
+    if file_exists(path): file_read(path) else: ""
+
+pub fn compile_runtime_tls_owner_v1(cc: text) -> Result<text, text>:
+    """Compile the OpenSSL owner of the TLS functions for the host.
+
+    SIMPLE_CORE_HAS_OPENSSL=1 turns missing headers into a compile error. The
+    file's own probe would give a stub that fails every connection at run time.
+    """
+    val rt_dir = find_runtime_source_dir()
+    val object = "{_get_temp_dir()}/simple_rt_{getpid()}_tls_owner" + _obj_ext()
+    val abi_defines = runtime_abi_define_args_v1(runtime_abi_policy_v1()?, false)
+    var args: [text] = ["-c", "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections",
+        "-std=gnu11", "-DSIMPLE_CORE_HAS_OPENSSL=1"]
+    for define in abi_defines: args.push(define)
+    for arg in ["-I", rt_dir, "-I", "{rt_dir}/platform", "-o", object, "{rt_dir}/runtime_https_openssl_core.c"]: args.push(arg)
+    val (out, err, code) = process_run(cc, args)
+    if code != 0:
+        return Err(out + err)
+    Ok(object)
+
 # reason: per-OS linker flag list keyed by target-os name and a host library probe bool
 @allow(primitive_api)
 pub fn runtime_host_libsystemd_link_flags_v1(target_os: text, libsystemd_present: bool) -> [text]:
