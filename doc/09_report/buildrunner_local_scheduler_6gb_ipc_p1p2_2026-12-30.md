@@ -124,6 +124,51 @@ Final state: `active_grant_count: "0"`, `queued_action_count: "0"`, `SPOOL_RESPO
 
 ## Remaining Follow-On Items
 
-1. Reduce single-module MIR/codegen peak (`lib.common.crypto.sha512`) and coordinator RSS (`1.29 GiB`) so a standalone `native-build` of `simple_local_scheduler` completes inside a hard `6 GiB` swapless cgroup with `oom 0 oom_kill 0`.
+1. ~~Reduce single-module MIR/codegen peak (`lib.common.crypto.sha512`) and coordinator RSS (`1.29 GiB`) so a standalone `native-build` of `simple_local_scheduler` completes inside a hard `6 GiB` swapless cgroup with `oom 0 oom_kill 0`.~~ **RESOLVED in Phase 5 below** (`BUILD_RC=0`, `oom 0 oom_kill 0`, `max 313`, daemon `VmHWM` **`9,136 kB`**). Follow-on optional improvement: trim `local_scheduler_daemon_v1.spl` further (`2,942 MiB` codegen peak) if `batch=2`/`batch=4` inside `6 GiB` is desired.
 2. Optional: move `leases.sdn` journal flush off the hot `grant+release` path (or batch fsyncs) if sub-`10 ms` *pair* latency is desired.
 3. Run live Windows Job Object and macOS `vm_stat` qualification on native Windows/macOS hosts.
+
+---
+
+## Phase 5 Follow-On: Green Hard `6 GiB` Swapless Cgroup Build & Hardened-ELF Proof (2026-12-30)
+
+### Changes
+
+1. **Zero-crypto-dep CSPRNG leaf (`src/lib/nogc_sync_mut/io/random_hex_sffi.spl`):** Extracted `rt_random_hex`, `entropy_hex_valid_for`, `checked_entropy_hex`, `random_hex`, `secure_entropy_hex_valid`, and `random_salt` out of `crypto_sffi.spl` (zero `std.common.crypto.*` imports; `match raw:` instead of `?? ""`). Switched `daemon_sdk/lock.spl` and `local_scheduler_ipc_v1.spl` to import `random_hex` from `random_hex_sffi`, eliminating `sha512`, `sha3`, `blake3`, and `hmac` from the `simple_local_scheduler` closure (`ZERO_HEAVY_CRYPTO`). Kept thin wrapper `fn`s in `crypto_sffi.spl` so all 10 `private_import_baseline.txt` rows remain intact. Bumped `simple_nogc_sync_mut` to `1.233.0` and resealed `config/build/carbon_lib_packs.sdn` (`xxh3_ab723079fae902c1`).
+2. **Module splits in `src/app/buildrunner/` (zero public API change):**
+   - Extracted `local_scheduler_state_v1.spl` from `local_scheduler_core_v1.spl` and factored `_try_admit_nested_v1` / `_check_global_ram_pressure_v1`.
+   - Extracted `local_scheduler_journal_v1.spl` from `local_scheduler_daemon_v1.spl` (replacing the 27-interpolation `GRANT` format string with `parts.join("\t")`) and factored per-kind request handlers out of `local_scheduler_handle_request_v1`.
+
+### Hard `6 GiB` (`6,442,450,944` B) Swapless Cgroup `native-build` Progression
+
+| Run | Mode | Modules Passed | `CG_EVENTS` | Elapsed | Outcome |
+| --- | --- | --- | --- | --- | --- |
+| Phase 4 baseline (`task-760`) | `batch=4` | `126/133` | `max 387346 oom 3 oom_kill 2` | `1,555,740 ms` | FAIL (`sha512` alone + `fork-m27` + HIR err) |
+| Phase 5 `random_hex_sffi` (`task-1177`) | `batch=4` | `122/130` | `max 640 oom 2 oom_kill 2` | `2,098,391 ms` | FAIL (`fork-m25` & `fork-m28`; `sha512` gone; `max` **605x** lower) |
+| Phase 5 `random_hex_sffi` (`task-1228`) | `batch=2` | `126/130` | `max 543 oom 2 oom_kill 2` | `2,429,800 ms` | FAIL (only `pressure_v1`, `core_v1`, `client_v1`, `daemon_v1`) |
+| Phase 5 `random_hex_sffi` (`task-1245`, warm) | `batch=1` | `128/130` | `max 200 oom 2 oom_kill 2` | `332,473 ms` | FAIL (only `core_v1` & `daemon_v1` individually) |
+| **Phase 5 post-split (`task-1268`)** | **`batch=1`** | **`132/132`** (`114` obj) | **`low 0 high 0 max 313 oom 0 oom_kill 0 oom_group_kill 0`** | **`3,098,590 ms`** | **PASS (`BUILD_RC=0`)** |
+
+- **Artifact:** `SHA-256` `1ab8328ec8e07397fc53014b851584c678b7e256e1e9b0957c237f3c01e9bc4b`, `BuildID[sha1]=c3f1ac51bf6b9d86a8c5e73938d5e25dbd2342c0` (`ELF 64-bit LSB pie executable, ARM aarch64`).
+- **Peak:** `CG_PEAK_BYTES=6442450944`, `max 313` (**1,237x** fewer throttle events than Phase 4), **`oom 0 oom_kill 0 oom_group_kill 0`**.
+- **Per-module codegen RSS:** `random_hex_sffi` `427 MiB` (`0s`), `local_scheduler_pressure_v1` `533 MiB` (`4s`), `local_scheduler_state_v1` `1,208 MiB` (`43s`), `local_scheduler_core_v1` `1,541 MiB` (`32s`), `local_scheduler_journal_v1` `1,133 MiB` (`3s`), `local_scheduler_ipc_v1` `1,134 MiB` (`4s`), `local_scheduler_daemon_v1` `2,942 MiB` (`73s`), `local_scheduler_client_v1` `1,195 MiB` (`2s`), `local_scheduler_main` `1,034 MiB` (`0s`), `sha256` `639 MiB` (`2s`), `sha256_core` `476 MiB` (`0s`).
+
+### Live Proofs on the Hardened `6 GiB`-Built ELF (`1ab8328e...`)
+
+| Check | Result |
+| --- | --- |
+| Endpoint permissions | `IPC_READY=1`, `<dir>/ipc` mode **`700`**, `<dir>/ipc/scheduler.ipc` mode **`600`** |
+| `scheduler-bench --iterations 50` | `transport: "loopback_tcp"`, `p50=12,673 us` (`12 ms`), `p95=16,663 us` (`16 ms`), `min=10,957 us`, `max=18,042 us`, `BENCH_RC=0`, `SPOOL_RESPONSES_AFTER_BENCH=0` |
+| `COMPETE N=4` | `4/4 OK` (`g-1-1..g-1-4`, `grc=0`, `rrc=0`) in **`56 ms`** (**15.1x** faster than M4's `843 ms`), daemon **`VmHWM=9,136 kB` (`8.9 MiB`)** (down **5.5x** from `48.8 MiB`) |
+| `bootstrap-local-scheduler.shs` P1 (`rust_seed`) | `P1_ACQ_RC=0` (`g-1-5`, `P1_RECEIPT=OK`, `P1_REL_RC=0`) |
+| `bootstrap-local-scheduler.shs` P2 (`bootstrap_coarse`) | `P2_ACQ_RC=0` (`g-1-6`, `P2_RECEIPT=OK`, `P2_REL_RC=0`) |
+| `bootstrap-local-scheduler.shs` `phase2_resume` | `P2R_ACQ_RC=0` (`g-1-7`, `P2R_REL_RC=0`) |
+| `bootstrap-local-scheduler.shs` `phase2_oversize` (`4096 MiB`) | `P2O_ACQ_RC=2` (`structural_ram`, `HELD=0`) |
+| Final status & stop | `active_grant_count: "0"`, `queued_action_count: "0"`, `SPOOL_RESPONSES_TOTAL=0`, `STOP_RC=0`, `DAEMON_EXITED=1`, `IPC_CLEANED=1` |
+
+### Static Gates & Interpreter Spec Verification
+
+- `crypto_sffi_entropy_fail_closed_spec.spl`: **`10/10 PASS`** (interpreter mode on `/tmp/w21-stage2-fresh/simple`).
+- `build-carbon-libs.shs --check-versions --base origin/release/1.0.0`: **`PASS`** (`version_bump_required: 0`).
+- `check-private-import-baseline.shs --net-access`, `check-raw-sffi-unsafe-ratchet.shs`, `direct-env-runtime-guard.shs --working`: **0 findings** in any touched file (`doc/06_spec` `*_spec.spl` count = `0`).
+- Note: under the pure-Simple Stage 2 interpreter (`/tmp/w21-stage2-fresh/simple`), `local_scheduler_ipc_v1_spec.spl` hits a pre-existing `unbound extern function: rt_file_mode` binding gap and `local_scheduler_daemon_multi_client_spec.spl` hits a pre-existing `dict key not found: producer_id` on `self.fields[key] ?? ""` in `daemon_sdk/types.spl:110`; both paths are exercised directly on the hardened native ELF above.
