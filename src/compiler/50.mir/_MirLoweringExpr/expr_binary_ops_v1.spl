@@ -511,11 +511,15 @@ impl MirLowering:
                     case _: false
                 val left_u64_peer = if is_u64_peer_eq: self.u64_peer_hir_type_v1(right) else: None
                 val left_trait_peer = if is_u64_peer_eq: self.trait_peer_hir_type_v1(right) else: None
+                val left_result_peer = if is_u64_peer_eq: self.result_peer_type_v1(left, right) else: None
+                val right_result_peer = if is_u64_peer_eq: self.result_peer_type_v1(right, left) else: None
                 var left_local = if left_is_dict_nil_probe:
                     self.advisory("W-DICT-INDEX-PRESENCE", "comparing d[key] directly to nil/None asks whether a dictionary key is present; use d.get(key) or d.contains(key)", Some(left.span))
                     self.lower_optional_probe_operand(left)
                 elif not left_is_char_hint and right_is_char_hint and left_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(left)
+                elif left_result_peer.?:
+                    self.lower_result_peer_operand_v1(left, left_result_peer.unwrap())
                 elif left_u64_peer.?:
                     self.lower_u64_peer_operand_v1(left, left_u64_peer, true, plain_operands)
                 elif left_trait_peer.?:
@@ -529,6 +533,8 @@ impl MirLowering:
                     self.lower_optional_probe_operand(right)
                 elif not right_is_char_hint and left_is_char_hint and right_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(right)
+                elif right_result_peer.?:
+                    self.lower_result_peer_operand_v1(right, right_result_peer.unwrap())
                 elif right_u64_peer.?:
                     self.lower_u64_peer_operand_v1(right, right_u64_peer, true, plain_operands)
                 elif right_trait_peer.?:
@@ -616,16 +622,14 @@ impl MirLowering:
                         elif right.kind == HirExprKind.NilLit and (self.element_needs_typed_eq_v1(left_inner) or self.optional_inner_needs_optional_eq_v1(left_inner)) and self.presence_word_bit(left_local.id) < 0:
                             # Nil has no contents to compare.
                             return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
-                    if val left_result = self.result_eq_type_v1(left, left_local):
-                        if val right_result = self.result_eq_type_v1(right, right_local):
-                            if hir_types_equal(left_result, right_result):
-                                if self.element_needs_typed_eq_v1(left_result):
-                                    match left_result.kind:
-                                        case HirTypeKind.Result(ok_type, err_type):
-                                            return self.lower_result_eq_v1(left_local, right_local, ok_type, err_type, eq_negate)
-                                        case _: ()
-                                else:
-                                    return self.negated_v1(self.emit_runtime_word_eq(left_local, right_local), eq_negate)
+                    if val result_pair = self.result_pair_type_v1(left, left_local, right, right_local):
+                        if self.element_needs_typed_eq_v1(result_pair):
+                            match result_pair.kind:
+                                case HirTypeKind.Result(ok_type, err_type):
+                                    return self.lower_result_eq_v1(left_local, right_local, ok_type, err_type, eq_negate)
+                                case _: ()
+                        # The handles are never compared as plain words.
+                        return self.negated_v1(self.emit_runtime_word_eq(left_local, right_local), eq_negate)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type

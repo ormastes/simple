@@ -1,0 +1,126 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Using the value of an imported function that returns nothing is reported
+
+`native_undeclared_return_call_tail_is_unit_2026-12-30`: an importer does not
+know the return type of a function declared without one, so it read a 0 where
+the function had returned nothing. The use is reported by the type that the
+declaring module itself gave the function, which lowering knows for every module.
+
+Each case names what the declaring module itself makes of `mk`, so a report can
+never disagree with the code that is built. Nothing is built or run.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val LIB = "pub struct Doc:\n    a: i64\n\npub fn num(n: i64) -> i64:\n    n\n\npub fn maybe(n: i64) -> i64?:\n    if n > 0: Some(n) else: nil\n\n"
+
+# The registry of return types lives as long as the process and takes a name
+# once, so every program gets module names of its own.
+var program = 0
+
+# What `lib` makes of `mk`, then one "line: message" per report in `m`.
+fn reports(lib: text, body: text) -> [text]:
+    program = program + 1
+    val names = ["lib{program}", "m{program}"]
+    val wanted = if lib.contains("impl Doc"): "Doc, num" else: "Doc, num, mk"
+    val sources = [LIB + lib, "use {names[0]}.\{" + wanted + "\}\n\n" + body.replace("use lib.", "use {names[0]}.")]
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..2:
+        modules[names[i]] = parse_full_frontend(sources[i], names[i] + ".spl", names[i], Logger(level: 0))
+        files.push(SourceFile(path: names[i] + ".spl", content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        val hir = lowering.lower_module(modules[name])
+        for error in lowering.errors:
+            if not error.message.starts_with("[W-"): return ["error: hir {name}: {error.message}"]
+        hirs.push(hir)
+        prescan[name] = hir
+    var found = ["value"]
+    for fn_ in hirs[0].functions.values():
+        if fn_.name == "mk" or fn_.name.ends_with("::mk"):
+            if fn_.return_type.kind == HirTypeKind.Unit: found = ["nothing"]
+    var lowering = MirLowering.new(hirs[1].symbols)
+    for name in names: lowering.prescan_module_struct_names(prescan, name)
+    val _mir = lowering.lower_module(hirs[1], [hirs[1]], true)
+    for error in lowering.errors:
+        if error.fatal: return ["error: mir: " + error.message]
+    for advisory in lowering.mir_advisories:
+        if advisory.message.starts_with("W-UNIT-VALUE-USED"):
+            var line = 0
+            if val span = advisory.span: line = span.line
+            found.push("{line}: {advisory.message}")
+    found
+
+fn said(place: text) -> [text]:
+    ["nothing", "4: W-UNIT-VALUE-USED: {place} uses the value of `mk`, but `mk` returns nothing; write its return type (`fn mk(..) -> T`) or do not use the value"]
+
+val CALL_TAIL = "pub fn mk(n: i64):\n    num(n)\n"
+val BIND = "pub fn go(n: i64) -> i64:\n    val d = mk(n)\n    n\n"
+
+describe "the value of an imported function that returns nothing":
+    it "is reported as an argument":
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> i64:\n    num(mk(n))\n")).to_equal(said("an argument"))
+
+    it "is reported in a val":
+        expect(reports(CALL_TAIL, BIND)).to_equal(said("`d`"))
+
+    it "is reported in a return and as the last expression":
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> i64:\n    return mk(n)\n")).to_equal(said("a return"))
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> i64:\n    mk(n)\n")).to_equal(said("a return"))
+
+    it "is reported as an element of a list":
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> [i64]:\n    [mk(n)]\n")).to_equal(said("a list element"))
+
+    it "is reported under another name":
+        expect(reports(CALL_TAIL, "use lib.\{mk as made\}\npub fn go(n: i64) -> i64:\n    num(made(n))\n")[1]).to_contain("the value of `mk`")
+
+    it "is reported for a method":
+        val got = reports("impl Doc:\n    fn mk():\n        num(self.a)\n", "pub fn go(d: Doc) -> i64:\n    num(d.mk())\n")
+        expect(got).to_equal(said("an argument"))
+
+describe "what a function without a return type ends in":
+    it "is nothing for a method call, an if and a match of values":
+        expect(reports("pub fn mk(n: i64):\n    n.to_text()\n", BIND)).to_equal(said("`d`"))
+        expect(reports("pub fn mk(n: i64):\n    if n > 1: 5 else: num(n)\n", BIND)).to_equal(said("`d`"))
+        expect(reports("pub fn mk(n: i64):\n    match n:\n        case 1: \"one\"\n        case _: \"more\"\n", BIND)).to_equal(said("`d`"))
+
+    it "is nothing for an if without else and for an assignment":
+        expect(reports("pub fn mk(n: i64):\n    if n > 1:\n        num(n)\n", BIND)).to_equal(said("`d`"))
+        expect(reports("pub fn mk(n: i64):\n    var x = n\n    x = 3\n", BIND)).to_equal(said("`d`"))
+
+    it "is a value for an operator, a name and a literal":
+        expect(reports("pub fn mk(n: i64):\n    n + 1\n", BIND)).to_equal(["value"])
+        expect(reports("pub fn mk(n: i64):\n    val x = n\n    x\n", BIND)).to_equal(["value"])
+        expect(reports("pub fn mk(n: i64):\n    (n, 2)\n", BIND)).to_equal(["value"])
+
+    it "is a value for an if that joins a value with nil":
+        expect(reports("pub fn mk(n: i64):\n    if n > 1: 5 else: nil\n", BIND)).to_equal(["value"])
+        expect(reports("pub fn mk(n: i64):\n    if n > 1: 5 else: maybe(n)\n", BIND)).to_equal(["value"])
+
+    it "is a value when the function has a return type or returns one":
+        expect(reports("pub fn mk(n: i64) -> i64:\n    num(n)\n", BIND)).to_equal(["value"])
+        expect(reports("pub fn mk(n: i64):\n    if n > 1:\n        return 5\n    return 6\n", BIND)).to_equal(["value"])
+
+describe "an imported call that only runs":
+    it "is not reported":
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> i64:\n    mk(n)\n    n\n")).to_equal(["nothing"])
+        expect(reports(CALL_TAIL, "pub fn go(n: i64):\n    mk(n)\n")).to_equal(["nothing"])
+        expect(reports(CALL_TAIL, "pub fn go(n: i64) -> i64:\n    val _done = mk(n)\n    n\n")).to_equal(["nothing"])
