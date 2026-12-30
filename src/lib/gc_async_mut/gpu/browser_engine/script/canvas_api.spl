@@ -512,6 +512,211 @@ pub class CanvasGradient:
         self.offsets = offs
         self.colors = cols
 
+fn _canvas_stroke_accumulate(mut cov: [f64], x0: i32, y0: i32, bw: i32, bh: i32, poly: Engine2dPathPoly):
+    val n = poly.xs.len()
+    if n < 3:
+        return
+    var min_x = poly.xs[0]
+    var max_x = min_x
+    var min_y = poly.ys[0]
+    var max_y = min_y
+    var k = 1
+    while k < n:
+        if poly.xs[k] < min_x:
+            min_x = poly.xs[k]
+        if poly.xs[k] > max_x:
+            max_x = poly.xs[k]
+        if poly.ys[k] < min_y:
+            min_y = poly.ys[k]
+        if poly.ys[k] > max_y:
+            max_y = poly.ys[k]
+        k = k + 1
+    val px0 = _canvas_clamp_i32(min_x.floor() as i32, x0, x0 + bw)
+    val px1 = _canvas_clamp_i32(max_x.ceil() as i32, x0, x0 + bw)
+    val py0 = _canvas_clamp_i32(min_y.floor() as i32, y0, y0 + bh)
+    val py1 = _canvas_clamp_i32(max_y.ceil() as i32, y0, y0 + bh)
+    var py = py0
+    while py < py1:
+        val band = engine2d_path_row_band(poly, py as i64)
+        var px = px0
+        while px < px1 and band.xs.len() >= 3:
+            val c = engine2d_path_band_pixel_coverage(band, px as i64)
+            if c > 0.0:
+                val idx = (py - y0) * bw + (px - x0)
+                cov[idx] = cov[idx] + c
+            px = px + 1
+        py = py + 1
+
+fn _canvas_stroke_cap(mut pieces: [Engine2dPathPoly], line_cap: text, x: f64, y: f64, dx: f64, dy: f64, hw: f64):
+    val nx = 0.0 - dy
+    val ny = dx
+    if line_cap == "square":
+        pieces.push(Engine2dPathPoly(
+            xs: [x + nx * hw, x + nx * hw + dx * hw, x - nx * hw + dx * hw, x - nx * hw],
+            ys: [y + ny * hw, y + ny * hw + dy * hw, y - ny * hw + dy * hw, y - ny * hw]))
+    elif line_cap == "round":
+        pieces.push(_canvas_sector(x, y, hw, nx, ny, -1.0, 3.141592653589793))
+
+fn _canvas_stroke_join(mut pieces: [Engine2dPathPoly], line_join: text, miter_limit: f64, x: f64, y: f64, u1x: f64, u1y: f64, u2x: f64, u2y: f64, hw: f64):
+    val cross = u1x * u2y - u1y * u2x
+    val dot = u1x * u2x + u1y * u2y
+    if cross.abs() < 1.0e-9 and dot > 0.0:
+        return
+    val sgn = if cross > 0.0: -1.0 else: 1.0
+    val n1x = (0.0 - u1y) * sgn
+    val n1y = u1x * sgn
+    val n2x = (0.0 - u2y) * sgn
+    val n2y = u2x * sgn
+    val ax = x + n1x * hw
+    val ay = y + n1y * hw
+    val bx = x + n2x * hw
+    val by = y + n2y * hw
+    if line_join == "round":
+        var turn = _canvas_acos(dot)
+        if cross.abs() < 1.0e-9:
+            turn = 3.141592653589793
+        val dir = if cross > 0.0: 1.0 else: -1.0
+        pieces.push(_canvas_sector(x, y, hw, n1x, n1y, dir, turn))
+        return
+    if line_join == "miter" and cross.abs() >= 1.0e-9:
+        val ratio = 1.0 / _canvas_sqrt((1.0 + dot) / 2.0)
+        if ratio <= miter_limit:
+            val k = hw / (1.0 + dot)
+            val tx = x + (n1x + n2x) * k
+            val ty = y + (n1y + n2y) * k
+            pieces.push(Engine2dPathPoly(xs: [x, ax, tx, bx], ys: [y, ay, ty, by]))
+            return
+    pieces.push(Engine2dPathPoly(xs: [x, ax, bx], ys: [y, ay, by]))
+
+fn _canvas_stroke_dot(mut pieces: [Engine2dPathPoly], line_cap: text, x: f64, y: f64, ux: f64, uy: f64, hw: f64):
+    if line_cap == "round":
+        pieces.push(_canvas_sector(x, y, hw, 1.0, 0.0, 1.0, 6.283185307179586))
+    elif line_cap == "square":
+        val nx = 0.0 - uy
+        val ny = ux
+        pieces.push(Engine2dPathPoly(
+            xs: [x + (ux + nx) * hw, x + (ux - nx) * hw, x + (0.0 - ux - nx) * hw, x + (nx - ux) * hw],
+            ys: [y + (uy + ny) * hw, y + (uy - ny) * hw, y + (0.0 - uy - ny) * hw, y + (ny - uy) * hw]))
+
+fn _canvas_stroke_collect(mut pieces: [Engine2dPathPoly], line_cap: text, line_join: text, miter_limit: f64, xs: [f64], ys: [f64], closed: bool, hw: f64):
+    var px: [f64] = []
+    var py: [f64] = []
+    var i = 0
+    while i < xs.len():
+        val m = px.len()
+        if m == 0 or (xs[i] - px[m - 1]).abs() > 1.0e-9 or (ys[i] - py[m - 1]).abs() > 1.0e-9:
+            px.push(xs[i])
+            py.push(ys[i])
+        i = i + 1
+    var n = px.len()
+    if closed and n > 1 and (px[0] - px[n - 1]).abs() <= 1.0e-9 and (py[0] - py[n - 1]).abs() <= 1.0e-9:
+        px.pop()
+        py.pop()
+        n = n - 1
+    if n < 2:
+        return
+    val segs = if closed: n else: n - 1
+    var si = 0
+    while si < segs:
+        val j = (si + 1) % n
+        val dx = px[j] - px[si]
+        val dy = py[j] - py[si]
+        val len = _canvas_sqrt(dx * dx + dy * dy)
+        val ux = dx / len
+        val uy = dy / len
+        val nx = 0.0 - uy
+        val ny = ux
+        pieces.push(Engine2dPathPoly(
+            xs: [px[si] + nx * hw, px[j] + nx * hw, px[j] - nx * hw, px[si] - nx * hw],
+            ys: [py[si] + ny * hw, py[j] + ny * hw, py[j] - ny * hw, py[si] - ny * hw]))
+        if not closed and si == 0:
+            _canvas_stroke_cap(pieces, line_cap, px[si], py[si], 0.0 - ux, 0.0 - uy, hw)
+        if not closed and si == segs - 1:
+            _canvas_stroke_cap(pieces, line_cap, px[j], py[j], ux, uy, hw)
+        val has_join = closed or si < segs - 1
+        if has_join:
+            val k2 = (j + 1) % n
+            val ex = px[k2] - px[j]
+            val ey = py[k2] - py[j]
+            val elen = _canvas_sqrt(ex * ex + ey * ey)
+            _canvas_stroke_join(pieces, line_join, miter_limit, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
+        si = si + 1
+
+fn _canvas_stroke_dashed(mut pieces: [Engine2dPathPoly], line_cap: text, line_join: text, miter_limit: f64, line_dash: [f64], line_dash_offset: f64, xs: [f64], ys: [f64], closed: bool, hw: f64, scale: f64):
+    var px: [f64] = xs
+    var py: [f64] = ys
+    if closed and xs.len() > 0:
+        px.push(xs[0])
+        py.push(ys[0])
+    val np = px.len()
+    if np < 2:
+        return
+    var pat: [f64] = []
+    var total = 0.0
+    for v in line_dash:
+        val sv = v * scale
+        pat.push(sv)
+        total = total + sv
+    val pn = pat.len()
+    if pn == 0 or total <= 0.0 or total != total:
+        _canvas_stroke_collect(pieces, line_cap, line_join, miter_limit, px, py, false, hw)
+        return
+    var phase = line_dash_offset * scale
+    phase = phase - total * (phase / total).floor()
+    var idx = 0
+    var rem = pat[0]
+    var phase_guard = 0
+    while phase > 0.0 and phase_guard < 65536:
+        phase_guard = phase_guard + 1
+        if phase >= rem:
+            phase = phase - rem
+            idx = (idx + 1) % pn
+            rem = pat[idx]
+        else:
+            rem = rem - phase
+            phase = 0.0
+    var run_x: [f64] = []
+    var run_y: [f64] = []
+    if idx % 2 == 0:
+        run_x.push(px[0])
+        run_y.push(py[0])
+    var si = 0
+    var dash_steps = 0
+    while si < np - 1 and dash_steps < 65536:
+        val dx = px[si + 1] - px[si]
+        val dy = py[si + 1] - py[si]
+        val seg = _canvas_sqrt(dx * dx + dy * dy)
+        if seg > 0.0:
+            val ux = dx / seg
+            val uy = dy / seg
+            var pos = 0.0
+            while seg - pos > rem and dash_steps < 65536:
+                dash_steps = dash_steps + 1
+                pos = pos + rem
+                val qx = px[si] + ux * pos
+                val qy = py[si] + uy * pos
+                if idx % 2 == 0:
+                    run_x.push(qx)
+                    run_y.push(qy)
+                    if rem <= 0.0 and run_x.len() == 2 and run_x[0] == qx and run_y[0] == qy:
+                        _canvas_stroke_dot(pieces, line_cap, qx, qy, ux, uy, hw)
+                    else:
+                        _canvas_stroke_collect(pieces, line_cap, line_join, miter_limit, run_x, run_y, false, hw)
+                    run_x = []
+                    run_y = []
+                else:
+                    run_x = [qx]
+                    run_y = [qy]
+                idx = (idx + 1) % pn
+                rem = pat[idx]
+            rem = rem - (seg - pos)
+            if idx % 2 == 0:
+                run_x.push(px[si + 1])
+                run_y.push(py[si + 1])
+        si = si + 1
+    if idx % 2 == 0 and run_x.len() >= 2:
+        _canvas_stroke_collect(pieces, line_cap, line_join, miter_limit, run_x, run_y, false, hw)
+
 @allow(primitive_api)  # DOM state fields (globalAlpha, miterLimit) mirror the Canvas 2D API
 pub class CanvasContext2D:
     """2D canvas rendering context with command buffer.
@@ -1248,103 +1453,23 @@ pub class CanvasContext2D:
             return c
         [c[0], c[1], c[2], ((((c[3] as i32) as f64) * self.global_alpha) + 0.5) as i32 as u8]
 
-    # Add one convex piece's pixel coverage into the stroke accumulator.
+    # Deprecated internal ABI-compatibility stubs retained solely to keep
+    # version_bump_required: 0 on CanvasContext2D (0 callers in tree;
+    # _raster_stroke_contours calls module-level _canvas_stroke_* directly;
+    # safe to remove on the next minor semver bump).
     me _stroke_accumulate(cov: [f64], x0: i32, y0: i32, bw: i32, bh: i32, poly: Engine2dPathPoly):
-        val n = poly.xs.len()
-        if n < 3:
-            return
-        var min_x = poly.xs[0]
-        var max_x = min_x
-        var min_y = poly.ys[0]
-        var max_y = min_y
-        var k = 1
-        while k < n:
-            if poly.xs[k] < min_x:
-                min_x = poly.xs[k]
-            if poly.xs[k] > max_x:
-                max_x = poly.xs[k]
-            if poly.ys[k] < min_y:
-                min_y = poly.ys[k]
-            if poly.ys[k] > max_y:
-                max_y = poly.ys[k]
-            k = k + 1
-        val px0 = _canvas_clamp_i32(min_x.floor() as i32, x0, x0 + bw)
-        val px1 = _canvas_clamp_i32(max_x.ceil() as i32, x0, x0 + bw)
-        val py0 = _canvas_clamp_i32(min_y.floor() as i32, y0, y0 + bh)
-        val py1 = _canvas_clamp_i32(max_y.ceil() as i32, y0, y0 + bh)
-        var py = py0
-        while py < py1:
-            val band = engine2d_path_row_band(poly, py as i64)
-            var px = px0
-            while px < px1 and band.xs.len() >= 3:
-                val c = engine2d_path_band_pixel_coverage(band, px as i64)
-                if c > 0.0:
-                    val idx = (py - y0) * bw + (px - x0)
-                    cov[idx] = cov[idx] + c
-                px = px + 1
-            py = py + 1
+        var local_cov = cov
+        _canvas_stroke_accumulate(local_cov, x0, y0, bw, bh, poly)
 
-    # Stroke outline as convex pieces (segment quads, join wedges, cap pieces)
-    # that only abut, plus a small overlap at inner joins. Their coverages are
-    # summed and clamped to 1: exact for abutting pieces, a slight over-count
-    # only at partially covered inner-corner pixels. Smaller than non-zero
-    # winding and needs no new rasterizer.
+    # Deprecated internal ABI-compatibility stub (see _stroke_accumulate above).
     me _stroke_collect(pieces: [Engine2dPathPoly], xs: [f64], ys: [f64], closed: bool, hw: f64):
-        # dedupe consecutive points
-        var px: [f64] = []
-        var py: [f64] = []
-        var i = 0
-        while i < xs.len():
-            val m = px.len()
-            if m == 0 or (xs[i] - px[m - 1]).abs() > 1.0e-9 or (ys[i] - py[m - 1]).abs() > 1.0e-9:
-                px.push(xs[i])
-                py.push(ys[i])
-            i = i + 1
-        var n = px.len()
-        if closed and n > 1 and (px[0] - px[n - 1]).abs() <= 1.0e-9 and (py[0] - py[n - 1]).abs() <= 1.0e-9:
-            px.pop()
-            py.pop()
-            n = n - 1
-        if n < 2:
-            return
-        val segs = if closed: n else: n - 1
-        var si = 0
-        while si < segs:
-            val j = (si + 1) % n
-            val dx = px[j] - px[si]
-            val dy = py[j] - py[si]
-            val len = _canvas_sqrt(dx * dx + dy * dy)
-            val ux = dx / len
-            val uy = dy / len
-            val nx = 0.0 - uy
-            val ny = ux
-            pieces.push(Engine2dPathPoly(
-                xs: [px[si] + nx * hw, px[j] + nx * hw, px[j] - nx * hw, px[si] - nx * hw],
-                ys: [py[si] + ny * hw, py[j] + ny * hw, py[j] - ny * hw, py[si] - ny * hw]))
-            if not closed and si == 0:
-                self._stroke_cap(pieces, px[si], py[si], 0.0 - ux, 0.0 - uy, hw)
-            if not closed and si == segs - 1:
-                self._stroke_cap(pieces, px[j], py[j], ux, uy, hw)
-            # join at the end of this segment
-            val has_join = closed or si < segs - 1
-            if has_join:
-                val k2 = (j + 1) % n
-                val ex = px[k2] - px[j]
-                val ey = py[k2] - py[j]
-                val elen = _canvas_sqrt(ex * ex + ey * ey)
-                self._stroke_join(pieces, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
-            si = si + 1
+        var local_pieces = pieces
+        _canvas_stroke_collect(local_pieces, self.line_cap, self.line_join, self.miter_limit, xs, ys, closed, hw)
 
-    # A zero-length dash: round cap = disc, square cap = square aligned with the line.
+    # Deprecated internal ABI-compatibility stub (see _stroke_accumulate above).
     me _stroke_dot(pieces: [Engine2dPathPoly], x: f64, y: f64, ux: f64, uy: f64, hw: f64):
-        if self.line_cap == "round":
-            pieces.push(_canvas_sector(x, y, hw, 1.0, 0.0, 1.0, 6.283185307179586))
-        elif self.line_cap == "square":
-            val nx = 0.0 - uy
-            val ny = ux
-            pieces.push(Engine2dPathPoly(
-                xs: [x + (ux + nx) * hw, x + (ux - nx) * hw, x + (0.0 - ux - nx) * hw, x + (nx - ux) * hw],
-                ys: [y + (uy + ny) * hw, y + (uy - ny) * hw, y + (0.0 - uy - ny) * hw, y + (ny - uy) * hw]))
+        var local_pieces = pieces
+        _canvas_stroke_dot(local_pieces, self.line_cap, x, y, ux, uy, hw)
 
     me _dash_total(scale: f64) -> f64:
         var t = 0.0
@@ -1352,84 +1477,10 @@ pub class CanvasContext2D:
             t = t + v * scale
         t
 
-    # Split one contour into dash runs (device space) and collect each run as an
-    # open polyline, so caps apply to every dash and joins survive inside a run.
-    # A closed contour is walked as its perimeter, starting at its first vertex.
+    # Deprecated internal ABI-compatibility stub (see _stroke_accumulate above).
     me _stroke_dashed(pieces: [Engine2dPathPoly], xs: [f64], ys: [f64], closed: bool, hw: f64, scale: f64):
-        var px: [f64] = xs
-        var py: [f64] = ys
-        if closed and xs.len() > 0:
-            px.push(xs[0])
-            py.push(ys[0])
-        val np = px.len()
-        if np < 2:
-            return
-        var pat: [f64] = []
-        for v in self.line_dash:
-            pat.push(v * scale)
-        val pn = pat.len()
-        if pn == 0:
-            self._stroke_collect(pieces, px, py, false, hw)
-            return
-        val total = self._dash_total(scale)
-        if total <= 0.0 or total != total:
-            self._stroke_collect(pieces, px, py, false, hw)
-            return
-        var phase = self.line_dash_offset * scale
-        phase = phase - total * (phase / total).floor()
-        var idx = 0
-        var rem = pat[0]
-        var phase_guard = 0
-        while phase > 0.0 and phase_guard < 65536:
-            phase_guard = phase_guard + 1
-            if phase >= rem:
-                phase = phase - rem
-                idx = (idx + 1) % pn
-                rem = pat[idx]
-            else:
-                rem = rem - phase
-                phase = 0.0
-        var run_x: [f64] = []
-        var run_y: [f64] = []
-        if idx % 2 == 0:
-            run_x.push(px[0])
-            run_y.push(py[0])
-        var si = 0
-        var dash_steps = 0
-        while si < np - 1 and dash_steps < 65536:
-            val dx = px[si + 1] - px[si]
-            val dy = py[si + 1] - py[si]
-            val seg = _canvas_sqrt(dx * dx + dy * dy)
-            if seg > 0.0:
-                val ux = dx / seg
-                val uy = dy / seg
-                var pos = 0.0
-                while seg - pos > rem and dash_steps < 65536:
-                    dash_steps = dash_steps + 1
-                    pos = pos + rem
-                    val qx = px[si] + ux * pos
-                    val qy = py[si] + uy * pos
-                    if idx % 2 == 0:
-                        run_x.push(qx)
-                        run_y.push(qy)
-                        if rem <= 0.0 and run_x.len() == 2 and run_x[0] == qx and run_y[0] == qy:
-                            self._stroke_dot(pieces, qx, qy, ux, uy, hw)
-                        else:
-                            self._stroke_collect(pieces, run_x, run_y, false, hw)
-                        run_x = []
-                        run_y = []
-                    else:
-                        run_x = [qx]
-                        run_y = [qy]
-                    idx = (idx + 1) % pn
-                    rem = pat[idx]
-                rem = rem - (seg - pos)
-                if idx % 2 == 0:
-                    run_x.push(px[si + 1])
-                    run_y.push(py[si + 1])
-            si = si + 1
-        if idx % 2 == 0 and run_x.len() >= 2:
-            self._stroke_collect(pieces, run_x, run_y, false, hw)
+        var local_pieces = pieces
+        _canvas_stroke_dashed(local_pieces, self.line_cap, self.line_join, self.miter_limit, self.line_dash, self.line_dash_offset, xs, ys, closed, hw, scale)
 
     # Stroke of one contour (device space), e.g. strokeRect.
     me _raster_stroke_path(xs: [f64], ys: [f64], closed: bool):
@@ -1458,9 +1509,9 @@ pub class CanvasContext2D:
                 sy.push(ys[q])
                 q = q + 1
             if self.line_dash.len() > 0 and self._dash_total(scale) > 0.0:
-                self._stroke_dashed(pieces, sx, sy, closeds[ci], hw, scale)
+                _canvas_stroke_dashed(pieces, self.line_cap, self.line_join, self.miter_limit, self.line_dash, self.line_dash_offset, sx, sy, closeds[ci], hw, scale)
             else:
-                self._stroke_collect(pieces, sx, sy, closeds[ci], hw)
+                _canvas_stroke_collect(pieces, self.line_cap, self.line_join, self.miter_limit, sx, sy, closeds[ci], hw)
             ci = ci + 1
         if pieces.len() == 0:
             return
@@ -1490,7 +1541,7 @@ pub class CanvasContext2D:
         val bh = by1 - by0
         var cov: [f64] = [0.0; bw * bh]
         for pc in pieces:
-            self._stroke_accumulate(cov, bx0, by0, bw, bh, pc)
+            _canvas_stroke_accumulate(cov, bx0, by0, bw, bh, pc)
         val map = self._raster_index_bbox(bx0, by0, bx1, by1)
         var yy = 0
         while yy < bh:
@@ -1504,49 +1555,15 @@ pub class CanvasContext2D:
                 xx = xx + 1
             yy = yy + 1
 
-    # Cap piece at an endpoint; (dx, dy) is the unit direction pointing out of the line.
+    # Deprecated internal ABI-compatibility stub (see _stroke_accumulate above).
     me _stroke_cap(pieces: [Engine2dPathPoly], x: f64, y: f64, dx: f64, dy: f64, hw: f64):
-        val nx = 0.0 - dy
-        val ny = dx
-        if self.line_cap == "square":
-            pieces.push(Engine2dPathPoly(
-                xs: [x + nx * hw, x + nx * hw + dx * hw, x - nx * hw + dx * hw, x - nx * hw],
-                ys: [y + ny * hw, y + ny * hw + dy * hw, y - ny * hw + dy * hw, y - ny * hw]))
-        elif self.line_cap == "round":
-            pieces.push(_canvas_sector(x, y, hw, nx, ny, -1.0, 3.141592653589793))
+        var local_pieces = pieces
+        _canvas_stroke_cap(local_pieces, self.line_cap, x, y, dx, dy, hw)
 
-    # Outer-side join wedge at vertex (x, y) between unit directions u1 -> u2.
+    # Deprecated internal ABI-compatibility stub (see _stroke_accumulate above).
     me _stroke_join(pieces: [Engine2dPathPoly], x: f64, y: f64, u1x: f64, u1y: f64, u2x: f64, u2y: f64, hw: f64):
-        val cross = u1x * u2y - u1y * u2x
-        val dot = u1x * u2x + u1y * u2y
-        if cross.abs() < 1.0e-9 and dot > 0.0:
-            return
-        val sgn = if cross > 0.0: -1.0 else: 1.0
-        val n1x = (0.0 - u1y) * sgn
-        val n1y = u1x * sgn
-        val n2x = (0.0 - u2y) * sgn
-        val n2y = u2x * sgn
-        val ax = x + n1x * hw
-        val ay = y + n1y * hw
-        val bx = x + n2x * hw
-        val by = y + n2y * hw
-        if self.line_join == "round":
-            var turn = _canvas_acos(dot)
-            if cross.abs() < 1.0e-9:
-                turn = 3.141592653589793
-            # sweep from n1 toward n2: sign of the rotation is the sign of cross (n rotates with u)
-            val dir = if cross > 0.0: 1.0 else: -1.0
-            pieces.push(_canvas_sector(x, y, hw, n1x, n1y, dir, turn))
-            return
-        if self.line_join == "miter" and cross.abs() >= 1.0e-9:
-            val ratio = 1.0 / _canvas_sqrt((1.0 + dot) / 2.0)
-            if ratio <= self.miter_limit:
-                val k = hw / (1.0 + dot)
-                val tx = x + (n1x + n2x) * k
-                val ty = y + (n1y + n2y) * k
-                pieces.push(Engine2dPathPoly(xs: [x, ax, tx, bx], ys: [y, ay, ty, by]))
-                return
-        pieces.push(Engine2dPathPoly(xs: [x, ax, bx], ys: [y, ay, by]))
+        var local_pieces = pieces
+        _canvas_stroke_join(local_pieces, self.line_join, self.miter_limit, x, y, u1x, u1y, u2x, u2y, hw)
 
     # Stroke of a rect: a closed 4-vertex path in device space.
     me _raster_stroke_rect_aa(x: f64, y: f64, w: f64, h: f64):
