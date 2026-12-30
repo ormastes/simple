@@ -34,6 +34,25 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+fn _ecp_is_result_ctor_expr_v1(expression: HirExpr, symbols: SymbolTable) -> bool:
+    """True when `expression` constructs builtin `Ok(x)` or `Err(x)`."""
+    match expression.kind:
+        case HirExprKind.Call(callee, args, _):
+            if args.len() != 1 or args[0].has_name:
+                return false
+            match callee.kind:
+                case HirExprKind.NamedVar(sym, name):
+                    if name != "Ok" and name != "Err":
+                        return false
+                    if val info = symbols.get_symbol_raw(sym.id):
+                        if name == "Ok" and info.builtin_method_tag == BUILTIN_METHOD_RESULT_OK:
+                            return true
+                        if name == "Err" and info.builtin_method_tag == BUILTIN_METHOD_RESULT_ERR:
+                            return true
+                    false
+                case _: false
+        case _: false
+
 fn _ecp_unsuffixed_int_lit_value_v1(expr: HirExpr) -> i64?:
     match expr.kind:
         case HirExprKind.IntLit(v, suffix):
@@ -533,6 +552,8 @@ impl MirLowering:
                 if self.enum_payload_is_option_some_expr_v1(expression):
                     return true
                 return self.enum_payload_needs_contextual_inner_v1(nested_inner, expression)
+            case HirTypeKind.Result(_, _):
+                return _ecp_is_result_ctor_expr_v1(expression, self.symbols)
             case _: false
 
     me lower_declared_enum_payload_expression(expected: HirType, expression: HirExpr) -> LocalId:
@@ -562,6 +583,16 @@ impl MirLowering:
                         return lowered_some
                     if self.enum_payload_needs_contextual_inner_v1(opt_inner, expression):
                         return self.lower_declared_enum_payload_expression(opt_inner, expression)
+            case HirTypeKind.Result(_, _):
+                if _ecp_is_result_ctor_expr_v1(expression, self.symbols):
+                    val prev_expected_enum = self.expected_enum_construct_hir_type
+                    self.expected_enum_construct_hir_type = Some(expected)
+                    val lowered_result = self.lower_expr(expression)
+                    self.expected_enum_construct_hir_type = prev_expected_enum
+                    if not self.fatal_errors_since_v1(errors_before) and self.find_local_hir_type(lowered_result.id).is_none():
+                        if self.enum_payload_local_compatible(expected, expression, lowered_result):
+                            self.remember_local_hir_type(lowered_result.id, expected, 0, 0)
+                    return lowered_result
             case HirTypeKind.Array(element, size):
                 match expression.kind:
                     case HirExprKind.ArrayLit(elements, _):
@@ -628,12 +659,10 @@ impl MirLowering:
             case HirTypeKind.Result(ok_expected, err_expected):
                 if self.untyped_ok_ctor_payload_types.contains(local.id):
                     val ok_actual: HirType = self.untyped_ok_ctor_payload_types[local.id]
-                    if enum_payload_types_alias_compatible(ok_expected, ok_actual, self.symbols):
-                        return true
+                    return enum_payload_types_alias_compatible(ok_expected, ok_actual, self.symbols)
                 if self.untyped_err_ctor_payload_types.contains(local.id):
                     val err_actual: HirType = self.untyped_err_ctor_payload_types[local.id]
-                    if enum_payload_types_alias_compatible(err_expected, err_actual, self.symbols):
-                        return true
+                    return enum_payload_types_alias_compatible(err_expected, err_actual, self.symbols)
             case HirTypeKind.Nil:
                 # The nil singleton payload accepts exactly one value: the nil
                 # literal (the identity rule — a nil-typed slot holds the nil

@@ -125,6 +125,33 @@ fn result_types_joined_v1(left: HirType, right: HirType) -> HirType:
             HirType(kind: HirTypeKind.Result(ok, err), span: left.span)
         case _: left
 
+fn _elem_eq_unwrap_one_optional_result_v1(type_: HirType) -> HirType?:
+    """`Result<T, E>` from `Result<T, E>` or `Result<T, E>?`; None for anything else."""
+    match type_.kind:
+        case HirTypeKind.Result(_, _): Some(type_)
+        case HirTypeKind.Optional(inner):
+            match inner.kind:
+                case HirTypeKind.Result(_, _): Some(inner)
+                case _: None
+        case _: None
+
+fn _elem_eq_some_wrapped_arg_v1(operand: HirExpr) -> HirExpr?:
+    """Single positional argument of `Some(arg)`, or None."""
+    match operand.kind:
+        case HirExprKind.Call(_, args, _):
+            if args.len() == 1 and not args[0].has_name:
+                return Some(args[0].value)
+            None
+        case HirExprKind.MethodCall(_, _, args, _):
+            if args.len() == 1 and not args[0].has_name:
+                return Some(args[0].value)
+            None
+        case HirExprKind.EnumLit(_, _, Some(HirEnumPayload.Tuple(values))):
+            if values.len() == 1:
+                return Some(values[0])
+            None
+        case _: None
+
 impl MirLowering:
     me element_needs_typed_eq_v1(element: HirType) -> bool:
         """The runtime equality of two array slots is wrong for `element`."""
@@ -910,11 +937,38 @@ impl MirLowering:
         None
 
     me result_peer_type_v1(operand: HirExpr, peer: HirExpr) -> HirType?:
-        """The `Result` type of `peer` when `operand` is `Ok(..)` or `Err(..)`, which has none of its own."""
+        """The `Result` or `Result?` type of `peer` when `operand` is `Ok(..)`, `Err(..)`,
+        `Some(Ok(..))`, or `Some(Err(..))`, which have no complete `Result` type of their own."""
         val constructor = self.rsf_wrapper_ctor_name_v1(operand)
-        if constructor != "Ok" and constructor != "Err":
+        var wrap_optional = false
+        if constructor == "Ok" or constructor == "Err":
+            ()
+        elif constructor == "Some":
+            if val inner_arg = _elem_eq_some_wrapped_arg_v1(operand):
+                val inner_ctor = self.rsf_wrapper_ctor_name_v1(inner_arg)
+                if inner_ctor == "Ok" or inner_ctor == "Err":
+                    wrap_optional = true
+                else:
+                    return None
+            else:
+                return None
+        else:
             return None
-        self.result_eq_type_v1(peer, LocalId(id: -1))
+        var peer_result = self.result_eq_type_v1(peer, LocalId(id: -1))
+        if peer_result.is_none():
+            if val opt_inner = self.optional_inner_eq_type_v1(peer, LocalId(id: -1)):
+                match opt_inner.kind:
+                    case HirTypeKind.Result(_, _):
+                        peer_result = Some(opt_inner)
+                    case _: ()
+        if peer_result.is_none():
+            if val container_read = self.declared_container_read_type(peer):
+                peer_result = _elem_eq_unwrap_one_optional_result_v1(container_read)
+        if val res = peer_result:
+            if wrap_optional:
+                return Some(HirType(kind: HirTypeKind.Optional(res), span: res.span))
+            return Some(res)
+        None
 
     me lower_result_peer_operand_v1(operand: HirExpr, peer_type: HirType) -> LocalId:
         """Build the constructor `operand` with the payload types of the value it is compared with."""

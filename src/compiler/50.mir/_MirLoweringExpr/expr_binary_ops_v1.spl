@@ -115,6 +115,54 @@ fn mir_type_is_signed_int_v1(type_: MirType) -> bool:
         case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64: true
         case _: false
 
+fn _binop_some_wrapped_arg_v1(operand: HirExpr) -> HirExpr?:
+    """Single positional argument of `Some(arg)`, or None."""
+    match operand.kind:
+        case HirExprKind.Call(_, args, _):
+            if args.len() == 1 and not args[0].has_name:
+                return Some(args[0].value)
+            None
+        case HirExprKind.MethodCall(_, _, args, _):
+            if args.len() == 1 and not args[0].has_name:
+                return Some(args[0].value)
+            None
+        case HirExprKind.EnumLit(_, _, Some(HirEnumPayload.Tuple(values))):
+            if values.len() == 1:
+                return Some(values[0])
+            None
+        case _: None
+
+fn _binop_type_resolved_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+            false
+        case HirTypeKind.Named(_, targs):
+            for arg in targs:
+                if not _binop_type_resolved_v1(arg):
+                    return false
+            true
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+            _binop_type_resolved_v1(inner)
+        case HirTypeKind.Dict(k, v):
+            _binop_type_resolved_v1(k) and _binop_type_resolved_v1(v)
+        case HirTypeKind.Result(o, e):
+            _binop_type_resolved_v1(o) and _binop_type_resolved_v1(e)
+        case HirTypeKind.Tuple(items):
+            for item in items:
+                if not _binop_type_resolved_v1(item):
+                    return false
+            true
+        case _: true
+
+fn _binop_result_types_joined_v1(left: HirType, right: HirType) -> HirType:
+    """The `Result` type of a compared pair: each payload type from the side that knows it."""
+    match (left.kind, right.kind):
+        case (HirTypeKind.Result(left_ok, left_err), HirTypeKind.Result(right_ok, right_err)):
+            val ok = if _binop_type_resolved_v1(left_ok): left_ok else: right_ok
+            val err = if _binop_type_resolved_v1(left_err): left_err else: right_err
+            HirType(kind: HirTypeKind.Result(ok, err), span: left.span)
+        case _: left
+
 impl MirLowering:
     me local_is_integer_scalar_v1(local: LocalId) -> bool:
         if val t = self.local_mir_type_of(local):
@@ -512,7 +560,7 @@ impl MirLowering:
                 val left_u64_peer = if is_u64_peer_eq: self.u64_peer_hir_type_v1(right) else: None
                 val left_trait_peer = if is_u64_peer_eq: self.trait_peer_hir_type_v1(right) else: None
                 val left_result_peer = if is_u64_peer_eq: self.result_peer_type_v1(left, right) else: None
-                val right_result_peer = if is_u64_peer_eq: self.result_peer_type_v1(right, left) else: None
+                var right_result_peer = if is_u64_peer_eq: self.result_peer_type_v1(right, left) else: None
                 var left_local = if left_is_dict_nil_probe:
                     self.advisory("W-DICT-INDEX-PRESENCE", "comparing d[key] directly to nil/None asks whether a dictionary key is present; use d.get(key) or d.contains(key)", Some(left.span))
                     self.lower_optional_probe_operand(left)
@@ -526,6 +574,25 @@ impl MirLowering:
                     self.lower_trait_peer_operand_v1(left, left_trait_peer, plain_operands)
                 else:
                     self.lower_concat_operand_v1(left, op == HirBinOp.Add and self.operand_is_u64_array_v1(right), plain_operands)
+                if is_u64_peer_eq and right_result_peer.is_none() and not self.untyped_result_ctor_locals.contains(left_local.id):
+                    val rctor_post = self.rsf_wrapper_ctor_name_v1(right)
+                    var rwrap_opt = false
+                    var r_is_ctor = rctor_post == "Ok" or rctor_post == "Err"
+                    if not r_is_ctor and rctor_post == "Some":
+                        if val inner_post = _binop_some_wrapped_arg_v1(right):
+                            val inner_ctor_post = self.rsf_wrapper_ctor_name_v1(inner_post)
+                            if inner_ctor_post == "Ok" or inner_ctor_post == "Err":
+                                r_is_ctor = true
+                                rwrap_opt = true
+                    if r_is_ctor:
+                        var left_res_post = self.result_eq_type_v1(left, left_local)
+                        if left_res_post.is_none():
+                            if val left_opt_post = self.optional_inner_eq_type_v1(left, left_local):
+                                match left_opt_post.kind:
+                                    case HirTypeKind.Result(_, _): left_res_post = Some(left_opt_post)
+                                    case _: ()
+                        if val lres = left_res_post:
+                            right_result_peer = if rwrap_opt: Some(HirType(kind: HirTypeKind.Optional(lres), span: lres.span)) else: Some(lres)
                 val right_u64_peer = if is_u64_peer_eq: self.u64_peer_hir_type_for_local_v1(left, left_local) else: None
                 val right_trait_peer = if is_u64_peer_eq: self.trait_peer_hir_type_for_local_v1(left, left_local) else: None
                 var right_local = if right_is_dict_nil_probe:
@@ -615,13 +682,97 @@ impl MirLowering:
                     # Optional records, arrays, tuples, and nested optionals
                     # require presence check plus structural payload equality;
                     # raw pointer comparison fails for equal Some(...) values.
-                    if val left_inner = self.optional_inner_eq_type_v1(left, left_local):
-                        if val right_inner = self.optional_inner_eq_type_v1(right, right_local):
+                    var left_opt_inner = self.optional_inner_eq_type_v1(left, left_local)
+                    var right_opt_inner = self.optional_inner_eq_type_v1(right, right_local)
+                    if left_opt_inner.is_none() and self.rsf_wrapper_ctor_name_v1(left) == "Some" and not self.option_none_locals.contains(left_local.id):
+                        if val l_some_arg = _binop_some_wrapped_arg_v1(left):
+                            val l_some_ctor = self.rsf_wrapper_ctor_name_v1(l_some_arg)
+                            if l_some_ctor == "Ok" or l_some_ctor == "Err":
+                                val l_unknown = HirType(kind: HirTypeKind.Error, span: left.span)
+                                var l_payload_t: HirType? = None
+                                if val l_inner_p = _binop_some_wrapped_arg_v1(l_some_arg):
+                                    l_payload_t = self.some_witness_inner_hir_type(l_inner_p)
+                                val l_ok = if l_some_ctor == "Ok": (l_payload_t ?? l_unknown) else: l_unknown
+                                val l_err = if l_some_ctor == "Err": (l_payload_t ?? l_unknown) else: l_unknown
+                                left_opt_inner = Some(HirType(kind: HirTypeKind.Result(l_ok, l_err), span: left.span))
+                    if right_opt_inner.is_none() and self.rsf_wrapper_ctor_name_v1(right) == "Some" and not self.option_none_locals.contains(right_local.id):
+                        if val r_some_arg = _binop_some_wrapped_arg_v1(right):
+                            val r_some_ctor = self.rsf_wrapper_ctor_name_v1(r_some_arg)
+                            if r_some_ctor == "Ok" or r_some_ctor == "Err":
+                                val r_unknown = HirType(kind: HirTypeKind.Error, span: right.span)
+                                var r_payload_t: HirType? = None
+                                if val r_inner_p = _binop_some_wrapped_arg_v1(r_some_arg):
+                                    r_payload_t = self.some_witness_inner_hir_type(r_inner_p)
+                                val r_ok = if r_some_ctor == "Ok": (r_payload_t ?? r_unknown) else: r_unknown
+                                val r_err = if r_some_ctor == "Err": (r_payload_t ?? r_unknown) else: r_unknown
+                                right_opt_inner = Some(HirType(kind: HirTypeKind.Result(r_ok, r_err), span: right.span))
+                    if val left_inner = left_opt_inner:
+                        if val right_inner = right_opt_inner:
                             if hir_types_equal(left_inner, right_inner) and (self.element_needs_typed_eq_v1(left_inner) or self.optional_inner_needs_optional_eq_v1(left_inner)):
                                 return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
+                            match (left_inner.kind, right_inner.kind):
+                                case (HirTypeKind.Result(_, _), HirTypeKind.Result(_, _)):
+                                    val joined_opt_res = _binop_result_types_joined_v1(left_inner, right_inner)
+                                    return self.lower_optional_eq_v1(left_local, right_local, joined_opt_res, eq_negate, expr_value.span)
+                                case _: ()
                         elif right.kind == HirExprKind.NilLit and (self.element_needs_typed_eq_v1(left_inner) or self.optional_inner_needs_optional_eq_v1(left_inner)) and self.presence_word_bit(left_local.id) < 0:
                             # Nil has no contents to compare.
                             return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
+                    # Result<T, E>? compared with Result<T, E> / Ok(..) / Err(..)
+                    # (one optional level apart): absent optional is never equal
+                    # (never dereference None), present unwraps one Option layer
+                    # and compares the Result variant and payload structurally.
+                    var opt_res_local = LocalId(id: -1)
+                    var bare_res_local = LocalId(id: -1)
+                    var opt_res_joined: HirType? = None
+                    if val left_inner_r = left_opt_inner:
+                        match left_inner_r.kind:
+                            case HirTypeKind.Result(_, _):
+                                if val right_res_t = self.result_eq_type_v1(right, right_local):
+                                    opt_res_local = left_local
+                                    bare_res_local = right_local
+                                    opt_res_joined = Some(_binop_result_types_joined_v1(left_inner_r, right_res_t))
+                            case _: ()
+                    if opt_res_joined.is_none():
+                        if val right_inner_r = right_opt_inner:
+                            match right_inner_r.kind:
+                                case HirTypeKind.Result(_, _):
+                                    if val left_res_t = self.result_eq_type_v1(left, left_local):
+                                        opt_res_local = right_local
+                                        bare_res_local = left_local
+                                        opt_res_joined = Some(_binop_result_types_joined_v1(right_inner_r, left_res_t))
+                                case _: ()
+                    if val joined_res = opt_res_joined:
+                        val opt_is_none = self.scalar_optional_is_none_v1(opt_res_local)
+                        var b_ores = self.builder
+                        val ores_slot = b_ores.emit_entry_alloc(MirType.bool())
+                        val ores_absent = b_ores.new_block(Some("opt_result_eq_absent"))
+                        val ores_present = b_ores.new_block(Some("opt_result_eq_present"))
+                        val ores_merge = b_ores.new_block(Some("opt_result_eq_merge"))
+                        b_ores.terminate_if(mir_operand_copy(opt_is_none), ores_absent, ores_present)
+                        b_ores.switch_to_block(ores_absent)
+                        val ores_false = b_ores.new_temp(MirType.bool())
+                        b_ores.emit_const(ores_false, MirConstValue.Bool(false), MirType.bool())
+                        b_ores.emit_store(mir_operand_copy(ores_slot), mir_operand_copy(ores_false))
+                        b_ores.terminate_goto(ores_merge)
+                        b_ores.switch_to_block(ores_present)
+                        self.builder = b_ores
+                        val unwrapped_opt_res = self.option_payload_or_self(opt_res_local)
+                        val ores_inner_eq = if self.element_needs_typed_eq_v1(joined_res):
+                            match joined_res.kind:
+                                case HirTypeKind.Result(ok_type, err_type):
+                                    self.lower_result_eq_v1(unwrapped_opt_res, bare_res_local, ok_type, err_type, false)
+                                case _:
+                                    self.emit_runtime_word_eq(unwrapped_opt_res, bare_res_local)
+                        else:
+                            self.emit_runtime_word_eq(unwrapped_opt_res, bare_res_local)
+                        var b_ores_done = self.builder
+                        b_ores_done.emit_store(mir_operand_copy(ores_slot), mir_operand_copy(ores_inner_eq))
+                        b_ores_done.terminate_goto(ores_merge)
+                        b_ores_done.switch_to_block(ores_merge)
+                        val ores_loaded = b_ores_done.emit_load(mir_operand_copy(ores_slot), MirType.bool())
+                        self.builder = b_ores_done
+                        return self.negated_v1(ores_loaded, eq_negate)
                     if val result_pair = self.result_pair_type_v1(left, left_local, right, right_local):
                         if self.element_needs_typed_eq_v1(result_pair):
                             match result_pair.kind:

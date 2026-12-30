@@ -1,0 +1,199 @@
+"""
+Native execution spec for Result<T, E>? equality beside Ok(..), Err(..),
+Some(Ok(..)), Some(Err(..)), Result<T, E>, and None.
+
+Owning bug: doc/08_tracking/bug/native_equality_of_option_result_struct_payload_2026-12-30.md
+
+Compiles and executes a native binary via LLVM IR + C runtime and asserts exact
+parity with interpreter semantics for both Some(Ok/Err) and None, both == and !=,
+both operand orders, and text / struct / i64 / list / class / dict.get payloads.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val OPT_RESULT_EQ_NATIVE_SRC = r"""struct In:
+    a: text
+
+class C:
+    id: text
+
+fn mk_ok(k: i64) -> Result<text, text>:
+    Ok("E{k}")
+
+fn mk_opt_ok(k: i64) -> Result<text, text>?:
+    if k == 0:
+        return None
+    Some(Ok("E{k}"))
+
+fn mk_opt_err(k: i64) -> Result<text, text>?:
+    if k == 0:
+        return None
+    Some(Err("E{k}"))
+
+fn mk_opt_in(k: i64) -> Result<In, text>?:
+    if k == 0:
+        return None
+    Some(Ok(In(a: "v{k}")))
+
+fn mk_opt_num(k: i64) -> Result<i64, i64>?:
+    if k == 0:
+        return None
+    Some(Ok(k))
+
+fn mk_opt_list(k: i64) -> Result<[text], text>?:
+    if k == 0:
+        return None
+    Some(Ok(["v{k}"]))
+
+fn mk_opt_cls(c: C, present: bool) -> Result<C, text>?:
+    if not present:
+        return None
+    Some(Ok(c))
+
+fn mk_opt_zero(present: bool) -> Result<i64, text>?:
+    if not present:
+        return None
+    Some(Ok(0))
+
+fn mk_opt_f64(v: f64, present: bool) -> Result<f64, text>?:
+    if not present:
+        return None
+    Some(Ok(v))
+
+fn mk_opt_bool(v: bool, present: bool) -> Result<bool, text>?:
+    if not present:
+        return None
+    Some(Ok(v))
+
+fn mk_opt_unit(present: bool) -> Result<(), text>?:
+    if not present:
+        return None
+    Some(Ok(()))
+
+fn mk_opt_slist(k: i64) -> Result<[In], text>?:
+    if k == 0:
+        return None
+    Some(Ok([In(a: "v{k}")]))
+
+fn mk_opt_nest(k: i64) -> Result<Result<text, text>, text>?:
+    if k == 0:
+        return None
+    Some(Ok(Err("v{k}")))
+
+fn mk_oo(kind: i64) -> Option<Result<text, text>?>:
+    if kind == 0:
+        return None
+    if kind == 1:
+        return Some(None)
+    Some(Some(Ok("E{kind}")))
+
+fn main():
+    val opt_ok: Result<text, text>? = mk_opt_ok(1)
+    val opt_err: Result<text, text>? = mk_opt_err(1)
+    val opt_none: Result<text, text>? = mk_opt_ok(0)
+
+    print("ok_eq={opt_ok == Ok("E1")},{Ok("E1") == opt_ok},{opt_ok == Ok("E2")},{Ok("E2") == opt_ok}")
+    print("ok_ne={opt_ok != Ok("E1")},{Ok("E1") != opt_ok},{opt_ok != Ok("E2")},{Ok("E2") != opt_ok}")
+    print("ok_some={opt_ok == Some(Ok("E1"))},{Some(Ok("E1")) == opt_ok},{opt_ok != Some(Ok("E1"))},{opt_ok == Some(Ok("E2"))}")
+    print("ok_other={opt_ok == Err("E1")},{opt_ok == Some(Err("E1"))},{opt_ok == None},{None == opt_ok},{opt_ok != None},{opt_ok == mk_ok(1)},{mk_ok(1) == opt_ok},{opt_ok == mk_ok(2)}")
+
+    print("err_eq={opt_err == Err("E1")},{Err("E1") == opt_err},{opt_err != Err("E1")},{Err("E1") != opt_err},{opt_err == Some(Err("E1"))},{Some(Err("E1")) == opt_err},{opt_err == Ok("E1")}")
+
+    print("none_ok={opt_none == Ok("E1")},{Ok("E1") == opt_none},{opt_none != Ok("E1")},{Ok("E1") != opt_none}")
+    print("none_err={opt_none == Err("E1")},{Err("E1") == opt_none},{opt_none != Err("E1")},{Err("E1") != opt_none}")
+    print("none_some={opt_none == Some(Ok("E1"))},{Some(Ok("E1")) == opt_none},{opt_none != Some(Ok("E1"))},{opt_none == mk_ok(1)}")
+    print("none_none={opt_none == None},{None == opt_none},{opt_none != None},{None != opt_none}")
+
+    val opt_s: Result<In, text>? = mk_opt_in(1)
+    val opt_s_none: Result<In, text>? = mk_opt_in(0)
+    print("struct={opt_s == Ok(In(a: "v1"))},{Ok(In(a: "v1")) == opt_s},{opt_s == Ok(In(a: "v2"))},{opt_s != Ok(In(a: "v1"))},{opt_s == Some(Ok(In(a: "v1")))},{opt_s_none == Ok(In(a: "v1"))},{opt_s_none != Ok(In(a: "v1"))}")
+
+    val opt_n: Result<i64, i64>? = mk_opt_num(42)
+    val opt_n_none: Result<i64, i64>? = mk_opt_num(0)
+    print("num={opt_n == Ok(42)},{Ok(42) == opt_n},{opt_n == Ok(43)},{opt_n == Err(42)},{opt_n == Some(Ok(42))},{opt_n_none == Ok(42)},{opt_n_none != Ok(42)}")
+
+    val opt_l: Result<[text], text>? = mk_opt_list(1)
+    val opt_l_none: Result<[text], text>? = mk_opt_list(0)
+    print("list={opt_l == Ok(["v1"])},{Ok(["v1"]) == opt_l},{opt_l == Ok(["v2"])},{opt_l == Some(Ok(["v1"]))},{opt_l_none == Ok(["v1"])},{opt_l_none != Ok(["v1"])}")
+
+    val c1 = C(id: "x")
+    val c2 = C(id: "x")
+    val opt_c: Result<C, text>? = mk_opt_cls(c1, true)
+    val opt_c_none: Result<C, text>? = mk_opt_cls(c1, false)
+    print("cls={opt_c == Ok(c1)},{Ok(c1) == opt_c},{opt_c == Ok(c2)},{opt_c == Some(Ok(c1))},{opt_c == Some(Ok(c2))},{opt_c_none == Ok(c1)},{opt_c_none != Ok(c1)}")
+
+    var d: Dict<text, Result<text, text>> = {}
+    d["hit"] = mk_ok(1)
+    print("dict_hit={d.get("hit") == Ok("E1")},{Ok("E1") == d.get("hit")},{d.get("hit") == Some(Ok("E1"))},{d.get("hit") != Ok("E1")}")
+    print("dict_miss={d.get("miss") == Ok("E1")},{Ok("E1") == d.get("miss")},{d.get("miss") != Ok("E1")},{d.get("miss") == None}")
+
+    val dyn = "E{1}"
+    print("ctors={Some(Ok(dyn)) == Ok("E1")},{Ok("E1") == Some(Ok(dyn))},{Some(Ok(dyn)) != Err("E1")}")
+    print("two_some={Some(Ok(dyn)) == Some(Ok("E1"))},{Some(Ok(dyn)) == Some(Ok("E2"))},{Some(Ok(dyn)) == Some(Err("E1"))},{Some(Ok(dyn)) != Some(Ok("E1"))}")
+
+    val opt_zero: Result<i64, text>? = mk_opt_zero(true)
+    val opt_zero_none: Result<i64, text>? = mk_opt_zero(false)
+    print("zero={opt_zero == Ok(0)},{Ok(0) == opt_zero},{opt_zero == Ok(1)},{opt_zero == Some(Ok(0))},{opt_zero == None},{opt_zero_none == Ok(0)},{opt_zero_none != Ok(0)}")
+
+    val opt_f64: Result<f64, text>? = mk_opt_f64(1.5, true)
+    val opt_f64_none: Result<f64, text>? = mk_opt_f64(1.5, false)
+    print("f64={opt_f64 == Ok(1.5)},{Ok(1.5) == opt_f64},{opt_f64 == Ok(2.5)},{opt_f64 == Some(Ok(1.5))},{opt_f64_none == Ok(1.5)},{opt_f64_none != Ok(1.5)}")
+
+    val opt_bf: Result<bool, text>? = mk_opt_bool(false, true)
+    val opt_bt: Result<bool, text>? = mk_opt_bool(true, true)
+    val opt_bn: Result<bool, text>? = mk_opt_bool(false, false)
+    print("bool={opt_bf == Ok(false)},{opt_bf == Ok(true)},{opt_bt == Ok(true)},{opt_bf == Some(Ok(false))},{opt_bn == Ok(false)},{opt_bn != Ok(false)}")
+
+    val opt_u: Result<(), text>? = mk_opt_unit(true)
+    val opt_u_none: Result<(), text>? = mk_opt_unit(false)
+    print("unit={opt_u == Ok(())},{Ok(()) == opt_u},{opt_u == Err("no")},{opt_u == Some(Ok(()))},{opt_u_none == Ok(())},{opt_u_none != Ok(())}")
+
+    val opt_sl: Result<[In], text>? = mk_opt_slist(1)
+    val opt_sl_none: Result<[In], text>? = mk_opt_slist(0)
+    print("slist={opt_sl == Ok([In(a: "v1")])},{Ok([In(a: "v1")]) == opt_sl},{opt_sl == Ok([In(a: "v2")])},{opt_sl == Some(Ok([In(a: "v1")]))},{opt_sl_none == Ok([In(a: "v1")])},{opt_sl_none != Ok([In(a: "v1")])}")
+
+    val opt_nest: Result<Result<text, text>, text>? = mk_opt_nest(1)
+    val opt_nest_none: Result<Result<text, text>, text>? = mk_opt_nest(0)
+    print("nest={opt_nest == Ok(Err("v1"))},{Ok(Err("v1")) == opt_nest},{opt_nest == Ok(Err("v2"))},{opt_nest == Ok(Ok("v1"))},{opt_nest == Some(Ok(Err("v1")))},{opt_nest_none == Ok(Err("v1"))},{opt_nest_none != Ok(Err("v1"))}")
+
+    val oo_nn: Option<Result<text, text>?> = mk_oo(0)
+    val oo_sn: Option<Result<text, text>?> = mk_oo(1)
+    val oo_ss: Option<Result<text, text>?> = mk_oo(2)
+    val oo_ss2: Option<Result<text, text>?> = mk_oo(2)
+    print("oo={oo_sn == mk_oo(1)},{oo_sn == None},{oo_sn != None},{oo_nn == mk_oo(1)},{oo_nn == None},{oo_ss == oo_ss2},{oo_ss == oo_sn},{oo_sn == Ok("E1")},{oo_sn != Ok("E1")}")
+"""
+
+describe "native Result<T, E>? equality beside Ok(..) / Err(..) / Some(Ok(..)) / None":
+    if host_os() != "linux":
+        skip("executes Result<T, E>? equality natively with interpreter parity", "the link line uses Linux linker flags")
+    else:
+        it "executes Result<T, E>? equality natively with interpreter parity":
+            val expected =
+                "ok_eq=true,true,false,false\n" +
+                "ok_ne=false,false,true,true\n" +
+                "ok_some=true,true,false,false\n" +
+                "ok_other=false,false,false,false,true,true,true,false\n" +
+                "err_eq=true,true,false,false,true,true,false\n" +
+                "none_ok=false,false,true,true\n" +
+                "none_err=false,false,true,true\n" +
+                "none_some=false,false,true,false\n" +
+                "none_none=true,true,false,false\n" +
+                "struct=true,true,false,false,true,false,true\n" +
+                "num=true,true,false,false,true,false,true\n" +
+                "list=true,true,false,true,false,true\n" +
+                "cls=true,true,false,true,false,false,true\n" +
+                "dict_hit=true,true,true,false\n" +
+                "dict_miss=false,false,true,true\n" +
+                "ctors=true,true,true\n" +
+                "two_some=true,false,false,false\n" +
+                "zero=true,true,false,true,false,false,true\n" +
+                "f64=true,true,false,true,false,true\n" +
+                "bool=true,false,true,true,false,true\n" +
+                "unit=true,true,false,true,false,true\n" +
+                "slist=true,true,false,true,false,true\n" +
+                "nest=true,true,false,false,true,false,true\n" +
+                "oo=true,false,true,false,true,true,false,false,true\n"
+            expect(native_program_output(OPT_RESULT_EQ_NATIVE_SRC, "opt_result_eq_native")).to_equal(expected)

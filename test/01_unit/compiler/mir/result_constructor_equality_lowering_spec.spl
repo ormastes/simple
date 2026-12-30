@@ -28,6 +28,10 @@ use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
+class LoweredProgram:
+    mir: MirModule
+    errors: [text]
+
 val RESULT_EQ_SOURCE = r"""struct In:
     a: text
 class C:
@@ -44,6 +48,18 @@ fn done(k: i64) -> Result<(), text>:
     if k == 0: return Err("no")
     Ok(())
 fn num(k: i64) -> Result<i64, i64>: Ok(k)
+fn opt_ok(k: i64) -> Result<text, text>?:
+    if k == 0: return None
+    Some(Ok("E{k}"))
+fn opt_err(k: i64) -> Result<text, text>?:
+    if k == 0: return None
+    Some(Err("E{k}"))
+fn opt_rec(t: text) -> Result<In, text>?: Some(Ok(In(a: t)))
+fn opt_list(t: text) -> Result<[text], text>?: Some(Ok([t]))
+fn opt_cls(c: C) -> Result<C, text>?: Some(Ok(c))
+fn opt_num(k: i64) -> Result<i64, i64>?:
+    if k == 0: return None
+    Some(Ok(k))
 fn eq_err() -> bool: err(1) == Err("E1")
 fn ne_err() -> bool: err(1) != Err("E1")
 fn eq_ok() -> bool: okk(1) == Ok("E1")
@@ -63,16 +79,32 @@ fn eq_nested(t: text) -> bool: nest(t) == Ok(Err("b"))
 fn eq_class(c: C) -> bool: cls(c) == Ok(c)
 fn eq_unit() -> bool: done(1) == Ok(())
 fn eq_num() -> bool: num(1) == Ok(1)
+fn eq_opt_ok() -> bool: opt_ok(1) == Ok("E1")
+fn eq_opt_ok_left() -> bool: Ok("E1") == opt_ok(1)
+fn ne_opt_ok() -> bool: opt_ok(1) != Ok("E1")
+fn eq_opt_err() -> bool: opt_err(1) == Err("E1")
+fn eq_opt_err_left() -> bool: Err("E1") == opt_err(1)
+fn ne_opt_err() -> bool: opt_err(1) != Err("E1")
+fn eq_opt_some_ok() -> bool: opt_ok(1) == Some(Ok("E1"))
+fn eq_opt_some_ok_left() -> bool: Some(Ok("E1")) == opt_ok(1)
+fn ne_opt_some_ok() -> bool: opt_ok(1) != Some(Ok("E1"))
+fn eq_opt_none() -> bool: opt_ok(0) == None
+fn eq_opt_none_left() -> bool: None == opt_ok(0)
+fn eq_opt_vs_call() -> bool: opt_ok(1) == okk(1)
+fn eq_opt_struct(t: text) -> bool: opt_rec(t) == Ok(In(a: "b"))
+fn eq_opt_struct_some(t: text) -> bool: opt_rec(t) == Some(Ok(In(a: "b")))
+fn eq_opt_list(t: text) -> bool: opt_list(t) == Ok(["b"])
+fn eq_opt_class(c: C) -> bool: opt_cls(c) == Ok(c)
+fn eq_opt_num() -> bool: opt_num(1) == Ok(1)
+fn eq_opt_num_some() -> bool: opt_num(1) == Some(Ok(1))
+fn eq_some_ctor_vs_ctor(t: text) -> bool: Some(Ok(t)) == Ok("E1")
+fn eq_two_some_ctors(t: text) -> bool: Some(Ok(t)) == Some(Ok("E1"))
 fn main() -> i64: 0
 """
 
-class LoweredProgram:
-    mir: MirModule
-    errors: [text]
-
-fn lower_result_eq_program() -> LoweredProgram:
-    val ast = parse_full_frontend(RESULT_EQ_SOURCE, "result_eq.spl", "result_eq", Logger(level: 0))
-    var hir_lowering = HirLowering.with_filename("result_eq.spl")
+fn lower_source(source: text, mod_name: text) -> LoweredProgram:
+    val ast = parse_full_frontend(source, "{mod_name}.spl", mod_name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("{mod_name}.spl")
     val hir = hir_lowering.lower_module(ast)
     var options = CompileOptions.default()
     options.mode = CompileMode.Aot
@@ -80,14 +112,17 @@ fn lower_result_eq_program() -> LoweredProgram:
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.use_release_passes(driver_mir_release_passes(options))
     var closure: Dict<text, HirModule> = {}
-    closure["result_eq"] = hir
-    mir_lowering.prescan_module_struct_names(closure, "result_eq")
+    closure[mod_name] = hir
+    mir_lowering.prescan_module_struct_names(closure, mod_name)
     val mir = mir_lowering.lower_module(hir)
     var errors: [text] = []
     for error in mir_lowering.errors:
         if not error.message.contains("(warning under profile"):
             errors.push(error.message)
     LoweredProgram(mir: mir, errors: errors)
+
+fn lower_result_eq_program() -> LoweredProgram:
+    lower_source(RESULT_EQ_SOURCE, "result_eq")
 
 val PROGRAM = lower_result_eq_program()
 
@@ -107,7 +142,7 @@ fn called_name(callee: MirOperand) -> text:
 
 fn makes_result(name: text) -> bool:
     if name == "rt_enum_new": return true
-    for maker in ["err", "okk", "rec", "list", "recs", "opt", "nest", "cls", "done", "num"]:
+    for maker in ["err", "okk", "rec", "list", "recs", "opt", "nest", "cls", "done", "num", "opt_ok", "opt_err", "opt_rec", "opt_list", "opt_cls", "opt_num"]:
         if name == "result_eq." + maker: return true
     false
 
@@ -125,7 +160,7 @@ fn comparison_of(name: text) -> text:
                             val callee_name = called_name(callee)
                             if val made = dest:
                                 if makes_result(callee_name): handles[made.id] = true
-                            if callee_name in ["rt_enum_discriminant", "rt_text_eq_any", "rt_native_eq"] and not (callee_name in used):
+                            if callee_name in ["rt_is_none", "rt_is_some", "rt_unwrap_or_self", "rt_enum_discriminant", "rt_text_eq_any", "rt_native_eq"] and not (callee_name in used):
                                 used.push(callee_name)
                         case MirInstKind.Copy(dest, source):
                             if handles.contains(source.id): handles[dest.id] = true
@@ -142,6 +177,7 @@ fn comparison_of(name: text) -> text:
     "missing"
 
 val BY_TEXT = "rt_enum_discriminant rt_text_eq_any"
+val BY_OPT_TEXT = "rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_text_eq_any"
 
 describe "equality of a Result beside Ok(..) / Err(..)":
     it "lowers the program without an error":
@@ -165,7 +201,7 @@ describe "equality of a Result beside Ok(..) / Err(..)":
     it "compares struct, list, option and nested result payloads by content":
         expect(comparison_of("eq_struct")).to_equal(BY_TEXT)
         expect(comparison_of("eq_struct_list")).to_equal(BY_TEXT)
-        expect(comparison_of("eq_option")).to_equal(BY_TEXT)
+        expect(comparison_of("eq_option")).to_equal("rt_enum_discriminant rt_is_none rt_text_eq_any rt_unwrap_or_self")
         expect(comparison_of("eq_nested")).to_equal(BY_TEXT)
         expect(comparison_of("eq_list")).to_contain("rt_native_eq")
 
@@ -173,3 +209,49 @@ describe "equality of a Result beside Ok(..) / Err(..)":
         expect(comparison_of("eq_class")).to_contain("rt_native_eq")
         expect(comparison_of("eq_unit")).to_contain("rt_enum_discriminant")
         expect(comparison_of("eq_num")).to_equal("rt_native_eq")
+
+    it "guards None and compares Result? beside Ok(..) / Err(..) / Some(Ok(..)) by content":
+        expect(comparison_of("eq_opt_ok")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_ok_left")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("ne_opt_ok")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_err")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_err_left")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("ne_opt_err")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_some_ok")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_some_ok_left")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("ne_opt_some_ok")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_vs_call")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_some_ctor_vs_ctor")).to_equal("rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_text_eq_any rt_native_eq")
+        expect(comparison_of("eq_two_some_ctors")).to_equal("rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_text_eq_any rt_native_eq")
+
+    it "checks Result? vs None with presence test and compares struct, list, class, and num Result?":
+        expect(comparison_of("eq_opt_none")).to_equal("rt_is_none")
+        expect(comparison_of("eq_opt_none_left")).to_equal("rt_is_none")
+        expect(comparison_of("eq_opt_struct")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_struct_some")).to_equal(BY_OPT_TEXT)
+        expect(comparison_of("eq_opt_list")).to_equal("rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_native_eq rt_text_eq_any")
+        expect(comparison_of("eq_opt_class")).to_equal("rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_native_eq rt_text_eq_any")
+        expect(comparison_of("eq_opt_num")).to_equal("rt_is_none rt_unwrap_or_self rt_native_eq")
+        expect(comparison_of("eq_opt_num_some")).to_equal("rt_is_none rt_unwrap_or_self rt_native_eq")
+
+    it "rejects mismatched Ok/Err payloads in declared enum Result/Result? slots (fail closed)":
+        val good = lower_source(
+            "enum Wrap:\n    R(Result<i64, text>)\n    OptR(Result<i64, text>?)\nfn f() -> i64:\n    val a = Wrap.R(Ok(42))\n    val b = Wrap.R(Err(\"ok\"))\n    val c = Wrap.OptR(Some(Ok(42)))\n    0\n",
+            "wrap_good"
+        )
+        expect(good.errors.join("; ")).to_equal("")
+        val bad_ok = lower_source(
+            "enum Wrap:\n    R(Result<i64, text>)\nfn f() -> Wrap: Wrap.R(Ok(\"wrong\"))\n",
+            "wrap_bad_ok"
+        )
+        expect(bad_ok.errors.len() > 0).to_equal(true)
+        val bad_err = lower_source(
+            "enum Wrap:\n    R(Result<i64, text>)\nfn f() -> Wrap: Wrap.R(Err(123))\n",
+            "wrap_bad_err"
+        )
+        expect(bad_err.errors.len() > 0).to_equal(true)
+        val bad_opt_ok = lower_source(
+            "enum Wrap:\n    OptR(Result<i64, text>?)\nfn f() -> Wrap: Wrap.OptR(Some(Ok(\"wrong\")))\n",
+            "wrap_bad_opt_ok"
+        )
+        expect(bad_opt_ok.errors.len() > 0).to_equal(true)
