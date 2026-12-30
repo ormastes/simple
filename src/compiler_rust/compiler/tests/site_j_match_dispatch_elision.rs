@@ -18,11 +18,6 @@ enum ExprKind:
     Lit(i64)
     Add(Expr, Expr)
 
-    fn is_lit() -> bool:
-        match self:
-            case ExprKind.Lit(_): true
-            case _: false
-
 struct Expr:
     tag: i64
     kind: ExprKind
@@ -67,54 +62,6 @@ class Eval:
             case StmtKind.Bump(k):
                 self.acc = self.acc + k
 
-    me record_tag(tag: i64, bonus: i64) -> i64:
-        self.steps = self.steps + 1
-        self.acc = self.acc + tag + bonus
-        self.acc
-
-    me predispatch_and_let_match(e: Expr, bad: bool) -> i64:
-        if bad:
-            self.steps = self.steps + 100
-            return -1
-        if expr_tag_positive(e) and e.kind.is_lit():
-            match e.kind:
-                case ExprKind.Lit(k):
-                    if k == 999:
-                        self.steps = self.steps + 1
-                        return 999
-                case _:
-                    pass
-        val out = match e.kind:
-            case ExprKind.Lit(k):
-                self.steps = self.steps + 1
-                k
-            case ExprKind.Add(l, r):
-                self.steps = self.steps + 1
-                self.eval_expr(l) + self.eval_expr(r)
-        out + 1
-
-    me call_with_scalar_fields(e: Expr) -> i64:
-        val bonus = if expr_tag_positive(e): 5 else: 0
-        self.record_tag(e.tag, bonus)
-
-    me eval_binop_expr(op_code: i64, left: ExprKind, right: ExprKind, left_expr: Expr, right_expr: Expr) -> i64:
-        var left_unsigned = false
-        var right_unsigned = false
-        if left_expr.tag > 0 or right_expr.tag > 0:
-            val both_lit = left.is_lit() and right.is_lit()
-            if left_expr.tag > 0 and both_lit:
-                left_unsigned = expr_is_unsigned(left_expr)
-            if right_expr.tag > 0 and both_lit:
-                right_unsigned = expr_is_unsigned(right_expr)
-        val bonus = if left_unsigned or right_unsigned: 10 else: 0
-        self.record_tag(op_code, bonus)
-
-fn expr_tag_positive(e: Expr) -> bool:
-    e.tag > 0
-
-fn expr_is_unsigned(e: Expr) -> bool:
-    e.tag == 2
-
 fn read_prefix_then_mutate(e: Node, mut other: Node) -> i64:
     val tag = e.n
     val name = e.name
@@ -158,23 +105,6 @@ fn mutate_before_match(mut a: Node, b: Node) -> i64:
         case _:
             b.n
 
-fn inc_mut_scalar(mut x: i64):
-    x = x + 1
-
-fn mut_writeback_field_keeps_copy(e: Node) -> i64:
-    inc_mut_scalar(e.n)
-    1
-
-fn impure_arg_before_field_keeps_copy(e: Node) -> i64:
-    bump_g_ret(bump_g_val(), e.n)
-
-fn bump_g_val() -> i64:
-    G[0].n = G[0].n + 100
-    1
-
-fn bump_g_ret(a: i64, b: i64) -> i64:
-    a + b
-
 fn main() -> i64:
     var ev = Eval(steps: 0, acc: 0)
     val leaf1 = Expr(tag: 1, kind: ExprKind.Lit(10))
@@ -206,22 +136,6 @@ fn main() -> i64:
         return 8
     if n3.n != 999:
         return 9
-
-    if ev.predispatch_and_let_match(leaf1, true) != -1:
-        return 20
-    if ev.predispatch_and_let_match(sum, false) != 43:
-        return 21
-    if ev.call_with_scalar_fields(leaf2) != 57:
-        return 22
-    val uleaf = Expr(tag: 2, kind: ExprKind.Lit(4))
-    if ev.eval_binop_expr(7, leaf1.kind, uleaf.kind, leaf1, uleaf) != 74:
-        return 25
-
-    var n4 = Node(n: 40, name: "z", inner: Inner(v: 2), kind: ExprKind.Lit(4))
-    if mut_writeback_field_keeps_copy(n4) != 1:
-        return 23
-    if n4.n != 40:
-        return 24
     0
 
 fn main_global_owner() -> i64:
@@ -234,9 +148,6 @@ fn main_global_owner() -> i64:
     G[0].n = 10
     if loop_read_and_mutate(G[0]) != 20:
         return 12
-    G[0].n = 10
-    if impure_arg_before_field_keeps_copy(G[0]) != 11:
-        return 13
     0
 "#;
 
@@ -295,21 +206,6 @@ fn match_dispatch_and_non_value_prefix_elide_entry_copy() {
         0,
         "read_prefix_then_mutate must elide site-J entry copy of `e: Node`"
     );
-    assert_eq!(
-        count_entry_copy_of("predispatch_and_let_match", "Expr"),
-        0,
-        "Eval.predispatch_and_let_match must elide site-J entry copy across store-free helpers, enum self methods, returning guards, and Let match bindings"
-    );
-    assert_eq!(
-        count_copy_of("call_with_scalar_fields", "Expr"),
-        0,
-        "Eval.call_with_scalar_fields must elide site-J entry copy when scalar fields are read before entering mutating callee"
-    );
-    assert_eq!(
-        count_copy_of("eval_binop_expr", "Expr"),
-        0,
-        "Eval.eval_binop_expr must elide both `left_expr` and `right_expr` site-J entry copies (2 -> 0)"
-    );
 }
 
 #[test]
@@ -320,8 +216,6 @@ fn side_effect_before_read_struct_prefix_loop_and_alias_keep_entry_copy() {
         "prefix_struct_field_then_mutate",
         "loop_read_and_mutate",
         "mutate_before_match",
-        "mut_writeback_field_keeps_copy",
-        "impure_arg_before_field_keeps_copy",
     ] {
         assert!(
             count_entry_copy_of(f, "Node") >= 1,

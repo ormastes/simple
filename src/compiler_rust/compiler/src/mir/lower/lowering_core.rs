@@ -4841,78 +4841,20 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn expr_definitely_diverges(expr: &HirExpr) -> bool {
-        match &expr.kind {
-            HirExprKind::BuiltinCall { name, .. } => name == "rt_panic",
-            HirExprKind::LetIn { body, .. } => Self::expr_definitely_diverges(body),
-            HirExprKind::If {
-                then_branch,
-                else_branch: Some(else_branch),
-                ..
-            } => Self::expr_definitely_diverges(then_branch) && Self::expr_definitely_diverges(else_branch),
-            HirExprKind::Block(stmts) => Self::stmts_definitely_exit_function(stmts),
-            _ => false,
-        }
-    }
-
-    fn stmt_definitely_exits_function(stmt: &HirStmt) -> bool {
-        match stmt {
-            HirStmt::Return(_) => true,
-            HirStmt::Expr(expr) => Self::expr_definitely_diverges(expr),
-            HirStmt::If {
-                then_block,
-                else_block: Some(else_block),
-                ..
-            } => Self::stmts_definitely_exit_function(then_block) && Self::stmts_definitely_exit_function(else_block),
-            _ => false,
-        }
-    }
-
-    fn stmts_definitely_exit_function(stmts: &[HirStmt]) -> bool {
-        stmts.iter().any(Self::stmt_definitely_exits_function)
-    }
-
-    fn is_assignable_place_expr(expr: &HirExpr) -> bool {
-        matches!(
-            expr.kind,
-            HirExprKind::Local(_)
-                | HirExprKind::FieldAccess { .. }
-                | HirExprKind::Index { .. }
-                | HirExprKind::LetIn { .. }
-                | HirExprKind::Block(_)
-                | HirExprKind::If { .. }
-        )
-    }
-
-    fn call_param_known_immutable(&self, callee_name: &str, arity: usize, pos: usize) -> bool {
-        !self.private_dup_overloads.contains_key(callee_name)
-            && !self.extern_fn_name_set.contains(callee_name)
-            && !self.imported_function_names.contains(callee_name)
-            && !self.function_value_globals.contains(callee_name)
-            && self
-                .hir_functions_by_name
-                .get(callee_name)
-                .is_some_and(|f| f.params.len() == arity && f.params.get(pos).is_some_and(|p| !p.is_mutable()))
-    }
-
     fn stmts_reads_precede_side_effects(
         &self,
         body: &[HirStmt],
         param: usize,
         ctx: &CallTreeReadOnlyCtx<'_>,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool) {
         let mut saw_side_effect = false;
-        let mut definitely_returns = false;
         for stmt in body {
             if !saw_side_effect {
                 if self.leaf_stmt_ok(stmt, param, Some(ctx)) {
                     if super::array_move::count_mentions_stmt(stmt, param) > 0
                         && !self.prefix_stmt_binds_only_non_deep_words_from_param(stmt, param)
                     {
-                        return (false, true, false);
-                    }
-                    if Self::stmt_definitely_exits_function(stmt) {
-                        definitely_returns = true;
+                        return (false, true);
                     }
                     continue;
                 }
@@ -4923,122 +4865,40 @@ impl<'a> MirLowerer<'a> {
                     ..
                 } = stmt
                 {
-                    let (c_ok, c_se) = self.expr_reads_precede_side_effects(condition, param, ctx);
-                    if !c_ok {
-                        return (false, true, false);
+                    if !self.leaf_expr_ok(condition, param, Some(ctx)) {
+                        return (false, true);
                     }
-                    if c_se {
-                        let branches_mention = then_block
-                            .iter()
-                            .any(|s| super::array_move::count_mentions_stmt(s, param) > 0)
-                            || else_block
-                                .as_ref()
-                                .is_some_and(|eb| eb.iter().any(|s| super::array_move::count_mentions_stmt(s, param) > 0));
-                        if branches_mention {
-                            return (false, true, false);
-                        }
-                        if Self::stmt_definitely_exits_function(stmt) {
-                            definitely_returns = true;
-                        } else {
-                            saw_side_effect = true;
-                        }
-                        continue;
-                    }
-                    let (t_ok, t_se, t_ret) = self.stmts_reads_precede_side_effects(then_block, param, ctx);
-                    let (e_ok, e_se, e_ret) = else_block
+                    let (t_ok, t_se) = self.stmts_reads_precede_side_effects(then_block, param, ctx);
+                    let (e_ok, e_se) = else_block
                         .as_ref()
-                        .map_or((true, false, false), |eb| self.stmts_reads_precede_side_effects(eb, param, ctx));
+                        .map_or((true, false), |eb| self.stmts_reads_precede_side_effects(eb, param, ctx));
                     if !t_ok || !e_ok {
-                        return (false, true, false);
+                        return (false, true);
                     }
-                    if t_ret && e_ret {
-                        definitely_returns = true;
-                    } else if (!t_ret && t_se) || (!e_ret && e_se) {
+                    if t_se || e_se {
                         saw_side_effect = true;
                     }
                     continue;
                 }
-                if let HirStmt::Return(opt_expr) = stmt {
-                    if let Some(expr) = opt_expr {
-                        let (e_ok, _) = self.expr_reads_precede_side_effects(expr, param, ctx);
-                        if !e_ok {
-                            return (false, true, false);
-                        }
-                    }
-                    definitely_returns = true;
-                    continue;
-                }
-                if let HirStmt::Expr(expr) = stmt {
+                if let HirStmt::Expr(expr) | HirStmt::Return(Some(expr)) = stmt {
                     let (e_ok, e_se) = self.expr_reads_precede_side_effects(expr, param, ctx);
                     if !e_ok {
-                        return (false, true, false);
+                        return (false, true);
                     }
-                    if Self::expr_definitely_diverges(expr) {
-                        definitely_returns = true;
-                    } else if e_se {
+                    if e_se {
                         saw_side_effect = true;
                     }
                     continue;
                 }
-                if let HirStmt::Let {
-                    local_index,
-                    ty,
-                    value: Some(expr),
-                } = stmt
-                {
-                    if *local_index != param
-                        && (!Self::expr_mentions_local(expr, param)
-                            || (self.is_prefix_safe_non_value_word(*ty) && self.is_prefix_safe_non_value_word(expr.ty)))
-                    {
-                        let (e_ok, e_se) = self.expr_reads_precede_side_effects(expr, param, ctx);
-                        if !e_ok {
-                            return (false, true, false);
-                        }
-                        if Self::expr_definitely_diverges(expr) {
-                            definitely_returns = true;
-                        } else if e_se {
-                            saw_side_effect = true;
-                        }
-                        continue;
-                    }
-                }
-                if let HirStmt::Assign { target, value } = stmt {
-                    if matches!(target.kind, HirExprKind::Local(idx) if idx != param)
-                        && (!Self::expr_mentions_local(value, param)
-                            || (self.is_prefix_safe_non_value_word(target.ty)
-                                && self.is_prefix_safe_non_value_word(value.ty)))
-                    {
-                        let (e_ok, e_se) = self.expr_reads_precede_side_effects(value, param, ctx);
-                        if !e_ok {
-                            return (false, true, false);
-                        }
-                        if Self::expr_definitely_diverges(value) {
-                            definitely_returns = true;
-                        } else if e_se {
-                            saw_side_effect = true;
-                        }
-                        continue;
-                    }
-                }
                 if super::array_move::count_mentions_stmt(stmt, param) > 0 {
-                    return (false, true, false);
+                    return (false, true);
                 }
-                if Self::stmt_definitely_exits_function(stmt) {
-                    definitely_returns = true;
-                } else {
-                    saw_side_effect = true;
-                }
-            } else {
-                if super::array_move::count_mentions_stmt(stmt, param) > 0 {
-                    return (false, true, false);
-                }
-                if Self::stmt_definitely_exits_function(stmt) {
-                    definitely_returns = true;
-                }
+                saw_side_effect = true;
+            } else if super::array_move::count_mentions_stmt(stmt, param) > 0 {
+                return (false, true);
             }
         }
-        let fallthrough_se = !definitely_returns && saw_side_effect;
-        (true, fallthrough_se, definitely_returns)
+        (true, saw_side_effect)
     }
 
     fn expr_reads_precede_side_effects(
@@ -5052,106 +4912,32 @@ impl<'a> MirLowerer<'a> {
         }
         match &expr.kind {
             HirExprKind::LetIn { local_idx, value, body } => {
-                if *local_idx == param {
+                if *local_idx == param || !self.leaf_expr_ok(value, param, Some(ctx)) {
                     return (false, true);
                 }
-                if self.leaf_expr_ok(value, param, Some(ctx)) {
-                    if Self::expr_mentions_local(value, param)
-                        && !self.is_prefix_safe_non_value_word(value.ty)
-                        && !Self::is_prefix_safe_enum_payload_expr(value)
-                    {
-                        return (false, true);
-                    }
-                    return self.expr_reads_precede_side_effects(body, param, ctx);
+                if Self::expr_mentions_local(value, param)
+                    && !self.is_prefix_safe_non_value_word(value.ty)
+                    && !Self::is_prefix_safe_enum_payload_expr(value)
+                {
+                    return (false, true);
                 }
-                if !Self::expr_mentions_local(value, param) || self.is_prefix_safe_non_value_word(value.ty) {
-                    let (v_ok, v_se) = self.expr_reads_precede_side_effects(value, param, ctx);
-                    if !v_ok {
-                        return (false, true);
-                    }
-                    if v_se {
-                        return (!Self::expr_mentions_local(body, param), true);
-                    }
-                    return self.expr_reads_precede_side_effects(body, param, ctx);
-                }
-                (false, true)
+                self.expr_reads_precede_side_effects(body, param, ctx)
             }
             HirExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                let (c_ok, c_se) = self.expr_reads_precede_side_effects(condition, param, ctx);
-                if !c_ok {
+                if !self.leaf_expr_ok(condition, param, Some(ctx)) {
                     return (false, true);
-                }
-                if c_se {
-                    let branches_mention = Self::expr_mentions_local(then_branch, param)
-                        || else_branch
-                            .as_ref()
-                            .is_some_and(|eb| Self::expr_mentions_local(eb, param));
-                    return (!branches_mention, true);
                 }
                 let (t_ok, t_se) = self.expr_reads_precede_side_effects(then_branch, param, ctx);
                 let (e_ok, e_se) = else_branch
                     .as_ref()
                     .map_or((true, false), |eb| self.expr_reads_precede_side_effects(eb, param, ctx));
-                let t_div = Self::expr_definitely_diverges(then_branch);
-                let e_div = else_branch.as_ref().is_some_and(|eb| Self::expr_definitely_diverges(eb));
-                (t_ok && e_ok, (!t_div && t_se) || (!e_div && e_se))
+                (t_ok && e_ok, t_se || e_se)
             }
-            HirExprKind::Block(stmts) => {
-                let (ok, se, _) = self.stmts_reads_precede_side_effects(stmts, param, ctx);
-                (ok, se)
-            }
-            HirExprKind::Call { func, args } => {
-                if let HirExprKind::Global(callee_name) = &func.kind {
-                    let all_args_ok = args.iter().enumerate().all(|(pos, a)| {
-                        self.leaf_expr_ok(a, param, Some(ctx))
-                            && (!Self::expr_mentions_local(a, param)
-                                || (self.is_prefix_safe_non_value_word(a.ty)
-                                    && (!Self::is_assignable_place_expr(a)
-                                        || self.call_param_known_immutable(callee_name, args.len(), pos))))
-                    });
-                    if all_args_ok {
-                        return (true, true);
-                    }
-                }
-                (!Self::expr_mentions_local(expr, param), true)
-            }
-            HirExprKind::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } => {
-                if !Self::expr_mentions_local(receiver, param) && self.leaf_expr_ok(receiver, param, Some(ctx)) {
-                    let owner_name = self
-                        .type_registry
-                        .and_then(|r| match r.get(receiver.ty) {
-                            Some(crate::hir::HirType::Struct { name, .. } | crate::hir::HirType::Enum { name, .. })
-                                if self.trait_infos.is_none_or(|ti| !ti.contains_key(name)) =>
-                            {
-                                Some(name.as_str())
-                            }
-                            _ => None,
-                        });
-                    let all_args_ok = args.iter().enumerate().all(|(pos, a)| {
-                        self.leaf_expr_ok(a, param, Some(ctx))
-                            && (!Self::expr_mentions_local(a, param)
-                                || (self.is_prefix_safe_non_value_word(a.ty)
-                                    && (!Self::is_assignable_place_expr(a)
-                                        || owner_name.is_some_and(|owner| {
-                                            let qualified = format!("{owner}.{method}");
-                                            self.call_param_known_immutable(&qualified, args.len() + 1, pos + 1)
-                                        }))))
-                    });
-                    if all_args_ok {
-                        return (true, true);
-                    }
-                }
-                (!Self::expr_mentions_local(expr, param), true)
-            }
+            HirExprKind::Block(stmts) => self.stmts_reads_precede_side_effects(stmts, param, ctx),
             _ => {
                 if Self::expr_mentions_local(expr, param) {
                     (false, true)
@@ -5162,25 +4948,23 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    /// True when every read of `param` sits in a store-free acyclic prefix of
-    /// `body` (admitting whole-module store-free `call_tree_read_only_params`
-    /// helpers, returning guard branches whose non-returning fallthrough path
-    /// is store-free, `Let`/`Assign` of non-deep-copied words, and mutating
-    /// calls whose arguments read only non-deep-copied words from `param`
-    /// before entering the callee), with no `Index` writes, closures, loop
-    /// mentions, or deep-copied value-struct/container locals derived from
-    /// `param` surviving into a side effect.
+    /// True when every read of `param` sits in a store-free, call-free acyclic
+    /// prefix of `body` (no `Index` writes, no user calls, no closures, no
+    /// loop mentions, no deep-copied value-struct/container locals derived from
+    /// `param`), and neither `param` nor any value derived from it is
+    /// referenced from the first non-leaf statement onward.
+    ///
+    /// Even if the suffix calls arbitrary mutating functions or writes a `mut`
+    /// sibling parameter, all observations of `param` have already completed
+    /// in non-deep-copied words (scalars, `String`, `Enum`, or
+    /// `rt_enum_payload` reads) before any write can happen.
     pub(super) fn struct_param_reads_precede_side_effects(&self, body: &[HirStmt], param: usize) -> bool {
-        if super::returned_struct_free::has_defer(body)
-            || super::returned_struct_free::has_transient_scope_control(body)
-        {
-            return false;
-        }
-        let store_free_prefix_ctx = CallTreeReadOnlyCtx {
-            admitted: &self.call_tree_read_only_params,
+        let empty = HashMap::new();
+        let no_calls_or_index_writes = CallTreeReadOnlyCtx {
+            admitted: &empty,
             disjoint_mut_target: None,
         };
-        let (ok, _, _) = self.stmts_reads_precede_side_effects(body, param, &store_free_prefix_ctx);
+        let (ok, _) = self.stmts_reads_precede_side_effects(body, param, &no_calls_or_index_writes);
         ok
     }
 
@@ -5702,10 +5486,7 @@ impl<'a> MirLowerer<'a> {
                 let is_concrete_type = self
                     .type_registry
                     .and_then(|r| r.get(receiver.ty))
-                    .is_some_and(|ty| {
-                        matches!(ty, crate::hir::HirType::Struct { .. })
-                            || matches!(ty, crate::hir::HirType::Enum { name, .. } if !matches!(name.as_str(), "Option" | "Result"))
-                    });
+                    .is_some_and(|ty| matches!(ty, crate::hir::HirType::Struct { .. }));
                 let Some(owner_name) = is_concrete_type
                     .then(|| self.type_registry.and_then(|r| r.get_type_name(receiver.ty)))
                     .flatten()

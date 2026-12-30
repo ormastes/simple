@@ -1518,3 +1518,173 @@ fn main() -> i64:
         );
     }
 }
+
+#[test]
+fn generic_type_static_call_returning_result_is_not_typed_as_struct() {
+    // Regression for PR #22433 HOLD item 1 (`sosix/fs.spl:90` and
+    // `file_fiber_tldr_bridge_v1.spl:74`): `Ring<i64, text>.create(4)` where
+    // `static fn create(..) -> Result<Ring<A, B>, text>` must preserve its
+    // `Result` return type instead of clobbering `res.ty` with `struct Ring`.
+    let src = "\
+class Ring<A, B>:
+    cap: i64
+    static fn create(n: i64) -> Result<Ring<A, B>, text>:
+        if n <= 0:
+            return Err(\"bad\")
+        Ok(Ring<A, B>(cap: n))
+
+fn probe(n: i64) -> i64:
+    match Ring<i64, text>.create(n):
+        case Ok(x): x.cap
+        case Err(_): -1
+
+fn main() -> i64:
+    probe(4) * 10 + probe(0)
+";
+    parse_and_lower(src).expect("Ring<i64, text>.create(n) returning Result must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("Ring<i64, text>.create(n) returning Result must pass interp guard & eval"),
+        39
+    );
+
+    // Matching `Some(_)` on `Ring<i64, text>.create(4)` (which returns `Result`)
+    // must report `found Result`, never `found struct Ring`.
+    let wrong_family = "\
+class Ring<A, B>:
+    cap: i64
+    static fn create(n: i64) -> Result<Ring<A, B>, text>:
+        Ok(Ring<A, B>(cap: n))
+
+fn main() -> i64:
+    match Ring<i64, text>.create(4):
+        case Some(x): x.cap
+        case _: 0
+";
+    let hir_msg = lower_err(wrong_family);
+    assert!(
+        hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Result"),
+        "expected `found Result` on `Some` match over Ring<..>.create(..), got `{hir_msg}`"
+    );
+    let eval_msg = eval_err(wrong_family);
+    assert!(
+        eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Result"),
+        "expected interp `found Result` on `Some` match over Ring<..>.create(..), got `{eval_msg}`"
+    );
+}
+
+#[test]
+fn coalesce_optional_result_with_result_unwraps_to_result() {
+    // Regression for PR #22433 HOLD item 2: `match opt() ?? conv()` where
+    // `opt() -> Result<i64, text>?` (or `Option<Result<i64, text>>`) and
+    // `conv() -> Result<i64, text>` coalesces to `Result<i64, text>`, not `Option`.
+    let src = "\
+fn opt_res(kind: i64) -> Result<i64, text>?:
+    if kind == 1:
+        return Some(Ok(40))
+    if kind == 2:
+        return Some(Err(\"e1\"))
+    None
+
+fn conv_res(v: i64) -> Result<i64, text>:
+    if v > 0:
+        return Ok(v)
+    Err(\"e2\")
+
+fn run_case(kind: i64, fallback: i64) -> i64:
+    match opt_res(kind) ?? conv_res(fallback):
+        case Ok(x): x
+        case Err(_): -1
+
+fn main() -> i64:
+    run_case(1, 7) + run_case(2, 7) + run_case(0, 7) + run_case(0, 0)
+";
+    parse_and_lower(src).expect("`opt() ?? conv()` coalescing Result<T, E>? with Result<T, E> must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("`opt() ?? conv()` coalescing Result<T, E>? with Result<T, E> must eval"),
+        40 - 1 + 7 - 1
+    );
+
+    // Coalescing TWO optional Results (`opt1() ?? opt2()`) remains `Option` and still rejects `Ok(_)`.
+    let still_optional = "\
+fn opt_res(kind: i64) -> Result<i64, text>?:
+    if kind == 1:
+        return Some(Ok(40))
+    None
+
+fn main() -> i64:
+    match opt_res(0) ?? opt_res(1):
+        case Ok(x): x
+        case _: 0
+";
+    let hir_msg = lower_err(still_optional);
+    assert!(
+        hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Option"),
+        "expected `opt1() ?? opt2()` to stay Option and reject `Ok(_)`, got `{hir_msg}`"
+    );
+    let eval_msg = eval_err(still_optional);
+    assert!(
+        eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Option"),
+        "expected interp `opt1() ?? opt2()` to stay Option and reject `Ok(_)`, got `{eval_msg}`"
+    );
+}
+
+#[test]
+fn raw_and_borrow_pointer_to_result_accepted_in_ok_err_match() {
+    // Regression for PR #22433 HOLD item 3: `r: *Result<i64, text>` lowers to
+    // `HirType::Pointer { kind: PointerKind::Shared, .. }` without `optional_type_ids`,
+    // and must unwrap like `&Result<i64, text>` rather than being misclassified as `T?` (`Option`).
+    let src = "\
+fn inspect_raw_ptr(r: *Result<i64, text>) -> i64:
+    match r:
+        case Ok(v): v
+        case Err(_): -1
+
+fn inspect_borrow(r: &Result<i64, text>) -> i64:
+    match r:
+        case Ok(v): v
+        case Err(_): -1
+
+fn main() -> i64:
+    0
+";
+    parse_and_lower(src).expect("`*Result<i64, text>` and `&Result<i64, text>` must be accepted on Ok/Err arms");
+    let ast = Parser::new(src).parse().expect("parse pointer-to-Result source");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "interp_ast_guard must accept `*Result<i64, text>` and `&Result<i64, text>` on Ok/Err arms"
+    );
+}
+
+#[test]
+fn fn_typed_parameter_and_local_shadowing_global_fn_do_not_use_global_return_type() {
+    // Regression for PR #22433 HOLD item 4: a function-typed parameter or local
+    // callable bearing the same name as a global `fn compute() -> i64` shadows the
+    // global function in both HIR and `interp_ast_guard`.
+    let src = "\
+fn compute() -> i64:
+    99
+
+fn run_param(compute: fn() -> Result<i64, text>) -> i64:
+    match compute():
+        case Ok(v): v
+        case Err(_): -1
+
+fn run_local() -> i64:
+    val compute = \\: Ok(25)
+    match compute():
+        case Ok(v): v
+        case Err(_): -1
+
+fn mk_ok() -> Result<i64, text>:
+    Ok(17)
+
+fn main() -> i64:
+    run_param(mk_ok) + run_local() + compute()
+";
+    parse_and_lower(src).expect("fn-typed param and lambda local shadowing global `compute() -> i64` must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("fn-typed param and lambda local shadowing global `compute() -> i64` must eval"),
+        17 + 25 + 99
+    );
+}

@@ -472,12 +472,11 @@ pub(crate) fn never_result_pattern_type_name(
     }
     match ty {
         HirType::Nil => Some("nil".to_string()),
-        // `T?` (and `*T` shared pointer) is never `Result<T, E>`; `&Result`
-        // (`Borrow`/`BorrowMut`) stays silent so auto-deref pattern matches pass.
-        HirType::Pointer {
-            kind: crate::hir::PointerKind::Shared,
-            ..
-        } => Some("Option".to_string()),
+        // Without `TypeRegistry::optional_inner` provenance, `HirType::Pointer`
+        // (`PointerKind::Shared`) is shared between `T?` and `*T` (`r: *Result<..>`).
+        // When provenance is unknown, stay silent; `report_if_never_option_for_type_id`
+        // checks `types.optional_inner` and unwraps non-optional `*T` / `&T` pointers.
+        HirType::Pointer { .. } => None,
         HirType::Struct { name, .. } if !is_builtin_result_name(name) => Some(format!("struct `{name}`")),
         HirType::Enum { name, variants, .. } => {
             if is_builtin_result_name(name) {
@@ -539,10 +538,10 @@ impl DiagLocation<'_> {
 /// Report an `Option`/`Result` pattern lowered against a scrutinee whose static
 /// type can never be one.
 ///
-/// `Some`/`None` over a bare scalar/text subject is a hard compile error by
-/// default (owner decision 2026-11-13, as Rust E0308 / Swift): the #8675
-/// silent "flat bind" was removed. `Ok`/`Err` stay on the staged
-/// `SIMPLE_DIAG_OPTION_PATTERN_SHAPE` gate.
+/// Both `Some`/`None` over a non-`Option` subject and `Ok`/`Err` over a
+/// provably non-`Result` subject are hard compile errors by default (`SPL-PAT-001`),
+/// with `SIMPLE_DIAG_OPTION_PATTERN_SHAPE=0|off|1|warn` overriding `Ok`/`Err`.
+/// Whenever a scrutinee's type is not known for certain, the check stays silent.
 ///
 /// `subject_ty` is the resolved `HirType` of the scrutinee, or `None` when the
 /// lowerer could not resolve it (in which case nothing is reported).
@@ -553,6 +552,55 @@ pub(crate) fn report_if_never_option(
     location: DiagLocation<'_>,
 ) -> Result<(), LowerError> {
     report_if_never_option_with_owner(None, variant, subject_ty, form, location)
+}
+
+/// Registry-aware entry point used by HIR statement and expression pattern
+/// lowering: distinguishes genuine `T?` optionals (`types.optional_inner`) from
+/// raw/borrowed pointers (`*Result<T, E>`, `&Result<T, E>`), unwrapping
+/// non-optional pointer wrappers on `Ok`/`Err` patterns before checking.
+pub(crate) fn report_if_never_option_for_type_id(
+    pattern_owner: Option<&str>,
+    variant: &str,
+    subject_ty_id: crate::hir::TypeId,
+    types: &crate::hir::TypeRegistry,
+    form: &str,
+    location: DiagLocation<'_>,
+) -> Result<(), LowerError> {
+    let option_owner = is_option_pattern_owner(pattern_owner);
+    let result_owner = is_result_pattern_owner(pattern_owner);
+    let option_variant = option_owner && matches!(variant, "Some" | "None" | "nil");
+    let result_variant = result_owner && matches!(variant, "Ok" | "Err");
+    if result_variant && !option_variant {
+        let mut cur = subject_ty_id;
+        for _ in 0..4 {
+            if types.optional_inner(cur).is_some() {
+                let option_marker = HirType::Enum {
+                    name: "Option".to_string(),
+                    variants: Vec::new(),
+                    generic_params: Vec::new(),
+                    is_generic_template: false,
+                    type_bindings: std::collections::HashMap::new(),
+                };
+                return report_if_never_option_with_owner(
+                    pattern_owner,
+                    variant,
+                    Some(&option_marker),
+                    form,
+                    location,
+                );
+            }
+            match types.get(cur) {
+                Some(HirType::Pointer { inner, .. }) => {
+                    cur = *inner;
+                }
+                resolved => {
+                    return report_if_never_option_with_owner(pattern_owner, variant, resolved, form, location);
+                }
+            }
+        }
+        return Ok(());
+    }
+    report_if_never_option_with_owner(pattern_owner, variant, types.get(subject_ty_id), form, location)
 }
 
 pub(crate) fn report_if_never_option_with_owner(
@@ -638,6 +686,7 @@ mod interp_ast_guard {
         Optional(Box<AstShape>),
         Result(Box<AstShape>),
         Array(Box<AstShape>),
+        Fn(Box<AstShape>),
         Union(Vec<AstShape>),
         Tuple,
         Dict,
@@ -652,6 +701,7 @@ mod interp_ast_guard {
                 AstShape::Unknown | AstShape::Optional(_) | AstShape::Union(_) => None,
                 AstShape::Result(_) => Some("Result"),
                 AstShape::Array(_) => Some("Array"),
+                AstShape::Fn(_) => Some("fn"),
                 AstShape::Tuple => Some("Tuple"),
                 AstShape::Dict => Some("Dict"),
                 AstShape::Struct(name) | AstShape::UserEnum(name) => Some(name.as_str()),
@@ -672,6 +722,7 @@ mod interp_ast_guard {
                 }
                 AstShape::Result(_) => "Result".to_string(),
                 AstShape::Array(_) => "array".to_string(),
+                AstShape::Fn(_) => "fn".to_string(),
                 AstShape::Union(members) => {
                     let parts: Vec<String> = members
                         .iter()
@@ -799,6 +850,7 @@ mod interp_ast_guard {
             | AstShape::UserEnum(_)
             | AstShape::Result(_)
             | AstShape::Array(_)
+            | AstShape::Fn(_)
             | AstShape::Tuple
             | AstShape::Dict => Some(format!(
                 "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
@@ -1120,7 +1172,11 @@ mod interp_ast_guard {
             Type::Array { element, .. } => {
                 AstShape::Array(Box::new(ast_type_to_shape(element, generic_params, structs, enums)))
             }
-            Type::Function { .. } => AstShape::Scalar("fn"),
+            Type::Function { ret, .. } => AstShape::Fn(Box::new(
+                ret.as_deref()
+                    .map(|r| ast_type_to_shape(r, generic_params, structs, enums))
+                    .unwrap_or(AstShape::Unknown),
+            )),
             Type::Capability { inner, .. } => ast_type_to_shape(inner, generic_params, structs, enums),
             _ => AstShape::Unknown,
         }
@@ -2160,61 +2216,80 @@ mod interp_ast_guard {
                     }
                 }
                 Expr::GenericInst { expr, .. } => self.infer_expr_shape(expr),
-                Expr::Call { callee, args } => match callee.as_ref() {
-                    Expr::Identifier(name) => match name.as_str() {
-                        "Some" => {
-                            let inner = args
-                                .first()
-                                .map(|a| self.infer_expr_shape(&a.value))
-                                .unwrap_or(AstShape::Unknown);
-                            AstShape::Optional(Box::new(inner))
-                        }
-                        "Ok" => {
-                            let inner = args
-                                .first()
-                                .map(|a| self.infer_expr_shape(&a.value))
-                                .unwrap_or(AstShape::Unknown);
-                            AstShape::Result(Box::new(inner))
-                        }
-                        "Err" => AstShape::Result(Box::new(AstShape::Unknown)),
-                        _ if self.symbols.structs.contains(name) => AstShape::Struct(name.clone()),
-                        _ => self.fn_return_shape(name),
-                    },
-                    Expr::Path(parts) if parts.len() == 2 => {
-                        self.infer_static_member_shape(&parts[0], &parts[1], Some(args))
-                    }
-                    Expr::FieldAccess { receiver, field } => {
-                        if let Expr::Identifier(owner) = receiver.as_ref() {
-                            if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
-                                if let Some(self_owner) = &self.current_self_owner {
-                                    return self
-                                        .symbols
-                                        .method_returns
-                                        .get(&(self_owner.clone(), field.clone()))
-                                        .cloned()
+                Expr::Call { callee, args } => {
+                    let base_callee = peel_generic_inst(callee);
+                    match base_callee {
+                        Expr::Identifier(name) => {
+                            // A local or parameter in `self.env` shadows any global
+                            // function or struct constructor of the same name.
+                            if let Some(bound) = self.env.get(name) {
+                                return match bound {
+                                    AstShape::Fn(ret) => (**ret).clone(),
+                                    AstShape::Optional(inner) => match inner.as_ref() {
+                                        AstShape::Fn(ret) => (**ret).clone(),
+                                        _ => AstShape::Unknown,
+                                    },
+                                    _ => AstShape::Unknown,
+                                };
+                            }
+                            match name.as_str() {
+                                "Some" => {
+                                    let inner = args
+                                        .first()
+                                        .map(|a| self.infer_expr_shape(&a.value))
                                         .unwrap_or(AstShape::Unknown);
+                                    AstShape::Optional(Box::new(inner))
+                                }
+                                "Ok" => {
+                                    let inner = args
+                                        .first()
+                                        .map(|a| self.infer_expr_shape(&a.value))
+                                        .unwrap_or(AstShape::Unknown);
+                                    AstShape::Result(Box::new(inner))
+                                }
+                                "Err" => AstShape::Result(Box::new(AstShape::Unknown)),
+                                _ if self.symbols.structs.contains(name) => AstShape::Struct(name.clone()),
+                                _ => self.fn_return_shape(name),
+                            }
+                        }
+                        Expr::Path(parts) if parts.len() == 2 => {
+                            self.infer_static_member_shape(&parts[0], &parts[1], Some(args))
+                        }
+                        Expr::FieldAccess { receiver, field } => {
+                            let recv_base = peel_generic_inst(receiver);
+                            if let Expr::Identifier(owner) = recv_base {
+                                if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
+                                    if let Some(self_owner) = &self.current_self_owner {
+                                        return self
+                                            .symbols
+                                            .method_returns
+                                            .get(&(self_owner.clone(), field.clone()))
+                                            .cloned()
+                                            .unwrap_or(AstShape::Unknown);
+                                    }
+                                }
+                                if self.is_static_type_receiver(owner) {
+                                    return self.infer_static_member_shape(owner, field, Some(args));
                                 }
                             }
-                            if self.is_static_type_receiver(owner) {
-                                return self.infer_static_member_shape(owner, field, Some(args));
+                            match self.infer_expr_shape(receiver) {
+                                AstShape::Struct(owner) | AstShape::UserEnum(owner) => self
+                                    .symbols
+                                    .method_returns
+                                    .get(&(owner, field.clone()))
+                                    .cloned()
+                                    .unwrap_or(AstShape::Unknown),
+                                _ => AstShape::Unknown,
                             }
                         }
-                        match self.infer_expr_shape(receiver) {
-                            AstShape::Struct(owner) | AstShape::UserEnum(owner) => self
-                                .symbols
-                                .method_returns
-                                .get(&(owner, field.clone()))
-                                .cloned()
-                                .unwrap_or(AstShape::Unknown),
-                            _ => AstShape::Unknown,
-                        }
+                        _ => AstShape::Unknown,
                     }
-                    _ => AstShape::Unknown,
-                },
+                }
                 Expr::MethodCall {
                     receiver, method, args, ..
                 } => {
-                    if let Expr::Identifier(owner) = receiver.as_ref() {
+                    let recv_base = peel_generic_inst(receiver);
+                    if let Expr::Identifier(owner) = recv_base {
                         if owner == "self" && matches!(self.env.get("self"), None | Some(AstShape::Unknown)) {
                             if let Some(self_owner) = &self.current_self_owner {
                                 return self
@@ -2295,9 +2370,24 @@ mod interp_ast_guard {
                 Expr::Cast { target_type, .. } => {
                     ast_type_to_shape(target_type, &[], &self.symbols.structs, &self.symbols.enums)
                 }
-                Expr::UnwrapOr { expr, .. } | Expr::ForceUnwrap(expr) | Expr::Coalesce { expr, .. } => {
-                    match self.infer_expr_shape(expr) {
-                        AstShape::Optional(inner) | AstShape::Result(inner) => *inner,
+                Expr::UnwrapOr { expr, .. } | Expr::ForceUnwrap(expr) => match self.infer_expr_shape(expr) {
+                    AstShape::Optional(inner) | AstShape::Result(inner) => *inner,
+                    _ => AstShape::Unknown,
+                },
+                Expr::Coalesce { expr, default } => {
+                    let lhs = self.infer_expr_shape(expr);
+                    let rhs = self.infer_expr_shape(default);
+                    match lhs {
+                        AstShape::Optional(inner) => {
+                            if matches!(rhs, AstShape::Optional(_)) {
+                                AstShape::Optional(inner)
+                            } else if *inner == AstShape::Unknown {
+                                rhs
+                            } else {
+                                *inner
+                            }
+                        }
+                        AstShape::Result(inner) => *inner,
                         _ => AstShape::Unknown,
                     }
                 }
@@ -2413,9 +2503,19 @@ mod interp_ast_guard {
             (AstShape::Dict, AstShape::Dict) => true,
             (AstShape::Struct(a), AstShape::Struct(b)) => a == b,
             (AstShape::UserEnum(a), AstShape::UserEnum(b)) => a == b,
+            (AstShape::Fn(_), AstShape::Fn(_))
+            | (AstShape::Fn(_), AstShape::Scalar("fn"))
+            | (AstShape::Scalar("fn"), AstShape::Fn(_)) => true,
             (AstShape::Scalar(a), AstShape::Scalar(b)) => a == b,
             _ => false,
         }
+    }
+
+    fn peel_generic_inst(mut expr: &Expr) -> &Expr {
+        while let Expr::GenericInst { expr: inner, .. } = expr {
+            expr = inner;
+        }
+        expr
     }
 
     fn collect_widened_assignments(nodes: &[Node], out: &mut HashSet<String>) {
