@@ -1,7 +1,7 @@
 # Draw IR text lane ignores `letter-spacing`, `word-spacing` and `text-shadow`
 
 - **Found:** 2026-11-19, while routing bare-text pages onto the Draw IR text lane.
-- **Status:** open.
+- **Status:** Partially Fixed (letter-spacing, word-spacing, sharp text-shadow, and blurred text-shadow on Draw IR cpu_simd/vulkan fixed 2026-11-19..20; Devanagari cluster spacing, >=2px sigma 0.3px x-centroid offset, and software raster blur remain open).
 - **Where:** the Draw IR executor (`src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`). The composer already emits the three as style props (`simple_web_html_layout_renderer_paint_draw_ir.spl`, `draw_ir_style_prop("letter-spacing", ...)`, `("text-shadow", ...)`); nothing reads them when the run is drawn. The raster lane (`simple_web_html_layout_renderer_paint_raster.spl`) paints all three.
 
 ## Measured

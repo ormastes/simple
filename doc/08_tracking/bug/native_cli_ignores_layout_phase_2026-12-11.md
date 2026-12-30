@@ -1,6 +1,6 @@
 # Native CLI compile ignores `@layout(phase=...)` and `--layout-optimize` (2026-12-11)
 
-**Status:** open — pure-Simple wiring landed (2026-12-12), e2e verification-pending on a self-hosted binary. **Area:** compiler / native backend. **Host:** aarch64 Linux, Rust seed `bin/simple`.
+**Status:** Pending Verification (pure-Simple `@layout` and `--layout-optimize` wiring + `layout_phase_link_order_spec.spl` 19/19 landed 2026-12-12; e2e ELF symbol-order verification pending on a self-hosted binary). **Area:** compiler / native backend. **Host:** aarch64 Linux, Rust seed `bin/simple`.
 
 ## Observation
 

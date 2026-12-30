@@ -159,6 +159,13 @@ int main(void) {
     CHECK(rt_string_index_of(T("hello"), T("lo")) == 3);
     CHECK(rt_string_rfind(T("hello"), T("l")) == 3);
 
+    /* at() is char_at() with nil out of range */
+    CHECK(text_is(rt_at(s, 1), "\xC3\xA9"));
+    CHECK(text_is(rt_at(s, 4), "o"));
+    CHECK(text_is(rt_string_char_at(s, 5), ""));
+    CHECK(rt_at(s, 5) == rt_core_nil() && rt_at(s, 99) == rt_core_nil() && rt_at(s, -1) == rt_core_nil());
+    CHECK(rt_at(T(""), 0) == rt_core_nil() && rt_at(T("ab"), 2) == rt_core_nil());
+
     /* Two threads hammering len()/slice/find on ONE shared ASCII and ONE shared
      * non-ASCII string: the memoized ASCII flag is set with an atomic RMW, so
      * no thread may observe a wrong answer or a lost bit (concurrency is P0;

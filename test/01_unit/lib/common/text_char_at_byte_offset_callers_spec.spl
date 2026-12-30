@@ -1,0 +1,51 @@
+"""
+Purpose: Pin that text scanners which mixed a byte offset with the character
+index of `char_at` read text after a non-ASCII character correctly (ADR-005,
+owner decision 2026-12-30).
+Audience: engineers who write scanners over JSON, Markdown, form or mail text.
+"""
+# @cover src/lib/editor/services/md_document_decor.spl
+# @cover src/lib/editor/services/md_sgrid.spl
+# @cover src/lib/editor/extensions/builtin/spl_language.spl
+# @cover src/lib/common/js/engine/lexer.spl
+# @cover src/lib/nogc_sync_mut/smtp/utilities.spl
+# @cover src/lib/nogc_async_mut/smtp/utilities.spl
+# @cover src/lib/gc_async_mut/smtp/utilities.spl
+# @cover src/app/itf/adapter_outlook_curl.spl
+
+use std.spec.{describe, it, expect}
+use std.editor.services.md_document_decor.{_mdd_split_lines}
+use std.editor.services.md_sgrid.{_mds_split_lines}
+use std.editor.extensions.builtin.spl_language.{spl_language_complete, spl_language_hover}
+use std.editor.extensions.manifest_sdn.{_last_dot, _locate_with_parents}
+use std.common.js.engine.lexer.{JsLexer}
+use std.common.js.engine.js_error.{JsLogger}
+use std.nogc_sync_mut.smtp.utilities.{qp_encode as qp_encode_sync}
+use std.nogc_async_mut.smtp.utilities.{qp_encode as qp_encode_async}
+use std.gc_async_mut.smtp.utilities.{qp_encode as qp_encode_gc}
+use app.itf.adapter_outlook_curl.{_url_form_encode}
+
+describe "a character index cuts characters":
+    it "splits Markdown lines after an umlaut":
+        expect(_mdd_split_lines("\u{fc}\n\u{d55c}b\nc")).to_equal(["\u{fc}", "\u{d55c}b", "c"])
+        expect(_mds_split_lines("\u{fc}\n\u{d55c}b\nc")).to_equal(["\u{fc}", "\u{d55c}b", "c"])
+
+    it "finds the word at a column of the Simple language extension":
+        expect(spl_language_hover("\u{fc}\u{fc} val x", 0, 4)).to_equal("Immutable binding")
+
+    it "completes at a column of the Simple language extension":
+        val labels = spl_language_complete("\u{3000}use", 0, 4).map(\c: c.label)
+        expect(labels.contains("std.")).to_equal(true)
+
+    it "reads a JavaScript escape after an umlaut":
+        val lexer = JsLexer.new("", JsLogger.error_logger("spec"))
+        expect(lexer._unescape_string("\u{fc}\\u0041b")).to_equal("\u{fc}Ab")
+
+describe "a character is escaped byte by byte":
+    it "writes one quoted-printable escape for each UTF-8 byte":
+        expect(qp_encode_sync("Gr\u{fc}n", 76)).to_equal("Gr=C3=BCn")
+        expect(qp_encode_async("Gr\u{fc}n", 76)).to_equal("Gr=C3=BCn")
+        expect(qp_encode_gc("Gr\u{fc}n", 76)).to_equal("Gr=C3=BCn")
+
+    it "writes one form escape for each UTF-8 byte":
+        expect(_url_form_encode("\u{fc}\u{d55c}a")).to_equal("%C3%BC%ED%95%9Ca")

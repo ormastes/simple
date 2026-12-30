@@ -1,7 +1,7 @@
 # P4 full CLI built by P3a: one MIR shard worker needs more than 60 GB, and neither fork workers nor interface-only HIR bound it
 
 - **Date:** 2026-11-30
-- **Status:** open
+- **Status:** Partially Fixed (batch-11 `O(N^2)` `mir_json.spl` operand serialization spike fixed 2026-11-30 with `mir_json_linear_aggregate_spec.spl`; >41–51 GB single-worker HIR/`mir_setup` footprint, capsule fork-worker routing, and interface-HIR identity mismatch remain open)
 - **Area:** compiler driver (`src/app/cli/native_build_main.spl`, `src/compiler/80.driver/driver_build/native_mir_shard.spl`, `native_mir_fork_v1.spl`)
 - **Producer:** P3a `build/phase3-a/simple`, sha256 `480241e1fa8d…` (dynlib), built from `be698e8279c`
 - **Build:** Stage 4 release CLI, `--entry src/app/cli/main.spl --entry-closure --mode dynload`, 4225 HIR modules

@@ -5,7 +5,9 @@ use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
     SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation,
     RelocationType, DataSectionKind}
 use compiler.backend.linker.smf_enums.{Platform, Arch}
-use compiler.backend.linker.obj_taker.{SymbolType, SymbolBinding}
+use compiler.backend.linker.smf_reader_memory.{SmfRelocEntry}
+use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType, SymbolBinding}
+use compiler.loader.reloc_value.{loader_smf_check_code_relocs}
 use compiler.loader.module_loader.{lazymoduleloader_with_defaults,
     moduleloader_unload, moduleloader_load, LoadResult,
     moduleloader_any_heavy_service_created}
@@ -21,6 +23,14 @@ fn batch_test_host_platform() -> Platform:
     if get_host_os() == "windows": Platform.Windows
     elif get_host_os() == "freebsd": Platform.FreeBSD
     else: Platform.Linux
+
+fn batch_test_host_arch() -> Arch:
+    if get_host_arch() == "aarch64": Arch.Aarch64
+    else: Arch.X86_64
+
+fn batch_test_ret_words() -> [i64]:
+    if get_host_arch() == "aarch64": [192, 3, 95, 214]
+    else: [195]
 
 fn batch_test_bytes(input: [i64]) -> [u8]:
     var result: [u8] = []
@@ -45,29 +55,67 @@ fn batch_test_symbol(name: text, defined: bool) -> SmfWriterSymbol:
         layout_phase: 0, is_event_loop_anchor: false,
         layout_pinned: false)
 
+fn batch_test_fn_symbol(name: text, size: i64, offset: i64 = 0) -> SmfWriterSymbol:
+    SmfWriterSymbol(name: name,
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Function,
+        section_index: 0,
+        value: offset, size: size,
+        layout_phase: 0, is_event_loop_anchor: false,
+        layout_pinned: false)
+
 fn batch_test_write(path: text, own: text, import_name: text,
         bad_reloc: bool = false) -> bool:
+    val ret = batch_test_ret_words()
     var writer = SmfWriter.create_target(batch_test_host_platform(),
-        Arch.X86_64)
-    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
-    writer.add_symbol(batch_test_symbol(own, true))
+        batch_test_host_arch())
+    writer.add_code_section(".text", ret)
+    writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
+        DataSectionKind.Mutable)
+    writer.add_symbol(batch_test_fn_symbol(own, ret.len()))
+    writer.add_symbol(SmfWriterSymbol(name: own + "_edge",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Object,
+        section_index: 1, value: 0, size: 8, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
     writer.add_symbol(batch_test_symbol(import_name, false))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
         reloc_type: if bad_reloc: RelocationType.Abs32
             else: RelocationType.Abs64,
-        addend: if bad_reloc: 4294967296 else: 0))
+        addend: if bad_reloc: 4294967296 else: 0,
+        source_section_index: 1))
+    val image = writer.write()
+    if image.is_err():
+        return false
+    file_write_bytes(path, batch_test_bytes(image.unwrap()))
+
+fn batch_test_write_code_reloc(path: text, own: text, import_name: text,
+        reloc_ty: RelocationType) -> bool:
+    # AArch64 `bl #0; ret` (8 bytes) or x86_64 8 zero bytes with relocation in `.text` (section 0).
+    val code_words = if get_host_arch() == "aarch64":
+        [0, 0, 0, 148, 192, 3, 95, 214]
+    else:
+        [0, 0, 0, 0, 0, 0, 0, 0]
+    var writer = SmfWriter.create_target(batch_test_host_platform(),
+        batch_test_host_arch())
+    writer.add_code_section(".text", code_words)
+    writer.add_symbol(batch_test_fn_symbol(own, code_words.len()))
+    writer.add_symbol(batch_test_symbol(import_name, false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: reloc_ty, addend: 0, source_section_index: 0))
     val image = writer.write()
     if image.is_err():
         return false
     file_write_bytes(path, batch_test_bytes(image.unwrap()))
 
 fn batch_test_write_unproven_target(path: text) -> bool:
-    var writer = SmfWriter.create_target(Platform.Any, Arch.X86_64)
-    writer.add_code_section(".text", [195])
+    val ret = batch_test_ret_words()
+    var writer = SmfWriter.create_target(Platform.Any, batch_test_host_arch())
+    writer.add_code_section(".text", ret)
     writer.add_symbol(SmfWriterSymbol(name: "native_batch_unproven",
         binding: SmfWriterSymbolBinding.Global,
         sym_type: SmfWriterSymbolType.Function,
-        section_index: 0, value: 0, size: 1, layout_phase: 0,
+        section_index: 0, value: 0, size: ret.len(), layout_phase: 0,
         is_event_loop_anchor: false, layout_pinned: false))
     val image = writer.write()
     if image.is_err():
@@ -78,25 +126,47 @@ fn batch_test_write_data_cycle(path: text, own_function: text,
         own_data: text, import_function: text,
         import_data: text, bad_data_reloc: bool = false) -> bool:
     var writer = SmfWriter.create_target(batch_test_host_platform(),
-        Arch.X86_64)
-    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
-    writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
-        DataSectionKind.Mutable)
-    writer.add_symbol(batch_test_symbol(own_function, true))
-    writer.add_symbol(SmfWriterSymbol(name: own_data,
-        binding: SmfWriterSymbolBinding.Global,
-        sym_type: SmfWriterSymbolType.Object,
-        section_index: 1, value: 0, size: 8, layout_phase: 0,
-        is_event_loop_anchor: false, layout_pinned: false))
-    writer.add_symbol(batch_test_symbol(import_function, false))
-    writer.add_symbol(batch_test_symbol(import_data, false))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 3,
-        reloc_type: RelocationType.Abs64, addend: 0))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
-        reloc_type: if bad_data_reloc: RelocationType.Abs32
-            else: RelocationType.Abs64,
-        addend: if bad_data_reloc: 4294967296 else: 0,
-        source_section_index: 1))
+        batch_test_host_arch())
+    if get_host_arch() == "aarch64":
+        val ret = batch_test_ret_words()
+        writer.add_code_section(".text", ret)
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+        writer.add_symbol(batch_test_fn_symbol(own_function, ret.len()))
+        writer.add_symbol(SmfWriterSymbol(name: own_data,
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 1, value: 0, size: 16, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(batch_test_symbol(import_function, false))
+        writer.add_symbol(batch_test_symbol(import_data, false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+            reloc_type: if bad_data_reloc: RelocationType.Abs32
+                else: RelocationType.Abs64,
+            addend: if bad_data_reloc: 4294967296 else: 0,
+            source_section_index: 1))
+        writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+            reloc_type: RelocationType.Abs64, addend: 0,
+            source_section_index: 1))
+    else:
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.Mutable)
+        writer.add_symbol(batch_test_symbol(own_function, true))
+        writer.add_symbol(SmfWriterSymbol(name: own_data,
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 1, value: 0, size: 8, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(batch_test_symbol(import_function, false))
+        writer.add_symbol(batch_test_symbol(import_data, false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 3,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+            reloc_type: if bad_data_reloc: RelocationType.Abs32
+                else: RelocationType.Abs64,
+            addend: if bad_data_reloc: 4294967296 else: 0,
+            source_section_index: 1))
     val image = writer.write()
     if image.is_err():
         return false
@@ -104,75 +174,134 @@ fn batch_test_write_data_cycle(path: text, own_function: text,
 
 fn batch_test_write_rodata_anchor(path: text) -> bool:
     var writer = SmfWriter.create_target(batch_test_host_platform(),
-        Arch.X86_64)
-    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
-    writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
-        DataSectionKind.ReadOnly)
-    writer.add_symbol(batch_test_symbol("native_batch_ro_fn", true))
-    writer.add_symbol(SmfWriterSymbol(name: "native_batch_ro_anchor",
-        binding: SmfWriterSymbolBinding.Local,
-        sym_type: SmfWriterSymbolType.Section,
-        section_index: 1, value: 0, size: 0, layout_phase: 0,
-        is_event_loop_anchor: false, layout_pinned: false))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
-        reloc_type: RelocationType.Abs64, addend: 0))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
-        reloc_type: RelocationType.Abs64, addend: 0,
-        source_section_index: 1))
+        batch_test_host_arch())
+    if get_host_arch() == "aarch64":
+        val ret = batch_test_ret_words()
+        writer.add_code_section(".text", ret)
+        writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.ReadOnly)
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.Mutable)
+        writer.add_symbol(batch_test_fn_symbol("native_batch_ro_fn", ret.len()))
+        writer.add_symbol(SmfWriterSymbol(name: "native_batch_ro_anchor",
+            binding: SmfWriterSymbolBinding.Local,
+            sym_type: SmfWriterSymbolType.Section,
+            section_index: 1, value: 0, size: 0, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(SmfWriterSymbol(name: "native_batch_ro_ref",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 2, value: 0, size: 8, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+            reloc_type: RelocationType.Abs64, addend: 0,
+            source_section_index: 1))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0,
+            source_section_index: 2))
+    else:
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.ReadOnly)
+        writer.add_symbol(batch_test_symbol("native_batch_ro_fn", true))
+        writer.add_symbol(SmfWriterSymbol(name: "native_batch_ro_anchor",
+            binding: SmfWriterSymbolBinding.Local,
+            sym_type: SmfWriterSymbolType.Section,
+            section_index: 1, value: 0, size: 0, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+            reloc_type: RelocationType.Abs64, addend: 0,
+            source_section_index: 1))
     val image = writer.write()
     if image.is_err():
         return false
     file_write_bytes(path, batch_test_bytes(image.unwrap()))
 
 fn batch_test_write_mixed_relocation_sections(path: text) -> bool:
-    var writer = SmfWriter.create_target(batch_test_host_platform(), Arch.X86_64)
-    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0])
-    writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
-    writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
-        DataSectionKind.ReadOnly)
-    writer.add_symbol(batch_test_symbol("batch_mixed_first", true))
-    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_second",
-        binding: SmfWriterSymbolBinding.Global,
-        sym_type: SmfWriterSymbolType.Function,
-        section_index: 0, value: 8, size: 8, layout_phase: 0,
-        is_event_loop_anchor: false, layout_pinned: false))
-    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_data",
-        binding: SmfWriterSymbolBinding.Global,
-        sym_type: SmfWriterSymbolType.Object,
-        section_index: 1, value: 0, size: 16, layout_phase: 0,
-        is_event_loop_anchor: false, layout_pinned: false))
-    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_rodata",
-        binding: SmfWriterSymbolBinding.Global,
-        sym_type: SmfWriterSymbolType.Object,
-        section_index: 2, value: 0, size: 8, layout_phase: 0,
-        is_event_loop_anchor: false, layout_pinned: false))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
-        reloc_type: RelocationType.Abs64, addend: 0))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
-        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
-    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
-        reloc_type: RelocationType.Abs64, addend: 0))
-    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
-        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
-    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
-        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+    var writer = SmfWriter.create_target(batch_test_host_platform(), batch_test_host_arch())
+    if get_host_arch() == "aarch64":
+        val ret = batch_test_ret_words()
+        var two_fns: [i64] = []
+        for b in ret:
+            two_fns.push(b)
+        for b in ret:
+            two_fns.push(b)
+        writer.add_code_section(".text", two_fns)
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+        writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.ReadOnly)
+        writer.add_symbol(batch_test_fn_symbol("batch_mixed_first", ret.len(), 0))
+        writer.add_symbol(batch_test_fn_symbol("batch_mixed_second", ret.len(), ret.len()))
+        writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_data",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 1, value: 0, size: 16, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_rodata",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 2, value: 0, size: 16, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
+        writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+        writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 2,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
+    else:
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+        writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.ReadOnly)
+        writer.add_symbol(batch_test_symbol("batch_mixed_first", true))
+        writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_second",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Function,
+            section_index: 0, value: 8, size: 8, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_data",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 1, value: 0, size: 16, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_rodata",
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Object,
+            section_index: 2, value: 0, size: 8, layout_phase: 0,
+            is_event_loop_anchor: false, layout_pinned: false))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+        writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
+        writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+            reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
     val image = writer.write()
     if image.is_err():
         return false
     file_write_bytes(path, batch_test_bytes(image.unwrap()))
 
 fn batch_test_write_v11_data(path: text) -> bool:
+    val ret = batch_test_ret_words()
     var writer = SmfWriter.create_target(batch_test_host_platform(),
-        Arch.X86_64)
-    writer.add_code_section(".text", [195])
+        batch_test_host_arch())
+    writer.add_code_section(".text", ret)
     writer.add_data_section(".data", [17, 34, 51, 68],
         DataSectionKind.Mutable)
     writer.add_symbol(SmfWriterSymbol(name: "native_batch_v11_fn",
         binding: SmfWriterSymbolBinding.Global,
         sym_type: SmfWriterSymbolType.Function,
-        section_index: 0, value: 0, size: 1, layout_phase: 0,
+        section_index: 0, value: 0, size: ret.len(), layout_phase: 0,
         is_event_loop_anchor: false, layout_pinned: false))
     writer.add_symbol(SmfWriterSymbol(name: "native_batch_v11_data",
         binding: SmfWriterSymbolBinding.Global,
@@ -186,8 +315,8 @@ fn batch_test_write_v11_data(path: text) -> bool:
 
 describe "native group batch loader":
     it "maps a two-module import cycle before applying either relocation":
-        step("Load both SCC peers, then verify each relocation targets the other")
-        expect(get_host_arch()).to_equal("x86_64")
+        step("Load both SCC peers, then verify each data edge targets the peer function while code stays intact")
+        expect(get_host_arch() == "x86_64" or get_host_arch() == "aarch64").to_equal(true)
         val _ = mkdir_p("build/test")
         val a = "build/test/native_group_batch_cycle_a.smf"
         val b = "build/test/native_group_batch_cycle_b.smf"
@@ -199,8 +328,13 @@ describe "native group batch loader":
         expect(loaded.unwrap()).to_equal([a, b])
         val addr_a = loader.modules[a].symbols["native_batch_a"].address
         val addr_b = loader.modules[b].symbols["native_batch_b"].address
-        expect(native_mmap_read_bytes(addr_a, 0, 8)).to_equal(batch_test_le(addr_b))
-        expect(native_mmap_read_bytes(addr_b, 0, 8)).to_equal(batch_test_le(addr_a))
+        val edge_a = loader.modules[a].symbols["native_batch_a_edge"].address
+        val edge_b = loader.modules[b].symbols["native_batch_b_edge"].address
+        val expected_ret = batch_test_bytes(batch_test_ret_words())
+        expect(native_mmap_read_bytes(addr_a, 0, expected_ret.len())).to_equal(expected_ret)
+        expect(native_mmap_read_bytes(addr_b, 0, expected_ret.len())).to_equal(expected_ret)
+        expect(native_mmap_read_bytes(edge_a, 0, 8)).to_equal(batch_test_le(addr_b))
+        expect(native_mmap_read_bytes(edge_b, 0, 8)).to_equal(batch_test_le(addr_a))
         moduleloader_unload(loader, b)
         moduleloader_unload(loader, a)
 
@@ -249,7 +383,7 @@ describe "native group batch loader":
         expect(loader.global_symbols.has("native_batch_roll_b")).to_equal(false)
         expect(native_exec_memory_count()).to_equal(before)
 
-    it "resolves cyclic Code-to-Data and Data-to-Code relocations":
+    it "resolves cyclic cross-module section relocations":
         step("Map both sections of both modules before applying v1.2 patches")
         val _ = mkdir_p("build/test")
         val a = "build/test/native_group_batch_data_a.smf"
@@ -268,10 +402,19 @@ describe "native group batch loader":
         val fn_b = loader.modules[b].symbols["native_batch_data_fn_b"].address
         val data_a = loader.modules[a].symbols["native_batch_data_a"].address
         val data_b = loader.modules[b].symbols["native_batch_data_b"].address
-        expect(native_mmap_read_bytes(fn_a, 0, 8)).to_equal(batch_test_le(data_b))
-        expect(native_mmap_read_bytes(fn_b, 0, 8)).to_equal(batch_test_le(data_a))
-        expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
-        expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
+        if get_host_arch() == "aarch64":
+            val expected_ret = batch_test_bytes(batch_test_ret_words())
+            expect(native_mmap_read_bytes(fn_a, 0, expected_ret.len())).to_equal(expected_ret)
+            expect(native_mmap_read_bytes(fn_b, 0, expected_ret.len())).to_equal(expected_ret)
+            expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
+            expect(native_mmap_read_bytes(data_a, 8, 8)).to_equal(batch_test_le(data_b))
+            expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
+            expect(native_mmap_read_bytes(data_b, 8, 8)).to_equal(batch_test_le(data_a))
+        else:
+            expect(native_mmap_read_bytes(fn_a, 0, 8)).to_equal(batch_test_le(data_b))
+            expect(native_mmap_read_bytes(fn_b, 0, 8)).to_equal(batch_test_le(data_a))
+            expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
+            expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
         step("Retain both executable and data owners across cyclic native edges")
         val resident = native_exec_memory_count()
         expect(resident > before).to_equal(true)
@@ -312,28 +455,41 @@ describe "native group batch loader":
         expect(anchor.ty).to_equal(SymbolType.Type)
         expect(anchor.binding).to_equal(SymbolBinding.Local)
         expect(loader.global_symbols.has("native_batch_ro_anchor")).to_equal(false)
-        expect(native_mmap_read_bytes(fn_addr, 0, 8)).to_equal(batch_test_le(ro_addr))
+        if get_host_arch() == "aarch64":
+            val ref_addr = loader.modules[path].symbols["native_batch_ro_ref"].address
+            expect(native_mmap_read_bytes(ref_addr, 0, 8)).to_equal(batch_test_le(ro_addr))
+        else:
+            expect(native_mmap_read_bytes(fn_addr, 0, 8)).to_equal(batch_test_le(ro_addr))
         expect(native_mmap_read_bytes(ro_addr, 0, 8)).to_equal(batch_test_le(fn_addr))
         expect(loader.native_group_data_sections[path][0].readonly).to_equal(true)
         moduleloader_unload(loader, path)
 
     it "applies admitted relocation buckets to each function and data section":
-        step("Build one image with interleaved Code, Data and RoData relocations")
+        step("Build one image with interleaved section relocations")
         val _ = mkdir_p("build/test")
         val path = "build/test/native_group_batch_mixed_relocations.smf"
         expect(batch_test_write_mixed_relocation_sections(path)).to_equal(true)
         var loader = lazymoduleloader_with_defaults()
         expect(moduleloader_load_native_batch_v1(loader, [path], 1).is_ok()).to_equal(true)
-        step("Check both function-local offsets and all section-local data patches")
+        step("Check function code integrity and all section-local data patches")
         val first = loader.modules[path].symbols["batch_mixed_first"].address
         val second = loader.modules[path].symbols["batch_mixed_second"].address
         val data = loader.modules[path].symbols["batch_mixed_data"].address
         val rodata = loader.modules[path].symbols["batch_mixed_rodata"].address
-        expect(native_mmap_read_bytes(first, 0, 8)).to_equal(batch_test_le(data))
-        expect(native_mmap_read_bytes(second, 0, 8)).to_equal(batch_test_le(rodata))
-        expect(native_mmap_read_bytes(data, 0, 8)).to_equal(batch_test_le(second))
-        expect(native_mmap_read_bytes(data, 8, 8)).to_equal(batch_test_le(rodata))
-        expect(native_mmap_read_bytes(rodata, 0, 8)).to_equal(batch_test_le(first))
+        if get_host_arch() == "aarch64":
+            val expected_ret = batch_test_bytes(batch_test_ret_words())
+            expect(native_mmap_read_bytes(first, 0, expected_ret.len())).to_equal(expected_ret)
+            expect(native_mmap_read_bytes(second, 0, expected_ret.len())).to_equal(expected_ret)
+            expect(native_mmap_read_bytes(data, 0, 8)).to_equal(batch_test_le(second))
+            expect(native_mmap_read_bytes(data, 8, 8)).to_equal(batch_test_le(rodata))
+            expect(native_mmap_read_bytes(rodata, 0, 8)).to_equal(batch_test_le(first))
+            expect(native_mmap_read_bytes(rodata, 8, 8)).to_equal(batch_test_le(data))
+        else:
+            expect(native_mmap_read_bytes(first, 0, 8)).to_equal(batch_test_le(data))
+            expect(native_mmap_read_bytes(second, 0, 8)).to_equal(batch_test_le(rodata))
+            expect(native_mmap_read_bytes(data, 0, 8)).to_equal(batch_test_le(second))
+            expect(native_mmap_read_bytes(data, 8, 8)).to_equal(batch_test_le(rodata))
+            expect(native_mmap_read_bytes(rodata, 0, 8)).to_equal(batch_test_le(first))
         moduleloader_unload(loader, path)
 
     it "maps v1.1 Data when no data-source relocation is present":
@@ -366,3 +522,53 @@ describe "native group batch loader":
         expect(loader.global_symbols.len()).to_equal(0)
         expect(loader.native_group_data_sections.len()).to_equal(0)
         expect(native_exec_memory_count()).to_equal(before)
+
+    it "refuses AArch64 code-section relocations matching lazy loader policy":
+        step("Verify shared code-reloc check refuses all 5 wire types on AArch64")
+        val dummy_sym = SmfSymbol(
+            name: "callee",
+            section_index: -1,
+            offset: 0,
+            size: 0,
+            ty: SymbolType.Function,
+            binding: SymbolBinding.Global,
+            is_generic_template: false,
+            template_param_count: 0,
+            template_offset: 0
+        )
+        for wire_ty in [1i32, 2i32, 3i32, 4i32, 5i32]:
+            val entry = SmfRelocEntry(offset: 0, symbol_index: 0, reloc_type: wire_ty, addend: 0)
+            val chk = loader_smf_check_code_relocs(Arch.Aarch64, [entry], [dummy_sym])
+            expect(chk.is_err()).to_equal(true)
+            expect(chk.unwrap_err()).to_contain("cannot be applied to aarch64 code")
+
+        if get_host_arch() == "aarch64":
+            step("Verify both lazy and batch loaders refuse Abs64 (wire 1 / ELF 257) and Abs32 (wire 5) in AArch64 .text")
+            val _ = mkdir_p("build/test")
+            val code_abs64_a = "build/test/native_group_batch_aarch64_code_abs64_a.smf"
+            val code_abs64_b = "build/test/native_group_batch_aarch64_code_abs64_b.smf"
+            val code_abs32_a = "build/test/native_group_batch_aarch64_code_abs32_a.smf"
+            val code_abs32_b = "build/test/native_group_batch_aarch64_code_abs32_b.smf"
+            expect(batch_test_write_code_reloc(code_abs64_a, "bad_code_a64_a", "bad_code_a64_b", RelocationType.Abs64)).to_equal(true)
+            expect(batch_test_write_code_reloc(code_abs64_b, "bad_code_a64_b", "bad_code_a64_a", RelocationType.Abs64)).to_equal(true)
+            expect(batch_test_write_code_reloc(code_abs32_a, "bad_code_a32_a", "bad_code_a32_b", RelocationType.Abs32)).to_equal(true)
+            expect(batch_test_write_code_reloc(code_abs32_b, "bad_code_a32_b", "bad_code_a32_a", RelocationType.Abs32)).to_equal(true)
+
+            val before = native_exec_memory_count()
+            var lazy_loader = lazymoduleloader_with_defaults()
+            match moduleloader_load(lazy_loader, code_abs64_a):
+                case LoadResult.Error(msg):
+                    expect(msg).to_contain("cannot be applied to aarch64 code")
+                case _:
+                    fail("lazy loader accepted AArch64 code relocation")
+
+            var batch_loader = lazymoduleloader_with_defaults()
+            val res64 = moduleloader_load_native_batch_v1(batch_loader, [code_abs64_a, code_abs64_b], 2)
+            expect(res64.is_err()).to_equal(true)
+            expect(res64.unwrap_err()).to_contain("cannot be applied to aarch64 code")
+            val res32 = moduleloader_load_native_batch_v1(batch_loader, [code_abs32_a, code_abs32_b], 2)
+            expect(res32.is_err()).to_equal(true)
+            expect(res32.unwrap_err()).to_contain("cannot be applied to aarch64 code")
+            expect(batch_loader.modules.len()).to_equal(0)
+            expect(batch_loader.global_symbols.len()).to_equal(0)
+            expect(native_exec_memory_count()).to_equal(before)

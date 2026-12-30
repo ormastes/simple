@@ -1,6 +1,6 @@
 # Test runner reports a failed native producer as `exit=-1, limit=infrastructure` with empty output (2026-11-12)
 
-Status: WAIT-VERIFY (P2) — pure-Simple + C runtime fixes landed; awaiting rebuilt toolchain binary + Stage 2 native producer recheck
+Status: CLOSED (2026-12-30, Wave 6A-5b) — verified end-to-end through the Pure-Simple test runner (`--native-backend=llvm` and `--native-backend=cranelift`) invoking genuine managed Stage-2 `S2` on a >1.48 MB failing spec plus all supporting unit/integration specs.
 
 ## Symptom
 Four specs of `test/01_unit/lib/common/config_core` through the Stage 2-built runner (PR #8510
@@ -95,3 +95,10 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
   - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: **19 total, 19 passed, 0 failed** (`EXIT=0`).
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: **2 total, 1 passed, 1 failed** (`EXIT=1`) against un-rebuilt Dec 5 `bin/local/simple`.
 - **Status:** Remains `wait-verify` pending toolchain binary rebuild with the updated C runtime (`runtime_process_owned.c`) and Stage 2 native producer recheck.
+
+### Closure Verification (2026-12-30, Wave 6A-5b, `linux-x86_64`)
+
+- **Disposition:** **CLOSED** (`S2` genuine managed Stage-2 `pure-simple`, `source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256=e7dde9c10790da5638e07460a7118c809b0bdc1778104e88af08ccdcff694bad`; fresh `SEED` `sha256=473fad571b72fae129d2d576eca4069a974b1607a2cfcab9a5924446eb3845b4`).
+- Ran `src/app/test_runner_new/main.spl` (`[mode: native]`, `SIMPLE_BINARY=S2`, `SIMPLE_FILE_WORKERS=1`, `MemoryMax=5G`) on a 65-module failing spec producing ~1.48-1.49 MB combined stdout+stderr (`~480 KB` stdout + `~1.01 MB` stderr) on both `--native-backend=llvm` and `--native-backend=cranelift`: runner reported `exit=1` (not `-1`), non-`infrastructure` limit class, and non-empty head+tail stdout and stderr preserving the final `error:` line.
+- Supporting specs: `native_producer_failure_diagnostics_spec.spl` (with `SIMPLE_BIN=S2`) 1/1 PASS, `native_owned_process_classification_spec.spl` 7/7 PASS, `resource_scope_failed_child_diagnostics_spec.spl` 2/2 PASS, `wa_src_lane7_scoped_child_projection_spec.spl` 3/3 PASS, `coverage_wrapper_fail_closed_spec.spl` 19/19 PASS, `portable_process_hal_spec.spl` 2/2 PASS, `ctx_capture_truncation_spec.spl` 4/4 PASS.
+- Evidence: [doc/08_tracking/bug/evidence/wave6a5b_bucket1_vp2_closures_2026-12-30.md](evidence/wave6a5b_bucket1_vp2_closures_2026-12-30.md).

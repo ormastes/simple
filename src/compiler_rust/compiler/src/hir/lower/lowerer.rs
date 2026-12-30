@@ -395,6 +395,12 @@ pub struct Lowerer {
     /// empties the entry. Consumed by `bind_named_method_args` so a named
     /// argument binds to its declared slot, as in the interpreter.
     pub(super) method_param_names: HashMap<String, Vec<String>>,
+    /// Parameter count of each trait method that declares a default, by method name
+    /// (the largest, when traits share the name). A receiver of unknown type may not
+    /// omit any: see `reject_default_of_unknown_receiver`.
+    pub(super) trait_defaulted_method_arity: HashMap<String, usize>,
+    /// Types whose `new` declares no return type: an initializer, not a factory.
+    pub(super) initializer_new_types: std::collections::HashSet<String>,
     /// Declared word-array shape per array parameter (`[i64]`, `List<u32>`, `[[i64]]`, `[i64]?`),
     /// parallel to `fn_param_type_names` / `method_param_type_names`, keyed the
     /// same way. Lets the `[u8]`-into-word-array check see a slot whose type is
@@ -854,6 +860,8 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
@@ -1023,6 +1031,8 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
@@ -1215,6 +1225,8 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),

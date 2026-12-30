@@ -1,0 +1,138 @@
+# Regression coverage for TODO #751 Cranelift Foreign/Runtime i8 ABI collision:
+# When a module declares an explicit `extern fn rt_typed_words_u64_push(...) -> bool`
+# (or `rt_typed_bytes_u8_push(...) -> bool`) (`MirCallOrigin.Foreign`) AND also
+# contains compiler-generated `MirCallOrigin.Runtime` calls to the same helper
+# (e.g. `[17u64, 37u64]` or `[17u8, 29u8]` array literals), Cranelift must
+# declare a single consistent `(i64, i64) -> i8` import signature and zero-extend
+# the `i8` result to `i64` for both call origins.
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, backend, cranelift
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{k1_jit_lane_run_modules_v1}
+
+fn _mixed_origin_push_module(helper_name: text, new_helper_name: text, read_helper_name: text) -> MirModule:
+    val locals: [MirLocal] = [
+        MirLocal(id: LocalId(id: 0), name: None, type_: MirType.i64(), kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("arr"), type_: MirType.i64(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 2), name: Some("cap"), type_: MirType.i64(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 3), name: Some("v1"), type_: MirType.i64(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 4), name: Some("v2"), type_: MirType.i64(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 5), name: Some("ok_foreign"), type_: MirType.bool(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 6), name: Some("ok_runtime"), type_: MirType(kind: MirTypeKind.I8), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 7), name: Some("idx1"), type_: MirType.i64(), kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 8), name: Some("elem1"), type_: MirType.i64(), kind: LocalKind.Temp)
+    ]
+    val new_sig = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+    val foreign_push_sig = MirSignature(
+        params: [MirType.i64(), MirType.i64()],
+        return_type: MirType.bool(),
+        is_variadic: false,
+        declared_params: [MirType.i64(), MirType.i64()],
+        declared_params_known: true
+    )
+    val runtime_push_sig = MirSignature(
+        params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+        return_type: MirType(kind: MirTypeKind.I8),
+        is_variadic: false
+    )
+    val read_sig = MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+
+    val new_callee = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(new_helper_name), MirType(kind: MirTypeKind.FuncPtr(new_sig))),
+        call_origin: MirCallOrigin.Runtime
+    )
+    val foreign_push = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(helper_name), MirType(kind: MirTypeKind.FuncPtr(foreign_push_sig))),
+        call_origin: MirCallOrigin.Foreign
+    )
+    val runtime_push = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(helper_name), MirType(kind: MirTypeKind.FuncPtr(runtime_push_sig))),
+        call_origin: MirCallOrigin.Runtime
+    )
+    val read_callee = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(read_helper_name), MirType(kind: MirTypeKind.FuncPtr(read_sig))),
+        call_origin: MirCallOrigin.Runtime
+    )
+
+    val insts: [MirInst] = [
+        MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Int(2), MirType.i64()), span: None),
+        MirInst(kind: MirInstKind.Const(LocalId(id: 3), MirConstValue.Int(17), MirType.i64()), span: None),
+        MirInst(kind: MirInstKind.Const(LocalId(id: 4), MirConstValue.Int(37), MirType.i64()), span: None),
+        MirInst(kind: MirInstKind.Const(LocalId(id: 7), MirConstValue.Int(1), MirType.i64()), span: None),
+        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), new_callee, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))]), span: None),
+        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 5)), foreign_push, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3)))]), span: None),
+        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 6)), runtime_push, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 4)))]), span: None),
+        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 8)), read_callee, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 7)))]), span: None),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 8)), span: None)
+    ]
+
+    val block = MirBlock(
+        id: BlockId.entry(),
+        label: Some("entry"),
+        instructions: insts,
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val main_fn = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [block],
+        entry_block: BlockId.entry(),
+        span: Span.default(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    MirModule(
+        name: "app.mixed_origin_" + helper_name,
+        functions: {SymbolId(id: 1): main_fn},
+        statics: {},
+        constants: {},
+        types: {}
+    )
+
+fn _jit_verdict(m: MirModule) -> text:
+    match k1_jit_lane_run_modules_v1([m]):
+        case Success(v): "success:{v ?? "<nil>"}"
+        case CodegenError(msg): "codegen-error:{msg}"
+        case RuntimeError(msg): "runtime-error:{msg}"
+        case _: "other"
+
+describe "Cranelift Foreign and Runtime calls to i8 runtime helpers (#751)":
+    it "emits AOT object code and executes JIT cleanly when Foreign and Runtime both call rt_typed_words_u64_push":
+        val m = _mixed_origin_push_module("rt_typed_words_u64_push", "rt_array_new_with_cap_u64", "rt_typed_words_u64_at")
+        match cranelift_compile_module_direct(compileoptions_default_options(), m):
+            case Err(err): fail("unexpected Cranelift AOT failure: " + err.message)
+            case Ok(out):
+                expect(out.has_object_code).to_equal(true)
+                expect(out.object_code.len() > 0).to_equal(true)
+
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(_jit_verdict(m)).to_equal("success:37")
+
+    it "emits AOT object code and executes JIT cleanly when Foreign and Runtime both call rt_typed_bytes_u8_push":
+        val m = _mixed_origin_push_module("rt_typed_bytes_u8_push", "rt_byte_array_new", "rt_bytes_u8_at")
+        match cranelift_compile_module_direct(compileoptions_default_options(), m):
+            case Err(err): fail("unexpected Cranelift AOT failure: " + err.message)
+            case Ok(out):
+                expect(out.has_object_code).to_equal(true)
+                expect(out.object_code.len() > 0).to_equal(true)
+
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(_jit_verdict(m)).to_equal("success:37")
