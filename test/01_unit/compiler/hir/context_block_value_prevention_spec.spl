@@ -1,0 +1,75 @@
+# @req REQ-BUG-CONTEXT-BLOCK-ON-CALL-HAS
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+#
+# Prevention spec for context_block_on_call_built_without_has_2026-12-30:
+# 1. Verifies self-hosted HIR lowering of statements.spl itself produces zero
+#    E_ATTR_REQUIRED_UNINIT errors on HirBlock construction (the exact failure
+#    when the self-hosted compiler compiles compiler sources).
+# 2. Verifies live native compilation and execution of context <call>: blocks
+#    with trailing values, without trailing values (statement-only), and nested
+#    context <call>: blocks.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.native_program_run.{native_program_output}
+
+val NATIVE_CONTEXT_CALL_SRC = r"""
+class Inner:
+    mul: i64
+
+    fn scale(x: i64) -> i64:
+        self.mul * x
+
+    fn bump(x: i64) -> i64:
+        self.mul + x
+
+fn make_inner(m: i64) -> Inner:
+    Inner(mul: m)
+
+fn eval_with_value() -> i64:
+    var side = 0
+    context make_inner(3):
+        side = scale(4)
+        side + bump(5)
+
+fn eval_stmt_only() -> i64:
+    var acc = 0
+    context make_inner(4):
+        acc = scale(5)
+    acc
+
+fn eval_nested() -> i64:
+    var out = 0
+    context make_inner(2):
+        val a = scale(10)
+        context make_inner(7):
+            out = a + bump(3)
+    out
+
+fn main():
+    val v1 = eval_with_value()
+    val v2 = eval_stmt_only()
+    val v3 = eval_nested()
+    print "{v1} {v2} {v3}"
+"""
+
+describe "context block on call HirBlock.has prevention":
+    it "lowers statements.spl itself without E_ATTR_REQUIRED_UNINIT":
+        val src = file_read("src/compiler/20.hir/hir_lowering/statements.spl")
+        expect(src.len()).to_be_greater_than(0)
+        val parsed = parse_full_frontend(src, "src/compiler/20.hir/hir_lowering/statements.spl", "statements", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("src/compiler/20.hir/hir_lowering/statements.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        var uninit_errors: [text] = []
+        for err in hir_lowering.errors:
+            if err.message.contains("E_ATTR_REQUIRED_UNINIT"):
+                uninit_errors.push(err.message)
+        expect(uninit_errors).to_equal([])
+
+    it "compiles and executes context <call>: blocks natively with and without trailing values":
+        val out = native_program_output(NATIVE_CONTEXT_CALL_SRC, "context_block_call_has_prev")
+        expect(out.trim()).to_equal("20 20 30")
