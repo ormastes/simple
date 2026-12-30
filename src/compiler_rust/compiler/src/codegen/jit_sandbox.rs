@@ -191,13 +191,16 @@ pub unsafe extern "C" fn sandbox_slow_path(state: *mut SandboxState) {
 /// for `sandbox_regfuel_refill` and trap teardown before the OS guard page.
 pub const REGFUEL_SLICE: i64 = 512;
 
-/// Carve the initial register-fuel sub-slice out of `state.fuel` when entering a
-/// self-recursive register-fuel wrapper.
+/// Carve the initial register-fuel sub-slice out of `state.fuel` and check
+/// `sp < state.stack_limit` when entering a self-recursive register-fuel wrapper.
 ///
 /// # Safety
 /// `state` must point to the live `SandboxState` owned by the running call.
-pub unsafe extern "C" fn sandbox_regfuel_enter(state: *mut SandboxState) -> i64 {
+pub unsafe extern "C" fn sandbox_regfuel_enter(state: *mut SandboxState, sp: u64) -> i64 {
     let s = &mut *state;
+    if sp < s.stack_limit {
+        sandbox_raise(TRAP_STACK);
+    }
     let take = s.fuel.clamp(0, REGFUEL_SLICE);
     s.fuel -= take;
     take
@@ -267,26 +270,98 @@ pub fn sandbox_regfuel_entry_target(func: &MirFunction) -> Option<&str> {
         .find_map(|attr| attr.strip_prefix(SANDBOX_REGFUEL_ENTRY_PREFIX))
 }
 
-/// True when `func` contains any call instruction that can grow the call stack.
-/// Leaf functions have a statically bounded frame (`<= MAX_FUNCTION_SLOTS * 8` bytes,
-/// well inside `STACK_RESERVE_BYTES`) and cannot recurse, so they need no stack check.
-pub fn func_needs_stack_check(func: &MirFunction) -> bool {
+/// True when `inst` emits zero runtime work or calls (e.g. scalar `Drop` / `EndScope`).
+#[inline]
+fn is_noop_sandbox_mir_inst(inst: &crate::mir::MirInst) -> bool {
     use crate::mir::MirInst;
+    match inst {
+        MirInst::Drop { ty, .. } => super::instr::is_drop_scalar_type(*ty),
+        MirInst::EndScope { .. } => true,
+        _ => false,
+    }
+}
+
+/// True when `op` lowers exclusively to inline scalar ALU/FP/comparison
+/// Cranelift instructions (no runtime call, no trap branch, no inline loop)
+/// when its operands are primitive scalars.
+#[inline]
+fn is_pure_inline_binop(op: crate::hir::BinOp) -> bool {
+    use crate::hir::BinOp;
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::ShiftLeft
+            | BinOp::ShiftRight
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::LtEq
+            | BinOp::GtEq
+            | BinOp::Eq
+            | BinOp::NotEq
+            | BinOp::Is
+            | BinOp::And
+            | BinOp::AndSuspend
+            | BinOp::Or
+            | BinOp::OrSuspend
+    )
+}
+
+/// True when `func` contains any call instruction (or runtime-backed `BinOp`)
+/// that can grow the call stack. Leaf functions have a statically bounded frame
+/// (`<= MAX_FUNCTION_SLOTS * 8` bytes, well inside `STACK_RESERVE_BYTES`) and
+/// cannot recurse, so they need no stack check.
+pub fn func_needs_stack_check(func: &MirFunction) -> bool {
+    use crate::hir::BinOp;
+    use crate::mir::MirInst;
+    if !func.params.iter().all(|p| super::instr::is_drop_scalar_type(p.ty))
+        || !func.locals.iter().all(|l| super::instr::is_drop_scalar_type(l.ty))
+    {
+        return true;
+    }
     func.blocks.iter().any(|block| {
         block.instructions.iter().any(|inst| {
-            !matches!(
-                inst,
-                MirInst::ConstInt { .. }
-                    | MirInst::ConstFloat { .. }
-                    | MirInst::ConstBool { .. }
-                    | MirInst::Copy { .. }
-                    | MirInst::BinOp { .. }
-                    | MirInst::UnaryOp { .. }
-                    | MirInst::Cast { .. }
-                    | MirInst::LocalAddr { .. }
-                    | MirInst::Load { .. }
-                    | MirInst::Store { .. }
-            )
+            !is_noop_sandbox_mir_inst(inst)
+                && !matches!(
+                    inst,
+                    MirInst::ConstInt { .. }
+                        | MirInst::ConstFloat { .. }
+                        | MirInst::ConstBool { .. }
+                        | MirInst::Copy { .. }
+                        | MirInst::UnaryOp { .. }
+                        | MirInst::Cast { .. }
+                        | MirInst::LocalAddr { .. }
+                        | MirInst::Load { .. }
+                        | MirInst::Store { .. }
+                        | MirInst::BinOp {
+                            op: BinOp::Add
+                                | BinOp::Sub
+                                | BinOp::Mul
+                                | BinOp::Div
+                                | BinOp::Mod
+                                | BinOp::BitAnd
+                                | BinOp::BitOr
+                                | BinOp::BitXor
+                                | BinOp::ShiftLeft
+                                | BinOp::ShiftRight
+                                | BinOp::Lt
+                                | BinOp::Gt
+                                | BinOp::LtEq
+                                | BinOp::GtEq
+                                | BinOp::Eq
+                                | BinOp::NotEq
+                                | BinOp::Is
+                                | BinOp::And
+                                | BinOp::AndSuspend
+                                | BinOp::Or
+                                | BinOp::OrSuspend,
+                            ..
+                        }
+                )
         })
     })
 }
@@ -316,57 +391,162 @@ fn cfg_has_strict_forward_block_order(func: &MirFunction) -> bool {
     true
 }
 
-fn is_self_recursive_regfuel_candidate(func: &MirFunction) -> bool {
-    use crate::hir::BinOp;
-    use crate::mir::{MirInst, Terminator};
+/// Compute a strict topological ordering of all blocks reachable from
+/// `func.entry_block` via 3-color DFS, returning `None` if:
+/// - `func.blocks` has duplicate `BlockId`s or lacks `func.entry_block`,
+/// - any reachable terminator targets an unknown `BlockId`, or
+/// - the reachable CFG contains ANY cycle (back-edge or self-loop).
+///
+/// Unreachable dead blocks (such as a post-`return` merge stub left by `if`
+/// lowering) are excluded from the returned topological order so they can be
+/// pruned from the synthesized register-fuel body.
+fn reachable_cfg_topological_order(func: &MirFunction) -> Option<Vec<crate::mir::BlockId>> {
+    use crate::mir::BlockId;
+    let mut block_index = std::collections::HashMap::with_capacity(func.blocks.len());
+    for (idx, block) in func.blocks.iter().enumerate() {
+        if block_index.insert(block.id, idx).is_some() {
+            return None;
+        }
+    }
+    let &entry_idx = block_index.get(&func.entry_block)?;
+
+    // 0 = unvisited, 1 = on active DFS stack (gray), 2 = finished (black).
+    let mut color = vec![0u8; func.blocks.len()];
+    let mut postorder: Vec<BlockId> = Vec::with_capacity(func.blocks.len());
+
+    enum Frame {
+        Enter(usize),
+        Exit(usize),
+    }
+    let mut stack = vec![Frame::Enter(entry_idx)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(idx) => {
+                if color[idx] == 2 {
+                    continue;
+                }
+                if color[idx] == 1 {
+                    // Already gray via another path on stack -> cycle.
+                    return None;
+                }
+                color[idx] = 1;
+                stack.push(Frame::Exit(idx));
+                let succs = func.blocks[idx].terminator.successors();
+                for succ in succs.into_iter().rev() {
+                    let &succ_idx = block_index.get(&succ)?;
+                    if color[succ_idx] == 1 {
+                        // Back-edge or self-edge -> reachable loop! Reject.
+                        return None;
+                    }
+                    if color[succ_idx] == 0 {
+                        stack.push(Frame::Enter(succ_idx));
+                    }
+                }
+            }
+            Frame::Exit(idx) => {
+                color[idx] = 2;
+                postorder.push(func.blocks[idx].id);
+            }
+        }
+    }
+
+    postorder.reverse();
+    // Belt-and-suspenders verification: every reachable edge goes strictly forward.
+    let mut topo_pos = std::collections::HashMap::with_capacity(postorder.len());
+    for (pos, &bid) in postorder.iter().enumerate() {
+        topo_pos.insert(bid, pos);
+    }
+    if topo_pos.get(&func.entry_block) != Some(&0) {
+        return None;
+    }
+    for (pos, &bid) in postorder.iter().enumerate() {
+        let idx = block_index[&bid];
+        for succ in func.blocks[idx].terminator.successors() {
+            if !topo_pos.get(&succ).is_some_and(|&succ_pos| succ_pos > pos) {
+                return None;
+            }
+        }
+    }
+    Some(postorder)
+}
+
+fn self_recursive_regfuel_plan(func: &MirFunction) -> Option<Vec<crate::mir::BlockId>> {
+    use crate::mir::{MirInst, Terminator, VReg};
     if func.blocks.is_empty()
         || func.name == "main"
         || func.name.starts_with("__")
         || func.params.len() > 6
         || func.locals.len() > 16
+        || !super::instr::is_drop_scalar_type(func.return_type)
+        || !func.params.iter().all(|p| super::instr::is_drop_scalar_type(p.ty))
+        || !func.locals.iter().all(|l| super::instr::is_drop_scalar_type(l.ty))
         || super::shared::implicit_local_param_slots(func) != 0
         || !func.outlined_bodies.is_empty()
         || func.generator_states.is_some()
         || func.async_states.is_some()
-        || func.fresh_closure_call_ids.is_some()
-        || !cfg_has_strict_forward_block_order(func)
+        || func.fresh_closure_call_ids.as_ref().is_some_and(|m| !m.is_empty())
     {
-        return false;
+        return None;
     }
-    let total_insts: usize = func.blocks.iter().map(|b| b.instructions.len()).sum();
-    if total_insts > 32 {
-        return false;
+    let topo_blocks = reachable_cfg_topological_order(func)?;
+    let block_index: std::collections::HashMap<crate::mir::BlockId, usize> =
+        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+
+    let mut local_addrs: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+    for &bid in &topo_blocks {
+        for inst in &func.blocks[block_index[&bid]].instructions {
+            if let MirInst::LocalAddr { dest, .. } = inst {
+                local_addrs.insert(*dest);
+            }
+        }
     }
+
+    let mut total_insts: usize = 0;
     let mut has_self_call = false;
-    for block in &func.blocks {
+    for &bid in &topo_blocks {
+        let block = &func.blocks[block_index[&bid]];
         if !matches!(
             block.terminator,
             Terminator::Return(_) | Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Switch { .. }
         ) {
-            return false;
+            return None;
         }
         for inst in &block.instructions {
+            if is_noop_sandbox_mir_inst(inst) {
+                continue;
+            }
+            total_insts += 1;
+            if total_insts > 32 {
+                return None;
+            }
             match inst {
                 MirInst::ConstInt { .. }
                 | MirInst::ConstFloat { .. }
                 | MirInst::ConstBool { .. }
                 | MirInst::Copy { .. }
                 | MirInst::UnaryOp { .. }
-                | MirInst::Cast { .. }
-                | MirInst::LocalAddr { .. }
-                | MirInst::Load { .. }
-                | MirInst::Store { .. } => {}
-                MirInst::BinOp { op, .. } if !matches!(op, BinOp::Div | BinOp::Mod) => {}
+                | MirInst::LocalAddr { .. } => {}
+                MirInst::Cast { from_ty, to_ty, .. }
+                    if super::instr::is_drop_scalar_type(*from_ty)
+                        && super::instr::is_drop_scalar_type(*to_ty) => {}
+                MirInst::Load { addr, ty, .. } | MirInst::Store { addr, ty, .. }
+                    if local_addrs.contains(addr) && super::instr::is_drop_scalar_type(*ty) => {}
+                MirInst::BinOp { op, .. } if is_pure_inline_binop(*op) => {}
                 MirInst::Call { target, args, .. }
                     if target.name() == func.name && args.len() == func.params.len() =>
                 {
                     has_self_call = true;
                 }
-                _ => return false,
+                _ => return None,
             }
         }
     }
-    has_self_call
+    has_self_call.then_some(topo_blocks)
+}
+
+#[cfg(test)]
+fn is_self_recursive_regfuel_candidate(func: &MirFunction) -> bool {
+    self_recursive_regfuel_plan(func).is_some()
 }
 
 /// Mark every function as sandboxed against the state at `state_addr`, and
@@ -387,9 +567,9 @@ pub fn mark_functions_sandboxed(functions: &mut Vec<MirFunction>, state_addr: i6
     let existing_names: std::collections::HashSet<String> = functions.iter().map(|f| f.name.clone()).collect();
     let mut synthesized: Vec<MirFunction> = Vec::new();
     for func in functions.iter_mut() {
-        if !is_self_recursive_regfuel_candidate(func) {
+        let Some(topo_blocks) = self_recursive_regfuel_plan(func) else {
             continue;
-        }
+        };
         let body_name = format!("__sandbox_regfuel__{}", func.name);
         if existing_names.contains(&body_name) {
             continue;
@@ -398,6 +578,14 @@ pub fn mark_functions_sandboxed(functions: &mut Vec<MirFunction>, state_addr: i6
         let mut body_func = func.clone();
         body_func.name = body_name.clone();
         body_func.visibility = simple_parser::ast::Visibility::Private;
+        let block_map: std::collections::HashMap<BlockId, MirBlock> =
+            body_func.blocks.drain(..).map(|b| (b.id, b)).collect();
+        body_func.blocks = topo_blocks
+            .into_iter()
+            .filter_map(|bid| block_map.get(&bid).cloned())
+            .collect();
+        debug_assert!(cfg_has_strict_forward_block_order(&body_func));
+        debug_assert_eq!(super::shared::implicit_local_param_slots(&body_func), 0);
         for block in &mut body_func.blocks {
             for inst in &mut block.instructions {
                 if let MirInst::Call { target, .. } = inst {
@@ -466,7 +654,12 @@ pub fn emit_tick(builder: &mut FunctionBuilder, call_conv: CallConv, state_addr:
     builder.switch_to_block(cold);
     builder.seal_block(cold);
     let state_cold = builder.ins().iconst(types::I64, state_addr);
-    call_helper(builder, call_conv, sandbox_slow_path as usize, state_cold);
+    call_helper(
+        builder,
+        call_conv,
+        sandbox_slow_path as *const () as usize,
+        state_cold,
+    );
     builder.ins().jump(cont, &[]);
 
     builder.switch_to_block(cont);
@@ -474,30 +667,13 @@ pub fn emit_tick(builder: &mut FunctionBuilder, call_conv: CallConv, state_addr:
 }
 
 /// True when no instruction of `func` can run other sandboxed code (a call
-/// into the module, a closure, or a host function), so nothing but this
-/// function's own ticks changes the fuel cell while it runs. Its loops may
-/// then carry the fuel in a register: a load-decrement-store on the cell at
-/// every back-edge is a loop-carried dependency through memory, which costs
-/// more than the body of a small loop.
+/// into the module, a closure, a host function, or a runtime comparison/pow
+/// call), so nothing but this function's own ticks changes the fuel cell while
+/// it runs. Its loops may then carry the fuel in a register: a
+/// load-decrement-store on the cell at every back-edge is a loop-carried
+/// dependency through memory, which costs more than the body of a small loop.
 pub fn fuel_in_register(func: &MirFunction) -> bool {
-    use crate::mir::MirInst;
-    func.blocks.iter().all(|block| {
-        block.instructions.iter().all(|inst| {
-            matches!(
-                inst,
-                MirInst::ConstInt { .. }
-                    | MirInst::ConstFloat { .. }
-                    | MirInst::ConstBool { .. }
-                    | MirInst::Copy { .. }
-                    | MirInst::BinOp { .. }
-                    | MirInst::UnaryOp { .. }
-                    | MirInst::Cast { .. }
-                    | MirInst::LocalAddr { .. }
-                    | MirInst::Load { .. }
-                    | MirInst::Store { .. }
-            )
-        })
-    })
+    !func_needs_stack_check(func)
 }
 
 /// Set `fuel_var` from the fuel cell (after the entry tick, and after the
@@ -574,7 +750,12 @@ pub fn emit_tick_in_register(builder: &mut FunctionBuilder, call_conv: CallConv,
     builder.seal_block(cold);
     let state_cold = builder.ins().iconst(types::I64, state_addr);
     builder.ins().store(flags, fuel, state_cold, 0);
-    call_helper(builder, call_conv, sandbox_slow_path as usize, state_cold);
+    call_helper(
+        builder,
+        call_conv,
+        sandbox_slow_path as *const () as usize,
+        state_cold,
+    );
     emit_load_fuel(builder, state_addr, fuel_var);
     builder.ins().jump(cont, &[]);
 
@@ -586,7 +767,7 @@ pub fn emit_tick_in_register(builder: &mut FunctionBuilder, call_conv: CallConv,
 /// own terminating `trap` after it.
 pub fn emit_raise(builder: &mut FunctionBuilder, call_conv: CallConv, code: i64) {
     let code = builder.ins().iconst(types::I64, code);
-    call_helper(builder, call_conv, sandbox_raise as usize, code);
+    call_helper(builder, call_conv, sandbox_raise as *const () as usize, code);
 }
 
 /// `emit_raise(TRAP_CODE)` when `func` is sandboxed; nothing otherwise. Placed
@@ -1235,5 +1416,44 @@ mod tests {
             assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x1111);
         }
         assert!(!has_active_host_jit());
+    }
+
+    #[test]
+    fn regfuel_candidate_accepts_lowered_simple_fib_and_rejects_non_scalar_or_pow() {
+        let fib_src = "fn fib(n: i64) -> i64:\n    if n < 2:\n        return n\n    fib(n - 1) + fib(n - 2)\n";
+        let fib_ast = simple_parser::Parser::new(fib_src).parse().unwrap();
+        let fib_hir = crate::hir::lower(&fib_ast).unwrap();
+        let mut fib_mir = crate::mir::lower_to_mir_sandbox(&fib_hir).unwrap();
+        assert!(is_self_recursive_regfuel_candidate(&fib_mir.functions[0]));
+        mark_functions_sandboxed(&mut fib_mir.functions, 0x1000);
+        let body = fib_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "__sandbox_regfuel__fib")
+            .expect("lowered Simple fib must synthesize __sandbox_regfuel__fib");
+        assert!(is_sandbox_regfuel_body(body));
+        assert!(cfg_has_strict_forward_block_order(body));
+        assert_eq!(crate::codegen::shared::implicit_local_param_slots(body), 0);
+        let wrapper = fib_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "fib")
+            .expect("public fib wrapper");
+        assert_eq!(sandbox_regfuel_entry_target(wrapper), Some("__sandbox_regfuel__fib"));
+
+        // Non-scalar (`text`) parameter comparison calls `rt_string_eq` and MUST NOT use regfuel.
+        let text_src =
+            "fn cmp_rec(n: i64, a: text, b: text) -> i64:\n    if n <= 0:\n        if a == b:\n            return 1\n        return 0\n    cmp_rec(n - 1, a, b)\n";
+        let text_ast = simple_parser::Parser::new(text_src).parse().unwrap();
+        let text_hir = crate::hir::lower(&text_ast).unwrap();
+        let text_mir = crate::mir::lower_to_mir_sandbox(&text_hir).unwrap();
+        assert!(!is_self_recursive_regfuel_candidate(&text_mir.functions[0]));
+
+        // Exponentiation (`**`) can trap on negative exponents or call `rt_math_pow` and MUST NOT use regfuel.
+        let pow_src = "fn pow_rec(n: i64) -> i64:\n    if n <= 0:\n        return 2 ** n\n    pow_rec(n - 1)\n";
+        let pow_ast = simple_parser::Parser::new(pow_src).parse().unwrap();
+        let pow_hir = crate::hir::lower(&pow_ast).unwrap();
+        let pow_mir = crate::mir::lower_to_mir_sandbox(&pow_hir).unwrap();
+        assert!(!is_self_recursive_regfuel_candidate(&pow_mir.functions[0]));
     }
 }
