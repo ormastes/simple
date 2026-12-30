@@ -1,10 +1,30 @@
-# Pure-Simple WASM Tier-1 Native Cranelift JIT differential tests (todo #716).
+# Pure-Simple WASM Tier-1 Native Cranelift JIT differential & safety tests
+# (todo #716, #22382).
+#
+# Verifies live native Cranelift execution against Tier-0 bytecode interpreter
+# across:
+#   1. i32/i64 full arithmetic, bitwise, shifts, rotates, clz/ctz/popcnt,
+#      comparisons, wrap/extend, and recursive/structured control flow
+#   2. f32/f64 arithmetic, unary math, rounding, min/max, comparisons, and
+#      int<->float / float<->float / reinterpret / saturating conversions
+#   3. Globals (global.get / global.set, mutable + imported globals)
+#   4. Linear memory loads/stores, memory.size, unaligned accesses, post-grow
+#      page access, dirty writeback, and overflow-proof bounds traps
+#   5. call_indirect table dispatch and undefined/null/type-mismatch traps
+#   6. Trapping ops (unreachable, div-by-zero, signed overflow, bad float
+#      truncation, call stack exhaustion, step budget exceeded)
+#   7. Sandbox & static analysis guards (#22382/#22383): truncated branch
+#      fallthroughs, mismatched arg counts, invalid type_index / oversized or
+#      negative stack slot counts, huge-frame native stack byte budget, and
+#      first-trap preservation across multi-call unwinding.
 use std.spec.*
 
-use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule, WasmFunc, WasmFuncType, WASM_T_I32, WASM_T_I64}
+use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule, WasmFunc, WasmFuncType, WasmGlobalDef, WasmTableDef, WasmElemSegment, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, WASM_T_FUNCREF}
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
-use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, WASM_STATUS_OK, WASM_STATUS_TRAP}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, wasm_resume, WASM_STATUS_OK, WASM_STATUS_TRAP, WASM_STATUS_HOST_CALL}
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_f64_bits, wasm_f64_to_f32_bits, WASM_I64_MIN, WASM_F32_CANON_NAN, WASM_F64_CANON_NAN}
 use std.nogc_sync_mut.js.wasm.wasm_jit.*
+use std.nogc_sync_mut.sffi.time.{time_monotonic_ns}
 
 fn _single_func_module(params: [i64], results: [i64], extra_locals: i64, code: [i64]) -> WasmModule:
     var m = WasmModule.empty()
@@ -30,27 +50,56 @@ fn _two_func_module(f0: WasmFunc, t0: WasmFuncType, f1: WasmFunc, t1: WasmFuncTy
     m.funcs.push(f1)
     m
 
-fn _diff_i64(m: WasmModule, func_index: i64, args: [i64], expect_jit: bool):
-    var inst0 = wasm_instance_new(m)
-    val _ = wasm_instance_initialize(inst0)
+fn _new_init_inst(m: WasmModule) -> WasmInstance:
+    var inst = wasm_instance_new(m)
+    var gi = 0
+    while gi < m.global_import_count:
+        inst.globals[gi] = 2
+        gi = gi + 1
+    val init_err = wasm_instance_initialize(inst)
+    expect(init_err).to_equal("")
+    if m.start_func >= 0:
+        val st = wasm_invoke(inst, m.start_func, [])
+        expect(st).to_equal(WASM_STATUS_OK)
+    inst
+
+fn _diff_pure(m: WasmModule, func_index: i64, args: [i64]):
+    var inst0 = _new_init_inst(m)
     val st0 = wasm_invoke(inst0, func_index, args)
     expect(st0).to_equal(WASM_STATUS_OK)
     val expected = if inst0.results.len() > 0: inst0.results[0] else: 0
 
     var jit = wasm_jit_compile_module(m)
-    expect(jit.is_compiled(func_index)).to_equal(expect_jit)
+    expect(jit.is_compiled(func_index)).to_equal(true)
     val (hit, jres) = wasm_jit_invoke(jit, func_index, args)
-    expect(hit).to_equal(expect_jit)
-    if expect_jit:
+    expect(hit).to_equal(true)
+    if inst0.results.len() > 0:
         expect(jres).to_equal(expected)
 
-    var inst1 = wasm_instance_new(m)
-    val _ = wasm_instance_initialize(inst1)
-    val st1 = wasm_jit_invoke_or_interp(inst1, jit, func_index, args)
+    var inst1 = _new_init_inst(m)
+    val (inst_hit, st1) = wasm_jit_invoke_on_instance(inst1, jit, func_index, args)
+    expect(inst_hit).to_equal(true)
     expect(st1).to_equal(WASM_STATUS_OK)
     if inst0.results.len() > 0:
         expect(inst1.results[0]).to_equal(expected)
     wasm_jit_free(jit)
+
+fn _diff_export(m: WasmModule, jit: WasmJitModule, name: text, args: [i64]):
+    val idx = m.export_index(name, 0)
+    expect(idx >= 0).to_equal(true)
+    expect(jit.is_compiled(idx)).to_equal(true)
+
+    var inst0 = _new_init_inst(m)
+    val st0 = wasm_invoke(inst0, idx, args)
+
+    var inst1 = _new_init_inst(m)
+    val (hit, st1) = wasm_jit_invoke_on_instance(inst1, jit, idx, args)
+    expect(hit).to_equal(true)
+    expect(st1).to_equal(st0)
+    if st0 == WASM_STATUS_TRAP:
+        expect(inst1.trap).to_equal(inst0.trap)
+    elif inst0.results.len() > 0:
+        expect(inst1.results[0]).to_equal(inst0.results[0])
 
 describe "WebAssembly Tier-1 Cranelift JIT":
     it "reports live Cranelift runtime availability":
@@ -62,67 +111,62 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         expect(m.error).to_equal("")
         val idx = m.export_index("fib", 0)
         expect(idx).to_equal(0)
-        _diff_i64(m, idx, [1], true)
-        _diff_i64(m, idx, [10], true)
-        _diff_i64(m, idx, [20], true)
+        _diff_pure(m, idx, [1])
+        _diff_pure(m, idx, [10])
+        _diff_pure(m, idx, [20])
 
-    it "matches Tier-0 on i32/i64 arithmetic, wraparound, bitwise, shifts, and compares":
-        # (a, b, c) -> (((a + b) * c) ^ (a << (b & 31))) + (a <u b)
-        val m_i32 = _single_func_module(
-            [WASM_T_I32, WASM_T_I32, WASM_T_I32],
-            [WASM_T_I32],
-            0,
-            [
-                0x20, 0, 0x20, 1, 0x6A,
-                0x20, 2, 0x6C,
-                0x20, 0, 0x20, 1, 0x74,
-                0x73,
-                0x20, 0, 0x20, 1, 0x49,
-                0x6A,
-                0x0F
-            ]
-        )
-        _diff_i64(m_i32, 0, [65536, 1, 65536], true)
-        _diff_i64(m_i32, 0, [-1, 3, 7], true)
+    it "matches Tier-0 on full i32 and i64 V8 conformance modules (div/rem/rot/clz/ctz/popcnt/ext)":
+        val i64_hex = "0061736d0100000001170460027e7e017e60017e017e60027e7e017f60017e017f030d0c00000000000001010102010307540c036d756c0000046469767500010472656d7500020472656d7300030473687275000404726f746c000503636c7a00060363747a000706706f70636e740008036c74750009056578743332000a0477726170000b0a570c0700200020017e0b070020002001800b070020002001820b070020002001810b070020002001880b070020002001890b05002000790b050020007a0b050020007b0b070020002001540b05002000c40b05002000a70b"
+        val m64 = wasm_decode_module(wasm_hex_to_bytes(i64_hex))
+        expect(m64.error).to_equal("")
+        var jit64 = wasm_jit_compile_module(m64)
+        expect(jit64.compiled_count).to_equal(12)
+        _diff_export(m64, jit64, "mul", [9223372036854775807, 3])
+        _diff_export(m64, jit64, "divu", [-1, 3])
+        _diff_export(m64, jit64, "remu", [-1, 10])
+        _diff_export(m64, jit64, "rems", [WASM_I64_MIN, -1])
+        _diff_export(m64, jit64, "shru", [-1, 60])
+        _diff_export(m64, jit64, "rotl", [-9223372036854775807, 4])
+        _diff_export(m64, jit64, "clz", [255])
+        _diff_export(m64, jit64, "clz", [0])
+        _diff_export(m64, jit64, "ctz", [256])
+        _diff_export(m64, jit64, "ctz", [0])
+        _diff_export(m64, jit64, "popcnt", [-1])
+        _diff_export(m64, jit64, "ltu", [1, -1])
+        _diff_export(m64, jit64, "ext32", [4294967295])
+        _diff_export(m64, jit64, "wrap", [78187493520])
+        wasm_jit_free(jit64)
 
-        # (a: i64, b: i64) -> ((a >>u b) | (a << b)) + (a <u b)
-        val m_i64 = _single_func_module(
-            [WASM_T_I64, WASM_T_I64],
-            [WASM_T_I64],
-            0,
-            [
-                0x20, 0, 0x20, 1, 0x88,
-                0x20, 0, 0x20, 1, 0x86,
-                0x84,
-                0x20, 0, 0x20, 1, 0x54,
-                0x7C,
-                0x0F
-            ]
-        )
-        _diff_i64(m_i64, 0, [-1, 60], true)
-        _diff_i64(m_i64, 0, [1, -1], true)
+        val i32_hex = "0061736d01000000010c0260027f7f017f60017f017f030a09000000000101010000073f09046469767500000472656d7300010473687275000204726f7472000303636c7a000406706f70636e74000504657874380006036d756c00070367657500080a43090700200020016e0b0700200020016f0b070020002001760b070020002001780b05002000670b05002000690b05002000c00b0700200020016c0b0700200020014f0b"
+        val m32 = wasm_decode_module(wasm_hex_to_bytes(i32_hex))
+        expect(m32.error).to_equal("")
+        var jit32 = wasm_jit_compile_module(m32)
+        expect(jit32.compiled_count).to_equal(9)
+        _diff_export(m32, jit32, "divu", [-1, 2])
+        _diff_export(m32, jit32, "rems", [-7, 2])
+        _diff_export(m32, jit32, "rems", [-2147483648, -1])
+        _diff_export(m32, jit32, "shru", [-1, 4])
+        _diff_export(m32, jit32, "rotr", [1, 1])
+        _diff_export(m32, jit32, "rotr", [-2147483648, 0])
+        _diff_export(m32, jit32, "clz", [1])
+        _diff_export(m32, jit32, "popcnt", [-1])
+        _diff_export(m32, jit32, "ext8", [128])
+        _diff_export(m32, jit32, "mul", [65536, 65536])
+        _diff_export(m32, jit32, "geu", [-1, 1])
+        wasm_jit_free(jit32)
 
     it "matches Tier-0 on i32.wrap_i64, i64.extend_i32_s, i64.extend_i32_u":
         val m_wrap = _single_func_module([WASM_T_I64], [WASM_T_I32], 0, [0x20, 0, 0xA7, 0x0F])
-        _diff_i64(m_wrap, 0, [78187493520], true)
-        _diff_i64(m_wrap, 0, [4294967295], true)
+        _diff_pure(m_wrap, 0, [78187493520])
+        _diff_pure(m_wrap, 0, [4294967295])
 
         val m_exts = _single_func_module([WASM_T_I32], [WASM_T_I64], 0, [0x20, 0, 0xAC, 0x0F])
-        _diff_i64(m_exts, 0, [-1], true)
+        _diff_pure(m_exts, 0, [-1])
 
         val m_extu = _single_func_module([WASM_T_I32], [WASM_T_I64], 0, [0x20, 0, 0xAD, 0x0F])
-        _diff_i64(m_extu, 0, [-1], true)
+        _diff_pure(m_extu, 0, [-1])
 
-    it "matches Tier-0 on loop with br_if, local.tee, select, and drop":
-        # sum_to(n): acc=0; i=0; loop { i = i + 1; acc = acc + i; if i < n goto loop }; return acc
-        # code pcs:
-        #   0: 41 0  (0)
-        #   2: 21 1  (acc = 0)
-        #   4: 41 0  (0)
-        #   6: 21 2  (i = 0)
-        #   8: 20 2, 41 1, 6A, 22 2, 20 1, 6A, 21 1
-        #   20: 20 2, 20 0, 48, 0D 8 0 3
-        #   29: 20 1, 0F
+    it "matches Tier-0 on loop with br_if, br_table, local.tee, select, and drop":
         val m_loop = _single_func_module(
             [WASM_T_I32],
             [WASM_T_I32],
@@ -137,50 +181,344 @@ describe "WebAssembly Tier-1 Cranelift JIT":
                 0x20, 1, 0x0F
             ]
         )
-        _diff_i64(m_loop, 0, [10], true)
-        _diff_i64(m_loop, 0, [100], true)
+        _diff_pure(m_loop, 0, [10])
+        _diff_pure(m_loop, 0, [100])
 
-        # select(cond, a, b) with an extra dropped const
-        val m_sel = _single_func_module(
-            [WASM_T_I32, WASM_T_I64, WASM_T_I64],
+        val mv_hex = "0061736d01000000011c0560027f7f027f7f60027f7f017f6000017f60017f017f60017f017e0307060001020302040734050b7375625f7377617070656400010a626c6f636b706172616d00020762727461626c65000305627276616c00040373656c00050a51060600200120000b09002000200110006b0b0a004105020341036c0b0b1d0002400240024020000e020001020b41e4000f0b41c8010f0b41ac020b0b00027f410141020c000b0b09004207420920001b0b"
+        val m_mv = wasm_decode_module(wasm_hex_to_bytes(mv_hex))
+        expect(m_mv.error).to_equal("")
+        var jit_mv = wasm_jit_compile_module(m_mv)
+        expect(jit_mv.is_compiled(0)).to_equal(false)
+        expect(jit_mv.is_compiled(1)).to_equal(false)
+        _diff_export(m_mv, jit_mv, "blockparam", [])
+        _diff_export(m_mv, jit_mv, "brtable", [0])
+        _diff_export(m_mv, jit_mv, "brtable", [1])
+        _diff_export(m_mv, jit_mv, "brtable", [2])
+        _diff_export(m_mv, jit_mv, "brtable", [9])
+        _diff_export(m_mv, jit_mv, "brval", [])
+        _diff_export(m_mv, jit_mv, "sel", [0])
+        _diff_export(m_mv, jit_mv, "sel", [1])
+        wasm_jit_free(jit_mv)
+
+    it "matches Tier-0 on f32/f64 arithmetic, comparisons, rounding, and conversions":
+        val fl_hex = "0061736d01000000012b0860027c7c017c60017c017c60027d7d017d60017d017d60017c017d60017c017f60017e017d60017d017f030d0c000101000202030405050607076d0c066636346164640000076636347371727400010a6636346e6561726573740002066636346d696e000306663332616464000406663332646976000508663332666c6f6f7200060664656d6f7465000703746f7300080473617475000903637674000a0766333262697473000b0a520c070020002001a00b050020009f0b050020009e0b070020002001a40b070020002001920b070020002001950b050020008e0b05002000b60b05002000aa0b06002000fc030b05002000b50b05002000bc0b"
+        val mf = wasm_decode_module(wasm_hex_to_bytes(fl_hex))
+        expect(mf.error).to_equal("")
+        var jit_f = wasm_jit_compile_module(mf)
+        expect(jit_f.compiled_count).to_equal(12)
+        _diff_export(mf, jit_f, "f64add", [4591870180066957722, 4596373779694328218])
+        _diff_export(mf, jit_f, "f64sqrt", [4611686018427387904])
+        _diff_export(mf, jit_f, "f64nearest", [4612811918334230528])
+        _diff_export(mf, jit_f, "f64nearest", [-4620693217682128896])
+        _diff_export(mf, jit_f, "f64min", [WASM_I64_MIN, 0])
+        _diff_export(mf, jit_f, "f64min", [WASM_F64_CANON_NAN, 0])
+        _diff_export(mf, jit_f, "f32add", [1036831949, 1045220557])
+        _diff_export(mf, jit_f, "f32div", [1065353216, 1077936128])
+        _diff_export(mf, jit_f, "f32floor", [3217031168])
+        _diff_export(mf, jit_f, "demote", [5205425776111082661])
+        _diff_export(mf, jit_f, "tos", [-4607407598781385933])
+        _diff_export(mf, jit_f, "satu", [-4606056518893174784])
+        _diff_export(mf, jit_f, "cvt", [-1])
+        _diff_export(mf, jit_f, "f32bits", [1069547520])
+        wasm_jit_free(jit_f)
+
+        val b_pos3 = wasm_f64_bits(3.25)
+        val b_neg2 = wasm_f64_bits(-2.5)
+        val m_f64_arith = _single_func_module(
+            [WASM_T_F64, WASM_T_F64],
+            [WASM_T_F64],
+            0,
+            [
+                0x20, 0, 0x20, 1, 0xA1,
+                0x20, 0, 0xA2,
+                0x99, 0x9A,
+                0x9B,
+                0x20, 1, 0xA5,
+                0x20, 0, 0xA6,
+                0x0F
+            ]
+        )
+        _diff_pure(m_f64_arith, 0, [b_pos3, b_neg2])
+        _diff_pure(m_f64_arith, 0, [WASM_F64_CANON_NAN, b_neg2])
+
+        val m_fcmp = _single_func_module(
+            [WASM_T_F64, WASM_T_F64],
+            [WASM_T_I32],
+            0,
+            [
+                0x20, 0, 0x20, 1, 0x61,
+                0x20, 0, 0x20, 1, 0x62, 0x41, 2, 0x6C, 0x6A,
+                0x20, 0, 0x20, 1, 0x63, 0x41, 4, 0x6C, 0x6A,
+                0x20, 0, 0x20, 1, 0x64, 0x41, 8, 0x6C, 0x6A,
+                0x20, 0, 0x20, 1, 0x65, 0x41, 16, 0x6C, 0x6A,
+                0x20, 0, 0x20, 1, 0x66, 0x41, 32, 0x6C, 0x6A,
+                0x0F
+            ]
+        )
+        _diff_pure(m_fcmp, 0, [b_neg2, b_pos3])
+        _diff_pure(m_fcmp, 0, [WASM_F64_CANON_NAN, b_pos3])
+
+        val m_conv = _single_func_module(
+            [WASM_T_I32, WASM_T_I64],
             [WASM_T_I64],
             0,
-            [0x41, 99, 0x1A, 0x20, 1, 0x20, 2, 0x20, 0, 0x1B, 0x0F]
+            [
+                0x20, 0, 0xB2,
+                0x91,
+                0xBB,
+                0x20, 1, 0xBA,
+                0xA0,
+                0xB1,
+                0x0F
+            ]
         )
-        _diff_i64(m_sel, 0, [0, 7, 9], true)
-        _diff_i64(m_sel, 0, [1, 7, 9], true)
+        _diff_pure(m_conv, 0, [81, 9223372036854775807])
+        val m_u64_trunc = _single_func_module([WASM_T_F64], [WASM_T_I64], 0, [0x20, 0, 0xB1, 0x0F])
+        _diff_pure(m_u64_trunc, 0, [(0x43E << 52) | (1 << 1)])
 
-    it "falls back cleanly to Tier-0 for unsupported opcodes and traps":
-        # i32.div_s (0x6D) is unsupported in Tier-1 so traps remain exact
-        val m_div = _single_func_module([WASM_T_I32, WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x20, 1, 0x6D, 0x0F])
-        var jit_div = wasm_jit_compile_module(m_div)
-        expect(jit_div.is_compiled(0)).to_equal(false)
-        var inst = wasm_instance_new(m_div)
-        val _ = wasm_instance_initialize(inst)
-        val st = wasm_jit_invoke_or_interp(inst, jit_div, 0, [10, 0])
-        expect(st).to_equal(WASM_STATUS_TRAP)
-        expect(inst.trap).to_equal("integer divide by zero")
-        wasm_jit_free(jit_div)
+    it "matches Tier-0 on global.get and global.set across calls and imported globals":
+        val gl_hex = "0061736d010000000108026000006000017f020d0103656e760462617365037f00030403000101060b027f0141280b7f0141000b0712020462756d700001077374617274656400020801000a1a03070041cd0024020b0b00230123006a240123010b040023020b"
+        val mg = wasm_decode_module(wasm_hex_to_bytes(gl_hex))
+        expect(mg.error).to_equal("")
+        var jit_g = wasm_jit_compile_module(mg)
+        expect(jit_g.compiled_count).to_equal(3)
 
-        # Caller of an ineligible callee also falls back via fixpoint
-        val f0 = WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 2, 0x6D, 0x0F])
-        val f1 = WasmFunc(type_index: 1, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x10, 0, 0x0F])
-        val t = WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32])
-        val m_chain = _two_func_module(f0, t, f1, t)
-        _diff_i64(m_chain, 1, [20], false)
+        val bump_idx = mg.export_index("bump", 0)
+        val started_idx = mg.export_index("started", 0)
+        var inst_jit = _new_init_inst(mg)
+        var inst_ref = _new_init_inst(mg)
 
-    it "supports safe wasm_jit_free teardown and post-free fallback":
-        val m = _single_func_module([WASM_T_I32, WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x20, 1, 0x6A, 0x0F])
+        val (h1, s1) = wasm_jit_invoke_on_instance(inst_jit, jit_g, bump_idx, [])
+        expect(h1).to_equal(true)
+        expect(s1).to_equal(WASM_STATUS_OK)
+        expect(wasm_invoke(inst_ref, bump_idx, [])).to_equal(WASM_STATUS_OK)
+        expect(inst_jit.results[0]).to_equal(42)
+        expect(inst_jit.results[0]).to_equal(inst_ref.results[0])
+
+        val (h2, s2) = wasm_jit_invoke_on_instance(inst_jit, jit_g, bump_idx, [])
+        expect(h2).to_equal(true)
+        expect(s2).to_equal(WASM_STATUS_OK)
+        expect(wasm_invoke(inst_ref, bump_idx, [])).to_equal(WASM_STATUS_OK)
+        expect(inst_jit.results[0]).to_equal(44)
+        expect(inst_jit.results[0]).to_equal(inst_ref.results[0])
+
+        val (h3, s3) = wasm_jit_invoke_on_instance(inst_jit, jit_g, started_idx, [])
+        expect(h3).to_equal(true)
+        expect(s3).to_equal(WASM_STATUS_OK)
+        expect(inst_jit.results[0]).to_equal(77)
+        wasm_jit_free(jit_g)
+
+    it "matches Tier-0 on linear memory load/store, memory.size, grow sync, and bounds checks":
+        val mem_hex = "0061736d01000000010e036000017f6000017e60017f017f0309080000000102000000050401010103074208046c6438730000056c643136750001046c6433320002047374363400030467726f7700040473697a6500050866696c6c636f7079000608696e697464726f7000070c01020a6c08070041122c00000b070041122f01000b070041102802000b100041e400427e37030041e8003502000b0600200040000b04003f000b1e0041c80141074108fc0b0041ca0141c8014108fc0a000041ce012802000b160041ac0241014102fc080100fc090141ac022f01000b0b0f020041100b040102ff800103aabbcc"
+        val mm = wasm_decode_module(wasm_hex_to_bytes(mem_hex))
+        expect(mm.error).to_equal("")
+        var jit_m = wasm_jit_compile_module(mm)
+        _diff_export(mm, jit_m, "ld8s", [])
+        _diff_export(mm, jit_m, "ld16u", [])
+        _diff_export(mm, jit_m, "ld32", [])
+        _diff_export(mm, jit_m, "st64", [])
+        _diff_export(mm, jit_m, "size", [])
+        wasm_jit_free(jit_m)
+
+        var m2 = WasmModule.empty()
+        m2.has_memory = true
+        m2.memory_min = 1
+        m2.memory_max = 4
+        m2.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I32], results: [WASM_T_I32]))
+        m2.func_type_indices.push(0)
+        m2.funcs.push(WasmFunc(
+            type_index: 0,
+            param_count: 2,
+            result_count: 1,
+            local_count: 2,
+            max_height: 8,
+            code: [0x20, 0, 0x20, 1, 0x36, 4, 0x20, 0, 0x28, 4, 0x3F, 0x6A, 0x0F]
+        ))
+        m2.types.push(WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32]))
+        m2.func_type_indices.push(1)
+        m2.funcs.push(WasmFunc(
+            type_index: 1,
+            param_count: 1,
+            result_count: 1,
+            local_count: 1,
+            max_height: 8,
+            code: [0x41, 0, 0x41, 0x5A, 0x3A, 0, 0x20, 0, 0x28, 0xFFFFFFFC, 0x0F]
+        ))
+
+        var jit2 = wasm_jit_compile_module(m2)
+        expect(jit2.compiled_count).to_equal(2)
+        var inst = wasm_instance_new(m2)
+        expect(wasm_instance_initialize(inst)).to_equal("")
+
+        val (ok1, st_u) = wasm_jit_invoke_on_instance(inst, jit2, 0, [3, 12345678])
+        expect(ok1).to_equal(true)
+        expect(st_u).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(12345679)
+        expect(inst.read_byte(7)).to_equal((12345678 >> 0) & 0xFF)
+
+        val (ok2, st_edge) = wasm_jit_invoke_on_instance(inst, jit2, 0, [65528, -99])
+        expect(ok2).to_equal(true)
+        expect(st_edge).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(-98)
+
+        val (ok3, st_oob) = wasm_jit_invoke_on_instance(inst, jit2, 0, [65529, 7])
+        expect(ok3).to_equal(true)
+        expect(st_oob).to_equal(WASM_STATUS_TRAP)
+        expect(inst.trap).to_equal("out of bounds memory access")
+
+        expect(inst.grow_memory(1)).to_equal(1)
+        val (ok4, st_grown) = wasm_jit_invoke_on_instance(inst, jit2, 0, [65529, 777])
+        expect(ok4).to_equal(true)
+        expect(st_grown).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(779)
+
+        val (ok5, st_wrap) = wasm_jit_invoke_on_instance(inst, jit2, 1, [16])
+        expect(ok5).to_equal(true)
+        expect(st_wrap).to_equal(WASM_STATUS_TRAP)
+        expect(inst.trap).to_equal("out of bounds memory access")
+        expect(inst.read_byte(0)).to_equal(0x5A)
+        wasm_jit_free(jit2)
+
+    it "matches Tier-0 on call_indirect table dispatch and table traps":
+        var mt = WasmModule.empty()
+        mt.types.push(WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32]))
+        mt.types.push(WasmFuncType(params: [WASM_T_I64], results: [WASM_T_I64]))
+        mt.types.push(WasmFuncType(params: [WASM_T_I32, WASM_T_I32], results: [WASM_T_I32]))
+        mt.func_type_indices = [0, 0, 1, 2]
+        mt.funcs.push(WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 2, 0x6C, 0x0F]))
+        mt.funcs.push(WasmFunc(type_index: 0, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x41, 3, 0x6C, 0x0F]))
+        mt.funcs.push(WasmFunc(type_index: 1, param_count: 1, result_count: 1, local_count: 1, max_height: 8, code: [0x20, 0, 0x42, 1, 0x7C, 0x0F]))
+        mt.funcs.push(WasmFunc(type_index: 2, param_count: 2, result_count: 1, local_count: 2, max_height: 8, code: [0x20, 0, 0x20, 1, 0x11, 0, 0, 0x0F]))
+        mt.tables.push(WasmTableDef(elem_type: WASM_T_FUNCREF, limit_min: 4, limit_max: 8))
+        mt.elems.push(WasmElemSegment(mode: 0, table_index: 0, offset_op: 0x41, offset_imm: 0, elem_type: WASM_T_FUNCREF, items: [0, -1, 1, 2]))
+
+        var jit_t = wasm_jit_compile_module(mt)
+        expect(jit_t.compiled_count).to_equal(4)
+        var inst_t = _new_init_inst(mt)
+
+        val (h0, s0) = wasm_jit_invoke_on_instance(inst_t, jit_t, 3, [21, 0])
+        expect(h0).to_equal(true)
+        expect(s0).to_equal(WASM_STATUS_OK)
+        expect(inst_t.results[0]).to_equal(42)
+
+        val (h2, s2) = wasm_jit_invoke_on_instance(inst_t, jit_t, 3, [21, 2])
+        expect(h2).to_equal(true)
+        expect(s2).to_equal(WASM_STATUS_OK)
+        expect(inst_t.results[0]).to_equal(63)
+
+        val (h_null, s_null) = wasm_jit_invoke_on_instance(inst_t, jit_t, 3, [21, 1])
+        expect(h_null).to_equal(true)
+        expect(s_null).to_equal(WASM_STATUS_TRAP)
+        expect(inst_t.trap).to_equal("uninitialized element")
+
+        val (h_sig, s_sig) = wasm_jit_invoke_on_instance(inst_t, jit_t, 3, [21, 3])
+        expect(h_sig).to_equal(true)
+        expect(s_sig).to_equal(WASM_STATUS_TRAP)
+        expect(inst_t.trap).to_equal("indirect call type mismatch")
+
+        val (h_oob, s_oob) = wasm_jit_invoke_on_instance(inst_t, jit_t, 3, [21, 9])
+        expect(h_oob).to_equal(true)
+        expect(s_oob).to_equal(WASM_STATUS_TRAP)
+        expect(inst_t.trap).to_equal("undefined element")
+        wasm_jit_free(jit_t)
+
+    it "matches Tier-0 on all V8 trap conformance cases and step budget guard":
+        val tr_hex = "0061736d010000000108026000017f600000030b0a00000001000000000000040401700002050301000107480904646976300001036f7666000203756e720003036f6f6200040863616c6c6e756c6c00050763616c6c6f6e6500060763616c6c6f6f6200070372656300080662616463767400090907010041000b01000a4e0a040041010b0700410141006d0b0b00418080808078417f6d0b0300000b090041fdff032802000b070041011100000b070041001100000b070041051100000b040010080b0800430000c07fa80b"
+        val mtr = wasm_decode_module(wasm_hex_to_bytes(tr_hex))
+        expect(mtr.error).to_equal("")
+        var jit_tr = wasm_jit_compile_module(mtr)
+        expect(jit_tr.compiled_count).to_equal(10)
+        _diff_export(mtr, jit_tr, "div0", [])
+        _diff_export(mtr, jit_tr, "ovf", [])
+        _diff_export(mtr, jit_tr, "unr", [])
+        _diff_export(mtr, jit_tr, "oob", [])
+        _diff_export(mtr, jit_tr, "callnull", [])
+        _diff_export(mtr, jit_tr, "callone", [])
+        _diff_export(mtr, jit_tr, "calloob", [])
+        _diff_export(mtr, jit_tr, "rec", [])
+        _diff_export(mtr, jit_tr, "badcvt", [])
+        wasm_jit_free(jit_tr)
+
+        val m_i64_ovf = _single_func_module([WASM_T_I64, WASM_T_I64], [WASM_T_I64], 0, [0x20, 0, 0x20, 1, 0x7F, 0x0F])
+        var jit_ovf = wasm_jit_compile_module(m_i64_ovf)
+        var inst_ovf = wasm_instance_new(m_i64_ovf)
+        val (h_ovf, s_ovf) = wasm_jit_invoke_on_instance(inst_ovf, jit_ovf, 0, [WASM_I64_MIN, -1])
+        expect(h_ovf).to_equal(true)
+        expect(s_ovf).to_equal(WASM_STATUS_TRAP)
+        expect(inst_ovf.trap).to_equal("integer overflow")
+        wasm_jit_free(jit_ovf)
+
+        val m_f_ovf = _single_func_module([WASM_T_F64], [WASM_T_I32], 0, [0x20, 0, 0xAA, 0x0F])
+        var jit_fovf = wasm_jit_compile_module(m_f_ovf)
+        var inst_fovf = wasm_instance_new(m_f_ovf)
+        val (h_fo, s_fo) = wasm_jit_invoke_on_instance(inst_fovf, jit_fovf, 0, [wasm_f64_bits(4294967296.0)])
+        expect(h_fo).to_equal(true)
+        expect(s_fo).to_equal(WASM_STATUS_TRAP)
+        expect(inst_fovf.trap).to_equal("integer overflow")
+        wasm_jit_free(jit_fovf)
+
+        val spin_hex = "0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b"
+        val m_spin = wasm_decode_module(wasm_hex_to_bytes(spin_hex))
+        var jit_spin = wasm_jit_compile_module(m_spin)
+        expect(jit_spin.is_compiled(0)).to_equal(true)
+        var inst_spin = wasm_instance_new(m_spin)
+        inst_spin.max_steps = 500
+        val (h_sp, s_sp) = wasm_jit_invoke_on_instance(inst_spin, jit_spin, 0, [])
+        expect(h_sp).to_equal(true)
+        expect(s_sp).to_equal(WASM_STATUS_TRAP)
+        expect(inst_spin.trap).to_equal("step budget exceeded")
+        wasm_jit_free(jit_spin)
+
+    it "falls back cleanly to Tier-0 for >8 params, host imports, and callers of ineligible functions":
+        val p9 = [WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32, WASM_T_I32]
+        val f0 = WasmFunc(type_index: 0, param_count: 9, result_count: 1, local_count: 9, max_height: 8, code: [0x20, 0, 0x20, 8, 0x6A, 0x0F])
+        val f1 = WasmFunc(type_index: 1, param_count: 1, result_count: 1, local_count: 1, max_height: 16, code: [0x20, 0, 0x41, 1, 0x41, 2, 0x41, 3, 0x41, 4, 0x41, 5, 0x41, 6, 0x41, 7, 0x41, 8, 0x10, 0, 0x0F])
+        val m_chain = _two_func_module(
+            f0,
+            WasmFuncType(params: p9, results: [WASM_T_I32]),
+            f1,
+            WasmFuncType(params: [WASM_T_I32], results: [WASM_T_I32])
+        )
+        var jit_c = wasm_jit_compile_module(m_chain)
+        expect(jit_c.is_compiled(0)).to_equal(false)
+        expect(jit_c.is_compiled(1)).to_equal(false)
+        var inst_c = wasm_instance_new(m_chain)
+        expect(wasm_jit_invoke_or_interp(inst_c, jit_c, 1, [34])).to_equal(WASM_STATUS_OK)
+        expect(inst_c.results[0]).to_equal(42)
+        wasm_jit_free(jit_c)
+
+        val hc_hex = "0061736d0100000001060160017f017f020c0103656e76046164643100000302010007090105747769636500010a0a0108002000100010000b"
+        val m_hc = wasm_decode_module(wasm_hex_to_bytes(hc_hex))
+        var jit_hc = wasm_jit_compile_module(m_hc)
+        expect(jit_hc.is_compiled(1)).to_equal(false)
+        var inst_hc = _new_init_inst(m_hc)
+        var st_hc = wasm_jit_invoke_or_interp(inst_hc, jit_hc, 1, [5])
+        while st_hc == WASM_STATUS_HOST_CALL:
+            val hargs = inst_hc.host_args()
+            inst_hc.host_return([hargs[0] + 1])
+            st_hc = wasm_resume(inst_hc)
+        expect(st_hc).to_equal(WASM_STATUS_OK)
+        expect(inst_hc.results[0]).to_equal(7)
+        wasm_jit_free(jit_hc)
+
+    it "supports safe wasm_jit_free teardown across memory, globals, and table buffers":
+        val tr_hex = "0061736d010000000108026000017f600000030b0a00000001000000000000040401700002050301000107480904646976300001036f7666000203756e720003036f6f6200040863616c6c6e756c6c00050763616c6c6f6e6500060763616c6c6f6f6200070372656300080662616463767400090907010041000b01000a4e0a040041010b0700410141006d0b0b00418080808078417f6d0b0300000b090041fdff032802000b070041011100000b070041001100000b070041051100000b040010080b0800430000c07fa80b"
+        val m = wasm_decode_module(wasm_hex_to_bytes(tr_hex))
         var jit = wasm_jit_compile_module(m)
-        expect(jit.compiled_count).to_equal(1)
-        val (hit1, r1) = wasm_jit_invoke(jit, 0, [19, 23])
+        expect(jit.compiled_count).to_equal(10)
+        var inst = _new_init_inst(m)
+        val callone_idx = m.export_index("callone", 0)
+        val (hit1, st1) = wasm_jit_invoke_on_instance(inst, jit, callone_idx, [])
         expect(hit1).to_equal(true)
-        expect(r1).to_equal(42)
+        expect(st1).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(1)
+
         wasm_jit_free(jit)
         expect(jit.compiled_count).to_equal(0)
-        val (hit2, _) = wasm_jit_invoke(jit, 0, [19, 23])
+        val (hit2, _) = wasm_jit_invoke_on_instance(inst, jit, callone_idx, [])
         expect(hit2).to_equal(false)
-        # Double-free is a safe no-op
+        expect(wasm_jit_invoke_or_interp(inst, jit, callone_idx, [])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(1)
         wasm_jit_free(jit)
 
     it "rejects truncated branch fallthroughs in _analyze_func without OOB write":
@@ -303,7 +641,7 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         wasm_jit_free(jit_hr)
 
     it "keeps the first trap when the callers of a trapped function call again":
-        # f(x) = f(x) + f(x): after the deepest call traps, every caller makes its second call
+        # f(x) = f(x) + f(x): after the deepest call traps, every caller unwinds preserving first trap
         val m = _single_func_module([WASM_T_I32], [WASM_T_I32], 0, [0x20, 0, 0x10, 0, 0x20, 0, 0x10, 0, 0x6A, 0x0F])
         var jit = wasm_jit_compile_module(m)
         expect(jit.is_compiled(0)).to_equal(true)
@@ -315,3 +653,54 @@ describe "WebAssembly Tier-1 Cranelift JIT":
         expect(hit_steps).to_equal(false)
         expect(wasm_jit_last_trap(jit)).to_equal("step budget exceeded")
         wasm_jit_free(jit)
+
+    it "outperforms Tier-0 on hot f64/recursive kernels and survives repeated compile/free cycles":
+        val b_1p5 = wasm_f64_bits(1.5)
+        val b_1p0 = wasm_f64_bits(1.0)
+        val m_hot = _single_func_module(
+            [WASM_T_I32],
+            [WASM_T_F64],
+            2,
+            [
+                0x41, 0, 0x21, 1,
+                0x42, 0, 0x21, 2,
+                0x20, 1, 0x41, 1, 0x6A, 0x22, 1,
+                0xB7,
+                0x42, b_1p5, 0xA2,
+                0x20, 1, 0xB7, 0x42, b_1p0, 0xA0,
+                0xA3,
+                0x20, 2, 0xA0, 0x21, 2,
+                0x20, 1, 0x20, 0, 0x48,
+                0x0D, 8, 0, 3,
+                0x20, 2, 0x0F
+            ]
+        )
+        var inst0 = wasm_instance_new(m_hot)
+        val t0_start = time_monotonic_ns()
+        expect(wasm_invoke(inst0, 0, [3000])).to_equal(WASM_STATUS_OK)
+        val tier0_ns = time_monotonic_ns() - t0_start
+
+        var jit_hot = wasm_jit_compile_module(m_hot)
+        expect(jit_hot.is_compiled(0)).to_equal(true)
+        val t1_start = time_monotonic_ns()
+        val (hit_hot, jres_hot) = wasm_jit_invoke(jit_hot, 0, [3000])
+        val tier1_ns = time_monotonic_ns() - t1_start
+        expect(hit_hot).to_equal(true)
+        expect(jres_hot).to_equal(inst0.results[0])
+        expect(tier1_ns < tier0_ns).to_equal(true)
+        wasm_jit_free(jit_hot)
+
+        val gl_hex = "0061736d010000000108026000006000017f020d0103656e760462617365037f00030403000101060b027f0141280b7f0141000b0712020462756d700001077374617274656400020801000a1a03070041cd0024020b0b00230123006a240123010b040023020b"
+        val mg = wasm_decode_module(wasm_hex_to_bytes(gl_hex))
+        val bump_idx = mg.export_index("bump", 0)
+        var inst_cycle = _new_init_inst(mg)
+        var c = 0
+        while c < 20:
+            var j = wasm_jit_compile_module(mg)
+            expect(j.compiled_count).to_equal(3)
+            val (hc, sc) = wasm_jit_invoke_on_instance(inst_cycle, j, bump_idx, [])
+            expect(hc).to_equal(true)
+            expect(sc).to_equal(WASM_STATUS_OK)
+            wasm_jit_free(j)
+            c = c + 1
+        expect(inst_cycle.results[0]).to_equal(80)
