@@ -378,6 +378,11 @@ impl MirLowering:
                 case MirTypeKind.Array(element, _): return element
                 case MirTypeKind.Slice(element): return element
                 case _: ()
+        if hof_owner != "":
+            if val known_rec = self.builtin_array_elem_mir_type(receiver, arr):
+                return known_rec
+            if not self.layout_is_unit_v1(hof_owner):
+                return MirType(kind: MirTypeKind.Opaque(hof_owner))
         MirType.i64()
 
     me hof_inline_element_v1(arr: LocalId, index: LocalId, elem_type: MirType) -> LocalId:
@@ -725,7 +730,7 @@ impl MirLowering:
                 val output = HirType(kind: HirTypeKind.Bool, span: predicate.span)
                 val signature = HirType(kind: HirTypeKind.Function([input], output, []), span: predicate.span)
                 if val lambda_operand = self.lower_lambda_value_for_type(predicate, Some(signature)):
-                    return Some(self.lower_array_filter_core(arr, Some(lambda_operand), 0, false, true, MirType.f64()))
+                    return Some(self.lower_array_filter_core(arr, Some(lambda_operand), LocalId(id: 0), false, true, MirType.f64()))
                 return Some(self.builtin_extra_fail_closed("array.filter() could not lift the typed f64 predicate", Some(predicate.span)))
             case _:
                 if val declared = self.resolve_callable_arg_actual_hir_type_v1(predicate):
@@ -748,7 +753,7 @@ impl MirLowering:
         None
 
     me lower_array_filter(arr: LocalId, lam_op: MirOperand, elem_type: MirType) -> LocalId:
-        self.lower_array_filter_core(arr, Some(lam_op), 0, false, false, elem_type)
+        self.lower_array_filter_core(arr, Some(lam_op), LocalId(id: 0), false, false, elem_type)
 
     me lower_array_filter_core(arr: LocalId, lam_op_opt: MirOperand?, pred_value: LocalId, has_pred_value: bool, typed_f64: bool, elem_type: MirType, in_place: HirExpr? = None) -> LocalId:
         """Lower `arr.filter(\\x: predicate)` for a runtime array.
@@ -838,7 +843,7 @@ impl MirLowering:
         val elem_word = if u64_elements: self.emit_u64_word_at_v1(arr, counter) else: self.emit_array_slot_word_v1(arr, counter, None)
         val elem_raw = if u64_elements or in_place.is_some(): elem_word else: self.hof_element_value_v1(arr, elem_word, predicate_input, elem_type)
 
-        var pred_raw: LocalId = 0
+        var pred_raw: LocalId = LocalId(id: 0)
         if val inline_predicate = in_place:
             val inline_elem = if val optional_element = self.scalar_optional_element_type(arr):
                 self.optional_slot_value_v1(elem_word, optional_element)
@@ -951,7 +956,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var pred_raw: LocalId = 0
+        var pred_raw: LocalId = LocalId(id: 0)
         if val target = pred_target:
             val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
             pred_raw = self.hof_callback_call_v1(lifted.unwrap(), target, [mir_operand_copy(elem_raw)])
@@ -1017,12 +1022,12 @@ impl MirLowering:
             case _: ()
         if pred_is_lambda:
             if (self.hof_elem_needs_type_v1(count_elem_type) or self.array_elem_is_bare_type_param_v1(arr)) and self.hof_callback_in_place_v1(pred_expr, 1):
-                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, 0, false)
+                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, LocalId(id: 0), false)
             if self.hof_float_lambda_returns_v1(pred_expr, count_elem_type):
                 return self.hof_return_refused_v1("count", pred_expr)
             val count_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(arr, pred_expr), false, [self.hof_element_param_v1(arr)], true)
             if val count_lam_op = count_lambda_operand:
-                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, Some(count_lam_op), 0, false)
+                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, Some(count_lam_op), LocalId(id: 0), false)
         val pred_local = self.lower_expr(pred_expr)
         if self.local_is_str(pred_local) or self.local_is_runtime_array(pred_local) or self.local_is_runtime_dict(pred_local) or self.local_is_proven_numeric_scalar(pred_local) or (self.struct_value_syms.get(pred_local.id) ?? "") != "":
             return self.builtin_extra_fail_closed("type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`", Some(pred_expr.span))
@@ -1071,7 +1076,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var pred_raw: LocalId = 0
+        var pred_raw: LocalId = LocalId(id: 0)
         if has_pred_value:
             val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
@@ -1163,7 +1168,7 @@ impl MirLowering:
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
-                work = work.push(child)
+                work.push(child)
         false
 
     fn fold_unwrap_single_block_v1(expr: HirExpr) -> HirExpr:

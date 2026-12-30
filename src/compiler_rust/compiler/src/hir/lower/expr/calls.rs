@@ -1256,9 +1256,10 @@ impl Lowerer {
                 .copied()
                 .unwrap_or(false);
             let name = self.method_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
-            let inner = name.and_then(|n| self.module.types.lookup(n));
-            if is_opt {
-                *arg = self.optional_slot_value(arg.clone(), inner, ctx);
+            let inner = name.and_then(|n| self.lookup_type_resolving_alias(n));
+            if is_opt || inner.is_some_and(|ty| self.is_optional_source_type(ty)) {
+                let payload = inner.and_then(|ty| self.option_payload(ty)).or(inner);
+                *arg = self.optional_slot_value(arg.clone(), payload, ctx);
             } else if self.is_non_optional_trait_method_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
             } else if let Some(slot_ty) = inner {
@@ -1300,20 +1301,18 @@ impl Lowerer {
                 .and_then(|slots| slots.get(i))
                 .copied()
                 .unwrap_or(false);
-            if is_opt {
-                let name = self.fn_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
-                let inner = name.and_then(|n| self.module.types.lookup(n));
-                *arg = self.optional_slot_value(arg.clone(), inner, ctx);
+            let name = self.fn_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+            let resolved_slot = name
+                .and_then(|n| self.lookup_type_resolving_alias(n))
+                .or_else(|| fn_params.as_ref().and_then(|p| p.get(i).copied()));
+            if is_opt || resolved_slot.is_some_and(|ty| self.is_optional_source_type(ty)) {
+                let payload = resolved_slot
+                    .and_then(|ty| self.option_payload(ty))
+                    .or(resolved_slot);
+                *arg = self.optional_slot_value(arg.clone(), payload, ctx);
             } else if self.is_non_optional_trait_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
-            } else if let Some(slot_ty) = self
-                .fn_param_type_names
-                .get(key)
-                .and_then(|names| names.get(i))
-                .and_then(|n| n.as_deref())
-                .and_then(|n| self.module.types.lookup(n))
-                .or_else(|| fn_params.as_ref().and_then(|p| p.get(i).copied()))
-            {
+            } else if let Some(slot_ty) = resolved_slot {
                 self.reject_accessor_argument(slot_ty, arg, i, key)?;
                 *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
             }
@@ -2020,7 +2019,7 @@ impl Lowerer {
                         .map(|names| {
                             names
                                 .iter()
-                                .map(|n| n.as_deref().and_then(|n| self.module.types.lookup(n)))
+                                .map(|n| n.as_deref().and_then(|n| self.lookup_type_resolving_alias(n)))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -2074,7 +2073,7 @@ impl Lowerer {
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     if !is_extern_callee {
-                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1), Some(ctx))?;
                     }
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
@@ -3636,6 +3635,184 @@ impl Lowerer {
         Ok(())
     }
 
+    fn has_function_in_scope(&self, name: &str, ctx: &FunctionContext) -> bool {
+        ctx.lookup(name).is_some()
+            || self.globals.contains_key(name)
+            || self.fn_param_names.contains_key(name)
+            || self.imported_function_value_types.contains_key(name)
+            || self.declared_function_value_types.contains_key(name)
+            || self.module.functions.iter().any(|f| f.name == name)
+    }
+
+    fn normalize_kernel_launch_dim(&mut self, dim: HirExpr, which: &str) -> LowerResult<HirExpr> {
+        let is_int_ty = |ty: TypeId| {
+            matches!(
+                ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        };
+        if is_int_ty(dim.ty) {
+            let x_i64 = if dim.ty == TypeId::I64 {
+                dim
+            } else {
+                HirExpr {
+                    kind: HirExprKind::Cast {
+                        expr: Box::new(dim),
+                        target: TypeId::I64,
+                    },
+                    ty: TypeId::I64,
+                }
+            };
+            let one = HirExpr {
+                kind: HirExprKind::Integer(1),
+                ty: TypeId::I64,
+            };
+            let tuple_ty = self
+                .module
+                .types
+                .register(HirType::Tuple(vec![TypeId::I64, TypeId::I64, TypeId::I64]));
+            return Ok(HirExpr {
+                kind: HirExprKind::Tuple(vec![x_i64, one.clone(), one]),
+                ty: tuple_ty,
+            });
+        }
+        if matches!(
+            self.module.types.get(dim.ty),
+            Some(HirType::Tuple(elems))
+                if elems.len() == 3 && elems.iter().all(|e| is_int_ty(*e) || *e == TypeId::ANY)
+        ) {
+            return Ok(dim);
+        }
+        Err(LowerError::Unsupported(format!(
+            "kernel launch `<<<>>>` {which} must be an int or a 3-tuple of ints, got {}",
+            self.type_display_name(dim.ty)
+        )))
+    }
+
+    /// Lower `kernel<<<grid: g, block: b[, stream: s][, shared: n]>>>(args)` to
+    /// the host executor `gpu_launch_emulated(grid, block, \ -> kernel(args))`
+    /// matching interpreter `eval_kernel_launch` semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_kernel_launch(
+        &mut self,
+        kernel: &Expr,
+        grid: &Expr,
+        block: &Expr,
+        stream: Option<&Expr>,
+        shared: Option<&Expr>,
+        args: &[ast::Argument],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        const LAUNCHER: &str = "gpu_launch_emulated";
+        if !self.has_function_in_scope(LAUNCHER, ctx) {
+            return Err(LowerError::Unsupported(format!(
+                "kernel launch `<<<>>>` requires `use std.gc_async_mut.gpu_ops.*` (import `{LAUNCHER}`)"
+            )));
+        }
+
+        let grid_hir = self.lower_expr(grid, ctx)?;
+        let grid_tuple = self.normalize_kernel_launch_dim(grid_hir, "grid")?;
+        let block_hir = self.lower_expr(block, ctx)?;
+        let block_tuple = self.normalize_kernel_launch_dim(block_hir, "block")?;
+
+        let is_negative_int_literal = |expr: &HirExpr| -> bool {
+            match &expr.kind {
+                HirExprKind::Integer(n) => *n < 0,
+                HirExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand,
+                } => matches!(operand.kind, HirExprKind::Integer(n) if n > 0),
+                _ => false,
+            }
+        };
+
+        let mut pre_stmts = Vec::new();
+        if let Some(shared_expr) = shared {
+            let shared_hir = self.lower_expr(shared_expr, ctx)?;
+            let is_int = matches!(
+                shared_hir.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::ANY
+            );
+            let is_neg_lit = is_negative_int_literal(&shared_hir);
+            if !is_int || is_neg_lit {
+                return Err(LowerError::Unsupported(format!(
+                    "kernel launch `<<<>>>` shared slot must be a non-negative int byte count, got {}",
+                    self.type_display_name(shared_hir.ty)
+                )));
+            }
+            pre_stmts.push(HirStmt::Expr(shared_hir));
+        }
+        if let Some(stream_expr) = stream {
+            let stream_hir = self.lower_expr(stream_expr, ctx)?;
+            let is_valid_ty = matches!(
+                stream_hir.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::ANY
+            ) || matches!(
+                self.module.types.get(stream_hir.ty),
+                Some(HirType::Struct { fields, .. }) if fields.iter().any(|(name, _)| name == "handle")
+            );
+            let is_neg_lit = is_negative_int_literal(&stream_hir);
+            if !is_valid_ty || is_neg_lit {
+                return Err(LowerError::Unsupported(format!(
+                    "kernel launch `<<<>>>` stream slot must be a non-negative int handle or CudaStream, got {}",
+                    self.type_display_name(stream_hir.ty)
+                )));
+            }
+            pre_stmts.push(HirStmt::Expr(stream_hir));
+        }
+
+        let call_body = Expr::Call {
+            callee: Box::new(kernel.clone()),
+            args: args.to_vec(),
+        };
+        let closure_hir = self.lower_lambda(&[], &call_body, false, ctx)?;
+
+        let launcher_expr = Expr::Identifier(LAUNCHER.to_string());
+        let launcher_hir = self.lower_expr(&launcher_expr, ctx)?;
+        let ret_ty = self.call_return_type(&launcher_expr, launcher_hir.ty);
+        let ret_ty = if ret_ty == TypeId::ANY { TypeId::I64 } else { ret_ty };
+        let launch_call = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(launcher_hir),
+                args: vec![grid_tuple, block_tuple, closure_hir],
+            },
+            ty: ret_ty,
+        };
+
+        if pre_stmts.is_empty() {
+            Ok(launch_call)
+        } else {
+            pre_stmts.push(HirStmt::Expr(launch_call));
+            Ok(HirExpr {
+                kind: HirExprKind::Block(pre_stmts),
+                ty: ret_ty,
+            })
+        }
+    }
+
     /// Recognize gpu_*_x/y/z function calls as GPU intrinsics.
     fn lower_gpu_function_intrinsic(
         &mut self,
@@ -3643,6 +3820,18 @@ impl Lowerer {
         args: &[ast::Argument],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<HirExpr>> {
+        // When running host/CPU code that imports `std.gc_async_mut.gpu_ops`,
+        // `gpu_global_id_x()` etc. are real Simple functions reading the
+        // host-emulation executor state updated by `gpu_launch_emulated`.
+        // Only lower to device GPU intrinsics inside `@gpu`/`@gpu_kernel`
+        // functions or when no non-extern Simple function of that name is in
+        // scope.
+        if !ctx.is_gpu_kernel
+            && !self.extern_fn_names.contains(name)
+            && self.has_function_in_scope(name, ctx)
+        {
+            return Ok(None);
+        }
         let (kind, dim) = match name {
             "gpu_global_id_x" => (GpuIntrinsicKind::GlobalId, 0u8),
             "gpu_global_id_y" => (GpuIntrinsicKind::GlobalId, 1),

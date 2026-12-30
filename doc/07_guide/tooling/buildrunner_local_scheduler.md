@@ -16,14 +16,32 @@ Check daemon status, effective capacities, pressure state, and wait reasons:
 buildrunner scheduler-status --dir ~/.cache/simple/local_scheduler
 ```
 
-Run a BuildRunner manifest using the shared local scheduler (opt-in):
+Run a BuildRunner manifest using the shared local scheduler:
 
 ```sh
 buildrunner run --manifest build.sdn --state .build/state \
   --local-scheduler-dir ~/.cache/simple/local_scheduler
 ```
 
-Setting `SIMPLE_LOCAL_SCHEDULER_DIR` also enables scheduler coordination for `buildrunner run`. When neither the flag nor the environment variable is set, `buildrunner run` uses its existing direct local dispatch with zero IPC overhead.
+On qualified Linux hosts (`cgroup` or `systemd-scope` enforcement with readable `MemTotal`/`MemAvailable`), `buildrunner run` automatically attaches to the default per-user scheduler directory (`$XDG_RUNTIME_DIR/simple/local_scheduler`, `$XDG_CACHE_HOME/simple/local_scheduler`, or `~/.cache/simple/local_scheduler`) if a live daemon is already running and reachable within 400 ms. If no daemon is running or registration fails in default mode, it falls back cleanly to standalone dispatch.
+
+Explicit `--local-scheduler-dir` or `SIMPLE_LOCAL_SCHEDULER_DIR` stays **strict (fail-closed)**: if the daemon is unreachable or refuses registration, `buildrunner run` cancels active work and exits `2`. Opt out completely with:
+
+```sh
+buildrunner run --manifest build.sdn --state .build/state --no-local-scheduler
+# or:
+SIMPLE_LOCAL_SCHEDULER=0 buildrunner run --manifest build.sdn --state .build/state
+```
+
+Read-only commands (`verify`, `verify-settled`, `check`, `scheduler-status`) never auto-start or contact the daemon.
+
+## Cross-Platform Provider Semantics
+
+| Platform | Telemetry | Enforcement | Default-On Qualification |
+| --- | --- | --- | --- |
+| **Linux** | `MemAvailable`, ancestor cgroup v2 `memory.max - memory.current`, `memory.events`, PSI (`/proc/pressure/memory` when present) | `cgroup` or `systemd-scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | **Qualified** (`qualified_linux_cgroup`) when memory telemetry is readable |
+| **Windows** | WMI (`*MemorySize` KiB) and `MEMORYSTATUSEX` (`ull*` bytes -> KiB) with distinct physical (`ram_host`) and commit (`ram_commit`) limits | `job-object` (or `none` in interpreter) | Pending Windows host run (`unqualified_windows_pending_host_qual`) |
+| **macOS** | `vm_stat` (page size from header, `free + inactive + speculative`) and `kern.memorystatus_vm_pressure_level` (`1`/`2`/`4`) | `macos-advisory` (explicitly reports weaker non-hard containment) | Opt-in only (`unqualified_macos_advisory`) |
 
 ## Early-Bootstrap Coarse Grants (P1 / P2)
 
@@ -48,6 +66,26 @@ Stop the daemon cleanly:
 ```sh
 buildrunner scheduler-stop --dir ~/.cache/simple/local_scheduler
 ```
+
+## Bootstrap P1 / P2 & `resume-stage2-from-cache.sh`
+
+Enable coarse phase grants across bootstrap runs without touching the sealed Stage 2 environment allowlist:
+
+```sh
+sh scripts/bootstrap/bootstrap.shs --full --local-scheduler-dir ~/.cache/simple/local_scheduler
+# or via environment variable for phase1.shs, phase2.shs, or resume-stage2-from-cache.sh:
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/phase1.shs
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/phase2.shs
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/resume-stage2-from-cache.sh /abs/path/to/build/out
+```
+
+When `SIMPLE_LOCAL_SCHEDULER_DIR` is unset, `scripts/bootstrap/bootstrap-local-scheduler.shs` is a zero-overhead no-op. Set `SIMPLE_LOCAL_SCHEDULER_REQUIRED=1` to fail closed with exit `75` if the client binary or daemon is unreachable.
+
+The standalone helper entrypoint `src/app/buildrunner/local_scheduler_main.spl` builds `simple_local_scheduler` with zero `src/compiler/**` dependencies so early-bootstrap P1/P2 runs can coordinate before the full `simple_build_runner` binary exists. `bootstrap-local-scheduler.shs` checks `SIMPLE_LOCAL_SCHEDULER_CLIENT`, then `simple_local_scheduler` or `simple_build_runner` under `bin/release/*/` and `PATH`.
+
+## Parallel Test Runner Bridge
+
+Setting `SIMPLE_LOCAL_SCHEDULER_DIR` also enables `src/app/test_runner/nogc_sync_mut/local_scheduler_bridge_v1.spl` inside `test_runner_async.spl`: parallel test runs register as `tr-<pid>`, clamp their worker cap on daemon status refreshes (pausing at `0` under `drain`/`emergency`), acquire `ACTION_CLASS_TEST` grants per worker, and release them on exit/timeout so builds and tests share one host budget.
 
 ## Key Behaviors
 

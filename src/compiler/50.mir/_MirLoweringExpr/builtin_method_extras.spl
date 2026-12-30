@@ -724,6 +724,11 @@ impl MirLowering:
             return None
         if float_lookup:
             if val result = self.try_lower_pure_float_array_lookup(receiver, arr, method, args[0].value, pure_lookup):
+                if method == "contains":
+                    # Record the fail-closed collection-plan refusal receipt
+                    # (`float-equality-not-canonical` / `probe-not-i64`) for
+                    # literal receivers without altering the float lookup result.
+                    val _ = self.lower_collection_array_literal_membership(receiver, args[0].value, arr, result)
                 return Some(result)
         if not shape:
             return None
@@ -905,7 +910,9 @@ impl MirLowering:
             var pair_element_type = elem_type
             var option_element: HirType? = None
             if not is_any_list:
-                val element_owner = self.array_element_struct_syms.get(arr.id) ?? ""
+                var element_owner = self.array_element_struct_syms.get(arr.id) ?? ""
+                if element_owner == "":
+                    element_owner = self.array_hof_element_record_owner(arr)
                 if element_owner != "" and element_owner != "__runtime_array__" and not self.layout_is_unit_v1(element_owner):
                     pair_element_type = MirType(kind: MirTypeKind.Opaque(element_owner))
                 # An element of a `[T?]` is an option handle, not the record that
@@ -943,18 +950,52 @@ impl MirLowering:
                 self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: option_hir.span), 0, 0)
             return Some(pairs)
 
-        if not self.builtin_elem_mir_is_primitive(elem_type):
-            return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
-
         if method == "find":
             if elem_hir == None:
                 return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find() needs the declared element type to build its Option result; annotate the array type", Some(receiver.span)))
+            val find_elem_hir: HirType = elem_hir ?? HirType(kind: HirTypeKind.Error, span: receiver.span)
+            var find_is_optional_elem = false
+            match find_elem_hir.kind:
+                case HirTypeKind.Optional(_): find_is_optional_elem = true
+                case _: ()
+            var find_supported_elem = false
+            if not find_is_optional_elem:
+                if self.builtin_elem_mir_is_primitive(elem_type) or elem_type.kind == MirTypeKind.Char:
+                    find_supported_elem = true
+                else:
+                    match find_elem_hir.kind:
+                        case HirTypeKind.Named(find_elem_sym, _):
+                            val optional_find_info: HirSymbol? = self.symbols.get_symbol_raw(find_elem_sym.id)
+                            if val present_find_info = optional_find_info:
+                                val find_info: HirSymbol = present_find_info
+                                match find_info.kind:
+                                    case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum:
+                                        find_supported_elem = true
+                                    case SymbolKind.TypeAlias:
+                                        match elem_type.kind:
+                                            case MirTypeKind.Struct(_) | MirTypeKind.Enum(_):
+                                                find_supported_elem = true
+                                            case _: ()
+                                    case _: ()
+                            else:
+                                match elem_type.kind:
+                                    case MirTypeKind.Struct(_) | MirTypeKind.Enum(_):
+                                        find_supported_elem = true
+                                    case _: ()
+                        case _: ()
+                    if not find_supported_elem and self.array_hof_element_record_owner(arr) != "":
+                        find_supported_elem = true
+            if not find_supported_elem:
+                return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find() over a non-primitive element type (only integer, float, bool, char, text, struct, class and enum elements are lowered); write the loop", Some(receiver.span)))
             match args[0].value.kind:
                 case Lambda(find_params, find_body, _):
                     if find_params.len() == 1:
-                        return Some(self.lower_array_find_inline(receiver, arr, elem_type, elem_hir ?? HirType(kind: HirTypeKind.Error, span: receiver.span), find_params, find_body))
+                        return Some(self.lower_array_find_inline(receiver, arr, elem_type, find_elem_hir, find_params, find_body))
                 case _: ()
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find(predicate) with a predicate that is not a one-parameter lambda literal; pass `\\x: ...` or write the loop", Some(receiver.span)))
+
+        if not self.builtin_elem_mir_is_primitive(elem_type):
+            return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
 
         self.lower_array_reduce(receiver, arr, elem_type, elem_hir, args[0].value, args[1].value)
 
@@ -1111,11 +1152,30 @@ impl MirLowering:
     me lower_array_find_inline(receiver: HirExpr, arr: LocalId, elem_type: MirType, elem_hir: HirType, params: [HirParam], body: HirExpr) -> LocalId:
         """`arr.find(\\x: pred)` -> Option<T>: the FIRST element whose
         predicate holds, None on a miss or an empty array. The element is
-        decoded by its own type before the predicate sees it, the predicate is
-        inlined (so its operand keeps that type), and the loop stops at the
-        first hit -- the interpreter's short-circuit order."""
+        decoded by its own type before the predicate sees it (preserving raw
+        pointer words for struct/class/enum elements without
+        rt_value_as_int_wide shifting), the predicate is inlined (so its
+        operand keeps that type), and the loop stops at the first hit -- the
+        interpreter's short-circuit order."""
+        self.note_array_hof_receiver_hir_v1(receiver, arr)
         val loop_ty = MirType.i64()
         val option_type = HirType(kind: HirTypeKind.Optional(elem_hir), span: receiver.span)
+        var elem_owner = self.array_hof_element_record_owner(arr)
+        if elem_owner == "":
+            match elem_hir.kind:
+                case HirTypeKind.Named(element_symbol, _):
+                    val optional_element_info: HirSymbol? = self.symbols.get_symbol_raw(element_symbol.id)
+                    if val present_element_info = optional_element_info:
+                        val element_info: HirSymbol = present_element_info
+                        if element_info.kind == SymbolKind.Struct or element_info.kind == SymbolKind.Class:
+                            self.provider_layout_demand_v1(element_info.name)
+                        if element_info.kind == SymbolKind.Struct:
+                            elem_owner = self.struct_value_provenance_key(element_info)
+                        elif element_info.kind == SymbolKind.Class:
+                            val cls_key = mir_class_identity_raw(self.symbols, element_symbol.id)
+                            elem_owner = if cls_key != "": cls_key else: element_info.name
+                case _: ()
+        val is_pointer_elem = (elem_owner != "" and not self.layout_is_unit_v1(elem_owner)) or self.hof_element_is_pointer_word_v1(arr, elem_type)
 
         var b_len = self.builder
         val len_local = b_len.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
@@ -1159,10 +1219,15 @@ impl MirLowering:
             var b_elem = self.builder
             val elem_tagged = b_elem.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
             self.builder = b_elem
-            if val optional_element = self.scalar_optional_element_type(arr):
+            if is_pointer_elem:
+                self.mark_runtime_value_local(elem_tagged.id)
+                elem_tagged
+            elif val optional_element = self.scalar_optional_element_type(arr):
                 self.optional_slot_value_v1(elem_tagged, optional_element)
             else:
                 self.decode_runtime_value(elem_tagged, if self.mir_type_is_str(elem_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: elem_type)
+        if elem_owner != "":
+            self.struct_value_syms[elem_raw.id] = elem_owner
         self.remember_local_hir_type(elem_raw.id, elem_hir, 0, 0)
         val pred_local = self.lower_inline_predicate_with_locals(params, body, [elem_raw])
 
@@ -1175,7 +1240,7 @@ impl MirLowering:
         b_pred.switch_to_block(hit_block)
         self.builder = b_pred
 
-        val some_handle = self.ensure_option_handle(elem_raw, option_type)
+        val some_handle = self.emit_option_handle_with_disc(elem_raw, option_type, 0)
         var b_hit = self.builder
         b_hit.emit_copy(result_local, some_handle)
         b_hit.terminate_goto(exit_block)
@@ -1588,6 +1653,41 @@ impl MirLowering:
             case _: ()
         true
 
+    me field_read_declared_type_v1(base: HirExpr, field_name: text) -> HirType?:
+        """Declared type of `base.field_name`, also when the owner is itself
+        read from a call, an element or another field (`r.unwrap().inner.big`)."""
+        if val direct = self.declared_field_hir_type(base, field_name):
+            return Some(direct)
+        var owner = self.method_call_receiver_declared_type_v1(base)
+        if owner.is_none():
+            match base.kind:
+                case HirExprKind.Field(outer_base, outer_name, _): owner = self.field_read_declared_type_v1(outer_base, outer_name)
+                case _: ()
+        if val owner_type = owner:
+            # A field read is well typed only after the source narrowed the owner.
+            val record_type: HirType = match owner_type.kind:
+                case HirTypeKind.Optional(narrowed_owner): narrowed_owner
+                case _: owner_type
+            return self.declared_field_hir_type_of_owner(record_type, field_name)
+        None
+
+    me arithmetic_operand_kind_v1(operand: HirExpr) -> i64:
+        """Kind of an operand of an arithmetic operator. A `T?` number is one
+        here, since the operator unwraps it; on its own it proves nothing."""
+        val kind = self.builtin_numeric_expr_kind(operand)
+        if kind != 0:
+            return kind
+        var declared = self.enum_match_expr_type(operand)
+        if declared.is_none():
+            match operand.kind:
+                case HirExprKind.Field(base, field_name, _): declared = self.field_read_declared_type_v1(base, field_name)
+                case _: ()
+        if val declared_type = declared:
+            match declared_type.kind:
+                case HirTypeKind.Optional(inner): return self.builtin_numeric_kind_of_hir(inner)
+                case _: ()
+        0
+
     me builtin_numeric_expr_kind(expr: HirExpr) -> i64:
         """Numeric kind PROVEN from the expression itself: a declared/inferred
         HIR type, a numeric literal, or arithmetic / a builtin numeric method
@@ -1637,13 +1737,13 @@ impl MirLowering:
                     case HirBinOp.Shr: bitwise = true
                     case _: ()
                 if bitwise:
-                    val bit_left_kind = self.builtin_numeric_expr_kind(binary_left)
-                    val bit_right_kind = self.builtin_numeric_expr_kind(binary_right)
+                    val bit_left_kind = self.arithmetic_operand_kind_v1(binary_left)
+                    val bit_right_kind = self.arithmetic_operand_kind_v1(binary_right)
                     if (bit_left_kind == 1 or bit_left_kind == 2) and (bit_right_kind == 1 or bit_right_kind == 2):
                         numeric_kind = if bit_left_kind == 1 or bit_right_kind == 1: 1 else: 2
                 if arithmetic:
-                    val left_kind = self.builtin_numeric_expr_kind(binary_left)
-                    val right_kind = self.builtin_numeric_expr_kind(binary_right)
+                    val left_kind = self.arithmetic_operand_kind_v1(binary_left)
+                    val right_kind = self.arithmetic_operand_kind_v1(binary_right)
                     if left_kind != 0 and right_kind != 0:
                         if left_kind == 3 or right_kind == 3:
                             numeric_kind = 3
@@ -1651,12 +1751,22 @@ impl MirLowering:
                             numeric_kind = 1
                         else:
                             numeric_kind = 2
+            case Field(field_base, field_name, _):
+                # `r.big + 1` with `r: Ref?` narrowed by the source: the declared
+                # field type is the only proof, the loaded word has none.
+                if val field_type = self.field_read_declared_type_v1(field_base, field_name):
+                    numeric_kind = self.builtin_numeric_kind_of_hir(field_type)
             case Cast(cast_inner, cast_target):
                 # `x as u64` / the desugared suffix literal `5u64`.
                 numeric_kind = self.builtin_numeric_kind_of_hir(cast_target)
             case Index(index_base, _):
                 # An element of a DECLARED numeric array (`xs[0]` on `[i64]`).
-                if val index_base_type = self.enum_match_expr_type(index_base):
+                var index_container = self.enum_match_expr_type(index_base)
+                if index_container.is_none():
+                    match index_base.kind:
+                        case HirExprKind.Field(list_base, list_name, _): index_container = self.field_read_declared_type_v1(list_base, list_name)
+                        case _: ()
+                if val index_base_type = index_container:
                     match index_base_type.kind:
                         case HirTypeKind.Array(index_elem, _): numeric_kind = self.builtin_numeric_kind_of_hir(index_elem)
                         case HirTypeKind.Slice(index_slice_elem): numeric_kind = self.builtin_numeric_kind_of_hir(index_slice_elem)
@@ -2341,8 +2451,17 @@ impl MirLowering:
                 ok_hir = found_ok
                 err_hir = found_err
             case _: ()
-        if method == "unwrap" or method == "unwrap_or":
-            val unwrap_default: HirExpr? = if method == "unwrap_or": Some(args[0].value) else: None
+        if method == "unwrap" or method == "unwrap_or" or (method == "expect" and args.len() == 1):
+            val unwrap_default: HirExpr? = if method == "unwrap_or":
+                Some(args[0].value)
+            elif method == "expect":
+                Some(HirExpr(
+                    kind: HirExprKind.TypeTest(args[0].value, "__result_expect_msg__"),
+                    has_type_: false,
+                    type_: HirType(kind: HirTypeKind.Error, span: args[0].value.span),
+                    span: args[0].value.span))
+            else:
+                None
             return self.lower_result_unwrap_core(receiver, ok_hir, unwrap_default, false, prelowered, has_prelowered)
         if method == "unwrap_err":
             return self.lower_result_unwrap_core(receiver, err_hir, None, true, prelowered, has_prelowered)
@@ -2542,9 +2661,9 @@ impl MirLowering:
             return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an unbounded or stepped range", Some(span))
 
         # Loop source: either the range bounds or a proven array/text/dict + its length.
-        var counter_start: LocalId = 0
-        var bound_local: LocalId = 0
-        var collection_local: LocalId = 0
+        var counter_start: LocalId = LocalId(id: 0)
+        var bound_local: LocalId = LocalId(id: 0)
+        var collection_local: LocalId = LocalId(id: 0)
         var elem_type = MirType.i64()
         var elem_is_u8 = false
         var elem_is_u32 = false
@@ -2767,7 +2886,7 @@ impl MirLowering:
             case _: ()
 
         var value_type = MirType.i64()
-        var list_value_local: LocalId = 0
+        var list_value_local: LocalId = LocalId(id: 0)
         var list_val_struct_name = ""
         var dict_key_mir = MirType.i64()
         var dict_val_mir = MirType.i64()
@@ -2962,7 +3081,7 @@ impl MirLowering:
             val int_hir_ty: HirType = int_hir
             loop_hir_ty = int_hir_ty
             loop_ty = self.lower_type(int_hir_ty)
-        var start_local: LocalId = 0
+        var start_local: LocalId = LocalId(id: 0)
         if val start_expr = start:
             start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:

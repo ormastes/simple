@@ -163,6 +163,13 @@ pub(super) struct FunctionContext {
     /// `if`/`match` arm of it), where a final bare expression is the implicit
     /// return value of the function.
     pub in_tail_block: bool,
+    /// True when the enclosing function carries a GPU device-kernel attribute
+    /// (`@gpu`, `@gpu_kernel`, `@kernel`, `@cuda_kernel`, `@opencl_kernel`).
+    pub is_gpu_kernel: bool,
+    /// Unannotated local slots initialized from an erased-RuntimeValue extern
+    /// or thin wrapper (`rt_enum_payload`, `rt_tuple_get`, etc.). Their `i64`
+    /// type is a tagged runtime word, not a guaranteed scalar.
+    pub erased_runtime_value_locals: std::collections::HashSet<usize>,
 }
 
 impl FunctionContext {
@@ -205,6 +212,8 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            is_gpu_kernel: false,
+            erased_runtime_value_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -248,6 +257,8 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            is_gpu_kernel: false,
+            erased_runtime_value_locals: std::collections::HashSet::new(),
         }
     }
 

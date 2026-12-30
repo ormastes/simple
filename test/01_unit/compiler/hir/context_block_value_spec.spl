@@ -1,0 +1,74 @@
+# @req REQ-BUG-SELFHOST-CONTEXT-OBJECT-BLOCK
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+"""
+# The value and type of a context block
+
+`context make_inner(3): ...` binds the object to a temporary and wraps the
+lowered body in a new block. That block must say whether it has a value
+(`HirBlock.has`), and the expression must take its type from that value only.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+
+val DECLS = r"""
+class Inner:
+    mul: i64
+    fn scale(x: i64) -> i64:
+        self.mul * x
+fn make_inner(m: i64) -> Inner:
+    Inner(mul: m)
+"""
+
+# "<statements> value=<has> typed=<has_type_> <type>" of the context block that
+# ends `probe`. The statement is lowered on its own after the module: as the
+# tail of `probe` its type would be erased (hir_block_tail_value).
+fn context_block(body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + "fn probe() -> i64:\n    var n = 0\n" + body, "ctx_value.spl", "ctx_value", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ctx_value.spl")
+    val _hir = hir_lowering.lower_module(parsed)
+    for error in hir_lowering.errors:
+        return "error: " + error.message
+    for function in parsed.functions.values():
+        if function.name != "probe": continue
+        val stmts = function.body.stmts
+        val lowered = hir_lowering.lower_hir_stmt(stmts[stmts.len() - 1])
+        match lowered.kind:
+            case HirStmtKind.Expr(tail):
+                match tail.kind:
+                    case HirExprKind.Block(block):
+                        val shown = match tail.type_.kind:
+                            case HirTypeKind.Int(bits, _): "i" + bits.to_text()
+                            case HirTypeKind.Unit: "unit"
+                            case _: "other"
+                        val has_value = block.has == true
+                        val typed = tail.has_type_ == true
+                        return "{block.stmts.len()} value={has_value} typed={typed} {shown}"
+                    case _: return "no block"
+            case _: return "no expression"
+    "no function"
+
+describe "a context block on a call":
+    it "keeps a trailing value and its type":
+        expect(context_block("    context make_inner(3):\n        n = scale(7)\n        (1 as i32) + (2 as i32)\n")).to_equal("2 value=true typed=true i32")
+
+    it "claims no type for a trailing call whose type is not known yet":
+        expect(context_block("    context make_inner(3):\n        n = 1\n        scale(7)\n")).to_equal("2 value=true typed=false unit")
+
+    it "has no value and no type when it ends with an assignment":
+        expect(context_block("    context make_inner(3):\n        n = scale(7)\n")).to_equal("2 value=false typed=false unit")
+
+describe "a context block on a name":
+    it "keeps a trailing value and its type":
+        expect(context_block("    val inner = make_inner(3)\n    context inner:\n        n = scale(7)\n        (1 as i32) + (2 as i32)\n")).to_equal("1 value=true typed=true i32")
+
+    it "claims no type for a trailing call whose type is not known yet":
+        expect(context_block("    val inner = make_inner(3)\n    context inner:\n        n = 1\n        scale(7)\n")).to_equal("1 value=true typed=false unit")
+
+    it "has no value and no type when it ends with an assignment":
+        expect(context_block("    val inner = make_inner(3)\n    context inner:\n        n = scale(7)\n")).to_equal("1 value=false typed=false unit")

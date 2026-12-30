@@ -1,0 +1,103 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover config/policy/diagnostic_policy.sdn
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: annotated plain array accessor binding runtime stop and SPL-PAT-001 refusal
+
+Prevention spec for `seed_jit_annotated_plain_accessor_binding_refused_before_stop_2026-12-24`:
+1. Annotated plain `val p: i64 = a.first()` followed by plain use (`print "bad {p}"`,
+   canonical fixture `stop_first_annotated.spl`) stops at runtime on an empty array with
+   exit 1, `"first on empty array"`, and zero stdout in both interpreter and strict JIT.
+2. Non-empty `val p: i64 = a.first()` binds and prints the element value in both modes.
+3. Calling `.is_some()` on a plain `i64` binding (`val p: i64 = a.first(); p.is_some()`)
+   fails closed with `SPL-PAT-001` (forbidden per `config/policy/diagnostic_policy.sdn`)
+   with exit 1 and zero stdout in both interpreter and strict JIT.
+4. Annotating the binding as optional (`val p: i64? = a.first()`) accepts `.is_some()`
+   and returns `false` on empty and `true` on non-empty arrays in both modes.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, getpid}
+
+val STOP_FIXTURE = "test/fixtures/compiler/seed_group2/empty_accessor/stop_first_annotated.spl"
+
+fn run_file(mode: text, strict_jit: bool, path: text) -> (i64, text, text):
+    if strict_jit:
+        val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", "SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+        return (code, out.trim(), err.trim())
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+    (code, out.trim(), err.trim())
+
+fn run_snippet(mode: text, strict_jit: bool, tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_jit_annotated_plain_acc_prev_{getpid()}_{mode}_{tag}.spl"
+    file_write(path, src)
+    val res = run_file(mode, strict_jit, path)
+    file_delete(path)
+    res
+
+val NON_EMPTY_PLAIN_SRC = """
+fn main():
+    val a: [i64] = [42]
+    val p: i64 = a.first()
+    print "ok {p}"
+"""
+
+val PLAIN_IS_SOME_SRC = """
+fn main():
+    val a: [i64] = []
+    val p: i64 = a.first()
+    print "{p.is_some()}"
+"""
+
+val OPTIONAL_IS_SOME_SRC = """
+fn main():
+    val a: [i64] = []
+    val b: [i64] = [7]
+    val p: i64? = a.first()
+    val q: i64? = b.first()
+    print "{p.is_some()} {q.is_some()}"
+"""
+
+describe "Annotated plain array accessor binding stop and SPL-PAT-001 parity (prevention)":
+    it "stops at runtime on empty array for stop_first_annotated.spl in interpreter and strict JIT":
+        val (i_rc, i_out, i_err) = run_file("interpreter", false, STOP_FIXTURE)
+        expect(i_rc).to_equal(1)
+        expect(i_out).to_equal("")
+        expect(i_err).to_contain("first on empty array")
+
+        val (j_rc, j_out, j_err) = run_file("jit", true, STOP_FIXTURE)
+        expect(j_rc).to_equal(1)
+        expect(j_out).to_equal("")
+        expect(j_err).to_contain("first on empty array")
+
+    it "binds annotated plain i64 from non-empty array accessor in interpreter and strict JIT":
+        val (i_rc, i_out, _i_err) = run_snippet("interpreter", false, "nonempty", NON_EMPTY_PLAIN_SRC)
+        expect(i_rc).to_equal(0)
+        expect(i_out).to_equal("ok 42")
+
+        val (j_rc, j_out, _j_err) = run_snippet("jit", true, "nonempty", NON_EMPTY_PLAIN_SRC)
+        expect(j_rc).to_equal(0)
+        expect(j_out).to_equal("ok 42")
+
+    it "fails closed with SPL-PAT-001 for is_some on plain i64 binding in interpreter and strict JIT":
+        val (i_rc, i_out, i_err) = run_snippet("interpreter", false, "pat001", PLAIN_IS_SOME_SRC)
+        expect(i_rc).to_equal(1)
+        expect(i_out).to_equal("")
+        expect(i_err).to_contain("SPL-PAT-001")
+        expect(i_err).to_contain("is_some")
+
+        val (j_rc, j_out, j_err) = run_snippet("jit", true, "pat001", PLAIN_IS_SOME_SRC)
+        expect(j_rc).to_equal(1)
+        expect(j_out).to_equal("")
+        expect(j_err).to_contain("SPL-PAT-001")
+        expect(j_err).to_contain("is_some")
+
+    it "accepts is_some on explicitly optional i64? binding in interpreter and strict JIT":
+        val (i_rc, i_out, _i_err) = run_snippet("interpreter", false, "opt", OPTIONAL_IS_SOME_SRC)
+        expect(i_rc).to_equal(0)
+        expect(i_out).to_equal("false true")
+
+        val (j_rc, j_out, _j_err) = run_snippet("jit", true, "opt", OPTIONAL_IS_SOME_SRC)
+        expect(j_rc).to_equal(0)
+        expect(j_out).to_equal("false true")

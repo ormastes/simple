@@ -9,8 +9,9 @@ use crate::codegen::common_backend::{enum_runtime_module_name_from_path, module_
 use crate::incremental::SourceInfo;
 use crate::pipeline::execution::runtime_bundle_env_lock_for_tests as runtime_bundle_env_lock;
 use super::linker::{
-    add_extra_link_objects, freestanding_boot_dir, is_boot_c_translation_unit, minimal_boot_asm_source_allowed,
-    minimal_boot_source_allowed, split_extra_link_objects, validate_extra_link_objects,
+    add_extra_link_objects, boot_c_optimisation_flags, freestanding_boot_dir, is_boot_c_translation_unit,
+    minimal_boot_asm_source_allowed, minimal_boot_source_allowed, split_extra_link_objects,
+    validate_extra_link_objects,
 };
 use super::tools::{find_compiler_rt_builtins, find_hosted_runtime_rlib};
 use simple_simd::{host_cpu_config, reset_host_cpu_config_cache_for_tests, HostCpuConfig, SimdTier};
@@ -144,6 +145,26 @@ fn source_defines_callable(path: &Path, name: &str) -> bool {
         matches!(item, simple_parser::ast::Node::Function(def)
             if def.name == name && !def.body.statements.is_empty())
     })
+}
+
+#[test]
+fn x86_64_boot_c_is_optimised_without_trusting_undefined_behaviour() {
+    use simple_common::target::TargetArch;
+    let flags = boot_c_optimisation_flags(TargetArch::X86_64);
+    assert_eq!(
+        flags,
+        [
+            "-O2",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fno-delete-null-pointer-checks"
+        ]
+    );
+    // The other kernels' boot C has not been checked at any other level.
+    for arch in [TargetArch::Aarch64, TargetArch::Riscv64, TargetArch::Riscv32, TargetArch::X86] {
+        assert!(boot_c_optimisation_flags(arch).is_empty());
+    }
 }
 
 #[test]
@@ -10242,6 +10263,102 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         err.contains("SIMPLE_ALLOW_UNRESOLVED_RUNTIME"),
         "the verdict must state the escape hatch; got: {err}"
     );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_generate_stub_object_rejects_undefined_user_symbol_not_in_imports() {
+    let _guard = no_stub_fallback_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    if std::process::Command::new(&cc).arg("--version").output().is_err() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_c = temp.path().join("missing_name.c");
+    let main_o = temp.path().join("missing_name.o");
+    std::fs::write(
+        &main_c,
+        r#"
+extern long _sffi_env_get(void);
+extern long missing_answer(long x);
+int main(void) {
+    return (int)(_sffi_env_get() + missing_answer(5));
+}
+"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new(&cc)
+        .args(["-c", "-ffunction-sections", "-fdata-sections"])
+        .arg(&main_c)
+        .arg("-o")
+        .arg(&main_o)
+        .status()
+        .unwrap()
+        .success());
+
+    let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        import_map: std::sync::Arc::new(std::collections::HashMap::new()),
+        ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
+        all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
+        re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
+        struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        enum_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
+        data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
+        fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
+        method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        populate_global_struct_defs: false,
+        populate_global_enum_defs: false,
+    };
+
+    let saved = [
+        ("SIMPLE_NO_STUB_FALLBACK", std::env::var_os("SIMPLE_NO_STUB_FALLBACK")),
+        ("SIMPLE_ALLOW_INTERNAL_STUBS", std::env::var_os("SIMPLE_ALLOW_INTERNAL_STUBS")),
+        ("SIMPLE_BOOTSTRAP", std::env::var_os("SIMPLE_BOOTSTRAP")),
+    ];
+    std::env::remove_var("SIMPLE_NO_STUB_FALLBACK");
+    std::env::remove_var("SIMPLE_ALLOW_INTERNAL_STUBS");
+    std::env::remove_var("SIMPLE_BOOTSTRAP");
+
+    let err_default = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime symbols must not be fabricated as nil stubs");
+    assert!(err_default.contains("_sffi_env_get"), "got: {err_default}");
+    assert!(err_default.contains("missing_answer"), "got: {err_default}");
+
+    std::env::set_var("SIMPLE_BOOTSTRAP", "1");
+    let err_bootstrap = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime user symbols must fail closed even under SIMPLE_BOOTSTRAP=1");
+    assert!(err_bootstrap.contains("_sffi_env_get"), "got: {err_bootstrap}");
+    assert!(err_bootstrap.contains("missing_answer"), "got: {err_bootstrap}");
+
+    std::env::set_var("SIMPLE_ALLOW_INTERNAL_STUBS", "1");
+    let allowed = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports);
+    assert!(allowed.is_ok(), "SIMPLE_ALLOW_INTERNAL_STUBS=1 escape hatch failed: {allowed:?}");
+
+    for (k, v) in saved {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

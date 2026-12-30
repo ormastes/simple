@@ -4,6 +4,8 @@
 #
 # @cover src/lib/nogc_sync_mut/terminal/power/host_power.spl
 use std.spec.{describe, it, expect}
+use std.common.types.{DurationMs}
+use std.nogc_async_mut.net_service.host_reach.{HostPort, addresses_port_state}
 use std.nogc_sync_mut.io.tcp.{TcpListener}
 use std.nogc_sync_mut.io.udp.{UdpSocket}
 use std.nogc_sync_mut.terminal.power.host_power.{host_power_state, send_wol_packet, send_wol_packet_to}
@@ -16,7 +18,7 @@ describe "host power over the network":
     it "sends the 102 bytes of a Wake-on-LAN packet":
         val receiver = UdpSocket.bind("127.0.0.1:0").unwrap()
         receiver.set_read_timeout(5000).unwrap()
-        expect(send_wol_packet_to("01:23:45:67:89:aB", receiver.local_addr().unwrap())).to_equal(true)
+        expect(send_wol_packet_to("01:23:45:67:89:aB", receiver.local_addr().unwrap()).is_ok()).to_equal(true)
         val (packet, _) = receiver.recv_from(200).unwrap()
         var wanted: [u8] = [255, 255, 255, 255, 255, 255]
         for _ in 0..16:
@@ -38,6 +40,18 @@ describe "host power over the network":
         expect(host_power_state(named).state).to_equal(POWER_STATE_ON)
         val _ = listener.close()
         expect(host_power_state(config).state).to_equal(POWER_STATE_OFF)
+
+    it "tries the next address when one refuses":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val closed = TcpListener.bind("127.0.0.1:0").unwrap()
+        val open_address = listener.local_addr().unwrap()
+        val refusing = closed.local_addr().unwrap()
+        val _ = closed.close()
+        val limit = DurationMs(value: 6000)
+        expect(addresses_port_state([refusing, open_address], limit)).to_equal(HostPort.Open)
+        expect(addresses_port_state([refusing, refusing], limit)).to_equal(HostPort.Closed)
+        expect(addresses_port_state([], limit)).to_equal(HostPort.NoAddress)
+        val _ = listener.close()
 
     it "does not call a host off when its name has no address":
         val config = make_power_config_host("host", "no-such-host.invalid", 22, "user", "none", "", "", "")

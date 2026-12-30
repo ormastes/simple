@@ -264,3 +264,10 @@ Not claimed: the compiled-lane showcase cell #3 itself (`examples/06_io/ui/web_r
 - Removed those symbols from `scripts/check/rt_dual_implementation_baseline.txt` and `scripts/check/runtime_link_completeness_allow.sdn`.
 - Verified `web_showcase_vector_font_evidence_style_budget_spec.spl` (2/2 PASS; also documents intentional `REQ-WEB4K-006`/`REQ-WEB4K-007` drop of DOM marker injection), `font_measure_style_budget_spec.spl` (1/1 PASS), and `web_engine_budget_hardening_spec.spl` (4/4 PASS).
 - Remains `verification_pending` until `examples/06_io/ui/web_render_file_gui.spl` is re-built and executed end-to-end with `SIMPLE_WEB_PHASE_TRACE=1`.
+
+## 2026-12-30: CLOSED — full Stage-2 native-build & headless E2E PASS
+
+- **Status:** **`closed`** (`blk_r2b_showcase_run` cleared; `s2_78be8750_web_showcase_e2e_20261230` `pass` receipt recorded for `web_render_file_gui_end_to_end`).
+- Built `examples/06_io/ui/web_render_file_gui.spl` end-to-end on `linux_aarch64` (`spark-f0ce`) with Stage-2 LLVM `78be8750d44b917635d9920ec934350bc67959b6a22c00011dc2bdc6e2a508ee` at source SHA `e781d4b9d58a9f383d447a370824f8bb21dbaa12`: **`BUILD_EXIT=0`** (`4h09m36s`, `16/16` shards `sealed_failed=0`, `borrow_failed=false`, binary SHA-256 `2dc3ff82c048e261a6130d56dadeecd9ec49bde4622c13701471a577c81777b8`).
+- Executed `SIMPLE_WEB_PHASE_TRACE=1 SIMPLE_2D_BACKEND=cpu timeout 180 /tmp/rel100-web-showcase-e2e/web_render_file_gui_v5`: **`RUN_EXIT=0`**, `[web-phase] phase=style_end elapsed_ms=291` (`3498/3498` nodes), `layout=314ms`, `compose_shaping=540ms`, `paint=3896ms`, **`0` `budget-break`**, **`0` `render-degraded`**, `web_standards_showcase status=measured width=3840 height=2160 dpi=300 pixels=8294400 checksum=821041839 nonzero=true`.
+- Evidence: `doc/08_tracking/evidence/rel100_close_web_showcase_2026-12-29.md`.

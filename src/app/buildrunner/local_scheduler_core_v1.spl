@@ -137,9 +137,10 @@ pub fn scheduler_capacity_is_unknown_v1(state: LocalSchedulerStateV1, now_ms: i6
             return true
     val has_host = state.capacity.mem_available_kib >= 0
     val has_cg = state.capacity.cgroup_readable and state.capacity.cgroup_headroom_kib >= 0
+    val has_commit = state.capacity.commit_available_kib >= 0
     val managed_cap = if state.config.managed_mem_limit_kib > 0: state.config.managed_mem_limit_kib else: state.capacity.managed_mem_limit_kib
     val has_managed = managed_cap > 0
-    not has_host and not has_cg and not has_managed
+    not has_host and not has_cg and not has_managed and not has_commit
 
 @allow(primitive_api) # reason: computes tightest residual RAM (KiB) and boundary name
 pub fn scheduler_residual_ram_kib_v1(state: LocalSchedulerStateV1, now_ms: i64) -> (i64, text):
@@ -166,6 +167,11 @@ pub fn scheduler_residual_ram_kib_v1(state: LocalSchedulerStateV1, now_ms: i64) 
         if best < 0 or mg_res < best:
             best = mg_res
             boundary = "ram_managed"
+    if cap.commit_available_kib >= 0:
+        val cm_res = cap.commit_available_kib - growth
+        if best < 0 or cm_res < best:
+            best = cm_res
+            boundary = "ram_commit"
     (best, boundary)
 
 @allow(primitive_api) # reason: pure learned RAM/duration estimate lookup with forced-stop floor
@@ -234,7 +240,7 @@ pub fn scheduler_update_capacity_v1(state: LocalSchedulerStateV1,
         updated.recovery_heavy_starts_remaining, standalone, res_pair.0,
         cap.psi_some_avg10_x100, cap.psi_full_avg10_x100,
         high_delta, hard_event, ext_cpu_high,
-        updated.active_grants.len() > 0, now_ms)
+        updated.active_grants.len() > 0, now_ms, cap.os_pressure_level)
     val new_state = tr.0
     var reason = tr.1
     updated.recovery_since_ms = tr.2
@@ -562,6 +568,7 @@ pub fn scheduler_submit_action_v1(state: LocalSchedulerStateV1,
         action: SchedulerActionSpecV1,
         now_ms: i64) -> (LocalSchedulerStateV1, SchedulerAdmissionDecisionV1):
     var updated = state
+    var already_queued = false
     if action.idempotency_key != "":
         for g in updated.active_grants:
             if g.idempotency_key == action.idempotency_key and g.session_id == action.session_id:
@@ -574,13 +581,8 @@ pub fn scheduler_submit_action_v1(state: LocalSchedulerStateV1,
                     lower_memory_hint: ""))
         for q in updated.queued_actions:
             if q.idempotency_key == action.idempotency_key and q.session_id == action.session_id:
-                val prev_reason = updated.last_wait_reasons[q.session_id] ?? "queued"
-                return (updated, SchedulerAdmissionDecisionV1(
-                    outcome: ADMIT_QUEUED, grant_id: "",
-                    daemon_generation: updated.daemon_generation, cpu_slots: 0,
-                    reserved_ram_kib: 0, start_deadline_ms: 0,
-                    limiting_factor: "queued", reason: prev_reason,
-                    lower_memory_hint: q.lower_memory_hint))
+                already_queued = true
+                break
     val normalized = SchedulerActionSpecV1(
         action_id: action.action_id, session_id: action.session_id,
         idempotency_key: action.idempotency_key, action_class: action.action_class,
@@ -595,7 +597,8 @@ pub fn scheduler_submit_action_v1(state: LocalSchedulerStateV1,
         size_bucket: action.size_bucket, lower_memory_hint: action.lower_memory_hint,
         submitted_at_ms: if action.submitted_at_ms > 0: action.submitted_at_ms else: now_ms
     )
-    updated.queued_actions.push(normalized)
+    if not already_queued:
+        updated.queued_actions.push(normalized)
     val tick = scheduler_schedule_tick_v1(updated, now_ms)
     updated = tick.0
     for g in updated.active_grants:

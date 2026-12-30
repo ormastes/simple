@@ -150,3 +150,7 @@ compositor), `host`, `time`, `fs_v1`, `process`.
 - `rt_winit_buffer_get_pixels`, `rt_winit_buffer_save_bmp` and
   `rt_winit_save_pixels_bmp` take raw pointers natively, and only the interpreter
   fills them in. The doors of `window_winit_buffer` do this work in Simple.
+
+`sosix/qemu_monitor.spl` is the door to the sockets of a QEMU guest for programs that
+measure one; `fs_v1` also carries `file_read_text`, `file_hash_sha256_or_empty` and
+`file_read_bytes_result`, and `process` carries `process_run`.

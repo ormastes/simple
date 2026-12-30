@@ -121,8 +121,11 @@ impl FfiMethodEntry {
     /// # Safety
     /// The name_ptr must point to valid UTF-8 data.
     pub unsafe fn name(&self) -> &str {
+        if self.name_ptr.is_null() || self.name_len == 0 {
+            return "";
+        }
         let bytes = std::slice::from_raw_parts(self.name_ptr, self.name_len as usize);
-        std::str::from_utf8_unchecked(bytes)
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 
     /// Check if this method is mutable (takes &mut self).
@@ -194,8 +197,11 @@ impl FfiVtable {
     /// # Safety
     /// The type_name must point to valid UTF-8 data.
     pub unsafe fn name(&self) -> &str {
+        if self.type_name.is_null() || self.type_name_len == 0 {
+            return "";
+        }
         let bytes = std::slice::from_raw_parts(self.type_name, self.type_name_len as usize);
-        std::str::from_utf8_unchecked(bytes)
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 
     /// Get the method table as a slice.
@@ -409,7 +415,9 @@ pub extern "C" fn rt_sffi_object_has_method(value: RuntimeValue, name_ptr: *cons
 
     unsafe {
         let name = std::slice::from_raw_parts(name_ptr, name_len as usize);
-        let name_str = std::str::from_utf8_unchecked(name);
+        let Ok(name_str) = std::str::from_utf8(name) else {
+            return false;
+        };
         (*obj.vtable).has_method(name_str)
     }
 }
@@ -446,7 +454,9 @@ pub unsafe extern "C" fn rt_sffi_object_call_method(
     }
 
     let name = std::slice::from_raw_parts(name_ptr, name_len as usize);
-    let name_str = std::str::from_utf8_unchecked(name);
+    let Ok(name_str) = std::str::from_utf8(name) else {
+        return RuntimeValue::NIL;
+    };
 
     let vtable = &*obj.vtable;
     let Some(method) = vtable.lookup_method(name_str) else {
@@ -565,5 +575,22 @@ mod tests {
         assert!(rt_sffi_object_vtable(forged_heap).is_null());
         assert!(!rt_sffi_object_is_ffi(forged_heap));
         assert_eq!(rt_sffi_object_type_name(forged_heap), RuntimeValue::NIL);
+    }
+
+    #[test]
+    fn test_sffi_object_rejects_invalid_utf8_names() {
+        static BAD_UTF8: [u8; 2] = [0xFF, 0xFE];
+        let entry = FfiMethodEntry::new(0, BAD_UTF8.as_ptr(), BAD_UTF8.len() as u32, 0, std::ptr::null());
+        assert_eq!(unsafe { entry.name() }, "");
+
+        static VTABLE: FfiVtable = FfiVtable::new(BAD_UTF8.as_ptr(), 2, 0, std::ptr::null(), None, None);
+        assert_eq!(unsafe { VTABLE.name() }, "");
+
+        let obj = unsafe { rt_sffi_object_new(1, 7, &VTABLE) };
+        assert!(!rt_sffi_object_has_method(obj, BAD_UTF8.as_ptr(), BAD_UTF8.len() as u32));
+        let called = unsafe {
+            rt_sffi_object_call_method(obj, BAD_UTF8.as_ptr(), BAD_UTF8.len() as u32, 0, std::ptr::null())
+        };
+        assert_eq!(called, RuntimeValue::NIL);
     }
 }

@@ -18,6 +18,10 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/mman.h>
+#endif
 #if !(defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199506L) && \
     !(defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500) && \
     !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && \
@@ -52,6 +56,26 @@ RT_OOM_NORETURN RT_OOM_COLD void rt_oom_stop(const char* message, int length) {
     if (ftrylockfile(stdout) == 0) fflush(stdout);
 #endif
     _Exit(1);
+}
+
+/* Tables and pixel buffers of this size are read all over the place. With 4 KiB
+ * pages the page walks took a seventh of a rendered web frame. */
+#define RT_HUGE_PAGE_BYTES ((size_t)2 << 20)
+static inline void* rt_huge_pages(void* p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (p && bytes >= 2 * RT_HUGE_PAGE_BYTES) {
+        uintptr_t from = ((uintptr_t)p + RT_HUGE_PAGE_BYTES - 1) & ~(uintptr_t)(RT_HUGE_PAGE_BYTES - 1);
+        uintptr_t to = ((uintptr_t)p + bytes) & ~(uintptr_t)(RT_HUGE_PAGE_BYTES - 1);
+        if (to > from) {
+            int saved = errno;      /* advice only: a kernel without it says EINVAL */
+            (void)madvise((void*)from, to - from, MADV_HUGEPAGE);
+            errno = saved;
+        }
+    }
+#else
+    (void)bytes;
+#endif
+    return p;
 }
 
 RT_OOM_NORETURN RT_OOM_COLD void rt_oom_panic(const char* what, uint64_t bytes) {

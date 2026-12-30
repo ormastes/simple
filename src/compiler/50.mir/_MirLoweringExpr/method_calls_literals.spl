@@ -320,7 +320,7 @@ impl MirLowering:
             case StaticMethod(_, _): resolution_is_static_method = true
             case TraitMethod(_, _): ()
             case BuiltinCollection(_): ()
-        val result_ok_type: HirType? = if method == "unwrap" or method == "unwrap_or":
+        val result_ok_type: HirType? = if method == "unwrap" or method == "expect" or method == "unwrap_or":
             self.result_ok_hir_type(receiver)
         else:
             None
@@ -377,7 +377,7 @@ impl MirLowering:
         # Option-like receivers once and reuse that local in the Unresolved
         # owner fallback. This keeps builtin names type-directed and prevents
         # custom methods with the same leaf name from being stolen.
-        var prelowered_method_receiver: LocalId = 0
+        var prelowered_method_receiver: LocalId = LocalId(id: 0)
         var has_prelowered_method_receiver = false
         var option_method_receiver = false
         val trait_receiver_type = self.scalar_trait_receiver_type_v1(receiver)
@@ -411,6 +411,7 @@ impl MirLowering:
             (method == "ok" and args.len() == 0) or
             (method == "err" and args.len() == 0) or
             (method == "unwrap" and args.len() == 0 and result_ok_type == None) or
+            (method == "expect" and args.len() == 1 and result_ok_type == None) or
             (method == "unwrap_or" and args.len() == 1 and result_ok_type == None) or
             (method == "unwrap_err" and args.len() == 0 and result_err_type == None)
         # is_ok / is_err on a STATICALLY typed Result stay with
@@ -695,7 +696,7 @@ impl MirLowering:
             return result_predicate
         # is_some/is_none/unwrap read a presence-bit word's bit; every other
         # Option method takes the handle that bit describes.
-        if option_method_receiver and has_prelowered_method_receiver and method != "is_some" and method != "is_none" and method != "unwrap" and method != "expect":
+        if option_method_receiver and has_prelowered_method_receiver and method != "is_some" and method != "is_none" and method != "unwrap" and method != "expect" and method != "unwrap_or":
             prelowered_method_receiver = self.presence_word_as_option_handle(prelowered_method_receiver)
         if val option_result = self.try_lower_option_method(receiver, method, args, result_ok_type, result_err_type, option_method_receiver, prelowered_method_receiver):
             return option_result
@@ -790,10 +791,10 @@ impl MirLowering:
         # 3 = dict slot (rt_dict_set), 4 = tuple raw-block slot (GEP store),
         # 5 = bare module global (reloaded after args)
         var wb_kind: i64 = 0
-        var wb_base: LocalId = 0
-        var wb_index: LocalId = 0
+        var wb_base: LocalId = LocalId(id: 0)
+        var wb_index: LocalId = LocalId(id: 0)
         var wb_field_idx: i64 = 0
-        var wb_receiver: LocalId = 0
+        var wb_receiver: LocalId = LocalId(id: 0)
         var wb_deferred: bool = false
         var receiver_type = MirType.i64()
         # `has_type_` is the presence bit: since 87aaaa999c7 an untyped receiver
@@ -1052,7 +1053,7 @@ impl MirLowering:
         # resolved to the unrelated `DiContainer.has`, then called with the
         # Dict handle as `self`. Probe the lowered receiver for this closed
         # builtin set and reuse it in every non-static dispatch path.
-        var dict_recv_local: LocalId = 0
+        var dict_recv_local: LocalId = LocalId(id: 0)
         var dict_recv_lowered = false
         val is_dict_method_name = method == "items" or method == "entries" or method == "keys" or method == "values" or method == "has" or method == "contains" or method == "contains_key" or method == "get" or method == "get_or" or method == "remove" or method == "delete" or method == "set" or method == "clear"
         # Resolved custom remove/delete may need indexed/field writeback below;
@@ -1164,7 +1165,7 @@ impl MirLowering:
                     case HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                         len_recovery_allowed = true
                     case _: ()
-            var receiver_local: LocalId = 0
+            var receiver_local: LocalId = LocalId(id: 0)
             var receiver_lowered = false
             # Flat HIR can omit the annotation on `values ?? []`, while MIR
             # still proves that the resulting local is a built-in collection.
@@ -1468,7 +1469,7 @@ impl MirLowering:
             if not slice_recv_is_array:
                 match receiver.kind:
                     case Var(_) | NamedVar(_, _):
-                        var slice_recv_probe: LocalId = 0
+                        var slice_recv_probe: LocalId = LocalId(id: 0)
                         if has_prelowered_method_receiver:
                             slice_recv_probe = prelowered_method_receiver
                         else:
@@ -1477,7 +1478,7 @@ impl MirLowering:
                             slice_recv_is_array = true
                     case _: ()
         if (method == "substring" or method == "slice") and (args.len() == 1 or args.len() == 2) and resolution_is_unresolved and not slice_recv_is_array and text_builtin_resolution_allowed and static_receiver_name == "":
-            var sub_recv_tagged: LocalId = 0
+            var sub_recv_tagged: LocalId = LocalId(id: 0)
             if has_prelowered_method_receiver:
                 sub_recv_tagged = prelowered_method_receiver
             else:
@@ -1491,7 +1492,7 @@ impl MirLowering:
         # guessing a representation; any other value yields nil at runtime,
         # never a const-0 placeholder.
         if (method == "substring" or method == "slice") and (args.len() == 1 or args.len() == 2) and resolution_is_unresolved and not slice_recv_is_array and text_builtin_resolution_erased_allowed and static_receiver_name == "":
-            var erased_slice_recv: LocalId = 0
+            var erased_slice_recv: LocalId = LocalId(id: 0)
             if has_prelowered_method_receiver:
                 erased_slice_recv = prelowered_method_receiver
             else:
@@ -2116,67 +2117,68 @@ impl MirLowering:
     me try_lower_text_char_at_v1(receiver: HirExpr, method: text, args: [HirCallArg],
             resolution_is_unresolved: bool, prelowered_method_receiver: LocalId,
             has_prelowered_method_receiver: bool) -> LocalId?:
-        # `.char_at(index)` (task #178 text3 probe #4): had NO native MIR
-        # lowering at all -- unlike substring/slice above, this fell all the
-        # way to `case Unresolved:` -> const-0 placeholder -> the existing
-        # Task #145 loud-fail (`unresolved method call: char_at`), a correct
-        # but avoidable gap since the underlying runtime already exists
-        # (rt_string_char_at, declared in llvm_lib_translate.spl). Not routed
-        # through rt_string_char_at directly here: that function requires an
-        # ALREADY-tagged receiver (rt_core_as_string-checked) and returns nil
-        # for a raw literal. Normalize the receiver via rt_interp_cstr and
-        # take a one-byte slice [index, index+1) for the text result.
+        # `.char_at(index)` counts Unicode code points across all engines
+        # (2026-12-30 owner decision, matching len(), s[i], s[a:b], and both
+        # contract specs), returning "" for negative or out-of-range indices.
+        # Route both hosted and freestanding/SimpleOS targets through
+        # rt_string_char_at with a normalized tagged receiver so raw rodata
+        # literals and heap handles share one ABI. Guard `index < 0` explicitly
+        # to return "" even when linked against the Rust runtime, whose
+        # rt_string_char_at counts negative indices from the end.
         if method == "char_at" and args.len() == 1 and resolution_is_unresolved:
             val ca_recv_raw = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
-            val ca_target_os = self.get_target_os()
-            if ca_target_os == "baremetal" or ca_target_os == "simpleos" or ca_target_os == "none":
-                # Freestanding / SimpleOS runtimes provide rt_string_char_at (tagged
-                # RuntimeString* result), never spl_str_slice. Normalize the
-                # receiver first so raw rodata literals and heap handles share one ABI.
-                val ca_recv = self.ensure_tagged_str(ca_recv_raw)
-                val ca_idx_raw = self.lower_text_index_operand(args[0].value)
-                var b_ca = self.builder
-                val ca_handle = b_ca.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
-                val ca_idx = b_ca.emit_cast(mir_operand_copy(ca_idx_raw), MirType.i64())
-                val ca_rt_op = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_string_char_at"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                        params: [MirType.i64(), MirType.i64()],
-                        return_type: MirType.i64(),
-                        is_variadic: false
-                    )))
-                ), call_origin: MirCallOrigin.Runtime)
-                val ca_res = b_ca.emit_call(ca_rt_op, [mir_operand_copy(ca_handle), mir_operand_copy(ca_idx)], MirType.i64())
-                self.builder = b_ca
-                if val ca_local = ca_res:
-                    self.mark_tagged_text_local(ca_local.id)
-                    self.remember_local_hir_type(ca_local.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
-                    return ca_local
-                return ca_recv
-            val ca_cstr_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_interp_cstr"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+            val ca_recv = self.ensure_tagged_str(ca_recv_raw)
+            val ca_idx_raw = self.lower_text_index_operand(args[0].value)
+            var b_ca_prep = self.builder
+            val ca_handle = b_ca_prep.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
+            val ca_idx = b_ca_prep.emit_cast(mir_operand_copy(ca_idx_raw), MirType.i64())
+            val ca_zero = b_ca_prep.new_temp(MirType.i64())
+            b_ca_prep.emit_const(ca_zero, MirConstValue.Int(0), MirType.i64())
+            val ca_is_neg = b_ca_prep.emit_binop(MirBinOp.Lt, mir_operand_copy(ca_idx), mir_operand_copy(ca_zero), MirType.bool())
+            val ca_neg_block = b_ca_prep.new_block(Some("char_at_neg"))
+            val ca_pos_block = b_ca_prep.new_block(Some("char_at_pos"))
+            val ca_merge_block = b_ca_prep.new_block(Some("char_at_merge"))
+            val ca_result = b_ca_prep.new_temp(MirType.i64())
+            b_ca_prep.terminate_if(mir_operand_copy(ca_is_neg), ca_neg_block, ca_pos_block)
+            self.builder = b_ca_prep
+
+            var b_ca_neg = self.builder
+            b_ca_neg.switch_to_block(ca_neg_block)
+            val ca_empty_raw = b_ca_neg.new_temp(self.bootstrap_text_type())
+            b_ca_neg.emit_const(ca_empty_raw, MirConstValue.Str(""), self.bootstrap_text_type())
+            self.builder = b_ca_neg
+            val ca_empty_tagged = self.ensure_tagged_str(ca_empty_raw)
+            b_ca_neg = self.builder
+            val ca_empty_word = b_ca_neg.emit_bitcast(mir_operand_copy(ca_empty_tagged), MirType.i64())
+            b_ca_neg.emit_copy(ca_result, ca_empty_word)
+            b_ca_neg.terminate_goto(ca_merge_block)
+            self.builder = b_ca_neg
+
+            var b_ca_pos = self.builder
+            b_ca_pos.switch_to_block(ca_pos_block)
+            val ca_rt_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_char_at"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64(), MirType.i64()],
+                    return_type: MirType.i64(),
+                    is_variadic: false
+                )))
             ), call_origin: MirCallOrigin.Runtime)
-            var b_ca_cstr = self.builder
-            val ca_recv_res = b_ca_cstr.emit_call(ca_cstr_op, [mir_operand_copy(ca_recv_raw)], MirType(kind: MirTypeKind.Opaque("str")))
-            self.builder = b_ca_cstr
-            if val ca_raw = ca_recv_res:
-                val ca_idx_local = self.lower_text_index_operand(args[0].value)
-                val ca_one_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))
-                var b_ca_end = self.builder
-                val ca_end_local = b_ca_end.emit_binop(MirBinOp.Add, mir_operand_copy(ca_idx_local), ca_one_op, MirType.i64())
-                self.builder = b_ca_end
-                val ca_slice_op = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("spl_str_slice"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
-                ), call_origin: MirCallOrigin.Runtime)
-                var b_ca_slice = self.builder
-                val ca_slice_res = b_ca_slice.emit_call(ca_slice_op, [mir_operand_copy(ca_raw), mir_operand_copy(ca_idx_local), mir_operand_copy(ca_end_local)], MirType(kind: MirTypeKind.Opaque("str")))
-                self.builder = b_ca_slice
-                if val ca_slice_local = ca_slice_res:
-                    return ca_slice_local
-                return ca_raw
-            return ca_recv_raw
+            val ca_res = b_ca_pos.emit_call(ca_rt_op, [mir_operand_copy(ca_handle), mir_operand_copy(ca_idx)], MirType.i64())
+            if val ca_local = ca_res:
+                b_ca_pos.emit_copy(ca_result, ca_local)
+            else:
+                val ca_fb = b_ca_pos.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
+                b_ca_pos.emit_copy(ca_result, ca_fb)
+            b_ca_pos.terminate_goto(ca_merge_block)
+            self.builder = b_ca_pos
+
+            var b_ca_merge = self.builder
+            b_ca_merge.switch_to_block(ca_merge_block)
+            self.builder = b_ca_merge
+            self.mark_tagged_text_local(ca_result.id)
+            self.remember_local_hir_type(ca_result.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
+            return ca_result
         None
 
     me try_lower_text_search_and_transform_v1(receiver: HirExpr, method: text, args: [HirCallArg],

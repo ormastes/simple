@@ -1,0 +1,181 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A number computed from a record field, converted to an integer
+
+Reproducer for `native_field_arithmetic_to_int_parses_as_text_2026-12-30`: when
+`r` is an optional record narrowed by a check, `(r.big + 1).to_i64()` and
+`val n = r.row + 1` with `n.to_i64()` read the number as a text and gave 0.
+
+The other cases hold forms that were wrong in rc.89 and are right now: a
+conversion of the field itself, and a float local or field plus a constant, the
+form `_round_half_away` in `std.math.financial` uses.
+
+Each program is lowered to LLVM IR, built with clang and run. The C side passes
+a record as its words and stands in for the runtime.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use test.helpers.native_program_run.{native_program_output}
+
+fn ir_of(name: text, source: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "error: hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "error: mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "error: llvm: " + llvm.codegen_errors[0]
+    ir
+
+# A record is its words and nil is the word 3. A number read as a text is empty.
+val C_SIDE = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\ntypedef long long W;\nvoid __simple_intrinsic_bounds_check(W i, W n) \{ if (i >= n) exit(72); \}\n" +
+    "_Bool rt_is_none(W v) \{ return v == 3 || v == 0; \}\n_Bool rt_is_some(W v) \{ return !rt_is_none(v); \}\n" +
+    "W rt_unwrap_or_self(W v) \{ return v; \}\nW rt_num_box_rc_retain(W v) \{ return v; \}\nW rt_num_box_rc_release(W v) \{ return 0; \}\n" +
+    "static int small(W v) \{ return v > -65536 && v < 65536; \}\n" +
+    "W rt_interp_cstr(W v) \{ return small(v) ? v : (W)strdup((const char*)v); \}\n" +
+    "const char* rt_string_new(const char* t, W n) \{ return t; \}\nconst char* rt_string_data(const char* t) \{ return t; \}\n" +
+    "W rt_string_len(const char* t) \{ return small((W)t) ? 0 : __builtin_strlen(t); \}\n" +
+    "W rt_string_to_int_lenient(const char* t) \{ return small((W)t) ? 0 : strtoll(t, 0, 10); \}\n" +
+    "W rt_string_parse_int(const char* t) \{ return rt_string_to_int_lenient(t); \}\nW rt_unwrap_or_trap(W v) \{ return v; \}\n" +
+    "W rt_enum_id(W v) \{ return -1; \}\nvoid* rt_struct_alloc_typed(W a, W b) \{ return calloc(16, 8); \}\n" +
+    "W rt_array_len(W* a) \{ return a[0]; \}\nW rt_array_get(W* a, W i) \{ return ((W*)a[1])[i]; \}\nW rt_value_as_int_wide(W v) \{ return v; \}\n" +
+    "void rt_panic(const char* m, W n) \{ exit(70); \}\n"
+
+val RECORD_BODY = ":\n    row: i32\n    big: i64\n    size: f64\n    un: u32\n    small: u8\n    name: text\n    inner: Inner\n    opt: i64?\n    xs: [i64]\n" +
+    "\nstruct Low<T>:\n    pad: i64\n    item: T\n\nstruct High<T>:\n    a: i64\n    b: i64\n    c: i64\n    d: i64\n    e: i64\n    item: T\n"
+
+# Answers, one per body, for a record with row 4, big 7, size 3.7, un 9, small 5
+# name "12" and an inner record with big 3,
+# opt 8 and xs [6]; `n` is 4. Read as Low, its item is 7; read as High, its item is
+# "12". `head` is the parameter and what narrows it to `r`.
+fn answers(name: text, record: text, head: text, bodies: [text]) -> text:
+    var source = "struct Inner:\n    big: i64\n\n" + record + " Ref" + RECORD_BODY
+    var externs = ""
+    var calls = ""
+    var i = 0
+    for body in bodies:
+        val f = "f" + i.to_text()
+        source = source + "\npub fn " + f + head + body + "\n"
+        externs = externs + "extern W " + f + "(W*, W) __asm__(\"" + name + "." + f + "\");\n"
+        calls = calls + "printf(\"%lld \", " + f + "(r, 4)); "
+        i = i + 1
+    val ir = ir_of(name, source)
+    if ir.starts_with("error: "): return ir
+    val dir = cwd_process() + "/build/test/field_arithmetic_to_int"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = C_SIDE + externs + "int main(void) \{ static W inner[1] = \{3\}, at[1] = \{6\}, xs[2] = \{1\}, r[9] = \{4, 7, 0, 9, 5\}; double size = 3.7;\n" +
+        "__builtin_memcpy(r + 2, &size, 8); r[5] = (W)\"12\"; r[6] = (W)inner; r[7] = 8; xs[1] = (W)at; r[8] = (W)xs; " + calls + "return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out.trim()
+
+val NARROWED = "(r: Ref?) -> i64:\n    if r.is_none(): return -1\n    "
+val PLAIN = "(r: Ref) -> i64:\n    "
+
+for record in ["struct", "class"]:
+    describe "arithmetic on a field of a narrowed optional " + record:
+        it "converts the result directly":
+            expect(answers(record + "_direct", record, NARROWED, ["(r.row + 1).to_i64()", "(r.big + 1).to_i64()", "(r.un + 1).to_i64()",
+                "(r.small + 1).to_i64()", "(r.big - r.big * 2).to_i64()", "(-r.big).to_i64()", "(r.big & 3).to_i64()", "(r.big << 2).to_int()"])).to_equal("5 8 10 6 -7 -7 3 28")
+
+        it "converts a local that holds the result":
+            expect(answers(record + "_local", record, NARROWED, ["val n = r.row + 1\n    n.to_i64()", "val n = r.big + 1\n    n.to_int()",
+                "val n = r.un + 1\n    n.to_i64()", "val n = r.small + 1\n    n.to_i64()", "val n = -r.row\n    n.to_i64()",
+                "var n = r.row + 1\n    n = n + 1\n    n.to_i64()", "val n = if r.big > 3: r.big + 1 else: 0\n    n.to_i64()"])).to_equal("5 8 10 6 -4 6 8")
+
+        it "converts to every other width":
+            expect(answers(record + "_width", record, NARROWED, ["(r.big + 1).to_i8() as i64", "(r.big + 1).to_i16() as i64", "(r.big + 1).to_i32() as i64",
+                "(r.big + 1).to_u8() as i64", "(r.big + 1).to_u16() as i64", "(r.big + 1).to_u32() as i64", "(r.big + 1).to_u64() as i64",
+                "val n = r.row + 1\n    n.to_i32() as i64", "val n = r.row + 1\n    n.to_u64() as i64"])).to_equal("8 8 8 8 8 8 8 5 5")
+
+    describe "a field of a narrowed optional " + record + " itself":
+        it "is converted by value":
+            expect(answers(record + "_field", record, NARROWED, ["r.row.to_i64()", "r.big.to_int()", "r.un.to_i64()", "r.small.to_i64()", "r.size.to_i64()",
+                "r.size.to_i32() as i64", "r.size.to_u8() as i64", "val n = r.size\n    n.to_i64()"])).to_equal("4 7 9 5 3 3 3 3")
+
+        it "still parses a text field":
+            expect(answers(record + "_text", record, NARROWED, ["r.name.to_i64()", "val n = r.name\n    n.to_int()"])).to_equal("12 12")
+
+describe "arithmetic on a field whose owner is not a binding":
+    it "converts the result after unwrap and through a nested record":
+        expect(answers("owner", "struct", NARROWED, ["(r.unwrap().row + 1).to_i64()", "(r.unwrap().big + 1).to_i64()", "val v = r.unwrap().big + 1\n    v.to_i64()",
+            "(r.inner.big + 1).to_i64()", "(r.unwrap().inner.big + 1).to_i64()"])).to_equal("5 8 8 4 4")
+
+describe "a local whose integer comes from an if or a match":
+    it "is converted by value":
+        expect(answers("branches", "struct", "(r: Ref, n: i32) -> i64:\n    ", ["val a = if n >= 0: 1 + n else: n\n    a.to_i64()",
+            "val a = if n >= 0: n else: r.row\n    a.to_i64()", "val a = if n >= 0: 5 else: n\n    a.to_i64()", "var a = if n >= 0: 1 + n else: n\n    a = a + 0\n    a.to_i64()",
+            "val a = if n >= 0: n.to_i64() + 1 else: n.to_i64()\n    a.to_i64()", "val a = if n > 9: 1 elif n > 3: n + 1 else: n\n    a.to_i64()",
+            "val a = match n:\n        0: n\n        _: n + 1\n    a.to_i64()"])).to_equal("5 4 5 5 5 5 5")
+
+describe "arithmetic on a list element or an optional number in a field":
+    it "converts the result":
+        expect(answers("elements", "struct", NARROWED, ["(r.xs[0] + 1).to_i64()", "val v = r.xs[0] + 1\n    v.to_i64()",
+            "if r.opt.is_none(): return -2\n    (r.opt + 1).to_i64()", "if r.opt.is_none(): return -2\n    val v = r.opt + 1\n    v.to_i64()"])).to_equal("7 7 9 9")
+        expect(answers("optional", "struct", PLAIN, ["if r.opt.is_none(): return -2\n    (r.opt * 2).to_i64()"])).to_equal("16")
+
+describe "a field that is no proof of a number":
+    it "reads a bare optional field by value":
+        expect(answers("bare_optional", "struct", PLAIN, ["if r.opt.is_none(): return -2\n    r.opt.to_i64()"])).to_equal("8")
+
+    it "parses a type parameter that is a text and reads one that is a number":
+        expect(answers("param_text", "struct", "(b: High<text>) -> i64:\n    ", ["b.item.to_i64()"])).to_equal("12")
+        expect(answers("param_int", "struct", "(b: Low<i64>) -> i64:\n    ", ["b.item.to_i64()", "(b.item + 1).to_i64()"])).to_equal("7 8")
+
+    it "unboxes a type parameter that is a number":
+        val ir = ir_of("param_box", "struct Low<T>:\n    item: T\n\npub fn f(b: Low<i64>) -> i64:\n    (b.item + 1).to_i64()\n")
+        expect(ir.contains("call i64 @rt_value_as_int_wide")).to_equal(true)
+        expect(ir.contains("call i64 @rt_string_to_int_lenient")).to_equal(false)
+
+describe "every way to narrow":
+    it "converts the result after each check":
+        val body = "val n = r.big + 1\n        return n.to_i64() + (r.row + 1).to_i64()\n    -1"
+        expect(answers("narrow_nil", "struct", "(r: Ref?) -> i64:\n    if r == nil: return -1\n    ", ["val n = r.big + 1\n    n.to_i64()"])).to_equal("8")
+        expect(answers("narrow_not_nil", "struct", "(r: Ref?) -> i64:\n    if r != nil:\n        ", [body])).to_equal("13")
+        expect(answers("narrow_some", "struct", "(r: Ref?) -> i64:\n    if r.is_some():\n        ", [body])).to_equal("13")
+        expect(answers("narrow_if_val", "struct", "(q: Ref?) -> i64:\n    if val r = q:\n        ", [body])).to_equal("13")
+        expect(answers("narrow_unwrap", "struct", "(q: Ref?) -> i64:\n    val r = q.unwrap()\n    ", ["val n = r.big + 1\n    n.to_i64()"])).to_equal("8")
+
+describe "a field of a plain record":
+    it "is converted by value, with and without arithmetic":
+        expect(answers("plain", "struct", PLAIN, ["r.size.to_i64()", "r.size.to_int()", "r.size.to_i32() as i64", "r.size.to_u64() as i64",
+            "(r.big + 1).to_i64()", "val n = r.row + 1\n    n.to_i64()"])).to_equal("3 3 3 3 8 5")
+
+describe "a float plus a constant, then to_i64":
+    it "rounds a local and a field":
+        expect(answers("round", "struct", PLAIN, ["(r.size + 0.5).to_i64()", "val scaled = r.size * 10.0\n    (scaled + 0.5).to_i64()",
+            "val scaled = r.size * -10.0\n    (scaled - 0.5).to_i64()", "val scaled = r.size * 10.0\n    var out = 0.0\n    if scaled >= 0.0:\n        out = (scaled + 0.5).to_i64().to_f64()\n    else:\n        out = (scaled - 0.5).to_i64().to_f64()\n    (out / 10.0 * 100.0) as i64"])).to_equal("4 37 -37 370")
+        expect(answers("round_narrowed", "struct", NARROWED, ["(r.size + 0.5).to_i64()", "val scaled = r.size + 0.5\n    scaled.to_i64()"])).to_equal("4 4")
+
+describe "the whole family as a program":
+    if host_os() == "linux":
+        it "prints the expected text as a native program with the C runtime":
+            val dir = "test/fixtures/native/field_arithmetic_to_int/"
+            expect(native_program_output(file_read(dir + "main.spl"), "field_arithmetic_to_int")).to_equal(file_read(dir + "expected.txt"))
+    else:
+        skip("prints the expected text as a native program with the C runtime", "the link line uses Linux linker flags")

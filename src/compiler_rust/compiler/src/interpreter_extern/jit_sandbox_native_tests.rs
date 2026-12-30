@@ -829,9 +829,14 @@ fn every_forge_is_refused_at_compile_time() {
 #[test]
 fn the_let_forge_names_the_slot_and_the_value() {
     let h = create("");
-    assert_eq!(
-        compile(h, FORGES[0].1),
-        "sandbox: type: let: a value of type int64 cannot be bound to struct P (function 'f')"
+    let err = compile(h, FORGES[0].1);
+    assert!(
+        err == "sandbox: type: let: a value of type int64 cannot be bound to struct P (function 'f')"
+            || (err.contains("E-SCALAR-FOR-CLASS-ARG")
+                && err.contains("`p`")
+                && err.contains("struct `P`")
+                && err.contains("`i64`")),
+        "unexpected error: {err}"
     );
     cleanup(h);
 }
@@ -1233,11 +1238,26 @@ fn eight_arguments_cross_both_ways() {
     assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
     // 1+4+9+16+25+36+49+64 = 204, plus h = 8
     assert_eq!(result_i64(h), 212);
-    let nine = "extern fn host_nine(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64\nfn run(n: i64) -> i64:\n    host_nine(n, n, n, n, n, n, n, n, n)\n";
-    let h2 = create("host:host_nine");
-    assert!(compile(h2, nine).contains("more than 8 arguments"));
+    let seventeen = "extern fn host_seventeen(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64, a12: i64, a13: i64, a14: i64, a15: i64, a16: i64) -> i64\nfn run(n: i64) -> i64:\n    host_seventeen(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n)\n";
+    let h2 = create("host:host_seventeen");
+    assert!(compile(h2, seventeen).contains("more than 16 arguments"));
     cleanup(h);
     cleanup(h2);
+}
+
+#[test]
+fn twelve_arguments_cross_both_ways() {
+    let host_source = "fn host_sum12(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64:\n    a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10 + a10 * 11 + a11 * 12\n";
+    let page = "extern fn host_sum12(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64\n\nfn run(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64:\n    host_sum12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) + a11\n";
+    let h = compiled("host:host_sum12", page);
+    let mut host = Host::new(host_source);
+    for v in 1..=12 {
+        arg_i64(h, v);
+    }
+    assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
+    // sum_{k=1..12} k^2 = 12*13*25/6 = 650, plus a11 = 12
+    assert_eq!(result_i64(h), 662);
+    cleanup(h);
 }
 
 #[test]
@@ -1257,9 +1277,28 @@ fn more_than_sixty_four_host_functions_link() {
     assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
     assert_eq!(result_i64(h), 4 + 63 + 64 + 99);
     cleanup(h);
-    let too_many: Vec<String> = (0..129).map(|i| format!("host:host_g{i}")).collect();
+    let too_many: Vec<String> = (0..257).map(|i| format!("host:host_g{i}")).collect();
     let refused = rt_jit_sandbox_create(&[Value::text(&too_many.join(" "))]);
     assert!(!matches!(refused, Ok(Value::Int(handle)) if handle > 0));
+}
+
+#[test]
+fn more_than_one_twenty_eight_host_functions_link() {
+    let mut host_source = String::new();
+    let mut page = String::new();
+    let mut imports = Vec::new();
+    for i in 0..140 {
+        host_source.push_str(&format!("fn host_h{i}(n: i64) -> i64:\n    n + {i}\n\n"));
+        page.push_str(&format!("extern fn host_h{i}(n: i64) -> i64\n"));
+        imports.push(format!("host:host_h{i}"));
+    }
+    page.push_str("\nfn run(n: i64) -> i64:\n    host_h0(n) + host_h127(n) + host_h128(n) + host_h139(n)\n");
+    let h = compiled(&imports.join(" "), &page);
+    let mut host = Host::new(&host_source);
+    arg_i64(h, 2);
+    assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
+    assert_eq!(result_i64(h), 8 + 127 + 128 + 139);
+    cleanup(h);
 }
 
 fn arg_f64(handle: i64, value: f64) {

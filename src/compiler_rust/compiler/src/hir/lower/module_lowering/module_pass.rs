@@ -789,6 +789,12 @@ impl Lowerer {
                 // cross-module same-named function keeps its own return type.
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 self.globals.insert(symbol.clone(), ret_ty);
                 self.local_globals.insert(symbol.clone());
                 if owner.is_none() && f.generic_params.is_empty() {
@@ -2160,6 +2166,12 @@ impl Lowerer {
             if let Node::Function(f) = item {
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 // An all-None vector is authoritative too: a declaration with
                 // no defaults must not borrow an imported namesake's defaults.
                 self.fn_param_names
@@ -4541,6 +4553,15 @@ impl super::super::Lowerer {
     /// for value structs reached transitively without an explicit `use` of the
     /// struct type itself (`seed_native_struct_copy_lost_when_type_not_imported_2026-12-25`).
     fn backfill_unimported_value_struct_metadata(&mut self) {
+        // This table has one kind for each bare name. When a loaded module has a
+        // struct and another one a class of that name, a copy can take a class for
+        // a small struct. Unknown means no copy. `value_kinds` below leaves such
+        // names out as well.
+        for name in &self.mixed_kind_type_names {
+            if !self.own_declared_type_names.contains(name) {
+                self.module.type_value_kinds.remove(name);
+            }
+        }
         if let Some(project) = self.project_borrowed_params.as_ref() {
             for (name, &is_value) in &project.value_kinds {
                 self.module
