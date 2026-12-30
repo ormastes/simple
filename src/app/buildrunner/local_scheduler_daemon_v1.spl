@@ -42,6 +42,10 @@ use app.buildrunner.local_scheduler_core_v1.{
 use app.buildrunner.local_scheduler_probe_v1.{
     scheduler_probe_host_capacity_v1, scheduler_probe_cadence_ms_v1
 }
+use app.buildrunner.local_scheduler_ipc_v1.{
+    local_scheduler_ipc_listen_v1, local_scheduler_ipc_close_v1,
+    local_scheduler_ipc_accept_and_read_v1, local_scheduler_ipc_respond_and_close_v1
+}
 
 @allow(primitive_api) # reason: daemon wrapper holding scheduler dir, state, and probe timers
 pub struct LocalSchedulerDaemonStateV1:
@@ -472,6 +476,7 @@ pub fn local_scheduler_daemon_run_v1(scheduler_dir: text, config: SchedulerConfi
         return 2
     val now0 = time_now_unix_micros() / 1000
     var state = local_scheduler_daemon_state_new_v1(scheduler_dir, config, "local", true, now0)
+    var sock_listener = local_scheduler_ipc_listen_v1(scheduler_dir)
     var cycles: i64 = 0
     while runner.is_running() and not state.stop_requested:
         val now = time_now_unix_micros() / 1000
@@ -480,7 +485,18 @@ pub fn local_scheduler_daemon_run_v1(scheduler_dir: text, config: SchedulerConfi
         state.core = exp.0
         if exp.1 > 0:
             val _ = _persist_journal_v1(state)
-        state = runner.run_poll_cycle_owned_v1(state, local_scheduler_handle_request_v1)
+        if sock_listener.is_some():
+            var served: i64 = 0
+            while served < 32 and not state.stop_requested:
+                val acc = local_scheduler_ipc_accept_and_read_v1(sock_listener.unwrap(), 0)
+                if acc.0.is_none() or acc.1.is_none():
+                    break
+                val handled = local_scheduler_handle_request_v1(state, acc.1.unwrap())
+                state = handled.owner
+                val _ = local_scheduler_ipc_respond_and_close_v1(acc.0.unwrap(), handled.response)
+                served = served + 1
+        if not state.stop_requested:
+            state = runner.run_poll_cycle_owned_v1(state, local_scheduler_handle_request_v1)
         cycles = cycles + 1
         if max_cycles > 0 and cycles >= max_cycles:
             break
@@ -488,7 +504,16 @@ pub fn local_scheduler_daemon_run_v1(scheduler_dir: text, config: SchedulerConfi
             if now - state.last_activity_ms >= idle_exit_ms:
                 break
         if not state.stop_requested:
-            thread_sleep(dcfg.poll_interval_ms)
+            if sock_listener.is_some():
+                val wait_ms = if dcfg.poll_interval_ms > 20: 20 else: dcfg.poll_interval_ms
+                val next_acc = local_scheduler_ipc_accept_and_read_v1(sock_listener.unwrap(), wait_ms)
+                if next_acc.0.is_some() and next_acc.1.is_some():
+                    val handled = local_scheduler_handle_request_v1(state, next_acc.1.unwrap())
+                    state = handled.owner
+                    val _ = local_scheduler_ipc_respond_and_close_v1(next_acc.0.unwrap(), handled.response)
+            else:
+                thread_sleep(dcfg.poll_interval_ms)
+    val _ = local_scheduler_ipc_close_v1(sock_listener)
     runner.shutdown()
     0
 

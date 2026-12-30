@@ -160,3 +160,8 @@ Status stays open until this lands.
      - `phase3:hir:loop:done` (`+382020ms`, 303 modules): `rss_kib=2108568`, `peak_kib=2434588`, `ru_maxrss=2434588 KiB` (wall `437.50s`; well under `< 6,000,000 KiB` budget)
      - Result: **FAIL** (`exit 1`, 0/8 executed) at `phase3:hir:typecheck_fn_value` with 3 `[E-TYPE-BOOL-TEXT]` errors (`process_ops.spl:3756` + `compiler.backend.linker.mold`: `find_size_linker_path`, `link_with_runtime`).
 - **Status:** remains `open` until a tip-matched Stage 2 binary clears `check-stage2-parse-rss.shs` with `2/2` (`< 1,000,000 KiB`) and `8/8` (`< 6,000,000 KiB`).
+
+
+## 2026-12-30 Lane A2 Telemetry (`spark-f0ce`, `linux_aarch64`, Stage-2 `6092edd06d1c`)
+
+- 2026-12-30 vp-a2 (linux_aarch64 spark-f0ce, Stage-2 source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97 sha256=d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81): HELD verification_pending. check-stage2-parse-rss.shs --selftest PASS. Direct run --mode=interpreter under MemoryMax=8G MemorySwapMax=0 with SIMPLE_PHASE_RSS=1 SIMPLE_COMPILER_PHASE_PROFILE=1: (1) interpreter_mut_param_copyout_direct_spec.spl 2/2 PASS (rc=0, 1:13.02, process_ops parse peak_kib=534396, phase2:parse:returned rss_kib=883116 peak_kib=883116 swap_kib=0), BUT MaxRSS=2594464 KiB (2.47 GiB > 1000000 KiB cap); (2) macho_internal_linker_darwin_flags_xray_spec.spl FAIL rc=1 (6:52.18, 0/8 executed, process_ops parse peak_kib=860888, phase2:parse:returned rss_kib=2184396 peak_kib=2184400 swap_kib=0), 2x [W-TYPE-ARRAY-ELEM] in compiler.backend.linker.elf.elf_boot_link:1157,1168 AND MaxRSS=6714200 KiB (6.40 GiB > 6000000 KiB cap). Historical receipts kept. Evidence: doc/08_tracking/bug/evidence/rel100_vp_a2_stage2_cli_rss_2026-12-30.md

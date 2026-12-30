@@ -1,6 +1,6 @@
 # `for (i, x) in xs.enumerate()` types `x` as unit in the native lane
 
-- Status: OPEN (workaround at the one known site). Severity P2.
+- Status: Pending Verification (HIR tuple-destructuring and array-method lambda element-type fix + `enumerate_lambda_element_type_spec.spl` 4/4 landed 2026-11-13; rebuilt Phase 2 native verification and `service_v1.spl` workaround removal pending). Severity P2.
 - Found: 2026-11-13, Windows Phase 2 compiler (frozen sha256 `c5c28bb7149f…`,
   pin `19c5aea975e5`) building the Phase 4 MCP server.
 - Component: pure-Simple HIR/MIR typing of tuple destructuring over
