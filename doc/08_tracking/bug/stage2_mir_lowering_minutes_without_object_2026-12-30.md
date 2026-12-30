@@ -1,39 +1,46 @@
 # Stage 2: minutes in MIR lowering without an object
 
-Status: open. Hang or slow pass: not decided. P1 candidate.
+Status: cause found, repaired by #22462 (8ac64f75ae159). Still to be shown:
+`electron_entry.spl` built by a compiler that contains the repair.
 
-Builder: a Stage 2 of 2026-12-30, 16:45 (sha256 `2b9086028a33...`), aarch64
-Linux, 20 cores, load 50 to 67. Source: release/1.0.0 at aa500b8c2d6 with the
-repair of `native_name_output_limit_reads_12000_2026-12-30`.
+In: 5a0b92b5808 (2026-12-30, the warning W-UNIT-VALUE-USED) up to #22462, so
+rc.90 and Stage 2 builds of that day. Not in rc.87. The same fault crashed
+rc.90: `native_build_sigsegv_function_checkpoint_with_call_values_2026-12-30`.
 
-| Program | Modules | CPU of the worker | Wall | Memory | Result |
-|---|---|---|---|---|---|
-| one file with four functions | 1 | not read | 55 s for the build | 0.7 GB | built |
-| `src/app/cli/electron_entry.spl` | 151 | over 6 min | about 14 min | 0.6 GB after 4 min | no object, stopped |
-| a program with the whole MIR lowering | 783 | over 5 min | 16 min | 1.7 GB | no object, stopped |
+## Cause
 
-The last line of the second was
-`phase=mir done=0 total=151 ... current=mir_lower:first_module:lib.common.encoding.external_text`,
-of the third `phase=mir done=681 total=783 ... current=lib.nogc_async_mut.io.env_ops`.
-After it neither the log nor the cache folder changed. The worker used a quarter
-of a core all the time, so it computes and does not wait.
+`_mir_value_call_keys_v1` and `_mir_value_call_places_v1` in
+`src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl` are a small stack
+in module variables. It was shortened with a slice. The slice is a new list,
+made in the temporary memory scope of the module, and is freed when that scope
+ends. The variable then points to freed memory, and `unit_value_settle_v1`
+searches as many entries as the word there says: 1,076,417,104 in a live worker.
+So it is slow, not endless.
 
-```bash
-export SIMPLE_LIB=$PWD/src SIMPLE_FILE_WORKERS=1 SIMPLE_BINARY=<stage2>
-<stage2> native-build --backend llvm --runtime-owner c --runtime-bundle core-c-bootstrap \
-  --mode one-binary --threads 1 --entry-closure --entry src/app/cli/electron_entry.spl \
-  --cache-dir <empty folder> -o <output>
-```
+`pop()` shortens the list in place, and the variable keeps the list it got at
+program start. `push` changes the same list; a larger buffer comes from the
+plain allocator and does not belong to the scope.
 
-Another lane saw `dt_ms=883779` for `lib.common.path_pure` (246 lines), 23 s for
-`lib.common.fs.host_path` and 30 s for `lib.common.string_core`. Two builds shared
-one cache folder there by mistake, so these are no measurements of one build.
-Alone, a program that imports only `path_pure` was built in 48 s, 0.8 GB.
-The two programs of the table ran alone in their own cache folders.
+## Measured
 
-The third ran with one thread and, after that run was stopped, with four in the
-folder it had left, with the same result.
+Builder: Stage 2 of 2026-12-30, 16:45 (sha256 `2b9086028a33...`), aarch64
+Linux, 20 cores, load 50 to 67. Each build ran alone in its own cache folder;
+the last one ran twice in the same folder, one after the other.
 
-Not known: what the worker does in that time, and whether an idle machine or an
-older compiler builds the same program. Next step: sample its stack every few
-seconds and see what repeats.
+| Program | Modules | CPU of the worker | Result |
+|---|---|---|---|
+| one file with four functions | 1 | not read | built in 55 s |
+| a program that imports only `lib.common.path_pure` | not read | not read | built in 48 s |
+| `src/app/cli/electron_entry.spl` | 151 | over 6 min | no object, stopped |
+| a program with the whole MIR lowering | 783 | over 5 min | no object, stopped |
+
+- At least 19 stack samples of the third, 20 s apart, contain
+  `unit_value_settle_v1`.
+- rc.87 lowered 128 of the 151 modules in its first 5 minutes; the build was not
+  run to its end.
+- A program that pushes 3, 40, 5, 900 and 2 entries in five scopes is right with
+  `pop()`, also with freed memory overwritten (`MALLOC_PERTURB_=165`). With the
+  slice it stops after the first scope with "rejected invalid array handle".
+
+An earlier version of this record gave 884 s for `path_pure`. Two builds shared
+one cache folder there by mistake, so that is no measurement of one build.
