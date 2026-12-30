@@ -82,7 +82,30 @@ Program and objects were byte-identical before and after in every case, and the
 build after the edit equals a cold build of the edited source. The cache has the
 same size.
 
-DURING
+That table was measured before the ext4 and lease rule. Two more cold pairs with
+the final rule (1 worker): CPU 122.7 / 83.5 and 123.0 / 91.1 s, wall 113.5 / 76.4
+and 114.0 / 110.8 s, peak 1234 / 1064 and 1197 / 1101 MB.
+
+## Files changed during a build
+
+One byte changed, same size, mtime restored, while the first worker ran (A, C) or
+after the first check of the same process (D). Old and new compiler gave the same
+result in every row.
+
+| Case | Result, old and new |
+| --- | --- |
+| A: source file in the checkout | program of the unedited source; the next build has the edit, warm and cold |
+| B: inventory file | refused, `inventory-generation-invalid` |
+| C: all 21,935 chunks deleted | right program; the next build after an edit writes the chunks again |
+| D: inventory, second use | refused, `inventory-generation-invalid` |
+| D: snapshot manifest, second use | refused, `snapshot-open-inventory-mismatch` or `entry-closure-snapshot-inventory-changed` |
+| D: both through a writable mapping | refused, the same messages |
+| D: frozen source (and its chunk) | refused, `frozen-source-content-mismatch` |
+
+The compiler file (new code only): writing in place is refused by the kernel, and
+a changed copy moved over it is hashed again. Not tested: the runtime file, which
+this change does not touch. After D the changed chunk stays in the store, so the
+next build is refused too, with both compilers.
 
 ## Tests
 
