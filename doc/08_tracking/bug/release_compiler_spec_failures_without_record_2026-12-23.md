@@ -31,7 +31,7 @@ Release source at `6c281957acb`, seed sha256 471f3e4839dc, one spec per run. A "
 | spec | passed | failing test | first bad value |
 |---|---|---|---|
 | `10.frontend/statement_terminator_and_deref_spec.spl` | 6 of 7 | warns on juxtaposed statements in the pure parser | expected true to equal false, then expected 0 to equal 2 |
-| `80.driver/mir_setup_inventory_phase_scope_spec.spl` | 6 of 7 | the registries the phases write reach the lowering (enum, struct, class rows) | expected nil to equal [level, label] |
+| `80.driver/mir_setup_inventory_phase_scope_spec.spl` | 6 of 7 | the registries the phases write reach the lowering (enum, struct, class rows) | expected nil to equal [level, label]. Fixed 2026-12-31 (test only): the fixture gave its three modules one name, so the struct prescan saw only the third and `Knob` was never registered; 7 of 7 with a name of their own. |
 | `backend/vhdl_clocked_global_state_contract_spec.spl` | 7 of 10 | lowers an RV32 product entry through frontend MIR and VHDL | VHDL backend does not support Unit local signal |
 | |  | resolves and emits the checked-in qualified RV64IMAC entry closure | unresolved name: core64_imac_reset_result (`imac_entry.spl:52`) |
 | |  | resolves and emits the checked-in qualified RV32 product entry closure | missing module surface for std.hardware.rv32i_rtl.protected_core |
