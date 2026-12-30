@@ -1,0 +1,120 @@
+#!/bin/sh
+# Talk to a built Simple language server over stdin and stdout, and require one
+# real answer: "go to definition" must name the right file and line.
+#
+# Usage: sh scripts/check/check-lsp-native-smoke.shs <server> [server arguments...]
+#        sh scripts/check/check-lsp-native-smoke.shs --selftest
+#   e.g. check-lsp-native-smoke.shs path/to/simple.exe lsp
+#        SIMPLE_BINARY=path/to/simple.exe check-lsp-native-smoke.shs path/to/simple-lsp.exe
+#
+# "simple lsp" interprets the server's source when no simple-lsp lies beside it, so
+# a PASS there says nothing about a native server. Give simple-lsp to prove that.
+#
+# The server starts a compiler for its queries: SIMPLE_BINARY, by default the
+# server itself when its first argument is "lsp".
+# LSP_SMOKE_TIMEOUT: seconds for the whole talk (default 120).
+#
+# Exit codes: 0 PASS, 1 FAIL, 2 nothing was checked.
+set -u
+
+error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+frame() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+
+# One answer per line. A body holds no raw line break.
+answer() {
+  tr -d '\r\n' < "$1" | sed 's/Content-Length: *[0-9][0-9]*/\
+/g' | grep -E "\"id\": *$2[,}]" | head -n 1
+}
+
+lsp_smoke() {
+  _l_work=$1
+  shift
+  _l_file="$_l_work/sample.spl"
+  printf '# sample\nfn smoke_target() -> i64:\n    1\n\nfn main() -> i64:\n    smoke_target()\n' > "$_l_file"
+  _l_path=$_l_file
+  if command -v cygpath > /dev/null 2>&1; then _l_path=$(cygpath -m "$_l_file"); fi
+  case "$_l_path" in /*) ;; *) _l_path="/$_l_path" ;; esac
+  _l_uri="file://$_l_path"
+  _l_doc="\"textDocument\":{\"uri\":\"$_l_uri\"}"
+  {
+    frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}'
+    frame '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+    frame "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$_l_uri\",\"languageId\":\"simple\",\"version\":1,\"text\":\"# sample\\nfn smoke_target() -> i64:\\n    1\\n\\nfn main() -> i64:\\n    smoke_target()\\n\"}}}"
+    frame "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{$_l_doc,\"position\":{\"line\":5,\"character\":6}}}"
+    frame '{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}'
+    frame '{"jsonrpc":"2.0","method":"exit"}'
+  } > "$_l_work/in"
+
+  _l_limit=""
+  if command -v timeout > /dev/null 2>&1; then _l_limit="timeout ${LSP_SMOKE_TIMEOUT:-120}"
+  elif command -v gtimeout > /dev/null 2>&1; then _l_limit="gtimeout ${LSP_SMOKE_TIMEOUT:-120}"
+  fi
+  $_l_limit "$@" < "$_l_work/in" > "$_l_work/out" 2> "$_l_work/err"
+  _l_rc=$?
+
+  _l_bad=""
+  _l_answer=$(answer "$_l_work/out" 1)
+  case "$_l_answer" in *'"definitionProvider"'*) ;; *) _l_bad="initialize does not offer definitions: ${_l_answer:-no answer}" ;; esac
+  if [ -z "$_l_bad" ]; then
+    _l_answer=$(answer "$_l_work/out" 2)
+    printf '%s\n' "$_l_answer" | grep -Eq '"start": *\{ *"line": *1[,}]' &&
+      printf '%s\n' "$_l_answer" | grep -q 'sample\.spl"' ||
+      _l_bad="definition is not sample.spl line 1 (counted from 0): ${_l_answer:-no answer}"
+  fi
+  [ -n "$_l_bad" ] || [ -n "$(answer "$_l_work/out" 3)" ] || _l_bad="no answer to shutdown"
+  [ -n "$_l_bad" ] || [ "$_l_rc" -eq 0 ] || _l_bad="the server ended with exit code $_l_rc"
+  if [ -n "$_l_bad" ]; then
+    tail -n 20 "$_l_work/err" >&2
+    echo "FAIL — $_l_bad (exit code $_l_rc)"
+    return 1
+  fi
+  echo "PASS — 3 answers checked: initialize, definition at the right line, shutdown"
+}
+
+selftest() {
+  _t=$1
+  cat > "$_t/mock" <<'MOCK'
+#!/bin/sh
+cat > /dev/null
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+say '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"definitionProvider":true}}}'
+[ "$1" = silent ] || say '{"jsonrpc":"2.0","method":"window/logMessage","params":{"message":"x"}}'
+case "$1" in
+  silent) ;;
+  null) say '{"jsonrpc":"2.0","id":2,"result":null}' ;;
+  swapped) say '{"jsonrpc":"2.0","id":9,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":1,"character":3}}}}' ;;
+  line) say '{"jsonrpc":"2.0","id":2,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":10,"character":3}}}}' ;;
+  *) say '{"jsonrpc":"2.0","id":2,"result":{"uri":"file:///x/sample.spl","range":{"start":{"line":1,"character":3}}}}' ;;
+esac
+say '{"jsonrpc":"2.0","id":3,"result":null}'
+[ "$1" != crash ] || exit 139
+MOCK
+  chmod +x "$_t/mock"
+  _r=$(lsp_smoke "$_t" "$_t/mock" good) || { echo "SELFTEST FAIL: a working server was refused: $_r"; return 1; }
+  for _c in silent null swapped line crash; do
+    if _r=$(lsp_smoke "$_t" "$_t/mock" "$_c" 2> /dev/null); then echo "SELFTEST FAIL: accepted: $_c"; return 1; fi
+  done
+  echo "PASS — 6 selftest cases"
+}
+
+case "${1:-}" in
+  --selftest)
+    work=$(mktemp -d) || error "no temporary folder"
+    trap 'rm -rf "$work"' EXIT
+    selftest "$work"
+    exit $? ;;
+  ""|-*) error "usage: check-lsp-native-smoke.shs <server> [server arguments...]" ;;
+esac
+command -v "$1" > /dev/null 2>&1 || error "no such program: $1"
+if [ "${2:-}" = lsp ]; then
+  SIMPLE_BINARY=${SIMPLE_BINARY:-$1}
+  export SIMPLE_BINARY
+fi
+[ -n "${SIMPLE_BINARY:-}" ] || error "set SIMPLE_BINARY: the server needs a compiler for its queries"
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+mkdir -p "$root/build" || error "no build folder"
+work=$(mktemp -d "$root/build/lsp-smoke.XXXXXX") || error "no work folder"
+trap 'rm -rf "$work"' EXIT
+lsp_smoke "$work" "$@"
