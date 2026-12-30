@@ -61,32 +61,32 @@ pub fn _first_top_level_colon(sel: text) -> i32:
 
 fn _has_top_level_double_colon(sel: text) -> bool:
     val n = sel.byte_len()
-    var quote = ""
+    var quote: i64 = 0
     var bracket = 0
     var paren = 0
     var i = 0
     while i < n:  # cpu-lane-loop-ok: single byte scan of ONE compound selector for top-level ::
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val b = sel.byte_at(i)
+        if quote != 0:
+            if b == 92:
                 i = i + 1
-            elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+            elif b == quote:
+                quote = 0
+        elif b == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
-            quote = ch
-        elif ch == "[":
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 91:
             bracket = bracket + 1
-        elif ch == "]":
+        elif b == 93:
             if bracket > 0:
                 bracket = bracket - 1
-        elif ch == "(":
+        elif b == 40:
             paren = paren + 1
-        elif ch == ")":
+        elif b == 41:
             if paren > 0:
                 paren = paren - 1
-        elif ch == ":" and bracket == 0 and paren == 0 and i + 1 < n and sel.substring(i + 1, i + 2) == ":":
+        elif b == 58 and bracket == 0 and paren == 0 and i + 1 < n and sel.byte_at(i + 1) == 58:
             return true
         i = i + 1
     false
@@ -95,6 +95,8 @@ fn _has_top_level_double_colon(sel: text) -> bool:
 # @allow(primitive_api)
 pub fn _find_unquoted_char(s: text, target: text, start_at: i32) -> i32:
     val n = s.byte_len()
+    if target.byte_len() != 1:
+        return 0 - 1
     val wanted = target.byte_at(0) as i64
     var quote: i64 = 0
     var i = start_at
@@ -123,7 +125,7 @@ pub fn _find_attr_close(s: text, open_after: i32) -> i32:
 # @allow(primitive_api)
 pub fn _find_paren_close(s: text, open_at: i32) -> i32:
     val n = s.byte_len()
-    if open_at < 0 or open_at >= n or s.substring(open_at, open_at + 1) != "(":
+    if open_at < 0 or open_at >= n or s.byte_at(open_at) != 40:
         return 0 - 1
     var depth = 1
     var quote: i64 = 0
@@ -297,27 +299,96 @@ fn base_selector_matches(base: text, tag: text, cls: text, class_words: [text], 
         k = k + 1
     true
 
-# A compound selector base (`div.a#t.b`, `.a#t`, `#t.a`) as
-# [tag, id_state, id, class...]. Parts come in any order (Selectors 4 3.1);
+fn _css_hex_digit_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    -1
+
+fn _css_unescape_ident(raw: text) -> text:
+    # Fast path: most class/id selectors carry no backslash escapes.
+    if find_from(raw, "\\", 0) < 0:
+        return raw
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var seg_start = 0
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: unescapes ONE CSS selector identifier (e.g. Tailwind `.md\:flex`, `.\31 \/2`); bound is that ident's length
+        if raw.byte_at(i) == 92 and i + 1 < n:
+            if i > seg_start:
+                parts.push(raw.substring(seg_start, i))
+            val nb = raw.byte_at(i + 1)
+            val hd = _css_hex_digit_val(nb)
+            if hd >= 0:
+                var code: i64 = 0
+                var k = i + 1
+                var count = 0
+                while k < n and count < 6:  # cpu-lane-loop-ok: up to 6 CSS hex escape digits
+                    val d = _css_hex_digit_val(raw.byte_at(k))
+                    if d < 0:
+                        break
+                    code = code * 16 + d
+                    k = k + 1
+                    count = count + 1
+                # CSS Syntax 3 §4.3.7: consume one optional trailing whitespace after hex escape
+                if k < n:
+                    val wb = raw.byte_at(k)
+                    if wb == 32 or wb == 9 or wb == 10 or wb == 13 or wb == 12:
+                        k = k + 1
+                if code >= 32 and code <= 126:
+                    # Printable ASCII codepoint (e.g. \31 -> '1', \2f -> '/')
+                    val ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                    val idx = code - 32
+                    parts.push(ascii.substring(idx, idx + 1))
+                i = k
+                seg_start = i
+            else:
+                parts.push(raw.substring(i + 1, i + 2))
+                i = i + 2
+                seg_start = i
+        else:
+            i = i + 1
+    if seg_start < n:
+        parts.push(raw.substring(seg_start, n))
+    parts.join("")
+
+# A compound selector base (`div.a#t.b`, `.a#t`, `#t.a`, `.md\:flex`, `.w-1\.5`)
+# as [tag, id_state, id, class...]. Parts come in any order (Selectors 4 3.1);
 # `*` or no leading name is an empty tag. id_state is "" (no id), "1", or
-# "x" for two different ids, which can never match.
+# "x" for two different ids, which can never match. Backslash-escaped `.` and
+# `#` inside a class/id name do not split the compound.
 # reason: shared with ..._core_rule_index.spl (bucket keys, specificity).
 # @allow(primitive_api)
 pub fn _compound_base_tokens(base: text) -> [text]:
     val n = base.byte_len()
     var out: [text] = ["", "", ""]
     var i = 0
-    while i < n and base.substring(i, i + 1) != "." and base.substring(i, i + 1) != "#":  # cpu-lane-loop-ok: scans ONE selector's leading tag name at parse time
+    while i < n:  # cpu-lane-loop-ok: scans ONE selector's leading tag name at parse time
+        val b = base.byte_at(i)
+        if b == 92 and i + 1 < n:
+            i = i + 2
+            continue
+        if b == 46 or b == 35:
+            break
         i = i + 1
-    val tag = base.substring(0, i)
+    val tag = _css_unescape_ident(base.substring(0, i))
     out[0] = if tag == "*": "" else: tag
     while i < n:  # cpu-lane-loop-ok: walks ONE compound's `#id`/`.class` parts at parse time; bound is that selector's length
-        val kind = base.substring(i, i + 1)
+        val kind_b = base.byte_at(i)
         var j = i + 1
-        while j < n and base.substring(j, j + 1) != "." and base.substring(j, j + 1) != "#":  # cpu-lane-loop-ok: scans one part name
+        while j < n:  # cpu-lane-loop-ok: scans one part name respecting CSS backslash escapes
+            val jb = base.byte_at(j)
+            if jb == 92 and j + 1 < n:
+                j = j + 2
+                continue
+            if jb == 46 or jb == 35:
+                break
             j = j + 1
-        val name = base.substring(i + 1, j)
-        if kind == "#":
+        val name = _css_unescape_ident(base.substring(i + 1, j))
+        if kind_b == 35:
             if out[1] == "1" and out[2] != name:
                 out[1] = "x"
             elif out[1] == "":
@@ -334,8 +405,42 @@ pub fn _compound_base_tokens(base: text) -> [text]:
 # node's sibling context (position or emptiness)? Such an option used to be
 # evaluated context-free, where positional pseudo-classes are skipped, so
 # `:not(:nth-child(2))` matched nothing and `:is(:first-child)` everything.
+fn _option_has_combinator(opt: text) -> bool:
+    val n = opt.byte_len()
+    var i: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: scans a single :is()/:where()/:not() option for top-level combinators; bound is option byte length
+        val b = opt.byte_at(i)
+        if quote != 0:
+            if b == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 92 and i + 1 < n:
+            i = i + 2
+            continue
+        elif b == 40:
+            paren_depth = paren_depth + 1
+        elif b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+        elif b == 91:
+            bracket_depth = bracket_depth + 1
+        elif b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+        elif paren_depth == 0 and bracket_depth == 0:
+            if b == 32 or b == 9 or b == 10 or b == 13 or b == 62 or b == 43 or b == 126:
+                return true
+        i = i + 1
+    false
+
 fn _option_needs_ctx(opt: text) -> bool:
     (
+        _option_has_combinator(opt) or
         opt.contains(":nth-") or opt.contains(":first-child") or
         opt.contains(":last-child") or opt.contains(":only-child") or
         opt.contains("-of-type") or
@@ -1082,7 +1187,11 @@ fn _list_ctx_matches(negate: bool, opts: [text], nodes: [HNode], ctx: SelectorCo
         if opt.len() > 0:
             if _option_needs_ctx(opt):
                 any_ctx = true
-                if simple_match_ctx(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, nodes, ctx, idx):
+                val opt_matched = if _option_has_combinator(opt):
+                    selector_group_matches_node_parts(nodes, ctx, idx, selector_group_parts(opt))
+                else:
+                    simple_match_ctx(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, nodes, ctx, idx)
+                if opt_matched:
                     matched = true
             elif not negate and simple_match(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, 1):
                 matched = true
@@ -2359,9 +2468,28 @@ fn normalize_child_combinators(group: text) -> text:
     chunks[chunk_i] = group.substring(start, group_len)
     chunks.join("").trim()
 
+fn _css_escape_end_idx(s: text, slash_idx: i32) -> i32:
+    # CSS Syntax 3 §4.3.7: a hex escape (\XXXXXX) consumes up to 6 hex digits
+    # plus ONE optional trailing ASCII whitespace (e.g. `.\31 \/2`, `.\32 xl\:flex`).
+    val n = s.byte_len() as i32
+    if slash_idx + 1 >= n:
+        return slash_idx
+    if _css_hex_digit_val(s.byte_at(slash_idx + 1)) >= 0:
+        var k = slash_idx + 1
+        var count = 0
+        while k < n and count < 6 and _css_hex_digit_val(s.byte_at(k)) >= 0:  # cpu-lane-loop-ok: at most 6 hex digits of one CSS escape
+            k = k + 1
+            count = count + 1
+        if k < n:
+            val wb = s.byte_at(k)
+            if wb == 32 or wb == 9 or wb == 10 or wb == 13 or wb == 12:
+                k = k + 1
+        return k - 1
+    slash_idx + 1
+
 fn selector_group_parts(group: text) -> [text]:
     # Split on spaces at depth-0 only: depth counts ( ) and [ ], and quoted /
-    # escaped spaces inside [attr='val with spaces'] or .a\ b are preserved.
+    # escaped spaces inside [attr='val with spaces'], .a\ b, or .\31 \/2 are preserved.
     val normalized = normalize_child_combinators(group)
     val norm_len = normalized.byte_len()
     # First pass: count tokens
@@ -2384,7 +2512,7 @@ fn selector_group_parts(group: text) -> [text]:
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-            pi = pi + 1
+            pi = _css_escape_end_idx(normalized, pi as i32)
         elif ch == 34 or ch == 39:
             quote = ch
             if not in_token:
@@ -2433,7 +2561,7 @@ fn selector_group_parts(group: text) -> [text]:
             if not in_token:
                 token_start = pi
                 in_token = true
-            pi = pi + 1
+            pi = _css_escape_end_idx(normalized, pi as i32)
         elif ch == 34 or ch == 39:
             if not in_token:
                 token_start = pi

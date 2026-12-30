@@ -1,0 +1,582 @@
+# Pure-Simple QUIC BBRv2 Congestion Control & Pacing Engine
+#
+# Implements Google's BBR/BBRv2 congestion control & packet pacing algorithm
+# used by YouTube over QUIC/HTTP/3:
+#   - Modes:
+#       * Startup  (2.89x pacing gain until bandwidth plateau for 3 rounds)
+#       * Drain    (1 / 2.89 ~= 0.3460x pacing gain until in_flight <= BDP)
+#       * ProbeBW  (8-phase gain cycle [1.25, 0.75, 1, 1, 1, 1, 1, 1])
+#       * ProbeRTT (drops cwnd to 4 MSS for 200 ms after 10s min_rtt expiry)
+#   - Windowed max-bandwidth filter (btl_bw_bps over 10 round-trips)
+#   - Windowed min_rtt_us filter (10s window)
+#   - Pacing schedule (pacing_rate_bps, next_send_time_us)
+#   - BBRv2 loss-rate guard (inflight_hi ceiling at > 2% loss rate, 0.7x beta)
+#
+# All gains and rates use deterministic 64-bit fixed-point arithmetic
+# (BBR_GAIN_SCALE = 10000 => 1.0000x).
+
+# ============================================================================
+# Fixed-point gain & timer constants
+# ============================================================================
+
+pub val BBR_GAIN_SCALE: i64 = 10000
+pub val BBR_UNIT_GAIN: i64 = 10000
+pub val BBR_STARTUP_PACING_GAIN: i64 = 28900
+pub val BBR_STARTUP_CWND_GAIN: i64 = 20000
+pub val BBR_DRAIN_PACING_GAIN: i64 = 3460
+pub val BBR_PROBE_BW_UP_GAIN: i64 = 12500
+pub val BBR_PROBE_BW_DOWN_GAIN: i64 = 7500
+pub val BBR_PROBE_BW_CWND_GAIN: i64 = 20000
+pub val BBR_PROBE_BW_CYCLE_LEN: i64 = 8
+
+pub val BBR_FULL_BW_GROWTH_GAIN: i64 = 12500
+pub val BBR_FULL_BW_ROUNDS: i64 = 3
+pub val BBR_BW_FILTER_WINDOW_ROUNDS: i64 = 10
+
+pub val BBR_MIN_RTT_WINDOW_US: i64 = 10000000
+pub val BBR_PROBE_RTT_DURATION_US: i64 = 200000
+pub val BBR_INITIAL_RTT_US: i64 = 100000
+
+pub val BBR_DEFAULT_MSS_BYTES: i64 = 1200
+pub val BBR_MIN_CWND_PACKETS: i64 = 4
+pub val BBR_INITIAL_CWND_PACKETS: i64 = 10
+
+# BBRv2 2% loss threshold (200 basis points) and 0.70x multiplicative headroom factor
+pub val BBR_LOSS_THRESH_BPS: i64 = 200
+pub val BBR_BETA_GAIN: i64 = 7000
+pub val BBR_MAX_TRACKED_SENT_PACKETS: i64 = 512
+
+# ============================================================================
+# Mode enum & tracking records
+# ============================================================================
+
+pub enum BbrMode:
+    """BBR state machine operating mode."""
+    Startup
+    Drain
+    ProbeBW
+    ProbeRTT
+
+# reason: maps BbrMode to gain value for ProbeBW 8-phase cycle index 0..7
+@allow(primitive_api)
+pub fn bbr_probe_bw_gain_for_phase(phase_idx: i64) -> i64:
+    val idx = phase_idx % BBR_PROBE_BW_CYCLE_LEN
+    if idx == 0:
+        return BBR_PROBE_BW_UP_GAIN
+    if idx == 1:
+        return BBR_PROBE_BW_DOWN_GAIN
+    BBR_UNIT_GAIN
+
+# reason: windowed bandwidth filter sample stores round-trip index and bits/sec rate
+@allow(primitive_api)
+pub class BbrBwSample:
+    round_trip: i64
+    bw_bps: i64
+
+# reason: in-flight packet record tracks QUIC packet number, byte size, and send-time delivery state
+@allow(primitive_api)
+pub class BbrSentPacket:
+    packet_number: i64
+    size_bytes: i64
+    sent_time_us: i64
+    delivered_bytes_at_send: i64
+    delivered_time_at_send_us: i64
+    is_app_limited: bool
+
+# ============================================================================
+# BbrController
+# ============================================================================
+
+# reason: BBR congestion controller exposes RFC 9002 / BBRv2 byte windows, microsecond timers, and bps rates
+@allow(primitive_api)
+pub class BbrController:
+    mode: BbrMode
+    mss_bytes: i64
+    btl_bw_bps: i64
+    bw_samples: [BbrBwSample]
+    min_rtt_us: i64
+    min_rtt_stamp_us: i64
+    has_rtt_sample: bool
+    cwnd_bytes: i64
+    pacing_rate_bps: i64
+    pacing_gain: i64
+    cwnd_gain: i64
+    in_flight_bytes: i64
+    inflight_hi_bytes: i64
+    next_send_time_us: i64
+    round_count: i64
+    next_round_delivered_bytes: i64
+    total_delivered_bytes: i64
+    last_delivered_time_us: i64
+    has_sent_any: bool
+    full_bw_baseline_bps: i64
+    full_bw_rounds: i64
+    filled_pipe: bool
+    cycle_index: i64
+    cycle_stamp_us: i64
+    probe_rtt_done_stamp_us: i64
+    prior_cwnd_bytes: i64
+    round_acked_bytes: i64
+    round_lost_bytes: i64
+    total_lost_bytes: i64
+    loss_events_in_round: i64
+    sent_packets: [BbrSentPacket]
+
+    static fn new() -> BbrController:
+        BbrController.with_mss(BBR_DEFAULT_MSS_BYTES)
+
+    # reason: constructs BBR controller parameterized by datagram MSS in bytes
+    @allow(primitive_api)
+    static fn with_mss(mss_bytes: i64) -> BbrController:
+        val safe_mss = if mss_bytes >= 256: mss_bytes else: BBR_DEFAULT_MSS_BYTES
+        val init_cwnd = safe_mss * BBR_INITIAL_CWND_PACKETS
+        val init_bw = (init_cwnd * 8 * 1000000) / BBR_INITIAL_RTT_US
+        val init_pacing = (init_bw * BBR_STARTUP_PACING_GAIN) / BBR_GAIN_SCALE
+        BbrController(
+            mode: BbrMode.Startup,
+            mss_bytes: safe_mss,
+            btl_bw_bps: init_bw,
+            bw_samples: [],
+            min_rtt_us: BBR_INITIAL_RTT_US,
+            min_rtt_stamp_us: 0,
+            has_rtt_sample: false,
+            cwnd_bytes: init_cwnd,
+            pacing_rate_bps: init_pacing,
+            pacing_gain: BBR_STARTUP_PACING_GAIN,
+            cwnd_gain: BBR_STARTUP_CWND_GAIN,
+            in_flight_bytes: 0,
+            inflight_hi_bytes: 0,
+            next_send_time_us: 0,
+            round_count: 0,
+            next_round_delivered_bytes: 0,
+            total_delivered_bytes: 0,
+            last_delivered_time_us: 0,
+            has_sent_any: false,
+            full_bw_baseline_bps: 0,
+            full_bw_rounds: 0,
+            filled_pipe: false,
+            cycle_index: 0,
+            cycle_stamp_us: 0,
+            probe_rtt_done_stamp_us: 0,
+            prior_cwnd_bytes: init_cwnd,
+            round_acked_bytes: 0,
+            round_lost_bytes: 0,
+            total_lost_bytes: 0,
+            loss_events_in_round: 0,
+            sent_packets: []
+        )
+
+    # reason: returns minimum allowed congestion window (4 * MSS) in bytes
+    @allow(primitive_api)
+    fn min_cwnd_bytes() -> i64:
+        self.mss_bytes * BBR_MIN_CWND_PACKETS
+
+    # reason: computes bandwidth-delay product (btl_bw * min_rtt) in bytes
+    @allow(primitive_api)
+    fn bdp_bytes() -> i64:
+        val bytes_per_sec = self.btl_bw_bps / 8
+        (bytes_per_sec * self.min_rtt_us) / 1000000
+
+    # reason: checks whether cwnd and pacer allow transmitting packet_bytes at now_us
+    @allow(primitive_api)
+    fn can_send(now_us: i64, packet_bytes: i64) -> bool:
+        if packet_bytes <= 0:
+            return true
+        if self.in_flight_bytes + packet_bytes > self.cwnd_bytes:
+            return false
+        now_us >= self.next_send_time_us
+
+    # reason: returns microseconds until pacer permits next packet transmission
+    @allow(primitive_api)
+    fn pacing_delay_us(now_us: i64) -> i64:
+        if now_us >= self.next_send_time_us:
+            return 0
+        self.next_send_time_us - now_us
+
+    # reason: records packet transmission, updates in_flight_bytes, and schedules next_send_time_us
+    @allow(primitive_api)
+    me on_packet_sent(packet_number: i64, size_bytes: i64, now_us: i64):
+        val safe_size = if size_bytes > 0: size_bytes else: 0
+        if not self.has_sent_any:
+            self.has_sent_any = true
+            self.last_delivered_time_us = now_us
+            if not self.has_rtt_sample:
+                self.min_rtt_stamp_us = now_us
+
+        val is_app_lim = self.in_flight_bytes + safe_size < self.bdp_bytes()
+        if self.sent_packets.len() >= BBR_MAX_TRACKED_SENT_PACKETS:
+            var trimmed: [BbrSentPacket] = []
+            var k: i64 = 1
+            val n = self.sent_packets.len()
+            # cpu-lane-loop-ok: bounded sent-packet ring eviction (<= 512 entries)
+            while k < n:
+                trimmed.push(self.sent_packets[k])
+                k = k + 1
+            self.sent_packets = trimmed
+
+        self.sent_packets.push(BbrSentPacket(
+            packet_number: packet_number,
+            size_bytes: safe_size,
+            sent_time_us: now_us,
+            delivered_bytes_at_send: self.total_delivered_bytes,
+            delivered_time_at_send_us: self.last_delivered_time_us,
+            is_app_limited: is_app_lim
+        ))
+
+        self.in_flight_bytes = self.in_flight_bytes + safe_size
+        val rate = if self.pacing_rate_bps > 0: self.pacing_rate_bps else: 1000000
+        val interval_us = (safe_size * 8 * 1000000) / rate
+        val base_us = if now_us > self.next_send_time_us: now_us else: self.next_send_time_us
+        self.next_send_time_us = base_us + interval_us
+
+    # reason: processes QUIC ACK sample, updating btl_bw, min_rtt, BBR mode, pacing_rate, and cwnd
+    @allow(primitive_api)
+    me on_ack(packet_number: i64, acked_bytes: i64, rtt_sample_us: i64, now_us: i64):
+        val found_opt = self._take_sent_packet(packet_number)
+        var effective_acked = if acked_bytes > 0: acked_bytes else: 0
+        var delivered_at_send = self.total_delivered_bytes
+        var delivered_time_at_send = self.last_delivered_time_us
+        var sent_time = now_us - (if rtt_sample_us > 0: rtt_sample_us else: self.min_rtt_us)
+        var app_limited = false
+        var had_pkt = false
+
+        match found_opt:
+            case Some(pkt):
+                had_pkt = true
+                if effective_acked <= 0:
+                    effective_acked = pkt.size_bytes
+                delivered_at_send = pkt.delivered_bytes_at_send
+                delivered_time_at_send = pkt.delivered_time_at_send_us
+                sent_time = pkt.sent_time_us
+                app_limited = pkt.is_app_limited
+            case None:
+                pass_do_nothing
+
+        val rem_inflight = self.in_flight_bytes - effective_acked
+        self.in_flight_bytes = if rem_inflight > 0: rem_inflight else: 0
+
+        self.total_delivered_bytes = self.total_delivered_bytes + effective_acked
+        self.last_delivered_time_us = now_us
+        self.round_acked_bytes = self.round_acked_bytes + effective_acked
+
+        # Compute delivery bandwidth sample
+        val delivered_delta = self.total_delivered_bytes - delivered_at_send
+        val ack_elapsed = now_us - delivered_time_at_send
+        val send_elapsed = now_us - sent_time
+        val fallback_rtt = if rtt_sample_us > 0: rtt_sample_us else: self.min_rtt_us
+        var interval_us = ack_elapsed
+        if send_elapsed > interval_us:
+            interval_us = send_elapsed
+        if not had_pkt or interval_us <= 0:
+            interval_us = if fallback_rtt > 0: fallback_rtt else: 1
+
+        val sample_bytes = if had_pkt and delivered_delta > 0: delivered_delta else: effective_acked
+        val sample_bw_bps = (sample_bytes * 8 * 1000000) / interval_us
+
+        # Advance round-trip counter when ACK passes next_round_delivered_bytes
+        var round_started = false
+        if had_pkt:
+            if delivered_at_send >= self.next_round_delivered_bytes:
+                round_started = true
+        else:
+            if self.total_delivered_bytes - self.next_round_delivered_bytes >= self.cwnd_bytes:
+                round_started = true
+
+        # Update 10-round windowed max-bandwidth filter before round plateau check
+        if sample_bw_bps > 0:
+            if not app_limited or sample_bw_bps >= self.btl_bw_bps or self.bw_samples.len() == 0:
+                self._update_btl_bw_filter(sample_bw_bps)
+
+        if round_started:
+            self.round_count = self.round_count + 1
+            self.next_round_delivered_bytes = self.total_delivered_bytes
+            self._evaluate_round_loss_guard()
+            self.round_acked_bytes = 0
+            self.round_lost_bytes = 0
+            self.loss_events_in_round = 0
+            self._check_startup_full_bw()
+            # In ProbeBW probe-up phase without losses, allow inflight_hi headroom to grow
+            if self.inflight_hi_bytes > 0 and self._is_probe_bw() and self.cycle_index == 0:
+                val grown = (self.inflight_hi_bytes * BBR_PROBE_BW_UP_GAIN) / BBR_GAIN_SCALE
+                self.inflight_hi_bytes = grown
+
+        # Update windowed min_rtt_us and check ProbeRTT schedule
+        self._update_min_rtt_and_mode(rtt_sample_us, now_us)
+
+        # Handle Startup -> Drain -> ProbeBW and ProbeBW phase cycling
+        self._advance_mode_transitions(now_us)
+
+        # Recompute pacing_rate_bps and cwnd_bytes
+        self._recompute_pacing_and_cwnd()
+
+    # reason: processes an entire QUIC ACK range [lowest_acked..largest_acked] as one congestion event
+    @allow(primitive_api)
+    me on_ack_range(lowest_acked: i64, largest_acked: i64, rtt_sample_us: i64, now_us: i64):
+        if largest_acked < lowest_acked or largest_acked < 0:
+            return
+        val low = if lowest_acked >= 0: lowest_acked else: 0
+        var total_newly_acked: i64 = 0
+        var has_largest = false
+        var largest_pkt = BbrSentPacket(
+            packet_number: largest_acked,
+            size_bytes: 0,
+            sent_time_us: now_us,
+            delivered_bytes_at_send: self.total_delivered_bytes,
+            delivered_time_at_send_us: self.last_delivered_time_us,
+            is_app_limited: false
+        )
+        var kept: [BbrSentPacket] = []
+        var i: i64 = 0
+        val n = self.sent_packets.len()
+        # cpu-lane-loop-ok: bounded sent-packet range retirement (<= 512 entries)
+        while i < n:
+            val p = self.sent_packets[i]
+            if p.packet_number >= low and p.packet_number <= largest_acked:
+                total_newly_acked = total_newly_acked + p.size_bytes
+                if (not has_largest) or p.packet_number >= largest_pkt.packet_number:
+                    largest_pkt = p
+                    has_largest = true
+            else:
+                kept.push(p)
+            i = i + 1
+        self.sent_packets = kept
+
+        if not has_largest:
+            return
+
+        # Re-insert largest_pkt with aggregated byte count so on_ack computes exact flight delivery rate
+        self.sent_packets.push(BbrSentPacket(
+            packet_number: largest_pkt.packet_number,
+            size_bytes: total_newly_acked,
+            sent_time_us: largest_pkt.sent_time_us,
+            delivered_bytes_at_send: largest_pkt.delivered_bytes_at_send,
+            delivered_time_at_send_us: largest_pkt.delivered_time_at_send_us,
+            is_app_limited: largest_pkt.is_app_limited
+        ))
+        self.on_ack(largest_pkt.packet_number, total_newly_acked, rtt_sample_us, now_us)
+
+    # reason: processes packet loss event, reducing in_flight and engaging BBRv2 inflight_hi loss guard
+    @allow(primitive_api)
+    me on_loss(packet_number: i64, lost_bytes: i64, now_us: i64):
+        val found_opt = self._take_sent_packet(packet_number)
+        var effective_lost = if lost_bytes > 0: lost_bytes else: 0
+        match found_opt:
+            case Some(pkt):
+                if effective_lost <= 0:
+                    effective_lost = pkt.size_bytes
+            case None:
+                pass_do_nothing
+
+        val prior_inflight = self.in_flight_bytes
+        val rem = self.in_flight_bytes - effective_lost
+        self.in_flight_bytes = if rem > 0: rem else: 0
+        self.round_lost_bytes = self.round_lost_bytes + effective_lost
+        self.total_lost_bytes = self.total_lost_bytes + effective_lost
+        self.loss_events_in_round = self.loss_events_in_round + 1
+
+        val total_sampled = self.round_acked_bytes + self.round_lost_bytes
+        if total_sampled > 0:
+            val loss_bps = (self.round_lost_bytes * 10000) / total_sampled
+            if loss_bps > BBR_LOSS_THRESH_BPS:
+                val ref_bytes = if prior_inflight > self.cwnd_bytes:
+                    prior_inflight
+                else:
+                    self.cwnd_bytes
+                val reduced = (ref_bytes * BBR_BETA_GAIN) / BBR_GAIN_SCALE
+                val floor_cwnd = self.min_cwnd_bytes()
+                val target_hi = if reduced > floor_cwnd: reduced else: floor_cwnd
+                if self.inflight_hi_bytes == 0 or target_hi < self.inflight_hi_bytes:
+                    self.inflight_hi_bytes = target_hi
+                if self._is_startup() and self.loss_events_in_round >= 3:
+                    self.filled_pipe = true
+                    self._enter_drain(now_us)
+
+        self._recompute_pacing_and_cwnd()
+
+    me _take_sent_packet(packet_number: i64) -> Option<BbrSentPacket>:
+        if packet_number < 0:
+            return None
+        var idx: i64 = -1
+        var i: i64 = 0
+        val n = self.sent_packets.len()
+        # cpu-lane-loop-ok: bounded in-flight packet table lookup (<= 512 entries)
+        while i < n:
+            if self.sent_packets[i].packet_number == packet_number:
+                idx = i
+                break
+            i = i + 1
+        if idx < 0:
+            return None
+        val matched = self.sent_packets[idx]
+        var kept: [BbrSentPacket] = []
+        var j: i64 = 0
+        # cpu-lane-loop-ok: bounded in-flight packet removal copy
+        while j < n:
+            if j != idx:
+                kept.push(self.sent_packets[j])
+            j = j + 1
+        self.sent_packets = kept
+        Some(matched)
+
+    me _update_btl_bw_filter(sample_bw_bps: i64):
+        val min_round = self.round_count - BBR_BW_FILTER_WINDOW_ROUNDS
+        var kept: [BbrBwSample] = []
+        var updated_current = false
+        var max_bw: i64 = 0
+        var i: i64 = 0
+        val n = self.bw_samples.len()
+        # cpu-lane-loop-ok: bounded 10-round max-bandwidth filter scan
+        while i < n:
+            var entry = self.bw_samples[i]
+            if entry.round_trip > min_round:
+                if entry.round_trip == self.round_count:
+                    updated_current = true
+                    if sample_bw_bps > entry.bw_bps:
+                        entry.bw_bps = sample_bw_bps
+                if entry.bw_bps > max_bw:
+                    max_bw = entry.bw_bps
+                kept.push(entry)
+            i = i + 1
+
+        if not updated_current:
+            kept.push(BbrBwSample(round_trip: self.round_count, bw_bps: sample_bw_bps))
+            if sample_bw_bps > max_bw:
+                max_bw = sample_bw_bps
+
+        self.bw_samples = kept
+        if max_bw > 0:
+            self.btl_bw_bps = max_bw
+
+    me _evaluate_round_loss_guard():
+        val total = self.round_acked_bytes + self.round_lost_bytes
+        if total <= 0:
+            return
+        val loss_bps = (self.round_lost_bytes * 10000) / total
+        if loss_bps > BBR_LOSS_THRESH_BPS:
+            val reduced = (self.cwnd_bytes * BBR_BETA_GAIN) / BBR_GAIN_SCALE
+            val floor_cwnd = self.min_cwnd_bytes()
+            val capped = if reduced > floor_cwnd: reduced else: floor_cwnd
+            if self.inflight_hi_bytes == 0 or capped < self.inflight_hi_bytes:
+                self.inflight_hi_bytes = capped
+
+    me _check_startup_full_bw():
+        if not self._is_startup() or self.filled_pipe:
+            return
+        if self.full_bw_baseline_bps <= 0:
+            self.full_bw_baseline_bps = self.btl_bw_bps
+            self.full_bw_rounds = 0
+            return
+        # Check if btl_bw grew by >= 25% (1.25x) since baseline
+        if self.btl_bw_bps * BBR_UNIT_GAIN >= self.full_bw_baseline_bps * BBR_FULL_BW_GROWTH_GAIN:
+            self.full_bw_baseline_bps = self.btl_bw_bps
+            self.full_bw_rounds = 0
+        else:
+            self.full_bw_rounds = self.full_bw_rounds + 1
+            if self.full_bw_rounds >= BBR_FULL_BW_ROUNDS:
+                self.filled_pipe = true
+
+    me _update_min_rtt_and_mode(rtt_sample_us: i64, now_us: i64):
+        val rtt_valid = rtt_sample_us > 0
+        val filter_expired = self.has_rtt_sample and (now_us - self.min_rtt_stamp_us >= BBR_MIN_RTT_WINDOW_US)
+
+        if rtt_valid:
+            if (not self.has_rtt_sample) or rtt_sample_us <= self.min_rtt_us or filter_expired:
+                self.min_rtt_us = rtt_sample_us
+                self.min_rtt_stamp_us = now_us
+                self.has_rtt_sample = true
+
+        if filter_expired and (not self._is_probe_rtt()):
+            self.prior_cwnd_bytes = self.cwnd_bytes
+            self.mode = BbrMode.ProbeRTT
+            self.pacing_gain = BBR_UNIT_GAIN
+            self.probe_rtt_done_stamp_us = 0
+
+        if self._is_probe_rtt():
+            val target_min = self.min_cwnd_bytes()
+            if self.in_flight_bytes <= target_min:
+                if self.probe_rtt_done_stamp_us == 0:
+                    self.probe_rtt_done_stamp_us = now_us + BBR_PROBE_RTT_DURATION_US
+                elif now_us >= self.probe_rtt_done_stamp_us:
+                    self.min_rtt_stamp_us = now_us
+                    self.probe_rtt_done_stamp_us = 0
+                    if self.filled_pipe:
+                        self._enter_probe_bw(now_us)
+                    else:
+                        self._enter_startup()
+
+    me _advance_mode_transitions(now_us: i64):
+        if self._is_startup() and self.filled_pipe:
+            self._enter_drain(now_us)
+
+        if self._is_drain():
+            if self.in_flight_bytes <= self.bdp_bytes():
+                self._enter_probe_bw(now_us)
+
+        if self._is_probe_bw():
+            val phase_elapsed = now_us - self.cycle_stamp_us
+            var should_advance = phase_elapsed >= self.min_rtt_us
+            if self.cycle_index == 1 and self.in_flight_bytes <= self.bdp_bytes():
+                should_advance = true
+            if should_advance:
+                self.cycle_index = (self.cycle_index + 1) % BBR_PROBE_BW_CYCLE_LEN
+                self.cycle_stamp_us = now_us
+                self.pacing_gain = bbr_probe_bw_gain_for_phase(self.cycle_index)
+
+    me _enter_startup():
+        self.mode = BbrMode.Startup
+        self.pacing_gain = BBR_STARTUP_PACING_GAIN
+        self.cwnd_gain = BBR_STARTUP_CWND_GAIN
+
+    me _enter_drain(now_us: i64):
+        self.mode = BbrMode.Drain
+        self.pacing_gain = BBR_DRAIN_PACING_GAIN
+        self.cwnd_gain = BBR_STARTUP_CWND_GAIN
+        self.cycle_stamp_us = now_us
+
+    me _enter_probe_bw(now_us: i64):
+        self.mode = BbrMode.ProbeBW
+        self.cycle_index = 0
+        self.cycle_stamp_us = now_us
+        self.pacing_gain = bbr_probe_bw_gain_for_phase(0)
+        self.cwnd_gain = BBR_PROBE_BW_CWND_GAIN
+
+    me _recompute_pacing_and_cwnd():
+        val raw_pacing = (self.btl_bw_bps * self.pacing_gain) / BBR_GAIN_SCALE
+        val min_pacing = (self.min_cwnd_bytes() * 8 * 1000000) / (if self.min_rtt_us > 0: self.min_rtt_us else: BBR_INITIAL_RTT_US)
+        self.pacing_rate_bps = if raw_pacing > min_pacing: raw_pacing else: min_pacing
+
+        val floor_cwnd = self.min_cwnd_bytes()
+        if self._is_probe_rtt():
+            self.cwnd_bytes = floor_cwnd
+            return
+
+        val bdp = self.bdp_bytes()
+        var target_cwnd = ((bdp * self.cwnd_gain) / BBR_GAIN_SCALE) + (3 * self.mss_bytes)
+        if target_cwnd < floor_cwnd:
+            target_cwnd = floor_cwnd
+        if self.inflight_hi_bytes > 0 and target_cwnd > self.inflight_hi_bytes:
+            target_cwnd = if self.inflight_hi_bytes > floor_cwnd:
+                self.inflight_hi_bytes
+            else:
+                floor_cwnd
+        self.cwnd_bytes = target_cwnd
+
+    fn _is_startup() -> bool:
+        match self.mode:
+            case Startup: true
+            case _: false
+
+    fn _is_drain() -> bool:
+        match self.mode:
+            case Drain: true
+            case _: false
+
+    fn _is_probe_bw() -> bool:
+        match self.mode:
+            case ProbeBW: true
+            case _: false
+
+    fn _is_probe_rtt() -> bool:
+        match self.mode:
+            case ProbeRTT: true
+            case _: false

@@ -1,0 +1,417 @@
+# @cover src/lib/common/browser_verify/expectation_manifest.spl
+# @cover src/lib/common/browser_verify/test262_runner.spl
+# @cover src/lib/common/browser_verify/fuzz_harnesses.spl
+# @cover tools/browser_verify/simple_js_shell.spl
+# @tag: unit, browser_engine, js, test262, fuzz, sdn
+
+"""
+# Browser Verification Pillar 1 — Test262, SDN Expectation Ratchet & Deterministic Fuzzing
+
+Verifies:
+1. SDN-by-default expectation manifest serialization/parsing round-trip, baseline
+   pass-rate ratchet gating (`Pass -> Fail` regression blocks gate, `Fail -> Pass`
+   flagged as unexpected pass, pass-rate drop blocks gate), and JSON export validity.
+2. TC39 Test262 YAML frontmatter parsing (`description`, `esid`, `flags`, `includes`,
+   `negative.phase`, `negative.error_type`) and `sta.js` / `assert.js` prelude
+   execution on Simple's REAL JS engine (`js_parse_program_result` + `JsInterpreter`).
+3. Execution of the built-in Test262 conformance corpus (ES5, ES6, Promise microtasks,
+   Array, TypedArray, Proxy/Reflect, Strict mode, Negative parse/runtime tests) on
+   Simple's REAL JS engine with milestone classification and ratchet verification.
+4. Deterministic PRNG & mutation fuzz harnesses running malformed, deeply nested,
+   unbalanced, and corrupt-header inputs through Simple's REAL HTML5, CSS3, JS,
+   and binary image decoders with zero crashes.
+"""
+
+use std.spec.*
+use std.common.sdn.parser.{parse}
+use std.common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+use std.nogc_sync_mut.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.js_error.{JsLogger, LogLevel}
+use std.nogc_sync_mut.js.engine.parser.{js_parse_program_result}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.blink.html_parser.{tokenize_html, build_html_tree}
+use std.blink.css_parser.{tokenize_css, parse_css}
+use std.common.browser_verify.expectation_manifest.{
+    ExpectationStatus, ExpectationEntry, ExpectationManifest, TestRunOutcome,
+    expectation_status_eq, expectation_manifest_new, expectation_manifest_lookup,
+    evaluate_ratchet, format_expectation_manifest_sdn, parse_expectation_manifest_sdn,
+    format_ratchet_report_sdn, format_ratchet_report_json
+}
+use std.common.browser_verify.test262_runner.{
+    JsEvalOutcome, test262_has_flag, test262_has_include,
+    parse_test262_frontmatter, evaluate_test262_case,
+    classify_test262_milestone, builtin_test262_smoke_corpus, run_test262_corpus,
+    format_test262_summary_sdn, format_test262_summary_json
+}
+use std.common.browser_verify.fuzz_harnesses.{
+    fuzz_prng_new, mutate_text_deterministic, mutate_bytes_deterministic,
+    run_html_fuzz_harness, run_css_fuzz_harness, run_js_fuzz_harness,
+    run_pure_html_entity_fuzz, run_pure_css_value_fuzz,
+    run_pure_image_decoder_fuzz
+}
+
+fn _classify_js_err(raw_msg: text) -> text:
+    if raw_msg.contains("Test262Error"): return "Test262Error"
+    if raw_msg.contains("SyntaxError"): return "SyntaxError"
+    if raw_msg.contains("TypeError"): return "TypeError"
+    if raw_msg.contains("ReferenceError"): return "ReferenceError"
+    if raw_msg.contains("RangeError"): return "RangeError"
+    "Error"
+
+fn _recover_thrown_obj(interp: JsInterpreter, fallback: text) -> (text, text):
+    if val Some(name_val) = interp.lookup_global_value("__t262_last_error_name"):
+        match name_val:
+            case JsValue.String(ename):
+                if ename != "":
+                    var emsg = fallback
+                    if val Some(msg_val) = interp.lookup_global_value("__t262_last_error_msg"):
+                        match msg_val:
+                            case JsValue.String(m): emsg = m
+                            case _: pass_dn
+                    return (ename, emsg)
+            case _: pass_dn
+    var oid = interp.object_store.next_id - 1
+    var scanned = 0
+    while oid >= 0 and scanned < 32:
+        match interp.get_object_property(oid, "name"):
+            case JsValue.String(ename):
+                if (ename == "TypeError" or ename == "RangeError" or ename == "ReferenceError"
+                    or ename == "SyntaxError" or ename == "Test262Error" or ename == "Error"):
+                    var emsg = ename
+                    match interp.get_object_property(oid, "message"):
+                        case JsValue.String(m):
+                            if m != "": emsg = m
+                        case _: pass_dn
+                    return (ename, emsg)
+            case _: pass_dn
+        oid = oid - 1
+        scanned = scanned + 1
+    (_classify_js_err(fallback), fallback)
+
+fn _eval_real_js(source: text) -> JsEvalOutcome:
+    match js_parse_program_result(source):
+        case Err(parse_err_msg):
+            return JsEvalOutcome(
+                ok: false,
+                phase: "parse",
+                error_type: "SyntaxError",
+                message: parse_err_msg,
+                value_text: ""
+            )
+        case Ok(stmts):
+            val logger = JsLogger.new("spec-test262", LogLevel.Error)
+            var interp = JsInterpreter.new(logger)
+            interp.node_compat_enabled = false
+            interp.setup_globals()
+            match interp.execute(stmts):
+                case Err(runtime_err):
+                    if runtime_err.message == "Uncaught: [object Object]":
+                        val rec = _recover_thrown_obj(interp, runtime_err.message)
+                        return JsEvalOutcome(
+                            ok: false,
+                            phase: "runtime",
+                            error_type: rec.0,
+                            message: rec.1,
+                            value_text: ""
+                        )
+                    return JsEvalOutcome(
+                        ok: false,
+                        phase: "runtime",
+                        error_type: _classify_js_err(runtime_err.message),
+                        message: runtime_err.message,
+                        value_text: ""
+                    )
+                case Ok(_):
+                    val _ = interp.drain_pending_microtasks()
+                    if val Some(aerr_val) = interp.lookup_global_value("__t262_async_err"):
+                        match aerr_val:
+                            case JsValue.String(aerr):
+                                if aerr != "":
+                                    return JsEvalOutcome(
+                                        ok: false,
+                                        phase: "runtime",
+                                        error_type: _classify_js_err(aerr),
+                                        message: aerr,
+                                        value_text: ""
+                                    )
+                            case _: pass_dn
+                    var requires_async_done = false
+                    if val Some(exp_val) = interp.lookup_global_value("__t262_expect_async_done"):
+                        match exp_val:
+                            case JsValue.Boolean(flag): requires_async_done = flag
+                            case _: pass_dn
+                    if requires_async_done:
+                        if val Some(done_val) = interp.lookup_global_value("__t262_async_done"):
+                            match done_val:
+                                case JsValue.Boolean(done_ok):
+                                    if not done_ok:
+                                        return JsEvalOutcome(
+                                            ok: false,
+                                            phase: "runtime",
+                                            error_type: "Test262Error",
+                                            message: "missing $DONE()",
+                                            value_text: ""
+                                        )
+                                case _: pass_dn
+                    JsEvalOutcome(ok: true, phase: "ok", error_type: "", message: "", value_text: "ok")
+
+describe "SDN expectation manifest and baseline pass-rate ratchet":
+
+    it "round-trips ExpectationManifest through canonical SDN serialize and parse":
+        val entries = [
+            ExpectationEntry(
+                test_id: "built-ins/Array/map-basic.js",
+                expected: ExpectationStatus.Pass,
+                suite: "test262",
+                tier: "phase-1",
+                note: "baseline passing ES5 array map"
+            ),
+            ExpectationEntry(
+                test_id: "built-ins/Intl/DateTimeFormat/era.js",
+                expected: ExpectationStatus.Fail,
+                suite: "test262",
+                tier: "phase-3",
+                note: "Intl era table pending"
+            ),
+            ExpectationEntry(
+                test_id: "annexB/legacy/octal-escape.js",
+                expected: ExpectationStatus.Skip,
+                suite: "test262",
+                tier: "annex-b",
+                note: "Annex B deferred"
+            )
+        ]
+        val manifest = expectation_manifest_new("test262-core", 75.0, entries)
+        val sdn_text = format_expectation_manifest_sdn(manifest)
+        expect(sdn_text).to_contain("test262-core")
+        expect(sdn_text).to_contain("Intl era table pending")
+
+        val parsed_res = parse_expectation_manifest_sdn(sdn_text)
+        expect(parsed_res.is_ok()).to_equal(true)
+        val round_tripped = parsed_res.unwrap()
+        expect(round_tripped.suite_name).to_equal("test262-core")
+        expect(round_tripped.baseline_pass_rate_pct).to_equal(75.0)
+        expect(round_tripped.entries.len()).to_equal(3)
+
+        val intl_lookup = expectation_manifest_lookup(round_tripped, "built-ins/Intl/DateTimeFormat/era.js")
+        expect(intl_lookup.is_some()).to_equal(true)
+        val intl_entry = intl_lookup.unwrap()
+        expect(expectation_status_eq(intl_entry.expected, ExpectationStatus.Fail)).to_equal(true)
+        expect(intl_entry.tier).to_equal("phase-3")
+
+    it "fails gate on Pass -> Fail regression, flags Fail -> Pass unexpected improvements, and enforces baseline pass rate":
+        val manifest = expectation_manifest_new("test262", 75.0, [
+            ExpectationEntry(
+                test_id: "t1.js",
+                expected: ExpectationStatus.Pass,
+                suite: "test262",
+                tier: "phase-1",
+                note: ""
+            ),
+            ExpectationEntry(
+                test_id: "t2_known_fail.js",
+                expected: ExpectationStatus.Fail,
+                suite: "test262",
+                tier: "phase-2",
+                note: "known gap"
+            )
+        ])
+
+        val regressed_outcomes = [
+            TestRunOutcome(test_id: "t1.js", actual: ExpectationStatus.Fail, duration_ms: 2, message: "broke"),
+            TestRunOutcome(test_id: "t2_known_fail.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok"),
+            TestRunOutcome(test_id: "t3.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok"),
+            TestRunOutcome(test_id: "t4.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok")
+        ]
+        val reg_diff = evaluate_ratchet(manifest, regressed_outcomes)
+        expect(reg_diff.gate_passed).to_equal(false)
+        expect(reg_diff.regressions.len()).to_equal(1)
+        expect(reg_diff.regressions).to_contain("t1.js")
+        expect(reg_diff.unexpected_passes).to_contain("t2_known_fail.js")
+
+        val improved_outcomes = [
+            TestRunOutcome(test_id: "t1.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok"),
+            TestRunOutcome(test_id: "t2_known_fail.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "fixed"),
+            TestRunOutcome(test_id: "t3.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok"),
+            TestRunOutcome(test_id: "t4.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok")
+        ]
+        val imp_diff = evaluate_ratchet(manifest, improved_outcomes)
+        expect(imp_diff.gate_passed).to_equal(true)
+        expect(imp_diff.regressions.len()).to_equal(0)
+        expect(imp_diff.unexpected_passes).to_contain("t2_known_fail.js")
+        expect(imp_diff.pass_rate_pct).to_equal(100.0)
+
+        val drop_manifest = expectation_manifest_new("test262", 75.0, [
+            ExpectationEntry(test_id: "kf1.js", expected: ExpectationStatus.Fail, suite: "test262", tier: "p2", note: ""),
+            ExpectationEntry(test_id: "kf2.js", expected: ExpectationStatus.Fail, suite: "test262", tier: "p2", note: "")
+        ])
+        val drop_outcomes = [
+            TestRunOutcome(test_id: "p1.js", actual: ExpectationStatus.Pass, duration_ms: 1, message: "ok"),
+            TestRunOutcome(test_id: "kf1.js", actual: ExpectationStatus.Fail, duration_ms: 1, message: "expected"),
+            TestRunOutcome(test_id: "kf2.js", actual: ExpectationStatus.Fail, duration_ms: 1, message: "expected")
+        ]
+        val drop_diff = evaluate_ratchet(drop_manifest, drop_outcomes)
+        expect(drop_diff.regressions.len()).to_equal(0)
+        expect(drop_diff.expected_failures.len()).to_equal(2)
+        expect(drop_diff.gate_passed).to_equal(false)
+
+        val sdn_rep = format_ratchet_report_sdn(reg_diff)
+        expect(parse(sdn_rep).is_ok()).to_equal(true)
+        val json_rep = format_ratchet_report_json(reg_diff)
+        val json_check = json_parse_strict_bounded_with_error(json_rep, json_parse_limits_default())
+        expect(json_check.1).to_equal("")
+        expect(json_rep).to_contain("\"gate_passed\": false")
+
+describe "Test262 frontmatter parser and sta.js/assert.js harness on real JS engine":
+
+    it "parses multiline description, esid, flags, includes, and negative phase/type":
+        val sample = [
+            r"/*---",
+            r"description: >",
+            r"  Early SyntaxError when duplicate lexical",
+            r"  binding appears in block",
+            r"esid: sec-block-static-semantics-early-errors",
+            r"flags: [onlyStrict, async]",
+            r"includes:",
+            r"  - assert.js",
+            r"  - sta.js",
+            r"  - propertyHelper.js",
+            r"negative:",
+            r"  phase: early",
+            r"  type: SyntaxError",
+            r"---*/",
+            r"$DONOTEVALUATE();"
+        ].join("\n")
+        val res = parse_test262_frontmatter(sample)
+        expect(res.is_ok()).to_equal(true)
+        val meta = res.unwrap()
+        expect(meta.has_frontmatter).to_equal(true)
+        expect(meta.description).to_contain("Early SyntaxError")
+        expect(meta.esid).to_equal("sec-block-static-semantics-early-errors")
+        expect(test262_has_flag(meta, "onlyStrict")).to_equal(true)
+        expect(test262_has_flag(meta, "async")).to_equal(true)
+        expect(test262_has_flag(meta, "raw")).to_equal(false)
+        expect(test262_has_include(meta, "propertyHelper.js")).to_equal(true)
+        expect(meta.negative.is_some()).to_equal(true)
+        val neg = meta.negative.unwrap()
+        expect(neg.phase).to_equal("early")
+        expect(neg.error_type).to_equal("SyntaxError")
+
+    it "executes assert.sameValue, assert.notSameValue, and assert.throws on Simple's real JS engine":
+        val passing_script = [
+            r"/*---",
+            r"description: Verify assert prelude semantics",
+            r"---*/",
+            r"assert.sameValue(1 + 2, 3);",
+            r"assert.sameValue(NaN, 0 / 0);",
+            r"assert.notSameValue(+0, -0);",
+            r"assert.throws(TypeError, function() { var v = null; return v.prop; });"
+        ].join("\n")
+        val pass_out = evaluate_test262_case("prelude-pass.js", passing_script, _eval_real_js)
+        expect(expectation_status_eq(pass_out.actual, ExpectationStatus.Pass)).to_equal(true)
+
+        val failing_same_value = [
+            r"/*---",
+            r"description: Mismatched sameValue must fail with Test262Error",
+            r"---*/",
+            r"assert.sameValue(10, 20, 'mismatch check');"
+        ].join("\n")
+        val fail_out = evaluate_test262_case("prelude-fail.js", failing_same_value, _eval_real_js)
+        expect(expectation_status_eq(fail_out.actual, ExpectationStatus.Fail)).to_equal(true)
+        expect(fail_out.message).to_contain("Test262Error")
+
+        val wrong_throws = [
+            r"/*---",
+            r"description: assert.throws rejects wrong Error constructor",
+            r"---*/",
+            r"assert.throws(RangeError, function() { var v = null; return v.prop; });"
+        ].join("\n")
+        val wrong_out = evaluate_test262_case("prelude-wrong-err.js", wrong_throws, _eval_real_js)
+        expect(expectation_status_eq(wrong_out.actual, ExpectationStatus.Fail)).to_equal(true)
+
+describe "Built-in Test262 smoke corpus on Simple's real JS engine":
+
+    it "executes ES5, ES6, Promise, Array, TypedArray, Proxy, Strict, and Negative cases above Phase 3 threshold":
+        val corpus = builtin_test262_smoke_corpus()
+        expect(corpus.len()).to_be_greater_than(14)
+
+        val summary = run_test262_corpus(corpus, _eval_real_js)
+        expect(summary.total).to_equal(corpus.len())
+        expect(summary.failed).to_equal(0)
+        expect(summary.passed).to_equal(corpus.len())
+        expect(summary.pass_rate_pct).to_equal(100.0)
+        expect(summary.milestone).to_equal("Phase 3: 88%")
+        expect(classify_test262_milestone(39.5)).to_equal("Below Phase 1 (<40%)")
+        expect(classify_test262_milestone(45.0)).to_equal("Phase 1: 40%")
+        expect(classify_test262_milestone(78.0)).to_equal("Phase 2: 75%")
+
+        val manifest = expectation_manifest_new("test262-smoke", 88.0, [])
+        val diff = evaluate_ratchet(manifest, summary.outcomes)
+        expect(diff.gate_passed).to_equal(true)
+        expect(diff.regressions.len()).to_equal(0)
+
+        val sdn_out = format_test262_summary_sdn(summary, Some(diff))
+        expect(parse(sdn_out).is_ok()).to_equal(true)
+        val json_out = format_test262_summary_json(summary, Some(diff))
+        val json_parsed = json_parse_strict_bounded_with_error(json_out, json_parse_limits_default())
+        expect(json_parsed.1).to_equal("")
+
+describe "Deterministic HTML, CSS, JS, and binary image fuzz harnesses":
+
+    it "reproduces identical mutations for the same seed across runs":
+        val rng_a = fuzz_prng_new(133742)
+        val rng_b = fuzz_prng_new(133742)
+        val mut_a = mutate_text_deterministic("<div>hello</div>", "<span>world</span>", "html", 512, rng_a)
+        val mut_b = mutate_text_deterministic("<div>hello</div>", "<span>world</span>", "html", 512, rng_b)
+        expect(mut_a.0).to_equal(mut_b.0)
+
+        val b_a = mutate_bytes_deterministic([137u8, 80u8, 78u8, 71u8], [71u8, 73u8, 70u8], 128, fuzz_prng_new(9001))
+        val b_b = mutate_bytes_deterministic([137u8, 80u8, 78u8, 71u8], [71u8, 73u8, 70u8], 128, fuzz_prng_new(9001))
+        expect(b_a.0.len()).to_equal(b_b.0.len())
+
+    it "fuzzes Simple's real Blink HTML5, Blink CSS3, JS parser/interpreter, and binary image decoders with zero crashes":
+        val html_fuzz = run_html_fuzz_harness(202601, 32, \html_src:
+            val tokens = tokenize_html(html_src)
+            val tree = build_html_tree(tokens)
+            Ok(tokens.len() + tree.nodes.len())
+        )
+        expect(html_fuzz.crashes).to_equal(0)
+        expect(html_fuzz.executions).to_equal(html_fuzz.corpus_count + 32)
+        expect(html_fuzz.max_depth_seen).to_be_greater_than(0)
+        expect(parse(html_fuzz.sdn_report).is_ok()).to_equal(true)
+
+        val html_entity_fuzz = run_pure_html_entity_fuzz(202602, 24)
+        expect(html_entity_fuzz.crashes).to_equal(0)
+
+        val css_fuzz = run_css_fuzz_harness(202603, 32, \css_src:
+            val tokens = tokenize_css(css_src)
+            val sheet = parse_css(tokens)
+            Ok(tokens.len() + sheet.rules.len())
+        )
+        expect(css_fuzz.crashes).to_equal(0)
+        expect(css_fuzz.executions).to_equal(css_fuzz.corpus_count + 32)
+
+        val css_val_fuzz = run_pure_css_value_fuzz(202604, 24)
+        expect(css_val_fuzz.crashes).to_equal(0)
+
+        val js_parser_fuzz = run_js_fuzz_harness(202605, 32, \js_src:
+            match js_parse_program_result(js_src):
+                case Ok(stmts): Ok(stmts.len() + 1)
+                case Err(err_msg): Err(err_msg)
+        )
+        expect(js_parser_fuzz.crashes).to_equal(0)
+        expect(js_parser_fuzz.executions).to_equal(js_parser_fuzz.corpus_count + 32)
+
+        val js_interp_fuzz = run_js_fuzz_harness(202606, 20, \js_src:
+            val out = _eval_real_js(js_src)
+            if out.ok:
+                Ok(1)
+            else:
+                Err(out.message)
+        )
+        expect(js_interp_fuzz.crashes).to_equal(0)
+
+        val img_fuzz = run_pure_image_decoder_fuzz(202607, 32)
+        expect(img_fuzz.crashes).to_equal(0)
+        expect(img_fuzz.executions).to_equal(img_fuzz.corpus_count + 32)
+        expect(parse(img_fuzz.sdn_report).is_ok()).to_equal(true)

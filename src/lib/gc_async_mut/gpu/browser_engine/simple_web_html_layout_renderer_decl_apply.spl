@@ -1,4 +1,4 @@
-export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{SIMPLE_WEB_STICKY_TOP_AUTO, Style, renderer_default_style, inherit_style_legacy, inherit_style, is_inline_tag, is_heading, is_non_rendered_tag, parse_font_shorthand_number, parse_font_shorthand_size_milli, parse_font_shorthand_family, BoxShadowAgg, text_list_prefix, split_top_level_commas, parse_float_to_255, shadow_layer_alpha, shadow_length_prefix, paren_matching_close, BgLayers, parse_background_layers, parse_box_shadow_agg, CssDeclarationPrioritySplit, css_important_marker_start, css_declaration_priority_split, ComputedStyleHot, computed_style_hot_from, simple_web_style_hot_is_display_none, css_math_fn_name, css_math_args, css_math_primary, css_math_implied_max_px, css_math_implied_min_px, WEB_STYLE_CASCADE_MEMO_LIMIT, web_style_cascade_memo_reset, web_style_cascade_memo_hits, web_style_cascade_memo_misses, web_style_cascade_memo_lookup, web_style_cascade_memo_store}
+export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{SIMPLE_WEB_STICKY_TOP_AUTO, Style, renderer_default_style, inherit_style_legacy, inherit_style, is_inline_tag, is_heading, is_non_rendered_tag, parse_font_shorthand_number, parse_font_shorthand_size_milli, parse_font_shorthand_family, BoxShadowAgg, text_list_prefix, split_top_level_commas, parse_float_to_255, shadow_layer_alpha, shadow_length_prefix, paren_matching_close, BgLayers, parse_background_layers, parse_box_shadow_agg, CssDeclarationPrioritySplit, css_important_marker_start, css_declaration_priority_split, ComputedStyleHot, computed_style_hot_from, simple_web_style_hot_is_display_none, css_math_fn_name, css_math_args, css_math_primary, css_math_implied_max_px, css_math_implied_min_px, WEB_STYLE_CASCADE_MEMO_LIMIT, web_style_cascade_memo_reset, web_style_cascade_memo_hits, web_style_cascade_memo_misses, web_style_cascade_memo_lookup, web_style_cascade_memo_store, normalize_css_overflow_keyword, resolve_css_overflow_pair}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{CSS_INTEGER_PX_INVALID, CSS_INTEGER_PX_ABS_MAX, CssCornerRadii, WebBoxShadowLayer, WebBoxShadowParseResult, parse_border_radius_shorthand, resolve_authored_border_radii, parse_box_shadow_layers}
 use std.gc_async_mut.gpu.browser_engine.containment.{contain_value_implies}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{
@@ -27,10 +27,56 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 fn _decl_has_measured_host_fonts() -> bool:
     browser_host_has_measured_face_set()
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
-    parse_opacity_pct_or_neg1
+    parse_opacity_pct_or_neg1, parse_scale_axes_permille,
+    parse_transform_scale_axes_permille, parse_rotate_quarter_turn_deg,
+    parse_transform_rotate_quarter_turn_deg,
+    SIMPLE_WEB_MAX_HEIGHT_ZERO, fv_cascade_viewport_w, fv_cascade_viewport_h
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     timing_list_first, timing_list_first_ms, timing_list_set_times, timing_list_times}
+
+fn _decl_dispatch_needs_full_probe(decl_tbl: [text]) -> bool:
+    var i = 0
+    while i < decl_tbl.len():
+        val prop = decl_tbl[i]
+        if prop == "height":
+            if decl_tbl[i + 1].trim() == "0%":
+                return true
+        elif prop == "min-height":
+            val mv = decl_tbl[i + 1].trim().lower()
+            if mv.contains("rem") or mv.contains("em") or mv.contains("vw") or mv.contains("vh") or mv.contains("vmin") or mv.contains("vmax") or mv.contains("calc("):
+                return true
+        i = i + 2
+    false
+
+# Extracts a top-level `<'background-color'>` from the final comma-separated
+# layer of a `background` shorthand (CSS Backgrounds 3 §3.10), skipping image
+# functions (`*gradient(...)`, `url(...)`, `image-set(...)`, ...) so an
+# unsupported gradient's stop colours never leak into `Style.bg`.
+fn _background_final_layer_color(bgs: text) -> u32:
+    val layers = split_top_level_commas(bgs.trim())
+    if layers.len() == 0:
+        return 0u32
+    val final_layer = layers[layers.len() - 1].trim()
+    if final_layer.byte_len() == 0:
+        return 0u32
+    for tok in _decl_top_level_tokens(final_layer):
+        val tl = tok.trim().lower()
+        if tl.byte_len() == 0:
+            continue
+        if (
+            tl.contains("gradient(") or tl.starts_with("url(") or
+            tl.starts_with("image-set(") or tl.starts_with("-webkit-image-set(") or
+            tl.starts_with("cross-fade(") or tl.starts_with("element(") or
+            tl.starts_with("paint(") or tl.starts_with("var(")
+        ):
+            continue
+        if "0123456789.-+/".contains(tl.substring(0, 1)):
+            continue
+        val c = parse_color_alpha(tok)
+        if c != 0u32:
+            return c
+    0u32
 
 fn _decl_gradient_stop_colors(stops: [GradientStopSpec]) -> [u32]:
     """Extract packed ARGB stop colors in gradient stop order."""
@@ -96,7 +142,7 @@ fn _apply_decls_without_grid_inner(
     # that shared table, including Grid and authored-metadata owners.
     # Ordering comparisons below use entry indices from `decl_tbl_last_index`,
     # which rank identically to the byte offsets `decl_last_pos` used to return.
-    if _decl_tbl_all_dispatch_handled(decl_tbl):
+    if not st.size_fold_on and _decl_tbl_all_dispatch_handled(decl_tbl) and not _decl_dispatch_needs_full_probe(decl_tbl):
         if _wsc_armed():
             val d0 = _wsc_now_us()
             val dispatched = _apply_decls_dispatch(st, decl_tbl, em_base, apply_display)
@@ -233,6 +279,10 @@ fn _apply_decls_without_grid_inner(
     var overflow_hidden_v = st.overflow_hidden
     var overflow_auto_y_v = st.overflow_auto_y
     var overflow_scroll_y_v = st.overflow_scroll_y
+    var overflow_x_raw_v = st.overflow_x_raw
+    var overflow_y_raw_v = st.overflow_y_raw
+    var backface_visibility_v = st.backface_visibility
+    var perspective_raw_v = st.perspective_raw
     var scrollbar_thumb_color_v = st.scrollbar_thumb_color
     var scrollbar_track_color_v = st.scrollbar_track_color
     var text_overflow_ellipsis_v = st.text_overflow_ellipsis
@@ -578,7 +628,7 @@ fn _apply_decls_without_grid_inner(
                         val list_color = gradient_layer_list_color_text(bgs)
                         bg_v = if list_color != "": parse_color_alpha(list_color) else: 0u32
                     else:
-                        bg_v = parse_color_alpha(bgs)
+                        bg_v = _background_final_layer_color(bgs)
                     bg_current_color_v = _decl_is_current_color_token(bgs)
                     background_gradient_from_v = 0u32
                     background_gradient_to_v = 0u32
@@ -820,6 +870,9 @@ fn _apply_decls_without_grid_inner(
         elif fsl.ends_with("%"):
             # percent font-size is relative to the inherited font-size.
             computed_milli = parent_milli.to_i64() * svg_number_milli(fsl) / 100000
+        elif fsl.ends_with("pt"):
+            # CSS Values 4 §6.1: 1pt = 1/72in = 96/72 px = 4/3 px.
+            computed_milli = (svg_number_milli(fsl) * 4 + 1) / 3
         elif fsl.ends_with("px") and fsl.contains("."):
             computed_milli = svg_number_milli(fsl)
         else:
@@ -918,10 +971,11 @@ fn _apply_decls_without_grid_inner(
     val height = decl_tbl_get_p(decl_tbl, decl_present, "height")
     val height_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "height")
     if height.len() > 0:
-        if height.ends_with("%"):
-            val hp = css_int(height)
+        val h_trim = height.trim()
+        if h_trim.ends_with("%"):
+            val hp = css_int(h_trim)
             height_v = if hp > 0: 0 - hp else: 0
-            height_milli_v = -1
+            height_milli_v = if hp == 0 and h_trim.byte_len() > 0 and "0123456789.".contains(h_trim.substring(0, 1)): 0 else: -1
         else:
             height_v = _decl_percent_sentinel_or_length_px(height, font_size_v)
             height_milli_v = _decl_width_frac_milli(height, font_size_v, height_v)
@@ -998,7 +1052,7 @@ fn _apply_decls_without_grid_inner(
     val min_height = decl_tbl_get_p(decl_tbl, decl_present, "min-height")
     val min_height_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "min-height")
     if min_height.len() > 0:
-        if min_height.contains("vh"):
+        if min_height.contains("vh") and fv_cascade_viewport_h() <= 0:
             min_height_vh_v = true
         else:
             min_height_vh_v = false
@@ -1006,7 +1060,13 @@ fn _apply_decls_without_grid_inner(
     val max_height = decl_tbl_get_p(decl_tbl, decl_present, "max-height")
     val max_height_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "max-height")
     if max_height.len() > 0:
-        max_height_v = _decl_percent_sentinel_or_length_px(max_height, font_size_v)
+        val mh_norm = max_height.trim().lower()
+        if mh_norm == "none" or mh_norm == "initial" or mh_norm == "unset" or mh_norm == "revert":
+            max_height_v = 0
+        else:
+            max_height_v = _decl_percent_sentinel_or_length_px(max_height, font_size_v)
+            if max_height_v == 0 and mh_norm.byte_len() > 0 and ("0123456789.".contains(mh_norm.substring(0, 1)) or mh_norm.starts_with("calc(")):
+                max_height_v = SIMPLE_WEB_MAX_HEIGHT_ZERO
     val min_inline_size = decl_tbl_get_p(decl_tbl, decl_present, "min-inline-size")
     val min_inline_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "min-inline-size")
     if min_inline_size.len() > 0:
@@ -1175,24 +1235,46 @@ fn _apply_decls_without_grid_inner(
     elif list_style_decl.len() > 0:
         list_style_none_v = list_style_decl.contains("none")
     val overflow_decl = decl_tbl_get_p(decl_tbl, decl_present, "overflow")
+    val overflow_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "overflow")
     if overflow_decl.len() > 0:
         overflow_hidden_v = overflow_decl == "hidden"
         overflow_auto_y_v = (
             overflow_decl == "auto" or overflow_decl == "scroll"
         )
         overflow_scroll_y_v = overflow_decl == "scroll"
+        val ov_toks = css_value_tokens(overflow_decl)
+        if ov_toks.len() >= 1 and ov_toks.len() <= 2:
+            val ox_k = normalize_css_overflow_keyword(ov_toks[0])
+            val oy_k = if ov_toks.len() == 2: normalize_css_overflow_keyword(ov_toks[1]) else: ox_k
+            if ox_k != "" and oy_k != "":
+                overflow_x_raw_v = ox_k
+                overflow_y_raw_v = oy_k
     val overflow_x_decl = decl_tbl_get_p(decl_tbl, decl_present, "overflow-x")
+    val overflow_x_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "overflow-x")
     if overflow_x_decl.len() > 0:
         if overflow_x_decl == "hidden":
             overflow_hidden_v = true
+        if overflow_x_pos > overflow_pos:
+            val ox_k = normalize_css_overflow_keyword(overflow_x_decl)
+            if ox_k != "":
+                overflow_x_raw_v = ox_k
     val overflow_y_decl = decl_tbl_get_p(decl_tbl, decl_present, "overflow-y")
+    val overflow_y_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "overflow-y")
     if overflow_y_decl.len() > 0:
         if overflow_y_decl == "hidden":
             overflow_hidden_v = true
-        overflow_auto_y_v = (
-            overflow_y_decl == "auto" or overflow_y_decl == "scroll"
-        )
-        overflow_scroll_y_v = overflow_y_decl == "scroll"
+        if overflow_y_pos > overflow_pos:
+            overflow_auto_y_v = (
+                overflow_y_decl == "auto" or overflow_y_decl == "scroll"
+            )
+            overflow_scroll_y_v = overflow_y_decl == "scroll"
+            val oy_k = normalize_css_overflow_keyword(overflow_y_decl)
+            if oy_k != "":
+                overflow_y_raw_v = oy_k
+    if overflow_pos >= 0 or overflow_x_pos >= 0 or overflow_y_pos >= 0:
+        val (resolved_ox, resolved_oy) = resolve_css_overflow_pair(overflow_x_raw_v, overflow_y_raw_v)
+        overflow_x_raw_v = resolved_ox
+        overflow_y_raw_v = resolved_oy
     val contain_decl = decl_tbl_get_p(decl_tbl, decl_present, "contain")
     if contain_decl.len() > 0:
         val contain_norm = contain_decl.trim().lower()
@@ -1200,6 +1282,10 @@ fn _apply_decls_without_grid_inner(
         contain_paint_v = contain_value_implies(contain_norm, "paint")
         if contain_paint_v:
             overflow_hidden_v = true
+            if overflow_x_raw_v == "visible":
+                overflow_x_raw_v = "clip"
+            if overflow_y_raw_v == "visible":
+                overflow_y_raw_v = "clip"
         # `contain: size` (or `strict`, which includes it): the box must be
         # sized independent of its contents. The block sizing pass in
         # layout_engine reads `contain_size_v` and falls back to
@@ -1541,6 +1627,34 @@ fn _apply_decls_without_grid_inner(
         val transform_style_norm = transform_style_decl.trim().lower()
         if transform_style_norm == "flat" or transform_style_norm == "preserve-3d":
             transform_style_v = transform_style_norm
+        elif transform_style_norm == "initial" or transform_style_norm == "unset":
+            transform_style_v = "flat"
+    val bf_std_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "backface-visibility")
+    val bf_wk_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "-webkit-backface-visibility")
+    val backface_decl = if bf_wk_pos > bf_std_pos:
+        decl_tbl_get_p(decl_tbl, decl_present, "-webkit-backface-visibility")
+    else:
+        decl_tbl_get_p(decl_tbl, decl_present, "backface-visibility")
+    if backface_decl.len() > 0:
+        val backface_norm = backface_decl.trim().lower()
+        if backface_norm == "visible" or backface_norm == "hidden":
+            backface_visibility_v = backface_norm
+        elif backface_norm == "initial" or backface_norm == "unset":
+            backface_visibility_v = "visible"
+    val persp_std_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "perspective")
+    val persp_wk_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "-webkit-perspective")
+    val persp_decl = if persp_wk_pos > persp_std_pos:
+        decl_tbl_get_p(decl_tbl, decl_present, "-webkit-perspective")
+    else:
+        decl_tbl_get_p(decl_tbl, decl_present, "perspective")
+    if persp_decl.len() > 0:
+        val persp_norm = persp_decl.trim().lower()
+        if persp_norm == "none" or persp_norm == "initial" or persp_norm == "unset":
+            perspective_raw_v = "none"
+        else:
+            val persp_milli = css_length_milli(persp_norm, font_size_v, false)
+            if persp_milli != CSS_LENGTH_NONE and persp_milli >= 0:
+                perspective_raw_v = persp_norm
     val object_fit_decl = decl_tbl_get_p(decl_tbl, decl_present, "object-fit")
     if object_fit_decl.len() > 0:
         val object_fit_norm = object_fit_decl.trim().lower()
@@ -3035,6 +3149,10 @@ fn _apply_decls_without_grid_inner(
     applied.filter_raw = filter_raw_v
     g_decl_font_px = 0
     g_decl_font_milli = 0
+    applied.backface_visibility = backface_visibility_v
+    applied.perspective_raw = perspective_raw_v
+    applied.overflow_x_raw = overflow_x_raw_v
+    applied.overflow_y_raw = overflow_y_raw_v
     applied
 
 # min-width / max-width in font-relative units (gap C, 2026-10-05). These
@@ -3364,6 +3482,20 @@ fn _css_font_unit_half_em(unit: text, font_px: i32) -> i64:
         return (css_cascade_root_font_px() as i64) * 2
     0
 
+fn _css_viewport_unit_px_x100(unit: text) -> i64:
+    val vw_decl = css_cascade_viewport_w()
+    val vw = if vw_decl > 0: vw_decl else: fv_cascade_viewport_w()
+    val vh = fv_cascade_viewport_h()
+    if (unit == "vw" or unit == "svw" or unit == "lvw" or unit == "dvw" or unit == "vi" or unit == "svi" or unit == "lvi" or unit == "dvi") and vw > 0:
+        return vw.to_i64()
+    if (unit == "vh" or unit == "svh" or unit == "lvh" or unit == "dvh" or unit == "vb" or unit == "svb" or unit == "lvb" or unit == "dvb") and vh > 0:
+        return vh.to_i64()
+    if (unit == "vmin" or unit == "svmin" or unit == "lvmin" or unit == "dvmin") and vw > 0 and vh > 0:
+        return (if vw < vh: vw else: vh).to_i64()
+    if (unit == "vmax" or unit == "svmax" or unit == "lvmax" or unit == "dvmax") and vw > 0 and vh > 0:
+        return (if vw > vh: vw else: vh).to_i64()
+    -1
+
 # `v` milli of `unit` as milli-px, or CSS_LENGTH_NONE. A unitless number reads
 # as px only with `allow_bare` (the legacy margin/width quirk); 0 always does.
 var g_decl_font_px: i32 = 0
@@ -3380,6 +3512,9 @@ fn _css_unit_milli_px(v: i64, unit: text, font_px: i32, allow_bare: bool) -> i64
     val half_em = _css_font_unit_half_em(unit, font_px)
     if half_em > 0:
         return v * half_em / 2
+    val vp_basis = _css_viewport_unit_px_x100(unit)
+    if vp_basis > 0:
+        return (v * vp_basis) / 100
     if unit == "" and (allow_bare or v == 0):
         return v
     CSS_LENGTH_NONE
@@ -3482,6 +3617,8 @@ fn _css_calc_operand(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
     elif unit == "%" and g_css_calc_percent_basis_px >= 0.0:
         # Only inside `css_length_percentage_milli`, which sets the basis.
         factor = g_css_calc_percent_basis_px / 100.0
+    elif _css_viewport_unit_px_x100(unit) > 0:
+        factor = (_css_viewport_unit_px_x100(unit) as f64) / 100.0
     else:
         # `%` and every other length unit (`vw`, `pt`, `in`) is a <length>
         # this cascade does not resolve, so the type checks still apply
@@ -3719,8 +3856,12 @@ fn _decl_width_length_px(raw: text, font_px: i32) -> i32:
 # `whole` is not its floor.
 fn _decl_width_frac_milli(raw: text, font_px: i32, whole: i32) -> i32:
     val v = raw.trim().lower()
-    if v.byte_len() == 0 or dec_val(v.substring(0, 1)) >= 10 and not v.starts_with("."):
+    if v.byte_len() == 0 or (dec_val(v.substring(0, 1)) >= 10 and not v.starts_with(".")):
         return -1
+    if whole == 0:
+        val zero_check = css_length_milli(v, font_px, false)
+        if zero_check == 0:
+            return 0
     if not v.ends_with("em") and not v.ends_with("px"):
         return -1
     val exact = css_length_milli(v, font_px, false)
@@ -3774,7 +3915,9 @@ fn _decl_inset_exact_milli(tok: text, font_px: i32) -> i64:
 
 # Whole px of an exact milli-px inset, rounded half up (Chrome snaps a box
 # edge at .5 to the next pixel); the rest goes to `Style.*_milli`.
-fn _inset_round_px(exact_milli: i64) -> i32:
+# reason: shared milli-px rounding helper used by layout post-pass transform resolution
+# @allow(primitive_api)
+pub fn _inset_round_px(exact_milli: i64) -> i32:
     val shifted = exact_milli + 500
     var q = shifted / 1000
     if shifted < 0 and q * 1000 != shifted:
@@ -4127,6 +4270,56 @@ fn _decl_signed_spacing_milli(raw: text, font_px: i32) -> i32:
         unit_px = font_px.to_i64()
     (svg_number_milli(v) * unit_px).to_i32()
 
+fn _transform_fn_first_pos(t: text, name: text) -> i32:
+    var pos = 0
+    val n = t.byte_len()
+    while pos < n:
+        val rem = t.substring(pos, n)
+        if rem.starts_with(name):
+            if pos == 0:
+                return pos
+            val prev = t.substring(pos - 1, pos)
+            if prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ")" or prev == "," or prev == ";":
+                return pos
+        pos = pos + 1
+    -1
+
+# reason: shared transform ordering predicate used by post-layout transform pass
+# @allow(primitive_api)
+pub fn _transform_scale_before_rotate(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t == "" or t == "none":
+        return false
+    val rot_pos = _transform_fn_first_pos(t, "rotate(")
+    if rot_pos < 0:
+        return false
+    val s_pos = _transform_fn_first_pos(t, "scale(")
+    val sx_pos = _transform_fn_first_pos(t, "scalex(")
+    val sy_pos = _transform_fn_first_pos(t, "scaley(")
+    var best_s = -1
+    if s_pos >= 0:
+        best_s = s_pos
+    if sx_pos >= 0 and (best_s < 0 or sx_pos < best_s):
+        best_s = sx_pos
+    if sy_pos >= 0 and (best_s < 0 or sy_pos < best_s):
+        best_s = sy_pos
+    best_s >= 0 and best_s < rot_pos
+
+fn _scale_px_milli(px: i32, milli: i32, factor_permille: i32) -> [i32]:
+    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
+    val scaled_milli = (total_milli * (factor_permille as i64)) / 1000
+    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
+
+fn _scale_px_milli_round(px: i32, milli: i32, factor_permille: i32) -> [i32]:
+    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
+    val scaled_milli = (total_milli * (factor_permille as i64) + 500) / 1000
+    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
+
+fn _swap_dims_with_milli(w: i32, w_parsed: i32, w_milli: i32, h: i32, h_parsed: i32, h_milli: i32) -> [i32]:
+    val wm = if w == w_parsed and w_milli > 0: w_milli else: 0
+    val hm = if h == h_parsed and h_milli > 0: h_milli else: 0
+    [h, hm, w, wm]
+
 fn _origin_axis_milli_exact(tok: text, basis_milli: i64, font_px: i32) -> i64:
     val t = tok.trim().lower()
     if t == "left" or t == "top":
@@ -4386,3 +4579,31 @@ fn css_transform_moves(transform_raw: text, translate_raw: text, scale_raw: text
     if not css_transform_set(transform_raw) and not css_transform_set(translate_raw) and not css_transform_set(scale_raw) and not css_transform_set(rotate_raw):
         return false
     not css_matrix_is_identity(css_own_transform_matrix(transform_raw, translate_raw, scale_raw, rotate_raw, 1000000, 1000000, font_px, false))
+
+# reason: shared transform-origin shift calculator in milli-px used by post-layout transform pass
+# @allow(primitive_api)
+pub fn _transform_origin_shift_milli(
+    origin_raw: text, box_w: i32, box_w_milli: i32, box_h: i32, box_h_milli: i32, font_px: i32,
+    tsx: i32, tsy: i32, trot_deg: i32, t_scale_before_rot: bool,
+    psx: i32, psy: i32, prot_deg: i32
+) -> [i64]:
+    val total_w_milli: i64 = (box_w as i64) * 1000 + (box_w_milli as i64)
+    val total_h_milli: i64 = (box_h as i64) * 1000 + (box_h_milli as i64)
+    val orig = _resolve_transform_origin_milli(origin_raw, total_w_milli, total_h_milli, font_px)
+    val ox = orig[0]
+    val oy = orig[1]
+    var bounds: [i64] = [
+        0 - ox,
+        total_w_milli - ox,
+        0 - oy,
+        total_h_milli - oy
+    ]
+    if t_scale_before_rot and trot_deg != 0:
+        bounds = _apply_rotate_bounds(bounds, trot_deg)
+        bounds = _apply_scale_bounds(bounds, tsx, tsy)
+    else:
+        bounds = _apply_scale_bounds(bounds, tsx, tsy)
+        bounds = _apply_rotate_bounds(bounds, trot_deg)
+    bounds = _apply_scale_bounds(bounds, psx, psy)
+    bounds = _apply_rotate_bounds(bounds, prot_deg)
+    [ox + bounds[0], oy + bounds[2]]
