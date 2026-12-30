@@ -111,6 +111,48 @@ Regression test: `test/01_unit/lib/database/codec/sqlcipher4_page_spec.spl`,
 "wipes the key material the caller still holds on close". It failed before and
 passes now. The rest of that spec did not finish under `run` on this host.
 
+## Fixed in Wave 5F-42 (2026-12-30)
+
+`mut` was added to 39 private (`fn`, non-`pub`) list-mutating helpers across 15
+files from group `(a)` (29 census helpers plus 10 transitive private wrappers
+that forward the same list parameter), together with local `var` bindings in
+`common/ui/draw_ir_cpu_damage.spl` and
+`nogc_sync_mut/composition/environment_variants/catalog_identity_v1.spl`.
+Zero `pub fn` or class method signatures changed (`version_bump_required: 0`
+across all 16 carbon library packs).
+
+| File | Private functions updated |
+| --- | --- |
+| `src/app/test_daemon/light_daemon.spl` | `_collect_proc_descendants` |
+| `common/aspect_pack.spl` | `_apk_push_u16`, `_apk_push_u32`, `_apk_push_u64`, `_apk_push_bytes`, `_apk_push_byte_range`, `_apk_push_text`, `_apk_push_identity_text_v1`, `_apk_push_dir_entry` |
+| `common/ponytail/ladder.spl` | `_pt_push`, `_pt_fn_length`, `_pt_duplicates` |
+| `common/structural/hal_provider/process_socket_lifecycle_v1.spl` | `_hal_external_write_i64_le_v1` (caller `HalExternalLifecycleOwnerV1.finish` is a public class method and kept unchanged for `version_bump_required: 0`) |
+| `common/ui/draw_ir_cpu_damage.spl` | `_draw_ir_cpu_fill_clipped_rect` (callers copy `surface.pixels` into local `var pixels` and return the updated `DrawIrCpuSurface`) |
+| `common/ui/render_opt/chunk_occlusion.spl` | `_occ_emit`, `_occ_subtract` |
+| `nogc_sync_mut/composition/cli_provider_wire.spl` | `_push_u32`, `_append` |
+| `nogc_sync_mut/composition/codec.spl` | `_push_u16`, `_push_u32`, `_push_u64`, `_append_digest`, `_push_text`, `_push_text_array`, `_append_bytes`, `_push_directory` |
+| `nogc_sync_mut/composition/environment_variants/catalog_identity_v1.spl` | `_push_u64_v1`, `_push_digest_v1`, `_push_range_v1`, `_push_feature_set_v1`, `_push_dependency_v1`, `_push_descriptor_v1` (plus `val material` -> `var material` in 2 callers) |
+| `nogc_sync_mut/composition/environment_variants/dependency_resolver_v1.spl` | `_push_digest_v1` |
+| `nogc_sync_mut/composition/environment_variants/provider_generation_v2.spl` | `_pushd_pc` |
+| `nogc_sync_mut/composition/environment_variants/publication_admission_v1.spl` | `_push_u64_v1`, `_push_digest_v1` |
+| `nogc_async_mut_noalloc/sort/mod.spl` | `_bm_sift_down` (`bm_heapsort` and `bm_insertion_sort` remain in group `(c)` to preserve public exports) |
+| `nogc_async_mut/structural/parse/lexical_transition_table_v1.spl` | `_push_state_ltt` |
+| `nogc_async_mut/gpu/engine2d/packed_completion_proof_v1.spl` | `_pushd_pcp` |
+
+25 newly-fixed rows were removed from `scripts/check/plain_param_mutation_baseline.txt`.
+Regression test added: `test/01_unit/lib/list_param_mut_batch_wave5f42_spec.spl` (8 examples).
+Verified under the Rust bootstrap seed (`SEED test`, 8/8 passed on the new
+regression spec plus 15 existing unit specs) and under self-hosted Stage-2
+(`S2 run`) across all fixed non-S2-blocked Wave 5F-42 call chains
+(`aspect_pack` STORED pack + catalog route, `cli_provider_wire`,
+`_bm_sift_down`, `ponytail_scan_lines`, `draw_ir_cpu_damage`,
+`chunk_occlusion`, `catalog_identity_v1`, `_hal_external_write_i64_le_v1`,
+`dependency_resolver_v1`, and `provider_generation_v2`; `composition/codec.spl`
+hits an unrelated S2 `text.to_bytes` method lookup and
+`lexical_transition_table_v1.spl` hits an unrelated S2 enum-to-u64 cast, both
+passing under `SEED`; `packed_completion_authority_v1_spec.spl` has a
+pre-existing unrelated `E-IMPORT-UNLISTED` error on `DRAW_IR_V3_CAP_DEVICE_GENERATED_COMMANDS`).
+
 ## Not fixed: census of `src/lib` and `src/app`
 
 Vendor code and the products in `config/check/frozen_migrated_sources.sdn` are
@@ -123,14 +165,8 @@ commit before this one.
 
 ### (a) The caller uses the list afterwards: `run` is probably wrong
 
-- `src/app/test_daemon/light_daemon.spl`: `_collect_proc_descendants`:249
-- `common/aspect_pack.spl`: `_apk_push_u16`:478, `_apk_push_u32`:482, `_apk_push_u64`:488, `_apk_push_bytes`:494, `_apk_push_byte_range`:500
 - `common/encoding/sfnt_glyf.spl`: `_aaa_update_quad`:2628, `_aaa_set_quad`:2721, `_aaa_combine_vertical`:2771, `_aaa_push_line`:2805, `_aaa_update_line`:2905, `_aaa_update_cubic`:2935, `_aaa_set_cubic`:2983, `_aaa_so`:3148, `_aaa_flush`:3161, `_aaa_check_y`:3188, `_aaa_acc`:3193, `_aaa_madd`:3209, `_aaa_put`:3248, `_aaa_alpha_above`:3275, `_aaa_alpha_below`:3295, `_aaa_trap_row_general`:3315, `_aaa_trap_row`:3396, `_aaa_trap_row_gray`:3648, `_aaa_go_y`:3838, `_aaa_walk`:3860 (e, rec), `_aaa_walk_convex`:4097, `_aaa_cvx_vec`:4197, `_aaa_cvx_pt`:4215, `_lcd_aaa_mask`:4414
-- `common/ponytail/ladder.spl`: `_pt_push`:84
 - `common/render_scene/executor.spl`: `put_pixel`:191, `put_pixel_blend`:200, `draw_fill_rect`:239, `_put_pixel_i64`:368, `_put_pixel_blend_i64`:379, `apply_box_blur`:1050
-- `common/structural/hal_provider/process_socket_lifecycle_v1.spl`: `_hal_external_write_i64_le_v1`:355
-- `common/ui/draw_ir_cpu_damage.spl`: `_draw_ir_cpu_fill_clipped_rect`:123
-- `common/ui/render_opt/chunk_occlusion.spl`: `_occ_emit`:93
 - `gc_async_mut/allocator.spl`: `memory_copy`:619
 - `gc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:184
 - `gc_async_mut/gpu/browser_engine/dom.spl`: `_debug_walk_bedom2`:1552
@@ -144,20 +180,11 @@ commit before this one.
 - `nogc_async_immut/persistent_vec/rrb_node.spl`: `rrb_collect_elements`:379
 - `nogc_async_mut/allocator.spl`: `memory_copy`:617
 - `nogc_async_mut/cli/cli_util.spl`: `parse_dependency_entry`:204
-- `nogc_async_mut/gpu/engine2d/packed_completion_proof_v1.spl`: `_pushd_pcp`:80
 - `nogc_async_mut/http_server/multipart_response.spl`: `push_u16_le`:501, `push_u32_le`:506, `tar_write_field`:526, `tar_write_exact`:536
 - `nogc_async_mut/src/testing/benchmark.spl`: `sort_f64_in_place`:338
-- `nogc_async_mut/structural/parse/lexical_transition_table_v1.spl`: `_push_state_ltt`:65
-- `nogc_async_mut_noalloc/sort/mod.spl`: `_bm_sift_down`:49
 - `nogc_sync_mut/allocator.spl`: `memory_copy`:619
 - `nogc_sync_mut/archive/zip_writer.spl`: `write_u16_le`:254, `write_u32_le`:259, `append_bytes`:294
 - `nogc_sync_mut/cli/cli_util.spl`: `parse_dependency_entry`:160
-- `nogc_sync_mut/composition/cli_provider_wire.spl`: `_push_u32`:27, `_append`:39
-- `nogc_sync_mut/composition/codec.spl`: `_push_u16`:19, `_push_u32`:23, `_push_u64`:29, `_append_digest`:58, `_push_text`:72, `_append_bytes`:145
-- `nogc_sync_mut/composition/environment_variants/catalog_identity_v1.spl`: `_push_u64_v1`:78, `_push_range_v1`:88, `_push_feature_set_v1`:92, `_push_dependency_v1`:96, `_push_descriptor_v1`:103
-- `nogc_sync_mut/composition/environment_variants/dependency_resolver_v1.spl`: `_push_digest_v1`:162
-- `nogc_sync_mut/composition/environment_variants/provider_generation_v2.spl`: `_pushd_pc`:146
-- `nogc_sync_mut/composition/environment_variants/publication_admission_v1.spl`: `_push_u64_v1`:139
 - `nogc_sync_mut/coverage.spl`: `_find_or_add`:137 (paths, totals, covered)
 - `nogc_sync_mut/gpu/engine3d/simd_kernels3d.spl`: `_scalar_mat4_mul`:98, `_scalar_transform_vertices`:133
 - `nogc_sync_mut/js/engine/jobs/coroutine_types.spl`: `_js_collect_pattern_names`:163, `_js_collect_stmt_lexical_names`:179
@@ -181,8 +208,9 @@ The caller passes a buffer owned elsewhere, or only tests call the function:
 
 - `src/app/compiler_entrypoint/inventory_events.spl`: `compiler_inventory_event_push_v1`:314
 - `common/structural/environment_instruction/executor.spl`: `env_replay_exact_v1`:266
+- `common/structural/hal_provider/process_socket_lifecycle_v1.spl`: `HalExternalLifecycleOwnerV1.finish`:484 (public class method `output_bytes` kept non-`mut` in Wave 5F-42 until the semver-bump wave)
 - `gc_async_mut/gpu/engine2d/compositor.spl`: `composite_to_buffer`:136
-- `nogc_async_mut_noalloc/sort/mod.spl`: `bm_insertion_sort`:20, `bm_heapsort`:73
+- `nogc_async_mut_noalloc/sort/mod.spl`: `bm_insertion_sort`:20, `bm_heapsort`:73 (exported functions kept non-`mut` in Wave 5F-42 until the semver-bump wave)
 - `nogc_sync_mut/fs_driver/nvfs_posix_driver.spl`: `nvfs_posix_read_owned`:637
 - `nogc_sync_mut/gpu/engine2d/cpu_simd_session.spl`: `fill`:127, `copy`:134, `blit_rect`:148
 - `nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl`: `vulkan_sffi_readback_u32_into`:2183

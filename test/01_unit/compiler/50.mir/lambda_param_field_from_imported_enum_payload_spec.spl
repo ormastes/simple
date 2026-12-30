@@ -1,0 +1,292 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+"""
+# MIR lowering: lambda parameter field access over imported struct list from enum payload
+
+Regression coverage for `native_lambda_parameter_field_reads_first_field_2026-12-30`:
+When module `geom` declares `struct Pt` under a path-form module key
+(`/path/to/geom.spl::Pt`) and module `model` imports `Pt` into
+`struct Plate: outline: [Pt]` and returns `Plate` inside an enum payload
+(`Shape.BoxPlate(Plate)` or `Result<Shape, text>`), `model`'s prescan stores
+the dotted key `geom::Pt` in `struct_field_array_element_type_name`.
+
+Under entry-first prescan (`main`, `model`, `geom`), `field_slot_of_v1`,
+`resolve_base_struct_name`, `remember_field_projection_provenance`, and
+`array_hof_element_record_owner` must fold `geom::Pt` through
+`declared_struct_layout_key` onto `/path/to/geom.spl::Pt` so that lambda
+parameters over `plate.outline` (in `.map`, `.filter`, `.any`, `.all`,
+`.find`, `.count`, `.fold`, and `for`-in) read field index 1 for `p.y`
+(never falling back to field 0 / `E-FIELD-UNKNOWN-RECEIVER`), both when
+`main` does not import `Pt`/`Len`, when `main` imports `Pt`/`Len`, and even
+when `main` defines conflicting same-named `struct Pt`/`struct Len`.
+"""
+
+# @tag: unit, compiler, mir, lambda, array, enum
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct MultiModHofSummary:
+    fatal_errors: [text]
+    host_fields: [i64]
+    lifted_fields: [i64]
+    lifted_count: i64
+
+val GEOM_SRC: text = "pub struct Len:\n" +
+    "    pad: i64\n" +
+    "    nm: i64\n\n" +
+    "pub struct Pt:\n" +
+    "    x: Len\n" +
+    "    y: Len\n"
+
+val MODEL_SRC: text = r"use geom.{Len, Pt}" + "\n\n" +
+    "pub struct Plate:\n" +
+    "    name: text\n" +
+    "    outline: [Pt]\n\n" +
+    "pub enum Shape:\n" +
+    "    BoxPlate(Plate)\n" +
+    "    Empty\n\n" +
+    "pub fn load_shape() -> Shape:\n" +
+    "    Shape.BoxPlate(Plate(\n" +
+    "        name: \"p\",\n" +
+    "        outline: [\n" +
+    "            Pt(x: Len(pad: 0, nm: 10), y: Len(pad: 0, nm: 20)),\n" +
+    "            Pt(x: Len(pad: 0, nm: 30), y: Len(pad: 0, nm: 40))\n" +
+    "        ]\n" +
+    "    ))\n\n" +
+    "pub fn load_result_shape() -> Result<Shape, text>:\n" +
+    "    Ok(load_shape())\n"
+
+fn lower_three_module_target(main_src: text) -> MultiModHofSummary:
+    val log = Logger(level: 0)
+    val geom_path = "/tmp/wave5f43_spec/src/geom.spl"
+    val model_path = "/tmp/wave5f43_spec/src/model.spl"
+    val main_path = "/tmp/wave5f43_spec/src/main.spl"
+    val geom_ast = parse_full_frontend(GEOM_SRC, geom_path, "geom", log)
+    val model_ast = parse_full_frontend(MODEL_SRC, model_path, "model", log)
+    val main_ast = parse_full_frontend(main_src, main_path, "main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["geom"] = geom_ast
+    modules["model"] = model_ast
+    modules["main"] = main_ast
+    val sources = [
+        SourceFile(path: main_path, content: main_src, module_name: "main"),
+        SourceFile(path: model_path, content: MODEL_SRC, module_name: "model"),
+        SourceFile(path: geom_path, content: GEOM_SRC, module_name: "geom")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var geom_hl = hirlowering_for_module("geom", surfaces)
+    var model_hl = hirlowering_for_module("model", surfaces)
+    var main_hl = hirlowering_for_module("main", surfaces)
+    geom_hl.module_filename = geom_path
+    model_hl.module_filename = model_path
+    main_hl.module_filename = main_path
+    val geom_hir = geom_hl.lower_module(geom_ast)
+    val model_hir = model_hl.lower_module(model_ast)
+    val main_hir = main_hl.lower_module(main_ast)
+    expect(geom_hl.errors.len()).to_equal(0)
+    expect(model_hl.errors.len()).to_equal(0)
+    expect(main_hl.errors.len()).to_equal(0)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["main"] = main_hir
+    prescan_mods["model"] = model_hir
+    prescan_mods["geom"] = geom_hir
+    var ml = MirLowering.new_for_target(main_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    # Entry-first prescan order matching native driver_pipeline_lowering.spl
+    ml.prescan_module_struct_names(prescan_mods, "main")
+    ml.prescan_module_struct_names(prescan_mods, "model")
+    ml.prescan_module_struct_names(prescan_mods, "geom")
+    val mir = ml.lower_module(main_hir, [main_hir, model_hir, geom_hir])
+    var fatal: [text] = []
+    for e in ml.errors:
+        if e.fatal:
+            fatal = fatal.push(e.message)
+    var host_fields: [i64] = []
+    var lifted_fields: [i64] = []
+    var lifted_count = 0
+    for function in mir.functions.values():
+        val is_lifted = function.name.contains("__lambda_lift_")
+        if is_lifted:
+            lifted_count = lifted_count + 1
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.GetField(_, _, field_idx):
+                        if is_lifted:
+                            lifted_fields = lifted_fields.push(field_idx)
+                        else:
+                            host_fields = host_fields.push(field_idx)
+                    case _: ()
+    MultiModHofSummary(
+        fatal_errors: fatal,
+        host_fields: host_fields,
+        lifted_fields: lifted_fields,
+        lifted_count: lifted_count
+    )
+
+describe "imported enum payload struct list lambda parameter field provenance":
+    it "reads p.y.nm (field 1, field 1) and p.x.nm (field 0, field 1) in map without importing Pt":
+        val src = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            val ys = plate.outline.map(\\p: p.y.nm)\n" +
+            "            val xs = plate.outline.map(\\p: p.x.nm)\n" +
+            "            ys.len() + xs.len()\n" +
+            "        case Shape.Empty: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        # plate.outline (1), p.y (1), .nm (1), plate.outline (1), p.x (0), .nm (1)
+        expect(res.host_fields).to_equal([1, 1, 1, 1, 0, 1])
+
+    it "reads p.y.nm (field 1, field 1) in lifted filter, any, all, count, fold without importing Pt":
+        val src = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            val f = plate.outline.filter(\\p: p.y.nm == 20)\n" +
+            "            val a = plate.outline.any(\\p: p.y.nm == 20)\n" +
+            "            val b = plate.outline.all(\\p: p.y.nm >= 20)\n" +
+            "            val c = plate.outline.count(\\p: p.y.nm == 20)\n" +
+            "            val s = plate.outline.fold(0, \\acc, p: acc + p.y.nm)\n" +
+            "            if a and b: f.len() + c + s else: 0\n" +
+            "        case Shape.Empty: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        expect(res.lifted_count).to_equal(5)
+        expect(res.lifted_fields).to_equal([1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+
+    it "reads p.y.nm (field 1, field 1) in find without importing Pt":
+        val src = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            val hit = plate.outline.find(\\p: p.y.nm == 20)\n" +
+            "            if hit.?: 1 else: 0\n" +
+            "        case Shape.Empty: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        # plate.outline (1), p.y (1), .nm (1)
+        expect(res.host_fields).to_equal([1, 1, 1])
+
+    it "reads p.y.nm (field 1) vs p.x.nm (field 0) in for-in loop without importing Pt":
+        val src_y = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            var total = 0\n" +
+            "            for p in plate.outline:\n" +
+            "                total = total + p.y.nm\n" +
+            "            total\n" +
+            "        case Shape.Empty: 0\n"
+        val src_x = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            var total = 0\n" +
+            "            for p in plate.outline:\n" +
+            "                total = total + p.x.nm\n" +
+            "            total\n" +
+            "        case Shape.Empty: 0\n"
+        val res_y = lower_three_module_target(src_y)
+        val res_x = lower_three_module_target(src_x)
+        expect(res_y.fatal_errors).to_equal([])
+        expect(res_x.fatal_errors).to_equal([])
+        var y_ones = 0
+        var y_zeros = 0
+        for f in res_y.host_fields:
+            if f == 1: y_ones = y_ones + 1
+            elif f == 0: y_zeros = y_zeros + 1
+        var x_ones = 0
+        var x_zeros = 0
+        for f in res_x.host_fields:
+            if f == 1: x_ones = x_ones + 1
+            elif f == 0: x_zeros = x_zeros + 1
+        expect(y_ones).to_equal(x_ones + 1)
+        expect(x_zeros).to_equal(y_zeros + 1)
+
+    it "reads p.y.nm (field 1, field 1) across nested Result<Shape, text> match in map, filter, and fold":
+        val src = r"use model.{Shape, load_result_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_result_shape():\n" +
+            "        case Ok(Shape.BoxPlate(plate)):\n" +
+            "            val ys = plate.outline.map(\\p: p.y.nm)\n" +
+            "            val flt = plate.outline.filter(\\p: p.y.nm == 20)\n" +
+            "            val fld = plate.outline.fold(0, \\acc, p: acc + p.y.nm)\n" +
+            "            ys.len() + flt.len() + fld\n" +
+            "        case _: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        expect(res.lifted_count).to_equal(2)
+        expect(res.lifted_fields).to_equal([1, 1, 1, 1])
+        expect(res.host_fields).to_equal([1, 1, 1, 1, 1])
+
+    it "reads p.y.nm (field 1, field 1) through match-joined outline local":
+        val src = r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    val outline = match load_shape():\n" +
+            "        case Shape.BoxPlate(plate): plate.outline\n" +
+            "        case Shape.Empty: []\n" +
+            "    val ys = outline.map(\\p: p.y.nm)\n" +
+            "    val flt = outline.filter(\\p: p.y.nm == 20)\n" +
+            "    val fld = outline.fold(0, \\acc, p: acc + p.y.nm)\n" +
+            "    ys.len() + flt.len() + fld\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        expect(res.lifted_count).to_equal(2)
+        expect(res.lifted_fields).to_equal([1, 1, 1, 1])
+        expect(res.host_fields).to_equal([1, 1, 1])
+
+    it "reads p.y.nm (field 1, field 1) when main explicitly imports Pt and Len":
+        val src = r"use geom.{Len, Pt}" + "\n" +
+            r"use model.{Shape, load_shape}" + "\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_shape():\n" +
+            "        case Shape.BoxPlate(plate):\n" +
+            "            val ys = plate.outline.map(\\p: p.y.nm)\n" +
+            "            val flt = plate.outline.filter(\\p: p.y.nm == 20)\n" +
+            "            val fld = plate.outline.fold(0, \\acc, p: acc + p.y.nm)\n" +
+            "            ys.len() + flt.len() + fld\n" +
+            "        case Shape.Empty: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        expect(res.lifted_count).to_equal(2)
+        expect(res.lifted_fields).to_equal([1, 1, 1, 1])
+        expect(res.host_fields).to_equal([1, 1, 1, 1, 1])
+
+    it "resolves exact geom::Pt and geom::Len even when main defines conflicting local Pt and Len":
+        val src = r"use model.{Shape, load_result_shape}" + "\n\n" +
+            "struct Len:\n" +
+            "    wrong_a: i64\n" +
+            "    wrong_b: i64\n" +
+            "    wrong_c: i64\n\n" +
+            "struct Pt:\n" +
+            "    only_one: i64\n\n" +
+            "fn target() -> i64:\n" +
+            "    match load_result_shape():\n" +
+            "        case Ok(Shape.BoxPlate(plate)):\n" +
+            "            val ys = plate.outline.map(\\p: p.y.nm)\n" +
+            "            val flt = plate.outline.filter(\\p: p.y.nm == 20)\n" +
+            "            val fld = plate.outline.fold(0, \\acc, p: acc + p.y.nm)\n" +
+            "            ys.len() + flt.len() + fld\n" +
+            "        case _: 0\n"
+        val res = lower_three_module_target(src)
+        expect(res.fatal_errors).to_equal([])
+        expect(res.lifted_count).to_equal(2)
+        expect(res.lifted_fields).to_equal([1, 1, 1, 1])
+        expect(res.host_fields).to_equal([1, 1, 1, 1, 1])

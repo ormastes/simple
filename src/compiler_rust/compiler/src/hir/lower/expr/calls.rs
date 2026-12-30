@@ -1661,20 +1661,41 @@ impl Lowerer {
         }
         // Preserve the resolved symbol even before its body has been lowered:
         // forward and recursive callees can still carry a scalar return type.
+        // A local or parameter (`HirExprKind::Local`) shadows any global or
+        // extern function of the same name: its return type comes strictly from
+        // its own `HirType::Function` (or optional `Function`) annotation, else `ANY`.
         let ret_ty = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => match self.module.types.get(func_hir.ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                Some(HirType::Pointer { inner, .. }) => match self.module.types.get(*inner) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
+                },
+                Some(HirType::Enum { name, type_bindings, .. }) if name == "Option" => type_bindings
+                    .get("T")
+                    .and_then(|p| self.module.types.get(*p))
+                    .and_then(|t| match t {
+                        HirType::Function { ret, .. } => Some(*ret),
+                        _ => None,
+                    })
+                    .unwrap_or(TypeId::ANY),
+                _ => TypeId::ANY,
+            },
             (HirExprKind::Global(symbol), Expr::Identifier(_)) => {
                 self.call_return_type(&Expr::Identifier(symbol.clone()), func_hir.ty)
             }
             _ => self.call_return_type(callee, func_hir.ty),
         };
         let resolved_callee_symbol = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => None,
             (HirExprKind::Global(symbol), Expr::Identifier(_)) => Some(symbol.as_str()),
             (_, Expr::Identifier(name)) => Some(name.as_str()),
             (HirExprKind::Global(symbol), _) => Some(symbol.as_str()),
             _ => None,
         };
-        let ret_ty = match callee {
-            Expr::Identifier(name) => self.owner_scoped_extern_return(name).unwrap_or(ret_ty),
+        let ret_ty = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => ret_ty,
+            (_, Expr::Identifier(name)) => self.owner_scoped_extern_return(name).unwrap_or(ret_ty),
             _ => ret_ty,
         };
         let erased_ret_ty = ret_ty;
