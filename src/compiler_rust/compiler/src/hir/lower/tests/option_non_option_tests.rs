@@ -1187,3 +1187,105 @@ fn f_any(a: any) -> i64:
         "valid match literals must pass interpreter guard cleanly"
     );
 }
+
+#[test]
+fn result_ok_err_patterns_accept_result_and_custom_enums_but_reject_non_result_scrutinees() {
+    use crate::hir::lower::option_pattern_shape_diag::{
+        never_option_pattern_type_name, never_option_type_name, never_result_pattern_type_name,
+        report_if_never_option_with_owner, DiagLocation,
+    };
+    use crate::hir::types::HirType;
+    use std::collections::HashMap;
+
+    let result_ty = HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![],
+        generic_params: vec![],
+        is_generic_template: false,
+        type_bindings: HashMap::new(),
+    };
+    let option_ty = HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![],
+        generic_params: vec![],
+        is_generic_template: false,
+        type_bindings: HashMap::new(),
+    };
+    // `Result` is still never an `Option`, so `Some`/`None` on `Result` reports `"Result"`.
+    assert_eq!(never_option_type_name(&result_ty).as_deref(), Some("Result"));
+    assert_eq!(
+        never_option_pattern_type_name(None, "Some", &result_ty).as_deref(),
+        Some("Result")
+    );
+    // Parity fix (#339): `Result` MUST NOT report `"Result"` for `Ok`/`Err`!
+    assert_eq!(never_result_pattern_type_name(None, "Ok", &result_ty), None);
+    assert_eq!(never_result_pattern_type_name(Some("Result"), "Err", &result_ty), None);
+    assert!(
+        report_if_never_option_with_owner(
+            None,
+            "Ok",
+            Some(&result_ty),
+            "statement form",
+            DiagLocation {
+                file: None,
+                function: Some("probe"),
+                line: Some(1),
+                column: Some(1),
+            },
+        )
+        .is_ok(),
+        "genuine Result<T, E> match on Ok(_) must never emit SPL-PAT-001"
+    );
+    // Conversely, `Option` is never a `Result` for `Ok`/`Err`.
+    assert_eq!(
+        never_result_pattern_type_name(None, "Ok", &option_ty).as_deref(),
+        Some("Option")
+    );
+
+    let valid_cases = [
+        // Statement and expression `match`, `if val`, and `Result.Ok` / `Result.Err` on genuine `Result<T, E>`.
+        "fn f(r: Result<i64, text>) -> i64:\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        "fn f(r: Result<i64, text>) -> i64:\n    val out = match r:\n        case Result.Ok(v): v\n        case Result.Err(_): -1\n    out\n",
+        "fn f(r: Result<i64, text>) -> i64:\n    if val Ok(v) = r:\n        return v\n    0\n",
+        "fn f(flag: bool) -> i64:\n    val r = if flag: Ok(7) else: Err(\"bad\")\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        // User enum declaring its own `Ok`/`Err` variants remains valid when unqualified.
+        "enum MyRes:\n    Ok(i64)\n    Err(text)\nfn main() -> i64:\n    val r = MyRes.Ok(9)\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        // Dynamic `Any` and generic type parameter scrutinees stay silent.
+        "fn dyn_res(x: Any) -> i64:\n    match x:\n        case Ok(_): 1\n        case _: 0\n",
+        "fn gen_res<T>(x: T) -> i64:\n    match x:\n        case Ok(_): 1\n        case _: 0\n",
+    ];
+    for src in valid_cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("expected valid Result/custom Ok-Err HIR pass, got `{e}` for:\n{src}"));
+        let ast = Parser::new(src).parse().expect("parse valid Result case");
+        assert_eq!(
+            crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+            None,
+            "expected valid Result/custom Ok-Err interp guard pass for:\n{src}"
+        );
+    }
+
+    let invalid_cases = [
+        "fn main() -> i64:\n    val x: i64 = 6\n    match x:\n        case Ok(v): v\n        case _: 0\n",
+        "fn main() -> i64:\n    val x: i64 = 6\n    val y = match x:\n        case Err(_): 1\n        case _: 0\n    y\n",
+        "fn main() -> i64:\n    val o: i64? = Some(3)\n    match o:\n        case Ok(v): v\n        case _: 0\n",
+        "fn main() -> i64:\n    val o: Option<i64> = Some(3)\n    match o:\n        case Err(_): 1\n        case _: 0\n",
+        "struct Pt:\n    x: i64\nfn main() -> i64:\n    val p = Pt(x: 1)\n    match p:\n        case Ok(_): 1\n        case _: 0\n",
+        "enum Color:\n    Red\n    Blue\nfn main() -> i64:\n    val c = Color.Red\n    match c:\n        case Ok(_): 1\n        case _: 0\n",
+        "enum Color:\n    Red\n    Blue\nfn main() -> i64:\n    val c = Color.Red\n    match c:\n        case Result.Err(_): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val xs = [1, 2]\n    match xs:\n        case Ok(v): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val pair = (1, 2)\n    match pair:\n        case Err(_): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val x: i64 = 6\n    if val Ok(j) = x:\n        return j\n    0\n",
+    ];
+    for src in invalid_cases {
+        let hir_msg = lower_err(src);
+        assert!(
+            hir_msg.contains("SPL-PAT-001"),
+            "expected HIR SPL-PAT-001 for non-Result/explicit-owner mismatch, got `{hir_msg}` for:\n{src}"
+        );
+        let eval_msg = eval_err(src);
+        assert!(
+            eval_msg.contains("SPL-PAT-001"),
+            "expected interpreter SPL-PAT-001 for non-Result/explicit-owner mismatch, got `{eval_msg}` for:\n{src}"
+        );
+    }
+}

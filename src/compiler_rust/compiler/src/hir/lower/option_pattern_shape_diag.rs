@@ -68,6 +68,19 @@ pub(crate) fn shape_gate() -> ShapeGate {
     }
 }
 
+/// Static HIR/AST shape gate for `Ok`/`Err` patterns against provably
+/// non-`Result` scrutinees: hard error by default (matching `Some`/`None`),
+/// while allowing `SIMPLE_DIAG_OPTION_PATTERN_SHAPE=0`/`off` or `1`/`warn` for
+/// diagnostic census runs without disturbing `shape_gate()` in runtime
+/// flat-Option interpreter matching.
+pub(crate) fn result_shape_gate() -> ShapeGate {
+    match std::env::var("SIMPLE_DIAG_OPTION_PATTERN_SHAPE").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => ShapeGate::Off,
+        Ok("1") | Ok("warn") => ShapeGate::Warn,
+        _ => ShapeGate::Error,
+    }
+}
+
 /// Stable diagnostic code (config/policy/diagnostic_policy.sdn `SPL-PAT-001`).
 pub const SHAPE_ERROR_CODE: &str = "SPL-PAT-001";
 
@@ -371,9 +384,7 @@ pub(crate) fn check_hir_match_pattern_literal_kind(
     }
 }
 
-/// Static name for the subject type, or `None` when the type is one this check
-/// deliberately stays silent about.
-pub(crate) fn never_option_type_name(ty: &HirType) -> Option<String> {
+fn never_option_or_result_base_type_name(ty: &HirType) -> Option<String> {
     use crate::hir::Signedness;
     match ty {
         HirType::Int { bits, signedness } => Some(match signedness {
@@ -390,8 +401,27 @@ pub(crate) fn never_option_type_name(ty: &HirType) -> Option<String> {
         HirType::Dict { .. } => Some("dict".to_string()),
         HirType::Function { .. } => Some("function".to_string()),
         HirType::Simd { .. } => Some("simd".to_string()),
-        HirType::Struct { name, .. } if name != "Option" => Some(format!("struct `{name}`")),
-        HirType::Enum { name, .. } if name == "Result" => Some("Result".to_string()),
+        _ => None,
+    }
+}
+
+fn is_builtin_option_name(name: &str) -> bool {
+    name == "Option" || name.starts_with("Option<")
+}
+
+fn is_builtin_result_name(name: &str) -> bool {
+    name == "Result" || name.starts_with("Result<")
+}
+
+/// Static name for the subject type when it can never be an `Option<T>`, or
+/// `None` when this check deliberately stays silent.
+pub(crate) fn never_option_type_name(ty: &HirType) -> Option<String> {
+    if let Some(base) = never_option_or_result_base_type_name(ty) {
+        return Some(base);
+    }
+    match ty {
+        HirType::Struct { name, .. } if !is_builtin_option_name(name) => Some(format!("struct `{name}`")),
+        HirType::Enum { name, .. } if is_builtin_result_name(name) => Some("Result".to_string()),
         // `Pointer` (= `T?`), `Any`, `Unknown`, type parameters, and non-Result enums
         // without explicit pattern context stay silent here.
         _ => None,
@@ -400,6 +430,10 @@ pub(crate) fn never_option_type_name(ty: &HirType) -> Option<String> {
 
 fn is_option_pattern_owner(pattern_owner: Option<&str>) -> bool {
     matches!(pattern_owner, None | Some("") | Some("_") | Some("Option"))
+}
+
+fn is_result_pattern_owner(pattern_owner: Option<&str>) -> bool {
+    matches!(pattern_owner, None | Some("") | Some("_") | Some("Result"))
 }
 
 pub(crate) fn never_option_pattern_type_name(
@@ -411,16 +445,56 @@ pub(crate) fn never_option_pattern_type_name(
         return Some(name);
     }
     if let HirType::Enum { name, variants, .. } = ty {
-        if name != "Option" {
-            if is_option_pattern_owner(pattern_owner)
-                && !variants.is_empty()
-                && !variants.iter().any(|(v, _)| v == variant)
-            {
-                return Some(format!("enum `{name}`"));
-            }
+        // Note: `simple_parser` synthesizes `name = "Option"` on unqualified
+        // `Some`/`None` patterns, so user enums declaring their own `Some`/`None`
+        // variants are distinguished by `variants`.
+        if !is_builtin_option_name(name)
+            && is_option_pattern_owner(pattern_owner)
+            && !variants.is_empty()
+            && !variants.iter().any(|(v, _)| v == variant)
+        {
+            return Some(format!("enum `{name}`"));
         }
     }
     None
+}
+
+/// Static name for the subject type when it can never match a `Result<T, E>`
+/// `Ok`/`Err` pattern, or `None` when `ty` is `Result` (or unknown/polymorphic/
+/// a user enum declaring `Ok`/`Err`).
+pub(crate) fn never_result_pattern_type_name(
+    pattern_owner: Option<&str>,
+    variant: &str,
+    ty: &HirType,
+) -> Option<String> {
+    if let Some(base) = never_option_or_result_base_type_name(ty) {
+        return Some(base);
+    }
+    match ty {
+        HirType::Nil => Some("nil".to_string()),
+        // `T?` (and `*T` shared pointer) is never `Result<T, E>`; `&Result`
+        // (`Borrow`/`BorrowMut`) stays silent so auto-deref pattern matches pass.
+        HirType::Pointer {
+            kind: crate::hir::PointerKind::Shared,
+            ..
+        } => Some("Option".to_string()),
+        HirType::Struct { name, .. } if !is_builtin_result_name(name) => Some(format!("struct `{name}`")),
+        HirType::Enum { name, variants, .. } => {
+            if is_builtin_result_name(name) {
+                None
+            } else if is_builtin_option_name(name) {
+                Some("Option".to_string())
+            } else if is_result_pattern_owner(pattern_owner)
+                && !variants.is_empty()
+                && !variants.iter().any(|(v, _)| v == variant)
+            {
+                Some(format!("enum `{name}`"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Where a report came from, as much of it as the lowerer actually knows.
@@ -489,18 +563,27 @@ pub(crate) fn report_if_never_option_with_owner(
     location: DiagLocation<'_>,
 ) -> Result<(), LowerError> {
     let option_owner = is_option_pattern_owner(pattern_owner);
-    let result_owner = matches!(pattern_owner, None | Some("_") | Some("Result"));
+    let result_owner = is_result_pattern_owner(pattern_owner);
     let option_variant = option_owner && matches!(variant, "Some" | "None" | "nil");
     let result_variant = result_owner && matches!(variant, "Ok" | "Err");
     if !option_variant && !result_variant {
         return Ok(());
     }
-    let gate = if option_variant { ShapeGate::Error } else { shape_gate() };
+    let gate = if option_variant {
+        ShapeGate::Error
+    } else {
+        result_shape_gate()
+    };
     if gate == ShapeGate::Off {
         return Ok(());
     }
     let Some(ty) = subject_ty else { return Ok(()) };
-    let Some(kind) = never_option_pattern_type_name(pattern_owner, variant, ty) else {
+    let maybe_kind = if option_variant {
+        never_option_pattern_type_name(pattern_owner, variant, ty)
+    } else {
+        never_result_pattern_type_name(pattern_owner, variant, ty)
+    };
+    let Some(kind) = maybe_kind else {
         return Ok(());
     };
     let at = location.render();
@@ -511,10 +594,19 @@ pub(crate) fn report_if_never_option_with_owner(
     };
     let expects = if option_variant { "Option<T>" } else { "Result<T, E>" };
     if gate == ShapeGate::Error {
+        let fix = if option_variant {
+            format!(
+                "a `{kind}` is never nil -- bind it directly (`val j = x`) or remove the pattern; \
+                 if absence is intended, make the subject `{kind}?` and use `if val j = x:`"
+            )
+        } else {
+            format!(
+                "`{kind}` is not a `Result` -- match on its actual type or return `Result<T, E>` if fallibility is intended"
+            )
+        };
         return Err(LowerError::Unsupported(format!(
             "{SHAPE_ERROR_TAG}: {at}: pattern `{shown}` expects {expects}, found {kind} ({form})\n  \
-             fix: a `{kind}` is never nil -- bind it directly (`val j = x`) or remove the pattern; \
-             if absence is intended, make the subject `{kind}?` and use `if val j = x:`"
+             fix: {fix}"
         )));
     }
     eprintln!(
@@ -1716,16 +1808,62 @@ mod interp_ast_guard {
                     None
                 }
                 Pattern::Typed { pattern, .. } => self.check_pattern_against_shape(pattern, shape, form),
+                Pattern::Array(pats) => {
+                    if let AstShape::Array(elem) = shape {
+                        for p in pats {
+                            if let Some(err) = self.check_pattern_against_shape(p, elem, form) {
+                                return Some(err);
+                            }
+                        }
+                    }
+                    None
+                }
                 Pattern::Enum {
                     name: owner,
                     variant,
                     payload,
                 } => {
-                    if !super::is_option_pattern_owner(Some(owner.as_str()))
-                        || !matches!(variant.as_str(), "Some" | "None")
-                    {
+                    let is_opt = super::is_option_pattern_owner(Some(owner.as_str()))
+                        && matches!(variant.as_str(), "Some" | "None");
+                    let is_res = super::is_result_pattern_owner(Some(owner.as_str()))
+                        && matches!(variant.as_str(), "Ok" | "Err");
+                    if is_res {
+                        if super::result_shape_gate() != super::ShapeGate::Error {
+                            return None;
+                        }
+                        let shown = format!("{variant}(_)");
+                        return match shape {
+                            AstShape::Unknown | AstShape::Union(_) | AstShape::Result(_) => None,
+                            AstShape::Optional(_) => Some(format_result_pattern_error(&shown, "Option", form)),
+                            AstShape::UserEnum(enum_name) => {
+                                // `simple_parser` synthesizes `owner = "Result"` on
+                                // unqualified `Ok`/`Err`, so allow user enums that
+                                // declare their own `Ok`/`Err` variants.
+                                let has_variant = self
+                                    .symbols
+                                    .enums
+                                    .get(enum_name)
+                                    .is_none_or(|variants| variants.is_empty() || variants.contains(variant));
+                                if has_variant {
+                                    None
+                                } else {
+                                    Some(format_result_pattern_error(&shown, enum_name, form))
+                                }
+                            }
+                            other => {
+                                let kind = other.kind_name()?;
+                                Some(format_result_pattern_error(&shown, kind, form))
+                            }
+                        };
+                    }
+                    if !is_opt {
                         return None;
                     }
+                    let shown = if variant == "None" {
+                        "None".to_string()
+                    } else {
+                        "Some(_)".to_string()
+                    };
                     match shape {
                         AstShape::Unknown | AstShape::Union(_) => None,
                         AstShape::Optional(inner) => {
@@ -1747,20 +1885,10 @@ mod interp_ast_guard {
                             if has_variant {
                                 return None;
                             }
-                            let shown = if variant == "None" {
-                                "None".to_string()
-                            } else {
-                                "Some(_)".to_string()
-                            };
                             Some(format_option_pattern_error(&shown, enum_name, form))
                         }
                         other => {
                             let kind = other.kind_name()?;
-                            let shown = if variant == "None" {
-                                "None".to_string()
-                            } else {
-                                "Some(_)".to_string()
-                            };
                             Some(format_option_pattern_error(&shown, kind, form))
                         }
                     }
@@ -2130,6 +2258,13 @@ mod interp_ast_guard {
         )
     }
 
+    fn format_result_pattern_error(shown: &str, kind: &str, form: &str) -> String {
+        format!(
+            "{SHAPE_ERROR_TAG}: {form}: pattern `{shown}` expects Result<T, E>, found {kind}\n  \
+             fix: `{kind}` is not a `Result` -- match on its actual type or return `Result<T, E>` if fallibility is intended"
+        )
+    }
+
     fn is_ast_slot_yielding_array_accessor(expr: &Expr) -> bool {
         matches!(
             expr,
@@ -2148,6 +2283,7 @@ mod interp_ast_guard {
             if next != first {
                 return match (&first, &next) {
                     (AstShape::Optional(_), AstShape::Optional(_)) => AstShape::Optional(Box::new(AstShape::Unknown)),
+                    (AstShape::Result(_), AstShape::Result(_)) => AstShape::Result(Box::new(AstShape::Unknown)),
                     _ => AstShape::Unknown,
                 };
             }
