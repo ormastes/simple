@@ -49,7 +49,7 @@ on:
         description: "Tools built per job (a tool takes 60-155 min on hosted runners; a job is capped at 340 min)"
         type: choice
         options: ['1', '2', '3', '4']
-        default: '2'
+        default: '1'
       producer_fallback:
         description: "Let a lane whose compiler is missing from simple_rc_tag build with an OLDER RC compiler (false = skip that lane)"
         type: boolean
@@ -122,7 +122,7 @@ jobs:
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
-          INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '2' }}
+          INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '1' }}
           INPUT_PRODUCER_FALLBACK: ${{ inputs.producer_fallback != false }}
         run: |
           set -euo pipefail
@@ -503,6 +503,11 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          # A worker unit reloads the whole source set, so its cost is mostly
+          # fixed: 4 modules took ~2.2 min and 16 took ~3.2 min (runs
+          # 52434007107 and 51746282896). 16 is the compiler's own limit here;
+          # the build script would halve it to 8.
+          SIMPLE_FILE_WORKER_BATCH: "16"
           SIMPLE_RELEASE_LINK_JOBS: "1"
           SIMPLE_RELEASE_LINK_THREADS: "1"
           SIMPLE_LINK_THREADS: "2"
@@ -545,6 +550,19 @@ jobs:
               --cache-dir "build/platform-tools/cache-$PLATFORM" \
               --log "$RUNNER_TEMP/tools-build-ledger-retry.log" -- \
               sh scripts/release/cross-compile-platform-tools.shs "$@"
+      - name: Report peak memory of this shard
+        if: always()
+        env:
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
+          SHARD_TOOLS: ${{ matrix.shard.tools }}
+        run: |
+          if [ -f "$BUILD_RECEIPT" ]; then
+            echo "tools: $SHARD_TOOLS"
+            grep -E '^(status|exit_status|elapsed_[a-z_]+|peak_[a-z_]+)=' "$BUILD_RECEIPT" || echo "::warning::the process-tree receipt has no peak values"
+          else
+            echo "::warning::no process-tree receipt: peak memory of $SHARD_TOOLS is unknown"
+          fi
+          free -m
       - name: Prepare tools incremental cache for save
         id: tools_cache_prep
         if: always()
