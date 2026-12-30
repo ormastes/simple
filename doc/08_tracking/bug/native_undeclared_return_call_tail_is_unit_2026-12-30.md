@@ -1,6 +1,6 @@
 # Self-hosted native: a function without a return type that ends in a call returns nothing
 
-- Status: verification_pending. Severity: P1. Date: 2026-12-30.
+- Status: closed. Severity: P1. Date: 2026-12-30.
 - Related: `native_untyped_return_fn_drops_tail_value_2026-09-13`,
   `native_undeclared_return_tuple_shifted_2026-12-24`
 
@@ -87,6 +87,4 @@ and `not tail_has_bare_return_prefix_v1(...)`):
 - An untyped `main` stays Unit: it is the program entry, and the type of its tail
   call would turn that call's value into the exit code.
 
-Held at `verification_pending`: verified on `rust_seed` (`--mode=interpreter`)
-across HIR+MIR specs (`66/66 PASS`); native stage-2 end-to-end verification is
-pending a fresh stage-2 binary built from this change.
+Closed (Wave 6A-7, 2026-12-30, `linux-x86_64`): verified natively end-to-end on fresh Stage-2 `S2_V3` (`be92862981`, sha256 `5d36def09131bb7b267ec8e75f3e39c2e267f69724b26095f232f9d55ec8365f`) across S1a multi-module tail-call inference (`BUILD_RC=0`, `RUN_RC=0`, 0 `W-UNIT-VALUE-USED`), S1b `if`-without-`else` negative check (`W-UNIT-VALUE-USED count=1`), and S1c trait-method tail probe (`impl Sink for Buf: me put(x: i64): self.add(x)`, `BUILD_RC=0`, `RUN_RC=0`, `len=2 first=10 second=20`), plus `SEED` unit specs `undeclared_return_call_tail_spec.spl` (19/19) and `untyped_tail_return_infer_spec.spl` (21/21). Evidence: `doc/08_tracking/evidence/wave6a7_s2v3_tier_a1_2026-12-30.md`.
