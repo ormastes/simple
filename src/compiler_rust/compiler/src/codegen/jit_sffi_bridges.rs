@@ -10,7 +10,7 @@
 use simple_runtime::value::{rt_array_new, rt_array_push, rt_string_data, rt_string_len, rt_string_new};
 use simple_runtime::RuntimeValue;
 
-use crate::interpreter::interpreter_extern::{network, system};
+use crate::interpreter::interpreter_extern::{bootstrap_runtime, network, system};
 use crate::runtime_bridge::{runtime_to_value, value_to_runtime};
 use crate::value::Value;
 
@@ -789,6 +789,13 @@ pub(crate) extern "C" fn jit_rt_process_write_stdin_bytes_some_v1(pid: i64, data
 pub(crate) extern "C" fn jit_rt_process_close_stdin_v1(pid: i64) -> i64 {
     match system::rt_process_close_stdin_v1(&[Value::Int(pid)]) {
         Ok(Value::Int(n)) => n,
+        _ => -1,
+    }
+}
+
+pub(crate) extern "C" fn jit_rt_process_spawn_session_value(cmd: i64, args: i64) -> i64 {
+    match bootstrap_runtime::rt_process_spawn_session_value(&[rv_to_value(cmd), rv_to_value(args)]) {
+        Ok(Value::Int(pid)) => pid,
         _ => -1,
     }
 }

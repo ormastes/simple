@@ -1,0 +1,90 @@
+"""Regression tests for POSIX missing-command error normalization.
+
+Covers the #22518 P1 contract issue where POSIX `process_run` and
+`process_run_bounded` returned raw execvp diagnostics instead of
+`("", "command not found: <cmd>", -1)`, breaking callers such as
+`supervisor_run_command_v1` (`stderr.starts_with("command not found:")`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io_runtime.{file_write, host_os}
+use std.nogc_async_mut.env.platform.{get_temp_dir}
+use std.common.process.supervisor_v1.{
+    SupervisorFaultKindV1, SupervisorMicrosV1, SupervisorOutputRequirementV1,
+    SupervisorPolicyV1
+}
+use std.nogc_sync_mut.process.supervisor_runner_v1.{
+    SupervisedCommandSpecV1, supervisor_run_command_v1
+}
+
+fn _is_posix_host() -> bool:
+    val os_name = host_os()
+    os_name == "linux" or os_name == "macos" or os_name == "freebsd"
+
+describe "POSIX missing command contract":
+    it "returns command not found with exit -1 for missing bare commands":
+        if _is_posix_host():
+            val missing = "definitely_missing_cmd_22518_xyz"
+            val (out1, err1, code1) = process_run(missing, [])
+            expect(out1).to_equal("")
+            expect(code1).to_equal(-1)
+            expect(err1).to_equal("command not found: " + missing)
+
+            val (out2, err2, code2) = process_run_bounded(missing, [], 5000, 4096)
+            expect(out2).to_equal("")
+            expect(code2).to_equal(-1)
+            expect(err2).to_equal("command not found: " + missing)
+
+    it "returns command not found with exit -1 for missing explicit paths":
+        if _is_posix_host():
+            val missing_path = "/nonexistent_dir_22518_xyz/no_such_bin"
+            val (out1, err1, code1) = process_run(missing_path, [])
+            expect(out1).to_equal("")
+            expect(code1).to_equal(-1)
+            expect(err1).to_equal("command not found: " + missing_path)
+
+            val (out2, err2, code2) = process_run_bounded(missing_path, [], 5000, 4096)
+            expect(out2).to_equal("")
+            expect(code2).to_equal(-1)
+            expect(err2).to_equal("command not found: " + missing_path)
+
+    it "classifies missing command as command_not_found in supervisor_run_command_v1":
+        if _is_posix_host():
+            val missing = "definitely_missing_sup_cmd_22518_xyz"
+            val policy = SupervisorPolicyV1(
+                launch_budget_us: SupervisorMicrosV1(value: 1000000),
+                queue_budget_us: SupervisorMicrosV1(value: 1000000),
+                execution_budget_us: SupervisorMicrosV1(value: 5000000),
+                shutdown_reap_budget_us: SupervisorMicrosV1(value: 1000000),
+                stall_budget_us: SupervisorMicrosV1(value: 5000000),
+                output_requirement: SupervisorOutputRequirementV1.Optional
+            )
+            val spec = SupervisedCommandSpecV1(
+                program: missing,
+                args: [],
+                policy: policy,
+                build_id: "test-22518",
+                component: "process_ops",
+                rule: "missing-cmd-contract"
+            )
+            val res = supervisor_run_command_v1(spec, None)
+            expect(res.stderr).to_equal("command not found: " + missing)
+            expect(res.outcome.fault).to_equal(SupervisorFaultKindV1.UnexpectedDeath)
+            expect(res.outcome.cleanup.note).to_equal("command_not_found")
+
+    it "does not misclassify an existing non-executable file as command not found":
+        if _is_posix_host():
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val scratch = secure_temp_dir(tmp_root, "spipe-noexec-22518-").unwrap()
+            val script = scratch + "/not_executable"
+            expect(file_write(script, "#!/bin/sh\necho hi\n")).to_equal(true)
+            val (_, err1, code1) = process_run(script, [])
+            val (_, err2, code2) = process_run_bounded(script, [], 5000, 4096)
+            val _rm = dir_remove(scratch, true)
+            expect(code1 != 0).to_equal(true)
+            expect(err1.starts_with("command not found:")).to_equal(false)
+            expect(code2 != 0).to_equal(true)
+            expect(err2.starts_with("command not found:")).to_equal(false)
