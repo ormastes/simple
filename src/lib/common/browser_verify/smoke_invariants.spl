@@ -1,0 +1,1530 @@
+# Pure-Simple Live Smoke Crawler Planner, 7-Invariant Health Evaluator,
+# Missing Web API Ranker, SDN/JSON Telemetry Emitter, and HTML Dashboard Renderer.
+#
+# Layering: src/lib/common/browser_verify — pure logic only, zero OS/IO/FFI imports.
+
+use std.common.float_class_pure.{is_nan_f64, is_inf_f64}
+
+pub enum SmokeStageKind:
+    Stage1Top100
+    Stage2Top1000
+    Stage3Top5000
+    Stage4Top10000
+
+# reason: Tranco rank and domain text fields form the canonical smoke-crawl ingestion row
+@allow(primitive_api)
+pub struct TrancoSiteEntry:
+    rank: i64
+    domain: text
+    homepage_url: text
+
+# reason: Stage configuration exposes explicit worker, timeout, RSS, and page-count scalars
+@allow(primitive_api)
+pub struct SmokeStageConfig:
+    stage: SmokeStageKind
+    stage_number: i64
+    stage_name: text
+    max_sites: i64
+    pages_per_site: i64
+    include_same_origin_deep_link: bool
+    expected_url_budget: i64
+    worker_count: i64
+    page_timeout_ms: i64
+    idle_watchdog_ms: i64
+    max_reflows: i64
+    max_rss_mb: i64
+    post_blank_leak_limit_mb: i64
+
+# reason: Associates a domain with discovered anchor href strings for staged URL planning
+@allow(primitive_api)
+pub struct DomainHrefs:
+    domain: text
+    hrefs: [text]
+
+# reason: Deterministic crawl shard maps numeric worker_id to assigned URL strings
+@allow(primitive_api)
+pub struct CrawlShard:
+    worker_id: i64
+    urls: [text]
+
+# reason: ARGB pixel analysis metrics expose pixel counts, background color, and non-background percentage
+@allow(primitive_api)
+pub struct FrameVisualMetrics:
+    total_pixels: i64
+    background_argb: u32
+    non_bg_pixels: i64
+    non_bg_pixel_pct: f64
+
+# reason: Layout bounding-box sample carries raw f64 CSS coordinates for NaN/Infinity/overflow checks
+@allow(primitive_api)
+pub struct LayoutBoxSample:
+    box_id: text
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+
+# reason: Synthetic interaction probe flags record scroll, hover, and click outcomes
+@allow(primitive_api)
+pub struct InteractionProbeReport:
+    scroll_down_1000px_ok: bool
+    hover_center_ok: bool
+    click_non_nav_toggle_ok: bool
+    probe_crashed: bool
+    probe_hung: bool
+    probe_detail: text
+
+# reason: Health thresholds configure timeout, reflow, memory, blank-screen, and scrollWidth ceilings
+@allow(primitive_api)
+pub struct SmokeInvariantThresholds:
+    timeout_ms: i64
+    max_reflows: i64
+    max_rss_mb: i64
+    leak_limit_mb: i64
+    min_non_bg_pixel_pct: f64
+    max_scroll_width: i64
+
+# reason: Per-site telemetry bundle aggregates process, timing, memory, ARGB frame, layout, JS, and interaction measurements
+@allow(primitive_api)
+pub struct SiteSmokeTelemetry:
+    url: text
+    domain: text
+    exit_code: i64
+    crashed: bool
+    load_ms: i64
+    reflow_count: i64
+    peak_rss_mb: i64
+    post_blank_rss_mb: i64
+    argb_pixels: [u32]
+    non_bg_pixel_pct_override: f64
+    rendered_glyph_count: i64
+    scroll_width: i64
+    layout_boxes: [LayoutBoxSample]
+    has_non_finite_coords_flag: bool
+    uncaught_js_exceptions: [text]
+    interaction_probe: InteractionProbeReport
+
+# reason: Individual invariant check result stores canonical invariant identifier, pass flag, and diagnostic text
+@allow(primitive_api)
+pub struct InvariantCheckResult:
+    invariant_id: text
+    label: text
+    passed: bool
+    detail: text
+
+# reason: Evaluated site verdict exposes per-invariant booleans, survival status, metrics, and normalized missing Web APIs
+@allow(primitive_api)
+pub struct SiteInvariantVerdict:
+    url: text
+    domain: text
+    hard_survival_ok: bool
+    overall_healthy: bool
+    zero_crash_ok: bool
+    zero_hang_ok: bool
+    memory_ok: bool
+    visual_non_blank_ok: bool
+    layout_sanity_ok: bool
+    js_exception_clean: bool
+    interaction_probe_ok: bool
+    load_ms: i64
+    reflow_count: i64
+    peak_rss_mb: i64
+    post_blank_rss_mb: i64
+    non_bg_pixel_pct: f64
+    rendered_glyph_count: i64
+    effective_scroll_width: i64
+    has_non_finite_coords: bool
+    missing_apis: [text]
+    failed_invariants: [text]
+    checks: [InvariantCheckResult]
+
+# reason: Ranked missing Web API entry tracks rank, normalized signature, affected site count, and total occurrences
+@allow(primitive_api)
+pub struct MissingApiRankEntry:
+    rank: i64
+    api_signature: text
+    affected_sites: i64
+    total_occurrences: i64
+    sample_domain: text
+
+# reason: Aggregated failure count per invariant across a smoke-crawl batch
+@allow(primitive_api)
+pub struct InvariantFailureCount:
+    invariant_id: text
+    label: text
+    failed_sites: i64
+
+# reason: Batch smoke-crawl summary aggregates survival rate, crash rate, blank-screen rate, memory peak, and API rankings
+@allow(primitive_api)
+pub struct SmokeCrawlSummary:
+    stage_name: text
+    total_urls: i64
+    survived_urls: i64
+    fully_healthy_urls: i64
+    crashed_urls: i64
+    hung_urls: i64
+    blank_screen_urls: i64
+    memory_violation_urls: i64
+    layout_violation_urls: i64
+    js_exception_urls: i64
+    interaction_failure_urls: i64
+    peak_rss_mb_max: i64
+    post_blank_rss_mb_max: i64
+    crash_rate_pct: f64
+    survival_rate_pct: f64
+    blank_screen_rate_pct: f64
+    invariant_breakdown: [InvariantFailureCount]
+    top_missing_apis: [MissingApiRankEntry]
+    verdicts: [SiteInvariantVerdict]
+
+# ============================================================================
+# Internal pure-Simple byte-safe text utilities (zero .len() on text)
+# ============================================================================
+
+fn _parse_positive_int(raw: text) -> i64:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+fn _strip_outer_quotes(raw: text) -> text:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n >= 2:
+        val first = s.byte_at(0)
+        val last = s.byte_at(n - 1)
+        if (first == 34 and last == 34) or (first == 39 and last == 39):
+            return s.substring(1, n - 1).trim()
+    s
+
+fn _index_of_from(haystack: text, needle: text, start_pos: i64) -> i64:
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    if n_len == 0:
+        return start_pos
+    if start_pos < 0 or n_len > h_len:
+        return -1
+    val last = h_len - n_len
+    var i = start_pos
+    while i <= last:
+        if haystack.substring(i, i + n_len) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn _strip_fragment(url: text) -> text:
+    val hash_idx = url.index_of("#")
+    if hash_idx >= 0:
+        return url.substring(0, hash_idx)
+    url
+
+fn _strip_query_and_fragment(url: text) -> text:
+    val no_frag = _strip_fragment(url)
+    val q_idx = no_frag.index_of("?")
+    if q_idx >= 0:
+        return no_frag.substring(0, q_idx)
+    no_frag
+
+fn _fmt_pct_2dp(pct: f64) -> text:
+    if is_nan_f64(pct) or is_inf_f64(pct):
+        return "0.00"
+    val clamped = if pct < 0.0: 0.0 else: pct
+    val scaled = (clamped * 100.0 + 0.5).to_i64()
+    val whole = scaled / 100
+    val frac = scaled % 100
+    val frac_str = if frac < 10: "0{frac}" else: "{frac}"
+    "{whole}.{frac_str}"
+
+fn _html_escape(s: text) -> text:
+    var out = ""
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "&":
+            out = out + "&amp;"
+        elif ch == "<":
+            out = out + "&lt;"
+        elif ch == ">":
+            out = out + "&gt;"
+        elif ch == "\"":
+            out = out + "&quot;"
+        elif ch == "'":
+            out = out + "&#39;"
+        else:
+            out = out + ch
+        i = i + 1
+    out
+
+fn _json_escape(s: text) -> text:
+    var out = ""
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val ch = s.substring(i, i + 1)
+        if ch == "\"":
+            out = out + "\\\""
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif b == 10:
+            out = out + "\\n"
+        elif b == 13:
+            out = out + "\\r"
+        elif b == 9:
+            out = out + "\\t"
+        elif b < 32:
+            out = out + " "
+        else:
+            out = out + ch
+        i = i + 1
+    out
+
+fn _json_str(s: text) -> text:
+    "\"" + _json_escape(s) + "\""
+
+fn _sdn_cell(s: text) -> text:
+    var out = ""
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val ch = s.substring(i, i + 1)
+        if ch == "," or b == 10 or b == 13:
+            out = out + ";"
+        else:
+            out = out + ch
+        i = i + 1
+    val trimmed = out.trim()
+    if trimmed == "":
+        return "-"
+    trimmed
+
+fn _contains_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+# ============================================================================
+# 1. Tranco List Ingestor & Staged Tier Planner
+# ============================================================================
+
+fn _non_html_tranco_suffixes() -> [text]:
+    [
+        "googleapis.com",
+        "akamaiedge.net",
+        "akamaihd.net",
+        "akamaized.net",
+        "akadns.net",
+        "akamai.net",
+        "cloudfront.net",
+        "gstatic.com",
+        "googleusercontent.com",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "fbcdn.net",
+        "twimg.com",
+        "amazonaws.com",
+        "azureedge.net",
+        "trafficmanager.net",
+        "fastly.net",
+        "fastlylb.net",
+        "cloudflare-dns.com",
+        "cdn77.org",
+        "jsdelivr.net",
+        "unpkg.com",
+        "root-servers.net",
+        "gtld-servers.net",
+        "digicert.com",
+        "letsencrypt.org",
+        "ntp.org",
+        "arpa",
+        "malware-test.invalid",
+        "phishing-test.invalid"
+    ]
+
+fn _normalize_tranco_domain(raw_domain: text) -> text:
+    var d = _strip_outer_quotes(raw_domain).lower()
+    if d.starts_with("https://"):
+        d = d.substring(8, d.byte_len())
+    elif d.starts_with("http://"):
+        d = d.substring(7, d.byte_len())
+    val slash_idx = d.index_of("/")
+    if slash_idx >= 0:
+        d = d.substring(0, slash_idx)
+    while d.ends_with("."):
+        d = d.substring(0, d.byte_len() - 1)
+    d.trim()
+
+# reason: Domain filter predicate takes a domain text string and returns boolean exclusion status
+@allow(primitive_api)
+pub fn is_non_html_tranco_domain(raw_domain: text) -> bool:
+    """Return true when a Tranco domain is an API/CDN/infrastructure/malware suffix rather than an HTML site."""
+    val domain = _normalize_tranco_domain(raw_domain)
+    if domain == "" or not domain.contains("."):
+        return true
+    if domain.contains(" ") or domain.contains("\t"):
+        return true
+    for suffix in _non_html_tranco_suffixes():
+        if domain == suffix or domain.ends_with("." + suffix):
+            return true
+    if domain.starts_with("api.") or domain.starts_with("cdn.") or domain.starts_with("telemetry."):
+        return true
+    false
+
+# reason: Parses raw Tranco CSV text with integer site limit into structured TrancoSiteEntry rows
+@allow(primitive_api)
+pub fn ingest_tranco_csv(csv_text: text, max_sites: i64) -> [TrancoSiteEntry]:
+    """Parse Tranco `rank,domain` CSV lines, filtering out non-HTML CDN/API/malware domains."""
+    var entries: [TrancoSiteEntry] = []
+    var seen_domains: [text] = []
+    for raw_line in csv_text.split("\n"):
+        if max_sites > 0 and entries.len() >= max_sites:
+            return entries
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val comma_idx = line.index_of(",")
+        if comma_idx <= 0:
+            continue
+        val rank_part = _strip_outer_quotes(line.substring(0, comma_idx))
+        val rest_part = line.substring(comma_idx + 1, line.byte_len())
+        val next_comma = rest_part.index_of(",")
+        val domain_part = if next_comma >= 0:
+            rest_part.substring(0, next_comma)
+        else:
+            rest_part
+        val rank = _parse_positive_int(rank_part)
+        if rank <= 0:
+            continue
+        val domain = _normalize_tranco_domain(domain_part)
+        if is_non_html_tranco_domain(domain):
+            continue
+        if _contains_text(seen_domains, domain):
+            continue
+        seen_domains.push(domain)
+        entries.push(TrancoSiteEntry(
+            rank: rank,
+            domain: domain,
+            homepage_url: "https://" + domain + "/"
+        ))
+    entries
+
+# reason: Maps SmokeStageKind enum to full stage scaling parameters
+@allow(primitive_api)
+pub fn smoke_stage_config(stage: SmokeStageKind) -> SmokeStageConfig:
+    """Return canonical Pillar-4 staged scaling configuration for Stages 1..4."""
+    match stage:
+        SmokeStageKind.Stage1Top100:
+            SmokeStageConfig(
+                stage: SmokeStageKind.Stage1Top100,
+                stage_number: 1,
+                stage_name: "Stage1Top100",
+                max_sites: 100,
+                pages_per_site: 1,
+                include_same_origin_deep_link: false,
+                expected_url_budget: 100,
+                worker_count: 8,
+                page_timeout_ms: 20000,
+                idle_watchdog_ms: 15000,
+                max_reflows: 64,
+                max_rss_mb: 1536,
+                post_blank_leak_limit_mb: 256
+            )
+        SmokeStageKind.Stage2Top1000:
+            SmokeStageConfig(
+                stage: SmokeStageKind.Stage2Top1000,
+                stage_number: 2,
+                stage_name: "Stage2Top1000",
+                max_sites: 1000,
+                pages_per_site: 2,
+                include_same_origin_deep_link: true,
+                expected_url_budget: 2000,
+                worker_count: 16,
+                page_timeout_ms: 20000,
+                idle_watchdog_ms: 15000,
+                max_reflows: 64,
+                max_rss_mb: 1536,
+                post_blank_leak_limit_mb: 256
+            )
+        SmokeStageKind.Stage3Top5000:
+            SmokeStageConfig(
+                stage: SmokeStageKind.Stage3Top5000,
+                stage_number: 3,
+                stage_name: "Stage3Top5000",
+                max_sites: 5000,
+                pages_per_site: 1,
+                include_same_origin_deep_link: false,
+                expected_url_budget: 5000,
+                worker_count: 24,
+                page_timeout_ms: 20000,
+                idle_watchdog_ms: 15000,
+                max_reflows: 64,
+                max_rss_mb: 1536,
+                post_blank_leak_limit_mb: 256
+            )
+        SmokeStageKind.Stage4Top10000:
+            SmokeStageConfig(
+                stage: SmokeStageKind.Stage4Top10000,
+                stage_number: 4,
+                stage_name: "Stage4Top10000",
+                max_sites: 10000,
+                pages_per_site: 1,
+                include_same_origin_deep_link: false,
+                expected_url_budget: 10000,
+                worker_count: 32,
+                page_timeout_ms: 20000,
+                idle_watchdog_ms: 15000,
+                max_reflows: 64,
+                max_rss_mb: 1536,
+                post_blank_leak_limit_mb: 256
+            )
+
+# reason: CLI convenience resolver mapping integer stage number (1..4) to SmokeStageConfig
+@allow(primitive_api)
+pub fn smoke_stage_config_by_number(stage_number: i64) -> SmokeStageConfig:
+    if stage_number == 2:
+        return smoke_stage_config(SmokeStageKind.Stage2Top1000)
+    if stage_number == 3:
+        return smoke_stage_config(SmokeStageKind.Stage3Top5000)
+    if stage_number == 4:
+        return smoke_stage_config(SmokeStageKind.Stage4Top10000)
+    smoke_stage_config(SmokeStageKind.Stage1Top100)
+
+fn _url_origin_prefix(url: text) -> text:
+    val trimmed = url.trim()
+    val scheme_sep = trimmed.index_of("://")
+    if scheme_sep <= 0:
+        return ""
+    val scheme = trimmed.substring(0, scheme_sep).lower()
+    if scheme != "http" and scheme != "https":
+        return ""
+    val after_scheme = trimmed.substring(scheme_sep + 3, trimmed.byte_len())
+    val slash_idx = after_scheme.index_of("/")
+    val q_idx = after_scheme.index_of("?")
+    val h_idx = after_scheme.index_of("#")
+    var end_host = after_scheme.byte_len()
+    if slash_idx >= 0 and slash_idx < end_host:
+        end_host = slash_idx
+    if q_idx >= 0 and q_idx < end_host:
+        end_host = q_idx
+    if h_idx >= 0 and h_idx < end_host:
+        end_host = h_idx
+    val authority = after_scheme.substring(0, end_host).lower()
+    if authority == "":
+        return ""
+    scheme + "://" + authority
+
+fn _url_scheme(url: text) -> text:
+    val idx = url.index_of("://")
+    if idx <= 0:
+        return "https"
+    url.substring(0, idx).lower()
+
+fn _url_base_dir(origin_url: text, origin_prefix: text) -> text:
+    val clean = _strip_query_and_fragment(origin_url.trim())
+    if clean.byte_len() <= origin_prefix.byte_len():
+        return origin_prefix + "/"
+    val path = clean.substring(origin_prefix.byte_len(), clean.byte_len())
+    if path == "" or path == "/":
+        return origin_prefix + "/"
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        if path.byte_at(i) == 47:
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return origin_prefix + "/"
+    origin_prefix + path.substring(0, last_slash + 1)
+
+fn _canonical_no_frag_url(url: text, origin_prefix: text) -> text:
+    val no_frag = _strip_fragment(url.trim())
+    if no_frag == origin_prefix:
+        return origin_prefix + "/"
+    no_frag
+
+fn _url_path_only(full_url: text, origin_prefix: text) -> text:
+    val no_qf = _strip_query_and_fragment(full_url)
+    if no_qf.byte_len() <= origin_prefix.byte_len():
+        return "/"
+    val p = no_qf.substring(origin_prefix.byte_len(), no_qf.byte_len())
+    if p == "":
+        return "/"
+    p
+
+fn _is_static_asset_path(path: text) -> bool:
+    val lower_p = path.lower()
+    val static_exts = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+        ".css", ".js", ".mjs", ".cjs", ".map", ".json", ".xml", ".rss", ".atom",
+        ".pdf", ".zip", ".tar", ".gz", ".tgz", ".xz", ".7z", ".rar",
+        ".mp3", ".mp4", ".webm", ".ogg", ".wav", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".wasm"
+    ]
+    for ext in static_exts:
+        if lower_p.ends_with(ext):
+            return true
+    false
+
+fn _is_auth_or_non_content_path(path: text) -> bool:
+    val lp = path.lower()
+    if lp == "/" or lp == "":
+        return true
+    val blocked_segments = [
+        "/login", "/signin", "/sign-in", "/log-in",
+        "/logout", "/signout", "/sign-out", "/log-out",
+        "/signup", "/sign-up", "/register",
+        "/auth/", "/auth", "/oauth", "/sso",
+        "/wp-login.php", "/account/login", "/session/new",
+        "/cdn-cgi/", "/robots.txt", "/sitemap.xml", "/favicon.ico"
+    ]
+    for seg in blocked_segments:
+        if lp == seg or lp.starts_with(seg + "/") or lp.starts_with(seg + "?") or lp.ends_with(seg):
+            return true
+    false
+
+fn _resolve_candidate_href(origin_url: text, origin_prefix: text, raw_href: text) -> text:
+    val href = raw_href.trim()
+    if href == "" or href.starts_with("#"):
+        return ""
+    val lower_h = href.lower()
+    if (lower_h.starts_with("mailto:") or lower_h.starts_with("javascript:") or
+        lower_h.starts_with("tel:") or lower_h.starts_with("data:") or
+        lower_h.starts_with("blob:") or lower_h.starts_with("about:")):
+        return ""
+    if lower_h.starts_with("http://") or lower_h.starts_with("https://"):
+        return _strip_fragment(href)
+    if href.starts_with("//"):
+        return _strip_fragment(_url_scheme(origin_url) + ":" + href)
+    if href.starts_with("/"):
+        return _strip_fragment(origin_prefix + href)
+    if href.starts_with("./"):
+        val trimmed_rel = href.substring(2, href.byte_len())
+        return _strip_fragment(_url_base_dir(origin_url, origin_prefix) + trimmed_rel)
+    if href.starts_with("?"):
+        return ""
+    _strip_fragment(_url_base_dir(origin_url, origin_prefix) + href)
+
+# reason: Selects first same-origin substantive deep-link URL string from raw anchor href strings
+@allow(primitive_api)
+pub fn pick_same_origin_deep_link(origin_url: text, hrefs: [text]) -> text?:
+    """Pick the first substantive same-origin internal link, skipping anchors, mailto/javascript, auth, and static assets."""
+    val origin_prefix = _url_origin_prefix(origin_url)
+    if origin_prefix == "":
+        return None
+    val origin_canon = _canonical_no_frag_url(origin_url, origin_prefix)
+    for raw_href in hrefs:
+        val resolved = _resolve_candidate_href(origin_url, origin_prefix, raw_href)
+        if resolved == "":
+            continue
+        val resolved_origin = _url_origin_prefix(resolved)
+        if resolved_origin != origin_prefix:
+            continue
+        val resolved_canon = _canonical_no_frag_url(resolved, origin_prefix)
+        if resolved_canon == origin_canon:
+            continue
+        val path = _url_path_only(resolved_canon, origin_prefix)
+        if _is_auth_or_non_content_path(path):
+            continue
+        if _is_static_asset_path(path):
+            continue
+        return Some(resolved_canon)
+    None
+
+# reason: Extracts raw href attribute strings from HTML anchor tags
+@allow(primitive_api)
+pub fn extract_anchor_hrefs(html: text) -> [text]:
+    """Extract `<a ... href=\"...\">` attribute values in document order."""
+    var out: [text] = []
+    val lower_html = html.lower()
+    val total = html.byte_len()
+    var pos: i64 = 0
+    while pos < total:
+        val a_idx = _index_of_from(lower_html, "<a", pos)
+        if a_idx < 0:
+            break
+        val after_a = a_idx + 2
+        if after_a >= total:
+            break
+        val next_b = lower_html.byte_at(after_a)
+        if next_b != 32 and next_b != 9 and next_b != 10 and next_b != 13 and next_b != 62:
+            pos = after_a
+            continue
+        val close_idx = _index_of_from(lower_html, ">", after_a)
+        if close_idx < 0:
+            break
+        val tag_orig = html.substring(after_a, close_idx)
+        val tag_low = lower_html.substring(after_a, close_idx)
+        val href_pos = tag_low.index_of("href")
+        if href_pos >= 0:
+            var cursor = href_pos + 4
+            val tag_len = tag_orig.byte_len()
+            while cursor < tag_len and (tag_orig.byte_at(cursor) == 32 or tag_orig.byte_at(cursor) == 9):
+                cursor = cursor + 1
+            if cursor < tag_len and tag_orig.byte_at(cursor) == 61:
+                cursor = cursor + 1
+                while cursor < tag_len and (tag_orig.byte_at(cursor) == 32 or tag_orig.byte_at(cursor) == 9):
+                    cursor = cursor + 1
+                if cursor < tag_len:
+                    val q = tag_orig.byte_at(cursor)
+                    if q == 34 or q == 39:
+                        val q_char = tag_orig.substring(cursor, cursor + 1)
+                        val end_q = _index_of_from(tag_orig, q_char, cursor + 1)
+                        if end_q > cursor:
+                            out.push(tag_orig.substring(cursor + 1, end_q))
+                    else:
+                        var end_unq = cursor
+                        while end_unq < tag_len:
+                            val ub = tag_orig.byte_at(end_unq)
+                            if ub == 32 or ub == 9 or ub == 10 or ub == 13:
+                                break
+                            end_unq = end_unq + 1
+                        if end_unq > cursor:
+                            out.push(tag_orig.substring(cursor, end_unq))
+        pos = close_idx + 1
+    out
+
+# reason: Builds staged URL crawl list from Tranco entries, stage config, and discovered domain hrefs
+@allow(primitive_api)
+pub fn plan_staged_crawl_urls(
+    sites: [TrancoSiteEntry],
+    stage_cfg: SmokeStageConfig,
+    discovered_hrefs: [DomainHrefs]
+) -> [text]:
+    """Expand Tranco sites into the staged crawl URL queue (1 homepage, plus 1 same-origin deep link in Stage 2)."""
+    var urls: [text] = []
+    var count: i64 = 0
+    for site in sites:
+        if stage_cfg.max_sites > 0 and count >= stage_cfg.max_sites:
+            break
+        urls.push(site.homepage_url)
+        if stage_cfg.include_same_origin_deep_link:
+            var matched_hrefs: [text] = []
+            for dh in discovered_hrefs:
+                if dh.domain.lower() == site.domain.lower():
+                    matched_hrefs = dh.hrefs
+                    break
+            if val Some(deep_url) = pick_same_origin_deep_link(site.homepage_url, matched_hrefs):
+                urls.push(deep_url)
+        count = count + 1
+    urls
+
+# reason: Partitions URL list deterministically across numeric worker_count shards
+@allow(primitive_api)
+pub fn plan_crawl_shards(urls: [text], worker_count: i64) -> [CrawlShard]:
+    """Deterministically shard crawl URLs across `worker_count` workers via balanced round-robin."""
+    val effective_workers = if worker_count <= 0: 1 else: worker_count
+    var buckets: [[text]] = []
+    var w: i64 = 0
+    while w < effective_workers:
+        buckets.push([])
+        w = w + 1
+    var idx: i64 = 0
+    val total = urls.len()
+    while idx < total:
+        val target_w = idx % effective_workers
+        var bucket = buckets[target_w]
+        bucket.push(urls[idx])
+        buckets[target_w] = bucket
+        idx = idx + 1
+    var shards: [CrawlShard] = []
+    var s_idx: i64 = 0
+    while s_idx < effective_workers:
+        shards.push(CrawlShard(worker_id: s_idx, urls: buckets[s_idx]))
+        s_idx = s_idx + 1
+    shards
+
+# ============================================================================
+# 2. All 7 Automated Health Invariants & Missing Web API Ranker
+# ============================================================================
+
+# reason: Factory methods on SmokeInvariantThresholds construct default scalar ceilings
+@allow(primitive_api)
+impl SmokeInvariantThresholds:
+    # reason: Returns canonical Pillar-4 default thresholds
+    @allow(primitive_api)
+    static fn default_thresholds() -> SmokeInvariantThresholds:
+        SmokeInvariantThresholds(
+            timeout_ms: 15000,
+            max_reflows: 64,
+            max_rss_mb: 1536,
+            leak_limit_mb: 256,
+            min_non_bg_pixel_pct: 1.0,
+            max_scroll_width: 16384
+        )
+
+# reason: Factory and health predicate methods on InteractionProbeReport
+@allow(primitive_api)
+impl InteractionProbeReport:
+    # reason: Constructs healthy interaction probe baseline
+    @allow(primitive_api)
+    static fn all_passed() -> InteractionProbeReport:
+        InteractionProbeReport(
+            scroll_down_1000px_ok: true,
+            hover_center_ok: true,
+            click_non_nav_toggle_ok: true,
+            probe_crashed: false,
+            probe_hung: false,
+            probe_detail: "scroll_down_1000px+hover_center+click_non_nav_toggle ok"
+        )
+
+    # reason: Returns true iff all 3 synthetic probes succeeded without crash or hang
+    @allow(primitive_api)
+    fn is_healthy() -> bool:
+        (not self.probe_crashed and
+         not self.probe_hung and
+         self.scroll_down_1000px_ok and
+         self.hover_center_ok and
+         self.click_non_nav_toggle_ok)
+
+# reason: Convenience constructor on SiteSmokeTelemetry for healthy baseline fixtures
+@allow(primitive_api)
+impl SiteSmokeTelemetry:
+    # reason: Builds a healthy baseline SiteSmokeTelemetry from real ARGB pixels and glyph count
+    @allow(primitive_api)
+    static fn healthy_baseline(
+        url: text,
+        domain: text,
+        argb_pixels: [u32],
+        rendered_glyph_count: i64
+    ) -> SiteSmokeTelemetry:
+        SiteSmokeTelemetry(
+            url: url,
+            domain: domain,
+            exit_code: 0,
+            crashed: false,
+            load_ms: 420,
+            reflow_count: 4,
+            peak_rss_mb: 180,
+            post_blank_rss_mb: 48,
+            argb_pixels: argb_pixels,
+            non_bg_pixel_pct_override: -1.0,
+            rendered_glyph_count: rendered_glyph_count,
+            scroll_width: 1280,
+            layout_boxes: [
+                LayoutBoxSample(box_id: "root", x: 0.0, y: 0.0, width: 1280.0, height: 800.0)
+            ],
+            has_non_finite_coords_flag: false,
+            uncaught_js_exceptions: [],
+            interaction_probe: InteractionProbeReport.all_passed()
+        )
+
+# reason: Computes real non-background pixel fraction from ARGB u32 frame buffer
+@allow(primitive_api)
+pub fn compute_argb_non_bg_metrics(argb_pixels: [u32]) -> FrameVisualMetrics:
+    """Measure non-background pixel count and percentage on a real ARGB frame buffer."""
+    val total = argb_pixels.len()
+    if total <= 0:
+        return FrameVisualMetrics(
+            total_pixels: 0,
+            background_argb: 0xFFFFFFFFu32,
+            non_bg_pixels: 0,
+            non_bg_pixel_pct: 0.0
+        )
+    # Sample up to 32 evenly-strided pixels to identify dominant background candidates.
+    var candidates: [u32] = []
+    val sample_steps = if total < 32: total else: 32
+    var s: i64 = 0
+    while s < sample_steps:
+        val idx = (s * total) / sample_steps
+        val px = argb_pixels[idx]
+        var exists = false
+        for c in candidates:
+            if c == px:
+                exists = true
+                break
+        if not exists and candidates.len() < 12:
+            candidates.push(px)
+        s = s + 1
+    val cand_count = candidates.len()
+    var counts: [i64] = [0; cand_count]
+    var i: i64 = 0
+    while i < total:
+        val px = argb_pixels[i]
+        var ci: i64 = 0
+        while ci < cand_count:
+            if candidates[ci] == px:
+                counts[ci] = counts[ci] + 1
+                break
+            ci = ci + 1
+        i = i + 1
+    var best_color = argb_pixels[0]
+    var best_count: i64 = 0
+    var bi: i64 = 0
+    while bi < cand_count:
+        if counts[bi] > best_count:
+            best_count = counts[bi]
+            best_color = candidates[bi]
+        bi = bi + 1
+    val non_bg = total - best_count
+    val pct = (non_bg.to_f64() * 100.0) / total.to_f64()
+    FrameVisualMetrics(
+        total_pixels: total,
+        background_argb: best_color,
+        non_bg_pixels: non_bg,
+        non_bg_pixel_pct: pct
+    )
+
+# reason: Checks layout box f64 coordinates for IEEE-754 NaN or Infinity
+@allow(primitive_api)
+pub fn has_non_finite_layout_boxes(boxes: [LayoutBoxSample]) -> bool:
+    """Return true if any layout box contains NaN or +-Infinity in x, y, width, or height."""
+    for b in boxes:
+        if (is_nan_f64(b.x) or is_inf_f64(b.x) or
+            is_nan_f64(b.y) or is_inf_f64(b.y) or
+            is_nan_f64(b.width) or is_inf_f64(b.width) or
+            is_nan_f64(b.height) or is_inf_f64(b.height)):
+            return true
+    false
+
+fn _max_finite_layout_scroll_width(boxes: [LayoutBoxSample]) -> i64:
+    var max_right: i64 = 0
+    for b in boxes:
+        if (not is_nan_f64(b.x) and not is_inf_f64(b.x) and
+            not is_nan_f64(b.width) and not is_inf_f64(b.width)):
+            val right_f = b.x + b.width
+            if not is_nan_f64(right_f) and not is_inf_f64(right_f) and right_f > 0.0:
+                val right_i = right_f.to_i64()
+                if right_i > max_right:
+                    max_right = right_i
+    max_right
+
+fn _is_ident_byte(b: u8) -> bool:
+    ((b >= 65 and b <= 90) or
+     (b >= 97 and b <= 122) or
+     (b >= 48 and b <= 57) or
+     b == 95 or b == 36 or b == 46)
+
+fn _clean_api_token(raw_tok: text) -> text:
+    var t = _strip_outer_quotes(raw_tok)
+    if t.starts_with("new "):
+        t = t.substring(4, t.byte_len()).trim()
+    if t.starts_with("typeof "):
+        t = t.substring(7, t.byte_len()).trim()
+    val paren_idx = t.index_of("(")
+    if paren_idx > 0:
+        t = t.substring(0, paren_idx).trim()
+    # Keep only valid JS identifier / dotted member characters.
+    val n = t.byte_len()
+    var start: i64 = 0
+    while start < n and not _is_ident_byte(t.byte_at(start)):
+        start = start + 1
+    var end = start
+    while end < n and _is_ident_byte(t.byte_at(end)):
+        end = end + 1
+    if end <= start:
+        return ""
+    var cleaned = t.substring(start, end)
+    while cleaned.starts_with("."):
+        cleaned = cleaned.substring(1, cleaned.byte_len())
+    while cleaned.ends_with("."):
+        cleaned = cleaned.substring(0, cleaned.byte_len() - 1)
+    if cleaned.starts_with("globalThis."):
+        cleaned = "window." + cleaned.substring(11, cleaned.byte_len())
+    if cleaned.starts_with("self."):
+        cleaned = "window." + cleaned.substring(5, cleaned.byte_len())
+    # Canonicalize window.<PascalCaseConstructor> -> <PascalCaseConstructor>
+    if cleaned.starts_with("window.") and cleaned.byte_len() > 7:
+        val first_after = cleaned.byte_at(7)
+        if first_after >= 65 and first_after <= 90:
+            cleaned = cleaned.substring(7, cleaned.byte_len())
+    # Canonicalize bare window-scoped API helpers so `matchMedia` and `window.matchMedia` group together
+    if (cleaned == "matchMedia" or cleaned == "requestIdleCallback" or
+        cleaned == "cancelIdleCallback" or cleaned == "visualViewport"):
+        cleaned = "window." + cleaned
+    # Canonicalize 3+ segment navigator.<subsystem>.* calls to navigator.<subsystem>
+    if cleaned.starts_with("navigator."):
+        val rest = cleaned.substring(10, cleaned.byte_len())
+        val dot2 = rest.index_of(".")
+        if dot2 > 0:
+            cleaned = "navigator." + rest.substring(0, dot2)
+    # Canonicalize constructor.prototype.* or static calls like ResizeObserver.observe -> ResizeObserver
+    if cleaned.byte_len() > 0:
+        val first_b = cleaned.byte_at(0)
+        if first_b >= 65 and first_b <= 90:
+            val dot_c = cleaned.index_of(".")
+            if dot_c > 0:
+                cleaned = cleaned.substring(0, dot_c)
+    cleaned
+
+# reason: Parses raw JS TypeError/ReferenceError text into normalized missing Web API signature
+@allow(primitive_api)
+pub fn normalize_js_missing_api(raw_error: text) -> text?:
+    """Normalize an uncaught JS `TypeError` or `ReferenceError` message into a missing Web API signature."""
+    var msg = raw_error.trim()
+    if msg == "":
+        return None
+    val prefixes = [
+        "inline script error: ",
+        "external script error: ",
+        "override script error: ",
+        "module load error: ",
+        "Uncaught: ",
+        "Uncaught "
+    ]
+    var stripped_any = true
+    while stripped_any:
+        stripped_any = false
+        for p in prefixes:
+            if msg.starts_with(p):
+                msg = msg.substring(p.byte_len(), msg.byte_len()).trim()
+                stripped_any = true
+    if msg.starts_with("Uncaught "):
+        msg = msg.substring(9, msg.byte_len()).trim()
+
+    val ref_idx = msg.index_of("ReferenceError:")
+    if ref_idx >= 0:
+        val body = msg.substring(ref_idx + 15, msg.byte_len()).trim()
+        val not_def_idx = body.index_of(" is not defined")
+        if not_def_idx > 0:
+            val cand = _clean_api_token(body.substring(0, not_def_idx))
+            if cand != "":
+                return Some(cand)
+        val cant_find_prefix = "Can't find variable: "
+        if body.starts_with(cant_find_prefix):
+            val cand = _clean_api_token(body.substring(cant_find_prefix.byte_len(), body.byte_len()))
+            if cand != "":
+                return Some(cand)
+
+    val type_idx = msg.index_of("TypeError:")
+    if type_idx >= 0:
+        val body = msg.substring(type_idx + 10, msg.byte_len()).trim()
+        # Optional explicit bracketed hint e.g. "... [navigator.locks]"
+        val lb = body.index_of("[")
+        val rb = body.index_of("]")
+        if lb >= 0 and rb > lb + 1:
+            val hinted = _clean_api_token(body.substring(lb + 1, rb))
+            if hinted != "":
+                return Some(hinted)
+        val suffixes = [
+            " is undefined",
+            " is not a function",
+            " is not a constructor",
+            " is null",
+            " is not an object",
+            " is not iterable"
+        ]
+        for suf in suffixes:
+            val s_idx = body.index_of(suf)
+            if s_idx > 0:
+                val cand = _clean_api_token(body.substring(0, s_idx))
+                if cand != "" and cand != "undefined" and cand != "null":
+                    return Some(cand)
+        # V8 / Simple JS engine style: Cannot read properties of undefined (reading 'locks')
+        val reading_marker = "(reading '"
+        val r_idx = body.index_of(reading_marker)
+        if r_idx >= 0:
+            val prop_start = r_idx + reading_marker.byte_len()
+            val prop_end = _index_of_from(body, "')", prop_start)
+            if prop_end > prop_start:
+                val prop = _clean_api_token(body.substring(prop_start, prop_end))
+                if prop == "locks" or prop == "clipboard" or prop == "serviceWorker" or prop == "wakeLock" or prop == "gpu":
+                    return Some("navigator." + prop)
+                if prop != "":
+                    return Some(prop)
+        val old_v8_marker = "Cannot read property '"
+        if body.starts_with(old_v8_marker):
+            val p_start = old_v8_marker.byte_len()
+            val p_end = _index_of_from(body, "'", p_start)
+            if p_end > p_start:
+                val prop = _clean_api_token(body.substring(p_start, p_end))
+                if prop == "locks" or prop == "clipboard" or prop == "serviceWorker" or prop == "wakeLock" or prop == "gpu":
+                    return Some("navigator." + prop)
+                if prop != "":
+                    return Some(prop)
+    None
+
+# reason: Evaluates all 7 Pillar-4 health invariants on one SiteSmokeTelemetry record
+@allow(primitive_api)
+pub fn evaluate_site_invariants(
+    telemetry: SiteSmokeTelemetry,
+    thresholds: SmokeInvariantThresholds
+) -> SiteInvariantVerdict:
+    """Evaluate all 7 automated browser health invariants on a loaded URL's telemetry."""
+    # Invariant 1: Zero Process Crashes / Panics
+    val inv1_ok = telemetry.exit_code == 0 and not telemetry.crashed
+    val inv1_detail = if inv1_ok:
+        "exit_code=0 crashed=false"
+    else:
+        "process crash/panic: exit_code={telemetry.exit_code} crashed={telemetry.crashed}"
+
+    # Invariant 2: Zero Render/JS Hangs (load timeout + reflow loop watchdog)
+    val inv2_ok = (telemetry.load_ms >= 0 and
+                   telemetry.load_ms <= thresholds.timeout_ms and
+                   telemetry.reflow_count >= 0 and
+                   telemetry.reflow_count <= thresholds.max_reflows)
+    val inv2_detail = if inv2_ok:
+        "load_ms={telemetry.load_ms}<=timeout({thresholds.timeout_ms}) reflows={telemetry.reflow_count}<={thresholds.max_reflows}"
+    else:
+        "hang/reflow-loop: load_ms={telemetry.load_ms} (limit {thresholds.timeout_ms}), reflow_count={telemetry.reflow_count} (limit {thresholds.max_reflows})"
+
+    # Invariant 3: Memory Ceiling & about:blank Cleanup
+    val inv3_ok = (telemetry.peak_rss_mb >= 0 and
+                   telemetry.peak_rss_mb <= thresholds.max_rss_mb and
+                   telemetry.post_blank_rss_mb >= 0 and
+                   telemetry.post_blank_rss_mb <= thresholds.leak_limit_mb)
+    val inv3_detail = if inv3_ok:
+        "peak_rss={telemetry.peak_rss_mb}MB<={thresholds.max_rss_mb}MB post_blank={telemetry.post_blank_rss_mb}MB<={thresholds.leak_limit_mb}MB"
+    else:
+        "memory violation: peak_rss_mb={telemetry.peak_rss_mb} (max {thresholds.max_rss_mb}), post_blank_rss_mb={telemetry.post_blank_rss_mb} (leak limit {thresholds.leak_limit_mb})"
+
+    # Invariant 4: Non-Blank Visual Output (>1% non-bg ARGB pixels AND rendered glyphs > 0)
+    val non_bg_pct = if telemetry.non_bg_pixel_pct_override >= 0.0:
+        telemetry.non_bg_pixel_pct_override
+    else:
+        compute_argb_non_bg_metrics(telemetry.argb_pixels).non_bg_pixel_pct
+    val inv4_ok = (non_bg_pct > thresholds.min_non_bg_pixel_pct and
+                   telemetry.rendered_glyph_count > 0)
+    val pct_txt = _fmt_pct_2dp(non_bg_pct)
+    val min_pct_txt = _fmt_pct_2dp(thresholds.min_non_bg_pixel_pct)
+    val inv4_detail = if inv4_ok:
+        "non_bg_pixel_pct={pct_txt}%>{min_pct_txt}% glyphs={telemetry.rendered_glyph_count}"
+    else:
+        "blank-screen detected: non_bg_pixel_pct={pct_txt}% (min >{min_pct_txt}%), glyphs={telemetry.rendered_glyph_count}"
+
+    # Invariant 5: Layout Sanity Heuristics (scrollWidth ceiling + zero NaN/Infinity coordinates)
+    val box_non_finite = has_non_finite_layout_boxes(telemetry.layout_boxes)
+    val non_finite = telemetry.has_non_finite_coords_flag or box_non_finite
+    val derived_sw = _max_finite_layout_scroll_width(telemetry.layout_boxes)
+    val effective_sw = if telemetry.scroll_width > derived_sw: telemetry.scroll_width else: derived_sw
+    val inv5_ok = (not non_finite and
+                   effective_sw >= 0 and
+                   effective_sw <= thresholds.max_scroll_width)
+    val inv5_detail = if inv5_ok:
+        "scroll_width={effective_sw}<={thresholds.max_scroll_width} non_finite=false"
+    else:
+        "layout sanity failed: scroll_width={effective_sw} (max {thresholds.max_scroll_width}), has_non_finite_coords={non_finite}"
+
+    # Invariant 6: Uncaught JS Exception Tracking & API-Gap Extraction
+    var extracted_apis: [text] = []
+    for raw_err in telemetry.uncaught_js_exceptions:
+        if val Some(sig) = normalize_js_missing_api(raw_err):
+            extracted_apis.push(sig)
+    val exc_count = telemetry.uncaught_js_exceptions.len()
+    val inv6_ok = exc_count == 0
+    val inv6_detail = if inv6_ok:
+        "0 uncaught JS exceptions"
+    else:
+        "uncaught_js_exceptions={exc_count} normalized_apis={extracted_apis.len()}"
+
+    # Invariant 7: Synthetic Interaction Probe (scroll + hover + non-nav toggle click)
+    val inv7_ok = telemetry.interaction_probe.is_healthy()
+    val inv7_detail = if inv7_ok:
+        telemetry.interaction_probe.probe_detail
+    else:
+        "interaction probe failed: scroll={telemetry.interaction_probe.scroll_down_1000px_ok} hover={telemetry.interaction_probe.hover_center_ok} click={telemetry.interaction_probe.click_non_nav_toggle_ok} crashed={telemetry.interaction_probe.probe_crashed} hung={telemetry.interaction_probe.probe_hung}"
+
+    val checks = [
+        InvariantCheckResult(invariant_id: "inv1_zero_crashes", label: "Zero Process Crashes / Panics", passed: inv1_ok, detail: inv1_detail),
+        InvariantCheckResult(invariant_id: "inv2_zero_hangs", label: "Zero Render / JS Hangs", passed: inv2_ok, detail: inv2_detail),
+        InvariantCheckResult(invariant_id: "inv3_memory_ceiling", label: "Memory Ceiling & about:blank Cleanup", passed: inv3_ok, detail: inv3_detail),
+        InvariantCheckResult(invariant_id: "inv4_non_blank_output", label: "Non-Blank Visual Output", passed: inv4_ok, detail: inv4_detail),
+        InvariantCheckResult(invariant_id: "inv5_layout_sanity", label: "Layout Sanity Heuristics", passed: inv5_ok, detail: inv5_detail),
+        InvariantCheckResult(invariant_id: "inv6_uncaught_js_exceptions", label: "Uncaught JS Exception Tracking", passed: inv6_ok, detail: inv6_detail),
+        InvariantCheckResult(invariant_id: "inv7_interaction_probe", label: "Synthetic Interaction Probe", passed: inv7_ok, detail: inv7_detail)
+    ]
+
+    var failed_ids: [text] = []
+    for chk in checks:
+        if not chk.passed:
+            failed_ids.push(chk.invariant_id)
+
+    val hard_survival = inv1_ok and inv2_ok
+    val all_healthy = (inv1_ok and inv2_ok and inv3_ok and inv4_ok and inv5_ok and inv6_ok and inv7_ok)
+
+    SiteInvariantVerdict(
+        url: telemetry.url,
+        domain: telemetry.domain,
+        hard_survival_ok: hard_survival,
+        overall_healthy: all_healthy,
+        zero_crash_ok: inv1_ok,
+        zero_hang_ok: inv2_ok,
+        memory_ok: inv3_ok,
+        visual_non_blank_ok: inv4_ok,
+        layout_sanity_ok: inv5_ok,
+        js_exception_clean: inv6_ok,
+        interaction_probe_ok: inv7_ok,
+        load_ms: telemetry.load_ms,
+        reflow_count: telemetry.reflow_count,
+        peak_rss_mb: telemetry.peak_rss_mb,
+        post_blank_rss_mb: telemetry.post_blank_rss_mb,
+        non_bg_pixel_pct: non_bg_pct,
+        rendered_glyph_count: telemetry.rendered_glyph_count,
+        effective_scroll_width: effective_sw,
+        has_non_finite_coords: non_finite,
+        missing_apis: extracted_apis,
+        failed_invariants: failed_ids,
+        checks: checks
+    )
+
+fn _rank_entry_comes_before(a: MissingApiRankEntry, b: MissingApiRankEntry) -> bool:
+    if a.affected_sites != b.affected_sites:
+        return a.affected_sites > b.affected_sites
+    if a.total_occurrences != b.total_occurrences:
+        return a.total_occurrences > b.total_occurrences
+    a.api_signature < b.api_signature
+
+# reason: Aggregates and ranks Top-N missing Web APIs across site verdicts by affected-site count
+@allow(primitive_api)
+pub fn rank_missing_web_apis(verdicts: [SiteInvariantVerdict], top_n: i64) -> [MissingApiRankEntry]:
+    """Group and rank missing Web APIs across all crawled sites in descending affected-site frequency order."""
+    var api_names: [text] = []
+    var site_counts: [i64] = []
+    var total_counts: [i64] = []
+    var sample_domains: [text] = []
+    var seen_site_keys_per_api: [[text]] = []
+
+    for v in verdicts:
+        val site_key = if v.domain != "": v.domain.lower() else: v.url.lower()
+        for api in v.missing_apis:
+            if api == "":
+                continue
+            var found_idx: i64 = -1
+            var k: i64 = 0
+            val cur_len = api_names.len()
+            while k < cur_len:
+                if api_names[k] == api:
+                    found_idx = k
+                    break
+                k = k + 1
+            if found_idx < 0:
+                api_names.push(api)
+                site_counts.push(1)
+                total_counts.push(1)
+                val sample = if v.domain != "": v.domain else: v.url
+                sample_domains.push(sample)
+                seen_site_keys_per_api.push([site_key])
+            else:
+                total_counts[found_idx] = total_counts[found_idx] + 1
+                var seen_for_api = seen_site_keys_per_api[found_idx]
+                if not _contains_text(seen_for_api, site_key):
+                    seen_for_api.push(site_key)
+                    seen_site_keys_per_api[found_idx] = seen_for_api
+                    site_counts[found_idx] = site_counts[found_idx] + 1
+
+    var entries: [MissingApiRankEntry] = []
+    var i: i64 = 0
+    val n = api_names.len()
+    while i < n:
+        entries.push(MissingApiRankEntry(
+            rank: 0,
+            api_signature: api_names[i],
+            affected_sites: site_counts[i],
+            total_occurrences: total_counts[i],
+            sample_domain: sample_domains[i]
+        ))
+        i = i + 1
+
+    # Deterministic selection sort by descending affected_sites, descending total_occurrences, ascending name
+    var a_idx: i64 = 0
+    while a_idx < n:
+        var best_idx = a_idx
+        var b_idx = a_idx + 1
+        while b_idx < n:
+            if _rank_entry_comes_before(entries[b_idx], entries[best_idx]):
+                best_idx = b_idx
+            b_idx = b_idx + 1
+        if best_idx != a_idx:
+            val tmp = entries[a_idx]
+            entries[a_idx] = entries[best_idx]
+            entries[best_idx] = tmp
+        a_idx = a_idx + 1
+
+    val limit = if top_n > 0 and top_n < n: top_n else: n
+    var ranked: [MissingApiRankEntry] = []
+    var r_idx: i64 = 0
+    while r_idx < limit:
+        val item = entries[r_idx]
+        ranked.push(MissingApiRankEntry(
+            rank: r_idx + 1,
+            api_signature: item.api_signature,
+            affected_sites: item.affected_sites,
+            total_occurrences: item.total_occurrences,
+            sample_domain: item.sample_domain
+        ))
+        r_idx = r_idx + 1
+    ranked
+
+# ============================================================================
+# 3. Smoke Crawl Summary, SDN Telemetry Report, JSON Export, & HTML Dashboard
+# ============================================================================
+
+# reason: Summarizes evaluated SiteInvariantVerdict rows into a SmokeCrawlSummary with Top-N API gaps
+@allow(primitive_api)
+pub fn summarize_smoke_crawl(
+    stage_name: text,
+    verdicts: [SiteInvariantVerdict],
+    top_api_limit: i64
+) -> SmokeCrawlSummary:
+    """Compute crash rate, survival %, blank-screen rate, memory peak, invariant breakdown, and Top-N missing APIs."""
+    val total = verdicts.len()
+    var survived: i64 = 0
+    var healthy: i64 = 0
+    var crashed: i64 = 0
+    var hung: i64 = 0
+    var mem_fail: i64 = 0
+    var blank_fail: i64 = 0
+    var layout_fail: i64 = 0
+    var js_fail: i64 = 0
+    var probe_fail: i64 = 0
+    var max_peak_rss: i64 = 0
+    var max_blank_rss: i64 = 0
+
+    for v in verdicts:
+        if v.hard_survival_ok:
+            survived = survived + 1
+        if v.overall_healthy:
+            healthy = healthy + 1
+        if not v.zero_crash_ok:
+            crashed = crashed + 1
+        if not v.zero_hang_ok:
+            hung = hung + 1
+        if not v.memory_ok:
+            mem_fail = mem_fail + 1
+        if not v.visual_non_blank_ok:
+            blank_fail = blank_fail + 1
+        if not v.layout_sanity_ok:
+            layout_fail = layout_fail + 1
+        if not v.js_exception_clean:
+            js_fail = js_fail + 1
+        if not v.interaction_probe_ok:
+            probe_fail = probe_fail + 1
+        if v.peak_rss_mb > max_peak_rss:
+            max_peak_rss = v.peak_rss_mb
+        if v.post_blank_rss_mb > max_blank_rss:
+            max_blank_rss = v.post_blank_rss_mb
+
+    val crash_pct = if total > 0: (crashed.to_f64() * 100.0) / total.to_f64() else: 0.0
+    val survival_pct = if total > 0: (survived.to_f64() * 100.0) / total.to_f64() else: 100.0
+    val blank_pct = if total > 0: (blank_fail.to_f64() * 100.0) / total.to_f64() else: 0.0
+
+    val breakdown = [
+        InvariantFailureCount(invariant_id: "inv1_zero_crashes", label: "Zero Process Crashes / Panics", failed_sites: crashed),
+        InvariantFailureCount(invariant_id: "inv2_zero_hangs", label: "Zero Render / JS Hangs", failed_sites: hung),
+        InvariantFailureCount(invariant_id: "inv3_memory_ceiling", label: "Memory Ceiling & about:blank Cleanup", failed_sites: mem_fail),
+        InvariantFailureCount(invariant_id: "inv4_non_blank_output", label: "Non-Blank Visual Output", failed_sites: blank_fail),
+        InvariantFailureCount(invariant_id: "inv5_layout_sanity", label: "Layout Sanity Heuristics", failed_sites: layout_fail),
+        InvariantFailureCount(invariant_id: "inv6_uncaught_js_exceptions", label: "Uncaught JS Exception Tracking", failed_sites: js_fail),
+        InvariantFailureCount(invariant_id: "inv7_interaction_probe", label: "Synthetic Interaction Probe", failed_sites: probe_fail)
+    ]
+
+    val effective_limit = if top_api_limit > 0: top_api_limit else: 20
+    val top_apis = rank_missing_web_apis(verdicts, effective_limit)
+
+    SmokeCrawlSummary(
+        stage_name: stage_name,
+        total_urls: total,
+        survived_urls: survived,
+        fully_healthy_urls: healthy,
+        crashed_urls: crashed,
+        hung_urls: hung,
+        blank_screen_urls: blank_fail,
+        memory_violation_urls: mem_fail,
+        layout_violation_urls: layout_fail,
+        js_exception_urls: js_fail,
+        interaction_failure_urls: probe_fail,
+        peak_rss_mb_max: max_peak_rss,
+        post_blank_rss_mb_max: max_blank_rss,
+        crash_rate_pct: crash_pct,
+        survival_rate_pct: survival_pct,
+        blank_screen_rate_pct: blank_pct,
+        invariant_breakdown: breakdown,
+        top_missing_apis: top_apis,
+        verdicts: verdicts
+    )
+
+# reason: Renders canonical SDN telemetry report text (default Simple report format)
+@allow(primitive_api)
+pub fn format_smoke_report_sdn(summary: SmokeCrawlSummary) -> text:
+    """Format a SmokeCrawlSummary into canonical SDN telemetry format."""
+    var out = "# Browser Smoke Crawl Telemetry Report\n"
+    out = out + "version: 1.0\n\n"
+
+    out = out + "summary:\n"
+    out = out + "    stage: {_sdn_cell(summary.stage_name)}\n"
+    out = out + "    total_urls: {summary.total_urls}\n"
+    out = out + "    survived_urls: {summary.survived_urls}\n"
+    out = out + "    fully_healthy_urls: {summary.fully_healthy_urls}\n"
+    out = out + "    crashed_urls: {summary.crashed_urls}\n"
+    out = out + "    hung_urls: {summary.hung_urls}\n"
+    out = out + "    blank_screen_urls: {summary.blank_screen_urls}\n"
+    out = out + "    crash_rate_pct: {_fmt_pct_2dp(summary.crash_rate_pct)}\n"
+    out = out + "    survival_rate_pct: {_fmt_pct_2dp(summary.survival_rate_pct)}\n"
+    out = out + "    blank_screen_rate_pct: {_fmt_pct_2dp(summary.blank_screen_rate_pct)}\n"
+    out = out + "    peak_rss_mb_max: {summary.peak_rss_mb_max}\n"
+    out = out + "    post_blank_rss_mb_max: {summary.post_blank_rss_mb_max}\n\n"
+
+    out = out + "invariant_failures |invariant_id, label, failed_sites|\n"
+    for row in summary.invariant_breakdown:
+        out = out + "    {_sdn_cell(row.invariant_id)}, {_sdn_cell(row.label)}, {row.failed_sites}\n"
+    out = out + "\n"
+
+    out = out + "top_missing_apis |rank, api_signature, affected_sites, total_occurrences, sample_domain|\n"
+    for api in summary.top_missing_apis:
+        out = out + "    {api.rank}, {_sdn_cell(api.api_signature)}, {api.affected_sites}, {api.total_occurrences}, {_sdn_cell(api.sample_domain)}\n"
+    out = out + "\n"
+
+    out = out + "site_verdicts |url, domain, survived, healthy, load_ms, reflow_count, peak_rss_mb, non_bg_pixel_pct, glyph_count, scroll_width|\n"
+    for v in summary.verdicts:
+        out = out + "    {_sdn_cell(v.url)}, {_sdn_cell(v.domain)}, {v.hard_survival_ok}, {v.overall_healthy}, {v.load_ms}, {v.reflow_count}, {v.peak_rss_mb}, {_fmt_pct_2dp(v.non_bg_pixel_pct)}, {v.rendered_glyph_count}, {v.effective_scroll_width}\n"
+    out
+
+# reason: Renders explicit JSON export text for external dashboard interoperability
+@allow(primitive_api)
+pub fn format_smoke_report_json(summary: SmokeCrawlSummary) -> text:
+    """Format a SmokeCrawlSummary as JSON for explicit external dashboard interop (`--format=json`)."""
+    var inv_items = ""
+    var i: i64 = 0
+    val inv_n = summary.invariant_breakdown.len()
+    while i < inv_n:
+        if i > 0:
+            inv_items = inv_items + ","
+        val row = summary.invariant_breakdown[i]
+        inv_items = inv_items +
+            r"{" + _json_str("invariant_id") + ":" + _json_str(row.invariant_id) +
+            "," + _json_str("label") + ":" + _json_str(row.label) +
+            "," + _json_str("failed_sites") + ":" + "{row.failed_sites}" + r"}"
+        i = i + 1
+
+    var api_items = ""
+    var j: i64 = 0
+    val api_n = summary.top_missing_apis.len()
+    while j < api_n:
+        if j > 0:
+            api_items = api_items + ","
+        val api = summary.top_missing_apis[j]
+        api_items = api_items +
+            r"{" + _json_str("rank") + ":" + "{api.rank}" +
+            "," + _json_str("api_signature") + ":" + _json_str(api.api_signature) +
+            "," + _json_str("affected_sites") + ":" + "{api.affected_sites}" +
+            "," + _json_str("total_occurrences") + ":" + "{api.total_occurrences}" +
+            "," + _json_str("sample_domain") + ":" + _json_str(api.sample_domain) + r"}"
+        j = j + 1
+
+    var site_items = ""
+    var k: i64 = 0
+    val site_n = summary.verdicts.len()
+    while k < site_n:
+        if k > 0:
+            site_items = site_items + ","
+        val v = summary.verdicts[k]
+        site_items = site_items +
+            r"{" + _json_str("url") + ":" + _json_str(v.url) +
+            "," + _json_str("domain") + ":" + _json_str(v.domain) +
+            "," + _json_str("survived") + ":" + "{v.hard_survival_ok}" +
+            "," + _json_str("healthy") + ":" + "{v.overall_healthy}" +
+            "," + _json_str("load_ms") + ":" + "{v.load_ms}" +
+            "," + _json_str("reflow_count") + ":" + "{v.reflow_count}" +
+            "," + _json_str("peak_rss_mb") + ":" + "{v.peak_rss_mb}" +
+            "," + _json_str("non_bg_pixel_pct") + ":" + _fmt_pct_2dp(v.non_bg_pixel_pct) +
+            "," + _json_str("rendered_glyph_count") + ":" + "{v.rendered_glyph_count}" +
+            "," + _json_str("scroll_width") + ":" + "{v.effective_scroll_width}" + r"}"
+        k = k + 1
+
+    r"{" +
+        _json_str("stage") + ":" + _json_str(summary.stage_name) +
+        "," + _json_str("total_urls") + ":" + "{summary.total_urls}" +
+        "," + _json_str("survived_urls") + ":" + "{summary.survived_urls}" +
+        "," + _json_str("fully_healthy_urls") + ":" + "{summary.fully_healthy_urls}" +
+        "," + _json_str("crashed_urls") + ":" + "{summary.crashed_urls}" +
+        "," + _json_str("hung_urls") + ":" + "{summary.hung_urls}" +
+        "," + _json_str("blank_screen_urls") + ":" + "{summary.blank_screen_urls}" +
+        "," + _json_str("crash_rate_pct") + ":" + _fmt_pct_2dp(summary.crash_rate_pct) +
+        "," + _json_str("survival_rate_pct") + ":" + _fmt_pct_2dp(summary.survival_rate_pct) +
+        "," + _json_str("blank_screen_rate_pct") + ":" + _fmt_pct_2dp(summary.blank_screen_rate_pct) +
+        "," + _json_str("peak_rss_mb_max") + ":" + "{summary.peak_rss_mb_max}" +
+        "," + _json_str("post_blank_rss_mb_max") + ":" + "{summary.post_blank_rss_mb_max}" +
+        "," + _json_str("invariant_failures") + ":[" + inv_items + "]" +
+        "," + _json_str("top_missing_apis") + ":[" + api_items + "]" +
+        "," + _json_str("site_verdicts") + ":[" + site_items + "]" +
+    r"}"
+
+# reason: Renders standalone HTML summary dashboard text for smoke-crawl health and Top-20 missing Web APIs
+@allow(primitive_api)
+pub fn render_smoke_dashboard_html(summary: SmokeCrawlSummary) -> text:
+    """Render a standalone HTML dashboard summarizing survival %, crash rate, blank-screen rate, memory peak, invariant breakdown, and Top-20 missing Web APIs."""
+    val stage_esc = _html_escape(summary.stage_name)
+    val survival_txt = _fmt_pct_2dp(summary.survival_rate_pct)
+    val crash_txt = _fmt_pct_2dp(summary.crash_rate_pct)
+    val blank_txt = _fmt_pct_2dp(summary.blank_screen_rate_pct)
+
+    var inv_rows = ""
+    for row in summary.invariant_breakdown:
+        val status_cls = if row.failed_sites == 0: "ok" else: "fail"
+        inv_rows = inv_rows +
+            "<tr><td><code>" + _html_escape(row.invariant_id) + "</code></td>" +
+            "<td>" + _html_escape(row.label) + "</td>" +
+            "<td class=\"" + status_cls + "\">" + "{row.failed_sites}" + "</td></tr>\n"
+
+    var api_rows = ""
+    if summary.top_missing_apis.len() == 0:
+        api_rows = "<tr><td colspan=\"5\">No missing Web API exceptions recorded.</td></tr>\n"
+    else:
+        var idx: i64 = 0
+        val cap = if summary.top_missing_apis.len() > 20: 20 else: summary.top_missing_apis.len()
+        while idx < cap:
+            val api = summary.top_missing_apis[idx]
+            api_rows = api_rows +
+                "<tr><td>" + "{api.rank}" + "</td>" +
+                "<td><code>" + _html_escape(api.api_signature) + "</code></td>" +
+                "<td>" + "{api.affected_sites}" + "</td>" +
+                "<td>" + "{api.total_occurrences}" + "</td>" +
+                "<td>" + _html_escape(api.sample_domain) + "</td></tr>\n"
+            idx = idx + 1
+
+    "<!DOCTYPE html>\n" +
+    "<html lang=\"en\">\n" +
+    "<head>\n" +
+    "  <meta charset=\"utf-8\">\n" +
+    "  <title>Simple Browser Smoke Crawl Dashboard — " + stage_esc + "</title>\n" +
+    "  <style>\n" +
+    r"    body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }" + "\n" +
+    r"    h1 { font-size: 22px; margin-bottom: 6px; }" + "\n" +
+    r"    .subtitle { color: #475569; margin-bottom: 20px; }" + "\n" +
+    r"    .kpis { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }" + "\n" +
+    r"    .card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px 18px; min-width: 150px; }" + "\n" +
+    r"    .card .label { font-size: 12px; text-transform: uppercase; color: #64748b; }" + "\n" +
+    r"    .card .value { font-size: 24px; font-weight: 700; margin-top: 4px; }" + "\n" +
+    r"    table { width: 100%; border-collapse: collapse; background: #ffffff; border: 1px solid #cbd5e1; margin-bottom: 24px; }" + "\n" +
+    r"    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 14px; }" + "\n" +
+    r"    th { background: #f1f5f9; font-weight: 600; }" + "\n" +
+    r"    .ok { color: #15803d; font-weight: 600; }" + "\n" +
+    r"    .fail { color: #b91c1c; font-weight: 700; }" + "\n" +
+    "  </style>\n" +
+    "</head>\n" +
+    "<body>\n" +
+    "  <h1>Simple Browser Smoke Crawl Dashboard</h1>\n" +
+    "  <div class=\"subtitle\">Stage: <strong>" + stage_esc + "</strong> | Crawled URLs: <strong>" + "{summary.total_urls}" + "</strong></div>\n" +
+    "  <div class=\"kpis\">\n" +
+    "    <div class=\"card\"><div class=\"label\">Survival Rate</div><div class=\"value\">" + survival_txt + "%</div></div>\n" +
+    "    <div class=\"card\"><div class=\"label\">Crash Rate</div><div class=\"value\">" + crash_txt + "%</div></div>\n" +
+    "    <div class=\"card\"><div class=\"label\">Blank-Screen Rate</div><div class=\"value\">" + blank_txt + "%</div></div>\n" +
+    "    <div class=\"card\"><div class=\"label\">Peak RSS Memory</div><div class=\"value\">" + "{summary.peak_rss_mb_max}" + " MB</div></div>\n" +
+    "    <div class=\"card\"><div class=\"label\">Fully Healthy URLs</div><div class=\"value\">" + "{summary.fully_healthy_urls}" + " / " + "{summary.total_urls}" + "</div></div>\n" +
+    "  </div>\n" +
+    "  <h2>7-Invariant Health Breakdown</h2>\n" +
+    "  <table>\n" +
+    "    <thead><tr><th>Invariant ID</th><th>Health Check</th><th>Failed URLs</th></tr></thead>\n" +
+    "    <tbody>\n" + inv_rows + "    </tbody>\n" +
+    "  </table>\n" +
+    "  <h2>Top-20 Missing DOM / CSS / Web APIs</h2>\n" +
+    "  <table>\n" +
+    "    <thead><tr><th>Rank</th><th>Missing API Signature</th><th>Affected Sites</th><th>Occurrences</th><th>Sample Domain</th></tr></thead>\n" +
+    "    <tbody>\n" + api_rows + "    </tbody>\n" +
+    "  </table>\n" +
+    "</body>\n" +
+    "</html>\n"

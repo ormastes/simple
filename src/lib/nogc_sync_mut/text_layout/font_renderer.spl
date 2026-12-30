@@ -76,12 +76,9 @@ fn _adv_ascii_slot(identity: text, font_size: i32) -> i32:
             return i
         i = i + 1
     -1
-var _adv_overflow_identity: [text] = []
-var _adv_overflow_size: [i32] = []
-var _adv_overflow_cp: [i32] = []
-var _adv_overflow_val: [i32] = []
-val _ADV_OVERFLOW_CAP: i32 = 1024
-var _adv_overflow_cursor: i32 = 0
+var _adv_overflow_map: Dict<text, i32> = {}
+var _adv_overflow_count: i32 = 0
+val _ADV_OVERFLOW_CAP: i32 = 16384
 
 # ---------------------------------------------------------------------------
 # Per-face ASCII glyph-id table (2026-09-12). A glyph id is a property of the
@@ -468,12 +465,9 @@ fn _adv_cache_lookup(identity: text, font_size: i32, codepoint: i32) -> i32:
         if slot >= 0:
             return _adv_ascii_vals[slot][codepoint - _ADV_ASCII_LO]
         return -1
-    var i: i32 = 0
-    while i < _adv_overflow_cp.len():
-        if (_adv_overflow_cp[i] == codepoint and _adv_overflow_size[i] == font_size and
-            _adv_overflow_identity[i] == identity):
-            return _adv_overflow_val[i]
-        i = i + 1
+    val key = "{identity}\t{font_size}\t{codepoint}"
+    if _adv_overflow_map.has(key):
+        return _adv_overflow_map[key]
     -1
 
 fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32):
@@ -499,19 +493,13 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
         bucket[codepoint - _ADV_ASCII_LO] = advance
         _adv_ascii_vals[slot] = bucket
         return
-    if _adv_overflow_cp.len() < _ADV_OVERFLOW_CAP:
-        _adv_overflow_identity = _adv_overflow_identity.push(identity)
-        _adv_overflow_size = _adv_overflow_size.push(font_size)
-        _adv_overflow_cp = _adv_overflow_cp.push(codepoint)
-        _adv_overflow_val = _adv_overflow_val.push(advance)
-        return
-    # Bounded ring-buffer overwrite once full -- same pattern as
-    # _resolved_font_metric_store above, never grows unbounded.
-    _adv_overflow_identity[_adv_overflow_cursor] = identity
-    _adv_overflow_size[_adv_overflow_cursor] = font_size
-    _adv_overflow_cp[_adv_overflow_cursor] = codepoint
-    _adv_overflow_val[_adv_overflow_cursor] = advance
-    _adv_overflow_cursor = (_adv_overflow_cursor + 1) % _ADV_OVERFLOW_CAP
+    if _adv_overflow_count >= _ADV_OVERFLOW_CAP:
+        _adv_overflow_map = {}
+        _adv_overflow_count = 0
+    val key = "{identity}\t{font_size}\t{codepoint}"
+    if not _adv_overflow_map.has(key):
+        _adv_overflow_count = _adv_overflow_count + 1
+    _adv_overflow_map[key] = advance
 use std.nogc_sync_mut.sffi.spl_fonts.{FontFaceBytes, FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
 use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, font_face_spec_weight, sfnt_face_blob}
 use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
@@ -521,9 +509,15 @@ use std.nogc_sync_mut.text_layout.font_provider.{
     browser_font_candidates_for_family,
     browser_font_family_category,
     browser_font_family_for_style,
+    browser_font_face_source_from_family_value,
     browser_host_has_measured_face_set,
     browser_family_has_host_face,
     browser_platform_hangul_faces,
+    browser_platform_hangul_bold_faces,
+    browser_platform_hangul_serif_faces,
+    browser_platform_hangul_serif_bold_faces,
+    browser_platform_hangul_mono_faces,
+    browser_platform_hangul_mono_bold_faces,
     browser_bundled_font_path_for_family
 }
 use std.nogc_sync_mut.text_layout.font_rasterizer.{
@@ -952,7 +946,19 @@ fn _browser_default_font_lock_release(active: Mutex):
     _font_mutex_release(active)
 
 fn _browser_default_font_cache_key(family: text) -> text:
-    if family.trim().starts_with("__simple_font_face__|"):
+    val trimmed = family.trim()
+    if trimmed.starts_with("__simple_font_face__|"):
+        val rest = trimmed.substring(21, trimmed.byte_len())
+        val sep = rest.index_of("|")
+        val source = if sep >= 0: rest.substring(0, sep).trim() else: rest.trim()
+        if (
+            source.starts_with("/usr/share/fonts/") or
+            source.starts_with("/usr/local/share/fonts/") or
+            source.starts_with("/System/Library/Fonts/") or
+            source.starts_with("/Library/Fonts/") or
+            source.starts_with("C:\\Windows\\Fonts\\")
+        ):
+            return "__sys_face__|" + source
         return ""
     val candidates = browser_font_candidates_for_family(family)
     if candidates.len() == 0:
@@ -1383,6 +1389,8 @@ fn _browser_default_for_family_cached(family: text) -> (FontRenderer, bool):
         _browser_default_font_families = _browser_default_font_families.push(cache_key)
         _browser_default_font_paths = _browser_default_font_paths.push(resolved_path)
         _browser_default_font_lock_release(store_lock)
+        _browser_default_font_live_store(cache_key, renderer)
+        return (renderer, true)
     (renderer, false)
 
 # GLYPH-FIX-3 (2026-07-19): gated producer-side atlas probe. Prints the
@@ -3771,6 +3779,22 @@ class FontRenderer:
                         (index_meta[2] as i32) * 1000
                     _adv_cache_store(_adv_identity, font_size, codepoint, _adv_index)
                     return _adv_index
+            if _gid < 0:
+                # Non-ASCII codepoint on a selected-outline blob: read hmtx
+                # advance directly via O(log G) raw cmap lookup, skipping both
+                # the redundant has_glyph cmap pass and full CFF/glyf outline
+                # decoding in sfnt_measure_glyph_into.
+                var cp_meta: [i64] = [0; 20]
+                val _sa_cp_t0 = _fr_probe_now()
+                sfnt_glyph_advance_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), cp_meta)
+                _fr_probe_add_gadv_sfnt(_fr_probe_now() - _sa_cp_t0)
+                if cp_meta[7] == 310031 and cp_meta[2] > 0:
+                    val _adv_cp = if cp_meta[18] > 0:
+                        cp_meta[18] as i32
+                    else:
+                        (cp_meta[2] as i32) * 1000
+                    _adv_cache_store(_adv_identity, font_size, codepoint, _adv_cp)
+                    return _adv_cp
         var rast_has_glyph = false
         if val Some(active_rasterizer) = self.ttf_rasterizer:
             rast_has_glyph = active_rasterizer.has_glyph(codepoint.to_i64())
@@ -3879,6 +3903,7 @@ class FontRenderer:
         # flat array reads. The slot is re-resolved after any miss, since a
         # miss can create or evict slots.
         var slot = if _run_identity != "": _adv_ascii_slot(_run_identity, font_size) else: -1
+        val blob_backed_run = _run_identity.starts_with("unmanaged=") or _run_identity.starts_with("sha256=")
         while ci < content_len:
             val cp = content_cps[ci] as i32
             # A combining mark takes no advance and no kern (Chrome 159 /
@@ -3904,7 +3929,7 @@ class FontRenderer:
                 if kern_memo != _KERN_EMPTY:
                     _fr_probe_add_kern(0, true)
                     cumulative = cumulative + (kern_memo as i64)
-                else:
+                elif not blob_backed_run or (prev_cp >= _ADV_ASCII_LO and prev_cp <= _ADV_ASCII_HI and cp >= _ADV_ASCII_LO and cp <= _ADV_ASCII_HI):
                     val kern_live = self.horizontal_kern_milli(prev_cp, cp, font_size)
                     _kern_cache_store_slot(slot, prev_cp, cp, kern_live)
                     cumulative = cumulative + (kern_live as i64)
@@ -3919,8 +3944,11 @@ class FontRenderer:
                     mk = mk + 1
                 mark_start = -1
             # The slot cache stores MILLI-pixels (see `get_glyph_advance_milli`),
-            # so this is still exactly one lookup per character.
-            val adv_memo = _adv_cache_lookup_slot(slot, cp)
+            # so this is still one lookup per ASCII character and one overflow
+            # Dict lookup per non-ASCII character (skipping whole-blob copies).
+            var adv_memo = _adv_cache_lookup_slot(slot, cp)
+            if adv_memo <= 0 and _run_identity != "" and (cp < _ADV_ASCII_LO or cp > _ADV_ASCII_HI):
+                adv_memo = _adv_cache_lookup(_run_identity, font_size, cp)
             if adv_memo > 0:
                 _fr_probe_add_adv(true)
                 cumulative = cumulative + (adv_memo as i64)
@@ -3934,14 +3962,16 @@ class FontRenderer:
                     glyph_advance as i64
                 else:
                     ((font_size * 55 / 100) as i64) * 1000)
-                if _run_identity != "":
+                if _run_identity != "" and cp >= _ADV_ASCII_LO and cp <= _ADV_ASCII_HI:
                     slot = _adv_ascii_slot(_run_identity, font_size)
             prev_cp = cp
             ci = ci + 1
         boundaries[content_len] = cumulative
         # Snap to exact integer font-unit sums when every step lies on the face's
         # unitsPerEm grid so long runs keep zero milli-rounding drift.
-        val upem = _fr_units_per_em(_run_identity, self.selected_outline.bytes)
+        var upem = _fr_units_per_em_known(_run_identity)
+        if upem < 0:
+            upem = _fr_units_per_em(_run_identity, self.selected_outline.bytes)
         if upem > 0 and content_len > 0:
             val grid_den = (font_size as i64) * 1000
             var on_grid = true
@@ -6264,6 +6294,109 @@ fn _resolve_font_metrics_with_language_config(family: text, content: text, font_
     _fr_probe_add_wpush(_fr_probe_now() - _fr_wp0)
     resolved
 
+fn _face_source_is_cjk_capable(face_src: text) -> bool:
+    if face_src == "":
+        return false
+    val lower_f = face_src.lower()
+    (lower_f.contains("notosanscjk") or lower_f.contains("notoserifcjk") or
+        lower_f.contains("applesdgothic") or lower_f.contains("applegothic") or
+        lower_f.contains("malgun") or lower_f.contains("batang") or
+        lower_f.contains("gulim") or lower_f.contains("nanum"))
+
+fn _face_source_is_bold(face_src: text) -> bool:
+    if face_src == "":
+        return false
+    val src_low = face_src.lower()
+    if src_low.contains("bold") or src_low.contains("bd."):
+        return true
+    if src_low.ends_with("consolab.ttf") or src_low.ends_with("consolaz.ttf") or src_low.ends_with("segoeuib.ttf") or src_low.ends_with("segoeuiz.ttf"):
+        return true
+    if (src_low.contains("helvetica.ttc") or src_low.contains("menlo.ttc") or src_low.contains("times.ttc")) and (src_low.ends_with(".ttc#1") or src_low.ends_with(".ttc#3")):
+        return true
+    false
+
+fn _unwrap_font_face_family_suffix(family: text, face_src: text) -> text:
+    if face_src == "":
+        return family
+    val prefix_blen = "__simple_font_face__|".byte_len() + face_src.byte_len() + 1
+    val fam_blen = family.byte_len()
+    if prefix_blen < fam_blen:
+        return family.substring(prefix_blen, fam_blen)
+    family
+
+fn _select_hangul_fallback_family(family: text, face_src: text) -> text:
+    val is_bold = _face_source_is_bold(face_src)
+    val cat = _resolved_font_category(family)
+    val base_family = _unwrap_font_face_family_suffix(family, face_src)
+    if cat == "serif" or (cat == "" and browser_host_has_measured_face_set()):
+        if is_bold:
+            val sb = browser_platform_hangul_serif_bold_faces()
+            if sb.len() > 0:
+                return "__simple_font_face__|" + sb[0] + "|" + base_family
+        val sr = browser_platform_hangul_serif_faces()
+        if sr.len() > 0:
+            return "__simple_font_face__|" + sr[0] + "|" + base_family
+    if cat == "mono":
+        if is_bold:
+            val mb = browser_platform_hangul_mono_bold_faces()
+            if mb.len() > 0:
+                return "__simple_font_face__|" + mb[0] + "|" + base_family
+        val mr = browser_platform_hangul_mono_faces()
+        if mr.len() > 0:
+            return "__simple_font_face__|" + mr[0] + "|" + base_family
+    if is_bold:
+        val hb = browser_platform_hangul_bold_faces()
+        if hb.len() > 0:
+            return "__simple_font_face__|" + hb[0] + "|" + base_family
+    val faces = browser_platform_hangul_faces()
+    if faces.len() > 0:
+        return "__simple_font_face__|" + faces[0] + "|" + base_family
+    ""
+
+fn _codepoints_have_hangul(codepoints: [i64]) -> bool:
+    for codepoint in codepoints:
+        if ((codepoint >= 0xAC00 and codepoint <= 0xD7AF) or
+            (codepoint >= 0x1100 and codepoint <= 0x11FF) or
+            (codepoint >= 0x3130 and codepoint <= 0x318F)):
+            return true
+    false
+
+fn _family_primary_is_latin_only_host_face(family: text) -> bool:
+    if browser_bundled_font_path_for_family(family) != "":
+        return false
+    val face_src = browser_font_face_source_from_family_value(family)
+    if face_src != "":
+        val low = face_src.lower()
+        return (low.contains("/liberation/") or low.contains("/dejavu/") or
+            low.ends_with("/helvetica.ttc#0") or low.ends_with("/helvetica.ttc#1") or
+            low.ends_with("/times.ttc#0") or low.ends_with("/times.ttc#1") or
+            low.ends_with("/times.ttc#2") or low.ends_with("/times.ttc#3") or
+            low.ends_with("/menlo.ttc#0") or low.ends_with("/menlo.ttc#1") or
+            low.contains("/arial") or low.contains("/times") or
+            low.contains("/consola") or low.contains("/cour") or
+            low.contains("/segoeui") or low.contains("/tahoma"))
+    val candidates = browser_font_candidates_for_family(family)
+    if candidates.len() == 0:
+        return false
+    val head_low = candidates[0].lower()
+    (head_low.contains("/liberation/") or head_low.contains("/dejavu/") or
+        head_low.contains("/helvetica.ttc") or head_low.contains("/times.ttc") or
+        head_low.contains("/menlo.ttc") or head_low.contains("/arial") or
+        head_low.contains("/consola") or head_low.contains("/cour") or
+        head_low.contains("/segoeui") or head_low.contains("/tahoma"))
+
+fn _resolved_font_unshaped_used_face_units(resolved_family: text) -> [i64]:
+    if not browser_host_has_measured_face_set():
+        return []
+    val face_src = browser_font_face_source_from_family_value(resolved_family)
+    if _face_source_is_cjk_capable(face_src):
+        return _browser_face_line_units(face_src)
+    if resolved_family == "Noto Sans SC" or resolved_family == "Noto Serif SC":
+        val bundled_path = browser_bundled_font_path_for_family(resolved_family)
+        if bundled_path != "":
+            return _browser_face_line_units(bundled_path)
+    []
+
 # First CJK-range codepoint the bound face cannot draw decides the fallback:
 # Hangul -> the platform Korean face when present; otherwise the bundled
 # Noto Sans/Serif SC (Han + kana coverage). Returns "" when the face covers
@@ -6272,12 +6405,9 @@ fn _resolve_font_metrics_with_language_config(family: text, content: text, font_
 fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, codepoints: [i64]) -> text:
     if browser_bundled_font_path_for_family(family) != "":
         return ""
-    if family.starts_with("__simple_font_face__|"):
-        val lower_f = family.lower()
-        if (lower_f.contains("notosanscjk") or lower_f.contains("notoserifcjk") or
-            lower_f.contains("applesdgothic") or lower_f.contains("applegothic") or
-            lower_f.contains("malgun")):
-            return ""
+    val face_src = browser_font_face_source_from_family_value(family)
+    if _face_source_is_cjk_capable(face_src):
+        return ""
     var missing = false
     var hangul = false
     for codepoint in codepoints:
@@ -6294,12 +6424,9 @@ fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, code
     if not missing:
         return ""
     if hangul:
-        val lower_fam = family.lower()
-        if (lower_fam.contains("bold") or lower_fam.contains("bd.")) and file_exists("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"):
-            return "__simple_font_face__|/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc|" + family
-        val faces = browser_platform_hangul_faces()
-        if faces.len() > 0:
-            return "__simple_font_face__|" + faces[0] + "|" + family
+        val hangul_fb = _select_hangul_fallback_family(family, face_src)
+        if hangul_fb != "":
+            return hangul_fb
     if _resolved_font_category(family) == "serif":
         return "Noto Serif SC"
     "Noto Sans SC"
@@ -6334,6 +6461,12 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     if val Some(sc) = selected_candidate:
         resolved_family = sc.family
         expected_identity = selected_font_asset_normal_identity(sc)
+    elif complex_script == 0 and _codepoints_have_hangul(codepoints) and _family_primary_is_latin_only_host_face(resolved_family):
+        val direct_hangul = _select_hangul_fallback_family(
+            resolved_family, browser_font_face_source_from_family_value(resolved_family)
+        )
+        if direct_hangul != "":
+            resolved_family = direct_hangul
     val cacheable = _resolved_font_metrics_cacheable(resolved_family, content)
     _fr_probe_add_cls(_fr_probe_now() - _fr_cls0)
     if cacheable and expected_identity != "":
@@ -6436,6 +6569,10 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     # an approximation of it.
     val character_count = codepoints.len()
     val valid = identity != "" and advances.len() == character_count
+    val fallback_face_units = if valid:
+        if shaped.valid: shaped.face_units else: _resolved_font_unshaped_used_face_units(resolved_family)
+    else:
+        []
     val resolved = ResolvedFontMetrics(
         valid: valid,
         family: resolved_family,
@@ -6446,7 +6583,7 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
         reason: if valid and (complex_script == 0 or shaped.valid): "resolved" else if valid: "font-shaping-unavailable" else: "font-identity-unavailable",
         glyph_run: shaped.payload,
         glyph_pens_64: if valid: shaped.pens_64 else: [],
-        used_face_units: if valid and shaped.valid: shaped.face_units else: [],
+        used_face_units: fallback_face_units,
         shaping_required: complex_script != 0,
         width_milli: if valid: width_milli else: -1,
         width_q20: if valid: width_exact[1] else: -1
@@ -6554,7 +6691,8 @@ pub fn resolve_font_metrics_with_language_milli(family: text, content: text, fon
                 width_q20 = _fr_scale_round(at_ref.width_q20, s266, (ref_px as i64) * 64)
     ResolvedFontMetrics(valid: true, family: at_ref.family, identity: at_ref.identity, advances: advances,
         width: width as i32, line_height: line_height as i32, reason: at_ref.reason,
-        glyph_run: at_ref.glyph_run, shaping_required: false, width_milli: width_milli, width_q20: width_q20)
+        glyph_run: at_ref.glyph_run, used_face_units: at_ref.used_face_units,
+        shaping_required: false, width_milli: width_milli, width_q20: width_q20)
 
 # Glyph index of an atlas tile cell. A tile pass resets the atlas first, so no
 # other cell can match it.

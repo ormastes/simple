@@ -1,0 +1,1123 @@
+# Pure-Simple VP9 Bitstream/Superframe & AV1 OBU/Sequence-Header Parsers
+#
+# Implements:
+# - MSB-first BitReader (with VP9 s(n) signed fields and AV1 uvlc())
+# - VP9 Annex B superframe index parser (`vp9_parse_superframe_index`)
+# - VP9 Spec §6.2 uncompressed header parser (`vp9_parse_uncompressed_header`,
+#   `vp9_parse_uncompressed_header_with_budget`) with strict `ResourceBudget`
+#   dimension bounds
+# - AV1 Spec §5.3 Open Bitstream Unit (OBU) bounded parser (`av1_parse_obus_bounded`)
+#   with LEB128 size decoding and extension header extraction
+# - AV1 Spec §5.5 Sequence Header parser (`av1_parse_sequence_header`,
+#   `av1_parse_sequence_header_with_budget`)
+#
+# Pure Simple, zero OS/IO/FFI dependencies.
+
+use std.common.media.core.{ResourceBudget}
+
+# ============================================================================
+# VP9 & AV1 Normative Constants
+# ============================================================================
+
+pub val VP9_KEY_FRAME: i64 = 0
+pub val VP9_INTER_FRAME: i64 = 1
+
+pub val VP9_SYNC_BYTE_0: i64 = 0x49
+pub val VP9_SYNC_BYTE_1: i64 = 0x83
+pub val VP9_SYNC_BYTE_2: i64 = 0x42
+
+pub val VP9_CS_UNKNOWN: i64 = 0
+pub val VP9_CS_BT_601: i64 = 1
+pub val VP9_CS_BT_709: i64 = 2
+pub val VP9_CS_SMPTE_170: i64 = 3
+pub val VP9_CS_SMPTE_240: i64 = 4
+pub val VP9_CS_BT_2020: i64 = 5
+pub val VP9_CS_RESERVED: i64 = 6
+pub val VP9_CS_RGB: i64 = 7
+
+pub val AV1_OBU_SEQUENCE_HEADER: i64 = 1
+pub val AV1_OBU_TEMPORAL_DELIMITER: i64 = 2
+pub val AV1_OBU_FRAME_HEADER: i64 = 3
+pub val AV1_OBU_TILE_GROUP: i64 = 4
+pub val AV1_OBU_METADATA: i64 = 5
+pub val AV1_OBU_FRAME: i64 = 6
+pub val AV1_OBU_REDUNDANT_FRAME_HEADER: i64 = 7
+pub val AV1_OBU_TILE_LIST: i64 = 8
+pub val AV1_OBU_PADDING: i64 = 15
+
+# ============================================================================
+# MSB-First BitReader
+# ============================================================================
+
+# reason: low-level MSB-first bitstream cursor tracking byte and bit indices
+@allow(primitive_api)
+pub class BitReader:
+    data: [u8]
+    byte_pos: i64
+    bit_pos: i64
+
+# reason: bitstream cursor primitive bit-width reads and position queries
+@allow(primitive_api)
+impl BitReader:
+    # reason: construct MSB-first bit reader at byte offset 0
+    @allow(primitive_api)
+    pub static fn new(data: [u8]) -> BitReader:
+        BitReader(data: data, byte_pos: 0, bit_pos: 0)
+
+    # reason: construct MSB-first bit reader at an explicit byte offset
+    @allow(primitive_api)
+    pub static fn from_offset(data: [u8], start_byte: i64) -> BitReader:
+        val clamped = if start_byte < 0: 0 else: start_byte
+        BitReader(data: data, byte_pos: clamped, bit_pos: 0)
+
+    # reason: returns exact count of unread bits remaining in slice
+    @allow(primitive_api)
+    pub fn remaining_bits() -> i64:
+        val rem_bytes = self.data.len() - self.byte_pos
+        if rem_bytes <= 0:
+            return 0
+        rem_bytes * 8 - self.bit_pos
+
+    # reason: returns current bit offset from start of buffer
+    @allow(primitive_api)
+    pub fn bit_offset() -> i64:
+        self.byte_pos * 8 + self.bit_pos
+
+    # reason: reads a single MSB-first bit (0 or 1)
+    @allow(primitive_api)
+    pub me read_bit() -> Result<i64, text>:
+        if self.remaining_bits() < 1:
+            return Err("bitreader: unexpected EOF reading 1 bit")
+        val b = self.data[self.byte_pos] as i64
+        val bit = (b >> (7 - self.bit_pos)) & 1
+        self.bit_pos = self.bit_pos + 1
+        if self.bit_pos == 8:
+            self.bit_pos = 0
+            self.byte_pos = self.byte_pos + 1
+        Ok(bit)
+
+    # reason: reads a single bit as a boolean flag
+    @allow(primitive_api)
+    pub me read_bool() -> Result<bool, text>:
+        val r = self.read_bit()
+        if val Err(e) = r:
+            return Err(e)
+        Ok(r.unwrap() == 1)
+
+    # reason: reads 0..56 unsigned MSB-first bits as i64
+    @allow(primitive_api)
+    pub me read_bits(count: i64) -> Result<i64, text>:
+        if count == 0:
+            return Ok(0)
+        if count < 0 or count > 56:
+            return Err("bitreader: invalid bit count {count}")
+        if self.remaining_bits() < count:
+            return Err("bitreader: unexpected EOF reading {count} bits")
+        var out: i64 = 0
+        var i: i64 = 0
+        while i < count:  # cpu-lane-loop-ok: bounded <= 56 bits per field
+            val b = self.data[self.byte_pos] as i64
+            val bit = (b >> (7 - self.bit_pos)) & 1
+            out = (out << 1) | bit
+            self.bit_pos = self.bit_pos + 1
+            if self.bit_pos == 8:
+                self.bit_pos = 0
+                self.byte_pos = self.byte_pos + 1
+            i = i + 1
+        Ok(out)
+
+    # reason: VP9 Spec §4.10.3 s(n) magnitude-plus-sign bit decoder
+    @allow(primitive_api)
+    pub me read_vp9_signed(magnitude_bits: i64) -> Result<i64, text>:
+        val mag_r = self.read_bits(magnitude_bits)
+        if val Err(e) = mag_r:
+            return Err(e)
+        val sign_r = self.read_bit()
+        if val Err(e) = sign_r:
+            return Err(e)
+        val mag = mag_r.unwrap()
+        if sign_r.unwrap() == 1:
+            return Ok(-mag)
+        Ok(mag)
+
+    # reason: AV1 Spec §4.10.3 unsigned variable-length exponential-Golomb uvlc()
+    @allow(primitive_api)
+    pub me read_uvlc() -> Result<i64, text>:
+        var leading_zeros: i64 = 0
+        while true:  # cpu-lane-loop-ok: bounded by remaining_bits() and 32-bit uvlc cap
+            val bit_r = self.read_bit()
+            if val Err(e) = bit_r:
+                return Err(e)
+            if bit_r.unwrap() == 1:
+                break
+            leading_zeros = leading_zeros + 1
+            if leading_zeros > 64:
+                return Err("bitreader: runaway uvlc leading zeros")
+        if leading_zeros >= 32:
+            return Ok(4294967295)
+        if leading_zeros == 0:
+            return Ok(0)
+        val val_r = self.read_bits(leading_zeros)
+        if val Err(e) = val_r:
+            return Err(e)
+        Ok(val_r.unwrap() + (1 << leading_zeros) - 1)
+
+    pub me align_byte():
+        if self.bit_pos > 0:
+            self.bit_pos = 0
+            self.byte_pos = self.byte_pos + 1
+
+# ============================================================================
+# VP9 Annex B Superframes & §6.2 Uncompressed Header
+# ============================================================================
+
+# reason: byte offset/size descriptor for a VP9 frame or Annex B superframe sub-frame
+@allow(primitive_api)
+pub struct Vp9FrameSlice:
+    offset: i64
+    size: i64
+    index: i64
+    is_superframe_member: bool
+
+# reason: decoded VP9 §6.2 uncompressed frame header scalar fields
+@allow(primitive_api)
+pub struct Vp9FrameHeader:
+    profile: i64
+    show_existing_frame: bool
+    frame_to_show_map_idx: i64
+    frame_type: i64
+    show_frame: bool
+    error_resilient_mode: bool
+    intra_only: bool
+    bit_depth: i64
+    color_space: i64
+    color_range: i64
+    subsampling_x: i64
+    subsampling_y: i64
+    frame_width: i64
+    frame_height: i64
+    render_width: i64
+    render_height: i64
+    loop_filter_level: i64
+    loop_filter_sharpness: i64
+    base_q_idx: i64
+    tile_cols_log2: i64
+    tile_rows_log2: i64
+    compressed_header_size: i64
+
+fn _slice_u8(src: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < length:  # cpu-lane-loop-ok: bounded payload copy
+        out.push(src[start + i])
+        i = i + 1
+    out
+
+pub fn vp9_parse_superframe_index(packet: [u8]) -> Result<[Vp9FrameSlice], text>:
+    """Parse VP9 Annex B superframe index, returning bounded non-overlapping frame slices."""
+    val total_len = packet.len()
+    if total_len == 0:
+        return Err("vp9: empty packet")
+
+    val last_byte = packet[total_len - 1] as i64
+    if (last_byte & 0xE0) != 0xC0:
+        return Ok([Vp9FrameSlice(
+            offset: 0,
+            size: total_len,
+            index: 0,
+            is_superframe_member: false
+        )])
+
+    val bytes_per_framesize = ((last_byte >> 3) & 0x03) + 1
+    val frames_in_superframe = (last_byte & 0x07) + 1
+    val index_size = 2 + frames_in_superframe * bytes_per_framesize
+
+    if total_len < index_size:
+        return Err("vp9: packet shorter ({total_len}) than superframe index ({index_size})")
+
+    val index_start = total_len - index_size
+    val start_marker = packet[index_start] as i64
+    if start_marker != last_byte:
+        return Err("vp9: superframe start marker {start_marker} does not match end marker {last_byte}")
+
+    var slices: [Vp9FrameSlice] = []
+    var running_offset: i64 = 0
+    var entry_pos = index_start + 1
+    var f: i64 = 0
+    while f < frames_in_superframe:  # cpu-lane-loop-ok: Annex B caps frames_in_superframe to 1..8
+        var frame_sz: i64 = 0
+        var b: i64 = 0
+        while b < bytes_per_framesize:  # cpu-lane-loop-ok: Annex B caps bytes_per_framesize to 1..4
+            frame_sz = frame_sz | ((packet[entry_pos + b] as i64) << (b * 8))
+            b = b + 1
+        entry_pos = entry_pos + bytes_per_framesize
+
+        if frame_sz <= 0:
+            return Err("vp9: non-positive superframe sub-frame size {frame_sz} at index {f}")
+        if running_offset + frame_sz > index_start:
+            return Err("vp9: superframe sub-frame {f} overruns payload boundary {index_start}")
+
+        slices.push(Vp9FrameSlice(
+            offset: running_offset,
+            size: frame_sz,
+            index: f,
+            is_superframe_member: true
+        ))
+        running_offset = running_offset + frame_sz
+        f = f + 1
+
+    if running_offset != index_start:
+        return Err("vp9: superframe sub-frame sum {running_offset} != payload length {index_start}")
+
+    Ok(slices)
+
+fn _vp9_read_sync_code(br: BitReader) -> Result<bool, text>:
+    val s0_r = br.read_bits(8)
+    if val Err(e) = s0_r: return Err(e)
+    val s1_r = br.read_bits(8)
+    if val Err(e) = s1_r: return Err(e)
+    val s2_r = br.read_bits(8)
+    if val Err(e) = s2_r: return Err(e)
+    if s0_r.unwrap() != VP9_SYNC_BYTE_0 or s1_r.unwrap() != VP9_SYNC_BYTE_1 or s2_r.unwrap() != VP9_SYNC_BYTE_2:
+        return Err("vp9: invalid frame sync code (expected 0x49 0x83 0x42)")
+    Ok(true)
+
+fn _vp9_read_color_config(br: BitReader, profile: i64) -> Result<(i64, i64, i64, i64, i64), text>:
+    var bit_depth: i64 = 8
+    if profile >= 2:
+        val ten_twelve_r = br.read_bit()
+        if val Err(e) = ten_twelve_r: return Err(e)
+        bit_depth = if ten_twelve_r.unwrap() == 1: 12 else: 10
+
+    val cs_r = br.read_bits(3)
+    if val Err(e) = cs_r: return Err(e)
+    val color_space = cs_r.unwrap()
+    if color_space == VP9_CS_RESERVED:
+        return Err("vp9: reserved color_space 6 in uncompressed header")
+
+    var color_range: i64 = 0
+    var sub_x: i64 = 1
+    var sub_y: i64 = 1
+
+    if color_space != VP9_CS_RGB:
+        val cr_r = br.read_bit()
+        if val Err(e) = cr_r: return Err(e)
+        color_range = cr_r.unwrap()
+        if profile == 1 or profile == 3:
+            val sx_r = br.read_bit()
+            if val Err(e) = sx_r: return Err(e)
+            val sy_r = br.read_bit()
+            if val Err(e) = sy_r: return Err(e)
+            val rz_r = br.read_bit()
+            if val Err(e) = rz_r: return Err(e)
+            if rz_r.unwrap() != 0:
+                return Err("vp9: non-zero reserved bit in color_config")
+            sub_x = sx_r.unwrap()
+            sub_y = sy_r.unwrap()
+        else:
+            sub_x = 1
+            sub_y = 1
+    else:
+        color_range = 1
+        if profile == 1 or profile == 3:
+            sub_x = 0
+            sub_y = 0
+            val rz_r = br.read_bit()
+            if val Err(e) = rz_r: return Err(e)
+            if rz_r.unwrap() != 0:
+                return Err("vp9: non-zero reserved bit in RGB color_config")
+        else:
+            return Err("vp9: CS_RGB requires profile 1 or 3")
+
+    Ok((bit_depth, color_space, color_range, sub_x, sub_y))
+
+fn _vp9_read_frame_and_render_size(br: BitReader, budget: ResourceBudget) -> Result<(i64, i64, i64, i64), text>:
+    val w_r = br.read_bits(16)
+    if val Err(e) = w_r: return Err(e)
+    val h_r = br.read_bits(16)
+    if val Err(e) = h_r: return Err(e)
+    val fw = w_r.unwrap() + 1
+    val fh = h_r.unwrap() + 1
+    val dim_chk = budget.check_dimensions(fw, fh)
+    if val Err(_ce) = dim_chk:
+        return Err("vp9: frame dimensions {fw}x{fh} exceed ResourceBudget max_pixels {budget.max_pixels}")
+
+    val diff_r = br.read_bool()
+    if val Err(e) = diff_r: return Err(e)
+    var rw = fw
+    var rh = fh
+    if diff_r.unwrap():
+        val rw_r = br.read_bits(16)
+        if val Err(e) = rw_r: return Err(e)
+        val rh_r = br.read_bits(16)
+        if val Err(e) = rh_r: return Err(e)
+        rw = rw_r.unwrap() + 1
+        rh = rh_r.unwrap() + 1
+        val rdim_chk = budget.check_dimensions(rw, rh)
+        if val Err(_rce) = rdim_chk:
+            return Err("vp9: render dimensions {rw}x{rh} exceed ResourceBudget max_pixels {budget.max_pixels}")
+
+    Ok((fw, fh, rw, rh))
+
+fn _vp9_read_delta_q(br: BitReader) -> Result<i64, text>:
+    val coded_r = br.read_bool()
+    if val Err(e) = coded_r: return Err(e)
+    if coded_r.unwrap():
+        return br.read_vp9_signed(4)
+    Ok(0)
+
+fn _vp9_calc_min_log2_tile_cols(sb64_cols: i64) -> i64:
+    var min_log2: i64 = 0
+    while (64 << min_log2) < sb64_cols:  # cpu-lane-loop-ok: bounded <= 10 shifts for VP9 16-bit width
+        min_log2 = min_log2 + 1
+    min_log2
+
+fn _vp9_calc_max_log2_tile_cols(sb64_cols: i64) -> i64:
+    var max_log2: i64 = 1
+    while (sb64_cols >> max_log2) >= 4:  # cpu-lane-loop-ok: bounded <= 10 shifts for VP9 16-bit width
+        max_log2 = max_log2 + 1
+    max_log2 - 1
+
+pub fn vp9_parse_uncompressed_header_with_budget(
+    frame: [u8],
+    budget: ResourceBudget
+) -> Result<Vp9FrameHeader, text>:
+    """Parse VP9 Spec §6.2 uncompressed frame header with explicit ResourceBudget enforcement."""
+    val in_chk = budget.check_input_bytes(frame.len())
+    if val Err(_ie) = in_chk:
+        return Err("vp9: frame length {frame.len()} exceeds ResourceBudget max_input_bytes {budget.max_input_bytes}")
+    if frame.len() == 0:
+        return Err("vp9: empty frame buffer")
+
+    val br = BitReader.new(frame)
+
+    val marker_r = br.read_bits(2)
+    if val Err(e) = marker_r: return Err(e)
+    if marker_r.unwrap() != 2:
+        return Err("vp9: invalid frame_marker (expected 0b10)")
+
+    val low_r = br.read_bit()
+    if val Err(e) = low_r: return Err(e)
+    val high_r = br.read_bit()
+    if val Err(e) = high_r: return Err(e)
+    val profile = (high_r.unwrap() << 1) | low_r.unwrap()
+    if profile == 3:
+        val rz_r = br.read_bit()
+        if val Err(e) = rz_r: return Err(e)
+        if rz_r.unwrap() != 0:
+            return Err("vp9: profile 3 reserved_zero bit must be 0")
+
+    val show_existing_r = br.read_bool()
+    if val Err(e) = show_existing_r: return Err(e)
+    if show_existing_r.unwrap():
+        val idx_r = br.read_bits(3)
+        if val Err(e) = idx_r: return Err(e)
+        return Ok(Vp9FrameHeader(
+            profile: profile,
+            show_existing_frame: true,
+            frame_to_show_map_idx: idx_r.unwrap(),
+            frame_type: VP9_INTER_FRAME,
+            show_frame: true,
+            error_resilient_mode: false,
+            intra_only: false,
+            bit_depth: if profile >= 2: 10 else: 8,
+            color_space: VP9_CS_UNKNOWN,
+            color_range: 0,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            frame_width: 0,
+            frame_height: 0,
+            render_width: 0,
+            render_height: 0,
+            loop_filter_level: 0,
+            loop_filter_sharpness: 0,
+            base_q_idx: 0,
+            tile_cols_log2: 0,
+            tile_rows_log2: 0,
+            compressed_header_size: 0
+        ))
+
+    val ft_r = br.read_bit()
+    if val Err(e) = ft_r: return Err(e)
+    val frame_type = ft_r.unwrap()
+
+    val show_r = br.read_bool()
+    if val Err(e) = show_r: return Err(e)
+    val show_frame = show_r.unwrap()
+
+    val err_res_r = br.read_bool()
+    if val Err(e) = err_res_r: return Err(e)
+    val error_resilient_mode = err_res_r.unwrap()
+
+    var intra_only = false
+    var bit_depth: i64 = if profile >= 2: 10 else: 8
+    var color_space: i64 = VP9_CS_UNKNOWN
+    var color_range: i64 = 0
+    var subsampling_x: i64 = if profile == 1 or profile == 3: 0 else: 1
+    var subsampling_y: i64 = if profile == 1 or profile == 3: 0 else: 1
+    var frame_width: i64 = 0
+    var frame_height: i64 = 0
+    var render_width: i64 = 0
+    var render_height: i64 = 0
+
+    if frame_type == VP9_KEY_FRAME:
+        val sc_r = _vp9_read_sync_code(br)
+        if val Err(e) = sc_r: return Err(e)
+        val cc_r = _vp9_read_color_config(br, profile)
+        if val Err(e) = cc_r: return Err(e)
+        val (bd, cs, cr, sx, sy) = cc_r.unwrap()
+        bit_depth = bd
+        color_space = cs
+        color_range = cr
+        subsampling_x = sx
+        subsampling_y = sy
+        val sz_r = _vp9_read_frame_and_render_size(br, budget)
+        if val Err(e) = sz_r: return Err(e)
+        val (fw, fh, rw, rh) = sz_r.unwrap()
+        frame_width = fw
+        frame_height = fh
+        render_width = rw
+        render_height = rh
+    else:
+        if not show_frame:
+            val io_r = br.read_bool()
+            if val Err(e) = io_r: return Err(e)
+            intra_only = io_r.unwrap()
+        if not error_resilient_mode:
+            val rfc_r = br.read_bits(2)
+            if val Err(e) = rfc_r: return Err(e)
+        if intra_only:
+            val sc_r = _vp9_read_sync_code(br)
+            if val Err(e) = sc_r: return Err(e)
+            if profile > 0:
+                val cc_r = _vp9_read_color_config(br, profile)
+                if val Err(e) = cc_r: return Err(e)
+                val (bd, cs, cr, sx, sy) = cc_r.unwrap()
+                bit_depth = bd
+                color_space = cs
+                color_range = cr
+                subsampling_x = sx
+                subsampling_y = sy
+            else:
+                bit_depth = 8
+                color_space = VP9_CS_BT_601
+                color_range = 0
+                subsampling_x = 1
+                subsampling_y = 1
+            val rff_r = br.read_bits(8)
+            if val Err(e) = rff_r: return Err(e)
+            val sz_r = _vp9_read_frame_and_render_size(br, budget)
+            if val Err(e) = sz_r: return Err(e)
+            val (fw, fh, rw, rh) = sz_r.unwrap()
+            frame_width = fw
+            frame_height = fh
+            render_width = rw
+            render_height = rh
+        else:
+            val rff_r = br.read_bits(8)
+            if val Err(e) = rff_r: return Err(e)
+            var ref_i: i64 = 0
+            while ref_i < 3:  # cpu-lane-loop-ok: VP9 fixed 3 active reference slots
+                val ridx_r = br.read_bits(3)
+                if val Err(e) = ridx_r: return Err(e)
+                val rbias_r = br.read_bit()
+                if val Err(e) = rbias_r: return Err(e)
+                ref_i = ref_i + 1
+            var found_ref = false
+            ref_i = 0
+            while ref_i < 3:  # cpu-lane-loop-ok: VP9 fixed 3 reference size flags
+                val fr_r = br.read_bool()
+                if val Err(e) = fr_r: return Err(e)
+                if fr_r.unwrap():
+                    found_ref = true
+                    break
+                ref_i = ref_i + 1
+            if found_ref:
+                return Err("vp9: inter-frame reuses reference slot dimensions without external reference table")
+            val sz_r = _vp9_read_frame_and_render_size(br, budget)
+            if val Err(e) = sz_r: return Err(e)
+            val (fw, fh, rw, rh) = sz_r.unwrap()
+            frame_width = fw
+            frame_height = fh
+            render_width = rw
+            render_height = rh
+            val hpmv_r = br.read_bit()
+            if val Err(e) = hpmv_r: return Err(e)
+            val sw_r = br.read_bool()
+            if val Err(e) = sw_r: return Err(e)
+            if not sw_r.unwrap():
+                val filt_r = br.read_bits(2)
+                if val Err(e) = filt_r: return Err(e)
+
+    if not error_resilient_mode:
+        val ref_ctx_r = br.read_bit()
+        if val Err(e) = ref_ctx_r: return Err(e)
+        val fpd_r = br.read_bit()
+        if val Err(e) = fpd_r: return Err(e)
+
+    val fci_r = br.read_bits(2)
+    if val Err(e) = fci_r: return Err(e)
+
+    # §6.2.8 loop_filter_params()
+    val lf_lvl_r = br.read_bits(6)
+    if val Err(e) = lf_lvl_r: return Err(e)
+    val loop_filter_level = lf_lvl_r.unwrap()
+
+    val lf_sharp_r = br.read_bits(3)
+    if val Err(e) = lf_sharp_r: return Err(e)
+    val loop_filter_sharpness = lf_sharp_r.unwrap()
+
+    val lf_delta_en_r = br.read_bool()
+    if val Err(e) = lf_delta_en_r: return Err(e)
+    if lf_delta_en_r.unwrap():
+        val lf_upd_r = br.read_bool()
+        if val Err(e) = lf_upd_r: return Err(e)
+        if lf_upd_r.unwrap():
+            var d_i: i64 = 0
+            while d_i < 4:  # cpu-lane-loop-ok: VP9 fixed 4 ref loop-filter deltas
+                val p_r = br.read_bool()
+                if val Err(e) = p_r: return Err(e)
+                if p_r.unwrap():
+                    val v_r = br.read_vp9_signed(6)
+                    if val Err(e) = v_r: return Err(e)
+                d_i = d_i + 1
+            d_i = 0
+            while d_i < 2:  # cpu-lane-loop-ok: VP9 fixed 2 mode loop-filter deltas
+                val p_r = br.read_bool()
+                if val Err(e) = p_r: return Err(e)
+                if p_r.unwrap():
+                    val v_r = br.read_vp9_signed(6)
+                    if val Err(e) = v_r: return Err(e)
+                d_i = d_i + 1
+
+    # §6.2.9 quantization_params()
+    val q_r = br.read_bits(8)
+    if val Err(e) = q_r: return Err(e)
+    val base_q_idx = q_r.unwrap()
+
+    val dqy_r = _vp9_read_delta_q(br)
+    if val Err(e) = dqy_r: return Err(e)
+    val dquv_dc_r = _vp9_read_delta_q(br)
+    if val Err(e) = dquv_dc_r: return Err(e)
+    val dquv_ac_r = _vp9_read_delta_q(br)
+    if val Err(e) = dquv_ac_r: return Err(e)
+
+    # §6.2.10 segmentation_params()
+    val seg_en_r = br.read_bool()
+    if val Err(e) = seg_en_r: return Err(e)
+    if seg_en_r.unwrap():
+        val seg_map_r = br.read_bool()
+        if val Err(e) = seg_map_r: return Err(e)
+        if seg_map_r.unwrap():
+            var tp_i: i64 = 0
+            while tp_i < 7:  # cpu-lane-loop-ok: VP9 fixed 7 segment tree probabilities
+                val pr_r = br.read_bool()
+                if val Err(e) = pr_r: return Err(e)
+                if pr_r.unwrap():
+                    val pv_r = br.read_bits(8)
+                    if val Err(e) = pv_r: return Err(e)
+                tp_i = tp_i + 1
+            val temp_r = br.read_bool()
+            if val Err(e) = temp_r: return Err(e)
+            if temp_r.unwrap():
+                var pp_i: i64 = 0
+                while pp_i < 3:  # cpu-lane-loop-ok: VP9 fixed 3 temporal prediction probabilities
+                    val pr_r = br.read_bool()
+                    if val Err(e) = pr_r: return Err(e)
+                    if pr_r.unwrap():
+                        val pv_r = br.read_bits(8)
+                        if val Err(e) = pv_r: return Err(e)
+                    pp_i = pp_i + 1
+        val seg_data_r = br.read_bool()
+        if val Err(e) = seg_data_r: return Err(e)
+        if seg_data_r.unwrap():
+            val _abs_r = br.read_bit()
+            if val Err(e) = _abs_r: return Err(e)
+            val feat_bits: [i64] = [8, 6, 2, 0]
+            val feat_signed: [bool] = [true, true, false, false]
+            var s_i: i64 = 0
+            while s_i < 8:  # cpu-lane-loop-ok: VP9 fixed MAX_SEGMENTS = 8
+                var f_i: i64 = 0
+                while f_i < 4:  # cpu-lane-loop-ok: VP9 fixed SEG_LVL_MAX = 4
+                    val fe_r = br.read_bool()
+                    if val Err(e) = fe_r: return Err(e)
+                    if fe_r.unwrap():
+                        val fb = feat_bits[f_i]
+                        if fb > 0:
+                            val fv_r = br.read_bits(fb)
+                            if val Err(e) = fv_r: return Err(e)
+                        if feat_signed[f_i]:
+                            val fs_r = br.read_bit()
+                            if val Err(e) = fs_r: return Err(e)
+                    f_i = f_i + 1
+                s_i = s_i + 1
+
+    # §6.2.11 tile_info()
+    val sb64_cols = (frame_width + 63) >> 6
+    val min_log2 = _vp9_calc_min_log2_tile_cols(sb64_cols)
+    val max_log2 = _vp9_calc_max_log2_tile_cols(sb64_cols)
+    var tile_cols_log2 = min_log2
+    while tile_cols_log2 < max_log2:  # cpu-lane-loop-ok: bounded by max_log2 <= 10
+        val inc_r = br.read_bool()
+        if val Err(e) = inc_r: return Err(e)
+        if inc_r.unwrap():
+            tile_cols_log2 = tile_cols_log2 + 1
+        else:
+            break
+
+    val tr0_r = br.read_bit()
+    if val Err(e) = tr0_r: return Err(e)
+    var tile_rows_log2 = tr0_r.unwrap()
+    if tile_rows_log2 == 1:
+        val tr1_r = br.read_bit()
+        if val Err(e) = tr1_r: return Err(e)
+        tile_rows_log2 = tile_rows_log2 + tr1_r.unwrap()
+
+    var compressed_header_size: i64 = 0
+    if br.remaining_bits() >= 16:
+        val chs_r = br.read_bits(16)
+        if val Err(e) = chs_r: return Err(e)
+        compressed_header_size = chs_r.unwrap()
+
+    Ok(Vp9FrameHeader(
+        profile: profile,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: frame_type,
+        show_frame: show_frame,
+        error_resilient_mode: error_resilient_mode,
+        intra_only: intra_only,
+        bit_depth: bit_depth,
+        color_space: color_space,
+        color_range: color_range,
+        subsampling_x: subsampling_x,
+        subsampling_y: subsampling_y,
+        frame_width: frame_width,
+        frame_height: frame_height,
+        render_width: render_width,
+        render_height: render_height,
+        loop_filter_level: loop_filter_level,
+        loop_filter_sharpness: loop_filter_sharpness,
+        base_q_idx: base_q_idx,
+        tile_cols_log2: tile_cols_log2,
+        tile_rows_log2: tile_rows_log2,
+        compressed_header_size: compressed_header_size
+    ))
+
+pub fn vp9_parse_uncompressed_header(frame: [u8]) -> Result<Vp9FrameHeader, text>:
+    """Parse VP9 Spec §6.2 uncompressed frame header under default ResourceBudget."""
+    vp9_parse_uncompressed_header_with_budget(frame, ResourceBudget.default_budget())
+
+# ============================================================================
+# AV1 Open Bitstream Unit (OBU, Spec §5.3) & Sequence Header (§5.5)
+# ============================================================================
+
+# reason: parsed AV1 Open Bitstream Unit header, size, temporal/spatial IDs, and payload
+@allow(primitive_api)
+pub struct Av1Obu:
+    obu_type: i64
+    obu_type_name: text
+    obu_extension_flag: bool
+    obu_has_size_field: bool
+    temporal_id: i64
+    spatial_id: i64
+    obu_size: i64
+    payload_offset: i64
+    payload: [u8]
+
+# reason: parsed AV1 Spec §5.5 Sequence Header profile, dimensions, and color configuration
+@allow(primitive_api)
+pub struct Av1SequenceHeader:
+    seq_profile: i64
+    still_picture: bool
+    reduced_still_picture_header: bool
+    seq_level_idx_0: i64
+    seq_tier_0: i64
+    max_frame_width: i64
+    max_frame_height: i64
+    bit_depth: i64
+    mono_chrome: bool
+    color_primaries: i64
+    transfer_characteristics: i64
+    matrix_coefficients: i64
+    color_range: i64
+    subsampling_x: i64
+    subsampling_y: i64
+
+# reason: maps numeric AV1 §5.3.2 OBU type code to canonical spec symbol
+@allow(primitive_api)
+pub fn av1_obu_type_name(obu_type: i64) -> text:
+    if obu_type == AV1_OBU_SEQUENCE_HEADER: return "OBU_SEQUENCE_HEADER"
+    if obu_type == AV1_OBU_TEMPORAL_DELIMITER: return "OBU_TEMPORAL_DELIMITER"
+    if obu_type == AV1_OBU_FRAME_HEADER: return "OBU_FRAME_HEADER"
+    if obu_type == AV1_OBU_TILE_GROUP: return "OBU_TILE_GROUP"
+    if obu_type == AV1_OBU_METADATA: return "OBU_METADATA"
+    if obu_type == AV1_OBU_FRAME: return "OBU_FRAME"
+    if obu_type == AV1_OBU_REDUNDANT_FRAME_HEADER: return "OBU_REDUNDANT_FRAME_HEADER"
+    if obu_type == AV1_OBU_TILE_LIST: return "OBU_TILE_LIST"
+    if obu_type == AV1_OBU_PADDING: return "OBU_PADDING"
+    "OBU_RESERVED"
+
+# reason: decodes AV1 Spec §4.10.5 unsigned LEB128 (max 8 bytes, <= 2^32 - 1)
+@allow(primitive_api)
+pub fn av1_decode_leb128(data: [u8], start: i64) -> Result<(i64, i64), text>:
+    if start < 0 or start >= data.len():
+        return Err("av1: leb128 offset {start} out of bounds")
+    var value: i64 = 0
+    var i: i64 = 0
+    while i < 8:  # cpu-lane-loop-ok: AV1 Spec §4.10.5 caps leb128 at 8 bytes
+        if start + i >= data.len():
+            return Err("av1: truncated leb128 at offset {start}")
+        val b = data[start + i] as i64
+        value = value | ((b & 0x7F) << (i * 7))
+        if (b & 0x80) == 0:
+            if value > 4294967295:
+                return Err("av1: leb128 value {value} exceeds Leb128MaxValue (2^32 - 1)")
+            return Ok((value, i + 1))
+        i = i + 1
+    Err("av1: unterminated leb128 (> 8 bytes)")
+
+# reason: bounded AV1 OBU packet parser taking explicit max_obus limit
+@allow(primitive_api)
+pub fn av1_parse_obus_bounded(packet: [u8], max_obus: i64) -> Result<[Av1Obu], text>:
+    """Parse sequential AV1 OBUs from a packet under an explicit OBU count cap."""
+    if max_obus <= 0:
+        return Err("av1: max_obus must be > 0, got {max_obus}")
+    if packet.len() == 0:
+        return Err("av1: empty OBU packet")
+
+    var obus: [Av1Obu] = []
+    var pos: i64 = 0
+    val total_len = packet.len()
+
+    while pos < total_len:  # cpu-lane-loop-ok: bounded by max_obus and strictly advancing pos
+        if obus.len() >= max_obus:
+            return Err("av1: OBU count exceeds max_obus budget {max_obus}")
+
+        val hdr = packet[pos] as i64
+        if (hdr & 0x80) != 0:
+            return Err("av1: obu_forbidden_bit must be 0 at offset {pos}")
+        if (hdr & 0x01) != 0:
+            return Err("av1: obu_reserved_1bit must be 0 at offset {pos}")
+
+        val obu_type = (hdr >> 3) & 0x0F
+        val ext_flag = ((hdr >> 2) & 1) == 1
+        val has_size = ((hdr >> 1) & 1) == 1
+        pos = pos + 1
+
+        var temporal_id: i64 = 0
+        var spatial_id: i64 = 0
+        if ext_flag:
+            if pos >= total_len:
+                return Err("av1: truncated OBU extension header at offset {pos}")
+            val ext = packet[pos] as i64
+            if (ext & 0x07) != 0:
+                return Err("av1: non-zero extension_header_reserved_3bits at offset {pos}")
+            temporal_id = (ext >> 5) & 0x07
+            spatial_id = (ext >> 3) & 0x03
+            pos = pos + 1
+
+        var obu_size: i64 = 0
+        if has_size:
+            val leb_r = av1_decode_leb128(packet, pos)
+            if val Err(e) = leb_r:
+                return Err(e)
+            val (sz, consumed) = leb_r.unwrap()
+            obu_size = sz
+            pos = pos + consumed
+        else:
+            obu_size = total_len - pos
+
+        if obu_size < 0 or pos + obu_size > total_len:
+            return Err("av1: OBU payload size {obu_size} overruns packet at offset {pos}")
+
+        val payload = _slice_u8(packet, pos, obu_size)
+        obus.push(Av1Obu(
+            obu_type: obu_type,
+            obu_type_name: av1_obu_type_name(obu_type),
+            obu_extension_flag: ext_flag,
+            obu_has_size_field: has_size,
+            temporal_id: temporal_id,
+            spatial_id: spatial_id,
+            obu_size: obu_size,
+            payload_offset: pos,
+            payload: payload
+        ))
+        pos = pos + obu_size
+
+    Ok(obus)
+
+pub fn av1_parse_sequence_header_with_budget(
+    payload: [u8],
+    budget: ResourceBudget
+) -> Result<Av1SequenceHeader, text>:
+    """Parse AV1 Spec §5.5 Sequence Header OBU payload with ResourceBudget validation."""
+    val in_chk = budget.check_input_bytes(payload.len())
+    if val Err(_ie) = in_chk:
+        return Err("av1: sequence header length {payload.len()} exceeds budget")
+    if payload.len() == 0:
+        return Err("av1: empty sequence header payload")
+
+    val br = BitReader.new(payload)
+
+    val prof_r = br.read_bits(3)
+    if val Err(e) = prof_r: return Err(e)
+    val seq_profile = prof_r.unwrap()
+    if seq_profile > 2:
+        return Err("av1: unsupported seq_profile {seq_profile} (expected 0..2)")
+
+    val still_r = br.read_bool()
+    if val Err(e) = still_r: return Err(e)
+    val still_picture = still_r.unwrap()
+
+    val reduced_r = br.read_bool()
+    if val Err(e) = reduced_r: return Err(e)
+    val reduced = reduced_r.unwrap()
+    if not still_picture and reduced:
+        return Err("av1: reduced_still_picture_header requires still_picture == 1")
+
+    var seq_level_idx_0: i64 = 0
+    var seq_tier_0: i64 = 0
+
+    if reduced:
+        val lvl_r = br.read_bits(5)
+        if val Err(e) = lvl_r: return Err(e)
+        seq_level_idx_0 = lvl_r.unwrap()
+        seq_tier_0 = 0
+    else:
+        var decoder_model_info_present = false
+        var buffer_delay_len: i64 = 0
+
+        val timing_r = br.read_bool()
+        if val Err(e) = timing_r: return Err(e)
+        if timing_r.unwrap():
+            val _nu_r = br.read_bits(32)
+            if val Err(e) = _nu_r: return Err(e)
+            val _ts_r = br.read_bits(32)
+            if val Err(e) = _ts_r: return Err(e)
+            val eq_r = br.read_bool()
+            if val Err(e) = eq_r: return Err(e)
+            if eq_r.unwrap():
+                val _nt_r = br.read_uvlc()
+                if val Err(e) = _nt_r: return Err(e)
+            val dmi_r = br.read_bool()
+            if val Err(e) = dmi_r: return Err(e)
+            decoder_model_info_present = dmi_r.unwrap()
+            if decoder_model_info_present:
+                val bdl_r = br.read_bits(5)
+                if val Err(e) = bdl_r: return Err(e)
+                buffer_delay_len = bdl_r.unwrap() + 1
+                val _nud_r = br.read_bits(32)
+                if val Err(e) = _nud_r: return Err(e)
+                val _brt_r = br.read_bits(5)
+                if val Err(e) = _brt_r: return Err(e)
+                val _fpt_r = br.read_bits(5)
+                if val Err(e) = _fpt_r: return Err(e)
+
+        val idd_r = br.read_bool()
+        if val Err(e) = idd_r: return Err(e)
+        val initial_display_delay_present = idd_r.unwrap()
+
+        val op_cnt_r = br.read_bits(5)
+        if val Err(e) = op_cnt_r: return Err(e)
+        val op_cnt = op_cnt_r.unwrap() + 1
+
+        var op_i: i64 = 0
+        while op_i < op_cnt:  # cpu-lane-loop-ok: AV1 caps operating_points_cnt to 1..32
+            val _idc_r = br.read_bits(12)
+            if val Err(e) = _idc_r: return Err(e)
+            val lvl_r = br.read_bits(5)
+            if val Err(e) = lvl_r: return Err(e)
+            val lvl = lvl_r.unwrap()
+            var tier: i64 = 0
+            if lvl > 7:
+                val tr_r = br.read_bit()
+                if val Err(e) = tr_r: return Err(e)
+                tier = tr_r.unwrap()
+            if op_i == 0:
+                seq_level_idx_0 = lvl
+                seq_tier_0 = tier
+            if decoder_model_info_present:
+                val dmp_r = br.read_bool()
+                if val Err(e) = dmp_r: return Err(e)
+                if dmp_r.unwrap():
+                    val _dbd_r = br.read_bits(buffer_delay_len)
+                    if val Err(e) = _dbd_r: return Err(e)
+                    val _ebd_r = br.read_bits(buffer_delay_len)
+                    if val Err(e) = _ebd_r: return Err(e)
+                    val _ldm_r = br.read_bit()
+                    if val Err(e) = _ldm_r: return Err(e)
+            if initial_display_delay_present:
+                val iddp_r = br.read_bool()
+                if val Err(e) = iddp_r: return Err(e)
+                if iddp_r.unwrap():
+                    val _iddv_r = br.read_bits(4)
+                    if val Err(e) = _iddv_r: return Err(e)
+            op_i = op_i + 1
+
+    val fw_bits_r = br.read_bits(4)
+    if val Err(e) = fw_bits_r: return Err(e)
+    val fh_bits_r = br.read_bits(4)
+    if val Err(e) = fh_bits_r: return Err(e)
+    val nw = fw_bits_r.unwrap() + 1
+    val nh = fh_bits_r.unwrap() + 1
+
+    val mfw_r = br.read_bits(nw)
+    if val Err(e) = mfw_r: return Err(e)
+    val mfh_r = br.read_bits(nh)
+    if val Err(e) = mfh_r: return Err(e)
+    val max_frame_width = mfw_r.unwrap() + 1
+    val max_frame_height = mfh_r.unwrap() + 1
+
+    val dim_chk = budget.check_dimensions(max_frame_width, max_frame_height)
+    if val Err(_dce) = dim_chk:
+        return Err("av1: max_frame dimensions {max_frame_width}x{max_frame_height} exceed ResourceBudget max_pixels {budget.max_pixels}")
+
+    if not reduced:
+        val fid_r = br.read_bool()
+        if val Err(e) = fid_r: return Err(e)
+        if fid_r.unwrap():
+            val _df_r = br.read_bits(4)
+            if val Err(e) = _df_r: return Err(e)
+            val _af_r = br.read_bits(3)
+            if val Err(e) = _af_r: return Err(e)
+
+    val _sb128_r = br.read_bit()
+    if val Err(e) = _sb128_r: return Err(e)
+    val _fi_r = br.read_bit()
+    if val Err(e) = _fi_r: return Err(e)
+    val _ief_r = br.read_bit()
+    if val Err(e) = _ief_r: return Err(e)
+
+    if not reduced:
+        val _iic_r = br.read_bit()
+        if val Err(e) = _iic_r: return Err(e)
+        val _mc_r = br.read_bit()
+        if val Err(e) = _mc_r: return Err(e)
+        val _wm_r = br.read_bit()
+        if val Err(e) = _wm_r: return Err(e)
+        val _df_r = br.read_bit()
+        if val Err(e) = _df_r: return Err(e)
+        val eoh_r = br.read_bool()
+        if val Err(e) = eoh_r: return Err(e)
+        val enable_order_hint = eoh_r.unwrap()
+        if enable_order_hint:
+            val _jc_r = br.read_bit()
+            if val Err(e) = _jc_r: return Err(e)
+            val _rfm_r = br.read_bit()
+            if val Err(e) = _rfm_r: return Err(e)
+        val choose_sct_r = br.read_bool()
+        if val Err(e) = choose_sct_r: return Err(e)
+        var force_sct: i64 = 2
+        if not choose_sct_r.unwrap():
+            val fsct_r = br.read_bit()
+            if val Err(e) = fsct_r: return Err(e)
+            force_sct = fsct_r.unwrap()
+        if force_sct > 0:
+            val choose_imv_r = br.read_bool()
+            if val Err(e) = choose_imv_r: return Err(e)
+            if not choose_imv_r.unwrap():
+                val _fimv_r = br.read_bit()
+                if val Err(e) = _fimv_r: return Err(e)
+        if enable_order_hint:
+            val _ohb_r = br.read_bits(3)
+            if val Err(e) = _ohb_r: return Err(e)
+
+    val _sr_r = br.read_bit()
+    if val Err(e) = _sr_r: return Err(e)
+    val _cdef_r = br.read_bit()
+    if val Err(e) = _cdef_r: return Err(e)
+    val _rest_r = br.read_bit()
+    if val Err(e) = _rest_r: return Err(e)
+
+    # §5.5.2 color_config()
+    val hbd_r = br.read_bool()
+    if val Err(e) = hbd_r: return Err(e)
+    val high_bitdepth = hbd_r.unwrap()
+    var bit_depth: i64 = if high_bitdepth: 10 else: 8
+    if seq_profile == 2 and high_bitdepth:
+        val tw_r = br.read_bool()
+        if val Err(e) = tw_r: return Err(e)
+        bit_depth = if tw_r.unwrap(): 12 else: 10
+
+    var mono_chrome = false
+    if seq_profile != 1:
+        val mc_r = br.read_bool()
+        if val Err(e) = mc_r: return Err(e)
+        mono_chrome = mc_r.unwrap()
+
+    val cdp_r = br.read_bool()
+    if val Err(e) = cdp_r: return Err(e)
+    var color_primaries: i64 = 2
+    var transfer_characteristics: i64 = 2
+    var matrix_coefficients: i64 = 2
+    if cdp_r.unwrap():
+        val cp_r = br.read_bits(8)
+        if val Err(e) = cp_r: return Err(e)
+        val tc_r = br.read_bits(8)
+        if val Err(e) = tc_r: return Err(e)
+        val mx_r = br.read_bits(8)
+        if val Err(e) = mx_r: return Err(e)
+        color_primaries = cp_r.unwrap()
+        transfer_characteristics = tc_r.unwrap()
+        matrix_coefficients = mx_r.unwrap()
+
+    var color_range: i64 = 0
+    var subsampling_x: i64 = 1
+    var subsampling_y: i64 = 1
+    if mono_chrome:
+        val cr_r = br.read_bit()
+        if val Err(e) = cr_r: return Err(e)
+        color_range = cr_r.unwrap()
+        subsampling_x = 1
+        subsampling_y = 1
+    elif color_primaries == 1 and transfer_characteristics == 13 and matrix_coefficients == 0:
+        color_range = 1
+        subsampling_x = 0
+        subsampling_y = 0
+    else:
+        val cr_r = br.read_bit()
+        if val Err(e) = cr_r: return Err(e)
+        color_range = cr_r.unwrap()
+        if seq_profile == 0:
+            subsampling_x = 1
+            subsampling_y = 1
+        elif seq_profile == 1:
+            subsampling_x = 0
+            subsampling_y = 0
+        else:
+            if bit_depth == 12:
+                val sx_r = br.read_bit()
+                if val Err(e) = sx_r: return Err(e)
+                subsampling_x = sx_r.unwrap()
+                if subsampling_x == 1:
+                    val sy_r = br.read_bit()
+                    if val Err(e) = sy_r: return Err(e)
+                    subsampling_y = sy_r.unwrap()
+                else:
+                    subsampling_y = 0
+            else:
+                subsampling_x = 1
+                subsampling_y = 0
+
+    Ok(Av1SequenceHeader(
+        seq_profile: seq_profile,
+        still_picture: still_picture,
+        reduced_still_picture_header: reduced,
+        seq_level_idx_0: seq_level_idx_0,
+        seq_tier_0: seq_tier_0,
+        max_frame_width: max_frame_width,
+        max_frame_height: max_frame_height,
+        bit_depth: bit_depth,
+        mono_chrome: mono_chrome,
+        color_primaries: color_primaries,
+        transfer_characteristics: transfer_characteristics,
+        matrix_coefficients: matrix_coefficients,
+        color_range: color_range,
+        subsampling_x: subsampling_x,
+        subsampling_y: subsampling_y
+    ))
+
+pub fn av1_parse_sequence_header(payload: [u8]) -> Result<Av1SequenceHeader, text>:
+    """Parse AV1 Spec §5.5 Sequence Header OBU payload under default ResourceBudget."""
+    av1_parse_sequence_header_with_budget(payload, ResourceBudget.default_budget())

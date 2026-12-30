@@ -1,0 +1,1374 @@
+# Pure-Simple Golden 60 Deterministic Replay, Geometry Diff & Perceptual SSIM Engine (Pillar 3)
+#
+# Zero OS/IO/FFI imports — pure deterministic verification core for:
+#   1. Golden 60 SDN manifest parsing and 6x10 category validation
+#   2. Deterministic JS replay prelude (Date.now / Math.random / performance.now / rAF freeze)
+#      and nondeterministic ad/analytics/telemetry domain filtering
+#   3. Layer A: DOM bounding-box geometry comparator (±4px default tolerance)
+#   4. Layer B: Wang et al. (2004) Rec.709 8x8 perceptual SSIM + AA-aware pixelmatch comparator
+#   5. SDN-by-default and JSON interoperability report formatters
+
+pub val GOLDEN60_CAT_STATIC_DOCS = "static_docs"
+pub val GOLDEN60_CAT_MODERN_CSS = "modern_css_editorial"
+pub val GOLDEN60_CAT_HEAVY_SPA = "heavy_spa_js"
+pub val GOLDEN60_CAT_ECOMMERCE = "ecommerce_forms"
+pub val GOLDEN60_CAT_GRAPHICS = "graphics_svg_canvas"
+pub val GOLDEN60_CAT_I18N = "i18n_edge_layouts"
+
+# reason: default ±4px bounding-box tolerance is a raw pixel threshold constant
+@allow(primitive_api) # reason: default ±4px bounding-box tolerance is a raw pixel threshold constant
+pub val DEFAULT_RECT_TOLERANCE_PX: f64 = 4.0
+
+# reason: Golden 60 manifest entry mirrors the 10-column SDN schema with raw viewport pixel sizes and SSIM thresholds
+@allow(primitive_api) # reason: Golden 60 manifest entry mirrors the 10-column SDN schema with raw viewport pixel sizes and SSIM thresholds
+pub struct Golden60Entry:
+    id: text
+    category: text
+    name: text
+    url: text
+    viewport_w: i32
+    viewport_h: i32
+    rect_tolerance_px: f64
+    min_ssim: f64
+    archive_slug: text
+    notes: text
+
+# reason: manifest validation summary exposes exact integer counts per Golden 60 category and boolean validity
+@allow(primitive_api) # reason: manifest validation summary exposes exact integer counts per Golden 60 category and boolean validity
+pub struct Golden60ValidationReport:
+    valid: bool
+    total_entries: i32
+    static_docs_count: i32
+    modern_css_editorial_count: i32
+    heavy_spa_js_count: i32
+    ecommerce_forms_count: i32
+    graphics_svg_canvas_count: i32
+    i18n_edge_layouts_count: i32
+    errors: [text]
+    entries: [Golden60Entry]
+
+# reason: Layer A DOM geometry dump record carries raw CSS pixel coordinates (x, y, width, height) and sibling ordinal index
+@allow(primitive_api) # reason: Layer A DOM geometry dump record carries raw CSS pixel coordinates (x, y, width, height) and sibling ordinal index
+pub struct DomBoxRecord:
+    key: text
+    tag: text
+    id: text
+    class_name: text
+    index: i32
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    computed_display: text
+    visibility: text
+
+# reason: Layer A geometry mismatch exposes signed pixel deltas (dx, dy, dw, dh) for layout shift and drop diagnostics
+@allow(primitive_api) # reason: Layer A geometry mismatch exposes signed pixel deltas (dx, dy, dw, dh) for layout shift and drop diagnostics
+pub struct GeometryMismatch:
+    key: text
+    dx: f64
+    dy: f64
+    dw: f64
+    dh: f64
+    severity: text
+    reason: text
+
+# reason: Layer A geometry diff report carries matched element count, maximum pixel delta, and pass verdict
+@allow(primitive_api) # reason: Layer A geometry diff report carries matched element count, maximum pixel delta, and pass verdict
+pub struct GeometryDiffReport:
+    matched: i32
+    missing_in_actual: [text]
+    extra_in_actual: [text]
+    mismatches: [GeometryMismatch]
+    max_delta_px: f64
+    passed: bool
+
+# reason: Layer B pixel comparison metrics carry raw pixel counts, diff percentage, and [0,1] SSIM score
+@allow(primitive_api) # reason: Layer B pixel comparison metrics carry raw pixel counts, diff percentage, and [0,1] SSIM score
+pub struct PixelDiffMetrics:
+    total_pixels: i64
+    diff_pixels: i64
+    aa_ignored_pixels: i64
+    diff_pct: f64
+    ssim: f64
+
+# reason: per-page Golden 60 diff result combines Layer A geometry, Layer B SSIM/pixel metrics, thresholds, and pass flag
+@allow(primitive_api) # reason: per-page Golden 60 diff result combines Layer A geometry, Layer B SSIM/pixel metrics, thresholds, and pass flag
+pub struct GoldenPageDiffResult:
+    page_id: text
+    category: text
+    geometry: GeometryDiffReport
+    pixels: PixelDiffMetrics
+    min_ssim: f64
+    max_diff_pct: f64
+    passed: bool
+
+# ============================================================================
+# Internal pure byte-level text & numeric helpers (zero .len()/.byte_len() mix)
+# ============================================================================
+
+fn _abs_f64(v: f64) -> f64:
+    if v < 0.0:
+        return 0.0 - v
+    v
+
+fn _max_f64(a: f64, b: f64) -> f64:
+    if a >= b:
+        return a
+    b
+
+fn _abs_i32(v: i32) -> i32:
+    if v < 0:
+        return 0 - v
+    v
+
+fn _max_i32(a: i32, b: i32) -> i32:
+    if a >= b:
+        return a
+    b
+
+fn _is_ascii_space(b: u8) -> bool:
+    b == 32u8 or b == 9u8 or b == 13u8 or b == 10u8
+
+fn _trim_ascii(s: text) -> text:
+    val n = s.byte_len()
+    var start: i64 = 0
+    while start < n and _is_ascii_space(s.byte_at(start)):
+        start = start + 1
+    var stop: i64 = n
+    while stop > start and _is_ascii_space(s.byte_at(stop - 1)):
+        stop = stop - 1
+    if start >= stop:
+        return ""
+    s.substring(start, stop)
+
+fn _has_four_leading_spaces(s: text) -> bool:
+    if s.byte_len() < 5:
+        return false
+    s.byte_at(0) == 32u8 and s.byte_at(1) == 32u8 and s.byte_at(2) == 32u8 and s.byte_at(3) == 32u8
+
+fn _unquote_cell(raw: text) -> text:
+    val trimmed = _trim_ascii(raw)
+    val n = trimmed.byte_len()
+    if n >= 2 and trimmed.byte_at(0) == 34u8 and trimmed.byte_at(n - 1) == 34u8:
+        return trimmed.substring(1, n - 1)
+    trimmed
+
+fn _split_sdn_row(line: text) -> [text]:
+    var cells: [text] = []
+    val n = line.byte_len()
+    var start: i64 = 0
+    var in_quotes = false
+    var i: i64 = 0
+    while i < n:
+        val b = line.byte_at(i)
+        if b == 34u8:
+            in_quotes = not in_quotes
+        elif b == 44u8 and not in_quotes:
+            cells = cells.push(_unquote_cell(line.substring(start, i)))
+            start = i + 1
+        i = i + 1
+    cells = cells.push(_unquote_cell(line.substring(start, n)))
+    cells
+
+fn _parse_positive_i32(raw: text) -> Option<i32>:
+    val s = _trim_ascii(raw)
+    val n = s.byte_len()
+    if n == 0:
+        return None
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        if acc > 2147483647:
+            return None
+        i = i + 1
+    if acc <= 0:
+        return None
+    Some(acc as i32)
+
+fn _parse_non_negative_f64(raw: text) -> Option<f64>:
+    val s = _trim_ascii(raw)
+    val n = s.byte_len()
+    if n == 0:
+        return None
+    var int_part = 0.0
+    var frac_part = 0.0
+    var frac_div = 1.0
+    var seen_dot = false
+    var seen_digit = false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 46:
+            if seen_dot:
+                return None
+            seen_dot = true
+        elif b >= 48 and b <= 57:
+            seen_digit = true
+            val d = (b - 48).to_f64()
+            if seen_dot:
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + (d / frac_div)
+            else:
+                int_part = int_part * 10.0 + d
+        else:
+            return None
+        i = i + 1
+    if not seen_digit:
+        return None
+    Some(int_part + frac_part)
+
+fn _ascii_lower_and_extract_host(raw: text) -> text:
+    var s = _trim_ascii(raw)
+    if s.starts_with("https://"):
+        s = s.substring(8, s.byte_len())
+    elif s.starts_with("http://"):
+        s = s.substring(7, s.byte_len())
+    elif s.starts_with("//"):
+        s = s.substring(2, s.byte_len())
+
+    val n = s.byte_len()
+    var end_idx: i64 = n
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 47u8 or b == 63u8 or b == 35u8 or b == 58u8:
+            end_idx = i
+            break
+        i = i + 1
+
+    var out = ""
+    var j: i64 = 0
+    while j < end_idx:
+        val b = s.byte_at(j)
+        if b >= 65u8 and b <= 90u8:
+            val lower_idx = (b - 65u8) as i64
+            val alphabet = "abcdefghijklmnopqrstuvwxyz"
+            out = out + alphabet.substring(lower_idx, lower_idx + 1)
+        else:
+            out = out + s.substring(j, j + 1)
+        j = j + 1
+    while out.ends_with("."):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _normalize_class_selector(cls: text) -> text:
+    val t = _trim_ascii(cls)
+    val n = t.byte_len()
+    if n == 0:
+        return ""
+    var out = ""
+    var prev_space = false
+    var i: i64 = 0
+    while i < n:
+        val b = t.byte_at(i)
+        if _is_ascii_space(b):
+            if not prev_space:
+                out = out + "."
+                prev_space = true
+        else:
+            out = out + t.substring(i, i + 1)
+            prev_space = false
+        i = i + 1
+    out
+
+fn _json_escape(s: text) -> text:
+    val n = s.byte_len()
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34u8:
+            out = out + "\\\""
+        elif b == 92u8:
+            out = out + "\\\\"
+        elif b == 10u8:
+            out = out + "\\n"
+        elif b == 13u8:
+            out = out + "\\r"
+        elif b == 9u8:
+            out = out + "\\t"
+        else:
+            out = out + s.substring(i, i + 1)
+        i = i + 1
+    out
+
+fn _json_str(s: text) -> text:
+    "\"" + _json_escape(s) + "\""
+
+fn _sdn_quote(s: text) -> text:
+    "\"" + _json_escape(s) + "\""
+
+fn _format_f64_fixed(v: f64, decimals: i32) -> text:
+    var sign = ""
+    var mag = v
+    if mag < 0.0:
+        sign = "-"
+        mag = 0.0 - mag
+    var scale: i64 = 1
+    var d: i32 = 0
+    while d < decimals:
+        scale = scale * 10
+        d = d + 1
+    val scaled = (mag * scale.to_f64() + 0.5).to_i64()
+    val whole = scaled / scale
+    val rem = scaled % scale
+    if decimals <= 0:
+        return sign + whole.to_string()
+    var frac_str = rem.to_string()
+    var pad_needed = (decimals as i64) - frac_str.byte_len()
+    while pad_needed > 0:
+        frac_str = "0" + frac_str
+        pad_needed = pad_needed - 1
+    sign + whole.to_string() + "." + frac_str
+
+fn _contains_text(items: [text], needle: text) -> bool:
+    var i: i64 = 0
+    while i < items.len():
+        if items[i] == needle:
+            return true
+        i = i + 1
+    false
+
+# ============================================================================
+# 1. Golden 60 Manifest Parser & Validator
+# ============================================================================
+
+# reason: returns canonical category identifier strings for Golden 60 corpus verification
+@allow(primitive_api) # reason: returns canonical category identifier strings for Golden 60 corpus verification
+pub fn golden60_canonical_categories() -> [text]:
+    [
+        GOLDEN60_CAT_STATIC_DOCS,
+        GOLDEN60_CAT_MODERN_CSS,
+        GOLDEN60_CAT_HEAVY_SPA,
+        GOLDEN60_CAT_ECOMMERCE,
+        GOLDEN60_CAT_GRAPHICS,
+        GOLDEN60_CAT_I18N
+    ]
+
+# reason: parses raw SDN manifest text into typed Golden60Entry rows or diagnostic text error
+@allow(primitive_api) # reason: parses raw SDN manifest text into typed Golden60Entry rows or diagnostic text error
+pub fn parse_golden60_manifest(sdn_text: text) -> Result<[Golden60Entry], text>:
+    val lines = sdn_text.split("\n")
+    var entries: [Golden60Entry] = []
+    var in_table = false
+    var table_ended = false
+    var saw_header = false
+    var line_idx: i64 = 0
+
+    while line_idx < lines.len():
+        val raw_line = lines[line_idx]
+        val trimmed = _trim_ascii(raw_line)
+        val line_no = line_idx + 1
+
+        if trimmed == "":
+            if in_table:
+                in_table = false
+                table_ended = true
+            line_idx = line_idx + 1
+            continue
+
+        if trimmed.starts_with("#"):
+            if in_table:
+                return Err("comment line inside golden60_pages table at line " + line_no.to_string())
+            line_idx = line_idx + 1
+            continue
+
+        if not saw_header:
+            if not trimmed.starts_with("golden60_pages |"):
+                return Err("expected golden60_pages table header at line " + line_no.to_string())
+            val expected_hdr = "golden60_pages |id, category, name, url, viewport_w, viewport_h, rect_tolerance_px, min_ssim, archive_slug, notes|"
+            if trimmed != expected_hdr:
+                return Err("invalid golden60_pages column header at line " + line_no.to_string())
+            saw_header = true
+            in_table = true
+            line_idx = line_idx + 1
+            continue
+
+        if table_ended and not in_table:
+            return Err("orphan row after blank line termination at line " + line_no.to_string())
+
+        if not _has_four_leading_spaces(raw_line):
+            return Err("row must be 4-space indented at line " + line_no.to_string())
+
+        val cols = _split_sdn_row(trimmed)
+        if cols.len() != 10:
+            return Err(
+                "row shape mismatch at line " + line_no.to_string() +
+                ": expected 10 columns, got " + cols.len().to_string()
+            )
+
+        val vw_opt = _parse_positive_i32(cols[4])
+        val vh_opt = _parse_positive_i32(cols[5])
+        val tol_opt = _parse_non_negative_f64(cols[6])
+        val ssim_opt = _parse_non_negative_f64(cols[7])
+
+        var vw: i32 = 0
+        match vw_opt:
+            case Some(v): vw = v
+            case None: return Err("invalid viewport_w at line " + line_no.to_string())
+
+        var vh: i32 = 0
+        match vh_opt:
+            case Some(v): vh = v
+            case None: return Err("invalid viewport_h at line " + line_no.to_string())
+
+        var tol = 0.0
+        match tol_opt:
+            case Some(v): tol = v
+            case None: return Err("invalid rect_tolerance_px at line " + line_no.to_string())
+
+        var min_ssim = 0.0
+        match ssim_opt:
+            case Some(v): min_ssim = v
+            case None: return Err("invalid min_ssim at line " + line_no.to_string())
+
+        entries = entries.push(Golden60Entry(
+            id: cols[0],
+            category: cols[1],
+            name: cols[2],
+            url: cols[3],
+            viewport_w: vw,
+            viewport_h: vh,
+            rect_tolerance_px: tol,
+            min_ssim: min_ssim,
+            archive_slug: cols[8],
+            notes: cols[9]
+        ))
+        line_idx = line_idx + 1
+
+    if not saw_header:
+        return Err("missing golden60_pages header")
+    Ok(entries)
+
+# reason: validates raw SDN manifest text against the 60-page / 6x10-category corpus contract
+@allow(primitive_api) # reason: validates raw SDN manifest text against the 60-page / 6x10-category corpus contract
+pub fn validate_golden60_manifest(sdn_text: text) -> Golden60ValidationReport:
+    val parsed = parse_golden60_manifest(sdn_text)
+    var entries: [Golden60Entry] = []
+    match parsed:
+        case Ok(rows):
+            entries = rows
+        case Err(msg):
+            return Golden60ValidationReport(
+                valid: false,
+                total_entries: 0,
+                static_docs_count: 0,
+                modern_css_editorial_count: 0,
+                heavy_spa_js_count: 0,
+                ecommerce_forms_count: 0,
+                graphics_svg_canvas_count: 0,
+                i18n_edge_layouts_count: 0,
+                errors: [msg],
+                entries: []
+            )
+
+    var errors: [text] = []
+    var seen_ids: [text] = []
+    var seen_slugs: [text] = []
+    var c_static: i32 = 0
+    var c_css: i32 = 0
+    var c_spa: i32 = 0
+    var c_ecom: i32 = 0
+    var c_gfx: i32 = 0
+    var c_i18n: i32 = 0
+
+    var i: i64 = 0
+    while i < entries.len():
+        val e = entries[i]
+        if e.id == "":
+            errors = errors.push("empty id at entry " + i.to_string())
+        elif _contains_text(seen_ids, e.id):
+            errors = errors.push("duplicate id: " + e.id)
+        else:
+            seen_ids = seen_ids.push(e.id)
+
+        if e.archive_slug == "":
+            errors = errors.push("empty archive_slug for " + e.id)
+        elif _contains_text(seen_slugs, e.archive_slug):
+            errors = errors.push("duplicate archive_slug: " + e.archive_slug)
+        else:
+            seen_slugs = seen_slugs.push(e.archive_slug)
+
+        if e.archive_slug == e.id:
+            errors = errors.push("archive_slug repeats id for " + e.id)
+
+        if e.name == "":
+            errors = errors.push("empty name for " + e.id)
+
+        if not e.url.starts_with("https://") and not e.url.starts_with("http://"):
+            errors = errors.push("url must start with http:// or https:// for " + e.id)
+
+        if e.rect_tolerance_px <= 0.0:
+            errors = errors.push("rect_tolerance_px must be > 0 for " + e.id)
+
+        if e.min_ssim <= 0.0 or e.min_ssim > 1.0:
+            errors = errors.push("min_ssim out of (0, 1] range for " + e.id)
+
+        if e.category == GOLDEN60_CAT_STATIC_DOCS:
+            c_static = c_static + 1
+        elif e.category == GOLDEN60_CAT_MODERN_CSS:
+            c_css = c_css + 1
+        elif e.category == GOLDEN60_CAT_HEAVY_SPA:
+            c_spa = c_spa + 1
+        elif e.category == GOLDEN60_CAT_ECOMMERCE:
+            c_ecom = c_ecom + 1
+        elif e.category == GOLDEN60_CAT_GRAPHICS:
+            c_gfx = c_gfx + 1
+        elif e.category == GOLDEN60_CAT_I18N:
+            c_i18n = c_i18n + 1
+        else:
+            errors = errors.push("unknown category '" + e.category + "' for " + e.id)
+
+        i = i + 1
+
+    val total = entries.len() as i32
+    if total != 60:
+        errors = errors.push("expected 60 total entries, got " + total.to_string())
+    if c_static != 10:
+        errors = errors.push("expected 10 static_docs entries, got " + c_static.to_string())
+    if c_css != 10:
+        errors = errors.push("expected 10 modern_css_editorial entries, got " + c_css.to_string())
+    if c_spa != 10:
+        errors = errors.push("expected 10 heavy_spa_js entries, got " + c_spa.to_string())
+    if c_ecom != 10:
+        errors = errors.push("expected 10 ecommerce_forms entries, got " + c_ecom.to_string())
+    if c_gfx != 10:
+        errors = errors.push("expected 10 graphics_svg_canvas entries, got " + c_gfx.to_string())
+    if c_i18n != 10:
+        errors = errors.push("expected 10 i18n_edge_layouts entries, got " + c_i18n.to_string())
+
+    Golden60ValidationReport(
+        valid: errors.len() == 0,
+        total_entries: total,
+        static_docs_count: c_static,
+        modern_css_editorial_count: c_css,
+        heavy_spa_js_count: c_spa,
+        ecommerce_forms_count: c_ecom,
+        graphics_svg_canvas_count: c_gfx,
+        i18n_edge_layouts_count: c_i18n,
+        errors: errors,
+        entries: entries
+    )
+
+# ============================================================================
+# 2. Deterministic Replay Prelude, Noise Domain Filter & DOM Dumper JS
+# ============================================================================
+
+# reason: generates JS prelude text parameterized by raw Unix epoch milliseconds and PRNG seed integer
+@allow(primitive_api) # reason: generates JS prelude text parameterized by raw Unix epoch milliseconds and PRNG seed integer
+pub fn deterministic_replay_prelude_js(fixed_epoch_ms: i64, prng_seed: i64) -> text:
+    val epoch_s = fixed_epoch_ms.to_string()
+    val seed_s = prng_seed.to_string()
+    var lines: [text] = []
+    lines = lines.push('(function() {')
+    lines = lines.push('  "use strict";')
+    lines = lines.push('  var FIXED_EPOCH_MS = ' + epoch_s + ';')
+    lines = lines.push('  var __prngState = (' + seed_s + ' >>> 0) || 1;')
+    lines = lines.push('  var OrigDate = Date;')
+    lines = lines.push('  function DeterministicDate() {')
+    lines = lines.push('    if (!(this instanceof DeterministicDate)) {')
+    lines = lines.push('      return new OrigDate(FIXED_EPOCH_MS).toString();')
+    lines = lines.push('    }')
+    lines = lines.push('    if (arguments.length === 0) {')
+    lines = lines.push('      return new OrigDate(FIXED_EPOCH_MS);')
+    lines = lines.push('    }')
+    lines = lines.push('    if (arguments.length === 1) {')
+    lines = lines.push('      return new OrigDate(arguments[0]);')
+    lines = lines.push('    }')
+    lines = lines.push('    return new OrigDate(')
+    lines = lines.push('      arguments[0], arguments[1],')
+    lines = lines.push('      arguments.length > 2 ? arguments[2] : 1,')
+    lines = lines.push('      arguments.length > 3 ? arguments[3] : 0,')
+    lines = lines.push('      arguments.length > 4 ? arguments[4] : 0,')
+    lines = lines.push('      arguments.length > 5 ? arguments[5] : 0,')
+    lines = lines.push('      arguments.length > 6 ? arguments[6] : 0')
+    lines = lines.push('    );')
+    lines = lines.push('  }')
+    lines = lines.push('  DeterministicDate.prototype = OrigDate.prototype;')
+    lines = lines.push('  DeterministicDate.now = function() { return FIXED_EPOCH_MS; };')
+    lines = lines.push('  DeterministicDate.parse = OrigDate.parse;')
+    lines = lines.push('  DeterministicDate.UTC = OrigDate.UTC;')
+    lines = lines.push('  Date = DeterministicDate;')
+    lines = lines.push('  Date.now = DeterministicDate.now;')
+    lines = lines.push('  Math.random = function() {')
+    lines = lines.push('    __prngState = (__prngState + 0x6D2B79F5) >>> 0;')
+    lines = lines.push('    var t = Math.imul(__prngState ^ (__prngState >>> 15), 1 | __prngState);')
+    lines = lines.push('    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;')
+    lines = lines.push('    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;')
+    lines = lines.push('  };')
+    lines = lines.push('  var __perfTicks = 0;')
+    lines = lines.push('  if (typeof performance !== "undefined") {')
+    lines = lines.push('    try {')
+    lines = lines.push('      Object.defineProperty(performance, "timeOrigin", { value: FIXED_EPOCH_MS, configurable: true });')
+    lines = lines.push('    } catch (_e) {}')
+    lines = lines.push('    performance.now = function() { return __perfTicks; };')
+    lines = lines.push('  }')
+    lines = lines.push('  var __rafId = 0;')
+    lines = lines.push('  var __rafCancelled = {};')
+    lines = lines.push('  if (typeof window !== "undefined") {')
+    lines = lines.push('    window.requestAnimationFrame = function(cb) {')
+    lines = lines.push('      __rafId = __rafId + 1;')
+    lines = lines.push('      var id = __rafId;')
+    lines = lines.push('      setTimeout(function() {')
+    lines = lines.push('        if (!__rafCancelled[id]) {')
+    lines = lines.push('          __perfTicks = __perfTicks + 16.6667;')
+    lines = lines.push('          cb(__perfTicks);')
+    lines = lines.push('        }')
+    lines = lines.push('      }, 0);')
+    lines = lines.push('      return id;')
+    lines = lines.push('    };')
+    lines = lines.push('    window.cancelAnimationFrame = function(id) {')
+    lines = lines.push('      __rafCancelled[id] = true;')
+    lines = lines.push('    };')
+    lines = lines.push('  }')
+    lines = lines.push('})();')
+    lines.join("\n")
+
+fn _matches_domain_or_subdomain(host: text, domain: text) -> bool:
+    host == domain or host.ends_with("." + domain)
+
+# reason: classifies a hostname text as blocked nondeterministic ad/analytics/telemetry noise
+@allow(primitive_api) # reason: classifies a hostname text as blocked nondeterministic ad/analytics/telemetry noise
+pub fn is_blocked_noise_domain(host: text) -> bool:
+    val h = _ascii_lower_and_extract_host(host)
+    if h == "":
+        return false
+
+    val blocked_roots = [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "googleadservices.com",
+        "googletagservices.com",
+        "connect.facebook.net",
+        "hotjar.com",
+        "segment.io",
+        "segment.com",
+        "sentry.io",
+        "mixpanel.com",
+        "amplitude.com",
+        "criteo.com",
+        "criteo.net",
+        "outbrain.com",
+        "taboola.com",
+        "scorecardresearch.com",
+        "quantserve.com",
+        "adnxs.com",
+        "adsrvr.org",
+        "rubiconproject.com",
+        "pubmatic.com",
+        "moatads.com",
+        "newrelic.com",
+        "nr-data.net",
+        "clarity.ms",
+        "fullstory.com",
+        "mouseflow.com",
+        "chartbeat.com",
+        "optimizely.com"
+    ]
+    var i: i64 = 0
+    while i < blocked_roots.len():
+        if _matches_domain_or_subdomain(h, blocked_roots[i]):
+            return true
+        i = i + 1
+
+    if h.starts_with("analytics.") or h.contains(".analytics."):
+        return true
+    if h.starts_with("ads.") or h.contains(".ads."):
+        return true
+    if h.starts_with("adservice.") or h.contains(".adservice."):
+        return true
+    if h.starts_with("telemetry.") or h.contains(".telemetry."):
+        return true
+    if h.starts_with("tracker.") or h.contains(".tracker."):
+        return true
+    if h.starts_with("metrics.") or h.contains(".metrics."):
+        return true
+    if h.starts_with("pixel.") or h.contains(".pixel."):
+        return true
+
+    false
+
+# reason: returns Layer A JS DOM bounding-box geometry walker script text
+@allow(primitive_api) # reason: returns Layer A JS DOM bounding-box geometry walker script text
+pub fn dom_geometry_dumper_js() -> text:
+    var lines: [text] = []
+    lines = lines.push('(function() {')
+    lines = lines.push('  "use strict";')
+    lines = lines.push('  var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, META: 1, LINK: 1, HEAD: 1, NOSCRIPT: 1, TEMPLATE: 1 };')
+    lines = lines.push('  var records = [];')
+    lines = lines.push('  var seq = 0;')
+    lines = lines.push('  function walk(el) {')
+    lines = lines.push('    if (!el || el.nodeType !== 1) return;')
+    lines = lines.push('    var tagUpper = el.tagName.toUpperCase();')
+    lines = lines.push('    if (SKIP_TAGS[tagUpper]) return;')
+    lines = lines.push('    var cs = window.getComputedStyle(el);')
+    lines = lines.push('    var disp = cs ? cs.display : "block";')
+    lines = lines.push('    var vis = cs ? cs.visibility : "visible";')
+    lines = lines.push('    var r = el.getBoundingClientRect();')
+    lines = lines.push('    var tag = tagUpper.toLowerCase();')
+    lines = lines.push('    var id = el.id || "";')
+    lines = lines.push('    var cls = (typeof el.className === "string") ? el.className.trim() : "";')
+    lines = lines.push('    if (disp !== "none" && vis !== "hidden") {')
+    lines = lines.push('      records.push({')
+    lines = lines.push('        index: seq,')
+    lines = lines.push('        tag: tag,')
+    lines = lines.push('        id: id,')
+    lines = lines.push('        class: cls,')
+    lines = lines.push('        rect: { x: r.x, y: r.y, width: r.width, height: r.height },')
+    lines = lines.push('        computedDisplay: disp,')
+    lines = lines.push('        visibility: vis')
+    lines = lines.push('      });')
+    lines = lines.push('      seq = seq + 1;')
+    lines = lines.push('    }')
+    lines = lines.push('    var children = el.children;')
+    lines = lines.push('    for (var i = 0; i < children.length; i++) {')
+    lines = lines.push('      walk(children[i]);')
+    lines = lines.push('    }')
+    lines = lines.push('  }')
+    lines = lines.push('  walk(document.documentElement);')
+    lines = lines.push('  return JSON.stringify(records);')
+    lines = lines.push('})();')
+    lines.join("\n")
+
+# ============================================================================
+# 3. Layer A — Differential Layout / Bounding-Box Geometry Comparator
+# ============================================================================
+
+# reason: computes stable element identity key string (`tag#id` or `tag.class[idx]`) for geometry matching
+@allow(primitive_api) # reason: computes stable element identity key string for geometry matching
+pub fn dom_box_stable_key(rec: DomBoxRecord) -> text:
+    if rec.key != "":
+        return rec.key
+    val tag_part = if rec.tag != "": rec.tag else: "elem"
+    if rec.id != "":
+        return tag_part + "#" + rec.id
+    val cls_norm = _normalize_class_selector(rec.class_name)
+    if cls_norm != "":
+        return tag_part + "." + cls_norm + "[" + rec.index.to_string() + "]"
+    tag_part + "[" + rec.index.to_string() + "]"
+
+# reason: constructs a DomBoxRecord from raw DOM selector attributes and CSS pixel coordinates
+@allow(primitive_api) # reason: constructs a DomBoxRecord from raw DOM selector attributes and CSS pixel coordinates
+pub fn dom_box_record_new(
+    tag: text,
+    id: text,
+    class_name: text,
+    index: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    computed_display: text,
+    visibility: text
+) -> DomBoxRecord:
+    val base = DomBoxRecord(
+        key: "",
+        tag: tag,
+        id: id,
+        class_name: class_name,
+        index: index,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        computed_display: computed_display,
+        visibility: visibility
+    )
+    val k = dom_box_stable_key(base)
+    DomBoxRecord(
+        key: k,
+        tag: tag,
+        id: id,
+        class_name: class_name,
+        index: index,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        computed_display: computed_display,
+        visibility: visibility
+    )
+
+fn _find_box_by_key(boxes: [DomBoxRecord], target_key: text) -> Option<DomBoxRecord>:
+    var i: i64 = 0
+    while i < boxes.len():
+        if dom_box_stable_key(boxes[i]) == target_key:
+            return Some(boxes[i])
+        i = i + 1
+    None
+
+# reason: compares reference and actual DOM bounding boxes under explicit pixel tolerance
+@allow(primitive_api) # reason: compares reference and actual DOM bounding boxes under explicit pixel tolerance
+pub fn compare_dom_geometry(
+    ref_boxes: [DomBoxRecord],
+    actual_boxes: [DomBoxRecord],
+    tolerance_px: f64
+) -> GeometryDiffReport:
+    val tol = if tolerance_px >= 0.0: tolerance_px else: DEFAULT_RECT_TOLERANCE_PX
+    var matched: i32 = 0
+    var missing_in_actual: [text] = []
+    var extra_in_actual: [text] = []
+    var mismatches: [GeometryMismatch] = []
+    var max_delta_px = 0.0
+
+    var i: i64 = 0
+    while i < ref_boxes.len():
+        val rbox = ref_boxes[i]
+        val key = dom_box_stable_key(rbox)
+        val found_opt = _find_box_by_key(actual_boxes, key)
+        match found_opt:
+            case None:
+                missing_in_actual = missing_in_actual.push(key)
+            case Some(abox):
+                matched = matched + 1
+                val dx = abox.x - rbox.x
+                val dy = abox.y - rbox.y
+                val dw = abox.width - rbox.width
+                val dh = abox.height - rbox.height
+
+                val adx = _abs_f64(dx)
+                val ady = _abs_f64(dy)
+                val adw = _abs_f64(dw)
+                val adh = _abs_f64(dh)
+                val elem_max = _max_f64(_max_f64(adx, ady), _max_f64(adw, adh))
+                max_delta_px = _max_f64(max_delta_px, elem_max)
+
+                val display_hidden = rbox.computed_display != "none" and abox.computed_display == "none"
+                val visibility_hidden = rbox.visibility != "hidden" and abox.visibility == "hidden"
+                val display_changed = rbox.computed_display != abox.computed_display
+                val visibility_changed = rbox.visibility != abox.visibility
+                val height_collapsed = rbox.height > tol and abox.height <= 0.5
+                val width_collapsed = rbox.width > tol and abox.width <= 0.5
+
+                if display_hidden or visibility_hidden:
+                    mismatches = mismatches.push(GeometryMismatch(
+                        key: key,
+                        dx: dx,
+                        dy: dy,
+                        dw: dw,
+                        dh: dh,
+                        severity: "critical",
+                        reason: "element_hidden_in_actual"
+                    ))
+                elif display_changed:
+                    mismatches = mismatches.push(GeometryMismatch(
+                        key: key,
+                        dx: dx,
+                        dy: dy,
+                        dw: dw,
+                        dh: dh,
+                        severity: "major",
+                        reason: "computed_display_mismatch"
+                    ))
+                elif visibility_changed:
+                    mismatches = mismatches.push(GeometryMismatch(
+                        key: key,
+                        dx: dx,
+                        dy: dy,
+                        dw: dw,
+                        dh: dh,
+                        severity: "major",
+                        reason: "visibility_mismatch"
+                    ))
+                elif height_collapsed or width_collapsed:
+                    mismatches = mismatches.push(GeometryMismatch(
+                        key: key,
+                        dx: dx,
+                        dy: dy,
+                        dw: dw,
+                        dh: dh,
+                        severity: "critical",
+                        reason: "collapsed_box_dimension"
+                    ))
+                elif elem_max > tol:
+                    val sev = if ady >= 100.0 or adx >= 100.0: "critical" else: "major"
+                    val rsn = if ady >= 100.0: "layout_block_drop" else: "bounding_box_shift"
+                    mismatches = mismatches.push(GeometryMismatch(
+                        key: key,
+                        dx: dx,
+                        dy: dy,
+                        dw: dw,
+                        dh: dh,
+                        severity: sev,
+                        reason: rsn
+                    ))
+        i = i + 1
+
+    var j: i64 = 0
+    while j < actual_boxes.len():
+        val akey = dom_box_stable_key(actual_boxes[j])
+        match _find_box_by_key(ref_boxes, akey):
+            case None:
+                extra_in_actual = extra_in_actual.push(akey)
+            case Some(_):
+                pass
+        j = j + 1
+
+    val passed = missing_in_actual.len() == 0 and extra_in_actual.len() == 0 and mismatches.len() == 0
+    GeometryDiffReport(
+        matched: matched,
+        missing_in_actual: missing_in_actual,
+        extra_in_actual: extra_in_actual,
+        mismatches: mismatches,
+        max_delta_px: max_delta_px,
+        passed: passed
+    )
+
+# reason: compares DOM bounding boxes using the canonical ±4.0px default tolerance
+@allow(primitive_api) # reason: compares DOM bounding boxes using the canonical ±4.0px default tolerance
+pub fn compare_dom_geometry_default(
+    ref_boxes: [DomBoxRecord],
+    actual_boxes: [DomBoxRecord]
+) -> GeometryDiffReport:
+    compare_dom_geometry(ref_boxes, actual_boxes, DEFAULT_RECT_TOLERANCE_PX)
+
+# ============================================================================
+# 4. Layer B — Perceptual SSIM (Wang et al. 2004) & AA-Aware Pixel Comparator
+# ============================================================================
+
+fn _pixel_rec709_luma(px: u32) -> f64:
+    val a = ((px >> 24u32) & 0xFFu32).to_f64()
+    var r = ((px >> 16u32) & 0xFFu32).to_f64()
+    var g = ((px >> 8u32) & 0xFFu32).to_f64()
+    var b = (px & 0xFFu32).to_f64()
+    if a < 255.0:
+        val alpha = a / 255.0
+        val bg = 255.0 * (1.0 - alpha)
+        r = r * alpha + bg
+        g = g * alpha + bg
+        b = b * alpha + bg
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+
+fn _pixel_max_channel_delta(p1: u32, p2: u32) -> i32:
+    val a1 = ((p1 >> 24u32) & 0xFFu32).to_i32()
+    val r1 = ((p1 >> 16u32) & 0xFFu32).to_i32()
+    val g1 = ((p1 >> 8u32) & 0xFFu32).to_i32()
+    val b1 = (p1 & 0xFFu32).to_i32()
+
+    val a2 = ((p2 >> 24u32) & 0xFFu32).to_i32()
+    val r2 = ((p2 >> 16u32) & 0xFFu32).to_i32()
+    val g2 = ((p2 >> 8u32) & 0xFFu32).to_i32()
+    val b2 = (p2 & 0xFFu32).to_i32()
+
+    val da = _abs_i32(a1 - a2)
+    val dr = _abs_i32(r1 - r2)
+    val dg = _abs_i32(g1 - g2)
+    val db = _abs_i32(b1 - b2)
+    _max_i32(_max_i32(da, dr), _max_i32(dg, db))
+
+# reason: computes Wang et al. (2004) 8x8 sliding Rec.709 SSIM over raw ARGB u32 framebuffers
+@allow(primitive_api) # reason: computes Wang et al. (2004) 8x8 sliding Rec.709 SSIM over raw ARGB u32 framebuffers
+pub fn compute_ssim_argb(
+    ref_pixels: [u32],
+    actual_pixels: [u32],
+    width: i32,
+    height: i32
+) -> f64:
+    if width <= 0 or height <= 0:
+        return 0.0
+    val w = width as i64
+    val h = height as i64
+    val total = w * h
+    if ref_pixels.len() < total or actual_pixels.len() < total:
+        return 0.0
+
+    var luma_x: [f64] = []
+    var luma_y: [f64] = []
+    var p_idx: i64 = 0
+    while p_idx < total:
+        luma_x = luma_x.push(_pixel_rec709_luma(ref_pixels[p_idx]))
+        luma_y = luma_y.push(_pixel_rec709_luma(actual_pixels[p_idx]))
+        p_idx = p_idx + 1
+
+    val win_w: i64 = if w < 8: w else: 8
+    val win_h: i64 = if h < 8: h else: 8
+    val stride: i64 = if w <= 64 and h <= 64:
+        1
+    elif w <= 256 and h <= 256:
+        2
+    else:
+        4
+
+    val c1 = 6.5025
+    val c2 = 58.5225
+    var ssim_sum = 0.0
+    var block_count: i64 = 0
+
+    val max_by = h - win_h
+    val max_bx = w - win_w
+    var by: i64 = 0
+    while by <= max_by:
+        var bx: i64 = 0
+        while bx <= max_bx:
+            val n_samples = (win_w * win_h).to_f64()
+            var sum_x = 0.0
+            var sum_y = 0.0
+
+            var dy: i64 = 0
+            while dy < win_h:
+                val row_off = (by + dy) * w + bx
+                var dx: i64 = 0
+                while dx < win_w:
+                    val idx = row_off + dx
+                    sum_x = sum_x + luma_x[idx]
+                    sum_y = sum_y + luma_y[idx]
+                    dx = dx + 1
+                dy = dy + 1
+
+            val mu_x = sum_x / n_samples
+            val mu_y = sum_y / n_samples
+
+            var var_x_acc = 0.0
+            var var_y_acc = 0.0
+            var cov_xy_acc = 0.0
+
+            var dy2: i64 = 0
+            while dy2 < win_h:
+                val row_off2 = (by + dy2) * w + bx
+                var dx2: i64 = 0
+                while dx2 < win_w:
+                    val idx2 = row_off2 + dx2
+                    val vx = luma_x[idx2] - mu_x
+                    val vy = luma_y[idx2] - mu_y
+                    var_x_acc = var_x_acc + vx * vx
+                    var_y_acc = var_y_acc + vy * vy
+                    cov_xy_acc = cov_xy_acc + vx * vy
+                    dx2 = dx2 + 1
+                dy2 = dy2 + 1
+
+            val sigma_x_sq = var_x_acc / n_samples
+            val sigma_y_sq = var_y_acc / n_samples
+            val sigma_xy = cov_xy_acc / n_samples
+
+            val num = (2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)
+            val den = (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x_sq + sigma_y_sq + c2)
+            ssim_sum = ssim_sum + (num / den)
+            block_count = block_count + 1
+
+            bx = bx + stride
+        by = by + stride
+
+    if block_count == 0:
+        return 0.0
+    ssim_sum / block_count.to_f64()
+
+fn _has_flat_siblings(pixels: [u32], cx: i64, cy: i64, w: i64, h: i64) -> bool:
+    val center = pixels[cy * w + cx]
+    var same: i32 = 0
+    var ny = cy - 1
+    while ny <= cy + 1:
+        if ny >= 0 and ny < h:
+            var nx = cx - 1
+            while nx <= cx + 1:
+                if nx >= 0 and nx < w and not (nx == cx and ny == cy):
+                    if pixels[ny * w + nx] == center:
+                        same = same + 1
+                        if same >= 3:
+                            return true
+                nx = nx + 1
+        ny = ny + 1
+    false
+
+fn _is_aa_edge_in_image(
+    img: [u32],
+    other: [u32],
+    cx: i64,
+    cy: i64,
+    w: i64,
+    h: i64
+) -> bool:
+    val center_luma = _pixel_rec709_luma(img[cy * w + cx])
+    var zeroes: i32 = 0
+    var negatives: i32 = 0
+    var positives: i32 = 0
+    var min_delta = 0.0
+    var max_delta = 0.0
+    var min_x: i64 = cx
+    var min_y: i64 = cy
+    var max_x: i64 = cx
+    var max_y: i64 = cy
+
+    var ny = cy - 1
+    while ny <= cy + 1:
+        if ny >= 0 and ny < h:
+            var nx = cx - 1
+            while nx <= cx + 1:
+                if nx >= 0 and nx < w and not (nx == cx and ny == cy):
+                    val nluma = _pixel_rec709_luma(img[ny * w + nx])
+                    val delta = nluma - center_luma
+                    if _abs_f64(delta) <= 1.5:
+                        zeroes = zeroes + 1
+                    elif delta < 0.0:
+                        negatives = negatives + 1
+                        if delta < min_delta:
+                            min_delta = delta
+                            min_x = nx
+                            min_y = ny
+                    else:
+                        positives = positives + 1
+                        if delta > max_delta:
+                            max_delta = delta
+                            max_x = nx
+                            max_y = ny
+                nx = nx + 1
+        ny = ny + 1
+
+    # An anti-aliased ramp pixel sits strictly between darker and brighter neighbors
+    # along a high-contrast edge (zeroes <= 2), never inside a flat solid block.
+    if negatives == 0 or positives == 0:
+        return false
+    if zeroes > 2:
+        return false
+    if (max_delta - min_delta) < 36.0:
+        return false
+
+    val dark_flat = _has_flat_siblings(img, min_x, min_y, w, h) and _has_flat_siblings(other, min_x, min_y, w, h)
+    val bright_flat = _has_flat_siblings(img, max_x, max_y, w, h) and _has_flat_siblings(other, max_x, max_y, w, h)
+    dark_flat or bright_flat
+
+# reason: compares raw ARGB u32 framebuffers with 3x3 edge anti-aliasing detection and SSIM scoring
+@allow(primitive_api) # reason: compares raw ARGB u32 framebuffers with 3x3 edge anti-aliasing detection and SSIM scoring
+pub fn compare_pixels_aa_aware(
+    ref_pixels: [u32],
+    actual_pixels: [u32],
+    width: i32,
+    height: i32,
+    color_threshold: i32
+) -> PixelDiffMetrics:
+    if width <= 0 or height <= 0:
+        return PixelDiffMetrics(
+            total_pixels: 0,
+            diff_pixels: 0,
+            aa_ignored_pixels: 0,
+            diff_pct: 0.0,
+            ssim: 0.0
+        )
+    val w = width as i64
+    val h = height as i64
+    val total = w * h
+    if ref_pixels.len() < total or actual_pixels.len() < total:
+        return PixelDiffMetrics(
+            total_pixels: total,
+            diff_pixels: total,
+            aa_ignored_pixels: 0,
+            diff_pct: 100.0,
+            ssim: 0.0
+        )
+
+    val thresh = if color_threshold >= 0: color_threshold else: 0
+    var diff_pixels: i64 = 0
+    var aa_ignored: i64 = 0
+
+    var y: i64 = 0
+    while y < h:
+        val row_off = y * w
+        var x: i64 = 0
+        while x < w:
+            val idx = row_off + x
+            val p1 = ref_pixels[idx]
+            val p2 = actual_pixels[idx]
+            if p1 != p2:
+                val ch_delta = _pixel_max_channel_delta(p1, p2)
+                if ch_delta > thresh:
+                    val is_aa = _is_aa_edge_in_image(ref_pixels, actual_pixels, x, y, w, h) or
+                        _is_aa_edge_in_image(actual_pixels, ref_pixels, x, y, w, h)
+                    if is_aa:
+                        aa_ignored = aa_ignored + 1
+                    else:
+                        diff_pixels = diff_pixels + 1
+            x = x + 1
+        y = y + 1
+
+    val diff_pct = (diff_pixels.to_f64() * 100.0) / total.to_f64()
+    val ssim = compute_ssim_argb(ref_pixels, actual_pixels, width, height)
+    PixelDiffMetrics(
+        total_pixels: total,
+        diff_pixels: diff_pixels,
+        aa_ignored_pixels: aa_ignored,
+        diff_pct: diff_pct,
+        ssim: ssim
+    )
+
+# ============================================================================
+# 5. Combined Evaluation & SDN / JSON Report Formatters
+# ============================================================================
+
+# reason: evaluates Layer A geometry and Layer B SSIM/pixel metrics against numeric min_ssim and max_diff_pct thresholds
+@allow(primitive_api) # reason: evaluates Layer A geometry and Layer B SSIM/pixel metrics against numeric min_ssim and max_diff_pct thresholds
+pub fn evaluate_golden_page_diff(
+    page_id: text,
+    category: text,
+    geometry: GeometryDiffReport,
+    pixels: PixelDiffMetrics,
+    min_ssim: f64,
+    max_diff_pct: f64
+) -> GoldenPageDiffResult:
+    val ok = geometry.passed and pixels.ssim >= min_ssim and pixels.diff_pct <= max_diff_pct
+    GoldenPageDiffResult(
+        page_id: page_id,
+        category: category,
+        geometry: geometry,
+        pixels: pixels,
+        min_ssim: min_ssim,
+        max_diff_pct: max_diff_pct,
+        passed: ok
+    )
+
+# reason: formats Golden 60 page diff results as canonical SDN report text (default format)
+@allow(primitive_api) # reason: formats Golden 60 page diff results as canonical SDN report text (default format)
+pub fn format_golden_diff_sdn(results: [GoldenPageDiffResult]) -> text:
+    var passed_count: i64 = 0
+    var failed_count: i64 = 0
+    var total_mismatches: i64 = 0
+    var i: i64 = 0
+    while i < results.len():
+        if results[i].passed:
+            passed_count = passed_count + 1
+        else:
+            failed_count = failed_count + 1
+        total_mismatches = total_mismatches + results[i].geometry.mismatches.len()
+        i = i + 1
+
+    val overall = failed_count == 0
+    var lines: [text] = []
+    lines = lines.push("schema: simple-browser-golden60-diff/1")
+    lines = lines.push("summary:")
+    lines = lines.push("  total_pages: " + results.len().to_string())
+    lines = lines.push("  passed_pages: " + passed_count.to_string())
+    lines = lines.push("  failed_pages: " + failed_count.to_string())
+    lines = lines.push("  overall_passed: " + (if overall: "true" else: "false"))
+    lines = lines.push("")
+    lines = lines.push("golden60_diff_results |page_id, category, passed, geom_matched, geom_missing, geom_mismatches, max_delta_px, ssim, min_ssim, diff_pixels, aa_ignored_pixels, diff_pct|")
+
+    var r_idx: i64 = 0
+    while r_idx < results.len():
+        val r = results[r_idx]
+        val row = "    " + r.page_id + ", " +
+            r.category + ", " +
+            (if r.passed: "true" else: "false") + ", " +
+            r.geometry.matched.to_string() + ", " +
+            r.geometry.missing_in_actual.len().to_string() + ", " +
+            r.geometry.mismatches.len().to_string() + ", " +
+            _format_f64_fixed(r.geometry.max_delta_px, 2) + ", " +
+            _format_f64_fixed(r.pixels.ssim, 4) + ", " +
+            _format_f64_fixed(r.min_ssim, 4) + ", " +
+            r.pixels.diff_pixels.to_string() + ", " +
+            r.pixels.aa_ignored_pixels.to_string() + ", " +
+            _format_f64_fixed(r.pixels.diff_pct, 4)
+        lines = lines.push(row)
+        r_idx = r_idx + 1
+
+    if total_mismatches > 0:
+        lines = lines.push("")
+        lines = lines.push("golden60_geom_mismatches |page_id, key, dx, dy, dw, dh, severity, reason|")
+        var m_page: i64 = 0
+        while m_page < results.len():
+            val res = results[m_page]
+            var m_idx: i64 = 0
+            while m_idx < res.geometry.mismatches.len():
+                val m = res.geometry.mismatches[m_idx]
+                val mrow = "    " + res.page_id + ", " +
+                    _sdn_quote(m.key) + ", " +
+                    _format_f64_fixed(m.dx, 2) + ", " +
+                    _format_f64_fixed(m.dy, 2) + ", " +
+                    _format_f64_fixed(m.dw, 2) + ", " +
+                    _format_f64_fixed(m.dh, 2) + ", " +
+                    m.severity + ", " +
+                    _sdn_quote(m.reason)
+                lines = lines.push(mrow)
+                m_idx = m_idx + 1
+            m_page = m_page + 1
+
+    lines.join("\n") + "\n"
+
+# reason: exports Golden 60 page diff results as explicit interoperability JSON text
+@allow(primitive_api) # reason: exports Golden 60 page diff results as explicit interoperability JSON text
+pub fn format_golden_diff_json(results: [GoldenPageDiffResult]) -> text:
+    var passed_count: i64 = 0
+    var failed_count: i64 = 0
+    var i: i64 = 0
+    while i < results.len():
+        if results[i].passed:
+            passed_count = passed_count + 1
+        else:
+            failed_count = failed_count + 1
+        i = i + 1
+
+    var item_jsons: [text] = []
+    var r_idx: i64 = 0
+    while r_idx < results.len():
+        val r = results[r_idx]
+
+        var missing_items: [text] = []
+        var mi: i64 = 0
+        while mi < r.geometry.missing_in_actual.len():
+            missing_items = missing_items.push(_json_str(r.geometry.missing_in_actual[mi]))
+            mi = mi + 1
+
+        var extra_items: [text] = []
+        var ei: i64 = 0
+        while ei < r.geometry.extra_in_actual.len():
+            extra_items = extra_items.push(_json_str(r.geometry.extra_in_actual[ei]))
+            ei = ei + 1
+
+        var mismatch_items: [text] = []
+        var mmi: i64 = 0
+        while mmi < r.geometry.mismatches.len():
+            val m = r.geometry.mismatches[mmi]
+            val mj = '{' +
+                "\"key\":" + _json_str(m.key) + "," +
+                "\"dx\":" + _format_f64_fixed(m.dx, 2) + "," +
+                "\"dy\":" + _format_f64_fixed(m.dy, 2) + "," +
+                "\"dw\":" + _format_f64_fixed(m.dw, 2) + "," +
+                "\"dh\":" + _format_f64_fixed(m.dh, 2) + "," +
+                "\"severity\":" + _json_str(m.severity) + "," +
+                "\"reason\":" + _json_str(m.reason) +
+                '}'
+            mismatch_items = mismatch_items.push(mj)
+            mmi = mmi + 1
+
+        val geom_json = '{' +
+            "\"matched\":" + r.geometry.matched.to_string() + "," +
+            "\"maxDeltaPx\":" + _format_f64_fixed(r.geometry.max_delta_px, 2) + "," +
+            "\"passed\":" + (if r.geometry.passed: "true" else: "false") + "," +
+            "\"missingInActual\":[" + missing_items.join(",") + "]," +
+            "\"extraInActual\":[" + extra_items.join(",") + "]," +
+            "\"mismatches\":[" + mismatch_items.join(",") + "]" +
+            '}'
+
+        val px_json = '{' +
+            "\"totalPixels\":" + r.pixels.total_pixels.to_string() + "," +
+            "\"diffPixels\":" + r.pixels.diff_pixels.to_string() + "," +
+            "\"aaIgnoredPixels\":" + r.pixels.aa_ignored_pixels.to_string() + "," +
+            "\"diffPct\":" + _format_f64_fixed(r.pixels.diff_pct, 4) + "," +
+            "\"ssim\":" + _format_f64_fixed(r.pixels.ssim, 4) +
+            '}'
+
+        val entry_json = '{' +
+            "\"pageId\":" + _json_str(r.page_id) + "," +
+            "\"category\":" + _json_str(r.category) + "," +
+            "\"passed\":" + (if r.passed: "true" else: "false") + "," +
+            "\"minSsim\":" + _format_f64_fixed(r.min_ssim, 4) + "," +
+            "\"maxDiffPct\":" + _format_f64_fixed(r.max_diff_pct, 4) + "," +
+            "\"geometry\":" + geom_json + "," +
+            "\"pixels\":" + px_json +
+            '}'
+        item_jsons = item_jsons.push(entry_json)
+        r_idx = r_idx + 1
+
+    val overall = failed_count == 0
+    '{' +
+        "\"schema\":\"simple-browser-golden60-diff/1\"," +
+        "\"totalPages\":" + results.len().to_string() + "," +
+        "\"passedPages\":" + passed_count.to_string() + "," +
+        "\"failedPages\":" + failed_count.to_string() + "," +
+        "\"passed\":" + (if overall: "true" else: "false") + "," +
+        "\"results\":[" + item_jsons.join(",") + "]" +
+        '}'

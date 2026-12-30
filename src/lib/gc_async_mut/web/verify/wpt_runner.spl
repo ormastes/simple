@@ -1,0 +1,1020 @@
+# WPT (Web Platform Tests) Headless `testharness.js` & `reftest` Runner
+#
+# Provides:
+# - WPT Tier 1-4 priority directory classifier (`classify_wpt_tier`)
+# - Headless `testharness.js` shim injected into `BrowserSession` supporting
+#   `test`, `async_test`, `assert_true`, `assert_false`, `assert_equals`,
+#   `assert_not_equals`, `assert_approx_equals`, `assert_array_equals`,
+#   `assert_throws_js`, and structured subtest collection (`window.__wpt_results`)
+# - WPT `reftest` runner parsing `<link rel="match"|"mismatch">` and
+#   `<meta name="fuzzy" content="maxDifference=0-N;totalPixels=0-M">`, rendering
+#   both documents via Simple's real `BrowserSession` + pixel renderer, and
+#   comparing pixel buffers with channel/pixel fuzzy tolerance
+# - SDN default report emitter (`format_wpt_report_sdn`) and `wpt.fyi`-compatible
+#   JSON exporter (`format_wpt_fyi_json`)
+
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
+    HtmlTokenKind, HtmlAttr, html_tokenizer_new, html_tokenizer_tokenize
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_url.{browser_history_resolve_url}
+use lib.js.types.js_types.{JsValue}
+
+pub val WPT_REPORT_SCHEMA: text = "simple.browser.wpt.report/v1"
+
+pub val WPT_TESTHARNESS_SHIM_JS: text = r"""
+(function(global) {
+  if (global.__wpt_testharness_installed) { return; }
+  global.__wpt_testharness_installed = true;
+  global.__wpt_results = [];
+  global.__wpt_async_handles = [];
+
+  function AssertionError(message) {
+    this.name = "AssertionError";
+    this.message = String(message === undefined ? "Assertion failed" : message);
+  }
+  AssertionError.prototype = Object.create(Error.prototype);
+  AssertionError.prototype.constructor = AssertionError;
+  global.AssertionError = AssertionError;
+
+  function __wpt_same_value(x, y) {
+    if (x !== x && y !== y) { return true; }
+    if (x === 0 && y === 0) { return (1 / x) === (1 / y); }
+    return x === y;
+  }
+
+  function __wpt_fmt(v) {
+    if (v === undefined) { return "undefined"; }
+    if (v === null) { return "null"; }
+    if (typeof v === "string") { return JSON.stringify(v); }
+    if (typeof v === "number") {
+      if (v === 0 && (1 / v) < 0) { return "-0"; }
+      return String(v);
+    }
+    try { return JSON.stringify(v); } catch (_e) { return String(v); }
+  }
+
+  function __wpt_desc(desc) {
+    return (desc !== undefined && desc !== null && String(desc) !== "") ? " (" + String(desc) + ")" : "";
+  }
+
+  function __wpt_err_text(err) {
+    if (!err) { return "Unknown error"; }
+    if (typeof err === "string") { return err; }
+    if (err.message !== undefined && err.message !== "") { return String(err.message); }
+    return String(err);
+  }
+
+  global.assert_true = function(actual, description) {
+    if (actual !== true) {
+      throw new AssertionError("assert_true: expected true got " + __wpt_fmt(actual) + __wpt_desc(description));
+    }
+  };
+
+  global.assert_false = function(actual, description) {
+    if (actual !== false) {
+      throw new AssertionError("assert_false: expected false got " + __wpt_fmt(actual) + __wpt_desc(description));
+    }
+  };
+
+  global.assert_equals = function(actual, expected, description) {
+    if (!__wpt_same_value(actual, expected)) {
+      throw new AssertionError("assert_equals: expected " + __wpt_fmt(expected) + " but got " + __wpt_fmt(actual) + __wpt_desc(description));
+    }
+  };
+
+  global.assert_not_equals = function(actual, expected, description) {
+    if (__wpt_same_value(actual, expected)) {
+      throw new AssertionError("assert_not_equals: got disallowed value " + __wpt_fmt(actual) + __wpt_desc(description));
+    }
+  };
+
+  global.assert_approx_equals = function(actual, expected, epsilon, description) {
+    if (typeof actual !== "number" || typeof expected !== "number" || typeof epsilon !== "number" ||
+        actual !== actual || Math.abs(actual - expected) > epsilon) {
+      throw new AssertionError(
+        "assert_approx_equals: expected " + __wpt_fmt(expected) + " +/- " + __wpt_fmt(epsilon) +
+        " but got " + __wpt_fmt(actual) + __wpt_desc(description)
+      );
+    }
+  };
+
+  global.assert_array_equals = function(actual, expected, description) {
+    if (!actual || !expected || typeof actual.length !== "number" || typeof expected.length !== "number") {
+      throw new AssertionError("assert_array_equals: arguments must be array-like" + __wpt_desc(description));
+    }
+    if (actual.length !== expected.length) {
+      throw new AssertionError(
+        "assert_array_equals: lengths differ, expected " + String(expected.length) +
+        " got " + String(actual.length) + __wpt_desc(description)
+      );
+    }
+    for (var i = 0; i < expected.length; i = i + 1) {
+      if (!__wpt_same_value(actual[i], expected[i])) {
+        throw new AssertionError(
+          "assert_array_equals: index " + String(i) + " expected " + __wpt_fmt(expected[i]) +
+          " but got " + __wpt_fmt(actual[i]) + __wpt_desc(description)
+        );
+      }
+    }
+  };
+
+  global.assert_throws_js = function(constructor, func, description) {
+    if (typeof func !== "function") {
+      throw new AssertionError("assert_throws_js: callback must be a function" + __wpt_desc(description));
+    }
+    var caught = false;
+    var thrown = null;
+    try {
+      func();
+    } catch (err) {
+      caught = true;
+      thrown = err;
+    }
+    if (!caught) {
+      throw new AssertionError("assert_throws_js: function did not throw" + __wpt_desc(description));
+    }
+    var matched = false;
+    if (thrown !== null && thrown !== undefined && typeof constructor === "function") {
+      try { if (thrown instanceof constructor) { matched = true; } } catch (_ie) {}
+      if (!matched && thrown.constructor === constructor) { matched = true; }
+      if (!matched && constructor.name && thrown.name === constructor.name) { matched = true; }
+      if (!matched && constructor === Error && typeof thrown.message === "string") { matched = true; }
+    }
+    if (!matched) {
+      var actualName = (thrown && thrown.name) ? String(thrown.name) : __wpt_fmt(thrown);
+      var expectedName = (constructor && constructor.name) ? String(constructor.name) : "Error";
+      throw new AssertionError(
+        "assert_throws_js: expected " + expectedName + " but threw " + actualName + __wpt_desc(description)
+      );
+    }
+  };
+
+  global.assert_unreached = function(description) {
+    throw new AssertionError("assert_unreached: Reached unreachable code" + __wpt_desc(description));
+  };
+
+  function __wpt_run_cleanups(cleanups) {
+    for (var i = 0; i < cleanups.length; i = i + 1) {
+      try { cleanups[i](); } catch (_ce) {}
+    }
+  }
+
+  global.test = function(func, name) {
+    var testName = (name !== undefined && name !== null) ? String(name) : "unnamed_test";
+    var cleanups = [];
+    var tObj = {
+      name: testName,
+      add_cleanup: function(fn) { if (typeof fn === "function") { cleanups.push(fn); } },
+      step: function(fn, thisObj) { return fn.call(thisObj || tObj); },
+      unreached_func: function(desc) { return function() { global.assert_unreached(desc); }; }
+    };
+    var status = "PASS";
+    var message = "";
+    try {
+      func.call(tObj, tObj);
+    } catch (err) {
+      status = "FAIL";
+      message = __wpt_err_text(err);
+    }
+    __wpt_run_cleanups(cleanups);
+    global.__wpt_results.push({ name: testName, status: status, message: message });
+  };
+
+  global.async_test = function(funcOrName, maybeName) {
+    var hasFn = typeof funcOrName === "function";
+    var testName = hasFn
+      ? ((maybeName !== undefined && maybeName !== null) ? String(maybeName) : "unnamed_async_test")
+      : ((funcOrName !== undefined && funcOrName !== null) ? String(funcOrName) : "unnamed_async_test");
+    var slotIndex = global.__wpt_results.length;
+    global.__wpt_results.push({ name: testName, status: "NOTRUN", message: "Test did not run" });
+    var cleanups = [];
+    var state = { started: false, finished: false };
+
+    var tObj = {
+      name: testName,
+      add_cleanup: function(fn) { if (typeof fn === "function") { cleanups.push(fn); } },
+      step: function(fn, thisObj) {
+        if (state.finished) { return undefined; }
+        state.started = true;
+        var args = [];
+        for (var ai = 2; ai < arguments.length; ai = ai + 1) { args.push(arguments[ai]); }
+        try {
+          return fn.apply(thisObj || tObj, args);
+        } catch (err) {
+          state.finished = true;
+          global.__wpt_results[slotIndex] = { name: testName, status: "FAIL", message: __wpt_err_text(err) };
+          __wpt_run_cleanups(cleanups);
+          return undefined;
+        }
+      },
+      step_func: function(fn, thisObj) {
+        return function() {
+          var callArgs = [fn, thisObj || tObj];
+          for (var i = 0; i < arguments.length; i = i + 1) { callArgs.push(arguments[i]); }
+          return tObj.step.apply(tObj, callArgs);
+        };
+      },
+      step_func_done: function(fn, thisObj) {
+        return function() {
+          if (fn) {
+            var callArgs = [fn, thisObj || tObj];
+            for (var i = 0; i < arguments.length; i = i + 1) { callArgs.push(arguments[i]); }
+            tObj.step.apply(tObj, callArgs);
+          }
+          if (!state.finished) { tObj.done(); }
+        };
+      },
+      step_timeout: function(fn, timeoutMs) {
+        return setTimeout(tObj.step_func(fn), Number(timeoutMs || 0));
+      },
+      unreached_func: function(desc) {
+        return tObj.step_func(function() { global.assert_unreached(desc); });
+      },
+      done: function() {
+        if (state.finished) { return; }
+        state.finished = true;
+        global.__wpt_results[slotIndex] = { name: testName, status: "PASS", message: "" };
+        __wpt_run_cleanups(cleanups);
+      },
+      force_timeout: function() {
+        if (state.finished) { return; }
+        state.finished = true;
+        var st = state.started ? "TIMEOUT" : "NOTRUN";
+        var msg = state.started ? "Test timed out" : "Test did not run";
+        global.__wpt_results[slotIndex] = { name: testName, status: st, message: msg };
+        __wpt_run_cleanups(cleanups);
+      }
+    };
+
+    global.__wpt_async_handles.push(tObj);
+    if (hasFn) {
+      tObj.step(function() { funcOrName.call(tObj, tObj); });
+    }
+    return tObj;
+  };
+
+  global.promise_test = function(func, name) {
+    var t = global.async_test(name || "unnamed_promise_test");
+    t.step(function() {
+      var p = func.call(t, t);
+      if (p && typeof p.then === "function") {
+        p.then(
+          function() { t.done(); },
+          function(err) { t.step(function() { throw (err || new AssertionError("Promise rejected")); }); }
+        );
+      } else {
+        t.done();
+      }
+    });
+  };
+
+  global.setup = function(fnOrProps, maybeProps) {
+    if (typeof fnOrProps === "function") {
+      try { fnOrProps(); } catch (_se) {}
+    }
+  };
+
+  global.__wpt_finalize_pending = function() {
+    for (var i = 0; i < global.__wpt_async_handles.length; i = i + 1) {
+      global.__wpt_async_handles[i].force_timeout();
+    }
+  };
+
+  global.__wpt_serialize_records = function() {
+    global.__wpt_finalize_pending();
+    var rows = [];
+    for (var i = 0; i < global.__wpt_results.length; i = i + 1) {
+      var r = global.__wpt_results[i];
+      var cleanName = String(r.name || "").replace(/\r|\n|\t|\|/g, " ");
+      var cleanStatus = String(r.status || "ERROR").replace(/\r|\n|\t|\|/g, " ");
+      var cleanMsg = String(r.message || "").replace(/\r|\n|\t/g, " ").replace(/\\n/g, " ");
+      rows.push(cleanName + "\t" + cleanStatus + "\t" + cleanMsg);
+    }
+    return rows.join("\n");
+  };
+})(typeof window !== "undefined" ? window : this);
+"""
+
+pub val WPT_TESTHARNESSREPORT_SHIM_JS: text = "/* WPT testharnessreport.js headless collector no-op */"
+
+# reason: WPT subtest result carries primitive name, status enum text, and failure message
+@allow(primitive_api)
+pub struct WptSubtestResult:
+    name: text
+    status: text
+    message: text
+
+# reason: WPT fuzzy tolerance rule carries primitive min/max channel difference and pixel count thresholds
+@allow(primitive_api)
+pub struct WptFuzzyRule:
+    ref_filter: text
+    min_channel_diff: i64
+    max_channel_diff: i64
+    min_diff_pixels: i64
+    max_diff_pixels: i64
+
+# reason: WPT reftest link carries primitive relation ("match"|"mismatch") and target href
+@allow(primitive_api)
+pub struct WptReftestLink:
+    relation: text
+    href: text
+
+# reason: WPT reftest parsed metadata carries extracted link list, fuzzy rules, and presence boolean
+@allow(primitive_api)
+pub struct WptReftestMetadata:
+    links: [WptReftestLink]
+    fuzzy_rules: [WptFuzzyRule]
+    has_reftest: bool
+
+# reason: WPT pixel comparison metrics carry primitive dimensions, differing pixel counts, and tolerance verdict
+@allow(primitive_api)
+pub struct WptPixelDiffStats:
+    width: i32
+    height: i32
+    total_pixels: i64
+    diff_pixels: i64
+    max_channel_diff: i64
+    matches_within_tolerance: bool
+
+# reason: WPT file-level test result carries primitive tier, pass boolean, status, subtests, and pixel diff metrics
+@allow(primitive_api)
+pub struct WptTestResult:
+    test_path: text
+    tier: i64
+    kind: text
+    status: text
+    passed: bool
+    message: text
+    subtests: [WptSubtestResult]
+    reftest_relation: text
+    diff_pixels: i64
+    max_channel_diff: i64
+
+# reason: WPT suite summary carries primitive test/subtest pass/fail/timeout/notrun counters and overall verdict
+@allow(primitive_api)
+pub struct WptRunReport:
+    schema: text
+    total_tests: i64
+    passed_tests: i64
+    failed_tests: i64
+    total_subtests: i64
+    passed_subtests: i64
+    failed_subtests: i64
+    timeout_subtests: i64
+    notrun_subtests: i64
+    ok: bool
+    results: [WptTestResult]
+
+fn _normalize_wpt_rel_path(raw_path: text) -> text:
+    var p = raw_path.trim().replace("\\", "/")
+    val scheme_idx = p.index_of("://")
+    if scheme_idx >= 0:
+        val after_scheme = p.substring(scheme_idx + 3, p.byte_len())
+        val slash_idx = after_scheme.index_of("/")
+        if slash_idx >= 0:
+            p = after_scheme.substring(slash_idx + 1, after_scheme.byte_len())
+        else:
+            p = ""
+    while p.starts_with("./"):
+        p = p.substring(2, p.byte_len())
+    while p.starts_with("/"):
+        p = p.substring(1, p.byte_len())
+    if p.starts_with("wpt/"):
+        p = p.substring(4, p.byte_len())
+    p
+
+# reason: returns WPT priority tier number (1..4, or 0 if unclassified) for a WPT test path
+@allow(primitive_api)
+pub fn classify_wpt_tier(path: text) -> i64:
+    val rel = _normalize_wpt_rel_path(path)
+    val lower = rel.lower()
+
+    # Tier 1: Core Document & Box Model
+    if (
+        lower.starts_with("html/syntax/") or
+        lower.starts_with("dom/") or
+        rel.starts_with("css/CSS2/") or
+        lower.starts_with("css/css2/") or
+        lower.starts_with("css/css-box/") or
+        lower.starts_with("css/css-display/") or
+        lower.starts_with("css/css-position/")
+    ):
+        return 1
+
+    # Tier 2: Modern Layout
+    if (
+        lower.starts_with("css/css-flexbox/") or
+        lower.starts_with("css/css-grid/") or
+        lower.starts_with("css/css-sizing/") or
+        lower.starts_with("css/css-values/") or
+        lower.starts_with("css/css-cascade/")
+    ):
+        return 2
+
+    # Tier 3: Scripting & Networking
+    if (
+        rel.starts_with("FileAPI/") or
+        lower.starts_with("fileapi/") or
+        lower.starts_with("fetch/") or
+        lower.starts_with("xhr/") or
+        lower.starts_with("url/") or
+        lower.starts_with("encoding/") or
+        lower.starts_with("webstorage/") or
+        lower.starts_with("html/webappapis/scripting/")
+    ):
+        return 3
+
+    # Tier 4: Graphics & Polish
+    if (
+        lower.starts_with("css/css-transforms/") or
+        lower.starts_with("css/css-transitions/") or
+        lower.starts_with("svg/") or
+        lower.starts_with("html/canvas/")
+    ):
+        return 4
+
+    0
+
+# reason: returns canonical tier label string ("tier-1".."tier-4" or "unclassified") for a WPT test path
+@allow(primitive_api)
+pub fn classify_wpt_tier_name(path: text) -> text:
+    val t = classify_wpt_tier(path)
+    if t == 1: return "tier-1"
+    if t == 2: return "tier-2"
+    if t == 3: return "tier-3"
+    if t == 4: return "tier-4"
+    "unclassified"
+
+# reason: constructs exact zero-tolerance WptFuzzyRule
+@allow(primitive_api)
+pub fn exact_wpt_fuzzy_rule() -> WptFuzzyRule:
+    WptFuzzyRule(
+        ref_filter: "",
+        min_channel_diff: 0,
+        max_channel_diff: 0,
+        min_diff_pixels: 0,
+        max_diff_pixels: 0
+    )
+
+fn _parse_nonneg_range(spec: text) -> (i64, i64):
+    val trimmed = spec.trim()
+    if trimmed == "":
+        return (0, 0)
+    val dash = trimmed.index_of("-")
+    if dash < 0:
+        val upper = trimmed.to_int() ?? 0
+        val clean_u = if upper < 0: 0 else: upper
+        return (0, clean_u)
+    val lo_str = trimmed.substring(0, dash).trim()
+    val hi_str = trimmed.substring(dash + 1, trimmed.byte_len()).trim()
+    val lo = lo_str.to_int() ?? 0
+    val hi = hi_str.to_int() ?? lo
+    val clean_lo = if lo < 0: 0 else: lo
+    val clean_hi = if hi < clean_lo: clean_lo else: hi
+    (clean_lo, clean_hi)
+
+# reason: parses WPT `<meta name="fuzzy" content="...">` specification into WptFuzzyRule
+@allow(primitive_api)
+pub fn parse_wpt_fuzzy_content(content: text) -> WptFuzzyRule:
+    var body = content.trim()
+    var ref_filter = ""
+    val colon_idx = body.index_of(":")
+    if colon_idx >= 0:
+        ref_filter = body.substring(0, colon_idx).trim()
+        body = body.substring(colon_idx + 1, body.byte_len()).trim()
+
+    var min_diff: i64 = 0
+    var max_diff: i64 = 0
+    var min_px: i64 = 0
+    var max_px: i64 = 0
+    var positional_idx: i64 = 0
+
+    val clauses = body.split(";")
+    var i = 0
+    while i < clauses.len():
+        val clause = clauses[i].trim()
+        if clause != "":
+            val eq_idx = clause.index_of("=")
+            if eq_idx >= 0:
+                val key = clause.substring(0, eq_idx).trim().lower()
+                val val_part = clause.substring(eq_idx + 1, clause.byte_len()).trim()
+                val rng = _parse_nonneg_range(val_part)
+                if key == "maxdifference":
+                    min_diff = rng.0
+                    max_diff = rng.1
+                elif key == "totalpixels":
+                    min_px = rng.0
+                    max_px = rng.1
+            else:
+                val rng2 = _parse_nonneg_range(clause)
+                if positional_idx == 0:
+                    min_diff = rng2.0
+                    max_diff = rng2.1
+                elif positional_idx == 1:
+                    min_px = rng2.0
+                    max_px = rng2.1
+                positional_idx = positional_idx + 1
+        i = i + 1
+
+    WptFuzzyRule(
+        ref_filter: ref_filter,
+        min_channel_diff: min_diff,
+        max_channel_diff: max_diff,
+        min_diff_pixels: min_px,
+        max_diff_pixels: max_px
+    )
+
+fn _token_attr_ci(attrs: [HtmlAttr], key_lower: text) -> text:
+    var i = 0
+    while i < attrs.len():
+        if attrs[i].name.lower() == key_lower:
+            return attrs[i].value
+        i = i + 1
+    ""
+
+# reason: extracts `<link rel="match"|"mismatch">` and `<meta name="fuzzy">` metadata from HTML text
+@allow(primitive_api)
+pub fn extract_wpt_reftest_metadata(html: text) -> WptReftestMetadata:
+    val tokens = html_tokenizer_tokenize(html_tokenizer_new(html))
+    var links: [WptReftestLink] = []
+    var fuzzy_rules: [WptFuzzyRule] = []
+    var i = 0
+    while i < tokens.len():
+        val tok = tokens[i]
+        if tok.token_kind == HtmlTokenKind.StartTag:
+            val t = tok.tag_name.lower()
+            if t == "link":
+                val rel_raw = _token_attr_ci(tok.attrs, "rel").trim().lower()
+                val href_val = _token_attr_ci(tok.attrs, "href").trim()
+                if (rel_raw == "match" or rel_raw == "mismatch") and href_val != "":
+                    links.push(WptReftestLink(relation: rel_raw, href: href_val))
+            elif t == "meta":
+                val meta_name = _token_attr_ci(tok.attrs, "name").trim().lower()
+                val meta_content = _token_attr_ci(tok.attrs, "content").trim()
+                if meta_name == "fuzzy" and meta_content != "":
+                    fuzzy_rules.push(parse_wpt_fuzzy_content(meta_content))
+        i = i + 1
+    WptReftestMetadata(
+        links: links,
+        fuzzy_rules: fuzzy_rules,
+        has_reftest: links.len() > 0
+    )
+
+fn _abs_diff_i64(a: i64, b: i64) -> i64:
+    if a >= b: a - b else: b - a
+
+fn _max4_i64(a: i64, b: i64, c: i64, d: i64) -> i64:
+    var m = a
+    if b > m: m = b
+    if c > m: m = c
+    if d > m: m = d
+    m
+
+# reason: compares two ARGB pixel buffers under WPT fuzzy channel and pixel count tolerances
+@allow(primitive_api)
+pub fn compare_wpt_reftest_pixels(
+    test_pixels: [u32], ref_pixels: [u32],
+    width: i32, height: i32, fuzzy: WptFuzzyRule
+) -> WptPixelDiffStats:
+    val expected_total = width.to_i64() * height.to_i64()
+    if test_pixels.len() != ref_pixels.len() or test_pixels.len().to_i64() != expected_total:
+        val mismatch_total = if expected_total > 0: expected_total else: 1
+        return WptPixelDiffStats(
+            width: width,
+            height: height,
+            total_pixels: expected_total,
+            diff_pixels: mismatch_total,
+            max_channel_diff: 255,
+            matches_within_tolerance: false
+        )
+
+    var diff_px: i64 = 0
+    var max_ch_diff: i64 = 0
+    var idx = 0
+    val count = test_pixels.len()
+    while idx < count:
+        val tp = test_pixels[idx]
+        val rp = ref_pixels[idx]
+        if tp != rp:
+            val ta = ((tp >> 24) & 0xFFu32).to_i64()
+            val tr = ((tp >> 16) & 0xFFu32).to_i64()
+            val tg = ((tp >> 8) & 0xFFu32).to_i64()
+            val tb = (tp & 0xFFu32).to_i64()
+
+            val ra = ((rp >> 24) & 0xFFu32).to_i64()
+            val rr = ((rp >> 16) & 0xFFu32).to_i64()
+            val rg = ((rp >> 8) & 0xFFu32).to_i64()
+            val rb = (rp & 0xFFu32).to_i64()
+
+            val px_max = _max4_i64(
+                _abs_diff_i64(ta, ra),
+                _abs_diff_i64(tr, rr),
+                _abs_diff_i64(tg, rg),
+                _abs_diff_i64(tb, rb)
+            )
+            if px_max > 0:
+                diff_px = diff_px + 1
+                if px_max > max_ch_diff:
+                    max_ch_diff = px_max
+        idx = idx + 1
+
+    val within = (
+        max_ch_diff >= fuzzy.min_channel_diff and
+        max_ch_diff <= fuzzy.max_channel_diff and
+        diff_px >= fuzzy.min_diff_pixels and
+        diff_px <= fuzzy.max_diff_pixels
+    )
+    WptPixelDiffStats(
+        width: width,
+        height: height,
+        total_pixels: expected_total,
+        diff_pixels: diff_px,
+        max_channel_diff: max_ch_diff,
+        matches_within_tolerance: within
+    )
+
+fn _wpt_doc_url(test_path: text) -> text:
+    if test_path.starts_with("http://") or test_path.starts_with("https://"):
+        return test_path
+    val rel = _normalize_wpt_rel_path(test_path)
+    "https://wpt.live/" + rel
+
+fn _ensure_testharness_script_tag(html: text) -> text:
+    if html.contains("testharness.js"):
+        return html
+    val shim_tag = "<script src=\"/resources/testharness.js\"></script>"
+    val lower = html.lower()
+    val head_idx = lower.index_of("<head>")
+    if head_idx >= 0:
+        val split_at = head_idx + 6
+        return html.substring(0, split_at) + shim_tag + html.substring(split_at, html.byte_len())
+    val script_idx = lower.index_of("<script")
+    if script_idx >= 0:
+        return html.substring(0, script_idx) + shim_tag + html.substring(script_idx, html.byte_len())
+    shim_tag + html
+
+# reason: installs WPT `testharness.js` globals directly into an active BrowserSession
+@allow(primitive_api)
+pub fn inject_wpt_testharness(mut session: BrowserSession) -> Result<bool, text>:
+    session.register_resource("https://wpt.live/resources/testharness.js", WPT_TESTHARNESS_SHIM_JS)
+    session.register_resource("https://wpt.live/resources/testharnessreport.js", WPT_TESTHARNESSREPORT_SHIM_JS)
+    match session.eval_script(WPT_TESTHARNESS_SHIM_JS):
+        Ok(_): Ok(true)
+        Err(e): Err(e)
+
+fn _parse_serialized_subtests(payload: text) -> [WptSubtestResult]:
+    if payload == "":
+        return []
+    val lines = payload.split("\n")
+    var out: [WptSubtestResult] = []
+    var i = 0
+    while i < lines.len():
+        val row = lines[i]
+        if row != "":
+            val cols = row.split("\t")
+            val name = if cols.len() >= 1: cols[0] else: "unnamed_test"
+            val st = if cols.len() >= 2 and cols[1] != "": cols[1] else: "ERROR"
+            val msg = if cols.len() >= 3: cols[2] else: ""
+            out.push(WptSubtestResult(name: name, status: st, message: msg))
+        i = i + 1
+    out
+
+# reason: executes a WPT `testharness.js` HTML document inside Simple's real BrowserSession
+@allow(primitive_api)
+pub fn run_wpt_testharness_html(
+    test_path: text, html: text, advance_ms: i64 = 100
+) -> WptTestResult:
+    val tier = classify_wpt_tier(test_path)
+    val doc_url = _wpt_doc_url(test_path)
+    val origin_end = doc_url.index_of("/", 9)
+    val origin = if origin_end >= 0: doc_url.substring(0, origin_end) else: "https://wpt.live"
+
+    var session = BrowserSession.new()
+    session.register_resource(origin + "/resources/testharness.js", WPT_TESTHARNESS_SHIM_JS)
+    session.register_resource(origin + "/resources/testharnessreport.js", WPT_TESTHARNESSREPORT_SHIM_JS)
+    val prepared_html = _ensure_testharness_script_tag(html)
+
+    match session.open_html(doc_url, prepared_html):
+        Ok(_):
+            pass_dn
+        Err(reason):
+            return WptTestResult(
+                test_path: test_path,
+                tier: tier,
+                kind: "testharness",
+                status: "ERROR",
+                passed: false,
+                message: "Navigation failed: " + reason,
+                subtests: [],
+                reftest_relation: "",
+                diff_pixels: 0,
+                max_channel_diff: 0
+            )
+
+    if advance_ms > 0:
+        val _ = session.advance_time(advance_ms)
+
+    val subtests = match session.eval_script("typeof window.__wpt_serialize_records === 'function' ? window.__wpt_serialize_records() : ''"):
+        Ok(JsValue.String(raw)):
+            _parse_serialized_subtests(raw)
+        Ok(_):
+            []
+        Err(js_err):
+            return WptTestResult(
+                test_path: test_path,
+                tier: tier,
+                kind: "testharness",
+                status: "ERROR",
+                passed: false,
+                message: "Harness serialization failed: " + js_err,
+                subtests: [],
+                reftest_relation: "",
+                diff_pixels: 0,
+                max_channel_diff: 0
+            )
+
+    var all_subtests_passed = subtests.len() > 0
+    var fail_count: i64 = 0
+    var si = 0
+    while si < subtests.len():
+        if subtests[si].status != "PASS":
+            all_subtests_passed = false
+            fail_count = fail_count + 1
+        si = si + 1
+
+    val harness_msg = if subtests.len() == 0:
+        "No subtests executed"
+    elif fail_count > 0:
+        "{fail_count} subtest(s) did not pass"
+    else:
+        ""
+
+    val top_status = if subtests.len() == 0 and session.warnings.len() > 0:
+        "ERROR"
+    else:
+        "OK"
+
+    WptTestResult(
+        test_path: test_path,
+        tier: tier,
+        kind: "testharness",
+        status: top_status,
+        passed: top_status == "OK" and all_subtests_passed,
+        message: harness_msg,
+        subtests: subtests,
+        reftest_relation: "",
+        diff_pixels: 0,
+        max_channel_diff: 0
+    )
+
+fn _select_fuzzy_rule(meta: WptReftestMetadata, ref_href: text) -> WptFuzzyRule:
+    var i = 0
+    while i < meta.fuzzy_rules.len():
+        val rule = meta.fuzzy_rules[i]
+        if rule.ref_filter != "" and (rule.ref_filter == ref_href or ref_href.ends_with(rule.ref_filter)):
+            return rule
+        i = i + 1
+    i = 0
+    while i < meta.fuzzy_rules.len():
+        if meta.fuzzy_rules[i].ref_filter == "":
+            return meta.fuzzy_rules[i]
+        i = i + 1
+    exact_wpt_fuzzy_rule()
+
+# reason: renders test and reference HTML via real BrowserSession + Engine2D pixels and evaluates match/mismatch
+@allow(primitive_api)
+pub fn run_wpt_reftest(
+    test_path: text, test_html: text, ref_html: text,
+    width: i32 = 800, height: i32 = 600
+) -> WptTestResult:
+    val tier = classify_wpt_tier(test_path)
+    val meta = extract_wpt_reftest_metadata(test_html)
+    val relation = if meta.links.len() > 0: meta.links[0].relation else: "match"
+    val ref_href = if meta.links.len() > 0: meta.links[0].href else: "reference.html"
+    val fuzzy = _select_fuzzy_rule(meta, ref_href)
+
+    val test_url = _wpt_doc_url(test_path)
+    val ref_url = browser_history_resolve_url(test_url, ref_href)
+
+    var test_session = BrowserSession.new()
+    test_session.set_viewport_size(width, height)
+    if val Err(e1) = test_session.open_html(test_url, test_html):
+        return WptTestResult(
+            test_path: test_path,
+            tier: tier,
+            kind: "reftest",
+            status: "ERROR",
+            passed: false,
+            message: "Failed to open test HTML: " + e1,
+            subtests: [],
+            reftest_relation: relation,
+            diff_pixels: 0,
+            max_channel_diff: 0
+        )
+    val test_render = test_session.render_to_pixels(width, height)
+
+    var ref_session = BrowserSession.new()
+    ref_session.set_viewport_size(width, height)
+    if val Err(e2) = ref_session.open_html(ref_url, ref_html):
+        return WptTestResult(
+            test_path: test_path,
+            tier: tier,
+            kind: "reftest",
+            status: "ERROR",
+            passed: false,
+            message: "Failed to open reference HTML: " + e2,
+            subtests: [],
+            reftest_relation: relation,
+            diff_pixels: 0,
+            max_channel_diff: 0
+        )
+    val ref_render = ref_session.render_to_pixels(width, height)
+
+    if not test_render.ok or not ref_render.ok:
+        val render_err = if not test_render.ok: test_render.error else: ref_render.error
+        return WptTestResult(
+            test_path: test_path,
+            tier: tier,
+            kind: "reftest",
+            status: "ERROR",
+            passed: false,
+            message: "Pixel render failed: " + render_err,
+            subtests: [],
+            reftest_relation: relation,
+            diff_pixels: 0,
+            max_channel_diff: 0
+        )
+
+    val diff = compare_wpt_reftest_pixels(
+        test_render.pixel_data, ref_render.pixel_data, width, height, fuzzy
+    )
+
+    val reftest_passed = if relation == "mismatch":
+        not diff.matches_within_tolerance
+    else:
+        diff.matches_within_tolerance
+
+    val msg = if reftest_passed:
+        ""
+    elif relation == "mismatch":
+        "Expected visual mismatch against " + ref_href + " but renders matched (diff_pixels=" + diff.diff_pixels.to_text() + ")"
+    else:
+        "Visual mismatch against " + ref_href + ": diff_pixels=" + diff.diff_pixels.to_text() + ", max_channel_diff=" + diff.max_channel_diff.to_text()
+
+    WptTestResult(
+        test_path: test_path,
+        tier: tier,
+        kind: "reftest",
+        status: if reftest_passed: "PASS" else: "FAIL",
+        passed: reftest_passed,
+        message: msg,
+        subtests: [],
+        reftest_relation: relation,
+        diff_pixels: diff.diff_pixels,
+        max_channel_diff: diff.max_channel_diff
+    )
+
+# reason: aggregates a batch of WPT testharness and reftest results into a WptRunReport
+@allow(primitive_api)
+pub fn summarize_wpt_results(results: [WptTestResult]) -> WptRunReport:
+    var passed_tests: i64 = 0
+    var failed_tests: i64 = 0
+    var total_sub: i64 = 0
+    var passed_sub: i64 = 0
+    var failed_sub: i64 = 0
+    var timeout_sub: i64 = 0
+    var notrun_sub: i64 = 0
+
+    var i = 0
+    while i < results.len():
+        val r = results[i]
+        if r.passed:
+            passed_tests = passed_tests + 1
+        else:
+            failed_tests = failed_tests + 1
+        var si = 0
+        while si < r.subtests.len():
+            val st = r.subtests[si].status
+            total_sub = total_sub + 1
+            if st == "PASS":
+                passed_sub = passed_sub + 1
+            elif st == "TIMEOUT":
+                timeout_sub = timeout_sub + 1
+            elif st == "NOTRUN":
+                notrun_sub = notrun_sub + 1
+            else:
+                failed_sub = failed_sub + 1
+            si = si + 1
+        i = i + 1
+
+    val total_t = results.len().to_i64()
+    WptRunReport(
+        schema: WPT_REPORT_SCHEMA,
+        total_tests: total_t,
+        passed_tests: passed_tests,
+        failed_tests: failed_tests,
+        total_subtests: total_sub,
+        passed_subtests: passed_sub,
+        failed_subtests: failed_sub,
+        timeout_subtests: timeout_sub,
+        notrun_subtests: notrun_sub,
+        ok: failed_tests == 0,
+        results: results
+    )
+
+fn _esc_wpt_str(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+# reason: formats WptRunReport into canonical SDN report (default Simple output format)
+@allow(primitive_api)
+pub fn format_wpt_report_sdn(report: WptRunReport) -> text:
+    val lb = r"{"
+    val rb = r"}"
+    var lines: [text] = [
+        "wpt_run_report " + lb,
+        "  schema: \"" + _esc_wpt_str(report.schema) + "\"",
+        "  status: \"" + (if report.ok: "PASS" else: "FAIL") + "\"",
+        "  ok: " + (if report.ok: "true" else: "false"),
+        "  total_tests: " + report.total_tests.to_text(),
+        "  passed_tests: " + report.passed_tests.to_text(),
+        "  failed_tests: " + report.failed_tests.to_text(),
+        "  total_subtests: " + report.total_subtests.to_text(),
+        "  passed_subtests: " + report.passed_subtests.to_text(),
+        "  failed_subtests: " + report.failed_subtests.to_text(),
+        "  timeout_subtests: " + report.timeout_subtests.to_text(),
+        "  notrun_subtests: " + report.notrun_subtests.to_text(),
+        "  tests |test_path, tier, kind, status, passed, subtest_count, diff_pixels, max_channel_diff, message|"
+    ]
+    var i = 0
+    while i < report.results.len():
+        val r = report.results[i]
+        lines.push(
+            "    \"" + _esc_wpt_str(r.test_path) + "\", " +
+            r.tier.to_text() + ", \"" + _esc_wpt_str(r.kind) + "\", \"" +
+            _esc_wpt_str(r.status) + "\", " +
+            (if r.passed: "true" else: "false") + ", " +
+            r.subtests.len().to_text() + ", " +
+            r.diff_pixels.to_text() + ", " +
+            r.max_channel_diff.to_text() + ", \"" +
+            _esc_wpt_str(r.message) + "\""
+        )
+        i = i + 1
+    lines.push("  subtests |test_path, subtest_name, status, message|")
+    i = 0
+    while i < report.results.len():
+        val r = report.results[i]
+        var si = 0
+        while si < r.subtests.len():
+            val sub = r.subtests[si]
+            lines.push(
+                "    \"" + _esc_wpt_str(r.test_path) + "\", \"" +
+                _esc_wpt_str(sub.name) + "\", \"" +
+                _esc_wpt_str(sub.status) + "\", \"" +
+                _esc_wpt_str(sub.message) + "\""
+            )
+            si = si + 1
+        i = i + 1
+    lines.push(rb)
+    lines.join("\n") + "\n"
+
+fn _json_nullable_msg(msg: text) -> text:
+    if msg == "":
+        return "null"
+    "\"" + _esc_wpt_str(msg) + "\""
+
+# reason: exports WptRunReport in upstream `wpt.fyi` wptreport.json schema
+@allow(primitive_api)
+pub fn format_wpt_fyi_json(report: WptRunReport) -> text:
+    val lb = r"{"
+    val rb = r"}"
+    var result_objs: [text] = []
+    var i = 0
+    while i < report.results.len():
+        val r = report.results[i]
+        var sub_objs: [text] = []
+        var si = 0
+        while si < r.subtests.len():
+            val sub = r.subtests[si]
+            sub_objs.push(
+                lb + "\"name\":\"" + _esc_wpt_str(sub.name) + "\"" +
+                ",\"status\":\"" + _esc_wpt_str(sub.status) + "\"" +
+                ",\"message\":" + _json_nullable_msg(sub.message) + rb
+            )
+            si = si + 1
+        val test_url_path = "/" + _normalize_wpt_rel_path(r.test_path)
+        result_objs.push(
+            lb + "\"test\":\"" + _esc_wpt_str(test_url_path) + "\"" +
+            ",\"status\":\"" + _esc_wpt_str(r.status) + "\"" +
+            ",\"message\":" + _json_nullable_msg(r.message) +
+            ",\"tier\":" + r.tier.to_text() +
+            ",\"subtests\":[" + sub_objs.join(",") + "]" + rb
+        )
+        i = i + 1
+    (
+        lb + "\"run_info\":" + lb + "\"product\":\"simple-browser\",\"schema\":\"" +
+        _esc_wpt_str(report.schema) + "\"" + rb + ",\"results\":[" +
+        result_objs.join(",") + "]" + rb
+    )
