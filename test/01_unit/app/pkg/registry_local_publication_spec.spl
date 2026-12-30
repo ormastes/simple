@@ -36,6 +36,7 @@ use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.binary_inspect.{hex_char_value}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_delete, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
 use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
@@ -122,6 +123,12 @@ fn _local_fixture_roots() -> Result<PackageLocalPublicationRootsV1, text>:
     if closed.contains(false): return Err("Cannot close prepared local publication fixture")
     Ok(PackageLocalPublicationRootsV1(public_root: root + "/public", private_root: root + "/private"))
 
+fn _cleanup_fixture_roots(roots: PackageLocalPublicationRootsV1):
+    if roots.public_root.ends_with("/public"):
+        val parent = roots.public_root.substring(0, roots.public_root.byte_len() - 7)
+        if parent.contains("/.simple-registry-publication-spec-"):
+            expect(dir_remove_all(parent)).to_be(true)
+
 fn _fixture_approval(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         fixture: PublicationFixture, expected: PackageRegistryPublicationStateV1) -> Result<PackageSnapshotPublicationApprovalV1, text>:
     val plan = _publication_plan(fixture, expected)
@@ -163,6 +170,7 @@ describe "protected local registry publication":
         expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
             public_identity, [], plan.immutable_set_sha256).unwrap_err()).to_equal("local_root_identities_invalid_or_equal")
         expect(file_exists(roots.public_root + "/snapshot.sdn")).to_be(false)
+        _cleanup_fixture_roots(roots)
 
     it "binds hosted readback to the approved writer and rejects a local-only receipt before writes":
         step("Prepare signed metadata and an existing local-only approval")
@@ -203,6 +211,7 @@ describe "protected local registry publication":
         expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
         for put in plan.immutable_puts:
             expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "rejects a publication or state root directly beneath the filesystem root":
         step("Prepare a signed fixture and a bounded publication window")
@@ -246,6 +255,7 @@ describe "protected local registry publication":
         expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
         for put in plan.immutable_puts:
             expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "requires private approval, refuses a held lock or stale base, then activates and replays exact bytes":
         val roots = _local_fixture_roots().unwrap()
@@ -283,6 +293,7 @@ describe "protected local registry publication":
         expect(file_write_bytes_under_root(roots.public_root, object, [0u8])).to_be(true)
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).is_err()).to_be(true)
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+        _cleanup_fixture_roots(roots)
 
     it "returns the lock leaf's own read error, and refuses a lock leaf that has content":
         val roots = _local_fixture_roots().unwrap()
@@ -300,6 +311,7 @@ describe "protected local registry publication":
         val missing = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
         expect(missing.unwrap_err()).to_equal("SCVDB_FILE_OPEN")
         expect(file_exists(roots.public_root + "/snapshot.sdn")).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "activates a second generation and refuses a competing approval before writing its objects":
         val roots = _local_fixture_roots().unwrap()
@@ -352,4 +364,5 @@ describe "protected local registry publication":
             expect(file_exists(roots.public_root + "/" + path)).to_be(false)
         expect(file_exists(roots.private_root + "/receipts/" + contender.unsigned.snapshot.sha256 + ".sdn")).to_be(false)
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(second.unsigned.snapshot.bytes)
+        _cleanup_fixture_roots(roots)
 @end

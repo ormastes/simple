@@ -10,7 +10,8 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.register.{validate_registration_registry_id}
 use app.pkg.registry_policy.{decode_package_registry_policy}
-use app.pkg.registry_release_shard.{_bind_release_shard_catalog, registry_release_shard_key, package_release_archive_endpoint}
+use app.pkg.registry_release_shard.{PackageEd25519VerifyInputV1, _bind_release_shard_catalog,
+    _pkg_ed25519_verify_v1, registry_release_shard_key, package_release_archive_endpoint}
 use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest,
     _bind_package_snapshot, bind_package_snapshot_shard}
 use app.pkg.registry_snapshot_export.{PackageSnapshotSigningRole, PackageSnapshotSigningRequest,
@@ -18,7 +19,9 @@ use app.pkg.registry_snapshot_export.{PackageSnapshotSigningRole, PackageSnapsho
 use app.pkg.registry_version.{parse_registry_version}
 use app.pkg.release_sidecar.{decode_package_release_sidecar}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
-use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked}
+use std.nogc_sync_mut.sffi.host_heap.{is_pure_hir_interpreter_runtime}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -56,19 +59,49 @@ pub struct PackageSnapshotDetachedSignatures:
     denial_content_sha256: text
     signatures: [PackageSnapshotDetachedSignature]
 
+struct _ScopedRoleSeedCheckInputV1:
+    seed: [u8]
+    expected_public_key: [u8]
+
+struct _ScopedRoleSignInputV1:
+    seed: [u8]
+    public_key: [u8]
+    message: [u8]
+
+fn _verify_role_seed_matches_public_key_v1(input: _ScopedRoleSeedCheckInputV1) -> Result<[u8], text>:
+    if input.seed.len() != 32 or input.expected_public_key.len() != 32:
+        return Err("Registry signing seed does not match its independently scoped public key")
+    if not is_pure_hir_interpreter_runtime():
+        match ed25519_sign_seed_checked(input.seed, input.expected_public_key, []):
+            case Ok(probe_sig):
+                if _pkg_ed25519_verify_v1(PackageEd25519VerifyInputV1(
+                        public_key: input.expected_public_key, message: [], signature: probe_sig)).is_ok():
+                    return Ok(input.expected_public_key)
+            case Err(_): ()
+    val derived = ed25519_pubkey(input.seed)
+    if not _signing_bytes_equal(derived, input.expected_public_key):
+        return Err("Registry signing seed does not match its independently scoped public key")
+    Ok(derived)
+
+fn _sign_scoped_object_v1(input: _ScopedRoleSignInputV1) -> [u8]:
+    if not is_pure_hir_interpreter_runtime():
+        match ed25519_sign_seed_checked(input.seed, input.public_key, input.message):
+            case Ok(sig): return sig
+            case Err(_): ()
+    pure_ed25519_sign(input.seed, input.public_key, input.message)
+
 pub fn sign_package_snapshot_export(unsigned: PackageUnsignedSnapshotExport, scope: PackageSnapshotSigningScope,
         seeds: PackageSnapshotRoleSeeds) -> Result<PackageSnapshotDetachedSignatures, text>:
     """Sign exact reviewed bytes only after full object/request/key preflight; return no secrets."""
     if seeds.snapshot_seed.len() != 32 or seeds.release_shard_seed.len() != 32:
         return Err("Registry signing requires explicit 32-byte seeds for both roles")
     val requests = _preflight_snapshot_signing(unsigned, scope)?
-    # Derive both role keys before producing any signature. The request's own
-    # expected key is not an authorization source and cannot select a seed.
-    val snapshot_key = ed25519_pubkey(seeds.snapshot_seed)
-    val shard_key = ed25519_pubkey(seeds.release_shard_seed)
-    if (not _signing_bytes_equal(snapshot_key, scope.snapshot_public_key) or
-            not _signing_bytes_equal(shard_key, scope.release_shard_public_key)):
-        return Err("Registry signing seed does not match its independently scoped public key")
+    # Derive/verify both role keys before producing any signature. The request's
+    # own expected key is not an authorization source and cannot select a seed.
+    val snapshot_key = _verify_role_seed_matches_public_key_v1(
+        _ScopedRoleSeedCheckInputV1(seed: seeds.snapshot_seed, expected_public_key: scope.snapshot_public_key))?
+    val shard_key = _verify_role_seed_matches_public_key_v1(
+        _ScopedRoleSeedCheckInputV1(seed: seeds.release_shard_seed, expected_public_key: scope.release_shard_public_key))?
     var signatures: [PackageSnapshotDetachedSignature] = []
     for request in requests:
         val seed = match request.role:
@@ -77,8 +110,10 @@ pub fn sign_package_snapshot_export(unsigned: PackageUnsignedSnapshotExport, sco
         val key = match request.role:
             case PackageSnapshotSigningRole.Snapshot: snapshot_key
             case PackageSnapshotSigningRole.ReleaseShard: shard_key
-        val signature = pure_ed25519_sign(seed, key, request.object.bytes)
-        if signature.len() != 64 or not pure_ed25519_verify(key, request.object.bytes, signature):
+        val signature = _sign_scoped_object_v1(
+            _ScopedRoleSignInputV1(seed: seed, public_key: key, message: request.object.bytes))
+        if signature.len() != 64 or _pkg_ed25519_verify_v1(PackageEd25519VerifyInputV1(
+                public_key: key, message: request.object.bytes, signature: signature)).is_err():
             return Err("Registry detached signature failed verification against its exact object bytes")
         signatures.push(PackageSnapshotDetachedSignature(role: request.role, object_path: request.object.relative_path,
             object_sha256: request.object.sha256, signature_path: request.signature_path, public_key: key, bytes: signature))
