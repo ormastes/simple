@@ -401,12 +401,11 @@ impl MirToLlvm:
         else:
             self.string_globals.push(decl)
 
-    me const_array_elem_kind_at(operands: [MirOperand], index: i64) -> i64:
-        """Classify a single operand by index without copying enum payload values."""
-        if index < 0 or index >= operands.len():
-            return CONST_ARRAY_KIND_NONE
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_elem_kind(kind: MirOperandKind) -> i64:
+        """Classify a single operand. It takes the operand's kind, not the list and an
+        index: the interpreter copies a list argument at each call, so a table
+        of n elements cost n * n (20,000 elements: 626 s)."""
+        match kind:
             case Const(const_val, const_ty):
                 val is_func_ptr = match const_ty.kind:
                     case FuncPtr(_): true
@@ -452,22 +451,19 @@ impl MirToLlvm:
         val count = operands.len()
         if count < MIR_LLVM_CONST_ARRAY_LOOP_THRESHOLD:
             return CONST_ARRAY_KIND_NONE
-        val first_kind = self.const_array_elem_kind_at(operands, 0)
+        val first_kind = self.const_array_elem_kind(operands[0].kind)
         if first_kind == CONST_ARRAY_KIND_NONE:
             return CONST_ARRAY_KIND_NONE
         var i = 1
         while i < count:
-            if self.const_array_elem_kind_at(operands, i) != first_kind:
+            if self.const_array_elem_kind(operands[i].kind) != first_kind:
                 return CONST_ARRAY_KIND_NONE
             i = i + 1
         first_kind
 
-    me const_array_scalar_word_at(operands: [MirOperand], index: i64) -> i64:
-        """Encode scalar constant element `index` to the exact i64 word stored by store_field_bits_verbatim."""
-        if index < 0 or index >= operands.len():
-            return 0
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_scalar_word(kind: MirOperandKind) -> i64:
+        """Encode a scalar constant element to the exact i64 word stored by store_field_bits_verbatim."""
+        match kind:
             case Const(const_val, const_ty):
                 val llvm_ty = self.valid_llvm_type(self.llvm_type_text(const_ty))
                 val is_unsigned = self.is_unsigned_mir_kind(const_ty.kind)
@@ -502,12 +498,9 @@ impl MirToLlvm:
             case _:
                 return 0
 
-    me const_array_str_value_at(operands: [MirOperand], index: i64) -> text:
-        """Read string constant payload at `index` without copying operand enums across calls."""
-        if index < 0 or index >= operands.len():
-            return ""
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_str_value(kind: MirOperandKind) -> text:
+        """Read the string constant payload of one element."""
+        match kind:
             case Const(const_val, _):
                 match const_val:
                     case Str(value): value
@@ -523,7 +516,7 @@ impl MirToLlvm:
         while i < count:
             if i > 0:
                 llvm_ir_text_accum_push(accum, ", ")
-            val word = self.const_array_scalar_word_at(operands, i)
+            val word = self.const_array_scalar_word(operands[i].kind)
             llvm_ir_text_accum_push(accum, "i64 {word}")
             i = i + 1
         llvm_ir_text_accum_push(accum, "], align {elem_align}")
@@ -541,7 +534,7 @@ impl MirToLlvm:
             llvm_ir_text_accum_push(lens_accum, "{lens_name} = private unnamed_addr constant [{count} x i64] [")
         var i = 0
         while i < count:
-            val text_val = self.const_array_str_value_at(operands, i)
+            val text_val = self.const_array_str_value(operands[i].kind)
             val str_id = self.string_counter
             self.string_counter = self.string_counter + 1
             val str_global = "@.str.{str_id}"
