@@ -75,7 +75,7 @@ use os.kernel.scheduler.scheduler_algorithm.{
     sched_class_rank, sched_wakeup_preemption_decision,
     sched_replenish_rt, sched_rt_budget_available,
     sched_replenish_deadline_slot, sched_deadline_cpu_util,
-    sched_normalize_cpu, sched_select_wake_cpu, sched_least_loaded_allowed_cpu,
+    sched_normalize_cpu, sched_select_wake_cpu, sched_select_wake_cpu_for, sched_least_loaded_allowed_cpu,
     sched_load_spread, sched_select_cpu_for_config,
     sched_scan_migration_queue, sched_pick_migration_candidate,
     sched_select_deadline_cpu,
@@ -448,35 +448,51 @@ impl Scheduler:
             self._trace(SchedulerTraceKind.DeadlineOverrun, task.id, cpu, self.deadline_overrun_count_by_slot[slot])
         task
 
-    me _enqueue_ready(id: TaskId):
-        val slot = self._find_slot(id)
+    me _enqueue_ready_at(slot: i32, raw_id: u64):
         if slot < 0:
             return
         val queue_idx = _priority_to_index(self.tasks[slot].unwrap().priority)
-        self.ready_queues[queue_idx].enqueue(id)
+        self.ready_queues[queue_idx].enqueue_id(raw_id)
         val cpu = self._normalize_cpu(self.tasks[slot].unwrap().assigned_cpu)
-        self.cpu_runqueues[cpu as i64].enqueue(id, self.tasks[slot].unwrap().schedule)
+        self.cpu_runqueues[cpu as i64].enqueue_id(
+            raw_id,
+            self.tasks[slot].unwrap().schedule.policy,
+            self.tasks[slot].unwrap().schedule.weight
+        )
 
-    me _enqueue_woken_ready(id: TaskId, waker_cpu: u32):
-        val slot = self._find_slot(id)
+    me _enqueue_ready(id: TaskId):
+        self._enqueue_ready_at(self._find_slot(id), id.id)
+
+    me _enqueue_woken_ready_at(slot: i32, raw_id: u64, waker_cpu: u32):
         if slot < 0:
             return
         val threshold = if self.topology.domains.len() == 0: 1 else: self.topology.domains[0].wake_affine_threshold
-        val selected_cpu = sched_select_wake_cpu(self.cpu_runqueues, self.tasks[slot].unwrap().schedule, waker_cpu, threshold)
+        val selected_cpu = sched_select_wake_cpu_for(
+            self.cpu_runqueues,
+            self.tasks[slot].unwrap().schedule.home_cpu,
+            self.tasks[slot].unwrap().schedule.affinity_mask,
+            waker_cpu,
+            threshold
+        )
         self.tasks[slot]!.schedule.home_cpu = selected_cpu
         self.tasks[slot]!.assigned_cpu = selected_cpu
-        self._enqueue_ready(id)
+        self._enqueue_ready_at(slot, raw_id)
 
-    me _remove_ready(id: TaskId):
-        val slot = self._find_slot(id)
+    me _enqueue_woken_ready(id: TaskId, waker_cpu: u32):
+        self._enqueue_woken_ready_at(self._find_slot(id), id.id, waker_cpu)
+
+    me _remove_ready_at(slot: i32, raw_id: u64):
         if slot < 0:
             return
         var p = 0
         while p < PRIORITY_LEVELS:
-            self.ready_queues[p].remove(id)
+            self.ready_queues[p].remove_id(raw_id)
             p = p + 1
         val cpu = self._normalize_cpu(self.tasks[slot].unwrap().assigned_cpu)
-        self.cpu_runqueues[cpu as i64].remove(id, self.tasks[slot].unwrap().schedule)
+        self.cpu_runqueues[cpu as i64].remove_id(raw_id, self.tasks[slot].unwrap().schedule.weight)
+
+    me _remove_ready(id: TaskId):
+        self._remove_ready_at(self._find_slot(id), id.id)
 
     fn _current_cpu_hint() -> u32:
         val slot = self._find_slot(self.current)

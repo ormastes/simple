@@ -577,12 +577,16 @@ impl ReadyQueue:
             capacity: MAX_TASKS
         )
 
-    me enqueue(task_id: TaskId):
+    @allow(primitive_api)  # scalar task id avoids deep-cloning TaskId wrapper on baremetal heap
+    me enqueue_id(raw_id: u64):
         if self.count >= self.capacity:
             return
-        self.entries[self.tail] = task_id.id
+        self.entries[self.tail] = raw_id
         self.tail = (self.tail + 1) % self.capacity
         self.count = self.count + 1
+
+    me enqueue(task_id: TaskId):
+        self.enqueue_id(task_id.id)
 
     me dequeue() -> TaskId?:
         if self.count == 0:
@@ -592,19 +596,23 @@ impl ReadyQueue:
         self.count = self.count - 1
         TaskId(id: id_val)
 
-    me remove(task_id: TaskId):
+    @allow(primitive_api)  # scalar task id avoids deep-cloning TaskId wrapper on baremetal heap
+    me remove_id(raw_id: u64):
         # In place: every blocking and every waking asks all ten queues, and a new
         # list of 256 entries for each would stay on the kernel's heap.
         var kept = 0
         var scanned = 0
         while scanned < self.count:
             val entry_id = self.entries[(self.head + scanned) % self.capacity]
-            if entry_id != task_id.id:
+            if entry_id != raw_id:
                 self.entries[(self.head + kept) % self.capacity] = entry_id
                 kept = kept + 1
             scanned = scanned + 1
         self.count = kept
         self.tail = (self.head + kept) % self.capacity
+
+    me remove(task_id: TaskId):
+        self.remove_id(task_id.id)
 
     fn is_empty() -> bool:
         self.count == 0
@@ -646,36 +654,41 @@ impl CpuRunQueue:
             cache_hot_wakeups: 0
         )
 
-    me enqueue(task_id: TaskId, config: TaskScheduleConfig):
-        match config.policy:
+    @allow(primitive_api)  # scalar fields avoid deep-cloning TaskId/TaskScheduleConfig on baremetal heap
+    me enqueue_id(raw_id: u64, policy: SchedulerPolicy, weight: i64):
+        match policy:
             case Deadline:
-                self.deadline_queue.enqueue(task_id)
+                self.deadline_queue.enqueue_id(raw_id)
             case RtFifo:
-                self.rt_queue.enqueue(task_id)
+                self.rt_queue.enqueue_id(raw_id)
             case RtRoundRobin:
-                self.rt_queue.enqueue(task_id)
+                self.rt_queue.enqueue_id(raw_id)
             case Background:
-                self.background_queue.enqueue(task_id)
+                self.background_queue.enqueue_id(raw_id)
             case Idle:
-                self.idle_queue.enqueue(task_id)
+                self.idle_queue.enqueue_id(raw_id)
             case Internal:
-                self.rt_queue.enqueue(task_id)
+                self.rt_queue.enqueue_id(raw_id)
             case Fair:
-                self.fair_queue.enqueue(task_id)
+                self.fair_queue.enqueue_id(raw_id)
         self.runnable_count = self.runnable_count + 1
-        self.weighted_load = self.weighted_load + config.weight
+        self.weighted_load = self.weighted_load + weight
 
-    me remove(task_id: TaskId, config: TaskScheduleConfig):
+    me enqueue(task_id: TaskId, config: TaskScheduleConfig):
+        self.enqueue_id(task_id.id, config.policy, config.weight)
+
+    @allow(primitive_api)  # scalar fields avoid deep-cloning TaskId/TaskScheduleConfig on baremetal heap
+    me remove_id(raw_id: u64, weight: i64):
         val before = (
             self.deadline_queue.count + self.rt_queue.count +
             self.fair_queue.count + self.background_queue.count +
             self.idle_queue.count
         )
-        self.deadline_queue.remove(task_id)
-        self.rt_queue.remove(task_id)
-        self.fair_queue.remove(task_id)
-        self.background_queue.remove(task_id)
-        self.idle_queue.remove(task_id)
+        self.deadline_queue.remove_id(raw_id)
+        self.rt_queue.remove_id(raw_id)
+        self.fair_queue.remove_id(raw_id)
+        self.background_queue.remove_id(raw_id)
+        self.idle_queue.remove_id(raw_id)
         val after = (
             self.deadline_queue.count + self.rt_queue.count +
             self.fair_queue.count + self.background_queue.count +
@@ -683,10 +696,13 @@ impl CpuRunQueue:
         )
         if after < before and self.runnable_count > 0:
             self.runnable_count = self.runnable_count - 1
-            if self.weighted_load >= config.weight:
-                self.weighted_load = self.weighted_load - config.weight
+            if self.weighted_load >= weight:
+                self.weighted_load = self.weighted_load - weight
             else:
                 self.weighted_load = 0
+
+    me remove(task_id: TaskId, config: TaskScheduleConfig):
+        self.remove_id(task_id.id, config.weight)
 
 # ============================================================================
 # Priority Mapping helpers

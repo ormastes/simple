@@ -3449,7 +3449,7 @@ fn test_windows_gnu_target_compiler_prefers_arch_llvm_mingw_and_rejects_msvc_cla
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_required_abi_probe(repo_root: &Path, temp_root: &Path, runtime: &Path, label: &str) {
     let source = temp_root.join(format!("{label}_abi_probe.c"));
     let exe = temp_root.join(format!("{label}_abi_probe"));
@@ -3458,10 +3458,21 @@ fn run_required_abi_probe(repo_root: &Path, temp_root: &Path, runtime: &Path, la
         &source,
         r#"
 #include <stdint.h>
+#include <string.h>
 #include "runtime.h"
 
-int main(void) {
+int main(int argc, char** argv) {
     __simple_runtime_init();
+    if (argc > 1 && strcmp(argv[1], "--oom-array") == 0) {
+        if (rt_array_new(100000001LL) != NULL) return 42;
+        __simple_runtime_shutdown();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--oom-string") == 0) {
+        if (rt_string_new((const uint8_t*)"x", UINT64_MAX) != rt_value_nil()) return 58;
+        __simple_runtime_shutdown();
+        return 0;
+    }
     if (rt_value_as_int(rt_value_int(-7)) != -7) return 9;
     SplArray* values = rt_array_new(2);
     if (!values) return 10;
@@ -3507,8 +3518,10 @@ int main(void) {
     if (!words_joined || rt_array_len(words_joined) != 2) return 39;
     if (rt_typed_words_u64_at(words_joined, 0) != 0x100000000LL ||
         rt_typed_words_u64_at(words_joined, 1) != -1LL) return 40;
-    if (rt_array_concat(words_left, tail) != NULL) return 41;
-    if (rt_array_new(100000001LL) != NULL) return 42;
+    SplArray* mixed_words = rt_array_concat(words_left, tail);
+    if (!mixed_words || rt_array_len(mixed_words) != 2) return 41;
+    if (rt_value_as_int(rt_array_get(mixed_words, 0)) != 0x100000000LL ||
+        rt_array_get(mixed_words, 1) != rt_value_int(30)) return 73;
     int64_t abc = rt_string_new((const uint8_t*)"abc", 3);
     SplArray* bytes = (SplArray*)(uintptr_t)rt_string_bytes(abc);
     if (rt_array_len(bytes) != 3) return 43;
@@ -3553,7 +3566,6 @@ int main(void) {
     int64_t single_separator_path = rt_path_join((const uint8_t*)"/tmp/cache/", 11, (const uint8_t*)"object", 6);
     if (rt_string_len(single_separator_path) != 17 ||
         memcmp(rt_string_data(single_separator_path), "/tmp/cache/object", 17) != 0) return 57;
-    if (rt_string_new((const uint8_t*)"x", UINT64_MAX) != rt_value_nil()) return 58;
     int64_t out = rt_string_new((const uint8_t*)"out:", 4);
     int64_t err = rt_string_new((const uint8_t*)"err", 3);
     rt_stdout_write(out);
@@ -3603,9 +3615,56 @@ int main(void) {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "out:Z7true");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "err");
+
+    // Since commit c32843cb55, the hosted C runtime (`core_c`) stops with
+    // exit code 1 and `panic: out of memory: ...` on over-capacity array and
+    // string allocations rather than returning NULL/nil. Verify those bounds
+    // in separate child processes so the main ABI probe completes cleanly.
+    for (flag, expected_stderr) in [
+        ("--oom-array", "panic: out of memory: array: 100000001 x 8 bytes"),
+        ("--oom-string", "panic: out of memory: text:"),
+    ] {
+        let oom_out = std::process::Command::new(&exe)
+            .arg(flag)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&oom_out.stdout);
+        let stderr = String::from_utf8_lossy(&oom_out.stderr);
+        if label == "core_c" {
+            assert_eq!(
+                oom_out.status.code(),
+                Some(1),
+                "{label} ABI probe {flag} should stop with exit 1: status={} stdout={:?} stderr={:?}",
+                oom_out.status,
+                stdout,
+                stderr
+            );
+            assert!(
+                stdout.is_empty(),
+                "{label} ABI probe {flag} should emit empty stdout, got {:?}",
+                stdout
+            );
+            assert!(
+                stderr.contains(expected_stderr),
+                "{label} ABI probe {flag} stderr missing {:?}: got {:?}",
+                expected_stderr,
+                stderr
+            );
+        } else {
+            let returned_sentinel = oom_out.status.success();
+            let stopped_oom = oom_out.status.code() == Some(1) && stderr.contains("panic: out of memory:");
+            assert!(
+                returned_sentinel || stopped_oom,
+                "{label} ABI probe {flag} neither returned sentinel nor stopped with OOM: status={} stdout={:?} stderr={:?}",
+                oom_out.status,
+                stdout,
+                stderr
+            );
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_core_lane_runtime_required_abi_stdout_stderr_and_values() {
     let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());

@@ -23,7 +23,7 @@
 # Other options:
 #   --allow FILE      SDN list (`- rt_sym` lines) of symbols accepted as unreferenced
 #                     by the real link. Default: scripts/check/runtime_link_completeness_allow.sdn
-#   --jobs N          parallel C compiles (default 8).
+#   --jobs N          parallel C compiles (default: host CPUs clamped 1..8, fallback 4).
 #   --resolve-only    print the resolved llvm-nm and exit (exit 2 + message if none).
 #   --keep DIR        object/work directory (default: mktemp under build/).
 #   --windows-file-fixtures  run native Windows file fixtures with the compiled objects.
@@ -51,14 +51,22 @@
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SELF_SCRIPT="$SCRIPT_DIR/$(basename -- "$0")"
 ROOT_DIR=${ROOT_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)}
 
 DECL_ROOTS=""
 OBJECT_DIRS=""
 RUNTIME_LIB=""
 ALLOW_FILE="scripts/check/runtime_link_completeness_allow.sdn"
-JOBS=8
+JOBS=""
 WORK_DIR=""
+OBJ_CACHE_DIR=${RUNTIME_LINK_OBJ_CACHE_DIR:-}
+if [ -n "$OBJ_CACHE_DIR" ]; then
+    case "$OBJ_CACHE_DIR" in
+        /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+        *) OBJ_CACHE_DIR="$PWD/$OBJ_CACHE_DIR" ;;
+    esac
+fi
 RESOLVE_ONLY=0
 CLOSURE_STRICT=1
 CLOSURE_ROOTS=""
@@ -104,6 +112,14 @@ cd "$ROOT_DIR" || die "cannot enter root directory: $ROOT_DIR"
 [ -r "$ROOT_DIR/scripts/lib/host.shs" ] || die "missing host library: $ROOT_DIR/scripts/lib/host.shs"
 # shellcheck source=/dev/null
 . "$ROOT_DIR/scripts/lib/host.shs" || die "cannot load host library"
+if [ -z "$JOBS" ]; then
+    JOBS=$(host_ncpu 2>/dev/null) || JOBS=4
+    case "$JOBS" in
+        ''|*[!0-9]*|0) JOBS=4 ;;
+    esac
+    [ "$JOBS" -gt 8 ] && JOBS=8
+    [ "$JOBS" -lt 1 ] && JOBS=1
+fi
 
 if [ -z "$DECL_ROOTS" ] && [ -z "$OBJECT_DIRS" ]; then
     DECL_ROOTS="src/compiler
@@ -256,6 +272,112 @@ hosted_win32"
         "$NM" --defined-only -g "$1" >"$1.nm" &&
             awk 'NF>=3{print $NF}' "$1.nm" >"$1.def"
     }
+    _rlc_hash_runtime_tree() {
+        _rt_out=$1
+        [ ! -s "$_rt_out" ] || return 0
+        {
+            find src/runtime -type f \( -name '*.c' -o -name '*.h' -o -name '*.inc' \) -print
+            for _rt_extra in \
+                src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h \
+                src/compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h \
+                tools/counterpart/sdk/c/simple_counterpart_abi.h; do
+                [ -f "$_rt_extra" ] && printf '%s\n' "$_rt_extra"
+            done
+        } | LC_ALL=C sort -u >"$WORK_DIR/runtime_files.list" || return 1
+        [ -s "$WORK_DIR/runtime_files.list" ] || return 1
+        : >"$_rt_out.tmp"
+        _rt_n=0
+        set -f
+        set --
+        while IFS= read -r _rt_f; do
+            [ -n "$_rt_f" ] || continue
+            set -- "$@" "$_rt_f"
+            _rt_n=$((_rt_n + 1))
+            if [ "$_rt_n" -ge 100 ]; then
+                host_sha256_batch "$@" >>"$_rt_out.tmp" || { set +f; rm -f "$_rt_out.tmp"; return 1; }
+                set --
+                _rt_n=0
+            fi
+        done <"$WORK_DIR/runtime_files.list"
+        if [ "$_rt_n" -gt 0 ]; then
+            host_sha256_batch "$@" >>"$_rt_out.tmp" || { set +f; rm -f "$_rt_out.tmp"; return 1; }
+        fi
+        set +f
+        mv -f "$_rt_out.tmp" "$_rt_out" || { rm -f "$_rt_out.tmp"; return 1; }
+    }
+    _rlc_publish_cache_dir() {
+        _pcd_tmp=$1
+        _pcd_dst=$2
+        if mkdir "$_pcd_dst.lock" 2>/dev/null; then
+            if [ ! -e "$_pcd_dst" ]; then
+                mv "$_pcd_tmp" "$_pcd_dst" 2>/dev/null || rm -rf "$_pcd_tmp"
+            else
+                rm -rf "$_pcd_tmp"
+            fi
+            rmdir "$_pcd_dst.lock" 2>/dev/null || true
+        else
+            rm -rf "$_pcd_tmp"
+        fi
+    }
+    _rlc_inspect_core_obj() {
+        _ico_obj=$1
+        inspect_object "$_ico_obj" || echo "$_ico_obj" >>"$WORK_DIR/inspect.failed"
+        if [ "$HOST_OS" = linux ]; then
+            case "$(basename "$_ico_obj" .o)" in
+                hosted_cocoa|hosted_win32) : >"$_ico_obj.undef" ;;
+                # ELF undefined weak functions and objects may remain without an owner.
+                *) "$NM" -u "$_ico_obj" >"$_ico_obj.nm" &&
+                   awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' "$_ico_obj.nm" >"$_ico_obj.undef" ||
+                   echo "$_ico_obj" >>"$WORK_DIR/inspect.failed" ;;
+            esac
+        fi
+    }
+    _rlc_script_hash=""
+    _rlc_cc_ver=""
+    _rlc_cc_target=""
+    _rlc_runtime_tree_hashes="$WORK_DIR/runtime_files.sha256"
+    CORE_CACHE_KEY=""
+    CORE_CACHE_ENTRY=""
+    CORE_CACHE_HIT=0
+    if [ -n "$OBJ_CACHE_DIR" ]; then
+        _rlc_script_hash=$(host_sha256_file "$SELF_SCRIPT" 2>/dev/null || printf '')
+        _rlc_cc_ver=$("$CC" --version 2>&1 || printf '')
+        _rlc_cc_target=$("$CC" -dumpmachine 2>&1 || printf 'unknown')
+        if [ -n "$_rlc_script_hash" ] && _rlc_hash_runtime_tree "$_rlc_runtime_tree_hashes"; then
+            {
+                printf 'core-obj-cache-v1\n'
+                printf 'script=%s\n' "$_rlc_script_hash"
+                printf 'cc_ver=%s\n' "$_rlc_cc_ver"
+                printf 'cc_target=%s\n' "$_rlc_cc_target"
+                printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
+                printf 'flags=%s\n' "$FLAGS"
+                printf 'sources:\n'
+                printf '%s\n' $SOURCES | LC_ALL=C sort
+                printf 'runtime_files:\n'
+                cat "$_rlc_runtime_tree_hashes"
+            } >"$WORK_DIR/core_cache_key.in"
+            CORE_CACHE_KEY=$(host_sha256_file "$WORK_DIR/core_cache_key.in" 2>/dev/null || printf '')
+            if [ -n "$CORE_CACHE_KEY" ]; then
+                CORE_CACHE_ENTRY="$OBJ_CACHE_DIR/core-$CORE_CACHE_KEY"
+            fi
+        fi
+    fi
+    if [ -n "$CORE_CACHE_ENTRY" ] && [ -f "$CORE_CACHE_ENTRY/.complete" ]; then
+        _core_restore_ok=1
+        for name in $SOURCES; do
+            _flat_obj="$(printf '%s' "$name" | tr '/' '_').o"
+            if [ ! -s "$CORE_CACHE_ENTRY/$_flat_obj" ] || ! cp "$CORE_CACHE_ENTRY/$_flat_obj" "$WORK_DIR/obj/$_flat_obj" 2>/dev/null; then
+                _core_restore_ok=0
+                break
+            fi
+        done
+        if [ "$_core_restore_ok" -eq 1 ]; then
+            CORE_CACHE_HIT=1
+            printf 'runtime-link-completeness: core-C object cache hit (%s)\n' "$CORE_CACHE_KEY" >&2
+        else
+            rm -f "$WORK_DIR"/obj/*.o
+        fi
+    fi
     : >"$WORK_DIR/compile.failed"
     _pids=""
     for name in $SOURCES; do
@@ -264,17 +386,10 @@ hosted_win32"
         obj="$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o"
         _rlc_throttle
         (
-            if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
-                if [ "$HOST_OS" = linux ]; then
-                    case "$(basename "$obj" .o)" in
-                        hosted_cocoa|hosted_win32) : >"$obj.undef" ;;
-                        # ELF undefined weak functions and objects may remain without an owner.
-                        *) "$NM" -u "$obj" >"$obj.nm" &&
-                           awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' "$obj.nm" >"$obj.undef" ||
-                           echo "$obj" >>"$WORK_DIR/inspect.failed" ;;
-                    esac
-                fi
+            if [ "$CORE_CACHE_HIT" -eq 1 ]; then
+                _rlc_inspect_core_obj "$obj"
+            elif "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                _rlc_inspect_core_obj "$obj"
             else
                 printf '%s\n' "$name" >>"$WORK_DIR/compile.failed"
             fi
@@ -289,6 +404,27 @@ hosted_win32"
             sed -n '1,5p' "$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o.log" >&2
         done <"$WORK_DIR/compile.failed"
         die "runtime compile failed"
+    fi
+    if [ "$CORE_CACHE_HIT" -eq 0 ] && [ -n "$CORE_CACHE_ENTRY" ]; then
+        if mkdir -p "$OBJ_CACHE_DIR" 2>/dev/null; then
+            _tmp_cache="$CORE_CACHE_ENTRY.tmp.$$"
+            rm -rf "$_tmp_cache" 2>/dev/null || true
+            if mkdir -p "$_tmp_cache" 2>/dev/null; then
+                _cache_ok=1
+                for name in $SOURCES; do
+                    _flat_obj="$(printf '%s' "$name" | tr '/' '_').o"
+                    if ! cp "$WORK_DIR/obj/$_flat_obj" "$_tmp_cache/$_flat_obj" 2>/dev/null; then
+                        _cache_ok=0
+                        break
+                    fi
+                done
+                if [ "$_cache_ok" -eq 1 ] && : >"$_tmp_cache/.complete" 2>/dev/null; then
+                    _rlc_publish_cache_dir "$_tmp_cache" "$CORE_CACHE_ENTRY"
+                else
+                    rm -rf "$_tmp_cache"
+                fi
+            fi
+        fi
     fi
     if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
         sh scripts/check/check-piped-observer-fixtures.shs "$WORK_DIR" "$CC" "$NM" "$observer_target" "$FLAGS" ||
@@ -407,24 +543,104 @@ if [ "$CLOSURE_STRICT" = 1 ]; then
             [ -e "$need" ] || die "closure-strict needs $need (sparse checkout? add it, or pass --no-closure-strict)"
         done
         mkdir -p "$WORK_DIR/rlobj"
-        _pids=""
-        for name in $(sed -n '/^fn compile_c_runtime_sources/,/^}/p' "$BUILD_RS" | grep -oE '"[A-Za-z0-9_/]+\.c"' | tr -d '"' | sort -u); do
-            src="src/runtime/$name"
-            [ -f "$src" ] || continue
-            obj="$WORK_DIR/rlobj/$(printf '%s' "$name" | tr '/' '_').o"
-            _rlc_throttle
-            # shellcheck disable=SC2086
-            (
-                if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
-                else
-                    printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
+        RL_SOURCES=$(sed -n '/^fn compile_c_runtime_sources/,/^}/p' "$BUILD_RS" | grep -oE '"[A-Za-z0-9_/]+\.c"' | tr -d '"' | LC_ALL=C sort -u)
+        RL_CACHE_KEY=""
+        RL_CACHE_ENTRY=""
+        RL_CACHE_HIT=0
+        if [ -n "$OBJ_CACHE_DIR" ] && [ -n "$_rlc_script_hash" ] && [ -s "$_rlc_runtime_tree_hashes" ]; then
+            _rl_build_rs_hash=$(host_sha256_file "$BUILD_RS" 2>/dev/null || printf '')
+            if [ -n "$_rl_build_rs_hash" ]; then
+                {
+                    printf 'rl-obj-cache-v1\n'
+                    printf 'script=%s\n' "$_rlc_script_hash"
+                    printf 'build_rs=%s\n' "$_rl_build_rs_hash"
+                    printf 'cc_ver=%s\n' "$_rlc_cc_ver"
+                    printf 'cc_target=%s\n' "$_rlc_cc_target"
+                    printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
+                    printf 'flags=%s\n' "$FLAGS"
+                    printf 'rl_sources:\n'
+                    printf '%s\n' "$RL_SOURCES"
+                    printf 'runtime_files:\n'
+                    cat "$_rlc_runtime_tree_hashes"
+                } >"$WORK_DIR/rl_cache_key.in"
+                RL_CACHE_KEY=$(host_sha256_file "$WORK_DIR/rl_cache_key.in" 2>/dev/null || printf '')
+                if [ -n "$RL_CACHE_KEY" ]; then
+                    RL_CACHE_ENTRY="$OBJ_CACHE_DIR/rl-$RL_CACHE_KEY"
                 fi
-            ) &
-            _pids="$_pids $!"
-        done
-        wait
+            fi
+        fi
+        if [ -n "$RL_CACHE_ENTRY" ] && [ -f "$RL_CACHE_ENTRY/.complete" ] && [ -f "$RL_CACHE_ENTRY/built.txt" ]; then
+            _rl_restore_ok=1
+            while IFS= read -r _flat_obj; do
+                [ -n "$_flat_obj" ] || continue
+                if [ ! -s "$RL_CACHE_ENTRY/$_flat_obj" ] || ! cp "$RL_CACHE_ENTRY/$_flat_obj" "$WORK_DIR/rlobj/$_flat_obj" 2>/dev/null; then
+                    _rl_restore_ok=0
+                    break
+                fi
+            done <"$RL_CACHE_ENTRY/built.txt"
+            if [ "$_rl_restore_ok" -eq 1 ]; then
+                RL_CACHE_HIT=1
+                printf 'runtime-link-completeness: rust-lane object cache hit (%s)\n' "$RL_CACHE_KEY" >&2
+            else
+                rm -f "$WORK_DIR"/rlobj/*.o
+            fi
+        fi
+        _pids=""
+        if [ "$RL_CACHE_HIT" -eq 1 ]; then
+            while IFS= read -r _flat_obj; do
+                [ -n "$_flat_obj" ] || continue
+                obj="$WORK_DIR/rlobj/$_flat_obj"
+                _rlc_throttle
+                (
+                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                ) &
+                _pids="$_pids $!"
+            done <"$RL_CACHE_ENTRY/built.txt"
+            wait
+        else
+            for name in $RL_SOURCES; do
+                src="src/runtime/$name"
+                [ -f "$src" ] || continue
+                obj="$WORK_DIR/rlobj/$(printf '%s' "$name" | tr '/' '_').o"
+                _rlc_throttle
+                # shellcheck disable=SC2086
+                (
+                    if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                        inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                    else
+                        printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
+                    fi
+                ) &
+                _pids="$_pids $!"
+            done
+            wait
+        fi
         [ ! -s "$WORK_DIR/inspect.failed" ] || die "Rust lane object inspection failed"
+        if [ "$RL_CACHE_HIT" -eq 0 ] && [ -n "$RL_CACHE_ENTRY" ]; then
+            if mkdir -p "$OBJ_CACHE_DIR" 2>/dev/null; then
+                _tmp_rl_cache="$RL_CACHE_ENTRY.tmp.$$"
+                rm -rf "$_tmp_rl_cache" 2>/dev/null || true
+                if mkdir -p "$_tmp_rl_cache" 2>/dev/null; then
+                    _rl_cache_ok=1
+                    : >"$_tmp_rl_cache/built.txt"
+                    for _rl_obj in "$WORK_DIR"/rlobj/*.o; do
+                        [ -f "$_rl_obj" ] || continue
+                        _flat_obj=$(basename "$_rl_obj")
+                        if cp "$_rl_obj" "$_tmp_rl_cache/$_flat_obj" 2>/dev/null && printf '%s\n' "$_flat_obj" >>"$_tmp_rl_cache/built.txt"; then
+                            :
+                        else
+                            _rl_cache_ok=0
+                            break
+                        fi
+                    done
+                    if [ "$_rl_cache_ok" -eq 1 ] && : >"$_tmp_rl_cache/.complete" 2>/dev/null; then
+                        _rlc_publish_cache_dir "$_tmp_rl_cache" "$RL_CACHE_ENTRY"
+                    else
+                        rm -rf "$_tmp_rl_cache"
+                    fi
+                fi
+            fi
+        fi
         cat "$WORK_DIR"/rlobj/*.o.def 2>/dev/null | sed -E 's/^_//' >>"$WORK_DIR/defined_native.txt"
         # Rust exports, honouring the nearest preceding #[cfg(...)] platform
         # attribute: windows/unix families, target_os = "...", and not(...).

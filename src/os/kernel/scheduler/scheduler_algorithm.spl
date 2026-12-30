@@ -165,6 +165,27 @@ pub fn sched_normalize_cpu(cpu_runqueues_len: i64, cpu_id: u32) -> u32:
         return 0u32
     cpu_id
 
+@allow(primitive_api)  # scalar fast-path avoids deep-cloning TaskScheduleConfig on baremetal heap
+pub fn sched_select_wake_cpu_for(
+    cpu_runqueues: [CpuRunQueue],
+    schedule_home_cpu: u32,
+    affinity_mask: u64,
+    waker_cpu: u32,
+    wake_affine_threshold: i32
+) -> u32:
+    """Choose a wake CPU using scalar schedule fields without copying TaskScheduleConfig."""
+    val cpu_count = cpu_runqueues.len() as i64
+    val wake_cpu = sched_normalize_cpu(cpu_count, waker_cpu)
+    val home_cpu = sched_normalize_cpu(cpu_count, schedule_home_cpu)
+    if _affinity_allows_cpu(affinity_mask, wake_cpu):
+        val wake_load = cpu_runqueues[wake_cpu as i64].runnable_count
+        val home_load = cpu_runqueues[home_cpu as i64].runnable_count
+        if wake_load <= home_load + wake_affine_threshold:
+            return wake_cpu
+    if _affinity_allows_cpu(affinity_mask, home_cpu):
+        return home_cpu
+    sched_least_loaded_allowed_cpu(cpu_runqueues, affinity_mask)
+
 pub fn sched_select_wake_cpu(
     cpu_runqueues: [CpuRunQueue],
     schedule: TaskScheduleConfig,
@@ -172,17 +193,8 @@ pub fn sched_select_wake_cpu(
     wake_affine_threshold: i32
 ) -> u32:
     """Choose a wake CPU using affinity first, then conservative load spread."""
-    val cpu_count = cpu_runqueues.len() as i64
-    val wake_cpu = sched_normalize_cpu(cpu_count, waker_cpu)
-    val home_cpu = sched_normalize_cpu(cpu_count, schedule.home_cpu)
-    if _affinity_allows_cpu(schedule.affinity_mask, wake_cpu):
-        val wake_load = cpu_runqueues[wake_cpu as i64].runnable_count
-        val home_load = cpu_runqueues[home_cpu as i64].runnable_count
-        if wake_load <= home_load + wake_affine_threshold:
-            return wake_cpu
-    if _affinity_allows_cpu(schedule.affinity_mask, home_cpu):
-        return home_cpu
-    sched_least_loaded_allowed_cpu(cpu_runqueues, schedule.affinity_mask)
+    sched_select_wake_cpu_for(
+        cpu_runqueues, schedule.home_cpu, schedule.affinity_mask, waker_cpu, wake_affine_threshold)
 
 pub fn sched_least_loaded_allowed_cpu(cpu_runqueues: [CpuRunQueue], affinity_mask: u64) -> u32:
     var best = 0u32
