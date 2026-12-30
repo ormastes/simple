@@ -1,0 +1,352 @@
+# Regression specification for Wave 5F-42 private list-parameter mut fixes.
+# Verifies real non-empty encoded output, byte-exact round-trips, in-place
+# heap sift-down, LE scalar writes, occlusion culling, CPU surface rasterization,
+# and digest binding across fixed Wave 5F-42 call chains under both SEED and S2.
+
+use std.spec.{describe, it, expect}
+use std.common.string_core.{text_to_bytes, bytes_to_text}
+use std.common.aspect_pack.{
+    ApkModuleSourceV1, ApkCatalogEntryV1,
+    apk_build_pack_v1, apk_open_pack_v1, apk_load_module_v1,
+    apk_build_catalog_v1, apk_open_catalog_v1, apk_catalog_route_v1,
+    APK_HEADER_SIZE_V1, APK_FLAG_ASPECT_PACK
+}
+use std.common.ponytail.ladder.{ponytail_scan_lines}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU, draw_ir_batch, draw_ir_composition,
+    draw_ir_embedding_config, draw_ir_rect
+}
+use common.ui.draw_ir_cpu_damage.{
+    draw_ir_cpu_surface_create, draw_ir_cpu_seed_composition,
+    draw_ir_cpu_read_pixels_with_source
+}
+use common.ui.render_opt.property_trees.{PaintChunks}
+use common.ui.render_opt.paint_chunk_rasterizer.{PaintChunkRects}
+use common.ui.render_opt.chunk_occlusion.{
+    ChunkVisibility, ChunkOcclusionWorkspace, occlusion_prepare,
+    CHUNK_OPAQUE_EXACT_RECT
+}
+use std.nogc_sync_mut.composition.{
+    parse_composition_source_v1, encode_composition_image_v1,
+    decode_composition_image_v1
+}
+use std.nogc_sync_mut.composition.cli_provider_wire.{
+    encode_cli_command_result_bytes_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
+    EnvironmentDigest256V1, EnvironmentArenaRangeV1, EnvironmentFeatureSetV1,
+    VariantDependencyV1, VariantDescriptorV1,
+    ENV_VARIANT_SCHEMA_V1, ENV_PLACEMENT_STATIC_V1, ENV_ARCH_X86_64_V1, ENV_VECTOR_NONE_V1
+}
+use std.nogc_sync_mut.composition.environment_variants.catalog_identity_v1.{
+    environment_vulkan_device_identity_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.dependency_resolver_v1.{
+    environment_dependency_resolve_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.provider_generation_v2.{
+    ProviderGenerationManagerV2, ProviderPrePublicationEvidenceV2,
+    provider_generation_reserve_v2, provider_generation_finalize_reservation_v2,
+    provider_generation_pin_v2, provider_generation_pinned_cache_authority_v2
+}
+use std.nogc_async_mut_noalloc.sort.mod.{_bm_sift_down}
+use std.nogc_async_mut.structural.parse.lexical_transition_table_v1.{
+    lexical_transition_table_build_v1, lexical_transition_table_valid_v1
+}
+use std.common.structural.hal_provider.process_socket_lifecycle_v1.{
+    _hal_external_write_i64_le_v1
+}
+
+fn _wave5f42_digest(low: u64, high: u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: low, w1: high, w2: 0u64, w3: 0u64)
+
+fn _wave5f42_desc(provider: u64, variant: u64, artifact: u64, dep_off: u32, dep_cnt: u32) -> VariantDescriptorV1:
+    val empty = EnvironmentArenaRangeV1(offset: 0u32, count: 0u32)
+    VariantDescriptorV1(
+        descriptor_size: 360u32, schema_version: ENV_VARIANT_SCHEMA_V1,
+        placement: ENV_PLACEMENT_STATIC_V1,
+        provider_identity: _wave5f42_digest(provider, 0u64),
+        variant_identity: _wave5f42_digest(variant, 0u64),
+        contract_identity: _wave5f42_digest(300u64, 0u64),
+        contract_major: 1u16, contract_minor: 0u16,
+        abi_digest: _wave5f42_digest(301u64, 0u64),
+        semantic_identity: _wave5f42_digest(302u64, 0u64),
+        grammar_identity: _wave5f42_digest(303u64, 0u64),
+        program_identity: _wave5f42_digest(304u64, 0u64),
+        artifact_digest: _wave5f42_digest(artifact, 0u64),
+        artifact_location: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32),
+        target_architecture: ENV_ARCH_X86_64_V1,
+        required_os_id: 1u32, required_abi_id: 1u32, required_object_format_id: 1u32,
+        required_endian_id: 1u16, required_pointer_width_bits: 64u16,
+        required_loader_permission_bits: 0u64,
+        required_cpu_features: EnvironmentFeatureSetV1(architecture: ENV_ARCH_X86_64_V1, words: empty),
+        required_os_state_words: empty, required_vector_state_mode: ENV_VECTOR_NONE_V1,
+        required_vector_length_bits: 0u32, required_device_api: 0u32,
+        minimum_device_api_version: 0u32, required_device_features: empty,
+        required_memory_domain_bits: 0u64, minimum_device_buffer_bytes: 0u64,
+        minimum_workgroup_invocations: 0u32, minimum_queue_family_count: 0u32,
+        required_effect_bits: 0u64, numerical_contract_id: 1u32,
+        resource_layout_digest: _wave5f42_digest(305u64, 0u64),
+        dependencies: EnvironmentArenaRangeV1(offset: dep_off, count: dep_cnt),
+        assurance_receipt_digest: _wave5f42_digest(306u64, 0u64),
+        startup_budget_us: 10u64, max_session_bytes: 4096u64, max_inflight_operations: 4u32
+    )
+
+fn _wave5f42_pre_evidence(provider_hi: u64) -> ProviderPrePublicationEvidenceV2:
+    ProviderPrePublicationEvidenceV2(
+        provider_identity: _wave5f42_digest(41u64, provider_hi),
+        variant_identity: _wave5f42_digest(43u64, 0u64),
+        artifact_identity: _wave5f42_digest(3u64, 43u64),
+        abi_identity: _wave5f42_digest(4u64, 43u64),
+        contract_identity: _wave5f42_digest(5u64, 0u64),
+        semantic_identity: _wave5f42_digest(6u64, 0u64),
+        grammar_identity: _wave5f42_digest(7u64, 0u64),
+        program_identity: _wave5f42_digest(8u64, 0u64),
+        environment_identity: _wave5f42_digest(10u64, 0u64),
+        environment_generation: 11u64, mapped_handle: 44u64,
+        callable_binding_identity: _wave5f42_digest(12u64, 44u64),
+        activation_authority_identity: _wave5f42_digest(13u64, 0u64)
+    )
+
+describe "Wave 5F-42 list parameter mut regression suite":
+    it "encodes and round-trips aspect_pack containers and catalogs with non-empty bytes":
+        val payload_a = text_to_bytes("aspect-alpha-body-0123456789")
+        val payload_b = text_to_bytes("aspect-beta-body-abcdefghij")
+        val modules = [
+            ApkModuleSourceV1(module_id: "alpha.mod", aspect_id: "alpha", payload: payload_a),
+            ApkModuleSourceV1(module_id: "beta.mod", aspect_id: "beta", payload: payload_b)
+        ]
+        val built = apk_build_pack_v1(modules)
+        expect(built.ok).to_equal(true)
+        expect(built.module_count).to_equal(2)
+        expect(built.bytes.len() > APK_HEADER_SIZE_V1).to_equal(true)
+        expect(built.bytes[0]).to_equal(83u8)
+        expect(built.bytes[1]).to_equal(77u8)
+        expect(built.bytes[2]).to_equal(70u8)
+        expect(built.bytes[3]).to_equal(65u8)
+        expect(built.bytes[4]).to_equal(80u8)
+        expect(built.bytes[5]).to_equal(75u8)
+        expect(built.bytes[6]).to_equal(49u8)
+        expect(built.bytes[7]).to_equal(0u8)
+
+        val handle = apk_open_pack_v1(built.bytes)
+        expect(handle.ok).to_equal(true)
+        expect((handle.flags & APK_FLAG_ASPECT_PACK) != 0).to_equal(true)
+        expect(handle.module_count).to_equal(2)
+        expect(handle.total_size).to_equal(built.bytes.len())
+
+        val loaded = apk_load_module_v1(built.bytes, handle, "beta.mod")
+        expect(loaded.ok).to_equal(true)
+        expect(loaded.found).to_equal(true)
+        expect(bytes_to_text(loaded.payload)).to_equal("aspect-beta-body-abcdefghij")
+
+        val catalog = apk_build_catalog_v1([
+            ApkCatalogEntryV1(facet_key: "beta/Inspectable", pack_path: "packs/core.apk", module_id: "beta.mod")
+        ])
+        expect(catalog.ok).to_equal(true)
+        expect(catalog.bytes.len() > 24).to_equal(true)
+        val cat_handle = apk_open_catalog_v1(catalog.bytes)
+        expect(cat_handle.ok).to_equal(true)
+        val route = apk_catalog_route_v1(catalog.bytes, cat_handle, "beta/Inspectable")
+        expect(route.ok).to_equal(true)
+        expect(route.found).to_equal(true)
+        expect(route.pack_path).to_equal("packs/core.apk")
+        expect(route.module_id).to_equal("beta.mod")
+
+    it "encodes and decodes SCI composition images and CLI wire results":
+        val src = "schema: simple.composition/1\nprofile: prod\napps:\n  - id: shell\n    name: Shell\n    artifact: /sys/apps/shell.smf\n    associations: [.sh]\n"
+        val parsed = parse_composition_source_v1(src)
+        match parsed:
+            case Err(e):
+                expect(e).to_equal("")
+            case Ok(image):
+                val encoded = encode_composition_image_v1(image)
+                expect(encoded.len() > 96).to_equal(true)
+                expect(encoded[0]).to_equal(83u8)
+                expect(encoded[1]).to_equal(67u8)
+                expect(encoded[2]).to_equal(73u8)
+                expect(encoded[3]).to_equal(0u8)
+                val decoded = decode_composition_image_v1(encoded)
+                expect(decoded.ok).to_equal(true)
+                expect(decoded.image.profile).to_equal("prod")
+                expect(decoded.image.apps.len()).to_equal(1)
+                expect(decoded.image.apps[0].app_id).to_equal("shell")
+                expect(decoded.image.composition_digest.len()).to_equal(64)
+
+        val out_bytes = text_to_bytes("ok")
+        val diag_bytes = text_to_bytes("note")
+        val wire = encode_cli_command_result_bytes_v1(0, out_bytes, diag_bytes)
+        expect(wire.ok).to_equal(true)
+        expect(wire.bytes.len()).to_equal(26)
+        expect(wire.bytes[4]).to_equal(20u8)
+        expect(wire.bytes[8]).to_equal(2u8)
+        expect(wire.bytes[12]).to_equal(22u8)
+        expect(wire.bytes[16]).to_equal(4u8)
+        expect(wire.bytes[20]).to_equal(111u8)
+        expect(wire.bytes[21]).to_equal(107u8)
+
+    it "restores max-heap order in place via _bm_sift_down":
+        var heap_a: [i64] = [1, 9, 5, 3, 7]
+        _bm_sift_down(heap_a, 0, 5)
+        expect(heap_a).to_equal([9, 7, 5, 3, 1])
+
+        var heap_b: [i64] = [2, 4, 10, 3, 1, 8, 9]
+        _bm_sift_down(heap_b, 0, 7)
+        expect(heap_b).to_equal([10, 4, 9, 3, 1, 8, 2])
+
+    it "populates findings in ponytail_scan_lines via _pt_push":
+        val lines = [
+            "trait OnlyOne:",
+            "    fn run()",
+            "fn stub():",
+            "    pass_todo"
+        ]
+        val findings = ponytail_scan_lines(lines)
+        expect(findings.len() >= 2).to_equal(true)
+        var saw_single = false
+        var saw_placeholder = false
+        for f in findings:
+            if f.kind == "single-impl":
+                saw_single = true
+            if f.kind == "placeholder":
+                saw_placeholder = true
+        expect(saw_single).to_equal(true)
+        expect(saw_placeholder).to_equal(true)
+
+    it "rasterizes clipped rectangles into CPU DrawIR surfaces and culls occluded chunks":
+        val bg: u32 = 0xff102030u32
+        val fg: u32 = 0xffaa5522u32
+        val emb = draw_ir_embedding_config("root", "root", 0, 0, 16, 16, 0, 1000, false)
+        val comp = draw_ir_composition("wave5f42", "wave5f42", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("bg", 0, 0, 16, 16, bg),
+                draw_ir_rect("fg", 4, 4, 4, 4, fg)
+            ])
+        ])
+        val surface = draw_ir_cpu_surface_create(16, 16, bg)
+        val seeded = draw_ir_cpu_seed_composition(surface, comp)
+        expect(seeded.rendered_command_count).to_equal(2)
+        val readback = draw_ir_cpu_read_pixels_with_source(seeded.surface)
+        expect(readback.pixels[0]).to_equal(bg)
+        expect(readback.pixels[4 * 16 + 4]).to_equal(fg)
+        expect(readback.pixels[7 * 16 + 7]).to_equal(fg)
+        expect(readback.pixels[8 * 16 + 8]).to_equal(bg)
+
+        var chunks = PaintChunks.create()
+        var rects = PaintChunkRects.create()
+        var visible = ChunkVisibility.create()
+        chunks.add_chunk(1u32, 0, 0, 0, 1u32, 0u32, 0u32)
+        rects.add_rect(0, 0, 4, 4, 0xFF112233)
+        visible.add(true, CHUNK_OPAQUE_EXACT_RECT)
+        chunks.add_chunk(1u32, 0, 0, 0, 1u32, 0u32, 1u32)
+        rects.add_rect(0, 0, 2, 4, 0xFF445566)
+        visible.add(true, CHUNK_OPAQUE_EXACT_RECT)
+        chunks.add_chunk(1u32, 0, 0, 0, 1u32, 0u32, 2u32)
+        rects.add_rect(2, 0, 2, 4, 0xFF778899)
+        visible.add(true, CHUNK_OPAQUE_EXACT_RECT)
+        var ws = ChunkOcclusionWorkspace.create(3, 16)
+        occlusion_prepare(chunks, rects, visible, 4, 4, ws)
+        expect(ws.chunk_visible).to_equal([0u32, 1u32, 1u32])
+        expect(ws.chunks_occluded).to_equal(1)
+
+    it "binds Vulkan device UUIDs and lexical transition states into distinct digests":
+        val id_a = environment_vulkan_device_identity_v1(
+            "00112233445566778899aabbccddeeff",
+            "ffeeddccbbaa99887766554433221100"
+        )
+        val id_b = environment_vulkan_device_identity_v1(
+            "11112233445566778899aabbccddeeff",
+            "ffeeddccbbaa99887766554433221100"
+        )
+        match id_a:
+            case Ok(da):
+                match id_b:
+                    case Ok(db):
+                        expect(da != db).to_equal(true)
+                        expect(da.w0 != 0u64 or da.w1 != 0u64).to_equal(true)
+                    case Err(e): expect(e).to_equal("")
+            case Err(e): expect(e).to_equal("")
+
+        val tab_a = lexical_transition_table_build_v1(text_to_bytes("val x = 1"))
+        val tab_b = lexical_transition_table_build_v1(text_to_bytes("val y = \"hi\""))
+        match tab_a:
+            case Ok(ta):
+                match tab_b:
+                    case Ok(tb):
+                        expect(lexical_transition_table_valid_v1(ta)).to_equal(true)
+                        expect(lexical_transition_table_valid_v1(tb)).to_equal(true)
+                        expect(ta.digest != tb.digest).to_equal(true)
+                    case Err(_): expect(false).to_equal(true)
+            case Err(_): expect(false).to_equal(true)
+
+    it "writes full 8-byte little-endian scalar in place via _hal_external_write_i64_le_v1":
+        var buf: [u8] = [0u8; 16]
+        _hal_external_write_i64_le_v1(buf, 4, 0x0102030405060708)
+        expect(buf[3]).to_equal(0u8)
+        expect(buf[4]).to_equal(8u8)
+        expect(buf[5]).to_equal(7u8)
+        expect(buf[6]).to_equal(6u8)
+        expect(buf[7]).to_equal(5u8)
+        expect(buf[8]).to_equal(4u8)
+        expect(buf[9]).to_equal(3u8)
+        expect(buf[10]).to_equal(2u8)
+        expect(buf[11]).to_equal(1u8)
+        expect(buf[12]).to_equal(0u8)
+
+    it "binds digest fields into dependency closure and provider cache authority digests":
+        val root_a = _wave5f42_desc(1u64, 2u64, 3u64, 0u32, 1u32)
+        val root_b = _wave5f42_desc(1u64, 2u64, 99u64, 0u32, 1u32)
+        val dep = _wave5f42_desc(10u64, 20u64, 410u64, 1u32, 0u32)
+        val req = VariantDependencyV1(
+            provider_identity: _wave5f42_digest(10u64, 0u64),
+            contract_identity: _wave5f42_digest(300u64, 0u64),
+            minimum_contract_major: 1u16, minimum_contract_minor: 0u16,
+            artifact_digest: _wave5f42_digest(410u64, 0u64)
+        )
+        val res_a = environment_dependency_resolve_v1(root_a, [dep], [req])
+        val res_b = environment_dependency_resolve_v1(root_b, [dep], [req])
+        match res_a:
+            case Ok(ra):
+                match res_b:
+                    case Ok(rb):
+                        expect(ra.resolved_dependencies.len()).to_equal(1)
+                        expect(ra.closure_identity != rb.closure_identity).to_equal(true)
+                    case Err(_): expect(false).to_equal(true)
+            case Err(_): expect(false).to_equal(true)
+
+        var mgr = ProviderGenerationManagerV2.create()
+        var ok_a = false
+        var ok_b = false
+        var digest_a = _wave5f42_digest(0u64, 0u64)
+        var digest_b = _wave5f42_digest(0u64, 0u64)
+        match provider_generation_reserve_v2(mgr, _wave5f42_pre_evidence(42u64)):
+            case Ok(resv_a):
+                match provider_generation_finalize_reservation_v2(mgr, resv_a, _wave5f42_digest(9u64, 0u64)):
+                    case Ok(act_a):
+                        match provider_generation_pin_v2(mgr, act_a):
+                            case Ok(pin_a):
+                                match provider_generation_pinned_cache_authority_v2(mgr, pin_a):
+                                    case Ok(auth_a):
+                                        digest_a = auth_a.authority_digest
+                                        ok_a = true
+                                    case Err(_): pass
+                            case Err(_): pass
+                    case Err(_): pass
+            case Err(_): pass
+        match provider_generation_reserve_v2(mgr, _wave5f42_pre_evidence(99u64)):
+            case Ok(resv_b):
+                match provider_generation_finalize_reservation_v2(mgr, resv_b, _wave5f42_digest(9u64, 0u64)):
+                    case Ok(act_b):
+                        match provider_generation_pin_v2(mgr, act_b):
+                            case Ok(pin_b):
+                                match provider_generation_pinned_cache_authority_v2(mgr, pin_b):
+                                    case Ok(auth_b):
+                                        digest_b = auth_b.authority_digest
+                                        ok_b = true
+                                    case Err(_): pass
+                            case Err(_): pass
+                    case Err(_): pass
+            case Err(_): pass
+        expect(ok_a).to_equal(true)
+        expect(ok_b).to_equal(true)
+        expect(digest_a != digest_b).to_equal(true)
