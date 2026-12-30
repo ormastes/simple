@@ -90,6 +90,12 @@ is_young() {
     [ -n "$iy_new" ]
 }
 
+# A git worktree or clone, also a bare one (no .git, but objects/). Unreadable counts as one.
+holds_git() {
+    hg_hit=$(find "$1" \( -name .git -o -type d -name objects \) -print -quit 2>/dev/null) || return 0
+    [ -n "$hg_hit" ]
+}
+
 tmp_is_ours() {
     case "$1" in
         *[!A-Za-z0-9._+-]*) return 1 ;;
@@ -147,7 +153,7 @@ scan_tmp() {
         if is_young "$st_path"; then echo young >>"$WORK/tmp_kept"; continue; fi
         if is_live "$st_path"; then echo "KEEP     live      $st_path"; continue; fi
         # A worktree or clone may hold unsaved work; scan_worktrees judges the linked ones.
-        if ! st_git=$(find "$st_path" -name .git -print -quit 2>/dev/null) || [ -n "$st_git" ]; then echo "KEEP     git tree  $st_path"; continue; fi
+        if holds_git "$st_path"; then echo "KEEP     git tree  $st_path"; continue; fi
         echo "REMOVE   temp      $st_path"
         echo "$st_path" >>"$WORK/rm_tmp"
     done <"$WORK/tmp_all"
@@ -164,6 +170,7 @@ apply_removals() {
     done <"$WORK/rm_wt"
     while IFS= read -r ar_path; do
         if is_live "$ar_path" || is_young "$ar_path"; then echo "SKIP     in use    $ar_path"; continue; fi
+        if holds_git "$ar_path"; then echo "SKIP     git tree  $ar_path"; continue; fi
         if rm -rf -- "$ar_path"; then done_n=$((done_n + 1)); else failed=$((failed + 1)); fi
     done <"$WORK/rm_tmp"
 }
@@ -189,6 +196,7 @@ selftest() {
     for t in simple-live scv-young tmp.generic foreign.txt; do echo x >"$st/tmp/$t"; done
     echo x >"$st/tmp/simple-old/sub/f"
     mkdir -p "$st/tmp/simple-clone/deep"; git init -q "$st/tmp/simple-clone/deep/r"; echo x >"$st/tmp/simple-clone/deep/r/new"
+    git clone -q --mirror "$st/main" "$st/tmp/simple-mirror"
     git -C "$st/main" worktree add -q -b work/intmp "$st/tmp/simple-wt"; echo x >"$st/tmp/simple-wt/new"
     find "$st"/wt-* "$st/tmp" -exec touch -h -t "$old" {} +
     touch "$st/wt-young/.gitignore" "$st/tmp/scv-young"
@@ -205,14 +213,14 @@ selftest() {
     want 'REMOVE +worktree .*/wt-merged$'; want 'REMOVE +worktree .*/wt-livelong$'
     for w in dirty unmerged live young locked; do want "KEEP +$w .*/wt-$w\$"; done
     want 'ORPHAN .*/wt-gone$'; want 'REMOVE +temp .*/simple-old$'; want 'KEEP +live .*/simple-live$'
-    want "KEEP +git tree .*/simple-wt\$"; want "KEEP +git tree .*/simple-clone\$"
+    want "KEEP +git tree .*/simple-mirror\$"; want "KEEP +git tree .*/simple-wt\$"; want "KEEP +git tree .*/simple-clone\$"
     here wt-merged; here tmp/simple-old
 
     run --apply >"$WORK/out" || bad=1
     want '^PASS .* 3 removed$'
     away wt-merged; away wt-livelong; away tmp/simple-old
     for w in dirty unmerged live young locked gone; do here "wt-$w"; done
-    for t in simple-live scv-young tmp.generic foreign.txt simple-wt/new simple-clone/deep/r/new; do here "tmp/$t"; done
+    for t in simple-live scv-young tmp.generic foreign.txt simple-wt/new simple-clone/deep/r/new simple-mirror/HEAD; do here "tmp/$t"; done
     if ! git -C "$st/main" rev-parse -q --verify refs/heads/work/merged >/dev/null; then
         echo 'selftest: branch lost'; bad=1
     fi
