@@ -16,12 +16,14 @@ val LR_FAT_SECTORS: i64 = 16
 val LR_SECTORS: i64 = 1600
 
 var _lr_sectors: [[u8]] = []
+var _lr_reads: i64 = 0
 
 class LrDisk:
     id: i64
 
 impl BlockDevice for LrDisk:
     me fn read_sector(lba: u64) -> Result<[u8], text>:
+        _lr_reads = _lr_reads + 1
         Ok(_lr_sectors[lba.to_i64()].slice(0, 512))
 
     me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
@@ -115,3 +117,52 @@ describe "FAT32 in a long run":
         expect(core.seek(file, 0).is_ok()).to_equal(true)
         for i in 0..100:
             expect(core.read_bytes(file, 512).unwrap()).to_equal(_lr_bytes(512, i.to_u8()))
+
+    it "copies a file without reading its chain again for each piece":
+        var core = _lr_mounted()
+        val source = core.create_file("/A.BIN").unwrap()
+        for i in 0..400:
+            expect(core.write(source, _lr_bytes(512, (i % 251).to_u8()), 512).unwrap()).to_equal(512)
+        expect(core.seek(source, 0).is_ok()).to_equal(true)
+        val target = core.create_file("/B.BIN").unwrap()
+        _lr_reads = 0
+        for i in 0..400:
+            val piece = core.read_bytes(source, 512).unwrap()
+            expect(core.write(target, piece, 512).unwrap()).to_equal(512)
+        # For each piece: its data, and the FAT for a new cluster and for its link.
+        expect(_lr_reads).to_be_less_than(400 * 6)
+        expect(core.seek(target, 0).is_ok()).to_equal(true)
+        for i in 0..400:
+            expect(core.read_bytes(target, 512).unwrap()).to_equal(_lr_bytes(512, (i % 251).to_u8()))
+
+    it "reads the right clusters after two files grow in turn, shrink and go":
+        var core = _lr_mounted()
+        val a = core.create_file("/A.BIN").unwrap()
+        val b = core.create_file("/B.BIN").unwrap()
+        for i in 0..20:
+            expect(core.write(a, _lr_bytes(512, 1u8), 512).unwrap()).to_equal(512)
+            expect(core.write(b, _lr_bytes(512, 2u8), 512).unwrap()).to_equal(512)
+        expect(core.truncate(a, 1024).is_ok()).to_equal(true)
+        core._next_free_hint = 2
+        expect(core.write(b, _lr_bytes(5120, 3u8), 5120).unwrap()).to_equal(5120)
+        expect(core.seek(a, 0).is_ok()).to_equal(true)
+        expect(core.read_bytes(a, 9999).unwrap()).to_equal(_lr_bytes(1024, 1u8))
+        expect(core.write(a, _lr_bytes(2048, 4u8), 2048).unwrap()).to_equal(2048)
+        expect(core.seek(b, 10240).is_ok()).to_equal(true)
+        expect(core.read_bytes(b, 9999).unwrap()).to_equal(_lr_bytes(5120, 3u8))
+        expect(core.close(b).is_ok()).to_equal(true)
+        expect(core.unlink("/B.BIN").is_ok()).to_equal(true)
+        expect(core.seek(a, 1024).is_ok()).to_equal(true)
+        expect(core.read_bytes(a, 9999).unwrap()).to_equal(_lr_bytes(2048, 4u8))
+
+    it "gives each of two files its own clusters when they are read in turn":
+        var core = _lr_mounted()
+        val a = core.create_file("/A.BIN").unwrap()
+        expect(core.write(a, _lr_bytes(1024, 1u8), 1024).unwrap()).to_equal(1024)
+        val b = core.create_file("/B.BIN").unwrap()
+        expect(core.write(b, _lr_bytes(1024, 2u8), 1024).unwrap()).to_equal(1024)
+        for i in 0..3:
+            expect(core.seek(a, 0).is_ok()).to_equal(true)
+            expect(core.read_bytes(a, 1024).unwrap()).to_equal(_lr_bytes(1024, 1u8))
+            expect(core.seek(b, 0).is_ok()).to_equal(true)
+            expect(core.read_bytes(b, 1024).unwrap()).to_equal(_lr_bytes(1024, 2u8))

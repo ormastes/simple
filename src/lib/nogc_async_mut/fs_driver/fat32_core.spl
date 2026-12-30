@@ -169,6 +169,8 @@ class Fat32Core:
     _chain_start: u32
     _chain_values: [u32]
     _chain_valid: bool
+    _chain_before_start: u32    # the chain used before that one; 0: none
+    _chain_before_values: [u32]
     _cluster_cache_keys: [u32]
     _cluster_cache_values: [[u8]]
     _dirty_clusters: [u32]
@@ -215,6 +217,8 @@ impl Fat32Core:
             _chain_start: 0,
             _chain_values: [],
             _chain_valid: false,
+            _chain_before_start: 0,
+            _chain_before_values: [],
             _cluster_cache_keys: [],
             _cluster_cache_values: [],
             _dirty_clusters: [],
@@ -447,9 +451,7 @@ impl Fat32Core:
         self._dcache_entries = []
         self._dcache_valid = false
         self._drop_dir_image_cache()
-        self._chain_start = 0
-        self._chain_values = []
-        self._chain_valid = false
+        self._drop_chains()
         self._cluster_cache_keys = []
         self._cluster_cache_values = []
         self._block_cache_start = 0
@@ -777,6 +779,11 @@ impl Fat32Core:
     me fn follow_chain(start_cluster: u32) -> Result<[u32], text>:
         if self._chain_valid and self._chain_start == start_cluster:
             return Ok(self._chain_values)
+        if start_cluster >= 2 and self._chain_before_start == start_cluster:
+            # A local: the interpreter passes a field itself, and _keep_chain sets it.
+            val kept = self._chain_before_values
+            self._keep_chain(start_cluster, kept)
+            return Ok(self._chain_values)
         var chain: [u32] = []
         var current = start_cluster
         val cluster_limit = self.total_clusters + 2
@@ -805,10 +812,43 @@ impl Fat32Core:
         # that the rest is lost, and a part must not pass for the whole.
         if start_cluster != 0 and current < FAT32_EOC:
             return Err("FAT32 cluster chain is damaged")
+        self._keep_chain(start_cluster, chain)
+        Ok(self._chain_values)
+
+    me fn _drop_chains():
+        self._chain_start = 0
+        self._chain_values = []
+        self._chain_valid = false
+        self._chain_before_start = 0
+        self._chain_before_values = []
+
+    me fn _keep_chain(start_cluster: u32, chain: [u32]):
+        """Two chains are kept: a copy reads one file and writes another in turn."""
+        if self._chain_valid and self._chain_start != start_cluster:
+            self._chain_before_start = self._chain_start
+            self._chain_before_values = self._chain_values
+        elif self._chain_before_start == start_cluster:
+            self._chain_before_start = 0
+            self._chain_before_values = []
         self._chain_start = start_cluster
         self._chain_values = chain
         self._chain_valid = true
-        Ok(self._chain_values)
+
+    me fn _drop_changed_chains(cluster: u32, old_value: u32):
+        """This FAT entry changes. A free cluster is in no chain, and an end mark
+        only in the chain that ends there."""
+        if cluster < 2 or old_value == FAT32_FREE:
+            return
+        if old_value < FAT32_EOC:
+            self._drop_chains()
+            return
+        val before = self._chain_before_values
+        if before.len() > 0 and before[before.len() - 1] == cluster:
+            self._chain_before_start = 0
+            self._chain_before_values = []
+        val last = self._chain_values
+        if last.len() > 0 and last[last.len() - 1] == cluster:
+            self._chain_valid = false
 
     me fn write_fat_entry(cluster: u32, value: u32) -> Result<(), text>:
         if not self.mounted:
@@ -826,7 +866,8 @@ impl Fat32Core:
             Ok(value): value
             Err(_): return Err("failed to read FAT for write")
         val masked = value & 0x0FFFFFFF
-        val was_free = (_read_u32_le(buffer, entry_offset) & 0x0FFFFFFF) == FAT32_FREE
+        val old_value = _read_u32_le(buffer, entry_offset) & 0x0FFFFFFF
+        val was_free = old_value == FAT32_FREE
         buffer[entry_offset] = (masked & 0xFF).to_u8()
         buffer[entry_offset + 1] = ((masked >> 8) & 0xFF).to_u8()
         buffer[entry_offset + 2] = ((masked >> 16) & 0xFF).to_u8()
@@ -837,7 +878,7 @@ impl Fat32Core:
             # Unknown until _save_free_count; a cut must not leave a wrong count.
             val _unknown = self._write_fs_info(488, [0xFFFFFFFF])
             self._free_count_saved = -1
-        self._chain_valid = false
+        self._drop_changed_chains(cluster, old_value)
         self._fat_cache_valid = false
         self._fat_cache_bytes = []
         if self._dir_img_valid and self._dir_img_chain.contains(cluster):
