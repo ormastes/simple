@@ -1,0 +1,155 @@
+# Regression specification for Wave 5F-44 private list-parameter mut fixes.
+# Verifies end-to-end fixed call chains across 5 lightweight-closure modules
+# (sfnt_glyf, render_scene/executor, dom, html_tree_builder, dom_identity_index)
+# under both SEED and self-hosted S2 within MemoryMax=5G. The remaining 5 Wave
+# 5F-44 modules (layout_table, font_hud_material, canvas_api,
+# simple_script_jir_lower, simple_script_vm) are covered by their existing unit
+# suites.
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.sfnt_glyf.{
+    sfnt_aaa_fill_path_coverage,
+    _lcd_aaa_mask,
+    SfntGlyfCommand,
+    SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE
+}
+use std.common.render_scene.scene.{
+    RenderScene,
+    scene_fill_rect, scene_stroke_rect, scene_line,
+    scene_circle, scene_circle_filled, scene_rounded_rect,
+    scene_gradient_rect, scene_blur_rect, scene_text, scene_image
+}
+use std.common.render_scene.executor.{
+    execute_scene_to_buffer_receipt, apply_box_blur
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, be_dom_debug_manual_tree_dump
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
+    html_tree_builder_debug_dump_bedom
+}
+
+fn _wave5f44_cmd(verb: i64, x1: f64, y1: f64, x2: f64, y2: f64) -> SfntGlyfCommand:
+    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2, mid: false)
+
+describe "Wave 5F-44 list parameter mut regression suite":
+    it "rasterizes sfnt_glyf AAA line, quad, cubic, and concave paths and records mask rows":
+        # Non-convex L-shape exercises _aaa_push_line, _aaa_walk, _aaa_trap_row, _aaa_flush.
+        val l_verbs: [i64] = [0, 1, 1, 1, 1, 1]
+        val l_xs: [f64] = [1.0, 5.0, 5.0, 3.0, 3.0, 1.0]
+        val l_ys: [f64] = [1.0, 1.0, 3.0, 3.0, 5.0, 5.0]
+        val l_cov = sfnt_aaa_fill_path_coverage(l_verbs, l_xs, l_ys, 6, 6)
+        expect(l_cov.len()).to_equal(36)
+        expect(l_cov[1 * 6 + 2]).to_equal(255)
+        expect(l_cov[4 * 6 + 2]).to_equal(255)
+        expect(l_cov[4 * 6 + 4]).to_equal(0)
+
+        # Curved contour with both quad (verb 2) and cubic (verb 3) segments.
+        val c_verbs: [i64] = [0, 2, 3, 1]
+        val c_xs: [f64] = [1.0, 3.0, 5.0, 5.0, 5.0, 3.0, 1.0]
+        val c_ys: [f64] = [1.5, 0.5, 1.5, 4.0, 5.0, 5.0, 5.0]
+        val c_cov = sfnt_aaa_fill_path_coverage(c_verbs, c_xs, c_ys, 6, 6)
+        expect(c_cov.len()).to_equal(36)
+        expect(c_cov[3 * 6 + 3]).to_equal(255)
+        expect(c_cov[0]).to_equal(0)
+
+        # Non-convex outline with non-empty rec exercises _lcd_aaa_mask(mut rec) and _aaa_walk(mut rec).
+        val cmds: [SfntGlyfCommand] = [
+            _wave5f44_cmd(SFNT_GLYF_MOVE, 1.0, 7.0, 0.0, 0.0),
+            _wave5f44_cmd(SFNT_GLYF_LINE, 7.0, 7.0, 0.0, 0.0),
+            _wave5f44_cmd(SFNT_GLYF_LINE, 7.0, 4.0, 0.0, 0.0),
+            _wave5f44_cmd(SFNT_GLYF_QUAD, 4.0, 3.5, 3.0, 1.0),
+            _wave5f44_cmd(SFNT_GLYF_LINE, 1.0, 1.0, 0.0, 0.0),
+            _wave5f44_cmd(SFNT_GLYF_CLOSE, 0.0, 0.0, 0.0, 0.0)
+        ]
+        var rec: [i64] = [0; 6 + 11 * 16]
+        rec[0] = -1
+        val mask = _lcd_aaa_mask(cmds, 1.0, 0.0, 0, 8.0, 8, 8, 1, rec)
+        expect(rec[0] > 0).to_equal(true)
+        val stride = 8 + 32
+        expect(mask[mask[7] + 2 * stride + 2]).to_equal(255)
+
+    it "renders all render_scene executor primitives and blurs pixels in place":
+        var sc = RenderScene.new(10, 8)
+        sc = sc.push(scene_fill_rect(0, 0, 2, 2, 0xFF112233u32))
+        sc = sc.push(scene_line(3, 1, 5, 1, 0xFF00FF00u32, 1))
+        sc = sc.push(scene_circle_filled(8, 1, 1, 0xFFFF0000u32))
+        sc = sc.push(scene_rounded_rect(0, 3, 3, 3, 0xFF0000FFu32, 1))
+        sc = sc.push(scene_gradient_rect(4, 3, 3, 1, 0xFF000000u32, 0xFFFFFFFFu32))
+        sc = sc.push(scene_stroke_rect(4, 5, 3, 3, 0xFFFFFF00u32, 1))
+        sc = sc.push(scene_circle(8, 6, 1, 0xFF00FFFFu32))
+        val img_px: [u32] = [0xFFAA5511u32, 0xFFAA5511u32]
+        sc = sc.push(scene_image(0, 7, 2, 1, img_px, 2, 1))
+        val base: [u32] = [0xFF000000u32; 10 * 8]
+        val receipt = execute_scene_to_buffer_receipt(sc, base, 10, 8)
+        expect(receipt.unsupported).to_equal(0)
+        expect(receipt.buffer[0 * 10 + 1]).to_equal(0xFF112233u32)
+        expect(receipt.buffer[1 * 10 + 4]).to_equal(0xFF00FF00u32)
+        expect(receipt.buffer[1 * 10 + 8]).to_equal(0xFFFF0000u32)
+        expect(receipt.buffer[4 * 10 + 1]).to_equal(0xFF0000FFu32)
+        expect(receipt.buffer[3 * 10 + 6]).to_equal(0xFFFFFFFFu32)
+        expect(receipt.buffer[5 * 10 + 5] != 0xFF000000u32).to_equal(true)
+        expect(receipt.buffer[5 * 10 + 8]).to_equal(0xFF00FFFFu32)
+        expect(receipt.buffer[7 * 10 + 0]).to_equal(0xFFAA5511u32)
+
+        var txt_sc = RenderScene.new(8, 16)
+        txt_sc = txt_sc.push(scene_text(0, 0, ".", 0xFFFFFFFFu32, 16))
+        val txt_base: [u32] = [0xFF000000u32; 8 * 16]
+        val txt_receipt = execute_scene_to_buffer_receipt(txt_sc, txt_base, 8, 16)
+        expect(txt_receipt.unsupported).to_equal(0)
+        expect(txt_receipt.buffer[10 * 8 + 3]).to_equal(0xFFFFFFFFu32)
+
+        var blur_buf: [u32] = [0xFF000000u32, 0xFFFFFFFFu32, 0xFF000000u32, 0xFFFFFFFFu32]
+        apply_box_blur(blur_buf, 4, 1, 0, 0, 4, 1, 1)
+        expect(blur_buf[0] > 0xFF000000u32).to_equal(true)
+        expect(blur_buf[1] < 0xFFFFFFFFu32).to_equal(true)
+
+    it "dumps BeDomNode trees through _debug_walk_bedom2 and _debug_walk_bedom":
+        val manual = be_dom_debug_manual_tree_dump()
+        expect(manual.contains("0|#root|style_len=0|childcount=1")).to_equal(true)
+        expect(manual.contains("1|div|style_len=34|childcount=1")).to_equal(true)
+        expect(manual.contains("2|#text|style_len=0|childcount=0")).to_equal(true)
+
+        val parsed = html_tree_builder_debug_dump_bedom("<div style=\"color:red\">hi</div>")
+        expect(parsed.contains("0|#document|")).to_equal(true)
+        expect(parsed.contains("|div|attrlen=9|childcount=1")).to_equal(true)
+        expect(parsed.contains("|#text|attrlen=0|childcount=0")).to_equal(true)
+
+    it "populates and incrementally updates DomIdentityIndex tag, class, and attr buckets":
+        var doc = BeDomNode.element_with_id(1, "#document")
+        var body = BeDomNode.element_with_id(2, "body")
+        var first = BeDomNode.element_with_id(3, "div")
+        first.set_attr("id", "hero")
+        first.set_attr("class", "card primary")
+        first.set_attr("data-role", "banner")
+        var second = BeDomNode.element_with_id(4, "div")
+        second.set_attr("class", "card")
+        body.add_child(first)
+        body.add_child(second)
+        doc.add_child(body)
+
+        val gen_res = DomDocumentGeneration.create(1)
+        var built_ok = false
+        match gen_res:
+            case Ok(gen):
+                match dom_identity_index_build(doc, gen):
+                    case Ok(idx_val):
+                        var idx = idx_val
+                        expect(idx.routes_for_tag("div").len()).to_equal(2)
+                        expect(idx.routes_for_class("card").len()).to_equal(2)
+                        expect(idx.routes_for_class("primary").len()).to_equal(1)
+                        expect(idx.routes_for_attr("data-role").len()).to_equal(1)
+                        val r2 = idx.routes_for_tag("div")[1]
+                        second.set_attr("class", "card featured")
+                        idx._sync_node_attr(r2, second, "class", "card")
+                        expect(idx.routes_for_class("featured").len()).to_equal(1)
+                        second.set_attr("style", "color:blue")
+                        idx._sync_node_style(r2, second, "")
+                        expect(idx.routes_for_attr("style").len()).to_equal(1)
+                        built_ok = true
+                    case Err(_): pass
+            case Err(_): pass
+        expect(built_ok).to_equal(true)
