@@ -46,6 +46,7 @@ fn ret_kind_name(src: text, name: text, fn_name: text) -> text:
                 HirTypeKind.Unit: "unit"
                 HirTypeKind.Any: "any"
                 HirTypeKind.Str: "text"
+                HirTypeKind.Bool: "bool"
                 HirTypeKind.Int(_, _): "int"
                 HirTypeKind.Optional(inner):
                     match inner.kind:
@@ -78,9 +79,14 @@ describe "untyped tail-value return inference (owner decision 2026-11-06)":
     it "treats a sole string literal as a docstring, not a return":
         expect(ret_kind_name("fn d():\n    \"just docs\"\n", "docstring", "d")).to_equal("unit")
 
-    it "keeps a call tail as Unit (calls may be procedures)":
+    it "infers a call tail from a declared non-Unit callee":
         val src = "fn helper() -> i64:\n    3\n\nfn c():\n    helper()\n"
-        expect(ret_kind_name(src, "call_val", "c")).to_equal("unit")
+        expect(ret_kind_name(src, "call_val", "c")).to_equal("int")
+
+    it "keeps a call tail to a Unit helper as Unit with no diagnostic":
+        val src = "fn void_helper():\n    print(\"x\")\n\nfn c_void():\n    void_helper()\n"
+        expect(ret_kind_name(src, "call_void_helper", "c_void")).to_equal("unit")
+        expect(diag_count(lower_src(src, "call_void_helper_d", false), "RET-")).to_equal(0)
 
     it "keeps a side-effect call tail as Unit with no diagnostic":
         val src = "fn p():\n    print(\"x\")\n"
@@ -144,11 +150,13 @@ describe "untyped tail branch joining a known payload with nil":
         val mat = "fn pick_m(l: [i64], i: i64):\n    match i:\n        case 0: nil\n        case _: l[i]\n"
         expect(ret_kind_name(mat, "opt_branch_match", "pick_m")).to_equal("opt:i64")
 
-    it "keeps branches without nil/optional or with calls/disagreeing types as Unit":
+    it "infers matching non-Unit branches and keeps Unit/disagreeing/else-less branches as Unit":
         val noop = "fn noop(c: bool):\n    if c: print(\"a\") else: print(\"b\")\n"
         expect(ret_kind_name(noop, "opt_neg_noop", "noop")).to_equal("unit")
         val two_ints = "fn two_ints(c: bool):\n    if c: 1 else: 2\n"
-        expect(ret_kind_name(two_ints, "opt_neg_two_ints", "two_ints")).to_equal("unit")
+        expect(ret_kind_name(two_ints, "opt_neg_two_ints", "two_ints")).to_equal("int")
+        val no_else = "fn no_else(c: bool):\n    if c:\n        1\n"
+        expect(ret_kind_name(no_else, "opt_neg_no_else", "no_else")).to_equal("unit")
         val disagree = "fn mix(l: [i64], i: i64):\n    if i < 0:\n        nil\n    elif i == 0:\n        0.5\n    else:\n        l[i]\n"
         expect(ret_kind_name(disagree, "opt_neg_disagree", "mix")).to_equal("unit")
 
