@@ -1,11 +1,7 @@
 # Simple Browser at 4K runs entirely in the tree-walk interpreter (whole-module de-JIT from bare-name collisions)
 
 - Date: 2026-10-04
-- Status: **OPEN.**
-  - Seven collisions were fixed by renaming.
-  - The h1_client blocker was fixed in the seed (single-argument `Result<T>`).
-  - The remaining blockers are the JS engine's `JsBrowserResult<T>` (no Err
-    type) and four JIT codegen stub failures. See "Follow-up".
+- Status: **Partially Fixed** (2026-10-04..05: 7 bare-name collisions, single-arg `Result<T>`, `for`-in array fast path, `__module_init_dynamic` chunking/`rt_array_repeat`, and 4 JIT codegen stub functions fixed; in-tree `JsBrowserResult<T>`/`LogLevel` rewrite, vendored `cranelift-jit` AArch64 far-call clean rebuild verification, and JIT module-alias support remain open).
 - Related: `lint_dejits_whole_program_span_struct_collision_2026-08-18.md` (same
   seed limitation: the run/JIT lane flattens every import into one bare-name
   namespace). `exec_core.rs` documents why the `SIMPLE_JIT_DUP_STRUCT_FEED`

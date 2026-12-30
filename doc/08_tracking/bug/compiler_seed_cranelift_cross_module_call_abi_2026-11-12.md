@@ -1,6 +1,6 @@
 # Seed Cranelift backend does not type-check cross-module call arguments (2026-11-12)
 
-Status: open
+Status: Partially Fixed (2026-11-13: MirSignature.int_literal_coerced_params + cl_call_abi_mismatch direct-call check landed — cranelift_cross_module_call_abi_spec.spl 5/5 PASS; method-call and exact_extern_signatures int-literal float-slot crossings remain open)
 Area: src/compiler_rust (seed cranelift backend) / bug p4p2_cranelift_verifier_types_2026-10-20
 
 ## Symptom
