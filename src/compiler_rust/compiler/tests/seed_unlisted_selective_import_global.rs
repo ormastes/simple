@@ -317,8 +317,8 @@ enum Jit {
     /// It refuses the shape, so that the driver interprets it: any error but
     /// E-IMPORT-UNLISTED, and never a value.
     Refuses,
-    /// Not compared: it miscompiles the shape also with a literal and without
-    /// any import, which is not what this file is about.
+    /// The value is not compared: it miscompiles the shape also with a literal and without
+    /// any import, which is not what this file is about. Only the rule is checked.
     Unrelated,
 }
 
@@ -326,7 +326,7 @@ fn jit_is_right(got: &Result<i64, String>, expected: i64, jit: Jit) -> bool {
     match jit {
         Jit::Value => *got == Ok(expected),
         Jit::Refuses => got.as_ref().is_err_and(|error| !error.contains("E-IMPORT-UNLISTED")),
-        Jit::Unrelated => true,
+        Jit::Unrelated => !matches!(got, Err(error) if error.contains("E-IMPORT-UNLISTED")),
     }
 }
 
@@ -801,4 +801,28 @@ fn default_that_names_a_variable_reads_the_last_write() {
         assert_eq!(run_interp_flattened(&files, "main.spl"), Ok(568), "{main}");
         assert_eq!(run_interp_unflattened(&files, "main.spl"), Ok(568), "{main}");
     }
+}
+
+/// An unlisted name in an initializer is an error of the library, also when the
+/// entry lists that name.
+#[test]
+fn unlisted_name_in_a_library_initializer_is_rejected() {
+    for keyword in ["const", "val", "var"] {
+        let lib = format!("use names.{{OTHER}}\npub {keyword} COPY: i64 = CAP\n");
+        let main = "use names.{CAP}\nuse quarry.{COPY}\nfn main() -> i64:\n    COPY + CAP\n";
+        let files = [("names.spl", NAMES_SPL), ("quarry.spl", lib.as_str()), ("main.spl", main)];
+        assert_unlisted_rejected(run_interp_flattened(&files, "main.spl"), "CAP", &format!("{keyword} flattened"));
+        let unflattened = run_interp_unflattened(&files, "main.spl");
+        if keyword == "const" {
+            assert_unlisted_rejected(unflattened, "CAP", "const unflattened");
+        } else {
+            // This loader leaves out a `val` whose initializer fails; its use is the error.
+            assert_unlisted_or_absent(unflattened, keyword);
+        }
+    }
+}
+
+fn assert_unlisted_or_absent(got: Result<i32, String>, keyword: &str) {
+    let rejected = |error: &String| error.contains("E-IMPORT-UNLISTED") || error.contains("variable `COPY` not found");
+    assert!(got.as_ref().is_err_and(rejected), "{keyword} unflattened: {got:?}");
 }
