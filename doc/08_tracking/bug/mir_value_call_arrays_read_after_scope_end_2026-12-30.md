@@ -65,13 +65,11 @@ Effect: functions after the checkpoint do not free the replaced boxed numbers.
 4.2 M stores of two floats kept 388 MB; the same loops in functions before the
 checkpoint kept 1 MB. No crash was observed.
 
-Fix: `rsf_module_tables_promote_v1`, called at the function checkpoint. With the
-fix all 24 reads see the live table.
-
-Still open: `_rsf_owned_struct_array_fields_v1` (`SIMPLE_NATIVE_TEXT_RC=3` only)
-is filled in the prescan scope of the driver (`driver_pipeline_lowering.spl`),
-which ends without keeping it, so it is freed before any module is lowered. Found
-by reading in the review, not measured. The checkpoint is too late to keep it.
+Fix: 8738bfd472f (`rsf_scan_results_promote_v1`) keeps this table and
+`_rsf_owned_struct_array_fields_v1` at the end of a scope and at a checkpoint.
+The numbers here come from a compiler with an equal promotion of the first table
+at the checkpoint: all 24 reads see the live table. A compiler with 8738bfd472f
+itself was not measured.
 
 Test: `sh test/01_unit/compiler/50.mir/native/peak_memory.shs <simple>`, program
 `peak_list_field_numbers_late_function`: 98 MB before, 1.6 MB after.
