@@ -3267,7 +3267,7 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
-                        self.reject_scalar_for_struct_slot(ty, v, &slot)?;
+                        self.reject_scalar_for_struct_slot(ty, v, &slot, Some(ctx))?;
                         self.reject_float_join_for_int_slot(ty, v, &slot, ctx)?;
                         self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
@@ -3462,6 +3462,9 @@ impl Lowerer {
                 }
                 if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
                     ctx.unproven_value_locals.insert(local_index);
+                }
+                if !has_explicit_type && value.as_ref().is_some_and(|v| self.is_erased_runtime_value_expr(v, Some(ctx))) {
+                    ctx.erased_runtime_value_locals.insert(local_index);
                 }
                 if !let_stmt.mutability.is_mutable() {
                     if let (Some(owner), Some(init)) = (self.unannotated_fn_value_owner.get(&ty), value.as_ref()) {
@@ -3819,7 +3822,7 @@ impl Lowerer {
                 // value (`x -= 200` on an i8 holding 100 stores -100).
                 if compound_assign_binop(assign.op).is_none() {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
-                    self.reject_scalar_for_struct_slot(target.ty, &value, "the assignment target")?;
+                    self.reject_scalar_for_struct_slot(target.ty, &value, "the assignment target", Some(ctx))?;
                 }
                 let value = if compound_assign_binop(assign.op).is_none()
                     && matches!(target.kind, HirExprKind::Index { .. })
@@ -3844,6 +3847,13 @@ impl Lowerer {
                 if let HirExprKind::Local(index) = target.kind {
                     if self.value_has_unproven_array(&value, ctx) {
                         ctx.unproven_value_locals.insert(index);
+                    }
+                    if compound_assign_binop(assign.op).is_none()
+                        && self.is_erased_runtime_value_expr(&value, Some(ctx))
+                    {
+                        ctx.erased_runtime_value_locals.insert(index);
+                    } else {
+                        ctx.erased_runtime_value_locals.remove(&index);
                     }
                 }
                 // Field/index fn-typed slots also reject closures with

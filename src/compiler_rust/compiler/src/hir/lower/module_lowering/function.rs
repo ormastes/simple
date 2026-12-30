@@ -10,6 +10,46 @@ use crate::hir::types::{
     LayoutAnchor, LayoutPhase, LocalVar, PointerKind, Signedness, TypeId,
 };
 
+/// Runtime FFI functions whose `i64` return word carries an erased tagged
+/// `RuntimeValue` (struct/class/enum/tuple/text/int), not a guaranteed scalar.
+pub(crate) fn is_erased_runtime_value_extern(name: &str) -> bool {
+    matches!(
+        name,
+        "rt_enum_payload" | "rt_tuple_get" | "rt_array_get" | "rt_dict_get" | "rt_index_get"
+    )
+}
+
+fn ast_expr_calls_erased_runtime_value_extern(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Call { callee, .. } => {
+            let base = match callee.as_ref() {
+                ast::Expr::GenericInst { expr, .. } => expr.as_ref(),
+                other => other,
+            };
+            matches!(base, ast::Expr::Identifier(name) if is_erased_runtime_value_extern(name))
+        }
+        ast::Expr::UnsafeBlock(stmts, _) | ast::Expr::DoBlock(stmts) => {
+            ast_nodes_tail_calls_erased_runtime_value_extern(stmts)
+        }
+        _ => false,
+    }
+}
+
+fn ast_nodes_tail_calls_erased_runtime_value_extern(nodes: &[ast::Node]) -> bool {
+    match nodes.last() {
+        Some(ast::Node::Expression(e)) => ast_expr_calls_erased_runtime_value_extern(e),
+        Some(ast::Node::Return(ret)) => ret.value.as_ref().is_some_and(ast_expr_calls_erased_runtime_value_extern),
+        _ => false,
+    }
+}
+
+/// Whether `f` is a thin wrapper whose tail expression directly calls an
+/// erased-RuntimeValue extern (`rt_enum_payload`, `rt_tuple_get`, etc.),
+/// optionally inside an `unsafe:` block or `return` statement.
+pub(crate) fn is_erased_runtime_value_wrapper(f: &ast::FunctionDef) -> bool {
+    ast_nodes_tail_calls_erased_runtime_value_extern(&f.body.statements)
+}
+
 pub(crate) enum AstFnAbiOverride {
     Export(String),
     ExternRuntime(String),
@@ -576,16 +616,55 @@ impl Lowerer {
         )
     }
 
+    /// Whether `expr` carries an erased tagged `RuntimeValue` word extracted
+    /// from a runtime FFI payload accessor (`rt_enum_payload`, `rt_tuple_get`,
+    /// etc.), a thin SFFI wrapper around one, or an unannotated local holding
+    /// such a value.
+    pub(crate) fn is_erased_runtime_value_expr(&self, expr: &HirExpr, ctx: Option<&FunctionContext>) -> bool {
+        match &expr.kind {
+            HirExprKind::Call { func, .. } => {
+                if let HirExprKind::Global(sym) = &func.kind {
+                    is_erased_runtime_value_extern(sym) || self.erased_runtime_value_fns.contains(sym)
+                } else {
+                    false
+                }
+            }
+            HirExprKind::Local(idx) => ctx.is_some_and(|c| c.erased_runtime_value_locals.contains(idx)),
+            HirExprKind::Cast { expr: inner, .. } => self.is_erased_runtime_value_expr(inner, ctx),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                matches!(stmts.last(), Some(HirStmt::Expr(e)) if self.is_erased_runtime_value_expr(e, ctx))
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.is_erased_runtime_value_expr(then_branch, ctx)
+                    && self.is_erased_runtime_value_expr(else_branch, ctx)
+            }
+            _ => false,
+        }
+    }
+
     /// Reject a primitive scalar value flowing into a class or struct slot.
     /// Without this check, the seed JIT compiles a call like `shown(5)` where
     /// `shown(e: Exact)` expects a class/struct pointer, dereferencing the raw
     /// scalar bits as an object pointer and crashing with SIGSEGV.
-    pub(crate) fn reject_scalar_for_struct_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+    pub(crate) fn reject_scalar_for_struct_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: Option<&FunctionContext>,
+    ) -> LowerResult<()> {
         let slot_ty = self.option_payload(expected).unwrap_or(expected);
         let Some(HirType::Struct { name, .. }) = self.module.types.get(slot_ty) else {
             return Ok(());
         };
         if self.suffix_guessed_return_types.contains(&value.ty) {
+            return Ok(());
+        }
+        if self.is_erased_runtime_value_expr(value, ctx) {
             return Ok(());
         }
         if matches!(

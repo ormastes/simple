@@ -3247,7 +3247,7 @@ impl Lowerer {
                                 self.reject_float_for_method_slot(*pty, optional, arg, &slot)?;
                             }
                             if declared_here || has_scalar_arg {
-                                self.reject_scalar_for_struct_slot(*pty, arg, &slot)?;
+                                self.reject_scalar_for_struct_slot(*pty, arg, &slot, Some(ctx))?;
                             }
                         }
                     }
@@ -3278,7 +3278,7 @@ impl Lowerer {
                                 .and_then(|n| self.module.types.lookup(n))
                             {
                                 let slot = format!("argument {} of `{trait_name}.{method}`", index + 1);
-                                self.reject_scalar_for_struct_slot(pty, arg, &slot)?;
+                                self.reject_scalar_for_struct_slot(pty, arg, &slot, Some(ctx))?;
                             }
                         }
                     }
