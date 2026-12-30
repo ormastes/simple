@@ -238,6 +238,7 @@ impl ExecutionManager for LocalExecutionManager {
         match &self.backend {
             JitBackendImpl::Cranelift(jit) => {
                 simple_common::engine_receipt::stamp(simple_common::engine_receipt::Engine::CraneliftJit);
+                let _host_jit_scope = super::jit_sandbox::enter_active_host_jit(jit.host_callable_fns());
                 // Dispatch based on argument count
                 unsafe {
                     match args.len() {
