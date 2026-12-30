@@ -82,21 +82,41 @@ describe "Option & Result pattern enum/composite migration (#339)":
             case Err(e): expect(e.message()).to_contain("SPL-PAT-001")
             case Ok(_): expect("expected Or pattern with Some to fail on i64").to_equal("")
 
-    it "binds Ok/Err payloads on Result<T, E> and rejects non-Result scrutinees when strict":
-        step("verify Result<i64, text> binds Ok/Err and strict mode rejects i64 / i64?")
+    it "binds Ok/Err payloads on Result<T, E> and rejects non-Result scrutinees by default":
+        step("verify Result<i64, text> binds Ok/Err, default rejects non-Result scrutinees, and SIMPLE_DIAG_OPTION_PATTERN_SHAPE warn/off gates work")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
         val ok_src = "fn f(r: Result<i64, text>) -> i64:\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n"
         val ok_res = simple_semantic_check_source(ok_src, "res_ok.spl")
         expect(ok_res.diagnostics.len()).to_equal(0)
 
-        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
-        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "error")
         val bad_int_src = "fn f(n: i64) -> i64:\n    match n:\n        case Ok(_): 1\n        case _: 0\n"
         val bad_int_joined = simple_semantic_check_source(bad_int_src, "res_bad_int.spl").diagnostics.join("\n")
         val bad_opt_src = "fn f(o: i64?) -> i64:\n    match o:\n        case Err(_): 1\n        case _: 0\n"
         val bad_opt_joined = simple_semantic_check_source(bad_opt_src, "res_bad_opt.spl").diagnostics.join("\n")
-        val _s2 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+        val bad_enum_src = "enum Color:\n    Red\n    Green\n\nfn f(c: Color) -> i64:\n    match c:\n        case Ok(_): 1\n        case _: 0\n"
+        val bad_enum_joined = simple_semantic_check_source(bad_enum_src, "res_bad_enum.spl").diagnostics.join("\n")
+        val custom_res_src = "enum MyRes:\n    Ok(i64)\n    Retry\n\nfn f(r: MyRes) -> i64:\n    match r:\n        case Ok(v): v\n        case Retry: 0\n"
+        val custom_res = simple_semantic_check_source(custom_res_src, "res_custom_enum.spl")
+
         expect(bad_int_joined).to_contain("SPL-PAT-001")
         expect(bad_opt_joined).to_contain("SPL-PAT-001")
+        expect(bad_enum_joined).to_contain("SPL-PAT-001")
+        expect(bad_enum_joined).to_contain("Color")
+        expect(custom_res.diagnostics.len()).to_equal(0)
+
+        val _s_warn = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "1")
+        val warn_res = simple_semantic_check_source(bad_int_src, "res_warn_int.spl")
+        expect(warn_res.diagnostics.len()).to_equal(0)
+        expect(warn_res.warnings.join("\n")).to_contain("warning[SPL-PAT-001]")
+
+        val _s_off = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "0")
+        val off_res = simple_semantic_check_source(bad_int_src, "res_off_int.spl")
+        expect(off_res.diagnostics.len()).to_equal(0)
+        expect(off_res.warnings.join("\n").contains("SPL-PAT-001")).to_be(false)
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
 
     it "accepts valid Option<T> and T? match, if val, while val, and nested array/tuple patterns":
         step("verify genuine Option patterns produce zero diagnostics and bind inner payload types")
