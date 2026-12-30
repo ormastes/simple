@@ -44,6 +44,18 @@ fn done(k: i64) -> Result<(), text>:
     if k == 0: return Err("no")
     Ok(())
 fn num(k: i64) -> Result<i64, i64>: Ok(k)
+fn opt_err(k: i64) -> Result<i64, text>?:
+    if k == 0: return nil
+    Err("E{k}")
+fn opt_ok(k: i64) -> Result<text, text>?:
+    if k == 0: return None
+    Ok("E{k}")
+fn opt_rec(k: i64) -> Result<In, text>?:
+    if k == 0: return nil
+    Ok(In(a: "b"))
+fn opt_num(k: i64) -> Result<i64, i64>?:
+    if k == 0: return nil
+    Ok(k)
 fn eq_err() -> bool: err(1) == Err("E1")
 fn ne_err() -> bool: err(1) != Err("E1")
 fn eq_ok() -> bool: okk(1) == Ok("E1")
@@ -63,6 +75,23 @@ fn eq_nested(t: text) -> bool: nest(t) == Ok(Err("b"))
 fn eq_class(c: C) -> bool: cls(c) == Ok(c)
 fn eq_unit() -> bool: done(1) == Ok(())
 fn eq_num() -> bool: num(1) == Ok(1)
+fn opt_eq_err(k: i64) -> bool: opt_err(k) == Err("E1")
+fn opt_ne_err(k: i64) -> bool: opt_err(k) != Err("E1")
+fn opt_eq_ok(k: i64) -> bool: opt_ok(k) == Ok("E1")
+fn opt_ne_ok(k: i64) -> bool: opt_ok(k) != Ok("E1")
+fn opt_eq_left_err(k: i64) -> bool: Err("E1") == opt_err(k)
+fn opt_ne_left_err(k: i64) -> bool: Err("E1") != opt_err(k)
+fn opt_eq_left_ok(k: i64) -> bool: Ok("E1") == opt_ok(k)
+fn opt_ne_left_ok(k: i64) -> bool: Ok("E1") != opt_ok(k)
+fn opt_param_eq(r: Result<text, text>?) -> bool: r == Err("E1")
+fn opt_param_left_ne(r: Result<text, text>?) -> bool: Ok("E1") != r
+fn opt_eq_struct(k: i64) -> bool: opt_rec(k) == Ok(In(a: "b"))
+fn opt_eq_num(k: i64) -> bool: opt_num(k) == Ok(1)
+fn opt_ne_num(k: i64) -> bool: opt_num(k) != Ok(1)
+fn opt_eq_some(k: i64) -> bool:
+    val expected: Result<text, text>? = Some(Ok("E1"))
+    opt_ok(k) == expected
+fn opt_eq_nil(k: i64) -> bool: opt_ok(k) == nil
 fn main() -> i64: 0
 """
 
@@ -141,7 +170,75 @@ fn comparison_of(name: text) -> text:
             return used.join(" ")
     "missing"
 
+fn makes_opt_result(name: text) -> bool:
+    for maker in ["opt_err", "opt_ok", "opt_rec", "opt_num"]:
+        if name == "result_eq." + maker: return true
+    false
+
+fn opt_comparison_of(name: text) -> text:
+    """"handles" when an optional Result handle or unwrapped Result handle is compared as an integer;
+    otherwise the runtime checks used, in order and without repeats."""
+    for function in PROGRAM.mir.functions.values():
+        if function.name == "result_eq." + name:
+            var handles: Dict<i64, bool> = {}
+            for param_i in 0..function.signature.params.len():
+                if name.starts_with("opt_param"):
+                    handles[param_i + 1] = true
+            var used: [text] = []
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(dest, callee, _):
+                            val callee_name = called_name(callee)
+                            if val made = dest:
+                                if makes_result(callee_name) or makes_opt_result(callee_name) or callee_name == "rt_unwrap_or_self":
+                                    handles[made.id] = true
+                            if callee_name in ["rt_is_none", "rt_unwrap_or_self", "rt_enum_discriminant", "rt_text_eq_any", "rt_native_eq"] and not (callee_name in used):
+                                used.push(callee_name)
+                        case MirInstKind.Copy(dest, source):
+                            if handles.contains(source.id): handles[dest.id] = true
+                        case _: ()
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.BinOp(_, op, left, right):
+                            if op == MirBinOp.Eq or op == MirBinOp.Ne:
+                                if handles.contains(operand_id(left)) and handles.contains(operand_id(right)):
+                                    return "handles"
+                        case _: ()
+            return used.join(" ")
+    "missing"
+
+fn has_negation(name: text) -> bool:
+    for function in PROGRAM.mir.functions.values():
+        if function.name == "result_eq." + name:
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.UnaryOp(_, op, _):
+                            if op == MirUnaryOp.Not: return true
+                        case _: ()
+    false
+
+fn has_absent_false_branch(name: text) -> bool:
+    for function in PROGRAM.mir.functions.values():
+        if function.name == "result_eq." + name:
+            for block in function.blocks:
+                if val label = block.label:
+                    if label == "opt_res_eq_absent":
+                        for inst in block.instructions:
+                            match inst.kind:
+                                case MirInstKind.Const(_, value, _):
+                                    match value:
+                                        case MirConstValue.Bool(flag):
+                                            if not flag: return true
+                                        case _: ()
+                                case _: ()
+    false
+
 val BY_TEXT = "rt_enum_discriminant rt_text_eq_any"
+val OPT_BY_TEXT = "rt_is_none rt_unwrap_or_self rt_enum_discriminant rt_text_eq_any"
+val OPT_BY_WORD = "rt_is_none rt_unwrap_or_self rt_native_eq"
 
 describe "equality of a Result beside Ok(..) / Err(..)":
     it "lowers the program without an error":
@@ -173,3 +270,34 @@ describe "equality of a Result beside Ok(..) / Err(..)":
         expect(comparison_of("eq_class")).to_contain("rt_native_eq")
         expect(comparison_of("eq_unit")).to_contain("rt_enum_discriminant")
         expect(comparison_of("eq_num")).to_equal("rt_native_eq")
+
+    it "checks presence and compares text payloads for Result? beside Ok/Err (== and !=)":
+        expect(opt_comparison_of("opt_eq_err")).to_equal(OPT_BY_TEXT)
+        expect(has_absent_false_branch("opt_eq_err")).to_equal(true)
+        expect(opt_comparison_of("opt_ne_err")).to_equal(OPT_BY_TEXT)
+        expect(has_absent_false_branch("opt_ne_err")).to_equal(true)
+        expect(has_negation("opt_ne_err")).to_equal(true)
+        expect(opt_comparison_of("opt_eq_ok")).to_equal(OPT_BY_TEXT)
+        expect(has_absent_false_branch("opt_eq_ok")).to_equal(true)
+        expect(opt_comparison_of("opt_ne_ok")).to_equal(OPT_BY_TEXT)
+        expect(has_absent_false_branch("opt_ne_ok")).to_equal(true)
+        expect(has_negation("opt_ne_ok")).to_equal(true)
+
+    it "checks presence and compares contents with Ok/Err on the left and for params":
+        expect(opt_comparison_of("opt_eq_left_err")).to_equal(OPT_BY_TEXT)
+        expect(opt_comparison_of("opt_ne_left_err")).to_equal(OPT_BY_TEXT)
+        expect(has_negation("opt_ne_left_err")).to_equal(true)
+        expect(opt_comparison_of("opt_eq_left_ok")).to_equal(OPT_BY_TEXT)
+        expect(opt_comparison_of("opt_ne_left_ok")).to_equal(OPT_BY_TEXT)
+        expect(has_negation("opt_ne_left_ok")).to_equal(true)
+        expect(opt_comparison_of("opt_param_eq")).to_equal(OPT_BY_TEXT)
+        expect(opt_comparison_of("opt_param_left_ne")).to_equal(OPT_BY_TEXT)
+        expect(has_negation("opt_param_left_ne")).to_equal(true)
+
+    it "handles struct and numeric Result? payloads and preserves Option/nil comparisons":
+        expect(opt_comparison_of("opt_eq_struct")).to_equal(OPT_BY_TEXT)
+        expect(opt_comparison_of("opt_eq_num")).to_equal(OPT_BY_WORD)
+        expect(opt_comparison_of("opt_ne_num")).to_equal(OPT_BY_WORD)
+        expect(has_negation("opt_ne_num")).to_equal(true)
+        expect(opt_comparison_of("opt_eq_some")).to_equal(OPT_BY_TEXT)
+        expect(opt_comparison_of("opt_eq_nil")).to_equal("rt_is_none")
