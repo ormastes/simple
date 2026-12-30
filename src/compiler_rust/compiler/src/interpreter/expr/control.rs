@@ -40,6 +40,7 @@ pub(super) fn eval_control_expr(
             params,
             body,
             move_mode,
+            ..
         } => {
             let names: Vec<String> = params.iter().map(|LambdaParam { name, .. }| name.clone()).collect();
             if std::env::var("SIMPLE_DEBUG_LAMBDA_SYNC").is_ok() {
