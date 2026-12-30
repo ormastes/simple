@@ -30,6 +30,12 @@ use compiler.mir.mir_types.*
 use compiler.mir.mir_instruction_support.*
 use compiler.mir.mir_instruction_kinds.{MirInstKind}
 use compiler.mir.mir_instruction_graph.{MirInst, MirBlock, MirFunction, MirModule}
+use compiler.mir._MirLowering.transient_owner_sffi.{
+    transient_array_scope_begin_v1,
+    transient_array_scope_pause_v1,
+    transient_array_scope_end_v1,
+    transient_heap_promote_v1
+}
 use compiler.mir.mir_verify_levels.{MirVerifyRule, MirVerifyLevels, mir_verify_rules, mir_verify_rule_lifecycle, mir_verify_levels_from_spec, mir_verify_levels_from_env, mir_verify_rule_level_from_spec, mir_verify_rule_level, mir_verify_rule_is_mandatory_v1}
 
 var mir_verify_profile_state: i64 = -1
@@ -467,7 +473,7 @@ impl MirFnVerifier:
             if sb != 0 and tb != 0 and sb != tb:
                 self.report("MIRV-002b", "bitcast between different widths: " + mir_verify_type_text(src) + " ({sb} bits) -> " + mir_verify_type_text(target) + " ({tb} bits)")
 
-    me check_field(base: MirOperand, field: i64, module: MirModule, write: bool):
+    me check_field(base: MirOperand, field: i64, write: bool):
         val base_opt = self.operand_type(base)
         if base_opt == None:
             return
@@ -493,7 +499,7 @@ impl MirFnVerifier:
             case _:
                 ()
 
-    me enum_slot_of(symbol: SymbolId, module: MirModule) -> i64:
+    me enum_slot_of(symbol: SymbolId) -> i64:
         """Slot of `symbol`'s variant set in this function's cache; the set is
         built ONCE per enum per function. -1 = not a resolved enum whose
         discriminants all lie in [0, MV_VARIANT_KEY_SPAN): the caller takes
@@ -530,8 +536,8 @@ impl MirFnVerifier:
             else:
                 seen_cases[t.value] = true
 
-    me check_variant(symbol: SymbolId, variant: i64, module: MirModule, what: text):
-        val slot = self.enum_slot_of(symbol, module)
+    me check_variant(symbol: SymbolId, variant: i64, what: text):
+        val slot = self.enum_slot_of(symbol)
         if slot >= 0:
             if variant < 0 or variant >= MV_VARIANT_KEY_SPAN or not self.variant_keys.has(slot * MV_VARIANT_KEY_SPAN + variant):
                 val enum_name = self.enum_names[slot]
@@ -556,7 +562,7 @@ impl MirFnVerifier:
             case _:
                 self.report("MIRV-005d", "{what} references '{def.name}', which is not an enum")
 
-    me check_call(dest: LocalId?, func: MirOperand, args: [MirOperand], module: MirModule, fn_by_name: Dict<text, MirFunction>):
+    me check_call(dest: LocalId?, func: MirOperand, args: [MirOperand], fn_sig_by_name: Dict<text, MirSignature>):
         self.def_local_opt(dest)
         self.use_operand(func)
         self.use_operands(args)
@@ -568,13 +574,12 @@ impl MirFnVerifier:
                     case _: ()
                 if callee_name == "":
                     return
-                val callee_opt: MirFunction? = fn_by_name[callee_name]
-                if callee_opt == None:
+                val sig_opt: MirSignature? = fn_sig_by_name[callee_name]
+                if sig_opt == None:
                     # Extern / cross-module callee: identity is resolved at
                     # link time; nothing to compare against here.
                     return
-                val callee: MirFunction = callee_opt!
-                val sig = callee.signature
+                val sig: MirSignature = sig_opt!
                 val params = sig.params
                 if sig.params_known or params.len() > 0:
                     val arity_ok = if sig.is_variadic: args.len() >= params.len() else: args.len() == params.len()
@@ -609,7 +614,7 @@ impl MirFnVerifier:
                     if fc != MVT_PTR and not is_handle:
                         self.report("MIRV-004d", "Call through a value of non-callable type " + mir_verify_type_text(ft_opt!) + " (closure/aggregate callee needs CallIndirect with a signature)")
 
-    me visit_inst(inst: MirInst, module: MirModule, fn_by_name: Dict<text, MirFunction>):
+    me visit_inst(inst: MirInst, fn_sig_by_name: Dict<text, MirSignature>):
         match inst.kind:
             case MirInstKind.Const(dest, _, type_):
                 self.def_local(dest)
@@ -690,16 +695,16 @@ impl MirFnVerifier:
                 self.use_operands(operands)
                 match kind:
                     case AggregateKind.Enum(symbol, variant):
-                        self.check_variant(symbol, variant, module, "Aggregate")
+                        self.check_variant(symbol, variant, "Aggregate")
                     case _: ()
             case MirInstKind.GetField(dest, base, field):
                 self.def_local(dest)
                 self.use_operand(base)
-                self.check_field(base, field, module, false)
+                self.check_field(base, field, false)
             case MirInstKind.SetField(base, field, value):
                 self.use_operand(base)
                 self.use_operand(value)
-                self.check_field(base, field, module, true)
+                self.check_field(base, field, true)
             case MirInstKind.Cast(dest, operand, target):
                 self.def_local(dest)
                 self.use_operand(operand)
@@ -709,7 +714,7 @@ impl MirFnVerifier:
                 self.use_operand(operand)
                 self.check_cast(dest, operand, target, true)
             case MirInstKind.Call(dest, func, args):
-                self.check_call(dest, func, args, module, fn_by_name)
+                self.check_call(dest, func, args, fn_sig_by_name)
             case MirInstKind.CallIndirect(dest, ptr, args, _):
                 self.def_local_opt(dest)
                 self.use_operand(ptr)
@@ -792,7 +797,7 @@ impl MirFnVerifier:
             case _:
                 ()
 
-    me visit_terminator(term: MirTerminator, module: MirModule):
+    me visit_terminator(term: MirTerminator):
         self.cur_inst = -1
         match term:
             case MirTerminator.Goto(target):
@@ -830,7 +835,7 @@ impl MirFnVerifier:
                                 j = i
                             j = j + 1
                     if val es = enum_sym:
-                        self.check_variant(es, case_value, module, "Switch case")
+                        self.check_variant(es, case_value, "Switch case")
                     i = i + 1
                 if case_count > MV_SWITCH_PAIRWISE_MAX:
                     self.check_switch_duplicates(targets)
@@ -859,24 +864,75 @@ impl MirFnVerifier:
 # Entry points
 # ============================================================================
 
+struct _MirFnMetaV1:
+    name: text
+    signature: MirSignature
+    span: Span
+
+struct _MirFnVerifyResultV1:
+    findings: [MirVerifyFinding]
+    instructions_checked: i64
+
+fn _mir_verify_extract_fn_meta_v1(fn_values: [MirFunction], fi: i64) -> _MirFnMetaV1:
+    val f: MirFunction = fn_values[fi]
+    mir_verify_profile_note("module:function-index:item name={f.name}")
+    _MirFnMetaV1(name: f.name, signature: f.signature, span: f.span)
+
+fn _mir_verify_extract_fn_meta_scoped_v1(fn_values: [MirFunction], fi: i64) -> _MirFnMetaV1?:
+    if not transient_array_scope_begin_v1():
+        return Some(_mir_verify_extract_fn_meta_v1(fn_values, fi))
+    var meta = _mir_verify_extract_fn_meta_v1(fn_values, fi)
+    val paused = transient_array_scope_pause_v1()
+    val promoted = paused and transient_heap_promote_v1<_MirFnMetaV1>(meta)
+    val ended = transient_array_scope_end_v1()
+    if not promoted or not ended:
+        return None
+    Some(meta)
+
+fn _mir_verify_one_fn_at_index_v1(fn_values: [MirFunction], fi: i64, module_name: text, fn_sig_by_name: Dict<text, MirSignature>, type_by_id: Dict<i64, MirTypeDef>) -> _MirFnVerifyResultV1:
+    val f: MirFunction = fn_values[fi]
+    mir_verify_profile_note("module:function:start name={f.name}")
+    val res = _mir_verify_function_with_sigs_v1(f, module_name, fn_sig_by_name, type_by_id)
+    mir_verify_profile_note("module:function:done name={f.name}")
+    res
+
+fn _mir_verify_one_fn_at_index_scoped_v1(fn_values: [MirFunction], fi: i64, module_name: text, fn_sig_by_name: Dict<text, MirSignature>, type_by_id: Dict<i64, MirTypeDef>) -> _MirFnVerifyResultV1?:
+    if not transient_array_scope_begin_v1():
+        return Some(_mir_verify_one_fn_at_index_v1(fn_values, fi, module_name, fn_sig_by_name, type_by_id))
+    var res = _mir_verify_one_fn_at_index_v1(fn_values, fi, module_name, fn_sig_by_name, type_by_id)
+    val paused = transient_array_scope_pause_v1()
+    val promoted = paused and transient_heap_promote_v1<_MirFnVerifyResultV1>(res)
+    val ended = transient_array_scope_end_v1()
+    if not promoted or not ended:
+        return None
+    Some(res)
+
 fn mir_verify_function(func: MirFunction, module: MirModule, fn_by_name: Dict<text, MirFunction>) -> [MirVerifyFinding]:
     """Standalone function verification preserves the public call surface."""
-    _mir_verify_function_indexed(func, module, fn_by_name, _mir_verify_type_index(module))
+    var fn_sig_by_name: Dict<text, MirSignature> = {}
+    val fn_names = fn_by_name.keys()
+    var ni = 0
+    while ni < fn_names.len():
+        val name = fn_names[ni]
+        val f: MirFunction = fn_by_name[name]
+        fn_sig_by_name[name] = f.signature
+        ni = ni + 1
+    _mir_verify_function_with_sigs_v1(func, module.name, fn_sig_by_name, _mir_verify_type_index(module.types)).findings
 
-fn _mir_verify_type_index(module: MirModule) -> Dict<i64, MirTypeDef>:
+fn _mir_verify_type_index(definitions: Dict<SymbolId, MirTypeDef>) -> Dict<i64, MirTypeDef>:
     mir_verify_profile_note("type-index:entry")
     # MIR type owners carry the same semantic SymbolId as their module key.
     # Index the payload id so separately boxed references resolve consistently.
     var indexed: Dict<i64, MirTypeDef> = {}
-    val definitions: Dict<SymbolId, MirTypeDef> = module.types
     val owners: [MirTypeDef] = definitions.values()
     for definition in owners:
         indexed[definition.symbol.id] = definition
     mir_verify_profile_note("type-index:done")
     indexed
 
-fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name: Dict<text, MirFunction>, type_by_id: Dict<i64, MirTypeDef>) -> [MirVerifyFinding]:
-    """One linear pass over `func`. Returns every finding (fatal and warn-first)."""
+fn _mir_verify_function_with_sigs_v1(func: MirFunction, module_name: text, fn_sig_by_name: Dict<text, MirSignature>, type_by_id: Dict<i64, MirTypeDef>) -> _MirFnVerifyResultV1:
+    """One linear pass over `func`. Returns every finding (fatal and warn-first)
+    plus the block+instruction count so `mir_verify_module` never re-walks blocks."""
     # --- index locals (dense fast path; one array sized max id + 1) ---------
     mir_verify_profile_note("function:entry")
     mir_verify_profile_note("function:locals:start name={func.name}")
@@ -908,8 +964,11 @@ fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name
     mir_verify_profile_note("function:locals:done name={func.name}")
     # --- index blocks --------------------------------------------------------
     var max_block = -1
-    for b in func.blocks:
-        if b.id.id > max_block: max_block = b.id.id
+    var bi = 0
+    while bi < func.blocks.len():
+        val bid = func.blocks[bi].id.id
+        if bid > max_block: max_block = bid
+        bi = bi + 1
     var block_pos: [i64] = []
     k = 0
     while k <= max_block:
@@ -919,22 +978,24 @@ fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name
     # share it instead of allocating `Some(func.span)` each.
     val fn_span: Span? = Some(func.span)
     var v = MirFnVerifier(
-        module_name: module.name, fn_name: func.name, findings: [],
+        module_name: module_name, fn_name: func.name, findings: [],
         pos_of_id: pos_of_id, locals: func.locals, type_by_id: type_by_id, defined: defined, used: used,
         cond_def: cond_def, block_pos: block_pos, cur_block: -1, cur_inst: -1,
         cur_span: fn_span, enum_slot: {}, variant_keys: {}, enum_names: [],
         enum_counts: [])
-    var bi = 0
+    var block_inst_total = 0
+    bi = 0
     while bi < func.blocks.len():
-        val b: MirBlock = func.blocks[bi]
-        if b.id.id < 0:
-            v.cur_block = b.id.id
-            v.report("MIRV-005", "block has negative id {b.id.id}")
-        elif v.block_pos[b.id.id] >= 0:
-            v.cur_block = b.id.id
-            v.report("MIRV-005", "duplicate block id {b.id.id}")
+        val bid = func.blocks[bi].id.id
+        block_inst_total = block_inst_total + func.blocks[bi].instructions.len() + 1
+        if bid < 0:
+            v.cur_block = bid
+            v.report("MIRV-005", "block has negative id {bid}")
+        elif v.block_pos[bid] >= 0:
+            v.cur_block = bid
+            v.report("MIRV-005", "duplicate block id {bid}")
         else:
-            v.block_pos[b.id.id] = bi
+            v.block_pos[bid] = bi
         bi = bi + 1
     v.cur_block = -1
     if func.blocks.len() == 0:
@@ -975,9 +1036,9 @@ fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name
     # Instruction checks dereference declared type children. Once a missing
     # carrier is recorded, this function is structurally invalid; preserve its
     # fatal findings instead of traversing those unsafe declarations again.
-    if missing_type: return v.findings
+    if missing_type:
+        return _MirFnVerifyResultV1(findings: v.findings, instructions_checked: block_inst_total)
     # --- instructions and terminators (rules 2, 4, 5, 6) ---------------------
-    var instructions = 0
     bi = 0
     while bi < func.blocks.len():
         val b: MirBlock = func.blocks[bi]
@@ -987,11 +1048,10 @@ fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name
             val inst = b.instructions[ii]
             v.cur_inst = ii
             v.cur_span = if inst.span != None: inst.span else: fn_span
-            v.visit_inst(inst, module, fn_by_name)
+            v.visit_inst(inst, fn_sig_by_name)
             ii = ii + 1
-        instructions = instructions + ii
         v.cur_span = fn_span
-        v.visit_terminator(b.terminator, module)
+        v.visit_terminator(b.terminator)
         bi = bi + 1
     # --- final linear sweep over locals (5b, 5c) -----------------------------
     v.cur_block = -1
@@ -1006,27 +1066,34 @@ fn _mir_verify_function_indexed(func: MirFunction, module: MirModule, fn_by_name
             val l: MirLocal = func.locals[p]
             v.report("MIRV-005c", "comparison result %{l.id.id} is computed but never consumed by a branch or value (dropped guard/condition)")
         p = p + 1
-    v.findings
+    _MirFnVerifyResultV1(findings: v.findings, instructions_checked: block_inst_total)
 
 fn mir_verify_module(module: MirModule) -> MirVerifyReport:
     """Verify every function, static and type owner of one lowered module."""
     mir_verify_profile_note("module:entry")
     mir_verify_profile_note("module:function-index:start name={module.name}")
     var findings: [MirVerifyFinding] = []
-    var fn_by_name: Dict<text, MirFunction> = {}
+    var fn_sig_by_name: Dict<text, MirSignature> = {}
     var name_count: Dict<text, i64> = {}
-    # --- rule 7: duplicate symbol definitions ------------------------------
-    for f in module.functions.values():
-        mir_verify_profile_note("module:function-index:item name={f.name}")
-        val prior = name_count[f.name] ?? 0
-        name_count[f.name] = prior + 1
+    # Extract the flat value slice once; native boxed SymbolId keys are not
+    # stable for dict[key] lookup. Per-function transient scopes reclaim any
+    # value-semantic container copies (MirFunction/MirBlock/MirInst/MirOperand)
+    # before moving to the next function so verification memory stays O(1 fn).
+    val fn_values: [MirFunction] = module.functions.values()
+    # --- rule 7: duplicate symbol definitions + signature index --------------
+    var fi = 0
+    while fi < fn_values.len():
+        val meta = _mir_verify_extract_fn_meta_scoped_v1(fn_values, fi) ?? _mir_verify_extract_fn_meta_v1(fn_values, fi)
+        val prior = name_count[meta.name] ?? 0
+        name_count[meta.name] = prior + 1
         if prior == 0:
-            fn_by_name[f.name] = f
+            fn_sig_by_name[meta.name] = meta.signature
         elif prior == 1:
             findings = findings.push(MirVerifyFinding(
-                rule: "MIRV-007", module: module.name, function: f.name, block: -1, inst: -1,
-                message: "function '{f.name}' is defined more than once in this module (distinct symbol ids lower to one emitted name)",
-                span: Some(f.span)))
+                rule: "MIRV-007", module: module.name, function: meta.name, block: -1, inst: -1,
+                message: "function '{meta.name}' is defined more than once in this module (distinct symbol ids lower to one emitted name)",
+                span: Some(meta.span)))
+        fi = fi + 1
     mir_verify_profile_note("module:function-index:done name={module.name}")
     mir_verify_profile_note("module:statics:start name={module.name}")
     var static_names: Dict<text, i64> = {}
@@ -1075,15 +1142,17 @@ fn mir_verify_module(module: MirModule) -> MirVerifyReport:
     # --- per function -------------------------------------------------------
     var functions_checked = 0
     var instructions_checked = 0
-    val type_by_id = _mir_verify_type_index(module)
-    for f in module.functions.values():
-        mir_verify_profile_note("module:function:start name={f.name}")
-        for fnd in _mir_verify_function_indexed(f, module, fn_by_name, type_by_id):
-            findings = findings.push(fnd)
-        mir_verify_profile_note("module:function:done name={f.name}")
+    val type_by_id = _mir_verify_type_index(module.types)
+    fi = 0
+    while fi < fn_values.len():
+        val fn_res = _mir_verify_one_fn_at_index_scoped_v1(fn_values, fi, module.name, fn_sig_by_name, type_by_id) ?? _mir_verify_one_fn_at_index_v1(fn_values, fi, module.name, fn_sig_by_name, type_by_id)
+        var fni = 0
+        while fni < fn_res.findings.len():
+            findings = findings.push(fn_res.findings[fni])
+            fni = fni + 1
         functions_checked = functions_checked + 1
-        for b in f.blocks:
-            instructions_checked = instructions_checked + b.instructions.len() + 1
+        instructions_checked = instructions_checked + fn_res.instructions_checked
+        fi = fi + 1
     MirVerifyReport(findings: findings, functions_checked: functions_checked,
                     instructions_checked: instructions_checked)
 

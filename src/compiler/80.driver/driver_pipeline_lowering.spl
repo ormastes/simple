@@ -910,25 +910,26 @@ impl CompilerDriver:
         # inside an if-expression arm: the frozen Phase 2 pin lowers `!` on a
         # struct-valued dict read as rt_unwrap_or_self + rt_value_as_int_wide,
         # so the MirModule pointer was decoded as a tagged int and
-        # `module.name` faulted (0xC0000005 in the MIR shard worker). The names
-        # come from keys() of the same dict, so the read cannot miss.
-        var verify_modules: [MirModule] = []
-        var name_idx = 0
-        while name_idx < mir_module_names.len():
-            val named_module: MirModule = self.ctx.mir_modules[mir_module_names[name_idx]]
-            verify_modules = verify_modules.push(named_module)
-            name_idx = name_idx + 1
-        var extra_idx = 0
-        while extra_idx < bootstrap_only.len():
-            verify_modules = verify_modules.push(bootstrap_only[extra_idx])
-            extra_idx = extra_idx + 1
+        # `module.name` faulted (0xC0000005 in the MIR shard worker). Verify one
+        # module at a time without accumulating a `verify_modules: [MirModule]`
+        # copy array (which duplicated every MirModule in the batch at once).
+        val total_to_verify = mir_module_names.len() + bootstrap_only.len()
         var idx = 0
-        while idx < verify_modules.len():
-            val module: MirModule = verify_modules[idx]
-            idx = idx + 1
-            log_phase("mir_verify:module:start idx={idx} module={module.name}")
-            val report = mir_verify_module(module)
-            log_phase("mir_verify:module:done idx={idx} module={module.name}")
+        while idx < total_to_verify:
+            val log_idx = idx + 1
+            val report = if idx < mir_module_names.len():
+                val named_module: MirModule = self.ctx.mir_modules[mir_module_names[idx]]
+                log_phase("mir_verify:module:start idx={log_idx} module={named_module.name}")
+                val named_report = mir_verify_module(named_module)
+                log_phase("mir_verify:module:done idx={log_idx} module={named_module.name}")
+                named_report
+            else:
+                val extra_module: MirModule = bootstrap_only[idx - mir_module_names.len()]
+                log_phase("mir_verify:module:start idx={log_idx} module={extra_module.name}")
+                val extra_report = mir_verify_module(extra_module)
+                log_phase("mir_verify:module:done idx={log_idx} module={extra_module.name}")
+                extra_report
+            idx = log_idx
             modules_checked = modules_checked + 1
             functions_total = functions_total + report.functions_checked
             instructions_total = instructions_total + report.instructions_checked
