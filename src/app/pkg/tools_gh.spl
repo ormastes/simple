@@ -704,6 +704,24 @@ pub fn tools_release_entry_channel_v1(entry: GithubToolsReleaseEntry) -> SpmRele
         return SpmReleaseChannelKindV1.BetaRc
     SpmReleaseChannelKindV1.Stable
 
+# A release is withdrawn by its title (doc/07_guide/infra/software_release.md):
+# never picked as the newest one, still usable when named.
+@allow(primitive_api) # reason: yes/no answer read by the release pickers
+pub fn release_is_withdrawn(entry: GithubToolsReleaseEntry) -> bool:
+    entry.name.contains("WITHDRAWN")
+
+pub fn warn_if_withdrawn(entry: GithubToolsReleaseEntry):
+    if release_is_withdrawn(entry):
+        eprint("warning: release '{entry.tag}' is WITHDRAWN; using it because it was named")
+
+# Same, for a tag that is downloaded without a lookup. A failed query does not stop the download.
+pub fn warn_if_tag_withdrawn(repo: text, tag: text, github_cli: text):
+    match _github_release_by_tag(repo, tag, github_cli):
+        case Ok(found):
+            for entry in found:
+                warn_if_withdrawn(entry)
+        case Err(_): ()
+
 fn _prerelease_block_message(label: text, target: text) -> text:
     "Beta/RC prerelease '{target}' {label} is disabled by default; pass --beta / --rc / --prerelease or run 'spm config prerelease set allow'"
 
@@ -942,6 +960,7 @@ pub fn select_tools_release_from_entries(
         val primary_asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if entry.tag == tag:
+                warn_if_withdrawn(entry)
                 if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
                     return Err(_prerelease_block_message("download", tag))
                 if entry.assets.len() == 0:
@@ -961,6 +980,7 @@ pub fn select_tools_release_from_entries(
             if not _tag_matches_bundle(entry.tag, norm_bundle):
                 continue
             if tools_version_from_tag(entry.tag) == ver:
+                warn_if_withdrawn(entry)
                 if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
                     return Err(_prerelease_block_message("download", entry.tag))
                 if entry.assets.len() == 0:
@@ -972,6 +992,7 @@ pub fn select_tools_release_from_entries(
                 return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{primary_asset}'")
         return Err("No GitHub tools release found for version '{ver}'")
     var skipped_pre = false
+    var skipped_withdrawn = false
     for entry in sorted:
         if not _tag_matches_bundle(entry.tag, norm_bundle):
             continue
@@ -982,9 +1003,13 @@ pub fn select_tools_release_from_entries(
         for cand_plat in candidates:
             val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
             if entry.assets.contains(cand_asset):
-                return Ok((entry.tag, ver, cand_asset))
+                if not release_is_withdrawn(entry):
+                    return Ok((entry.tag, ver, cand_asset))
+                skipped_withdrawn = true
     if skipped_pre:
         return Err("No stable GitHub tools release found for platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
+    if skipped_withdrawn:
+        return Err("Every GitHub tools release for platform '{platform}' is WITHDRAWN; pass --tag to use one anyway")
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
 
 # Release archive chosen for a split repo. A release that a policy blocks is an Err, not NotPublished.
@@ -1018,6 +1043,7 @@ pub fn select_split_repo_release_from_entries(
             return Err(_prerelease_block_message("download", tag))
         for entry in sorted:
             if entry.tag == tag:
+                warn_if_withdrawn(entry)
                 if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
                     return Err(_prerelease_block_message("download", tag))
                 val ver = split_repo_version_from_tag(tag, clean_prefix)
@@ -1033,6 +1059,7 @@ pub fn select_split_repo_release_from_entries(
             return Err(_prerelease_block_message("download", ver))
         for entry in sorted:
             if split_repo_version_from_tag(entry.tag, clean_prefix) == ver:
+                warn_if_withdrawn(entry)
                 if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
                     return Err(_prerelease_block_message("download", entry.tag))
                 val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
@@ -1042,17 +1069,23 @@ pub fn select_split_repo_release_from_entries(
                 return Ok(SplitRepoReleasePickV1.NotPublished("Release '{entry.tag}' for version '{ver}' does not publish asset matching " + candidates.join(" or ")))
         return Ok(SplitRepoReleasePickV1.NotPublished("No GitHub release found for version '{ver}'"))
     var blocked_pre = false
+    var skipped_withdrawn = false
     for entry in sorted:
         val blocked = not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc
         val ver = split_repo_version_from_tag(entry.tag, clean_prefix)
         val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
         for cand_asset in candidates:
             if entry.assets.contains(cand_asset):
-                if not blocked:
+                if blocked:
+                    blocked_pre = true
+                elif release_is_withdrawn(entry):
+                    skipped_withdrawn = true
+                else:
                     return Ok(SplitRepoReleasePickV1.Picked(entry.tag, ver, cand_asset))
-                blocked_pre = true
     if blocked_pre:
         return Err("No stable GitHub release found for '{clean_prefix}' on platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
+    if skipped_withdrawn:
+        return Err("Every GitHub release of '{clean_prefix}' for platform '{platform}' is WITHDRAWN; pass --tag to use one anyway")
     Ok(SplitRepoReleasePickV1.NotPublished("No published GitHub release contains '{clean_prefix}' archive for platform '{platform}' ({variant})"))
 
 pub fn download_github_release_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
