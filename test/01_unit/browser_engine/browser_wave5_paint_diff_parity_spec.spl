@@ -1,0 +1,215 @@
+# Purpose and audience: executable unit specification for Wave 5C Chrome 161 paint differential parity.
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 20%
+# @tag: unit, browser_engine, paint_diff, draw_ir, wave5
+
+use std.spec.step
+use std.spec.*
+use common.ui.draw_ir.{DrawIrCommand, DrawIrComposition, DrawIrStyleProp}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir,
+    simple_web_layout_render_html_software_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{
+    html_draw_ir_project_paint_display_list
+}
+
+fn _all_commands(comp: DrawIrComposition) -> [DrawIrCommand]:
+    var out: [DrawIrCommand] = []
+    var bi = 0
+    while bi < (comp.batches.len() as i32):
+        val cmds = comp.batches[bi].commands
+        var ci = 0
+        while ci < (cmds.len() as i32):
+            out.push(cmds[ci])
+            ci = ci + 1
+        bi = bi + 1
+    out
+
+fn _find_cmd(comp: DrawIrComposition, cid: text) -> DrawIrCommand?:
+    val cmds = _all_commands(comp)
+    var i = 0
+    while i < (cmds.len() as i32):
+        if cmds[i].component_id == cid:
+            return Some(cmds[i])
+        i = i + 1
+    None
+
+fn _find_text_cmd(comp: DrawIrComposition, text_val: text) -> DrawIrCommand?:
+    val cmds = _all_commands(comp)
+    var i = 0
+    while i < (cmds.len() as i32):
+        if cmds[i].kind == "text" and cmds[i].text_value == text_val:
+            return Some(cmds[i])
+        i = i + 1
+    None
+
+fn _prop_val(props: [DrawIrStyleProp], key: text) -> text:
+    var i = 0
+    while i < (props.len() as i32):
+        if props[i].key == key:
+            return props[i].value
+        i = i + 1
+    ""
+
+describe "Browser Wave 5C Chrome 161 paint differential parity":
+    # @manual scenario evidence
+    it "suppresses propagated body solid background on display-list projection while retaining component DrawIR":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Render 15_body_background fixture through DrawIR and paint display-list projection")
+        val html = r"<!DOCTYPE html><html><head><style>body{margin:0;background:#204060}#a{width:100px;height:50px;background:#ffffff}</style></head><body><div id='a'></div></body></html>"
+        val raw = simple_web_layout_render_html_draw_ir(html, 800, 600)
+        val proj = html_draw_ir_project_paint_display_list(raw)
+
+        val raw_canvas = _find_cmd(raw, "html-canvas")
+        val raw_body = _find_cmd(raw, "body_2")
+        expect(raw_canvas.is_some()).to_equal(true)
+        expect(raw_body.is_some()).to_equal(true)
+        if val Some(rc) = raw_canvas:
+            expect(rc.color).to_equal(0xFF204060u32)
+        if val Some(rb) = raw_body:
+            expect(rb.color).to_equal(0xFF204060u32)
+
+        val proj_canvas = _find_cmd(proj, "html-canvas")
+        val proj_body = _find_cmd(proj, "body_2")
+        val proj_a = _find_cmd(proj, "a")
+        if val Some(pc) = proj_canvas:
+            expect(pc.color).to_equal(0xFF204060u32)
+        if val Some(pb) = proj_body:
+            expect(pb.color).to_equal(0u32)
+            expect(_prop_val(pb.computed_style, "background-color")).to_equal("0")
+        if val Some(pa) = proj_a:
+            expect(pa.color).to_equal(0xFFFFFFFFu32)
+
+    it "keeps body background fill when html carries its own root background":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify CSS Backgrounds 3 §2.11.2 only suppresses body when html has no background")
+        val html = r"<!DOCTYPE html><html><head><style>html{background:#102030}body{margin:0;height:40px;background:#204060}</style></head><body></body></html>"
+        val proj = html_draw_ir_project_paint_display_list(simple_web_layout_render_html_draw_ir(html, 200, 100))
+        val proj_html = _find_cmd(proj, "html_1")
+        val proj_body = _find_cmd(proj, "body_2")
+        if val Some(ph) = proj_html:
+            expect(ph.color).to_equal(0u32)
+        if val Some(pb) = proj_body:
+            expect(pb.color).to_equal(0xFF204060u32)
+
+    it "culls fully-occluded overflow-clipped solid fills without culling partially-covered fills":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify 18_overflow_clip culls #a while partial child coverage preserves #a")
+        val full_html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:40px;overflow:hidden;background:#f0f0f0}#b{width:300px;height:200px;background:#800080}</style></head><body><div id='a'><div id='b'></div></div></body></html>"
+        val full_proj = html_draw_ir_project_paint_display_list(simple_web_layout_render_html_draw_ir(full_html, 800, 600))
+        val full_a = _find_cmd(full_proj, "a")
+        val full_b = _find_cmd(full_proj, "b")
+        if val Some(fa) = full_a:
+            expect(fa.color).to_equal(0u32)
+        if val Some(fb) = full_b:
+            expect(fb.color).to_equal(0xFF800080u32)
+
+        val partial_html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:40px;overflow:hidden;background:#f0f0f0}#b{width:50px;height:20px;background:#800080}</style></head><body><div id='a'><div id='b'></div></div></body></html>"
+        val partial_proj = html_draw_ir_project_paint_display_list(simple_web_layout_render_html_draw_ir(partial_html, 800, 600))
+        val partial_a = _find_cmd(partial_proj, "a")
+        if val Some(pa) = partial_a:
+            expect(pa.color).to_equal(0xFFF0F0F0u32)
+
+    it "folds batch opacity into paint display-list alpha without double-multiplying raster pixels":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify 10_opacity projects #80FF0000 while raw DrawIR and raster apply opacity once")
+        val html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:50px;background:#ff0000;opacity:0.5}</style></head><body><div id='a'></div></body></html>"
+        val raw = simple_web_layout_render_html_draw_ir(html, 120, 60)
+        expect(raw.batches.len() as i32).to_equal(2)
+        expect(raw.batches[1].embedding.opacity_milli).to_equal(500)
+        val raw_a = _find_cmd(raw, "a")
+        if val Some(ra) = raw_a:
+            expect(ra.color).to_equal(0xFFFF0000u32)
+
+        val proj = html_draw_ir_project_paint_display_list(raw)
+        val proj_a = _find_cmd(proj, "a")
+        if val Some(pa) = proj_a:
+            expect(pa.color).to_equal(0x80FF0000u32)
+
+        val fb = simple_web_layout_render_html_software_pixels(html, 120, 60, 10000)
+        val px = fb[10 * 120 + 10]
+        val g_ch = ((px >> 8) & 0xFFu32) as i32
+        expect(g_ch >= 127 and g_ch <= 128).to_equal(true)
+
+    it "projects deferred outline box to outer outline bounds while preserving raw DrawIR border-box":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify 14_outline expands a#outline by outline-width + outline-offset in display-list projection")
+        val html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:50px;background:#dddddd;outline:3px solid #ff0000}</style></head><body><div id='a'></div></body></html>"
+        val raw = simple_web_layout_render_html_draw_ir(html, 800, 600)
+        val raw_o = _find_cmd(raw, "a#outline")
+        expect(raw_o.is_some()).to_equal(true)
+        if val Some(ro) = raw_o:
+            expect(ro.x).to_equal(0)
+            expect(ro.y).to_equal(0)
+            expect(ro.width).to_equal(100)
+            expect(ro.height).to_equal(50)
+            expect(_prop_val(ro.computed_style, "outline-width")).to_equal("3")
+
+        val proj = html_draw_ir_project_paint_display_list(raw)
+        val proj_o = _find_cmd(proj, "a#outline")
+        if val Some(po) = proj_o:
+            expect(po.x).to_equal(-3)
+            expect(po.y).to_equal(-3)
+            expect(po.width).to_equal(106)
+            expect(po.height).to_equal(56)
+
+    it "decomposes non-uniform square solid borders into axis-aligned side fills while keeping uniform borders":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify 04_border_widths emits top and bottom fill rects and zeroes synthetic uniform stroke")
+        val html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:50px;background:#eeeeee;border-top:2px solid #ff0000;border-right:4px solid #00ff00;border-bottom:6px solid #0000ff;border-left:8px solid #000000}</style></head><body><div id='a'></div></body></html>"
+        val raw = simple_web_layout_render_html_draw_ir(html, 800, 600)
+        val proj = html_draw_ir_project_paint_display_list(raw)
+
+        val proj_a = _find_cmd(proj, "a")
+        val proj_top = _find_cmd(proj, "a#border-top")
+        val proj_bot = _find_cmd(proj, "a#border-bottom")
+        val proj_right = _find_cmd(proj, "a#border-right")
+        val proj_left = _find_cmd(proj, "a#border-left")
+        expect(proj_top.is_some()).to_equal(true)
+        expect(proj_bot.is_some()).to_equal(true)
+        expect(proj_right.is_none()).to_equal(true)
+        expect(proj_left.is_none()).to_equal(true)
+        if val Some(pa) = proj_a:
+            expect(_prop_val(pa.computed_style, "border-top-width")).to_equal("0")
+            expect(_prop_val(pa.computed_style, "border-bottom-width")).to_equal("0")
+        if val Some(pt) = proj_top:
+            expect(pt.x).to_equal(0)
+            expect(pt.y).to_equal(0)
+            expect(pt.width).to_equal(112)
+            expect(pt.height).to_equal(2)
+            expect(pt.color).to_equal(0xFFFF0000u32)
+        if val Some(pb) = proj_bot:
+            expect(pb.x).to_equal(0)
+            expect(pb.y).to_equal(52)
+            expect(pb.width).to_equal(112)
+            expect(pb.height).to_equal(6)
+            expect(pb.color).to_equal(0xFF0000FFu32)
+
+        val uni_html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:100px;height:50px;background:#ffffff;border:4px solid #008000}</style></head><body><div id='a'></div></body></html>"
+        val uni_proj = html_draw_ir_project_paint_display_list(simple_web_layout_render_html_draw_ir(uni_html, 800, 600))
+        val uni_a = _find_cmd(uni_proj, "a")
+        if val Some(ua) = uni_a:
+            expect(_prop_val(ua.computed_style, "border-top-width")).to_equal("4")
+
+    it "records space-inclusive origin for mid-line uncollapsed leading space without shifting raw glyph x":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Verify 16_inline_text_runs records text-lead-space-origin-x=77 while keeping raw x=87")
+        val html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:400px;font:16px monospace;color:#000000}span{color:#ff0000}</style></head><body><div id='a'>left <span>mid</span> right</div></body></html>"
+        val raw = simple_web_layout_render_html_draw_ir(html, 800, 600)
+        val raw_right = _find_text_cmd(raw, "right")
+        expect(raw_right.is_some()).to_equal(true)
+        if val Some(rr) = raw_right:
+            expect(rr.x).to_equal(87)
+            expect(_prop_val(rr.computed_style, "text-lead-space-origin-x")).to_equal("77")
+
+        val proj = html_draw_ir_project_paint_display_list(raw)
+        val proj_right = _find_text_cmd(proj, "right")
+        if val Some(pr) = proj_right:
+            expect(pr.x).to_equal(77)
+
+        val collapsed_html = r"<!DOCTYPE html><html><head><style>body{margin:0}#a{width:400px;font:16px monospace;color:#000000}span{color:#ff0000}</style></head><body><div id='a'>left <span>mid </span> right</div></body></html>"
+        val collapsed_raw = simple_web_layout_render_html_draw_ir(collapsed_html, 800, 600)
+        val collapsed_right = _find_text_cmd(collapsed_raw, "right")
+        if val Some(cr) = collapsed_right:
+            expect(_prop_val(cr.computed_style, "text-lead-space-origin-x")).to_equal("")

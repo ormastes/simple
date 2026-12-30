@@ -1,0 +1,516 @@
+# Purpose and audience: executable integration specification for W3C Media Source Extensions (MSE),
+# <video>/<audio> DOM & A/V sync playback clock, DrawIR live video frame blit, and YouTube watch-page parity.
+# @req REQ-SSPEC-INTEGRATION
+# @timeout_secs 1200
+
+use std.spec.*
+
+use common.ui.draw_ir.{DrawIrCommand, DrawIrComposition}
+use lib.js.types.js_types.{JsValue}
+use std.gc_async_mut.web.browser_media_mse.{
+    BrowserDecodedVideoFrame, BrowserVideoSurfaceState,
+    HAVE_CURRENT_DATA, HAVE_ENOUGH_DATA, HAVE_FUTURE_DATA, HAVE_METADATA, HAVE_NOTHING,
+    MSE_DEFAULT_AUDIO_MAX_BYTES, MSE_DEFAULT_VIDEO_MAX_BYTES,
+    MediaTimeRange, MseError, MseMediaSource, MseSourceBuffer, MseTimeRanges,
+    mse_can_play_type, mse_encode_fmp4_init_segment, mse_encode_fmp4_media_segment,
+    mse_encode_svf1_frame_payload, mse_encode_webm_cluster_segment,
+    mse_is_type_supported, mse_time_ranges_coalesce, mse_time_ranges_subtract
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images
+}
+
+fn _count_pixel_color(pixels: [u32], target: u32) -> i64:
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len():
+        if pixels[i] == target:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _count_color_in_rect(
+    pixels: [u32], surface_w: i32,
+    rx: i32, ry: i32, rw: i32, rh: i32,
+    target: u32
+) -> i64:
+    var count: i64 = 0
+    var y = ry
+    while y < ry + rh:
+        var x = rx
+        while x < rx + rw:
+            val idx = (y as i64) * (surface_w as i64) + (x as i64)
+            if idx >= 0 and idx < pixels.len():
+                if pixels[idx] == target:
+                    count = count + 1
+            x = x + 1
+        y = y + 1
+    count
+
+fn _u8_to_js_array_literal(bytes: [u8]) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = bytes[i] as i64
+        parts.push("{b}")
+        i = i + 1
+    "new Uint8Array([" + parts.join(",") + "])"
+
+fn _eval_text(session: BrowserSession, script: text) -> text:
+    match session.eval_script("String(" + script + ")"):
+        case Ok(JsValue.String(s)): s
+        case Err(msg): "ERR:" + msg
+        case _: ""
+
+fn _youtube_watch_page_html() -> text:
+    r"""<!DOCTYPE html>
+<html>
+<head>
+<title>Simple Browser - YouTube Watch</title>
+<style>
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: #0f0f0f;
+    color: #f1f1f1;
+    font-family: sans-serif;
+  }
+  body.yt-light {
+    background-color: #f9f9f9;
+    color: #0f0f0f;
+  }
+  #yt-masthead {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    height: 56px;
+    padding-left: 24px;
+    padding-right: 24px;
+    background-color: #212121;
+  }
+  body.yt-light #yt-masthead {
+    background-color: #ffffff;
+    border-bottom: 1px solid #e5e5e5;
+  }
+  #yt-brand-pill {
+    width: 96px;
+    height: 28px;
+    background-color: #ff0000;
+    border-radius: 6px;
+  }
+  #yt-search-box {
+    width: 420px;
+    height: 32px;
+    background-color: #121212;
+    border: 1px solid #303030;
+    border-radius: 16px;
+  }
+  body.yt-light #yt-search-box {
+    background-color: #f1f1f1;
+    border: 1px solid #cccccc;
+  }
+  #yt-theme-chip {
+    width: 64px;
+    height: 28px;
+    background-color: #3ea6ff;
+    border-radius: 14px;
+  }
+  #yt-watch-columns {
+    display: flex;
+    flex-direction: row;
+    padding-top: 20px;
+    padding-left: 24px;
+    padding-right: 24px;
+    gap: 24px;
+  }
+  #yt-primary {
+    width: 640px;
+  }
+  #yt-player-stage {
+    width: 640px;
+    height: 360px;
+    background-color: #000000;
+  }
+  #yt-video {
+    display: block;
+    width: 640px;
+    height: 360px;
+  }
+  #yt-controls-bar {
+    width: 640px;
+    height: 36px;
+    background-color: #181818;
+    padding-top: 6px;
+  }
+  #yt-progress-track {
+    width: 640px;
+    height: 6px;
+    background-color: #444444;
+  }
+  #yt-progress-fill {
+    width: 0px;
+    height: 6px;
+    background-color: #ff0033;
+  }
+  #yt-meta-row {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    height: 40px;
+  }
+  #yt-subscribe-btn {
+    width: 110px;
+    height: 36px;
+    background-color: #f1f1f1;
+    color: #0f0f0f;
+    border-radius: 18px;
+  }
+  #yt-secondary {
+    width: 360px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .yt-upnext-card {
+    display: flex;
+    flex-direction: row;
+    gap: 10px;
+    height: 94px;
+    background-color: #1f1f1f;
+    border-radius: 8px;
+    padding: 8px;
+  }
+  body.yt-light .yt-upnext-card {
+    background-color: #eeeeee;
+  }
+  .yt-upnext-thumb {
+    width: 140px;
+    height: 78px;
+    background-color: #673ab7;
+    border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+  <div id="yt-masthead">
+    <div id="yt-brand-pill"></div>
+    <div id="yt-search-box"></div>
+    <div id="yt-theme-chip"></div>
+  </div>
+  <div id="yt-watch-columns">
+    <div id="yt-primary">
+      <div id="yt-player-stage">
+        <video id="yt-video"></video>
+      </div>
+      <div id="yt-controls-bar">
+        <div id="yt-progress-track">
+          <div id="yt-progress-fill"></div>
+        </div>
+        <div id="yt-time-label">0.0s</div>
+      </div>
+      <div id="yt-meta-row">
+        <div id="yt-video-title">Pure-Simple VP9 + AV1 Adaptive MSE Stream</div>
+        <div id="yt-subscribe-btn"></div>
+      </div>
+    </div>
+    <div id="yt-secondary">
+      <div id="yt-upnext-1" class="yt-upnext-card"><div class="yt-upnext-thumb"></div><div>Up Next 1</div></div>
+      <div id="yt-upnext-2" class="yt-upnext-card"><div class="yt-upnext-thumb"></div><div>Up Next 2</div></div>
+      <div id="yt-upnext-3" class="yt-upnext-card"><div class="yt-upnext-thumb"></div><div>Up Next 3</div></div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+describe "YouTube MSE MediaSource, SourceBuffer eviction, A/V sync, and DrawIR video rendering":
+
+    it "enforces LIC-001 codec policy, TimeRanges interval algebra, fMP4/WebM demux, GOP quota eviction, and >32ms late frame drop":
+        step("Validate LIC-001 royalty-free MSE MIME admission vs ProviderOnly rejection")
+        expect(MseMediaSource.is_type_supported("video/webm; codecs=\"vp9\"")).to_equal(true)
+        expect(MseMediaSource.is_type_supported("video/webm; codecs=\"vp09.00.51.08\"")).to_equal(true)
+        expect(MseMediaSource.is_type_supported("audio/webm; codecs=\"opus\"")).to_equal(true)
+        expect(MseMediaSource.is_type_supported("video/mp4; codecs=\"av01.0.05M.08\"")).to_equal(true)
+        expect(MseMediaSource.is_type_supported("video/mp4; codecs=\"avc1.640028\"")).to_equal(false)
+        expect(MseMediaSource.is_type_supported("audio/mp4; codecs=\"mp4a.40.2\"")).to_equal(false)
+        expect(MseMediaSource.is_type_supported("video/webm")).to_equal(false)
+        expect(MseMediaSource.is_type_supported("")).to_equal(false)
+        expect(mse_can_play_type("video/webm; codecs=\"vp9\"")).to_equal("probably")
+        expect(mse_can_play_type("video/webm")).to_equal("maybe")
+        expect(mse_can_play_type("video/mp4; codecs=\"avc1.42E01E\"")).to_equal("")
+
+        step("Verify TimeRanges coalesce and remove interval subtraction")
+        val merged = mse_time_ranges_coalesce([
+            MediaTimeRange(start_ms: 2000, end_ms: 4000),
+            MediaTimeRange(start_ms: 0, end_ms: 2000),
+            MediaTimeRange(start_ms: 6000, end_ms: 8000),
+            MediaTimeRange(start_ms: 3500, end_ms: 5000)
+        ])
+        expect(merged.len()).to_equal(2)
+        expect(merged[0].start_ms).to_equal(0)
+        expect(merged[0].end_ms).to_equal(5000)
+        expect(merged[1].start_ms).to_equal(6000)
+        expect(merged[1].end_ms).to_equal(8000)
+
+        val subtracted = mse_time_ranges_subtract(merged, 1500, 3500)
+        val tr = MseTimeRanges(ranges: subtracted)
+        expect(tr.length()).to_equal(3)
+        expect(tr.start(0).unwrap()).to_equal(0)
+        expect(tr.end(0).unwrap()).to_equal(1500)
+        expect(tr.start(1).unwrap()).to_equal(3500)
+        expect(tr.end(1).unwrap()).to_equal(5000)
+        expect(tr.start(2).unwrap()).to_equal(6000)
+        expect(tr.end(2).unwrap()).to_equal(8000)
+        expect(tr.start(3).is_err()).to_equal(true)
+
+        step("Verify default 48 MiB video / 8 MiB audio budgets and quota-aware GOP eviction on real fMP4 segments")
+        var ms = MseMediaSource.create()
+        ms.attach_object_url("blob:https://www.youtube.com/mse-1")
+        expect(ms.ready_state).to_equal("open")
+        val v_idx = ms.add_source_buffer("video/mp4; codecs=\"av01.0.05M.08\"").unwrap()
+        val a_idx = ms.add_source_buffer("audio/webm; codecs=\"opus\"").unwrap()
+        expect(ms.source_buffers[v_idx].max_bytes).to_equal(MSE_DEFAULT_VIDEO_MAX_BYTES)
+        expect(ms.source_buffers[a_idx].max_bytes).to_equal(MSE_DEFAULT_AUDIO_MAX_BYTES)
+
+        val init_bytes = mse_encode_fmp4_init_segment(1, 1000, 1000, 320, 180).unwrap()
+        val sample_0 = mse_encode_svf1_frame_payload(320, 180, 0xFF1E88E5u32, 0xFFFFCA28u32, 240)
+        val sample_1 = mse_encode_svf1_frame_payload(320, 180, 0xFF2E7D32u32, 0xFF00E5FFu32, 240)
+        val sample_2 = mse_encode_svf1_frame_payload(320, 180, 0xFFD32F2Fu32, 0xFFFFFFFFu32, 240)
+        val seg0 = mse_encode_fmp4_media_segment(1, 1, 0, 1000, true, [sample_0]).unwrap()
+        val seg1 = mse_encode_fmp4_media_segment(2, 1, 1000, 1000, true, [sample_1]).unwrap()
+        val seg2 = mse_encode_fmp4_media_segment(3, 1, 2000, 1000, true, [sample_2]).unwrap()
+        val seg_far = mse_encode_fmp4_media_segment(9, 1, 9000, 1000, true, [sample_2]).unwrap()
+
+        # Tight cap holding at most 2 media segments (~2 * seg0.len())
+        val tight_cap = seg0.len() + seg1.len() + 32
+        var sb = ms.source_buffers[v_idx]
+        sb.configure_quota(tight_cap, 1000, 5000)
+        expect(sb.append_buffer(init_bytes, 0).is_ok()).to_equal(true)
+        expect(sb.append_buffer(seg0, 0).is_ok()).to_equal(true)
+        expect(sb.append_buffer(seg1, 0).is_ok()).to_equal(true)
+        expect(sb.buffered().length()).to_equal(1)
+        expect(sb.buffered().start(0).unwrap()).to_equal(0)
+        expect(sb.buffered().end(0).unwrap()).to_equal(2000)
+
+        # At playhead=0ms, seg0 [0..1000] is protected active GOP and seg1 [1000..2000] is within keep_ahead=5000ms -> QuotaExceededError
+        val over_res = sb.append_buffer(seg2, 0)
+        expect(over_res.is_err()).to_equal(true)
+        if val Err(err) = over_res:
+            expect(err.dom_name()).to_equal("QuotaExceededError")
+
+        # Once playhead advances to 2000ms (seg0 end=1000 <= 2000 - 1000), appending seg2 automatically evicts seg0
+        val evicted_outcome = sb.append_buffer(seg2, 2000).unwrap()
+        expect(evicted_outcome.evicted_segments).to_equal(1)
+        expect(evicted_outcome.evicted_bytes).to_equal(seg0.len())
+        expect(sb.total_bytes).to_be_less_than(tight_cap + 1)
+        expect(sb.buffered().start(0).unwrap()).to_equal(1000)
+        expect(sb.buffered().end(0).unwrap()).to_equal(3000)
+
+        # Far-ahead segment at 9000ms (>= playhead + keep_ahead 5000ms) is evicted when playhead=1500ms needs space
+        val _ = sb.remove(2000, 3000).unwrap()
+        expect(sb.append_buffer(seg_far, 1500).is_ok()).to_equal(true)
+        val ahead_evict = sb.append_buffer(seg2, 1500).unwrap()
+        expect(ahead_evict.evicted_segments).to_equal(1)
+        expect(sb.buffered().start(0).unwrap()).to_equal(1000)
+        expect(sb.buffered().end(0).unwrap()).to_equal(3000)
+
+        step("Verify >32ms late A/V sync frame drop vs exact frame selection in BrowserVideoSurfaceState")
+        var surf = BrowserVideoSurfaceState.create("yt-unit")
+        val px_a: [u32] = [0xFF112233u32; 64 * 36]
+        val px_b: [u32] = [0xFF445566u32; 64 * 36]
+        val px_c: [u32] = [0xFF778899u32; 64 * 36]
+        val px_d: [u32] = [0xFFAABBCCu32; 64 * 36]
+        expect(surf.push_decoded_frame(0, 33, 64, 36, px_a).is_ok()).to_equal(true)
+        expect(surf.push_decoded_frame(33, 33, 64, 36, px_b).is_ok()).to_equal(true)
+        expect(surf.push_decoded_frame(66, 34, 64, 36, px_c).is_ok()).to_equal(true)
+        expect(surf.push_decoded_frame(100, 400, 64, 36, px_d).is_ok()).to_equal(true)
+        expect(surf.rendered_frames).to_equal(1)
+        expect(surf.active_frame_pts_ms).to_equal(0)
+
+        val _ = surf.play(None)
+        # Advance 110ms in one hitch: frames at 33ms (77ms late) and 66ms (44ms late) are >32ms behind 110ms -> dropped!
+        val step_res = surf.advance_playback(110, None)
+        expect(step_res.current_time_ms).to_equal(110)
+        expect(surf.dropped_frames).to_equal(2)
+        expect(surf.rendered_frames).to_equal(2)
+        expect(surf.active_frame_pts_ms).to_equal(100)
+        expect(surf.active_frame_pixels[0]).to_equal(0xFFAABBCCu32)
+
+    it "renders a realistic YouTube watch page with live WebM/VP9 MSE video frames, play/advance/pause/seek, scrubber updates, and dark/light theme parity":
+        step("Open YouTube 2-column watch page (masthead, 640x360 custom player + scrubber, watch-next sidebar)")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://www.youtube.com/watch?v=simple_vp9_mse",
+            _youtube_watch_page_html()
+        ).is_ok()).to_equal(true)
+
+        val frame0_payload = mse_encode_svf1_frame_payload(320, 180, 0xFF1E88E5u32, 0xFFFFCA28u32, 32)
+        val frame1_payload = mse_encode_svf1_frame_payload(320, 180, 0xFF2E7D32u32, 0xFF00E5FFu32, 32)
+        val frame2_payload = mse_encode_svf1_frame_payload(320, 180, 0xFFD32F2Fu32, 0xFFFFFFFFu32, 32)
+        val webm_seg0 = mse_encode_webm_cluster_segment(1, 0, 500, true, [frame0_payload, frame0_payload]).unwrap()
+        val webm_seg1 = mse_encode_webm_cluster_segment(1, 1000, 500, true, [frame1_payload, frame1_payload]).unwrap()
+        val webm_seg2 = mse_encode_webm_cluster_segment(1, 2000, 500, true, [frame2_payload, frame2_payload]).unwrap()
+
+        val js_seg0 = _u8_to_js_array_literal(webm_seg0)
+        val js_seg1 = _u8_to_js_array_literal(webm_seg1)
+        val js_seg2 = _u8_to_js_array_literal(webm_seg2)
+
+        step("Attach JS MediaSource via URL.createObjectURL and chain WebM/VP9 appends on updateend")
+        val init_player_js = (
+            r"""window.__ytLog = [];
+            var vid = document.getElementById('yt-video');
+            var fill = document.getElementById('yt-progress-fill');
+            var lbl = document.getElementById('yt-time-label');
+            vid.addEventListener('timeupdate', function() {
+              var dur = vid.duration > 0 ? vid.duration : 3;
+              var w = Math.round((vid.currentTime / dur) * 640);
+              fill.style.width = w + 'px';
+              lbl.textContent = (Math.round(vid.currentTime * 10) / 10) + 's';
+            });
+            var ms = new MediaSource();
+            window.__ytMs = ms;
+            var queue = [""" + js_seg0 + ", " + js_seg1 + ", " + js_seg2 + r"""];
+            var qIdx = 0;
+            vid.src = URL.createObjectURL(ms);
+            ms.addEventListener('sourceopen', function() {
+              window.__ytLog.push('sourceopen:' + ms.readyState);
+              var sb = ms.addSourceBuffer('video/webm; codecs="vp9"');
+              window.__ytSb = sb;
+              sb.addEventListener('updateend', function() {
+                window.__ytLog.push('updateend:' + qIdx + ':' + sb.updating);
+                if (qIdx < queue.length) {
+                  var nextChunk = queue[qIdx]; qIdx = qIdx + 1;
+                  sb.appendBuffer(nextChunk);
+                } else if (ms.readyState === 'open') {
+                  ms.endOfStream();
+                }
+              });
+              var firstChunk = queue[qIdx]; qIdx = qIdx + 1;
+              sb.appendBuffer(firstChunk);
+            });"""
+        )
+        expect(session.eval_script(init_player_js).is_ok()).to_equal(true)
+
+        expect(_eval_text(session, "MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')")).to_equal("true")
+        expect(_eval_text(session, "MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.640028\"')")).to_equal("false")
+        expect(_eval_text(session, "window.__ytMs.readyState")).to_equal("ended")
+        expect(_eval_text(session, "window.__ytSb.buffered.length")).to_equal("1")
+        expect(_eval_text(session, "window.__ytSb.buffered.start(0)")).to_equal("0")
+        expect(_eval_text(session, "window.__ytSb.buffered.end(0)")).to_equal("3")
+        expect(_eval_text(session, "document.getElementById('yt-video').videoWidth + 'x' + document.getElementById('yt-video').videoHeight")).to_equal("320x180")
+        expect(_eval_text(session, "document.getElementById('yt-video').readyState")).to_equal("4")
+
+        step("Verify initial YouTube watch-page raster: masthead red pill, dark chrome, sidebar thumbnails, and Segment 0 blue video frame")
+        val render_t0 = session.render_to_pixels(1280, 720)
+        expect(render_t0.pixel_data.len()).to_equal(1280 * 720)
+        expect(render_t0.skipped_command_count).to_equal(0)
+        # Masthead red YouTube brand pill (#FF0000)
+        expect(_count_color_in_rect(render_t0.pixel_data, 1280, 0, 0, 300, 56, 0xFFFF0000u32)).to_be_greater_than(1500)
+        # Watch-next sidebar purple thumbnails (#673AB7) in right column (x >= 680)
+        expect(_count_color_in_rect(render_t0.pixel_data, 1280, 680, 70, 560, 420, 0xFF673AB7u32)).to_be_greater_than(15000)
+        # Live <video id="yt-video"> Segment 0 ocean-blue primary pixels (0xFF1E88E5) and gold accent badge (0xFFFFCA28)
+        val blue_t0 = _count_color_in_rect(render_t0.pixel_data, 1280, 24, 76, 640, 360, 0xFF1E88E5u32)
+        val gold_t0 = _count_color_in_rect(render_t0.pixel_data, 1280, 24, 76, 640, 360, 0xFFFFCA28u32)
+        expect(blue_t0).to_be_greater_than(150000)
+        expect(gold_t0).to_be_greater_than(10000)
+
+        step("Play video and advance BrowserSession clock to 1.2s: verify emerald Segment 1 frame and YouTube red scrubber bar")
+        expect(session.eval_script("document.getElementById('yt-video').play()").is_ok()).to_equal(true)
+        expect(_eval_text(session, "document.getElementById('yt-video').paused")).to_equal("false")
+        val _ = session.advance_time(1200)
+        expect(_eval_text(session, "document.getElementById('yt-video').currentTime")).to_equal("1.2")
+        expect(_eval_text(session, "document.getElementById('yt-time-label').textContent")).to_equal("1.2s")
+
+        val render_t1 = session.render_to_pixels(1280, 720)
+        val green_t1 = _count_color_in_rect(render_t1.pixel_data, 1280, 24, 76, 640, 360, 0xFF2E7D32u32)
+        val cyan_t1 = _count_color_in_rect(render_t1.pixel_data, 1280, 24, 76, 640, 360, 0xFF00E5FFu32)
+        expect(green_t1).to_be_greater_than(150000)
+        expect(cyan_t1).to_be_greater_than(10000)
+        expect(_count_color_in_rect(render_t1.pixel_data, 1280, 24, 76, 640, 360, 0xFF1E88E5u32)).to_equal(0)
+        # YouTube red progress scrubber (#FF0033) expanded beneath the 360px player
+        expect(_count_color_in_rect(render_t1.pixel_data, 1280, 24, 436, 640, 36, 0xFFFF0033u32)).to_be_greater_than(1200)
+
+        step("Pause playback, advance time while paused, then seek to 2.4s and switch to YouTube light theme")
+        expect(session.eval_script("document.getElementById('yt-video').pause()").is_ok()).to_equal(true)
+        expect(_eval_text(session, "document.getElementById('yt-video').paused")).to_equal("true")
+        val _ = session.advance_time(2100)
+        expect(_eval_text(session, "document.getElementById('yt-video').currentTime")).to_equal("1.2")
+
+        expect(session.eval_script(
+            "document.getElementById('yt-video').currentTime = 2.4; document.body.classList.add('yt-light');"
+        ).is_ok()).to_equal(true)
+        expect(_eval_text(session, "document.getElementById('yt-video').currentTime")).to_equal("2.4")
+        expect(_eval_text(session, "document.getElementById('yt-video').getVideoPlaybackQuality().totalVideoFrames >= 3")).to_equal("true")
+
+        val render_t2 = session.render_to_pixels(1280, 720)
+        val red_t2 = _count_color_in_rect(render_t2.pixel_data, 1280, 24, 76, 640, 360, 0xFFD32F2Fu32)
+        expect(red_t2).to_be_greater_than(150000)
+        # Light theme page background (#F9F9F9) surrounds the watch columns
+        expect(_count_pixel_color(render_t2.pixel_data, 0xFFF9F9F9u32)).to_be_greater_than(100000)
+
+    it "throttles JS SourceBuffer appends via QuotaExceededError under memory cap, auto-evicts behind playhead, and preserves media-less <video controls> parity":
+        step("Verify media-less <video controls> preserves exact Chrome 159 #333333 controls panel without live frames")
+        var plain_session = BrowserSession.new()
+        expect(plain_session.open_html(
+            "https://example.test/plain-video-controls",
+            r"""<!DOCTYPE html><html><head><style>body{margin:0;background:#ffffff}video{display:block}</style></head><body><video id='plain' controls width='120' height='150'></video></body></html>"""
+        ).is_ok()).to_equal(true)
+        val plain_render = plain_session.render_to_pixels(200, 180)
+        # Top 30% of 120x150 <video controls> with no media paints solid #333333 (0xFF333333)
+        expect(plain_render.pixel_data[20 * 200 + 60]).to_equal(0xFF333333u32)
+
+        step("Drive JS fMP4/AV1 SourceBuffer under a strict byte quota to trigger QuotaExceededError then recover via behind-playhead eviction")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://www.youtube.com/watch?v=av1_quota_ring",
+            r"""<!DOCTYPE html><html><head><style>body{margin:0;background:#000}#v{display:block;width:320px;height:180px}</style></head><body><video id='v' controls></video></body></html>"""
+        ).is_ok()).to_equal(true)
+
+        val init_fmp4 = mse_encode_fmp4_init_segment(1, 1000, 1000, 160, 90).unwrap()
+        val p0 = mse_encode_svf1_frame_payload(160, 90, 0xFF6A1B9Au32, 0xFF6A1B9Au32, 300)
+        val p1 = mse_encode_svf1_frame_payload(160, 90, 0xFF00838Fu32, 0xFF00838Fu32, 300)
+        val p2 = mse_encode_svf1_frame_payload(160, 90, 0xFFEF6C00u32, 0xFFEF6C00u32, 300)
+        val fseg0 = mse_encode_fmp4_media_segment(1, 1, 0, 1000, true, [p0]).unwrap()
+        val fseg1 = mse_encode_fmp4_media_segment(2, 1, 1000, 1000, true, [p1]).unwrap()
+        val fseg2 = mse_encode_fmp4_media_segment(3, 1, 2000, 1000, true, [p2]).unwrap()
+        val cap_bytes = fseg0.len() + fseg1.len() + 24
+
+        val setup_js = (
+            r"""var v = document.getElementById('v');
+            var ms = new MediaSource({ videoMaxBytes: """ + "{cap_bytes}" + r""" });
+            window.__qMs = ms;
+            v.src = URL.createObjectURL(ms);
+            ms.addEventListener('sourceopen', function() {
+              var sb = ms.addSourceBuffer('video/mp4; codecs="av01.0.05M.08"');
+              sb.setQuotaConfig({ maxBytes: """ + "{cap_bytes}" + r""", keepBehindMs: 1000, keepAheadMs: 8000 });
+              window.__qSb = sb;
+            });"""
+        )
+        expect(session.eval_script(setup_js).is_ok()).to_equal(true)
+        expect(session.eval_script("window.__qSb.appendBuffer(" + _u8_to_js_array_literal(init_fmp4) + ")").is_ok()).to_equal(true)
+        expect(session.eval_script("window.__qSb.appendBuffer(" + _u8_to_js_array_literal(fseg0) + ")").is_ok()).to_equal(true)
+        expect(session.eval_script("window.__qSb.appendBuffer(" + _u8_to_js_array_literal(fseg1) + ")").is_ok()).to_equal(true)
+
+        val quota_probe = _eval_text(
+            session,
+            r"""(function(){ try { window.__qSb.appendBuffer(""" + _u8_to_js_array_literal(fseg2) + r"""); return 'ok'; } catch (e) { return e.name + ':' + e.code; } })()"""
+        )
+        expect(quota_probe).to_equal("QuotaExceededError:22")
+
+        # Play past 2.0s so fseg0 [0..1s] falls strictly behind playhead - keepBehind (2000 - 1000 = 1000ms)
+        expect(session.eval_script("document.getElementById('v').play()").is_ok()).to_equal(true)
+        val _ = session.advance_time(2000)
+        expect(session.eval_script("window.__qSb.appendBuffer(" + _u8_to_js_array_literal(fseg2) + ")").is_ok()).to_equal(true)
+        expect(_eval_text(session, "window.__qSb.evictedSegments")).to_equal("1")
+        expect(_eval_text(session, "window.__qSb.buffered.start(0)")).to_equal("1")
+        expect(_eval_text(session, "window.__qSb.buffered.end(0)")).to_equal("3")
+
+        val _ = session.advance_time(2200)
+        val live_controls_render = session.render_to_pixels(320, 180)
+        # Upper area of <video id='v' controls> shows live fseg2 orange frame (0xFFEF6C00) unobstructed behind bottom controls!
+        expect(live_controls_render.pixel_data[40 * 320 + 160]).to_equal(0xFFEF6C00u32)

@@ -1,0 +1,222 @@
+# Purpose and audience: executable specification evidence for Wave 5 CSS high-diff sites parity (Radix UI, Angular.dev, Deno.com, Ars Technica, Redis.io).
+# @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_css_rules.spl 70%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_types.spl 70%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl 65%
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    simple_web_prune_unmatched_rule_css_vars
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    extract_css_vw,
+    simple_web_configure_media_preferences,
+    simple_web_layout_css_extract_cache_reset,
+    simple_web_layout_css_extract_cache_hits,
+    simple_web_layout_css_extract_cache_misses
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    parse_html
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_presentable_engine2d
+}
+
+describe "Wave 5 CSS high-diff sites parity (dual root theme reconciliation, FOUC theme bootstrap, Tailwind v4 @property gradients, inline/SVG custom properties, @container, and empty bookmark anchors)":
+
+    it "reconciles dual mutually-exclusive root theme classes on <html> against active prefers-color-scheme (Angular.dev parity)":
+        # @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+        step("Verify <html class=\"docs-dark-mode docs-light-mode\"> suppresses inactive docs-dark-mode under light scheme and docs-light-mode under dark scheme")
+        simple_web_configure_media_preferences("light", "no-preference")
+        val html = (
+            r"<!DOCTYPE html><html lang='en' class='docs-dark-mode docs-light-mode'><head><style>" +
+            r".docs-light-mode { background-color: #ffffff; --page-bg: #fcfcfc; --dark-only-tint: #fcfcfc; }" + "\n" +
+            r".docs-dark-mode { background-color: #0f0f11; --page-bg: #0f0f11; --dark-only-tint: #18181b; }" + "\n" +
+            r"body { margin: 0; min-height: 80px; background-color: var(--page-bg); }" + "\n" +
+            r".banner { width: 100px; height: 40px; background-color: var(--dark-only-tint); }" + "\n" +
+            r"</style></head><body><div id='banner' class='banner'></div></body></html>"
+        )
+        val light_frame = simple_web_layout_render_html_presentable_engine2d(html, 100, 80, "software")
+        expect(light_frame.pixels[10 * 100 + 80]).to_equal(0xFFFCFCFCu32)
+        expect(light_frame.pixels[60 * 100 + 50]).to_equal(0xFFFCFCFCu32)
+
+        simple_web_configure_media_preferences("dark", "no-preference")
+        val dark_frame = simple_web_layout_render_html_presentable_engine2d(html, 100, 80, "software")
+        expect(dark_frame.pixels[10 * 100 + 80]).to_equal(0xFF18181Bu32)
+        expect(dark_frame.pixels[60 * 100 + 50]).to_equal(0xFF0F0F11u32)
+        simple_web_configure_media_preferences("light", "no-preference")
+
+    it "bootstraps FOUC <script> prefers-color-scheme root theme class, unmasks pruned CSS vars, and preserves >16-branch :is() specificity (Ars Technica parity)":
+        # @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+        step("Run simple_web_prune_unmatched_rule_css_vars before rendering and verify FOUC dusk root class wins :is(.dusk .dusk\\:bg-gray-700) at specificity 20 > 10")
+        simple_web_configure_media_preferences("light", "no-preference")
+        var branches_24: [text] = []
+        var bi = 0
+        while bi < 23:
+            branches_24.push(".unused-opt-{bi}")
+            bi = bi + 1
+        branches_24.push(".hero-card")
+        val big_is_sel = ":is(" + branches_24.join(", ") + ")"
+        val raw_html = (
+            r"<!DOCTYPE html><html lang='en' class='view-grid'><head>" +
+            r"<script>const theme = 'system';" + "\n" +
+            r"if (theme === 'dark' || (theme === 'system' && (window.matchMedia('(prefers-color-scheme: dark)').matches))) {" + "\n" +
+            r"  document.documentElement.classList.add('dark');" + "\n" +
+            r"}" + "\n" +
+            r"if (theme === 'dusk' || (theme === 'system' && (window.matchMedia('(prefers-color-scheme: light)').matches))) {" + "\n" +
+            r"  document.documentElement.classList.add('dusk');" + "\n" +
+            r"}</script><style>" +
+            r"body { margin: 0; }" + "\n" +
+            r".bg-white { --tw-bg-opacity: 1; background-color: #ffffff; }" + "\n" +
+            r".bg-gray-100 { --tw-bg-opacity: 1; background-color: #e9eaed; }" + "\n" +
+            r":is(.dusk .dusk\:bg-gray-100) { --tw-bg-opacity: 1; background-color: #e9eaed; }" + "\n" +
+            r":is(.dusk .dusk\:bg-gray-700) { --tw-bg-opacity: 1; background-color: #232428; }" + "\n" +
+            big_is_sel + r" { height: 50px; width: 120px; }" + "\n" +
+            r"</style></head><body class='bg-white dusk:bg-gray-100'>" +
+            r"<div id='hero' class='hero-card bg-gray-100 dusk:bg-gray-700'></div>" +
+            r"</body></html>"
+        )
+        val parsed_nodes = parse_html(raw_html)
+        val pruned_html = simple_web_prune_unmatched_rule_css_vars(raw_html, parsed_nodes)
+        val frame = simple_web_layout_render_html_presentable_engine2d(pruned_html, 120, 100, "software")
+        expect(frame.pixels[20 * 120 + 80]).to_equal(0xFF232428u32)
+        expect(frame.pixels[80 * 120 + 80]).to_equal(0xFFE9EAEDu32)
+
+    it "preserves @property guaranteed-invalid defaults, separates adjacent var()var() tokens, and composes per-element Tailwind v4 gradients + HelloBar grid tracks (Deno.com parity)":
+        # @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+        step("Verify @property without initial-value stays guaranteed-invalid globally while per-element .bg-gradient-to-r.from-offblack.via-offblack/55.to-transparent and grid-template-rows:1fr render accurately")
+        val html = (
+            r"<!DOCTYPE html><html lang='en'><head><style>" +
+            r"@property --tw-gradient-position { syntax: '*'; inherits: false; }" + "\n" +
+            r"@property --tw-gradient-from { syntax: '<color>'; inherits: false; initial-value: #0000; }" + "\n" +
+            r"@property --tw-gradient-via { syntax: '<color>'; inherits: false; initial-value: #0000; }" + "\n" +
+            r"@property --tw-gradient-to { syntax: '<color>'; inherits: false; initial-value: #0000; }" + "\n" +
+            r"@property --tw-gradient-stops { syntax: '*'; inherits: false; }" + "\n" +
+            r"@property --tw-gradient-via-stops { syntax: '*'; inherits: false; }" + "\n" +
+            r"@property --tw-gradient-from-position { syntax: '<length-percentage>'; inherits: false; initial-value: 0%; }" + "\n" +
+            r"@property --tw-gradient-via-position { syntax: '<length-percentage>'; inherits: false; initial-value: 50%; }" + "\n" +
+            r"@property --tw-gradient-to-position { syntax: '<length-percentage>'; inherits: false; initial-value: 100%; }" + "\n" +
+            r":root { --color-offblack: #121417; --color-runtime: #70ffaf; }" + "\n" +
+            r"body { margin: 0; background-color: #001319; }" + "\n" +
+            r".grid { display: grid; }" + "\n" +
+            r".grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }" + "\n" +
+            r".absolute { position: absolute; }" + "\n" +
+            r".-top-full { top: -100%; }" + "\n" +
+            r".opacity-0 { opacity: 0; }" + "\n" +
+            r".from-other { --tw-gradient-from: #ff0055; --tw-gradient-stops: var(--tw-gradient-via-stops,var(--tw-gradient-position),var(--tw-gradient-from)var(--tw-gradient-from-position),var(--tw-gradient-to)var(--tw-gradient-to-position)); }" + "\n" +
+            r".bg-gradient-to-r { --tw-gradient-position: to right in oklab; background-image: linear-gradient(var(--tw-gradient-stops)); }" + "\n" +
+            r".from-offblack { --tw-gradient-from: var(--color-offblack); --tw-gradient-stops: var(--tw-gradient-via-stops,var(--tw-gradient-position),var(--tw-gradient-from)var(--tw-gradient-from-position),var(--tw-gradient-to)var(--tw-gradient-to-position)); }" + "\n" +
+            r".via-offblack\/55 { --tw-gradient-via: color-mix(in oklab,var(--color-offblack)55%,transparent); --tw-gradient-via-stops: var(--tw-gradient-position),var(--tw-gradient-from)var(--tw-gradient-from-position),var(--tw-gradient-via)var(--tw-gradient-via-position),var(--tw-gradient-to)var(--tw-gradient-to-position); }" + "\n" +
+            r".to-transparent { --tw-gradient-to: transparent; --tw-gradient-stops: var(--tw-gradient-via-stops,var(--tw-gradient-position),var(--tw-gradient-from)var(--tw-gradient-from-position),var(--tw-gradient-to)var(--tw-gradient-to-position)); }" + "\n" +
+            r".hellobar { height: 40px; background-color: var(--color-runtime); }" + "\n" +
+            r".hero { width: 200px; height: 60px; }" + "\n" +
+            r"</style></head><body>" +
+            r"<div class='grid grid-cols-1' style='grid-template-rows:auto 1fr;'>" +
+            r"<a class='absolute -top-full opacity-0' href='#main'>Skip</a>" +
+            r"<div class='grid grid-cols-1' style='grid-template-rows:1fr;'><div class='hellobar'></div></div>" +
+            r"<div id='hero' class='hero bg-gradient-to-r from-offblack via-offblack/55 to-transparent'></div>" +
+            r"</div></body></html>"
+        )
+        val frame = simple_web_layout_render_html_presentable_engine2d(html, 200, 120, "software")
+        # Top HelloBar sits at y=0..39 in #70ffaf (not collapsed to 1px and not displaced by off-screen skip link)
+        expect(frame.pixels[10 * 200 + 100]).to_equal(0xFF70FFAFu32)
+        # Left edge of hero gradient (y=60, x=4) starts near #121417 over #001319, never polluted by .from-other (#ff0055)
+        val left_px = frame.pixels[60 * 200 + 4]
+        val left_r = ((left_px >> 16) & 255u32) as i32
+        expect(left_r).to_be_greater_than(12)
+        expect(left_r).to_be_less_than(28)
+        # Far right edge of hero gradient (y=60, x=196) fades to transparent revealing #001319 (r < 5, b > 20)
+        val right_px = frame.pixels[60 * 200 + 196]
+        val right_r = ((right_px >> 16) & 255u32) as i32
+        val right_b = (right_px & 255u32) as i32
+        expect(right_r).to_be_less_than(5)
+        expect(right_b).to_be_greater_than(20)
+
+    it "resolves inline style custom properties into class var() rules and symmetric SVG radialGradient halo stops (Radix UI parity)":
+        # @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+        step("Verify next-themes FOUC light-theme bootstrap, inline --height:0 -> .rt-r-h, and 7-stop SVG halo gradient stop-color resolution")
+        val html = (
+            r"<!DOCTYPE html><html lang='en'><head>" +
+            r"<script>((a,b,c)=>{let i=document.documentElement;if(window.matchMedia('(prefers-color-scheme: dark)').matches)i.classList.add('dark-theme');else i.classList.add('light-theme')})('class','theme',{'light':'light-theme','dark':'dark-theme'})</script>" +
+            r"<style>" +
+            r":root, .light, .light-theme { --indigo-a7: #1f51e447; --violet-6: #d4cafe; --purple-9: #8e4ec6; }" + "\n" +
+            r".dark, .dark-theme { --violet-6: #473876; }" + "\n" +
+            r":where(.radix-themes) { --color-background: #ffffff; }" + "\n" +
+            r"body { margin: 0; background-color: #ffffff; }" + "\n" +
+            r".rt-r-h { height: var(--height); }" + "\n" +
+            r"</style></head><body>" +
+            r"<div class='radix-themes'>" +
+            r"<div id='hdr' style='--height:0' class='rt-Box rt-r-h'><div style='position:absolute;height:48px'></div></div>" +
+            r"<svg width='120' height='80' viewBox='0 0 120 80' fill='none' style='opacity:0.5;--color-background-image-base:var(--color-background);--color-background-image-accent-1:var(--indigo-a7);--color-background-image-accent-2:var(--violet-6);--color-background-image-accent-3:var(--purple-9)'>" +
+            r"<defs><radialGradient id='g0'>" +
+            r"<stop stop-color='var(--color-background-image-base)'></stop>" +
+            r"<stop offset='0.08' stop-color='var(--color-background-image-accent-1)'></stop>" +
+            r"<stop offset='0.36' stop-color='var(--color-background-image-accent-2)'></stop>" +
+            r"<stop offset='0.65' stop-color='var(--color-background-image-base)'></stop>" +
+            r"<stop offset='0.80' stop-color='var(--color-background-image-accent-3)'></stop>" +
+            r"<stop offset='0.94' stop-color='var(--color-background-image-base)'></stop>" +
+            r"<stop offset='1' stop-color='var(--color-background-image-base)'></stop>" +
+            r"</radialGradient></defs>" +
+            r"<rect x='0' y='0' width='120' height='80' fill='url(#g0)'></rect>" +
+            r"</svg></div></body></html>"
+        )
+        val frame = simple_web_layout_render_html_presentable_engine2d(html, 120, 80, "software")
+        # 0.5 * #d4cafe + 0.5 * #ffffff = rgb(234, 229, 254) = 0xFFEAE5FE (soft lavender, starting at y=0!)
+        val px = frame.pixels[10 * 120 + 60]
+        val r = ((px >> 16) & 255u32) as i32
+        val g = ((px >> 8) & 255u32) as i32
+        val b = (px & 255u32) as i32
+        expect(r).to_be_greater_than(228)
+        expect(r).to_be_less_than(250)
+        expect(g).to_be_greater_than(222)
+        expect(g).to_be_less_than(248)
+        expect(b).to_be_greater_than(250)
+
+    it "collapses unstyled empty bookmark <a id=\"home\"></a> without affecting CSS-styled empty anchors, evaluates @container size queries, and keeps _css_extract_cache sound (Redis.io parity)":
+        # @req REQ-BROWSER-WAVE5-CSS-SITES-PARITY
+        step("Verify <a id=\"home\" tabindex=\"-1\"></a> takes 0px before top banner, @container (max-width: 640px) applies at 640x400, #fx * styled empty <a> keeps height, and style_key cache hits + invalidates soundly")
+        val head_css = (
+            r"<!DOCTYPE html><html lang='en' class='docs-dark-mode docs-light-mode'><head><style>" +
+            r"* { box-sizing: border-box; margin: 0; padding: 0; }" + "\n" +
+            r"a { color: inherit; text-decoration: none; }" + "\n" +
+            r".docs-light-mode { --top-bg: #163341; }" + "\n" +
+            r".docs-dark-mode { --top-bg: #000000; }" + "\n" +
+            r".top-banner { height: 36px; background-color: var(--top-bg); }" + "\n" +
+            r".grid-box { background-color: #991b1b; height: 40px; }" + "\n" +
+            r"@container (max-width: 640px) { .grid-box { background-color: #091a23; } }" + "\n" +
+            r"#fx * { display: block; width: 60px; height: 12px; background-color: #10b981; }" + "\n" +
+            r"</style></head>"
+        )
+        val redis_html_1 = head_css + (
+            r"<body>" +
+            r"<a id='home' tabindex='-1'></a>" +
+            r"<div class='top-banner'></div>" +
+            r"<div class='grid-box'></div>" +
+            r"<div id='fx'><a id='x1'></a></div>" +
+            r"</body></html>"
+        )
+        val redis_html_2 = head_css + (
+            r"<body>" +
+            r"<a id='home' tabindex='-1'></a>" +
+            r"<div class='top-banner'><span>Frame2</span></div>" +
+            r"<div class='grid-box'></div>" +
+            r"<div id='fx'><a id='x1'></a></div>" +
+            r"</body></html>"
+        )
+        simple_web_configure_media_preferences("light", "no-preference")
+        simple_web_layout_css_extract_cache_reset()
+        val frame1 = simple_web_layout_render_html_presentable_engine2d(redis_html_1, 640, 120, "software")
+        expect(simple_web_layout_css_extract_cache_misses()).to_equal(1)
+        # y=4, x=400 is inside .top-banner (#163341), NOT shifted down by an 18px phantom line box
+        expect(frame1.pixels[4 * 640 + 400]).to_equal(0xFF163341u32)
+        # y=48, x=400 is inside .grid-box (#091a23 from @container (max-width: 640px))
+        expect(frame1.pixels[48 * 640 + 400]).to_equal(0xFF091A23u32)
+        # y=80, x=20 is inside #fx > a#x1 (#10b981, preserved because ancestor #fx is styled in CSS)
+        expect(frame1.pixels[80 * 640 + 20]).to_equal(0xFF10B981u32)
+        # Second document with identical <style>/<html> and mutated <body> hits _css_extract_cache style_key path!
+        val frame2 = simple_web_layout_render_html_presentable_engine2d(redis_html_2, 640, 120, "software")
+        expect(simple_web_layout_css_extract_cache_hits()).to_be_greater_than(0)
+        expect(frame2.pixels[4 * 640 + 400]).to_equal(0xFF163341u32)
+        expect(frame2.pixels[48 * 640 + 400]).to_equal(0xFF091A23u32)
+        expect(frame2.pixels[80 * 640 + 20]).to_equal(0xFF10B981u32)

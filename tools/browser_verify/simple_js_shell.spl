@@ -1,0 +1,323 @@
+# Simple JS Conformance Shell (`simple_js_shell.spl`)
+#
+# Thin CLI wrapper around Simple's real JS engine (`js_parse_program_result` + `JsInterpreter`),
+# compatible with `test262-harness` / `eshost` conventions and SDN expectation
+# manifest ratcheting.
+#
+# Usage:
+#   bin/simple run tools/browser_verify/simple_js_shell.spl -- -e "1 + 2"
+#   bin/simple run tools/browser_verify/simple_js_shell.spl -- <file.js>
+#   bin/simple run tools/browser_verify/simple_js_shell.spl -- --test262-smoke [--format=sdn|json] [--manifest=<path.sdn>]
+
+use std.nogc_sync_mut.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.js_error.{JsLogger, LogLevel}
+use std.nogc_sync_mut.js.engine.parser.{js_parse_program_result}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.common.browser_verify.expectation_manifest.{
+    ExpectationStatus, ExpectationManifest,
+    expectation_manifest_new, parse_expectation_manifest_sdn, evaluate_ratchet
+}
+use std.common.browser_verify.test262_runner.{
+    JsEvalOutcome, parse_test262_frontmatter, evaluate_test262_case,
+    builtin_test262_smoke_corpus, run_test262_corpus,
+    format_test262_summary_sdn, format_test262_summary_json
+}
+use std.io_runtime.{get_args, file_exists, read_file, exit}
+
+fn _display_js_value(value: JsValue) -> text:
+    match value:
+        case JsValue.Undefined: "undefined"
+        case JsValue.Null: "null"
+        case JsValue.Boolean(v):
+            if v: "true" else: "false"
+        case JsValue.Number(v):
+            val s = v.to_text()
+            val blen = s.byte_len()
+            if blen >= 2 and s.ends_with(".0"):
+                return s.substring(0, blen - 2)
+            s
+        case JsValue.String(v): v
+        case JsValue.BigInt(v): v + "n"
+        case JsValue.Object(_): "[object Object]"
+        case JsValue.Array(_): "[object Array]"
+        case JsValue.Function(_): "[Function]"
+        case JsValue.Symbol(_): "Symbol()"
+
+fn _classify_error_type(raw_msg: text) -> text:
+    if raw_msg.contains("Test262Error"):
+        return "Test262Error"
+    if raw_msg.contains("SyntaxError"):
+        return "SyntaxError"
+    if raw_msg.contains("TypeError"):
+        return "TypeError"
+    if raw_msg.contains("ReferenceError"):
+        return "ReferenceError"
+    if raw_msg.contains("RangeError"):
+        return "RangeError"
+    if raw_msg.contains("URIError"):
+        return "URIError"
+    if raw_msg.contains("EvalError"):
+        return "EvalError"
+    "Error"
+
+fn _recover_thrown_object_error(interp: JsInterpreter, fallback_msg: text) -> (text, text):
+    if val Some(name_val) = interp.lookup_global_value("__t262_last_error_name"):
+        match name_val:
+            case JsValue.String(ename):
+                if ename != "":
+                    var emsg = fallback_msg
+                    if val Some(msg_val) = interp.lookup_global_value("__t262_last_error_msg"):
+                        match msg_val:
+                            case JsValue.String(m): emsg = m
+                            case _: pass_dn
+                    return (ename, emsg)
+            case _: pass_dn
+
+    var oid = interp.object_store.next_id - 1
+    var scanned = 0
+    while oid >= 0 and scanned < 32:
+        match interp.get_object_property(oid, "name"):
+            case JsValue.String(ename):
+                if (ename == "TypeError" or ename == "RangeError" or ename == "ReferenceError"
+                    or ename == "SyntaxError" or ename == "Test262Error" or ename == "Error"):
+                    var emsg = ename
+                    match interp.get_object_property(oid, "message"):
+                        case JsValue.String(m):
+                            if m != "":
+                                emsg = m
+                        case _: pass_dn
+                    return (ename, emsg)
+            case _: pass_dn
+        oid = oid - 1
+        scanned = scanned + 1
+
+    (_classify_error_type(fallback_msg), fallback_msg)
+
+# Real JS evaluation adapter wired directly to Simple's `js_parse_program_result` + `JsInterpreter`
+fn eval_js_on_simple_engine(source: text) -> JsEvalOutcome:
+    match js_parse_program_result(source):
+        case Err(parse_err_msg):
+            return JsEvalOutcome(
+                ok: false,
+                phase: "parse",
+                error_type: "SyntaxError",
+                message: parse_err_msg,
+                value_text: ""
+            )
+        case Ok(stmts):
+            val logger = JsLogger.new("simple-js-shell", LogLevel.Error)
+            var interp = JsInterpreter.new(logger)
+            interp.node_compat_enabled = false
+            interp.setup_globals()
+            val exec_res = interp.execute(stmts)
+            match exec_res:
+                case Err(runtime_err):
+                    if runtime_err.message == "Uncaught: [object Object]":
+                        val recovered = _recover_thrown_object_error(interp, runtime_err.message)
+                        return JsEvalOutcome(
+                            ok: false,
+                            phase: "runtime",
+                            error_type: recovered.0,
+                            message: recovered.1,
+                            value_text: ""
+                        )
+                    return JsEvalOutcome(
+                        ok: false,
+                        phase: "runtime",
+                        error_type: _classify_error_type(runtime_err.message),
+                        message: runtime_err.message,
+                        value_text: ""
+                    )
+                case Ok(val_out):
+                    val _ = interp.drain_pending_microtasks()
+                    if val Some(async_err_val) = interp.lookup_global_value("__t262_async_err"):
+                        match async_err_val:
+                            case JsValue.String(aerr):
+                                if aerr != "":
+                                    return JsEvalOutcome(
+                                        ok: false,
+                                        phase: "runtime",
+                                        error_type: _classify_error_type(aerr),
+                                        message: aerr,
+                                        value_text: ""
+                                    )
+                            case _: pass_dn
+                    var requires_async_done = false
+                    if val Some(exp_val) = interp.lookup_global_value("__t262_expect_async_done"):
+                        match exp_val:
+                            case JsValue.Boolean(flag): requires_async_done = flag
+                            case _: pass_dn
+                    if requires_async_done:
+                        if val Some(done_val) = interp.lookup_global_value("__t262_async_done"):
+                            match done_val:
+                                case JsValue.Boolean(done_flag):
+                                    if not done_flag:
+                                        return JsEvalOutcome(
+                                            ok: false,
+                                            phase: "runtime",
+                                            error_type: "Test262Error",
+                                            message: "Async test did not invoke $DONE() before microtask queue quiescence",
+                                            value_text: ""
+                                        )
+                                case _: pass_dn
+                    JsEvalOutcome(
+                        ok: true,
+                        phase: "ok",
+                        error_type: "",
+                        message: "",
+                        value_text: _display_js_value(val_out)
+                    )
+
+fn _extract_cli_args() -> [text]:
+    val raw = get_args()
+    var start = 0
+    var i = 0
+    val n = raw.len()
+    while i < n:
+        val a = raw[i]
+        if a.ends_with("simple_js_shell.spl"):
+            start = i + 1
+        i = i + 1
+    if start < n and raw[start] == "--":
+        start = start + 1
+    var out: [text] = []
+    var j = start
+    while j < n:
+        if raw[j] != "--":
+            out.push(raw[j])
+        j = j + 1
+    out
+
+fn _print_usage():
+    print "Usage: simple_js_shell.spl [options] [<file.js>]"
+    print "  -e <code>               Evaluate inline JavaScript snippet"
+    print "  <file.js>               Execute JS or Test262 file"
+    print "  --test262-smoke         Run built-in Test262 conformance smoke suite"
+    print "  --format=sdn|json       Output format for --test262-smoke (default: sdn)"
+    print "  --manifest=<path.sdn>   Evaluate expectation ratchet against SDN manifest"
+    print "  --version               Print Simple JS shell version"
+    print "  --help                  Show this message"
+
+fn _shell_finish(code: i64) -> i64:
+    if code != 0:
+        exit(code as i32)
+    0
+
+fn main() -> i64:
+    val args = _extract_cli_args()
+    if args.len() == 0:
+        _print_usage()
+        return 0
+
+    var format = "sdn"
+    var manifest_path = ""
+    var run_smoke = false
+    var eval_snippet = ""
+    var has_eval = false
+    var file_target = ""
+
+    var i = 0
+    val argc = args.len()
+    while i < argc:
+        val arg = args[i]
+        if arg == "--help" or arg == "-h":
+            _print_usage()
+            return 0
+        elif arg == "--version" or arg == "-v":
+            print "Simple JS Conformance Shell v1.0.0 (pure-Simple Test262/eshost adapter)"
+            return 0
+        elif arg == "--test262-smoke":
+            run_smoke = true
+        elif arg.starts_with("--format="):
+            val abytes = arg.byte_len()
+            format = arg.substring(9, abytes).trim().to_lower()
+        elif arg == "--format":
+            if i + 1 < argc:
+                format = args[i + 1].trim().to_lower()
+                i = i + 1
+        elif arg.starts_with("--manifest="):
+            val abytes = arg.byte_len()
+            manifest_path = arg.substring(11, abytes).trim()
+        elif arg == "--manifest":
+            if i + 1 < argc:
+                manifest_path = args[i + 1].trim()
+                i = i + 1
+        elif arg == "-e":
+            if i + 1 >= argc:
+                print "simple_js_shell: missing code argument after -e"
+                return _shell_finish(1)
+            has_eval = true
+            eval_snippet = args[i + 1]
+            i = i + 1
+        elif not arg.starts_with("-"):
+            file_target = arg
+        else:
+            print "simple_js_shell: unknown option: " + arg
+            return _shell_finish(1)
+        i = i + 1
+
+    if format != "sdn" and format != "json":
+        print "simple_js_shell: unsupported --format=" + format + " (expected sdn or json)"
+        return _shell_finish(1)
+
+    if has_eval:
+        val res = eval_js_on_simple_engine(eval_snippet)
+        if res.ok:
+            if res.value_text != "" and res.value_text != "undefined":
+                print res.value_text
+            return 0
+        print res.error_type + ": " + res.message
+        return _shell_finish(1)
+
+    if run_smoke:
+        val corpus = builtin_test262_smoke_corpus()
+        val summary = run_test262_corpus(corpus, eval_js_on_simple_engine)
+        var manifest: ExpectationManifest = expectation_manifest_new("test262-smoke", 88.0, [])
+        if manifest_path != "":
+            if not file_exists(manifest_path):
+                print "simple_js_shell: manifest file not found: " + manifest_path
+                return _shell_finish(1)
+            val raw_sdn = read_file(manifest_path)
+            match parse_expectation_manifest_sdn(raw_sdn):
+                case Ok(parsed_manifest):
+                    manifest = parsed_manifest
+                case Err(err_msg):
+                    print "simple_js_shell: invalid SDN manifest: " + err_msg
+                    return _shell_finish(1)
+        val diff = evaluate_ratchet(manifest, summary.outcomes)
+        if format == "json":
+            print format_test262_summary_json(summary, Some(diff))
+        else:
+            print format_test262_summary_sdn(summary, Some(diff))
+        if not diff.gate_passed:
+            return _shell_finish(1)
+        return 0
+
+    if file_target != "":
+        if not file_exists(file_target):
+            print "simple_js_shell: file not found: " + file_target
+            return _shell_finish(1)
+        val source = read_file(file_target)
+        val meta_res = parse_test262_frontmatter(source)
+        match meta_res:
+            case Ok(meta):
+                if meta.has_frontmatter:
+                    val outcome = evaluate_test262_case(file_target, source, eval_js_on_simple_engine)
+                    if outcome.actual == ExpectationStatus.Pass:
+                        return 0
+                    print "Test262 FAIL (" + file_target + "): " + outcome.message
+                    return _shell_finish(1)
+            case Err(fm_err):
+                print "SyntaxError: " + fm_err
+                return _shell_finish(1)
+
+        val direct = eval_js_on_simple_engine(source)
+        if direct.ok:
+            if direct.value_text != "" and direct.value_text != "undefined":
+                print direct.value_text
+            return 0
+        print direct.error_type + ": " + direct.message
+        return _shell_finish(1)
+
+    _print_usage()
+    0

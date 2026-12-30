@@ -1,0 +1,119 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @tag: unit, compiler, mir, memory
+# Single-pass memoized RSF body flags cache parity and caching behavior.
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_has_body_hazard_v1, rsf_has_error_recovery_v1, rsf_body_has_lambda_v1}
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+
+fn _dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1)
+
+fn _dummy_type() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _dummy_span())
+
+fn _expr(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, type_: Some(_dummy_type()), span: _dummy_span())
+
+fn _stmt_expr(expr: HirExpr) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Expr(expr), span: _dummy_span())
+
+fn _block(stmts: [HirStmt]) -> HirBlock:
+    HirBlock(stmts: stmts, has: false, value: _expr(HirExprKind.UnitLit), span: _dummy_span())
+
+fn _make_fn(sym_id: i64, name: text, body: HirBlock) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        type_params: [],
+        params: [],
+        return_type: _dummy_type(),
+        body: body,
+        effects: [],
+        is_async: false,
+        has_suspension: false,
+        is_static: false,
+        is_public: false,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        is_generic_template: false,
+        is_gpu_kernel: false,
+        span: _dummy_span()
+    )
+
+fn _new_ml() -> MirLowering:
+    val syms = SymbolTable.new()
+    MirLowering.new(syms)
+
+fn _check_parity(ml: MirLowering, f: HirFunction, expected_flags: i64):
+    val scanned = ml.rsf_scan_body_flags_v1(f.body)
+    expect(scanned).to_equal(expected_flags)
+    expect((scanned & RSF_BODY_FLAG_HAZARD) != 0).to_equal(rsf_has_body_hazard_v1(f.body))
+    expect((scanned & RSF_BODY_FLAG_ERROR) != 0).to_equal(rsf_has_error_recovery_v1(f.body))
+    expect((scanned & RSF_BODY_FLAG_LAMBDA) != 0).to_equal(rsf_body_has_lambda_v1(f.body))
+    expect((scanned & RSF_BODY_FLAG_TRANSIENT_SCOPE) != 0).to_equal(ml.rsf_has_transient_scope_control_v1(f.body))
+
+describe "RSF body flags single-pass cache":
+    it "reports zero flags for a clean function body":
+        val ml = _new_ml()
+        val f = _make_fn(10, "clean", _block([_stmt_expr(_expr(HirExprKind.IntLit(42, None)))]))
+        _check_parity(ml, f, 0)
+        expect(ml.rsf_fn_has_body_hazard_v1(f)).to_equal(false)
+        expect(ml.rsf_fn_has_error_recovery_v1(f)).to_equal(false)
+        expect(ml.rsf_fn_has_lambda_v1(f)).to_equal(false)
+        expect(ml.rsf_fn_has_transient_scope_control_v1(f)).to_equal(false)
+
+    it "sets HAZARD bit without ERROR for Try":
+        val ml = _new_ml()
+        val inner = _expr(HirExprKind.IntLit(1, None))
+        val f = _make_fn(11, "with_try", _block([_stmt_expr(_expr(HirExprKind.Try(inner)))]))
+        _check_parity(ml, f, RSF_BODY_FLAG_HAZARD)
+
+    it "sets both HAZARD and ERROR bits for HirExprKind.Error":
+        val ml = _new_ml()
+        val f = _make_fn(12, "with_err", _block([_stmt_expr(_expr(HirExprKind.Error))]))
+        _check_parity(ml, f, RSF_BODY_FLAG_HAZARD | RSF_BODY_FLAG_ERROR)
+
+    it "sets LAMBDA bit for closures":
+        val ml = _new_ml()
+        val lam = _expr(HirExprKind.Lambda([], _expr(HirExprKind.IntLit(0, None)), []))
+        val f = _make_fn(13, "with_lam", _block([_stmt_expr(lam)]))
+        _check_parity(ml, f, RSF_BODY_FLAG_LAMBDA)
+
+    it "sets TRANSIENT_SCOPE bit for transient scope calls":
+        val ml = _new_ml()
+        val callee = _expr(HirExprKind.NamedVar(SymbolId(id: 99), "transient_scope_enter"))
+        val call_e = _expr(HirExprKind.Call(callee, [], []))
+        val f = _make_fn(14, "with_ts", _block([_stmt_expr(call_e)]))
+        _check_parity(ml, f, RSF_BODY_FLAG_TRANSIENT_SCOPE)
+
+    it "sets all four bits and caches per symbol id":
+        var ml = _new_ml()
+        val lam = _expr(HirExprKind.Lambda([], _expr(HirExprKind.IntLit(0, None)), []))
+        val callee = _expr(HirExprKind.NamedVar(SymbolId(id: 99), "transient_scope_enter"))
+        val call_e = _expr(HirExprKind.Call(callee, [], []))
+        val body = _block([
+            _stmt_expr(_expr(HirExprKind.Error)),
+            _stmt_expr(lam),
+            _stmt_expr(call_e),
+            _stmt_expr(_expr(HirExprKind.Try(_expr(HirExprKind.UnitLit))))
+        ])
+        val f = _make_fn(42, "with_all", body)
+        _check_parity(ml, f, RSF_BODY_FLAG_ALL)
+        expect(ml.rsf_body_flags_cache.has(42)).to_equal(false)
+        val cached = ml.rsf_ensure_body_flags_v1(f)
+        expect(cached).to_equal(RSF_BODY_FLAG_ALL)
+        expect(ml.rsf_body_flags_cache.has(42)).to_equal(true)
+        expect(ml.rsf_cached_body_flags_v1(f)).to_equal(RSF_BODY_FLAG_ALL)
+        expect(ml.rsf_fn_has_body_hazard_v1(f)).to_equal(true)
+        expect(ml.rsf_fn_has_error_recovery_v1(f)).to_equal(true)
+        expect(ml.rsf_fn_has_lambda_v1(f)).to_equal(true)
+        expect(ml.rsf_fn_has_transient_scope_control_v1(f)).to_equal(true)

@@ -6904,8 +6904,29 @@ int64_t __simple_rt_string_byte_at(int64_t string, int64_t index) {
 
 int64_t rt_string_char_at(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string(string);
-    if (!s || index < 0 || (uint64_t)index >= s->len) return rt_core_nil();
-    return rt_string_new((const uint8_t*)s->data + index, 1);
+    if (!s) return rt_core_nil();
+    if (index < 0 || (uint64_t)index >= s->len) {
+        return rt_string_new((const uint8_t*)"", 0);
+    }
+    const uint8_t* data = (const uint8_t*)s->data;
+    uint64_t len = s->len;
+    if (spl_core_string_is_ascii(s)) {
+        return rt_string_new(data + index, 1);
+    }
+    uint64_t cp = 0;
+    for (uint64_t i = 0; i < len;) {
+        uint8_t lead = data[i];
+        uint64_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= len) width = 4;
+        if (cp == (uint64_t)index) {
+            return rt_string_new(data + i, width);
+        }
+        i += width;
+        cp += 1;
+    }
+    return rt_string_new((const uint8_t*)"", 0);
 }
 
 /* One checked allocation owner for infallible tagged text concatenation.
@@ -19047,8 +19068,8 @@ int64_t rt_clear(int64_t receiver) {
 
 /* Per-code-point text index (ADR-005), negative counts from the end, and an
  * out-of-range index panics with the same message as the Rust runtime's
- * rt_index_get and the interpreter. rt_string_char_at keeps its byte/nil
- * over-run policy for char_at callers. */
+ * rt_index_get and the interpreter. rt_string_char_at is code-point indexed
+ * and returns empty text for negative or out-of-range indices (2026-12-30). */
 static int64_t rt_string_index_checked(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string(string);
     const uint8_t* p = s ? (const uint8_t*)s->data : NULL;

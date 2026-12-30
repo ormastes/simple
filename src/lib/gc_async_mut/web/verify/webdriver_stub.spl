@@ -1,0 +1,755 @@
+# Minimal W3C WebDriver HTTP/JSON Command Router (`WebDriverServerStub`)
+#
+# Drives real Simple `BrowserSession` instances in-memory without external OS
+# daemons so WPT harnesses and WebDriver integration tests can exercise:
+#   - `GET /status`
+#   - `POST /session`
+#   - `DELETE /session/{id}`
+#   - `POST /session/{id}/url` & `GET /session/{id}/url`
+#   - `GET /session/{id}/title`
+#   - `POST /session/{id}/execute/sync`
+#   - `GET /session/{id}/screenshot`
+#   - `GET /session/{id}/window/rect` & `POST /session/{id}/window/rect`
+
+use std.common.base_encoding.base64.{base64_decode, base64_encode_bytes}
+use std.common.json.field_scan.{json_scan_field, json_scan_field_raw}
+use std.common.string_core.{bytes_to_text}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use lib.js.types.js_types.{JsValue}
+
+# reason: W3C WebDriver window rect uses integer CSS pixel coordinates and dimensions
+@allow(primitive_api)
+pub struct WebDriverWindowRect:
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+
+# reason: WebDriver screenshot summary exposes integer frame dimensions, non-blank pixel count, hash, and base64 PNG
+@allow(primitive_api)
+pub struct WebDriverScreenshotSummary:
+    width: i32
+    height: i32
+    pixel_hash: text
+    non_blank_pixels: i64
+    format: text
+    base64_data: text
+
+# reason: WebDriver HTTP response envelope carries integer HTTP status code, MIME content type, and JSON payload
+@allow(primitive_api)
+pub struct WebDriverHttpResponse:
+    status_code: i32
+    content_type: text
+    body_json: text
+
+class _WebDriverManagedSession:
+    session_id: text
+    browser: BrowserSession
+    effective_url: text
+    window_x: i32
+    window_y: i32
+    window_width: i32
+    window_height: i32
+    active: bool
+
+fn _esc_json(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _wd_ok_json(raw_value_json: text) -> WebDriverHttpResponse:
+    val lb = r"{"
+    val rb = r"}"
+    WebDriverHttpResponse(
+        status_code: 200,
+        content_type: "application/json; charset=utf-8",
+        body_json: lb + "\"value\":" + raw_value_json + rb
+    )
+
+fn _wd_err_json(status_code: i32, error_code: text, message: text) -> WebDriverHttpResponse:
+    val lb = r"{"
+    val rb = r"}"
+    WebDriverHttpResponse(
+        status_code: status_code,
+        content_type: "application/json; charset=utf-8",
+        body_json: (
+            lb + "\"value\":" + lb + "\"error\":\"" + _esc_json(error_code) +
+            "\",\"message\":\"" + _esc_json(message) +
+            "\",\"stacktrace\":\"\"" + rb + rb
+        )
+    )
+
+fn _hex_nibble_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    -1
+
+fn _percent_decode(encoded: text) -> text:
+    if not encoded.contains("%"):
+        return encoded
+    val n = encoded.byte_len()
+    var out_bytes: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        val b = encoded.byte_at(i).to_i64()
+        if b == 37 and i + 2 < n:
+            val hi = _hex_nibble_val(encoded.byte_at(i + 1).to_i64())
+            val lo = _hex_nibble_val(encoded.byte_at(i + 2).to_i64())
+            if hi >= 0 and lo >= 0:
+                out_bytes.push(((hi << 4) | lo).to_u8())
+                i = i + 3
+                continue
+        out_bytes.push(b.to_u8())
+        i = i + 1
+    bytes_to_text(out_bytes)
+
+fn _decode_data_html_url(url: text) -> Option<text>:
+    if not url.lower().starts_with("data:text/html"):
+        return None
+    val comma_idx = url.index_of(",")
+    if comma_idx < 0:
+        return None
+    val header = url.substring(0, comma_idx).lower()
+    val payload = url.substring(comma_idx + 1, url.byte_len())
+    if header.contains(";base64"):
+        return Some(base64_decode(payload))
+    Some(_percent_decode(payload))
+
+fn _is_ident_byte(b: i64) -> bool:
+    (
+        (b >= 48 and b <= 57) or
+        (b >= 65 and b <= 90) or
+        (b >= 97 and b <= 122) or
+        b == 95 or b == 36
+    )
+
+fn _script_has_return_keyword(script: text) -> bool:
+    if not script.contains("return"):
+        return false
+    val n = script.byte_len()
+    var i: i64 = 0
+    var quote: i64 = 0
+    while i < n:
+        val b = script.byte_at(i).to_i64()
+        if quote != 0:
+            if b == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if (
+            b == 114 and i + 6 <= n and
+            script.substring(i, i + 6) == "return"
+        ):
+            val prev_ok = if i == 0: true else: not _is_ident_byte(script.byte_at(i - 1).to_i64())
+            val next_ok = if i + 6 >= n: true else: not _is_ident_byte(script.byte_at(i + 6).to_i64())
+            if prev_ok and next_ok:
+                return true
+        i = i + 1
+    false
+
+fn _format_js_number_json(n: f64) -> text:
+    if n != n:
+        return "null"
+    val as_i = n.to_i64()
+    if as_i.to_f64() == n:
+        return as_i.to_text()
+    n.to_text()
+
+fn _js_value_to_json(val_js: JsValue) -> text:
+    match val_js:
+        JsValue.Undefined: "null"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n): _format_js_number_json(n)
+        JsValue.String(s): "\"" + _esc_json(s) + "\""
+        JsValue.BigInt(bi): "\"" + _esc_json(bi) + "\""
+        _: r"{}"
+
+fn _hex_u64(v: i64) -> text:
+    val digits = "0123456789abcdef"
+    var chars: [text] = []
+    var shift: i64 = 60
+    while shift >= 0:
+        val nib = (v >> shift) & 15
+        chars.push(digits.substring(nib, nib + 1))
+        shift = shift - 4
+    chars.join("")
+
+fn _hash_pixels_fnv1a(pixels: [u32]) -> (text, i64):
+    var h: i64 = 0x14650FB0739D0383
+    val prime: i64 = 0x100000001B3
+    var non_blank: i64 = 0
+    val bg: u32 = if pixels.len() > 0: pixels[0] else: 0xFFFFFFFFu32
+    var i = 0
+    while i < pixels.len():
+        val px = pixels[i]
+        if px != bg:
+            non_blank = non_blank + 1
+        h = (h ^ px.to_i64()) * prime
+        i = i + 1
+    (_hex_u64(h), non_blank)
+
+fn _crc32_table_local() -> [i64]:
+    var tbl: [i64] = [0; 256]
+    var i = 0
+    while i < 256:
+        var c: i64 = i
+        var k = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = 0xEDB88320 ^ ((c >> 1) & 0x7FFFFFFF)
+            else:
+                c = (c >> 1) & 0x7FFFFFFF
+            k = k + 1
+        tbl[i] = c
+        i = i + 1
+    tbl
+
+fn _crc32_slice(buf: [u8], start: i64, end_pos: i64, tbl: [i64]) -> i64:
+    var crc: i64 = 0xFFFFFFFF
+    var i = start
+    while i < end_pos:
+        val b = buf[i.to_i32()].to_i64()
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ b) & 255]
+        i = i + 1
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn _write_be32(mut buf: [u8], off: i64, v: i64) -> [u8]:
+    val o = off.to_i32()
+    buf[o] = ((v >> 24) & 255).to_u8()
+    buf[o + 1] = ((v >> 16) & 255).to_u8()
+    buf[o + 2] = ((v >> 8) & 255).to_u8()
+    buf[o + 3] = (v & 255).to_u8()
+    buf
+
+fn _encode_argb_png_pure(pixels: [u32], width: i32, height: i32) -> [u8]:
+    val w = if width > 0: width else: 1
+    val h = if height > 0: height else: 1
+    val row_bytes: i64 = 1 + (w.to_i64() * 3)
+    val raw_len: i64 = h.to_i64() * row_bytes
+    val num_blocks: i64 = if raw_len == 0: 1 else: ((raw_len + 65534) / 65535)
+    val idat_len: i64 = 2 + (num_blocks * 5) + raw_len + 4
+    # 8 sig + 25 IHDR + (12 + idat_len) IDAT + 12 IEND
+    val total_len: i64 = 57 + idat_len
+    var out: [u8] = [0u8; total_len.to_i32()]
+    val crc_tbl = _crc32_table_local()
+
+    # PNG 8-byte signature
+    out[0] = 137u8
+    out[1] = 80u8
+    out[2] = 78u8
+    out[3] = 71u8
+    out[4] = 13u8
+    out[5] = 10u8
+    out[6] = 26u8
+    out[7] = 10u8
+
+    # IHDR chunk at offset 8..33 (len=13)
+    out = _write_be32(out, 8, 13)
+    out[12] = 73u8
+    out[13] = 72u8
+    out[14] = 68u8
+    out[15] = 82u8
+    out = _write_be32(out, 16, w.to_i64())
+    out = _write_be32(out, 20, h.to_i64())
+    out[24] = 8u8
+    out[25] = 2u8
+    out[26] = 0u8
+    out[27] = 0u8
+    out[28] = 0u8
+    val ihdr_crc = _crc32_slice(out, 12, 29, crc_tbl)
+    out = _write_be32(out, 29, ihdr_crc)
+
+    # IDAT chunk at offset 33
+    out = _write_be32(out, 33, idat_len)
+    out[37] = 73u8
+    out[38] = 68u8
+    out[39] = 65u8
+    out[40] = 84u8
+    # Zlib header (CMF=0x78, FLG=0x01)
+    out[41] = 0x78u8
+    out[42] = 0x01u8
+
+    var pos: i32 = 43
+    var block_rem: i32 = 0
+    var raw_written: i64 = 0
+    var s1: i64 = 1
+    var s2: i64 = 0
+    var mod_budget: i32 = 5550
+    val px_count = pixels.len()
+
+    var y: i32 = 0
+    while y < h:
+        # Filter byte 0 at start of scanline
+        if block_rem == 0:
+            val left = raw_len - raw_written
+            val blen = if left > 65535: 65535 else: left
+            val is_last = (raw_written + blen) >= raw_len
+            out[pos] = if is_last: 1u8 else: 0u8
+            val nlen = blen ^ 0xFFFF
+            out[pos + 1] = (blen & 255).to_u8()
+            out[pos + 2] = ((blen >> 8) & 255).to_u8()
+            out[pos + 3] = (nlen & 255).to_u8()
+            out[pos + 4] = ((nlen >> 8) & 255).to_u8()
+            pos = pos + 5
+            block_rem = blen.to_i32()
+        out[pos] = 0u8
+        pos = pos + 1
+        block_rem = block_rem - 1
+        raw_written = raw_written + 1
+        s2 = s2 + s1
+        mod_budget = mod_budget - 1
+        if mod_budget <= 0:
+            s1 = s1 % 65521
+            s2 = s2 % 65521
+            mod_budget = 5550
+
+        var x: i32 = 0
+        val row_base = y * w
+        while x < w:
+            val pidx = row_base + x
+            val argb = if pidx < px_count: pixels[pidx] else: 0xFFFFFFFFu32
+            val r_b = ((argb >> 16) & 255u32).to_i64()
+            val g_b = ((argb >> 8) & 255u32).to_i64()
+            val b_b = (argb & 255u32).to_i64()
+
+            var ch_idx: i32 = 0
+            while ch_idx < 3:
+                if block_rem == 0:
+                    val left2 = raw_len - raw_written
+                    val blen2 = if left2 > 65535: 65535 else: left2
+                    val is_last2 = (raw_written + blen2) >= raw_len
+                    out[pos] = if is_last2: 1u8 else: 0u8
+                    val nlen2 = blen2 ^ 0xFFFF
+                    out[pos + 1] = (blen2 & 255).to_u8()
+                    out[pos + 2] = ((blen2 >> 8) & 255).to_u8()
+                    out[pos + 3] = (nlen2 & 255).to_u8()
+                    out[pos + 4] = ((nlen2 >> 8) & 255).to_u8()
+                    pos = pos + 5
+                    block_rem = blen2.to_i32()
+                val byte_v = if ch_idx == 0: r_b elif ch_idx == 1: g_b else: b_b
+                out[pos] = byte_v.to_u8()
+                pos = pos + 1
+                block_rem = block_rem - 1
+                raw_written = raw_written + 1
+                s1 = s1 + byte_v
+                s2 = s2 + s1
+                mod_budget = mod_budget - 1
+                if mod_budget <= 0:
+                    s1 = s1 % 65521
+                    s2 = s2 % 65521
+                    mod_budget = 5550
+                ch_idx = ch_idx + 1
+            x = x + 1
+        y = y + 1
+
+    s1 = s1 % 65521
+    s2 = s2 % 65521
+    val adler = ((s2 << 16) | s1) & 0xFFFFFFFF
+    out = _write_be32(out, pos.to_i64(), adler)
+    pos = pos + 4
+
+    val idat_crc = _crc32_slice(out, 37, pos.to_i64(), crc_tbl)
+    out = _write_be32(out, pos.to_i64(), idat_crc)
+    pos = pos + 4
+
+    # IEND chunk (12 bytes)
+    out = _write_be32(out, pos.to_i64(), 0)
+    out[pos + 4] = 73u8
+    out[pos + 5] = 69u8
+    out[pos + 6] = 78u8
+    out[pos + 7] = 68u8
+    out[pos + 8] = 174u8
+    out[pos + 9] = 66u8
+    out[pos + 10] = 96u8
+    out[pos + 11] = 130u8
+    out
+
+fn _parse_opt_i32_field(body_json: text, key: text, fallback: i32) -> (bool, i32):
+    val raw = json_scan_field_raw(body_json, key)
+    if raw == "null" or raw == "":
+        return (true, fallback)
+    match raw.to_int():
+        Some(v): (true, v.to_i32())
+        None: (false, fallback)
+
+fn _normalize_wd_path(raw_path: text) -> text:
+    var p = raw_path.trim()
+    val q_idx = p.index_of("?")
+    if q_idx >= 0:
+        p = p.substring(0, q_idx)
+    if p != "/" and p.ends_with("/"):
+        p = p.substring(0, p.byte_len() - 1)
+    p
+
+fn _http_status_reason(code: i32) -> text:
+    if code == 200: return "OK"
+    if code == 400: return "Bad Request"
+    if code == 404: return "Not Found"
+    if code == 405: return "Method Not Allowed"
+    "Internal Server Error"
+
+# reason: in-memory W3C WebDriver HTTP/JSON command router driving real BrowserSession instances
+@allow(primitive_api)
+pub class WebDriverServerStub:
+    _sessions: [_WebDriverManagedSession]
+    _next_session_num: i64
+    _fixture_urls: [text]
+    _fixture_htmls: [text]
+
+    # reason: constructs a fresh WebDriverServerStub with empty session table
+    @allow(primitive_api)
+    static fn new() -> WebDriverServerStub:
+        WebDriverServerStub(
+            _sessions: [],
+            _next_session_num: 1,
+            _fixture_urls: [],
+            _fixture_htmls: []
+        )
+
+    # reason: registers an in-memory HTML fixture URL for WebDriver `/session/{id}/url` navigation
+    @allow(primitive_api)
+    me register_fixture(url: text, html: text):
+        var i = 0
+        while i < self._fixture_urls.len():
+            if self._fixture_urls[i] == url:
+                self._fixture_htmls[i] = html
+                var si = 0
+                while si < self._sessions.len():
+                    if self._sessions[si].active:
+                        var s = self._sessions[si]
+                        s.browser.register_resource(url, html)
+                        self._sessions[si] = s
+                    si = si + 1
+                return
+            i = i + 1
+        self._fixture_urls.push(url)
+        self._fixture_htmls.push(html)
+        var si2 = 0
+        while si2 < self._sessions.len():
+            if self._sessions[si2].active:
+                var s2 = self._sessions[si2]
+                s2.browser.register_resource(url, html)
+                self._sessions[si2] = s2
+            si2 = si2 + 1
+
+    # reason: returns count of currently active WebDriver sessions
+    @allow(primitive_api)
+    fn active_session_count() -> i64:
+        var count: i64 = 0
+        var i = 0
+        while i < self._sessions.len():
+            if self._sessions[i].active:
+                count = count + 1
+            i = i + 1
+        count
+
+    # reason: checks whether a session ID is currently active
+    @allow(primitive_api)
+    fn has_session(session_id: text) -> bool:
+        self._find_session_idx(session_id) >= 0
+
+    fn _find_session_idx(session_id: text) -> i32:
+        var i = 0
+        while i < self._sessions.len():
+            if self._sessions[i].active and self._sessions[i].session_id == session_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _lookup_fixture(url: text) -> Option<text>:
+        var i = 0
+        while i < self._fixture_urls.len():
+            if self._fixture_urls[i] == url:
+                return Some(self._fixture_htmls[i])
+            i = i + 1
+        None
+
+    me _create_session() -> WebDriverHttpResponse:
+        val sid = "wd-session-" + self._next_session_num.to_text()
+        self._next_session_num = self._next_session_num + 1
+        var browser = BrowserSession.new()
+        browser.set_viewport_size(800, 600)
+        var fi = 0
+        while fi < self._fixture_urls.len():
+            browser.register_resource(self._fixture_urls[fi], self._fixture_htmls[fi])
+            fi = fi + 1
+        self._sessions.push(_WebDriverManagedSession(
+            session_id: sid,
+            browser: browser,
+            effective_url: "about:blank",
+            window_x: 0,
+            window_y: 0,
+            window_width: 800,
+            window_height: 600,
+            active: true
+        ))
+        val lb = r"{"
+        val rb = r"}"
+        val caps = r"""{"browserName":"simple-browser","browserVersion":"1.0","platformName":"simple","acceptInsecureCerts":true,"pageLoadStrategy":"normal","setWindowRect":true}"""
+        _wd_ok_json(lb + "\"sessionId\":\"" + _esc_json(sid) + "\",\"capabilities\":" + caps + rb)
+
+    me _navigate_session(idx: i32, body_json: text) -> WebDriverHttpResponse:
+        val target_url = json_scan_field(body_json, "url").trim()
+        if target_url == "":
+            return _wd_err_json(400, "invalid argument", "Missing or empty 'url' parameter")
+
+        val inline_html = json_scan_field(body_json, "html")
+        var s = self._sessions[idx]
+
+        if val Some(decoded_data_html) = _decode_data_html_url(target_url):
+            val synthetic_url = "https://webdriver.simple.local/" + s.session_id + "/data"
+            match s.browser.open_html(synthetic_url, decoded_data_html):
+                Ok(_):
+                    s.effective_url = target_url
+                    self._sessions[idx] = s
+                    return _wd_ok_json("null")
+                Err(e):
+                    return _wd_err_json(500, "unknown error", "Navigation failed: " + e)
+
+        if target_url.lower() == "about:blank":
+            val blank = "<!DOCTYPE html><html><head><title></title></head><body></body></html>"
+            match s.browser.open_html("about:blank", blank):
+                Ok(_):
+                    s.effective_url = "about:blank"
+                    self._sessions[idx] = s
+                    return _wd_ok_json("null")
+                Err(e):
+                    return _wd_err_json(500, "unknown error", "Navigation failed: " + e)
+
+        val resolved_html_opt = if inline_html != "":
+            Some(inline_html)
+        else:
+            self._lookup_fixture(target_url)
+
+        match resolved_html_opt:
+            Some(html_doc):
+                match s.browser.open_html(target_url, html_doc):
+                    Ok(_):
+                        s.effective_url = s.browser.current_url
+                        self._sessions[idx] = s
+                        _wd_ok_json("null")
+                    Err(e):
+                        _wd_err_json(500, "unknown error", "Navigation failed: " + e)
+            None:
+                _wd_err_json(400, "invalid argument", "No fixture registered for URL: " + target_url)
+
+    me _execute_sync(idx: i32, body_json: text) -> WebDriverHttpResponse:
+        if json_scan_field_raw(body_json, "script") == "null":
+            return _wd_err_json(400, "invalid argument", "Missing 'script' parameter")
+        val script = json_scan_field(body_json, "script")
+        val raw_args = json_scan_field_raw(body_json, "args")
+        val args_json = if raw_args != "null" and raw_args.starts_with("["): raw_args else: "[]"
+
+        var s = self._sessions[idx]
+        if _script_has_return_keyword(script):
+            val lb = r"{"
+            val rb = r"}"
+            val wrapped = (
+                "(function(__wd_args) " + lb + "\n" +
+                "  var __wd_fn = function() " + lb + "\n" + script + "\n  " + rb + ";\n" +
+                "  var __wd_val = __wd_fn.apply(window, __wd_args);\n" +
+                "  if (__wd_val === undefined) " + lb + " return 'null'; " + rb + "\n" +
+                "  return JSON.stringify(__wd_val);\n" +
+                rb + ")(" + args_json + ")"
+            )
+            match s.browser.eval_script(wrapped):
+                Ok(JsValue.String(serialized)):
+                    self._sessions[idx] = s
+                    val payload = if serialized != "": serialized else: "null"
+                    return _wd_ok_json(payload)
+                Ok(other):
+                    self._sessions[idx] = s
+                    return _wd_ok_json(_js_value_to_json(other))
+                Err(js_err):
+                    self._sessions[idx] = s
+                    return _wd_err_json(500, "javascript error", js_err)
+
+        match s.browser.eval_script(script):
+            Ok(v):
+                self._sessions[idx] = s
+                _wd_ok_json(_js_value_to_json(v))
+            Err(js_err):
+                self._sessions[idx] = s
+                _wd_err_json(500, "javascript error", js_err)
+
+    # reason: renders session viewport pixels and returns structured screenshot summary
+    @allow(primitive_api)
+    me capture_screenshot_summary(session_id: text) -> Result<WebDriverScreenshotSummary, text>:
+        val idx = self._find_session_idx(session_id)
+        if idx < 0:
+            return Err("invalid session id: " + session_id)
+        var s = self._sessions[idx]
+        val frame = s.browser.render_to_pixels(s.window_width, s.window_height)
+        self._sessions[idx] = s
+        if not frame.ok:
+            return Err("render failed: " + frame.error)
+        val digest = _hash_pixels_fnv1a(frame.pixel_data)
+        val png_bytes = _encode_argb_png_pure(frame.pixel_data, frame.width, frame.height)
+        val b64 = base64_encode_bytes(png_bytes)
+        Ok(WebDriverScreenshotSummary(
+            width: frame.width,
+            height: frame.height,
+            pixel_hash: digest.0,
+            non_blank_pixels: digest.1,
+            format: "png",
+            base64_data: b64
+        ))
+
+    me _screenshot_response(idx: i32) -> WebDriverHttpResponse:
+        val sid = self._sessions[idx].session_id
+        val lb = r"{"
+        val rb = r"}"
+        match self.capture_screenshot_summary(sid):
+            Ok(summary):
+                val body = (
+                    lb + "\"value\":\"" + summary.base64_data + "\"" +
+                    ",\"width\":" + summary.width.to_text() +
+                    ",\"height\":" + summary.height.to_text() +
+                    ",\"format\":\"" + summary.format + "\"" +
+                    ",\"pixelHash\":\"" + summary.pixel_hash + "\"" +
+                    ",\"nonBlankPixels\":" + summary.non_blank_pixels.to_text() + rb
+                )
+                WebDriverHttpResponse(
+                    status_code: 200,
+                    content_type: "application/json; charset=utf-8",
+                    body_json: body
+                )
+            Err(reason):
+                _wd_err_json(500, "unable to capture screen", reason)
+
+    fn _rect_json(x: i32, y: i32, w: i32, h: i32) -> text:
+        val lb = r"{"
+        val rb = r"}"
+        (
+            lb + "\"x\":" + x.to_text() +
+            ",\"y\":" + y.to_text() +
+            ",\"width\":" + w.to_text() +
+            ",\"height\":" + h.to_text() + rb
+        )
+
+    me _set_window_rect(idx: i32, body_json: text) -> WebDriverHttpResponse:
+        var s = self._sessions[idx]
+        val px = _parse_opt_i32_field(body_json, "x", s.window_x)
+        val py = _parse_opt_i32_field(body_json, "y", s.window_y)
+        val pw = _parse_opt_i32_field(body_json, "width", s.window_width)
+        val ph = _parse_opt_i32_field(body_json, "height", s.window_height)
+        if not px.0 or not py.0 or not pw.0 or not ph.0:
+            return _wd_err_json(400, "invalid argument", "Window rect fields must be integers")
+        if pw.1 <= 0 or ph.1 <= 0:
+            return _wd_err_json(400, "invalid argument", "Window width and height must be positive")
+        s.window_x = px.1
+        s.window_y = py.1
+        s.window_width = pw.1
+        s.window_height = ph.1
+        s.browser.set_viewport_size(pw.1, ph.1)
+        val _ = s.browser.advance_time(0)
+        self._sessions[idx] = s
+        _wd_ok_json(self._rect_json(s.window_x, s.window_y, s.window_width, s.window_height))
+
+    # reason: routes an in-memory W3C WebDriver HTTP method, path, and JSON body to BrowserSession
+    @allow(primitive_api)
+    me handle_request(method: text, path: text, body_json: text = "") -> WebDriverHttpResponse:
+        val verb = method.trim().upper()
+        val clean_path = _normalize_wd_path(path)
+
+        if clean_path == "/status":
+            if verb == "GET":
+                return _wd_ok_json(r"""{"ready":true,"message":"Simple Browser WebDriver stub ready"}""")
+            return _wd_err_json(405, "unknown method", "Method not allowed for /status: " + verb)
+
+        if clean_path == "/session":
+            if verb == "POST":
+                return self._create_session()
+            return _wd_err_json(405, "unknown method", "Method not allowed for /session: " + verb)
+
+        val prefix = "/session/"
+        if not clean_path.starts_with(prefix):
+            return _wd_err_json(404, "unknown command", "Unknown WebDriver endpoint: " + clean_path)
+
+        val rest = clean_path.substring(prefix.byte_len(), clean_path.byte_len())
+        val slash_idx = rest.index_of("/")
+        val session_id = if slash_idx < 0: rest else: rest.substring(0, slash_idx)
+        val subpath = if slash_idx < 0: "" else: rest.substring(slash_idx, rest.byte_len())
+
+        if session_id == "":
+            return _wd_err_json(404, "invalid session id", "Empty session id")
+
+        val idx = self._find_session_idx(session_id)
+        if idx < 0:
+            return _wd_err_json(404, "invalid session id", "Unknown or deleted session: " + session_id)
+
+        if subpath == "":
+            if verb == "DELETE":
+                var dead = self._sessions[idx]
+                dead.active = false
+                self._sessions[idx] = dead
+                return _wd_ok_json("null")
+            return _wd_err_json(405, "unknown method", "Unsupported method on session endpoint: " + verb)
+
+        if subpath == "/url":
+            if verb == "POST":
+                return self._navigate_session(idx, body_json)
+            if verb == "GET":
+                return _wd_ok_json("\"" + _esc_json(self._sessions[idx].effective_url) + "\"")
+            return _wd_err_json(405, "unknown method", "Unsupported method on /url: " + verb)
+
+        if subpath == "/title":
+            if verb == "GET":
+                val title = self._sessions[idx].browser.current_title
+                return _wd_ok_json("\"" + _esc_json(title) + "\"")
+            return _wd_err_json(405, "unknown method", "Unsupported method on /title: " + verb)
+
+        if subpath == "/execute/sync":
+            if verb == "POST":
+                return self._execute_sync(idx, body_json)
+            return _wd_err_json(405, "unknown method", "Unsupported method on /execute/sync: " + verb)
+
+        if subpath == "/screenshot":
+            if verb == "GET":
+                return self._screenshot_response(idx)
+            return _wd_err_json(405, "unknown method", "Unsupported method on /screenshot: " + verb)
+
+        if subpath == "/window/rect":
+            if verb == "GET":
+                val s = self._sessions[idx]
+                return _wd_ok_json(self._rect_json(s.window_x, s.window_y, s.window_width, s.window_height))
+            if verb == "POST":
+                return self._set_window_rect(idx, body_json)
+            return _wd_err_json(405, "unknown method", "Unsupported method on /window/rect: " + verb)
+
+        _wd_err_json(404, "unknown command", "Unknown session command: " + subpath)
+
+    # reason: parses raw HTTP/1.1 request wire text and formats a complete HTTP/1.1 JSON response
+    @allow(primitive_api)
+    me handle_raw_http(raw_request: text) -> text:
+        val normalized = raw_request.replace("\r\n", "\n")
+        val split_idx = normalized.index_of("\n\n")
+        val head_block = if split_idx >= 0: normalized.substring(0, split_idx) else: normalized
+        val body = if split_idx >= 0: normalized.substring(split_idx + 2, normalized.byte_len()) else: ""
+        val head_lines = head_block.split("\n")
+        val req_line = if head_lines.len() > 0: head_lines[0].trim() else: ""
+        val parts = req_line.split(" ")
+        val method = if parts.len() >= 1: parts[0] else: "GET"
+        val path = if parts.len() >= 2: parts[1] else: "/"
+        val resp = self.handle_request(method, path, body)
+        val reason = _http_status_reason(resp.status_code)
+        val body_bytes = resp.body_json.byte_len()
+        (
+            "HTTP/1.1 " + resp.status_code.to_text() + " " + reason + "\r\n" +
+            "Content-Type: " + resp.content_type + "\r\n" +
+            "Content-Length: " + body_bytes.to_text() + "\r\n" +
+            "Connection: close\r\n\r\n" +
+            resp.body_json
+        )
