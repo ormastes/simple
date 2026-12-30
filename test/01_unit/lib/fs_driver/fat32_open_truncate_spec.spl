@@ -1,0 +1,67 @@
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_stub.spl
+"""
+# FAT32 open with "truncate"
+
+A program that replaces a file opens it with "truncate" and writes the new
+content. SFTP "put" does this. FAT32 ignored the flag, so a shorter new content
+was followed by the rest of the old one, and the write was reported as good.
+"""
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.types.{MountOptions, OpenFlags, Path}
+
+val OLD_TEXT: text = "the old content of this file is longer than the new one"
+
+fn _mounted(content: text) -> FsFat32Driver:
+    var driver = FsFat32Driver.new_ram_backed_with_file("NOTE.TXT", content)
+    expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+    driver
+
+fn _size(driver: FsFat32Driver) -> u64:
+    driver.stat(Path(raw: "/NOTE.TXT")).unwrap().size
+
+describe "FAT32 open with truncate":
+    it "leaves only the new content, also after a new mount":
+        var driver = _mounted(OLD_TEXT)
+        val file = driver.open(Path(raw: "/NOTE.TXT"), OpenFlags.write_only().with_create().with_trunc()).unwrap()
+        expect(_size(driver)).to_equal(0u64)
+        expect(driver.write(file, 0, [110u8, 101u8, 119u8]).unwrap()).to_equal(3)
+        expect(driver.close(file).is_ok()).to_equal(true)
+        expect(driver.remount(MountOptions.default()).is_ok()).to_equal(true)
+        expect(_size(driver)).to_equal(3u64)
+        val again = driver.open(Path(raw: "/NOTE.TXT"), OpenFlags.read_only()).unwrap()
+        expect(driver.read_handle(again, 100).unwrap()).to_equal("new")
+
+    it "gives the clusters of the old content back":
+        var long_text = OLD_TEXT
+        while long_text.len() < 5000:
+            long_text = long_text + OLD_TEXT
+        var driver = _mounted(long_text)
+        val before = driver.inner.count_free_clusters().unwrap()
+        val file = driver.open(Path(raw: "/NOTE.TXT"), OpenFlags.write_only().with_trunc()).unwrap()
+        expect(driver.close(file).is_ok()).to_equal(true)
+        # The file keeps its first cluster of 512 bytes.
+        val used = ((long_text.len() + 511) / 512).to_u32()
+        expect(driver.inner.count_free_clusters().unwrap()).to_equal(before + used - 1u32)
+
+    it "keeps the content without the flag, and when the file is opened to read":
+        var driver = _mounted(OLD_TEXT)
+        val file = driver.open(Path(raw: "/NOTE.TXT"), OpenFlags.write_only().with_create()).unwrap()
+        expect(driver.close(file).is_ok()).to_equal(true)
+        expect(_size(driver)).to_equal(OLD_TEXT.len().to_u64())
+        match driver.open(Path(raw: "/NOTE.TXT"), OpenFlags.read_only().with_trunc()):
+            case Err(error): expect(error == FsError.InvalidArg).to_equal(true)
+            case Ok(_): expect("opened").to_equal("refused")
+        expect(_size(driver)).to_equal(OLD_TEXT.len().to_u64())
+
+    it "works through the mount table, as SFTP uses it":
+        var table = MountTable.new()
+        val driver = FsFat32Driver.new_ram_backed_with_file("NOTE.TXT", OLD_TEXT)
+        expect(table.mount("/", DriverInstance.Fat32(driver), MountOptions.default()).is_ok()).to_equal(true)
+        val file = table.open("/NOTE.TXT", OpenFlags.write_only().with_create().with_trunc()).unwrap()
+        expect(table.positioned_fstat(file.id).unwrap().size).to_equal(0u64)
+        expect(table.close(file).is_ok()).to_equal(true)

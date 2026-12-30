@@ -134,8 +134,19 @@ fn compile_user_function_call<M: Module>(
     }
     let callee_ref = ctx.module.declare_func_in_func(callee_id, builder.func);
     let arg_vals: Vec<_> = args.iter().map(|a| get_vreg_or_default(ctx, builder, a)).collect();
-    let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
-    let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let mut arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+    let mut arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let regfuel_self_call = if let (Some(fuel_var), true) = (ctx.sandbox_fuel_var, ctx.sandbox_regfuel_body) {
+        if func_name == ctx.func.name {
+            arg_vals.push(builder.use_var(fuel_var));
+            arg_signed.push(Some(true));
+            Some(fuel_var)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let arg_vals = adapt_args_to_signature_with_signedness(builder, callee_ref, arg_vals, Some(&arg_signed));
     let proven_factory = dest.and_then(|d| {
         ctx.func.fresh_closure_call_ids.as_ref()?.get(&d).copied().filter(|(id, _)| {
@@ -209,7 +220,14 @@ fn compile_user_function_call<M: Module>(
         Some(chosen)
     } else {
         let call = adapted_call(builder, callee_ref, &arg_vals);
-        builder.inst_results(call).first().copied()
+        let call_results = builder.inst_results(call);
+        let primary = call_results.first().copied();
+        if let Some(fuel_var) = regfuel_self_call {
+            if let Some(&updated_fuel) = call_results.get(1) {
+                builder.def_var(fuel_var, updated_fuel);
+            }
+        }
+        primary
     };
     if let (Some(d), Some(handle), Some(_)) = (dest, result, proven_factory) {
         let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);

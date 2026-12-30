@@ -3331,6 +3331,13 @@ impl<M: Module> CodegenBackend<M> {
         self.capture_code = None;
     }
 
+    /// Consume the backend and return the inner Cranelift module (e.g. so
+    /// `JITModule::free_memory` can reclaim finalized segments).
+    pub fn into_module(mut self) -> M {
+        self.release_compile_tables();
+        self.module
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
         self.compile_all_functions_inner(mir, None, None, None)
@@ -3418,6 +3425,11 @@ impl<M: Module> CodegenBackend<M> {
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
             super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+            for func in &functions {
+                self.function_return_types
+                    .entry(func.name.clone())
+                    .or_insert(func.return_type);
+            }
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
@@ -3969,9 +3981,15 @@ impl<M: Module> CodegenBackend<M> {
 
         let init_name = module_init_symbol(self.module_prefix.as_deref());
         let module_init_trace_id = if module_init_trace_enabled() {
-            Some(*self.runtime_funcs.get("rt_eprintln_str").ok_or_else(|| {
-                BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
-            })?)
+            Some(
+                self.func_ids
+                    .get("rt_eprintln_str")
+                    .copied()
+                    .or_else(|| self.runtime_funcs.get("rt_eprintln_str").copied())
+                    .ok_or_else(|| {
+                        BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
+                    })?,
+            )
         } else {
             None
         };
@@ -3994,6 +4012,14 @@ impl<M: Module> CodegenBackend<M> {
             .map_err(|e| BackendError::ModuleError(format!("declare __module_init: {e}")))?;
         self.func_ids.insert(init_name.clone(), func_id);
 
+        let resolve_init_helper = |name: &str| -> BackendResult<cranelift_module::FuncId> {
+            self.func_ids
+                .get(name)
+                .copied()
+                .or_else(|| self.runtime_funcs.get(name).copied())
+                .ok_or_else(|| BackendError::ModuleError(format!("{name} not declared")))
+        };
+
         let needs_string_new = !init_strings.is_empty()
             || init_arrays.values().any(|init| init.string_values.is_some())
             || init_structs.values().any(|init| {
@@ -4004,12 +4030,7 @@ impl<M: Module> CodegenBackend<M> {
         let string_new_id = if !needs_string_new {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_string_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_string_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_string_new")?)
         };
         let structs_need_array = init_structs.values().any(|init| {
             init.fields
@@ -4019,50 +4040,25 @@ impl<M: Module> CodegenBackend<M> {
         let array_new_id = if init_arrays.is_empty() && !structs_need_array {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_new")?)
         };
         let array_push_id = if init_arrays.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_push")?)
         };
         let byte_array_new_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_byte_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_byte_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_byte_array_new")?)
         } else {
             None
         };
         let byte_push_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_typed_bytes_u8_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_typed_bytes_u8_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_typed_bytes_u8_push")?)
         } else {
             None
         };
         let bool_value_id = if init_arrays.values().any(|init| init.element_type == TypeId::BOOL) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_value_bool")
-                    .ok_or_else(|| BackendError::ModuleError("rt_value_bool not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_value_bool")?)
         } else {
             None
         };
@@ -4072,15 +4068,15 @@ impl<M: Module> CodegenBackend<M> {
         // receiver-validation registry and is not a constructor primitive.
         // Module init stores the same raw aggregate representation used by
         // ordinary struct initialization.
+        // Note: runtime-provider modules such as `simple_core/core_memory.spl`
+        // define `rt_alloc` locally, so `ensure_runtime_functions_declared`
+        // keeps it in `func_ids` rather than `runtime_funcs`. Resolving via
+        // `resolve_init_helper` handles both locally-defined and imported
+        // runtime helpers (matching `instr/helpers.rs::resolve_runtime_func`).
         let alloc_id = if init_functions.is_empty() && init_structs.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_alloc")
-                    .ok_or_else(|| BackendError::ModuleError("rt_alloc not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_alloc")?)
         };
 
         // Build the function body

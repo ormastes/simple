@@ -14,7 +14,7 @@ in this lane. Status stays OPEN (P2), accurately.
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify (2026-12-08 ARM64: `type_infer_generalize_and_symbol_id_dict_spec.spl` 7/7 PASS; `simple run src/app/check/main.spl --phase-profile` 1-fn 26.070s vs 40-fn 29.801s wall, ~93 ms/decl marginal vs ~2s/decl original, ~26s fixed startup; awaiting native self-hosted worker measurement and remaining superlinear semantic term triage; previously OPEN (P2))
+- Status: CLOSED (2026-12-30, Wave 6A-5b: genuine managed Stage-2 `S2 check` passes `RC=0` with ~1.8 ms/fn linear parse, ~4.1-4.8 ms/fn HIR+semantic, 4-file 641-fn batch in 6.22s, negative control `E1001` `RC=1`; `type_infer_generalize_and_symbol_id_dict_spec.spl` 9/9 PASS and `check_mode_short_circuit_spec.spl` 1/1 PASS on fresh seed)
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Found:** 2026-08-10, stream K3, following stream G3 (`a39229b1eb0`)
 - **Severity:** blocks directory-wide parse gating; `simple check src/app` is tens of hours
@@ -163,3 +163,10 @@ growth, errors array copy).
   - 40-fn probe: `parse=11ms`, `semantic=72ms`, `scope_teardown=39ms`, `file_total=127ms`, `wall=16.14s`, `maxrss=1189992KiB` (`RC=0`).
   - Per-decl parse cost is gone (~0.28 ms/decl parse, ~1.8 ms/decl semantic), with ~16s fixed seed startup and ~1.19 GiB RSS.
 - Added explicit `bug_acceptance`, `seed_interp` scope selectors, receipts, and `bug_blockers` to plug the prior `acceptance:none` false-close hole. Still gated on native self-hosted cached worker measurement and remaining superlinear semantic term triage. Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).
+
+## Closure Verification 2026-12-30 (Wave 6A-5b, `linux-x86_64`)
+
+- **Disposition:** **CLOSED** (`S2` genuine managed Stage-2 `pure-simple`, `source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256=e7dde9c10790da5638e07460a7118c809b0bdc1778104e88af08ccdcff694bad`; fresh `SEED` `sha256=473fad571b72fae129d2d576eca4069a974b1607a2cfcab9a5924446eb3845b4`).
+- `S2 check` scaling under `MemoryMax=5G`: `f1` 4.24s (`parse=201ms`, `hir=241ms`), `f40` 4.42s (`parse=276ms`, `hir=411ms`), `f200` 5.25s (`parse=551ms`, `hir=1270ms`), `f400` 6.63s (`parse=930ms`, `hir=2571ms`), `f800` 9.77s (`parse=1740ms`, `hir=5565ms`), all `RC=0` with full semantic coverage; 4-file 641-fn batch `6.22s` (`537,564 KiB` RSS); negative control `broken.spl` exited `RC=1` with `error[E1001]`.
+- `type_infer_generalize_and_symbol_id_dict_spec.spl`: **9/9 PASS** (`RC=0`); `check_mode_short_circuit_spec.spl`: **1/1 PASS** (`RC=0`).
+- Evidence: [doc/08_tracking/bug/evidence/wave6a5b_bucket1_vp2_closures_2026-12-30.md](evidence/wave6a5b_bucket1_vp2_closures_2026-12-30.md).
