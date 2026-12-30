@@ -16,7 +16,7 @@ mod common;
 use common::{lower_to_mir, parse_and_lower};
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::mir::{CallTarget, MirInst};
-use simple_compiler::{hir, mir};
+use simple_compiler::{hir, interpreter, mir};
 use simple_parser::Parser;
 
 const DEFS: &str = r#"
@@ -466,6 +466,91 @@ fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
         let array = lp("var a = buf", "a.push(j)", "buf = a");
         assert!(mir_copies_in(&array, "f") >= 1, "{array}");
     }
+}
+
+/// A scalar step between the write and the exit test (`j = j + 1`) does not cost
+/// a copy: the exit is tested before the holder is made. The exit must still see
+/// the old `acc`, and the loop body the scalars in their written order.
+/// Bug: doc/08_tracking/bug/db/seed_early_exit_array_copy_quadratic_never_freed_2026-12-30.sdn
+#[test]
+fn exit_after_a_scalar_step_sees_the_old_value_without_a_copy() {
+    let mut wrong = Vec::new();
+    let mut check = |label: String, body: String, want: i64, copies: Option<usize>| {
+        if let Some(copies) = copies {
+            let got = mir_copies_in(&body, "f");
+            if got != copies {
+                wrong.push(format!("{label}: {got} copies, not {copies}"));
+            }
+        }
+        let source = format!("{DEFS}\n{body}\nfn main() -> i64:\n    f(5)\n");
+        let ast = Parser::new(&source).parse().expect("parse");
+        let mir = mir::lower_to_mir(&hir::lower(&ast).expect("HIR")).expect("MIR");
+        let mut jit = JitCompiler::new_static().expect("Cranelift");
+        jit.compile_module(&mir).expect("compile");
+        let jit_value = unsafe { jit.call_i64_void("main").expect("execute main") };
+        interpreter::clear_module_cache();
+        interpreter::clear_interpreter_state();
+        let module = Parser::new(&format!("{source}\nmain = main()\n")).parse().expect("parse");
+        let interpreted = interpreter::evaluate_module(&module.items).expect("interpret") as i64;
+        if (interpreted, jit_value) != (want, want) {
+            wrong.push(format!("{label}: want {want}, interpreter {interpreted}, JIT {jit_value}"));
+        }
+    };
+    let lp = |store: &str, steps: &str, put: &str, end: &str| {
+        format!(
+            "fn f(n: i64) -> i64:\n    var acc = AccV(v: V(data: [], n: 0), n: 0)\n    var buf: [i64] = []\n    var j = 0\n    var k = 0\n    while j < n:\n        {store}\n{steps}        {put}\n    {end}\n"
+        )
+    };
+    let len = "acc.v.data.len() + buf.len()";
+    let ret_len = format!("return {len}");
+    // The interpreter's answers; sharing the buffer gives 2, 5, 0, 2.
+    for (exit, want) in [("break", 1), ("continue", 4), ("return 0", 0), (ret_len.as_str(), 1)] {
+        for (name, store, push, put, copies) in [
+            ("pack", "var nx = pack_v(acc.v, j)", "nx.v.data.push(j)", "acc = nx", Some(0)),
+            ("whole", "var nx = acc", "nx.v.data.push(j)", "acc = nx", Some(0)),
+            ("array", "var a = buf", "a.push(j)", "buf = a", None),
+        ] {
+            let steps = format!("        {push}\n        j = j + 1\n        if j == 2:\n            {exit}\n");
+            check(format!("{name} {exit}"), lp(store, &steps, put, len), want, copies);
+        }
+    }
+    let pack = "var nx = pack_v(acc.v, j)";
+    let sum = "acc.v.data[0] * 100 + acc.v.data[1] * 10 + acc.v.data.len() + k * 1000";
+    for (label, steps, want) in [
+        // The written element is `j` before, between and after its steps.
+        (
+            "push before the step",
+            "        nx.v.data.push(j)\n        j = j + 1\n        if j == 4:\n            break\n",
+            13,
+        ),
+        (
+            "push between two steps",
+            "        j = j + 1\n        nx.v.data.push(j)\n        j = j + 1\n        if j == 6:\n            break\n",
+            132,
+        ),
+        (
+            "push after the step",
+            "        j = j + 1\n        nx.v.data.push(j)\n        if j == 4:\n            break\n",
+            123,
+        ),
+        // A step that reads the old holder.
+        (
+            "step reads acc",
+            "        nx.v.data.push(j)\n        k = acc.v.data.len()\n        j = j + 1\n        if k == 3:\n            break\n",
+            3013,
+        ),
+        // Two exits after one step.
+        (
+            "two exits",
+            "        nx.v.data.push(j)\n        j = j + 1\n        if j == 2:\n            continue\n        if j == 4:\n            break\n",
+            22,
+        ),
+    ] {
+        // A step that reads the old holder keeps the copy.
+        let copies = if label == "step reads acc" { 1 } else { 0 };
+        check(label.to_string(), lp(pack, steps, "acc = nx", sum), want, Some(copies));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

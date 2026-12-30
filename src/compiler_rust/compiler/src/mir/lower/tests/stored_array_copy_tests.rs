@@ -1859,13 +1859,14 @@ fn exit_before_overwrite_keeps_base_cost() {
     let whole_dead = lp("var nx = acc", "nx.items.push(j)", "return 0", "acc = nx");
     assert_eq!(copies_in(&whole_dead, "f"), 0, "{whole_dead}");
 
-    // Non-hoisted exits where `acc` is still live/read after the exit MUST copy
-    // so value semantics win (interpreter == JIT).
+    // `j = j + 1` before a pure exit: the exit is tested before the holder is
+    // made, so it sees the old `acc` without a copy (values are checked by
+    // `exit_after_a_scalar_step_sees_the_old_value_without_a_copy`).
     for exit in ["break", "continue", "return acc.items.len() + buf.len()"] {
         let pack = lp("var nx = pack(acc.items, j)", "nx.items.push(j)", exit, "acc = nx");
-        assert!(copies_in(&pack, "f") >= 1, "{pack}");
+        assert_eq!(copies_in(&pack, "f"), 0, "{pack}");
         let whole = lp("var nx = acc", "nx.items.push(j)", exit, "acc = nx");
-        assert!(copies_in(&whole, "f") >= 1, "{whole}");
+        assert_eq!(copies_in(&whole, "f"), 0, "{whole}");
     }
     for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
         let array = lp("var a = buf", "a.push(j)", exit, "buf = a");
