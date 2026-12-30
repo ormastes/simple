@@ -1639,6 +1639,23 @@ pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
     found
 }
 
+/// The value `idx` is bound to by its `Let` or `LetIn` (the hidden subject of a
+/// `match` used as a value).
+pub(super) fn find_bound_value(stmts: &[HirStmt], idx: usize) -> Option<&HirExpr> {
+    if let Some(HirStmt::Let { value: Some(value), .. }) = find_let(stmts, idx) {
+        return Some(value);
+    }
+    let mut found = None;
+    visit_exprs(stmts, &mut |e| {
+        if let HirExprKind::LetIn { local_idx, value, .. } = &e.kind {
+            if *local_idx == idx {
+                found = Some(&**value);
+            }
+        }
+    });
+    found
+}
+
 /// Call `f` on `stmts` and on every statement list nested in it, through
 /// statement children and block expressions. Lambda, generator, future and
 /// actor bodies are not entered.
@@ -4393,7 +4410,7 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
 /// frees outer and nested value-struct `rt_alloc` blocks (never `text`
 /// fields), so a closure that only reads scalar or `text` fields from its
 /// parameter never retains any block that the caller's release will free.
-fn mentions_are_scalar_or_text_field_reads(body: &[HirStmt], l: usize) -> bool {
+pub(super) fn mentions_are_scalar_or_text_field_reads(body: &[HirStmt], l: usize) -> bool {
     mentions_scalar_except_with(body, l, &HashSet::new(), true)
 }
 
