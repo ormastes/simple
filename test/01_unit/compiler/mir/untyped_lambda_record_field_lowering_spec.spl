@@ -1,0 +1,78 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+"""
+# An untyped lambda reads the right field of a record
+
+rc.89 read `r.selector` of an untyped lambda parameter as the first field, and `filter` and `any` over
+a list of structs crashed, because the element was decoded as a number. Each check names the field the
+lambda must read (0 is the first). A parameter whose type is never found is a fatal error.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val RECORD = "struct Pol:\n    n: i64\nstruct Req:\n    id: text\n    n: i64\n    selector: text\n" +
+    "struct Holder:\n    read: fn(Pol, Req) -> text\nfn use_it(read: fn(Pol, Req) -> text) -> text: read(Pol(n: 1), Req(id: \"a\", n: 2, selector: \"m\"))\n"
+
+fn lower_record_program(body: text) -> MirLowering:
+    val ast = parse_full_frontend(RECORD + body + "\n", "lam.spl", "lam", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("lam.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var closure: Dict<text, HirModule> = {}
+    closure["lam"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "lam")
+    LAST_MIR = mir_lowering.lower_module(hir)
+    mir_lowering
+
+var LAST_MIR: MirModule = lower_empty_program()
+
+fn lower_empty_program() -> MirModule:
+    val hir = HirLowering.with_filename("lam.spl").lower_module(parse_full_frontend("fn main() -> i64: 0\n", "lam.spl", "lam", Logger(level: 0)))
+    MirLowering.new(hir.symbols).lower_module(hir)
+
+fn fields_read(body: text) -> text:
+    """Fields read in the program, `number-decode` where a record is decoded as a number, or `error`."""
+    if lower_record_program(body).errors.len() > 0: return "error"
+    var out: [text] = []
+    for function in LAST_MIR.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.GetField(_, _, field): out.push("{field}")
+                    case _: ()
+        if serialize_mir_function(function).contains("rt_value_as_int"): out.push("number-decode")
+    out.join(",")
+
+describe "a field of an untyped lambda parameter":
+    it "is the named one where the lambda is a value, an argument, a struct field or a result":
+        expect(fields_read("fn f() -> text:\n    val g = \\_p, r: r.selector\n    use_it(g)")).to_equal("2")
+        expect(fields_read("fn f() -> text: use_it(\\_p, r: r.selector)")).to_equal("2")
+        expect(fields_read("fn f() -> Holder: Holder(read: \\_p, r: r.selector)")).to_equal("2")
+        expect(fields_read("fn f() -> fn(Pol, Req) -> text: \\_p, r: r.selector")).to_equal("2")
+
+    it "is the named one in the callbacks of a list":
+        expect(fields_read("fn f(rs: [Req]) -> [Req]: rs.filter(\\r: r.n == 2)")).to_equal("1")
+        expect(fields_read("fn f(rs: [Req]) -> [Req]: rs.filter(fn(r: Req) -> bool: r.n == 2)")).to_equal("1")
+        expect(fields_read("fn f(rs: [Req]) -> bool: rs.any(\\r: r.selector == \"s2\")")).to_equal("2")
+        expect(fields_read("fn f(rs: [Req]) -> bool: rs.all(\\r: r.n == 2)")).to_equal("1")
+        expect(fields_read("fn f(rs: [Req]) -> i64: rs.count(\\r: r.n == 2)")).to_equal("1")
+        expect(fields_read("fn f(rs: [Req]) -> Req?: rs.find(\\r: r.n == 2)")).to_equal("1")
+        expect(fields_read("fn f(rs: [Req]) -> [text]: rs.map(\\r: r.selector)")).to_equal("2")
+
+    it "is a fatal error when the type is never found":
+        val lowering = lower_record_program("fn f(x: Any) -> text:\n    val g = \\r: r.selector\n    g(x)")
+        var fatal = 0
+        for error in lowering.errors:
+            if error.fatal and error.message.starts_with("E-FIELD-UNKNOWN-RECEIVER"): fatal = fatal + 1
+        expect(fatal).to_equal(1)
