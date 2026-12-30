@@ -107,16 +107,53 @@ describe "FAT32 in a long run":
         expect(core.close(file).is_ok()).to_equal(true)
         expect(core.count_free_clusters().unwrap()).to_equal(free + 1u32)
 
-    it "keeps few clusters of an open file in memory, and all of them on the disk":
+    it "reads an open file again from memory, and has all of it on the disk":
         var core = _lr_mounted()
         val file = core.create_file("/BIG.BIN").unwrap()
         for i in 0..100:
             expect(core.write(file, _lr_bytes(512, i.to_u8()), 512).unwrap()).to_equal(512)
-        expect(core._cluster_cache_keys.len()).to_be_less_than(17)
         expect(core.dirty_cluster_count_for_test()).to_be_less_than(17)
+        _lr_reads = 0
         expect(core.seek(file, 0).is_ok()).to_equal(true)
         for i in 0..100:
             expect(core.read_bytes(file, 512).unwrap()).to_equal(_lr_bytes(512, i.to_u8()))
+        expect(_lr_reads).to_equal(0)
+        expect(core.sync().is_ok()).to_equal(true)
+        expect(core.seek(file, 0).is_ok()).to_equal(true)
+        for i in 0..100:
+            expect(core.read_bytes(file, 512).unwrap()).to_equal(_lr_bytes(512, i.to_u8()))
+        expect(_lr_reads).to_be_greater_than(99)
+
+    it "keeps at most 8 MB of written clusters, and drops the oldest first":
+        var core = _lr_mounted()
+        core.sectors_per_cluster = 128u32    # 64 KB, so 128 clusters are 8 MB
+        for i in 2..302:
+            core._cluster_cache_put(i.to_u32(), [(i % 251).to_u8()])
+        expect(core._cluster_cache_keys.len()).to_equal(128)
+        for i in 2..174:
+            expect(core._cluster_cache_lookup(i.to_u32()).len()).to_equal(0)
+        for i in 174..302:
+            expect(core._cluster_cache_lookup(i.to_u32())).to_equal([(i % 251).to_u8()])
+        core._cluster_cache_put(300u32, [7u8])
+        expect(core._cluster_cache_lookup(300u32)).to_equal([7u8])
+
+    it "does not lose a piece that is written over a random place of an open file":
+        var core = _lr_mounted()
+        val file = core.create_file("/R.BIN").unwrap()
+        var want = _lr_bytes(20480, 1u8)
+        expect(core.write(file, want, 20480).unwrap()).to_equal(20480)
+        var at = 37
+        for i in 0..60:
+            at = (at * 73 + 191) % 20000
+            val patch = _lr_bytes(200, (i + 2).to_u8())
+            expect(core.seek(file, at).is_ok()).to_equal(true)
+            expect(core.write(file, patch, 200).unwrap()).to_equal(200)
+            for j in 0..200: want[at + j] = patch[j]
+        expect(core.seek(file, 0).is_ok()).to_equal(true)
+        expect(core.read_bytes(file, 20480).unwrap()).to_equal(want)
+        expect(core.close(file).is_ok()).to_equal(true)
+        val again = core.open("/R.BIN").unwrap()
+        expect(core.read_bytes(again, 20480).unwrap()).to_equal(want)
 
     it "copies a file without reading its chain again for each piece":
         var core = _lr_mounted()
