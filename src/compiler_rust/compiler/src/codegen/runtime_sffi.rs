@@ -2728,6 +2728,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cache_host_publish_noreplace_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cache_host_publish_retained_noreplace_v2", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cache_host_quarantine_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cache_daemon_route_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cache_daemon_serve_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_shared_parse_cell_read_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_counterpart_open", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_counterpart_probe_abi", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_counterpart_invoke", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_stat", &[I64, I64], &[I64]),  // path_ptr, path_len -> i64 (mtime seconds)
     // =========================================================================
     // File I/O Operations
