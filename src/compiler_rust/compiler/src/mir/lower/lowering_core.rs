@@ -561,6 +561,9 @@ pub struct MirLowerer<'a> {
     /// scalar field chains, never mutated or handed out, and its source
     /// storage root is not mutated after the `Let`.
     pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Expression statements (by address) whose value nothing reads: they are
+    /// not converted to the function's return type.
+    pub(super) dead_value_stmts: HashSet<usize>,
     /// Unmutated pure-scalar value-struct `Index` arguments (`HirExpr` address)
     /// passed to `.push()`/`.append()` whose copy is elided so key identity holds.
     pub(super) struct_push_elided_args: HashSet<usize>,
@@ -870,6 +873,19 @@ struct MutArrayParamWriteback {
     is_dict: bool,
 }
 
+/// `x` of `rt_unwrap_or_self(x)` / `rt_enum_payload(x)`: the wrapper whose
+/// payload block the expression yields.
+fn payload_extraction_arg(e: &HirExpr) -> Option<&HirExpr> {
+    match &e.kind {
+        HirExprKind::BuiltinCall { name, args }
+            if matches!(name.as_str(), "rt_unwrap_or_self" | "rt_enum_payload") && args.len() == 1 =>
+        {
+            Some(&args[0])
+        }
+        _ => None,
+    }
+}
+
 impl<'a> MirLowerer<'a> {
     pub fn new() -> Self {
         Self {
@@ -935,6 +951,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -1097,6 +1114,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -5313,11 +5331,13 @@ impl<'a> MirLowerer<'a> {
     /// read through scalar field chains, is never mutated or handed out
     /// anywhere in the function, and the source place's storage root is not
     /// mutated after the `Let`, reading `v.x` observes the same word with or
-    /// without the private `AggregateCopy` (`rt_alloc`). A bare local binding
-    /// (`val b = a`) keeps its copy so two struct locals never alias
+    /// without the private `AggregateCopy` (`rt_alloc`). The payload of an
+    /// `Option` / `Result` place (`if val v = opt`, the name `opt.is_some()`
+    /// narrows, a match arm) follows the same rule, see
+    /// [`Self::payload_place_steady`]. A bare local binding (`val b = a`) keeps its copy so two struct locals never alias
     /// (`class_identity_kind_propagation.rs`).
     /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
-    fn plan_struct_copy_elided_lets(&self, body: &[HirStmt]) -> HashSet<usize> {
+    fn plan_struct_copy_elided_lets(&self, params: usize, body: &[HirStmt]) -> HashSet<usize> {
         let mut out = HashSet::new();
         let summary = &self.borrow_summary;
         let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
@@ -5334,10 +5354,22 @@ impl<'a> MirLowerer<'a> {
                 else {
                     continue;
                 };
-                if !self.copies_as_value_struct(*ty)
-                    || !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
-                    || !super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                // The type test is cheap, the scans below read the whole body.
+                if !self.copies_as_value_struct(*ty) {
+                    continue;
+                }
+                let payload_of = payload_extraction_arg(val).filter(|arg| self.holds_struct_payload(arg.ty, *ty));
+                if payload_of.is_none()
+                    && !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
                 {
+                    continue;
+                }
+                let only_leaf_reads = if payload_of.is_some() {
+                    super::returned_struct_free::mentions_are_scalar_or_text_field_reads(body, *local_index)
+                } else {
+                    super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                };
+                if !only_leaf_reads {
                     continue;
                 }
                 let ex = super::array_move::EscapeExempt {
@@ -5345,6 +5377,12 @@ impl<'a> MirLowerer<'a> {
                     let_stmt: Some(stmt as *const HirStmt),
                 };
                 if !super::array_move::local_never_mutated_or_escaping(body, *local_index, &ex) {
+                    continue;
+                }
+                if let Some(place) = payload_of {
+                    if self.payload_place_steady(params, body, &list[i + 1..], place, *local_index, *ty) {
+                        out.insert(stmt as *const HirStmt as usize);
+                    }
                     continue;
                 }
                 let Some(root) = super::array_move::place_storage_root(val) else {
@@ -5365,13 +5403,363 @@ impl<'a> MirLowerer<'a> {
                     Some(&is_builtin_container),
                     Some(&global_reaches),
                     Some(&is_shareable),
-                ) {
+                ) || self.stmts_run_hidden_code(&list[i + 1..])
+                {
                     continue;
                 }
                 out.insert(stmt as *const HirStmt as usize);
             }
         });
         out
+    }
+
+    /// True when `ty` is `Option<payload>`, `Result<payload, E>` or `payload?`
+    /// (a `?` on a struct is a shared pointer type here).
+    fn holds_struct_payload(&self, ty: TypeId, payload: TypeId) -> bool {
+        if self.variant_tests_shadowed || self.option_payload_helpers_shadowed {
+            return false;
+        }
+        match self.type_registry.and_then(|registry| registry.get(ty)) {
+            Some(crate::hir::HirType::Pointer { inner, .. }) => *inner == payload,
+            _ => self.wrapped_value_struct(ty).is_some_and(|shape| shape.payload == payload),
+        }
+    }
+
+    /// True when the struct inside the `Option` / `Result` held in `place` stays
+    /// the same block with the same words for as long as `bound` is read in
+    /// `rest`, the statements after its `Let`. Up to the last mention of
+    /// `bound`, no statement may
+    ///
+    /// * change `place` or a place it was read from (`if val v = opt` binds a
+    ///   hidden subject to `opt` first): assigning `opt` can free the payload;
+    /// * store into a `payload_ty` block, or into a list or dict slot that may
+    ///   hold one, by any road: `s.f = 9` after `opt = Some(s)`, a method, a
+    ///   closure, a call that gets or can reach such a block;
+    /// * call code this function cannot see, unless `place` comes from a local
+    ///   the release plan proved private (`wrapped_locals`: only fresh values
+    ///   go in, nothing hands it out).
+    ///
+    /// An origin that is none of these known shapes keeps the copy.
+    fn payload_place_steady(
+        &self,
+        params: usize,
+        body: &[HirStmt],
+        rest: &[HirStmt],
+        place: &HirExpr,
+        bound: usize,
+        payload_ty: TypeId,
+    ) -> bool {
+        let live = rest
+            .iter()
+            .rposition(|s| super::array_move::count_mentions_stmt(s, bound) > 0)
+            .map_or(0, |last| last + 1);
+        let rest = &rest[..live];
+        let summary = &self.borrow_summary;
+        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
+        let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
+        let global_reaches = |target: TypeId| self.global_may_reach_type(target);
+        let is_shareable = |ty: TypeId| self.is_shareable_ref_type(ty);
+
+        let mut seen = HashSet::new();
+        let mut from = place;
+        let private = loop {
+            if let Some(arg) = payload_extraction_arg(from) {
+                from = arg;
+                continue;
+            }
+            let Some(root) = super::array_move::place_storage_root(from) else {
+                return false;
+            };
+            let root_local = super::array_move::place_root_local_pub(root);
+            let captured = root_local.is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+            if super::array_move::stmts_may_change_place_with_reaches(
+                rest,
+                root,
+                &ro,
+                captured,
+                Some(&reaches),
+                Some(&is_builtin_container),
+                Some(&global_reaches),
+                Some(&is_shareable),
+            ) {
+                return false;
+            }
+            let Some(l) = root_local else {
+                break false;
+            };
+            if !seen.insert(l) {
+                return false;
+            }
+            let owned = self.struct_return_releases.wrapped_locals.contains(&l);
+            if l < params || owned || super::array_move::stmts_assign_local(body, l) {
+                break owned;
+            }
+            let Some(value) = super::returned_struct_free::find_bound_value(body, l) else {
+                return false;
+            };
+            if payload_extraction_arg(value).is_some() || super::array_move::place_storage_root(value).is_some() {
+                from = value;
+            } else if matches!(value.kind, HirExprKind::Call { .. } | HirExprKind::If { .. } | HirExprKind::Nil) {
+                break false;
+            } else {
+                return false;
+            }
+        };
+        if !private && !self.stmts_call_nothing_unknown(rest) {
+            return false;
+        }
+
+        let mut slot_store = false;
+        super::returned_struct_free::visit_lists(rest, &mut |list| {
+            slot_store |= list.iter().any(|s| {
+                matches!(s, HirStmt::Assign { target, .. }
+                    if matches!(target.kind, HirExprKind::Index { .. })
+                        && (target.ty == payload_ty || reaches(target.ty, payload_ty)))
+            });
+        });
+        // The payload seen as a field of its box: what may write a loop
+        // element of `h.items` may write this block.
+        let slot = HirExpr {
+            kind: HirExprKind::FieldAccess {
+                receiver: Box::new(HirExpr {
+                    kind: place.kind.clone(),
+                    ty: payload_ty,
+                }),
+                field_index: 0,
+            },
+            ty: payload_ty,
+        };
+        !slot_store
+            && !super::array_move::stmts_may_write_struct_via_alias(
+                rest,
+                &slot,
+                payload_ty,
+                None,
+                &ro,
+                &reaches,
+                &is_builtin_container,
+                Some(&global_reaches),
+                None,
+            )
+    }
+
+    /// True when `stmts` runs no code from outside this function: only runtime
+    /// builtins, `Some` / `Ok` / `Err`, and methods of scalars, text and builtin
+    /// containers that get no closure. Any other expression shape counts as a
+    /// call.
+    fn stmts_call_nothing_unknown(&self, stmts: &[HirStmt]) -> bool {
+        let mut known = !self.stmts_run_hidden_code(stmts);
+        super::returned_struct_free::visit_lists(stmts, &mut |list| {
+            for stmt in list {
+                known &= match stmt {
+                    HirStmt::For { iterable, .. } => {
+                        self.is_builtin_container(iterable.ty)
+                            || matches!(iterable.kind, HirExprKind::BuiltinCall { .. })
+                    }
+                    HirStmt::InlineAsm { .. } => false,
+                    _ => true,
+                };
+                for e in super::array_move::stmt_direct_exprs(stmt) {
+                    known = known && self.expr_calls_nothing_unknown(e);
+                }
+            }
+        });
+        known
+    }
+
+    fn expr_calls_nothing_unknown(&self, e: &HirExpr) -> bool {
+        let plain = |ty: TypeId| Self::is_pure_primitive_scalar(ty) || self.is_builtin_container(ty);
+        let known = match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::BuiltinCall { .. }
+            | HirExprKind::Tuple(_)
+            | HirExprKind::Array(_)
+            | HirExprKind::Cast { .. }
+            | HirExprKind::LetIn { .. }
+            | HirExprKind::If { .. } => true,
+            // Its statements are visited as a list of their own.
+            HirExprKind::Block(_) => return true,
+            // `stmts_run_hidden_code` judged the operands.
+            HirExprKind::Binary { .. } | HirExprKind::Unary { .. } | HirExprKind::Index { .. } => true,
+            HirExprKind::MethodCall { receiver, .. } => plain(receiver.ty),
+            HirExprKind::Call { .. } => super::returned_struct_free::wrapper_ctor(e).is_some(),
+            _ => false,
+        };
+        let mut children = Vec::new();
+        super::array_move::expr_children(e, &mut children);
+        known && children.into_iter().all(|c| self.expr_calls_nothing_unknown(c))
+    }
+
+    /// True when `stmts` may run code of the program without a call of it in
+    /// the text: a builtin that gets a function (`xs.map(bump)`), an operator
+    /// (`k == j` runs `K.__eq__`), `print` or interpolation of a struct, an
+    /// iterator, an index. Such code can write anything a global, a parameter
+    /// or a closure reaches. Decided by type: only operands that hold nothing
+    /// but scalars and text run no code, and a type this module does not know
+    /// counts as one that does.
+    /// Bug: doc/08_tracking/bug/db/seed_struct_read_in_place_across_hidden_call_2026-12-31.sdn
+    pub(super) fn stmts_run_hidden_code(&self, stmts: &[HirStmt]) -> bool {
+        let mut hidden = false;
+        super::returned_struct_free::visit_lists(stmts, &mut |list| {
+            for stmt in list {
+                hidden |= match stmt {
+                    HirStmt::For { iterable, .. } => {
+                        !self.is_builtin_container(iterable.ty)
+                            && !matches!(iterable.kind, HirExprKind::BuiltinCall { .. })
+                    }
+                    HirStmt::If { condition, .. }
+                    | HirStmt::While { condition, .. }
+                    | HirStmt::Assert { condition, .. }
+                    | HirStmt::Assume { condition, .. }
+                    | HirStmt::Admit { condition, .. } => !self.holds_only_plain_data(condition.ty),
+                    HirStmt::InlineAsm { .. } => true,
+                    _ => false,
+                };
+                for e in super::array_move::stmt_direct_exprs(stmt) {
+                    hidden = hidden || self.expr_runs_hidden_code(e);
+                }
+            }
+        });
+        hidden
+    }
+
+    fn expr_runs_hidden_code(&self, e: &HirExpr) -> bool {
+        let plain = |e: &HirExpr| self.holds_only_plain_data(e.ty);
+        let hidden = match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::Tuple(_)
+            | HirExprKind::Array(_)
+            | HirExprKind::ArrayRepeat { .. }
+            | HirExprKind::Dict(_)
+            | HirExprKind::StructInit { .. }
+            | HirExprKind::LetIn { .. }
+            // The alias analysis sees a call and judges it itself.
+            | HirExprKind::Call { .. } => false,
+            // Its statements are visited as a list of their own.
+            HirExprKind::Block(_) => return false,
+            HirExprKind::If { condition, .. } => !plain(condition),
+            HirExprKind::Binary { op, left, right } => {
+                let nil = |e: &HirExpr| matches!(e.kind, HirExprKind::Nil);
+                let equality = matches!(op, crate::hir::BinOp::Eq | crate::hir::BinOp::NotEq);
+                let data = |e: &HirExpr| plain(e) || (equality && self.equality_runs_no_code(e.ty));
+                !(data(left) && data(right) || nil(left) || nil(right))
+            }
+            HirExprKind::Unary { operand, .. } => !plain(operand),
+            HirExprKind::Cast { expr, target } => expr.ty != *target && !plain(expr),
+            // A dict compares its keys.
+            HirExprKind::Index { receiver, index } => {
+                !self.is_builtin_container(receiver.ty) || !(plain(index) || self.equality_runs_no_code(index.ty))
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                // A method of a user type is a visible call. The first builtin
+                // ones only move elements, the second compare them.
+                let moves = matches!(method.as_str(), "len" | "is_empty" | "push" | "append" | "pop" | "clear");
+                let compares = matches!(method.as_str(), "contains" | "contains_key" | "index_of" | "get");
+                let compared = |ty: TypeId| self.holds_only_plain_data(ty) || self.equality_runs_no_code(ty);
+                let data = |e: &HirExpr| {
+                    plain(e) || (moves && self.is_struct_value(e.ty)) || (compares && compared(e.ty))
+                };
+                let elements = || match self.type_registry.and_then(|r| r.get(receiver.ty)) {
+                    Some(crate::hir::HirType::Array { element, .. }) => compared(*element),
+                    Some(crate::hir::HirType::Dict { key, .. }) => compared(*key),
+                    _ => false,
+                };
+                !self.is_user_type(receiver.ty)
+                    && (!args.iter().all(data) || !(plain(receiver) || moves || (compares && elements())))
+            }
+            HirExprKind::BuiltinCall { name, args } => {
+                // Tag tests and payload reads of an Option, Result or enum.
+                let tag_or_payload = matches!(
+                    name.as_str(),
+                    "rt_is_some"
+                        | "rt_is_none"
+                        | "rt_is_none_variant"
+                        | "rt_is_present"
+                        | "rt_enum_id"
+                        | "rt_enum_discriminant"
+                        | "rt_enum_check_variant"
+                        | "rt_enum_payload"
+                        | "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_value_is_nil"
+                );
+                !tag_or_payload && !args.iter().all(plain)
+            }
+            _ => true,
+        };
+        let mut children = Vec::new();
+        super::array_move::expr_children(e, &mut children);
+        hidden || children.into_iter().any(|c| self.expr_runs_hidden_code(c))
+    }
+
+    /// `==` on an enum without payloads, or on a struct without an `__eq__` or
+    /// `__ne__` of its own.
+    fn equality_runs_no_code(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Enum { variants, .. }) => variants.iter().all(|(_, fields)| fields.is_none()),
+            Some(crate::hir::HirType::Struct { .. }) => !self.has_user_eq_method(ty),
+            _ => false,
+        }
+    }
+
+    fn is_struct_value(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_registry.and_then(|r| r.get(ty)),
+            Some(crate::hir::HirType::Struct { .. })
+        )
+    }
+
+    /// A struct, class or user enum, whose methods are calls in the text.
+    fn is_user_type(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Struct { .. }) => true,
+            Some(crate::hir::HirType::Pointer { inner, .. }) => self.is_struct_value(*inner),
+            Some(crate::hir::HirType::Enum { name, .. }) => !matches!(name.as_str(), "Option" | "Result"),
+            _ => false,
+        }
+    }
+
+    /// Scalars, text, and arrays, dicts, tuples, `Option` and `Result` of them.
+    /// Not a function, `any`, an unknown type or anything with methods of its
+    /// own.
+    fn holds_only_plain_data(&self, ty: TypeId) -> bool {
+        use crate::hir::HirType;
+        if ty == TypeId::ANY || !ty.is_known() {
+            return false;
+        }
+        if Self::is_pure_primitive_scalar(ty) || ty == TypeId::STRING || ty == TypeId::NIL {
+            return true;
+        }
+        let plain = |ty: &TypeId| self.holds_only_plain_data(*ty);
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(HirType::String) => true,
+            Some(HirType::Array { element, .. }) => plain(element),
+            Some(HirType::Dict { key, value }) => plain(key) && plain(value),
+            Some(HirType::Tuple(items)) => items.iter().all(plain),
+            Some(HirType::Pointer { inner, .. }) => plain(inner),
+            Some(HirType::Enum { name, variants, .. }) => {
+                matches!(name.as_str(), "Option" | "Result")
+                    && variants.iter().all(|(_, fields)| fields.iter().flatten().all(plain))
+            }
+            _ => false,
+        }
     }
 
     fn scan_push_elided_expr(&self, e: &HirExpr, body: &[HirStmt], out: &mut HashSet<usize>) {
@@ -8416,7 +8804,14 @@ impl<'a> MirLowerer<'a> {
             .filter(|(_, p)| p.is_mutable() && self.copies_as_value_struct(p.ty))
             .map(|(i, _)| i)
             .collect();
-        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
+        self.dead_value_stmts.clear();
+        super::returned_struct_free::collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|_| true,
+            &mut self.dead_value_stmts,
+        );
+        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(func.params.len(), &func.body);
         self.struct_push_elided_args = self.plan_struct_push_elided_args(&func.body);
         self.single_place_array_struct_copies = self.plan_single_place_array_struct_copies(func);
         for (i, param) in func.params.iter().enumerate() {

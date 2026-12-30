@@ -51,8 +51,27 @@ hardening — physics items in the phased plan below.
 - Spec: `test/01_unit/lib/engine/physics/physics2/world3d_contact3d_spec.spl`
   (4/4) + probe `probe_world3d_contact3d.spl` (13/13).
 
+## Forces and torques
+
+- `apply_force`, `apply_force_at_point` and `apply_torque` hold for every fixed
+  step and substep of the next `step(dt)` and are cleared when it ends. A
+  `step` too short to run a fixed step keeps them for the next one.
+  `fixed_step(dt)` clears them after its own step. For a longer force, apply it
+  again before each `step(fixed_timestep)`. Calls made on frames shorter than
+  the fixed step add up, so one call per frame is too strong there.
+- A cluster body that breaks apart loses them at once; no piece inherits them.
+- Before 2026-12-31 the first substep cleared them, so a force had
+  `1 / (n * sub_steps)` of its effect when one `step` ran `n` fixed steps: a
+  quarter for 1/60 s frames with the defaults. Code that raised its forces to
+  make up for that must lower them again.
+- `SolverBodyStore3D.integrate` and `SolverBodyStore2D.integrate` no longer clear; a caller that
+  drives them directly calls `clear_forces()`.
+- Spec: `test/01_unit/lib/engine/physics/physics2/world_force_duration_spec.spl`.
+
 ## Gotchas
 
+- `joints3d.spl` does not work with the maintained `PhysicsWorld3D`
+  (`engine_physics_joints3d_unusable_with_gen2_world3d_2026-12-31`).
 - **STALE Gen-1 code exists in parallel — do not edit it by mistake.**
   [src/lib/nogc_sync_mut/engine/physics/simple/](../../../../src/lib/nogc_sync_mut/engine/physics/simple/)
   (`world.spl`, `world3d.spl`, `body2d.spl`, `body3d.spl`, `collision2d.spl`,

@@ -20,6 +20,8 @@ Each path came with the PR named.
 | 3D tool: meshes, fitted views, section, pick, window | `src/app/model3d/main.spl`, `src/lib/gc_async_mut/gpu/scene_view/`, guide `doc/07_guide/app/model3d/usage.md` | #22287 |
 | CAD/CAM application | repository `ormastes/simple-engineering` | its #2 |
 | Diagram documents in the IDE | repository `ormastes/simple-ide` | its #42 |
+| Recorded 3D passes, `begin_ordered_pass` for blended draws | `src/lib/nogc_async_mut/engine/render/graph_ir3d.spl` (no caller yet; `model3d` draws through `scene_view`) | |
+| Timed simulation scenes (`.sim.sdn`) | repository `ormastes/simple-engineering`, `src/engineering/simulation/` | |
 
 ## Traps
 - `f()?.field` on a `Result` hides the `Err`; write `(f()?).field`.
