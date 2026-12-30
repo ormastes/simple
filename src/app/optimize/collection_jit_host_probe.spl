@@ -1,0 +1,65 @@
+# Standalone compiled-JIT host feedback replay & resource measurement runner (S7-I07-AC08).
+# Executed under SIMPLE_EXECUTION_MODE=jit against the caller's actual source_path,
+# profile_path, workload, target_profile_id, site_id, declared_attribute, and sample_size.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetProfile, AdaptiveTextSet, adaptive_set_clear_feedback
+}
+use app.optimize.sprof_collection_profile.{
+    sprof_source_module_identity, sprof_load_and_install_collection_feedback_text
+}
+use app.optimize.collection_resource_meter.{
+    collection_algorithm_label_v1, measure_live_container_resources_v1
+}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+
+fn main():
+    val compiled = not is_interpreter_runtime()
+    print "JIT_RECEIPT_COMPILED:{compiled}"
+    val cfg_raw = env_get("SIMPLE_COLL_JIT_PROBE_CFG") ?? ""
+    val parts = cfg_raw.split("\n")
+    if parts.len() < 7:
+        print "JIT_RECEIPT_ERROR:invalid-config"
+        return
+    val source_path = parts[0].trim()
+    val profile_path = parts[1].trim()
+    val workload = parts[2].trim()
+    val target_profile_id = parts[3].trim()
+    val site = parts[4].trim()
+    val attr = parts[5].trim()
+    val sample_size = parts[6].trim().to_int() ?? 0
+    if source_path == "" or profile_path == "" or sample_size <= 0 or
+            not file_exists(source_path) or not file_exists(profile_path):
+        print "JIT_RECEIPT_ERROR:missing-source-or-profile"
+        return
+
+    val identity = sprof_source_module_identity(source_path)
+    val profile_body = file_read(profile_path)
+    adaptive_set_clear_feedback()
+    val admitted = profile_body != "" and sprof_load_and_install_collection_feedback_text(
+        profile_body, identity, workload, target_profile_id
+    )
+    val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true)
+    var replayed = AdaptiveTextSet.attributed_at_site(
+        AdaptiveTextSet.with_site_and_target(policy, "", target_profile_id), attr, site
+    )
+    val chosen = collection_algorithm_label_v1(replayed.selected_algorithm())
+    var replay_trace = ""
+    for i in 0..sample_size:
+        replay_trace = replay_trace + "{replayed.insert("k{i}")};"
+    for i in 0..(sample_size * 2):
+        replay_trace = replay_trace + "{replayed.contains("k{i % sample_size}")};"
+    var replay_vals = replayed.snapshot_values()
+    replay_vals.sort()
+    replay_trace = replay_trace + replay_vals.join(",") + "|{replayed.observation().size}"
+    adaptive_set_clear_feedback()
+
+    val resources = measure_live_container_resources_v1(sample_size)
+    print "JIT_RECEIPT_IDENTITY:{identity}"
+    print "JIT_RECEIPT_ADMITTED:{admitted}"
+    print "JIT_RECEIPT_SELECTED:{chosen}"
+    print "JIT_RECEIPT_TRACE:{replay_trace}"
+    for r in resources:
+        print "JIT_RECEIPT_RESOURCE:{r.label}|{r.operations}|{r.comparison_or_probe_count}|{r.alloc_records}|{r.copied_bytes}|{r.warm_latency_us}|{r.peak_rss_bytes}"
