@@ -65,6 +65,20 @@ class Keep:
     var s: S
 """
 
+val READERS = r"""fn back(k: Keep) -> S: k.s
+fn change(k: Keep): k.s.a = 1
+fn replace(k: Keep): k.s = S(a: 1, b: 1)
+fn first(xs: [S]) -> i64:
+    for x in xs: return x.a
+    0
+fn change_and_read(p: S, k: Keep) -> i64:
+    change(k)
+    p.a
+fn replace_and_read(p: S, k: Keep) -> i64:
+    replace(k)
+    p.a
+"""
+
 fn lowered(src: text, aot: bool, suspends: bool = false) -> MirModule:
     # The JIT release passes are on only with the Cranelift lane installed.
     if not install_selected_k1_backend_table_v1(): fail("no Cranelift JIT lane")
@@ -124,6 +138,13 @@ fn check_shape(src: text, stores: i64):
     the native fixture test/fixtures/native/struct_assign_refill."""
     for aot in [false, true]:
         expect("aot={aot} refills={refills(lowered(src, aot))}").to_equal("aot={aot} refills={stores}")
+
+fn check_reader(reader: text, kept: text):
+    """`kept` stays 3 when the field of the object it was read from is changed in place or stored anew."""
+    for change in ["change", "replace"]:
+        val src = READERS + "fn main() -> i64:\n    val home = Keep(s: S(a: 3, b: 4))\n    " + reader + "\n    " + change + "(home)\n    " + kept + " * 10 + home.s.a\n"
+        for aot in [false, true]:
+            expect("{change} aot={aot} {run(lowered(src, aot))}").to_equal("{change} aot={aot} 31")
 
 fn rss_kb() -> i64:
     for line in file_read("/proc/self/status").split("\n"):
@@ -476,3 +497,24 @@ fn main() -> i64:
             val grown = rss_kb() - before
             expect(before).to_be_greater_than(0)
             expect(grown).to_be_less_than(16384)
+
+describe "a reader of a struct field through one name of an object":
+    # The guard for a wider plan: a field may be refilled in an object with a second name only while all of these copy.
+    # The same forms run natively in test/fixtures/native/struct_assign_refill.
+    it "copies into a name":
+        check_reader("val kept = home.s", "kept.a")
+    it "copies a returned value":
+        check_reader("val kept = back(home)", "kept.a")
+    it "copies into a struct literal":
+        check_reader("val kept = H(s: home.s, n: 0)", "kept.s.a")
+    it "copies into a class literal":
+        check_reader("val kept = Keep(s: home.s)", "kept.s.a")
+    it "copies in a store into a local":
+        check_reader("var kept = S(a: 0, b: 0)\n    kept = home.s", "kept.a")
+    it "copies in a store into a field":
+        check_reader("var kept = H(s: S(a: 0, b: 0), n: 0)\n    kept.s = home.s", "kept.s.a")
+    it "copies a pushed list element":
+        check_reader("var kept: [S] = []\n    kept.push(home.s)", "first(kept)")
+    it "copies a call argument":
+        check_reader("val kept = change_and_read(home.s, home)", "kept")
+        check_reader("val kept = replace_and_read(home.s, home)", "kept")
