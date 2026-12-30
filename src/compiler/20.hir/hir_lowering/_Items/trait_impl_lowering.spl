@@ -268,7 +268,9 @@ impl HirLowering:
         self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(symbol, []), span: trait_.span))
         for method in trait_.methods:
             val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
+            self.typing_trait_method = true
             val method_type = self.declared_callable_type(method, Some(symbol))
+            self.typing_trait_method = false
             val method_name = self.symbols.method_symbol_name(symbol, method.name)
             val existing_trait_method = self.symbols.lookup_or_invalid(method_name)
             val trait_method_sym = if existing_trait_method.is_valid():
@@ -285,7 +287,9 @@ impl HirLowering:
         # methods. Retain its declared owner; dynamic lowering must not infer
         # a receiver or its ABI from the first user argument.
         for m in trait_.methods:
+            self.typing_trait_method = true
             var hir_fn = self.lower_function(m)
+            self.typing_trait_method = false
             # #158 Phase B: a method of a GENERIC trait is an erased
             # template even when the method itself declares no type params.
             # lower_function only sees the method's own type params, so the
@@ -335,6 +339,33 @@ impl HirLowering:
             self.lowered_trait_count_value = self.lowered_trait_count_value + 1
         self.lowered_traits[trait_.name] = hir_trait
         hir_trait
+
+    me record_trait_unit_methods_v1(impls: [Impl], module_traits: Dict<text, ParserTrait>):
+        """Fill `trait_unit_methods` before any method of this module is typed.
+        A trait answers for an owner through `impl Trait for T` and through
+        `class T with Trait`; the body may stand in any impl block of T. A trait
+        that is not known here speaks for every method of its own impl block."""
+        self.trait_unit_methods = {}
+        for impl_ in impls:
+            if not impl_.has_trait_ and not impl_.with_trait_candidate: continue
+            val owner_name = parser_type_kind_named_name(impl_.type_.kind)
+            val trait_name = parser_type_kind_named_name(impl_.trait_.kind)
+            var known = false
+            var trait_methods: [ParserFunction] = []
+            if module_traits.contains_key(trait_name):
+                val local_trait: ParserTrait = module_traits[trait_name]
+                trait_methods = local_trait.methods
+                known = true
+            elif self.imported_traits.contains_key(trait_name):
+                val imported_trait: ParserTrait = self.imported_traits[trait_name]
+                trait_methods = imported_trait.methods
+                known = true
+            for method in trait_methods:
+                if not method.has_return_type:
+                    self.trait_unit_methods["{owner_name}::{method.name}"] = true
+            if not known and impl_.has_trait_:
+                for method_name in impl_.methods.keys():
+                    self.trait_unit_methods["{owner_name}::{method_name}"] = true
 
     me with_trait_candidate_conforms(impl_: Impl) -> bool:
         """A `class X with Trait:` candidate (exactly one `with` name, see
@@ -519,7 +550,9 @@ impl HirLowering:
             val fn_ = impl_.methods[name]
             val primitive_method_name = hir_primitive_impl_method_name(
                 self.symbols, type_, trait_, has_trait, self.module_filename, name)
+            self.typing_trait_method = self.trait_unit_methods.contains_key("{impl_owner_name}::{name}")
             var hir_fn = self.lower_function(fn_, primitive_method_name, type_params)
+            self.typing_trait_method = false
             if owner_is_unit and hir_fn.is_mutable and not hir_fn.is_static:
                 val unit_owner_name = self.symbols.symbol_display_name(SymbolId(id: impl_owner_id), impl_owner_name)
                 self.report_unit_write_v1("unit/newtype `{unit_owner_name}` cannot declare `me {name}()` because units are never mutated in place: store a new value, p = {unit_owner_name}(...)", hir_fn.span)
