@@ -176,6 +176,12 @@ pub(super) fn eval_collection_expr(
                         }
                     }
                 }
+                let declaring_module = class_def
+                    .fields
+                    .iter()
+                    .any(|field| field.default.is_some())
+                    .then(|| crate::interpreter::class_declaring_module(class_def))
+                    .flatten();
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
                         let resolved = crate::interpreter::resolve_declared_type_alias(&field.ty);
@@ -184,7 +190,16 @@ pub(super) fn eval_collection_expr(
                         .then_some(resolved);
                         let raw = {
                             let _field_target = crate::interpreter::push_expected_target_type(target);
-                            evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?
+                            crate::interpreter::interpreter_call::evaluate_default(
+                                default_expr,
+                                declaring_module.as_ref(),
+                                None,
+                                env,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )?
                         };
                         crate::interpreter::coerce_to_declared_field_init_of(
                             class_def,

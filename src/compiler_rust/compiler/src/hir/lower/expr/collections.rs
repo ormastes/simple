@@ -925,7 +925,7 @@ impl Lowerer {
                 // `class D: var n: i64 = 0; var m: i64 = 7` printed `n=3 m=3`
                 // under the JIT against `n=0 m=7` in the interpreter.
                 // A field with NO declared default still gets `Nil`, unchanged.
-                let value = self.lower_expr(&default_expr, ctx)?;
+                let value = self.lower_field_default(bare_name, &default_expr, ctx)?;
                 let field_ty = trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied();
                 out.push(widen_int_default_for_float_field(field_ty, value));
             } else if let Some(default_expr) = global_defaults
