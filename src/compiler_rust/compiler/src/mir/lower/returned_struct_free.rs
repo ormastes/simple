@@ -1775,11 +1775,11 @@ pub(super) fn collect_discarded_calls(
     fresh: &dyn Fn(&HirExpr) -> bool,
     out: &mut HashSet<usize>,
 ) {
+    let last_end = stmts
+        .iter()
+        .rposition(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)) || if_ends_value(s));
     for (i, stmt) in stmts.iter().enumerate() {
-        let dead_after = value_dead_after
-            || stmts[i + 1..]
-                .iter()
-                .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)) || if_ends_value(s));
+        let dead_after = value_dead_after || last_end.is_some_and(|end| end > i);
         if let HirStmt::Expr(e) = stmt {
             if dead_after && fresh(e) {
                 out.insert(stmt as *const HirStmt as usize);
@@ -1803,13 +1803,11 @@ pub(super) fn collect_discarded_calls(
         // known to be dead after them.
         for e in stmt_direct_exprs(stmt) {
             visit_expr_lists(e, &mut |list| {
+                let last_end = list
+                    .iter()
+                    .rposition(|t| matches!(t, HirStmt::Expr(_) | HirStmt::Return(_)));
                 for (j, s) in list.iter().enumerate() {
-                    if matches!(s, HirStmt::Expr(_))
-                        && list[j + 1..]
-                            .iter()
-                            .any(|t| matches!(t, HirStmt::Expr(_) | HirStmt::Return(_)))
-                        && matches!(s, HirStmt::Expr(e) if fresh(e))
-                    {
+                    if last_end.is_some_and(|end| end > j) && matches!(s, HirStmt::Expr(e) if fresh(e)) {
                         out.insert(s as *const HirStmt as usize);
                     }
                 }
