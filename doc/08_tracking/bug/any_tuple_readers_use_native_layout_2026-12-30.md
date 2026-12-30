@@ -40,7 +40,27 @@ An `any` always holds a runtime tuple.
 - A bare `T` keeps the native block.
 - A `nil` member keeps its nil word. It was boxed as the number 3.
 
+## Joins and containers
+
+Two more places gave a tuple the form of its neighbour instead of its place:
+
+- An arm of an `if` / `match` kept its own form. `val p: any = if c: v else:
+  ("no", 0)` read one of the two wrongly; rc.87 was right, because there both
+  were native. Each arm is now converted to the type of the place
+  (`join_arm_of_type_v1`), and so is the default of `any? ?? (a, b)`. A tuple
+  literal beside a scalar or a text in a place without a type is an `any`.
+- A `Dict<_, any>` took the kind of the value stored last. After
+  `d["c"] = "text"` a tuple in `d` read as an empty text, and a float beside an
+  int gave a wrong number. It keeps no such kind now.
+
+Still open: an `any?` passed to an `any` parameter arrives as the Option object.
+
 ## Regression test
+
+`sh test/01_unit/compiler/50.mir/native/check_any_tuple.shs <simple>` builds and
+runs seven programs: every join, every `any` place, and a tuple beside a text,
+an int, a float, a nil and a tuple in each container.
+
 
 `any_tuple_read_spec.spl` and `any_tuple_store_spec.spl` in
 `test/01_unit/compiler/50.mir/` compile and run four
