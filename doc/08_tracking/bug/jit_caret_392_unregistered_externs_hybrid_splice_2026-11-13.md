@@ -1,7 +1,7 @@
 # Caret JIT run splices 392 externs through the interpreter (unregistered JIT symbols)
 
 - **Filed:** 2026-11-13
-- **Status:** open (reopened 2026-12-23: `llm_caret --help` under the strict seed JIT exits 0 but still reports `reason=hybrid-interp-splice` for about 55 names; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
+- **Status:** open (reopened 2026-12-23; Wave 5F-47 2026-12-30 reduced `llm_caret --help` splice count from 60 -> 22 by registering `rt_process_owned_v3_*`, `rt_process_spawn_session_value`, `spl_thread_sleep`, cross-platform `rt_windows_*` fail-closed C stubs, and `rt_cache_daemon_{route,serve}_v1`; 22 external `libsystemd` `sd_bus_*` symbols remain; see `doc/08_tracking/evidence/wave5f47_rust_seed_batch_2026-12-30.md`)
 - **Related:** `doc/05_design/compiler/jit/jit_trait_dispatch_and_cross_module_link.md` (row 5)
 
 ## Symptom

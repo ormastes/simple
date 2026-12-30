@@ -636,19 +636,23 @@ fn compile_c_runtime_sources() {
             build.file(src_path);
         }
     }
-    if target_os == "windows" && !native_all_provider {
+    if !native_all_provider {
         // Expose Windows private root & journal handle ABIs (normally header-
         // included into runtime_native.c) to the seed JIT/cdylib without
         // colliding with runtime_native.c under native-all-provider builds.
+        // Non-Windows targets compile the headers' `#else` fail-closed stubs
+        // (`-1`/`0`), eliminating cross-platform hybrid-interp-splice demotion.
         let win_priv_stub = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"))
             .join("windows_private_root_provider.c");
         // Match runtime_native.c before the first Windows header: FILE_ID_INFO
         // is hidden when llvm-mingw defaults to a pre-Windows-8 SDK target.
         // Keep a caller's newer target and the existing 128-bit identity ABI.
         let stub_body = concat!(
+            "#if defined(_WIN32)\n",
             "#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602\n",
             "#undef _WIN32_WINNT\n",
             "#define _WIN32_WINNT 0x0602\n",
+            "#endif\n",
             "#endif\n",
             "#include \"platform/runtime_windows_private_root.h\"\n",
         );
@@ -875,6 +879,13 @@ fn collect_c_runtime_exports(root: &Path, target_os: &str, native_all_provider: 
         (
             "runtime_process_owned.c",
             &[
+                "rt_process_owned_v3_start_value",
+                "rt_process_owned_v3_start_pinned_value",
+                "rt_process_owned_v3_poll_value",
+                "rt_process_owned_v3_input_value",
+                "rt_process_owned_v3_cancel_value",
+                "rt_process_owned_v3_result_value",
+                "rt_process_owned_v3_collect_value",
                 "rt_process_owned_v3_release_value",
             ],
         ),
@@ -940,7 +951,7 @@ fn collect_c_runtime_exports(root: &Path, target_os: &str, native_all_provider: 
         );
     }
 
-    if target_os == "windows" && !native_all_provider {
+    if !native_all_provider {
         for header in [
             "platform/runtime_windows_private_root.h",
             "platform/runtime_windows_journal_store_v1.h",

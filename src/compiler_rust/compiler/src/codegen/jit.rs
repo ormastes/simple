@@ -1060,6 +1060,8 @@ fn compiler_owned_symbol(name: &str) -> Option<*const u8> {
         "rt_linux_group_launch_stream_broker_profiled_v3" => {
             Some(jit_rt_linux_group_launch_stream_broker_profiled_v3 as *const u8)
         }
+        "rt_process_spawn_session_value" => Some(jit_rt_process_spawn_session_value as *const u8),
+        "spl_thread_sleep" => Some(simple_runtime::executor::rt_thread_sleep as *const u8),
         _ => None,
     }
 }
@@ -1126,6 +1128,8 @@ pub const COMPILER_OWNED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_linux_group_launch_stream_broker_v2",
     "rt_linux_group_stream_admit_profiled_v3",
     "rt_linux_group_launch_stream_broker_profiled_v3",
+    "rt_process_spawn_session_value",
+    "spl_thread_sleep",
 ];
 
 /// True if `name` is resolvable purely through the compiler-owned table.
