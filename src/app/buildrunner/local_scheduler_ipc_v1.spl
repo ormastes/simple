@@ -1,6 +1,6 @@
 # BuildRunner Local Scheduler Authenticated Loopback TCP IPC (v1)
 #
-# Low-latency cross-platform transport over std.nogc_sync_mut.sffi.tcp
+# Low-latency cross-platform transport over std.nogc_async_mut.net_service.local_framed_tcp_v1
 # (127.0.0.1:<ephemeral>) with a per-daemon random auth token published in
 # <dir>/ipc/scheduler.ipc (owner only) and a bounded line-based framed codec. Gracefully falls
 # back to None when the endpoint file is absent, malformed, or unreachable so
@@ -18,29 +18,27 @@ use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_private}
 use std.nogc_sync_mut.io.file_ops.{file_mode_bits_opt}
 use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
 use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
-use std.nogc_sync_mut.sffi.tcp.{
-    io_tcp_bind, io_tcp_local_addr, io_tcp_accept_timeout,
-    io_tcp_connect_timeout, io_tcp_read_line, io_tcp_write_text,
-    io_tcp_set_nodelay, io_tcp_set_read_timeout, io_tcp_set_write_timeout,
-    io_tcp_close
+use std.nogc_async_mut.net_service.local_framed_tcp_v1.{
+    LocalFramedTcpListenerV1, LocalFramedTcpConnV1,
+    local_framed_tcp_listen_v1, local_framed_tcp_close_listener_v1,
+    local_framed_tcp_close_conn_v1, local_framed_tcp_accept_read_frame_v1,
+    local_framed_tcp_write_and_close_v1, local_framed_tcp_roundtrip_v1
 }
 use std.io_runtime.{
-    file_read_nullable, file_delete, getpid, time_now_unix_micros
+    file_read_nullable, file_delete, getpid
 }
 
 pub val SCHED_IPC_MAX_FRAME_BYTES_V1: i64 = 65536
 pub val SCHED_IPC_ENDPOINT_NAME_V1: text = "scheduler.ipc"
 
-@allow(primitive_api) # reason: TCP socket descriptor for local scheduler listener
 pub struct LocalSchedulerIpcListenerV1:
-    fd: i64
+    listener: LocalFramedTcpListenerV1
     addr: text
     token: text
     endpoint_path: text
 
-@allow(primitive_api) # reason: TCP socket descriptor for accepted local scheduler connection
 pub struct LocalSchedulerIpcConnV1:
-    fd: i64
+    conn: LocalFramedTcpConnV1
 
 # The endpoint lies in its own private folder; the scheduler folder itself may be older and open.
 fn _ipc_dir_v1(scheduler_dir: text) -> text:
@@ -230,40 +228,6 @@ fn _parse_endpoint_v1(scheduler_dir: text) -> (text, text, bool):
         return ("", "", false)
     (addr, token, true)
 
-fn _write_all_text_v1(fd: i64, payload: text) -> bool:
-    val total = payload.byte_len()
-    if total == 0 or total > SCHED_IPC_MAX_FRAME_BYTES_V1:
-        return false
-    var off: i64 = 0
-    while off < total:
-        val slice = if off == 0: payload else: payload.substring(off)
-        val n = io_tcp_write_text(fd, slice)
-        if n <= 0:
-            return false
-        off = off + n
-    true
-
-# The whole frame has to arrive within budget_ms; the socket timeout alone counts anew for every line.
-fn _read_frame_lines_v1(fd: i64, budget_ms: i64) -> (text, bool):
-    val deadline = time_now_unix_micros() + budget_ms * 1000
-    var buf = ""
-    var total: i64 = 0
-    while total < SCHED_IPC_MAX_FRAME_BYTES_V1 and time_now_unix_micros() < deadline:
-        val line_opt = io_tcp_read_line(fd)
-        if line_opt.is_none():
-            return ("", false)
-        val line = line_opt.unwrap()
-        val blen = line.byte_len()
-        if blen == 0:
-            return ("", false)
-        if total + blen > SCHED_IPC_MAX_FRAME_BYTES_V1:
-            return ("", false)
-        buf = buf + line
-        total = total + blen
-        if line.trim() == "END":
-            return (buf, true)
-    ("", false)
-
 # Start the authenticated loopback TCP listener and publish <dir>/ipc/scheduler.ipc.
 # Caller must already hold the singleton scheduler.lock before invoking.
 pub fn local_scheduler_ipc_listen_v1(scheduler_dir: text) -> LocalSchedulerIpcListenerV1?:
@@ -274,23 +238,16 @@ pub fn local_scheduler_ipc_listen_v1(scheduler_dir: text) -> LocalSchedulerIpcLi
     if token == "":
         return None
     val endpoint_path = local_scheduler_ipc_endpoint_path_v1(scheduler_dir)
-    val fd = io_tcp_bind("127.0.0.1:0")
-    if fd < 0:
+    val lopt = local_framed_tcp_listen_v1()
+    if lopt.is_none():
         return None
-    val addr_opt = io_tcp_local_addr(fd)
-    if addr_opt.is_none():
-        val _ = io_tcp_close(fd)
-        return None
-    val addr = addr_opt.unwrap()
-    if not addr.starts_with("127.0.0.1:"):
-        val _ = io_tcp_close(fd)
-        return None
-    val content = "addr={addr}\ntoken={token}\npid={getpid()}\n"
+    val l = lopt.unwrap()
+    val content = "addr={l.addr}\ntoken={token}\npid={getpid()}\n"
     if not file_atomic_write_mode(endpoint_path, content, 0o600) or not _ipc_owner_only_v1(endpoint_path):
         val _ = file_delete(endpoint_path)
-        val _ = io_tcp_close(fd)
+        val _ = local_framed_tcp_close_listener_v1(l)
         return None
-    Some(LocalSchedulerIpcListenerV1(fd: fd, addr: addr, token: token, endpoint_path: endpoint_path))
+    Some(LocalSchedulerIpcListenerV1(listener: l, addr: l.addr, token: token, endpoint_path: endpoint_path))
 
 @allow(primitive_api) # reason: boolean close status for IPC listener shutdown
 pub fn local_scheduler_ipc_close_v1(listener: LocalSchedulerIpcListenerV1?) -> bool:
@@ -298,37 +255,31 @@ pub fn local_scheduler_ipc_close_v1(listener: LocalSchedulerIpcListenerV1?) -> b
         return true
     val l = listener.unwrap()
     val _ = file_delete(l.endpoint_path)
-    io_tcp_close(l.fd)
+    local_framed_tcp_close_listener_v1(l.listener)
 
 # Accept one connection waiting up to wait_ms, verify auth token, and decode request frame.
 @allow(primitive_api) # reason: accept timeout in milliseconds
 pub fn local_scheduler_ipc_accept_and_read_v1(
         listener: LocalSchedulerIpcListenerV1,
         wait_ms: i64 = 0) -> (LocalSchedulerIpcConnV1?, DaemonRequest?):
-    val cfd = io_tcp_accept_timeout(listener.fd, if wait_ms >= 0: wait_ms else: 0)
-    if cfd < 0:
+    val rr = local_framed_tcp_accept_read_frame_v1(
+        listener.listener, wait_ms, 500, SCHED_IPC_MAX_FRAME_BYTES_V1, "END"
+    )
+    if rr.0.is_none():
         return (None, None)
-    val _ = io_tcp_set_nodelay(cfd, true)
-    val _ = io_tcp_set_read_timeout(cfd, 500)
-    val _ = io_tcp_set_write_timeout(cfd, 500)
-    val rr = _read_frame_lines_v1(cfd, 500)
-    if not rr.1:
-        val _ = io_tcp_close(cfd)
-        return (None, None)
-    val req_opt = local_scheduler_ipc_decode_request_v1(rr.0, listener.token)
+    val conn = rr.0.unwrap()
+    val req_opt = local_scheduler_ipc_decode_request_v1(rr.1, listener.token)
     if req_opt.is_none():
-        val _ = io_tcp_close(cfd)
+        val _ = local_framed_tcp_close_conn_v1(conn)
         return (None, None)
-    (Some(LocalSchedulerIpcConnV1(fd: cfd)), req_opt)
+    (Some(LocalSchedulerIpcConnV1(conn: conn)), req_opt)
 
 # Send an encoded response frame and close the connection cleanly.
 @allow(primitive_api) # reason: boolean send-and-close status for IPC response
 pub fn local_scheduler_ipc_respond_and_close_v1(conn: LocalSchedulerIpcConnV1,
         resp: DaemonResponse) -> bool:
     val payload = local_scheduler_ipc_encode_response_v1(resp)
-    val ok = _write_all_text_v1(conn.fd, payload)
-    val _ = io_tcp_close(conn.fd)
-    ok
+    local_framed_tcp_write_and_close_v1(conn.conn, payload, SCHED_IPC_MAX_FRAME_BYTES_V1)
 
 # Perform one synchronous authenticated loopback TCP RPC roundtrip.
 # Returns None cleanly when <dir>/ipc/scheduler.ipc is absent or transport fails (caller falls back to file-spool).
@@ -338,22 +289,13 @@ pub fn local_scheduler_ipc_roundtrip_v1(scheduler_dir: text, req: DaemonRequest,
     val ep = _parse_endpoint_v1(scheduler_dir)
     if not ep.2:
         return None
-    val eff_timeout = if timeout_ms > 0: timeout_ms else: 5000
-    val fd = io_tcp_connect_timeout(ep.0, eff_timeout)
-    if fd < 0:
-        return None
-    val _ = io_tcp_set_nodelay(fd, true)
-    val _ = io_tcp_set_read_timeout(fd, eff_timeout)
-    val _ = io_tcp_set_write_timeout(fd, eff_timeout)
     val payload = local_scheduler_ipc_encode_request_v1(req, ep.1)
-    if not _write_all_text_v1(fd, payload):
-        val _ = io_tcp_close(fd)
+    val reply_opt = local_framed_tcp_roundtrip_v1(
+        ep.0, payload, timeout_ms, SCHED_IPC_MAX_FRAME_BYTES_V1, "END"
+    )
+    if reply_opt.is_none():
         return None
-    val rr = _read_frame_lines_v1(fd, eff_timeout)
-    val _ = io_tcp_close(fd)
-    if not rr.1:
-        return None
-    local_scheduler_ipc_decode_response_v1(rr.0)
+    local_scheduler_ipc_decode_response_v1(reply_opt.unwrap())
 
 export SCHED_IPC_MAX_FRAME_BYTES_V1, SCHED_IPC_ENDPOINT_NAME_V1
 export LocalSchedulerIpcListenerV1, LocalSchedulerIpcConnV1

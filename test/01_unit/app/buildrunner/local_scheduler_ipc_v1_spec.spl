@@ -4,7 +4,10 @@ use std.common.fs.host_path.{host_is_windows_host}
 use std.io_runtime.{file_read_nullable, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.file_ops.{file_mode_bits_opt}
 use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_mode, directory_remove}
-use std.nogc_sync_mut.sffi.tcp.{io_tcp_connect_timeout, io_tcp_write_text, io_tcp_close}
+use std.nogc_async_mut.net_service.local_framed_tcp_v1.{
+    LocalFramedTcpConnV1, local_framed_tcp_connect_v1,
+    local_framed_tcp_write_all_v1, local_framed_tcp_close_conn_v1
+}
 use app.buildrunner.local_scheduler_ipc_v1.{
     SCHED_IPC_MAX_FRAME_BYTES_V1,
     local_scheduler_ipc_endpoint_path_v1,
@@ -85,10 +88,11 @@ fn _endpoint_value(text_: text, key: text) -> text:
         if line.starts_with(key): return line.substring(key.byte_len())
     ""
 
-fn _send_with_token(addr: text, token: text) -> i64:
-    val fd = io_tcp_connect_timeout(addr, 1000)
-    val _ = io_tcp_write_text(fd, local_scheduler_ipc_encode_request_v1(daemon_request_new(1), token))
-    fd
+fn _send_with_token(addr: text, token: text) -> LocalFramedTcpConnV1:
+    val conn = local_framed_tcp_connect_v1(addr, 1000).unwrap()
+    val payload = local_scheduler_ipc_encode_request_v1(daemon_request_new(1), token)
+    val _ = local_framed_tcp_write_all_v1(conn, payload, SCHED_IPC_MAX_FRAME_BYTES_V1)
+    conn
 
 describe "Local scheduler endpoint file":
     it "is readable by the owner only and carries a fresh random token":
@@ -117,11 +121,11 @@ describe "Local scheduler endpoint file":
             val good = _send_with_token(l.addr, l.token)
             val accepted = local_scheduler_ipc_accept_and_read_v1(l, 1000)
             expect(accepted.1.is_some()).to_equal(true)
-            val _ = io_tcp_close(accepted.0.unwrap().fd)
-            val _ = io_tcp_close(good)
+            val _ = local_framed_tcp_close_conn_v1(accepted.0.unwrap().conn)
+            val _ = local_framed_tcp_close_conn_v1(good)
             val bad = _send_with_token(l.addr, "0" + l.token.substring(1) + "0")
             expect(local_scheduler_ipc_accept_and_read_v1(l, 1000).1.is_none()).to_equal(true)
-            val _ = io_tcp_close(bad)
+            val _ = local_framed_tcp_close_conn_v1(bad)
             expect(local_scheduler_ipc_close_v1(listener)).to_equal(true)
             val _ = directory_remove(dir + "/ipc")
             val _ = directory_remove(dir)

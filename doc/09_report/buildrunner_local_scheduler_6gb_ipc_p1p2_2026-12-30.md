@@ -9,8 +9,8 @@
 
 This follow-on completes Items 1, 2, and 3 on top of Milestone 4 (PR #22371):
 
-1. **Item 1 — Compiler-side `<= 6 GiB` cgroup batch & reclaim clamps:** Raised `NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1` from `4 GiB` to `6 GiB`, wired cgroup v2 `memory.max` / `SIMPLE_PROCESS_TREE_RSS_CAP_KIB` into staged-codegen low-memory batching, and enabled MIR reclaim under `<= 6 GiB` when `SIMPLE_RC_RAW_GRAPH=1` (honoring explicit `"0"` opt-out). Verified with `63/63` passing interpreter unit/integration specs and sequential `simple check`.
-2. **Item 2 — Low-latency authenticated loopback TCP IPC (`scheduler.ipc`) + `scheduler-bench`:** Added `src/app/buildrunner/local_scheduler_ipc_v1.spl` (`127.0.0.1:0` with per-daemon SHA-256 token and bounded `65536`-byte line-framed codec) with transparent `std.daemon_sdk` file-spool fallback. Live `scheduler-bench` cut grant+release **pair** latency from **`208 ms` p50 / `209 ms` p95** (file-spool) to **`11.6 ms` p50 / `15.9 ms` p95** (`~5.8 ms` p50 / `~7.9 ms` p95 per single RPC; **17.9x faster** p50 than file-spool and **28.9x faster** than Milestone 4's `336 ms` CLI baseline), and cut live **`COMPETE N=4`** from **`843 ms`** to **`72 ms`** (**11.7x faster**) with **`0` spool responses written**.
+1. **Item 1 — Compiler-side `<= 6 GiB` cgroup batch clamps:** Raised `NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1` from `4 GiB` to `6 GiB` and wired cgroup v2 `memory.max` / `SIMPLE_PROCESS_TREE_RSS_CAP_KIB` into staged-codegen low-memory batching. Verified with interpreter unit/integration specs and sequential `simple check`. (An unwired `batch_mir_reclaim_enabled_for_cap_v1` helper was removed during PR #22436 review because the `6 GiB` build still OOMed on `sha512` alone.)
+2. **Item 2 — Low-latency authenticated loopback TCP IPC (`scheduler.ipc`) + `scheduler-bench`:** Added `src/lib/nogc_async_mut/net_service/local_framed_tcp_v1.spl` (owning all loopback socket/frame I/O per `local-net-access-owner`) and `src/app/buildrunner/local_scheduler_ipc_v1.spl` (`127.0.0.1:0`, owner-only `<dir>/ipc/scheduler.ipc` with `random_hex(32)` token and `constant_time_compare` from `0ef3d1d34d7`, bounded `65536`-byte line-framed codec with single frame deadline) with transparent `std.daemon_sdk` file-spool fallback. Live `scheduler-bench` cut grant+release **pair** latency from **`208 ms` p50 / `209 ms` p95** (file-spool) to **`11.6 ms` p50 / `15.9 ms` p95** (`~5.8 ms` p50 / `~7.9 ms` p95 per single RPC; **17.9x faster** p50 than file-spool and **28.9x faster** than Milestone 4's `336 ms` CLI baseline), and cut live **`COMPETE N=4`** from **`843 ms`** to **`72 ms`** (**11.7x faster**) with **`0` spool responses written**.
 3. **Item 3 — Live OS proofs & `buildrunner/main.spl` check probe:**
    - Live `6 GiB` swapless cgroup `native-build` diagnostic recorded (`126/133` modules compiled at `379–1270 MiB` resident under `batch=4`; `lib.common.crypto.sha512` alone and `fork-m27` still hit `6 GiB` — honestly documented below).
    - Live `simple_local_scheduler` native ELF built cleanly (`132` modules, `114` objects, SHA-256 `2213458ffb821c2fe9c18bcca8229e8a49e6c310e5cd58d5cd6a7c71f478c83f`, `BuildID[sha1]=15f78f4c7fdd7d9f4c92297a8205ab5c42c5cfba`).
@@ -25,24 +25,23 @@ This follow-on completes Items 1, 2, and 3 on top of Milestone 4 (PR #22371):
 | --- | --- |
 | `src/compiler/80.driver/driver_build/native_file_worker_v1.spl` | Raised `NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1` from `4194304` (4 GiB) to `6291456` (6 GiB) so `<= 6 GiB` cgroup/tree caps clamp fork batch from `16` to `4` while keeping `7,800,000 KiB` at `16`. |
 | `src/compiler/80.driver/driver_build/native_staged_codegen.spl` | Added `NATIVE_STAGED_CODEGEN_LOW_MEM_TREE_CAP_KIB_V1 = 6291456`, `native_staged_codegen_low_memory_for_cap_v1`, and `_native_staged_enforced_tree_cap_kib_v1`, wired into `native_staged_codegen_batch_size_for_mode_v1`. |
-| `src/compiler/80.driver/driver_build/batch_memory_reclaim_v1.spl` | Added `batch_mir_reclaim_enabled_for_cap_v1` enabling MIR reclaim under `<= 6 GiB` when `SIMPLE_RC_RAW_GRAPH=1` (respecting explicit `"0"` opt-out). |
-| `test/01_unit/compiler/driver/tight_6gb_cgroup_batch_clamp_spec.spl` | New unit spec covering `<= 6 GiB` clamp boundaries and opt-out behavior (`3/3 PASS`). |
+| `test/01_unit/compiler/driver/tight_6gb_cgroup_batch_clamp_spec.spl` | New unit spec covering `<= 6 GiB` fork/staged clamp boundaries (`2/2 PASS` after removing unwired MIR reclaim helper). |
 
 ### Unit & Integration Spec Verdicts (Interpreter Mode)
 
 | Spec | Result |
 | --- | --- |
-| `test/01_unit/compiler/driver/tight_6gb_cgroup_batch_clamp_spec.spl` | `3/3 PASS` |
+| `test/01_unit/compiler/driver/tight_6gb_cgroup_batch_clamp_spec.spl` | `2/2 PASS` (unwired MIR reclaim case removed) |
 | `test/01_unit/app/cli/build_parallel_perf_mem_regression_spec.spl` | `17/17 PASS` |
 | `test/01_unit/compiler/driver/native_staged_codegen_spec.spl` | `16/16 PASS` |
 | `test/01_unit/compiler/memory/batch_memory_reclaim_spec.spl` | `5/5 PASS` |
-| `test/01_unit/app/buildrunner/local_scheduler_ipc_v1_spec.spl` | `3/3 PASS` (re-run after loopback TCP auth-token update) |
+| `test/01_unit/app/buildrunner/local_scheduler_ipc_v1_spec.spl` | `7/7 PASS` (after `0ef3d1d34d7` + `net_service` extraction) |
 | `test/01_unit/app/buildrunner/local_scheduler_providers_v1_spec.spl` | `4/4 PASS` |
 | `test/01_unit/app/buildrunner/local_scheduler_milestone4_bench_spec.spl` | `4/4 PASS` |
 | `test/01_unit/app/buildrunner/local_scheduler_admission_spec.spl` | `8/8 PASS` |
 | `test/02_integration/app/buildrunner/local_scheduler_daemon_multi_client_spec.spl` | `3/3 PASS` (re-run after daemon wakeup loop update) |
 
-**Total:** `63/63 PASS`, `0` failed, `0` stubs.
+**Total:** `66/66 PASS`, `0` failed, `0` stubs.
 
 ### Live `6 GiB` Swapless Cgroup `native-build` Diagnostic (`task-760`)
 
@@ -67,10 +66,10 @@ Initial live testing used `std.nogc_sync_mut.io.local_ipc_v1` (`AF_UNIX` + `SO_P
 1. `src/runtime/runtime.c:1053` (`spl_file_exists`) uses `fopen(path, "r")`, which returns `false` for Unix-domain sockets (`S_IFSOCK`) on Linux.
 2. `src/runtime/runtime_local_unix_v1.h:585-586` (`lu_accept_impl_v1`) explicitly **forbids same-UID clients** (`(uid_t)expected_uid == slot->service_uid` returns `-1`, enforcing cross-user gateway isolation only).
 
-Rather than modifying `src/runtime/` and weakening gateway isolation, `local_scheduler_ipc_v1.spl` switched to **authenticated loopback TCP** using existing cross-platform `std.nogc_sync_mut.sffi.tcp` (`rt_io_tcp_*`) primitives:
+Rather than modifying `src/runtime/` and weakening gateway isolation, `local_scheduler_ipc_v1.spl` switched to **authenticated loopback TCP** via `std.nogc_async_mut.net_service.local_framed_tcp_v1` (owning all `rt_io_tcp_*` access per `local-net-access-owner`):
 
-- Daemon binds `127.0.0.1:0` and atomically writes `<dir>/scheduler.ipc` (`addr`, per-daemon SHA-256 `token`, `pid`).
-- Bounded (`65536`-byte) line-framed `REQ_V1`/`RESP_V1` codec fails closed on malformed, truncated, oversized, or wrong/missing-token frames.
+- Daemon binds `127.0.0.1:0` and atomically writes owner-only `<dir>/ipc/scheduler.ipc` (`addr`, `random_hex(32)` `token`, `pid`; mode `0o600` inside an owner-only `ipc` directory, hardened in `0ef3d1d34d7`).
+- Bounded (`65536`-byte) line-framed `REQ_V1`/`RESP_V1` codec fails closed on malformed, truncated, oversized, or wrong/missing-token frames (using `constant_time_compare`) and enforces a single total frame deadline (`500 ms` server, `timeout_ms` client).
 - Daemon drains queued connections non-blockingly (`wait_ms=0`) and waits inside `io_tcp_accept_timeout(fd, <= 20 ms)` for immediate wakeup instead of `thread_sleep`.
 - Clients fall back transparently to `std.daemon_sdk` file-spool when `<dir>/scheduler.ipc` is absent, malformed, or unreachable.
 - `scheduler-bench` probes live transport directly (never relying on `file_exists`) and reports exact `transport`, `min/p50/p95/max` in `us` and `ms`.
