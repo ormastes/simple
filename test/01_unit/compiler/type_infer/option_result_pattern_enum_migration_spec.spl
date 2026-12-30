@@ -309,3 +309,34 @@ describe "Option & Result pattern enum/composite migration (#339)":
                 case Ok(_): expect("expected wrapped non-Result scrutinee to fail").to_equal("")
 
         val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+
+    it "accepts generic static Result calls, Result?? coalesce, pointer Result/Option params, and fn-param shadowing without SPL-PAT-001 false positives":
+        step("verify all 4 #22433 false-positive shapes pass cleanly under default-on SPL-PAT-001 while *i64 still rejects")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
+        # 1. Static call on a generic class/struct returning Result<Ring<A, B>, text>
+        val generic_static_src = "class Ring<A, B>:\n    cap: i64\n    static fn create(n: i64) -> Result<Ring<A, B>, text>:\n        if n <= 0:\n            return Err(\"bad\")\n        Ok(Ring<A, B>(cap: n))\n\nfn main() -> i64:\n    match Ring<i64, text>.create(4):\n        case Ok(x): x.cap\n        case Err(_): 0\n"
+        val r1 = simple_semantic_check_source(generic_static_src, "generic_static_result.spl")
+        expect(r1.diagnostics.join("\n")).to_equal("")
+
+        # 2. Coalesce `opt() ?? conv()` (Result<i64, text>? ?? Result<i64, text>) and `if val r = opt(): match r:`
+        val coalesce_src = "fn opt() -> Result<i64, text>?:\n    Some(Ok(7))\n\nfn conv() -> Result<i64, text>:\n    Ok(9)\n\nfn use_coalesce() -> i64:\n    match opt() ?? conv():\n        case Ok(v): v\n        case Err(_): 0\n\nfn use_if_val() -> i64:\n    if val r = opt():\n        match r:\n            case Ok(v): v\n            case Err(_): 0\n    else:\n        0\n"
+        val r2 = simple_semantic_check_source(coalesce_src, "coalesce_result.spl")
+        expect(r2.diagnostics.join("\n")).to_equal("")
+
+        # 3. Pointer parameter `r: *Result<i64, text>` and `o: *Option<i64>`, plus negative `*i64` control
+        val ptr_ok_src = "fn f(r: *Result<i64, text>, o: *Option<i64>) -> i64:\n    val a = match r:\n        case Ok(v): v\n        case Err(_): 0\n    val b = match o:\n        case Some(w): w\n        case None: 0\n    a + b\n"
+        val r3 = simple_semantic_check_source(ptr_ok_src, "ptr_result_option.spl")
+        expect(r3.diagnostics.join("\n")).to_equal("")
+
+        val ptr_bad_src = "fn bad(p: *i64) -> i64:\n    match p:\n        case Ok(_): 1\n        case _: 0\n"
+        val r3_bad = simple_semantic_check_source(ptr_bad_src, "ptr_bad_int.spl")
+        expect(r3_bad.diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+
+        # 4. Function-typed parameter shadowing a global function of the same name returning non-Result
+        val shadow_fn_src = "fn helper() -> i64:\n    0\n\nfn caller(helper: fn() -> Result<i64, text>) -> i64:\n    match helper():\n        case Ok(v): v\n        case Err(_): 0\n"
+        val r4 = simple_semantic_check_source(shadow_fn_src, "shadow_fn_param.spl")
+        expect(r4.diagnostics.join("\n")).to_equal("")
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)

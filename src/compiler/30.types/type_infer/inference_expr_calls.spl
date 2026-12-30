@@ -316,6 +316,95 @@ impl HmInferContext:
         # constructor lowering. HM checks the explicit values and spread.
         Ok(result)
 
+    fn local_generic_constructor(callee: HirExpr) -> HirStruct?:
+        val context = self.function_bound_context
+        if context.is_none(): return None
+        val constructors = context.unwrap().local_structs
+        match callee.kind:
+            case Var(symbol) | NamedVar(symbol, _):
+                if constructors.contains_key(symbol):
+                    val record: HirStruct = constructors[symbol]
+                    if record.type_params.len() > 0: return Some(record)
+                for raw_record in constructors.values():
+                    val record: HirStruct = raw_record
+                    if record.symbol.id == symbol.id and record.type_params.len() > 0:
+                        return Some(record)
+            case _: ()
+        None
+
+    fn local_generic_class_constructor(callee: HirExpr) -> HirClass?:
+        val context = self.function_bound_context
+        if context.is_none(): return None
+        val constructors = context.unwrap().local_classes
+        match callee.kind:
+            case Var(symbol) | NamedVar(symbol, _):
+                if constructors.contains_key(symbol):
+                    val record: HirClass = constructors[symbol]
+                    if record.type_params.len() > 0: return Some(record)
+                for raw_record in constructors.values():
+                    val record: HirClass = raw_record
+                    if record.symbol.id == symbol.id and record.type_params.len() > 0:
+                        return Some(record)
+            case _: ()
+        None
+
+    me _infer_generic_record_constructor_v1(
+        record_kind: text,
+        record_name: text,
+        record_symbol: SymbolId,
+        fields: [HirField],
+        type_params: [HirTypeParam],
+        args: [HirCallArg],
+        type_args: [HirType],
+        span: Span
+    ) -> Result<HirType, TypeInferError>:
+        if type_args.len() > type_params.len():
+            return Err(TypeInferError.Other("generic {record_kind} '{record_name}' expects at most {type_params.len()} type arguments, found {type_args.len()}", span))
+        var effective_type_args: [HirType] = []
+        var tp_idx = 0
+        while tp_idx < type_params.len():
+            if tp_idx < type_args.len():
+                effective_type_args.push(type_args[tp_idx])
+            else:
+                effective_type_args.push(self.fresh_var(span))
+            tp_idx = tp_idx + 1
+        var named: Dict<text, bool> = {}
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if not arg.has_name: continue
+            if named.has(arg.name):
+                return Err(TypeInferError.Other("duplicate field '{arg.name}' in constructor '{record_name}'", arg.span))
+            named[arg.name] = true
+        var position = 0
+        var has_spread = false
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name:
+                var found_field = false
+                for f in fields:
+                    if f.name == arg.name:
+                        found_field = true
+                        break
+                if not found_field:
+                    return Err(TypeInferError.Other("unknown field '{arg.name}' in constructor '{record_name}'", arg.span))
+            else:
+                match arg.value.kind:
+                    case Range(start, end, _, _):
+                        if start.is_none() and end.is_some():
+                            if has_spread:
+                                return Err(TypeInferError.Other("multiple spread bases in constructor '{record_name}'", arg.span))
+                            val _ = self.synthesize_expr(end.unwrap())?
+                            has_spread = true
+                            continue
+                    case _: ()
+                while position < fields.len() and named.has(fields[position].name):
+                    position = position + 1
+                if position >= fields.len():
+                    return Err(TypeInferError.Other("too many positional fields in constructor '{record_name}'", arg.span))
+                position = position + 1
+            val _ = self.synthesize_expr(arg.value)?
+        Ok(HirType(kind: HirTypeKind.Named(record_symbol, effective_type_args), span: span))
+
     me infer_local_constructor(record: HirStruct, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
         self._infer_record_constructor_fields("struct", record.name, record.symbol, record.fields, record.type_params, args, type_args, span)
 
@@ -324,6 +413,10 @@ impl HmInferContext:
             return self.infer_local_constructor(record, args, type_args, span)
         if val cls_record = self.local_class_constructor(callee):
             return self._infer_record_constructor_fields("class", cls_record.name, cls_record.symbol, cls_record.fields, cls_record.type_params, args, type_args, span)
+        if val gen_struct = self.local_generic_constructor(callee):
+            return self._infer_generic_record_constructor_v1("struct", gen_struct.name, gen_struct.symbol, gen_struct.fields, gen_struct.type_params, args, type_args, span)
+        if val gen_cls = self.local_generic_class_constructor(callee):
+            return self._infer_generic_record_constructor_v1("class", gen_cls.name, gen_cls.symbol, gen_cls.fields, gen_cls.type_params, args, type_args, span)
         val callee_symbol = match callee.kind:
             case Var(id): Some(id)
             case NamedVar(id, _): Some(id)
@@ -448,7 +541,8 @@ impl HmInferContext:
             return Ok(HirType(kind: HirTypeKind.Unit, span: span))
         var resolved_method_id = -1
         var has_resolved_method = false
-        val needs_trait_obligation = match resolution:
+        var static_receiver_ty: HirType? = None
+        var needs_trait_obligation = match resolution:
             case InstanceMethod(_, method_id):
                 resolved_method_id = method_id.id
                 has_resolved_method = true
@@ -461,13 +555,30 @@ impl HmInferContext:
                 resolved_method_id = func_id.id
                 has_resolved_method = true
                 false
-            case StaticMethod(_, method_id):
+            case StaticMethod(static_type_id, method_id):
                 resolved_method_id = method_id.id
                 has_resolved_method = true
+                static_receiver_ty = Some(HirType(kind: HirTypeKind.Named(static_type_id, []), span: receiver.span))
                 false
             case Unresolved: true
             case BuiltinCollection(_): false
-        match self.synthesize_expr(receiver):
+        if not static_receiver_ty.?:
+            match receiver.kind:
+                case Var(recv_sym) | NamedVar(recv_sym, _):
+                    val recv_id_key = recv_sym.id.to_text()
+                    val recv_name = if self.symbol_names.contains_key(recv_sym.id): self.symbol_names[recv_sym.id] else: ""
+                    val has_val_binding = self.env.contains_key(recv_id_key) or (recv_name != "" and self.env.contains_key(recv_name))
+                    if not has_val_binding and self.symbol_kinds.contains_key(recv_sym.id):
+                        val rkind = self.symbol_kinds[recv_sym.id]
+                        if rkind == "struct" or rkind == "class" or rkind == "enum":
+                            static_receiver_ty = Some(HirType(kind: HirTypeKind.Named(recv_sym, []), span: receiver.span))
+                            needs_trait_obligation = false
+                case _: ()
+        val receiver_result = if val st_ty = static_receiver_ty:
+            Ok(st_ty)
+        else:
+            self.synthesize_expr(receiver)
+        match receiver_result:
             case Ok(receiver_ty):
                 # Option accessors on a receiver that can never be optional.
                 # Mirrors infer_option_pattern's scrutinee rule (same bug row):
