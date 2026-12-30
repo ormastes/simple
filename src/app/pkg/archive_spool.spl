@@ -3,13 +3,14 @@
 # be renamed/replaced by an untrusted actor while this owner is live. A path or
 # storage receipt alone does not prove that contract. No recursive cleanup.
 # RetainedFile supports Linux/Windows/macOS; unsupported host owners fail closed.
+use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.storage.{PackageStorageSelection}
 use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_at, retained_file_read_exact_at, retained_file_sync}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_identity_unchanged, retained_file_open, retained_file_read_at, retained_file_read_exact_at, retained_file_sync}
 use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 use std.io_runtime.{file_exists, file_delete, dir_exists}
 
@@ -19,6 +20,81 @@ pub enum PackageArchiveSpoolPhaseV1:
     Verified
     Failed
     Closed
+
+pub enum PackageSpoolProviderKindV1:
+    DarwinRetainedDescriptorV1
+    LinuxOpenatStatxV1
+    WindowsHandleFileIdV1
+
+@allow(primitive_api) # reason: explicit OS open/nofollow flags and bounded streaming window byte ceilings for the host spool provider contract
+pub struct PackageSpoolProviderContractV1:
+    kind: PackageSpoolProviderKindV1
+    host_triple: text
+    os_family: text
+    metadata_abi: text
+    positional_read_abi: text
+    sync_abi: text
+    open_create_flags: i64
+    open_readonly_flags: i64
+    directory_nofollow_flags: i64
+    verify_chunk_bytes: i64
+    max_io_window_bytes: i64
+
+pub fn package_spool_provider_for_triple_v1(host_triple: text) -> Result<PackageSpoolProviderContractV1, text>:
+    val parts = host_triple.split("-")
+    if parts.len() < 3:
+        return Err("package-spool-provider-unsupported: " + host_triple)
+    val arch = parts[0]
+    if not ["x86_64", "aarch64", "i686", "riscv64", "riscv32"].contains(arch):
+        return Err("package-spool-provider-unsupported: " + host_triple)
+    if host_triple == arch + "-apple-darwin":
+        if arch != "aarch64" and arch != "x86_64":
+            return Err("package-spool-provider-unsupported-darwin-arch: " + host_triple)
+        return Ok(PackageSpoolProviderContractV1(
+            kind: PackageSpoolProviderKindV1.DarwinRetainedDescriptorV1,
+            host_triple: host_triple,
+            os_family: "macos",
+            metadata_abi: "rt_fd_stat_snapshot_v1",
+            positional_read_abi: "pread",
+            sync_abi: "fsync",
+            open_create_flags: 16780037,
+            open_readonly_flags: 16777476,
+            directory_nofollow_flags: 17826052,
+            verify_chunk_bytes: 65536,
+            max_io_window_bytes: 1048576
+        ))
+    if host_triple == arch + "-unknown-linux-gnu" or host_triple == arch + "-unknown-linux-musl":
+        return Ok(PackageSpoolProviderContractV1(
+            kind: PackageSpoolProviderKindV1.LinuxOpenatStatxV1,
+            host_triple: host_triple,
+            os_family: "linux",
+            metadata_abi: "statx",
+            positional_read_abi: "pread",
+            sync_abi: "fsync",
+            open_create_flags: 193,
+            open_readonly_flags: 0,
+            directory_nofollow_flags: 0,
+            verify_chunk_bytes: 65536,
+            max_io_window_bytes: 1048576
+        ))
+    if host_triple == arch + "-pc-windows-msvc" or host_triple == arch + "-pc-windows-gnu":
+        return Ok(PackageSpoolProviderContractV1(
+            kind: PackageSpoolProviderKindV1.WindowsHandleFileIdV1,
+            host_triple: host_triple,
+            os_family: "windows",
+            metadata_abi: "GetFileInformationByHandleEx",
+            positional_read_abi: "SetFilePointerEx+ReadFile",
+            sync_abi: "FlushFileBuffers",
+            open_create_flags: 1073741952,
+            open_readonly_flags: 2147483648,
+            directory_nofollow_flags: 35651584,
+            verify_chunk_bytes: 65536,
+            max_io_window_bytes: 1048576
+        ))
+    Err("package-spool-provider-unsupported: " + host_triple)
+
+pub fn package_spool_provider_for_host_v1(host: PackageArchiveHost) -> Result<PackageSpoolProviderContractV1, text>:
+    package_spool_provider_for_triple_v1(host.triple)
 
 # This single-owner, synchronous resource is never adopted from serialized
 # data. Do not copy it or read its private stage through another path API.
@@ -34,6 +110,12 @@ pub class PackageArchiveSpoolV1:
     var received: i64
     var phase: PackageArchiveSpoolPhaseV1
     var failure: text
+    @allow(primitive_api) # reason: bounded streaming telemetry proving O(chunk) working memory without buffering full archives
+    var max_chunk_bytes: i64
+    @allow(primitive_api) # reason: count of bounded append chunks streamed to disk
+    var append_chunks: i64
+    @allow(primitive_api) # reason: count of bounded 64 KiB readback chunks hashed from disk
+    var verify_chunks: i64
 
     me append(bytes: [u8]) -> Result<(), text>:
         if self.phase != PackageArchiveSpoolPhaseV1.Writing:
@@ -53,6 +135,9 @@ pub class PackageArchiveSpoolV1:
         val accepted = hash.update(bytes)
         self.hash = hash
         if not accepted: return Err(self.reject_reason("package-spool-hash-update"))
+        if (bytes.len() as i64) > self.max_chunk_bytes:
+            self.max_chunk_bytes = bytes.len() as i64
+        self.append_chunks = self.append_chunks + 1
         self.received = self.received + bytes.len()
         Ok(())
 
@@ -88,6 +173,7 @@ pub class PackageArchiveSpoolV1:
         # or the network hash as a verified stored object. No complete array.
         var disk_hash = sha256_stream_v1_new()
         var offset = 0
+        var readback_chunks = 0
         while offset < self.selection.artifact.length:
             val left = self.selection.artifact.length - offset
             val count = if left < 65536: left else: 65536
@@ -97,7 +183,9 @@ pub class PackageArchiveSpoolV1:
             if chunk.len() == 0 or chunk.len() > count:
                 return Err(self.reject_reason("package-spool-readback-length"))
             if not disk_hash.update(chunk): return Err(self.reject_reason("package-spool-readback-hash"))
+            readback_chunks = readback_chunks + 1
             offset = offset + chunk.len()
+        self.verify_chunks = readback_chunks
         match disk_hash.finish_hex():
             case Some(value):
                 if value != self.selection.artifact.sha256:
@@ -122,6 +210,18 @@ pub class PackageArchiveSpoolV1:
     # Exposes an owned diagnostic/cleanup location, not a verified-store entry.
     fn diagnostic_stage_root() -> text:
         self.stage_root
+
+    @allow(primitive_api) # reason: exact maximum chunk byte count observed during streaming append
+    fn max_chunk_bytes_observed() -> i64:
+        self.max_chunk_bytes
+
+    @allow(primitive_api) # reason: exact number of append chunks accepted by the spool
+    fn append_chunk_count() -> i64:
+        self.append_chunks
+
+    @allow(primitive_api) # reason: exact number of 64 KiB readback verification chunks
+    fn verify_chunk_count() -> i64:
+        self.verify_chunks
 
     me close() -> Result<(), text>:
         if self.phase == PackageArchiveSpoolPhaseV1.Closed: return Ok(())
@@ -157,6 +257,7 @@ pub class PackageArchiveSpoolV1:
 pub fn create_package_archive_spool_v1(selection: PackageArchiveSelection, storage: PackageStorageSelection,
         maximum: i64) -> Result<PackageArchiveSpoolV1, text>:
     _require_package_spool_budget(selection, maximum)?
+    package_spool_provider_for_triple_v1(selection.artifact.variant.host)?
     val parent = storage.path.value.replace("\\", "/")
     if not is_absolute_path(parent) or parent.starts_with("//") or parent == "/" or parent.byte_len() <= 3:
         return Err("package-spool-requires-stable-package-parent")
@@ -174,11 +275,59 @@ pub fn create_package_archive_spool_v1(selection: PackageArchiveSelection, stora
         case Ok(writer):
             Ok(PackageArchiveSpoolV1(selection: selection, storage: storage, stage_root: stage, path: path,
                 writer: Some(writer), reader: None, hash: sha256_stream_v1_new(), received: 0,
-                phase: PackageArchiveSpoolPhaseV1.Writing, failure: ""))
+                phase: PackageArchiveSpoolPhaseV1.Writing, failure: "",
+                max_chunk_bytes: 0, append_chunks: 0, verify_chunks: 0))
         case Err(reason):
             match _cleanup_package_spool_paths(parent, stage):
                 case Ok(_): Err("package-spool-create: " + reason)
                 case Err(cleanup): Err("package-spool-create: " + reason + "; " + cleanup + "; retained stage: " + stage)
+
+@allow(primitive_api) # reason: maximum compressed byte budget and bounded streaming chunk window (1..=65536)
+pub fn stream_retained_source_to_package_spool_v1(selection: PackageArchiveSelection,
+        storage: PackageStorageSelection, source: RetainedFile, maximum: i64,
+        chunk_bytes: i64 = 65536) -> Result<PackageArchiveSpoolV1, text>:
+    """Stream an open RetainedFile into a private PackageArchiveSpoolV1 in bounded chunks (<= 64 KiB),
+    verifying unchanged source identity and disk readback SHA-256 without buffering the archive in RAM."""
+    if chunk_bytes < 1 or chunk_bytes > 65536:
+        return Err("package-spool-invalid-chunk-window")
+    _require_package_spool_budget(selection, maximum)?
+    package_spool_provider_for_triple_v1(selection.artifact.variant.host)?
+    if (source.size as i64) != selection.artifact.length:
+        return Err("package-spool-source-length-mismatch")
+    var spool = create_package_archive_spool_v1(selection, storage, maximum)?
+    var offset: i64 = 0
+    var failure = ""
+    while offset < selection.artifact.length and failure == "":
+        val remaining = selection.artifact.length - offset
+        val step = if remaining < chunk_bytes: remaining else: chunk_bytes
+        match retained_file_read_exact_at(source, offset as u64, step):
+            case Err(reason):
+                failure = "package-spool-source-read: " + reason
+            case Ok(chunk):
+                if (chunk.len() as i64) != step:
+                    failure = "package-spool-source-short-read"
+                else:
+                    match spool.append(chunk):
+                        case Ok(_):
+                            offset = offset + step
+                        case Err(reason):
+                            failure = reason
+    if failure == "":
+        match retained_file_identity_unchanged(source):
+            case Ok(unchanged):
+                if not unchanged:
+                    failure = "package-spool-source-changed"
+            case Err(reason):
+                failure = "package-spool-source-changed: " + reason
+    if failure == "":
+        match spool.verify_finish():
+            case Ok(_):
+                return Ok(spool)
+            case Err(reason):
+                failure = reason
+    match spool.close():
+        case Ok(_): Err(failure)
+        case Err(cleanup): Err(failure + "; " + cleanup)
 
 fn _require_package_spool_budget(selection: PackageArchiveSelection, maximum: i64) -> Result<(), text>:
     if maximum < 18 or maximum > 1099511627776 or selection.artifact.length < 18 or selection.artifact.length > maximum:
@@ -211,3 +360,6 @@ fn _cleanup_package_spool_paths(parent: text, stage: text) -> Result<(), text>:
     Ok(())
 
 export PackageArchiveSpoolV1, PackageArchiveSpoolPhaseV1, create_package_archive_spool_v1
+export PackageSpoolProviderKindV1, PackageSpoolProviderContractV1
+export package_spool_provider_for_triple_v1, package_spool_provider_for_host_v1
+export stream_retained_source_to_package_spool_v1

@@ -1,0 +1,69 @@
+"""
+Purpose: Pin that the scanners of the applications which mixed a byte offset
+with the character index of `char_at` read text after a non-ASCII character
+correctly (ADR-005, owner decision 2026-12-30).
+Audience: engineers who write scanners in src/app and in the lints.
+"""
+# @cover src/app/editor/editor_json_helpers.spl
+# @cover src/app/editor/editor_lsp_helpers.spl
+# @cover src/app/editor/editor_ctrl_core.spl
+# @cover src/app/editor/gui_shell.spl
+# @cover src/app/md_lsp/md_lsp_handler.spl
+# @cover src/app/jupyter_kernel/main.spl
+# @cover src/app/svim/_SvimCore/text_ops.spl
+
+use std.spec.{describe, it, expect}
+use app.editor.editor_json_helpers.{_editor_json_number_field, _editor_json_string_field, _editor_json_value_field, _editor_json_numbers_in_array_field}
+use app.editor.editor_lsp_helpers.{_editor_workspace_edit_paths}
+use app.editor.editor_ctrl_core.{_ctrl_file_extension}
+use app.editor.gui_shell.{_gui_payload_part}
+use app.md_lsp.md_lsp_handler.{_lsp_find_field, _lsp_extract_number, _lsp_extract_value}
+use app.jupyter_kernel.main.{extract_object_field}
+use app.svim._SvimCore.text_ops.{_svim_word_at_offset}
+use app.compiler_schema.extract.{_split_variant_decls}
+use app.tools.rt_migrate.alias_map.{normalize_decl, _split_top_commas}
+use app.wm_compare.backend_measurement_capture.{_field_after}
+use app.test.simpleos_desktop_qmp_launch.{_tail_lines}
+use compiler.semantics.lint.unused_vars.{strip_import_alias}
+
+val BODY = "{\"a\":\"\u{d55c}\u{ae00} \u{1F600}\",\"s\":\"Gr\u{fc}n\",\"n\":42,\"o\":{\"k\":\"\u{e9}\"},\"r\":[3,14]}"
+
+describe "a byte offset does not reach char_at":
+    it "reads editor JSON fields":
+        expect(_editor_json_number_field(BODY, "\"n\"")).to_equal(42)
+        expect(_editor_json_string_field(BODY, "\"s\"")).to_equal("Gr\u{fc}n")
+        expect(_editor_json_value_field(BODY, "\"s\"")).to_equal("\"Gr\u{fc}n\"")
+        expect(_editor_json_value_field(BODY, "\"o\"")).to_equal("{\"k\":\"\u{e9}\"}")
+        expect(_editor_json_numbers_in_array_field(BODY, "\"r\"")).to_equal([3, 14])
+
+    it "reads the paths of a workspace edit":
+        expect(_editor_workspace_edit_paths("{\"t\":\"\u{fc}\u{fc}\",\"file:///a/b.spl\":[]}")).to_equal(["/a/b.spl"])
+
+    it "reads Markdown LSP fields":
+        expect(_lsp_extract_number(BODY, _lsp_find_field(BODY, "\"n\""))).to_equal(42)
+        expect(_lsp_extract_value(BODY, _lsp_find_field(BODY, "\"o\""))).to_equal("{\"k\":\"\u{e9}\"}")
+        expect(_lsp_extract_value(BODY, _lsp_find_field(BODY, "\"n\""))).to_equal("42")
+
+describe "a character index cuts characters":
+    it "takes the editor file extension":
+        expect(_ctrl_file_extension("/a/\u{fc}\u{fc}.md")).to_equal(".md")
+
+    it "takes a part of a GUI payload":
+        expect(_gui_payload_part("\u{fc}|\u{d55c}b|c", 0)).to_equal("\u{fc}")
+        expect(_gui_payload_part("\u{fc}|\u{d55c}b|c", 1)).to_equal("\u{d55c}b")
+        expect(_gui_payload_part("\u{fc}|\u{d55c}b|c", 2)).to_equal("c")
+
+    it "takes a nested object of a Jupyter message":
+        expect(extract_object_field(BODY, "o")).to_equal("{\"k\":\"\u{e9}\"}")
+
+    it "takes the word at an editor offset":
+        expect(_svim_word_at_offset("\u{fc} foo", 2)).to_equal("foo")
+
+    it "splits declarations":
+        expect(_split_variant_decls("A(\u{e9}), B")).to_equal(["A(\u{e9})", "B"])
+        expect(_split_top_commas("\u{e9}: i64,b: text")).to_equal(["\u{e9}: i64", "b: text"])
+        expect(strip_import_alias("\u{fc}\u{fc}:b")).to_equal("\u{fc}\u{fc}")
+
+    it "takes a field and the last lines of a log":
+        expect(_field_after("name=\u{fc}\u{fc}x rest", "name")).to_equal("\u{fc}\u{fc}x")
+        expect(_tail_lines("\u{fc}\u{fc}\nb", 1)).to_equal("b")

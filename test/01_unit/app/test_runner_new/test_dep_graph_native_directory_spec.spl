@@ -1,0 +1,35 @@
+# @req REQ-SSPEC-APP
+# @cover src/app/test_dep_graph_shared.spl
+"""
+The dependency graph makes its directory in a natively built program.
+
+`rt_mkdir_p` took another argument shape in each runtime: the C one read the
+text object as a C string, made an empty directory named after its first bytes
+("RTS") in the current directory, and returned true. The graph now makes its
+directory with `mkdir_p`, which reports a directory that cannot be made.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+
+describe "a natively built test dependency graph":
+    if host_os() != "linux":
+        it "is built on Linux only":
+            expect(host_os() != "linux").to_equal(true)
+    else:
+        it "makes the missing directories of its path, and nothing else":
+            val root = cwd_process()
+            val (made, _, _) = process_run_timeout("mktemp", ["-d"], 10000)
+            val dir = made.trim()
+            expect(dir).to_start_with("/")
+            val program = dir + "/program"
+            # With a target the bootstrap seed builds by itself instead of interpreting the whole compiler.
+            val (arch, _, _) = process_run_timeout("uname", ["-m"], 10000)
+            val (_, build_error, built) = process_run_timeout(simple_binary(), ["native-build", "--source", root + "/src/compositions/core_host_slim", "--source", root + "/src/compiler", "--source", root + "/src/app", "--source", root + "/src/lib", "--entry-closure", "--entry", root + "/test/fixtures/native/dep_graph_directory/main.spl", "--target", arch.trim() + "-unknown-linux-gnu", "--mode", "one-binary", "--threads", "1", "--cache-dir", dir + "/cache", "-o", program], 600000)
+            if built != 0: expect(build_error).to_equal("")
+            val (out, _, code) = process_run_timeout("env", ["-C", dir, program], 20000)
+            expect(code).to_equal(0)
+            expect(out).to_equal("saved true\nagain true\nbelow a file false false\nempty false\n")
+            val (names, _, _) = process_run_timeout("ls", [dir], 10000)
+            expect(names).to_equal("cache\nnew\nplain\nprogram\n")

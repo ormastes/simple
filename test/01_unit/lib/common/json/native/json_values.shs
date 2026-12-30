@@ -1,0 +1,67 @@
+#!/bin/sh
+# JSON values must print the same under `run` and in compiled programs: compiled
+# code read them as null, as raw number bits, or crashed.
+#
+#   json_values.shs <compiler>
+# run from the root of this checkout. The last line is PASS, FAIL or ERROR; exit 0, 1 or 2.
+set -u
+compiler=${1:?compiler}
+main=test/01_unit/lib/common/json/native/json_values_main.spl
+[ -f "$main" ] || { echo "ERROR - nothing was checked: run from the checkout root"; exit 2; }
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+cat > "$work/want" <<'W'
+1 null
+2 true false
+3 "x"
+4 42 -2.5
+5 [1,"a",null]
+6 {"k":"v"}
+7 [1,true,"q",null,[2.5]] err=[]
+8 let=42.5 plus=43.5
+9 text=42.5
+10 ifval=42.5
+11 str=hi bool=true
+12 clone=42.5
+14 none=true true false
+13 eq=true ne=false
+a 7.0 1.5
+b false true true
+c false false true none
+d 7
+u 7 false
+e 7.0
+f 7.0
+g {"n":7,"in":[1,{"k":"v"}]} [1,2]
+h 7 null
+i {"n":7,"in":[1,{"k":"v"}]}
+j "v1" []
+{
+  "n": 7,
+  "in": [
+    1,
+    {
+      "k": "v"
+    }
+  ]
+}
+k {"a":7,"b":true} {"a":7} {"b":true}
+m {"a":7,"p":[true]}
+l true expected type object
+W
+bad=0
+check() {
+    if cmp -s "$work/want" "$work/$1"; then echo "ok $1"; else
+        bad=1; echo "FAIL $1"; diff "$work/want" "$work/$1"; fi
+}
+"$compiler" run "$main" > "$work/run" 2> "$work/log" || echo "run exit $?" >> "$work/run"
+check run
+for boot in 0 1; do
+    unset SIMPLE_BOOTSTRAP; [ $boot = 0 ] || export SIMPLE_BOOTSTRAP=1
+    "$compiler" native-build --release --source src/lib --entry-closure --entry "$main" -o "$work/program" > "$work/log" 2>&1 ||
+        { tail -5 "$work/log"; echo "ERROR - nothing was checked: the program does not build"; exit 2; }
+    "$work/program" > "$work/compiled-$boot" 2>&1 || echo "exit $?" >> "$work/compiled-$boot"
+    check compiled-$boot
+done
+[ $bad = 0 ] && { echo "PASS - 3 outputs checked"; exit 0; }
+echo "FAIL - a mode prints other values"; exit 1

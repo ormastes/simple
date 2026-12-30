@@ -25,6 +25,7 @@ const SINGLE_THREADED_SYM: &str = "__libc_single_threaded";
 fn declare_zeroinit_cache<M: Module>(module: &mut M, name: &str, bytes: usize) -> BackendResult<()> {
     let mut desc = DataDescription::new();
     desc.define_zeroinit(bytes);
+    desc.set_align(8);
     let id = module
         .declare_data(name, Linkage::Local, true, false)
         .map_err(|e| BackendError::ModuleError(e.to_string()))?;
