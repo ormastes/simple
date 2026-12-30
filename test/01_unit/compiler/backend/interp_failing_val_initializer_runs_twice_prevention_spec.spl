@@ -1,0 +1,914 @@
+"""
+# Prevention: HIR interpreter module val initializer ordering invariants
+
+Prevention for `interp_failing_val_initializer_runs_twice_2026-12-23`.
+
+Verifies ordering and single-evaluation invariants: statement import cycles
+preserve statement order without duplicate val effects, mutual val cycles run
+each member at most once, unrelated vals keep source order, shadowed locals
+and struct fields do not create false dependencies, and branch-guarded false
+cross-module cycles succeed without re-evaluation.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val PROBE_ENV_KEY = "SIMPLE_INTERP_VAL_INIT_PREV_PROBE"
+
+fn run_sources(sources: [SourceFile]) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        modules[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, log)
+        if parser_has_errors():
+            return "parse error in {s.module_name}: {parser_get_errors().join("; ")}"
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        var lowering = hirlowering_for_module(s.path, surfaces)
+        val m = lowering.lower_parser_module_unstub(modules[s.module_name], lowered.len() == 0)
+        for err in lowering.errors:
+            match err.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return "hir error in {s.module_name}: {err.message}"
+        lowered[s.module_name] = m
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): "ok:" + v
+        case Ok(BackendResult.Value(Value.Int(n))): "ok_int:{n}"
+        case Ok(BackendResult.Value(v)): "ok_val:" + v.to_text()
+        case Ok(_): "ok_other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter module val initializer ordering prevention":
+    it "evaluates a waiting val in a statement import cycle once while preserving statement order":
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val first_src = """use app.vinit_ws_journal.{note}
+use app.vinit_ws_second.{second_name}
+val early = 7
+note("first;")
+pub fn first_early() -> i64:
+    early
+"""
+        val second_src = """use app.vinit_ws_journal.{note}
+use app.vinit_ws_first.{first_early}
+fn shout() -> i64:
+    note("shout;")
+    first_early() + 1
+val needed = shout()
+note("second {needed};")
+val last = note("second last;")
+pub fn second_name() -> text:
+    "second"
+"""
+        val main_src = """use app.vinit_ws_journal.{note, journal}
+use app.vinit_ws_first.{first_early}
+fn main() -> text:
+    note("main;")
+    journal()
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_ws_main.spl", content: main_src, module_name: "app.vinit_ws_main"),
+            SourceFile(path: "src/app/vinit_ws_journal.spl", content: journal_src, module_name: "app.vinit_ws_journal"),
+            SourceFile(path: "src/app/vinit_ws_first.spl", content: first_src, module_name: "app.vinit_ws_first"),
+            SourceFile(path: "src/app/vinit_ws_second.spl", content: second_src, module_name: "app.vinit_ws_second")
+        ])
+        expect(got).to_equal("ok:shout;second 8;second last;first;main;")
+
+    it "evaluates each member of a mutual val cycle through functions at most once":
+        val _reset = env_set(PROBE_ENV_KEY, "")
+        val src = """extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+fn get_b() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "A")
+    b + 1
+fn get_a() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "B")
+    a + 1
+val a = get_b()
+val b = get_a()
+val unrelated = 1
+fn main() -> i64:
+    a + unrelated
+"""
+        val got = run_sources([SourceFile(path: "vinit_cyc.spl", content: src, module_name: "vinit_cyc")])
+        val seen = env_get_opt(PROBE_ENV_KEY) ?? ""
+        val _clean = env_set(PROBE_ENV_KEY, "")
+        expect(got).to_equal("err:vinit_cyc.a: undefined variable")
+        expect(seen).to_equal("AB")
+
+    it "preserves declaration order for unrelated side-effecting vals":
+        val src = """var log = ""
+fn mark(t: text) -> i64:
+    log = log + t
+    1
+val first = mark("1")
+val second = mark("2")
+val third = mark("3")
+fn main() -> text:
+    "{log}:{first + second + third}"
+"""
+        expect(run_sources([SourceFile(path: "vinit_order.spl", content: src, module_name: "vinit_order")])).to_equal("ok:123:3")
+
+    it "ignores shadowed locals, struct fields, and mutually-referencing helpers":
+        val src = """var log = ""
+fn mark(t: text) -> i64:
+    log = log + t
+    1
+struct Holder:
+    part: i64
+fn ping(n: i64) -> i64:
+    if n <= 0:
+        part
+    else:
+        pong(n - 1)
+fn pong(n: i64) -> i64:
+    ping(n)
+fn shadowed_local() -> i64:
+    val part = 10
+    val f = \x: part + x
+    mark("S") + f(2)
+fn read_holder(h: Holder) -> i64:
+    h.part
+val first = shadowed_local()
+val holder: Holder = Holder(part: 5)
+val from_field = mark("F") + read_holder(holder)
+val from_mutual = ping(2)
+val part = mark("P") + 40
+fn main() -> text:
+    "{log}:{first}:{from_field}:{from_mutual}:{part}"
+"""
+        expect(run_sources([SourceFile(path: "vinit_edge.spl", content: src, module_name: "vinit_edge")])).to_equal("ok:SFP:13:6:41:41")
+
+    it "handles a branch-guarded false cross-module cycle without double execution in either module order":
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val mod_a_src = """use app.vinit_fc_journal.{note}
+use app.vinit_fc_b.{read_b}
+fn compute_a(flag: bool) -> i64:
+    note("a;")
+    if flag:
+        read_b()
+    else:
+        10
+val a = compute_a(false)
+pub fn read_a() -> i64:
+    a
+"""
+        val mod_b_src = """use app.vinit_fc_journal.{note}
+use app.vinit_fc_a.{read_a}
+fn compute_b() -> i64:
+    note("b;")
+    read_a() + 1
+val b = compute_b()
+pub fn read_b() -> i64:
+    b
+"""
+        val main_a_first = """use app.vinit_fc_journal.{journal}
+use app.vinit_fc_a.{read_a}
+use app.vinit_fc_b.{read_b}
+fn main() -> text:
+    "{journal()}:{read_a()}:{read_b()}"
+"""
+        val main_b_first = """use app.vinit_fc_journal.{journal}
+use app.vinit_fc_b.{read_b}
+use app.vinit_fc_a.{read_a}
+fn main() -> text:
+    "{journal()}:{read_a()}:{read_b()}"
+"""
+        val got_a_first = run_sources([
+            SourceFile(path: "src/app/vinit_fc_main.spl", content: main_a_first, module_name: "app.vinit_fc_main"),
+            SourceFile(path: "src/app/vinit_fc_a.spl", content: mod_a_src, module_name: "app.vinit_fc_a"),
+            SourceFile(path: "src/app/vinit_fc_b.spl", content: mod_b_src, module_name: "app.vinit_fc_b"),
+            SourceFile(path: "src/app/vinit_fc_journal.spl", content: journal_src, module_name: "app.vinit_fc_journal")
+        ])
+        expect(got_a_first).to_equal("ok:a;b;:10:11")
+        val got_b_first = run_sources([
+            SourceFile(path: "src/app/vinit_fc_main.spl", content: main_b_first, module_name: "app.vinit_fc_main"),
+            SourceFile(path: "src/app/vinit_fc_b.spl", content: mod_b_src, module_name: "app.vinit_fc_b"),
+            SourceFile(path: "src/app/vinit_fc_a.spl", content: mod_a_src, module_name: "app.vinit_fc_a"),
+            SourceFile(path: "src/app/vinit_fc_journal.spl", content: journal_src, module_name: "app.vinit_fc_journal")
+        ])
+        expect(got_b_first).to_equal("ok:a;b;:10:11")
+
+    it "orders cross-module method callbacks and cross-module method val chains once":
+        val prov_src = """use app.vinit_mcb_entry.{read_part, note}
+pub class Box:
+    x: i64
+    fn shout() -> i64:
+        note("prov_m;")
+        self.x + read_part()
+"""
+        val entry_src = """use app.vinit_mcb_prov.{Box}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn read_part() -> i64:
+    note("cb_m;")
+    part
+val box_v: Box = Box(x: 1)
+val loud = box_v.shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got_mcb = run_sources([
+            SourceFile(path: "src/app/vinit_mcb_entry.spl", content: entry_src, module_name: "app.vinit_mcb_entry"),
+            SourceFile(path: "src/app/vinit_mcb_prov.spl", content: prov_src, module_name: "app.vinit_mcb_prov")
+        ])
+        expect(got_mcb).to_equal("ok:prov_m;cb_m;:42")
+
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val first_src = """use app.vinit_mmc_journal.{note}
+use app.vinit_mmc_second.{Reader}
+pub class FirstReader:
+    k: i64
+    fn read_seen() -> i64:
+        self.k + seen
+fn shout_seen() -> i64:
+    note("seen_m;")
+    val r: Reader = Reader(k: 0)
+    r.read_late()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val second_src = """use app.vinit_mmc_journal.{note}
+use app.vinit_mmc_first.{FirstReader}
+pub class Reader:
+    k: i64
+    fn read_late() -> i64:
+        self.k + late
+fn nine() -> i64:
+    9
+val late = nine()
+fn shout_echo() -> i64:
+    note("echo_m;")
+    val fr: FirstReader = FirstReader(k: 0)
+    fr.read_seen()
+val echo = shout_echo()
+pub fn second_echo() -> i64:
+    echo
+"""
+        val main_src = """use app.vinit_mmc_journal.{journal}
+use app.vinit_mmc_first.{first_seen}
+use app.vinit_mmc_second.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got_mmc = run_sources([
+            SourceFile(path: "src/app/vinit_mmc_main.spl", content: main_src, module_name: "app.vinit_mmc_main"),
+            SourceFile(path: "src/app/vinit_mmc_first.spl", content: first_src, module_name: "app.vinit_mmc_first"),
+            SourceFile(path: "src/app/vinit_mmc_second.spl", content: second_src, module_name: "app.vinit_mmc_second"),
+            SourceFile(path: "src/app/vinit_mmc_journal.spl", content: journal_src, module_name: "app.vinit_mmc_journal")
+        ])
+        expect(got_mmc).to_equal("ok:seen_m;echo_m;:99")
+
+    it "does not re-run a failed cycle when an unrelated val binds behind a statement or in another module":
+        val _reset1 = env_set(PROBE_ENV_KEY, "")
+        val stmt_src = """extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+fn get_b() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "A")
+    b + 1
+fn get_a() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "B")
+    a + 1
+fn ping():
+    ()
+val a = get_b()
+val b = get_a()
+ping()
+val unrelated = 1
+fn main() -> i64:
+    a + unrelated
+"""
+        val got1 = run_sources([SourceFile(path: "src/app/vinit_cyc_stmt.spl", content: stmt_src, module_name: "app.vinit_cyc_stmt")])
+        val seen1 = env_get_opt(PROBE_ENV_KEY) ?? ""
+        val _clean1 = env_set(PROBE_ENV_KEY, "")
+        expect(got1).to_equal("err:app.vinit_cyc_stmt.a: undefined variable")
+        expect(seen1).to_equal("AB")
+
+        val _reset2 = env_set(PROBE_ENV_KEY, "")
+        val cyc_mod_src = """extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+fn get_b() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "A")
+    b + 1
+fn get_a() -> i64:
+    val cur = rt_env_get("SIMPLE_INTERP_VAL_INIT_PREV_PROBE") ?? ""
+    val _ok = rt_env_set("SIMPLE_INTERP_VAL_INIT_PREV_PROBE", cur + "B")
+    a + 1
+val a = get_b()
+val b = get_a()
+pub fn read_a() -> i64:
+    a
+"""
+        val entry_mod_src = """use app.vinit_cyc_dep.{read_a}
+val unrelated = 1
+fn main() -> i64:
+    read_a() + unrelated
+"""
+        val got2 = run_sources([
+            SourceFile(path: "src/app/vinit_cyc_entry.spl", content: entry_mod_src, module_name: "app.vinit_cyc_entry"),
+            SourceFile(path: "src/app/vinit_cyc_dep.spl", content: cyc_mod_src, module_name: "app.vinit_cyc_dep")
+        ])
+        val seen2 = env_get_opt(PROBE_ENV_KEY) ?? ""
+        val _clean2 = env_set(PROBE_ENV_KEY, "")
+        expect(got2).to_equal("err:app.vinit_cyc_dep.a: undefined variable")
+        expect(seen2).to_equal("AB")
+
+    it "rejects hoisting a callback-needed val across a conflicting top-level statement":
+        val prov_src = """use app.vinit_conf_entry.{read_part}
+pub fn prov_shout() -> i64:
+    read_part()
+"""
+        val entry_src = """use app.vinit_conf_prov.{prov_shout}
+var count = 1
+fn counted() -> i64:
+    count
+pub fn read_part() -> i64:
+    part
+val sum = prov_shout()
+count = count + 1
+val part = counted()
+pub fn read_sum() -> i64:
+    sum
+"""
+        val main_src = """use app.vinit_conf_entry.{read_sum}
+fn main() -> i64:
+    read_sum()
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_conf_main.spl", content: main_src, module_name: "app.vinit_conf_main"),
+            SourceFile(path: "src/app/vinit_conf_entry.spl", content: entry_src, module_name: "app.vinit_conf_entry"),
+            SourceFile(path: "src/app/vinit_conf_prov.spl", content: prov_src, module_name: "app.vinit_conf_prov")
+        ])
+        expect(got).to_contain("the module value `part` is needed above the statement")
+        expect(got).to_contain("both read or change `count`")
+
+    it "preserves double-underscore val names across cross-module dependencies":
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val first_src = """use app.vinit_du_journal.{note}
+use app.vinit_du_second.{second_val}
+pub val __early = 7
+pub fn read_early() -> i64:
+    __early
+"""
+        val second_src = """use app.vinit_du_journal.{note}
+use app.vinit_du_first.{read_early}
+fn shout() -> i64:
+    note("du;")
+    read_early()
+val needed = shout()
+pub fn second_val() -> i64:
+    needed
+"""
+        val main_src = """use app.vinit_du_journal.{journal}
+use app.vinit_du_first.{read_early}
+use app.vinit_du_second.{second_val}
+fn main() -> text:
+    "{journal()}:{second_val()}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_du_main.spl", content: main_src, module_name: "app.vinit_du_main"),
+            SourceFile(path: "src/app/vinit_du_first.spl", content: first_src, module_name: "app.vinit_du_first"),
+            SourceFile(path: "src/app/vinit_du_second.spl", content: second_src, module_name: "app.vinit_du_second"),
+            SourceFile(path: "src/app/vinit_du_journal.spl", content: journal_src, module_name: "app.vinit_du_journal")
+        ])
+        expect(got).to_equal("ok:du;:7")
+
+    it "orders foreign method callback with colliding local fn name and cross-module UFCS calls once":
+        val prov_col_src = """use app.vinit_col_entry.{read_part, note}
+pub class Box:
+    x: i64
+    fn shout() -> i64:
+        note("prov_col;")
+        self.x + read_part()
+"""
+        val entry_col_src = """use app.vinit_col_prov.{Box}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+fn shout(n: i64) -> i64:
+    n + 1
+pub fn read_part() -> i64:
+    note("cb_col;")
+    part
+val loud = Box(x: 1).shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got_col = run_sources([
+            SourceFile(path: "src/app/vinit_col_entry.spl", content: entry_col_src, module_name: "app.vinit_col_entry"),
+            SourceFile(path: "src/app/vinit_col_prov.spl", content: prov_col_src, module_name: "app.vinit_col_prov")
+        ])
+        expect(got_col).to_equal("ok:prov_col;cb_col;:42")
+
+        val prov_ufcs_src = """use app.vinit_ufcs_entry.{read_part, note}
+pub class Box:
+    x: i64
+pub fn shout(b: Box) -> i64:
+    note("ufcs_p;")
+    b.x + read_part()
+"""
+        val entry_ufcs_src = """use app.vinit_ufcs_prov.{Box, shout}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn read_part() -> i64:
+    note("ufcs_cb;")
+    part
+val box_v: Box = Box(x: 1)
+val loud = box_v.shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got_ufcs = run_sources([
+            SourceFile(path: "src/app/vinit_ufcs_entry.spl", content: entry_ufcs_src, module_name: "app.vinit_ufcs_entry"),
+            SourceFile(path: "src/app/vinit_ufcs_prov.spl", content: prov_ufcs_src, module_name: "app.vinit_ufcs_prov")
+        ])
+        expect(got_ufcs).to_equal("ok:ufcs_p;ufcs_cb;:42")
+
+    it "disambiguates same-named methods on distinct types in one provider module":
+        val journal_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val first_src = """use app.vinit_dt_journal.{note}
+use app.vinit_dt_second.{Foo}
+fn shout_seen() -> i64:
+    note("seen;")
+    Foo(k: 0).run()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val second_src = """use app.vinit_dt_journal.{note}
+use app.vinit_dt_first.{first_seen}
+pub class Foo:
+    k: i64
+    fn run() -> i64:
+        self.k + late
+pub class Bar:
+    k: i64
+    fn run() -> i64:
+        self.k + first_seen()
+fn nine() -> i64:
+    9
+val late = nine()
+fn shout_echo() -> i64:
+    note("echo;")
+    Bar(k: 0).run()
+val echo = shout_echo()
+pub fn second_echo() -> i64:
+    echo
+"""
+        val main_src = """use app.vinit_dt_journal.{journal}
+use app.vinit_dt_first.{first_seen}
+use app.vinit_dt_second.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_dt_main.spl", content: main_src, module_name: "app.vinit_dt_main"),
+            SourceFile(path: "src/app/vinit_dt_first.spl", content: first_src, module_name: "app.vinit_dt_first"),
+            SourceFile(path: "src/app/vinit_dt_second.spl", content: second_src, module_name: "app.vinit_dt_second"),
+            SourceFile(path: "src/app/vinit_dt_journal.spl", content: journal_src, module_name: "app.vinit_dt_journal")
+        ])
+        expect(got).to_equal("ok:seen;echo;:99")
+
+    it "keeps UFCS free-function fallback distinct from sibling methods and skips free-fn sweep when Type::method exists":
+        # P1A: Foo UFCS run(f: Foo) and Bar::run in the same provider module.
+        val j_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val f_src = """use app.vinit_p1a_j.{note}
+use app.vinit_p1a_s.{Foo, run}
+fn shout_seen() -> i64:
+    note("seen;")
+    Foo(k: 0).run()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val s_src = """use app.vinit_p1a_j.{note}
+use app.vinit_p1a_f.{first_seen}
+pub class Foo:
+    k: i64
+pub fn run(f: Foo) -> i64:
+    f.k + late
+pub class Bar:
+    k: i64
+    fn run() -> i64:
+        self.k + first_seen()
+fn nine() -> i64:
+    9
+val late = nine()
+fn shout_echo() -> i64:
+    note("echo;")
+    Bar(k: 0).run()
+val echo = shout_echo()
+pub fn second_echo() -> i64:
+    echo
+"""
+        val m_src = """use app.vinit_p1a_j.{journal}
+use app.vinit_p1a_f.{first_seen}
+use app.vinit_p1a_s.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got_p1a = run_sources([
+            SourceFile(path: "src/app/vinit_p1a_m.spl", content: m_src, module_name: "app.vinit_p1a_m"),
+            SourceFile(path: "src/app/vinit_p1a_f.spl", content: f_src, module_name: "app.vinit_p1a_f"),
+            SourceFile(path: "src/app/vinit_p1a_s.spl", content: s_src, module_name: "app.vinit_p1a_s"),
+            SourceFile(path: "src/app/vinit_p1a_j.spl", content: j_src, module_name: "app.vinit_p1a_j")
+        ])
+        expect(got_p1a).to_equal("ok:seen;echo;:99")
+
+        # P1C: exact Foo::run in app.vinit_p1c_s plus unrelated pub fn run(x: i64)
+        # in app.vinit_p1c_t must not sweep app.vinit_p1c_t.run into a false conflict.
+        val s_p1c = """pub class Foo:
+    k: i64
+    fn run() -> i64:
+        self.k + 10
+"""
+        val t_p1c = """use app.vinit_p1c_e.{read_later}
+pub fn run(x: i64) -> i64:
+    x + read_later()
+"""
+        val e_p1c = """use app.vinit_p1c_s.{Foo}
+use app.vinit_p1c_t.{run}
+var count = 1
+pub fn read_later() -> i64:
+    later
+val first = Foo(k: 2).run()
+count = count + 1
+val later = count
+pub fn total() -> i64:
+    first + later
+"""
+        val m_p1c = """use app.vinit_p1c_e.{total}
+fn main() -> i64:
+    total()
+"""
+        val got_p1c = run_sources([
+            SourceFile(path: "src/app/vinit_p1c_m.spl", content: m_p1c, module_name: "app.vinit_p1c_m"),
+            SourceFile(path: "src/app/vinit_p1c_e.spl", content: e_p1c, module_name: "app.vinit_p1c_e"),
+            SourceFile(path: "src/app/vinit_p1c_s.spl", content: s_p1c, module_name: "app.vinit_p1c_s"),
+            SourceFile(path: "src/app/vinit_p1c_t.spl", content: t_p1c, module_name: "app.vinit_p1c_t")
+        ])
+        expect(got_p1c).to_equal("ok_int:14")
+
+    it "does not alias free functions sharing an interior double-underscore suffix":
+        val j_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val f_src = """use app.vinit_p2_j.{note}
+use app.vinit_p2_s.{second__read}
+fn shout_seen() -> i64:
+    note("seen;")
+    second__read()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val s_src = """use app.vinit_p2_j.{note}
+use app.vinit_p2_f.{first_seen}
+fn nine() -> i64:
+    9
+val late = nine()
+pub fn second__read() -> i64:
+    late
+pub fn other__read() -> i64:
+    first_seen()
+fn shout_echo() -> i64:
+    note("echo;")
+    other__read()
+val echo = shout_echo()
+pub fn second_echo() -> i64:
+    echo
+"""
+        val m_src = """use app.vinit_p2_j.{journal}
+use app.vinit_p2_f.{first_seen}
+use app.vinit_p2_s.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_p2_m.spl", content: m_src, module_name: "app.vinit_p2_m"),
+            SourceFile(path: "src/app/vinit_p2_f.spl", content: f_src, module_name: "app.vinit_p2_f"),
+            SourceFile(path: "src/app/vinit_p2_s.spl", content: s_src, module_name: "app.vinit_p2_s"),
+            SourceFile(path: "src/app/vinit_p2_j.spl", content: j_src, module_name: "app.vinit_p2_j")
+        ])
+        expect(got).to_equal("ok:seen;echo;:99")
+
+    it "does not confuse provider locals with callbacks in an unnamed entry module":
+        val prov_src = """val later = 11
+pub fn read_prov() -> i64:
+    later
+"""
+        val entry_src = """use app.vinit_p5b_prov.{read_prov}
+var count = 1
+val first = read_prov()
+count = count + 1
+val later = count
+fn main() -> i64:
+    first + later
+"""
+        val log = Logger(level: 0)
+        val sources = [
+            SourceFile(path: "src/app/vinit_p5b_entry.spl", content: entry_src, module_name: "app.vinit_p5b_entry"),
+            SourceFile(path: "src/app/vinit_p5b_prov.spl", content: prov_src, module_name: "app.vinit_p5b_prov")
+        ]
+        var modules: Dict<text, ParserModule> = {}
+        for s_ in sources:
+            val s: SourceFile = s_
+            modules[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, log)
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl_e = hirlowering_for_module("src/app/vinit_p5b_entry.spl", surfaces)
+        var entry_hir = hl_e.lower_parser_module_unstub(modules["app.vinit_p5b_entry"], true)
+        entry_hir.name = ""
+        var hl_p = hirlowering_for_module("src/app/vinit_p5b_prov.spl", surfaces)
+        val prov_hir = hl_p.lower_parser_module_unstub(modules["app.vinit_p5b_prov"], false)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.vinit_p5b_prov"] = prov_hir
+        val none: Dict<text, HirModule> = {}
+        val got = match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(entry_hir, none, providers):
+            case Ok(BackendResult.Value(Value.Int(n))): "ok_int:{n}"
+            case Ok(_): "ok_other"
+            case Err(e): "err:" + e.message
+        expect(got).to_equal("ok_int:13")
+
+    it "prefers imported Type::method over an unrelated local free function of the same name":
+        val j_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val f_src = """use app.vinit_lf_j.{note}
+use app.vinit_lf_s.{Foo, second_echo}
+fn run(x: i64) -> i64:
+    x + second_echo()
+fn shout_seen() -> i64:
+    note("seen;")
+    Foo(k: 0).run()
+val seen = shout_seen()
+pub fn first_seen() -> i64:
+    seen
+"""
+        val s_src = """use app.vinit_lf_j.{note}
+use app.vinit_lf_f.{first_seen}
+pub class Foo:
+    k: i64
+    fn run() -> i64:
+        self.k + late
+fn nine() -> i64:
+    9
+val late = nine()
+fn shout_echo() -> i64:
+    note("echo;")
+    first_seen()
+val echo = shout_echo()
+pub fn second_echo() -> i64:
+    echo
+"""
+        val m_src = """use app.vinit_lf_j.{journal}
+use app.vinit_lf_f.{first_seen}
+use app.vinit_lf_s.{second_echo}
+fn main() -> text:
+    "{journal()}:{first_seen() * 10 + second_echo()}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_lf_m.spl", content: m_src, module_name: "app.vinit_lf_m"),
+            SourceFile(path: "src/app/vinit_lf_f.spl", content: f_src, module_name: "app.vinit_lf_f"),
+            SourceFile(path: "src/app/vinit_lf_s.spl", content: s_src, module_name: "app.vinit_lf_s"),
+            SourceFile(path: "src/app/vinit_lf_j.spl", content: j_src, module_name: "app.vinit_lf_j")
+        ])
+        expect(got).to_equal("ok:seen;echo;:99")
+
+    it "preserves interior double-underscore names on cross-module UFCS method callbacks":
+        val prov_src = """use app.vinit_duf_entry.{read_part, note}
+pub class Box:
+    x: i64
+pub fn box__shout(b: Box) -> i64:
+    note("ufcs_p;")
+    b.x + read_part()
+"""
+        val entry_src = """use app.vinit_duf_prov.{Box, box__shout}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn read_part() -> i64:
+    note("ufcs_cb;")
+    part
+val box_v: Box = Box(x: 1)
+val loud = box_v.box__shout()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_duf_entry.spl", content: entry_src, module_name: "app.vinit_duf_entry"),
+            SourceFile(path: "src/app/vinit_duf_prov.spl", content: prov_src, module_name: "app.vinit_duf_prov")
+        ])
+        expect(got).to_equal("ok:ufcs_p;ufcs_cb;:42")
+
+    it "does not sweep unrelated local free functions on typed method calls without callbacks":
+        val single_order_src = """var log = ""
+class Foo:
+    k: i64
+    fn run() -> i64:
+        log = log + "1;"
+        self.k + 10
+fn run(x: i64) -> i64:
+    x + later
+fn note_two() -> i64:
+    log = log + "2;"
+    2
+val first = Foo(k: 2).run()
+val later = note_two()
+fn main() -> text:
+    "{log}:{first + later}"
+"""
+        val got_single_order = run_sources([
+            SourceFile(path: "src/app/vinit_nf_sord.spl", content: single_order_src, module_name: "app.vinit_nf_sord")
+        ])
+        expect(got_single_order).to_equal("ok:1;2;:14")
+
+        val single_stmt_src = """var log = ""
+var count = 1
+class Foo:
+    k: i64
+    fn run() -> i64:
+        log = log + "1;"
+        self.k + 10
+fn run(x: i64) -> i64:
+    x + later
+fn note_two() -> i64:
+    log = log + "2;"
+    count
+val first = Foo(k: 2).run()
+count = count + 1
+val later = note_two()
+fn main() -> text:
+    "{log}:{first + later}"
+"""
+        val log_s = Logger(level: 0)
+        val s_sources = [
+            SourceFile(path: "src/app/vinit_nf_single.spl", content: single_stmt_src, module_name: "app.vinit_nf_single")
+        ]
+        var s_mods: Dict<text, ParserModule> = {}
+        s_mods["app.vinit_nf_single"] = parse_full_frontend(single_stmt_src, "src/app/vinit_nf_single.spl", "app.vinit_nf_single", log_s)
+        val s_surfaces = module_surfaces_from_modules(s_mods, s_sources).unwrap()
+        var s_hl = hirlowering_for_module("src/app/vinit_nf_single.spl", s_surfaces)
+        val s_hir = s_hl.lower_parser_module_unstub(s_mods["app.vinit_nf_single"], true)
+        val s_empty: Dict<text, HirModule> = {}
+        val got_single_stmt = match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(s_hir, s_empty, s_empty):
+            case Ok(BackendResult.Value(Value.String(v))): "ok:" + v
+            case Ok(_): "ok_other"
+            case Err(e): "err:" + e.message
+        expect(got_single_stmt).to_equal("ok:1;2;:14")
+
+        val j_src = """var log = ""
+pub fn note(t: text):
+    log = log + t
+pub fn journal() -> text:
+    log
+"""
+        val prov_src = """use app.vinit_nf_j.{note}
+pub class Foo:
+    k: i64
+    fn run() -> i64:
+        note("1;")
+        self.k + 10
+"""
+        val entry_order_src = """use app.vinit_nf_j.{note, journal}
+use app.vinit_nf_prov.{Foo}
+fn run(x: i64) -> i64:
+    x + later
+fn note_two() -> i64:
+    note("2;")
+    2
+val first = Foo(k: 2).run()
+val later = note_two()
+fn main() -> text:
+    "{journal()}:{first + later}"
+"""
+        val got_multi_order = run_sources([
+            SourceFile(path: "src/app/vinit_nf_mord.spl", content: entry_order_src, module_name: "app.vinit_nf_mord"),
+            SourceFile(path: "src/app/vinit_nf_prov.spl", content: prov_src, module_name: "app.vinit_nf_prov"),
+            SourceFile(path: "src/app/vinit_nf_j.spl", content: j_src, module_name: "app.vinit_nf_j")
+        ])
+        expect(got_multi_order).to_equal("ok:1;2;:14")
+
+        val entry_stmt_src = """use app.vinit_nf_j.{note, journal}
+use app.vinit_nf_prov.{Foo}
+var count = 1
+fn run(x: i64) -> i64:
+    x + later
+fn note_two() -> i64:
+    note("2;")
+    count
+val first = Foo(k: 2).run()
+count = count + 1
+val later = note_two()
+fn main() -> text:
+    "{journal()}:{first + later}"
+"""
+        val m_sources = [
+            SourceFile(path: "src/app/vinit_nf_entry.spl", content: entry_stmt_src, module_name: "app.vinit_nf_entry"),
+            SourceFile(path: "src/app/vinit_nf_prov.spl", content: prov_src, module_name: "app.vinit_nf_prov"),
+            SourceFile(path: "src/app/vinit_nf_j.spl", content: j_src, module_name: "app.vinit_nf_j")
+        ]
+        var m_mods: Dict<text, ParserModule> = {}
+        for ms_ in m_sources:
+            val ms: SourceFile = ms_
+            m_mods[ms.module_name] = parse_full_frontend(ms.content, ms.path, ms.module_name, log_s)
+        val m_surfaces = module_surfaces_from_modules(m_mods, m_sources).unwrap()
+        var m_lowered: Dict<text, HirModule> = {}
+        for ms_ in m_sources:
+            val ms: SourceFile = ms_
+            var m_hl = hirlowering_for_module(ms.path, m_surfaces)
+            m_lowered[ms.module_name] = m_hl.lower_parser_module_unstub(m_mods[ms.module_name], m_lowered.len() == 0)
+        val got_multi_stmt = match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(m_lowered["app.vinit_nf_entry"], s_empty, m_lowered):
+            case Ok(BackendResult.Value(Value.String(v))): "ok:" + v
+            case Ok(_): "ok_other"
+            case Err(e): "err:" + e.message
+        expect(got_multi_stmt).to_equal("ok:1;2;:14")
+
+    it "orders later val needed through a foreign callback into a local UFCS helper":
+        val prov_src = """use app.vinit_cbuf_entry.{cb_fn, note}
+pub fn trigger() -> i64:
+    note("prov;")
+    cb_fn()
+"""
+        val entry_src = """use app.vinit_cbuf_prov.{trigger}
+var log = ""
+pub fn note(t: text):
+    log = log + t
+class Box:
+    x: i64
+fn local_ufcs(b: Box) -> i64:
+    note("ufcs;")
+    b.x + part
+pub fn cb_fn() -> i64:
+    val b = Box(x: 1)
+    b.local_ufcs()
+val loud = trigger()
+val part = 41
+fn main() -> text:
+    "{log}:{loud}"
+"""
+        val got = run_sources([
+            SourceFile(path: "src/app/vinit_cbuf_entry.spl", content: entry_src, module_name: "app.vinit_cbuf_entry"),
+            SourceFile(path: "src/app/vinit_cbuf_prov.spl", content: prov_src, module_name: "app.vinit_cbuf_prov")
+        ])
+        expect(got).to_equal("ok:prov;ufcs;:42")
