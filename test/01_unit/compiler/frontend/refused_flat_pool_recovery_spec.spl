@@ -1,0 +1,68 @@
+# Regression spec for refused_flat_pool_breaks_next_parse_2026-12-30:
+# A refused flat-pool blob (malformed body, truncated body, or foreign codec
+# version) must never leave parser or decl single-element slots empty and crash
+# the next parse in the same process.
+use std.spec.*
+use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
+use compiler.frontend.flat_ast_bridge.{
+    parse_and_build_module_scoped, flat_pool_capture_arm, flat_pool_capture_take,
+    build_module_from_flat_pool_blob, flat_pools_restore_all}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.parser_types_expr.{StmtKind, ExprKind}
+
+val SAMPLE_SOURCE = "fn answer() -> i64:\n    42\n"
+val SAMPLE_PATH = "src/refused_flat_pool_probe.spl"
+
+fn extract_answer(module: ParserModule) -> i64:
+    expect(module.functions.len()).to_equal(1)
+    val function = module.functions["answer"]
+    expect(function.name).to_equal("answer")
+    expect(function.body.stmts.len()).to_equal(1)
+    match function.body.stmts[0].kind:
+        case StmtKind.Expr(expression):
+            match expression.kind:
+                case ExprKind.IntLit(value): return value
+                case _: panic("expected IntLit")
+        case _: panic("expected Expr statement")
+
+fn capture_valid_blob() -> text:
+    flat_pool_capture_arm()
+    val parsed = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
+    expect(extract_answer(parsed)).to_equal(42)
+    val blob = flat_pool_capture_take()
+    expect(blob.len()).to_be_greater_than(16)
+    blob
+
+describe "refused flat pool recovery":
+    it "recovers parser state after a current-codec malformed blob":
+        val malformed = "{FLAT_POOL_CODEC_VERSION}\nnot-a-flat-pool\n"
+        val rejected = build_module_from_flat_pool_blob(malformed, SAMPLE_SOURCE, SAMPLE_PATH)
+        expect(rejected.is_none()).to_be(true)
+        val reparsed = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
+        expect(extract_answer(reparsed)).to_equal(42)
+
+    it "recovers parser state after direct flat_pools_restore_all refusal":
+        val malformed = "{FLAT_POOL_CODEC_VERSION}\nnot-a-flat-pool\n"
+        expect(flat_pools_restore_all(malformed)).to_be(false)
+        val reparsed = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
+        expect(extract_answer(reparsed)).to_equal(42)
+
+    it "recovers parser state after a mid-body truncated valid blob":
+        val valid_blob = capture_valid_blob()
+        val cut_len = valid_blob.len() / 2
+        val truncated = valid_blob.substring(0, cut_len) + "\n"
+        val rejected = build_module_from_flat_pool_blob(truncated, SAMPLE_SOURCE, SAMPLE_PATH)
+        expect(rejected.is_none()).to_be(true)
+        val reparsed = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
+        expect(extract_answer(reparsed)).to_equal(42)
+
+    it "recovers parser state after a version-mismatched blob and multiple sequential refusals":
+        val foreign = "spl-flatpool-v999\n0\n"
+        expect(build_module_from_flat_pool_blob(foreign, SAMPLE_SOURCE, SAMPLE_PATH).is_none()).to_be(true)
+        val malformed = "{FLAT_POOL_CODEC_VERSION}\n-5\n"
+        expect(build_module_from_flat_pool_blob(malformed, SAMPLE_SOURCE, SAMPLE_PATH).is_none()).to_be(true)
+        val reparsed_a = parse_and_build_module_scoped(SAMPLE_SOURCE, SAMPLE_PATH, false)
+        expect(extract_answer(reparsed_a)).to_equal(42)
+        val reparsed_b = parse_and_build_module_scoped(
+            "fn answer() -> i64:\n    99\n", "src/second_probe.spl", false)
+        expect(extract_answer(reparsed_b)).to_equal(99)

@@ -5132,6 +5132,52 @@ pub fn rt_fd_stat_snapshot_v1(args: &[Value]) -> Result<Value, CompileError> {
     ))
 }
 
+unsafe extern "C" {
+    #[link_name = "rt_shared_parse_cell_read_v1"]
+    fn c_rt_shared_parse_cell_read_v1(
+        path_ptr: *const u8,
+        path_len: u64,
+        maximum: i64,
+    ) -> simple_runtime::RuntimeValue;
+}
+
+/// Bounded, same-handle, no-follow host read for immutable shared parse cells,
+/// delegating directly to the canonical C owner in `runtime_secure_staging.c`
+/// (`runtime_shared_parse_cell_private.h`).
+pub fn rt_shared_parse_cell_read_v1(args: &[Value]) -> Result<Value, CompileError> {
+    let path = match args.first() {
+        Some(Value::Str(s)) => s.as_ref().clone(),
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_shared_parse_cell_read_v1: argument 0 must be text",
+            ));
+        }
+    };
+    let maximum = match args.get(1) {
+        Some(Value::Int(v)) => *v,
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_shared_parse_cell_read_v1: argument 1 must be an integer",
+            ));
+        }
+    };
+    let handle = unsafe { c_rt_shared_parse_cell_read_v1(path.as_ptr(), path.len() as u64, maximum) };
+    let len = simple_runtime::value::rt_string_len(handle);
+    if len <= 0 {
+        let _ = simple_runtime::value::rt_string_free(handle);
+        return Ok(Value::text(String::new()));
+    }
+    let data = simple_runtime::value::rt_string_data(handle);
+    if data.is_null() {
+        let _ = simple_runtime::value::rt_string_free(handle);
+        return Ok(Value::text(String::new()));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let out = String::from_utf8_lossy(bytes).into_owned();
+    let _ = simple_runtime::value::rt_string_free(handle);
+    Ok(Value::text(out))
+}
+
 #[cfg(all(test, unix))]
 mod fd_stat_snapshot_interp_tests {
     use super::*;
@@ -5176,6 +5222,43 @@ mod fd_stat_snapshot_interp_tests {
             .as_int()
             .expect("int status");
         assert_eq!(unaligned, -22);
+    }
+
+    #[test]
+    fn rt_shared_parse_cell_read_v1_reads_regular_and_rejects_oversized_and_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cell = dir.path().join("cell.spc");
+        std::fs::write(&cell, "hello-cell\n").expect("write cell");
+        let cell_str = cell.to_string_lossy().to_string();
+
+        assert_eq!(
+            rt_shared_parse_cell_read_v1(&[Value::text(cell_str.clone()), Value::Int(1024)]).unwrap(),
+            Value::text("hello-cell\n".to_string())
+        );
+        assert_eq!(
+            rt_shared_parse_cell_read_v1(&[Value::text(cell_str), Value::Int(4)]).unwrap(),
+            Value::text(String::new())
+        );
+        assert_eq!(
+            rt_shared_parse_cell_read_v1(&[
+                Value::text(dir.path().join("missing.spc").to_string_lossy().to_string()),
+                Value::Int(1024),
+            ])
+            .unwrap(),
+            Value::text(String::new())
+        );
+        let link = dir.path().join("cell-link.spc");
+        std::os::unix::fs::symlink(&cell, &link).expect("symlink");
+        assert_eq!(
+            rt_shared_parse_cell_read_v1(&[
+                Value::text(link.to_string_lossy().to_string()),
+                Value::Int(1024),
+            ])
+            .unwrap(),
+            Value::text(String::new())
+        );
+        assert!(rt_shared_parse_cell_read_v1(&[Value::Int(1), Value::Int(64)]).is_err());
+        assert!(rt_shared_parse_cell_read_v1(&[Value::text("a".to_string()), Value::text("b".to_string())]).is_err());
     }
 }
 
