@@ -2101,7 +2101,7 @@ pub extern "C" fn rt_platform_name() -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
     let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64",
+        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64", "riscv32" => "riscv32",
         _ => return rt_string_new(b"".as_ptr(), 0),
     };
     let platform = if cfg!(all(target_os = "windows", target_env = "msvc")) { "pc-windows-msvc" }
@@ -2109,8 +2109,11 @@ pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
         else if cfg!(target_os = "macos") { "apple-darwin" }
         else if cfg!(target_os = "freebsd") { "unknown-freebsd" }
         else if cfg!(all(target_os = "linux", target_env = "gnu")) { "unknown-linux-gnu" }
+        else if cfg!(all(target_os = "linux", target_env = "musl")) { "unknown-linux-musl" }
         else { return rt_string_new(b"".as_ptr(), 0); };
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let (libc, version) = ("musl", String::from("-"));
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), all(target_os = "linux", target_env = "musl"))))]
     let (libc, version) = ("-", String::from("-"));
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let (libc, version) = {
@@ -2138,8 +2141,9 @@ mod package_host_evidence_tests {
         if length == 0 {
             // Unknown ABI/libc is unsupported, never guessed from OS alone.
             assert!(!cfg!(any(all(target_os = "windows", any(target_env = "msvc", target_env = "gnu")),
-                target_os = "macos", target_os = "freebsd", all(target_os = "linux", target_env = "gnu"))) ||
-                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64"));
+                target_os = "macos", target_os = "freebsd",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))) ||
+                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64" | "riscv32"));
             return;
         }
         assert!(!pointer.is_null());
@@ -2157,7 +2161,9 @@ mod package_host_evidence_tests {
             let native = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
             assert_eq!(fields[3], native);
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        assert_eq!(&fields[2..], &["musl", "-"]);
+        #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), all(target_os = "linux", target_env = "musl"))))]
         assert_eq!(&fields[2..], &["-", "-"]);
     }
 }
