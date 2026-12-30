@@ -1,7 +1,7 @@
 # A small native build needs twice the CPU time with one process per file
 
 - **Date:** 2026-12-30
-- **Status:** open
+- **Status:** partly fixed (2026-12-31): 30 % less CPU time, the rest is listed below
 - **Severity:** Medium. Slower builds; the output is right.
 - **Area:** `src/app/cli/native_build_main.spl` (file workers)
 
@@ -34,7 +34,73 @@ used that mode before, so its speed did not change with #22420.
 
 ## Cause
 
-Not established. The log of the build with file workers has 9 decodes of the
-source inventory (22,337 rows), and the log of the other build has 2. The phase
-times in the log add up to about 31 s of the 112 s, so most of the time is outside
-the logged phases. Not measured: larger programs, where workers can pay off.
+Profiled on 2026-12-30. Each worker process spent about 6.4 s of CPU time before
+its first logged phase, 45 s of about 100 s for 7 modules. All of it checks the
+same unchanged inputs, several times in one process:
+
+| Work in each worker | Times | CPU time each |
+| --- | --- | --- |
+| SHA-256 of the compiler image (172 MB) | 3 | 0.67 s |
+| Open the compile snapshot (2.7 MB manifest) | 3 to 5 | 0.35 s |
+| Decode the source inventory (8.4 MB) | 1 | 0.93 s |
+| Hash the source inventory again | 2 | 0.27 s |
+| Visibility maps, manifest projections, bound rows | - | about 1.3 s |
+
+## Fix
+
+Each process still reads and hashes every input once. A later check in the same
+process compares device, inode, size, mtime and ctime
+(`scv/compile_blob_witness_v1.spl`, `driver_build/running_image_digest_v1.spl`).
+Nothing is trusted across processes. A file changed less than two seconds before
+its first check is never remembered.
+
+ctime alone is not enough (found in review, 2026-12-31). On ext4 a program that
+already has a writable mapping with a dirty page can change bytes and keep the
+ctime. On tmpfs even a mapping made later can. So inventory and manifest are
+remembered only on ext4, and only when the kernel grants a read lease before the
+read, which it refuses while a writer or a writable mapping exists
+(`held_file_changes_show_v1`). The lease is dropped at once (under 0.1 ms). A
+writer that comes in between waits that long, and its signal is redirected from
+SIGIO, which would end the build, to SIGURG, which is ignored. Everywhere else
+both files are hashed at each use, as before.
+
+Repeated projections of the same manifest
+rows were removed. The number of processes did not change.
+
+Same program, default mode, old and new compiler in turns, 2026-12-31. Peak is
+the anonymous memory of the whole process tree. Other builds ran on the host.
+
+| Case | Runs each | CPU time before / after | Wall before / after | Peak before / after |
+| --- | --- | --- | --- | --- |
+| cold, 1 worker | 4 | 117.6-140.6 / 81.9-95.5 s | 108-125 / 80-109 s | 1210-1243 / 1074-1116 MB |
+| cold, 3 workers | 2 | 134, 158 / 106, 94 s | 81, 89 / 60, 58 s | 1683, 1676 / 1426, 1453 MB |
+| nothing changed | 1 | 10.0 / 8.1 s | 11.5 / 8.2 s | 356 / 254 MB |
+| edit in a used module | 1 | 130.8 / 87.8 s | 123 / 76 s | 1503 / 1114 MB |
+| edit in an unused module | 1 | 121.2 / 72.6 s | 113 / 68 s | 1556 / 1087 MB |
+
+Program and objects were byte-identical before and after in every case, and the
+build after the edit equals a cold build of the edited source. The cache has the
+same size.
+
+DURING
+
+## Tests
+
+- `test/01_unit/lib/scv/native/admission_once.shs <compiler>` (compiled code):
+  hashes, same-size edit, delete and rewrite, and a change after the first
+  check, also through a writable mapping. Run it on ext4. The old source gives `hashes=2`
+  where `0` is wanted.
+- `test/01_unit/lib/scv/compile_blob_witness_v1_spec.spl`.
+
+## Still open
+
+- Each worker still hashes the compiler image once and decodes the inventory
+  once (about 1.6 s). Sharing that needs trust between processes.
+- Not compared with one process per build: that mode needs the permission of the
+  owner. By the table at the top (49 s) the default mode still costs more.
+- Not measured: large programs, Windows, macOS, and hosts where the compiler
+  image digest on disk is in use (it is refused here because the folders are
+  writable by the group; the gain can be smaller there).
+- On file systems other than ext4 only the compiler image gains. XFS and Btrfs
+  may qualify but were not measured. Overlay could not be mounted for a test.
+- A clock set back by more than two seconds between two checks was not tested.

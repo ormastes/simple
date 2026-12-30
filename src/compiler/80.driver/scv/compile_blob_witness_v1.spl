@@ -13,11 +13,15 @@
 #     remembered, so a write in the same timestamp tick cannot hide;
 #   - ctime cannot be set from userspace, so a rewrite that restores size and
 #     mtime is still seen;
-#   - no descriptor snapshot or no ctime (interpreter, some hosts): nothing is
-#     remembered and every boundary reads all bytes as before.
+#   - a file is remembered only when every later write must change its ctime
+#     (held_file_changes_show_v1: ext4, and no writer or writable mapping when
+#     the read starts);
+#   - anything else (interpreter, other file systems and platforms, a file of
+#     another user): nothing is remembered and every boundary reads all bytes.
 use std.common.contracts.sosix.descriptor_stat_v1.{DescriptorFileStatV1, DescriptorNodeKindV1,
     descriptor_file_identity_valid_v1, descriptor_file_identity_equal_v1}
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1}
+use std.nogc_sync_mut.io.held_file_digest_v1.{held_file_changes_show_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
@@ -41,12 +45,16 @@ struct ScvBlobWitnessV1:
 
 var _scv_blob_witnesses_v1: [ScvBlobWitnessV1] = []
 
-fn _scv_blob_stat_v1(path: text) -> DescriptorFileStatV1?:
+fn _scv_blob_stat_v1(path: text, changes_show: bool = false) -> DescriptorFileStatV1?:
     # The seed interpreter has no descriptor snapshot; do not call it there.
     if not process_runtime_is_aot_native_v1(): return None
     if not file_is_regular_no_follow(path): return None
     val fd = file_open(path, 0)
     if fd < 0: return None
+    # The order matters: first this question, then the times a later write changes.
+    if changes_show and not held_file_changes_show_v1(fd as i32):
+        file_close(fd)
+        return None
     val taken = descriptor_stat_snapshot_v1(fd as i64)
     file_close(fd)
     if taken.is_err(): return None
@@ -76,7 +84,7 @@ pub fn scv_blob_witness_current_v1(path: text, digest: text) -> bool:
 pub fn scv_blob_stat_before_read_v1(path: text) -> ScvBlobStatV1?:
     val now_us = time_now_unix_micros()
     if now_us <= 0: return None
-    if val stat = _scv_blob_stat_v1(path):
+    if val stat = _scv_blob_stat_v1(path, true):
         return Some(ScvBlobStatV1((now_us as u64) * 1000u64, stat))
     None
 
