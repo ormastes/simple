@@ -239,21 +239,23 @@ pub fn wm_titlebar_lerp(top: u32, bottom: u32, row: i32, last_row: i32) -> u32:
 fn _wm_titlebar_lerp(top: u32, bottom: u32, row: i32, last_row: i32) -> u32:
     wm_titlebar_lerp(top, bottom, row, last_row)
 
-# Indexed, fail-closed top-level frame match (same contract as
-# _shared_wm_content_frame_for_window but returning an index instead of an
-# Optional aggregate — Optional struct returns are a known stage3 payload
-# corruption boundary). Returns the index of the single valid frame for
-# `window_id`, or -1 when there is no frame, more than one, or an invalid one.
+# Indexed, fail-closed top-level frame match. Returns the index of the single
+# valid frame for `window_id`, or -1 when there is no frame, more than one, or an
+# invalid one. An index and not the frame: a function that returns a frame out of
+# a list copies its pixels (7 MB for a window at 1280x800).
+# `scene_revision` 0 matches nothing, or with `zero_is_any` a frame of any
+# positive revision, for a caller that draws without a revision.
 @allow(primitive_api)  # reason: index lookup returning -1 sentinel to avoid optional aggregate ABI
-pub fn shared_wm_top_content_frame_index(frames: [WmContentFrame], scene_revision: i64, window_id: text, expected_width: i32, expected_height: i32) -> i64:
+pub fn shared_wm_top_content_frame_index(frames: [WmContentFrame], scene_revision: i64, window_id: text, expected_width: i32, expected_height: i32, zero_is_any: bool = false) -> i64:
     var found: i64 = -1
     var matching_count = 0
     var i = 0
+    # No name for frames[i]: older seeds then copy its pixels.
     while i < frames.len():
-        val frame = frames[i]
-        if frame.window_id == window_id and frame.parent_window_id == "":
+        if frames[i].window_id == window_id and frames[i].parent_window_id == "":
             matching_count = matching_count + 1
-            val valid = scene_revision > 0 and _wm_content_frame_origin_valid(frame.origin_kind) and frame.scene_revision == scene_revision and frame.content_revision > 0 and frame.checksum > 0u64 and frame.checksum == wm_content_frame_checksum(frame.pixels) and frame.width == expected_width and frame.height == expected_height and frame.width > 0 and frame.height > 0 and frame.pixels.len().to_i64() == frame.width.to_i64() * frame.height.to_i64()
+            val revision_valid = if scene_revision > 0: frames[i].scene_revision == scene_revision else: zero_is_any and frames[i].scene_revision > 0
+            val valid = revision_valid and _wm_content_frame_origin_valid(frames[i].origin_kind) and frames[i].content_revision > 0 and frames[i].checksum > 0u64 and frames[i].checksum == wm_content_frame_checksum(frames[i].pixels) and frames[i].width == expected_width and frames[i].height == expected_height and frames[i].width > 0 and frames[i].height > 0 and frames[i].pixels.len().to_i64() == frames[i].width.to_i64() * frames[i].height.to_i64()
             if valid:
                 found = i
         i = i + 1
@@ -1238,9 +1240,11 @@ pub fn shared_wm_scene_draw_ir_content_over_base(base: DrawIrComposition, scene:
                 val titlebar_h = _shared_wm_titlebar_height(dpi_scale_milli)
                 val content = shared_wm_scene_window_content_rect_with_titlebar(window, titlebar_h)
                 if content.width > 0 and content.height > 0:
-                    if val frame = shared_wm_content_frame_for_window(content_frames, 0, window, titlebar_h):
-                        batches.push(_wm_draw_ir_top_content_frame_batch(window, frame, content, backend_target, dpi_scale_milli))
-                        for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, frame.scene_revision, backend_target, [window.window_id], 1):
+                    val frame_index = shared_wm_top_content_frame_index(content_frames, 0, window.window_id, content.width, content.height, true)
+                    # No name for the frame: with one, its pixels are copied.
+                    if frame_index >= 0:
+                        batches.push(_wm_draw_ir_top_content_frame_batch(window, content_frames[frame_index], content, backend_target, dpi_scale_milli))
+                        for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, content_frames[frame_index].scene_revision, backend_target, [window.window_id], 1):
                             batches.push(child_batch)
                     else:
                         # A frame left on its producer's device has no pixels
@@ -1249,9 +1253,8 @@ pub fn shared_wm_scene_draw_ir_content_over_base(base: DrawIrComposition, scene:
                         val device_index = shared_wm_top_device_content_frame_index(
                             content_frames, 0, window.window_id, content.width, content.height)
                         if device_index >= 0:
-                            val device_frame = content_frames[device_index]
-                            batches.push(_wm_draw_ir_top_content_frame_batch(window, device_frame, content, backend_target, dpi_scale_milli))
-                            for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, device_frame.scene_revision, backend_target, [window.window_id], 1):
+                            batches.push(_wm_draw_ir_top_content_frame_batch(window, content_frames[device_index], content, backend_target, dpi_scale_milli))
+                            for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, content_frames[device_index].scene_revision, backend_target, [window.window_id], 1):
                                 batches.push(child_batch)
                         else:
                             batches.push(_wm_draw_ir_invalid_top_content_frame_batch(window, content, backend_target))
@@ -1702,23 +1705,11 @@ pub fn shared_wm_nested_content_frames(scene: SharedWmScene, content_frames: [Wm
 
 @allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
 pub fn shared_wm_content_frame_for_window(content_frames: [WmContentFrame], scene_revision: i64, window: SharedWmWindow, titlebar_height: i32) -> WmContentFrame?:
-    var found: WmContentFrame? = nil
-    var matching_count = 0
-    for frame in content_frames:
-        if frame.window_id == window.window_id and frame.parent_window_id == "":
-            matching_count = matching_count + 1
-            val content = shared_wm_scene_window_content_rect_with_titlebar(window, titlebar_height)
-            val revision_valid = if scene_revision > 0: frame.scene_revision == scene_revision else: frame.scene_revision > 0
-            val checksum_valid = frame.checksum > 0u64 and frame.checksum == wm_content_frame_checksum(frame.pixels)
-            val valid = revision_valid and _wm_content_frame_origin_valid(frame.origin_kind) and frame.content_revision > 0 and frame.width > 0 and frame.height > 0 and frame.width == content.width and frame.height == content.height and frame.pixels.len().to_i64() == frame.width.to_i64() * frame.height.to_i64() and checksum_valid
-            if valid:
-                found = frame
-    if matching_count == 1:
-        return found
-    nil
-
-fn _shared_wm_content_frame_for_window(input: SharedWmRenderInput, window: SharedWmWindow) -> WmContentFrame?:
-    shared_wm_content_frame_for_window(input.content_frames, input.revision.scene_revision, window, input.metrics.titlebar_height)
+    val content = shared_wm_scene_window_content_rect_with_titlebar(window, titlebar_height)
+    val at = shared_wm_top_content_frame_index(content_frames, scene_revision, window.window_id, content.width, content.height, true)
+    if at < 0:
+        return nil
+    content_frames[at]
 
 # Geometry-only rect intersection (no pixel data): used both by the pixel-crop
 # helper below and by the fail-closed magenta path, which needs the clipped
@@ -1787,7 +1778,7 @@ fn _wm_content_frame_clip_to_rect(pixels: [u32], src_w: i32, src_h: i32, dest_x:
 # child is blitted (cropped to the parent rect); an invalid child (bad
 # revision/checksum/size) is fail-closed magenta-filled over its own rect
 # (also cropped to the parent rect) instead of drawing stale/fabricated
-# pixels — mirroring _shared_wm_content_frame_for_window's fail-closed
+# pixels — mirroring shared_wm_top_content_frame_index's fail-closed
 # contract for top-level frames. Returns the pixel count actually blitted
 # (valid children only) so callers can fold it into SharedWmSceneRenderStats.
 fn _shared_wm_render_child_content_frames(backend: CompositorBackend, input: SharedWmRenderInput, parent_id: text, parent_origin_x: i32, parent_origin_y: i32, active_clip: SharedWmRect, visited_ids: [text], depth: i32) -> i64:
@@ -1839,9 +1830,10 @@ fn _shared_wm_scene_render_context_content_to_backend(backend: CompositorBackend
             if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
                 shared_wm_scene_draw_window_chrome(backend, window, theme)
             val content = shared_wm_scene_window_content_rect_with_titlebar(window, input.metrics.titlebar_height)
-            if val frame = _shared_wm_content_frame_for_window(input, window):
-                backend.blit_pixels(content.x, content.y, frame.width, frame.height, frame.pixels)
-                content_pixel_count = content_pixel_count + frame.pixels.len().to_i64()
+            val frame_index = shared_wm_top_content_frame_index(input.content_frames, input.revision.scene_revision, window.window_id, content.width, content.height, true)
+            if frame_index >= 0:
+                backend.blit_pixels(content.x, content.y, input.content_frames[frame_index].width, input.content_frames[frame_index].height, input.content_frames[frame_index].pixels)
+                content_pixel_count = content_pixel_count + input.content_frames[frame_index].pixels.len().to_i64()
                 content_pixel_count = content_pixel_count + _shared_wm_render_child_content_frames(backend, input, window.window_id, content.x, content.y, content, [window.window_id], 1)
             else:
                 print("shared_wm_scene_render_context_to_backend: rejecting missing, stale, or invalid Simple Web frame for window '{window.window_id}'")
