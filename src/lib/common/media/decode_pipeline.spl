@@ -1,0 +1,1311 @@
+# Bounded Streaming Media Decode Pipeline — Pure Simple
+#
+# Connects container demuxing (`std.common.media.container` fMP4 & WebM),
+# LIC-001 codec policy enforcement (`std.common.media.core`), bitstream framing
+# (`vp9_obu_parse.spl` & `opus_packet.spl`), pure-Simple codecs (`y4m`, `raw_yuv`,
+# `pcm_wav`, `flac`) + pluggable `VideoDecoderProvider` / `AudioDecoderProvider`
+# seams, YUV420P->ARGB conversion (`std.common.media.pixel`), audio-master A/V
+# synchronization (`AvSyncClock`), and zero-churn bounded ring buffers
+# (`BoundedVideoFrameRing`, `BoundedAudioPcmRing`).
+#
+# Pure Simple, zero OS/IO/FFI dependencies.
+
+use std.common.media.core.{
+    CodecError, MediaCategory, ImplementationKind,
+    ReleaseChannel, PatentDecision, RationalTimebase,
+    ResourceBudget, FormatPolicyEntry,
+    lookup_format_policy, check_release_policy
+}
+use std.common.media.pixel.{
+    PixelFormat, ColorMatrix, ColorRange, VideoFrame,
+    chroma_dimensions, video_frame_to_argb
+}
+use std.common.media.container.{
+    BmffBox, BmffDecodeTime, BmffTrackId, BmffFileOffset,
+    BmffSampleDescriptionIndex, BmffSampleDuration, BmffSampleSize, BmffSampleFlags,
+    BmffFragmentDataBase, BmffTrackFragmentHeader, BmffTrackExtendsDefaults,
+    BmffRunSampleLimit, BmffMediaByteRange, BmffResolvedSample,
+    bmff_walk_boxes_bounded, bmff_decode_tfhd, bmff_decode_tfdt,
+    bmff_decode_trun, bmff_resolve_track_run,
+    WebmPacketCount, WebmByteCount, EbmlElementCount,
+    WebmClusterBudget, WebmClusterPacket, WebmTracksBudget, WebmTrackMetadata,
+    WebmTimestampScale,
+    webm_decode_simple_cluster_bounded, webm_decode_tracks_bounded,
+    webm_timestamp_to_nanoseconds
+}
+use std.common.video.y4m.{decode_y4m_bounded}
+use std.common.video.vp9_obu_parse.{
+    VP9_KEY_FRAME, VP9_CS_BT_601, VP9_CS_BT_2020,
+    AV1_OBU_SEQUENCE_HEADER,
+    Vp9FrameSlice, Vp9FrameHeader, Av1Obu, Av1SequenceHeader,
+    vp9_parse_superframe_index, vp9_parse_uncompressed_header_with_budget,
+    av1_parse_obus_bounded, av1_parse_sequence_header_with_budget
+}
+use std.common.audio.wav_decode.{decode_wav}
+use std.common.audio.flac.{decode_flac_bounded}
+use std.common.audio.opus_packet.{
+    OpusHead, OpusPacketInfo,
+    opus_parse_head, opus_parse_toc, opus_apply_pre_skip_and_gain
+}
+
+# ============================================================================
+# Hard Memory & Timing Budget Defaults (Carbon Plan §2)
+# ============================================================================
+
+pub val DEFAULT_VIDEO_RING_CAPACITY: i64 = 6
+pub val MIN_VIDEO_RING_CAPACITY: i64 = 2
+pub val MAX_VIDEO_RING_CAPACITY: i64 = 12
+pub val DEFAULT_VIDEO_RING_MAX_BYTES: i64 = 25165824    # 24 MiB
+
+pub val DEFAULT_AUDIO_RING_MAX_SAMPLES: i64 = 1920000   # 20s @ 48 kHz stereo i16 (~3.66 MiB <= 4 MiB)
+pub val MAX_AUDIO_RING_BYTES: i64 = 4194304             # 4 MiB hard default ceiling
+pub val DEFAULT_AUDIO_SAMPLE_RATE: i64 = 48000
+pub val DEFAULT_AUDIO_CHANNELS: i64 = 2
+
+pub val DEFAULT_PRESENT_WINDOW_MS: i64 = 16
+pub val DEFAULT_LATE_DROP_THRESHOLD_MS: i64 = 32
+
+pub val DEFAULT_PACKET_QUEUE_MAX_PACKETS: i64 = 256
+pub val DEFAULT_PACKET_QUEUE_MAX_BYTES: i64 = 33554432  # 32 MiB
+
+# ============================================================================
+# Bounded Zero-Churn Video Frame Ring
+# ============================================================================
+
+# reason: decoded video frame ring slot storing YUV planes, ARGB pixels, PTS, and byte footprint
+@allow(primitive_api)
+pub struct DecodedVideoSlot:
+    occupied: bool
+    pts_ms: i64
+    dts_ms: i64
+    width: i64
+    height: i64
+    frame: VideoFrame
+    argb_pixels: [u32]
+    byte_size: i64
+
+fn _empty_video_slot() -> DecodedVideoSlot:
+    val tb = RationalTimebase(num: 1, den: 1000)
+    val empty_frame = VideoFrame(
+        width: 0,
+        height: 0,
+        format: PixelFormat.Yuv420p,
+        matrix: ColorMatrix.BT709,
+        range: ColorRange.Limited,
+        y_stride: 0,
+        uv_stride: 0,
+        y_plane: [],
+        u_plane: [],
+        v_plane: [],
+        pts: 0,
+        dts: 0,
+        timebase: tb
+    )
+    DecodedVideoSlot(
+        occupied: false,
+        pts_ms: 0,
+        dts_ms: 0,
+        width: 0,
+        height: 0,
+        frame: empty_frame,
+        argb_pixels: [],
+        byte_size: 0
+    )
+
+# reason: fixed-capacity bounded video frame ring tracking memory bytes and A/V late-drop counters
+@allow(primitive_api)
+pub class BoundedVideoFrameRing:
+    capacity: i64
+    max_bytes: i64
+    slots: [DecodedVideoSlot]
+    head: i64
+    count: i64
+    current_bytes: i64
+    dropped_frames: i64
+    evicted_frames: i64
+    pushed_frames: i64
+
+# reason: bounded video ring operations over millisecond PTS clocks and byte budgets
+@allow(primitive_api)
+impl BoundedVideoFrameRing:
+    # reason: creates fixed-capacity ring (clamped 2..12) with explicit max_bytes cap
+    @allow(primitive_api)
+    pub static fn new(capacity: i64, max_bytes: i64) -> BoundedVideoFrameRing:
+        var cap = capacity
+        if cap < MIN_VIDEO_RING_CAPACITY:
+            cap = MIN_VIDEO_RING_CAPACITY
+        elif cap > MAX_VIDEO_RING_CAPACITY:
+            cap = MAX_VIDEO_RING_CAPACITY
+        val byte_cap = if max_bytes <= 0: DEFAULT_VIDEO_RING_MAX_BYTES else: max_bytes
+
+        var pre_slots: [DecodedVideoSlot] = []
+        var i: i64 = 0
+        while i < cap:  # cpu-lane-loop-ok: one-time fixed slot pre-allocation <= 12
+            pre_slots.push(_empty_video_slot())
+            i = i + 1
+
+        BoundedVideoFrameRing(
+            capacity: cap,
+            max_bytes: byte_cap,
+            slots: pre_slots,
+            head: 0,
+            count: 0,
+            current_bytes: 0,
+            dropped_frames: 0,
+            evicted_frames: 0,
+            pushed_frames: 0
+        )
+
+    pub static fn default_ring() -> BoundedVideoFrameRing:
+        BoundedVideoFrameRing.new(DEFAULT_VIDEO_RING_CAPACITY, DEFAULT_VIDEO_RING_MAX_BYTES)
+
+    # reason: returns current live byte footprint of all buffered video frames
+    @allow(primitive_api)
+    pub fn memory_bytes() -> i64:
+        self.current_bytes
+
+    # reason: returns count of occupied frame slots currently buffered
+    @allow(primitive_api)
+    pub fn buffered_frames() -> i64:
+        self.count
+
+    me _evict_head():
+        if self.count <= 0:
+            return
+        val old = self.slots[self.head]
+        self.current_bytes = self.current_bytes - old.byte_size
+        if self.current_bytes < 0:
+            self.current_bytes = 0
+        self.slots[self.head] = _empty_video_slot()
+        self.head = (self.head + 1) % self.capacity
+        self.count = self.count - 1
+
+    # reason: pushes a decoded VideoFrame + ARGB buffer into reused ring slot with byte-cap eviction
+    @allow(primitive_api)
+    pub me push_frame(
+        frame: VideoFrame,
+        pts_ms: i64,
+        argb_pixels: [u32]
+    ) -> Result<bool, CodecError>:
+        val frame_bytes = frame.y_plane.len() + frame.u_plane.len() + frame.v_plane.len() + argb_pixels.len() * 4
+        if frame_bytes > self.max_bytes:
+            return Err(CodecError.ResourceLimitExceeded("video frame footprint {frame_bytes} exceeds ring max_bytes {self.max_bytes}"))
+
+        while self.count >= self.capacity or (self.count > 0 and self.current_bytes + frame_bytes > self.max_bytes):  # cpu-lane-loop-ok: bounded <= capacity (12) evictions
+            self._evict_head()
+            self.evicted_frames = self.evicted_frames + 1
+
+        val tail = (self.head + self.count) % self.capacity
+        self.slots[tail] = DecodedVideoSlot(
+            occupied: true,
+            pts_ms: pts_ms,
+            dts_ms: pts_ms,
+            width: frame.width,
+            height: frame.height,
+            frame: frame,
+            argb_pixels: argb_pixels,
+            byte_size: frame_bytes
+        )
+        self.count = self.count + 1
+        self.current_bytes = self.current_bytes + frame_bytes
+        self.pushed_frames = self.pushed_frames + 1
+        Ok(true)
+
+    # reason: drops frames > drop_late_threshold_ms behind clock_ms and peeks oldest surviving frame
+    @allow(primitive_api)
+    pub me peek_for_pts(clock_ms: i64, drop_late_threshold_ms: i64) -> Option<DecodedVideoSlot>:
+        val thresh = if drop_late_threshold_ms > 0: drop_late_threshold_ms else: DEFAULT_LATE_DROP_THRESHOLD_MS
+        while self.count > 0:  # cpu-lane-loop-ok: bounded <= capacity (12) slots
+            val front = self.slots[self.head]
+            if clock_ms - front.pts_ms > thresh:
+                self._evict_head()
+                self.dropped_frames = self.dropped_frames + 1
+            else:
+                return Some(front)
+        None
+
+    pub me pop_oldest() -> Option<DecodedVideoSlot>:
+        if self.count <= 0:
+            return None
+        val front = self.slots[self.head]
+        self._evict_head()
+        Some(front)
+
+    pub me clear_for_seek():
+        var i: i64 = 0
+        while i < self.capacity:  # cpu-lane-loop-ok: bounded <= 12 slots
+            self.slots[i] = _empty_video_slot()
+            i = i + 1
+        self.head = 0
+        self.count = 0
+        self.current_bytes = 0
+
+# ============================================================================
+# Bounded Zero-Churn Audio PCM Ring
+# ============================================================================
+
+# reason: fixed-capacity interleaved i16 PCM ring tracking PTS, underruns, and overruns
+@allow(primitive_api)
+pub class BoundedAudioPcmRing:
+    capacity_samples: i64
+    sample_rate: i64
+    channels: i64
+    buf: [i16]
+    read_idx: i64
+    write_idx: i64
+    count: i64
+    pts_ms: i64
+    pts_sample_rem: i64
+    underruns: i64
+    overruns: i64
+
+# reason: bounded PCM ring sample push/pull and millisecond buffering queries
+@allow(primitive_api)
+impl BoundedAudioPcmRing:
+    # reason: constructs bounded PCM ring (default <= 4 MiB @ 48 kHz stereo i16)
+    @allow(primitive_api)
+    pub static fn new(
+        capacity_samples: i64,
+        sample_rate: i64,
+        channels: i64
+    ) -> BoundedAudioPcmRing:
+        val sr = if sample_rate <= 0: DEFAULT_AUDIO_SAMPLE_RATE else: sample_rate
+        val ch = if channels <= 0: DEFAULT_AUDIO_CHANNELS else: channels
+        var cap = if capacity_samples <= 0: DEFAULT_AUDIO_RING_MAX_SAMPLES else: capacity_samples
+        if cap < ch:
+            cap = ch
+        BoundedAudioPcmRing(
+            capacity_samples: cap,
+            sample_rate: sr,
+            channels: ch,
+            buf: [],
+            read_idx: 0,
+            write_idx: 0,
+            count: 0,
+            pts_ms: 0,
+            pts_sample_rem: 0,
+            underruns: 0,
+            overruns: 0
+        )
+
+    pub static fn default_ring() -> BoundedAudioPcmRing:
+        BoundedAudioPcmRing.new(DEFAULT_AUDIO_RING_MAX_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_AUDIO_CHANNELS)
+
+    # reason: returns live allocated byte footprint of backing circular sample buffer
+    @allow(primitive_api)
+    pub fn memory_bytes() -> i64:
+        self.buf.len() * 2
+
+    # reason: returns hard maximum byte ceiling of the PCM ring
+    @allow(primitive_api)
+    pub fn max_memory_bytes() -> i64:
+        self.capacity_samples * 2
+
+    # reason: returns currently buffered interleaved PCM sample count
+    @allow(primitive_api)
+    pub fn buffered_samples() -> i64:
+        self.count
+
+    # reason: returns currently buffered audio duration in milliseconds
+    @allow(primitive_api)
+    pub fn buffered_ms() -> i64:
+        val denom = self.sample_rate * self.channels
+        if denom <= 0:
+            return 0
+        (self.count * 1000) / denom
+
+    # reason: advances pts_ms accurately when `consumed_samples` leave the read head
+    @allow(primitive_api)
+    me _advance_pts_for_samples(consumed_samples: i64):
+        val denom = self.sample_rate * self.channels
+        if denom <= 0 or consumed_samples <= 0:
+            return
+        val total_num = self.pts_sample_rem + consumed_samples * 1000
+        self.pts_ms = self.pts_ms + (total_num / denom)
+        self.pts_sample_rem = total_num % denom
+
+    # reason: pushes interleaved i16 PCM samples, evicting oldest on overrun without exceeding capacity
+    @allow(primitive_api)
+    pub me push_pcm(samples: [i16], packet_pts_ms: i64) -> i64:
+        val n = samples.len()
+        if n == 0:
+            return 0
+        if self.count == 0:
+            self.pts_ms = packet_pts_ms
+            self.pts_sample_rem = 0
+
+        val free_space = self.capacity_samples - self.count
+        var start_in: i64 = 0
+        if n > free_space:
+            self.overruns = self.overruns + 1
+            if n >= self.capacity_samples:
+                # Incoming chunk alone fills ring: drop all prior + excess prefix
+                val dropped_prior = self.count
+                start_in = n - self.capacity_samples
+                self._advance_pts_for_samples(dropped_prior + start_in)
+                self.read_idx = 0
+                self.write_idx = 0
+                self.count = 0
+            else:
+                val evict = n - free_space
+                self.read_idx = (self.read_idx + evict) % self.capacity_samples
+                self.count = self.count - evict
+                self._advance_pts_for_samples(evict)
+
+        var i = start_in
+        var written: i64 = 0
+        while i < n:  # cpu-lane-loop-ok: bounded <= capacity_samples
+            val s = samples[i]
+            if self.write_idx == self.buf.len():
+                self.buf.push(s)
+            else:
+                self.buf[self.write_idx] = s
+            self.write_idx = (self.write_idx + 1) % self.capacity_samples
+            self.count = self.count + 1
+            written = written + 1
+            i = i + 1
+        written
+
+    # reason: pulls up to requested_samples interleaved i16 samples, recording underruns
+    @allow(primitive_api)
+    pub me pull_pcm(requested_samples: i64) -> [i16]:
+        if requested_samples <= 0:
+            var empty: [i16] = []
+            return empty
+        var to_read = requested_samples
+        if self.count < requested_samples:
+            self.underruns = self.underruns + 1
+            to_read = self.count
+
+        var out: [i16] = []
+        var i: i64 = 0
+        while i < to_read:  # cpu-lane-loop-ok: bounded <= to_read <= capacity_samples
+            out.push(self.buf[self.read_idx])
+            self.read_idx = (self.read_idx + 1) % self.capacity_samples
+            i = i + 1
+        self.count = self.count - to_read
+        self._advance_pts_for_samples(to_read)
+        out
+
+    pub me clear_for_seek():
+        self.read_idx = 0
+        self.write_idx = 0
+        self.count = 0
+        self.pts_ms = 0
+        self.pts_sample_rem = 0
+
+# ============================================================================
+# Audio-Master A/V Synchronization Clock
+# ============================================================================
+
+pub enum AvSyncAction:
+    PresentNow
+    HoldFrame
+    DropLateFrame
+    WaitAudio
+
+# reason: audio-master A/V presentation clock tracking millisecond PTS, playback rate, and drift
+@allow(primitive_api)
+pub class AvSyncClock:
+    audio_pts_ms: i64
+    rate_milli: i64
+    drift_ms: i64
+    audio_ready: bool
+    present_window_ms: i64
+    late_drop_threshold_ms: i64
+
+# reason: audio-master clock updates and video frame presentation decision logic
+@allow(primitive_api)
+impl AvSyncClock:
+    pub static fn new() -> AvSyncClock:
+        AvSyncClock(
+            audio_pts_ms: 0,
+            rate_milli: 1000,
+            drift_ms: 0,
+            audio_ready: false,
+            present_window_ms: DEFAULT_PRESENT_WINDOW_MS,
+            late_drop_threshold_ms: DEFAULT_LATE_DROP_THRESHOLD_MS
+        )
+
+    # reason: updates master audio presentation timestamp in milliseconds
+    @allow(primitive_api)
+    pub me update_audio_pts(pts_ms: i64):
+        self.audio_pts_ms = pts_ms
+        self.audio_ready = true
+
+    # reason: interpolates master clock forward by wall-clock elapsed milliseconds * rate_milli
+    @allow(primitive_api)
+    pub me advance_wall_ms(elapsed_wall_ms: i64):
+        if not self.audio_ready or elapsed_wall_ms <= 0:
+            return
+        self.audio_pts_ms = self.audio_pts_ms + (elapsed_wall_ms * self.rate_milli) / 1000
+
+    # reason: sets playback rate in milli-units (1000 = 1.0x, clamped 0..4000)
+    @allow(primitive_api)
+    pub me set_rate_milli(rate_milli: i64):
+        var r = rate_milli
+        if r < 0:
+            r = 0
+        elif r > 4000:
+            r = 4000
+        self.rate_milli = r
+
+    # reason: resets master clock for seek to target millisecond timestamp
+    @allow(primitive_api)
+    pub me reset_for_seek(target_pts_ms: i64):
+        self.audio_pts_ms = target_pts_ms
+        self.drift_ms = 0
+        self.audio_ready = false
+
+    # reason: classifies video_pts_ms against audio_pts_ms into PresentNow/HoldFrame/DropLateFrame/WaitAudio
+    @allow(primitive_api)
+    pub me sync_action(video_pts_ms: i64) -> AvSyncAction:
+        if not self.audio_ready:
+            self.drift_ms = 0
+            return AvSyncAction.WaitAudio
+        self.drift_ms = video_pts_ms - self.audio_pts_ms
+        if self.drift_ms < -self.late_drop_threshold_ms:
+            return AvSyncAction.DropLateFrame
+        if self.drift_ms > self.present_window_ms:
+            return AvSyncAction.HoldFrame
+        AvSyncAction.PresentNow
+
+# ============================================================================
+# Demuxed Packets, Pluggable Decoder Provider Seams & WebM Track Bindings
+# ============================================================================
+
+# reason: bounded demuxed media packet carrying format ID, PTS/DTS ms, keyframe flag, and optional YUV/PCM planes
+@allow(primitive_api)
+pub struct DemuxedPacket:
+    track_id: i64
+    format_id: text
+    category: MediaCategory
+    pts_ms: i64
+    dts_ms: i64
+    duration_ms: i64
+    is_keyframe: bool
+    payload: [u8]
+    raw_width: i64
+    raw_height: i64
+    decoded_yuv_frame: Option<VideoFrame>
+    decoded_pcm_i16: Option<[i16]>
+
+# reason: constructs a standard compressed or pure-Simple encoded DemuxedPacket
+@allow(primitive_api)
+pub fn make_demuxed_packet(
+    track_id: i64,
+    format_id: text,
+    category: MediaCategory,
+    pts_ms: i64,
+    duration_ms: i64,
+    is_keyframe: bool,
+    payload: [u8]
+) -> DemuxedPacket:
+    DemuxedPacket(
+        track_id: track_id,
+        format_id: format_id,
+        category: category,
+        pts_ms: pts_ms,
+        dts_ms: pts_ms,
+        duration_ms: duration_ms,
+        is_keyframe: is_keyframe,
+        payload: payload,
+        raw_width: 0,
+        raw_height: 0,
+        decoded_yuv_frame: None,
+        decoded_pcm_i16: None
+    )
+
+# reason: pluggable VideoDecoderProvider callback returning bounded planar VideoFrames
+@allow(primitive_api)
+pub struct VideoDecoderProvider:
+    provider_name: text
+    supported_formats: [text]
+    decode_fn: fn(DemuxedPacket, ResourceBudget) -> Result<[VideoFrame], CodecError>
+
+# reason: AudioDecoderProvider callback produces interleaved signed 16-bit PCM samples
+@allow(primitive_api)
+pub struct AudioDecoderProvider:
+    provider_name: text
+    supported_formats: [text]
+    decode_fn: fn(DemuxedPacket, ResourceBudget) -> Result<[i16], CodecError>
+
+# reason: binds a WebM track_number to canonical LIC-001 format_id and optional CodecPrivate
+@allow(primitive_api)
+pub struct WebmTrackBinding:
+    track_number: i64
+    format_id: text
+    category: MediaCategory
+    codec_private: [u8]
+
+fn _provider_supports(formats: [text], format_id: text) -> bool:
+    var i: i64 = 0
+    while i < formats.len():  # cpu-lane-loop-ok: small provider format list
+        if formats[i] == format_id:
+            return true
+        i = i + 1
+    false
+
+fn _slice_bytes(src: [u8], start: i64, end_excl: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < end_excl:  # cpu-lane-loop-ok: bounded sample byte copy
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _bytes_equal_ascii(bytes: [u8], literal: text) -> bool:
+    val lit: [u8] = literal.bytes()
+    if bytes.len() != lit.len():
+        return false
+    var i: i64 = 0
+    while i < bytes.len():  # cpu-lane-loop-ok: short ASCII CodecID comparison
+        if bytes[i] != lit[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn webm_codec_id_to_format_id(codec_id: [u8]) -> Option<(text, MediaCategory)>:
+    """Map Matroska/WebM CodecID ASCII bytes to canonical `core.spl` LIC-001 format IDs."""
+    if _bytes_equal_ascii(codec_id, "V_VP9"):
+        return Some(("vp9", MediaCategory.Video))
+    if _bytes_equal_ascii(codec_id, "V_AV1"):
+        return Some(("av1", MediaCategory.Video))
+    if _bytes_equal_ascii(codec_id, "A_OPUS"):
+        return Some(("opus", MediaCategory.Audio))
+    if _bytes_equal_ascii(codec_id, "A_FLAC"):
+        return Some(("flac", MediaCategory.Audio))
+    if _bytes_equal_ascii(codec_id, "A_PCM/INT/LIT"):
+        return Some(("pcm_wav", MediaCategory.Audio))
+    if _bytes_equal_ascii(codec_id, "V_UNCOMPRESSED"):
+        return Some(("raw_yuv", MediaCategory.Video))
+    if _bytes_equal_ascii(codec_id, "V_MPEG4/ISO/AVC"):
+        return Some(("h264", MediaCategory.Video))
+    if _bytes_equal_ascii(codec_id, "V_MPEGH/ISO/HEVC"):
+        return Some(("hevc", MediaCategory.Video))
+    if _bytes_equal_ascii(codec_id, "A_AAC"):
+        return Some(("aac_lc", MediaCategory.Audio))
+    if _bytes_equal_ascii(codec_id, "A_EAC3"):
+        return Some(("eac3", MediaCategory.Audio))
+    None
+
+# ============================================================================
+# MediaDecodePipeline
+# ============================================================================
+
+# reason: end-to-end bounded streaming decode pipeline state, rings, clock, and parsed codec headers
+@allow(primitive_api)
+pub class MediaDecodePipeline:
+    budget: ResourceBudget
+    target_channel: ReleaseChannel
+    video_ring: BoundedVideoFrameRing
+    audio_ring: BoundedAudioPcmRing
+    clock: AvSyncClock
+    packet_queue: [DemuxedPacket]
+    queued_packet_bytes: i64
+    max_queued_packets: i64
+    max_queued_bytes: i64
+    video_provider: Option<VideoDecoderProvider>
+    audio_provider: Option<AudioDecoderProvider>
+    webm_tracks: [WebmTrackBinding]
+    opus_head: Option<OpusHead>
+    opus_pre_skip_remaining: i64
+    last_vp9_header: Option<Vp9FrameHeader>
+    last_av1_seq_header: Option<Av1SequenceHeader>
+    last_opus_packet: Option<OpusPacketInfo>
+    packets_ingested: i64
+    packets_decoded: i64
+
+# reason: bounded fMP4/WebM segment ingest, LIC-001 policy verification, decode dispatch, and A/V presentation
+@allow(primitive_api)
+impl MediaDecodePipeline:
+    pub static fn new(
+        budget: ResourceBudget,
+        target_channel: ReleaseChannel
+    ) -> MediaDecodePipeline:
+        val max_q_bytes = if budget.max_input_bytes < DEFAULT_PACKET_QUEUE_MAX_BYTES:
+            budget.max_input_bytes
+        else:
+            DEFAULT_PACKET_QUEUE_MAX_BYTES
+        val max_v_bytes = if budget.max_output_bytes < DEFAULT_VIDEO_RING_MAX_BYTES:
+            budget.max_output_bytes
+        else:
+            DEFAULT_VIDEO_RING_MAX_BYTES
+        val max_a_bytes = if budget.max_scratch_bytes < MAX_AUDIO_RING_BYTES:
+            budget.max_scratch_bytes
+        else:
+            MAX_AUDIO_RING_BYTES
+        val max_a_samples = max_a_bytes / 2
+
+        MediaDecodePipeline(
+            budget: budget,
+            target_channel: target_channel,
+            video_ring: BoundedVideoFrameRing.new(DEFAULT_VIDEO_RING_CAPACITY, max_v_bytes),
+            audio_ring: BoundedAudioPcmRing.new(max_a_samples, DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_AUDIO_CHANNELS),
+            clock: AvSyncClock.new(),
+            packet_queue: [],
+            queued_packet_bytes: 0,
+            max_queued_packets: DEFAULT_PACKET_QUEUE_MAX_PACKETS,
+            max_queued_bytes: max_q_bytes,
+            video_provider: None,
+            audio_provider: None,
+            webm_tracks: [],
+            opus_head: None,
+            opus_pre_skip_remaining: 0,
+            last_vp9_header: None,
+            last_av1_seq_header: None,
+            last_opus_packet: None,
+            packets_ingested: 0,
+            packets_decoded: 0
+        )
+
+    pub me register_video_provider(provider: VideoDecoderProvider):
+        self.video_provider = Some(provider)
+
+    pub me register_audio_provider(provider: AudioDecoderProvider):
+        self.audio_provider = Some(provider)
+
+    # reason: returns aggregate live memory bytes across packet queue, video ring, and audio ring
+    @allow(primitive_api)
+    pub fn total_memory_bytes() -> i64:
+        self.queued_packet_bytes + self.video_ring.memory_bytes() + self.audio_ring.memory_bytes()
+
+    pub fn verify_format_allowed(format_id: text) -> Result<FormatPolicyEntry, CodecError>:
+        """Enforce LIC-001 via `lookup_format_policy` and `check_release_policy`."""
+        val entry_opt = lookup_format_policy(format_id)
+        if entry_opt.is_none():
+            return Err(CodecError.UnsupportedFormat("unregistered media format '{format_id}'"))
+        check_release_policy(format_id, self.target_channel)
+
+    # reason: parses and applies RFC 7845 OpusHead pre-skip, channel count, and Q7.8 output gain
+    @allow(primitive_api)
+    pub me configure_opus_head(codec_private: [u8]) -> Result<OpusHead, CodecError>:
+        val policy_r = self.verify_format_allowed("opus")
+        if val Err(pe) = policy_r:
+            return Err(pe)
+        val in_r = self.budget.check_input_bytes(codec_private.len())
+        if val Err(ie) = in_r:
+            return Err(ie)
+        val head_r = opus_parse_head(codec_private)
+        if val Err(msg) = head_r:
+            return Err(CodecError.InvalidHeader(msg))
+        val head = head_r.unwrap()
+        self.opus_head = Some(head)
+        self.opus_pre_skip_remaining = head.pre_skip * head.channel_count
+        Ok(head)
+
+    # reason: enqueues one DemuxedPacket after LIC-001 and ResourceBudget queue byte/count validation
+    @allow(primitive_api)
+    pub me enqueue_packet(pkt: DemuxedPacket) -> Result<bool, CodecError>:
+        val policy_r = self.verify_format_allowed(pkt.format_id)
+        if val Err(pe) = policy_r:
+            return Err(pe)
+        val pkt_bytes = pkt.payload.len()
+        val in_r = self.budget.check_input_bytes(pkt_bytes)
+        if val Err(ie) = in_r:
+            return Err(ie)
+        if self.packet_queue.len() >= self.max_queued_packets:
+            return Err(CodecError.ResourceLimitExceeded("demux packet queue full ({self.max_queued_packets} packets)"))
+        if self.queued_packet_bytes + pkt_bytes > self.max_queued_bytes:
+            return Err(CodecError.ResourceLimitExceeded("demux packet queue bytes ({self.queued_packet_bytes + pkt_bytes}) exceed budget {self.max_queued_bytes}"))
+        self.packet_queue.push(pkt)
+        self.queued_packet_bytes = self.queued_packet_bytes + pkt_bytes
+        self.packets_ingested = self.packets_ingested + 1
+        Ok(true)
+
+    # reason: ingests an ISO BMFF fMP4 media segment (moof + mdat) via container.spl into bounded packet queue
+    @allow(primitive_api)
+    pub me ingest_fmp4_segment(
+        segment: [u8],
+        defaults: BmffTrackExtendsDefaults,
+        track_format_id: text,
+        category: MediaCategory,
+        timescale_hz: i64
+    ) -> Result<i64, CodecError>:
+        if timescale_hz <= 0:
+            return Err(CodecError.InvalidHeader("fmp4: timescale_hz must be > 0"))
+        val policy_r = self.verify_format_allowed(track_format_id)
+        if val Err(pe) = policy_r:
+            return Err(pe)
+        val in_r = self.budget.check_input_bytes(segment.len())
+        if val Err(ie) = in_r:
+            return Err(ie)
+
+        val top_r = bmff_walk_boxes_bounded(segment, 64, self.budget.max_input_bytes)
+        if val Err(msg) = top_r:
+            return Err(CodecError.InvalidHeader(msg))
+        val top_boxes = top_r.unwrap()
+
+        var moof_box_opt: Option<BmffBox> = None
+        var moof_offset: i64 = 0
+        var mdat_range_opt: Option<BmffMediaByteRange> = None
+        var running_pos: i64 = 0
+        var bi: i64 = 0
+        while bi < top_boxes.len():  # cpu-lane-loop-ok: bounded <= 64 top-level BMFF boxes
+            val bx = top_boxes[bi]
+            val hdr_len = if bx.used_largesize: 16 else: 8
+            val payload_start = running_pos + hdr_len
+            val payload_end = payload_start + bx.payload.len()
+            if bx.box_type == "moof":
+                moof_box_opt = Some(bx)
+                moof_offset = running_pos
+            elif bx.box_type == "mdat":
+                mdat_range_opt = Some(BmffMediaByteRange(
+                    start: BmffFileOffset(value: payload_start),
+                    end_exclusive: BmffFileOffset(value: payload_end)
+                ))
+            running_pos = payload_end
+            bi = bi + 1
+
+        if moof_box_opt.is_none() or mdat_range_opt.is_none():
+            return Err(CodecError.InvalidHeader("fmp4: segment requires both moof and mdat boxes"))
+
+        val moof_box = moof_box_opt.unwrap()
+        val mdat_bounds = mdat_range_opt.unwrap()
+
+        val moof_children_r = bmff_walk_boxes_bounded(moof_box.payload, 32, self.budget.max_input_bytes)
+        if val Err(msg) = moof_children_r:
+            return Err(CodecError.InvalidHeader(msg))
+        val moof_children = moof_children_r.unwrap()
+
+        var ingested_here: i64 = 0
+        var ci: i64 = 0
+        while ci < moof_children.len():  # cpu-lane-loop-ok: bounded <= 32 moof child boxes
+            val child = moof_children[ci]
+            if child.box_type == "traf":
+                val traf_r = bmff_walk_boxes_bounded(child.payload, 32, self.budget.max_input_bytes)
+                if val Err(msg) = traf_r:
+                    return Err(CodecError.InvalidHeader(msg))
+                val traf_boxes = traf_r.unwrap()
+
+                var tfhd_opt: Option<BmffTrackFragmentHeader> = None
+                var tfdt_time = BmffDecodeTime(track_ticks: 0)
+                var truns: [BmffBox] = []
+                var ti: i64 = 0
+                while ti < traf_boxes.len():  # cpu-lane-loop-ok: bounded <= 32 traf child boxes
+                    val tb = traf_boxes[ti]
+                    if tb.box_type == "tfhd":
+                        val h_r = bmff_decode_tfhd(tb)
+                        if val Err(msg) = h_r:
+                            return Err(CodecError.InvalidHeader(msg))
+                        tfhd_opt = Some(h_r.unwrap())
+                    elif tb.box_type == "tfdt":
+                        val d_r = bmff_decode_tfdt(tb)
+                        if val Err(msg) = d_r:
+                            return Err(CodecError.InvalidHeader(msg))
+                        tfdt_time = d_r.unwrap()
+                    elif tb.box_type == "trun":
+                        truns.push(tb)
+                    ti = ti + 1
+
+                if tfhd_opt.is_none():
+                    return Err(CodecError.InvalidHeader("fmp4: traf missing tfhd box"))
+                val tfhd = tfhd_opt.unwrap()
+
+                var ri: i64 = 0
+                while ri < truns.len():  # cpu-lane-loop-ok: bounded <= 32 trun boxes
+                    val trun_r = bmff_decode_trun(truns[ri], BmffRunSampleLimit(value: self.budget.max_frames))
+                    if val Err(msg) = trun_r:
+                        return Err(CodecError.InvalidHeader(msg))
+                    val trun = trun_r.unwrap()
+
+                    val data_base = match tfhd.data_base:
+                        case BmffFragmentDataBase.Explicit(off): off
+                        case BmffFragmentDataBase.MovieFragment: BmffFileOffset(value: moof_offset)
+                        case BmffFragmentDataBase.Implicit:
+                            if trun.data_offset.is_none():
+                                mdat_bounds.start
+                            else:
+                                BmffFileOffset(value: moof_offset)
+
+                    val resolved_r = bmff_resolve_track_run(
+                        trun, tfhd, defaults, tfdt_time, data_base, mdat_bounds
+                    )
+                    if val Err(msg) = resolved_r:
+                        return Err(CodecError.InvalidHeader(msg))
+                    val samples = resolved_r.unwrap()
+
+                    var si: i64 = 0
+                    while si < samples.len():  # cpu-lane-loop-ok: bounded by ResourceBudget.max_frames
+                        val smp = samples[si]
+                        val s_start = smp.media_bytes.start.value
+                        val s_end = smp.media_bytes.end_exclusive.value
+                        val payload = _slice_bytes(segment, s_start, s_end)
+                        val pts_ms = (smp.presentation_time.track_ticks * 1000) / timescale_hz
+                        val dts_ms = (smp.decode_time.track_ticks * 1000) / timescale_hz
+                        val dur_ms = (smp.duration.track_ticks * 1000) / timescale_hz
+                        val is_non_sync = ((smp.flags.bits >> 16) & 1) == 1
+                        val pkt = DemuxedPacket(
+                            track_id: tfhd.track_id.value,
+                            format_id: track_format_id,
+                            category: category,
+                            pts_ms: pts_ms,
+                            dts_ms: dts_ms,
+                            duration_ms: dur_ms,
+                            is_keyframe: not is_non_sync,
+                            payload: payload,
+                            raw_width: 0,
+                            raw_height: 0,
+                            decoded_yuv_frame: None,
+                            decoded_pcm_i16: None
+                        )
+                        val eq_r = self.enqueue_packet(pkt)
+                        if val Err(ee) = eq_r:
+                            return Err(ee)
+                        ingested_here = ingested_here + 1
+                        si = si + 1
+                    ri = ri + 1
+            ci = ci + 1
+
+        Ok(ingested_here)
+
+    # reason: parses WebM Tracks metadata via container.spl, enforces LIC-001, and extracts OpusHead/AV1 SH
+    @allow(primitive_api)
+    pub me ingest_webm_tracks(tracks_payload: [u8]) -> Result<i64, CodecError>:
+        val in_r = self.budget.check_input_bytes(tracks_payload.len())
+        if val Err(ie) = in_r:
+            return Err(ie)
+        val tb = WebmTracksBudget(
+            max_tracks_bytes: WebmByteCount(value: self.budget.max_input_bytes),
+            max_elements: EbmlElementCount(value: 256)
+        )
+        val parsed_r = webm_decode_tracks_bounded(tracks_payload, tb)
+        if val Err(msg) = parsed_r:
+            return Err(CodecError.InvalidHeader(msg))
+        val metas = parsed_r.unwrap()
+
+        var bindings: [WebmTrackBinding] = []
+        var i: i64 = 0
+        while i < metas.len():  # cpu-lane-loop-ok: bounded by WebmTracksBudget max_elements <= 256
+            val m = metas[i]
+            val mapped_opt = webm_codec_id_to_format_id(m.codec_id)
+            if mapped_opt.is_none():
+                return Err(CodecError.UnsupportedFormat("webm: unsupported TrackEntry CodecID"))
+            val (fmt_id, cat) = mapped_opt.unwrap()
+            val policy_r = self.verify_format_allowed(fmt_id)
+            if val Err(pe) = policy_r:
+                return Err(pe)
+            if fmt_id == "opus" and m.codec_private.len() > 0:
+                val oh_r = self.configure_opus_head(m.codec_private)
+                if val Err(oe) = oh_r:
+                    return Err(oe)
+            bindings.push(WebmTrackBinding(
+                track_number: m.track_number.value,
+                format_id: fmt_id,
+                category: cat,
+                codec_private: m.codec_private
+            ))
+            i = i + 1
+
+        self.webm_tracks = bindings
+        Ok(bindings.len())
+
+    # reason: binds a WebM track number to LIC-001 format policy and returns admission flag
+    @allow(primitive_api)
+    pub me register_webm_track_binding(binding: WebmTrackBinding) -> Result<bool, CodecError>:
+        val policy_r = self.verify_format_allowed(binding.format_id)
+        if val Err(pe) = policy_r:
+            return Err(pe)
+        if binding.format_id == "opus" and binding.codec_private.len() > 0:
+            val oh_r = self.configure_opus_head(binding.codec_private)
+            if val Err(oe) = oh_r:
+                return Err(oe)
+        self.webm_tracks.push(binding)
+        Ok(true)
+
+    fn _find_webm_binding(track_number: i64) -> Option<WebmTrackBinding>:
+        var i: i64 = 0
+        while i < self.webm_tracks.len():  # cpu-lane-loop-ok: small track binding table
+            if self.webm_tracks[i].track_number == track_number:
+                return Some(self.webm_tracks[i])
+            i = i + 1
+        None
+
+    # reason: ingests a WebM Cluster payload via webm_decode_simple_cluster_bounded into bounded packet queue
+    @allow(primitive_api)
+    pub me ingest_webm_cluster(
+        cluster_payload: [u8],
+        scale: WebmTimestampScale
+    ) -> Result<i64, CodecError>:
+        val in_r = self.budget.check_input_bytes(cluster_payload.len())
+        if val Err(ie) = in_r:
+            return Err(ie)
+        val max_pkts = if self.budget.max_frames < self.max_queued_packets:
+            self.budget.max_frames
+        else:
+            self.max_queued_packets
+        val cb = WebmClusterBudget(
+            max_cluster_bytes: WebmByteCount(value: self.budget.max_input_bytes),
+            max_elements: EbmlElementCount(value: max_pkts * 2 + 16),
+            max_packets: WebmPacketCount(value: max_pkts)
+        )
+        val pkts_r = webm_decode_simple_cluster_bounded(cluster_payload, cb)
+        if val Err(msg) = pkts_r:
+            return Err(CodecError.InvalidHeader(msg))
+        val cluster_pkts = pkts_r.unwrap()
+
+        var ingested: i64 = 0
+        var i: i64 = 0
+        while i < cluster_pkts.len():  # cpu-lane-loop-ok: bounded by WebmClusterBudget.max_packets
+            val cp = cluster_pkts[i]
+            val bind_opt = self._find_webm_binding(cp.track_number.value)
+            if bind_opt.is_none():
+                return Err(CodecError.InvalidHeader("webm: packet references unregistered track {cp.track_number.value}"))
+            val bind = bind_opt.unwrap()
+            val ns_r = webm_timestamp_to_nanoseconds(cp.block_timestamp_ticks, scale)
+            if val Err(msg) = ns_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val pts_ms = ns_r.unwrap().value / 1000000
+            val is_kf = ((cp.block_flags.value as i64) & 0x80) != 0
+            val pkt = make_demuxed_packet(
+                cp.track_number.value,
+                bind.format_id,
+                bind.category,
+                pts_ms,
+                0,
+                is_kf,
+                cp.payload
+            )
+            val eq_r = self.enqueue_packet(pkt)
+            if val Err(ee) = eq_r:
+                return Err(ee)
+            ingested = ingested + 1
+            i = i + 1
+
+        Ok(ingested)
+
+    # reason: converts a planar YUV VideoFrame to ARGB under budget and pushes into BoundedVideoFrameRing
+    @allow(primitive_api)
+    me _push_decoded_video_frame(vf: VideoFrame, pts_ms: i64) -> Result<bool, CodecError>:
+        val argb_r = video_frame_to_argb(vf, self.budget)
+        if val Err(ae) = argb_r:
+            return Err(ae)
+        val argb = argb_r.unwrap()
+        val out_chk = self.budget.check_output_bytes(argb.len() * 4)
+        if val Err(oe) = out_chk:
+            return Err(oe)
+        self.video_ring.push_frame(vf, pts_ms, argb)
+
+    me _decode_video_packet(pkt: DemuxedPacket) -> Result<i64, CodecError>:
+        val fmt = pkt.format_id
+        if fmt == "y4m":
+            val y4m_r = decode_y4m_bounded(pkt.payload, self.budget)
+            if val Err(ye) = y4m_r:
+                return Err(ye)
+            val stream = y4m_r.unwrap()
+            var pushed: i64 = 0
+            var fi: i64 = 0
+            while fi < stream.frames.len():  # cpu-lane-loop-ok: bounded by ResourceBudget.max_frames
+                val fr = stream.frames[fi]
+                val step_ms = if stream.fps_num > 0: (fi * stream.fps_den * 1000) / stream.fps_num else: 0
+                val pr = self._push_decoded_video_frame(fr, pkt.pts_ms + step_ms)
+                if val Err(pe) = pr:
+                    return Err(pe)
+                pushed = pushed + 1
+                fi = fi + 1
+            return Ok(pushed)
+
+        if fmt == "raw_yuv":
+            if val Some(vf) = pkt.decoded_yuv_frame:
+                val pr = self._push_decoded_video_frame(vf, pkt.pts_ms)
+                if val Err(pe) = pr:
+                    return Err(pe)
+                return Ok(1)
+            val w = pkt.raw_width
+            val h = pkt.raw_height
+            val dim_r = self.budget.check_dimensions(w, h)
+            if val Err(de) = dim_r:
+                return Err(de)
+            val (cw, ch) = chroma_dimensions(w, h, PixelFormat.Yuv420p)
+            val y_len = w * h
+            val uv_len = cw * ch
+            if pkt.payload.len() < y_len + uv_len * 2:
+                return Err(CodecError.TruncatedInput("raw_yuv: payload shorter than YUV420p plane sizes"))
+            val vf = VideoFrame(
+                width: w,
+                height: h,
+                format: PixelFormat.Yuv420p,
+                matrix: ColorMatrix.BT709,
+                range: ColorRange.Limited,
+                y_stride: w,
+                uv_stride: cw,
+                y_plane: _slice_bytes(pkt.payload, 0, y_len),
+                u_plane: _slice_bytes(pkt.payload, y_len, y_len + uv_len),
+                v_plane: _slice_bytes(pkt.payload, y_len + uv_len, y_len + uv_len * 2),
+                pts: pkt.pts_ms,
+                dts: pkt.dts_ms,
+                timebase: RationalTimebase(num: 1, den: 1000)
+            )
+            val pr = self._push_decoded_video_frame(vf, pkt.pts_ms)
+            if val Err(pe) = pr:
+                return Err(pe)
+            return Ok(1)
+
+        if fmt == "vp9":
+            val slices_r = vp9_parse_superframe_index(pkt.payload)
+            if val Err(msg) = slices_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val slices = slices_r.unwrap()
+            var si: i64 = 0
+            while si < slices.len():  # cpu-lane-loop-ok: Annex B caps superframe slices <= 8
+                val sl = slices[si]
+                val sub = _slice_bytes(pkt.payload, sl.offset, sl.offset + sl.size)
+                val hdr_r = vp9_parse_uncompressed_header_with_budget(sub, self.budget)
+                if val Err(msg) = hdr_r:
+                    return Err(CodecError.InvalidHeader(msg))
+                self.last_vp9_header = Some(hdr_r.unwrap())
+                si = si + 1
+
+            if val Some(vf) = pkt.decoded_yuv_frame:
+                val pr = self._push_decoded_video_frame(vf, pkt.pts_ms)
+                if val Err(pe) = pr:
+                    return Err(pe)
+                return Ok(1)
+
+            if val Some(prov) = self.video_provider:
+                if _provider_supports(prov.supported_formats, "vp9"):
+                    val fn_ref = prov.decode_fn
+                    val dec_r = fn_ref(pkt, self.budget)
+                    if val Err(de) = dec_r:
+                        return Err(de)
+                    val frames = dec_r.unwrap()
+                    var pushed: i64 = 0
+                    var fi: i64 = 0
+                    while fi < frames.len():  # cpu-lane-loop-ok: bounded by provider output frames
+                        val pr = self._push_decoded_video_frame(frames[fi], pkt.pts_ms)
+                        if val Err(pe) = pr:
+                            return Err(pe)
+                        pushed = pushed + 1
+                        fi = fi + 1
+                    return Ok(pushed)
+
+            return Err(CodecError.UnsupportedProfile("vp9 bitstream parsed; requires VideoDecoderProvider or supplied YUV420p planes"))
+
+        if fmt == "av1":
+            val obus_r = av1_parse_obus_bounded(pkt.payload, 64)
+            if val Err(msg) = obus_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val obus = obus_r.unwrap()
+            var oi: i64 = 0
+            while oi < obus.len():  # cpu-lane-loop-ok: bounded <= 64 OBUs per packet
+                val obu = obus[oi]
+                if obu.obu_type == AV1_OBU_SEQUENCE_HEADER:
+                    val sh_r = av1_parse_sequence_header_with_budget(obu.payload, self.budget)
+                    if val Err(msg) = sh_r:
+                        return Err(CodecError.InvalidHeader(msg))
+                    self.last_av1_seq_header = Some(sh_r.unwrap())
+                oi = oi + 1
+
+            if val Some(vf) = pkt.decoded_yuv_frame:
+                val pr = self._push_decoded_video_frame(vf, pkt.pts_ms)
+                if val Err(pe) = pr:
+                    return Err(pe)
+                return Ok(1)
+
+            if val Some(prov) = self.video_provider:
+                if _provider_supports(prov.supported_formats, "av1"):
+                    val fn_ref = prov.decode_fn
+                    val dec_r = fn_ref(pkt, self.budget)
+                    if val Err(de) = dec_r:
+                        return Err(de)
+                    val frames = dec_r.unwrap()
+                    var pushed: i64 = 0
+                    var fi: i64 = 0
+                    while fi < frames.len():  # cpu-lane-loop-ok: bounded by provider output frames
+                        val pr = self._push_decoded_video_frame(frames[fi], pkt.pts_ms)
+                        if val Err(pe) = pr:
+                            return Err(pe)
+                        pushed = pushed + 1
+                        fi = fi + 1
+                    return Ok(pushed)
+
+            return Err(CodecError.UnsupportedProfile("av1 OBUs parsed; requires VideoDecoderProvider or supplied YUV420p planes"))
+
+        # Restricted provider-only video codecs (e.g. h264, hevc, vvc) when admitted via RestrictedProvider channel
+        if val Some(prov) = self.video_provider:
+            if _provider_supports(prov.supported_formats, fmt):
+                val fn_ref = prov.decode_fn
+                val dec_r = fn_ref(pkt, self.budget)
+                if val Err(de) = dec_r:
+                    return Err(de)
+                val frames = dec_r.unwrap()
+                var pushed: i64 = 0
+                var fi: i64 = 0
+                while fi < frames.len():  # cpu-lane-loop-ok: bounded by provider output frames
+                    val pr = self._push_decoded_video_frame(frames[fi], pkt.pts_ms)
+                    if val Err(pe) = pr:
+                        return Err(pe)
+                    pushed = pushed + 1
+                    fi = fi + 1
+                return Ok(pushed)
+
+        Err(CodecError.UnsupportedProfile("no VideoDecoderProvider registered for format '{fmt}'"))
+
+    me _decode_audio_packet(pkt: DemuxedPacket) -> Result<i64, CodecError>:
+        val fmt = pkt.format_id
+        if fmt == "pcm_wav":
+            val wav_r = decode_wav(pkt.payload)
+            if val Err(msg) = wav_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val wav = wav_r.unwrap()
+            val out_chk = self.budget.check_output_bytes(wav.samples.len() * 2)
+            if val Err(oe) = out_chk:
+                return Err(oe)
+            var pcm: [i16] = []
+            var i: i64 = 0
+            while i < wav.samples.len():  # cpu-lane-loop-ok: one iteration per decoded WAV sample
+                val scaled = ((wav.samples[i] as f64) * 32768.0) as i64
+                val clamped = if scaled < -32768: -32768 else: if scaled > 32767: 32767 else: scaled
+                pcm.push(clamped as i16)
+                i = i + 1
+            val written = self.audio_ring.push_pcm(pcm, pkt.pts_ms)
+            self.clock.update_audio_pts(self.audio_ring.pts_ms)
+            return Ok(written)
+
+        if fmt == "flac":
+            val max_s = self.budget.max_output_bytes / 2
+            val flac_r = decode_flac_bounded(pkt.payload, max_s)
+            if val Err(msg) = flac_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val fl = flac_r.unwrap()
+            val shift = if fl.bits_per_sample > 16: fl.bits_per_sample - 16 else: 0
+            var pcm: [i16] = []
+            var i: i64 = 0
+            while i < fl.samples.len():  # cpu-lane-loop-ok: one iteration per decoded FLAC sample
+                val v = (fl.samples[i] as i64) >> shift
+                val clamped = if v < -32768: -32768 else: if v > 32767: 32767 else: v
+                pcm.push(clamped as i16)
+                i = i + 1
+            val written = self.audio_ring.push_pcm(pcm, pkt.pts_ms)
+            self.clock.update_audio_pts(self.audio_ring.pts_ms)
+            return Ok(written)
+
+        if fmt == "opus":
+            val toc_r = opus_parse_toc(pkt.payload)
+            if val Err(msg) = toc_r:
+                return Err(CodecError.InvalidHeader(msg))
+            val info = toc_r.unwrap()
+            self.last_opus_packet = Some(info)
+
+            var raw_pcm_opt: Option<[i16]> = pkt.decoded_pcm_i16
+            if raw_pcm_opt.is_none():
+                if val Some(prov) = self.audio_provider:
+                    if _provider_supports(prov.supported_formats, "opus"):
+                        val fn_ref = prov.decode_fn
+                        val dec_r = fn_ref(pkt, self.budget)
+                        if val Err(de) = dec_r:
+                            return Err(de)
+                        raw_pcm_opt = Some(dec_r.unwrap())
+
+            if raw_pcm_opt.is_none():
+                return Err(CodecError.UnsupportedProfile("opus TOC parsed; requires AudioDecoderProvider or supplied PCM"))
+
+            val raw_pcm = raw_pcm_opt.unwrap()
+            val out_chk = self.budget.check_output_bytes(raw_pcm.len() * 2)
+            if val Err(oe) = out_chk:
+                return Err(oe)
+
+            var gain_q78: i32 = 0 as i32
+            if val Some(oh) = self.opus_head:
+                gain_q78 = oh.output_gain_q78
+
+            val skip_now = if self.opus_pre_skip_remaining < raw_pcm.len():
+                self.opus_pre_skip_remaining
+            else:
+                raw_pcm.len()
+            self.opus_pre_skip_remaining = self.opus_pre_skip_remaining - skip_now
+
+            val processed = opus_apply_pre_skip_and_gain(raw_pcm, skip_now, gain_q78)
+            val written = self.audio_ring.push_pcm(processed, pkt.pts_ms)
+            self.clock.update_audio_pts(self.audio_ring.pts_ms)
+            return Ok(written)
+
+        # Restricted provider-only audio codecs (e.g. aac_lc, eac3, ac4) when admitted via RestrictedProvider channel
+        if val Some(prov) = self.audio_provider:
+            if _provider_supports(prov.supported_formats, fmt):
+                val fn_ref = prov.decode_fn
+                val dec_r = fn_ref(pkt, self.budget)
+                if val Err(de) = dec_r:
+                    return Err(de)
+                val pcm = dec_r.unwrap()
+                val out_chk = self.budget.check_output_bytes(pcm.len() * 2)
+                if val Err(oe) = out_chk:
+                    return Err(oe)
+                val written = self.audio_ring.push_pcm(pcm, pkt.pts_ms)
+                self.clock.update_audio_pts(self.audio_ring.pts_ms)
+                return Ok(written)
+
+        Err(CodecError.UnsupportedProfile("no AudioDecoderProvider registered for format '{fmt}'"))
+
+    # reason: pops and decodes the oldest queued DemuxedPacket into video_ring or audio_ring
+    @allow(primitive_api)
+    pub me decode_next_packet() -> Result<i64, CodecError>:
+        if self.packet_queue.len() == 0:
+            return Ok(0)
+        val pkt = self.packet_queue[0]
+        var rest: [DemuxedPacket] = []
+        var i: i64 = 1
+        while i < self.packet_queue.len():  # cpu-lane-loop-ok: bounded <= max_queued_packets (256)
+            rest.push(self.packet_queue[i])
+            i = i + 1
+        self.packet_queue = rest
+        self.queued_packet_bytes = self.queued_packet_bytes - pkt.payload.len()
+        if self.queued_packet_bytes < 0:
+            self.queued_packet_bytes = 0
+
+        val policy_r = self.verify_format_allowed(pkt.format_id)
+        if val Err(pe) = policy_r:
+            return Err(pe)
+
+        val res = match pkt.category:
+            case MediaCategory.Video: self._decode_video_packet(pkt)
+            case MediaCategory.Audio: self._decode_audio_packet(pkt)
+            case _: Err(CodecError.UnsupportedFormat("unsupported pipeline category for '{pkt.format_id}'"))
+
+        if val Err(e) = res:
+            return Err(e)
+        self.packets_decoded = self.packets_decoded + 1
+        res
+
+    # reason: decodes all currently queued packets in FIFO order, returning total decoded units
+    @allow(primitive_api)
+    pub me drain_decode_queue() -> Result<i64, CodecError>:
+        var total: i64 = 0
+        while self.packet_queue.len() > 0:  # cpu-lane-loop-ok: bounded by packet_queue.len() <= 256
+            val r = self.decode_next_packet()
+            if val Err(e) = r:
+                return Err(e)
+            total = total + r.unwrap()
+        Ok(total)
+
+    # reason: synchronizes video_ring against audio-master clock, dropping >32ms late frames and returning frame ready now
+    @allow(primitive_api)
+    pub me present_video_for_clock() -> Option<DecodedVideoSlot>:
+        val cand_opt = self.video_ring.peek_for_pts(
+            self.clock.audio_pts_ms,
+            self.clock.late_drop_threshold_ms
+        )
+        if cand_opt.is_none():
+            return None
+        val cand = cand_opt.unwrap()
+        val action = self.clock.sync_action(cand.pts_ms)
+        match action:
+            case AvSyncAction.PresentNow:
+                return self.video_ring.pop_oldest()
+            case AvSyncAction.HoldFrame:
+                return None
+            case AvSyncAction.WaitAudio:
+                return None
+            case AvSyncAction.DropLateFrame:
+                val _dropped = self.video_ring.pop_oldest()
+                self.video_ring.dropped_frames = self.video_ring.dropped_frames + 1
+                return None
+
+    # reason: flushes queued packets, bounded video/audio rings, and A/V clock on stream seek
+    @allow(primitive_api)
+    pub me seek_reset(target_pts_ms: i64):
+        self.packet_queue = []
+        self.queued_packet_bytes = 0
+        self.video_ring.clear_for_seek()
+        self.audio_ring.clear_for_seek()
+        self.clock.reset_for_seek(target_pts_ms)

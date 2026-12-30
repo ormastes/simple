@@ -1,0 +1,459 @@
+# Pure-Simple Opus Packet (RFC 6716 §3) & OggOpus/WebM Head (RFC 7845 §5.1) Parser
+#
+# Implements:
+# - RFC 7845 §5.1.1 `OpusHead` CodecPrivate / identification header parser
+#   (`opus_parse_head`) supporting channel mapping family 0 (mono/stereo) and
+#   channel mapping tables (surround / ambisonics / discrete streams)
+# - RFC 6716 §3.1 & §3.2 TOC byte + Code 0/1/2/3 CBR/VBR/padded packet framing
+#   (`opus_parse_toc`), extracting mode (SILK / Hybrid / CELT), bandwidth
+#   (NB / MB / WB / SWB / FB), frame duration (2.5..60 ms), bounded frame slices,
+#   and exact packet duration in samples @ 48 kHz (<= 5760 samples / 120 ms)
+# - RFC 7845 pre-skip trimming and pure-Simple Q20 integer Q7.8 dB gain scaling
+#   (`opus_apply_pre_skip_and_gain`) with zero floating-point drift
+#
+# Pure Simple, zero OS/IO/FFI dependencies.
+
+pub val OPUS_SAMPLE_RATE_48K: i64 = 48000
+pub val OPUS_MAX_PACKET_DURATION_US: i64 = 120000
+pub val OPUS_MAX_PACKET_SAMPLES_48K: i64 = 5760
+
+pub enum OpusMode:
+    Silk
+    Hybrid
+    Celt
+
+pub enum OpusBandwidth:
+    Narrowband
+    Mediumband
+    Wideband
+    SuperWideband
+    Fullband
+
+pub fn opus_mode_label(mode: OpusMode) -> text:
+    match mode:
+        case OpusMode.Silk: "SILK"
+        case OpusMode.Hybrid: "Hybrid"
+        case OpusMode.Celt: "CELT"
+
+pub fn opus_bandwidth_label(bw: OpusBandwidth) -> text:
+    match bw:
+        case OpusBandwidth.Narrowband: "NB"
+        case OpusBandwidth.Mediumband: "MB"
+        case OpusBandwidth.Wideband: "WB"
+        case OpusBandwidth.SuperWideband: "SWB"
+        case OpusBandwidth.Fullband: "FB"
+
+# ============================================================================
+# RFC 7845 §5.1.1 OpusHead Parser
+# ============================================================================
+
+# reason: RFC 7845 §5.1.1 OpusHead scalar identification header fields
+@allow(primitive_api)
+pub struct OpusHead:
+    version: i64
+    channel_count: i64
+    pre_skip: i64
+    input_sample_rate: i64
+    output_gain_q78: i32
+    channel_mapping_family: i64
+    stream_count: i64
+    coupled_count: i64
+    channel_mapping: [u8]
+
+fn _read_u16_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) | ((data[off + 1] as i64) << 8)
+
+fn _read_i16_le_as_i32(data: [u8], off: i64) -> i32:
+    var v = _read_u16_le(data, off)
+    if v >= 32768:
+        v = v - 65536
+    v as i32
+
+fn _read_u32_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) |
+        ((data[off + 1] as i64) << 8) |
+        ((data[off + 2] as i64) << 16) |
+        ((data[off + 3] as i64) << 24)
+
+pub fn opus_parse_head(codec_private: [u8]) -> Result<OpusHead, text>:
+    """Parse RFC 7845 §5.1.1 OpusHead from OggOpus BOS packet or WebM CodecPrivate."""
+    if codec_private.len() < 19:
+        return Err("opus: truncated OpusHead (need >= 19 bytes, got {codec_private.len()})")
+
+    # Magic signature "OpusHead" (79, 112, 117, 115, 72, 101, 97, 100)
+    val magic_ok = codec_private[0] == 79u8 and
+        codec_private[1] == 112u8 and
+        codec_private[2] == 117u8 and
+        codec_private[3] == 115u8 and
+        codec_private[4] == 72u8 and
+        codec_private[5] == 101u8 and
+        codec_private[6] == 97u8 and
+        codec_private[7] == 100u8
+    if not magic_ok:
+        return Err("opus: missing 'OpusHead' magic signature")
+
+    val version = codec_private[8] as i64
+    if version == 0 or version >= 16:
+        return Err("opus: unsupported OpusHead encapsulation version {version}")
+
+    val channel_count = codec_private[9] as i64
+    if channel_count < 1 or channel_count > 255:
+        return Err("opus: invalid channel_count {channel_count}")
+
+    val pre_skip = _read_u16_le(codec_private, 10)
+    val input_sample_rate = _read_u32_le(codec_private, 12)
+    val output_gain_q78 = _read_i16_le_as_i32(codec_private, 16)
+    val mapping_family = codec_private[18] as i64
+
+    if mapping_family == 0:
+        if channel_count > 2:
+            return Err("opus: channel_mapping_family 0 allows at most 2 channels, got {channel_count}")
+        val coupled = if channel_count == 2: 1 else: 0
+        val mapping: [u8] = if channel_count == 2: [0u8, 1u8] else: [0u8]
+        return Ok(OpusHead(
+            version: version,
+            channel_count: channel_count,
+            pre_skip: pre_skip,
+            input_sample_rate: input_sample_rate,
+            output_gain_q78: output_gain_q78,
+            channel_mapping_family: 0,
+            stream_count: 1,
+            coupled_count: coupled,
+            channel_mapping: mapping
+        ))
+
+    val needed = 21 + channel_count
+    if codec_private.len() < needed:
+        return Err("opus: truncated OpusHead channel mapping table (need {needed}, got {codec_private.len()})")
+
+    val stream_count = codec_private[19] as i64
+    val coupled_count = codec_private[20] as i64
+    if stream_count <= 0:
+        return Err("opus: stream_count must be > 0 in mapping table")
+    if coupled_count > stream_count:
+        return Err("opus: coupled_count {coupled_count} exceeds stream_count {stream_count}")
+    if stream_count + coupled_count > 255:
+        return Err("opus: stream_count + coupled_count exceeds 255")
+
+    val max_decoded_ch = stream_count + coupled_count
+    var mapping: [u8] = []
+    var c: i64 = 0
+    while c < channel_count:  # cpu-lane-loop-ok: channel_count bounded <= 255
+        val m = codec_private[21 + c]
+        val mi = m as i64
+        if mi >= max_decoded_ch and mi != 255:
+            return Err("opus: invalid channel mapping entry {mi} >= {max_decoded_ch}")
+        mapping.push(m)
+        c = c + 1
+
+    Ok(OpusHead(
+        version: version,
+        channel_count: channel_count,
+        pre_skip: pre_skip,
+        input_sample_rate: input_sample_rate,
+        output_gain_q78: output_gain_q78,
+        channel_mapping_family: mapping_family,
+        stream_count: stream_count,
+        coupled_count: coupled_count,
+        channel_mapping: mapping
+    ))
+
+# ============================================================================
+# RFC 6716 §3.1 & §3.2 Packet TOC & Frame Length Framing
+# ============================================================================
+
+# reason: byte range descriptor for one compressed Opus frame inside an RFC 6716 packet
+@allow(primitive_api)
+pub struct OpusFrameSlice:
+    offset: i64
+    size: i64
+    index: i64
+
+# reason: parsed RFC 6716 TOC metadata, duration @ 48 kHz, and frame slice table
+@allow(primitive_api)
+pub struct OpusPacketInfo:
+    config: i64
+    mode: OpusMode
+    bandwidth: OpusBandwidth
+    frame_duration_us: i64
+    samples_per_frame_48k: i64
+    stereo: bool
+    frame_count_code: i64
+    is_vbr: bool
+    has_padding: bool
+    padding_bytes: i64
+    frame_count: i64
+    total_duration_us: i64
+    total_samples_48k: i64
+    frames: [OpusFrameSlice]
+
+fn _opus_decode_config(config: i64) -> (OpusMode, OpusBandwidth, i64):
+    val silk_durs: [i64] = [10000, 20000, 40000, 60000]
+    val celt_durs: [i64] = [2500, 5000, 10000, 20000]
+    if config <= 3:
+        return (OpusMode.Silk, OpusBandwidth.Narrowband, silk_durs[config])
+    if config <= 7:
+        return (OpusMode.Silk, OpusBandwidth.Mediumband, silk_durs[config - 4])
+    if config <= 11:
+        return (OpusMode.Silk, OpusBandwidth.Wideband, silk_durs[config - 8])
+    if config <= 13:
+        val d = if config == 12: 10000 else: 20000
+        return (OpusMode.Hybrid, OpusBandwidth.SuperWideband, d)
+    if config <= 15:
+        val d = if config == 14: 10000 else: 20000
+        return (OpusMode.Hybrid, OpusBandwidth.Fullband, d)
+    if config <= 19:
+        return (OpusMode.Celt, OpusBandwidth.Narrowband, celt_durs[config - 16])
+    if config <= 23:
+        return (OpusMode.Celt, OpusBandwidth.Wideband, celt_durs[config - 20])
+    if config <= 27:
+        return (OpusMode.Celt, OpusBandwidth.SuperWideband, celt_durs[config - 24])
+    (OpusMode.Celt, OpusBandwidth.Fullband, celt_durs[config - 28])
+
+fn _opus_read_frame_length(data: [u8], pos: i64, limit: i64) -> Result<(i64, i64), text>:
+    """RFC 6716 §3.2.1 1-or-2-byte frame length coding; returns `(frame_bytes, consumed_bytes)`."""
+    if pos >= limit:
+        return Err("opus: truncated frame length field at offset {pos}")
+    val b0 = data[pos] as i64
+    if b0 < 252:
+        return Ok((b0, 1))
+    if pos + 1 >= limit:
+        return Err("opus: truncated 2-byte frame length field at offset {pos}")
+    val b1 = data[pos + 1] as i64
+    Ok((b1 * 4 + b0, 2))
+
+pub fn opus_parse_toc(packet: [u8]) -> Result<OpusPacketInfo, text>:
+    """Parse RFC 6716 §3 TOC byte and Code 0/1/2/3 frame length table."""
+    val total_len = packet.len()
+    if total_len == 0:
+        return Err("opus: empty packet [R1]")
+
+    val toc = packet[0] as i64
+    val config = (toc >> 3) & 0x1F
+    val stereo = ((toc >> 2) & 1) == 1
+    val code = toc & 0x03
+
+    val (mode, bandwidth, frame_duration_us) = _opus_decode_config(config)
+    val samples_per_frame = (frame_duration_us * 48) / 1000
+
+    var is_vbr = false
+    var has_padding = false
+    var padding_bytes: i64 = 0
+    var frames: [OpusFrameSlice] = []
+
+    if code == 0:
+        frames.push(OpusFrameSlice(
+            offset: 1,
+            size: total_len - 1,
+            index: 0
+        ))
+    elif code == 1:
+        val rem = total_len - 1
+        if (rem % 2) != 0:
+            return Err("opus: code 1 CBR packet payload ({rem} bytes) must be even [R2]")
+        val sz = rem / 2
+        frames.push(OpusFrameSlice(offset: 1, size: sz, index: 0))
+        frames.push(OpusFrameSlice(offset: 1 + sz, size: sz, index: 1))
+    elif code == 2:
+        is_vbr = true
+        val n1_r = _opus_read_frame_length(packet, 1, total_len)
+        if val Err(e) = n1_r:
+            return Err(e)
+        val (n1, hdr_used) = n1_r.unwrap()
+        val f1_off = 1 + hdr_used
+        if f1_off + n1 > total_len:
+            return Err("opus: code 2 VBR frame 0 ({n1} bytes) overruns packet [R3]")
+        val n2 = total_len - (f1_off + n1)
+        frames.push(OpusFrameSlice(offset: f1_off, size: n1, index: 0))
+        frames.push(OpusFrameSlice(offset: f1_off + n1, size: n2, index: 1))
+    else:
+        if total_len < 2:
+            return Err("opus: code 3 packet missing frame count byte [R4]")
+        val ch_byte = packet[1] as i64
+        is_vbr = ((ch_byte >> 7) & 1) == 1
+        has_padding = ((ch_byte >> 6) & 1) == 1
+        val m = ch_byte & 0x3F
+        if m <= 0:
+            return Err("opus: code 3 packet must carry >= 1 frame [R5]")
+        if m * frame_duration_us > OPUS_MAX_PACKET_DURATION_US:
+            return Err("opus: packet duration {m * frame_duration_us} us exceeds 120 ms limit [R5]")
+
+        var cursor: i64 = 2
+        if has_padding:
+            var more_pad = true
+            while more_pad:  # cpu-lane-loop-ok: bounded by packet byte length
+                if cursor >= total_len:
+                    return Err("opus: truncated code 3 padding length indicator [R6]")
+                val pb = packet[cursor] as i64
+                cursor = cursor + 1
+                if pb == 255:
+                    padding_bytes = padding_bytes + 254
+                else:
+                    padding_bytes = padding_bytes + pb
+                    more_pad = false
+            if cursor + padding_bytes > total_len:
+                return Err("opus: code 3 padding ({padding_bytes} bytes) overruns packet [R6]")
+
+        val payload_end = total_len - padding_bytes
+        if not is_vbr:
+            val rem = payload_end - cursor
+            if rem < 0 or (rem % m) != 0:
+                return Err("opus: code 3 CBR payload ({rem} bytes) not divisible by {m} frames [R6]")
+            val sz = rem / m
+            var i: i64 = 0
+            while i < m:  # cpu-lane-loop-ok: m bounded <= 48 by 120 ms packet rule
+                frames.push(OpusFrameSlice(
+                    offset: cursor + i * sz,
+                    size: sz,
+                    index: i
+                ))
+                i = i + 1
+        else:
+            var sizes: [i64] = []
+            var sum_prev: i64 = 0
+            var i: i64 = 0
+            while i < m - 1:  # cpu-lane-loop-ok: m bounded <= 48 by 120 ms packet rule
+                val nr = _opus_read_frame_length(packet, cursor, payload_end)
+                if val Err(e) = nr:
+                    return Err(e)
+                val (sz, used) = nr.unwrap()
+                cursor = cursor + used
+                sum_prev = sum_prev + sz
+                if cursor + sum_prev > payload_end:
+                    return Err("opus: code 3 VBR frame {i} overruns payload [R7]")
+                sizes.push(sz)
+                i = i + 1
+            val last_sz = payload_end - cursor - sum_prev
+            if last_sz < 0:
+                return Err("opus: negative last frame size in code 3 VBR packet [R7]")
+            sizes.push(last_sz)
+
+            var data_off = cursor
+            i = 0
+            while i < m:  # cpu-lane-loop-ok: m bounded <= 48 by 120 ms packet rule
+                val sz = sizes[i]
+                frames.push(OpusFrameSlice(
+                    offset: data_off,
+                    size: sz,
+                    index: i
+                ))
+                data_off = data_off + sz
+                i = i + 1
+
+    val frame_count = frames.len()
+    val total_duration_us = frame_count * frame_duration_us
+    val total_samples_48k = frame_count * samples_per_frame
+    if total_duration_us > OPUS_MAX_PACKET_DURATION_US or total_samples_48k > OPUS_MAX_PACKET_SAMPLES_48K:
+        return Err("opus: total packet duration {total_duration_us} us exceeds 120 ms limit")
+
+    Ok(OpusPacketInfo(
+        config: config,
+        mode: mode,
+        bandwidth: bandwidth,
+        frame_duration_us: frame_duration_us,
+        samples_per_frame_48k: samples_per_frame,
+        stereo: stereo,
+        frame_count_code: code,
+        is_vbr: is_vbr,
+        has_padding: has_padding,
+        padding_bytes: padding_bytes,
+        frame_count: frame_count,
+        total_duration_us: total_duration_us,
+        total_samples_48k: total_samples_48k,
+        frames: frames
+    ))
+
+# ============================================================================
+# RFC 7845 Pre-Skip & Pure-Integer Q7.8 dB Output Gain
+# ============================================================================
+
+fn _opus_gain_scale_q20(output_gain_q78: i32) -> i64:
+    """Compute round(10^(output_gain_q78 / 5120) * 2^20) using pure integer math."""
+    val g = output_gain_q78 as i64
+    if g == 0:
+        return 1048576
+    if g <= -25600:
+        return 0
+    val clamped_g = if g > 25600: 25600 else: g
+
+    # Decompose clamped_g = q * 5120 + r with 0 <= r < 5120 (each 5120 = +20 dB = exact 10x)
+    var q = clamped_g / 5120
+    var r = clamped_g - q * 5120
+    if r < 0:
+        q = q - 1
+        r = r + 5120
+
+    # 16-entry Q20 lookup for 10^(k / 16), k = 0..15 (1.25 dB steps = 320 Q7.8 units)
+    val pow10_16_q20: [i64] = [
+        1048576, 1210876, 1398299, 1614730,
+        1864661, 2153277, 2486565, 2871441,
+        3315891, 3829128, 4421808, 5106225,
+        5896574, 6809260, 7863211, 9080294
+    ]
+    val r_hi = r / 320
+    val r_rem = r - r_hi * 320
+
+    # x_q20 = round(r_rem * (ln(10) / 5120) * 2^20), max x = 0.1435
+    val x_q20 = (r_rem * 471569 + 500) / 1000
+    val x2_q20 = (x_q20 * x_q20) >> 20
+    val x3_q20 = (x2_q20 * x_q20) >> 20
+    val fine_q20 = 1048576 + x_q20 + (x2_q20 >> 1) + (x3_q20 / 6)
+
+    var scale_q20 = (pow10_16_q20[r_hi] * fine_q20 + 524288) >> 20
+
+    if q > 0:
+        var k: i64 = 0
+        while k < q:  # cpu-lane-loop-ok: clamped_g <= 25600 caps q <= 5
+            scale_q20 = scale_q20 * 10
+            k = k + 1
+    elif q < 0:
+        var denom: i64 = 1
+        var k: i64 = 0
+        val neg_q = -q
+        while k < neg_q:  # cpu-lane-loop-ok: clamped_g >= -25600 caps neg_q <= 5
+            denom = denom * 10
+            k = k + 1
+        scale_q20 = (scale_q20 + (denom / 2)) / denom
+
+    scale_q20
+
+fn _clamp_i16(v: i64) -> i16:
+    if v < -32768:
+        return (-32768) as i16
+    if v > 32767:
+        return 32767 as i16
+    v as i16
+
+# reason: RFC 7845 §5.1.1 PCM pre-skip sample trimming and Q7.8 dB integer gain scaling
+@allow(primitive_api)
+pub fn opus_apply_pre_skip_and_gain(
+    pcm: [i16],
+    pre_skip: i64,
+    output_gain_q78: i32
+) -> [i16]:
+    """Trim `pre_skip` leading PCM samples and apply Q7.8 dB gain clamped to [-32768, 32767]."""
+    val skip = if pre_skip < 0: 0 else: pre_skip
+    if skip >= pcm.len():
+        var empty: [i16] = []
+        return empty
+
+    val scale_q20 = _opus_gain_scale_q20(output_gain_q78)
+    var out: [i16] = []
+    var i = skip
+
+    if output_gain_q78 == (0 as i32):
+        while i < pcm.len():  # cpu-lane-loop-ok: one iteration per surviving PCM sample
+            out.push(pcm[i])
+            i = i + 1
+        return out
+
+    while i < pcm.len():  # cpu-lane-loop-ok: one iteration per surviving PCM sample
+        val s = pcm[i] as i64
+        val prod = s * scale_q20
+        val scaled = if prod >= 0:
+            (prod + 524288) >> 20
+        else:
+            -(((-prod) + 524288) >> 20)
+        out.push(_clamp_i16(scaled))
+        i = i + 1
+    out
