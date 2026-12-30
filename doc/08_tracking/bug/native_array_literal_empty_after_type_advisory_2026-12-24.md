@@ -34,3 +34,6 @@ right for lists, nested lists, a field, an argument, a return and dictionaries.
 With the old comparison put back, 7 of the 8 cases of
 `test/01_unit/compiler/50.mir/literal_with_untyped_param_call_spec.spl` fail.
 An element that cannot be lowered is a build error.
+A callee declared `-> any` or without a result type gave the same empty list or
+dictionary in rc.89 (a dictionary read back as length -1). The spec covers both,
+for lists, nested lists and dictionaries, also passed as an argument (11 cases).

@@ -2,10 +2,11 @@
 # @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
 # @req REQ-SSPEC-UNIT
 """
-# A literal keeps its elements when one calls a function with an untyped parameter
+# A literal keeps its elements when one calls a function with an untyped part
 
 rc.89 built `[mk(1, 5), mk(1, 6)]` as an empty list, without a message: the
-untyped parameter of `mk` records an advisory (a type `any`), and the literal
+untyped parameter of `mk` records an advisory (a type `any`), as do a result
+`-> any` and a function without a result type, and the literal
 took any new message for an error and gave the constant 0. Only a fatal error
 may stop a literal now, and a fatal error stops the build.
 
@@ -23,7 +24,7 @@ use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
-val HEAD = "struct Box:\n    xs: [i64]\n\nfn mk(root, n: i64) -> i64:\n    n + 1\n\nfn res(root, n: i64) -> Result<i64, text>:\n    Ok(n)\n\nfn take(xs: [i64]) -> i64:\n    xs.len()\n\n"
+val HEAD = "struct Box:\n    xs: [i64]\n\nfn mk(root, n: i64) -> i64:\n    n + 1\n\nfn res(root, n: i64) -> Result<i64, text>:\n    Ok(n)\n\nfn take(xs: [i64]) -> i64:\n    xs.len()\n\nfn free(v: f64):\n    (\"number\", v)\n\nfn open(v: f64) -> any:\n    (\"number\", v)\n\nfn count(d: \{text: any\}) -> i64:\n    d.len()\n\n"
 
 # What `go` builds: "array 2" for a list of two, each dictionary call, the words
 # that show a Result, or the first fatal error.
@@ -86,3 +87,19 @@ describe "a dictionary and a text with such a call":
         val plain = built("shown_plain", "fn typed(n: i64) -> Result<i64, text>:\n    Ok(n)\n\nfn go() -> text:\n    \"\{typed(5)\}\"\n")
         expect(plain.len()).to_be_greater_than(0)
         expect(with_call).to_equal(plain)
+
+describe "a literal with a call to a function without a result type or with `-> any`":
+    it "keeps every element of a list":
+        for name in ["free", "open"]:
+            expect(built("list_{name}", "fn go() -> i64:\n    val a = [{name}(1.0), {name}(2.0)]\n    a.len()\n")).to_equal(["array 2"])
+            expect(built("nest_{name}", "fn go() -> i64:\n    val a = [[{name}(1.0)], [{name}(2.0), {name}(3.0)]]\n    a.len()\n")).to_equal(["array 1", "array 2", "array 2"])
+
+    it "stores every value of a dictionary":
+        for name in ["free", "open"]:
+            val kept = built("dict_{name}", "fn go() -> i64:\n    val d = \{\"a\": {name}(1.0), \"b\": {name}(2.0)\}\n    d.len()\n")
+            expect(kept.filter(\call: call.starts_with("rt_dict_set")).len()).to_equal(2)
+
+    it "stores every value of a dictionary that is passed on":
+        for name in ["free", "open"]:
+            val kept = built("pass_{name}", "fn go() -> i64:\n    count(\{\"a\": {name}(1.0), \"b\": {name}(2.0)\})\n")
+            expect(kept.filter(\call: call.starts_with("rt_dict_set")).len()).to_equal(2)
