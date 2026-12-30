@@ -13,7 +13,8 @@ use compiler.driver.scv.compile_source_inventory.{
 use app.io.mod.{dir_create}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
-use std.io_runtime.{env_set}
+use std.io_runtime.{env_set, process_run}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait}
 use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, dir_exists, dir_remove, file_exists}
 
 extern fn rt_getpid() -> i64
@@ -51,7 +52,54 @@ fn store_with_orphan(label: text) -> (text, text):
     file_write(orphan, "orphan")
     (root, orphan)
 
+fn last_use_is_old(snapshot: text):
+    val name = snapshot[snapshot.rfind("/") + 1:]
+    file_write(snapshot[0:snapshot.rfind("/snapshots/")] + "/receipts/" + name + ".used", "1")
+
 describe "SCV chunk store":
+    # The snapshot is far past the minimum age and the cap is one, so only the
+    # lease of the reading process protects it. A stopped process is alive.
+    it "keeps what a long, stopped build reads until that build is gone":
+        env_set("SIMPLE_SCV_SNAPSHOT_MAX", "1")
+        env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "0")
+        val root = sweep_root("long-build")
+        val cache = root + "/build/scv"
+        val read_by_build = "fn main() -> i64:\n    1\n"
+        val snapshot = publish(root, read_by_build)
+        val name = snapshot[snapshot.rfind("/") + 1:]
+        val build = process_spawn_async("/bin/sleep", ["300"])
+        expect(build > 0).to_equal(true)
+        val (_, _, stopped) = process_run("/bin/kill", ["-STOP", "{build}"])
+        expect(stopped).to_equal(0)
+        file_write(cache + "/receipts/{name}.lease.{build}", "{build}")
+        last_use_is_old(snapshot)
+        publish(root, "fn main() -> i64:\n    2\n")
+        last_use_is_old(snapshot)
+        publish(root, "fn main() -> i64:\n    3\n")
+        expect(file_read(snapshot + "/src/main.spl")).to_equal(read_by_build)
+        expect(file_read(snapshot + "/src/shared.spl")).to_equal(SHARED)
+        expect(file_exists(chunk_path(root, read_by_build))).to_equal(true)
+        expect(file_exists(chunk_path(root, "fn main() -> i64:\n    2\n"))).to_equal(false)
+        process_kill(build)
+        process_wait(build, 5000)
+        publish(root, "fn main() -> i64:\n    4\n")
+        expect(dir_exists(snapshot)).to_equal(false)
+        expect(file_exists(chunk_path(root, read_by_build))).to_equal(false)
+        dir_remove(root, true)
+
+    # A chunk is only another name of a snapshot file: without it a snapshot
+    # still reads the same, and a build that expected it writes it again.
+    it "never changes what a snapshot reads when its chunk is gone":
+        env_set("SIMPLE_SCV_SNAPSHOT_MAX", "4")
+        env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "600")
+        val root = sweep_root("chunk-gone")
+        val first = publish(root, "fn main() -> i64:\n    1\n")
+        expect(file_delete(chunk_path(root, SHARED))).to_equal(true)
+        expect(file_read(first + "/src/shared.spl")).to_equal(SHARED)
+        val second = publish(root, "fn main() -> i64:\n    2\n")
+        expect(file_read(second + "/src/shared.spl")).to_equal(SHARED)
+        dir_remove(root, true)
+
     it "frees the chunks of an evicted snapshot and keeps the shared ones":
         env_set("SIMPLE_SCV_SNAPSHOT_MAX", "1")
         env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "0")
