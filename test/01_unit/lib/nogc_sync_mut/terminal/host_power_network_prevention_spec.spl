@@ -1,0 +1,54 @@
+# @req REQ-BUG-HOST-POWER-NETWORK-EXTERNS
+# @cover src/lib/nogc_sync_mut/terminal/power/host_power.spl
+#
+# Prevention spec for host_power_undefined_network_externs_2026-12-30:
+# Verifies that host_power.spl does not reintroduce undefined extern
+# declarations (`rt_udp_send`, `rt_tcp_connect_timeout`), delegates network
+# reachability/broadcast through `std.nogc_async_mut.net_service.host_reach`,
+# and handles Wake-on-LAN MAC parsing and TCP host state probes cleanly.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.terminal.power.host_power.{host_power_state, send_wol_packet, send_wol_packet_to}
+use std.terminal.types.{POWER_STATE_OFF, POWER_STATE_ON, POWER_STATE_UNKNOWN, make_power_config_host}
+
+fn _port_of(address: text) -> i64:
+    address.split(":")[1].to_int() ?? 0
+
+describe "host_power network externs prevention":
+    it "declares no undefined rt_udp_send or rt_tcp_connect_timeout externs":
+        val src = file_read("src/lib/nogc_sync_mut/terminal/power/host_power.spl")
+        expect(src.contains("rt_udp_send")).to_equal(false)
+        expect(src.contains("rt_tcp_connect_timeout")).to_equal(false)
+        expect(src).to_contain("std.nogc_async_mut.net_service.host_reach")
+
+    it "rejects malformed MAC addresses without attempting network I/O":
+        expect(send_wol_packet("")).to_equal(false)
+        expect(send_wol_packet("01:23:45:67:89")).to_equal(false)
+        expect(send_wol_packet("01:23:45:67:89:ab:cd")).to_equal(false)
+        expect(send_wol_packet("01:23:45:67:89:gg")).to_equal(false)
+
+    it "delivers a 102-byte Wake-on-LAN magic packet over loopback UDP":
+        val receiver = UdpSocket.bind("127.0.0.1:0").unwrap()
+        receiver.set_read_timeout(5000).unwrap()
+        val addr = receiver.local_addr().unwrap()
+        expect(send_wol_packet_to("aa:BB:cc:DD:ee:FF", addr).is_ok()).to_equal(true)
+        val (packet, _) = receiver.recv_from(200).unwrap()
+        val _ = receiver.close()
+        expect(packet.len()).to_equal(102)
+        expect(packet[0]).to_equal(0xFFu8)
+        expect(packet[5]).to_equal(0xFFu8)
+        expect(packet[6]).to_equal(0xAAu8)
+        expect(packet[11]).to_equal(0xFFu8)
+
+    it "reports ON, OFF, and UNKNOWN accurately for TCP loopback and invalid hostnames":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val port = _port_of(listener.local_addr().unwrap())
+        val cfg = make_power_config_host("host", "127.0.0.1", port, "user", "none", "", "", "")
+        expect(host_power_state(cfg).state).to_equal(POWER_STATE_ON)
+        val _ = listener.close()
+        expect(host_power_state(cfg).state).to_equal(POWER_STATE_OFF)
+        val unk = make_power_config_host("host", "no-such-host.invalid", 22, "user", "none", "", "", "")
+        expect(host_power_state(unk).state).to_equal(POWER_STATE_UNKNOWN)
