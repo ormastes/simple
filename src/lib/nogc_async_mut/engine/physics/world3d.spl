@@ -217,13 +217,22 @@ impl PhysicsWorld3D:
         var steps = 0
         while self.accumulator >= fixed_dt and steps < 64:
             self.bodies.save_prev_transforms()
-            self.fixed_step(fixed_dt)
+            self.advance(fixed_dt)
             self.accumulator = self.accumulator - fixed_dt
             steps = steps + 1
         if steps >= 64 and self.accumulator > fixed_dt:
             self.accumulator = 0.0
+        if steps > 0:
+            self.bodies.clear_forces()
 
+    # One fixed step on its own. Applied forces last for this step; a dt that is
+    # refused keeps them.
     me fixed_step(dt: f64):
+        self.advance(dt)
+        if dt > 0.0 and dt - dt == 0.0: self.bodies.clear_forces()
+
+    # A fixed step that keeps the applied forces for the next one.
+    me advance(dt: f64):
         if self.config.sub_steps <= 0 or dt != dt or dt - dt != 0.0 or dt <= 0.0:
             return
         val sub_dt = dt / self.config.sub_steps.to_f64()
@@ -351,6 +360,8 @@ impl PhysicsWorld3D:
                 ))
             p = p + 1
         self.place_piece(part.body, part, pieces[0])
+        # What was applied was meant for the whole body, about its old centre.
+        self.bodies.clear_forces_at(part.body)
         self.constraints.drop_impulses(part.body)
 
     # Gives a body the mass, inertia and motion of a piece and moves the colliders
@@ -800,9 +811,25 @@ impl PhysicsWorld3D:
         val idx = self.body_of(node_id)
         Vec3(x: self.bodies.ang_vel_x[idx], y: self.bodies.ang_vel_y[idx], z: self.bodies.ang_vel_z[idx])
 
+    # A force at the centre of mass, in world axes. It acts through every substep
+    # and fixed step of the next step() that runs any, then ends. It also ends
+    # when the body breaks apart.
     me apply_force(node_id: NodeId, fx: f64, fy: f64, fz: f64):
         val idx = self.body_of(node_id)
         self.bodies.apply_force_at(idx, fx, fy, fz)
+
+    # A pure moment in world axes. Lasts as long as apply_force does.
+    me apply_torque(node_id: NodeId, tx: f64, ty: f64, tz: f64):
+        val idx = self.body_of(node_id)
+        self.bodies.apply_torque_at(idx, tx, ty, tz)
+
+    # A force at a world point: the force plus its moment r x F about the centre
+    # of mass, with r taken now.
+    me apply_force_at_point(node_id: NodeId, fx: f64, fy: f64, fz: f64, px: f64, py: f64, pz: f64):
+        val idx = self.body_of(node_id)
+        val moment = vec3_cross(px - self.bodies.pos_x[idx], py - self.bodies.pos_y[idx], pz - self.bodies.pos_z[idx], fx, fy, fz)
+        self.bodies.apply_force_at(idx, fx, fy, fz)
+        self.bodies.apply_torque_at(idx, moment[0], moment[1], moment[2])
 
     me get_all_dynamic_transforms() -> [Transform3D]:
         var result: [Transform3D] = []

@@ -8,7 +8,7 @@
 use std.spec
 use std.common.spec.scenario_evidence.{scenario_api_evidence}
 use std.nogc_sync_mut.engine.render.graph_ir3d.{
-    GraphIr3D, GraphIr3DResourceKind, graph_ir3d_optimize_for_3d,
+    GraphIr3D, GraphIr3DDraw, GraphIr3DResourceKind, graph_ir3d_optimize_for_3d,
     graph_ir3d_execute
 }
 use std.nogc_sync_mut.engine.render.gpu_mesh3d.{GpuMeshHandle}
@@ -48,6 +48,8 @@ class RecordingRenderBackend3D:
     last_uniform_id: i64
     last_texture_id: i64
     last_index_count: i64
+    # What every draw used: pass, pipeline, buffers, texture and index count.
+    draw_log: [text]
 
     static fn create() -> RecordingRenderBackend3D:
         RecordingRenderBackend3D(
@@ -71,7 +73,8 @@ class RecordingRenderBackend3D:
             last_ibuf_id: -1,
             last_uniform_id: -1,
             last_texture_id: -1,
-            last_index_count: 0
+            last_index_count: 0,
+            draw_log: []
         )
 
 fn _rec_next_id(backend: RecordingRenderBackend3D) -> i64:
@@ -137,6 +140,7 @@ impl RhiBackend3D for RecordingRenderBackend3D:
     fn draw_indexed(self, rph: RenderPassHandle, index_count: i64, base_vertex: i64):
         self.draw_count = self.draw_count + 1
         self.last_index_count = index_count
+        self.draw_log.push("{self.begin_pass_count}:{self.last_pipeline_id}:{self.last_vbuf_id}:{self.last_ibuf_id}:{self.last_uniform_id}:{self.last_texture_id}:{index_count}@{base_vertex}")
 
     fn end_render_pass(self, rph: RenderPassHandle):
         self.end_pass_count = self.end_pass_count + 1
@@ -149,6 +153,36 @@ impl RhiBackend3D for RecordingRenderBackend3D:
 
     fn shutdown(self):
         self.shutdown_count = self.shutdown_count + 1
+
+# 60 draws recorded in turns over three passes. Many share a pipeline, a mesh or a
+# texture, some have none; the index count names the draw. The second pass is ordered.
+fn interleaved_graph(ordered_second: bool) -> GraphIr3D:
+    var graph = GraphIr3D.new()
+    var ids: [i64] = []
+    for p in 0..3:
+        if p == 1 and ordered_second:
+            ids.push(graph.begin_ordered_pass(TextureHandle(id: 1), TextureHandle(id: 2)))
+        else:
+            ids.push(graph.begin_pass(TextureHandle(id: 1), TextureHandle(id: 2)))
+    for d in 0..60:
+        val mesh = mesh_handle(10 + d * 7 % 4, 20 + d * 7 % 4, 3 + d)
+        graph.add_textured_draw(ids[d * 5 % 3], mesh, BufferHandle(id: 30 + d % 2), TextureHandle(id: d * 3 % 4 - 1), PipelineHandle(id: d * 11 % 7 % 3))
+    graph
+
+# The oracle: the draws of each pass by a plain scan, with every binding made for
+# every draw. An untextured draw keeps the texture that was bound before it.
+fn plain_replay(graph: GraphIr3D) -> [text]:
+    var log: [text] = []
+    var texture = -1
+    for p in 0..graph.passes.len():
+        for draw in graph.draws:
+            if draw.pass_id == graph.passes[p].id:
+                if draw.texture_id >= 0: texture = draw.texture_id
+                log.push("{p + 1}:{draw.pipeline_id}:{draw.vbuf_id}:{draw.ibuf_id}:{draw.uniform_id}:{texture}:{draw.index_count}@{draw.base_vertex}")
+    log
+
+fn sort_key(draw: GraphIr3DDraw) -> i64:
+    (((draw.pipeline_id * 100 + draw.texture_id + 1) * 100 + draw.vbuf_id) * 100 + draw.ibuf_id) * 100 + draw.uniform_id
 
 describe "Graph IR 3D":
     describe "REQ-3D-GRAPH-001: records backend-neutral 3D passes and draws":
@@ -290,3 +324,80 @@ describe "Graph IR 3D":
             graph_ir3d_execute(backend, graph_ir3d_optimize_for_3d(graph))
 
             expect(backend.renderer.get_stats().draw_calls).to_equal(1)  # oracle: pinned constant asserted by this scenario
+
+    describe "REQ-3D-GRAPH-004: indexes the draws of every pass once":
+        it "replays interleaved passes with the bindings of a plain scan":
+            # @req REQ-SSPEC-LIB
+            step("Replay 60 draws recorded in turns over three passes")
+            val graph = interleaved_graph(false)
+            var raw = RecordingRenderBackend3D.create()
+            graph_ir3d_execute(raw, graph)
+            expect(raw.draw_log.len()).to_equal(60)
+            expect(raw.draw_log.join(" ")).to_equal(plain_replay(graph).join(" "))
+
+            val optimized = graph_ir3d_optimize_for_3d(graph)
+            var sorted = RecordingRenderBackend3D.create()
+            graph_ir3d_execute(sorted, optimized)
+            expect(sorted.draw_log.len()).to_equal(60)
+            expect(sorted.draw_log.join(" ")).to_equal(plain_replay(optimized).join(" "))
+
+            step("Sorted passes set each of the three pipelines once a pass")
+            expect(sorted.set_pipeline_count).to_equal(9)
+            expect(sorted.bind_uniform_count < 60).to_equal(true)
+
+        it "keeps the recorded order of draws with equal state":
+            # @req REQ-SSPEC-LIB
+            step("Compare neighbours of each sorted pass; index counts rise with recording")
+            val optimized = graph_ir3d_optimize_for_3d(interleaved_graph(false))
+            var ties = 0
+            for i in 1..optimized.draws.len():
+                val a = optimized.draws[i - 1]
+                val b = optimized.draws[i]
+                if a.pass_id == b.pass_id:
+                    expect(sort_key(a) <= sort_key(b)).to_equal(true)
+                    if sort_key(a) == sort_key(b):
+                        ties = ties + 1
+                        expect(a.index_count < b.index_count).to_equal(true)
+            expect(ties > 0).to_equal(true)
+
+        it "binds the buffers again after a pipeline change":
+            # @req REQ-SSPEC-LIB
+            step("Draw one mesh with two pipelines, then again with the second")
+            var graph = GraphIr3D.new()
+            val pass_id = graph.begin_pass(TextureHandle(id: 1), TextureHandle(id: 2))
+            for pipeline in [3, 4, 4]:
+                graph.add_draw(pass_id, mesh_handle(10, 11, 6), BufferHandle(id: 12), PipelineHandle(id: pipeline))
+            var backend = RecordingRenderBackend3D.create()
+            graph_ir3d_execute(backend, graph)
+            expect(backend.draw_count).to_equal(3)
+            expect(backend.set_pipeline_count).to_equal(2)
+            expect(backend.bind_vertex_count).to_equal(2)
+            expect(backend.bind_index_count).to_equal(2)
+            expect(backend.bind_uniform_count).to_equal(2)
+
+        it "binds a texture again after a pipeline change with an untextured draw between":
+            # @req REQ-SSPEC-LIB
+            step("Pipeline 3 with texture 7, pipeline 4 without, pipeline 4 with texture 7 twice")
+            var graph = GraphIr3D.new()
+            val pass_id = graph.begin_pass(TextureHandle(id: 1), TextureHandle(id: 2))
+            for item in [[3, 7], [4, -1], [4, 7], [4, 7]]:
+                graph.add_textured_draw(pass_id, mesh_handle(10, 11, 6), BufferHandle(id: 12), TextureHandle(id: item[1]), PipelineHandle(id: item[0]))
+            var backend = RecordingRenderBackend3D.create()
+            graph_ir3d_execute(backend, graph)
+            expect(backend.draw_count).to_equal(4)
+            expect(backend.bind_texture_count).to_equal(2)
+
+    describe "REQ-3D-GRAPH-005: ordered passes keep the authored order":
+        it "sorts the other passes and leaves the ordered one alone":
+            # @req REQ-SSPEC-LIB
+            step("Optimize twice; the ordered pass must still rise in index count")
+            val once = graph_ir3d_optimize_for_3d(interleaved_graph(true))
+            val optimized = graph_ir3d_optimize_for_3d(once)
+            expect(optimized.passes[1].ordered).to_equal(true)
+            expect(optimized.passes[1].draw_count).to_equal(20)
+            var last = 0
+            for draw in optimized.draws:
+                if draw.pass_id == optimized.passes[1].id:
+                    expect(draw.index_count > last).to_equal(true)
+                    last = draw.index_count
+            expect(optimized.draws[0].index_count).to_equal(graph_ir3d_optimize_for_3d(interleaved_graph(false)).draws[0].index_count)
