@@ -28,6 +28,142 @@ use compiler.hir.exhaustiveness.match_literal_kind.{hir_match_literal_kind_error
 fn _hir_match_binary_payload(op: HirBinOp, left: HirExpr, right: HirExpr, span: Span) -> HirExpr:
     HirExpr(kind: HirExprKind.Binary(op, left, right), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
+fn _hir_literals_disjoint(a: HirExpr, b: HirExpr) -> bool:
+    match a.kind:
+        case IntLit(v1, _):
+            match b.kind:
+                case IntLit(v2, _): v1 != v2
+                case _: false
+        case BoolLit(v1):
+            match b.kind:
+                case BoolLit(v2): v1 != v2
+                case _: false
+        case StringLit(v1, interp1):
+            match interp1:
+                case None:
+                    match b.kind:
+                        case StringLit(v2, interp2):
+                            match interp2:
+                                case None: v1 != v2
+                                case _: false
+                        case _: false
+                case _: false
+        case CharLit(v1):
+            match b.kind:
+                case CharLit(v2): v1 != v2
+                case _: false
+        case _: false
+
+fn _hir_patterns_disjoint(a: HirPattern, b: HirPattern) -> bool:
+    match a.kind:
+        case Or(alts1):
+            if alts1.len() == 0:
+                return false
+            for a1 in alts1:
+                if not _hir_patterns_disjoint(a1, b):
+                    return false
+            return true
+        case _: ()
+    match b.kind:
+        case Or(alts2):
+            if alts2.len() == 0:
+                return false
+            for b2 in alts2:
+                if not _hir_patterns_disjoint(a, b2):
+                    return false
+            return true
+        case _: ()
+    match a.kind:
+        case Enum(_, v1, p1):
+            match b.kind:
+                case Enum(_, v2, p2):
+                    if v1 != v2:
+                        return true
+                    if val pl1 = p1:
+                        if val pl2 = p2:
+                            match pl1:
+                                case Tuple(ps1):
+                                    match pl2:
+                                        case Tuple(ps2):
+                                            if ps1.len() != ps2.len():
+                                                return true
+                                            var i = 0
+                                            while i < ps1.len():
+                                                if _hir_patterns_disjoint(ps1[i], ps2[i]):
+                                                    return true
+                                                i = i + 1
+                                        case _: ()
+                                case Struct(fs1):
+                                    match pl2:
+                                        case Struct(fs2):
+                                            for fp1 in fs1:
+                                                val p1_pair: (text, HirPattern) = fp1
+                                                for fp2 in fs2:
+                                                    val p2_pair: (text, HirPattern) = fp2
+                                                    if p1_pair.0 == p2_pair.0 and _hir_patterns_disjoint(p1_pair.1, p2_pair.1):
+                                                        return true
+                                        case _: ()
+                    false
+                case _: false
+        case Tuple(es1):
+            match b.kind:
+                case Tuple(es2):
+                    if es1.len() != es2.len():
+                        return true
+                    var i = 0
+                    while i < es1.len():
+                        if _hir_patterns_disjoint(es1[i], es2[i]):
+                            return true
+                        i = i + 1
+                    false
+                case _: false
+        case Array(es1, rest1):
+            match b.kind:
+                case Array(es2, rest2):
+                    val r1_none = rest1.is_none()
+                    val r2_none = rest2.is_none()
+                    if r1_none and r2_none and es1.len() != es2.len():
+                        return true
+                    if r1_none and not r2_none and es1.len() < es2.len():
+                        return true
+                    if not r1_none and r2_none and es2.len() < es1.len():
+                        return true
+                    val n = if es1.len() < es2.len(): es1.len() else: es2.len()
+                    var i = 0
+                    while i < n:
+                        if _hir_patterns_disjoint(es1[i], es2[i]):
+                            return true
+                        i = i + 1
+                    false
+                case _: false
+        case Struct(_, fs1):
+            match b.kind:
+                case Struct(_, fs2):
+                    for fp1 in fs1:
+                        val p1_pair: (text, HirPattern) = fp1
+                        for fp2 in fs2:
+                            val p2_pair: (text, HirPattern) = fp2
+                            if p1_pair.0 == p2_pair.0 and _hir_patterns_disjoint(p1_pair.1, p2_pair.1):
+                                return true
+                    false
+                case _: false
+        case Literal(l1):
+            match b.kind:
+                case Literal(l2): _hir_literals_disjoint(l1, l2)
+                case _: false
+        case _: false
+
+fn _hir_or_alts_pairwise_disjoint(alts: [HirPattern]) -> bool:
+    var i = 0
+    while i < alts.len():
+        var j = i + 1
+        while j < alts.len():
+            if not _hir_patterns_disjoint(alts[i], alts[j]):
+                return false
+            j = j + 1
+        i = i + 1
+    true
+
 impl HirLowering:
     me match_index_projection(value_expr: HirExpr, index: i64, span: Span) -> HirExpr:
         val source_type: HirType = self.binding_source_type(value_expr)
@@ -514,6 +650,61 @@ impl HirLowering:
 
     me build_if_chain(scrut_var: HirExpr, hir_arms: [HirMatchArm], idx: i64, span: Span, exhaustive: bool = false) -> HirExpr:
         val arm: HirMatchArm = hir_arms[idx]
+        # An unsplit Or arm that carries bindings (e.g. overlapping guarded
+        # tuple alternatives `(x, _) | (_, x) if g(x)`) cannot produce a single
+        # shared destructure prelude. Lower each alternative with its own
+        # prelude and route a failed guard directly to the arm's fallthrough so
+        # later Or alternatives are never retried after a failed guard.
+        match arm.pattern.kind:
+            case Or(nested_alts):
+                if self.or_binding_ids(arm.pattern).len() > 0:
+                    val alts = self.flatten_or_alternatives(nested_alts)
+                    val is_last_or = idx == hir_arms.len() - 1
+                    val fallthrough = if is_last_or:
+                        self.build_match_exhausted_block(span)
+                    else:
+                        val rest_or = self.build_if_chain(scrut_var, hir_arms, idx + 1, span, exhaustive)
+                        HirBlock(stmts: [], has: true, value: rest_or, span: span)
+                    if arm.has_guard:
+                        self.match_guards_desugared = self.match_guards_desugared + 1
+                    var acc_else = fallthrough
+                    var ai = alts.len() - 1
+                    while ai >= 0:
+                        val alt: HirPattern = alts[ai]
+                        val alt_cond = self.pattern_test_condition(scrut_var, alt, span)
+                        val alt_prelude = self.destructure_pattern_prelude(scrut_var, alt, span)
+                        val matched_block = if arm.has_guard:
+                            val guard_if = HirExpr(
+                                kind: HirExprKind.If(arm.guard, arm.body, Some(fallthrough)),
+                                has_type_: false,
+                                type_: HirType(kind: HirTypeKind.Unit, span: span),
+                                span: span
+                            )
+                            HirBlock(stmts: alt_prelude, has: true, value: guard_if, span: span)
+                        else:
+                            var merged_stmts: [HirStmt] = []
+                            var mpi = 0
+                            while mpi < alt_prelude.len():
+                                merged_stmts = merged_stmts.push(alt_prelude[mpi])
+                                mpi = mpi + 1
+                            var mbi = 0
+                            while mbi < arm.body.stmts.len():
+                                merged_stmts = merged_stmts.push(arm.body.stmts[mbi])
+                                mbi = mbi + 1
+                            HirBlock(stmts: merged_stmts, has: arm.body.has, value: arm.body.value, span: arm.body.span)
+                        if val ac = alt_cond:
+                            val step_if = HirExpr(
+                                kind: HirExprKind.If(ac, matched_block, Some(acc_else)),
+                                has_type_: false,
+                                type_: HirType(kind: HirTypeKind.Unit, span: span),
+                                span: span
+                            )
+                            acc_else = HirBlock(stmts: [], has: true, value: step_if, span: span)
+                        else:
+                            acc_else = matched_block
+                        ai = ai - 1
+                    return HirExpr(kind: HirExprKind.Block(acc_else), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+            case _: ()
         val cond = self.pattern_test_condition(scrut_var, arm.pattern, span)
         val prelude = self.destructure_pattern_prelude(scrut_var, arm.pattern, span)
         var arm_stmts: [HirStmt] = []
@@ -979,9 +1170,11 @@ impl HirLowering:
                             case Tuple(_):
                                 # The fallback tests Or but cannot emit a shared
                                 # prelude for bindings at different tuple indices.
-                                # Splitting a guarded arm could retry a failed guard.
-                                if not arm.has_guard and self.or_binding_ids(alt).len() > 0:
-                                    split = true
+                                # Splitting a guarded arm could retry a failed guard
+                                # unless the alternatives are pairwise disjoint.
+                                if self.or_binding_ids(alt).len() > 0:
+                                    if not arm.has_guard or _hir_or_alts_pairwise_disjoint(alts):
+                                        split = true
                             case _: ()
                     if split:
                         for alt2 in alts:
