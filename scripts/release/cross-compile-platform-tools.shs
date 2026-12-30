@@ -24,6 +24,8 @@
 #   simple_dev_server : local HTTP dev server & static file preview CLI
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
+#   simple_trace_runner : trace worker for SIMPLE_TRACE_WORKER; holds the compiler,
+#                   so it is in no set and must be named
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
 #                   (simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
@@ -69,6 +71,7 @@ Options:
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
   --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names (e.g. simple_browser,simple_dev_server)
+                             simple_trace_runner is in no set (it holds the compiler): name it
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -286,6 +289,17 @@ resolve_tool() {
       ;;
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    simple_trace_runner)
+      # Trace worker and qualification parent (SIMPLE_TRACE_WORKER). It holds
+      # the compiler, so it is large and in no default list: ask for it by name.
+      TOOL_ENTRY="src/app/test_runner_new/trace_runner_main.spl"
       TOOL_KIND="cli"
       if [ "$COMPOSITION" = "core-host-slim" ]; then
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
@@ -698,6 +712,26 @@ verify_lib_artifact() {
   return 0
 }
 
+# simple_test_runner holds no compiler. Named as SIMPLE_TRACE_WORKER it must
+# refuse both trace roles and name the program that can do them.
+smoke_test_runner_trace_refusal() {
+  _tr_rc=0
+  _tr_out=$($_timeout_cmd "$1" --qualify-trace-parent 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    2:*simple_trace_runner*) ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: qualification was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+  _tr_rc=0
+  _tr_sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  _tr_out=$(SIMPLE_TRACE_CASE_EVENTS=1 SIMPLE_TEST_SDN_WORKER_AUTH=1 SIMPLE_TEST_DEPTH=1 \
+    $_timeout_cmd "$1" test --test-sdn-worker --test-sdn-result=/nonexistent/result.sdn \
+    "--test-sdn-trace-sha256=$_tr_sha" --mode=interpreter x_spec.spl 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    3:*simple_trace_runner*) echo "smoke PASS [cli] simple_test_runner refuses trace work" ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: trace worker was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+}
+
 smoke_tool_on_host() {
   _tname=$1
   _tkind=$2
@@ -729,6 +763,9 @@ smoke_tool_on_host() {
           return 0
         fi
         echo "smoke FAIL [cli] $_tname (--help did not contain devhub)" >&2
+        return 1
+      fi
+      if [ "$_tname" = "simple_test_runner" ] && ! smoke_test_runner_trace_refusal "$_art"; then
         return 1
       fi
       if $_timeout_cmd "$_art" --help >/dev/null 2>&1 || $_timeout_cmd "$_art" --version >/dev/null 2>&1; then

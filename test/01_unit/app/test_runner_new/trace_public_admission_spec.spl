@@ -1,10 +1,14 @@
 # @req REQ-TRC-012
 use std.spec.{describe, it, expect}
-use app.test_runner_new.trace_public_admission.{trace_public_qualification_args}
+use app.test_runner_new.trace_public_admission.{trace_public_qualification_args, trace_delegate_qualification}
 use app.test_runner_new.trace_qualification_main.{qualification_intent}
+use std.common.fs.host_path.{host_path_is_absolute}
+
+# "/opt" is not absolute on Windows.
+val ROOT: text = if host_path_is_absolute("/opt"): "/opt" else: "C:/opt"
 
 fn trace_pins() -> [(text, text)]:
-    [("SIMPLE_TRACE_WORKER", "/opt/worker"), ("SIMPLE_TRACE_DB_CLI", "/opt/simple"),
+    [("SIMPLE_TRACE_WORKER", ROOT + "/worker"), ("SIMPLE_TRACE_DB_CLI", ROOT + "/simple"),
      ("SIMPLE_TRACE_SUBJECT_ID", "subject"), ("SIMPLE_TRACE_EXPECTATION_ID", "expectation"),
      ("SIMPLE_TRACE_LANE_ID", "lane"), ("SIMPLE_TRACE_SHARD_ID", "one"),
      ("SIMPLE_TRACE_SOURCE_SHA256", "sha256:abc")]
@@ -26,8 +30,17 @@ describe "Public trace event admission":
 
     it "binds every pin into the qualification parent argv":
         val args = trace_public_qualification_args(["--no-cache", "demo_spec.spl"], trace_pins()).unwrap()
-        expect(args).to_equal(["--qualify-trace-parent", "/opt/worker", "/opt/simple", "subject",
+        expect(args).to_equal(["--qualify-trace-parent", ROOT + "/worker", ROOT + "/simple", "subject",
             "expectation", "lane", "one", "sha256:abc", "--", "--no-cache", "demo_spec.spl"])
+
+    it "names simple_trace_runner when the worker program is missing or not absolute":
+        var pins = trace_pins()
+        for program in [ROOT + "/nonexistent/simple_trace_runner", "simple_trace_runner"]:
+            pins[0] = ("SIMPLE_TRACE_WORKER", program)
+            val args = trace_public_qualification_args(["demo_spec.spl"], pins).unwrap()
+            val reason = trace_delegate_qualification(args).unwrap_err()
+            expect(reason).to_contain("SIMPLE_TRACE_WORKER")
+            expect(reason).to_contain("needs the simple_trace_runner program")
 
     it "keeps the parent's fail-closed checks for unbound runner options":
         val args = trace_public_qualification_args(["--no-db", "demo_spec.spl"], trace_pins()).unwrap()

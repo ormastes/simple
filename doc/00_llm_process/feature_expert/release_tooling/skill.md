@@ -19,6 +19,7 @@ Maintain feature-specific process knowledge for Release and Tooling. Use this sk
 - [Version](../../../VERSION)
 - [Changelog](../../../CHANGELOG.md)
 - [Windows SDK handover](../../../03_plan/release/1.0.0/windows_sdk_handover_2026-12-25.md): state, evidence and next steps
+- `simple_test_runner` holds no compiler: its source closure has a limit of 350 files (`test_runner_closure_trim_spec.spl`, `.github/workflows/cli-closure-daily.yml`). Compiler work belongs in another program, called as a process. Trace qualification is the example: [simple_trace_runner](../../../10_metrics/tracking/trace_parent_qualification.md)
 
 ## Update Rule
 
