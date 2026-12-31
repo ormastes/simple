@@ -791,6 +791,18 @@ impl JsInterpreter:
         var seen: [i64] = []
         self._json_serialize_guarded(value, seen, 0)
 
+    # A plain object holding what a proxy's ownKeys and get traps answer.
+    me _proxy_snapshot(proxy_id: i64) -> i64:
+        val copy_id = self.create_object()
+        match self._proxy_own_keys(proxy_id, self.global_env):
+            Ok(keys):
+                for key in keys:
+                    match self._proxy_get(proxy_id, key, JsValue.Object(id: proxy_id), self.global_env):
+                        Ok(member): self.set_object_property(copy_id, key, member)
+                        Err(err): self._native_throw_error("TypeError", _async_js_err_msg(err))
+            Err(err): self._native_throw_error("TypeError", _async_js_err_msg(err))
+        copy_id
+
     me _json_serialize_guarded(value: JsValue, seen: [i64], depth: i64) -> text:
         if self.control_thrown:
             return "undefined"
@@ -818,7 +830,12 @@ impl JsInterpreter:
                         self._native_throw_error("TypeError", "Converting circular structure to JSON")
                         return "undefined"
                 seen.push(id)
-                val obj = self.object_store.get_enumerable_object(id)
+                var obj = self.object_store.get_enumerable_object(id)
+                if self._is_proxy_id(id):
+                    obj = self.object_store.get_enumerable_object(self._proxy_snapshot(id))
+                    if self.control_thrown:
+                        val _ = seen.pop()
+                        return "undefined"
                 var parts: [text] = [r"{"]
                 var oi = 0
                 var first = true

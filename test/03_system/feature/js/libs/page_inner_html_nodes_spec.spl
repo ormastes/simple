@@ -1,0 +1,58 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval_member.spl
+# Tracks: doc/08_tracking/todo/todo_db.sdn row 709
+"""
+## Purpose and audience
+Pins what a script sees right after `el.innerHTML = html`: jQuery, Vue templates and Alpine all build their nodes this way. Readers: browser maintainers.
+## Operator workflow
+bin/simple test test/03_system/feature/js/libs/page_inner_html_nodes_spec.spl
+## Compatibility and limitations
+Expected values are what the HTML standard gives. Table foster-parenting is not covered.
+## Verification guidance and troubleshooting
+Each case runs in one shared page, in order; reproduce by evaluating the script in a BrowserSession page.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/browser/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+# @step: Run the scripts in one page and collect each completion value
+fn run_in_page(scripts: [text]) -> [text]:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://dom.test/index.html", "<div id=\"app\">hi</div>"):
+        return ["OpenError: {e}"]
+    var out: [text] = []
+    for script in scripts:
+        match session.eval_script(script):
+            Ok(JsValue.String(s)): out.push(s)
+            Ok(other): out.push("not a string: {other}")
+            Err(e): out.push("Error: {e}")
+    out
+
+describe "innerHTML builds child nodes":
+    it "gives the same script the parsed nodes":
+        # @req REQ-JSLIB-UI-104
+        step("Write innerHTML on created and page elements and read the nodes back")
+        # @capture(exec): completion values of the page scripts
+        val got = run_in_page([
+            "var d = document.createElement('div'); d.innerHTML = '<p id=\"z\" class=k>a &amp; <b>c</b></p><!--n--><br><i>q</i>'; [d.childNodes.length, d.children.length, d.firstChild.tagName, d.firstChild.childNodes.length, d.firstChild.textContent, d.firstChild.className, d.lastChild.previousSibling.tagName, d.childNodes[1].nodeType].join('|')",
+            "String(document.getElementById('z'))",
+            "d.innerHTML = '<ul><li>1<li>2</ul>x<script>a<b</script>'; [d.childNodes.length, d.firstChild.children.length, d.childNodes[1].data, d.lastChild.textContent].join('|')",
+            "var app = document.getElementById('app'); app.innerHTML = '<em id=\"e\">one</em><u>two</u>'; [app.children.length, document.getElementById('e').textContent, app.textContent].join('|')",
+            "[document.getElementById('app').innerHTML, document.getElementById('e').parentNode.id, document.querySelectorAll('u').length].join('|')",
+            "app.innerHTML = ''; [app.childNodes.length, document.getElementById('e'), app.firstChild].join('|')",
+            "var h = document.implementation.createHTMLDocument('t'); h.body.innerHTML = '<form></form><form></form>'; [h.body.childNodes.length, h.title, h.nodeType, document.querySelectorAll('form').length].join('|')"])
+        step("Verify every value")
+        # oracle: HTML standard, fragment parsing and the DOM node lists
+        expect(got).to_equal([
+            "4|3|P|2|a & c|k|BR|8",
+            "null",
+            "3|2|x|a<b",
+            "2|one|onetwo",
+            "<em id=\"e\">one</em><u>two</u>|app|1",
+            "0||",
+            "2|t|9|0"])

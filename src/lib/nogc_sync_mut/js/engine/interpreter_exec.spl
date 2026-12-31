@@ -769,6 +769,33 @@ impl JsInterpreter:
         Ok(result)
 
     # For-in loop: iterate object keys
+    # The keys for...in visits: own enumerable ones first, then those of the
+    # prototype chain; a proxy answers through its ownKeys trap.
+    me _for_in_keys(target: JsValue, env: i64) -> JsBrowserResult<[text]>:
+        var keys: [text] = []
+        var seen: {text: bool} = {}
+        match target:
+            JsValue.Array(_): seen["length"] = true
+            _: pass_dn
+        var current_id = self._js_prop_id(target)
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self._is_proxy_id(current_id):
+                for key in self._proxy_own_keys(current_id, env)?:
+                    if not seen.contains(key):
+                        keys.push(key)
+                return Ok(keys)
+            for prop in self.object_store.get_enumerable_object(current_id).properties:
+                if prop.key != "__proto__" and not prop.key.starts_with("__simple_") and not seen.contains(prop.key):
+                    seen[prop.key] = true
+                    keys.push(prop.key)
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                break
+            current_id = proto_id
+            depth = depth + 1
+        Ok(keys)
+
     me exec_for_in(binding: text, object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         val var_head = _js_for_var_head(binding, body)
         val my_label = self.pending_loop_label
@@ -776,48 +803,36 @@ impl JsInterpreter:
         val obj_val = self.eval_expression(object, env)?
         var result = JsValue.Undefined
         var should_exit = false
-        match obj_val:
-            JsValue.Object(id):
-                val obj = self.object_store.get_object(id)
-                var i = 0
-                val len = obj.properties.len()
-                while i < len:
-                    val prop = obj.properties[i]
-                    if prop.enumerable:
-                        val iter_env = self.env_stack.create_block_env(env)
-                        self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: prop.key))
-                        var bi = 0
-                        val blen = body.len()
-                        while bi < blen:
-                            val bstep = self.exec_statement(body[bi], iter_env)
-                            if bstep.is_err():
-                                self._release_call_frames(iter_env)
-                                return bstep
-                            result = bstep?
-                            if self.control_return or self.control_thrown:
-                                should_exit = true
-                                break
-                            if self.control_break:
-                                if self.break_label == "":
-                                    self.control_break = false
-                                should_exit = true
-                                break
-                            if self.control_continue:
-                                if self.break_label != "" and self.break_label != my_label:
-                                    should_exit = true
-                                    break
-                                self.control_continue = false
-                                self.break_label = ""
-                                break
-                            bi = bi + 1
-                        self._release_call_frames(iter_env)
-                        if should_exit:
-                            break
-                    i = i + 1
-                    if should_exit:
+        for key in self._for_in_keys(obj_val, env)?:
+            val iter_env = self.env_stack.create_block_env(env)
+            self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: key))
+            var bi = 0
+            val blen = body.len()
+            while bi < blen:
+                val bstep = self.exec_statement(body[bi], iter_env)
+                if bstep.is_err():
+                    self._release_call_frames(iter_env)
+                    return bstep
+                result = bstep?
+                if self.control_return or self.control_thrown:
+                    should_exit = true
+                    break
+                if self.control_break:
+                    if self.break_label == "":
+                        self.control_break = false
+                    should_exit = true
+                    break
+                if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
                         break
-            _:
-                self.logger.warn("for...in requires an object")
+                    self.control_continue = false
+                    self.break_label = ""
+                    break
+                bi = bi + 1
+            self._release_call_frames(iter_env)
+            if should_exit:
+                break
         Ok(result)
 
     # For-of loop: iterate array elements

@@ -234,6 +234,145 @@ function __simple_el_contains(other) {
   while (cur) { if (cur === this) { return true; } cur = cur.parentNode; }
   return false;
 }
+function __simple_decode_entities(s) {
+  if (s.indexOf('&') < 0) { return s; }
+  var named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: String.fromCharCode(160) };
+  return s.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, function (all, name) {
+    if (name.charAt(0) !== '#') { return named.hasOwnProperty(name) ? named[name] : all; }
+    var hex = name.charAt(1) === 'x' || name.charAt(1) === 'X';
+    return String.fromCodePoint(parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10));
+  });
+}
+// Adds node to parent without the re-serializing appendChild does per call.
+function __simple_link_child(parent, node) {
+  node.parentNode = parent;
+  parent.childNodes.push(node);
+  if (node.nodeType === 1) { parent.children.push(node); }
+}
+function __simple_close_parsed(el, html) {
+  el.innerHTML = html;
+  el.textContent = __simple_collect_text(el);
+  el.innerText = el.textContent;
+  __simple_sync_kids(el);
+  el.__simple_suppress_body_mutation = false;
+}
+// The HTML fragment parser behind `el.innerHTML = html`: tags, attributes,
+// entities, comments, void and raw-text elements, and the end tag that a
+// sibling <li>, <option>, <p>, table cell or table row implies.
+// ponytail: no table foster-parenting or adoption agency; bind the host HTML
+// parser here if a page needs them.
+function __simple_parse_into(root, html) {
+  var VOID = ',area,base,br,col,embed,hr,img,input,link,meta,source,track,wbr,';
+  var RAW = ',script,style,textarea,title,';
+  var IMPLIED = ',li,option,p,tr,td,th,dt,dd,';
+  var stack = [{ el: root, at: 0 }];
+  var i = 0;
+  function top() { return stack[stack.length - 1]; }
+  function text(s) { if (s !== '') { __simple_link_child(top().el, document.createTextNode(s)); } }
+  function close(end) { var t = stack.pop(); __simple_close_parsed(t.el, html.slice(t.at, end)); }
+  while (i < html.length) {
+    var lt = html.indexOf('<', i);
+    if (lt < 0) { text(__simple_decode_entities(html.slice(i))); break; }
+    var next = html.charAt(lt + 1);
+    if (!/[a-zA-Z\/!]/.test(next)) { text(__simple_decode_entities(html.slice(i, lt + 1))); i = lt + 1; continue; }
+    text(__simple_decode_entities(html.slice(i, lt)));
+    if (next === '!') {
+      var comment = html.slice(lt, lt + 4) === '<!--';
+      var stop = html.indexOf(comment ? '-->' : '>', lt + (comment ? 4 : 2));
+      if (stop < 0) { stop = html.length; }
+      if (comment) { __simple_link_child(top().el, document.createComment(html.slice(lt + 4, stop))); }
+      i = stop + (comment ? 3 : 1);
+      continue;
+    }
+    if (next === '/') {
+      var gt = html.indexOf('>', lt);
+      if (gt < 0) { break; }
+      var name = html.slice(lt + 2, gt).trim().toLowerCase();
+      var open = stack.length - 1;
+      while (open > 0 && stack[open].el.localName !== name) { open = open - 1; }
+      while (open > 0 && stack.length > open) { close(lt); }
+      i = gt + 1;
+      continue;
+    }
+    i = lt + 1;
+    while (i < html.length && !/[\s\/>]/.test(html.charAt(i))) { i = i + 1; }
+    var tag = html.slice(lt + 1, i).toLowerCase();
+    var el = document.createElement(tag);
+    el.__simple_suppress_body_mutation = true;
+    while (i < html.length && html.charAt(i) !== '>') {
+      if (/[\s\/]/.test(html.charAt(i))) { i = i + 1; continue; }
+      var from = i;
+      i = i + 1;
+      while (i < html.length && !/[\s\/>=]/.test(html.charAt(i))) { i = i + 1; }
+      var key = html.slice(from, i).toLowerCase();
+      var value = '';
+      var eq = i;
+      while (eq < html.length && /\s/.test(html.charAt(eq))) { eq = eq + 1; }
+      if (html.charAt(eq) === '=') {
+        i = eq + 1;
+        while (i < html.length && /\s/.test(html.charAt(i))) { i = i + 1; }
+        var quote = html.charAt(i);
+        var begin = i;
+        if (quote === '"' || quote === "'") {
+          begin = i + 1;
+          i = html.indexOf(quote, begin);
+          if (i < 0) { i = html.length; }
+          value = html.slice(begin, i);
+          i = i + 1;
+        } else {
+          while (i < html.length && !/[\s>]/.test(html.charAt(i))) { i = i + 1; }
+          value = html.slice(begin, i);
+        }
+      }
+      if (!el.hasAttribute(key)) { el.setAttribute(key, __simple_decode_entities(value)); }
+    }
+    i = i + 1;
+    if (stack.length > 1 && top().el.localName === tag && IMPLIED.indexOf(',' + tag + ',') >= 0) { close(lt); }
+    __simple_link_child(top().el, el);
+    if (VOID.indexOf(',' + tag + ',') >= 0) { __simple_close_parsed(el, ''); continue; }
+    stack.push({ el: el, at: i });
+    if (RAW.indexOf(',' + tag + ',') >= 0) {
+      var end = html.toLowerCase().indexOf('</' + tag, i);
+      if (end < 0) { end = html.length; }
+      text(html.slice(i, end));
+      i = end;
+    }
+  }
+  while (stack.length > 0) { close(html.length); }
+}
+// Called by the engine for every script write to an element's innerHTML
+// (interpreter_eval_member.spl) except <body>, which the host re-parses.
+function __simple_el_set_html(html) {
+  html = html === null ? '' : String(html);
+  var old = this.childNodes || [];
+  for (var i = 0; i < old.length; i = i + 1) { old[i].parentNode = null; old[i].parentElement = null; __simple_sync_removed(old[i]); }
+  this.childNodes = [];
+  this.children = [];
+  this.__simple_suppress_body_mutation = true;
+  __simple_parse_into(this, html);
+  this.__simple_children_dirty = true;
+  document.__simple_js_dom_dirty = true;
+  for (var j = 0; j < this.children.length; j = j + 1) { __simple_sync_appended(this, this.children[j]); }
+}
+// ponytail: nodes made through this document report the page as ownerDocument.
+function __simple_create_html_document(title) {
+  var html = document.createElement('html');
+  var head = html.appendChild(document.createElement('head'));
+  var body = html.appendChild(document.createElement('body'));
+  if (title !== undefined) { head.appendChild(document.createElement('title')).appendChild(document.createTextNode(String(title))); }
+  return {
+    nodeType: 9, nodeName: '#document', documentElement: html, head: head, body: body, defaultView: null,
+    title: title === undefined ? '' : String(title), childNodes: [html], children: [html], firstChild: html,
+    implementation: document.implementation,
+    createElement: document.createElement, createElementNS: document.createElementNS,
+    createTextNode: document.createTextNode, createComment: document.createComment,
+    createDocumentFragment: document.createDocumentFragment,
+    querySelector: function (s) { return html.querySelector(s); },
+    querySelectorAll: function (s) { return html.querySelectorAll(s); },
+    getElementById: function (id) { return __simple_find_id_in(html, String(id)); },
+    getElementsByTagName: function (t) { return html.getElementsByTagName(t); }
+  };
+}
 function __simple_collect_by_tag(root, lowerTag, out) {
   var ch = root.children || [];
   for (var i = 0; i < ch.length; i = i + 1) {
@@ -1240,6 +1379,7 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "document.createDocumentFragment = function() { var f = { nodeType: 11, tagName: '#document-fragment', nodeName: '#document-fragment', ownerDocument: document, textContent: '', parentNode: null, nextSibling: null, previousSibling: null, children: [], childNodes: [] }; f.appendChild = __simple_el_append_child; f.insertBefore = __simple_el_insert_before; f.removeChild = __simple_el_remove_child; f.replaceChild = __simple_el_replace_child; f.append = __simple_el_append; f.prepend = __simple_el_prepend; f.querySelector = __simple_el_qs; f.querySelectorAll = __simple_el_qsa; f.cloneNode = __simple_el_clone; __simple_sync_kids(f); return f; }; " +
     "document.createTextNode = function(txt) { var s = String(txt || ''); return { nodeType: 3, tagName: '#text', nodeName: '#text', ownerDocument: document, data: s, nodeValue: s, textContent: s, parentNode: null, nextSibling: null, previousSibling: null, children: [], childNodes: [], cloneNode: __simple_el_clone }; }; " +
     "document.createComment = function(txt) { var s = String(txt || ''); return { nodeType: 8, tagName: '#comment', nodeName: '#comment', ownerDocument: document, data: s, nodeValue: s, textContent: s, parentNode: null, nextSibling: null, previousSibling: null, children: [], childNodes: [], cloneNode: function() { return document.createComment(this.data); } }; }; " +
+    "document.implementation = { createHTMLDocument: __simple_create_html_document, hasFeature: function() { return true; } }; " +
     "if (document.readyState === undefined) { document.readyState = 'complete'; } if (document.visibilityState === undefined) { document.visibilityState = 'visible'; } if (document.hidden === undefined) { document.hidden = false; } if (document.compatMode === undefined) { document.compatMode = 'CSS1Compat'; } if (document.characterSet === undefined) { document.characterSet = 'UTF-8'; document.charset = 'UTF-8'; } if (document.currentScript === undefined) { document.currentScript = null; } " +
     "document.getElementsByTagName = function(tag) { var out = []; if (document.documentElement) { var lt = String(tag || '').toLowerCase(); if (lt === '*' || String(document.documentElement.tagName || '').toLowerCase() === lt) { out.push(document.documentElement); } __simple_collect_by_tag(document.documentElement, lt, out); } return out; }; " +
     "document.getElementsByClassName = function(cls) { var out = []; if (document.documentElement) { __simple_collect_by_class(document.documentElement, String(cls || ''), out); } return out; }; " +
@@ -1279,7 +1419,7 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "function __simple_el_get_by_cls(cls) { var out = []; __simple_collect_by_class(this, String(cls || ''), out); return out; } " +
     "var __simple_style_proto = { setProperty: __simple_style_set_prop, getPropertyValue: __simple_style_get_prop, removeProperty: __simple_style_rm_prop }; " +
     "var __simple_cl_proto = { contains: __simple_cl_contains, add: __simple_cl_add, remove: __simple_cl_remove, toggle: __simple_cl_toggle, replace: __simple_cl_replace, item: __simple_cl_item }; " +
-    "var __simple_el_proto = \{ ownerDocument: document, namespaceURI: 'http://www.w3.org/1999/xhtml', closest: __simple_el_closest, matches: __simple_el_matches, remove: __simple_el_remove, click: __simple_el_click, contains: __simple_el_contains, cloneNode: __simple_el_clone, getElementsByTagName: __simple_el_get_by_tag, getElementsByClassName: __simple_el_get_by_cls, getAttribute: __simple_el_get_attr, hasAttribute: __simple_el_has_attr, setAttribute: __simple_el_set_attr, removeAttribute: __simple_el_rm_attr, toggleAttribute: __simple_el_toggle_attr, getAttributeNames: __simple_el_get_attr_names, hasAttributes: __simple_el_has_attrs, hasChildNodes: __simple_el_has_child_nodes, appendChild: __simple_el_append_child, insertBefore: __simple_el_insert_before, removeChild: __simple_el_remove_child, replaceChild: __simple_el_replace_child, append: __simple_el_append, prepend: __simple_el_prepend, before: __simple_el_before, after: __simple_el_after, replaceWith: __simple_el_replace_with, insertAdjacentElement: __simple_el_insert_adj_el, insertAdjacentText: __simple_el_insert_adj_txt, querySelector: __simple_el_qs, querySelectorAll: __simple_el_qsa, focus: __simple_el_focus, blur: __simple_el_blur \}; " +
+    "var __simple_el_proto = \{ __simple_set_html: __simple_el_set_html, ownerDocument: document, namespaceURI: 'http://www.w3.org/1999/xhtml', closest: __simple_el_closest, matches: __simple_el_matches, remove: __simple_el_remove, click: __simple_el_click, contains: __simple_el_contains, cloneNode: __simple_el_clone, getElementsByTagName: __simple_el_get_by_tag, getElementsByClassName: __simple_el_get_by_cls, getAttribute: __simple_el_get_attr, hasAttribute: __simple_el_has_attr, setAttribute: __simple_el_set_attr, removeAttribute: __simple_el_rm_attr, toggleAttribute: __simple_el_toggle_attr, getAttributeNames: __simple_el_get_attr_names, hasAttributes: __simple_el_has_attrs, hasChildNodes: __simple_el_has_child_nodes, appendChild: __simple_el_append_child, insertBefore: __simple_el_insert_before, removeChild: __simple_el_remove_child, replaceChild: __simple_el_replace_child, append: __simple_el_append, prepend: __simple_el_prepend, before: __simple_el_before, after: __simple_el_after, replaceWith: __simple_el_replace_with, insertAdjacentElement: __simple_el_insert_adj_el, insertAdjacentText: __simple_el_insert_adj_txt, querySelector: __simple_el_qs, querySelectorAll: __simple_el_qsa, focus: __simple_el_focus, blur: __simple_el_blur \}; " +
     "var __simple_tag_protos = \{\}; " +
     "function __simple_proto_for_tag(tag) \{ var tp = __simple_tag_protos[String(tag || '').toUpperCase()]; return tp || __simple_el_proto; \} " +
     "function __simple_dom_install(el, skipKids) \{ if (!el || el.__simple_dom_ready) \{ if (el) \{ var __instP = __simple_proto_for_tag(el.tagName); if (el.__proto__ === __simple_el_proto && __instP !== __simple_el_proto) \{ el.__proto__ = __instP; \} var __eTag = String(el.tagName || '').toUpperCase(); if ((__eTag === 'VIDEO' || __eTag === 'AUDIO') && !el.__simple_media_ready) \{ __simple_install_media_el(el); \} \} return el; \} el.__simple_dom_ready = true; el.__proto__ = __simple_proto_for_tag(el.tagName); if (!el.__attrs) \{ el.__attrs = \{\}; \} if (!el.localName) \{ el.localName = String(el.tagName || 'div').toLowerCase(); \} if (!el.attributes) \{ if (el.__simple_has_attrs === false) \{ el.attributes = []; el.dataset = \{\}; \} else \{ __simple_sync_attrs(el); \} \} var __domTag = String(el.tagName || '').toUpperCase(); if (__domTag === 'CANVAS') \{ el.getContext = __simple_canvas_get_context; \} if (__domTag === 'VIDEO' || __domTag === 'AUDIO') \{ __simple_install_media_el(el); \} if (__domTag === 'FORM') \{ if (el.action === undefined) \{ el.action = el.__attrs.action !== undefined ? String(el.__attrs.action) : ''; \} if (el.method === undefined) \{ el.method = el.__attrs.method !== undefined ? String(el.__attrs.method) : 'get'; \} el.__simple_init_action = el.action; el.__simple_init_method = el.method; el.submit = __simple_form_submit; \} if (!skipKids) \{ if (!el.children) \{ el.children = []; \} if (!el.childNodes) \{ el.childNodes = el.children; \} if (el.parentNode === undefined) \{ el.parentNode = null; \} __simple_sync_kids(el); \} if (el.hidden === undefined) \{ el.hidden = el.__attrs.hidden !== undefined; \} if (el.tabIndex === undefined) \{ el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__domTag === 'BUTTON' || __domTag === 'INPUT' || __domTag === 'SELECT' || __domTag === 'TEXTAREA' || __domTag === 'A') ? 0 : -1); \} if (el.scrollTop === undefined) \{ el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); \} if (el.scrollLeft === undefined) \{ el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); \} if (!el.addEventListener) \{ el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; \} if (__domTag === 'DETAILS' || __domTag === 'DIALOG') \{ el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; \} if (__domTag === 'DIALOG') \{ el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; \} if (el.style) \{ el.style.__proto__ = __simple_style_proto; \} " +
