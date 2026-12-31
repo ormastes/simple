@@ -44,9 +44,9 @@ This manual is for people who draw 3D scenes with the engine and want them fast.
 4. Time a native build with test/05_perf/graphics_3d/bench_forward_reference_3d.spl.
 
 ## Compatibility and limitations
-Both renderers run on the CPU, on one thread. The 3D engine has no GPU path:
-its Vulkan 3D backend also rasterizes in software. Do not report any 3D figure
-as a GPU result.
+Both renderers run on the CPU, on one thread. So does the engine's Vulkan 3D
+backend, despite its name. To draw on the GPU use GpuForwardRenderer3D, see
+render_3d_gpu_spec.
 
 The figures count work. They are the same on every machine, so they show whether
 a change makes a scene cheaper, but not how many milliseconds a frame takes.

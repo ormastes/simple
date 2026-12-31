@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -47,7 +47,7 @@ than the CPU gives. It also says where the image differs from the CPU renderer's
 5. Time a native build with test/05_perf/graphics_3d/bench_gpu_forward_3d.spl.
 
 ## Compatibility and limitations
-The renderer needs a Vulkan 1.0 driver with a graphics queue. It opens no window
+The renderer needs a Vulkan 1.1 driver with a graphics queue. It opens no window
 and needs no display. The scenarios below draw only where such a driver exists.
 Elsewhere they print `not run:` and the reason, and prove nothing.
 
@@ -64,8 +64,9 @@ The image is close to the CPU's, not identical:
 | You see | Reason | What to do |
 |---|---|---|
 | `Vulkan: cannot load ...` | No Vulkan loader is installed | Install the driver of the graphics card |
-| `... has no graphics support` | The first device can only compute | Select another device with SIMPLE_VK_DEVICE |
+| `... has no graphics support` | The first device can only compute | Select another device with SLANG_VK_DEVICE |
 | `uploads` grows every frame | A mesh changes every frame, so all are sent again | Move the node instead of the vertices |
+| Frames cost more than the GPU's time | Every frame checks all vertices for changes on the CPU | Set `fixed_meshes` if no mesh changes in place |
 | An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
 
 ## Scenarios
@@ -159,17 +160,67 @@ else:
 
 </details>
 
-#### shows the nearest mesh whichever is drawn first
+#### gives the CPU renderer's picture for turned, stretched and shiny meshes
 
-- Put a red box in front of a green one, and attach the red one first
-- Attach the green one first: the picture stays the same
-   - Expected: result.differing equals `NONE`
+- Move the camera and light a wide highlight with three lights
+- Turn the ball and stretch it along one axis
+- Move the whole scene ten million units away
+- Look at a plane from above, then from below
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 19 lines folded for reproduction.
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val missing = reason_without_gpu()
+if missing != "":
+    print "not run: {missing}"
+else:
+    step("Move the camera and light a wide highlight with three lights")
+    var scene = scene_with_camera()
+    scene.nodes.set_position(scene.camera, Vec3(x: 0.8, y: 0.5, z: -0.5))
+    put_light(scene, directional_light(Vec3(x: 0.1, y: -0.1, z: 1.0), EngineColor.white(), 0.5), Vec3.zero())
+    put_light(scene, point_light(EngineColor(r: 1.0, g: 0.2, b: 0.2, a: 1.0), 1.0, 5.0), Vec3(x: 2.0, y: 0.0, z: 1.0))
+    put_light(scene, point_light(EngineColor(r: 0.2, g: 0.2, b: 1.0, a: 1.0), 1.0, 5.0), Vec3(x: -2.0, y: 1.0, z: 1.0))
+    val ball = put_mesh(scene, create_sphere(1.2, 24, 16), phong_material(EngineColor(r: 0.4, g: 0.4, b: 0.3, a: 0.5), 0.0), Vec3(x: 0.6, y: 0.2, z: 5.0))
+    step("Turn the ball and stretch it along one axis")
+    scene.nodes.set_rotation(ball, Quaternion.from_axis_angle(Vec3(x: 0.3, y: 0.5, z: 1.0).normalized(), Angle(radians: 0.9)))
+    scene.nodes.set_scale(ball, Vec3(x: 1.5, y: 0.7, z: 1.0))
+    expect_same_picture("turned", scene)
+    step("Move the whole scene ten million units away")
+    var remote = scene_with_camera()
+    val there = 10000000.0
+    remote.nodes.set_position(remote.camera, Vec3(x: there, y: 0.0, z: there))
+    put_light(remote, point_light(EngineColor.white(), 2.0, 5.0), Vec3(x: there + 1.5, y: 1.0, z: there + 2.0))
+    put_mesh(remote, create_sphere(1.2, 24, 16), phong_material(EngineColor(r: 0.5, g: 0.8, b: 0.9, a: 1.0), 0.0), Vec3(x: there, y: 0.0, z: there + 5.0))
+    expect_same_picture("remote", remote)
+    step("Look at a plane from above, then from below")
+    for angle in [-1.2, 1.2]:
+        var flat = scene_with_camera()
+        put_light(flat, sun(), Vec3.zero())
+        val plane = put_mesh(flat, create_plane(3.0, 3.0), phong_material(EngineColor(r: 0.4, g: 0.7, b: 0.3, a: 1.0), 4.0), Vec3(x: 0.1, y: 0.1, z: 5.0))
+        flat.nodes.set_rotation(plane, Quaternion.from_axis_angle(Vec3(x: 1.0, y: 0.0, z: 0.0), Angle(radians: angle)))
+        expect_same_picture("plane", flat)
+```
+
+</details>
+
+#### shows the nearest mesh whichever is drawn first
+
+- Put a red box in front of a green one, and attach the red one first
+- Attach the green one first: the picture stays the same
+   - Expected: result.differing equals `NONE`
+- Put two boxes in the same place: the one attached first stays
+- Put boxes 0.5 apart, 60 units away, where the camera sees from 0.00001 to 10000
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -192,6 +243,16 @@ else:
     put_mesh(green_first, create_cube(1.0), red, near)
     val result = compare(draw_on_gpu(red_first), draw_on_gpu(green_first))
     expect(result.differing).to_equal(NONE)
+    step("Put two boxes in the same place: the one attached first stays")
+    var same_place = scene_with_camera()
+    put_mesh(same_place, create_cube(1.5), red, near)
+    put_mesh(same_place, create_cube(1.5), green, near)
+    expect_same_picture("same place", same_place)
+    step("Put boxes 0.5 apart, 60 units away, where the camera sees from 0.00001 to 10000")
+    var thin_gap = scene_with_depth_range(0.00001, 10000.0)
+    put_mesh(thin_gap, create_cube(20.0), red, Vec3(x: 0.0, y: 0.0, z: 70.5))
+    put_mesh(thin_gap, create_cube(20.0), green, Vec3(x: 3.0, y: 0.0, z: 70.0))
+    expect_same_picture("thin gap", thin_gap)
 ```
 
 </details>
@@ -238,16 +299,75 @@ else:
 
 </details>
 
-#### leaves out triangles that name missing vertices
+#### notices edited meshes unless they are declared fixed
 
-- Take a box whose last triangle names vertex 9999, and one names -1
-- The other triangles are drawn as on the CPU
+- Draw a box, then a wider one with as many vertices
+- Draw it with other indices, so that some sides are missing
+- Set fixed_meshes to save the check: an edit is then not noticed
+   - Expected: renderer.uploads equals `sent`
+- Call forget_meshes after the edit to send the meshes again
+   - Expected: renderer.uploads equals `sent + 1`
+   - Expected: compare(fresh, before).differing equals `NONE`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 37 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val missing = reason_without_gpu()
+if missing != "":
+    print "not run: {missing}"
+else:
+    match GpuForwardRenderer3D.create(WIDTH, HEIGHT):
+        Err(reason): expect(reason).to_equal("")
+        Ok(renderer):
+            val material = unlit_material(EngineColor.red())
+            val place = Vec3(x: 0.3, y: 0.2, z: 5.0)
+            step("Draw a box, then a wider one with as many vertices")
+            var small = scene_with_camera()
+            put_mesh(small, create_cube(1.0), material, place)
+            val before = image_from(renderer, small)
+            var wide = scene_with_camera()
+            put_mesh(wide, create_cube(1.8), material, place)
+            val wider = image_from(renderer, wide)
+            expect(compare(wider, draw_on_cpu(wide)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+            expect(compare(wider, before).differing).to_be_greater_than(EDGE_PIXELS_ALLOWED)
+            step("Draw it with other indices, so that some sides are missing")
+            val box = create_cube(1.8)
+            var indices = box.indices
+            for i in 0..indices.len():
+                if i >= 6: indices[i] = indices[0]
+            var open_box = scene_with_camera()
+            put_mesh(open_box, MeshData(vertices: box.vertices, indices: indices, aabb_min: box.aabb_min, aabb_max: box.aabb_max), material, place)
+            expect(compare(image_from(renderer, open_box), draw_on_cpu(open_box)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+            val sent = renderer.uploads
+            step("Set fixed_meshes to save the check: an edit is then not noticed")
+            renderer.fixed_meshes = true
+            image_from(renderer, small)
+            expect(renderer.uploads).to_equal(sent)
+            step("Call forget_meshes after the edit to send the meshes again")
+            renderer.forget_meshes()
+            val fresh = image_from(renderer, small)
+            expect(renderer.uploads).to_equal(sent + 1)
+            expect(compare(fresh, before).differing).to_equal(NONE)
+            renderer.destroy()
+```
+
+</details>
+
+#### leaves out triangles that name missing vertices
+
+- Take a box whose last triangle names vertex 9999, and one names -1
+- The other triangles are drawn as on the CPU, and a box behind the camera is not
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -262,7 +382,8 @@ else:
     indices[indices.len() - 4] = -1
     var scene = scene_with_camera()
     put_mesh(scene, MeshData(vertices: box.vertices, indices: indices, aabb_min: box.aabb_min, aabb_max: box.aabb_max), unlit_material(EngineColor.red()), Vec3(x: 0.4, y: 0.3, z: 5.0))
-    step("The other triangles are drawn as on the CPU")
+    put_mesh(scene, create_cube(1.0), unlit_material(EngineColor.red()), Vec3(x: 0.0, y: 0.0, z: -9.0))
+    step("The other triangles are drawn as on the CPU, and a box behind the camera is not")
     expect_same_picture("damaged box", scene)
 ```
 
@@ -274,12 +395,13 @@ else:
 - Resize a small renderer, first to a size that is too large
    - Expected: renderer.width equals `WIDTH / 2`
 - Then to 96 by 64, and draw at that size
+- After destroy, drawing and reading give a reason
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 23 lines folded for reproduction.
+Runnable source: 30 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -305,7 +427,14 @@ else:
                 Ok(_): pass_dn
             val scene = sunlit_ball()
             expect(compare(image_from(renderer, scene), draw_on_cpu(scene)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+            step("After destroy, drawing and reading give a reason")
             renderer.destroy()
+            match renderer.get_pixels():
+                Ok(_): expect("pixels").to_equal("an error")
+                Err(reason): expect(reason).to_contain("destroyed")
+            match renderer.render_scene(scene.nodes, scene.components, scene.camera):
+                Ok(_): expect("a picture").to_equal("an error")
+                Err(reason): expect(reason).to_contain("closed")
 ```
 
 </details>
@@ -345,8 +474,8 @@ else:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

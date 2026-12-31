@@ -20,12 +20,12 @@
 use std.nogc_sync_mut.sffi.dynamic.{spl_dlsym}
 use std.gc_async_mut.gpu.vulkan.vk_compute.{
     VkDevice, VkBuffer, vk_buffer_alloc_for, vk_buffer_free, vk_buffer_download_bytes, vk_shader_module, vk_submit_and_wait,
-    vk_u32, vk_u64, vk_zeros, vk_put, vk_call, vk_call_void, vk_read_uint, vk_find_mem_type, vk_f32_word,
+    vk_u32, vk_u64, vk_zeros, vk_put, vk_call, vk_call_void, vk_read_uint, vk_find_mem_type, vk_f32_word, vk_no_buffer,
     VK_USAGE_TRANSFER_DST, VK_MEMORY_READBACK
 }
 
 val VK_GRAPHICS_FNS = [
-    "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
+    "vkGetPhysicalDeviceImageFormatProperties", "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
     "vkCreateRenderPass", "vkDestroyRenderPass", "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateGraphicsPipelines",
     "vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdBindIndexBuffer", "vkCmdDrawIndexed", "vkCmdCopyImageToBuffer"
 ]
@@ -87,6 +87,10 @@ fn _queue_draws(dev: VkDevice) -> bool:
 # ---- target ------------------------------------------------------------------
 
 fn _image_create(dev: VkDevice, width: i64, height: i64, format: i64, usage: i64, aspect: i64) -> Result<VkImage, text>:
+    # Whether the device has this format for this usage, and up to which size
+    vk_call(dev, "vkGetPhysicalDeviceImageFormatProperties", [dev.phys, format, 1, 0, usage, 0, dev.scratch + SCRATCH])?
+    if vk_read_uint(dev.scratch + SCRATCH, 4) < width or vk_read_uint(dev.scratch + SCRATCH + 4, 4) < height:
+        return Err("Vulkan: {dev.name} has no images of {width}x{height}")
     # VkImageCreateInfo (88 bytes): 2D, one mip, layer and sample, optimal tiling.
     vk_put(dev, SCRATCH, vk_zeros(88))
     vk_put(dev, SCRATCH, vk_u32(14))
@@ -124,6 +128,20 @@ fn _image_destroy(dev: VkDevice, target: VkImage):
     vk_call_void(dev, "vkDestroyImageView", [dev.device, target.view, 0])
     vk_call_void(dev, "vkDestroyImage", [dev.device, target.image, 0])
     vk_call_void(dev, "vkFreeMemory", [dev.device, target.memory, 0])
+    target.view = 0
+    target.image = 0
+    target.memory = 0
+
+# Placeholders that own nothing. Drawing with them is an Err.
+pub fn vk_no_target() -> VkTarget:
+    VkTarget(
+        width: 0, height: 0,
+        color: VkImage(image: 0, memory: 0, view: 0), depth: VkImage(image: 0, memory: 0, view: 0),
+        render_pass: 0, framebuffer: 0, readback: vk_no_buffer()
+    )
+
+pub fn vk_no_pipeline() -> VkMeshPipeline:
+    VkMeshPipeline(pipeline: 0, layout: 0, set_layout: 0, pool: 0, dset: 0, n_bufs: 0)
 
 pub fn vk_target_create(dev: VkDevice, width: i64, height: i64) -> Result<VkTarget, text>:
     if dev.device == 0 or dev.scratch == 0:
@@ -133,11 +151,9 @@ pub fn vk_target_create(dev: VkDevice, width: i64, height: i64) -> Result<VkTarg
     _load_graphics(dev)?
     if not _queue_draws(dev):
         return Err("Vulkan: the queue of {dev.name} has no graphics support")
-    val target = VkTarget(
-        width: width, height: height,
-        color: VkImage(image: 0, memory: 0, view: 0), depth: VkImage(image: 0, memory: 0, view: 0),
-        render_pass: 0, framebuffer: 0, readback: VkBuffer(buf: 0, mem: 0, mapped: 0, n: 0)
-    )
+    val target = vk_no_target()
+    target.width = width
+    target.height = height
     match _target_fill(dev, target):
         case Ok(_): Ok(target)
         case Err(e):
@@ -180,18 +196,23 @@ fn _render_pass_create(dev: VkDevice) -> Result<i64, text>:
 
 pub fn vk_target_destroy(dev: VkDevice, target: VkTarget):
     """Release everything of the target. Pipelines made for it stay valid."""
-    if dev.device == 0:
+    # Without the functions of this module no target was ever filled
+    if dev.device == 0 or not dev.fns.contains_key("vkDestroyFramebuffer"):
         return
     vk_call_void(dev, "vkDestroyFramebuffer", [dev.device, target.framebuffer, 0])
     vk_call_void(dev, "vkDestroyRenderPass", [dev.device, target.render_pass, 0])
     _image_destroy(dev, target.color)
     _image_destroy(dev, target.depth)
     vk_buffer_free(dev, target.readback)
+    target.framebuffer = 0
+    target.render_pass = 0
+    target.readback = vk_no_buffer()
 
 # ---- pipeline ----------------------------------------------------------------
 
 pub fn vk_mesh_pipeline(dev: VkDevice, target: VkTarget, vertex_spirv: [u8], fragment_spirv: [u8], n_bufs: i64) -> Result<VkMeshPipeline, text>:
-    """A pipeline that fills triangles of either winding and keeps the nearest.
+    """A pipeline that fills triangles of either winding and keeps the
+    greatest depth, so the shader gives 1 for the nearest and 0 for the farthest.
 
     The vertex shader reads `n_bufs` storage buffers. The pipeline fits the size
     of `target` only.
@@ -200,7 +221,8 @@ pub fn vk_mesh_pipeline(dev: VkDevice, target: VkTarget, vertex_spirv: [u8], fra
         return Err("Vulkan: device is closed")
     if n_bufs < 1 or n_bufs > MAX_BUFFERS:
         return Err("Vulkan: storage buffer count {n_bufs} outside 1..{MAX_BUFFERS}")
-    val pipe = VkMeshPipeline(pipeline: 0, layout: 0, set_layout: 0, pool: 0, dset: 0, n_bufs: n_bufs)
+    val pipe = vk_no_pipeline()
+    pipe.n_bufs = n_bufs
     match _pipeline_fill(dev, target, pipe, vertex_spirv, fragment_spirv):
         case Ok(_): Ok(pipe)
         case Err(e):
@@ -245,7 +267,7 @@ fn _pipeline_create(dev: VkDevice, target: VkTarget, pipe: VkMeshPipeline, verte
     vk_put(dev, 480, [109, 97, 105, 110, 0])
     vk_put(dev, 512, vk_u32(18) + vk_u32(0) + none + vk_u32(0) + vk_u32(STAGE_VERTEX) + vk_u64(vertex) + vk_u64(at + 480) + none
         + vk_u32(18) + vk_u32(0) + none + vk_u32(0) + vk_u32(STAGE_FRAGMENT) + vk_u64(fragment) + vk_u64(at + 480) + none)
-    # No vertex attributes (48 bytes) at 640, triangle list (32) at 700
+    # No vertex attributes (48 bytes) at 640, triangle list (32) at 704
     vk_put(dev, 640, vk_u64(19) + none + none + none + none + none)
     vk_put(dev, 704, vk_u64(20) + none + vk_u32(0) + vk_u32(3) + none)
     # Viewport and scissor of the whole target (48) at 752, their values at 800
@@ -256,9 +278,9 @@ fn _pipeline_create(dev: VkDevice, target: VkTarget, pipe: VkMeshPipeline, verte
     vk_put(dev, 848, vk_u64(23) + none + none + none + none + none + none + vk_u32(0) + vk_u32(0))
     vk_put(dev, 848 + 56, vk_u32(vk_f32_word(1.0)))
     vk_put(dev, 912, vk_u64(24) + none + vk_u32(0) + vk_u32(1) + none + none + none)
-    # Depth test LESS with writes (104) at 960
+    # Depth test GREATER with writes (104) at 960
     vk_put(dev, 960, vk_zeros(104))
-    vk_put(dev, 960, vk_u64(25) + none + vk_u32(0) + vk_u32(1) + vk_u32(1) + vk_u32(1))
+    vk_put(dev, 960, vk_u64(25) + none + vk_u32(0) + vk_u32(1) + vk_u32(1) + vk_u32(4))
     # Replace the colour (56) at 1064, its attachment (32) at 1120
     vk_put(dev, 1064, vk_u64(26) + none + none + vk_u32(0) + vk_u32(1) + vk_u64(at + 1120) + none + none)
     vk_put(dev, 1120, none + none + none + vk_u32(0) + vk_u32(15))
@@ -277,6 +299,10 @@ pub fn vk_mesh_pipeline_destroy(dev: VkDevice, pipe: VkMeshPipeline):
     vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, pipe.layout, 0])
     vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, pipe.pool, 0])
     vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, pipe.set_layout, 0])
+    pipe.pipeline = 0
+    pipe.layout = 0
+    pipe.pool = 0
+    pipe.set_layout = 0
 
 # ---- drawing -----------------------------------------------------------------
 
@@ -305,11 +331,11 @@ pub fn vk_draw(dev: VkDevice, target: VkTarget, pipe: VkMeshPipeline, bufs: [VkB
     vk_call(dev, "vkResetCommandBuffer", [cmd, 0])?
     vk_put(dev, SCRATCH, vk_u32(42) + vk_u32(0) + vk_u64(0) + vk_u32(1) + vk_u32(0) + vk_u64(0))
     vk_call(dev, "vkBeginCommandBuffer", [cmd, dev.scratch + SCRATCH])?
-    # VkRenderPassBeginInfo (64 bytes), clear values at 512: colour, then depth 1
+    # VkRenderPassBeginInfo (64 bytes), clear values at 512: colour, then depth 0
     var values: [u8] = []
     for c in clear:
         values = values + vk_u32(vk_f32_word(c))
-    vk_put(dev, 512, values + vk_u32(vk_f32_word(1.0)) + vk_u32(0) + vk_u64(0))
+    vk_put(dev, 512, values + vk_u64(0) + vk_u64(0))
     vk_put(dev, SCRATCH, vk_u64(43) + vk_u64(0) + vk_u64(target.render_pass) + vk_u64(target.framebuffer) + vk_u64(0)
         + vk_u32(target.width) + vk_u32(target.height) + vk_u64(2) + vk_u64(dev.scratch + 512))
     vk_call_void(dev, "vkCmdBeginRenderPass", [cmd, dev.scratch + SCRATCH, 0])
@@ -329,4 +355,9 @@ pub fn vk_draw(dev: VkDevice, target: VkTarget, pipe: VkMeshPipeline, bufs: [VkB
 
 pub fn vk_target_read(dev: VkDevice, target: VkTarget) -> Result<[u8], text>:
     """Red, green, blue and alpha bytes of the last vk_draw, top row first."""
+    # The strict rules want a barrier from the copy to this read. It takes 10
+    # arguments, more than spl_wffi_call_i64 passes. The memory is coherent and
+    # vk_draw has waited for the fence, as for the results of vk_compute.
+    if target.readback.buf == 0:
+        return Err("Vulkan: target was destroyed")
     vk_buffer_download_bytes(dev, target.readback, target.width * target.height * 4)
