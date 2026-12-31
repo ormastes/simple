@@ -4,11 +4,15 @@ Accepts bounded IncidentRecordV1 records, one or a batch per request, into one
 project spool. It speaks plain HTTP, so it listens on loopback unless the
 operator states that a TLS proxy is in front of it. It has
 no GitHub code path: publication is queued by an operator and delivered by the
-separate worker process. Responses carry fixed codes and never echo input.
+separate worker process. Ingest answers are fixed codes and never echo input.
+Reading needs its own token and is off without one; see reads.spl.
 """
 
+use app.incident_report.reads.{
+    INCIDENT_READ_MAX_BYTES_V1, incident_read_groups_v1, incident_read_metrics_v1, incident_read_occurrence_v1
+}
 use std.common.crypto.constant_time.{constant_time_compare}
-use std.common.incident.model_v1.{IncidentRecordV1}
+use std.common.incident.model_v1.{IncidentRecordV1, OccurrenceIdV1}
 use std.common.incident.sdn_codec_v1.{INCIDENT_MAX_RECORD_BYTES_V1, incident_decode_sdn_v1}
 use std.common.json.tokenizer.{json_tokenize_bounded, json_unescape_string}
 use std.common.net.addr.{ipv4_addr_parse}
@@ -21,6 +25,7 @@ use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1, Occurrenc
 use std.nogc_sync_mut.io.env_ops.{env_get}
 
 pub val INCIDENT_INGEST_TOKEN_ENV: text = "SIMPLE_INCIDENT_INGEST_TOKEN"
+pub val INCIDENT_READ_TOKEN_ENV: text = "SIMPLE_INCIDENT_READ_TOKEN"
 # The worker reads the first name; the others are the names the GitHub CLI reads.
 pub val INCIDENT_GITHUB_CREDENTIAL_ENVS: [text] = ["SIMPLE_INCIDENT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
     "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
@@ -28,6 +33,7 @@ pub val INCIDENT_GITHUB_CREDENTIAL_ENVS: [text] = ["SIMPLE_INCIDENT_GITHUB_TOKEN
 pub val INCIDENT_MAX_BATCH_BYTES_V1: i64 = 262144
 pub val INCIDENT_MAX_BATCH_RECORDS_V1: i64 = 32
 const _HEADER_LIMIT: i32 = 16
+const _OCCURRENCE_PATH: text = "/incident/v1/occurrence"
 
 pub enum IncidentExposureV1:
     LoopbackOnly
@@ -41,6 +47,8 @@ pub struct IncidentListenV1:
 pub struct IncidentServerConfigV1:
     spool_dir: text
     ingest_token: text
+    # Empty: the read endpoints are off.
+    read_token: text
     listen: IncidentListenV1
 
 fn _token_error(name: text, token: text) -> text:
@@ -64,9 +72,12 @@ pub fn incident_server_config_check_v1(config: IncidentServerConfigV1) -> Result
     """The start conditions; serving checks them again for a hand-made config."""
     if config.spool_dir == "":
         return Err("a spool directory is required")
-    for problem in [_token_error(INCIDENT_INGEST_TOKEN_ENV, config.ingest_token), _listen_error(config.listen)]:
+    val read_problem = if config.read_token == "": "" else: _token_error(INCIDENT_READ_TOKEN_ENV, config.read_token)
+    for problem in [_token_error(INCIDENT_INGEST_TOKEN_ENV, config.ingest_token), read_problem, _listen_error(config.listen)]:
         if problem != "":
             return Err(problem)
+    if constant_time_compare(config.ingest_token, config.read_token):
+        return Err("{INCIDENT_READ_TOKEN_ENV} must differ from {INCIDENT_INGEST_TOKEN_ENV}")
     Ok(())
 
 pub fn incident_server_config_from_env_v1(spool_dir: text, listen: IncidentListenV1) -> Result<IncidentServerConfigV1, text>:
@@ -74,7 +85,8 @@ pub fn incident_server_config_from_env_v1(spool_dir: text, listen: IncidentListe
     for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
         if env_get(name) != "":
             return Err("refusing to serve: {name} is set; the ingest server must not hold a GitHub credential")
-    val config = IncidentServerConfigV1(spool_dir: spool_dir, ingest_token: env_get(INCIDENT_INGEST_TOKEN_ENV), listen: listen)
+    val config = IncidentServerConfigV1(spool_dir: spool_dir, ingest_token: env_get(INCIDENT_INGEST_TOKEN_ENV),
+        read_token: env_get(INCIDENT_READ_TOKEN_ENV), listen: listen)
     incident_server_config_check_v1(config)?
     Ok(config)
 
@@ -167,6 +179,8 @@ fn _batch_records(body: text) -> Result<[text], text>:
         if kinds.len() >= 4 and token.0 == "STRING":
             records.push(json_unescape_string(token.1))
         kinds.push(token.0)
+    if records.len() == 0:
+        return Err("batch_malformed")
     val strings = "STRING" + " COMMA STRING".repeat(records.len() - 1)
     if kinds.join(" ") != "LBRACE STRING COLON LBRACKET " + strings + " RBRACKET RBRACE":
         return Err("batch_malformed")
@@ -186,21 +200,50 @@ fn _ingest_batch(config: IncidentServerConfigV1, http: HttpRequest) -> HttpRespo
         results.push("\"" + code + "\"")
     _reply_json("\{\"results\":[" + results.join(",") + "]\}")
 
+fn _read_reply(answer: Result<text, text>) -> HttpResponse:
+    match answer:
+        case Ok(body): _reply_json(body)
+        case Err(code): _reply(if code == "query_rejected": HttpStatus.BadRequest else: HttpStatus.NotFound, code)
+
 pub fn incident_server_handle_v1(config: IncidentServerConfigV1, http: HttpRequest) -> HttpResponse:
     # Authentication comes first, before any request-controlled value is read.
+    # Both tokens are always compared, so the time does not tell which one is near.
     val supplied = _single_header(http, "authorization")
-    if config.ingest_token == "" or not constant_time_compare(supplied, "Bearer " + config.ingest_token):
+    val ingest_match = constant_time_compare(supplied, "Bearer " + config.ingest_token)
+    val read_match = constant_time_compare(supplied, "Bearer " + config.read_token)
+    val may_ingest = ingest_match and config.ingest_token != ""
+    val may_read = read_match and config.read_token != ""
+    if not may_ingest and not may_read:
         return _reply(HttpStatus.Unauthorized, "authentication_required")
-    if http.query != "":
+    val is_groups = http.path == "/incident/v1/groups"
+    if http.query != "" and not is_groups:
         return _reply(HttpStatus.BadRequest, "query_rejected")
-    if http.path == "/incident/v1/health" and http.method == HttpMethod.Get:
-        return _reply(HttpStatus.Ok, "ok")
-    if http.path != "/incident/v1/occurrence" and http.path != "/incident/v1/occurrences":
+    val is_health = http.path == "/incident/v1/health"
+    val is_metrics = http.path == "/incident/v1/metrics"
+    val is_one = http.path.starts_with(_OCCURRENCE_PATH + "/")
+    val is_batch = http.path == "/incident/v1/occurrences"
+    val is_ingest = is_batch or http.path == _OCCURRENCE_PATH
+    if not (is_health or is_groups or is_metrics or is_one or is_ingest):
         return _reply(HttpStatus.NotFound, "endpoint_unknown")
-    if http.method != HttpMethod.Post:
+    if http.method != (if is_ingest: HttpMethod.Post else: HttpMethod.Get):
         return _reply(HttpStatus.MethodNotAllowed, "method_rejected")
-    if http.path == "/incident/v1/occurrences": _ingest_batch(config, http) else: _ingest(config, http)
+    if is_health:
+        return _reply(HttpStatus.Ok, "ok")
+    if (is_ingest and not may_ingest) or (not is_ingest and not may_read):
+        return _reply(HttpStatus.Forbidden, "token_not_allowed")
+    if is_batch:
+        return _ingest_batch(config, http)
+    if is_ingest:
+        return _ingest(config, http)
+    if is_groups:
+        return _read_reply(incident_read_groups_v1(config.spool_dir, http.query))
+    if is_metrics:
+        return _reply_json(incident_read_metrics_v1(config.spool_dir))
+    val id = http.path.substring(_OCCURRENCE_PATH.byte_len() + 1)
+    _read_reply(incident_read_occurrence_v1(config.spool_dir, OccurrenceIdV1(value: id)))
 
+# reason: `stop` has the type SimpleHttpServer.with_stop_predicate takes
+# @allow(primitive_api)
 pub fn incident_server_serve_v1(config: IncidentServerConfigV1, reason: text, stop: fn() -> bool) -> Result<(), text>:
     """Serve plain HTTP until `stop` answers true."""
     incident_server_config_check_v1(config)?
@@ -210,6 +253,8 @@ pub fn incident_server_serve_v1(config: IncidentServerConfigV1, reason: text, st
     policy.max_read_iters = _HEADER_LIMIT + 2
     policy.max_body = INCIDENT_MAX_BATCH_BYTES_V1 as i32
     policy.max_connections = 4
+    # Pages end at INCIDENT_READ_MAX_BYTES_V1; the rest is for the frame around them.
+    policy.max_response_bytes = 2 * INCIDENT_READ_MAX_BYTES_V1
     var router = Router.new()
     router.set_not_found(\http: incident_server_handle_v1(config, http))
     var server = SimpleHttpServer.new(config.listen.host, config.listen.port.value, router)

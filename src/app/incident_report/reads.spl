@@ -1,0 +1,159 @@
+"""Read answers of the central incident server (plan §9.1).
+
+Every text is masked again on its way out, whatever the spool holds. The event
+tail and the spool path are never part of an answer. Nothing here writes: a
+corrupt file is counted, not moved.
+"""
+
+use std.common.incident.model_v1.{
+    IncidentCountV1, IncidentRecordV1, OccurrenceIdV1, incident_category_to_text,
+    incident_evidence_quality_to_text, incident_severity_to_text, incident_status_to_text
+}
+use std.common.json.serializer.{json_escape_string}
+use std.common.redaction.visible_text_v1.{visible_mask_fields_v1, visible_mask_inline_v1, visible_mask_v1}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceReadOneStatusV1, OccurrenceStoreV1, SpoolPresenceV1}
+use std.nogc_sync_mut.incident.projector_v1.{IncidentGroupV1, project_incident_groups_v1}
+
+pub val INCIDENT_READ_MAX_BYTES_V1: i64 = 262144
+const _MAX_PAGE: i64 = 50
+const _DEFAULT_PAGE: i64 = 20
+const _CURSOR_CHARS: text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
+
+struct _PageV1:
+    limit: i64
+    after: text
+
+fn _quoted(value: text) -> text:
+    "\"" + json_escape_string(value) + "\""
+
+fn _quoted_list(values: [text]) -> text:
+    var items: [text] = []
+    for value in values:
+        items.push(_quoted(value))
+    "[" + items.join(",") + "]"
+
+# Members whose values are JSON already.
+fn _object(members: [(text, text)]) -> text:
+    var items: [text] = []
+    for member in members:
+        items.push(_quoted(member.0) + ":" + member.1)
+    "\{" + items.join(",") + "\}"
+
+# One-line fields of one object. They are masked together, so that a secret
+# spread over neighbours is found.
+fn _masked_members(fields: [(text, text)]) -> [(text, text)]:
+    var values: [text] = []
+    for field in fields:
+        values.push(field.1)
+    val masked = visible_mask_fields_v1(values)
+    var members: [(text, text)] = []
+    var i = 0
+    while i < fields.len():
+        members.push((fields[i].0, _quoted(masked[i])))
+        i = i + 1
+    members
+
+fn _presence(presence: SpoolPresenceV1) -> text:
+    _quoted(if presence == SpoolPresenceV1.Missing: "missing" else: "present")
+
+fn _is_cursor(value: text) -> bool:
+    if value == "" or value.byte_len() > 128:
+        return false
+    for ch in value.chars():
+        if not _CURSOR_CHARS.contains(ch):
+            return false
+    true
+
+# `limit` (1..50) and `after` (the `next` of the page before), each at most once.
+fn _parse_page(query: text) -> _PageV1?:
+    var limit = 0
+    var after = ""
+    if query != "":
+        for part in query.split("&"):
+            if part.starts_with("limit=") and limit == 0:
+                limit = part.substring(6).parse_i64() ?? 0
+                if limit < 1 or limit > _MAX_PAGE:
+                    return None
+            elif part.starts_with("after=") and after == "":
+                after = part.substring(6).replace("%3A", ":").replace("%3a", ":")
+                if not _is_cursor(after):
+                    return None
+            else:
+                return None
+    Some(_PageV1(limit: if limit == 0: _DEFAULT_PAGE else: limit, after: after))
+
+fn _group_json(group: IncidentGroupV1) -> text:
+    var members = [("fingerprint", _quoted(group.fingerprint.value)), ("count", "{group.count.value}"),
+        ("category", _quoted(incident_category_to_text(group.category))),
+        ("severity", _quoted(incident_severity_to_text(group.severity)))]
+    for member in _masked_members([("component", group.component.value), ("rule", group.rule.value),
+        ("first_seen", group.first_seen), ("last_seen", group.last_seen),
+        ("latest_occurrence_id", group.latest_occurrence_id.value), ("bug_id", group.linked_bug_id)]):
+        members.push(member)
+    members.push(("latest_summary", _quoted(visible_mask_v1(group.latest_summary))))
+    _object(members)
+
+pub fn incident_read_groups_v1(spool_dir: text, query: text) -> Result<text, text>:
+    """One page of groups in fingerprint order, or the code of the refusal.
+    `next` is the `after` of the next page, and empty on the last one."""
+    val page = match _parse_page(query):
+        case Some(value): value
+        case None: return Err("query_rejected")
+    val list = OccurrenceStoreV1.default_at(spool_dir).list_occurrences_readonly(IncidentCountV1(value: 0))
+    var by_fingerprint: Dict<text, IncidentGroupV1> = {}
+    var names: [text] = []
+    var unlisted = 0
+    for group in project_incident_groups_v1(list.records, None):
+        val name = group.fingerprint.value
+        # A fingerprint that cannot be a cursor would end the paging early.
+        if not _is_cursor(name) or visible_mask_inline_v1(name) != name:
+            unlisted = unlisted + 1
+        elif name > page.after:
+            by_fingerprint[name] = group
+            names.push(name)
+    names.sort()
+    var items: [text] = []
+    var size = 0
+    for name in names:
+        if items.len() >= page.limit:
+            break
+        val item = _group_json(by_fingerprint[name])
+        size = size + item.byte_len() + 1
+        if items.len() > 0 and size > INCIDENT_READ_MAX_BYTES_V1:
+            break
+        items.push(item)
+    val next = if items.len() < names.len(): names[items.len() - 1] else: ""
+    Ok(_object([("groups", "[" + items.join(",") + "]"), ("next", _quoted(next)), ("unlisted", "{unlisted}"),
+        ("corrupt", "{list.corrupt_count.value}"), ("spool", _presence(list.presence))]))
+
+fn _record_json(record: IncidentRecordV1) -> text:
+    var members = [("category", _quoted(incident_category_to_text(record.category))),
+        ("severity", _quoted(incident_severity_to_text(record.severity))),
+        ("status", _quoted(incident_status_to_text(record.status))),
+        ("evidence_quality", _quoted(incident_evidence_quality_to_text(record.evidence_quality))),
+        ("monotonic_elapsed_us", "{record.monotonic_elapsed_us.value}")]
+    for member in _masked_members([("incident_id", record.incident_id.value), ("occurrence_id", record.occurrence_id.value),
+        ("fingerprint", record.fingerprint.value), ("fingerprint_version", record.fingerprint_version),
+        ("build_id", record.build_id), ("source_revision", record.source_revision), ("target_triple", record.target_triple),
+        ("runtime_family", record.runtime_family), ("requested_engine", record.requested_engine),
+        ("actual_engine", record.actual_engine), ("provider", record.provider), ("component", record.component.value),
+        ("rule", record.rule.value), ("observed_at", record.observed_at), ("exit_reason", record.exit_reason),
+        ("last_stage", record.last_stage), ("bug_id", record.bug_id)]):
+        members.push(member)
+    members.push(("summary", _quoted(visible_mask_v1(record.summary))))
+    members.push(("normalized_frames", _quoted_list(visible_mask_fields_v1(record.normalized_frames))))
+    _object(members)
+
+pub fn incident_read_occurrence_v1(spool_dir: text, id: OccurrenceIdV1) -> Result<text, text>:
+    """One occurrence, or the code of the refusal."""
+    match OccurrenceStoreV1.default_at(spool_dir).get_occurrence_readonly(id):
+        case OccurrenceReadOneStatusV1.Found(record): Ok(_record_json(record))
+        case OccurrenceReadOneStatusV1.Corrupt(_): Err("occurrence_unreadable")
+        case _: Err("occurrence_unknown")
+
+pub fn incident_read_metrics_v1(spool_dir: text) -> text:
+    """Counters of the spool."""
+    val stats = OccurrenceStoreV1.default_at(spool_dir).spool_stats_readonly()
+    _object([("spool", _presence(stats.presence)), ("occurrences", "{stats.file_count.value}"),
+        ("bytes", "{stats.total_bytes.value}"), ("quarantined", "{stats.quarantined_count.value}"),
+        ("dropped", "{stats.dropped_count.value}"), ("write_errors", "{stats.write_errors.value}")])

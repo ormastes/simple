@@ -1,0 +1,187 @@
+"""
+# Incident Read Endpoints Specification
+
+**Requirements:** REPORT-03 (authorized, bounded reads), REPORT-04 (no secret leaves the server)
+"""
+
+# @feature incident_ingest_server
+# tag: unit
+# @cover src/app/incident_report/reads.spl 90%
+
+use std.spec.*
+use std.common.incident.model_v1.*
+use std.common.incident.sdn_codec_v1.{incident_encode_sdn_v1}
+use std.common.types.{PortNumber}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_set, file_exists, file_read, file_write, is_dir, time_now_unix_micros}
+use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse, HttpStatus}
+use app.incident_report.reads.*
+use app.incident_report.server.*
+
+val INGEST: text = "ingest-abcdefghijklmnopqrstuvwxyz"
+val READ: text = "reader-abcdefghijklmnopqrstuvwxyz"
+val PAT: text = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+fn _config(tag: text) -> IncidentServerConfigV1:
+    IncidentServerConfigV1(spool_dir: "build/tmp_incident_reads_{tag}_{time_now_unix_micros()}", ingest_token: INGEST, read_token: READ,
+        listen: IncidentListenV1(host: "127.0.0.1", port: PortNumber(value: 9971), exposure: IncidentExposureV1.LoopbackOnly))
+
+fn _record(occ: text, fingerprint: text) -> IncidentRecordV1:
+    IncidentRecordV1(
+        schema_version: INCIDENT_SCHEMA_VERSION_V1,
+        incident_id: IncidentIdV1(value: "inc_1"), occurrence_id: OccurrenceIdV1(value: occ),
+        fingerprint: FingerprintV1(value: fingerprint), fingerprint_version: "v1",
+        build_id: "b1", source_revision: "abc", target_triple: "x86_64-linux", runtime_family: "native",
+        requested_engine: "llvm", actual_engine: "llvm", provider: "local",
+        component: IncidentComponentV1(value: "compiler"), rule: IncidentRuleV1(value: "r1"),
+        category: IncidentCategory.Crash, severity: IncidentSeverity.High, status: IncidentStatus.Observed,
+        evidence_quality: IncidentEvidenceQuality.Partial, observed_at: "2026-12-31T00:00:00Z",
+        monotonic_elapsed_us: IncidentMicrosV1(value: 7), exit_reason: "signal \"11\"", last_stage: "link",
+        summary: "two\nlines", normalized_frames: ["main", "lower"], event_tail: ["tail-sentinel"], bug_id: "")
+
+# Written past the store, so that nothing is masked on the disk.
+fn _put(config: IncidentServerConfigV1, record: IncidentRecordV1):
+    dir_create_all(config.spool_dir)
+    file_write(config.spool_dir + "/" + record.occurrence_id.value + ".sdn", incident_encode_sdn_v1(record).unwrap())
+
+fn _call(config: IncidentServerConfigV1, method: HttpMethod, bearer: text, target: text) -> HttpResponse:
+    val parts = target.split("?")
+    var http = HttpRequest.new(method, "/incident/v1/" + parts[0])
+    http.query = if parts.len() > 1: parts[1] else: ""
+    http.headers = [("Authorization", "Bearer " + bearer)]
+    incident_server_handle_v1(config, http)
+
+fn _group(fingerprint: text, count: text, latest: text) -> text:
+    "\{\"fingerprint\":\"" + fingerprint + "\",\"count\":" + count + ",\"category\":\"crash\",\"severity\":\"high\",\"component\":\"compiler\",\"rule\":\"r1\"," +
+        "\"first_seen\":\"2026-12-31T00:00:00Z\",\"last_seen\":\"2026-12-31T00:00:00Z\",\"latest_occurrence_id\":\"" + latest + "\",\"bug_id\":\"\",\"latest_summary\":\"two\\nlines\"\}"
+
+fn _page(groups: [text], next: text, tail: text) -> text:
+    "\{\"groups\":[" + groups.join(",") + "],\"next\":\"" + next + "\"," + tail + "\}\n"
+
+describe "incident read endpoints":
+    it "gives each token its own endpoints":
+        # @req REPORT-03
+        var config = _config("auth")
+        for target in ["groups", "metrics", "occurrence/occ_1"]:
+            expect(_call(config, HttpMethod.Get, "wrong", target).status).to_equal(HttpStatus.Unauthorized)
+            val refused = _call(config, HttpMethod.Get, INGEST, target)
+            expect(refused.status).to_equal(HttpStatus.Forbidden)
+            expect(refused.body).to_equal("token_not_allowed\n")
+            expect(_call(config, HttpMethod.Post, READ, target).status).to_equal(HttpStatus.MethodNotAllowed)
+        for target in ["occurrence", "occurrences"]:
+            expect(_call(config, HttpMethod.Post, READ, target).body).to_equal("token_not_allowed\n")
+        expect(_call(config, HttpMethod.Get, READ, "health").body).to_equal("ok\n")
+        expect(_call(config, HttpMethod.Get, INGEST, "health").body).to_equal("ok\n")
+        expect(_call(config, HttpMethod.Get, READ, "metrics?x=1").body).to_equal("query_rejected\n")
+        expect(_call(config, HttpMethod.Get, READ, "other").body).to_equal("endpoint_unknown\n")
+        # Without a read token an empty bearer is not a match.
+        config.read_token = ""
+        expect(_call(config, HttpMethod.Get, "", "metrics").status).to_equal(HttpStatus.Unauthorized)
+        expect(_call(config, HttpMethod.Get, INGEST, "metrics").status).to_equal(HttpStatus.Forbidden)
+        expect(is_dir(config.spool_dir)).to_equal(false)
+
+    it "refuses equal or weak tokens at the start":
+        # @req REPORT-03
+        var config = _config("tokens")
+        expect(incident_server_config_check_v1(config).is_ok()).to_equal(true)
+        config.read_token = INGEST
+        expect(incident_server_serve_v1(config, "spec", \: true).unwrap_err()).to_equal("SIMPLE_INCIDENT_READ_TOKEN must differ from SIMPLE_INCIDENT_INGEST_TOKEN")
+        config.read_token = "short"
+        expect(incident_server_config_check_v1(config).unwrap_err()).to_equal("SIMPLE_INCIDENT_READ_TOKEN must hold 32..256 bytes")
+        for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
+            env_set(name, "")
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", INGEST)
+        env_set("SIMPLE_INCIDENT_READ_TOKEN", INGEST)
+        expect(incident_server_config_from_env_v1("build/x", config.listen).is_err()).to_equal(true)
+        env_set("SIMPLE_INCIDENT_READ_TOKEN", READ)
+        expect(incident_server_config_from_env_v1("build/x", config.listen).unwrap().read_token).to_equal(READ)
+        env_set("SIMPLE_INCIDENT_READ_TOKEN", "")
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "")
+
+    it "pages through the groups in fingerprint order":
+        # @req REPORT-03
+        val config = _config("groups")
+        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_equal(_page([], "", "\"unlisted\":0,\"corrupt\":0,\"spool\":\"missing\""))
+        _put(config, _record("occ_1", "fp-v1:03"))
+        _put(config, _record("occ_2", "fp-v1:01"))
+        _put(config, _record("occ_3", "fp-v1:02"))
+        _put(config, _record("occ_4", "fp-v1:01"))
+        _put(config, _record("occ_5", "no cursor"))
+        file_write(config.spool_dir + "/bad.sdn", "broken")
+        val tail = "\"unlisted\":1,\"corrupt\":1,\"spool\":\"present\""
+        val first = _group("fp-v1:01", "2", "occ_4")
+        val rest = [_group("fp-v1:02", "1", "occ_3"), _group("fp-v1:03", "1", "occ_1")]
+        expect(_call(config, HttpMethod.Get, READ, "groups?limit=1").body).to_equal(_page([first], "fp-v1:01", tail))
+        expect(_call(config, HttpMethod.Get, READ, "groups?after=fp-v1%3A01&limit=2").body).to_equal(_page(rest, "", tail))
+        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_equal(_page([first, rest[0], rest[1]], "", tail))
+        for query in ["limit=0", "limit=51", "limit=x", "limit=1&limit=2", "after=", "after=a%20b", "after=a&after=b", "x=1", "&"]:
+            val refused = _call(config, HttpMethod.Get, READ, "groups?" + query)
+            expect(refused.status).to_equal(HttpStatus.BadRequest)
+            expect(refused.body).to_equal("query_rejected\n")
+        # Reading moves and changes nothing.
+        expect(file_read(config.spool_dir + "/bad.sdn")).to_equal("broken")
+        expect(is_dir(config.spool_dir + "/quarantine")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "ends a page at the size cap and goes on from there":
+        # @req REPORT-03
+        val config = _config("size")
+        for i in 0..50:
+            var record = _record("occ_{100 + i}", "fp-v1:{100 + i}")
+            record.component = IncidentComponentV1(value: "\"".repeat(1000))
+            record.rule = IncidentRuleV1(value: "\"".repeat(1000))
+            record.bug_id = "\"".repeat(1000)
+            _put(config, record)
+        val page = _call(config, HttpMethod.Get, READ, "groups?limit=50").body
+        expect(page.byte_len() <= INCIDENT_READ_MAX_BYTES_V1 + 200).to_equal(true)
+        val shown = page.split("\"fingerprint\":").len() - 1
+        expect(shown > 0 and shown < 50).to_equal(true)
+        expect(page).to_contain("\"next\":\"fp-v1:{99 + shown}\"")
+        val rest = _call(config, HttpMethod.Get, READ, "groups?limit=50&after=fp-v1:{99 + shown}").body
+        expect(rest.split("\"fingerprint\":").len() - 1).to_equal(50 - shown)
+        expect(rest).to_contain("\"next\":\"\"")
+        dir_remove_all(config.spool_dir)
+
+    it "returns one occurrence without its event tail":
+        # @req REPORT-03
+        val config = _config("one")
+        _put(config, _record("occ_1", "fp-v1:01"))
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_1").body).to_equal(
+            "\{\"category\":\"crash\",\"severity\":\"high\",\"status\":\"observed\",\"evidence_quality\":\"partial\",\"monotonic_elapsed_us\":7," +
+            "\"incident_id\":\"inc_1\",\"occurrence_id\":\"occ_1\",\"fingerprint\":\"fp-v1:01\",\"fingerprint_version\":\"v1\",\"build_id\":\"b1\"," +
+            "\"source_revision\":\"abc\",\"target_triple\":\"x86_64-linux\",\"runtime_family\":\"native\",\"requested_engine\":\"llvm\"," +
+            "\"actual_engine\":\"llvm\",\"provider\":\"local\",\"component\":\"compiler\",\"rule\":\"r1\",\"observed_at\":\"2026-12-31T00:00:00Z\"," +
+            "\"exit_reason\":\"signal \\\"11\\\"\",\"last_stage\":\"link\",\"bug_id\":\"\",\"summary\":\"two\\nlines\",\"normalized_frames\":[\"main\",\"lower\"]\}\n")
+        file_write(config.spool_dir + "/occ_2.sdn", "broken")
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_2").body).to_equal("occurrence_unreadable\n")
+        expect(file_exists(config.spool_dir + "/occ_2.sdn")).to_equal(true)
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/../occ_1").body).to_equal("occurrence_unreadable\n")
+        val absent = _call(config, HttpMethod.Get, READ, "occurrence/occ_9")
+        expect(absent.status).to_equal(HttpStatus.NotFound)
+        expect(absent.body).to_equal("occurrence_unknown\n")
+        val size = file_read(config.spool_dir + "/occ_1.sdn").byte_len() + 6
+        expect(_call(config, HttpMethod.Get, READ, "metrics").body).to_equal(
+            "\{\"spool\":\"present\",\"occurrences\":2,\"bytes\":{size},\"quarantined\":0,\"dropped\":0,\"write_errors\":0\}\n")
+        dir_remove_all(config.spool_dir)
+
+    it "masks what the spool holds in the clear":
+        # @req REPORT-04
+        val config = _config("mask")
+        var record = _record("occ_1", "fp-v1:01")
+        record.provider = PAT
+        record.build_id = "ghp_abcdefghijklmnop"
+        record.source_revision = "qrstuvwxyz0123456789"
+        record.summary = "env ghp_abcdefghijklmnop\nqrstuvwxyz0123456789"
+        record.normalized_frames = ["ghp_abcdefghijklmnop", "qrstuvwxyz0123456789"]
+        _put(config, record)
+        var other = _record("occ_2", "fp-v1:02")
+        other.component = IncidentComponentV1(value: "x password=hunter2")
+        other.summary = "a\u{202E}b " + PAT
+        _put(config, other)
+        for target in ["occurrence/occ_1", "occurrence/occ_2", "groups"]:
+            val body = _call(config, HttpMethod.Get, READ, target).body
+            expect(body).to_contain("REDACTED")
+            for secret in ["ghp_", "qrstuvwxyz", "hunter2", "\u{202E}", "tail-sentinel", config.spool_dir]:
+                expect(body.contains(secret)).to_equal(false)
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_2").body).to_contain("\"summary\":\"[REDACTED LINE]\",\"normalized_frames\":[\"main\",\"lower\"]")
+        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_contain("\"component\":\"x password=[REDACTED]\"")
+        dir_remove_all(config.spool_dir)
