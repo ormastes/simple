@@ -82,4 +82,25 @@
 | `font_asset_manifest_spec` (7/9), `font_renderer_selected_registration_spec` (0/1), `font_cjk_fallback_spec` (3/4) | Missing large asset | Root cause: `assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf` (25.1 MB) is intentionally gitignored in `config/assets/large_assets.sdn` — run `sh scripts/setup/fetch-large-assets.shs` before executing these 3 specs |
 | `browser_session_fetch_wasm_chain_spec` (240/250), `browser_session_wasm_host_spec` (102/110), `browser_session_live_broker_spec` (1/2, imports frozen `src/app/browser`), `browser_session_dom_input_spec` (26/27), `browser_session_script_css_animation_spec` (21/25), `browser_wave5_layout_cjk_inline_spec` (3/4, >10m on seed), `browser_wave5_naver_parity_spec` (5/6) | Still open | Deferred to dedicated follow-up lanes |
 
-Close this record when the remaining 13 files are green or split into individual records.
+**2026-12-31 (Lane 15, linux_x86_64 @ `d5b061d1c2`, seed `f5c6e1a6`):**
+
+### Turned GREEN in Wave 2 (7 more specs now 100% PASS -> 17 of 23 specs GREEN)
+
+| Spec | Before | After | Fix |
+|---|---|---|---|
+| `browser_session_dom_input_spec` | 26/27 | **27/27 PASS** | Spec updated to join wrapped Draw IR text commands under `parent_id == "case"` (`"Visible İ"` wraps inside `width:24px` after overflow-wrap Draw IR fix) |
+| `browser_session_script_navigation_scheme_security_spec` | 1/2 | **2/2 PASS** | Prod fix: track JS `history.__simple_op_seq` across `pushState`/`replaceState`, snapshot call-time sequence on `document.cookie` writes and `fetch()` requests (`interpreter.spl`/`interpreter_async.spl`/`interpreter_eval_member.spl`/`interpreter_native.spl`/`interpreter_object.spl`), preview call-time URLs in `browser_session.spl` + `browser_session_runtime.spl`, and update `visible_cookie_text` against current `self.document_url`; updated broker-mode `Cookie:` header check to match broker cookie ownership while adding direct-mode `Cookie:` header assertions |
+| `browser_session_script_css_animation_spec` | 21/25 | **25/25 PASS** | Prod fix: `_tick_css_effects_to` in `browser_session_runtime.spl` now increments `ran` only when a JS listener or inline handler actually executed (`last_dispatch_ran_js` or `dom_callback_count` increased); regression-verified `css_animation_events_spec` 12/12 PASS |
+| `browser_session_security_boundary_spec` | 36/45 | **45/45 PASS** | Prod fixes: (1) block `host_local_storage_id`/`host_session_storage_id` (`-1`) when `not origin_storage_allowed` in opaque CSP sandbox (`browser_session.spl`); (2) skip `drain_due_timers(0)` when microtasks remain queued (`browser_session.spl` + `browser_session_runtime.spl`), restoring exact 8000 microtask flush cap (and cutting runtime 7m01s -> 4m22s); (3) skip `drain_due_timers(0)` after aborted/budget-exhausted `eval_script` so queued timers get a fresh task budget on `advance_time(0)`; (4) carry inline/override `eval_script` warnings into `load.warnings` and emit `CSP blocked script:` onto `self.warnings` (`browser_session_loading.spl`); (5) emit `"cross-origin history URL blocked: {candidate}"` for valid cross-origin history targets (`browser_session_runtime.spl`); updated recursion test to assert `RangeError: Maximum call stack size exceeded` + bounded `depth`, and sandboxed empty-title test to assert `""` |
+| `browser_session_wasm_host_spec` | 102/110 | **110/110 PASS** | Updated 3 `js_parse_program_subset` assertions for leading `VarHoist(["cb"])`, added mandatory Wasm Bulk Memory DataCount section (`0c0101`) to 4 `memory.init`/`data.drop` test binaries, and passed `{initial: 1.0}` to the `Uint8Array` shared-memory view test |
+| `browser_session_fetch_wasm_chain_spec` | 240/250 | **250/250 PASS** | Prod fix: `bytecode_tier.spl:compile_call` preserves the AST receiver (`b < 0`) for `Uint8Array`/`DataView`/`ArrayBuffer` `.prototype.<method>.call(...)` and `.apply(...)` so `JS_BC_CALLM` dispatches through typed-array prototype handlers in `interpreter_eval.spl` |
+| `browser_wave5_naver_parity_spec` | 5/6 | **6/6 PASS** | Updated AC-4 third check for intentional removal of canned `_apply_google_search_control_polish` (commit `efedb4d2e0`) |
+
+### Remaining open (6 of 23 specs)
+
+- 3 gitignored large-asset `NotoSerifSC[wght].ttf` font specs (`font_asset_manifest_spec`, `font_renderer_selected_registration_spec`, `font_cjk_fallback_spec`) — need `sh scripts/setup/fetch-large-assets.shs`
+- `font_renderer_spec` — both failing bundled-path assertions already fixed (35/35 prefix PASS; full 49-example run needs >900s on seed interpreter)
+- `browser_session_live_broker_spec` (1/2) — imports frozen `src/app/browser`
+- `browser_wave5_layout_cjk_inline_spec` (3/4) — >10m slow on seed interpreter
+
+Close this record when the remaining 6 files are green or split into individual records.
