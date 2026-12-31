@@ -1,0 +1,145 @@
+# HIR lowering of `kernel<<<grid: g, block: b[, stream: s][, shared: n]>>>(args)`.
+#
+# Bug: doc/08_tracking/bug/kernel_launch_grammar_no_stream_slot_2026-08-25.md
+#
+# A launch is the call `gpu_launch_emulated(grid, block, \: kernel(args))` of the
+# host executor in std.gc_async_mut.gpu_ops, as in the Rust seed
+# (hir/lower/expr/calls.rs `lower_kernel_launch`). HIR has no launch node, so
+# no later layer has to know the syntax. The host executor has one queue and no
+# device memory: `shared` and `stream` are checked and evaluated once, in that
+# order, before the launch, and their values are not used.
+
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock, hir_contextual_integer_literal_value}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
+
+val KERNEL_LAUNCHER = "gpu_launch_emulated"
+
+fn _kl_expr(kind: HirExprKind, span: Span) -> HirExpr:
+    HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+fn _kl_arg(value: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: value, span: value.span)
+
+fn _kl_is_negative_literal(value: HirExpr) -> bool:
+    val literal = hir_contextual_integer_literal_value(value.kind)
+    if val number = literal:
+        return number < 0
+    false
+
+impl HirLowering:
+    me lower_kernel_launch(kernel: Expr, grid: Expr, block: Expr, args: [CallArg], span: Span) -> HirExprKind:
+        if not self.symbols.lookup_or_invalid(KERNEL_LAUNCHER).is_valid() and not self.try_register_bootstrap_global_symbol(KERNEL_LAUNCHER, span):
+            self.error("kernel launch `<<<>>>` requires `use std.gc_async_mut.gpu_ops.*` (import `" + KERNEL_LAUNCHER + "`)", span)
+            return HirExprKind.Error
+
+        val grid_hir = self.kernel_launch_dim(self.lower_hir_expr(grid), "grid")
+        val block_hir = self.kernel_launch_dim(self.lower_hir_expr(block), "block")
+
+        # The parser carries the optional slots as `:stream` and `:shared`
+        # entries before the kernel's own arguments.
+        var kernel_args: [CallArg] = []
+        var stream_stmts: [HirStmt] = []
+        var stmts: [HirStmt] = []
+        for raw_arg in args:
+            val arg: CallArg = raw_arg
+            if arg.has_name and arg.name == ":shared":
+                stmts = stmts.push(self.kernel_launch_slot(arg.value, "shared"))
+            elif arg.has_name and arg.name == ":stream":
+                stream_stmts = stream_stmts.push(self.kernel_launch_slot(arg.value, "stream"))
+            else:
+                kernel_args = kernel_args.push(arg)
+        for stream_stmt in stream_stmts:
+            stmts = stmts.push(stream_stmt)
+
+        val no_params: [LambdaParam] = []
+        val kernel_call = Expr(kind: ExprKind.Call(kernel, kernel_args), span: span)
+        val closure = self.lower_hir_expr(Expr(kind: ExprKind.Lambda(no_params, kernel_call), span: span))
+        val launcher = self.lower_hir_expr(Expr(kind: ExprKind.Ident(KERNEL_LAUNCHER), span: span))
+        val launch = HirExprKind.Call(launcher, [_kl_arg(grid_hir), _kl_arg(block_hir), _kl_arg(closure)], [])
+        if stmts.len() == 0:
+            return launch
+        HirExprKind.Block(HirBlock(stmts: stmts, has: true, value: _kl_expr(launch, span), span: span))
+
+    # `n` is `(n, 1, 1)`; anything else must be a 3-tuple of ints.
+    me kernel_launch_dim(dim: HirExpr, slot: text) -> HirExpr:
+        match dim.kind:
+            case HirExprKind.TupleLit(elements):
+                if elements.len() == 3:
+                    var axes: [HirExpr] = []
+                    for raw_element in elements:
+                        val element: HirExpr = raw_element
+                        val element_type: HirType = self.hir_arg_inferred_type_for_static_call(element)
+                        match element_type.kind:
+                            case HirTypeKind.Int(bits, signed):
+                                axes = axes.push(self.kernel_launch_i64(element, bits, signed))
+                            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                                axes = axes.push(element)
+                            case _:
+                                return self.kernel_launch_dim_error(dim, slot)
+                    return _kl_expr(HirExprKind.TupleLit(axes), dim.span)
+                return self.kernel_launch_dim_error(dim, slot)
+            case _: ()
+        val dim_type: HirType = self.hir_arg_inferred_type_for_static_call(dim)
+        match dim_type.kind:
+            case HirTypeKind.Int(bits, signed):
+                val one = _kl_expr(HirExprKind.IntLit(1, None), dim.span)
+                return _kl_expr(HirExprKind.TupleLit([self.kernel_launch_i64(dim, bits, signed), one, one]), dim.span)
+            case HirTypeKind.Tuple(elements):
+                if self.kernel_launch_int_axes(elements):
+                    return dim
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                # An unannotated tuple local records its slots, not its type.
+                val symbol = _hir_expr_symbol_or_invalid(dim.kind)
+                if symbol.is_valid() and self.local_tuple_types.has(symbol.id):
+                    val slots: [HirType] = self.local_tuple_types.get(symbol.id) ?? []
+                    if self.kernel_launch_int_axes(slots):
+                        return dim
+            case _: ()
+        self.kernel_launch_dim_error(dim, slot)
+
+    fn kernel_launch_int_axes(elements: [HirType]) -> bool:
+        if elements.len() != 3:
+            return false
+        for raw_element in elements:
+            val element: HirType = raw_element
+            match element.kind:
+                case HirTypeKind.Int(_, _): ()
+                case _: return false
+        true
+
+    fn kernel_launch_i64(value: HirExpr, bits: i64, signed: bool) -> HirExpr:
+        if bits == 64 and signed:
+            return value
+        val target = HirType(kind: HirTypeKind.Int(64, true), span: value.span)
+        HirExpr(kind: HirExprKind.ConvertCall(value, target), has_type_: true, type_: target, span: value.span)
+
+    me kernel_launch_dim_error(dim: HirExpr, slot: text) -> HirExpr:
+        self.error("kernel launch `<<<>>>` " + slot + " must be an int or a 3-tuple of ints; annotate the value if its type is not declared", dim.span)
+        _kl_expr(HirExprKind.Error, dim.span)
+
+    # The value of an optional slot, checked. An undeclared type passes: the
+    # host executor does not use the value.
+    me kernel_launch_slot(source: Expr, slot: text) -> HirStmt:
+        val value = self.lower_hir_expr(source)
+        val value_type: HirType = self.hir_arg_inferred_type_for_static_call(value)
+        val accepted = match value_type.kind:
+            case HirTypeKind.Int(_, _): not _kl_is_negative_literal(value)
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+            case HirTypeKind.Named(owner, _):
+                if slot == "stream":
+                    val handle: HirType = self.field_type_for_owner_raw(owner.id, "handle")
+                    match handle.kind:
+                        case HirTypeKind.Error: false
+                        case _: true
+                else:
+                    false
+            case _: false
+        if not accepted:
+            val wanted = if slot == "stream": "handle or CudaStream" else: "byte count"
+            self.error("kernel launch `<<<>>>` " + slot + " slot must be a non-negative int " + wanted, value.span)
+        HirStmt(kind: HirStmtKind.Expr(value), span: value.span)
