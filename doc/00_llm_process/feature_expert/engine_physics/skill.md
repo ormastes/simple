@@ -126,14 +126,16 @@ hardening — physics items in the phased plan below.
 ## Performance (3D)
 
 - One substep: `integrate`, `broadphase` (`broadphase/sweep3d.spl`), narrow phase
-  (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). Every stage
-  writes into arrays and objects that the world keeps; a settled scene
-  reuses them. Keep it so: in a native build a returned `[f64]` or tuple costs about
+  (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). The stages
+  write into arrays and objects that the world keeps; a settled scene reuses them
+  (exception: capsule against box still returns tuples per pair). Keep it so: in a native build a returned `[f64]` or tuple costs about
   300 ns and is never freed.
 - An `[f64]` field must start as `float_array()`, not `[]`; the bare literal stores
   boxed numbers in a native build. `Collider3D` is a class so that no pair copies it.
 - The broadphase sweeps along x with the order kept from the last substep, and cuts y
   or z, whichever spreads wider, into lanes. `broadphase.compared_count` tells its work.
+  One body far away along the other axis can flip the choice and cost about 4 times
+  the comparisons (1,024 boxes on a floor, one body at y = -100); pairs stay correct.
 - Effective masses and levers are computed once per substep in `ContactSolver3D.prepare`.
   The joint solver may change velocities between contact iterations, not positions.
 - Contacts warm start from the impulses of the same collider pair and feature pair in
