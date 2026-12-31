@@ -5,8 +5,8 @@
 
   The key of module `m` carries m's own source digest, the build's module
   set, and for EVERY other module n a contribution: n's interface when n is
-  body-opaque (no generic, trait/mixin, inline, macro, comptime), else n's
-  full source. Plan: cache_invalidation_formal_verification_2026-10-24.md
+  body-opaque (no generic, trait/mixin, inline, macro, comptime, and no
+  function without a stated return type), else n's full source. Plan: cache_invalidation_formal_verification_2026-10-24.md
   (known gaps cross_module_impl_set, inline_const_body, resolution_new_probe).
 
   Model: a source is (interface, bodies) — `split_inj` states the extractor
@@ -15,7 +15,8 @@
   Assumption (hypothesis `Reads`): m's object depends only on m's source,
   the module set, every other module's interface, the bodies of every
   NON-opaque module (bodies are copied only by generics/inline/trait default
-  methods/macros/comptime), and `extra`. Advice is woven as a CALL
+  methods/macros/comptime, or read for the return type of a function that
+  states none: hir_lowering/module_surface_tail_return_v1.spl), and `extra`. Advice is woven as a CALL
   (35.semantics/aspect_weave.spl, 50.mir/mir_aop_injection.spl), never by
   copying a body, so advice bodies need no special case.
 

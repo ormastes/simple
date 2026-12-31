@@ -24,6 +24,10 @@ use compiler.hir.hir_lowering.types.{hir_type_env_get}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.module_surface_tail_return_v1.{module_surface_own_tail_return_v1, module_surface_function_without_type_v1, module_surface_own_return_is_unknown_v1, module_surface_trait_states_no_result_v1, module_surface_states_no_value_v1, module_surface_method_without_type_v1, module_surface_generic_without_type_v1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.hir.hir_lowering.module_surface_registry.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{CallbackArityScanV1, ast_scan_callback_param_arity_v1}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
@@ -68,6 +72,10 @@ pub fn hir_ast_expr_statement_payload_v1(kind: StmtKind) -> Expr?:
                 return None
             Some(expr)
         case _: None
+
+fn method_call_place_v1(span: Span) -> i64:
+    """`a.b()` and `a.b().c()` start at the same place."""
+    span.start * 16777216 + span.end
 
 impl HirLowering:
     # Cycle-159 (v18, 2026-10-18): per-field type extraction in a fresh small
@@ -315,6 +323,8 @@ impl HirLowering:
             # value is still returned (dynamically) and a diagnostic says so --
             # never a silent Unit that drops the tail
             # (native_untyped_return_fn_drops_tail_value_2026-09-13).
+            if val own_tail = self.own_tail_return_type_v1(fn_decl):
+                return own_tail
             if val tail_value = self.tail_value_return_type_v1(fn_decl):
                 return tail_value
             return HirType(kind: HirTypeKind.Unit, span: fn_decl.span)
@@ -353,7 +363,7 @@ impl HirLowering:
             # effect, and the call's type would turn its value into the exit code.
             # A method that answers to a trait without a result returns nothing,
             # also when it ends in a call that returns bool.
-            val infer_call_tail = not self.ambient_bootstrap_enabled() and fn_decl.name != "main" and not self.typing_trait_method
+            val infer_call_tail = not self.ambient_bootstrap_enabled() and fn_decl.name != "main" and not self.trait_states_no_result_v1(fn_decl) and not self.surface_states_no_value_v1(fn_decl)
             match tail_expr.kind:
                 case ExprKind.StringLit(_, _):
                     if tail_index == 0:
@@ -402,7 +412,7 @@ impl HirLowering:
                     # an untyped function whose tail `if`/`match` joins a known
                     # payload with `nil`/optional must publish `Optional(payload)`
                     # instead of Unit.
-                    if not self.ambient_bootstrap_enabled() and tail_tuple_prefix_stays_v1(fn_body_stmts, tail_index):
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_prefix_stays_v1(fn_body_stmts, tail_index) and not self.trait_states_no_result_v1(fn_decl):
                         if val tail_opt_ret = self.tail_optional_branch_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span):
                             return Some(tail_opt_ret)
                     # Owner decision 2026-12-30: when all arms (including else /
@@ -420,6 +430,257 @@ impl HirLowering:
                 self.warning("[W-RET-INFER-001] untyped function '{fn_decl.name}' ends in a value whose type cannot be inferred; it is returned dynamically. Add '-> T'", fn_decl.span)
             return Some(HirType(kind: HirTypeKind.Any, span: fn_decl.span))
         None
+
+    me make_own_surface_v1():
+        """The surface of the module being lowered, when the caller gave no
+        registry. A surface is large: the callers read it where it is."""
+        if self.own_module_v1.len() == 0: return
+        if self.own_surface_v1.len() == 0:
+            val module: ParserModule = self.own_module_v1[0]
+            var modules: Dict<text, ParserModule> = {}
+            modules[module.name] = module
+            val made = module_surfaces_from_modules(modules, [SourceFile(path: self.module_filename, content: "", module_name: module.name)])
+            if made.is_err(): return
+            self.own_surface_v1 = [made.unwrap().surfaces[0]]
+
+    me trait_states_no_result_v1(fn_decl: ParserFunction) -> bool:
+        """A method that answers to a trait without a result returns nothing, also
+        when it ends in a call that returns bool. The surface says so to importers."""
+        val index = self.lowered_surface_index()
+        if index >= 0: return module_surface_trait_states_no_result_v1(self.module_surfaces.surfaces[index], fn_decl)
+        self.make_own_surface_v1()
+        self.own_surface_v1.len() > 0 and module_surface_trait_states_no_result_v1(self.own_surface_v1[0], fn_decl)
+
+    me own_tail_return_type_v1(fn_decl: ParserFunction) -> HirType?:
+        """What the frozen surface of this module says that `fn_decl` returns
+        (owner decision 2026-12-30: `fn a(): b()` returns what `b` returns).
+        Importers read the same row."""
+        val index = self.lowered_surface_index()
+        if index < 0:
+            self.make_own_surface_v1()
+            if self.own_surface_v1.len() == 0: return None
+        val written = if index >= 0: module_surface_own_tail_return_v1(self.module_surfaces.surfaces[index], fn_decl) else: module_surface_own_tail_return_v1(self.own_surface_v1[0], fn_decl)
+        if val found = written:
+            var foreign = false
+            for name in parser_type_named_dependencies(found):
+                # The type of an imported function may be one this module never names.
+                if not hir_dependency_is_builtin_type(name) and not hir_dependency_is_builtin_container(name) and not self.symbols.lookup_or_invalid(name).is_valid():
+                    if self.repair_singleton_declarer_type_v1(name, [], fn_decl.span).is_none():
+                        self.error("[E-RET-INFER-002] `{fn_decl.name}` returns `{name}`, which this module cannot name; import `{name}` or write the return type of `{fn_decl.name}`", fn_decl.span)
+                        return Some(HirType(kind: HirTypeKind.Error, span: fn_decl.span))
+                    foreign = true
+            if foreign: return Some(self.imported_surface_type(found, self.module_filename))
+            return Some(self.lower_type(found))
+        None
+
+    me surface_states_no_value_v1(fn_decl: ParserFunction) -> bool:
+        """The surface read the body to its end: there is no value to look for."""
+        val index = self.lowered_surface_index()
+        if index >= 0: return module_surface_states_no_value_v1(self.module_surfaces.surfaces[index], fn_decl)
+        self.make_own_surface_v1()
+        self.own_surface_v1.len() > 0 and module_surface_states_no_value_v1(self.own_surface_v1[0], fn_decl)
+
+    me require_block_value_v1(block: Block):
+        if block.stmts.len() == 0: return
+        if val last = hir_ast_expr_statement_payload_v1(block.stmts[block.stmts.len() - 1].kind): self.require_known_value_v1(last)
+
+    me require_known_value_v1(expr: Expr):
+        """A value is needed here. A function that is typed neither by hand nor
+        by its last expression cannot give one. A method is known only when its
+        receiver is lowered: `settle_method_value_v1` answers for it."""
+        match expr.kind:
+            case ExprKind.Call(callee, _):
+                val callee_expr: Expr = callee
+                match callee_expr.kind:
+                    case ExprKind.Ident(name): if not self.passed_on_calls_v1.contains_key(method_call_place_v1(expr.span)) and self.callee_without_type_v1(name): self.unknown_value_v1(name, self.defer_unknown_v1, expr.span)
+                    case _: ()
+            case ExprKind.MethodCall(_, _, _):
+                val place = method_call_place_v1(expr.span)
+                if not self.passed_on_calls_v1.contains_key(place): self.value_method_calls_v1[place] = self.defer_unknown_v1
+            case ExprKind.If(_, then_, else_):
+                val then_block: Block = then_
+                self.require_block_value_v1(then_block)
+                val else_opt: Block? = else_
+                if val else_block = else_opt: self.require_block_value_v1(else_block)
+            case ExprKind.IfChain(arms, else_):
+                for raw_arm in arms:
+                    val arm: IfArm = raw_arm
+                    self.require_block_value_v1(arm.then_)
+                val else_opt: Block? = else_
+                if val else_block = else_opt: self.require_block_value_v1(else_block)
+            case ExprKind.MatchCase(_, arms):
+                for raw_arm in arms:
+                    val arm: MatchArm = raw_arm
+                    self.require_block_value_v1(arm.body)
+            case ExprKind.Block(block) | ExprKind.UnsafeBlock(block, _):
+                val body: Block = block
+                self.require_block_value_v1(body)
+            case _: ()
+
+    me require_operand_values_v1(expr: Expr):
+        """Every part of `expr` whose value it takes; called before `expr` is lowered."""
+        match expr.kind:
+            case ExprKind.Call(_, args):
+                for used in args: self.require_known_value_v1(used.value)
+            case ExprKind.MethodCall(receiver, _, args):
+                self.require_known_value_v1(receiver)
+                for used in args: self.require_known_value_v1(used.value)
+            case ExprKind.StringLit(_, parts):
+                val parts_opt: [Interpolation]? = parts
+                if val held = parts_opt:
+                    for part in held: self.require_known_value_v1(part.expr)
+            case ExprKind.Binary(_, left, right) | ExprKind.NullCoalesce(left, right) | ExprKind.Index(left, right) | ExprKind.ArrayRepeat(left, right):
+                self.require_known_value_v1(left)
+                self.require_known_value_v1(right)
+            case ExprKind.Unary(_, inner) | ExprKind.Cast(inner, _) | ExprKind.Field(inner, _) | ExprKind.OptionalChain(inner, _) | ExprKind.ExistsCheck(inner) | ExprKind.ForceUnwrap(inner) | ExprKind.Try(inner):
+                self.require_known_value_v1(inner)
+            case ExprKind.Range(first, last, _, step):
+                for bound in [first, last, step]:
+                    val bound_opt: Expr? = bound
+                    if val used = bound_opt: self.require_known_value_v1(used)
+            case ExprKind.ArrayLit(items) | ExprKind.TupleLit(items) | ExprKind.SetLit(items):
+                for item in items: self.require_known_value_v1(item)
+            case ExprKind.DictLit(entries):
+                for entry in entries:
+                    self.require_known_value_v1(entry.0)
+                    self.require_known_value_v1(entry.1)
+            case ExprKind.StructLit(_, fields):
+                for field in fields: self.require_known_value_v1(field.1)
+            case ExprKind.If(cond, _, _): self.require_known_value_v1(cond)
+            case ExprKind.IfChain(arms, _):
+                for raw_arm in arms:
+                    val arm: IfArm = raw_arm
+                    self.require_known_value_v1(arm.cond)
+            case ExprKind.MatchCase(scrutinee, _): self.require_known_value_v1(scrutinee)
+            case ExprKind.Return(value):
+                val value_opt: Expr? = value
+                if val returned = value_opt: self.require_known_value_v1(returned)
+            case ExprKind.Assign(_, _, value): self.require_known_value_v1(value)
+            case _: ()
+
+    me unknown_value_v1(name: text, starts_binding: bool, span: Span):
+        if starts_binding: self.unknown_init_v1 = name
+        else: self.unknown_value_error_v1(name, span)
+
+    me begin_binding_v1(name: text, opens: bool, init: Expr) -> text:
+        """Before the value of `val name = init` is lowered. A name that nobody
+        reads needs no type; one that is taken apart or opened here does. Gives
+        what `end_binding_v1` puts back: a binding may stand inside another one."""
+        val outer = self.unknown_init_v1
+        self.unknown_init_v1 = ""
+        self.defer_unknown_v1 = not opens and not name.starts_with("(")
+        self.require_known_value_v1(init)
+        self.defer_unknown_v1 = false
+        outer
+
+    me end_binding_v1(symbol: SymbolId, outer: text, span: Span):
+        val unknown = self.unknown_init_v1
+        self.unknown_init_v1 = outer
+        if unknown == "": return
+        # Another function may read a variable of the module.
+        if self.module_const_spans.contains_key(symbol.id): self.unknown_value_error_v1(unknown, span)
+        else: self.unknown_locals_v1[symbol.id] = unknown
+
+    me read_binding_v1(symbol: SymbolId, span: Span):
+        if not self.unknown_locals_v1.contains_key(symbol.id): return
+        val unknown: text = self.unknown_locals_v1[symbol.id]
+        self.unknown_locals_v1.remove(symbol.id)
+        self.unknown_value_error_v1(unknown, span)
+
+    me pass_on_tail_values_v1(fn_decl: ParserFunction):
+        """The last expression of a function of unknown type may need unknown
+        values itself (`n * rec(n - 1)`): the error is for a use of the function."""
+        if fn_decl.has_return_type: return
+        val index = self.lowered_surface_index()
+        if index < 0:
+            self.make_own_surface_v1()
+            if self.own_surface_v1.len() == 0: return
+        val is_unknown = if index >= 0: module_surface_own_return_is_unknown_v1(self.module_surfaces.surfaces[index], fn_decl) else: module_surface_own_return_is_unknown_v1(self.own_surface_v1[0], fn_decl)
+        if is_unknown: self.pass_on_block_v1(fn_decl.body)
+
+    me pass_on_block_v1(block: Block):
+        if block.stmts.len() == 0: return
+        if val last = hir_ast_expr_statement_payload_v1(block.stmts[block.stmts.len() - 1].kind): self.pass_on_value_v1(last)
+
+    me pass_on_value_v1(expr: Expr):
+        match expr.kind:
+            case ExprKind.Call(_, _) | ExprKind.MethodCall(_, _, _): self.passed_on_calls_v1[method_call_place_v1(expr.span)] = true
+            case ExprKind.Binary(_, left, right) | ExprKind.NullCoalesce(left, right):
+                self.pass_on_value_v1(left)
+                self.pass_on_value_v1(right)
+            case ExprKind.Unary(_, inner) | ExprKind.ForceUnwrap(inner): self.pass_on_value_v1(inner)
+            case ExprKind.If(_, then_, else_):
+                val then_block: Block = then_
+                self.pass_on_block_v1(then_block)
+                val else_opt: Block? = else_
+                if val else_block = else_opt: self.pass_on_block_v1(else_block)
+            case ExprKind.IfChain(arms, else_):
+                for raw_arm in arms:
+                    val arm: IfArm = raw_arm
+                    self.pass_on_block_v1(arm.then_)
+                val else_opt: Block? = else_
+                if val else_block = else_opt: self.pass_on_block_v1(else_block)
+            case ExprKind.MatchCase(_, arms):
+                for raw_arm in arms:
+                    val arm: MatchArm = raw_arm
+                    self.pass_on_block_v1(arm.body)
+            case ExprKind.Block(block) | ExprKind.UnsafeBlock(block, _):
+                val body: Block = block
+                self.pass_on_block_v1(body)
+            case _: ()
+
+    me callee_without_type_v1(name: text) -> bool:
+        """Whether `name` is a function whose return type nobody knows."""
+        val symbol = self.symbols.lookup_or_invalid(name)
+        if not symbol.is_valid(): return false
+        # The symbol that the call binds says whose function it is; a name alone
+        # may mean another one inside a function that has its own `use`.
+        val key = "#{symbol.id}"
+        if val called = self.symbols.get_symbol_raw(symbol.id):
+            if called.kind != SymbolKind.Function or self.result_is_known_v1(called.type_): return false
+            if not self.untyped_callees_v1.contains_key(key):
+                val module_name = called.defining_module ?? ""
+                val is_own = module_name == "" or hir_symbol_owner_module(module_name) == hir_symbol_owner_module(self.module_filename)
+                val index = if is_own: self.lowered_surface_index() else: self.surface_index_for_name(module_name)
+                val declared = called.name.split(".").last() ?? name
+                self.untyped_callees_v1[key] = index >= 0 and (module_surface_function_without_type_v1(self.module_surfaces.surfaces[index], declared) or (is_own and module_surface_generic_without_type_v1(self.module_surfaces.surfaces[index], "", declared)))
+            return self.untyped_callees_v1[key]
+        false
+
+    fn result_is_known_v1(callable: HirType?) -> bool:
+        if val known = callable:
+            match known.kind:
+                case HirTypeKind.Function(_, given, _):
+                    match given.kind:
+                        case HirTypeKind.Unit: return false
+                        case _: return true
+                case _: return true
+        false
+
+    me settle_method_value_v1(method_id: i64, name: text, span: Span):
+        """The receiver of the call at `span` is lowered and `method_id` found."""
+        val place = method_call_place_v1(span)
+        if not self.value_method_calls_v1.contains_key(place): return
+        val starts_binding = self.value_method_calls_v1[place]
+        self.value_method_calls_v1.remove(place)
+        if method_id < 0: return
+        if val called = self.symbols.get_symbol_raw(method_id):
+            if self.result_is_known_v1(called.type_): return
+            val full_name: text = called.name
+            if not self.untyped_callees_v1.contains_key(full_name):
+                val names = full_name.split("::")
+                val owner = if names.len() == 2: names[0].split(".").last() ?? "" else: ""
+                val module_name = called.defining_module ?? ""
+                val index = if module_name == self.module_filename: self.lowered_surface_index() else: self.surface_index_for_name(module_name)
+                self.untyped_callees_v1[full_name] = owner != "" and index >= 0 and (module_surface_method_without_type_v1(self.module_surfaces.surfaces[index], owner, name) or (module_name == self.module_filename and module_surface_generic_without_type_v1(self.module_surfaces.surfaces[index], owner, name)))
+            if self.untyped_callees_v1[full_name]: self.unknown_value_v1(name, starts_binding, span)
+
+    me unknown_value_error_v1(name: text, span: Span):
+        var place = ""
+        if span.line > 0:
+            val file = if span.file != "": span.file else: self.module_filename
+            place = " at {file}:{span.line}:{span.col}"
+        self.error("[E-RET-INFER-002] the value of `{name}` is used{place}, but its type cannot be found from its last expression; write its return type (`fn {name}(..) -> T`)", span)
 
     me tail_concrete_non_unit_return_v1(ret: HirType) -> HirType?:
         """`ret` if it is a concrete non-Unit return type with no unresolved type params."""
@@ -1745,6 +2006,15 @@ impl HirLowering:
         # Owner binders belong to the imported declaration, not the importer.
         # Restore the scope before its method symbol is defined, so that symbol
         # remains visible after this temporary binder scope is popped.
+        # `Self` in the signature is that owner, not a type of the importer.
+        val importer_self_type = self.current_method_self_type
+        self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(owner_symbol, []), span: callable.span))
+        val callable_type = self.owner_callable_type_v1(callable, imported_module_name, owner_symbol, owner_type_params)
+        self.current_method_self_type = importer_self_type
+        callable_type
+
+    me owner_callable_type_v1(callable: ModuleSurfaceCallable, imported_module_name: text, owner_symbol: SymbolId, owner_type_params: [ParserTypeParam]) -> HirType?:
+        """The part of the function above that runs with the owner as `Self`."""
         if owner_type_params.len() == 0:
             return self.declared_imported_surface_callable_type(
                 callable, imported_module_name, Some(owner_symbol))
