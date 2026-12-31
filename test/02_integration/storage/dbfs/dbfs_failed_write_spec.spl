@@ -32,6 +32,8 @@ var _fail_lba: i64 = -1
 var _fail_left: i64 = 0
 var _damage: text = ""
 var _failed: i64 = 0
+# Reads of this sector fail until a write to it succeeds.
+var _unreadable_lba: i64 = -1
 
 struct FaultDevice:
     blocks: i64
@@ -50,6 +52,7 @@ fn damaged(old: [u8], new: [u8], kind: text) -> [u8]:
 impl BlockDevice for FaultDevice:
     me fn read_sector(lba: u64) -> Result<[u8], text>:
         if lba as i64 >= self.blocks: return Err("range")
+        if lba as i64 == _unreadable_lba: return Err("unreadable")
         Ok(_written[lba as i64])
     me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
         val at = lba as i64
@@ -60,6 +63,7 @@ impl BlockDevice for FaultDevice:
             _written[at] = damaged(_written[at], data, _damage)
             return Err("injected")
         _written[at] = data
+        if at == _unreadable_lba: _unreadable_lba = -1
         Ok(true)
     fn sector_size() -> u32:
         _sector_size as u32
@@ -75,6 +79,7 @@ fn fresh(sector_size: i64) -> DbFsDriver:
     _flushed = _written
     _sector_size = sector_size
     _fail_lba = -1
+    _unreadable_lba = -1
     _failed = 0
     DbFsDriver.open_on_device(FaultDevice(blocks: BLOCKS), 0, BLOCKS).unwrap()
 
@@ -212,6 +217,32 @@ describe "DBFS fsync after a failed device write":
             expect(put(driver, "/a", "third")).to_equal(true)
             expect(sync(driver, "/a").is_ok()).to_equal(true)
             expect(after_power_cut(["/a", "/b"])).to_equal("third,second")
+
+    it "writes a checkpoint to a slot that cannot be read":
+        for failures in [0, 1]:
+            step("The unused slot is unreadable; {failures} write(s) to it fail before one succeeds")
+            val driver = fresh(512)
+            expect(put(driver, "/a", "first")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            _unreadable_lba = SLOT1
+            fail_writes(SLOT1, failures, "garbage")
+            expect(put(driver, "/a", "second")).to_equal(failures == 0)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            val shown = if failures == 0: "second" else: "first"
+            expect(state(driver, ["/a"])).to_equal(shown)
+            expect(after_power_cut(["/a"])).to_equal(shown)
+
+    it "restores a pending checkpoint whose sector became unreadable":
+        val driver = fresh(512)
+        expect(put(driver, "/a", "first")).to_equal(true)
+        expect(sync(driver, "/a").is_ok()).to_equal(true)
+        expect(put(driver, "/b", "second")).to_equal(true)
+        _unreadable_lba = SLOT1
+        fail_writes(SLOT1, 1, "garbage")
+        expect(put(driver, "/a", "refused")).to_equal(false)
+        expect(_failed).to_equal(1)
+        expect(sync(driver, "/a").is_ok()).to_equal(true)
+        expect(after_power_cut(["/a", "/b"])).to_equal("first,second")
 
 fn _tail_sector(content: text) -> i64:
     """The data sector that starts with `content`."""

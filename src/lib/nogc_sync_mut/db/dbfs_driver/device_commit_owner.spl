@@ -132,6 +132,9 @@ var _owner_durable_slots: [i32] = []
 var _owner_pending_generations: [i64] = []
 var _owner_pending_slots: [i32] = []
 var _owner_pending_dirty: [bool] = []
+# The checkpoint sector as written; it must survive a failed rewrite even
+# when the device cannot read it any more.
+var _owner_pending_sectors: [[u8]] = []
 var _owner_device_dirty: [bool] = []
 # Sector a failed write left in an unknown state, and what it held before.
 # -1 = none.  Every write and flush settles it first, so there is at most one.
@@ -261,6 +264,7 @@ fn _device_register_locked(inst_id: i64, dev: BlockDevice) -> Result<bool, FsErr
     _owner_pending_generations.push(0)
     _owner_pending_slots.push(-1)
     _owner_pending_dirty.push(false)
+    _owner_pending_sectors.push([])
     _owner_device_dirty.push(false)
     _owner_suspect_lbas.push(-1)
     _owner_suspect_bytes.push([])
@@ -279,6 +283,7 @@ fn _device_unregister_locked(inst_id: i64) -> Result<bool, FsError>:
     _owner_pending_generations.remove(idx)
     _owner_pending_slots.remove(idx)
     _owner_pending_dirty.remove(idx)
+    _owner_pending_sectors.remove(idx)
     _owner_device_dirty.remove(idx)
     _owner_suspect_lbas.remove(idx)
     _owner_suspect_bytes.remove(idx)
@@ -754,6 +759,7 @@ fn _device_recover_locked(inst_id: i64, base_block: i64, block_count: i64) -> Re
     _owner_device_dirty[idx] = false
     _owner_suspect_lbas[idx] = -1
     _owner_suspect_bytes[idx] = []
+    _owner_pending_sectors[idx] = []
     _owner_next_offsets[idx] = chosen.next_offset
     for entry in chosen.entries:
         if not entry.is_dir:
@@ -781,14 +787,19 @@ fn _device_persist_namespace_locked(inst_id: i64, base_block: i64, block_count: 
         return Err(encoded.unwrap_err())
     _settle_suspect_sector(idx)?
     val lba = _namespace_lba(base_block, block_count, slot)
-    val before = _owner_devices[idx].read_sector(lba)
-    if before.is_err():
-        return Err(FsError.IoError(code: 0u32))
-    _write_sector_or_restore(idx, lba, _pad_sector(before.unwrap(), sector_size), encoded.unwrap())?
+    var before = _owner_pending_sectors[idx]
+    if not _owner_pending_dirty[idx]:
+        # An unreadable slot holds nothing to save, and a write can heal it:
+        # zeros are an empty slot, which recovery never chooses.
+        val present = _owner_devices[idx].read_sector(lba)
+        before = _pad_sector(if present.is_err(): [] else: present.unwrap(), sector_size)
+    val sector = encoded.unwrap()
+    _write_sector_or_restore(idx, lba, before, sector)?
     _owner_device_dirty[idx] = true
     _owner_pending_generations[idx] = generation
     _owner_pending_slots[idx] = slot
     _owner_pending_dirty[idx] = true
+    _owner_pending_sectors[idx] = sector
     Ok(generation)
 
 fn _device_flush_locked(inst_id: i64) -> Result<bool, FsError>:
@@ -807,6 +818,7 @@ fn _device_flush_locked(inst_id: i64) -> Result<bool, FsError>:
         _owner_pending_generations[idx] = 0
         _owner_pending_slots[idx] = -1
         _owner_pending_dirty[idx] = false
+        _owner_pending_sectors[idx] = []
     _owner_device_dirty[idx] = false
     Ok(true)
 
