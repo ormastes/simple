@@ -161,6 +161,9 @@ snapshot() {
 # that was not closed in old_sdn. Verified split-repo superseded transfers
 # (status=closed + effective bug_disposition=superseded + immutable 40-hex
 # ormastes/simple-* blob URL matching <bug_id>.sdn) emit kind=superseded;
+# verified obsolete closures (status=closed + effective bug_disposition=obsolete
+# + non-empty repo-relative decision_ref existing at tip, mirroring Tracking v2
+# §9 Step 1 allowed_non_fix_terminal) emit kind=obsolete;
 # all other transitions (including status=fixed) require close_evidence specs.
 # When POLICY_OUT is set, also write "<bug_id>\t<reason>" lines for v2
 # tracking-policy violations detectable without a Simple binary (mirroring
@@ -348,6 +351,13 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shard
         if (length(sha) != 40) return 0
         tail = substr(rest, p)
         return (tail == "/doc/08_tracking/bug/db/" id ".sdn")
+    }
+    function valid_obsolete_ref(ref) {
+        if (ref == "") return 0
+        if (substr(ref, 1, 1) == "/" || substr(ref, length(ref), 1) == "/") return 0
+        if (index(ref, "..") > 0 || index(ref, "//") > 0 || index(ref, "\\") > 0 || index(ref, ":") > 0) return 0
+        if (ref ~ /(^|\/)\.($|\/)/ || ref ~ /[ \t\r\n]/) return 0
+        return 1
     }
     BEGIN {
         oldf = ENVIRON["OLD_SDN"]
@@ -550,6 +560,8 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shard
             id = closed[i]
             if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "superseded" && valid_superseded_ref(id, eff_dref[id])) {
                 printf "%s\tsuperseded\t%s\n", id, eff_dref[id]
+            } else if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "obsolete" && valid_obsolete_ref(eff_dref[id])) {
+                printf "%s\tobsolete\t%s\n", id, eff_dref[id]
             } else {
                 printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
                 if (polf != "") {
@@ -756,7 +768,7 @@ run_scan() {
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
         _scan_end 2; return $?
     fi
-    _checked=0; _superseded=0; _bad=""
+    _checked=0; _superseded=0; _obsolete=0; _bad=""
     while IFS= read -r _pline; do
         [ -n "$_pline" ] || continue
         _pid=${_pline%%"$_TAB"*}
@@ -766,6 +778,8 @@ run_scan() {
     done < "$_tmp/policy_bad"
     : > "$_tmp/need_cat"
     : > "$_tmp/cat.in"
+    : > "$_tmp/need_obs"
+    : > "$_tmp/obs.in"
     while IFS= read -r _line; do
         [ -n "$_line" ] || continue
         _id=${_line%%"$_TAB"*}
@@ -775,6 +789,11 @@ run_scan() {
         _checked=$((_checked + 1))
         if [ "$_kind" = superseded ]; then
             _superseded=$((_superseded + 1))
+            continue
+        fi
+        if [ "$_kind" = obsolete ]; then
+            printf '%s\t%s\n' "$_id" "$_ev" >> "$_tmp/need_obs"
+            printf '%s:%s\n' "$_new" "$_ev" >> "$_tmp/obs.in"
             continue
         fi
         if [ -n "$_ev" ]; then _r=${_ev%% *}; _p=${_ev#* }; else _r=""; _p=""; fi
@@ -822,13 +841,40 @@ run_scan() {
         done < "$_tmp/need_cat"
         exec 3<&-
     fi
+    if [ -s "$_tmp/obs.in" ]; then
+        if ! git cat-file --batch-check='%(objecttype) %(objectname)' < "$_tmp/obs.in" > "$_tmp/obs.out" 2>/dev/null; then
+            echo "ERROR — nothing was checked (cannot verify obsolete decision_ref files at $_new)"
+            _scan_end 2; return $?
+        fi
+        exec 3< "$_tmp/obs.out"
+        while IFS= read -r _line; do
+            [ -n "$_line" ] || continue
+            _id=${_line%%"$_TAB"*}
+            _dref=${_line#*"$_TAB"}
+            if ! IFS= read -r _cat_obs <&3; then
+                exec 3<&-
+                echo "ERROR — nothing was checked (cannot verify obsolete decision_ref files at $_new)"
+                _scan_end 2; return $?
+            fi
+            case "$_cat_obs" in
+                'blob '[0-9a-f]*) _obsolete=$((_obsolete + 1)) ;;
+                *) _bad="$_bad
+  $_id: obsolete decision_ref file not found at $_new: $_dref" ;;
+            esac
+        done < "$_tmp/need_obs"
+        exec 3<&-
+    fi
     if [ -n "$_bad" ]; then
         printf '%s\n' "$_bad"
         echo "FAIL — $_checked transition(s) checked in $_range, close evidence missing or invalid (see above)"
         _scan_end 1; return $?
     fi
-    if [ "$_superseded" -gt 0 ]; then
+    if [ "$_superseded" -gt 0 ] && [ "$_obsolete" -gt 0 ]; then
+        echo "PASS — $_checked transition(s) checked in $_range ($_superseded verified split-repo superseded, $_obsolete verified obsolete), every close valid"
+    elif [ "$_superseded" -gt 0 ]; then
         echo "PASS — $_checked transition(s) checked in $_range ($_superseded verified split-repo superseded), every close valid"
+    elif [ "$_obsolete" -gt 0 ]; then
+        echo "PASS — $_checked transition(s) checked in $_range ($_obsolete verified obsolete), every close valid"
     else
         echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
     fi
@@ -964,6 +1010,18 @@ selftest() (
     _commit_tracked sup-non-sha; _expect "superseded URL with non-40-hex ref fails" 1
     _shard_disp b1 closed wontfix "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
     _commit_tracked sup-wontfix; _expect "closed with wontfix disposition fails" 1
+    printf '# b1 obsolete decision\n' > doc/08_tracking/bug/b1.md
+    _shard b1 open ""; git add doc/08_tracking/bug/b1.md "$SHARDS/b1.sdn" && git commit -qm shard-reopen-obs; _head_sha || return 2
+    _shard_disp b1 closed obsolete "doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-valid; _expect "closed obsolete with existing repo decision_ref passes" 0
+    _shard_disp b1 fixed obsolete "doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-fixed; _expect "fixed status is never exempted by obsolete" 1
+    _shard_disp b1 closed obsolete ""
+    _commit_tracked obs-empty-ref; _expect "closed obsolete with empty decision_ref fails" 1
+    _shard_disp b1 closed obsolete "doc/08_tracking/bug/missing.md"
+    _commit_tracked obs-missing-ref; _expect "closed obsolete with missing decision_ref file fails" 1
+    _shard_disp b1 closed obsolete "/abs/doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-abs-ref; _expect "closed obsolete with absolute decision_ref fails" 1
     _shard_pol() { # <id> <status> <component_id> <route_ref> <extra_selectors>
         { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
           _row "$1" "$2"; echo
@@ -1099,10 +1157,10 @@ selftest() (
         "    b1, crit_1, r1, pass, 1, linux_x86_64, native, llvm, stage2, abc123, , doc.md, 2026-12-29" ""
     _commit_tracked v2-scoped-good; _expect "closing scoped bug with matching selectors and pass receipt passes" 0
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (49 fixtures)"; return 0
+    echo "selftest ok (54 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 49 fixtures.
+# Cache only a successful implicit run of the hermetic 54 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -1156,7 +1214,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (49 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (54 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"
