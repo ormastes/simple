@@ -61,7 +61,10 @@ evicted and swept kept its snapshot byte for byte and finished correctly.
 - The chunk writer's branch for a chunk that disappears between two checks has no test of its own; only the
   four-process run reaches it.
 - A snapshot past the age limit can be evicted between the moment a new build selects it and the moment that build
-  writes its lease. Seen only with age 0, in a test that publishes without pause. A build whose snapshot file is
+  writes its lease. Seen only with age 0. 2026-12-31: a build was stopped between publish and lease while a second build ran. With
+  age 0 it lost its snapshot and ended with rc 1 (`snapshot-open-inventory-mismatch`) in 3 of 3 runs; with the default
+  age of 600 s it kept it and succeeded in 2 of 2. One unforced failure (rc 1, one of two parallel builds, age 0, log
+  lost) fits this but was not seen again in 35 parallel pairs. A build whose snapshot file is
   missing or changed stops with an error (`entry-closure-selection-invalid`, `frozen-source-content-mismatch`).
 
 - A one-line program still gets a snapshot of all of `src` (22342 files, 273 MB for the first one).
