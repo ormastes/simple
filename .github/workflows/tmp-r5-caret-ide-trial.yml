@@ -76,7 +76,7 @@ jobs:
           ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
           path: _simple_stdlib
           persist-credentials: false
-          sparse-checkout: |
+          sparse-checkout: &caret_modules |
             src/lib
             src/compiler
             src/app/bootstrap_builder
@@ -210,6 +210,7 @@ jobs:
           set -euo pipefail
           mv _trial "$RUNNER_TEMP/trial"; p=$RUNNER_TEMP/trial/.github/trial
           git apply "$p/caret-fixes.patch"
+          case "$GROUP" in *devhub-*) git apply "$p/caret-adapters.patch" ;; esac
           (cd _simple_stdlib && git apply "$p/sj.patch")
           # One line of the library, not reviewed: matched.unwrap() in sqlite_format/wimage.spl.
           case "$GROUP" in other-1) (cd _simple_stdlib && git apply "$p/wimage-not-reviewed.patch"); echo "TRIAL NOTE: other-1 with a library fix that is not reviewed" ;; esac
@@ -236,7 +237,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        group: [office, parts, ide, gui, desktop]
+        group: [ide, gui, desktop]
     steps:
       - name: simple-ide, head of 55
         uses: actions/checkout@v5
@@ -350,9 +351,46 @@ jobs:
           done
           for i in 1 2; do rc=0; NATIVE_SPEC=$i timeout 120 out/sqlw-after || rc=$?; echo "SQLW spec $i: exit=$rc"; done
 
+  # The specs of the four adapters with rc.87 too, on the last state of 101 that pins it.
+  adapters_rc87:
+    needs: sj
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-caret-suite
+          ref: f8b8f7e03c103b1b332a0980a5ec784668c332a5
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+          path: _simple_stdlib
+          persist-credentials: false
+          sparse-checkout: *caret_modules
+      - *smux
+      - *patches
+      - run: sh scripts/ci/pins.shs
+      - name: The released compiler, verified by the script of Caret
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/fetch_compiler.shs linux-x86_64
+      - name: Group devhub-1 with rc.87
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: |
+          set -eu
+          mv _trial "$RUNNER_TEMP/trial"
+          git apply "$RUNNER_TEMP/trial/.github/trial/caret-adapters-rc87.patch"; git diff --stat | tail -n 1
+          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=13G -p OOMPolicy=continue \
+            env PATH="$PATH" HOME="$HOME" sh scripts/ci/run_specs.shs devhub-1
+      - *logs
+
   # The same program built by rc.87 and by 3bc027ac5fe on one machine, both sampled.
   growth:
-    needs: sj
+    needs: adapters_rc87
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 170
