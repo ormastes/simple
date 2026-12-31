@@ -1,0 +1,44 @@
+# Repro spec for ramfs_mkdir_through_mount_table_creates_nothing_2026-12-31:
+# MountTable.mkdir on RamFS previously answered Ok without creating the directory,
+# and stat/opendir ignored the path.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/ramfs.spl
+
+use std.spec.{describe, it, expect, step}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{MountOptions}
+
+fn _mounted_ramfs_table() -> MountTable:
+    var table = MountTable.new()
+    table.mount("/", DriverInstance.RamFs(driver: RamFsDriver.new()), MountOptions.default()).unwrap()
+    table
+
+describe "RamFS MountTable.mkdir reproducer":
+    it "actually creates a directory visible to stat and readdir":
+        step("Mount RamFS at / and verify /work does not exist yet")
+        var table = _mounted_ramfs_table()
+        expect(table.stat("/work").unwrap_err()).to_equal(FsError.NotFound)
+
+        step("Create /work through MountTable.mkdir and stat it")
+        expect(table.mkdir("/work", 0o755u32).is_ok()).to_equal(true)
+        val st = table.stat("/work").unwrap()
+        expect(st.is_dir).to_equal(true)
+        expect(st.is_file).to_equal(false)
+
+        step("Read root directory through MountTable and observe work entry")
+        val root_dh = table.opendir("/").unwrap()
+        val entries = table.readdir(root_dh).unwrap()
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].name).to_equal("work")
+        expect(entries[0].is_dir).to_equal(true)
+        expect(table.closedir(root_dh).is_ok()).to_equal(true)
+
+    it "allows rmdir on a directory created through MountTable.mkdir":
+        step("Create and remove /temp through MountTable")
+        var table = _mounted_ramfs_table()
+        expect(table.mkdir("/temp", 0o755u32).is_ok()).to_equal(true)
+        expect(table.rmdir("/temp").is_ok()).to_equal(true)
+        expect(table.stat("/temp").unwrap_err()).to_equal(FsError.NotFound)
