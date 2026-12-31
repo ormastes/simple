@@ -1,0 +1,157 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/seed_full_cli_build_links_windows_imports_on_linux_2026-12-31.sdn
+#
+# Scans windows_process_owner_abi.spl and windows_process_owner.spl using the
+# Linux x86_64 @when branch projection and verifies that:
+# 1. Zero raw Win32 extern calls remain active outside @when(os="windows"):
+#    on non-Windows targets (preventing unresolved GetModuleFileNameW,
+#    GetProcessHeap, HeapAlloc, HeapFree, UpdateProcThreadAttribute, and any
+#    other kernel32/bcrypt symbol from entering Linux link closures).
+# 2. Both Win32 (arch="x86") and Win64 implementations remain intact inside
+#    @when(os="windows"): so Windows builds keep full native functionality.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+fn _eval_linux_x64_when(cond: text) -> bool:
+    val c = cond.trim()
+    if c.contains("os="):
+        return c.contains("os=\"linux\"")
+    if c.contains("arch="):
+        return c.contains("arch=\"x86_64\"")
+    true
+
+fn _project_linux_x64_lines(source: text) -> [text]:
+    val lines = source.split("\n")
+    var stack_active: [bool] = []
+    var stack_taken: [bool] = []
+    var active_lines: [text] = []
+    for line in lines:
+        val s = line.trim()
+        if s.starts_with("@when(") and s.ends_with("):"):
+            val cond = s.substring(6, s.len() - 2)
+            val cond_ok = _eval_linux_x64_when(cond)
+            var parent = true
+            for flag in stack_active:
+                if not flag: parent = false
+            stack_active.push(parent and cond_ok)
+            stack_taken.push(cond_ok)
+            continue
+        if s.starts_with("@elif(") and s.ends_with("):"):
+            if stack_active.len() > 0:
+                val cond = s.substring(6, s.len() - 2)
+                val last = stack_active.len() - 1
+                val taken = stack_taken[last]
+                var parent = true
+                var idx = 0
+                while idx < last:
+                    if not stack_active[idx]: parent = false
+                    idx = idx + 1
+                val cond_ok = (not taken) and _eval_linux_x64_when(cond)
+                stack_active[last] = parent and cond_ok
+                stack_taken[last] = taken or cond_ok
+            continue
+        if s == "@else:" or s == "@else":
+            if stack_active.len() > 0:
+                val last = stack_active.len() - 1
+                val taken = stack_taken[last]
+                var parent = true
+                var idx = 0
+                while idx < last:
+                    if not stack_active[idx]: parent = false
+                    idx = idx + 1
+                stack_active[last] = parent and (not taken)
+                stack_taken[last] = true
+            continue
+        if s == "@end":
+            if stack_active.len() > 0:
+                stack_active = stack_active[0:stack_active.len() - 1]
+                stack_taken = stack_taken[0:stack_taken.len() - 1]
+            continue
+        var is_active = true
+        for flag in stack_active:
+            if not flag: is_active = false
+        if is_active:
+            active_lines.push(line)
+    active_lines
+
+fn _find_active_win32_calls(path: text, symbols: [text]) -> [text]:
+    val source = file_read(path)
+    val active = _project_linux_x64_lines(source)
+    var hits: [text] = []
+    for line in active:
+        val s = line.trim()
+        if s.starts_with("#") or s.starts_with("extern fn ") or s.starts_with("use ") or s.starts_with("pub use ") or s.starts_with("export "):
+            continue
+        for sym in symbols:
+            val needle = sym + "("
+            if s.contains(needle):
+                hits.push(sym)
+    hits
+
+describe "Windows process owner Linux link prevention":
+    it "has zero active Win32 calls in windows_process_owner_abi.spl on Linux x86_64":
+        val symbols = [
+            "GetModuleFileNameW",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "UpdateProcThreadAttribute",
+            "CreateProcessW",
+            "CreateProcessAsUserW",
+            "CreateJobObjectW",
+            "CloseHandle",
+            "CreateFileW",
+            "InitializeProcThreadAttributeList",
+            "DeleteProcThreadAttributeList"
+        ]
+        val hits = _find_active_win32_calls("src/lib/nogc_sync_mut/io/windows_process_owner_abi.spl", symbols)
+        expect(hits.len()).to_equal(0)
+
+    it "has zero active Win32 calls in windows_process_owner.spl on Linux x86_64":
+        val symbols = [
+            "GetModuleFileNameW",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "UpdateProcThreadAttribute",
+            "CreateProcessW",
+            "CreateProcessAsUserW",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "ResumeThread",
+            "WaitForSingleObject",
+            "TerminateJobObject",
+            "TerminateProcess",
+            "CloseHandle",
+            "GetExitCodeProcess",
+            "QueryInformationJobObject",
+            "GetTickCount64",
+            "Sleep",
+            "CreateFileW",
+            "InitializeProcThreadAttributeList",
+            "DeleteProcThreadAttributeList",
+            "GetLastError",
+            "GetTokenInformation",
+            "GetFileInformationByHandleEx",
+            "ReadFile",
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCreateHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptDestroyHash",
+            "BCryptCloseAlgorithmProvider"
+        ]
+        val hits = _find_active_win32_calls("src/lib/nogc_sync_mut/io/windows_process_owner.spl", symbols)
+        expect(hits.len()).to_equal(0)
+
+    it "preserves Win32 x86 and Win64 wrapper implementations inside @when(os=\"windows\")":
+        val abi_src = file_read("src/lib/nogc_sync_mut/io/windows_process_owner_abi.spl")
+        expect(abi_src).to_contain("GetProcessHeap() as i64")
+        expect(abi_src).to_contain("HeapAlloc(heap as u32, 8u32, size as u32) as i64")
+        expect(abi_src).to_contain("HeapFree(heap as u32, 0u32, allocation as u32)")
+        expect(abi_src).to_contain("GetModuleFileNameW(module as u32, buffer as u32, capacity as u32) as i64")
+        expect(abi_src).to_contain("UpdateProcThreadAttribute(attributes as u32, 0u32, kind as u32, value as u32, size as u32, 0u32, 0u32)")
+        expect(abi_src).to_contain("HeapAlloc(heap, 8u32, size as u64)")
+        expect(abi_src).to_contain("UpdateProcThreadAttribute(attributes, 0u32, kind as u64, value, size as u64, 0, 0)")

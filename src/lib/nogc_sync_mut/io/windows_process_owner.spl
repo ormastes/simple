@@ -2,10 +2,12 @@
 # Ownership is represented by a nonreused slot, not an OS PID. Copied leases
 # refer to the same slot, so collecting one invalidates every copy before handles
 # can be recycled. This owner is single-threaded and bounded to 100000 starts.
+@when(os="windows"):
 use std.nogc_sync_mut.io.windows_process_owner_abi.{GlobalMemoryStatusEx, HeapFree, CreateProcessW, CreateProcessAsUserW, GetTokenInformation, CreateJobObjectW, SetInformationJobObject, AssignProcessToJobObject, ResumeThread, WaitForSingleObject, TerminateJobObject, TerminateProcess, CloseHandle, GetExitCodeProcess, QueryInformationJobObject, GetTickCount64, Sleep, CreateFileW, InitializeProcThreadAttributeList, UpdateProcThreadAttribute, DeleteProcThreadAttributeList, GetLastError}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{GetFileInformationByHandleEx, ReadFile, BCryptOpenAlgorithmProvider, BCryptCreateHash, BCryptHashData, BCryptFinishHash, BCryptDestroyHash, BCryptCloseAlgorithmProvider}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{windows_abi_pointer_bytes, windows_abi_pointer_bits, windows_abi_size_t_max, windows_abi_read_ptr, windows_abi_write_ptr, windows_abi_handle_is_invalid, windows_abi_get_process_heap, windows_abi_heap_alloc, windows_abi_heap_free, windows_abi_update_proc_thread_attribute, windows_abi_security_attributes_size, windows_abi_security_attributes_inherit_offset, windows_abi_startupinfo_flags_offset, windows_abi_startupinfo_std_input_offset, windows_abi_startupinfo_std_output_offset, windows_abi_startupinfo_std_error_offset, windows_abi_startupinfoex_size, windows_abi_startupinfoex_attr_list_offset, windows_abi_process_info_size, windows_abi_process_info_process_offset, windows_abi_process_info_thread_offset, windows_abi_process_info_pid_offset, windows_abi_job_extended_limit_size, windows_abi_job_limit_flags_offset, windows_abi_job_active_limit_offset, windows_abi_job_memory_limit_offset, windows_abi_job_peak_memory_offset, windows_abi_job_basic_accounting_size, windows_abi_file_attribute_tag_info_size}
 use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u16, volatile_write_u32, volatile_write_u64, volatile_read_u8, volatile_read_u32, volatile_read_u64}
+@end
 use std.nogc_sync_mut.io.windows_process_text.{windows_process_wide_linear_v1, windows_process_quote_arg_linear_v1}
 pub use std.nogc_sync_mut.io.windows_process_text.{windows_process_path_valid_v1}
 pub use std.nogc_sync_mut.io.windows_memory_headroom_v1.{windows_available_memory_headroom_v1, windows_capacity_headroom_v1,
@@ -205,6 +207,7 @@ fn _windows_process_wide_v1(heap: i64, value: text) -> i64:
 
 @unsafe(reason: "caller owns file handle and temporary UTF16 storage", capabilities: [ffi, raw_ptr])
 fn _windows_process_file_v1(heap: i64, path: text, access: u32, sharing: u32, security: i64, disposition: u32) -> i64:
+    @when(os="windows"):
     val wide = _windows_process_wide_v1(heap, path)
     if wide == 0: return 0
     var attributes = 128u32
@@ -213,9 +216,13 @@ fn _windows_process_file_v1(heap: i64, path: text, access: u32, sharing: u32, se
     val _free = HeapFree(heap, 0u32, wide)
     if handle == -1: return 0
     handle
+    @else:
+    0
+    @end
 
 @unsafe(reason: "opens exact directory metadata without following reparse points and closes all native resources", capabilities: [ffi, raw_ptr])
 fn windows_process_directory_no_follow_v1(path: text) -> bool:
+    @when(os="windows"):
     val heap = windows_abi_get_process_heap()
     if heap == 0: return false
     val wide = _windows_process_wide_v1(heap, path)
@@ -237,11 +244,15 @@ fn windows_process_directory_no_follow_v1(path: text) -> bool:
     val _free_path = windows_abi_heap_free(heap, wide)
     val _free_metadata = windows_abi_heap_free(heap, metadata)
     valid
+    @else:
+    false
+    @end
 
 export windows_process_directory_no_follow_v1
 
 @unsafe(reason: "read-only share prevents writes, renames and replacement while digest is checked", capabilities: [ffi])
 fn _windows_process_pin_v1(heap: i64, path: text, digest: text) -> i64:
+    @when(os="windows"):
     if digest.len() != 64: return 0
     val handle = _windows_process_file_v1(heap, path, 2147483648u32, 1u32, 0, 3u32)
     if handle == 0: return 0
@@ -249,11 +260,15 @@ fn _windows_process_pin_v1(heap: i64, path: text, digest: text) -> i64:
         val _closed = CloseHandle(handle)
         return 0
     handle
+    @else:
+    0
+    @end
 
 # Hash the exact pinned file handle, not a second path lookup. Reparse points
 # and directories are rejected from handle metadata before any data is read.
 @unsafe(reason: "streaming SHA256 retains file and hash identities until finalization", capabilities: [ffi, raw_ptr])
 fn _windows_process_hash_handle_v1(heap: i64, file: i64) -> text:
+    @when(os="windows"):
     val metadata = windows_abi_heap_alloc(heap, windows_abi_file_attribute_tag_info_size())
     val provider_slot = windows_abi_heap_alloc(heap, windows_abi_pointer_bytes())
     val hash_slot = windows_abi_heap_alloc(heap, windows_abi_pointer_bytes())
@@ -313,9 +328,13 @@ fn _windows_process_hash_handle_v1(heap: i64, file: i64) -> text:
             if HeapFree(heap, 0u32, address) == 0: valid = false
     if not valid: return ""
     digest
+    @else:
+    ""
+    @end
 
 @unsafe(reason: "bounded Windows file hashing owns and closes its exact file handle", capabilities: [ffi])
 fn windows_process_file_digest_v1(path: text) -> text:
+    @when(os="windows"):
     val heap = windows_abi_get_process_heap()
     if heap == 0: return ""
     val file = _windows_process_file_v1(heap, path, 2147483648u32, 1u32, 0, 3u32)
@@ -323,9 +342,13 @@ fn windows_process_file_digest_v1(path: text) -> text:
     val digest = _windows_process_hash_handle_v1(heap, file)
     if CloseHandle(file) == 0: return ""
     digest
+    @else:
+    ""
+    @end
 
 @unsafe(reason: "observes owned JobObject membership with bounded cleanup wait", capabilities: [ffi, raw_ptr])
 fn _windows_process_empty_v1(job: i64, accounting: i64, budget_ms: u64) -> bool:
+    @when(os="windows"):
     val deadline = GetTickCount64() + budget_ms
     while true:
         if QueryInformationJobObject(job, 1, accounting, 48u32, 0) == 0: return false
@@ -333,15 +356,22 @@ fn _windows_process_empty_v1(job: i64, accounting: i64, budget_ms: u64) -> bool:
         if GetTickCount64() >= deadline: return false
         Sleep(10u32)
     false
+    @else:
+    false
+    @end
 
 @unsafe(reason: "closed handles never escape admission failure", capabilities: [ffi, raw_ptr])
 fn _windows_process_failed_child_v1(job: i64, process: i64, accounting: i64) -> bool:
+    @when(os="windows"):
     if process == 0: return true
     val _job_killed = TerminateJobObject(job, 125u32)
     val _child_killed = TerminateProcess(process, 125u32)
     val reaped = WaitForSingleObject(process, 10000u32) == 0u32
     val empty = _windows_process_empty_v1(job, accounting, 10000u64)
     reaped and empty
+    @else:
+    false
+    @end
 
 # Root process of a contained launch gets an explicit security descriptor equal to the
 # token default DACL ({scope SID, user, SYSTEM}), so a sibling scope cannot open it even
@@ -349,6 +379,7 @@ fn _windows_process_failed_child_v1(job: i64, process: i64, accounting: i64) -> 
 # token buffer, size slot] (heap allocations the caller frees), or [] on any failure.
 @unsafe(reason: "copies the token default DACL pointer into an absolute Win64 security descriptor", capabilities: [ffi, raw_ptr])
 fn _windows_process_token_security_v1(heap: i64, token: i64) -> [i64]:
+    @when(os="windows"):
     if windows_abi_pointer_bits() != 64: return []
     val size_slot = windows_abi_heap_alloc(heap, 8)
     if size_slot == 0: return []
@@ -382,6 +413,9 @@ fn _windows_process_token_security_v1(heap: i64, token: i64) -> [i64]:
         if allocation != 0:
             val _free = windows_abi_heap_free(heap, allocation)
     []
+    @else:
+    []
+    @end
 
 @unsafe(reason: "single-threaded owner admits exact environment and suspended child into an owned JobObject", capabilities: [ffi, raw_ptr])
 fn windows_process_start_v1(request: WindowsProcessRequestV1) -> Result<WindowsProcessLeaseV1, text>:
@@ -418,6 +452,7 @@ fn windows_process_admit_contained_v1(request: WindowsProcessRequestV1, memory_l
 @unsafe(reason: "single create sequence shared by plain and contained admission", capabilities: [ffi, raw_ptr])
 fn _windows_process_admit_core_v1(request: WindowsProcessRequestV1, memory_limit_bytes: i64,
         required_available_bytes: i64, extras: WindowsProcessContainExtrasV1) -> WindowsProcessAdmissionV1:
+    @when(os="windows"):
     if extras.token < 0 or extras.active_process_limit < 0 or extras.active_process_limit > 1048576 or
             extras.cpu_rate < 0 or extras.cpu_rate > 10000:
         return WindowsProcessAdmissionV1.RejectedBeforeStart("Windows contained extras out of range")
@@ -625,9 +660,13 @@ fn _windows_process_admit_core_v1(request: WindowsProcessRequestV1, memory_limit
         exit_slot: exit_slot, pins: pins, deadline: if request.timeout_ms == 0: 0u64 else: GetTickCount64() + (request.timeout_ms as u64),
         closed: false, timed_out: false, cancelled: false))
     WindowsProcessAdmissionV1.Started(WindowsProcessLeaseV1(slot: slot))
+    @else:
+    WindowsProcessAdmissionV1.RejectedBeforeStart("Windows process owner unavailable on this platform")
+    @end
 
 @unsafe(reason: "cancels only the JobObject retained by a live owner slot", capabilities: [ffi])
 fn windows_process_cancel_v1(lease: WindowsProcessLeaseV1) -> Result<bool, text>:
+    @when(os="windows"):
     if lease.slot < 0 or lease.slot >= _windows_process_slots_v1.len(): return Err("invalid Windows owner slot")
     var state = _windows_process_slots_v1[lease.slot]
     if state.closed: return Err("Windows owner already collected")
@@ -636,9 +675,13 @@ fn windows_process_cancel_v1(lease: WindowsProcessLeaseV1) -> Result<bool, text>
     state.cancelled = true
     _windows_process_slots_v1[lease.slot] = state
     Ok(true)
+    @else:
+    Err("Windows process owner unavailable on this platform")
+    @end
 
 @unsafe(reason: "observes exact leader handle and JobObject, never a PID lookup", capabilities: [ffi, raw_ptr])
 fn windows_process_poll_v1(lease: WindowsProcessLeaseV1) -> Result<WindowsProcessPollV1, text>:
+    @when(os="windows"):
     if lease.slot < 0 or lease.slot >= _windows_process_slots_v1.len(): return Err("invalid Windows owner slot")
     var state = _windows_process_slots_v1[lease.slot]
     if state.closed: return Err("Windows owner already collected")
@@ -661,9 +704,13 @@ fn windows_process_poll_v1(lease: WindowsProcessLeaseV1) -> Result<WindowsProces
         active_processes: active, exit_code: exit_code,
         timed_out: state.timed_out, cancelled: state.cancelled,
         pid: state.pid, process_generation: lease.slot + 1))
+    @else:
+    Err("Windows process owner unavailable on this platform")
+    @end
 
 @unsafe(reason: "invalidates owner slot before releasing terminal process/job/file identities", capabilities: [ffi, raw_ptr])
 fn windows_process_collect_v1(lease: WindowsProcessLeaseV1) -> Result<WindowsProcessPollV1, text>:
+    @when(os="windows"):
     val receipt = windows_process_poll_v1(lease)?
     if not receipt.terminal or not receipt.leader_reaped or not receipt.tree_empty:
         return Err("Windows process tree is not terminal")
@@ -686,6 +733,9 @@ fn windows_process_collect_v1(lease: WindowsProcessLeaseV1) -> Result<WindowsPro
     state.exit_slot = 0
     _windows_process_slots_v1[lease.slot] = state
     Ok(receipt)
+    @else:
+    Err("Windows process owner unavailable on this platform")
+    @end
 
 export WindowsProcessInputV1, WindowsProcessRequestV1, WindowsProcessPollV1, WindowsProcessLeaseV1
 export windows_process_start_v1, windows_process_poll_v1, windows_process_cancel_v1, windows_process_collect_v1
@@ -708,6 +758,7 @@ export _windows_process_wide_v1, _windows_process_pin_v1
 # peak may be reported from this row.
 @unsafe(reason: "queries retained JobObject lifetime peak memory accounting", capabilities: [ffi, raw_ptr])
 fn windows_process_peak_memory_v1(lease: WindowsProcessLeaseV1) -> Result<i64, text>:
+    @when(os="windows"):
     if lease.slot < 0 or lease.slot >= _windows_process_slots_v1.len(): return Err("invalid Windows owner slot")
     val state = _windows_process_slots_v1[lease.slot]
     if state.closed: return Err("Windows owner already collected")
@@ -720,9 +771,13 @@ fn windows_process_peak_memory_v1(lease: WindowsProcessLeaseV1) -> Result<i64, t
     if queried == 0 or released == 0 or peak < 0:
         return Err("job memory accounting unavailable")
     Ok(peak)
+    @else:
+    Err("Windows process owner unavailable on this platform")
+    @end
 
 @unsafe(reason: "reads the memory limit back from the retained live JobObject", capabilities: [ffi, raw_ptr])
 fn windows_process_memory_limit_v1(lease: WindowsProcessLeaseV1) -> Result<i64, text>:
+    @when(os="windows"):
     if lease.slot < 0 or lease.slot >= _windows_process_slots_v1.len(): return Err("invalid Windows owner slot")
     val state = _windows_process_slots_v1[lease.slot]
     if state.closed: return Err("Windows owner already collected")
@@ -738,6 +793,9 @@ fn windows_process_memory_limit_v1(lease: WindowsProcessLeaseV1) -> Result<i64, 
     # JOB_OBJECT_LIMIT_JOB_MEMORY (0x200) must be set, or the limit field is meaningless.
     if (flags & 512) == 0: return Ok(0)
     Ok(limit)
+    @else:
+    Err("Windows process owner unavailable on this platform")
+    @end
 
 export windows_process_start_with_memory_v1, windows_process_peak_memory_v1
 export windows_process_memory_limit_v1
