@@ -1,0 +1,87 @@
+#!/bin/sh
+# The build a trusted host runs before it may sign the check
+# `stage2-linux-x86_64` (config/check/ci_attest_checks.sdn, signer
+# scripts/check/ci-host-attest.shs). It runs the commands of the Linux Stage 2
+# job and its smoke test in .github/workflows/build-binaries.yml on the
+# committed tree, from an empty target directory in a private worktree, with a
+# clean environment. signed-build-decision.shs --selftest compares the Stage 2
+# arguments of the two files.
+#
+# Needs: Linux x86_64, rustup nightly, clang, lld, llvm, libunwind headers,
+# xxhsum, and room for one Rust target directory under ${TMPDIR:-/tmp}.
+#
+#   sh scripts/check/linux-stage2-build-evidence.shs
+# Last line: PASS — ... exit 0 / FAIL — ... exit 1 / ERROR — nothing was checked exit 2
+set -u
+
+if [ "${STAGE2_EVIDENCE_CLEAN:-}" != 1 ]; then
+    # Nothing the caller exported may change the build.
+    exec env -i STAGE2_EVIDENCE_CLEAN=1 LC_ALL=C PATH="$PATH" HOME="${HOME:-/}" \
+        TMPDIR="${TMPDIR:-/tmp}" CARGO_HOME="${CARGO_HOME:-${HOME:-}/.cargo}" \
+        RUSTUP_HOME="${RUSTUP_HOME:-${HOME:-}/.rustup}" sh "$0" "$@"
+fi
+
+fail() { echo "FAIL — $1"; exit 1; }
+error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+[ $# -eq 0 ] || error "no argument is accepted"
+. "$(dirname -- "$0")/../lib/host.shs"
+[ "$(host_os)/$(host_arch)" = "linux/x86_64" ] || error "needs a Linux x86_64 host"
+for tool in git cargo clang ld.lld llc llvm-nm xxhsum timeout; do
+    command -v "$tool" >/dev/null 2>&1 || error "$tool is missing"
+done
+root=$(git rev-parse --show-toplevel) || error "not in a repository"
+commit=$(git -C "$root" rev-parse HEAD) || error "no commit"
+tree=$(git -C "$root" rev-parse 'HEAD^{tree}') || error "no tree"
+
+work=$(mktemp -d) || error "no temporary directory"
+cleanup() {
+    git -C "$root" worktree remove --force "$work/src" >/dev/null 2>&1
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 2' HUP INT TERM
+git -C "$root" worktree add --quiet --detach "$work/src" "$commit" || error "cannot check out $commit"
+cd "$work/src" || error "no worktree"
+
+sh scripts/check/fast-verify-bootstrap-scripts.shs || fail "protected bootstrap scripts"
+(
+    cd src/compiler_rust || exit 1
+    cargo +nightly build --profile bootstrap -p simple-driver || exit 1
+    cargo +nightly build --locked --profile bootstrap --target x86_64-unknown-linux-gnu \
+        -p simple-native-all -p spl_hosted_runtime || exit 1
+    cargo +nightly build --locked --profile bootstrap --target x86_64-unknown-linux-gnu \
+        -p simple-compiler-backfill
+) || fail "seed and native runtime build"
+
+SEED=$work/src/src/compiler_rust/target/bootstrap/simple
+runtime=$work/src/src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap
+candidate=$work/simple_stage2
+RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
+    "$SEED" native-build \
+    --backend cranelift --runtime-bundle core-c-bootstrap --threads 1 \
+    --source src/compositions/kernel_llvm_cranelift \
+    --source src/compiler --source src/app --source src/lib \
+    --entry-closure \
+    --entry src/app/cli/main.spl \
+    --output "$candidate" || fail "Stage 2 build"
+[ -s "$candidate" ] && chmod +x "$candidate" || fail "Stage 2 binary not produced"
+
+evidence=$work/hello
+mkdir "$evidence" || error "no evidence directory"
+sh scripts/check/write-item5-phase2-producer-identity.shs \
+    "$candidate" "$runtime/libsimple_native_all.a" \
+    "$evidence/producer-identity.json" "$commit" "$tree" || fail "producer identity"
+SIMPLE_RUNTIME_PATH="$runtime" SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
+    HW_BACKEND=llvm HW_TARGET=x86_64-unknown-linux-gnu HW_THREADS=1 HW_BUILD_TIMEOUT_SECONDS=300 \
+    HW_PRODUCER_SOURCE_ROOT="$PWD" HW_RUNTIME_ARCHIVE="$runtime/libsimple_native_all.a" \
+    HW_PRODUCER_IDENTITY_JSON="$evidence/producer-identity.json" HW_ARTIFACT_DIR="$evidence" \
+    HW_RECEIPT_JSON="$evidence/item5-phase2-hello.json" \
+    sh scripts/check/check-stage2-hello-world-native-build.shs --candidate "$candidate" ||
+    fail "Stage 2 Hello compilation and execution"
+
+"$candidate" --version || fail "smoke test --version"
+"$candidate" --help >/dev/null 2>&1 || fail "smoke test --help"
+
+echo "stage2_sha256=$(host_sha256_file "$candidate")"
+echo "PASS — Linux x86_64 Stage 2 of $commit built, Hello compiled and ran, 2 smoke tests passed"
