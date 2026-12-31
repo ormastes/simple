@@ -378,6 +378,8 @@ class JsBcScopeAnalysis:
     free_seen: Dict<text, bool>
     uses_this: bool
     uses_arguments: bool
+    # An arrow with a rest parameter reads its own call values (`__simple_args`).
+    uses_own_args: bool
     has_uncompilable: bool
     fixed_reg_count: i64
     try_count: i64
@@ -410,6 +412,7 @@ impl JsBcScopeAnalysis:
             free_seen: {},
             uses_this: false,
             uses_arguments: false,
+            uses_own_args: false,
             has_uncompilable: false,
             fixed_reg_count: 0,
             try_count: 0,
@@ -469,6 +472,9 @@ impl JsBcScopeAnalysis:
     me record_ref(name: text):
         if name == "this":
             self.uses_this = true
+            return
+        if name == "__simple_args":
+            self.uses_own_args = true
             return
         if name == "arguments":
             if self.is_arrow:
@@ -807,7 +813,7 @@ impl JsBcScopeAnalysis:
                 next_r = next_r + 1
             dj = dj + 1
         # Reserve space for `arguments` cached object reg if needed + try-finally state regs (3 per try).
-        if self.uses_arguments:
+        if self.uses_arguments or self.uses_own_args:
             next_r = next_r + 1
         next_r = next_r + self.try_count * 3
         self.fixed_reg_count = next_r
@@ -1012,6 +1018,10 @@ class JsCodeBuilder:
                 return r
             val r = if dst >= 0: dst else: self.temp()
             self.emit(JS_BC_THIS, r, 0, 0, 0, 0)
+            return r
+        if name == "__simple_args":
+            val r = if dst >= 0: dst else: self.temp()
+            self.emit(JS_BC_ARGUMENTS, r, 0, 0, 0, 0)
             return r
         if name == "arguments" and not self.analysis.is_script:
             val r = if dst >= 0: dst else: self.temp()
@@ -2202,7 +2212,7 @@ fn _js_compile_inner(params: [text], body: [JsStatement], is_arrow: bool, is_scr
             extra_start = analysis.decls_reg[di] + 1
         di = di + 1
     var args_reg = -1
-    if analysis.uses_arguments:
+    if analysis.uses_arguments or analysis.uses_own_args:
         args_reg = extra_start
         extra_start = extra_start + 1
 

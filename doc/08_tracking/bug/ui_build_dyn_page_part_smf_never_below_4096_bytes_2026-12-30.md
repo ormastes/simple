@@ -40,5 +40,9 @@ smaller file. Unit test: `linker::object_parser::tests::drops_only_imports_no_re
 
 ## Not tested
 
-macOS, Windows and Linux aarch64 (the code is shared; the unit test uses an x86_64 ELF object). The pure-Simple
-`.smf` writer (`src/compiler/70.backend/linker/smf_writer.spl`) was not looked at.
+macOS, Windows and Linux aarch64 (the code is shared; the unit test uses an x86_64 ELF object).
+
+## Not repaired
+
+The pure-Simple path has the same fault: `smf_object_image_writer` (`src/compiler/80.driver/smf_group_object_adapter.spl`)
+copies every valid symbol of the object, also undefined ones that no relocation names.

@@ -97,6 +97,7 @@ impl JsVarHoistCollector:
                 self.walk_list(else_body)
             JsStatement.While(_, body): self.walk_list(body)
             JsStatement.DoWhile(_, body): self.walk_list(body)
+            JsStatement.With(_, body): self.walk_list(body)
             JsStatement.For(init, _, _, body):
                 if val Some(init_stmt) = init:
                     self.walk(init_stmt)
@@ -170,7 +171,7 @@ fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]
         ps.strict = true
     var statements: [JsStatement] = []
     var hoisted: [bool] = []
-    val parts = _js_parser_split_top_level_d(source, ";", d)
+    val parts = _js_parser_split_core_d(source, ";", d, true, false)
     var i = 0
     while i < parts.len():
         var stmt = parts[i].trim()
@@ -420,6 +421,8 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
         return _js_parser_for_statement(ps, d + 1, stmt)
     if _js_parser_starts_with_keyword(stmt, "while"):
         return _js_parser_while_statement(ps, d + 1, stmt)
+    if _js_parser_starts_with_keyword(stmt, "with"):
+        return _js_parser_with_statement(ps, d + 1, stmt)
     if _js_parser_starts_with_keyword(stmt, "if"):
         return _js_parser_if_statement(ps, d + 1, stmt)
     if _js_parser_starts_with_keyword(stmt, "class"):
@@ -488,7 +491,7 @@ fn _js_parser_leading_construct_end_d(stmt: text, d: i64) -> i64:
         if be < 0:
             return -1
         return be + 1
-    if _js_parser_starts_with_keyword(stmt, "for") or _js_parser_starts_with_keyword(stmt, "while") or _js_parser_starts_with_keyword(stmt, "if"):
+    if _js_parser_starts_with_keyword(stmt, "for") or _js_parser_starts_with_keyword(stmt, "while") or _js_parser_starts_with_keyword(stmt, "with") or _js_parser_starts_with_keyword(stmt, "if"):
         val open = _js_parser_find_char_from(stmt, "(", 0)
         if open < 0:
             return -1
@@ -613,7 +616,7 @@ fn _js_parser_body_end_after_d(stmt: text, pos: i64, d: i64) -> i64:
     val construct_end = _js_parser_leading_construct_end_d(rest, d)
     if construct_end >= 0:
         return s + construct_end
-    val semi = _js_parser_find_top_level_d(rest, ";", d)
+    val semi = _js_parser_body_statement_end(rest, d)
     if semi < 0:
         return stmt.len()
     return s + semi + 1
@@ -634,7 +637,7 @@ fn _js_parser_extract_body(ps: JsParseState, d: i64, stmt: text, pos: i64) -> [J
         if body_text == "":
             return []
         return _js_parse_program_at(ps, d + 1, body_text)
-    val semi = _js_parser_find_top_level_d(rest, ";", d)
+    val semi = _js_parser_body_statement_end(rest, d)
     val body_text = if semi >= 0: rest.slice(0, semi) else: rest
     val trimmed = body_text.trim()
     if trimmed == "":
@@ -823,7 +826,7 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         if close < 0 or close >= body_end:
             break
         val params_text = stmt.slice(open + 1, close)
-        val lowered = _js_parser_lower_params(params_text, d)
+        val lowered = _js_parser_lower_params(params_text, d, false)
         val params = lowered.names
         val body_start = _js_parser_skip_spaces(stmt, close + 1)
         if body_start >= stmt.len() or stmt.slice(body_start, body_start + 1) != "{":
@@ -875,6 +878,17 @@ fn _js_parser_while_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     JsStatement.While(
         cond: _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close)),
+        body: _js_parser_extract_body(ps, d + 1, stmt, close + 1)
+    )
+
+# ponytail: strict code is not refused; the standard makes this a SyntaxError.
+fn _js_parser_with_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
+    val open = _js_parser_find_char_from(stmt, "(", 0)
+    val close = if open < 0: -1 else: _js_need_close(ps, _js_parser_matching_paren_d(stmt, open, d))
+    if close < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    JsStatement.With(
+        object: _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close)),
         body: _js_parser_extract_body(ps, d + 1, stmt, close + 1)
     )
 
@@ -1446,7 +1460,7 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
     var params_text = expr.slice(0, arrow).trim()
     if params_text.starts_with("(") and params_text.ends_with(")"):
         params_text = params_text.slice(1, params_text.byte_len() - 1).trim()
-    val lowered = _js_parser_lower_params(params_text, d)
+    val lowered = _js_parser_lower_params(params_text, d, true)
     val params = lowered.names
     val body_text = expr.slice(arrow + 2, expr.byte_len()).trim()
     if body_text.starts_with("{"):
@@ -1788,7 +1802,7 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     if close < 0:
         return JsExpression.Literal(value: JsValue.Undefined)
     val params_text = expr.slice(open + 1, close)
-    val lowered = _js_parser_lower_params(params_text, d)
+    val lowered = _js_parser_lower_params(params_text, d, false)
     val params = lowered.names
     val after_params = _js_parser_skip_spaces(expr, close + 1)
     val body_start = if after_params < expr.byte_len() and expr.byte_at(after_params) == 123: after_params else: -1
@@ -2320,7 +2334,10 @@ class JsLoweredParams:
     names: [text]
     prologue: text
 
-fn _js_parser_lower_params(params_text: text, d: i64) -> JsLoweredParams:
+# An arrow has no `arguments` of its own, so its rest parameter reads
+# `__simple_args`, the values of the running call. That runs before the other
+# parameters' defaults, where `arguments` must mean the enclosing function's.
+fn _js_parser_lower_params(params_text: text, d: i64, is_arrow: bool) -> JsLoweredParams:
     var names: [text] = []
     var prologue = ""
     var first_default = -1
@@ -2331,7 +2348,10 @@ fn _js_parser_lower_params(params_text: text, d: i64) -> JsLoweredParams:
         val index = names.len()
         if p.starts_with("..."):
             val rest_name = p.slice(3, p.byte_len()).trim()
-            prologue = prologue + "var " + rest_name + " = Array.prototype.slice.call(arguments, " + "{index}" + "); "
+            if is_arrow:
+                prologue = "var " + rest_name + " = Array.prototype.slice.call(__simple_args, " + "{index}" + "); " + prologue
+            else:
+                prologue = prologue + "var " + rest_name + " = Array.prototype.slice.call(arguments, " + "{index}" + "); "
             names.push("__simple_rest_" + "{index}")
             continue
         val eq = _js_parser_find_top_level_assignment_d(p, d)
@@ -2445,7 +2465,84 @@ fn _js_compound_op_len(expr: text, i: i64, n: i64) -> i64:
         return 1
     0
 
+# The identifier that ends just before `end`, or "".
+fn _js_parser_word_before(expr: text, end: i64) -> text:
+    var w = end
+    while w > 0 and _js_bal_is_ident_byte(expr.byte_at(w - 1)):
+        w = w - 1
+    expr.slice(w, end)
+
+# Automatic semicolon insertion: true when the line break at `at` ends the
+# statement that began at `start`, because the text before it can end one and
+# the text after it cannot continue it. `head_end` is the `)` of the last
+# `if`/`for`/`while`/`with` head, whose body may start on the next line.
+# ponytail: a `{` block after a line without `;` is not split off.
+fn _js_parser_break_ends_statement(expr: text, start: i64, at: i64, head_end: i64, body: bool) -> bool:
+    var p = at - 1
+    while p >= start and _js_is_ws_byte(expr.byte_at(p)):
+        p = p - 1
+    if p < start or p == head_end:
+        return false
+    val prev = expr.byte_at(p)
+    val postfix = (prev == 43 or prev == 45) and p > start and expr.byte_at(p - 1) == prev
+    if _js_bal_is_ident_byte(prev):
+        val word = _js_parser_word_before(expr, p + 1)
+        if [
+            "typeof", "void", "delete", "new", "in", "of", "instanceof", "await", "else", "do", "var", "let", "const",
+            "case", "function", "class", "extends", "async", "import", "export", "default", "from", "try", "finally"
+        ].contains(word):
+            return false
+    elif not (prev == 41 or prev == 93 or prev == 125 or prev == 39 or prev == 34 or prev == 96 or postfix):
+        return false
+    val n = expr.byte_len()
+    var q = at + 1
+    while q < n and _js_is_ws_byte(expr.byte_at(q)):
+        q = q + 1
+    if q >= n:
+        return false
+    val next = expr.byte_at(q)
+    if next == 43 or next == 45:
+        return q + 1 < n and expr.byte_at(q + 1) == next
+    if next == 33:
+        return not (q + 1 < n and expr.byte_at(q + 1) == 61)
+    if next == 39 or next == 34 or next == 126:
+        return true
+    if not _js_bal_is_ident_byte(next):
+        return false
+    var word_end = q
+    while word_end < n and _js_bal_is_ident_byte(expr.byte_at(word_end)):
+        word_end = word_end + 1
+    val follow = expr.slice(q, word_end)
+    if follow == "while" and _js_parser_starts_with_keyword(expr.slice(start, at).trim(), "do"):
+        return false
+    if follow == "else":
+        return body
+    not ["in", "of", "instanceof", "catch", "finally", "extends", "from", "as"].contains(follow)
+
+# The `(` at `open` starts the head of a statement whose body follows it.
+fn _js_parser_opens_head(expr: text, start: i64, open: i64) -> bool:
+    var end = open
+    while end > start and _js_is_ws_byte(expr.byte_at(end - 1)):
+        end = end - 1
+    val word = _js_parser_word_before(expr, end)
+    if word == "while":
+        return not _js_parser_starts_with_keyword(expr.slice(start, end).trim(), "do")
+    word == "if" or word == "for" or word == "with" or word == "await"
+
 fn _js_parser_split_top_level_d(expr: text, sep: text, d: i64) -> [text]:
+    _js_parser_split_core_d(expr, sep, d, false, false)
+
+# Where the brace-less body statement at the start of `rest` ends: at its `;`
+# or at a line break that ends it; -1 when it runs to the end.
+fn _js_parser_body_statement_end(rest: text, d: i64) -> i64:
+    val parts = _js_parser_split_core_d(rest, ";", d, true, true)
+    if parts.len() > 1: parts[0].byte_len() else: -1
+
+# `line_ends` also splits where semicolon insertion ends a statement. `body`
+# stops at the first split, and lets a following `else` end the statement.
+fn _js_parser_split_core_d(expr: text, sep: text, d: i64, line_ends: bool, body: bool) -> [text]:
+    var head_open = false
+    var head_end = -1
     val n = expr.byte_len()
     val slen = sep.byte_len()
     val sb0 = if slen > 0: sep.byte_at(0) else: 0
@@ -2470,11 +2567,25 @@ fn _js_parser_split_top_level_d(expr: text, sep: text, d: i64) -> [text]:
             elif b == 39 or b == 34:
                 quote = b
             elif b == 40 or b == 91 or b == 123:
+                if line_ends and depth == 0:
+                    head_open = b == 40 and _js_parser_opens_head(expr, start, i)
                 depth = depth + 1
             elif b == 41 or b == 93 or b == 125:
                 depth = depth - 1
+                if depth == 0 and head_open:
+                    head_end = i
+                    head_open = false
+            elif line_ends and depth == 0 and b == 10 and _js_parser_break_ends_statement(expr, start, i, head_end, body):
+                parts.push(expr.slice(start, i))
+                if body:
+                    parts.push("")
+                    return parts
+                start = i + 1
             elif depth == 0 and slen > 0 and b == sb0 and (slen == 1 or _js_match_at(expr, i, sep)):
                 parts.push(expr.slice(start, i))
+                if body:
+                    parts.push("")
+                    return parts
                 start = i + slen
                 i = start - 1
         i = i + 1

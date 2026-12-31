@@ -307,6 +307,17 @@ pub(super) struct LambdaFrame {
     pub(super) defer_depth: usize,
 }
 
+/// One active `for`-loop entry snapshot (`rt_array_copy` of the iterated array)
+/// and, when `emit_snapshot_struct_elements` also copied each value-struct
+/// element and the loop variable stays non-escaping, the `(element_ty,
+/// token_local)` needed to free those copied struct elements once on exit.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ForEntrySnapshot {
+    pub(super) snapshot: VReg,
+    pub(super) lambda_depth: usize,
+    pub(super) struct_elements_free: Option<(TypeId, usize)>,
+}
+
 /// One inlined BDD example (`it`/`test`/... lowered by the HIR to
 /// `rt_bdd_it_start_rv`, body, `rt_bdd_it_end` in the ENCLOSING function).
 #[derive(Debug, Clone, Copy)]
@@ -791,9 +802,10 @@ pub struct MirLowerer<'a> {
     pub(super) lambda_param_copy_frees: Vec<(usize, ParamCopyFree)>,
     /// Entry snapshots of the `for` loops being lowered, innermost last: the
     /// private `rt_array_copy` a loop walks when its body may change the array
-    /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
-    /// same frame releases them; the loop exit releases its own.
-    pub(super) for_entry_snapshots: Vec<(VReg, usize)>,
+    /// it iterates, with `lambda_frames.len()` at the loop and optional
+    /// copied-struct-element cleanup metadata. A `return` in the same frame
+    /// releases them; the loop exit releases its own.
+    pub(super) for_entry_snapshots: Vec<ForEntrySnapshot>,
     /// Todo 878: the text loops being lowered whose iteration string is freed
     /// at the latch (`text_loop_var_only_read`), innermost last, as
     /// `(characters array, index local, lambda_frames.len(), loop depth)`. A

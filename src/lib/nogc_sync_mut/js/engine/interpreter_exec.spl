@@ -127,6 +127,8 @@ impl JsInterpreter:
                 return self._nest_out(self.exec_if(cond, then_body, else_body, env), 2)
             JsStatement.While(cond, body):
                 return self._nest_out(self.exec_while(cond, body, env), 2)
+            JsStatement.With(object, body):
+                return self._nest_out(self.exec_with(object, body, env), 2)
             JsStatement.For(init, cond, update, body):
                 val init_s = if val Some(s) = init: s else: JsStatement.ExprStmt(expr: JsExpression.Literal(value: JsValue.Undefined))
                 val cond_e = if val Some(e) = cond: e else: JsExpression.Literal(value: JsValue.Boolean(v: true))
@@ -769,6 +771,34 @@ impl JsInterpreter:
         Ok(result)
 
     # For-in loop: iterate object keys
+    # `with (object) body`: names resolve to the object's properties first.
+    # ponytail: Symbol.unscopables is not consulted.
+    me exec_with(object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val scope = self.eval_expression(object, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        if strict_equals(scope, JsValue.Undefined) or strict_equals(scope, JsValue.Null):
+            return self._throw_type_error("Cannot convert undefined or null to object")
+        val with_env = self.env_stack.create_block_env(env)
+        self.env_stack.define_var(with_env, "%with", scope)
+        self.env_stack.has_with = true
+        val outcome = self.exec_statement(JsStatement.Block(stmts: body), with_env)
+        self._release_call_frames(with_env)
+        outcome
+
+    # The object of the innermost `with` scope around `env` that has `name`.
+    me _with_holder(env: i64, name: text) -> JsBrowserResult<JsValue?>:
+        for with_env in self.env_stack.with_scopes(env, name):
+            val scope = self.env_stack.frames[with_env].bindings["%with"]
+            val scope_id = self._js_prop_id(scope)
+            if scope_id >= 0:
+                val has = if self._is_proxy_id(scope_id): self._proxy_has(scope_id, name, env)? else: self._js_has_property(scope_id, name)
+                if self.control_thrown:
+                    return Ok(None)
+                if has:
+                    return Ok(Some(scope))
+        Ok(None)
+
     # The keys for...in visits: own enumerable ones first, then those of the
     # prototype chain; a proxy answers through its ownKeys trap.
     me _for_in_keys(target: JsValue, env: i64) -> JsBrowserResult<[text]>:
