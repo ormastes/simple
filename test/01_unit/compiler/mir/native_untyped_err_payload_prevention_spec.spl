@@ -1,0 +1,138 @@
+# Prevention spec for native_untyped_err_payload_takes_module_mark_2026-12-31.
+#
+# Verifies that optional Result/enum producers through array accessors and
+# `?? None` / `?? nil` (bound or inline) preserve their static payload type
+# and never fall back to a stale module-wide `Result::Err` record mark.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "untyped_err_prev.spl", "untyped_err_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("untyped_err_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+val PREVENTION_BODY = """
+enum E:
+    A(i64)
+    B(text)
+
+struct P:
+    a: i64
+    t: text
+
+fn mk(n: i64) -> Result<i64, text>?:
+    if n == 1: return Some(Ok(11))
+    if n == 2: return Some(Err("bad"))
+    None
+
+fn rs(n: i64) -> Result<i64, text>:
+    if n == 1: Ok(11) else: Err("bad")
+
+fn en(n: i64) -> E?:
+    if n == 1: return Some(E.A(11))
+    if n == 2: return Some(E.B("bad"))
+    None
+
+fn rp(n: i64) -> Result<P, P>:
+    if n == 1: Ok(P(a: 7, t: "x")) else: Err(P(a: 8, t: "y"))
+
+fn poison_record_err(n: i64) -> text:
+    match rp(n):
+        case Ok(p): "{p.a}"
+        case Err(q): "{q.t}"
+
+fn first_coalesce_none(n: i64) -> text:
+    val r = [mk(n)].first() ?? None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn last_coalesce_nil(n: i64) -> text:
+    val r = [mk(n)].last() ?? nil
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn first_bare(n: i64) -> text:
+    val r = [mk(n)].first()
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn direct_coalesce_none(n: i64) -> text:
+    val r = mk(n) ?? None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn inline_first_coalesce_none(n: i64) -> text:
+    match ([mk(n)].first() ?? None):
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn plain_result_array_first(n: i64) -> text:
+    val r = [rs(n)].first() ?? None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+
+fn enum_array_first(n: i64) -> text:
+    val r = [en(n)].first() ?? None
+    match r:
+        case A(v): "a {v}"
+        case B(t): "b {t}"
+        case _: "none"
+
+fn first_coalesce_presence(n: i64) -> text:
+    val r = [mk(n)].first() ?? None
+    if r.?:
+        return match r:
+            case Ok(v): "ok {v}"
+            case Err(e): "err {e}"
+            case _: "none"
+    "absent"
+
+fn run_all() -> text:
+    var out = ""
+    out = out + "f1:" + first_coalesce_none(1) + "|" + first_coalesce_none(2) + "|" + first_coalesce_none(3) + "\n"
+    out = out + "f2:" + last_coalesce_nil(1) + "|" + last_coalesce_nil(2) + "|" + last_coalesce_nil(3) + "\n"
+    out = out + "f3:" + first_bare(1) + "|" + first_bare(2) + "|" + first_bare(3) + "\n"
+    out = out + "f4:" + direct_coalesce_none(1) + "|" + direct_coalesce_none(2) + "|" + direct_coalesce_none(3) + "\n"
+    out = out + "f5:" + inline_first_coalesce_none(1) + "|" + inline_first_coalesce_none(2) + "|" + inline_first_coalesce_none(3) + "\n"
+    out = out + "f6:" + plain_result_array_first(1) + "|" + plain_result_array_first(2) + "\n"
+    out = out + "f7:" + enum_array_first(1) + "|" + enum_array_first(2) + "|" + enum_array_first(3) + "\n"
+    out = out + "f8:" + first_coalesce_presence(1) + "|" + first_coalesce_presence(2) + "|" + first_coalesce_presence(3) + "\n"
+    out = out + "rec:" + poison_record_err(1) + "|" + poison_record_err(2)
+    out
+"""
+
+val EXPECTED = "f1:ok 11|err bad|none\nf2:ok 11|err bad|none\nf3:ok 11|err bad|none\nf4:ok 11|err bad|none\nf5:ok 11|err bad|none\nf6:ok 11|err bad\nf7:a 11|b bad|none\nf8:ok 11|err bad|absent\nrec:7|y"
+
+describe "native_untyped_err_payload_takes_module_mark_2026-12-31 prevention":
+    it "preserves Result/enum payload types across accessor and coalesce forms natively":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val native_src = PREVENTION_BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n"
+        val out = native_program_output(native_src, "native_untyped_err_payload_prevention")
+        expect(out).to_equal(EXPECTED + "\n")
+
+    it "matches the same prevention matrix in the self-hosted HIR interpreter":
+        val interp_src = PREVENTION_BODY + "\nfn main() -> text: run_all()\n"
+        expect(run_interp_output(interp_src)).to_equal(EXPECTED)
