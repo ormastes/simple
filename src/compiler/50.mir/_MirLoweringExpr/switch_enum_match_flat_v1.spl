@@ -99,6 +99,35 @@ use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
 impl MirLowering:
+    me open_untyped_match_subject_v1(subject: LocalId, subject_type: HirType?, arms: [HirMatchArm]) -> LocalId:
+        """HIR opens an optional whose type it knows. Any other subject may still be the box: arms that name
+        neither `Some` nor `None` never match that box, so they test the value in it; before, `Ok` took an
+        `Err` (match_on_undeclared_optional_result_reads_box_2026-12-31)."""
+        if val known = subject_type:
+            match known.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                case _: return subject
+        var names_variant = false
+        for raw_arm in arms:
+            val arm: HirMatchArm = raw_arm
+            match arm.pattern.kind:
+                case Enum(_, variant, _):
+                    if variant == "Some" or variant == "None": return subject
+                    names_variant = true
+                case _: ()
+        if not names_variant: return subject
+        val open_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val opened = b.emit_call(open_fn, [mir_operand_copy(subject)], MirType.i64())
+        self.builder = b
+        if val value = opened:
+            self.copy_local_hir_type_metadata(subject.id, value.id)
+            return value
+        subject
+
     me lower_enum_match_flat(scrutinee: HirExpr, source_arms: [HirMatchArm], expected_type: HirType?, semantic_source_indices: [i64] = [], reowned_binding_syms: [i64] = []) -> LocalId:
         """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
         compiler_value_discriminant(e) compared to each variant's index; binds a single
@@ -106,7 +135,14 @@ impl MirLowering:
         val beside = self.match_arms_v1(expected_type, source_arms)
         # A presence-bit word (`d.get(k)`, a `var` holding one) is matched as
         # the handle its bit describes; the word alone reads a present 3 as nil.
-        val scrut_local = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
+        val scrut_word = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
+        var scrutinee_enum_type = self.enum_match_subject_type(scrutinee, scrut_word.id)
+        val scrut_local = self.open_untyped_match_subject_v1(scrut_word, scrutinee_enum_type, source_arms)
+        if scrut_local.id != scrut_word.id:
+            if val boxed_type = scrutinee_enum_type:
+                match boxed_type.kind:
+                    case HirTypeKind.Optional(present_type): scrutinee_enum_type = Some(present_type)
+                    case _: ()
         # Bare unit-variant arms lower_match_case reclassified from HIR
         # Bindings (expr_dispatch.spl): HIR defined each symbol as a binding
         # of the whole subject, so a body that names it reads the subject,
@@ -114,7 +150,6 @@ impl MirLowering:
         for reowned_sym_id in reowned_binding_syms:
             val reowned_id: i64 = reowned_sym_id
             self.bind_local(reowned_id, scrut_local)
-        val scrutinee_enum_type = self.enum_match_subject_type(scrutinee, scrut_local.id)
         var enum_semantic_capture: i64 = -1
         if self.enum_semantic_capture_enabled:
             var eligible = false
