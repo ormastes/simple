@@ -57,12 +57,29 @@ its first check is never remembered.
 ctime alone is not enough (found in review, 2026-12-31). On ext4 a program that
 already has a writable mapping with a dirty page can change bytes and keep the
 ctime. On tmpfs even a mapping made later can. So inventory and manifest are
-remembered only on ext4, and only when the kernel grants a read lease before the
+remembered only on ext2/3/4 (one magic number; measured on ext4), and only when the kernel grants a read lease before the
 read, which it refuses while a writer or a writable mapping exists
 (`held_file_changes_show_v1`). The lease is dropped at once (under 0.1 ms). A
 writer that comes in between waits that long, and its signal is redirected from
 SIGIO, which would end the build, to SIGURG, which is ignored. Everywhere else
 both files are hashed at each use, as before.
+
+The first version opened the path once for each stat and once more for the read.
+Renaming a parent directory away and back leaves inode and ctime of a file as
+they were, so a damaged file could be remembered under the digest of a good copy
+that was at its path only during the read. An attack program got 5 (manifest), 12
+(inventory) and 1 (manifest rows) of 60 damaged files accepted. Now lease, stat,
+read, hash and last stat use one descriptor (`scv_blob_hold_v1` to
+`scv_blob_release_v1`). A later use reads no bytes: it answers from the copy
+decoded from the verified bytes.
+
+**`release/1.0.0` has this race since b0c85411cae** (PR #22599 was merged at
+61b0e8db, the version before this repair, 2026-12-31 01:00 UTC). A compiler built
+from there until the repair lands has it too. It needs another process that
+swaps a folder of the checkout during the read; no wrong program was shown. With
+the repair the same attack got 0 of 630 damaged files accepted for each of the
+three targets. `blob_witness_main.spl` makes the swap at a fixed point, without
+timing.
 
 Repeated projections of the same manifest
 rows were removed. The number of processes did not change.
@@ -82,7 +99,7 @@ Program and objects were byte-identical before and after in every case, and the
 build after the edit equals a cold build of the edited source. The cache has the
 same size.
 
-That table was measured before the ext4 and lease rule. Two more cold pairs with
+That table was measured before the lease rule. Two more cold pairs with
 the final rule (1 worker): CPU 122.7 / 83.5 and 123.0 / 91.1 s, wall 113.5 / 76.4
 and 114.0 / 110.8 s, peak 1234 / 1064 and 1197 / 1101 MB.
 
@@ -102,6 +119,23 @@ result in every row.
 | D: both through a writable mapping | refused, the same messages |
 | D: frozen source (and its chunk) | refused, `frozen-source-content-mismatch` |
 
+The table is from the first version. With the repair (compiler of 9e2a35bf0c4), A
+to C gave the same results again. In D for the frozen source the new compiler
+once finished with the unedited program while the old one refused. Cause: the
+test script edited the snapshot of another revision. Snapshots share a file
+through hard links to the chunk store, so such an edit normally hits both. Case C
+had deleted all chunks just before, so here each snapshot had its own file. The
+reviewer of PR #22680 ran the four cells with that history:
+
+| Edited snapshot | Old compiler | New compiler |
+| --- | --- | --- |
+| not used by this build | finishes, unedited program | finishes, unedited program |
+| used by this build | refused, `frozen-source-content-mismatch` | refused, the same |
+
+Frozen sources are not remembered: each load reads and hashes the file, before
+and after this change. An edit after the last read of the file is not noticed
+(seen with the old compiler: 31 opens, edit after the last one, unedited program).
+
 The compiler file (new code only): writing in place is refused by the kernel, and
 a changed copy moved over it is hashed again. Not tested: the runtime file, which
 this change does not touch. After D the changed chunk stays in the store, so the
@@ -111,9 +145,12 @@ next build is refused too, with both compilers.
 
 - `test/01_unit/lib/scv/native/admission_once.shs <compiler>` (compiled code):
   hashes, same-size edit, delete and rewrite, and a change after the first
-  check, also through a writable mapping. Run it on ext4. The old source gives `hashes=2`
+  check, also through a writable mapping. Run it on ext4;
+  its header has the command for the seed. It also checks the two second rule and
+  a directory swap between the first stat and the read. The old source gives `hashes=2`
   where `0` is wanted.
-- `test/01_unit/lib/scv/compile_blob_witness_v1_spec.spl`.
+- `test/01_unit/lib/scv/compile_blob_witness_v1_spec.spl`: a same-size change, in
+  the interpreter too.
 
 ## Still open
 
@@ -124,6 +161,6 @@ next build is refused too, with both compilers.
 - Not measured: large programs, Windows, macOS, and hosts where the compiler
   image digest on disk is in use (it is refused here because the folders are
   writable by the group; the gain can be smaller there).
-- On file systems other than ext4 only the compiler image gains. XFS and Btrfs
+- On file systems other than ext2/3/4 only the compiler image gains. XFS and Btrfs
   may qualify but were not measured. Overlay could not be mounted for a test.
 - A clock set back by more than two seconds between two checks was not tested.

@@ -21,6 +21,7 @@ use std.spec.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
 use compiler.driver.driver_mir_target.{driver_mir_release_passes}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -29,6 +30,8 @@ use compiler.hir.hir_definitions.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_target_context_provider.{backend_mir_target_context}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
 
 val STRUCT_STORE_SOURCE = r"""struct In:
     a: text
@@ -37,6 +40,8 @@ struct P:
     sub: In
 class C:
     id: text
+class C2:
+    var held: P
 fn make() -> P: P(id: "one", sub: In(a: "x"))
 fn inner() -> In: In(a: "x")
 fn assign_var() -> text:
@@ -98,30 +103,53 @@ fn assign_class(r: C) -> text:
     s = r
     s.id = "two"
     r.id
+fn store_param(k: C2, p: P): k.held = p
+fn apply(f: fn(i64) -> i64) -> i64: f(1)
+fn store_in_lambda(k: C2, p: P) -> i64:
+    apply(\n:
+        k.held = p
+        n
+    )
 fn eq_some(a: In, b: In) -> bool: Some(a) == Some(b)
 fn eq_list(a: [In], b: [In]) -> bool: a == b
 fn eq_dict_get(d: Dict<text, In>, b: In) -> bool: d.get("k") == Some(b)
 fn main() -> i64: 0
 """
 
-fn lower_struct_store_program() -> MirModule:
+fn lower_struct_store_program_for(mode: CompileMode, backend: text, triple: text, os_name: text) -> MirModule:
     val ast = parse_full_frontend(STRUCT_STORE_SOURCE, "struct_store.spl", "struct_store", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("struct_store.spl")
     val hir = hir_lowering.lower_module(ast)
     var options = CompileOptions.default()
-    options.mode = CompileMode.Aot
-    options.backend = "llvm"
-    var mir_lowering = MirLowering.new(hir.symbols)
+    options.mode = mode
+    options.backend = backend
+    options.native_target = triple
+    val ctx = mir_target_context_from(triple, "x86_64", os_name, backend, -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, ctx)
     mir_lowering.use_release_passes(driver_mir_release_passes(options))
     var closure: Dict<text, HirModule> = {}
     closure["struct_store"] = hir
     mir_lowering.prescan_module_struct_names(closure, "struct_store")
     mir_lowering.lower_module(hir)
 
-val STORE_MIR = lower_struct_store_program()
+fn lower_struct_store_program_hir_jit() -> MirModule:
+    """The lowering of CompilerBackendImpl.process_module: no release passes, aggregates in stack slots."""
+    val ast = parse_full_frontend(STRUCT_STORE_SOURCE, "struct_store.spl", "struct_store", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("struct_store.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, backend_mir_target_context("cranelift"))
+    mir_lowering.lower_module(hir)
 
-fn structs_built(name: text) -> i64:
-    for function in STORE_MIR.functions.values():
+# The JIT release passes are on only with the Cranelift lane installed.
+val LANE_INSTALLED = install_selected_k1_backend_table_v1()
+val STORE_MIR = lower_struct_store_program_for(CompileMode.Aot, "llvm", "x86_64-unknown-linux-gnu", "linux")
+val JIT_STORE_MIR = lower_struct_store_program_for(CompileMode.Jit, "cranelift", "x86_64-unknown-linux-gnu", "linux")
+val HIR_JIT_STORE_MIR = lower_struct_store_program_hir_jit()
+val UNKNOWN_TRIPLE_STORE_MIR = lower_struct_store_program_for(CompileMode.Aot, "cranelift", "x86_64-unknown-mystery", "mystery")
+val BM_STORE_MIR = lower_struct_store_program_for(CompileMode.Aot, "llvm", "x86_64-unknown-none", "none")
+
+fn structs_built_in(module: MirModule, name: text) -> i64:
+    for function in module.functions.values():
         if function.name == "struct_store." + name:
             var built = 0
             for block in function.blocks:
@@ -131,6 +159,34 @@ fn structs_built(name: text) -> i64:
                         case _: ()
             return built
     -1
+
+fn structs_built_in_lambdas(module: MirModule) -> i64:
+    var built = -1
+    for function in module.functions.values():
+        if function.name.contains("__lambda_lift_"):
+            if built < 0: built = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _): built = built + 1
+                        case _: ()
+    built
+
+fn structs_built(name: text) -> i64:
+    structs_built_in(STORE_MIR, name)
+
+fn module_calls_symbol(module: MirModule, sym: text) -> bool:
+    for function in module.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(value, _):
+                                if value == MirConstValue.Str(sym): return true
+                            case _: ()
+                    case _: ()
+    false
 
 fn reads_text(name: text) -> bool:
     for function in STORE_MIR.functions.values():
@@ -175,3 +231,54 @@ describe "a stored struct is a value":
         expect(reads_text("eq_some")).to_equal(true)
         expect(reads_text("eq_list")).to_equal(true)
         expect(reads_text("eq_dict_get")).to_equal(true)
+
+    it "copies in the JIT also what a function or a lambda stores into an object of its caller":
+        expect(LANE_INSTALLED).to_equal(true)
+        expect(structs_built_in(JIT_STORE_MIR, "store_param")).to_be_greater_than(structs_built_in(HIR_JIT_STORE_MIR, "store_param"))
+        expect(structs_built_in_lambdas(JIT_STORE_MIR)).to_equal(2)
+
+    it "makes no copy where an aggregate is a stack slot: it would dangle after the return":
+        # backend/compiler.spl lowers for "cranelift" too, but CodegenPipeline builds aggregates in the frame.
+        for name in ["assign_var", "assign_field", "bind_element", "assign_element", "push_local", "lit_local"]:
+            expect("{name} {structs_built_in(HIR_JIT_STORE_MIR, name)}").to_equal("{name} 0")
+        expect(structs_built_in_lambdas(HIR_JIT_STORE_MIR)).to_equal(0)
+
+    it "makes no copy for a Cranelift target that is not a known host":
+        for name in ["assign_var", "assign_field", "bind_element", "assign_element", "push_local", "lit_local"]:
+            expect("{name} {structs_built_in(UNKNOWN_TRIPLE_STORE_MIR, name)}").to_equal("{name} 0")
+
+    it "copies value structs on hosted Cranelift JIT without emitting missing M6 drop symbols":
+        var jit_opts = CompileOptions.default()
+        jit_opts.mode = CompileMode.Jit
+        jit_opts.backend = "cranelift"
+        jit_opts.native_target = "x86_64-unknown-linux-gnu"
+        expect(driver_mir_release_passes(jit_opts).value_ownership).to_equal(false)
+        expect(structs_built_in(JIT_STORE_MIR, "assign_var")).to_equal(2)
+        expect(structs_built_in(JIT_STORE_MIR, "assign_field")).to_equal(1)
+        expect(structs_built_in(JIT_STORE_MIR, "bind_element")).to_equal(2)
+        expect(structs_built_in(JIT_STORE_MIR, "assign_element")).to_equal(2)
+        expect(structs_built_in(JIT_STORE_MIR, "push_local")).to_equal(2)
+        expect(structs_built_in(JIT_STORE_MIR, "lit_local")).to_equal(2)
+        expect(structs_built_in(JIT_STORE_MIR, "assign_fresh")).to_equal(0)
+        expect(structs_built_in(JIT_STORE_MIR, "push_fresh")).to_equal(0)
+        expect(structs_built_in(JIT_STORE_MIR, "assign_class")).to_equal(0)
+        expect(structs_built_in(JIT_STORE_MIR, "lit_fresh")).to_equal(0)
+        expect(structs_built_in(JIT_STORE_MIR, "lit_class")).to_equal(0)
+        expect(structs_built_in(JIT_STORE_MIR, "lit_promote_carrier")).to_equal(0)
+        expect(module_calls_symbol(JIT_STORE_MIR, "rt_dict_free_deep")).to_equal(false)
+        expect(module_calls_symbol(JIT_STORE_MIR, "rt_rc_release_value")).to_equal(false)
+
+    it "keeps value-struct store copies and M6 drops disabled on baremetal without runtime hooks":
+        var bm_opts = CompileOptions.default()
+        bm_opts.mode = CompileMode.Aot
+        bm_opts.backend = "llvm"
+        bm_opts.native_target = "x86_64-unknown-none"
+        expect(driver_mir_release_passes(bm_opts).value_ownership).to_equal(false)
+        expect(structs_built_in(BM_STORE_MIR, "assign_var")).to_equal(0)
+        expect(structs_built_in(BM_STORE_MIR, "assign_field")).to_equal(0)
+        expect(structs_built_in(BM_STORE_MIR, "bind_element")).to_equal(0)
+        expect(structs_built_in(BM_STORE_MIR, "assign_element")).to_equal(0)
+        expect(structs_built_in(BM_STORE_MIR, "push_local")).to_equal(0)
+        expect(structs_built_in(BM_STORE_MIR, "lit_local")).to_equal(0)
+        expect(module_calls_symbol(BM_STORE_MIR, "rt_dict_free_deep")).to_equal(false)
+        expect(module_calls_symbol(BM_STORE_MIR, "rt_rc_release_value")).to_equal(false)

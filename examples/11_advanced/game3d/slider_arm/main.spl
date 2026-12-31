@@ -1,0 +1,134 @@
+# Slider arm: the joints of PhysicsWorld3D on screen
+#
+# A cart runs along a rail (slider joint with motor and limits). It carries an arm
+# that a motor turns (hinge joint), and a second arm hangs freely from its end.
+#
+#   simple compile examples/11_advanced/game3d/slider_arm/main.spl --format=native -o slider_arm
+#   ./slider_arm
+#       opens a window; close it to stop. Needs SDL2 and a native build: programs
+#       started with `simple run` cannot show pixels in a window.
+#   SIMPLE_TIMEOUT_SECONDS=0 simple run examples/11_advanced/game3d/slider_arm/main.spl <directory>
+#       needs no display: writes four frames, slider_arm_0.ppm to slider_arm_3.ppm.
+#       Without the variable examples stop after 10 seconds.
+
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Vec3, Quaternion}
+use std.common.engine.units.{Angle, Seconds}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{create_cube, directional_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D}
+use std.nogc_async_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_async_mut.engine.core.game_loop3d.{GameCallbacks3D, GameLoop3D, sync_physics_to_scene_3d}
+use std.nogc_async_mut.engine.core.time.{FrameTime}
+use std.nogc_async_mut.engine.render.material3d.{phong_material}
+use std.nogc_async_mut.game2d.render.evidence.{dump_ppm}
+use std.io_runtime.{get_args}
+
+val STEP: f64 = 0.016666666666666666
+val REACH: f64 = 2.0
+
+class Rig:
+    camera: NodeId
+    cart: NodeId
+    arm: NodeId
+    hanger: NodeId
+    rail: i64
+    elbow: i64
+    pivot: i64
+
+fn box(mut engine: Engine3D, name: text, at: Vec3, size: Vec3, color: EngineColor) -> NodeId:
+    val id = engine.create_mesh_node(name, create_cube(1.0), phong_material(color, 16.0))
+    val _ = engine.nodes.set_position(id, at)
+    val _ = engine.nodes.set_scale(id, size)
+    id
+
+fn body(mut engine: Engine3D, name: text, at: Vec3, size: Vec3, mass: f64, color: EngineColor) -> NodeId:
+    val id = box(engine, name, at, size, color)
+    val _ = engine.physics.add_dynamic_body(id, at.x, at.y, at.z, mass)
+    val _ = engine.physics.add_box_collider(id, size.x / 2.0, size.y / 2.0, size.z / 2.0)
+    id
+
+fn build(mut engine: Engine3D) -> Rig:
+    val camera = engine.create_node("camera")
+    val aspect = engine.renderer.width as f64 / engine.renderer.height as f64
+    engine.attach_component(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 0.8), aspect, 0.1, 50.0)))
+    val _ = engine.nodes.set_position(camera, Vec3(x: 0.0, y: -0.8, z: 9.0))
+    # A camera looks along +z: turn it round to look back at the origin.
+    val _ = engine.nodes.set_rotation(camera, Quaternion.from_axis_angle(Vec3(x: 0.0, y: 1.0, z: 0.0), Angle(radians: 3.141592653589793)))
+    val sun = engine.create_node("sun")
+    engine.attach_component(sun, Component3D.Light(data: directional_light(Vec3(x: -0.4, y: -0.6, z: -0.7), EngineColor.white(), 1.0)))
+
+    val grey = EngineColor(r: 0.45, g: 0.47, b: 0.5, a: 1.0)
+    val rail_node = box(engine, "rail", Vec3(x: 0.0, y: 1.0, z: -0.35), Vec3(x: 6.0, y: 0.15, z: 0.15), grey)
+    val _ = engine.physics.add_static_body(rail_node, 0.0, 1.0, -0.35)
+    val cart = body(engine, "cart", Vec3(x: 0.0, y: 1.0, z: 0.0), Vec3(x: 0.8, y: 0.4, z: 0.4), 4.0, EngineColor(r: 0.9, g: 0.35, b: 0.15, a: 1.0))
+    val arm = body(engine, "arm", Vec3(x: 0.0, y: 0.25, z: 0.0), Vec3(x: 0.2, y: 1.5, z: 0.2), 1.0, EngineColor(r: 0.2, g: 0.55, b: 0.9, a: 1.0))
+    val hanger = body(engine, "hanger", Vec3(x: 0.0, y: -1.1, z: 0.0), Vec3(x: 0.15, y: 1.2, z: 0.15), 0.5, EngineColor(r: 0.3, g: 0.8, b: 0.35, a: 1.0))
+
+    val rail = engine.physics.add_slider_joint(rail_node, cart, 1.0, 0.0, 0.0)
+    val elbow = engine.physics.add_hinge_joint(cart, arm, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    val pivot = engine.physics.add_hinge_joint(arm, hanger, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0)
+    val _ = engine.physics.set_slider_limits(rail, 0.0 - REACH, REACH)
+    val _ = engine.physics.set_slider_motor(rail, 1.5, 200.0)
+    val _ = engine.physics.set_hinge_motor(elbow, 1.2, 100.0)
+    Rig(camera: camera, cart: cart, arm: arm, hanger: hanger, rail: rail, elbow: elbow, pivot: pivot)
+
+# Turns the cart round near the ends of the rail. Call before each physics step.
+fn drive(mut engine: Engine3D, rig: Rig):
+    val x = engine.physics.slider_offset(rig.rail)
+    if x > REACH - 0.05:
+        val _ = engine.physics.set_slider_motor(rig.rail, -1.5, 200.0)
+    if x < 0.05 - REACH:
+        val _ = engine.physics.set_slider_motor(rig.rail, 1.5, 200.0)
+
+fn show(mut engine: Engine3D, rig: Rig):
+    val _ = engine.render_scene(rig.camera)
+
+# The renderer packs a pixel as RGBA, dump_ppm reads ARGB.
+fn argb(pixels: [i64]) -> [u32]:
+    var out: [u32] = []
+    for p in pixels: out.push(((p >> 8) | ((p & 255) << 24)) as u32)
+    out
+
+fn write_frames(dir: text) -> bool:
+    var engine = Engine3D.create_headless(320, 240)
+    val rig = build(engine)
+    var ok = true
+    for frame in 0..4:
+        show(engine, rig)
+        ok = dump_ppm("{dir}/slider_arm_{frame}.ppm", argb(engine.renderer.get_pixels()), 320, 240) and ok
+        print "frame {frame}: cart {engine.physics.slider_offset(rig.rail)} m, arm {engine.physics.hinge_angle(rig.elbow)} rad, hanger {engine.physics.hinge_angle(rig.pivot)} rad"
+        for _k in 0..40:
+            drive(engine, rig)
+            engine.physics.step(STEP)
+        sync_physics_to_scene_3d(engine)
+    ok
+
+fn open_window() -> bool:
+    var engine = Engine3D.create("Slider arm", 640, 480)
+    if engine.window_handle == 0: return false
+    val rig = build(engine)
+    var game = GameLoop3D.create(Seconds(value: STEP))
+    val shown = game.run(engine, GameCallbacks3D(
+        on_init: \e: pass_dn,
+        on_update: \e, t: pass_dn,
+        on_physics_update: \e, t: drive(e, rig),
+        on_late_update: \e, t: pass_dn,
+        on_render: \e, t: show(e, rig),
+        on_destroy: \e: pass_dn
+    ))
+    engine.destroy()
+    shown
+
+fn main() -> i64:
+    # The first argument is the program itself.
+    val args = get_args()
+    val dir = if args.len() > 1: args[args.len() - 1] else: ""
+    if dir == "":
+        if open_window(): return 0
+        print "No window could be opened. Give a directory to write frames instead."
+        return 1
+    if write_frames(dir): return 0
+    print "Could not write to {dir}."
+    1

@@ -333,9 +333,10 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    /// Declared parameter types of `callee` (excluding `self`): the
-    /// `HirType::Function` signature when the callee expression carries one,
-    /// otherwise the per-module table filled from `HirFunction::params`.
+    /// Declared parameter types of `callee`: the `HirType::Function` signature
+    /// when the callee expression carries one, otherwise the full parameter list
+    /// (including `self` for unbound instance method calls `Type.method(recv, ...)`)
+    /// from `hir_functions_by_name`, or the per-module `function_param_types` table.
     fn callee_param_types(&self, callee: &HirExpr) -> Vec<TypeId> {
         if let Some(registry) = self.type_registry {
             if let Some(HirType::Function { params, .. }) = registry.get(callee.ty) {
@@ -343,6 +344,11 @@ impl<'a> MirLowerer<'a> {
             }
         }
         if let HirExprKind::Global(name) = &callee.kind {
+            if let Some(func) = self.hir_functions_by_name.get(name.as_str()) {
+                if func.params.first().is_some_and(|p| p.name == "self") {
+                    return func.params.iter().map(|p| p.ty).collect();
+                }
+            }
             return self.function_param_types.get(name).cloned().unwrap_or_default();
         }
         Vec::new()

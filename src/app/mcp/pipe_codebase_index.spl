@@ -104,6 +104,8 @@ var _PIPE_INDEX_GENERATION: i64 = 0
 var _PIPE_INDEX_TREE_WALKS: i64 = 0
 var _PIPE_INDEX_FILE_READS: i64 = 0
 var _PIPE_INDEX_RG_SCANS: i64 = 0
+# Filled and emptied in place, never replaced: they were made at program start and outlive every request,
+# what a request puts into them does not (`pipe_codebase_end_request`).
 var _PIPE_INDEX_ORDERED_PATHS: [text] = []
 var _PIPE_INDEX_FILES: {text: PipeIndexedFile} = {}
 var _PIPE_MANIFEST_CACHE: {text: PipeManifestFacts} = {}
@@ -114,24 +116,31 @@ pub fn pipe_codebase_reset_index():
     _PIPE_INDEX_TREE_WALKS = 0
     _PIPE_INDEX_FILE_READS = 0
     _PIPE_INDEX_RG_SCANS = 0
-    _PIPE_INDEX_ORDERED_PATHS = []
-    _PIPE_INDEX_FILES = {}
-    _PIPE_MANIFEST_CACHE = {}
+    _PIPE_INDEX_ORDERED_PATHS.clear()
+    _PIPE_INDEX_FILES.clear()
+    _PIPE_MANIFEST_CACHE.clear()
+
+"""Empties the index at the end of a request, whose memory goes. Keeping it would add a whole index per edited file."""
+pub fn pipe_codebase_end_request():
+    _PIPE_INDEX_ACTIVE_ROOT = ""
+    _PIPE_INDEX_ORDERED_PATHS.clear()
+    _PIPE_INDEX_FILES.clear()
+    _PIPE_MANIFEST_CACHE.clear()
 
 # reason: explicit generation bump returns updated monotonic generation counter
 @allow(primitive_api)
 pub fn pipe_codebase_bump_generation() -> i64:
     _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
-    _PIPE_MANIFEST_CACHE = {}
+    _PIPE_MANIFEST_CACHE.clear()
     _PIPE_INDEX_GENERATION
 
 pub fn pipe_codebase_invalidate_root(root: text):
     val norm = _pipe_norm_root(root)
     if _PIPE_INDEX_ACTIVE_ROOT == norm or root == "":
         _PIPE_INDEX_ACTIVE_ROOT = ""
-        _PIPE_INDEX_ORDERED_PATHS = []
-        _PIPE_INDEX_FILES = {}
-    _PIPE_MANIFEST_CACHE = {}
+        _PIPE_INDEX_ORDERED_PATHS.clear()
+        _PIPE_INDEX_FILES.clear()
+    _PIPE_MANIFEST_CACHE.clear()
     _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
 
 pub fn pipe_codebase_index_stats() -> PipeCodebaseIndexStats:
@@ -835,9 +844,9 @@ fn _pipe_refresh_bounded_index(norm_root: text, ordered_paths: [text]):
     val root_changed = _PIPE_INDEX_ACTIVE_ROOT != norm_root
     if root_changed:
         _PIPE_INDEX_ACTIVE_ROOT = norm_root
-        _PIPE_INDEX_ORDERED_PATHS = []
-        _PIPE_INDEX_FILES = {}
-        _PIPE_MANIFEST_CACHE = {}
+        _PIPE_INDEX_ORDERED_PATHS.clear()
+        _PIPE_INDEX_FILES.clear()
+        _PIPE_MANIFEST_CACHE.clear()
 
     val set_changed = not _pipe_same_path_list(_PIPE_INDEX_ORDERED_PATHS, ordered_paths)
     var any_file_changed = false
@@ -868,8 +877,11 @@ fn _pipe_refresh_bounded_index(norm_root: text, ordered_paths: [text]):
 
     if root_changed or set_changed or any_file_changed:
         _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
-        _PIPE_INDEX_ORDERED_PATHS = ordered_paths
-        _PIPE_INDEX_FILES = next_files
+        _PIPE_INDEX_ORDERED_PATHS.clear()
+        _PIPE_INDEX_FILES.clear()
+        for path in ordered_paths:
+            _PIPE_INDEX_ORDERED_PATHS.push(path)
+            _PIPE_INDEX_FILES[path] = next_files[path]
 
 fn _pipe_resolve_bounded_scope_prefix(norm_root: text, scope: text) -> text:
     if scope == "" or scope == "all":
