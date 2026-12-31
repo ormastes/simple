@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -41,7 +41,8 @@ This manual is for people who draw with Engine2D and report how fast it is.
    back: you get that backend or an error with the reason.
 2. Draw, call present, and read with read_pixels_with_source.
 3. For a GPU claim, check that vulkan_accepted_compute_submit_count grew while
-   you drew. The name of the backend alone does not prove it.
+   you drew, and read vulkan_device_name: llvmpipe is a driver that runs on the
+   CPU. The name of the backend alone proves nothing.
 4. Time a native build with test/05_perf/graphics_2d/bench_2d_1080p_ops.spl.
 
 ## Compatibility and limitations
@@ -52,6 +53,7 @@ Vulkan scenario accepts a machine without Vulkan only when Engine2D says why.
 | You see | Reason | What to do |
 |---|---|---|
 | `backend unavailable: vulkan` | No driver, or no permission for the device | Read the reason in the message; draw with `cpu_simd` meanwhile |
+| `compiled without the vulkan cargo feature` | `simple run` of the bootstrap seed has no Vulkan, its test runner has | Use `simple test`, or a native build |
 | The submit count does not grow | The operation ran on the CPU | Do not report its time as a GPU time |
 | Timings far from the benchmark | The program was interpreted | Compile natively first |
 
@@ -127,11 +129,61 @@ engine.shutdown()
 
 </details>
 
+#### blends a large translucent rectangle evenly on both CPU backends
+
+- Cover most of a 160 by 120 surface with half transparent white, on each backend
+- Check that every covered pixel has the one blended colour and the rest is background
+   - Exec capture: after_step
+   - Evidence: execution result verified by 1 expected check
+   - Expected: uneven equals `NO_PIXELS`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 30 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-RENDER2D-BACKEND-005
+step("Cover most of a 160 by 120 surface with half transparent white, on each backend")
+var images: [[u32]] = []
+for name in ["cpu", "cpu_simd"]:
+    match Engine2D.create_requested_backend(160, 120, name):
+        Ok(engine):
+            engine.clear(BACKGROUND)
+            engine.draw_rect_blend(5, 4, 150, 110, 0x80FFFFFFu32)
+            engine.present()
+            images.push(engine.read_pixels_with_source().pixels)
+            engine.shutdown()
+        Err(reason): fail("no {name} backend: {reason}")
+step("Check that every covered pixel has the one blended colour and the rest is background")
+val blended = images[0][60 * 160 + 80]
+var uneven = 0
+for image in images:
+    var at = 0
+    while at < image.len():
+        val x = at % 160
+        val y = at / 160
+        val covered = x >= 5 and x < 155 and y >= 4 and y < 114
+        val wanted = if covered: blended else: BACKGROUND
+        if image[at] != wanted: uneven = uneven + 1
+        at = at + 1
+print "blended={blended} uneven={uneven}"
+# Half of white over 0x20 is close to 0x90
+val green = (blended >> 8) & 0xFFu32
+expect(green.to_i64()).to_be_greater_than(0x8C)
+expect(green.to_i64()).to_be_less_than(0x94)
+expect(uneven).to_equal(NO_PIXELS)
+```
+
+</details>
+
 #### proves GPU work with a growing submit count or says why there is none
 
 - Ask for the vulkan backend
 - Draw the card and read it back
-- Check the pixels and that the GPU accepted work for them
+- Check the pixels, the device, and that it accepted work for them
    - Exec capture: after_step
    - Evidence: execution result verified by 2 expected checks
    - Expected: engine.backend_name() equals `vulkan`
@@ -142,7 +194,7 @@ engine.shutdown()
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 19 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -155,10 +207,11 @@ match Engine2D.create_requested_backend(SIZE, SIZE, "vulkan"):
         draw_card(engine)
         val shot = engine.read_pixels_with_source()
         val submits = engine.vulkan_accepted_compute_submit_count() - before
-        step("Check the pixels and that the GPU accepted work for them")
-        print "asked=vulkan ran={engine.backend_name()} source={shot.source} submits={submits} wrong={count_wrong_pixels(shot.pixels)}"
+        step("Check the pixels, the device, and that it accepted work for them")
+        print "asked=vulkan ran={engine.backend_name()} device={engine.vulkan_device_name()} source={shot.source} submits={submits} wrong={count_wrong_pixels(shot.pixels)}"
         expect(engine.backend_name()).to_equal("vulkan")
         expect(submits).to_be_greater_than(0)
+        expect(engine.vulkan_device_name().len()).to_be_greater_than(0)
         expect(count_wrong_pixels(shot.pixels)).to_equal(NO_PIXELS)
         engine.shutdown()
     Err(reason):
@@ -200,8 +253,8 @@ expect(answer).to_contain("etch_a_sketch")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

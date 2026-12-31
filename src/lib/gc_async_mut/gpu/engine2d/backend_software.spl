@@ -65,6 +65,9 @@ use std.gpu.engine2d.backend_emu.{
 
 pub val TILE_SIZE: i32 = 64     # Tile width/height in pixels (fits in L1 cache)
 val SW_FILL_CONTIGUOUS_CHUNK_PIXELS: i32 = 262144   # 1 MiB scratch cap (262,144 * 4 B)
+# Pixels a constant blend gathers at once. 64 KiB in native code: a scratch that
+# stays in the cache made 240 x 160 rectangles 1.6 times as fast.
+val SW_BLEND_CHUNK_PIXELS: i32 = 8192
 val SW_MAX_FRAMEBUFFER_DIM: i64 = 32768
 val SW_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
 
@@ -2152,7 +2155,7 @@ impl SoftwareBackend:
     # call and written back. Per row this was a clip, a scratch, an extern, a
     # write-back and a dirty walk: ~60 us a row.
     me _sw_blend_const_rect_rows(start_x: i32, start_y: i32, end_y: i32, count: i32, color: u32):
-        var rows_per_chunk: i32 = SW_FILL_CONTIGUOUS_CHUNK_PIXELS / count
+        var rows_per_chunk: i32 = SW_BLEND_CHUNK_PIXELS / count
         if rows_per_chunk < 1:
             rows_per_chunk = 1
         val stride: i32 = self.w
@@ -2161,12 +2164,14 @@ impl SoftwareBackend:
         if is_interp:
             surface = self.buf
             self.buf = []
+        if rows_per_chunk > end_y - start_y:
+            rows_per_chunk = end_y - start_y
+        var scratch: [u32] = [0u32; rows_per_chunk * count]
         var row: i32 = start_y
-        # cpu-lane-loop-ok: one extern blend per chunk of rows, bounded by ceil(pixels / chunk)
+        # cpu-lane-loop-ok: one extern blend per chunk of rows, bounded by ceil(rows / rows_per_chunk)
         while row < end_y:
             val chunk_end: i32 = if row + rows_per_chunk < end_y: row + rows_per_chunk else: end_y
             val n: i32 = (chunk_end - row) * count
-            var scratch: [u32] = [0u32; n]
             var r: i32 = row
             var so: i64 = 0
             # cpu-lane-loop-ok: one bulk span gather per row of the chunk
