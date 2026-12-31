@@ -53,6 +53,33 @@
 
 ## Next step
 
-**2026-12-31:** `css_interaction_host_style_spec` (4 of 4) and `browser_session_host_style_spec` (14 of 14) pass on plain release `ac03038f3b` with the seed `fb5428f32c64`. A run of the other "not found" files with a seed that has #22499 is due.
+**2026-12-31 (baseline):** `css_interaction_host_style_spec` (4 of 4) and `browser_session_host_style_spec` (14 of 14) pass on plain release `ac03038f3b` with the seed `fb5428f32c64`.
 
-Take the "variable not found" group first (`css_interaction_host_style`, `security_boundary`, probably `host_style`): one cause may explain several files. Close this record when each file is green or has its own record.
+**2026-12-31 (Lane 7, linux_x86_64 @ `e68c771ef0`, seed `f5c6e1a6`):**
+
+### Turned GREEN (10 of 23 specs now 100% PASS)
+
+| Spec | Before | After | Fix |
+|---|---|---|---|
+| `browser_session_controls_spec` | 7/11 (8/11) | **11/11 PASS** | Spec updated for RFC 3986 lowercase host, pending-navigation replacement semantics, and missing `direct.reload()` |
+| `browser_session_dom_generation_runtime_spec` | 0/1 | **1/1 PASS** | Spec updated for lazy `BrowserSession.new()` `runtime_state` materialization on first `eval_script` |
+| `browser_session_host_style_spec` | 0/14 ERROR | **14/14 PASS** | Re-verified live green on seed `f5c6e1a6` |
+| `browser_session_modules_spec` | 4/5 | **5/5 PASS** | Fixed unescaped `'{ignored}'` interpolation in spec (`r"..."`) |
+| `browser_session_replay_spec` | 2/5 | **5/5 PASS** | Prod fix: removed unused `type BrowserErrorKind = text` export in `src/lib/common/js/engine/js_error.spl` that clobbered `enum BrowserErrorKind` in `src/lib/gc_async_mut/gpu/browser_engine/shared/error.spl` |
+| `browser_session_simple_script_spec` | 0/5 | **5/5 PASS** | Prod fix: `_set_simple_script_body_text` in `src/lib/gc_async_mut/web/browser_session_loading.spl` now updates `innerHTML`/`host_body_inner_html_value`; updated stale clean-load warning counts (`1 -> 0`, `2 -> 1`) |
+| `browser_session_spec` | 92/93 | **93/93 PASS** | Updated failed-image snapshot check to assert `document_html` carries `simple-blocked-image:load-error` |
+| `browser_session_wasm_script_spec` | 0/3 | **3/3 PASS** | Updated stale clean-load warning counts (`1 -> 0`, `2 -> 1`) |
+| `css_interaction_host_style_spec` | 1/4 | **4/4 PASS** | Re-verified live green on seed `f5c6e1a6` |
+| `transforms_wpt_spec` | 8/12 | **12/12 PASS** | Prod fix: `_css_transform_fn_matrix` in `simple_web_html_layout_renderer_decl_apply.spl` parses space-separated `translate(tx ty)`; restored missing `_pixel_count`/`_transform_html`/`_transform_fingerprint` helpers and updated layout box expectation for paint-time transforms |
+
+### Improved / Root-caused (13 specs still open)
+
+| Spec | Status | Root cause / remaining |
+|---|---|---|
+| `font_renderer_spec` | Fixed 2/2 failing bundled-path cases (`selected_font_asset_face_spec(paths[i], 400)`), 35/35 prefix PASS before 900s seed timeout | Full 49-example run needs >900s on seed interpreter (or compiled runner) |
+| `browser_session_security_boundary_spec` | **35/45 -> 36/45** | All `"variable not found"` CSS/JS interpolation crashes eliminated (9 lines); 9 behavioral failures remain (recursion limit, nested loop budget, cross-origin history/fetch/CSP warnings, sandboxed script/origin, microtask cap 16000 vs 8000) |
+| `browser_session_script_navigation_scheme_security_spec` | 1/2 PASS | Re-verified live: `history.pushState` URL changes inside one `eval_script` are not interleaved with subsequent `document.cookie`/`fetch` calls |
+| `font_asset_manifest_spec` (7/9), `font_renderer_selected_registration_spec` (0/1), `font_cjk_fallback_spec` (3/4) | Missing large asset | Root cause: `assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf` (25.1 MB) is intentionally gitignored in `config/assets/large_assets.sdn` — run `sh scripts/setup/fetch-large-assets.shs` before executing these 3 specs |
+| `browser_session_fetch_wasm_chain_spec` (240/250), `browser_session_wasm_host_spec` (102/110), `browser_session_live_broker_spec` (1/2, imports frozen `src/app/browser`), `browser_session_dom_input_spec` (26/27), `browser_session_script_css_animation_spec` (21/25), `browser_wave5_layout_cjk_inline_spec` (3/4, >10m on seed), `browser_wave5_naver_parity_spec` (5/6) | Still open | Deferred to dedicated follow-up lanes |
+
+Close this record when the remaining 13 files are green or split into individual records.
