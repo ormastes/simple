@@ -1,0 +1,107 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+## Purpose and audience
+An importer lowers against the frozen module interface (`ModuleSurface`), and
+the interface-keyed HIR cache reuses that work while the interface digest stays
+the same. A field that importers read but the digest misses therefore gives a
+wrong program without an error, as `inferred_tuple_elements_v1` did
+(hir_interface_key_misses_inferred_tuple_return_2026-12-31).
+This spec lists every field of every interface struct. A new field fails it
+until someone decides where the field belongs:
+- `digest`: folded, in `module_surface_semantic_projection.spl` or at freeze in
+  `_module_surface_final_semantic_digest`
+- `derived`: computed only from folded values of the same module or from its path
+- `skipped`: no meaning for an importer's code (source position, registry
+  bookkeeping, a "this fact is known" marker)
+Moving a name between the lists does not change the digest. Adding a field to
+`digest` needs the fold and an example in hir_cache_interface_closure_key_spec.
+Audience: compiler engineers changing the module interface.
+"""
+
+# @tag: unit, compiler, driver, cache
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+
+val SURFACE_TYPES: text = "src/compiler/20.hir/hir_lowering/module_surface_types.spl"
+
+fn declared_fields(source: text, owner: text) -> [text]:
+    var fields: [text] = []
+    var inside = false
+    for line in source.split("\n"):
+        if line == "struct {owner}:" or line == "class {owner}:":
+            inside = true
+        elif inside:
+            if line != "" and not line.starts_with(" ") and not line.starts_with("#"):
+                return fields
+            val body = line.trim()
+            val colon = if body.contains("fn "): -1 else: body.index_of(":") ?? -1
+            if line.starts_with("    ") and not line.starts_with("     ") and not body.starts_with("#") and colon > 0:
+                fields = fields.push(body.substring(0, colon))
+    fields
+
+fn unlisted(owner: text, digest: text, derived: text, skipped: text) -> text:
+    """Fields that are declared and not listed (`+name`), listed and not
+    declared (`-name`), or listed twice (`=name`); empty when they agree."""
+    val declared = declared_fields(file_read(SURFACE_TYPES), owner)
+    val listed = "{digest} {derived} {skipped}".split(" ").filter(\name: name != "")
+    var out: [text] = []
+    for name in declared:
+        if not listed.contains(name): out = out.push("+" + name)
+    var seen: [text] = []
+    for name in listed:
+        if not declared.contains(name): out = out.push("-" + name)
+        if seen.contains(name): out = out.push("=" + name)
+        seen = seen.push(name)
+    if declared.len() == 0: return "no struct {owner}"
+    out.join(" ")
+
+describe "every module interface field is in the digest or listed as irrelevant":
+    it "covers callables and their parameters":
+        expect(unlisted("ModuleSurfaceCallable",
+            "name type_params params has_return_type return_type visibility is_async is_static is_public is_method is_mutable is_const is_kernel is_extern calls_unannotated_param_v1 inferred_tuple_elements_v1 inferred_dynamic_tuple_return_v1",
+            "return_type_name return_array_element_name has_unmangled_abi cooperative_tile_literal_defaults_v1 requires_ready_fields extern_link_name signature_type_erasure_grant",
+            "span schema_facts_present")).to_equal("")
+        expect(unlisted("ModuleSurfaceParam",
+            "name has_type_ type_ has_default is_mutable",
+            "type_name array_element_name is_mut_ref default_type_name",
+            "span")).to_equal("")
+
+    it "covers composites and their fields":
+        expect(unlisted("ModuleSurfaceComposite",
+            "name kind type_params fields visibility is_public",
+            "async_immutable async_immutable_fields tree effective_public",
+            "span effective_public_known schema_facts_present")).to_equal("")
+        expect(unlisted("ModuleSurfaceField",
+            "name type_ visibility has_default bit_width is_reserved",
+            "type_name array_element_name declaring_module is_optional bit_offset",
+            "has_default_known required_known")).to_equal("")
+
+    it "covers enums, traits, impls and type aliases":
+        expect(unlisted("ModuleSurfaceEnum", "name type_params variants visibility is_public", "", "span")).to_equal("")
+        expect(unlisted("ModuleSurfaceTrait",
+            "name type_params super_traits where_clause methods default_methods assoc_types visibility is_public",
+            "", "span")).to_equal("")
+        expect(unlisted("ModuleSurfaceImpl", "type_ has_trait_ trait_ methods", "", "")).to_equal("")
+        expect(unlisted("ModuleSurfaceTypeAlias", "name type_params type_ visibility is_public", "", "span")).to_equal("")
+
+    it "covers constants":
+        expect(unlisted("ModuleSurfaceConst",
+            "name has_type_ type_ is_mutable visibility is_public is_volatile has_fixed_address fixed_address",
+            "has_inferred_type_ inferred_type_ inferred_has_elem_hint inferred_ref_names inferred_array_depth has_scalar_literal_v1 scalar_literal_kind_v1 scalar_literal_int_v1 scalar_literal_float_v1 scalar_literal_text_v1 scalar_literal_bool_v1 scalar_literal_suffix_v1",
+            "span")).to_equal("")
+
+    it "covers the interface itself":
+        expect(unlisted("ModuleSurface",
+            "imports friends internal_exports import_target_names import_item_offsets import_item_names import_item_aliases import_item_has_alias export_route_sources export_route_locals export_route_target_names export_route_is_glob callable_values composite_values enum_values trait_values type_alias_values constant_values impls export_origin_index declaration_authority_index nogc_strict visibility_manifest_evidence_v1",
+            "module_name logical_name canonical_name package_name preferred_registry_name exports import_target_indices import_resolution_traces export_route_target_indices export_route_rows_v1 export_route_items_v1 composite_names composite_index enum_names trait_names callable_names type_alias_names constant_names callables composites enums traits type_aliases constants export_origins",
+            "physical_index generation frozen source_index canonical_path content_length content_hash semantic_hash0 semantic_hash1 semantic_hash2 semantic_hash3 semantic_cacheable worker_placeholder_v1")).to_equal("")
+
+    it "names a field that nobody listed":
+        step("The check itself must be able to fail")
+        expect(unlisted("ModuleSurfaceImpl", "type_ has_trait_ trait_", "", "")).to_equal("+methods")
+        expect(unlisted("ModuleSurfaceImpl", "type_ has_trait_ trait_ methods gone", "", "")).to_equal("-gone")
+        expect(unlisted("NoSuchStruct", "", "", "")).to_equal("no struct NoSuchStruct")

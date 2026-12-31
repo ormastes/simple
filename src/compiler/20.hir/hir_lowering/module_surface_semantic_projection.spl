@@ -9,6 +9,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.generated.ast_semantic_value.{ast_semantic_hash_seed, ast_semantic_hash_seed_bounded_v2, AST_SEMANTIC_MAX_NODES_V2, AST_SEMANTIC_MAX_DEPTH_V2, AST_SEMANTIC_MAX_BYTES_V2, ast_semantic_hash_finish, ast_semantic_encode_expr, ast_semantic_encode_stmt, ast_semantic_encode_type}
 use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceImpl, ModuleSurfaceTrait}
 use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new, sha256_u8_hex}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array, runtime_sha256_finish, runtime_sha256_new, runtime_sha256_write, is_interpreter_runtime}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_identity_v1, transient_array_scope_state_v1}
@@ -671,11 +672,52 @@ fn _surface_function(seed: ModuleSurfaceProjectionState, value: ParserFunction, 
     if digest.bounded_v2 and not digest.cacheable: return digest
     digest = _surface_contract(digest, value.contract)
     if digest.bounded_v2 and not digest.cacheable: return digest
-    # The one body fact an importer reads; folded only when set, so every
-    # other digest keeps its bytes.
+    # A body fact an importer reads; folded only when set, so every other
+    # digest keeps its bytes. The inferred tuple returns need the whole module
+    # and are folded at freeze (module_surface_inferred_return_rows_v1).
     if module_surface_calls_unannotated_param_v1(value): digest = _surface_fold(digest, "calls-unannotated-param", value.name)
     if include_body: digest = _surface_fold_block_v2(digest, "default-body", value.body)
     digest
+
+fn _surface_type_digest_v1(value: Type) -> text:
+    ast_semantic_hash_finish(ast_semantic_encode_type(value, ast_semantic_hash_seed()))
+
+fn _surface_inferred_return_row_v1(owner: text, callable: ModuleSurfaceCallable) -> text:
+    """What an importer learns from the body of `callable` about its undeclared
+    return: the element types of a tuple, or that it is a tuple of unknown
+    types. Empty when the body adds nothing to the declared signature."""
+    if callable.inferred_tuple_elements_v1.len() == 0 and not callable.inferred_dynamic_tuple_return_v1:
+        return ""
+    var row = owner + "|" + callable.name + "|" + _surface_bool(callable.inferred_dynamic_tuple_return_v1)
+    for raw_element in callable.inferred_tuple_elements_v1:
+        val element: Type = raw_element
+        row = row + "|" + _surface_type_digest_v1(element)
+    row
+
+# Importers type `f(..).0` from these facts, so an edit of only the body of `f`
+# that changes them is an interface change
+# (hir_interface_key_misses_inferred_tuple_return_2026-12-31).
+pub(package) fn module_surface_inferred_return_rows_v1(surface: ModuleSurface) -> [text]:
+    var rows: [text] = []
+    for raw_callable in surface.callable_values:
+        val callable: ModuleSurfaceCallable = raw_callable
+        val row = _surface_inferred_return_row_v1("fn", callable)
+        if row != "": rows = rows.push(row)
+    for raw_impl in surface.impls:
+        val impl_: ModuleSurfaceImpl = raw_impl
+        for name in impl_.methods.keys():
+            val method: ModuleSurfaceCallable = impl_.methods[name]
+            val fact = _surface_inferred_return_row_v1("impl", method)
+            if fact != "":
+                val trait_digest = if impl_.has_trait_: _surface_type_digest_v1(impl_.trait_) else: "-"
+                rows = rows.push(_surface_type_digest_v1(impl_.type_) + "|" + trait_digest + "|" + fact)
+    for raw_trait in surface.trait_values:
+        val trait_: ModuleSurfaceTrait = raw_trait
+        for raw_method in trait_.methods:
+            val method: ModuleSurfaceCallable = raw_method
+            val row = _surface_inferred_return_row_v1("trait|" + trait_.name, method)
+            if row != "": rows = rows.push(row)
+    _surface_sorted(rows)
 
 fn _surface_field(seed: ModuleSurfaceProjectionState, value: ParserField) -> ModuleSurfaceProjectionState:
     var digest = _surface_fold(seed, "field", value.name)
