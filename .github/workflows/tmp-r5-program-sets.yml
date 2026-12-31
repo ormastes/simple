@@ -13,149 +13,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  seed:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 2c32aacd5b411bcc81220f049c33dede929a7f12
-          persist-credentials: false
-      - name: Program sets of this branch
-        run: git fetch --depth 1 origin "$GITHUB_SHA" && git checkout FETCH_HEAD -- tmp_r5
-      - uses: dtolnay/rust-toolchain@nightly
-      - name: Pinned LLVM 23.1.1
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          sudo apt-get update
-          sudo apt-get install -y libfreetype6-dev libunwind-dev
-          archive="$RUNNER_TEMP/LLVM-23.1.1-Linux-X64.tar.xz"
-          gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
-            --pattern 'LLVM-23.1.1-Linux-X64.tar.xz' --dir "$RUNNER_TEMP"
-          printf '%s  %s\n' 832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c "$archive" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/llvm"
-          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm" --strip-components=1
-          rm "$archive"
-          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
-      - name: Build the seed
-        working-directory: src/compiler_rust
-        run: cargo build --profile bootstrap -p simple-driver
-      - name: Pack seed, clang and specs
-        run: |
-          set -eu
-          p="$RUNNER_TEMP/r5"
-          mkdir -p "$p/llvm/bin" "$p/llvm/lib"
-          cp src/compiler_rust/target/bootstrap/simple "$p/simple"
-          cp -a "$RUNNER_TEMP"/llvm/bin/clang* "$RUNNER_TEMP"/llvm/bin/ld.lld "$RUNNER_TEMP"/llvm/bin/lld "$p/llvm/bin/"
-          cp -a "$RUNNER_TEMP/llvm/lib/clang" "$p/llvm/lib/"
-          cp -a tmp_r5/specs "$p/specs"
-          "$p/llvm/bin/clang" --version | head -1
-          sha256sum "$p/simple"
-          tar -C "$RUNNER_TEMP" -czf r5-seed.tar.gz r5
-          ls -l r5-seed.tar.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: r5-seed
-          path: r5-seed.tar.gz
-          compression-level: 0
-          retention-days: 3
-          if-no-files-found: error
-
-  sets:
-    needs: seed
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      # Leave runners for the other sessions.
-      max-parallel: 12
-      matrix:
-        include:
-          - { name: p2-zz_all-vg, set: zz_all, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_chk-vg, set: zz_chk, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_chl-vg, set: zz_chl, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_plb-vg, set: zz_plb, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_plc-vg, set: zz_plc, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_plc-hard, set: zz_plc, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: p2-zz_plb-hard, set: zz_plb, sha: 2c32aacd5b411bcc81220f049c33dede929a7f12 }
-          - { name: rl-zz_plc, set: zz_plc, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: r5-seed
-          path: ${{ runner.temp }}
-      - name: Run one spec under a 13 GB cap
-        env:
-          SET: ${{ matrix.set }}
-          SHA: ${{ matrix.sha }}
-          NAME: ${{ matrix.name }}
-        run: |
-          set -eu
-          test "$(git rev-parse HEAD)" = "$SHA"
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libfreetype6-dev libunwind-dev >/dev/null
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/r5-seed.tar.gz"
-          r5="$RUNNER_TEMP/r5"
-          export PATH="$r5/llvm/bin:$PATH"
-          export SIMPLE_BIN="$r5/simple" SIMPLE_TEST_BINARY="$r5/simple" SIMPLE_BINARY="$r5/simple"
-          clang --version | head -1
-          mkdir -p build
-          u=test/01_unit/compiler
-          key="$u/driver/hir_cache_staged_diagnostic_mode_key_spec.spl $u/driver/native_module_environment_projection_spec.spl"
-          case "$SET" in *specs)
-            if [ "$NAME" = rl-specs ]; then cp "$r5/specs/keep/"*.spl "$u/driver/"; fi
-            [ "$SET" = specs ] && key="$key $u/held_verify/text_index_char_env_switch_spec.spl $u/held_verify/text_index_char_default_on_lexer_spec.spl $u/held_verify/text_index_char_switch_readiness_spec.spl $u/50.mir/text_index_char_code_at_receiver_spec.spl $u/mir/text_index_char_code_at_repro_spec.spl $u/mir/text_index_char_code_at_prevention_spec.spl $u/hir/char_int_context_spec.spl"
-            bad=0
-            for spec in $key; do
-              rc=0
-              sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
-                timeout 900 "$r5/simple" test --timeout 850 "$spec" > "$RUNNER_TEMP/run.log" 2>&1 || rc=$?
-              echo "=== $spec exit $rc"
-              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/run.log" | grep -aE '✗|expected|semantic:|VERDICT|Killed|^error' | awk '!s[$0]++' | cut -c1-300 | tail -25 || true
-              grep -qaE 'SPEC FILE VERDICT: .*outcome=OK .*executed=[1-9]' "$RUNNER_TEMP/run.log" || bad=1
-            done
-            exit $bad ;;
-          esac
-          spec="test/01_unit/compiler/driver/zz_tmp_${SET}_spec.spl"
-          cp "$r5/specs/$SET.spl" "$spec"
-          case "$NAME" in *-hard) export SIMPLE_MEM_HARDEN=1 ;; esac
-          rc=0
-          sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 \
-            --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
-            timeout 4800 "$r5/simple" test --timeout 4700 "$spec" > "$RUNNER_TEMP/run.log" 2>&1 || rc=$?
-          echo "exit $rc"
-          echo "=== cells"
-          if [ -f "build/$SET.txt" ]; then cat "build/$SET.txt"; fi
-          case "$NAME" in *-vg)
-            echo "=== valgrind"
-            sudo apt-get install -y -qq valgrind >/dev/null
-            for exe in build/test/native_program_run/${SET}_*/main.exe; do
-              vrc=0
-              timeout 120 valgrind --error-exitcode=99 --errors-for-leak-kinds=none -q "$exe" > "$RUNNER_TEMP/vg.out" 2> "$RUNNER_TEMP/vg.err" || vrc=$?
-              echo "vg $(basename "$(dirname "$exe")") rc=$vrc $(grep -aoE 'Invalid [a-z ]*[0-9]*|uninitialised' "$RUNNER_TEMP/vg.err" | sort | uniq -c | head -3 | tr '\n' ';' || true)"
-            done ;;
-          esac
-          echo "=== spec"
-          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/run.log" | grep -aE '✗|✓|expected|semantic:|VERDICT|Killed|^error' | awk '!s[$0]++' | cut -c1-400 | tail -60 || true
-          echo "=== tail"
-          tail -n 15 "$RUNNER_TEMP/run.log" | cut -c1-400
-          grep -aE 'SPEC FILE VERDICT: .*outcome=OK .*executed=[1-9]' "$RUNNER_TEMP/run.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: r5-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/run.log
-            build/z*_*.txt
-          retention-days: 7
-
   measure:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -165,9 +22,6 @@ jobs:
       matrix:
         include:
           - { name: m-mix, dir: "" }
-          - { name: m-lib, dir: src/lib }
-          - { name: m-app, dir: src/app }
-          - { name: m-compiler, dir: src/compiler }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -202,7 +56,7 @@ jobs:
             build() { # <home> <switch>
               mkdir -p "$1"
               HOME="$1" SIMPLE_NATIVE_BUILD_CACHE_DIR="$1/objects" SIMPLE_TEXT_INDEX_CHAR=$2 run timeout 900 "$S" native-build --source src --source tmp_r5/mix2 --entry-closure --entry tmp_r5/mix2/main2.spl -o "$RUNNER_TEMP/mix" > "$RUNNER_TEMP/logs/mix.log" 2>&1
-              echo "$(basename "$1") switch $2 rc=$? prints: $("$RUNNER_TEMP/mix" 2>&1 | head -2 | tr '\n' ' ')"
+              echo "$(basename "$1") switch $2 prints: $("$RUNNER_TEMP/mix" 2>&1 | head -2 | tr '\n' ' ')"
               grep -aE '^Cache:|^\[hir-cache\] hits' "$RUNNER_TEMP/logs/mix.log" | cut -c1-90
               rm -f "$RUNNER_TEMP/mix"
             }
