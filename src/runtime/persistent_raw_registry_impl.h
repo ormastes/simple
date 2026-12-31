@@ -163,33 +163,36 @@ static int rt_persistent_raw_register(void* ptr, size_t bytes) {
     return inserted;
 }
 
-static void rt_persistent_raw_unregister_locked(void* ptr) {
+/* 1 = this call removed the entry. */
+static int rt_persistent_raw_unregister_locked(void* ptr) {
     uintptr_t raw = (uintptr_t)ptr;
     if (!raw || raw == RT_PERSISTENT_RAW_TOMBSTONE ||
             rt_persistent_raw_cap == 0 || rt_persistent_raw_len == 0) {
-        return;
+        return 0;
     }
     size_t mask = rt_persistent_raw_cap - 1;
     size_t i = PERSISTENT_RAW_REGISTRY_HASH(raw) & mask;
     for (size_t probes = 0; probes < rt_persistent_raw_cap; probes++) {
         uintptr_t entry = rt_persistent_raw_allocs[i].ptr;
-        if (entry == 0) return;
+        if (entry == 0) return 0;
         if (entry == raw) {
             rt_persistent_raw_allocs[i].ptr = RT_PERSISTENT_RAW_TOMBSTONE;
             rt_persistent_raw_allocs[i].bytes = 0;
             rt_persistent_raw_len--;
             rt_persistent_raw_tombs++;
-            return;
+            return 1;
         }
         i = (i + 1) & mask;
     }
+    return 0;
 }
 
-static void rt_persistent_raw_unregister(void* ptr) {
-    if (!ptr) return;
+static int rt_persistent_raw_unregister(void* ptr) {
+    if (!ptr) return 0;
     rt_persistent_raw_lock_acquire();
-    rt_persistent_raw_unregister_locked(ptr);
+    const int removed = rt_persistent_raw_unregister_locked(ptr);
     rt_persistent_raw_lock_release();
+    return removed;
 }
 
 /* Size word as registered: the byte size, plus a pointer map when the block

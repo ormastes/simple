@@ -477,3 +477,173 @@ fn unit_tuple_inside_promoted_array_survives_scope_end() {
     rt_array_free(kept);
     assert_eq!(rt_tuple_len(unit), 0);
 }
+
+/// Runs `body` while another thread holds a scope (or a session) open that owns
+/// what `make` returns.
+fn with_values_of_another_thread(
+    session: bool,
+    make: impl FnOnce() -> Vec<RuntimeValue> + Send,
+    body: impl FnOnce(&[RuntimeValue]),
+) {
+    use std::sync::mpsc::channel;
+    let (values_out, values_in) = channel::<Vec<u64>>();
+    let (done_out, done_in) = channel::<()>();
+    std::thread::scope(|threads| {
+        let owner = threads.spawn(move || {
+            let id = if session { rt_session_heap_begin() } else { 0 };
+            assert!(session || rt_transient_array_scope_begin());
+            values_out.send(make().iter().map(|value| value.0).collect()).unwrap();
+            done_in.recv().unwrap();
+            assert!(if session { rt_session_heap_end(id) } else { rt_transient_array_scope_end() });
+        });
+        let values: Vec<RuntimeValue> = values_in.recv().unwrap().into_iter().map(RuntimeValue).collect();
+        body(&values);
+        done_out.send(()).unwrap();
+        owner.join().unwrap();
+    });
+}
+
+extern "C" {
+    fn rt_alloc(size: i64) -> *mut u8;
+    fn rt_free(ptr: *mut u8);
+}
+
+/// A raw block (a class or struct instance) with these words.
+fn raw_block(words: &[u64]) -> RuntimeValue {
+    let block = unsafe { rt_alloc(words.len() as i64 * 8) } as *mut u64;
+    for (index, word) in words.iter().enumerate() {
+        unsafe { block.add(index).write(*word) };
+    }
+    RuntimeValue(block as u64)
+}
+
+fn new_text() -> RuntimeValue {
+    let text = "a text that a scope owns";
+    unsafe { rt_string_new(text.as_ptr(), text.len() as u64) }
+}
+
+/// Promote answers true only if everything it reaches is kept. What the scope
+/// or session of another thread frees cannot be kept, whether it is the root,
+/// in a container or behind a raw block.
+#[test]
+fn promote_refuses_heap_objects_another_thread_will_free() {
+    for session in [false, true] {
+        with_values_of_another_thread(
+            session,
+            || {
+                let text = new_text();
+                let array = rt_array_new(1);
+                assert!(rt_array_push(array, RuntimeValue::from_int(5)));
+                vec![text, array, raw_block(&[7 << 3, text.0]), raw_block(&[7 << 3, 9 << 3])]
+            },
+            |values| {
+                let [text, array, class, plain] = values.try_into().unwrap();
+                assert!(rt_transient_array_scope_begin());
+                let mine = rt_array_new(4);
+                let holder = rt_array_new(1);
+                assert!(rt_array_push(holder, mine));
+                assert!(rt_array_push(holder, text));
+                let block = raw_block(&[mine.0, class.0]);
+                assert!(rt_transient_array_scope_pause());
+                for refused in [text, array, class, holder, block] {
+                    assert!(!rt_transient_heap_promote(refused), "session={session}");
+                }
+                // Nothing was changed: this scope still owns its own part.
+                assert!(rt_heap_scope_owns_for_test(mine) && rt_heap_scope_owns_for_test(holder));
+                assert_eq!(unsafe { spl_raw_block_scope_owner_v1(block.0 as usize) }, 1);
+                // Numbers in another thread's raw block are taken over.
+                assert!(rt_transient_heap_promote(plain));
+                assert_eq!(unsafe { spl_raw_block_scope_owner_v1(plain.0 as usize) }, 0);
+                assert!(rt_transient_array_scope_end());
+                assert!(!super::super::heap::is_registered_heap_ptr(mine.as_heap_ptr()));
+                unsafe { rt_free(plain.0 as *mut u8) };
+            },
+        );
+    }
+}
+
+fn rt_heap_scope_owns_for_test(value: RuntimeValue) -> bool {
+    TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow_mut().as_mut().unwrap().owns_heap_ptr(value.as_heap_ptr()))
+}
+
+/// What no scope or session frees can be reached from any thread: objects made
+/// without a scope, promoted ones, and strings shared with a cache.
+#[test]
+fn promote_accepts_permanent_objects_of_another_thread() {
+    let kept = std::thread::spawn(|| {
+        let plain = new_text();
+        assert!(rt_transient_array_scope_begin());
+        let promoted = new_text();
+        let shared = new_text();
+        mark_string_shared(shared);
+        assert!(rt_transient_array_scope_pause());
+        assert!(rt_transient_heap_promote(promoted));
+        assert!(rt_transient_array_scope_end());
+        [plain.0, promoted.0, shared.0]
+    })
+    .join()
+    .unwrap();
+    with_values_of_another_thread(
+        false,
+        || {
+            let shared = new_text();
+            mark_string_shared(shared);
+            vec![shared]
+        },
+        |shared| {
+            assert!(rt_transient_array_scope_begin());
+            let holder = rt_array_new(4);
+            for bits in kept {
+                assert!(rt_array_push(holder, RuntimeValue(bits)));
+            }
+            assert!(rt_array_push(holder, shared[0]));
+            assert!(rt_transient_array_scope_pause());
+            assert!(rt_transient_heap_promote(holder));
+            assert!(rt_transient_array_scope_end());
+            assert_eq!(rt_array_len(holder), 4);
+            rt_array_free(holder);
+        },
+    );
+}
+
+/// Adopt into a session follows the same rule.
+#[test]
+fn adopt_refuses_heap_objects_another_thread_will_free() {
+    with_values_of_another_thread(
+        false,
+        || vec![new_text()],
+        |values| {
+            let session = rt_session_heap_begin();
+            assert_ne!(session, 0);
+            let of_session = new_text();
+            assert!(rt_transient_array_scope_begin());
+            let bad = rt_array_new(2);
+            assert!(rt_array_push(bad, values[0]));
+            let good = rt_array_new(2);
+            assert!(rt_array_push(good, of_session));
+            assert!(rt_transient_array_scope_pause());
+            assert!(!rt_transient_heap_adopt(bad));
+            assert!(!session_heap_owns(bad));
+            assert!(rt_transient_heap_adopt(good));
+            assert!(session_heap_owns(good));
+            assert!(rt_transient_array_scope_end());
+            assert!(rt_session_heap_end(session));
+        },
+    );
+}
+
+/// The copy of an enum of a scope belongs to nobody.
+#[test]
+fn a_cloned_enum_does_not_copy_the_owner_mark() {
+    use super::super::objects::{enum_new_with_flags, rt_enum_new};
+    let owned = super::super::heap::HEAP_FLAG_SCOPE_OWNED;
+    assert!(rt_transient_array_scope_begin());
+    let original = rt_enum_new(77, 3, RuntimeValue::from_int(1));
+    let flags = unsafe { (*original.as_heap_ptr()).reserved };
+    assert_ne!(flags & owned, 0);
+    assert!(rt_transient_array_scope_pause());
+    let copy = enum_new_with_flags(77, 3, RuntimeValue::from_int(1), flags);
+    assert_eq!(unsafe { (*copy.as_heap_ptr()).reserved } & owned, 0);
+    assert!(rt_transient_array_scope_end());
+    free_transient_heap(copy);
+}

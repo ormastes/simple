@@ -305,6 +305,27 @@ hosted_win32"
         set +f
         mv -f "$_rt_out.tmp" "$_rt_out" || { rm -f "$_rt_out.tmp"; return 1; }
     }
+    # Digests of every file of a cache entry. An entry that does not match
+    # what was published is dropped and built again.
+    _rlc_entry_sums() (
+        cd "$1" || exit 1
+        for _pat in '*.o' '*.o.def' '*.o.undef' built.txt; do
+            # shellcheck disable=SC2086
+            set -- $_pat
+            [ -e "$1" ] || continue
+            host_sha256_batch "$@" || exit 1
+        done
+    )
+    _rlc_entry_intact() {
+        [ -f "$1/.complete" ] || return 1
+        if [ -s "$1/.sums" ] && _rlc_entry_sums "$1" >"$WORK_DIR/entry.sums" 2>/dev/null &&
+            cmp -s "$1/.sums" "$WORK_DIR/entry.sums"; then
+            return 0
+        fi
+        printf 'runtime-link-completeness: dropped a damaged object cache entry (%s)\n' "$1" >&2
+        rm -rf "$1"
+        return 1
+    }
     _rlc_publish_cache_dir() {
         _pcd_tmp=$1
         _pcd_dst=$2
@@ -335,6 +356,7 @@ hosted_win32"
     _rlc_script_hash=""
     _rlc_cc_ver=""
     _rlc_cc_target=""
+    _rlc_nm_ver=""
     _rlc_runtime_tree_hashes="$WORK_DIR/runtime_files.sha256"
     CORE_CACHE_KEY=""
     CORE_CACHE_ENTRY=""
@@ -343,12 +365,14 @@ hosted_win32"
         _rlc_script_hash=$(host_sha256_file "$SELF_SCRIPT" 2>/dev/null || printf '')
         _rlc_cc_ver=$("$CC" --version 2>&1 || printf '')
         _rlc_cc_target=$("$CC" -dumpmachine 2>&1 || printf 'unknown')
+        _rlc_nm_ver=$("$NM" --version 2>&1 || printf 'unknown')
         if [ -n "$_rlc_script_hash" ] && _rlc_hash_runtime_tree "$_rlc_runtime_tree_hashes"; then
             {
-                printf 'core-obj-cache-v1\n'
+                printf 'core-obj-cache-v2\n'
                 printf 'script=%s\n' "$_rlc_script_hash"
                 printf 'cc_ver=%s\n' "$_rlc_cc_ver"
                 printf 'cc_target=%s\n' "$_rlc_cc_target"
+                printf 'nm=%s\nnm_ver=%s\n' "$NM" "$_rlc_nm_ver"
                 printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
                 printf 'flags=%s\n' "$FLAGS"
                 printf 'sources:\n'
@@ -362,7 +386,7 @@ hosted_win32"
             fi
         fi
     fi
-    if [ -n "$CORE_CACHE_ENTRY" ] && [ -f "$CORE_CACHE_ENTRY/.complete" ]; then
+    if [ -n "$CORE_CACHE_ENTRY" ] && _rlc_entry_intact "$CORE_CACHE_ENTRY"; then
         _core_restore_ok=1
         _core_have_nm=1
         for name in $SOURCES; do
@@ -411,11 +435,12 @@ hosted_win32"
             _rl_build_rs_hash=$(host_sha256_file "$RL_BUILD_RS" 2>/dev/null || printf '')
             if [ -n "$_rl_build_rs_hash" ]; then
                 {
-                    printf 'rl-obj-cache-v1\n'
+                    printf 'rl-obj-cache-v2\n'
                     printf 'script=%s\n' "$_rlc_script_hash"
                     printf 'build_rs=%s\n' "$_rl_build_rs_hash"
                     printf 'cc_ver=%s\n' "$_rlc_cc_ver"
                     printf 'cc_target=%s\n' "$_rlc_cc_target"
+                    printf 'nm=%s\nnm_ver=%s\n' "$NM" "$_rlc_nm_ver"
                     printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
                     printf 'flags=%s\n' "$FLAGS"
                     printf 'rl_sources:\n'
@@ -429,7 +454,7 @@ hosted_win32"
                 fi
             fi
         fi
-        if [ -n "$RL_CACHE_ENTRY" ] && [ -f "$RL_CACHE_ENTRY/.complete" ] && [ -f "$RL_CACHE_ENTRY/built.txt" ]; then
+        if [ -n "$RL_CACHE_ENTRY" ] && _rlc_entry_intact "$RL_CACHE_ENTRY" && [ -f "$RL_CACHE_ENTRY/built.txt" ]; then
             _rl_restore_ok=1
             _rl_have_nm=1
             while IFS= read -r _flat_obj; do
@@ -530,10 +555,10 @@ hosted_win32"
                         _cache_ok=0
                         break
                     fi
-                    [ ! -f "$WORK_DIR/obj/$_flat_obj.def" ] || cp "$WORK_DIR/obj/$_flat_obj.def" "$_tmp_cache/$_flat_obj.def" 2>/dev/null || true
-                    [ ! -f "$WORK_DIR/obj/$_flat_obj.undef" ] || cp "$WORK_DIR/obj/$_flat_obj.undef" "$_tmp_cache/$_flat_obj.undef" 2>/dev/null || true
+                    [ ! -f "$WORK_DIR/obj/$_flat_obj.def" ] || cp "$WORK_DIR/obj/$_flat_obj.def" "$_tmp_cache/$_flat_obj.def" 2>/dev/null || _cache_ok=0
+                    [ ! -f "$WORK_DIR/obj/$_flat_obj.undef" ] || cp "$WORK_DIR/obj/$_flat_obj.undef" "$_tmp_cache/$_flat_obj.undef" 2>/dev/null || _cache_ok=0
                 done
-                if [ "$_cache_ok" -eq 1 ] && : >"$_tmp_cache/.complete" 2>/dev/null; then
+                if [ "$_cache_ok" -eq 1 ] && _rlc_entry_sums "$_tmp_cache" >"$_tmp_cache/.sums" && : >"$_tmp_cache/.complete" 2>/dev/null; then
                     _rlc_publish_cache_dir "$_tmp_cache" "$CORE_CACHE_ENTRY"
                 else
                     rm -rf "$_tmp_cache"
@@ -552,13 +577,13 @@ hosted_win32"
                     [ -f "$_rl_obj" ] || continue
                     _flat_obj=$(basename "$_rl_obj")
                     if cp "$_rl_obj" "$_tmp_rl_cache/$_flat_obj" 2>/dev/null && printf '%s\n' "$_flat_obj" >>"$_tmp_rl_cache/built.txt"; then
-                        [ ! -f "$_rl_obj.def" ] || cp "$_rl_obj.def" "$_tmp_rl_cache/$_flat_obj.def" 2>/dev/null || true
+                        [ ! -f "$_rl_obj.def" ] || cp "$_rl_obj.def" "$_tmp_rl_cache/$_flat_obj.def" 2>/dev/null || _rl_cache_ok=0
                     else
                         _rl_cache_ok=0
                         break
                     fi
                 done
-                if [ "$_rl_cache_ok" -eq 1 ] && : >"$_tmp_rl_cache/.complete" 2>/dev/null; then
+                if [ "$_rl_cache_ok" -eq 1 ] && _rlc_entry_sums "$_tmp_rl_cache" >"$_tmp_rl_cache/.sums" && : >"$_tmp_rl_cache/.complete" 2>/dev/null; then
                     _rlc_publish_cache_dir "$_tmp_rl_cache" "$RL_CACHE_ENTRY"
                 else
                     rm -rf "$_tmp_rl_cache"

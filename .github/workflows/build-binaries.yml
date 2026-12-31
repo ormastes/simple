@@ -50,6 +50,71 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Job 0: May a signed local build stand in for a lane? ──────────────
+  # Answers `linux_stage2: signed` only for a decision published by the base-run
+  # ci-host-attest-verify.yml for this PR head, base and merge tree. Anything
+  # else, this job failing included, answers `remote`: the lane is built here.
+  # Only the Linux Stage 2 lane and its smoke test have a signed check
+  # (stage2-linux-x86-64); the seeds and MinGW are always built here. Push and
+  # dispatch runs always build everything. A re-run ignores a signed answer: after
+  # one, use "Re-run all jobs", because the Linux lane was never built. An excused lane uploads no binary.
+  # Limit: like every pull_request workflow this YAML is the PR's own. A PR that
+  # edits it can drop its own jobs, but it can never obtain a signed decision.
+  build-decision:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: Signed local build decision
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux_stage2: ${{ steps.import.outputs.linux_stage2 }}
+      reason: ${{ steps.import.outputs.reason }}
+    steps:
+      # Depth 2: the merge under test and its base parent, whose copy of the
+      # decision script is the one that runs.
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: scripts/check
+
+      - name: Import the base decision
+        id: import
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          SIMPLE_CI_ATTEST_DISABLED: ${{ vars.SIMPLE_CI_ATTEST_DISABLED }}
+        run: |
+          set +e
+          lane=remote
+          reason="event $EVENT_NAME always builds remotely"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            reason="no decision"
+            script="$RUNNER_TEMP/signed-build-decision.shs"
+            if git show "$GITHUB_SHA^1:scripts/check/signed-build-decision.shs" > "$script"; then
+              sh "$script" import --repo "$GITHUB_WORKSPACE" --merge "$GITHUB_SHA" \
+                --head "$HEAD_SHA" --pr "$PR_NUMBER" --base-ref "$BASE_REF" \
+                --slug "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/import.txt"
+              if [ "$?" -eq 0 ] && grep -qx 'mode=signed' "$RUNNER_TEMP/import.txt" &&
+                 grep -q '^skip_checks=.*|stage2-linux-x86-64|' "$RUNNER_TEMP/import.txt"; then
+                lane=signed
+              fi
+              reason=$(sed -n 's/^reason=//p' "$RUNNER_TEMP/import.txt" | head -n 1)
+            else
+              reason="the base has no decision script"
+            fi
+          fi
+          printf 'linux_stage2=%s\nreason=%s\n' "$lane" "$reason" >> "$GITHUB_OUTPUT"
+          printf 'SIGNED BUILD DECISION: linux_stage2=%s (%s)\n' "$lane" "$reason"
+
   # ── Job 1: Build Rust bootstrap seed ──────────────────────────────────
   build-seed:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
@@ -335,15 +400,17 @@ jobs:
 
   # ── Job 2: Build self-hosted binary (Stage 2) ────────────────────────
   build-native:
-    needs: build-seed
+    needs: [build-decision, build-seed]
+    # A failed decision job must not skip the build: only the seed is required.
+    if: ${{ !cancelled() && needs.build-seed.result == 'success' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux
-            name: Linux x86_64
-          - target: mingw
-            name: Windows MinGW x86_64
+        # Both lanes, unless a signed decision covers the Linux one.
+        include: >-
+          ${{ fromJSON(github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 == 'signed'
+          && '[{"target":"mingw","name":"Windows MinGW x86_64"}]'
+          || '[{"target":"linux","name":"Linux x86_64"},{"target":"mingw","name":"Windows MinGW x86_64"}]') }}
     # Stage 2 must inherit the same deterministic package-install contract as
     # the seed. In particular, the MinGW lane may not fall back to GCC merely
     # because a self-hosted `ubuntu-latest` runner lacks Clang/LLD or sudo.
@@ -665,7 +732,8 @@ jobs:
 
   # ── Job 3: Smoke tests ───────────────────────────────────────────────
   smoke-test:
-    needs: build-native
+    needs: [build-decision, build-native]
+    if: ${{ !cancelled() && needs.build-native.result == 'success' && !(github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 == 'signed') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ubuntu-24.04
     name: Smoke Test — Linux Stage 2
 
@@ -735,3 +803,35 @@ jobs:
             echo "::error::$FAIL smoke test(s) failed"
             exit 1
           fi
+
+  # ── Job 4: Report ────────────────────────────────────────────────────
+  # One conclusion for the whole build. A skipped, cancelled or failed job is
+  # a failure here; the one accepted gap is the smoke test of a signed lane.
+  build-report:
+    needs: [build-decision, build-seed, build-native, smoke-test]
+    if: ${{ always() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    name: Build report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every build result
+        shell: sh
+        env:
+          SEED: ${{ needs.build-seed.result }}
+          NATIVE: ${{ needs.build-native.result }}
+          SMOKE: ${{ needs.smoke-test.result }}
+          LINUX_STAGE2: ${{ github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 || 'remote' }}
+          REASON: ${{ needs.build-decision.outputs.reason }}
+        run: |
+          printf 'seed=%s native=%s smoke=%s linux_stage2=%s (%s)\n' \
+            "$SEED" "$NATIVE" "$SMOKE" "$LINUX_STAGE2" "$REASON"
+          case "$SEED/$NATIVE/$SMOKE/$LINUX_STAGE2" in
+            success/success/success/remote)
+              echo "PASS — every lane was built and tested in this run" ;;
+            success/success/skipped/signed)
+              echo "PASS — Linux Stage 2 by signed local build, the rest in this run; no Linux binary was uploaded" ;;
+            *)
+              echo "::error::FAIL — a build job did not succeed"
+              exit 1 ;;
+          esac

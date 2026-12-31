@@ -1214,7 +1214,12 @@ impl<'a> Parser<'a> {
                         param_span,
                     ));
                 }
-                params.push(LambdaParam { name, ty: None });
+                let default = self.parse_lambda_param_default(false)?;
+                params.push(LambdaParam {
+                    name,
+                    ty: None,
+                    default,
+                });
                 if self.check(&TokenKind::Comma) {
                     self.advance();
                 }
@@ -1237,7 +1242,12 @@ impl<'a> Parser<'a> {
                     param_span,
                 ));
             }
-            params.push(LambdaParam { name, ty: None });
+            let default = self.parse_lambda_param_default(false)?;
+            params.push(LambdaParam {
+                name,
+                ty: None,
+                default,
+            });
             self.parse_remaining_lambda_params(&mut params, false)?;
         }
         self.skip_is_name |= params.iter().any(|p| p.name == "skip");
@@ -1273,7 +1283,8 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            params.push(LambdaParam { name, ty });
+            let default = self.parse_lambda_param_default(true)?;
+            params.push(LambdaParam { name, ty, default });
             self.parse_remaining_lambda_params(&mut params, true)?;
         }
         self.skip_is_name |= params.iter().any(|p| p.name == "skip");

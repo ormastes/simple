@@ -1006,6 +1006,8 @@ pub enum FStringPart {
 pub struct LambdaParam {
     pub name: String,
     pub ty: Option<Type>,
+    /// `\x = 10: ...` -- used when the call leaves this argument out.
+    pub default: Option<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6210,7 +6210,9 @@ fn expr_references_set(expr: &simple_parser::ast::Expr) -> bool {
         Expr::Dict(items) => items.iter().any(|(k, v)| expr_references_set(k) || expr_references_set(v)),
         Expr::Lambda { body, params, .. } => {
             expr_references_set(body)
-                || params.iter().any(|p| p.ty.as_ref().is_some_and(type_references_set))
+                || params.iter().any(|p| {
+                    p.ty.as_ref().is_some_and(type_references_set) || p.default.as_ref().is_some_and(expr_references_set)
+                })
         }
         Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => nodes.iter().any(node_references_set),
         Expr::If { condition, then_branch, else_branch, .. } => {
