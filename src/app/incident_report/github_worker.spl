@@ -36,6 +36,7 @@ use std.common.incident.github_adapter_v1.{
     GitHubPublishModeV1, GitHubReconcileActionV1, GitHubTargetStateV1,
     github_idempotency_key_v1, github_plan_publication_v1, github_target_state_to_text
 }
+use std.common.incident.model_v1.{IncidentMicrosV1}
 use std.common.incident.outbox_v1.{
     OutboxAttemptCountV1, OutboxBackoffPolicyV1, OutboxDelayMsV1, OutboxEntryV1,
     OutboxJitterPctV1, OutboxReconcileDecisionV1, OutboxStatusV1, OutboxTimestampUsV1,
@@ -46,6 +47,7 @@ use std.common.json.value.{
     json_value_items, json_value_object_from, json_value_serialize, json_value_str_array, json_value_text_or
 }
 use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use std.common.types.{Count}
 use std.nogc_sync_mut.incident.outbox_store_v1.{OUTBOX_ENTRY_CHANGED_V1, OutboxStoreV1}
 use app.incident_report.github_exchange.{GitHubExchangeResponseV1, GitHubExchangeV1}
 use app.incident_report.publication.{
@@ -60,7 +62,7 @@ const _MAX_PAGES: i64 = 100
 pub struct GitHubWorkerConfigV1:
     outbox_dir: text
     policy: GitHubPolicyV1
-    settle_us: i64
+    settle_us: IncidentMicrosV1
     # Digests from github_worker_preview_v1; read in AuthorizedHumanApproved only.
     approved: [text]
 
@@ -69,22 +71,22 @@ pub struct GitHubPreviewV1:
     draft: GitHubIssueDraftV1
 
 pub struct GitHubWorkerReportV1:
-    created: i64
-    updated: i64
+    created: Count
+    updated: Count
     # Acked by finding the issue already there.
-    linked: i64
+    linked: Count
     # Still uncertain; reconciled by a later pass.
-    held: i64
+    held: Count
     # Failed for certain: back to pending with backoff, or exhausted.
-    failed: i64
+    failed: Count
     # One "entry id: reason" for each of those.
     failures: [text]
     # Undeliverable as queued (undecodable payload or refused by policy).
-    blocked: i64
+    blocked: Count
     # Waiting for a person to approve the previewed draft.
-    unapproved: i64
+    unapproved: Count
     # Gave up for good; nothing retries these.
-    exhausted: i64
+    exhausted: Count
     # Why the pass ended early; "" when it saw every entry.
     stopped: text
 
@@ -219,7 +221,7 @@ class _PassV1:
     me _refused(reason: text):
         if reason == OUTBOX_ENTRY_CHANGED_V1:
             # Another worker owns the entry now; its state stands.
-            self.report.held = self.report.held + 1
+            self.report.held = Count(value: self.report.held.value + 1)
         else:
             self.report.stopped = "outbox_write_failed"
 
@@ -227,7 +229,7 @@ class _PassV1:
     me _fail(entry: OutboxEntryV1, reason: text, retry_after_s: i64):
         match self.store.mark_retryable_failure(entry.entry_id, _backoff(retry_after_s), reason, self._now(), Some(entry)):
             case Ok(_):
-                self.report.failed = self.report.failed + 1
+                self.report.failed = Count(value: self.report.failed.value + 1)
                 self.report.failures.push("{entry.entry_id.value}: {reason}")
             case Err(refusal): self._refused(refusal)
 
@@ -273,7 +275,7 @@ class _PassV1:
                 self.report.stopped = "github http {response.status}"
             return 0
         match self.store.mark_uncertain(entry.entry_id, "github outcome unknown, status {response.status}", self._now(), Some(claimed)):
-            case Ok(_): self.report.held = self.report.held + 1
+            case Ok(_): self.report.held = Count(value: self.report.held.value + 1)
             case Err(refusal): self._refused(refusal)
         0
 
@@ -334,17 +336,17 @@ class _PassV1:
         match self._find(issue_key, known):
             case _LookupV1.Found(number):
                 if publication.target_state == GitHubTargetStateV1.Open:
-                    self.report.linked = self.report.linked + 1
+                    self.report.linked = Count(value: self.report.linked.value + 1)
                     return self._ack(entry, number)
                 # An update only sets values, so it is safe to send again.
                 self._fail(entry, "update outcome unknown; resending", 0)
             case _LookupV1.Absent:
-                if self.listed_at_us - entry.updated_at_us.value < self.config.settle_us:
-                    self.report.held = self.report.held + 1
+                if self.listed_at_us - entry.updated_at_us.value < self.config.settle_us.value:
+                    self.report.held = Count(value: self.report.held.value + 1)
                 else:
                     self._fail(entry, "no issue exists after the settle window", 0)
             case _LookupV1.Unknown:
-                self.report.held = self.report.held + 1
+                self.report.held = Count(value: self.report.held.value + 1)
         0
 
     me _update(entry: OutboxEntryV1, publication: IncidentPublicationV1, issue_path: text, number: i64, draft: GitHubIssueDraftV1) -> i64:
@@ -367,27 +369,27 @@ class _PassV1:
             case GitHubReconcileActionV1.CreateNew(draft, _):
                 if (policy.mode == GitHubPublishModeV1.AuthorizedHumanApproved and
                         not self.config.approved.contains(_draft_digest(entry, draft))):
-                    self.report.unapproved = self.report.unapproved + 1
+                    self.report.unapproved = Count(value: self.report.unapproved.value + 1)
                     return 0
             case _:
-                self.report.blocked = self.report.blocked + 1
+                self.report.blocked = Count(value: self.report.blocked.value + 1)
                 return 0
         val existing = match self._find(issue_key, known):
             case _LookupV1.Found(number): Some(_issue_ref(policy, number))
             case _LookupV1.Absent: None
             case _LookupV1.Unknown:
-                self.report.held = self.report.held + 1
+                self.report.held = Count(value: self.report.held.value + 1)
                 return 0
         val issues_path = "/repos/{policy.repo.value}/issues"
         match github_plan_publication_v1(policy, incident_publication_input_v1(publication, existing, None)):
             case GitHubReconcileActionV1.LinkExisting(issue, _):
-                self.report.linked = self.report.linked + 1
+                self.report.linked = Count(value: self.report.linked.value + 1)
                 self._ack(entry, issue.issue_number.value)
             case GitHubReconcileActionV1.UpdateTransition(issue, draft):
                 val number = issue.issue_number.value
                 val acked = self._update(entry, publication, "{issues_path}/{number}", number, draft)
                 if acked > 0:
-                    self.report.updated = self.report.updated + 1
+                    self.report.updated = Count(value: self.report.updated.value + 1)
                 acked
             case GitHubReconcileActionV1.CreateNew(draft, _):
                 if _is_closing(draft.target_state):
@@ -395,10 +397,10 @@ class _PassV1:
                     return 0
                 val acked = self._send(entry, "POST", issues_path, _create_body(draft), 0)
                 if acked > 0:
-                    self.report.created = self.report.created + 1
+                    self.report.created = Count(value: self.report.created.value + 1)
                 acked
             case _:
-                self.report.blocked = self.report.blocked + 1
+                self.report.blocked = Count(value: self.report.blocked.value + 1)
                 0
 
 fn _response_number(response: GitHubExchangeResponseV1) -> i64:
@@ -448,8 +450,9 @@ pub fn github_worker_pass_v1(
     """Deliver what is due, once. The caller schedules the passes."""
     var pass_state = _PassV1(config: config, exchange: exchange, clock: clock,
         store: OutboxStoreV1.default_at(config.outbox_dir),
-        report: GitHubWorkerReportV1(created: 0, updated: 0, linked: 0, held: 0, failed: 0, failures: [], blocked: 0,
-            unapproved: 0, exhausted: 0, stopped: ""),
+        report: GitHubWorkerReportV1(created: Count(value: 0), updated: Count(value: 0), linked: Count(value: 0),
+            held: Count(value: 0), failed: Count(value: 0), failures: [],
+            blocked: Count(value: 0), unapproved: Count(value: 0), exhausted: Count(value: 0), stopped: ""),
         listed: {}, listed_at_us: -1)
     if not _is_authorized(config.policy):
         pass_state.report.stopped = "github publication is not authorized"
@@ -459,7 +462,7 @@ pub fn github_worker_pass_v1(
     var known: Dict<text, i64> = {}
     for entry in entries:
         if entry.status == OutboxStatusV1.Exhausted:
-            pass_state.report.exhausted = pass_state.report.exhausted + 1
+            pass_state.report.exhausted = Count(value: pass_state.report.exhausted.value + 1)
         match incident_publication_decode_v1(entry.payload_sdn):
             case Err(_): publications.push(None)
             case Ok(publication):
@@ -482,7 +485,7 @@ pub fn github_worker_pass_v1(
                 continue
             if secret_mask_text_v1(issue_key) != issue_key:
                 # Its marker would be masked in the body and could never be found.
-                pass_state.report.blocked = pass_state.report.blocked + 1
+                pass_state.report.blocked = Count(value: pass_state.report.blocked.value + 1)
                 continue
             val number_known = if known.contains_key(issue_key): known[issue_key] else: 0
             var number: i64 = 0
@@ -497,5 +500,5 @@ pub fn github_worker_pass_v1(
             else:
                 waiting[issue_key] = true
         else:
-            pass_state.report.blocked = pass_state.report.blocked + 1
+            pass_state.report.blocked = Count(value: pass_state.report.blocked.value + 1)
     pass_state.report

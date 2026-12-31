@@ -134,7 +134,7 @@ fn _config(root: text, mode: GitHubPublishModeV1) -> GitHubWorkerConfigV1:
     val base = github_default_policy_v1("org/simple")
     GitHubWorkerConfigV1(outbox_dir: root + "/outbox",
         policy: GitHubPolicyV1(mode: mode, repo: base.repo, label_prefix: base.label_prefix),
-        settle_us: GITHUB_WORKER_SETTLE_US, approved: [])
+        settle_us: IncidentMicrosV1(value: GITHUB_WORKER_SETTLE_US), approved: [])
 
 fn _deliver(root: text, hub: FakeGitHub) -> GitHubWorkerReportV1:
     github_worker_pass_v1(_config(root, GitHubPublishModeV1.AuthorizedPrivate), hub, _clock)
@@ -163,7 +163,7 @@ impl GitHubExchangeV1 for RacingHub:
         val listed = self.inner.send(method, path, json_body)
         if path.contains("?") and _race_armed:
             _race_armed = false
-            expect(_deliver(_race_root, self.inner).failed).to_equal(1)
+            expect(_deliver(_race_root, self.inner).failed.value).to_equal(1)
             _now_us = _now_us + 60000000
             var store = OutboxStoreV1.default_at(_race_root + "/outbox")
             store.mark_in_flight(_entries(_race_root)[0].entry_id, OutboxTimestampUsV1(value: _now_us)).unwrap()
@@ -177,7 +177,7 @@ describe "incident GitHub outbox worker":
         expect(_queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap() == OutboxEnqueueOutcomeV1.Queued).to_equal(true)
         expect(_queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap() == OutboxEnqueueOutcomeV1.AlreadyQueued).to_equal(true)
         val first = _deliver(root, hub)
-        expect(first.created).to_equal(1)
+        expect(first.created.value).to_equal(1)
         expect(first.stopped).to_equal("")
         expect(hub.last_list).to_equal("/repos/org/simple/issues?creator=reporter&state=all&sort=created&direction=asc&per_page=100&page=1")
         val entry = _entries(root)[0]
@@ -189,7 +189,7 @@ describe "incident GitHub outbox worker":
         expect(body.contains("hunter2")).to_equal(false)
         expect(body.contains("raw event")).to_equal(false)
         val calls = hub.calls
-        expect(_deliver(root, hub).created).to_equal(0)
+        expect(_deliver(root, hub).created.value).to_equal(0)
         expect(hub.calls).to_equal(calls)
         expect(hub.creates).to_equal(1)
         dir_remove_all(root)
@@ -202,17 +202,17 @@ describe "incident GitHub outbox worker":
         hub.fault = "http_429"
         hub.retry_after_s = 90
         val limited = _deliver(root, hub)
-        expect(limited.failed).to_equal(1)
+        expect(limited.failed.value).to_equal(1)
         expect(limited.stopped).to_equal("github http 429")
         expect(_entries(root)[0].status == OutboxStatusV1.Pending).to_equal(true)
         expect(_entries(root)[0].next_attempt_at_us.value).to_equal(T0 + 90000000)
         hub.fault = ""
         val calls = hub.calls
         _now_us = T0 + 89000000
-        expect(_deliver(root, hub).created).to_equal(0)
+        expect(_deliver(root, hub).created.value).to_equal(0)
         expect(hub.calls).to_equal(calls)
         _now_us = T0 + 90000000
-        expect(_deliver(root, hub).created).to_equal(1)
+        expect(_deliver(root, hub).created.value).to_equal(1)
         expect(hub.creates).to_equal(1)
         dir_remove_all(root)
 
@@ -222,11 +222,11 @@ describe "incident GitHub outbox worker":
         var hub = FakeGitHub.new()
         _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
         hub.fault = "drop_response"
-        expect(_deliver(root, hub).held).to_equal(1)
+        expect(_deliver(root, hub).held.value).to_equal(1)
         expect(_entries(root)[0].status == OutboxStatusV1.InFlightUncertain).to_equal(true)
         expect(_entries(root)[0].last_error).to_equal("github outcome unknown, status -1")
         hub.fault = ""
-        expect(_deliver(root, hub).linked).to_equal(1)
+        expect(_deliver(root, hub).linked.value).to_equal(1)
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#7")
         expect(hub.creates).to_equal(1)
         dir_remove_all(root)
@@ -242,7 +242,7 @@ describe "incident GitHub outbox worker":
         val in_flight = store.mark_in_flight(_entries(root)[0].entry_id, OutboxTimestampUsV1(value: T0)).unwrap()
         val in_flight_disk = file_read(pending_file)
         hub.issues.push(_issue(41, "reporter", ["simple-incident"], "x\n" + MARKER + "\n"))
-        expect(_deliver(root, hub).linked).to_equal(1)
+        expect(_deliver(root, hub).linked.value).to_equal(1)
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#41")
         expect(hub.creates).to_equal(0)
 
@@ -250,14 +250,14 @@ describe "incident GitHub outbox worker":
         expect(file_write(pending_file, in_flight_disk)).to_equal(true)
         hub.issues = []
         _now_us = T0 + GITHUB_WORKER_SETTLE_US - 1
-        expect(_deliver(root, hub).held).to_equal(1)
+        expect(_deliver(root, hub).held.value).to_equal(1)
         expect(hub.creates).to_equal(0)
         _now_us = T0 + GITHUB_WORKER_SETTLE_US
-        expect(_deliver(root, hub).failed).to_equal(1)
+        expect(_deliver(root, hub).failed.value).to_equal(1)
         expect(hub.creates).to_equal(0)
         _now_us = _now_us + 60000000
-        expect(_deliver(root, hub).created).to_equal(1)
-        expect(_deliver(root, hub).created).to_equal(0)
+        expect(_deliver(root, hub).created.value).to_equal(1)
+        expect(_deliver(root, hub).created.value).to_equal(0)
         expect(hub.creates).to_equal(1)
         expect(in_flight.attempts.value).to_equal(1)
         dir_remove_all(root)
@@ -293,8 +293,8 @@ describe "incident GitHub outbox worker":
         _now_us = T0 + 1000000
         _queue(root, "occ_2", GitHubTargetStateV1.VerifiedClosed, "gc_spec").unwrap()
         val report = _deliver(root, hub)
-        expect(report.created).to_equal(1)
-        expect(report.updated).to_equal(1)
+        expect(report.created.value).to_equal(1)
+        expect(report.updated.value).to_equal(1)
         expect(hub.last_update).to_start_with("/repos/org/simple/issues/7 ")
         expect(hub.last_update).to_contain("- State: `closed`\\n- Regression Test: `gc_spec`\\n")
         expect(hub.last_update).to_contain("\"state\":\"closed\"")
@@ -344,7 +344,7 @@ describe "incident GitHub outbox worker":
         store.enqueue(outbox_new_pending_v1(OutboxEntryIdV1(value: "bad"), IdempotencyKeyV1(value: "k"),
             OccurrenceIdV1(value: "occ_1"), "github:org/simple", "not a publication",
             OutboxTimestampUsV1(value: T0), OutboxMaxRetriesV1(value: 5)).unwrap()).unwrap()
-        expect(_deliver(root, hub).blocked).to_equal(1)
+        expect(_deliver(root, hub).blocked.value).to_equal(1)
         expect(hub.calls).to_equal(0)
         expect(github_retry_after_s_v1("Date: x\r\nRetry-After: 42\r\n")).to_equal(42)
         expect(github_retry_after_s_v1("Retry-After: soon\r\n")).to_equal(0)
@@ -363,17 +363,17 @@ describe "incident GitHub outbox worker":
         _race_armed = true
         val b = github_worker_pass_v1(_config(root, GitHubPublishModeV1.AuthorizedPrivate), RacingHub(inner: hub), _clock)
         expect(_race_armed).to_equal(false)
-        expect(b.held).to_equal(1)
-        expect(b.failed).to_equal(0)
+        expect(b.held.value).to_equal(1)
+        expect(b.failed.value).to_equal(0)
         expect(b.stopped).to_equal("")
         expect(_entries(root)[0].status == OutboxStatusV1.InFlightUncertain).to_equal(true)
         expect(_entries(root)[0].attempts.value).to_equal(2)
         step("A third pass holds; then A's create lands and is linked")
         _now_us = _now_us + 10000000
-        expect(_deliver(root, hub).held).to_equal(1)
+        expect(_deliver(root, hub).held.value).to_equal(1)
         expect(hub.creates).to_equal(0)
         hub.issues.push(_issue(51, "reporter", ["simple-incident"], MARKER))
-        expect(_deliver(root, hub).linked).to_equal(1)
+        expect(_deliver(root, hub).linked.value).to_equal(1)
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#51")
         expect(hub.creates).to_equal(0)
         dir_remove_all(root)
@@ -386,16 +386,16 @@ describe "incident GitHub outbox worker":
         hub.fault = "http_422"
         for attempt in 1..6:
             val report = _deliver(root, hub)
-            expect(report.failed).to_equal(1)
-            expect(report.exhausted).to_equal(0)
+            expect(report.failed.value).to_equal(1)
+            expect(report.exhausted.value).to_equal(0)
             expect(_entries(root)[0].attempts.value).to_equal(attempt)
             _now_us = _now_us + 600000000
         expect(_entries(root)[0].status == OutboxStatusV1.Exhausted).to_equal(true)
         hub.fault = ""
         for again in 0..2:
             val report = _deliver(root, hub)
-            expect(report.exhausted).to_equal(1)
-            expect(report.created).to_equal(0)
+            expect(report.exhausted.value).to_equal(1)
+            expect(report.created.value).to_equal(0)
         expect(hub.creates).to_equal(0)
         dir_remove_all(root)
 
@@ -422,7 +422,7 @@ describe "incident GitHub outbox worker":
         expect(_entries(root)[0].status == OutboxStatusV1.Pending).to_equal(true)
         expect(_entries(root)[0].attempts.value).to_equal(0)
         hub.fault = ""
-        expect(_deliver(root, hub).created).to_equal(1)
+        expect(_deliver(root, hub).created.value).to_equal(1)
         dir_remove_all(root)
 
     it "sends only the previewed drafts in human-approved mode":
@@ -438,12 +438,12 @@ describe "incident GitHub outbox worker":
         step("Queue another bug after the preview")
         incident_queue_publication_v1(root + "/spool", root + "/outbox", github_default_policy_v1("org/simple"),
             OccurrenceIdV1(value: "occ_2"), "bug_43", GitHubTargetStateV1.Open, "", OutboxTimestampUsV1(value: T0)).unwrap()
-        expect(github_worker_pass_v1(config, hub, _clock).unapproved).to_equal(2)
+        expect(github_worker_pass_v1(config, hub, _clock).unapproved.value).to_equal(2)
         expect(hub.calls).to_equal(0)
         config.approved = [previews[0].digest]
         val report = github_worker_pass_v1(config, hub, _clock)
-        expect(report.created).to_equal(1)
-        expect(report.unapproved).to_equal(1)
+        expect(report.created.value).to_equal(1)
+        expect(report.unapproved.value).to_equal(1)
         expect(hub.creates).to_equal(1)
         val sent = json_value_text_or(json_value_field(json_parse_value(hub.last_create).unwrap(), "body"), "")
         expect(sent).to_equal(previews[0].draft.body)
@@ -458,7 +458,7 @@ describe "incident GitHub outbox worker":
         spool.write_occurrence(record).unwrap()
         var hub = FakeGitHub.new()
         _queue(root, "occ_3", GitHubTargetStateV1.Open, "").unwrap()
-        expect(_deliver(root, hub).created).to_equal(1)
+        expect(_deliver(root, hub).created.value).to_equal(1)
         val body = json_value_text_or(json_value_field(hub.issues[0], "body"), "")
         expect(body.contains("@octocat")).to_equal(false)
         val at = body.index_of("cc @") ?? -1
@@ -491,7 +491,7 @@ describe "incident GitHub outbox worker":
         var hub = FakeGitHub.new()
         var config = _config(root, GitHubPublishModeV1.AuthorizedHumanApproved)
         config.approved = [preview.digest]
-        expect(github_worker_pass_v1(config, hub, _clock).created).to_equal(1)
+        expect(github_worker_pass_v1(config, hub, _clock).created.value).to_equal(1)
         val sent = json_parse_value(hub.last_create).unwrap()
         expect(json_value_text_or(json_value_field(sent, "body"), "")).to_equal(body)
         expect(json_value_text_or(json_value_field(sent, "title"), "")).to_equal("[high] bug_42: compiler.x")
@@ -512,14 +512,14 @@ describe "incident GitHub outbox worker":
             val report = _deliver(root, hub)
             if status == 301 or status == 410:
                 expect(report.stopped).to_equal("")
-                expect(report.created).to_equal(1)
-                expect(report.failed).to_equal(1)
+                expect(report.created.value).to_equal(1)
+                expect(report.failed.value).to_equal(1)
                 expect(report.failures.len()).to_equal(1)
                 expect(report.failures[0]).to_end_with(": issue 9 unreadable, status {status}")
                 expect(_all_text(root + "/outbox")).to_contain("issue 9 unreadable, status {status}")
             else:
                 expect(report.stopped).to_equal("issue unreadable, status {status}")
-                expect(report.created).to_equal(0)
+                expect(report.created.value).to_equal(0)
                 expect(report.failures.len()).to_equal(0)
             dir_remove_all(root)
 
@@ -530,11 +530,11 @@ describe "incident GitHub outbox worker":
         _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
         step("Ours without the label: neither linked nor duplicated")
         hub.issues = [_issue(9, "reporter", [], MARKER)]
-        expect(_deliver(root, hub).held).to_equal(1)
+        expect(_deliver(root, hub).held.value).to_equal(1)
         expect(hub.creates).to_equal(0)
         step("Someone else's issue is ignored, even with the label")
         hub.issues = [_issue(666, "outsider", ["simple-incident"], MARKER)]
-        expect(_deliver(root, hub).created).to_equal(1)
+        expect(_deliver(root, hub).created.value).to_equal(1)
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#7")
         dir_remove_all(root)
 
@@ -545,7 +545,7 @@ describe "incident GitHub outbox worker":
         hub.issues = [_issue(9, "reporter", ["simple-incident", "state:open", "triaged"],
             MARKER + "\r\n- State: `open`\r\nworkaround added by a person")]
         _queue(root, "occ_1", GitHubTargetStateV1.Confirmed, "").unwrap()
-        expect(_deliver(root, hub).updated).to_equal(1)
+        expect(_deliver(root, hub).updated.value).to_equal(1)
         val body = json_value_serialize(JsonValue.Str(MARKER + "\r\n- State: `confirmed`\r\nworkaround added by a person"))
         expect(hub.last_update).to_equal("/repos/org/simple/issues/9 \{\"labels\":[\"simple-incident\",\"triaged\",\"state:confirmed\"],\"state\":\"open\",\"body\":" + body + "\}")
         dir_remove_all(root)
