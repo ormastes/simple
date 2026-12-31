@@ -243,8 +243,15 @@ fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ModuleSurface
     match expr.kind:
         case ExprKind.IntLit(_):
             Some(_surface_const_named_type("i64", span))
-        case ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_):
+        case ExprKind.FloatLit(_):
             Some(_surface_const_named_type("f64", span))
+        case ExprKind.FloatLexeme(lexeme):
+            if lexeme.ends_with("f32"): Some(_surface_const_named_type("f32", span))
+            else: Some(_surface_const_named_type("f64", span))
+        case ExprKind.Cast(_, target):
+            val cast_target: Type = target
+            val cast_name = _surface_cast_number_name_v1(cast_target)
+            if cast_name == "": None else: Some(_surface_const_named_type(cast_name, span))
         case ExprKind.StringLit(_, _):
             Some(_surface_const_named_type("text", span))
         case ExprKind.BoolLit(_):
@@ -481,6 +488,54 @@ fn _surface_binary_folds_int_v1(op: BinOp) -> bool:
         case BinOp.Shl | BinOp.Shr | BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor: true
         case _: false
 
+fn _surface_const_tuple_elem_type_v1(expr: Expr, span: Span) -> Type?:
+    """Element type inside a constant tuple literal, mirroring `unannotated_tuple_const_elem_type_v1`."""
+    match expr.kind:
+        case ExprKind.FloatLexeme(lexeme):
+            if lexeme.ends_with("f32"): Some(_surface_const_named_type("f32", span))
+            else: Some(_surface_const_named_type("f64", span))
+        case ExprKind.Cast(_, target):
+            val cast_target: Type = target
+            val cast_name = _surface_cast_number_name_v1(cast_target)
+            if cast_name == "": None else: Some(_surface_const_named_type(cast_name, span))
+        case ExprKind.Unary(op, operand):
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            match un_op:
+                case UnaryOp.Neg | UnaryOp.BitNot:
+                    val inner = _surface_const_tuple_elem_type_v1(un_operand, span)
+                    if inner.is_none(): return None
+                    val inner_name = _surface_const_type_simple_name(inner.unwrap())
+                    match inner_name:
+                        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64": inner
+                        case "f32" | "f64": if un_op == UnaryOp.Neg: inner else: None
+                        case _: None
+                case _: None
+        case ExprKind.TupleLit(_):
+            val nested = _surface_const_shape_type_v1(expr, span)
+            if _surface_parser_type_settled(nested): Some(nested) else: None
+        case _:
+            val name = _surface_const_shape_name_v1(expr)
+            if name == "any": None else: Some(_surface_const_named_type(name, span))
+
+fn _surface_const_shape_type_v1(expr: Expr, span: Span) -> Type:
+    """Type of an untyped constant settled before function lowering (`unannotated_const_type`)."""
+    match expr.kind:
+        case ExprKind.TupleLit(elements):
+            val tuple_elements: [Expr] = elements
+            if tuple_elements.len() == 0:
+                return _surface_const_named_type("any", span)
+            var elem_types: [Type] = []
+            for raw_elem in tuple_elements:
+                val elem_expr: Expr = raw_elem
+                val found = _surface_const_tuple_elem_type_v1(elem_expr, span)
+                if found.is_none():
+                    return _surface_const_named_type("any", span)
+                elem_types = elem_types.push(found.unwrap())
+            Type(kind: TypeKind.Tuple(elem_types), span: span)
+        case _:
+            _surface_const_named_type(_surface_const_shape_name_v1(expr), span)
+
 fn _surface_default_constant_type_v1(constant: ParserConst, span: Span) -> Type?:
     """Type of an untyped parameter whose default names this constant of the same module."""
     val scalar = module_surface_extract_scalar_const_v1(constant)
@@ -493,7 +548,7 @@ fn _surface_default_constant_type_v1(constant: ParserConst, span: Span) -> Type?
         return if name == "": None else: Some(_surface_const_named_type(name, span))
     if constant.has_type_:
         return if _surface_parser_type_settled(constant.type_): Some(constant.type_) else: None
-    Some(_surface_const_named_type(_surface_const_shape_name_v1(constant.value), span))
+    Some(_surface_const_shape_type_v1(constant.value, span))
 
 fn _surface_default_list_type_v1(elements: [Expr], params: [Param], module_local_opt: ParserModule?) -> Type?:
     """The one settled type of all `elements`; `any` when they differ or one is `any`, None when one is unknown."""
@@ -610,7 +665,7 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
             var settled = tuple_elements.len() > 0
             for raw_element in tuple_elements:
                 val element: Expr = raw_element
-                val found = _surface_default_type_v1(element, params, module_local_opt)
+                val found = _surface_default_tuple_elem_type_v1(element, params, module_local_opt)
                 if found.is_none(): return None
                 val element_type = found.unwrap()
                 if not _surface_parser_type_settled(element_type): settled = false
@@ -664,6 +719,48 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
                 return _surface_function_value_type_v1(module_local.functions[name], module_local_opt, span)
             None
         case _: None
+
+fn _surface_default_tuple_elem_type_v1(expr: Expr, params: [Param], module_local_opt: ParserModule?) -> Type?:
+    """Element type inside a tuple default expression, matching `lowered_param_default_type_v1`
+    so numeric casts and suffixed literals settle inside tuples while top-level scalar defaults
+    keep their existing `any` ABI."""
+    val span = expr.span
+    match expr.kind:
+        case ExprKind.FloatLexeme(lexeme):
+            if lexeme.ends_with("f32"): Some(_surface_const_named_type("f32", span))
+            else: Some(_surface_const_named_type("f64", span))
+        case ExprKind.Cast(_, target):
+            val cast_target: Type = target
+            val cast_name = _surface_cast_number_name_v1(cast_target)
+            if cast_name == "": None else: Some(_surface_const_named_type(cast_name, span))
+        case ExprKind.Unary(op, operand):
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            match un_op:
+                case UnaryOp.Neg | UnaryOp.BitNot:
+                    val inner = _surface_default_tuple_elem_type_v1(un_operand, params, module_local_opt)
+                    if inner.is_none(): return None
+                    val inner_name = _surface_const_type_simple_name(inner.unwrap())
+                    match inner_name:
+                        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64": inner
+                        case "f32" | "f64": if un_op == UnaryOp.Neg: inner else: None
+                        case _: None
+                case _:
+                    _surface_default_type_v1(expr, params, module_local_opt)
+        case ExprKind.TupleLit(elements):
+            val tuple_elements: [Expr] = elements
+            var element_types: [Type] = []
+            var settled = tuple_elements.len() > 0
+            for raw_element in tuple_elements:
+                val element: Expr = raw_element
+                val found = _surface_default_tuple_elem_type_v1(element, params, module_local_opt)
+                if found.is_none(): return None
+                val element_type = found.unwrap()
+                if not _surface_parser_type_settled(element_type): settled = false
+                element_types = element_types.push(element_type)
+            Some(if settled: Type(kind: TypeKind.Tuple(element_types), span: span) else: _surface_const_named_type("any", span))
+        case _:
+            _surface_default_type_v1(expr, params, module_local_opt)
 
 fn _surface_optional_type_name_v1(type_: Type?) -> text:
     if type_.is_none(): "" else: _surface_const_type_simple_name(type_.unwrap())

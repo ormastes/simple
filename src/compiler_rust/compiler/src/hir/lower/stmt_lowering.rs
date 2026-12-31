@@ -4088,7 +4088,7 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         let expr = expr?;
                         let expr = match lambda_expected {
-                            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+                            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, true, ctx)?,
                             None => expr,
                         };
                         if let Some(expected_ret) = lambda_expected {
