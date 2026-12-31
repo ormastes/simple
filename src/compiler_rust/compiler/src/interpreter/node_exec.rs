@@ -702,26 +702,28 @@ fn record_let_binding(
             if annotation.is_some() {
                 return None;
             }
-            let Some(Expr::Tuple(elems)) = let_stmt.value.as_ref() else {
-                return None;
-            };
-            let widths: Vec<super::expr::StaticIntWidth> = elems
-                .iter()
-                .map(|e| super::expr::static_int_width_with_fns(e, env, Some(functions)))
-                .collect();
-            if !widths.iter().any(|w| matches!(w, super::expr::StaticIntWidth::Narrow(_))) {
-                return None;
+            if let Some(Expr::Tuple(elems)) = let_stmt.value.as_ref() {
+                let widths: Vec<super::expr::StaticIntWidth> = elems
+                    .iter()
+                    .map(|e| super::expr::static_int_width_with_fns(e, env, Some(functions)))
+                    .collect();
+                if widths.iter().any(|w| matches!(w, super::expr::StaticIntWidth::Narrow(_))) {
+                    let elem_tys = widths
+                        .into_iter()
+                        .map(|w| match w {
+                            super::expr::StaticIntWidth::Narrow(8) => Type::Simple("i8".to_string()),
+                            super::expr::StaticIntWidth::Narrow(16) => Type::Simple("i16".to_string()),
+                            super::expr::StaticIntWidth::Narrow(32) => Type::Simple("i32".to_string()),
+                            _ => Type::Simple("i64".to_string()),
+                        })
+                        .collect();
+                    return Some(Type::Tuple(elem_tys));
+                }
             }
-            let elem_tys = widths
-                .into_iter()
-                .map(|w| match w {
-                    super::expr::StaticIntWidth::Narrow(8) => Type::Simple("i8".to_string()),
-                    super::expr::StaticIntWidth::Narrow(16) => Type::Simple("i16".to_string()),
-                    super::expr::StaticIntWidth::Narrow(32) => Type::Simple("i32".to_string()),
-                    _ => Type::Simple("i64".to_string()),
-                })
-                .collect();
-            Some(Type::Tuple(elem_tys))
+            let_stmt
+                .value
+                .as_ref()
+                .and_then(|init| infer_optional_scalar_expr_type(init, env, functions, classes, None))
         });
     store(env, name, width);
     env.set_declared_slot_type(name, slot_type);
@@ -2675,6 +2677,173 @@ fn resolve_place_class_name(expr: &Expr, env: &Env) -> Option<String> {
         Value::Object { class, .. } => Some(class),
         Value::ClassInstance(inst) => Some(inst.class().to_string()),
         _ => None,
+    }
+}
+
+pub(crate) fn is_optional_scalar_ast_type(ty: &Type) -> bool {
+    let resolved = super::resolve_declared_type_alias(ty);
+    let mut ty_ref = &resolved;
+    while let Type::Capability { inner, .. } = ty_ref {
+        ty_ref = inner.as_ref();
+    }
+    let Type::Optional(inner) = ty_ref else {
+        return false;
+    };
+    let resolved_inner = super::resolve_declared_type_alias(inner);
+    let mut inner_ref = &resolved_inner;
+    while let Type::Capability { inner: i, .. } = inner_ref {
+        inner_ref = i.as_ref();
+    }
+    matches!(
+        inner_ref,
+        Type::Simple(name) if matches!(
+            name.as_str(),
+            "bool"
+                | "i8" | "i16" | "i32" | "i64" | "isize" | "int"
+                | "u8" | "u16" | "u32" | "u64" | "usize" | "uint"
+                | "f32" | "f64" | "float"
+        )
+    )
+}
+
+fn find_method_return_type(
+    class_name: &str,
+    method: &str,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    impl_methods: Option<&ImplMethods>,
+) -> Option<Type> {
+    if let Some(class_def) = classes.get(class_name) {
+        if let Some(m) = class_def.methods.iter().find(|m| m.name == method) {
+            return m.return_type.clone();
+        }
+    }
+    if let Some(impls) = impl_methods.and_then(|im| im.get(class_name)) {
+        if let Some(m) = impls.iter().find(|m| m.name == method) {
+            return m.return_type.clone();
+        }
+    }
+    None
+}
+
+/// Infer the declared scalar-optional type `T?` of an expression for bare
+/// display (`{x}` / `print x`, owner decision 2026-12-05). Deliberately
+/// excludes `Expr::Index` (`[T?]` elements keep their stored value),
+/// `Option<T>` generic annotations, and `any`/`any?` slots so interpreter and
+/// MIR/JIT agree on every boundary.
+pub(crate) fn infer_optional_scalar_expr_type(
+    expr: &Expr,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    impl_methods: Option<&ImplMethods>,
+) -> Option<Type> {
+    match expr {
+        Expr::Identifier(name) => env
+            .declared_slot_type(name)
+            .cloned()
+            .or_else(|| super::global_declared_slot_type(env, name))
+            .filter(is_optional_scalar_ast_type),
+        Expr::FieldAccess { receiver, field } => {
+            let class_name = resolve_place_class_name(receiver, env).or_else(|| match receiver.as_ref() {
+                Expr::Call { callee, .. } => match callee.as_ref() {
+                    Expr::Identifier(cls) if classes.contains_key(cls) => Some(cls.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })?;
+            let class_def = classes.get(class_name.as_str())?;
+            class_def
+                .fields
+                .iter()
+                .find(|f| f.name == *field)
+                .map(|f| f.ty.clone())
+                .filter(is_optional_scalar_ast_type)
+        }
+        Expr::Call { callee, .. } => {
+            let ret = match callee.as_ref() {
+                Expr::Identifier(name) => functions
+                    .get(name)
+                    .and_then(|f| f.return_type.clone())
+                    .or_else(|| match env.get(name) {
+                        Some(Value::Function { def, .. }) => def.return_type.clone(),
+                        _ => None,
+                    }),
+                Expr::FieldAccess { receiver, field } => match receiver.as_ref() {
+                    Expr::Identifier(cls) => find_method_return_type(cls, field, classes, impl_methods),
+                    _ => None,
+                },
+                _ => None,
+            }?;
+            is_optional_scalar_ast_type(&ret).then_some(ret)
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if args.is_empty() {
+                match method.as_str() {
+                    "parse_int" | "parse_i64" | "parse_i32" | "parse_i16" | "parse_i8" | "parse_u64"
+                    | "parse_u32" | "parse_u16" | "parse_u8" => {
+                        return Some(Type::Optional(Box::new(Type::Simple("i64".to_string()))));
+                    }
+                    "parse_float" | "parse_f64" => {
+                        return Some(Type::Optional(Box::new(Type::Simple("f64".to_string()))));
+                    }
+                    "parse_f32" => {
+                        return Some(Type::Optional(Box::new(Type::Simple("f32".to_string()))));
+                    }
+                    _ => {}
+                }
+            }
+            let class_name = match receiver.as_ref() {
+                Expr::Identifier(cls) if classes.contains_key(cls) => Some(cls.clone()),
+                Expr::Call { callee, .. } => match callee.as_ref() {
+                    Expr::Identifier(cls) if classes.contains_key(cls) => Some(cls.clone()),
+                    _ => None,
+                },
+                _ => resolve_place_class_name(receiver, env),
+            }?;
+            let ret = find_method_return_type(&class_name, method, classes, impl_methods)?;
+            is_optional_scalar_ast_type(&ret).then_some(ret)
+        }
+        Expr::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => infer_optional_scalar_expr_type(then_branch, env, functions, classes, impl_methods)
+            .or_else(|| infer_optional_scalar_expr_type(else_branch, env, functions, classes, impl_methods)),
+        _ => None,
+    }
+}
+
+pub(crate) fn expr_is_optional_scalar_for_bare_display(
+    expr: &Expr,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    impl_methods: &ImplMethods,
+) -> bool {
+    infer_optional_scalar_expr_type(expr, env, functions, classes, Some(impl_methods)).is_some()
+}
+
+/// Unwrap canonical `Option::Some(v)` -> `v` and `Option::None` -> `Value::Nil`
+/// for bare display of a scalar `T?` expression in `{x}` and `print x`.
+pub(crate) fn unwrap_optional_scalar_for_bare_display(value: Value) -> Value {
+    match value {
+        Value::Enum {
+            enum_name,
+            variant,
+            payload,
+        } if enum_name == "Option" => {
+            if variant == "Some" {
+                payload.map(|p| *p).unwrap_or(Value::Nil)
+            } else {
+                Value::Nil
+            }
+        }
+        other => other,
     }
 }
 

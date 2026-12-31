@@ -472,7 +472,7 @@ fn main() -> i64:
     val opt_none: Option<f64> = None
     val arr_f64 = [Some(1.5)]
     val tup_f64 = (Some(1.5),)
-    if "{o_f64}" != "Option::Some(1.5)" or "{q_f64}" != "Option::Some(2.5)" or "{opt_none}" != "Option::None":
+    if "{o_f64}" != "Option::Some(1.5)" or "{q_f64}" != "2.5" or "{q_f64:?}" != "Option::Some(2.5)" or "{opt_none}" != "Option::None":
         return 1
     if "{arr_f64}" != "[Option::Some(1.5)]" or "{tup_f64}" != "(Option::Some(1.5))":
         return 2

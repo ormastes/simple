@@ -148,8 +148,9 @@ fn main() -> i64:
     if not (ba.? == false): bad = bad + 262144
     if bb.? == true or bb.? == false: bad = bad + 524288
 
-    # Plain optional without .? keeps its existing Option::Some/Option::None rendering.
-    if "{sa}/{sb}" != "Option::Some(5)/Option::None": bad = bad + 32768
+    # Owner decision 2026-12-05: `{x}` renders `T?` bare, `{x:?}` renders Option::Some/Option::None.
+    if "{sa}/{sb}" != "5/nil": bad = bad + 32768
+    if "{sa:?}/{sb:?}" != "Option::Some(5)/Option::None": bad = bad + 1048576
 
     bad
 "#;
