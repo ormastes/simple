@@ -14,6 +14,11 @@
 # none, and Phong and Unlit materials do not receive any.
 # Meshes are drawn in node order, and the first one wins a depth tie.
 #
+# Drawing first finds the nearest triangle of every pixel and then shades each
+# pixel once, so hidden surfaces cost no shading. This is the visibility buffer
+# of Burns and Hunt, "The Visibility Buffer: A Cache-Friendly Approach to
+# Deferred Shading", JCGT 2(2), 2013.
+#
 # Usage:
 #   var r = ReferenceRenderer3D.create(16, 16)
 #   r.textures = [base_texture, normal_texture]
@@ -22,22 +27,26 @@
 
 use std.common.engine.ids.{NodeId}
 use std.common.engine.math3d.{Vec3, Vec4, Mat4}
-use std.common.math.math.{math_lerp, math_max, math_min}
+use std.common.math.math.{math_clamp, math_lerp}
 use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
 use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D}
 use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
 use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
-use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, material_sample}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, MaterialSample3D, material_has_maps, material_sample}
 use std.nogc_async_mut.engine.render.pbr_shading3d.{
-    SurfaceTangent3D, pbr_diffuse_albedo, pbr_reflect, perturb_normal, triangle_tangent
+    PbrLightSum3D, SurfaceTangent3D, perturb_normal, triangle_tangent
 }
 use std.nogc_async_mut.engine.render.post_process.{HdrImage3D}
 use std.nogc_async_mut.engine.render.renderer3d.{
-    LightInstance, collect_light_instances, light_incidence, shade_phong_world
+    LightIncidence, LightInstance, PhongShader3D, collect_light_instances, empty_depth
 }
 use std.nogc_async_mut.engine.render.shadow_map.{DirectionalShadowMap3D, ShadowMapConfig}
 use std.nogc_async_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_async_mut.engine.render.triangle_span3d.{
+    least_of_3, greatest_of_3, first_pixel, end_pixel, triangle_rounding_slack, edge_opens_span, edge_crossing
+}
 use std.nogc_async_mut.engine.render.types.{DrawStats}
+use std.nogc_async_mut.engine.render.unit_vector3d.{UnitVector3D}
 use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
 
 # ============================================================================
@@ -86,6 +95,41 @@ class _RefDraw:
     lights: [LightInstance]
     shadow: DirectionalShadowMap3D?
     view: _RefView
+    # Every material input when no texture varies it over the surface.
+    untextured: MaterialSample3D?
+    phong: PhongShader3D
+
+class _RefShading:
+    """Values _shade overwrites for every pixel. Creating them would cost more
+    than the shading itself."""
+    smooth: UnitVector3D
+    normal: UnitVector3D
+    to_view: UnitVector3D
+    incidence: LightIncidence
+    sum: PbrLightSum3D
+
+class _NormalMatrix:
+    """Cofactors of a model matrix. They equal the inverse transpose, which
+    keeps normals perpendicular under non-uniform scale, up to the determinant."""
+    row_x: Vec3
+    row_y: Vec3
+    row_z: Vec3
+    mirrored: bool
+
+class _RefTriangle:
+    """One near-clipped triangle with its screen positions."""
+    a: _RefVertex
+    b: _RefVertex
+    c: _RefVertex
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    cx: f64
+    cy: f64
+    area: f64
+    draw: _RefDraw
+    face: _RefFace
 
 class _RefFace:
     """What every pixel of one mesh triangle shares."""
@@ -113,6 +157,12 @@ class ReferenceRenderer3D:
     ambient: LinearRgb
     background: LinearRgb
     shadow: ShadowMapConfig?
+    # Index into `triangles` of the nearest surface of each pixel, or -1. Both
+    # are filled while drawing and empty between frames.
+    visible: [i64]
+    triangles: [_RefTriangle]
+    # Pixels shaded by the last render_scene. Hidden surfaces cost none.
+    pixels_shaded: i64
 
 impl ReferenceRenderer3D:
     static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
@@ -131,7 +181,10 @@ impl ReferenceRenderer3D:
             textures: [],
             ambient: LinearRgb.gray(0.1),
             background: LinearRgb.black(),
-            shadow: None
+            shadow: None,
+            visible: [],
+            triangles: [],
+            pixels_shaded: 0
         )
         renderer.clear()
         renderer
@@ -141,14 +194,9 @@ impl ReferenceRenderer3D:
         self.color = HdrImage3D.filled(self.width, self.height, self.background)
         self.objects = []
         self.object_materials = []
-        var depth: [f64] = []
-        var slots: [i64] = []
         val count = if self.width <= 0 or self.height <= 0: 0 else: self.width * self.height
-        for _i in 0..count:
-            depth.push(1.0)
-            slots.push(-1)
-        self.depth = depth
-        self.object_slots = slots
+        self.depth = empty_depth(count)
+        self.object_slots = [-1; count]
 
     me resize(width: i64, height: i64):
         """Reallocate the targets and invalidate earlier generations."""
@@ -178,6 +226,9 @@ impl ReferenceRenderer3D:
     me render_scene(nodes: NodeStore3D, components: ComponentRegistry3D, camera_node_id: NodeId) -> DrawStats:
         """Clear the targets and draw every mesh whose node is alive."""
         self.clear()
+        self.visible = [-1; self.depth.len()]
+        self.triangles = []
+        self.pixels_shaded = 0
         var stats = DrawStats.zero()
         if val Some(camera) = components.get_camera(camera_node_id):
             val view = _ref_view(nodes, camera, camera_node_id)
@@ -187,14 +238,17 @@ impl ReferenceRenderer3D:
             if val Some(config) = self.shadow:
                 shadow_map = _sun_shadow_map(config, lights, instances)
             for item in instances:
+                val material = item.material
                 self.objects.push(item.node)
                 self.object_materials.push(item.material.material_type)
                 val draw = _RefDraw(
-                    material: item.material,
+                    material: material,
                     object_slot: self.objects.len() - 1,
                     lights: lights,
                     shadow: shadow_map,
-                    view: view
+                    view: view,
+                    untextured: if material_has_maps(material): None else: Some(material_sample(material, self.textures, 0.0, 0.0)),
+                    phong: PhongShader3D.create(material, lights, view.position)
                 )
                 self._draw_mesh(item.mesh, item.model, draw)
                 stats = DrawStats(
@@ -202,12 +256,14 @@ impl ReferenceRenderer3D:
                     triangles: stats.triangles + item.mesh.indices.len() / 3,
                     vertices: stats.vertices + item.mesh.vertices.len()
                 )
+        self._shade_visible()
         stats
 
     me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
         var verts: [_RefVertex] = []
+        val normals = _normal_matrix(model)
         for v in mesh.vertices:
-            verts.push(_ref_vertex(v, model, draw.view.view_proj))
+            verts.push(_ref_vertex(v, model, normals, draw.view.view_proj))
         var i = 0
         val vlen = verts.len()
         while i + 2 < mesh.indices.len():
@@ -220,26 +276,27 @@ impl ReferenceRenderer3D:
             val a = verts[i0]
             val b = verts[i1]
             val c = verts[i2]
-            val normal_sum = a.normal.add(b.normal).add(c.normal)
-            var face_normal = b.world.sub(a.world).cross(c.world.sub(a.world))
-            if face_normal.dot(normal_sum) < 0.0:
-                face_normal = face_normal.negate()
             var tangent: SurfaceTangent3D? = None
             if draw.material.normal_texture.is_valid():
+                val normal_sum = a.normal.add(b.normal).add(c.normal)
                 tangent = triangle_tangent(
                     a.world, b.world, c.world,
                     mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2],
                     normal_sum.normalize()
                 )
-            val face = _RefFace(normal: face_normal, tangent: tangent)
-            val polygon = _clip_to_near([a, b, c])
-            var k = 2
-            while k < polygon.len():
-                self._raster_triangle(polygon[0], polygon[k - 1], polygon[k], draw, face)
-                k = k + 1
+            val face = _RefFace(normal: _face_normal(a, b, c), tangent: tangent)
+            if _is_behind_near(a) and _is_behind_near(b) and _is_behind_near(c):
+                self._raster_triangle(a, b, c, draw, face)
+            else:
+                val polygon = _clip_to_near([a, b, c])
+                var k = 2
+                while k < polygon.len():
+                    self._raster_triangle(polygon[0], polygon[k - 1], polygon[k], draw, face)
+                    k = k + 1
             i = i + 3
 
     me _raster_triangle(a: _RefVertex, b: _RefVertex, c: _RefVertex, draw: _RefDraw, face: _RefFace):
+        """Record this triangle at every pixel where it is the nearest so far."""
         if a.clip.w == 0.0 or b.clip.w == 0.0 or c.clip.w == 0.0:
             return
         val w = self.width.to_f64()
@@ -253,81 +310,149 @@ impl ReferenceRenderer3D:
         val area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
         if area == 0.0 or area != area:
             return
-        val x0 = math_max(math_min(ax, math_min(bx, cx)), 0.0).to_i64()
-        val y0 = math_max(math_min(ay, math_min(by, cy)), 0.0).to_i64()
-        val x1 = math_min(math_max(ax, math_max(bx, cx)) + 1.0, w).to_i64()
-        val y1 = math_min(math_max(ay, math_max(by, cy)) + 1.0, h).to_i64()
-        for py in y0..y1:
-            for px in x0..x1:
+        val left = first_pixel(least_of_3(ax, bx, cx), self.width)
+        val right = end_pixel(greatest_of_3(ax, bx, cx), self.width)
+        val bottom = end_pixel(greatest_of_3(ay, by, cy), self.height)
+        val az = a.clip.z / a.clip.w
+        val bz = b.clip.z / b.clip.w
+        val cz = c.clip.z / c.clip.w
+        val dy_a = cy - by
+        val dy_b = ay - cy
+        val dy_c = by - ay
+        val opens_a = edge_opens_span(dy_a, area)
+        val opens_b = edge_opens_span(dy_b, area)
+        val opens_c = edge_opens_span(dy_c, area)
+        val slack = triangle_rounding_slack(ax, ay, bx, by, cx, cy, self.width, self.height)
+        var record = -1
+        for py in first_pixel(least_of_3(ay, by, cy), self.height)..bottom:
+            val y = py.to_f64() + 0.5
+            val row_a = (cx - bx) * (y - by)
+            val row_b = (ax - cx) * (y - cy)
+            var start = left
+            var end = right
+            val at_a = edge_crossing(start, end, row_a, dy_a, bx, area, 0.0)
+            if opens_a: start = at_a else: end = at_a
+            val at_b = edge_crossing(start, end, row_b, dy_b, cx, area, 0.0)
+            if opens_b: start = at_b else: end = at_b
+            # wc below is a difference, so its sign can deviate from that of the
+            # edge function by rounding. The slack keeps those pixels.
+            val at_c = edge_crossing(start, end, (bx - ax) * (y - ay), dy_c, ax, area, slack)
+            if opens_c: start = at_c else: end = at_c
+            for px in start..end:
                 val x = px.to_f64() + 0.5
-                val y = py.to_f64() + 0.5
-                val wa = ((cx - bx) * (y - by) - (cy - by) * (x - bx)) / area
-                val wb = ((ax - cx) * (y - cy) - (ay - cy) * (x - cx)) / area
+                val wa = (row_a - dy_a * (x - bx)) / area
+                val wb = (row_b - dy_b * (x - cx)) / area
                 val wc = 1.0 - wa - wb
-                if wa >= 0.0 and wb >= 0.0 and wc >= 0.0:
-                    val ndc_z = a.clip.z / a.clip.w * wa + b.clip.z / b.clip.w * wb + c.clip.z / c.clip.w * wc
-                    val z = ndc_z * 0.5 + 0.5
-                    val at = py * self.width + px
-                    if z < self.depth[at]:
-                        self.depth[at] = z
-                        self.object_slots[at] = draw.object_slot
-                        # Attributes are linear in 3D, not on screen.
-                        val pa = wa / a.clip.w
-                        val pb = wb / b.clip.w
-                        val pc = wc / c.clip.w
-                        val sum = pa + pb + pc
-                        if sum != 0.0 and sum == sum:
-                            self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw, face)
+                val z = (az * wa + bz * wb + cz * wc) * 0.5 + 0.5
+                val at = py * self.width + px
+                if wc >= 0.0 and z < self.depth[at]:
+                    self.depth[at] = z
+                    self.object_slots[at] = draw.object_slot
+                    # Attributes are linear in 3D, not on screen.
+                    val sum = wa / a.clip.w + wb / b.clip.w + wc / c.clip.w
+                    if sum != 0.0 and sum == sum:
+                        if record < 0:
+                            record = self.triangles.len()
+                            self.triangles.push(_RefTriangle(
+                                a: a, b: b, c: c, ax: ax, ay: ay, bx: bx, by: by, cx: cx, cy: cy,
+                                area: area, draw: draw, face: face
+                            ))
+                        self.visible[at] = record
 
-    fn _shade(a: _RefVertex, b: _RefVertex, c: _RefVertex, wa: f64, wb: f64, wc: f64, draw: _RefDraw, face: _RefFace) -> LinearRgb:
-        val world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
-        val smooth = a.normal.scale(wa).add(b.normal.scale(wb)).add(c.normal.scale(wc)).normalize()
-        val u = a.u * wa + b.u * wb + c.u * wc
-        val v = a.v * wa + b.v * wb + c.v * wc
-        val material = draw.material
-        match material.material_type:
+    me _shade_visible():
+        """Shade each pixel once, from the triangle that won it."""
+        var scratch = _RefShading(
+            smooth: UnitVector3D.create(), normal: UnitVector3D.create(), to_view: UnitVector3D.create(),
+            incidence: LightIncidence.create(), sum: PbrLightSum3D.create()
+        )
+        var at = 0
+        for py in 0..self.height:
+            val y = py.to_f64() + 0.5
+            for px in 0..self.width:
+                val record = self.visible[at]
+                if record >= 0:
+                    val t = self.triangles[record]
+                    val x = px.to_f64() + 0.5
+                    val wa = ((t.cx - t.bx) * (y - t.by) - (t.cy - t.by) * (x - t.bx)) / t.area
+                    val wb = ((t.ax - t.cx) * (y - t.cy) - (t.ay - t.cy) * (x - t.cx)) / t.area
+                    val pa = wa / t.a.clip.w
+                    val pb = wb / t.b.clip.w
+                    val pc = (1.0 - wa - wb) / t.c.clip.w
+                    val sum = pa + pb + pc
+                    self.color.texels[at] = self._shade(t, pa / sum, pb / sum, pc / sum, scratch)
+                    self.pixels_shaded = self.pixels_shaded + 1
+                at = at + 1
+        # Only this frame needs the records
+        self.triangles = []
+        self.visible = []
+
+    fn _shade(t: _RefTriangle, wa: f64, wb: f64, wc: f64, scratch: _RefShading) -> LinearRgb:
+        val a = t.a
+        val b = t.b
+        val c = t.c
+        val draw = t.draw
+        val x = a.world.x * wa + b.world.x * wb + c.world.x * wc
+        val y = a.world.y * wa + b.world.y * wb + c.world.y * wc
+        val z = a.world.z * wa + b.world.z * wb + c.world.z * wc
+        val smooth = scratch.smooth
+        smooth.point_along(
+            a.normal.x * wa + b.normal.x * wb + c.normal.x * wc,
+            a.normal.y * wa + b.normal.y * wb + c.normal.y * wc,
+            a.normal.z * wa + b.normal.z * wb + c.normal.z * wc
+        )
+        match draw.material.material_type:
             MaterialType3D.Phong:
-                return LinearRgb.from_factor(shade_phong_world(world, smooth, material, draw.lights, draw.view.position))
+                draw.phong.shade(x, y, z, smooth.x, smooth.y, smooth.z)
+                return LinearRgb(r: draw.phong.r, g: draw.phong.g, b: draw.phong.b)
             _:
                 pass_dn
-        val surface = material_sample(material, self.textures, u, v)
-        match material.material_type:
+        val surface = draw.untextured ?? material_sample(draw.material, self.textures, a.u * wa + b.u * wb + c.u * wc, a.v * wa + b.v * wb + c.v * wc)
+        match draw.material.material_type:
             MaterialType3D.Unlit:
                 return surface.base_color
             _:
                 pass_dn
 
-        val to_view = draw.view.fixed_to_view ?? draw.view.position.sub(world).normalize()
-        var facing = smooth
-        var normal = smooth
+        val to_view = scratch.to_view
+        if val Some(fixed) = draw.view.fixed_to_view:
+            to_view.set(fixed.x, fixed.y, fixed.z)
+        else:
+            to_view.point_along(draw.view.position.x - x, draw.view.position.y - y, draw.view.position.z - z)
+        val normal = scratch.normal
+        normal.set(smooth.x, smooth.y, smooth.z)
         if val Some(texel) = surface.normal_texel:
-            if val Some(tangent) = face.tangent:
-                normal = perturb_normal(texel, tangent, smooth)
+            if val Some(tangent) = t.face.tangent:
+                val bent = perturb_normal(texel, tangent, Vec3(x: smooth.x, y: smooth.y, z: smooth.z))
+                normal.set(bent.x, bent.y, bent.z)
         # glTF: the back of a two-sided surface shades with the reversed normal.
-        if face.normal.dot(to_view) < 0.0:
-            normal = normal.negate()
-            facing = facing.negate()
+        if to_view.dot(t.face.normal.x, t.face.normal.y, t.face.normal.z) < 0.0:
+            normal.set(0.0 - normal.x, 0.0 - normal.y, 0.0 - normal.z)
+            smooth.set(0.0 - smooth.x, 0.0 - smooth.y, 0.0 - smooth.z)
 
-        val diffuse = pbr_diffuse_albedo(surface.base_color, surface.metallic)
-        var total = surface.emissive.add(self.ambient.mul(diffuse).scale(surface.occlusion))
+        val diffuse_share = 1.0 - math_clamp(surface.metallic, 0.0, 1.0)
+        val total = scratch.sum
+        total.r = surface.emissive.r + self.ambient.r * (surface.base_color.r * diffuse_share) * surface.occlusion
+        total.g = surface.emissive.g + self.ambient.g * (surface.base_color.g * diffuse_share) * surface.occlusion
+        total.b = surface.emissive.b + self.ambient.b * (surface.base_color.b * diffuse_share) * surface.occlusion
         # The map belongs to the first directional light, see _sun_shadow_map.
-        var sun_shadow = draw.shadow
+        var sun_is_next = true
         for light in draw.lights:
-            val incidence = light_incidence(light, world)
-            var strength = incidence.strength
-            if light.data.light_type == 0:
-                if val Some(map) = sun_shadow:
+            scratch.incidence.reach(light, x, y, z)
+            val to_light = scratch.incidence.to_light
+            var strength = scratch.incidence.strength
+            if light.data.light_type == 0 and sun_is_next:
+                sun_is_next = false
+                if val Some(map) = draw.shadow:
                     # The far side of the surface blocks this light itself. The
                     # map cannot tell: its bias hides so thin an occluder, and
                     # a normal map may still bend the normal toward the light.
-                    if facing.dot(incidence.to_light) <= 0.0:
+                    if smooth.dot(to_light.x, to_light.y, to_light.z) <= 0.0:
                         strength = 0.0
                     else:
-                        strength = strength * map.visibility(world, facing)
-                sun_shadow = None
-            val irradiance = LinearRgb.from_factor(light.data.color).scale(strength)
-            total = total.add(pbr_reflect(surface, normal, to_view, incidence.to_light).mul(irradiance))
-        total
+                        strength = strength * map.visibility(Vec3(x: x, y: y, z: z), Vec3(x: smooth.x, y: smooth.y, z: smooth.z))
+            val color = light.data.color
+            total.add_light(surface, normal, to_view, to_light, color.r * strength, color.g * strength, color.b * strength)
+        LinearRgb(r: total.r, g: total.g, b: total.b)
 
 # ============================================================================
 # Geometry helpers
@@ -371,7 +496,7 @@ fn _ref_view(nodes: NodeStore3D, camera: Camera3DData, camera_id: NodeId) -> _Re
         fixed_to_view: fixed
     )
 
-fn _ref_vertex(v: Vertex3D, model: Mat4, view_proj: Mat4) -> _RefVertex:
+fn _ref_vertex(v: Vertex3D, model: Mat4, normals: _NormalMatrix, view_proj: Mat4) -> _RefVertex:
     val world = model.transform_point(v.position)
     _RefVertex(
         clip: Vec4(
@@ -381,7 +506,7 @@ fn _ref_vertex(v: Vertex3D, model: Mat4, view_proj: Mat4) -> _RefVertex:
             w: _row_dot(view_proj, 3, world)
         ),
         world: world,
-        normal: _normal_to_world(model, v.normal),
+        normal: _normal_to_world(normals, v.normal),
         u: v.uv_x,
         v: v.uv_y
     )
@@ -389,14 +514,34 @@ fn _ref_vertex(v: Vertex3D, model: Mat4, view_proj: Mat4) -> _RefVertex:
 fn _row_dot(m: Mat4, row: i64, p: Vec3) -> f64:
     m.get(row, 0) * p.x + m.get(row, 1) * p.y + m.get(row, 2) * p.z + m.get(row, 3)
 
-fn _normal_to_world(model: Mat4, normal: Vec3) -> Vec3:
-    """Apply the inverse transpose, which keeps normals perpendicular under
-    non-uniform scale. The cofactor matrix equals it up to the determinant."""
+fn _normal_matrix(model: Mat4) -> _NormalMatrix:
     val r0 = Vec3(x: model.get(0, 0), y: model.get(0, 1), z: model.get(0, 2))
     val r1 = Vec3(x: model.get(1, 0), y: model.get(1, 1), z: model.get(1, 2))
     val r2 = Vec3(x: model.get(2, 0), y: model.get(2, 1), z: model.get(2, 2))
-    val n = Vec3(x: r1.cross(r2).dot(normal), y: r2.cross(r0).dot(normal), z: r0.cross(r1).dot(normal)).normalize()
-    if r0.dot(r1.cross(r2)) < 0.0: n.negate() else: n
+    val row_x = r1.cross(r2)
+    _NormalMatrix(row_x: row_x, row_y: r2.cross(r0), row_z: r0.cross(r1), mirrored: r0.dot(row_x) < 0.0)
+
+fn _normal_to_world(normals: _NormalMatrix, normal: Vec3) -> Vec3:
+    val n = Vec3(x: normals.row_x.dot(normal), y: normals.row_y.dot(normal), z: normals.row_z.dot(normal)).normalize()
+    if normals.mirrored: n.negate() else: n
+
+fn _face_normal(a: _RefVertex, b: _RefVertex, c: _RefVertex) -> Vec3:
+    """Normal on the side of the vertex normals, not unit length."""
+    val ux = b.world.x - a.world.x
+    val uy = b.world.y - a.world.y
+    val uz = b.world.z - a.world.z
+    val vx = c.world.x - a.world.x
+    val vy = c.world.y - a.world.y
+    val vz = c.world.z - a.world.z
+    val x = uy * vz - uz * vy
+    val y = uz * vx - ux * vz
+    val z = ux * vy - uy * vx
+    val along = x * (a.normal.x + b.normal.x + c.normal.x) + y * (a.normal.y + b.normal.y + c.normal.y) + z * (a.normal.z + b.normal.z + c.normal.z)
+    if along < 0.0: Vec3(x: 0.0 - x, y: 0.0 - y, z: 0.0 - z) else: Vec3(x: x, y: y, z: z)
+
+fn _is_behind_near(v: _RefVertex) -> bool:
+    """On the far side of the near plane, where nothing is clipped."""
+    v.clip.z + v.clip.w >= 0.0
 
 fn _clip_to_near(polygon: [_RefVertex]) -> [_RefVertex]:
     """Cut away the part in front of the near plane, where z < -w."""

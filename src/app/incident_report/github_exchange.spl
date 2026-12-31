@@ -1,0 +1,62 @@
+"""The one place that holds the GitHub credential.
+
+The worker talks to GitHubExchangeV1 and gets back a status, a delay and a body;
+it never receives the token or transport error text.
+"""
+
+use std.common.incident.github_adapter_v1.{GitHubPublishModeV1}
+use std.common.types.{Millis}
+use std.nogc_sync_mut.http_client.{
+    create_request, request_add_header, request_set_body, response_get_header, send_request_with_timeout
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+const _API: text = "https://api.github.com"
+const _TOKEN_ENV: text = "SIMPLE_INCIDENT_GITHUB_TOKEN"
+const _TIMEOUT_MS: i64 = 30000
+
+@allow(primitive_api)  # reason: raw wire values; HttpStatus has no "no response" or unlisted code, std.common.types has no seconds type
+pub struct GitHubExchangeResponseV1:
+    # HTTP status, or -1 when no response arrived.
+    status: i64
+    retry_after_s: i64
+    body: text
+
+pub trait GitHubExchangeV1:
+    me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1
+
+fn _retry_after_s(value: text) -> i64:
+    val seconds = value.trim().parse_i64() ?? 0
+    if seconds < 0: 0 elif seconds > 86400: 86400 else: seconds
+
+pub fn github_exchange_response_v1(raw: (i64, text, list, text)) -> GitHubExchangeResponseV1:
+    """What the worker may see of an http_client response: never the error text."""
+    if raw.0 < 0:
+        return GitHubExchangeResponseV1(status: -1, retry_after_s: 0, body: "")
+    GitHubExchangeResponseV1(status: raw.0,
+        retry_after_s: _retry_after_s(response_get_header(raw, "Retry-After") ?? ""), body: raw.3)
+
+pub class HttpsGitHubExchangeV1:
+    token: text
+
+    static fn from_env(mode: GitHubPublishModeV1) -> Result<HttpsGitHubExchangeV1, text>:
+        """Read the credential, and only when publication is authorized."""
+        if mode != GitHubPublishModeV1.AuthorizedPrivate and mode != GitHubPublishModeV1.AuthorizedHumanApproved:
+            return Err("github publication is not authorized; credential not read")
+        val token = env_get(_TOKEN_ENV)
+        if token == "" or token.trim() != token or token.contains("\n") or token.contains("\r") or token.contains("\0"):
+            return Err("{_TOKEN_ENV} is unset or malformed")
+        Ok(HttpsGitHubExchangeV1(token: token))
+
+impl GitHubExchangeV1 for HttpsGitHubExchangeV1:
+    me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1:
+        var request = request_set_body(create_request(method, _API + path), json_body)
+        for header in [
+            ("Authorization", "Bearer " + self.token),
+            ("Accept", "application/vnd.github+json"),
+            ("Content-Type", "application/json"),
+            ("User-Agent", "simple-incident-worker"),
+            ("X-GitHub-Api-Version", "2022-11-28")
+        ]:
+            request = request_add_header(request, header.0, header.1)
+        github_exchange_response_v1(send_request_with_timeout(request, Millis(value: _TIMEOUT_MS)))

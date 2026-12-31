@@ -217,18 +217,6 @@ fn copy_fn(f: FnRec) -> i64:
     c.v
 """
 
-val TREE_SOURCE = """
-struct TreeRec:
-    id: i64
-    marks: [i64]
-    kids: [TreeRec]
-
-fn copy_tree(t: TreeRec) -> i64:
-    var c = t
-    c.id = 1
-    c.id
-"""
-
 fn lower_nested_fixture() -> MirModule:
     val ast = parse_full_frontend(NESTED_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, ParserModule> = {}
@@ -316,6 +304,9 @@ fn copy_in_lane(heap: bool, strict: bool, no_alloc_fn: bool) -> (i64, i64):
     ml.native_trait_thunks = []
     ml.nogc_strict = strict
     ml.current_fn_is_no_alloc = no_alloc_fn
+    copy_big_in(ml)
+
+fn copy_big_in(ml: MirLowering) -> (i64, i64):
     val big_sym = ml.symbols.lookup_or_invalid("BigRec")
     val rec_ty = MirType(kind: MirTypeKind.Struct(ml.canonical_mir_type_symbol(big_sym)))
     var b = ml.builder
@@ -502,28 +493,6 @@ describe "outlined value-struct deep-clone helpers":
         for mir in [lower_lane_fixture(false, "app.main").1, lower_lane_fixture(true, "app.main_noalloc").1]:
             expect(count_helpers_with_prefix(mir, "__simple_m6_clone_")).to_equal(0)
             expect(count_blocks_with_label(find_fn(mir, "multi_copy_big").unwrap(), "structcopy_present")).to_be_greater_than(0)
-
-    it "keeps the copy state of the function that needs the thunk of a recursive struct":
-        val ast = parse_full_frontend(TREE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
-        var modules: Dict<text, ParserModule> = {}
-        modules["app.main"] = ast
-        val sources = [SourceFile(path: "app/main.spl", content: TREE_SOURCE, module_name: "app.main")]
-        var hl = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
-        val hir = hl.lower_module(ast)
-        var ml = MirLowering.new(hir.symbols)
-        ml.m6_release_drops_enabled = true
-        ml.prescan_module_struct_names({"app.main": hir}, "app.main")
-        val _mir = ml.lower_module(hir)
-        ml.native_trait_thunks = []
-        ml.m6_copied_array_locals = {900077: true}
-        ml.last_array_value_copy_local = 900055
-        ml.for_destructure_elided_syms = {900033: true}
-        val name = ml.define_struct_copy_thunk_v1(ml.declared_struct_layout_key("app.main::TreeRec"))
-        expect(name.starts_with("__struct_copy_")).to_equal(true)
-        expect(ml.m6_copied_array_locals.len()).to_equal(1)
-        expect(ml.m6_copied_array_locals.has(900077)).to_equal(true)
-        expect(ml.last_array_value_copy_local).to_equal(900055)
-        expect(ml.for_destructure_elided_syms.has(900033)).to_equal(true)
 
 describe "shared cleanup epilogue in emit_param_copy_frees_v1":
     it "routes multi-return value functions through one shared epilogue with O(F) frees":

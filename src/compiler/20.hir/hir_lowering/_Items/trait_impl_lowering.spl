@@ -122,6 +122,19 @@ fn clone_trait_default_for_impl(default_fn: HirFunction, concrete_symbol: Symbol
         extern_link_name: default_fn.extern_link_name
     )
 
+fn hir_type_has_optional_tuple_member_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Tuple(members):
+            for member in members:
+                match member.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+                if hir_type_has_optional_tuple_member_v1(member): return true
+            false
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Optional(element): hir_type_has_optional_tuple_member_v1(element)
+        case HirTypeKind.Dict(key, element): hir_type_has_optional_tuple_member_v1(key) or hir_type_has_optional_tuple_member_v1(element)
+        case _: false
+
 impl HirLowering:
     me concrete_default_method_type(default_fn: HirFunction, impl_type: HirType) -> HirType?:
         if val default_symbol = self.symbols.get_symbol(default_fn.symbol):
@@ -830,7 +843,39 @@ impl HirLowering:
                     HirType(kind: HirTypeKind.Infer(0, 0), span: span)
             case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
 
-    me lowered_const_value_type(value: HirExpr, span: Span) -> HirType:
+    fn value_uses_cast_typed_const_v1(value: HirExpr) -> bool:
+        """True when `value` reads a `cast_typed_consts` value in a place that gives it its type."""
+        match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.cast_typed_consts.has(symbol.id)
+            case HirExprKind.Unary(_, operand): self.value_uses_cast_typed_const_v1(operand)
+            case HirExprKind.Binary(_, left, right): self.value_uses_cast_typed_const_v1(left) or self.value_uses_cast_typed_const_v1(right)
+            case HirExprKind.Index(base, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.Field(base, _, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.TupleIndex(base, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.ArrayRepeat(element, _, _): self.value_uses_cast_typed_const_v1(element)
+            case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements):
+                for element in elements:
+                    if self.value_uses_cast_typed_const_v1(element): return true
+                false
+            case HirExprKind.DictLit(entries, _, _):
+                for entry in entries:
+                    if self.value_uses_cast_typed_const_v1(entry.0) or self.value_uses_cast_typed_const_v1(entry.1): return true
+                false
+            case _: false
+
+    me settled_const_type_v1(symbol: SymbolId, value: HirExpr, span: Span) -> HirType:
+        """The type of an untyped module value. One that a cast, a suffix or `not` settles is
+        left out when a tuple in it, at any depth, has an optional member, as in
+        `(opt(), 1u64)`: a later `x = (3, 2u64)` would store the word of nil for the 3."""
+        val uses_cast_typed = self.value_uses_cast_typed_const_v1(value)
+        val without_casts = self.lowered_const_value_type(value, span, false)
+        if hir_const_type_settled(without_casts) and not uses_cast_typed: return without_casts
+        val settled = self.lowered_const_value_type(value, span, true)
+        if hir_type_has_optional_tuple_member_v1(settled): return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+        if hir_const_type_settled(settled): self.cast_typed_consts[symbol.id] = true
+        settled
+
+    me lowered_const_value_type(value: HirExpr, span: Span, with_casts: bool) -> HirType:
         """Type of an unannotated module global, settled from its LOWERED
         initializer when the shape alone (`unannotated_const_type`) cannot.
 
@@ -851,7 +896,11 @@ impl HirLowering:
         a callee type without a settled return, an empty array, mixed
         element types -- stays
         `Infer`, and MIR fails closed with the declaration span rather
-        than guessing an i64 storage slot."""
+        than guessing an i64 storage slot.
+
+        `with_casts` is false for the default of an untyped parameter: an
+        importer does not know the type of `n = 10u8`, so it stays untyped on
+        both sides."""
         val infer = HirType(kind: HirTypeKind.Infer(0, 0), span: span)
         if value.has_type_ and hir_const_type_settled(value.type_):
             return value.type_
@@ -865,11 +914,16 @@ impl HirLowering:
             case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
             case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
             case HirExprKind.CharLit(_): HirType(kind: HirTypeKind.Char, span: span)
+            # `10 as u64`, and `10u64`, which is lowered to it.
+            case HirExprKind.Cast(_, target) if with_casts:
+                match target.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): target
+                    case _: infer
             case HirExprKind.Unary(un_op, un_operand):
                 # `[-1, 2]`: a signed numeric element keeps its scalar type.
                 val lowered_un_op: HirUnaryOp = un_op
                 val lowered_un_operand: HirExpr = un_operand
-                val operand_type = self.lowered_const_value_type(lowered_un_operand, span)
+                val operand_type = self.lowered_const_value_type(lowered_un_operand, span, with_casts)
                 match lowered_un_op:
                     case HirUnaryOp.Neg:
                         match operand_type.kind:
@@ -878,6 +932,10 @@ impl HirLowering:
                     case HirUnaryOp.BitNot:
                         match operand_type.kind:
                             case HirTypeKind.Int(_, _): operand_type
+                            case _: infer
+                    case HirUnaryOp.Not if with_casts:
+                        match operand_type.kind:
+                            case HirTypeKind.Bool: operand_type
                             case _: infer
                     case _: infer
             case HirExprKind.Var(const_sym) | HirExprKind.NamedVar(const_sym, _):
@@ -903,8 +961,8 @@ impl HirLowering:
                 val concat_op: HirBinOp = cat_op
                 val concat_left: HirExpr = cat_left
                 val concat_right: HirExpr = cat_right
-                val lt = self.lowered_const_value_type(concat_left, span)
-                val rt = self.lowered_const_value_type(concat_right, span)
+                val lt = self.lowered_const_value_type(concat_left, span, with_casts)
+                val rt = self.lowered_const_value_type(concat_right, span, with_casts)
                 # `SLOTS * BYTES` over two i64 constants is i64, for the integer
                 # operators `unannotated_const_type` accepts on literals. A narrow
                 # or mixed operand still needs the author's annotation.
@@ -968,18 +1026,18 @@ impl HirLowering:
                 val array_elements: [HirExpr] = elements
                 if array_elements.len() == 0:
                     return infer
-                val first_elem = self.lowered_const_value_type(array_elements[0], span)
+                val first_elem = self.lowered_const_value_type(array_elements[0], span, with_casts)
                 if not hir_const_type_settled(first_elem):
                     return infer
                 var elem_idx = 1
                 while elem_idx < array_elements.len():
-                    val elem_type = self.lowered_const_value_type(array_elements[elem_idx], span)
+                    val elem_type = self.lowered_const_value_type(array_elements[elem_idx], span, with_casts)
                     if not hir_types_equal(first_elem, elem_type):
                         return infer
                     elem_idx = elem_idx + 1
                 HirType(kind: HirTypeKind.Array(first_elem, None), span: span)
             case HirExprKind.ArrayRepeat(rep_elem, _, _):
-                val elem_type = self.lowered_const_value_type(rep_elem, span)
+                val elem_type = self.lowered_const_value_type(rep_elem, span, with_casts)
                 if hir_const_type_settled(elem_type):
                     return HirType(kind: HirTypeKind.Array(elem_type, None), span: span)
                 infer
@@ -990,7 +1048,7 @@ impl HirLowering:
                 var elem_types: [HirType] = []
                 var tuple_idx = 0
                 while tuple_idx < tuple_elements.len():
-                    val elem_type = self.lowered_const_value_type(tuple_elements[tuple_idx], span)
+                    val elem_type = self.lowered_const_value_type(tuple_elements[tuple_idx], span, with_casts)
                     if not hir_const_type_settled(elem_type):
                         return infer
                     elem_types = elem_types.push(elem_type)
@@ -1000,14 +1058,14 @@ impl HirLowering:
                 val dict_entries: [(HirExpr, HirExpr)] = entries
                 if dict_entries.len() == 0:
                     return infer
-                val first_k = self.lowered_const_value_type(dict_entries[0].0, span)
-                val first_v = self.lowered_const_value_type(dict_entries[0].1, span)
+                val first_k = self.lowered_const_value_type(dict_entries[0].0, span, with_casts)
+                val first_v = self.lowered_const_value_type(dict_entries[0].1, span, with_casts)
                 if not hir_const_type_settled(first_k) or not hir_const_type_settled(first_v):
                     return infer
                 var entry_idx = 1
                 while entry_idx < dict_entries.len():
-                    val kt = self.lowered_const_value_type(dict_entries[entry_idx].0, span)
-                    val vt = self.lowered_const_value_type(dict_entries[entry_idx].1, span)
+                    val kt = self.lowered_const_value_type(dict_entries[entry_idx].0, span, with_casts)
+                    val vt = self.lowered_const_value_type(dict_entries[entry_idx].1, span, with_casts)
                     if not hir_types_equal(first_k, kt) or not hir_types_equal(first_v, vt):
                         return infer
                     entry_idx = entry_idx + 1
@@ -1045,7 +1103,7 @@ impl HirLowering:
             while i < out.len():
                 var current = out[i]
                 if not hir_const_type_settled(current.type_):
-                    val settled = self.lowered_const_value_type(current.value, current.span)
+                    val settled = self.settled_const_type_v1(current.symbol, current.value, current.span)
                     if hir_const_type_settled(settled):
                         current.type_ = settled
                         out[i] = current
@@ -1078,7 +1136,7 @@ impl HirLowering:
             self.lower_hir_expr(const_.value)
         val type_ = match shape_type.kind:
             case HirTypeKind.Infer(_, _):
-                if const_.has_type_: shape_type else: self.lowered_const_value_type(value, const_.span)
+                if const_.has_type_: shape_type else: self.settled_const_type_v1(symbol, value, const_.span)
             case _: shape_type
 
         self.update_const_symbol_type_if_settled(symbol, type_)
