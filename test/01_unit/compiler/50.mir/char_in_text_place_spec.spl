@@ -29,7 +29,7 @@ use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids}
-use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_expect_stop, aa_run}
 
 struct Lowered:
     warnings: [text]
@@ -197,11 +197,10 @@ fn use_all(s: text, i: i64):
         val refused = "char_code_at receiver is not text"
         expect(lowered("fn f(n: i64) -> i64: n.char_code_at(0)").fatal.join("; ")).to_contain(refused)
         expect(lowered("fn f(t: text?) -> i64: t.char_code_at(0)").fatal.join("; ")).to_contain(refused)
-        expect(lowered("fn f(c: char?) -> i64: c.char_code_at(0)").fatal.join("; ")).to_contain(refused)
 
     it "takes the program's own function or method first":
         val body = "val c = s[i]\nprint s[i].«m» + c.«m»"
-        for m in ["trim()", "contains(\"a\")", "at(0)", "is_empty()", "ord()", "char_code_at(0)"]:
+        for m in ["trim()", "contains(\"a\")", "at(0)", "is_empty()", "ord()", "char_code_at(0)", "starts_with(\"a\")", "to_text()", "to_string()", "len()"]:
             val name = m.split("(")[0]
             val given = if m.contains("\""): "t: text" elif m.contains("0"): "n: i64" else: ""
             val after = if given == "": "" else: ", " + given
@@ -209,16 +208,43 @@ fn use_all(s: text, i: i64):
             expect("{m} " + on_each("fn {name}(c: char{after}) -> text:\n    \"own\"", body.replace("«m»", m))).to_equal("{m} " + wanted)
             expect("{m} " + on_each("impl char:\n    fn {name}({given}) -> text:\n        \"own\"", body.replace("«m»", m))).to_equal("{m} " + wanted)
 
+    it "takes the text type of a generic receiver":
+        val source = """
+class Bx<T>:
+    v: T
+    xs: [T]
+    me set(x: T):
+        self.v = x
+        self.xs.push(x)
+    fn pick(a: T, n: i64, b: T) -> T:
+        if n > 0: a else: b
+
+fn main():
+    val s = "a7"
+    var e = Bx<text>(v: "q", xs: [])
+    e.set(s[1])
+    print e.v
+    print e.xs[0]
+    print e.pick(n: 0, b: s[0], a: "c")
+    var c = Bx<char>(v: s[0], xs: [])
+    c.set(s[1])
+    print c.v.ord()
+"""
+        expect(aa_run(source.trim()).trim()).to_equal("7\n7\na\n55")
+        val as_number = source.replace("Bx<text>(v: \"q\"", "Bx<i64>(v: 1")
+        expect(lowered(as_number.trim()).fatal.join("; ")).to_contain("E-CHAR-INT-CONTEXT: a char has no integer value")
+
     it "finds the program's own function of a text":
         expect(on_each("fn wide(t: text) -> text:\n    t + t", "print s[i].wide()")).to_equal("77\néé\n한한\n한한")
 
-    it "reads a char? only after a check against None":
-        for m in ["trim()", "upper()", "contains(\"a\")", "split(\",\")[0]", "replace(\"a\", \"b\")", "count(\"a\")", "char_at(0)", "repeat(2)", "to_digit()"]:
-            val name = m.split("(")[0]
-            expect(lowered("fn f(o: char?):\n    val t = o.{m}\n").fatal.join("; ")).to_contain("{name} receiver is a char?; check it against None first")
-            expect(lowered("fn f(o: char?):\n    if o == None: return\n    val t = o.{m}\n").fatal).to_equal([])
-        val checked = "fn f(o: char?) -> text:\n    if o != None and not o.contains(\"z\"): return o.upper() + o.replace(\"a\", \"b\") + o.to_text()\n    \"none\"\nfn main():\n    print f(\"a\"[0])\n    print f(None)\n"
-        expect(aa_run(checked).trim()).to_equal("Aba\nnone")
+    it "reads a char?, and stops at a missing one":
+        for m in ["trim()", "upper()", "contains(\"a\")", "split(\",\")[0]", "replace(\"a\", \"b\")", "count(\"a\")", "char_at(0)", "repeat(2)", "to_digit()", "to_text()"]:
+            expect(lowered("fn f(o: char?):\n    val t = o.{m}\n").fatal).to_equal([])
+            aa_expect_stop("fn f(o: char?):\n    val t = o.{m}\nfn main():\n    f(None)\n    print \"after\"\n", "unwrap called on None")
+        val each = "fn f(o: char?) -> text:\n    o.upper() + o.replace(\"a\", \"b\") + o.to_text()\nfn main():\n    print f(\"a\"[0])\n"
+        expect(aa_run(each).trim()).to_equal("Aba")
+        val checked = "fn f(o: char?) -> text:\n    if o != None and not o.contains(\"z\"): return o.upper()\n    \"none\"\nfn main():\n    print f(\"a\"[0])\n    print f(None)\n"
+        expect(aa_run(checked).trim()).to_equal("A\nnone")
 
     it "reads a character of a default and of a joined text":
         val source = "fn f(o: text?, i: i64):\n    print (o ?? \"q\")[i].len()\n    print (o ?? \"q\")[i].to_text() + (if i == 0: \"é\" else: \"zz\")[0].to_text()\nfn main():\n    f(\"aé\", 1)\n    f(None, 0)\n"
@@ -226,6 +252,18 @@ fn use_all(s: text, i: i64):
 
     it "gives a char? with a text default as a text":
         expect(aa_run("fn f(o: char?) -> text:\n    o ?? \"none\"\nfn main():\n    val s = \"a7\"\n    print f(s[1])\n    print f(None)\n").trim()).to_equal("7\nnone")
+
+    it "evaluates a char? with a text default once":
+        val source = "fn g(c: char, b: bool) -> char?:\n    print \"g\"\n    if b: return c\n    None\nfn main():\n    val s = \"a7\"\n    print g(s[1], true) ?? \"none\"\n    print g(s[1], false) ?? \"none\"\n    val xs: [char?] = [s[0], None]\n    print xs[1] ?? \"none\"\n"
+        expect(aa_run(source).trim()).to_equal("g\n7\ng\nnone\nnone")
+
+    it "gives a char? in a place for a text? as a text":
+        val source = "fn g(c: char, b: bool) -> char?:\n    print \"g\"\n    if b: return c\n    None\nfn f(b: bool, c: char) -> text?:\n    g(c, b)\nfn h(o: char?) -> text?: o\nfn main():\n    val s = \"a7\"\n    print f(true, s[1]) ?? \"none\"\n    print f(false, s[1]) ?? \"none\"\n    print h(s[0]) ?? \"none\"\n    print h(None) ?? \"none\"\n"
+        expect(aa_run(source).trim()).to_equal("g\n7\ng\nnone\na\nnone")
+
+    it "converts without the program's own to_text":
+        val source = "fn to_text(c: char) -> i64:\n    5\nfn main():\n    val s = \"a7\"\n    val t: text = s[1]\n    print t + s[1].trim()\n    print s[1].to_text()\n"
+        expect(aa_run(source).trim()).to_equal("77\n5")
 
     it "converts through nested branches and generic calls":
         val calls = "fn wrap<T>(x: T) -> [T]:\n    [x]\nfn id<T>(x: T) -> T:\n    x"

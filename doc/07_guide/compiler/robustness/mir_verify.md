@@ -117,7 +117,7 @@ s[i].trim()                 # warning
 s[i].ord()                  # fine; also s.char_code_at(i), where i counts bytes
 ```
 
-A `char?` is not converted. `s[i] == "7"` and `"a" + s[i]` do not warn yet.
+A `char?` is converted in a place for a `text?`. `s[i] == "7"` and `"a" + s[i]` do not warn yet.
 
 `W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
 elements are of different kinds. A later release refuses them (decision 37):

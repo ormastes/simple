@@ -686,20 +686,38 @@ impl MirLowering:
 
 
     me char_or_text_default_v1(left: HirExpr, right: HirExpr) -> HirExpr?:
-        """`o ?? "none"` for a variable or field `o: char?` is a text: a char
-        cannot hold the default."""
+        """`o ?? "none"` for a `char?` is a text: a char cannot hold the default."""
+        if not self.expr_is_text_value_v1(right) or self.is_char_literal_text_v1(right): return None
+        if val payload = self.scalar_option_payload_v1(left):
+            if payload.kind == HirTypeKind.Char:
+                return Some(self.char_option_as_text_v1(left, right, HirType(kind: HirTypeKind.Str, span: left.span)))
+        None
+
+    me char_option_as_text_v1(left: HirExpr, absent: HirExpr, result: HirType) -> HirExpr:
+        """The text of a present `char?`, else `absent`. `left` is evaluated once."""
+        val char_type = HirType(kind: HirTypeKind.Char, span: left.span)
+        val option_type = HirType(kind: HirTypeKind.Optional(char_type), span: left.span)
+        var stmts: [HirStmt] = []
+        var subject = left
         match left.kind:
-            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _): ()
-            case _: return None
-        val opened = self.opened_number_v1(left)
-        if opened.is_none(): return None
-        val held: HirExpr = opened.unwrap()
-        if held.type_.kind != HirTypeKind.Char or not self.expr_is_text_value_v1(right) or self.is_char_literal_text_v1(right): return None
-        val as_text = HirType(kind: HirTypeKind.Str, span: left.span)
-        val present = HirExpr(kind: HirExprKind.MethodCall(left, "is_some", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: left.span), span: left.span)
-        val then_ = HirBlock(stmts: [], has: true, value: self.char_expr_to_text_v1(held, "`c.to_text()`"), span: left.span)
-        val else_ = HirBlock(stmts: [], has: true, value: right, span: right.span)
-        Some(HirExpr(kind: HirExprKind.If(present, then_, Some(else_)), has_type_: true, type_: as_text, span: left.span))
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): ()
+            case _:
+                var symbols = self.symbols
+                val name = symbols.define_with_binding("__char_option_{left.span.start}", SymbolKind.Variable, Some(option_type), left.span, Visibility.Private, false, None, false)
+                self.symbols = symbols
+                if self.journal_provider_type_relocations:
+                    var relocation_journal = self.provider_type_relocation_journal
+                    relocation_journal.push(name.id)
+                    self.provider_type_relocation_journal = relocation_journal
+                stmts.push(HirStmt(kind: HirStmtKind.Let(name, Some(option_type), left), span: left.span))
+                subject = HirExpr(kind: HirExprKind.Var(name), has_type_: true, type_: option_type, span: left.span)
+        val present = HirExpr(kind: HirExprKind.MethodCall(subject, "is_some", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: left.span), span: left.span)
+        val opened = HirExpr(kind: HirExprKind.MethodCall(subject, "unwrap", [], MethodResolution.Unresolved), has_type_: true, type_: char_type, span: left.span)
+        val then_ = HirBlock(stmts: [], has: true, value: self.char_expr_to_text_v1(opened, "`c.to_text()`"), span: left.span)
+        val else_ = HirBlock(stmts: [], has: true, value: absent, span: absent.span)
+        val joined = HirExpr(kind: HirExprKind.If(present, then_, Some(else_)), has_type_: true, type_: result, span: left.span)
+        if stmts.len() == 0: return joined
+        HirExpr(kind: HirExprKind.Block(HirBlock(stmts: stmts, has: true, value: joined, span: left.span)), has_type_: true, type_: result, span: left.span)
 
     me lower_null_coalesce_expr_v1(expr_value: HirExpr, coalesce_operand: HirExpr, right: HirExpr) -> LocalId:
         # `x ?? default` -- Some(v) yields v, nil yields default.

@@ -2414,11 +2414,12 @@ One set of helpers in `expr_equality_and_boxing_v1.spl`: `char_as_text_value_v1`
 `int_slot_value_v1` for every declared slot), `char_as_text_local_v1` (after lowering), `char_receiver_as_text_v1` (methods
 of `text`). A new place that takes a `text` calls one of them; a place without a declared type decides by its neighbours
 (`chars_beside_text_v1`, `join_as_text_v1`). A `T` keeps the char unless it is bound to `text`.
-- `char_receiver_as_text_v1` runs before the ordinary dispatch, so it asks `has_own_scalar_method_v1` first: the
-  program's own `fn trim(c: char)` or `impl char: trim` wins over the method of `text`.
+- `lower_own_char_method_v1` runs before every builtin dispatch: the program's own `fn m(c: char)`, `impl char: m` or
+  trait method wins. The conversion itself is `__char_to_text`, never `to_text`, which the program may have.
+- A `T` of a method takes its type from the receiver (`char_for_type_param_v1`).
 - A char in a slot for a number is refused in the same helpers (`report_char_as_number_v1`).
 - `'z'` is a one-character `StringLit` here: `is_char_literal_text_v1` keeps the warning away from it.
-- The refusals "receiver is not text" stay: an integer, a `text?` and a `char?` are no text. The expression type of
+- The refusals "receiver is not text" stay for an integer and a `text?`. The expression type of
   `o: char?` names the payload `char`; ask the local.
 - Before adding a place, compare with the same program written with `.to_text()`, not only with the interpreter.
 - Spec: `test/01_unit/compiler/50.mir/char_in_text_place_spec.spl`.

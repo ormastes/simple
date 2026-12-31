@@ -2550,8 +2550,9 @@ impl MirLowering:
         false
 
     me char_expr_to_text_v1(value: HirExpr, form: text) -> HirExpr:
+        # Not `to_text`: the program may have its own for a char.
         self.warn_char_to_text_v1(form, value.span)
-        HirExpr(kind: HirExprKind.MethodCall(value, "to_text", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Str, span: value.span), span: value.span)
+        HirExpr(kind: HirExprKind.MethodCall(value, "__char_to_text", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Str, span: value.span), span: value.span)
 
     me char_as_text_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
         """`value` for a place of type `declared`: a char that enters a `text`
@@ -2569,8 +2570,13 @@ impl MirLowering:
                     if args.len() == 1 and self.expr_is_char_value_v1(args[0].value):
                         return self.function_wrapper_value_v1(value, declared)
                 case _: ()
-        if self.is_text_place_v1(declared) and self.expr_is_char_value_v1(value):
+        if not self.is_text_place_v1(declared): return value
+        if self.expr_is_char_value_v1(value):
             return self.char_expr_to_text_v1(value, "`c.to_text()`")
+        if declared.kind != HirTypeKind.Str:
+            if val payload = self.scalar_option_payload_v1(value):
+                if payload.kind == HirTypeKind.Char:
+                    return self.char_option_as_text_v1(value, HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: declared, span: value.span), declared)
         value
 
     me refuse_char_as_number_v1(value: HirExpr, declared: HirType):
@@ -2764,6 +2770,22 @@ impl MirLowering:
         self.char_beside_literal = false
         out
 
+    me char_for_type_param_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`e.set(s[i])` on a `Bx<text>` for `me set(x: T)`: the receiver says
+        what `T` is, so the char meets a text there, or a number."""
+        val inner = match declared.kind:
+            case HirTypeKind.Optional(payload) | HirTypeKind.Array(payload, _) | HirTypeKind.Slice(payload): payload
+            case _: declared
+        val name = self.type_param_of_v1(inner)
+        if name == "": return value
+        val bound = erased_callback_hir_binding_lookup_v1(name)
+        if bound.is_none(): return value
+        val found: HirType = bound.unwrap()
+        val place = self.substitute_struct_type_params(declared, [name], [found])
+        if found.kind == HirTypeKind.Str: return self.int_slot_value_v1(value, place)
+        self.refuse_char_as_number_v1(value, place)
+        value
+
     me generic_result_chars_as_text_v1(value: HirExpr, declared: HirType) -> HirExpr:
         """`val ws: [text] = wrap(s[i])` for `fn wrap<T>(x: T) -> [T]`: the
         place makes `T` a text."""
@@ -2869,10 +2891,9 @@ impl MirLowering:
         param_types.len() > count and param_types[0].kind == HirTypeKind.Str
 
     me lower_own_char_method_v1(receiver: HirExpr, method: text, args: [HirCallArg]) -> LocalId?:
-        """`c.ord()`, `c.byte_len()` .. when the program has its own: a method
-        that is otherwise computed from the char."""
-        if not ["ord", "to_digit", "char_code_at", "byte_at", "byte_len", "char_count"].contains(method) or not self.expr_is_char_value_v1(receiver):
-            return None
+        """The program's own method of a `char` (`impl char`, a trait for `char`
+        or `fn m(c: char, ..)`) comes before every builtin one of that name."""
+        if not self.expr_is_char_value_v1(receiver): return None
         val char_type = HirType(kind: HirTypeKind.Char, span: receiver.span)
         if not self.has_own_scalar_method_v1(char_type, method, args.len()): return None
         val no_place = LocalId(id: -1)
@@ -2904,6 +2925,8 @@ impl MirLowering:
         var owner: HirType? = self.receiver_declared_type(receiver)
         if owner.is_none():
             owner = self.enum_match_expr_type(receiver)
+        if owner.is_none() and self.expr_is_text_value_v1(receiver):
+            owner = Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
         var takes_text = false
         if val found = owner:
             var base: HirType = found

@@ -40,16 +40,23 @@ field, an element, a key, a branch beside a text, the receiver of a method of `t
 `W-CHAR-TO-TEXT` (`doc/07_guide/compiler/robustness/mir_verify.md`), stage 1 of ADR-005 point 3; it becomes an error
 after phase 3. `s[i] == "7"`, `"a" + s[i]` and a char beside a literal such as `'z'` stay accepted without a warning.
 
-- The program's own function, `impl char` method or trait method for a char comes before the method of `text`.
-- A `char?` has these methods and `to_digit()` after a check against None; without one it is refused.
+- The program's own function `f(c: char, ..)`, `impl char` method or trait method for a char comes before every builtin
+  method of that name.
+- A method of a generic class takes `T` from its receiver: `e.set(s[i])` on a `Bx<text>` converts, on a `Bx<i64>` it is
+  refused.
+- A `char?` has these methods and `to_digit()`, as #22713 does it: a missing char stops the program.
 - A char in a place for a number is refused (`E-CHAR-INT-CONTEXT`); write `.ord()`, `as i64` or `.to_digit()`.
-- `o ?? "none"` for a variable or field `o: char?` is a text.
+- `o ?? "none"` for an `o: char?` is a text, and so is a `char?` in a place for a `text?`. `o` is evaluated once.
 
 ## Still open
 
 - `t.byte_len()`, `t.len()` and `t.trim()` on an unchecked `t: text?` are accepted and stop when `t` is absent;
   `char_count`, `ord` and `char_code_at` refuse the same receiver when compiling. One rule for all of them is to do.
-- A conversion takes about 8 bytes that a hot loop does not give back, as an explicit `.to_text()` does.
+- Places for a number that still take a char: `n += s[i]`, `Some(s[i])` for an `i64?`, `if b: 1 else: s[i]`, `[1, s[i]]`,
+  `[[s[i]]]`, the key of a `Dict<i64, ..>`, `id<i64>(s[i])`, `Bx<i64>(v: s[i])`, `n ?? s[i]`, `xs[s[i]]`,
+  `xs.contains(s[i])`, `d.get(s[i])`, `0..s[i]`, a call of a function value, `s.substring(s[i])`, `-s[i]`. The type
+  inference sees most of them; the refusal belongs there.
+- The converted text is not freed, as with an explicit `.to_text()`: 3 million conversions take 53 MB.
 - `"z"` and `'z'` are the same literal until the lexer has char literals (`SIMPLE_CHAR_LITERAL_LEXER`), so a char beside a
   one-character `"z"` gets no warning either.
 
