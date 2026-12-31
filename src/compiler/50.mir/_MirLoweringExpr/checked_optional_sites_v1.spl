@@ -1,0 +1,230 @@
+# Which method receivers of a body were checked against None before the call.
+#
+# `if o != None: o.ord()` may read the `char` inside `o: char?`; `o.ord()` without
+# a check may not. MIR has no flow types, so this walk follows the conditions.
+# The answer only admits the call: the payload is still read with `unwrap()`,
+# which stops the program on an absent value. A change this walk cannot see (a
+# method that writes `self.c`) therefore ends in a stop, never in a wrong char.
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.semantics.narrowing.{definitely_terminates}
+
+fn checked_place_v1(expr: HirExpr) -> text:
+    """A key for `o`, `self.c` or `xs[i]`; "" for anything that is no place."""
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): "#{symbol.id};"
+        case HirExprKind.Field(base, field, _):
+            val owner = checked_place_v1(base)
+            if owner == "": "" else: "{owner}.{field};"
+        case HirExprKind.Index(base, index):
+            val list = checked_place_v1(base)
+            val at = match index.kind:
+                case HirExprKind.IntLit(value, _): "{value}"
+                case _: checked_place_v1(index)
+            if list == "" or at == "": "" else: "{list}[{at}]"
+        case _: ""
+
+fn checked_site_v1(place: text, receiver: HirExpr) -> text:
+    "{place}@{receiver.span.start}:{receiver.span.end}"
+
+fn without_place_v1(present: [text], changed: text) -> [text]:
+    """`present` after a write to `changed`: every key that reads it goes."""
+    if changed == "": return present
+    present.filter(\key: not key.contains(changed))
+
+fn in_both_v1(left: [text], right: [text]) -> [text]:
+    left.filter(\key: right.contains(key))
+
+fn written_place_v1(target: HirExpr) -> text:
+    """`xs[i] = v` can change `xs[j]` too, so it is a write to `xs`."""
+    match target.kind:
+        case HirExprKind.Index(base, _): checked_place_v1(base)
+        case _: checked_place_v1(target)
+
+fn present_when_v1(cond: HirExpr, holds: bool) -> [text]:
+    """The places that are present when `cond` is `holds`."""
+    val tested = match cond.kind:
+        case HirExprKind.ExistsCheck(base): if holds: checked_place_v1(base) else: ""
+        case HirExprKind.MethodCall(receiver, method, _, _):
+            if (method == "is_some" and holds) or (method == "is_none" and not holds): checked_place_v1(receiver) else: ""
+        case HirExprKind.Unary(HirUnaryOp.Not, operand): return present_when_v1(operand, not holds)
+        case HirExprKind.Binary(op, left, right):
+            val present_if = match op:
+                case HirBinOp.And | HirBinOp.Or:
+                    # Both sides are known only for a true `and`, a false `or`.
+                    if holds == (op == HirBinOp.And): return present_when_v1(left, holds) + present_when_v1(right, holds)
+                    return []
+                case HirBinOp.NotEq | HirBinOp.IsNot: true
+                case HirBinOp.Eq | HirBinOp.Is: false
+                case _: return []
+            if holds != present_if: ""
+            elif hir_value_is_nil_v1(right): checked_place_v1(left)
+            elif hir_value_is_nil_v1(left): checked_place_v1(right)
+            else: ""
+        case _: ""
+    if tested == "": [] else: [tested]
+
+fn called_name_v1(expr: HirExpr) -> text:
+    match expr.kind:
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name): name
+                case _: ""
+        case _: ""
+
+fn block_leaves_v1(block: HirBlock) -> bool:
+    if definitely_terminates(block): return true
+    if block.has: return ["panic", "exit"].contains(called_name_v1(block.value))
+    if block.stmts.len() == 0: return false
+    val last: HirStmt = block.stmts[block.stmts.len() - 1]
+    match last.kind:
+        case HirStmtKind.Expr(expr): ["panic", "exit"].contains(called_name_v1(expr))
+        case _: false
+
+fn arm_is_none_v1(pattern: HirPattern) -> bool:
+    match pattern.kind:
+        case HirPatternKind.Enum(_, variant, _): variant == "None"
+        case HirPatternKind.Literal(value): hir_value_is_nil_v1(value)
+        case _: false
+
+fn arm_is_some_v1(pattern: HirPattern) -> bool:
+    match pattern.kind:
+        case HirPatternKind.Enum(_, variant, _): variant == "Some"
+        case _: false
+
+class CheckedOptionalSitesV1:
+    # A site is `true` when every visit found its receiver checked.
+    sites: Dict<text, bool>
+
+impl CheckedOptionalSitesV1:
+    # Each walk takes the places known to be present and returns those that are
+    # still known after the node.
+    me walk_nodes(nodes: [HirNode], present: [text]) -> [text]:
+        var known = present
+        for node in nodes:
+            match node:
+                case HirNode.Expr(expr): known = self.walk_expr(expr, known)
+                case HirNode.Stmt(stmt): known = self.walk_stmt(stmt, known)
+                case _: ()
+        known
+
+    me walk_block(block: HirBlock, present: [text]) -> [text]:
+        self.walk_nodes(hir_children_of_block(block), present)
+
+    me walk_stmt(stmt: HirStmt, present: [text]) -> [text]:
+        val known = self.walk_nodes(hir_children_of(HirNode.Stmt(stmt)), present)
+        match stmt.kind:
+            case HirStmtKind.Let(symbol, _, _): without_place_v1(known, "#{symbol.id};")
+            case HirStmtKind.Assign(target, _, _): without_place_v1(known, written_place_v1(target))
+            case _: known
+
+    me walk_branch(block: HirBlock, present: [text], ends: [[text]]) -> [[text]]:
+        """`ends` and what is known after `block`, unless `block` leaves."""
+        val known = self.walk_block(block, present)
+        if block_leaves_v1(block): ends else: ends + [known]
+
+    fn joined(ends: [[text]], otherwise: [text]) -> [text]:
+        if ends.len() == 0: return otherwise
+        var known: [text] = ends[0]
+        for end in ends: known = in_both_v1(known, end)
+        known
+
+    me walk_loop(cond: HirExpr?, body: HirBlock, present: [text]) -> [text]:
+        """A later round starts after the writes of an earlier one."""
+        var start = present
+        var breaks = false
+        var pending: [HirNode] = hir_children_of_block(body)
+        while pending.len() > 0:
+            val node: HirNode = pending.pop().unwrap()
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Break(_, _): breaks = true
+                        case _: ()
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _): start = without_place_v1(start, written_place_v1(target))
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node): pending.push(child)
+        if val test = cond:
+            val tested = self.walk_expr(test, start)
+            val _round = self.walk_block(body, tested + present_when_v1(test, true))
+            return if breaks: tested else: tested + present_when_v1(test, false)
+        val _round = self.walk_block(body, start)
+        start
+
+    me walk_expr(expr: HirExpr, present: [text]) -> [text]:
+        match expr.kind:
+            case HirExprKind.If(cond, then_, else_):
+                val tested = self.walk_expr(cond, present)
+                val absent = tested + present_when_v1(cond, false)
+                var ends = self.walk_branch(then_, tested + present_when_v1(cond, true), [])
+                if val other = else_: ends = self.walk_branch(other, absent, ends)
+                else: ends = ends + [absent]
+                return self.joined(ends, absent)
+            case HirExprKind.IfChain(arms, else_):
+                var known = present
+                var ends: [[text]] = []
+                for arm in arms:
+                    val if_arm: HirIfArm = arm
+                    known = self.walk_expr(if_arm.cond, known)
+                    ends = self.walk_branch(if_arm.then_, known + present_when_v1(if_arm.cond, true), ends)
+                    known = known + present_when_v1(if_arm.cond, false)
+                if val other = else_: ends = self.walk_branch(other, known, ends)
+                else: ends = ends + [known]
+                return self.joined(ends, known)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                val tested = self.walk_expr(scrutinee, present)
+                val place = checked_place_v1(scrutinee)
+                val found: [text] = if place == "": [] else: [place]
+                var none_done = false
+                var ends: [[text]] = []
+                for arm in arms:
+                    val match_arm: HirMatchArm = arm
+                    var known = tested
+                    if none_done or arm_is_some_v1(match_arm.pattern): known = known + found
+                    if match_arm.has_guard:
+                        known = self.walk_expr(match_arm.guard, known) + present_when_v1(match_arm.guard, true)
+                    elif arm_is_none_v1(match_arm.pattern): none_done = true
+                    ends = self.walk_branch(match_arm.body, known, ends)
+                return self.joined(ends, tested)
+            case HirExprKind.Binary(op, left, right):
+                if op == HirBinOp.And or op == HirBinOp.Or:
+                    val known = self.walk_expr(left, present)
+                    return in_both_v1(known, self.walk_expr(right, known + present_when_v1(left, op == HirBinOp.And)))
+            case HirExprKind.While(cond, body, _): return self.walk_loop(Some(cond), body, present)
+            case HirExprKind.Loop(body, _): return self.walk_loop(None, body, present)
+            case HirExprKind.For(_, iter, body, _): return self.walk_loop(None, body, self.walk_expr(iter, present))
+            case HirExprKind.Lambda(_, body, _):
+                # It runs later or never: what it checks says nothing here.
+                val _inside = self.walk_expr(body, present)
+                return present
+            case HirExprKind.MethodCall(receiver, _, _, _):
+                val place = checked_place_v1(receiver)
+                if place != "":
+                    val site = checked_site_v1(place, receiver)
+                    self.sites[site] = present.contains(place) and (not self.sites.contains(site) or self.sites[site])
+            case HirExprKind.Call(_, args, _):
+                if args.len() > 0 and ["assert", "__assert"].contains(called_name_v1(expr)):
+                    return self.walk_nodes(hir_children_of(HirNode.Expr(expr)), present) + present_when_v1(args[0].value, true)
+            case _: ()
+        self.walk_nodes(hir_children_of(HirNode.Expr(expr)), present)
+
+impl MirLowering:
+    @allow(primitive_api)  # reason: a yes-or-no question about an expression
+    me receiver_was_checked_v1(receiver: HirExpr) -> bool:
+        """True for an `o: T?` that this function compared with None before this
+        call. The body is walked once, at the first question."""
+        val place = checked_place_v1(receiver)
+        if place == "": return false
+        if val body = self.checked_sites_body:
+            self.checked_sites_body = None
+            var scan = CheckedOptionalSitesV1(sites: {})
+            val _end = scan.walk_block(body, [])
+            self.checked_sites = scan.sites
+        val site = checked_site_v1(place, receiver)
+        self.checked_sites.contains(site) and self.checked_sites[site]

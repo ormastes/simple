@@ -2116,6 +2116,14 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+- **List release asks for the owner token (`returned_struct_free_objects_v1.spl`, `returned_struct_free_arrays_v1.spl`):** the release of a local list, also of a list in a `Result` and of the old list on `xs = <new list>`, goes through `emit_object_release_for_sym_v1` and frees only when `rt_object_release_ok` accepts the token taken at the store. Row: `native_list_release_owner_token_spec.spl`. Checked memory (`SIMPLE_MEM_HARDEN=1`) is not given to a new owner, so run such programs without it as well.
+- The parts an owner frees with itself (pushed structs of a `var xs: [S] = []`, the struct in an `Ok`) can have another
+  owner token than the owner: `rsf_note_part_of_owner_v1` compares the tokens when a part is stored, and a list with a
+  foreign part frees only its buffer, a result nothing. Functions that run only constructors and number
+  operators skip the question (`rsf_scope_quiet_v1`; an operator or "{x}" of a user type is a call too); asked at each push it cost 25 % of a loop that only pushes.
+- A field access is quiet only for a stored field (a method can be called without parentheses), and nothing is quiet in
+  a program with advice (`advice_follows`: advice is woven after the lowering). The token functions are in
+  `returned_struct_owner_token_v1.spl`.
 
 ## Narrow integer results (2026-12-22)
 
@@ -2385,3 +2393,9 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - `for_tuple_slot_copy_elidable_v1` skips the copy only when the loop takes the tuple apart first and changes no source.
 - Tuple lists are never freed, also not those of a literal, so each stored copy stays allocated.
 - Row: `native_zip_enumerate_struct_shared_2026-12-31` (a list as element is still shared).
+
+## A declared array length is not used (2026-12-31)
+
+`[T; n]` and `[T]` are one type from HIR on. The parser and the flat pool know n, HIR drops it: kept, it split `T` in a
+generic call with one of each (a wrong f64) and refused `push` on a copy. It can come back when values entering the slot
+(arguments, assignments, fields, returned values) are length-checked. `native_declared_array_length_spec`.

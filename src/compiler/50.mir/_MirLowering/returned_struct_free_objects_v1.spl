@@ -16,6 +16,7 @@ use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_exp
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 
 fn rsf_factory_method_name_ok_v1(method: text) -> bool:
     """Method names eligible for static/instance factory summaries (excludes
@@ -913,40 +914,44 @@ impl MirLowering:
                 kept.push(name)
         kept
 
-    me rsf_record_object_unscoped_v1(sym_id: i64, bound_local: LocalId):
-        """Capture rt_object_unscoped creation token for scope-safe block-end release (todo 1149 parity)."""
-        if bound_local.id < 0 or self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
+    me emit_object_release_body_v1(sid: i64, lid: i64):
+        """Emit list, wrapped or guarded-struct release for `sid`/`lid`. Without its parts when they have another
+        owner token: a list frees only its buffer then, a result nothing."""
+        if not self.returned_struct_scope_tokens.has(rsf_parts_key_v1(sid)):
+            self.emit_object_release_whole_v1(sid, lid)
             return
         var b = self.builder
-        val word = b.emit_bitcast(mir_operand_copy(bound_local), MirType.i64())
-        val untag_mask = b.emit_const_int(-8)
-        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(untag_mask), MirType.i64())
-        val zero = b.emit_const_int(0)
-        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(untagged), mir_operand_copy(zero), MirType.bool())
-        val special_mask = b.emit_const_int(6)
-        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(special_mask), MirType.i64())
-        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
-        val is_obj_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
-        val token_local = b.new_temp(MirType.i64())
-        val init_zero = b.emit_const_int(0)
-        b.emit_copy(token_local, init_zero)
-        val probe_block = b.new_block(Some("obj_unscoped_probe"))
-        val join_block = b.new_block(Some("obj_unscoped_done"))
-        b.terminate_if(mir_operand_copy(is_obj_ptr), probe_block, join_block)
-        b.switch_to_block(probe_block)
-        val tag_one = b.emit_const_int(1)
-        val tagged = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(word), mir_operand_copy(tag_one), MirType.i64())
-        val probed_opt = b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [MirType.i64()], MirType.i64()),
-            [mir_operand_copy(tagged)], MirType.i64())
-        if val probed = probed_opt:
-            b.emit_copy(token_local, probed)
+        val whole_block = b.new_block(Some("obj_parts_release"))
+        val alone_block = b.new_block(Some("obj_alone_release"))
+        val join_block = b.new_block(Some("obj_parts_release_done"))
+        val same = LocalId(id: self.returned_struct_scope_tokens[rsf_parts_key_v1(sid)])
+        val whole = b.emit_binop(MirBinOp.Ne, mir_operand_copy(same), mir_operand_copy(b.emit_const_int(0)), MirType.bool())
+        b.terminate_if(mir_operand_copy(whole), whole_block, alone_block)
+        b.switch_to_block(alone_block)
+        self.builder = b
+        if self.array_release_owned.has(sid):
+            self.emit_fresh_array_release_v1(LocalId(id: lid), false)
+        b = self.builder
         b.terminate_goto(join_block)
+        b.switch_to_block(whole_block)
+        self.builder = b
+        self.emit_object_release_whole_v1(sid, lid)
+        b = self.builder
+        if not b.current_block_has_explicit_terminator():
+            b.terminate_goto(join_block)
         b.switch_to_block(join_block)
         self.builder = b
-        self.returned_struct_scope_tokens[sym_id] = token_local.id
 
-    me emit_object_release_body_v1(sid: i64, lid: i64):
-        """Emit wrapped or guarded-struct release for `sid`/`lid`."""
+    me emit_object_release_whole_v1(sid: i64, lid: i64):
+        if self.array_release_owned.has(sid):
+            if self.array_release_syms.has(sid) and self.array_release_syms[sid] == 7:
+                self.emit_fresh_trait_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
+            else:
+                self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [], _rsf_array_release_elem_layout_v1.get(sid) ?? "")
+            return
+        if self.returned_struct_wrapped_array_syms.has(sid):
+            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
+            return
         if self.returned_struct_wrapped_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
         elif self.literal_struct_release_syms.has(sid) and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
@@ -981,15 +986,6 @@ impl MirLowering:
             return
         val lid = self.returned_struct_bound_locals[sid]
         self.object_release_emitted_syms[sid] = true
-        if self.array_release_owned.has(sid):
-            if self.array_release_syms.has(sid) and self.array_release_syms[sid] == 7:
-                self.emit_fresh_trait_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
-            else:
-                self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [], _rsf_array_release_elem_layout_v1.get(sid) ?? "")
-            return
-        if self.returned_struct_wrapped_array_syms.has(sid):
-            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
-            return
         if self.returned_struct_scope_tokens.has(sid):
             var b = self.builder
             if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
