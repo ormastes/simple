@@ -1,18 +1,35 @@
-# not b.last() on a [bool] is true in the interpreter and false natively
+# not b.last() on a [bool] reads the element in the interpreter and presence natively
 
-**Status:** verification_pending
+**Status:** open
 **Severity:** P2
 **Found:** 2026-12-24
 
-With the last element false: `not b.last()` is true in the interpreter (it reads the element) and false natively (it asks for presence). `if b.last()` asks for presence in both lanes. A rule is needed: element or presence.
+| Program, `b = [true, false]` | Rust seed, interpreter and JIT | HIR interpreter | Native (Stage 2) |
+|---|---|---|---|
+| `not b.pop()` | true | true | **false** |
+| `val v = b.pop()`, then `not v` | true | true | true |
+| `not n.last()`, `n = [7, 0]` | true | true | **false** |
+| `not e.last()`, `e` empty | JIT **false**, interpreter true | stops, "last on empty array" | **true** |
 
-The same on base ef8753b3616 and on 0688554290c.
+Native code gives a wrong value and reports nothing. Measured 2026-12-31 on Linux aarch64: seed `fb5428f32c64`,
+Stage 2 `4e4a27d11abe`. Program: `test/fixtures/repro/goal_p2/not_of_untested_accessor.spl`; "true true" on every
+line is right.
 
-## Fix (2026-12-31)
+`if b.last()`, `and` and `or` ask for presence in the HIR interpreter and natively; the seed reads the element.
 
-The rule is presence. Native code, and `if`, `and`, `or` in the interpreter, already asked for
-presence, so `not c` had to be the opposite of `if c`. The interpreter's `not` no longer opens the
-accessor. To test the element, write `b.last() == false` or open it with `??`.
+## Direction
 
-Still to do: the same fixture (`test/fixtures/repro/goal_p2/not_of_untested_accessor.spl`) on a
-Stage 2 that has this change, once with `run` and once with `native-build`.
+The rule is not presence. PR #22647 chose that for the HIR interpreter, which turned the first and third row from
+right to wrong and let the last one pass; it is taken back.
+
+- Decision 9: a `bool?` is not a condition, nor an operand of `not`, `and`, `or`. The compiler reports E-OPTION-BOOL-COND.
+- Decision 21: an operand is a place of type T. A direct `pop`, `first` or `last` gives the element there and stops when there is none.
+
+One of the two has to hold for these calls in every lane:
+
+1. **Report it.** `reject_optional_bool_condition_v1` (`src/compiler/30.types/type_infer/inference_expr_ops.spl`) reports
+   `if not d.get("k")` but nothing for `b.last()`, `b.first()` and `b.pop()`: their inferred type is not `bool?`.
+   It needs to recognise these calls on a list of bool, in `if`, `while`, `not`, `and` and `or`. The seed needs the same in
+   `reject_optional_bool_condition` (`src/compiler_rust/compiler/src/hir/lower/expr/control.rs`). This covers `[bool]` only;
+   a `[i64]` element under `not` still needs point 2.
+2. **Read the element natively.** MIR lowering of `not` opens the accessor as it does for `-` and `~`.

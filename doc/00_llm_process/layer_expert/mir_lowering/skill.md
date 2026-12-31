@@ -2377,3 +2377,11 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - Growth in steps of exactly 256 or 512 MB is the allocation table doubling. Compare allocation and release calls in the IR first.
 - A probe that writes `h.s = f` measures the unplanned path for `f`.
 - Row: `native_struct_store_leaks_old_block_2026-12-30` (nested structs, per-call blocks and dead-source writes are open).
+
+### Struct slots of builtin-made tuples (2026-12-31)
+
+- A builtin that builds a tuple from list or dict slots (`zip`, `enumerate`, `items`, `entries`) must pass each slot through
+  `tuple_slot_struct_copy_v1`; the raw word is the pointer of the source's struct. Fresh extern tuples need no copy.
+- `for_tuple_slot_copy_elidable_v1` skips the copy only when the loop takes the tuple apart first and changes no source.
+- Tuple lists are never freed, also not those of a literal, so each stored copy stays allocated.
+- Row: `native_zip_enumerate_struct_shared_2026-12-31` (a list as element is still shared).
