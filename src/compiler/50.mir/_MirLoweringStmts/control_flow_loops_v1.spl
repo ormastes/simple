@@ -1980,7 +1980,30 @@ impl MirLowering:
                         case MirTypeKind.Tuple(_):
                             erased_coll_local = self.option_payload_or_self(collection_local)
                         case _: ()
-            return self.lower_for_array_indexed(var_, erased_coll_local, MirType.i64(), body, source_span, None, Some(HirType(kind: HirTypeKind.Any, span: iter.span)), collection_sym_id, for_needs_snapshot)
+            else:
+                erased_coll_local = self.option_payload_or_self(collection_local)
+            # If the erased value is a tagged text handle (e.g. `for c in l[1]`
+            # where `l = turn(["abc", "def"], 2)`), split it into its UTF-8
+            # codepoint 1-char text array so the counted loop yields each char
+            # instead of treating the string as a 0-length array.
+            val erased_is_text = self.emit_rt_is_tagged_string_cond(erased_coll_local)
+            var b_erased = self.builder
+            val erased_iter_local = b_erased.new_local(None, MirType.i64(), LocalKind.Var)
+            b_erased.emit_copy(erased_iter_local, erased_coll_local)
+            val erased_text_block = b_erased.new_block(Some("for_erased_text"))
+            val erased_ready_block = b_erased.new_block(Some("for_erased_ready"))
+            b_erased.terminate_if(mir_operand_copy(erased_is_text), erased_text_block, erased_ready_block)
+            b_erased.switch_to_block(erased_text_block)
+            val erased_chars_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_chars"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val erased_chars_local = b_erased.emit_call_value(erased_chars_fn, [mir_operand_copy(erased_coll_local)], MirType.i64())
+            b_erased.emit_copy(erased_iter_local, erased_chars_local)
+            b_erased.terminate_goto(erased_ready_block)
+            b_erased.switch_to_block(erased_ready_block)
+            self.builder = b_erased
+            return self.lower_for_array_indexed(var_, erased_iter_local, MirType.i64(), body, source_span, None, Some(HirType(kind: HirTypeKind.Any, span: iter.span)), collection_sym_id, for_needs_snapshot)
 
         # `for (k, v) in dict` / `for e in dict`: iterate the dict's
         # (key, value) 2-tuples, exactly the form the interpreter yields and

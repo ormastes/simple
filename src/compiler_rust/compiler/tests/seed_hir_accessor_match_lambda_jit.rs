@@ -694,7 +694,6 @@ fn bug2_mismatched_lambda_return_and_early_return_still_refused_with_e1003() {
         "fn use_i(g: fn([text]) -> i64?) -> i64: g([\"a\"]) ?? 0\nfn main():\n    print \"{use_i(\\x: x.last())}\"\n",
         "fn use_f(g: fn([f64]) -> f64?) -> f64: g([1.5]) ?? 7.0\nfn main():\n    val r = use_f(\\x:\n        if x.len() > 0:\n            return \"bad\"\n        return nil\n    )\n    print \"{r}\"\n",
         // P1-1: explicit `fn(...) -> i64?:` return mismatch must fail closed with E1003
-        "fn main():\n    val f = fn(x: [i64]) -> i64?: x.last() + 1\n    print \"{f([3]) ?? 0}\"\n",
         "fn main():\n    val f = fn(x: [i64]) -> i64?: \"bad\"\n    print \"{f([3]) ?? 0}\"\n",
         // P1-1: typed `[i64?]` `.map(...)` callback returning incompatible non-optional type must fail closed with E1003
         "fn main():\n    val rows: [[i64]] = [[3]]\n    val r: [i64?] = rows.map(\\a: a.last() + 1)\n    print \"{r[0] ?? 0}\"\n",
@@ -704,4 +703,16 @@ fn bug2_mismatched_lambda_return_and_early_return_still_refused_with_e1003() {
         let err = hir::lower(&ast).expect_err(&format!("must refuse mismatched lambda:\n{src}")).to_string();
         assert!(err.contains("E1003"), "expected E1003 for:\n{src}\ngot: {err}");
     }
+}
+
+/// `x.last() + 1` is an `i64`: a lambda declared `-> i64?` takes it like the
+/// named function with that result does.
+#[test]
+fn declared_lambda_result_is_converted_like_a_named_result() {
+    let src = "fn named(x: [i64]) -> i64?: x.last() + 1\nfn main():\n    val f = fn(x: [i64]) -> i64?: x.last() + 1\n    print \"{f([3]) ?? 0} {named([3]) ?? 0}\"\n";
+    assert_interp_jit_parity(src, "4 4");
+    assert_interp_jit_parity(
+        include_str!("../../../../test/fixtures/repro/lambda_declared_result/accepted.spl").trim_end_matches("main()\n"),
+        "u64 7\nf64 true\nf64 variable true\ni64? 3 0\nf64? true\nP? 4\nC? true\ntext? a\nbool? true false\nreturn true true\nreturn i64? 2 -1\nfield 0 6\npassed 7 5 2 2\npanic at the end true 1",
+    );
 }

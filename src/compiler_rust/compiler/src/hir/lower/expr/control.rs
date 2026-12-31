@@ -18,6 +18,8 @@ const JOIN_FLOAT: u8 = 2;
 /// it shares a slot only with a function of the same signature (todo 1110).
 const JOIN_FN: u8 = 6;
 
+/// Control never falls out of the end: every path returns, or stops the
+/// program with `panic(..)` / `exit(..)`.
 fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
     match stmts.last() {
         Some(HirStmt::Return(_)) => true,
@@ -42,6 +44,7 @@ fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
             ..
         } => hir_expr_definitely_returns(then_branch) && hir_expr_definitely_returns(else_branch),
         HirExprKind::LetIn { body, .. } => hir_expr_definitely_returns(body),
+        HirExprKind::BuiltinCall { name, .. } => name == "rt_panic" || name == "rt_exit",
         _ => false,
     }
 }
@@ -1090,6 +1093,115 @@ impl Lowerer {
         }
     }
 
+    /// A value the active lambda gives back, at its end or through `return`,
+    /// for the result type `expected`.
+    ///
+    /// A lambda that declares its result (`fn(x: i64) -> u8: 7`) takes what a
+    /// named function with that result takes (`hir_types_compatible`) and
+    /// converts it the same way: the wrapping block is lowered like the end of
+    /// a function (`lower_block_expr` boxes `x` for `-> i64?`). An integer
+    /// becomes a float and a number changes width here. An `any` stays open.
+    ///
+    /// Left as it is, so the caller refuses it (E1003): nil or nothing, a
+    /// number for `bool`, an optional for a result that is not that optional.
+    /// Also another type argument (`Result<i64, text>` for `Result<text, text>`,
+    /// see `type_arguments_conflict`), and any other `Result` in an `early`
+    /// return: only a `?` is judged by its error type alone.
+    pub(in crate::hir::lower) fn lambda_result_value(
+        &mut self,
+        expr: HirExpr,
+        expected: TypeId,
+        early: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let mut expr = self.narrowed_value_for_slot(expr, expected, ctx);
+        if !ctx.lambda_return_declared {
+            return Ok(expr);
+        }
+        self.reject_array_element_mismatch(expected, &expr, "the result of the lambda")?;
+        self.reject_out_of_range_literal(expected, &expr, "the result of the lambda")?;
+        let found = expr.ty;
+        if self.fn_positions_unify(expected, found) {
+            return Ok(expr);
+        }
+        let number = Self::is_numeric_type_id;
+        let slot = self.option_payload(expected).unwrap_or(expected);
+        if matches!(found, TypeId::NIL | TypeId::VOID)
+            || (slot == TypeId::BOOL && number(found))
+            || self.is_option_type(found)
+            || self.type_arguments_conflict(slot, found, 0)
+            || (early && matches!(self.module.types.get(found), Some(HirType::Enum { name, .. }) if name == "Result"))
+            || !(self.hir_types_compatible(slot, found) || self.is_single_char_literal_for_char(slot, &expr))
+        {
+            return Ok(expr);
+        }
+        if number(slot) && number(found) && slot != found {
+            expr = HirExpr {
+                kind: HirExprKind::Cast {
+                    expr: Box::new(expr),
+                    target: slot,
+                },
+                ty: slot,
+            };
+        }
+        Ok(HirExpr {
+            kind: HirExprKind::Block(vec![HirStmt::Expr(expr)]),
+            ty: expected,
+        })
+    }
+
+    /// Whether two types of the same shape are known to hold different types:
+    /// `G<i64>` and `G<text>`, `Dict<text, i64>` and `Dict<text, f64>`. Nothing
+    /// converts the contents, so the slot would read them as the wrong type. An
+    /// open or erased argument (`any`) is no conflict, but for a float payload.
+    /// A struct literal `G(v: x)` names no argument, so it is one.
+    fn type_arguments_conflict(&self, a: TypeId, b: TypeId, depth: usize) -> bool {
+        let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
+            return false;
+        };
+        if a == b || depth > 16 || matches!(ta, HirType::Any) || matches!(tb, HirType::Any) {
+            return false;
+        }
+        let differ = |x: &TypeId, y: &TypeId| self.type_arguments_conflict(*x, *y, depth + 1);
+        if let (Some(x), Some(y)) = (self.option_payload(a), self.option_payload(b)) {
+            return differ(&x, &y);
+        }
+        match (ta, tb) {
+            (HirType::Array { size: Some(0), .. }, _) | (_, HirType::Array { size: Some(0), .. }) => false,
+            (HirType::Array { element: x, .. }, HirType::Array { element: y, .. }) => differ(x, y),
+            (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
+                differ(ka, kb) || differ(va, vb)
+            }
+            (HirType::Tuple(xs), HirType::Tuple(ys)) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y))
+            }
+            (HirType::Function { params: xs, ret: x }, HirType::Function { params: ys, ret: y }) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y)) || differ(x, y)
+            }
+            (HirType::Pointer { inner: x, .. }, HirType::Pointer { inner: y, .. }) => differ(x, y),
+            (HirType::Struct { name: n, type_bindings: xs, .. }, HirType::Struct { name: m, type_bindings: ys, .. })
+                if n == m =>
+            {
+                xs.len() != ys.len() || xs.iter().any(|(name, x)| ys.get(name).is_none_or(|y| differ(x, y)))
+            }
+            // The payload of an open enum (`Result<any, text>` from a generic
+            // call) is a tagged word: a float slot would read it as raw bits.
+            (HirType::Enum { name: n, type_bindings: xs, .. }, HirType::Enum { name: m, type_bindings: ys, .. })
+                if n == m =>
+            {
+                let float = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Float { .. }));
+                let open = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Any));
+                xs.len() != ys.len()
+                    || xs.iter().any(|(name, x)| {
+                        ys.get(name)
+                            .is_none_or(|y| differ(x, y) || (open(x) && float(y)) || (float(x) && open(y)))
+                    })
+            }
+            // The contents of a container are not converted.
+            _ => depth > 0 && !self.fn_positions_unify(a, b),
+        }
+    }
+
     /// Whether an explicit early `return` of type `ret_ty` inside a lambda
     /// closure fits the declared fn-slot result type `slot_ret`.
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
@@ -2059,6 +2171,7 @@ impl Lowerer {
         let lambda_body_expected = explicit_ret.or(contextual_ret);
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, explicit_ret.is_some());
         // Isolate presence guards across lambda boundaries: a lambda may run
         // later after outer guards no longer hold, and defining an uninvoked
         // lambda must not invalidate the enclosing function's guards (TODO 1222).
@@ -2073,9 +2186,9 @@ impl Lowerer {
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
-        let body_result = body_result.map(|expr| match lambda_body_expected {
-            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
-            None => expr,
+        let body_result = body_result.and_then(|expr| match lambda_body_expected {
+            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
+            None => Ok(expr),
         });
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
@@ -2083,6 +2196,7 @@ impl Lowerer {
         ctx.presence_guarded = saved_presence_guarded;
         ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
         let mut body_ty = body_hir.ty;
@@ -2114,7 +2228,9 @@ impl Lowerer {
         }
 
         if let Some(expected_ret) = explicit_ret {
-            if body_ty == TypeId::NIL && self.is_optional_source_type(expected_ret) {
+            if body_ty == TypeId::NIL
+                && (self.is_optional_source_type(expected_ret) || hir_expr_definitely_returns(&body_hir))
+            {
                 body_ty = expected_ret;
             } else if !self.fn_position_is_open(body_ty) && !self.fn_positions_unify(expected_ret, body_ty) {
                 ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
@@ -5270,7 +5386,7 @@ impl Lowerer {
                     self.expected_target_type = prev_expected;
                     let lowered = res?;
                     let lowered = match lambda_expected {
-                        Some(expected_ret) => self.narrowed_value_for_slot(lowered, expected_ret, ctx),
+                        Some(expected_ret) => self.lambda_result_value(lowered, expected_ret, true, ctx)?,
                         None => lowered,
                     };
                     let ty = lowered.ty;

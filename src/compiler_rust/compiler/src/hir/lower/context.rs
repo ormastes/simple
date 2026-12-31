@@ -148,6 +148,9 @@ pub(super) struct FunctionContext {
     /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
     /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
     pub lambda_return_expected: Option<Option<TypeId>>,
+    /// The active lambda declares its own result type (`fn(..) -> T: ..`):
+    /// `lambda_return_expected` is that type and its values are converted to it.
+    pub lambda_return_declared: bool,
     /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
@@ -219,6 +222,7 @@ impl FunctionContext {
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),
@@ -268,6 +272,7 @@ impl FunctionContext {
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),

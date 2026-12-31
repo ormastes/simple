@@ -785,6 +785,49 @@ impl HirLowering:
             span: at.span
         )
 
+    fn unannotated_cast_number_type_v1(target: Type, span: Span) -> HirType?:
+        if parser_type_kind_named_args(target.kind).len() != 0:
+            return None
+        match parser_type_kind_named_name(target.kind):
+            case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+            case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+            case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+            case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+            case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+            case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+            case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+            case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+            case "f32": Some(HirType(kind: HirTypeKind.Float(32), span: span))
+            case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: span))
+            case _: None
+
+    me unannotated_tuple_const_elem_type_v1(value: Expr, span: Span) -> HirType:
+        match value.kind:
+            case ExprKind.FloatLexeme(lexeme):
+                if lexeme.ends_with("f32"): HirType(kind: HirTypeKind.Float(32), span: span)
+                else: HirType(kind: HirTypeKind.Float(64), span: span)
+            case ExprKind.Cast(_, target):
+                val cast_target: Type = target
+                if val num_ty = self.unannotated_cast_number_type_v1(cast_target, span):
+                    num_ty
+                else:
+                    HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case ExprKind.Unary(op, operand):
+                val un_op: UnaryOp = op
+                val un_operand: Expr = operand
+                match un_op:
+                    case UnaryOp.Neg | UnaryOp.BitNot:
+                        val inner = self.unannotated_tuple_const_elem_type_v1(un_operand, span)
+                        match inner.kind:
+                            case HirTypeKind.Int(_, _): inner
+                            case HirTypeKind.Float(_): if un_op == UnaryOp.Neg: inner else: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                            case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case ExprKind.TupleLit(elements):
+                self.unannotated_const_type(value, span)
+            case _:
+                self.unannotated_const_type(value, span)
+
     me unannotated_const_type(value: Expr, span: Span) -> HirType:
         """Type of an unannotated module constant, settled from its
         initializer shape alone.
@@ -804,6 +847,18 @@ impl HirLowering:
             case ExprKind.FloatLexeme(_): HirType(kind: HirTypeKind.Float(64), span: span)
             case ExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
             case ExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
+            case ExprKind.TupleLit(elements):
+                val tuple_elements: [Expr] = elements
+                if tuple_elements.len() == 0:
+                    return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                var elem_types: [HirType] = []
+                for raw_elem in tuple_elements:
+                    val elem_expr: Expr = raw_elem
+                    val elem_ty = self.unannotated_tuple_const_elem_type_v1(elem_expr, span)
+                    if not hir_const_type_settled(elem_ty):
+                        return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    elem_types = elem_types.push(elem_ty)
+                HirType(kind: HirTypeKind.Tuple(elem_types), span: span)
             case ExprKind.Unary(op, operand):
                 val un_op: UnaryOp = op
                 val un_operand: Expr = operand
@@ -875,6 +930,24 @@ impl HirLowering:
         if hir_const_type_settled(settled): self.cast_typed_consts[symbol.id] = true
         settled
 
+    me lowered_param_default_type_v1(default_: HirExpr, span: Span) -> HirType:
+        """Type for an untyped parameter with a default expression.
+        Top-level scalar casts (`n = 10u8`, `n = 2 as f64`) stay `Infer`/`Any`
+        so callers passing wider scalars (`k(300)`) keep dynamic semantics;
+        a tuple default containing suffixed literals or numeric casts
+        (`n = (10u64, 1.5)`, `n = (10 as i32, 1.5)`) settles to its concrete
+        Tuple type so native tuple storage matches the parameter ABI."""
+        val without_casts = self.lowered_const_value_type(default_, span, false)
+        if hir_const_type_settled(without_casts):
+            return without_casts
+        match default_.kind:
+            case HirExprKind.TupleLit(_):
+                val with_casts = self.lowered_const_value_type(default_, span, true)
+                if hir_const_type_settled(with_casts) and not hir_type_has_optional_tuple_member_v1(with_casts):
+                    return with_casts
+            case _: ()
+        without_casts
+
     me lowered_const_value_type(value: HirExpr, span: Span, with_casts: bool) -> HirType:
         """Type of an unannotated module global, settled from its LOWERED
         initializer when the shape alone (`unannotated_const_type`) cannot.
@@ -906,11 +979,48 @@ impl HirLowering:
             return value.type_
         match value.kind:
             case HirExprKind.IntLit(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Int(64, true), span: span)
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "i8": HirType(kind: HirTypeKind.Int(8, true), span: span)
+                            case "i16": HirType(kind: HirTypeKind.Int(16, true), span: span)
+                            case "i32": HirType(kind: HirTypeKind.Int(32, true), span: span)
+                            case "i64": HirType(kind: HirTypeKind.Int(64, true), span: span)
+                            case "u8": HirType(kind: HirTypeKind.Int(8, false), span: span)
+                            case "u16": HirType(kind: HirTypeKind.Int(16, false), span: span)
+                            case "u32": HirType(kind: HirTypeKind.Int(32, false), span: span)
+                            case "u64": HirType(kind: HirTypeKind.Int(64, false), span: span)
+                            case _: infer
+                    else:
+                        infer
+                else:
+                    HirType(kind: HirTypeKind.Int(64, true), span: span)
             case HirExprKind.FloatLit(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
-            case HirExprKind.FloatLexeme(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "f32": HirType(kind: HirTypeKind.Float(32), span: span)
+                            case "f64": HirType(kind: HirTypeKind.Float(64), span: span)
+                            case _: infer
+                    else:
+                        infer
+                else:
+                    HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.FloatLexeme(lexeme, suffix):
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "f32": HirType(kind: HirTypeKind.Float(32), span: span)
+                            case "f64": HirType(kind: HirTypeKind.Float(64), span: span)
+                            case _: infer
+                    else:
+                        infer
+                elif lexeme.ends_with("f32"):
+                    if with_casts: HirType(kind: HirTypeKind.Float(32), span: span) else: infer
+                elif lexeme.ends_with("f64"):
+                    if with_casts: HirType(kind: HirTypeKind.Float(64), span: span) else: infer
+                else:
+                    HirType(kind: HirTypeKind.Float(64), span: span)
             case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
             case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
             case HirExprKind.CharLit(_): HirType(kind: HirTypeKind.Char, span: span)
