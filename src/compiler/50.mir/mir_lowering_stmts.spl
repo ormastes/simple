@@ -1470,6 +1470,7 @@ impl MirLowering:
                         # Otherwise MIR reports a wide binding while LLVM Copy
                         # preserves i8/i16/i32, truncating later comparison peers.
                         var annotated_unsigned_word = false
+                        var annotated_float_to_int = false
                         if let_type != None:
                             match mir_type.kind:
                                 case MirTypeKind.I64 | MirTypeKind.U64:
@@ -1482,9 +1483,17 @@ impl MirLowering:
                                             case MirTypeKind.I64:
                                                 if mir_type.kind == MirTypeKind.U64 and not self.is_runtime_value_local(init_local.id):
                                                     annotated_unsigned_word = true
+                                            # `val direct: i64 = f` / `val u: u64 = f`:
+                                            # an explicitly annotated integer binding must
+                                            # truncate a float initializer via fptosi/fptoui
+                                            # rather than retyping the binding to f64.
+                                            # Bug: native_float_into_declared_integer_keeps_fraction_2026_12_31
+                                            case MirTypeKind.F32 | MirTypeKind.F64:
+                                                if self.local_has_explicit_annotation_v1(symbol_value_id, let_type_is_unannotated):
+                                                    annotated_float_to_int = true
                                             case _: ()
                                 case _: ()
-                        if let_type != None and (annotated_narrow_int or annotated_float or annotated_unsigned_word) and not exists_raw_scalar_word:
+                        if let_type != None and (annotated_narrow_int or annotated_float or annotated_unsigned_word or annotated_float_to_int) and not exists_raw_scalar_word:
                             # `if val v = o` with `o: i32?`: the binder's `!= nil` reads
                             # the presence bit of the word, so the cast keeps it.
                             val cast_presence_bit = self.presence_word_bit(init_local.id)
@@ -2164,6 +2173,13 @@ impl MirLowering:
                         # raw GEP. (This arm is dead for Let today -- disc==1
                         # handles it above -- but kept in sync so the two paths
                         # cannot silently diverge.)
+                        if has_init and type_ != None and self.local_is_float(init_local) and self.local_has_explicit_annotation_v1(symbol_id, var_type_is_unannotated):
+                            match mir_type.kind:
+                                case MirTypeKind.I8 | MirTypeKind.U8 | MirTypeKind.I16 | MirTypeKind.U16 | MirTypeKind.I32 | MirTypeKind.U32 | MirTypeKind.I64 | MirTypeKind.U64:
+                                    var var_cast_builder = self.builder
+                                    init_local = var_cast_builder.emit_cast(mir_operand_copy(init_local), mir_type)
+                                    self.builder = var_cast_builder
+                                case _: ()
                         val annotated_is_dict_var = match mir_type.kind:
                             case MirTypeKind.Dict(_, _): true
                             case _: false

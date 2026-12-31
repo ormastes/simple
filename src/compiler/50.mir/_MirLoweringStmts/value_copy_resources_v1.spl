@@ -44,6 +44,9 @@ use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use std.common.crypto.sha256.{sha256_text}
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.script_main_v1.*
@@ -874,9 +877,11 @@ impl MirLowering:
 
     me copy_optional_struct_handle_v1(opt_local: LocalId, option_type: HirType, inner_layout: text, copy_chain: [text] = []) -> LocalId:
         """Clone the value-struct payload inside an Option<Struct> handle if present (`Some`).
-        Leaves `None` / `nil` absent, skips classes/enums/cycles (`copy_chain`), and preserves
-        Option handle metadata (Open 3 of native_struct_assignment_shares_value_2026-12-30)."""
-        if inner_layout == "" or copy_chain.contains(inner_layout):
+        Leaves `None` / `nil` absent, skips classes/enums, uses a recursive copy thunk on cycles
+        (`copy_chain`), and preserves Option handle metadata (Open 3 of
+        native_struct_assignment_shares_value_2026-12-30; Form (e) of
+        struct_read_from_list_shares_with_its_place_2026-12-31)."""
+        if inner_layout == "":
             return opt_local
         if self.class_type_names.contains(inner_layout) or self.mir_layout_or_runtime_key_is_enum(inner_layout):
             return opt_local
@@ -916,14 +921,23 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(is_some.unwrap()), some_blk, done_blk)
         b.switch_to_block(some_blk)
         val raw_payload = b.emit_call(unwrap_op, [mir_operand_copy(opt_local)], MirType.i64()) ?? opt_local
-        val struct_payload = b.emit_cast(mir_operand_copy(raw_payload), record_ty)
-        self.builder = b
-        self.struct_value_syms[struct_payload.id] = inner_layout
-        var next_chain: [text] = []
-        for seen_name in copy_chain:
-            next_chain.push(seen_name)
-        next_chain.push(inner_layout)
-        val copied_struct = self.copy_struct_value_recursive(struct_payload, inner_layout, canonical_sym, next_chain)
+        var copied_struct = opt_local
+        if copy_chain.contains(inner_layout):
+            self.builder = b
+            val rec_word = self.emit_recursive_struct_copy_call_v1(raw_payload, inner_layout)
+            var b_cast = self.builder
+            copied_struct = b_cast.emit_cast(mir_operand_copy(rec_word), record_ty)
+            self.builder = b_cast
+            self.struct_value_syms[copied_struct.id] = inner_layout
+        else:
+            val struct_payload = b.emit_cast(mir_operand_copy(raw_payload), record_ty)
+            self.builder = b
+            self.struct_value_syms[struct_payload.id] = inner_layout
+            var next_chain: [text] = []
+            for seen_name in copy_chain:
+                next_chain.push(seen_name)
+            next_chain.push(inner_layout)
+            copied_struct = self.copy_struct_value_recursive(struct_payload, inner_layout, canonical_sym, next_chain)
         val wrapped = self.emit_option_handle_with_disc(copied_struct, option_type, 0)
         var b_end = self.builder
         b_end.emit_store(mir_operand_copy(slot), mir_operand_copy(wrapped))
@@ -1756,13 +1770,219 @@ impl MirLowering:
         var elem_struct = self.array_element_struct_syms.get(source_arr.id) ?? ""
         if elem_struct == "" and elem_hir_opt.is_some():
             elem_struct = self.optional_payload_struct_name(elem_hir_opt.unwrap())
-        if elem_struct != "" and elem_struct != "__runtime_array__" and not copy_chain.contains(elem_struct) and not self.class_type_names.contains(elem_struct) and not self.mir_layout_or_runtime_key_is_enum(elem_struct) and self.struct_field_order.contains(elem_struct):
+        if elem_struct != "" and elem_struct != "__runtime_array__" and not self.class_type_names.contains(elem_struct) and not self.mir_layout_or_runtime_key_is_enum(elem_struct) and self.struct_field_order.contains(elem_struct):
+            if copy_chain.contains(elem_struct):
+                return self.emit_recursive_struct_copy_call_v1(elem_word, elem_struct)
             if val eh = elem_hir_opt:
                 self.remember_local_hir_type(elem_word.id, eh, 0, 0)
             self.struct_value_syms[elem_word.id] = elem_struct
             if val copied_rec = self.maybe_copy_struct_value(elem_word, Some(elem_struct), true, true, copy_chain):
                 return self.stored_element_word_v1(copied_rec)
         elem_word
+
+    me define_struct_copy_thunk_v1(layout_key: text) -> text:
+        """Emit (on first demand) and return a module-local recursive deep-copy
+        thunk `__struct_copy_<hash>(src: i64) -> i64` for self-referential value
+        structs (e.g. `struct Node: kids: [Node]`), breaking compile-time
+        unrolling cycles in `copy_chain` while preserving deep value copies at
+        runtime (Form (e) of struct_read_from_list_shares_with_its_place_2026-12-31)."""
+        if layout_key == "" or self.class_type_names.contains(layout_key) or self.mir_layout_or_runtime_key_is_enum(layout_key) or self.layout_is_unit_v1(layout_key) or not self.struct_field_order.contains(layout_key):
+            return ""
+        var resolved_sym: SymbolId? = self.struct_symbol_for_layout_key(layout_key)
+        if resolved_sym.is_none() and not layout_key.contains("::") and not self.struct_field_order_conflict_warned.contains(layout_key):
+            if self.current_module_id != "":
+                val qual_cand = self.declared_struct_layout_key("{self.current_module_id}::{layout_key}")
+                resolved_sym = self.struct_symbol_for_layout_key(qual_cand)
+            if resolved_sym.is_none():
+                val bare_sym = self.symbols.lookup_or_invalid(layout_key)
+                if bare_sym.is_valid():
+                    resolved_sym = Some(bare_sym)
+        if resolved_sym.is_none():
+            return ""
+        val type_sym = resolved_sym.unwrap()
+        val sym_info = self.symbols.get_symbol_raw(type_sym.id)
+        if sym_info.is_none() or sym_info.unwrap().kind != SymbolKind.Struct:
+            return ""
+        if custom_primitive_bound_or_key_v1(self.symbols, type_sym.id, layout_key):
+            return ""
+        val name = "__struct_copy_" + sha256_text(self.current_module_id + "\n" + layout_key).substring(0, 16)
+        for existing in self.native_trait_thunks:
+            if existing.name == name:
+                return name
+        val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+        val symbol = self.symbols.define(name, SymbolKind.Function, None,
+            Span.empty(), Visibility.Private, false, None)
+        self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_thunk_writes", name, symbol.id)
+        var placeholder_builder = MirBuilder.new()
+        placeholder_builder.begin_function(symbol, name, signature, Span.empty())
+        placeholder_builder.set_terminator(MirTerminator.Unreachable)
+        val slot = self.native_trait_thunks.len()
+        self.native_trait_thunks.push(placeholder_builder.end_function())
+        val outer_builder = self.builder
+        val saved_1 = self.local_symbol_ids
+        val saved_2 = self.local_symbol_values
+        val saved_3 = self.local_symbol_index_slots
+        val saved_4 = self.local_hir_type_ids
+        val saved_5 = self.local_hir_type_values
+        val saved_6 = self.local_hir_type_isolation_states
+        val saved_7 = self.local_hir_type_resource_states
+        val saved_8 = self.bitfield_value_syms
+        val saved_9 = self.struct_value_syms
+        val saved_10 = self.optional_record_owners
+        val saved_11 = self.optional_record_literal_owners
+        val saved_12 = self.result_err_record_owners
+        val saved_13 = self.generic_instance_field_types
+        val saved_14 = self.generic_instance_field_struct_names
+        val saved_15 = self.runtime_array_locals
+        val saved_16 = self.runtime_dict_locals
+        val saved_17 = self.runtime_elem_value_type
+        val saved_18 = self.inferred_array_elem_state
+        val saved_19 = self.array_element_struct_syms
+        val saved_20 = self.runtime_value_local_ids
+        val saved_21 = self.tagged_text_locals
+        val saved_22 = self.fresh_text_temps
+        val saved_23 = self.decoded_text_option_locals
+        val saved_erased_scalar_results = self.erased_scalar_result_types
+        val saved_24 = self.exists_collection_locals
+        val saved_25 = self.option_none_locals
+        val saved_26 = self.empty_array_lit_locals
+        val saved_27 = self.option_value_locals
+        val saved_28 = self.native_trait_concrete_option_locals
+        val saved_flat_opt_tuple_slots = self.erased_flat_opt_tuple_slots
+        val saved_29 = self.nil_locals
+        val saved_30 = self.untyped_result_ctor_locals
+        val saved_31 = self.untyped_ok_ctor_payload_types
+        val saved_32 = self.untyped_err_ctor_payload_types
+        val saved_33 = self.extern_result_locals
+        val saved_34 = self.static_scalar_locals
+        val saved_35 = self.exists_scalar_word_locals
+        val saved_kept_exists_ints = self.kept_exists_int_locals
+        val saved_36 = self.presence_word_locals
+        val saved_37 = self.resource_owned_locals
+        val saved_38 = self.consumed_resource_locals
+        val saved_39 = self.last_plain_struct_call_name
+        val saved_40 = self.last_plain_struct_call_local
+        val saved_41 = self.last_plain_method_factory_name
+        val saved_42 = self.last_plain_method_factory_local
+        val saved_active_return_fn = self.active_return_hir_fn
+        val saved_active_entry_copied = self.active_entry_copied_param_syms
+        self.active_return_hir_fn = None
+        self.active_entry_copied_param_syms = {}
+        val saved_43 = self.returned_struct_release_syms
+        val saved_44 = self.returned_struct_bound_locals
+        val saved_44_tok = self.returned_struct_scope_tokens
+        val saved_45 = self.returned_struct_inner_syms
+        val saved_46 = self.returned_struct_wrapped_syms
+        val saved_47 = self.returned_struct_wrapped_array_syms
+        val saved_48 = self.returned_struct_release_frames
+        val saved_loop_copies = self.loop_list_copies
+        val saved_49 = self.literal_struct_release_syms
+        val saved_50 = self.literal_struct_lend_count
+        val saved_m6_depth = self.m6_array_copy_depth
+        val saved_last_copy = self.last_struct_value_copy_local
+        self.reset_function_local_tracking()
+        self.m6_array_copy_depth = 0
+        var builder = MirBuilder.new()
+        builder.module = outer_builder.module
+        builder.begin_function(symbol, name, signature, Span.empty())
+        var src_arg = LocalId(id: -1)
+        for local in builder.locals:
+            match local.kind:
+                case LocalKind.Arg(0): src_arg = local.id
+                case _: ()
+        val canonical_sym = self.canonical_mir_type_symbol(type_sym)
+        val record_ty = MirType(kind: MirTypeKind.Struct(canonical_sym))
+        val typed_src = builder.emit_cast(mir_operand_copy(src_arg), record_ty)
+        self.builder = builder
+        self.struct_value_syms[typed_src.id] = layout_key
+        val copied = self.copy_struct_value_recursive(typed_src, layout_key, type_sym, [layout_key], true)
+        val ret_word = self.stored_element_word_v1(copied)
+        var done = self.builder
+        done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(ret_word))))
+        val function = done.end_function()
+        var outer = outer_builder
+        outer.module = done.module
+        self.builder = outer
+        self.local_symbol_ids = saved_1
+        self.local_symbol_values = saved_2
+        self.local_symbol_index_slots = saved_3
+        self.local_hir_type_ids = saved_4
+        self.local_hir_type_values = saved_5
+        self.local_hir_type_isolation_states = saved_6
+        self.local_hir_type_resource_states = saved_7
+        self.bitfield_value_syms = saved_8
+        self.struct_value_syms = saved_9
+        self.optional_record_owners = saved_10
+        self.optional_record_literal_owners = saved_11
+        self.result_err_record_owners = saved_12
+        self.generic_instance_field_types = saved_13
+        self.generic_instance_field_struct_names = saved_14
+        self.runtime_array_locals = saved_15
+        self.runtime_dict_locals = saved_16
+        self.runtime_elem_value_type = saved_17
+        self.inferred_array_elem_state = saved_18
+        self.array_element_struct_syms = saved_19
+        self.runtime_value_local_ids = saved_20
+        self.tagged_text_locals = saved_21
+        self.fresh_text_temps = saved_22
+        self.decoded_text_option_locals = saved_23
+        self.erased_scalar_result_types = saved_erased_scalar_results
+        self.exists_collection_locals = saved_24
+        self.option_none_locals = saved_25
+        self.empty_array_lit_locals = saved_26
+        self.option_value_locals = saved_27
+        self.native_trait_concrete_option_locals = saved_28
+        self.erased_flat_opt_tuple_slots = saved_flat_opt_tuple_slots
+        self.nil_locals = saved_29
+        self.untyped_result_ctor_locals = saved_30
+        self.untyped_ok_ctor_payload_types = saved_31
+        self.untyped_err_ctor_payload_types = saved_32
+        self.extern_result_locals = saved_33
+        self.static_scalar_locals = saved_34
+        self.exists_scalar_word_locals = saved_35
+        self.kept_exists_int_locals = saved_kept_exists_ints
+        self.presence_word_locals = saved_36
+        self.resource_owned_locals = saved_37
+        self.consumed_resource_locals = saved_38
+        self.last_plain_struct_call_name = saved_39
+        self.last_plain_struct_call_local = saved_40
+        self.last_plain_method_factory_name = saved_41
+        self.last_plain_method_factory_local = saved_42
+        self.returned_struct_release_syms = saved_43
+        self.returned_struct_bound_locals = saved_44
+        self.returned_struct_scope_tokens = saved_44_tok
+        self.returned_struct_inner_syms = saved_45
+        self.returned_struct_wrapped_syms = saved_46
+        self.returned_struct_wrapped_array_syms = saved_47
+        self.returned_struct_release_frames = saved_48
+        self.loop_list_copies = saved_loop_copies
+        self.literal_struct_release_syms = saved_49
+        self.literal_struct_lend_count = saved_50
+        self.active_return_hir_fn = saved_active_return_fn
+        self.active_entry_copied_param_syms = saved_active_entry_copied
+        self.m6_array_copy_depth = saved_m6_depth
+        self.last_struct_value_copy_local = saved_last_copy
+        var thunks = self.native_trait_thunks
+        thunks[slot] = function
+        self.native_trait_thunks = thunks
+        name
+
+    me emit_recursive_struct_copy_call_v1(src_word: LocalId, layout_key: text) -> LocalId:
+        val thunk_name = self.define_struct_copy_thunk_v1(layout_key)
+        if thunk_name == "":
+            return src_word
+        val callee_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(thunk_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()],
+                return_type: MirType.i64(),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Source)
+        var b = self.builder
+        val copied_word = b.emit_call(callee_op, [mir_operand_copy(src_word)], MirType.i64()) ?? src_word
+        self.builder = b
+        copied_word
 
     me m6_guarded_clone_array_word_v1(raw_word: LocalId, arr_hir: HirType, copy_chain: [text] = []) -> LocalId:
         if self.m6_array_copy_depth >= 2:
@@ -1889,14 +2109,16 @@ impl MirLowering:
                 if val info = self.symbols.get_symbol_raw(sym.id):
                     if info.kind == SymbolKind.Struct:
                         val layout = self.struct_value_layout_key(info)
-                        if layout != "" and not self.class_type_names.contains(layout) and not self.mir_layout_or_runtime_key_is_enum(layout) and not custom_primitive_bound_or_key_v1(self.symbols, sym.id, layout) and not self.layout_is_unit_v1(layout) and self.struct_field_order.contains(layout) and not copy_chain.contains(layout):
+                        if layout != "" and not self.class_type_names.contains(layout) and not self.mir_layout_or_runtime_key_is_enum(layout) and not custom_primitive_bound_or_key_v1(self.symbols, sym.id, layout) and not self.layout_is_unit_v1(layout) and self.struct_field_order.contains(layout):
+                            if copy_chain.contains(layout):
+                                return self.emit_recursive_struct_copy_call_v1(field_val, layout)
                             self.remember_local_hir_type(field_val.id, field_hir, 2, 0)
                             self.struct_value_syms[field_val.id] = layout
                             if val copied_rec = self.maybe_copy_struct_value(field_val, Some(layout), true, true, copy_chain):
                                 return self.stored_element_word_v1(copied_rec)
             case HirTypeKind.Optional(opt_inner):
                 val opt_inner_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
-                if opt_inner_layout != "" and not copy_chain.contains(opt_inner_layout):
+                if opt_inner_layout != "":
                     return self.copy_optional_struct_handle_v1(field_val, field_hir, opt_inner_layout, copy_chain)
             case HirTypeKind.Tuple(telems):
                 if telems.len() > 0 and self.m6_array_copy_depth < 2:
