@@ -53,7 +53,23 @@ front.
 Records are masked before they are stored and again when they are read. Invisible
 characters are removed. A secret that is split by them, by a line break or over
 neighbouring fields cannot be cut out safely, so each field it touches becomes
-`[REDACTED LINE]`. A record with a secret in a field that identifies or classifies
+`[REDACTED LINE]`:
+
+- After `password`, `passwd`, `secret`, `api_key`, `access_key`, `private_key`,
+  `authorization` or `x-api-key` with `=` or `:`, the text on the next line is
+  withheld whatever it looks like, so also in `password:` followed by a prompt.
+  Further lines are withheld up to the last one that is not an ordinary word.
+- After `token`, `credential` or `cookie`, which are also ordinary words in
+  compiler messages, the value and the next line are kept when they look like
+  words, paths or source positions: `unexpected token: EOF` and then
+  `parse_failed at line 3` stays. A split value made of letters only is not
+  recognised there.
+- After a value that was cut out at the end of a line, the next line is withheld
+  when it could be the rest of that value.
+- A private key is withheld from its `BEGIN` to its `END`, also over several
+  frames, and without an `END` up to the last field.
+
+A record with a secret in a field that identifies or classifies
 it is refused with `record_contains_secret`. Masking knows common kinds of
 secrets, not all of them: treat the answers as confidential.
 
@@ -61,13 +77,14 @@ secrets, not all of them: treat the answers as confidential.
 
 | Limit | Value |
 |-------|-------|
-| request body | 256 KiB |
+| request body, so also a batch | 64 KiB |
+| one record | 16 KiB |
 | records in a batch | 32 |
 | headers in a request | 16 |
-| time for a whole request to arrive | 1 s |
+| time for a whole request to arrive | 5 s |
 | stored records examined per page | 50, and about 32 KiB |
 | connections at once | 4 |
 
 Requests are handled one after the other. A silent client delays the others by up
-to 1 s, and a full batch can hold them up for many seconds when the server runs
+to 5 s, also without a token, and a full batch can hold them up for 4 to 10 s when the server runs
 in the interpreter.
