@@ -685,6 +685,8 @@ pub fn type_tag_name(tag: i64) -> text:
         val aid = array_generic_tag_to_id(tag)
         if aid >= array_generic_elem_tags.len():
             return "unknown"
+        if aid < array_generic_sizes.len() and array_generic_sizes[aid] >= 0:
+            return "[" + type_tag_name(array_generic_elem_tags[aid]) + "; " + int_to_str(array_generic_sizes[aid]) + "]"
         return "[" + type_tag_name(array_generic_elem_tags[aid]) + "]"
     if is_isolated_tag(tag):
         val iid = isolated_tag_to_id(tag)
@@ -1649,6 +1651,7 @@ fn result_type_get_err(result_id: i64) -> i64:
 # array-class-param-sigsegv) -- see TYPE_ARRAY_GENERIC_BASE.
 
 var array_generic_elem_tags: [i64] = []
+var array_generic_sizes: [i64] = []
 
 # ===== Option Inner-Type Specialization Registry =====
 # Tracks Option<T> inner types with no dedicated flat tag (bug:
@@ -1675,21 +1678,31 @@ fn option_generic_type_get_inner(option_id: i64) -> i64:
     TYPE_ANY
 
 fn array_generic_type_register(elem_tag: i64) -> i64:
+    array_generic_type_register_sized(elem_tag, -1)
+
+fn array_generic_type_register_sized(elem_tag: i64, size: i64) -> i64:
     var existing = 0
     while existing < array_generic_elem_tags.len():
-        if array_generic_elem_tags[existing] == elem_tag:
+        val existing_size = if existing < array_generic_sizes.len(): array_generic_sizes[existing] else: -1
+        if array_generic_elem_tags[existing] == elem_tag and existing_size == size:
             return TYPE_ARRAY_GENERIC_BASE + existing
         existing = existing + 1
     val idx = array_generic_elem_tags.len()
     if idx >= TYPE_ARRAY_GENERIC_LIMIT - TYPE_ARRAY_GENERIC_BASE:
         return -1
     array_generic_elem_tags.push(elem_tag)
+    array_generic_sizes.push(size)
     TYPE_ARRAY_GENERIC_BASE + idx
 
 fn array_generic_type_get_elem(arr_id: i64) -> i64:
     if arr_id >= 0 and arr_id < array_generic_elem_tags.len():
         return array_generic_elem_tags[arr_id]
     TYPE_ANY
+
+fn array_generic_type_get_size(arr_id: i64) -> i64:
+    if arr_id >= 0 and arr_id < array_generic_sizes.len():
+        return array_generic_sizes[arr_id]
+    -1
 
 # ===== Imported Generic Instance Registry =====
 # `b: Box<i64>` where `Box` is IMPORTED is absent from this file's named-type
@@ -1994,6 +2007,7 @@ pub fn type_pools_promote_hir_owners() -> bool:
     # type tags index these registries.
     promoted = _type_pool_promote_root_i64(option_generic_inner_tags) and promoted
     promoted = _type_pool_promote_root_i64(array_generic_elem_tags) and promoted
+    promoted = _type_pool_promote_root_i64(array_generic_sizes) and promoted
     if unit_decl_initialized:
         promoted = _type_pool_promote_root_text(unit_decl_names) and promoted
         promoted = _type_pool_promote_root_text(unit_decl_roles) and promoted
@@ -2062,6 +2076,7 @@ pub fn reset_all_pools() -> ():
     result_type_ok = []
     result_type_err = []
     array_generic_elem_tags = []
+    array_generic_sizes = []
     option_generic_inner_tags = []
     isolated_inner_tags = []
     named_generic_instance_ids = []
@@ -2091,7 +2106,7 @@ export dict_type_register, dict_type_get_key, dict_type_get_value
 export TYPE_RESULT_BASE, is_result_tag, result_tag_to_id
 export result_type_register, result_type_get_ok, result_type_get_err
 export TYPE_ARRAY_GENERIC_BASE, is_array_generic_tag, array_generic_tag_to_id
-export array_generic_type_register, array_generic_type_get_elem
+export array_generic_type_register, array_generic_type_register_sized, array_generic_type_get_elem, array_generic_type_get_size
 export named_generic_instance_register, named_generic_instance_index
 export named_generic_instance_base, named_generic_instance_arg_tags
 export TYPE_OPTION_GENERIC_BASE, is_option_generic_tag, option_generic_tag_to_id
@@ -2144,6 +2159,7 @@ pub fn flat_type_pools_dump() -> text:
     # doc/08_tracking/bug/frontend_shard_and_cache_hit_cost_2026-08-21.md
     var parts: [text] = []
     parts = parts.push(flat_pool_enc_i64(array_generic_elem_tags))
+    parts = parts.push(flat_pool_enc_i64(array_generic_sizes))
     parts = parts.push(flat_pool_enc_i64(atomic_inner_tags))
     parts = parts.push(flat_pool_enc_text(custom_primitive_names))
     # HIR SymbolIds bound after the parse (custom_primitive_bind_symbol): always
@@ -2572,6 +2588,7 @@ fn flat_type_pools_consistent_v1(imported_index_by_type: [i64]) -> bool:
     if result_type_ok.len() > TYPE_RESULT_LIMIT - TYPE_RESULT_BASE: return false
     if tuple_type_elem_tags.len() > TYPE_TUPLE_LIMIT - TYPE_TUPLE_BASE: return false
     if array_generic_elem_tags.len() > TYPE_ARRAY_GENERIC_LIMIT - TYPE_ARRAY_GENERIC_BASE: return false
+    if array_generic_sizes.len() != array_generic_elem_tags.len(): return false
     if isolated_inner_tags.len() > TYPE_ISOLATED_LIMIT - TYPE_ISOLATED_BASE: return false
     if exclusive_inner_tags.len() > TYPE_EXCLUSIVE_LIMIT - TYPE_EXCLUSIVE_BASE: return false
     if reference_inner_tags.len() > TYPE_REFERENCE_LIMIT - TYPE_REFERENCE_BASE: return false
@@ -2614,6 +2631,7 @@ fn flat_type_pools_consistent_v1(imported_index_by_type: [i64]) -> bool:
 # treat that as a cache MISS and reparse, never as an empty parse.
 pub fn flat_type_pools_restore(r: FlatPoolReader) -> bool:
     array_generic_elem_tags = flat_pool_dec_i64(r)
+    array_generic_sizes = flat_pool_dec_i64(r)
     atomic_inner_tags = flat_pool_dec_i64(r)
     custom_primitive_names = flat_pool_dec_text(r)
     custom_primitive_symbol_ids = flat_pool_dec_i64(r)
@@ -2814,6 +2832,7 @@ pub struct FlatPoolState:
     result_type_ok: [i64]
     result_type_err: [i64]
     array_generic_elem_tags: [i64]
+    array_generic_sizes: [i64]
     option_generic_inner_tags: [i64]
     named_generic_instance_ids: [i64]
     named_generic_instance_bases: [text]
@@ -2884,6 +2903,7 @@ pub fn flat_pool_state_take() -> FlatPoolState:
         result_type_ok: result_type_ok,
         result_type_err: result_type_err,
         array_generic_elem_tags: array_generic_elem_tags,
+        array_generic_sizes: array_generic_sizes,
         option_generic_inner_tags: option_generic_inner_tags,
         named_generic_instance_ids: named_generic_instance_ids,
         named_generic_instance_bases: named_generic_instance_bases,
@@ -2956,6 +2976,7 @@ pub fn flat_pool_state_install(s: FlatPoolState) -> ():
     result_type_ok = s.result_type_ok
     result_type_err = s.result_type_err
     array_generic_elem_tags = s.array_generic_elem_tags
+    array_generic_sizes = s.array_generic_sizes
     option_generic_inner_tags = s.option_generic_inner_tags
     named_generic_instance_ids = s.named_generic_instance_ids
     named_generic_instance_bases = s.named_generic_instance_bases
