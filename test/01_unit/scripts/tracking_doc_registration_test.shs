@@ -4,7 +4,8 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 guard=$repo/scripts/check/check-tracking-doc-registration.shs
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+tmp2=$(mktemp -d)
+trap 'rm -rf "$tmp" "$tmp2"' EXIT HUP INT TERM
 bug=$tmp/doc/08_tracking/bug
 todo=$tmp/doc/08_tracking/todo
 mkdir -p "$bug/nested" "$todo"
@@ -230,6 +231,63 @@ printf '\nbugs_active |id, severity, status, title, file, line, reproducible_by,
 expect cross-table-duplicate 1 'duplicate-bug-id'
 mv "$todo/todo_db.sdn" "$todo/missing.sdn"
 expect missing-db-is-error 2 'ERROR — nothing was checked (missing db'
+# Option 952-A fixtures: shard-as-document recognition + legacy exempt + historical prose ratchet.
+bug2=$tmp2/doc/08_tracking/bug
+todo2=$tmp2/doc/08_tracking/todo
+mkdir -p "$bug2/db" "$todo2" "$tmp2/config/check"
+cat > "$bug2/bug_db.sdn" <<'EOF'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    registered_doc_bug, P2, open, "doc-backed bug", src/fixture.spl, 1, NONE, 2026-12-31, 2026-12-31, true
+EOF
+cat > "$todo2/todo_db.sdn" <<'EOF'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    1, TODO, test, P2, "source-only task", src/fixture.spl, 5, , "", open, true
+EOF
+printf '# Registered doc bug\nStatus: OPEN\n' > "$bug2/registered_doc_bug.md"
+cat > "$bug2/db/shard_only_bug_2026-12-31.sdn" <<'EOF'
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    shard_only_bug_2026-12-31, P2, open, "authoritative per-bug shard without duplicate md", src/fixture.spl, 10, NONE, 2026-12-31, 2026-12-31, true
+EOF
+expect2() {
+    label=$1; want=$2; token=$3
+    rc=0; sh "$guard" --root "$tmp2" > "$tmp2/out" 2>&1 || rc=$?
+    [ "$rc" -eq "$want" ] && grep -F "$token" "$tmp2/out" >/dev/null || {
+        echo "FAIL $label expected=$want actual=$rc token=$token"; cat "$tmp2/out"; exit 1;
+    }
+    passed=$((passed+1))
+}
+expect2 shard-satisfies-document 0 'PASS — rows=3 documents=1 explicit-unresolved=1 findings=0 checked'
+cat > "$bug2/db/wrong_stem.sdn" <<'EOF'
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    foreign_row_id, P2, open, "mismatched shard stem must not satisfy documents", src/fixture.spl, 11, NONE, 2026-12-31, 2026-12-31, true
+EOF
+expect2 shard-foreign-row-rejected 1 'bug-row-without-exact-document'
+rm -f "$bug2/db/wrong_stem.sdn"
+printf '    legacy_unsharded_row, P3, closed, "legacy row", src/fixture.spl, 2, NONE, 2026-11-01, 2026-11-02, true\n' >> "$bug2/bug_db.sdn"
+expect2 unsharded-unexempt-row-fails 1 'bug-row-without-exact-document'
+cat > "$tmp2/config/check/unregistered_bug_docs_baseline.sdn" <<'EOF'
+legacy_bug_db_exempt |bug_id, reason|
+    legacy_unsharded_row, "audited legacy DB-only record"
+
+unregistered_bug_docs_baseline |path, status_snapshot|
+    doc/08_tracking/bug/historical_unresolved_note.md, open
+EOF
+expect2 legacy-exempt-row-passes 0 'PASS — rows=4 documents=1 explicit-unresolved=1 findings=0 checked'
+cp "$bug2/bug_db.sdn" "$tmp2/bug_db.saved"
+printf '    new_unexempt_row, P2, open, "unexempt legacy row", src/fixture.spl, 3, NONE, 2026-12-31, 2026-12-31, true\n' >> "$bug2/bug_db.sdn"
+expect2 new-nonexempt-row-still-fails 1 'bug-row-without-exact-document'
+mv "$tmp2/bug_db.saved" "$bug2/bug_db.sdn"
+printf '# Historical unresolved prose note\nStatus: open\n' > "$bug2/historical_unresolved_note.md"
+expect2 baselined-historical-bug-doc-passes 0 'PASS — rows=4 documents=2 explicit-unresolved=2 findings=0 checked'
+printf '# Newly added unbaselined unresolved bug\nStatus: Partially Fixed (open remainder)\n' > "$bug2/new_unbaselined_open_bug.md"
+expect2 new-unbaselined-bug-doc-fails 1 'unregistered-bug-document'
+rm -f "$bug2/new_unbaselined_open_bug.md"
+printf '    malformed_single_cell_only\n' >> "$tmp2/config/check/unregistered_bug_docs_baseline.sdn"
+expect2 malformed-baseline-row-fails 1 'malformed-row'
 # Anchored by the reviewed blocker text rather than a numeric TODO id: the id
 # a row lands on shifts by +/-N every time an earlier row is inserted or
 # removed by an unrelated rebase (measured drift 322->323 after one main
