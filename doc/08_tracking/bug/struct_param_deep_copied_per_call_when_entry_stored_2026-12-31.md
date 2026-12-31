@@ -76,17 +76,21 @@ fn main():
   `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl` to:
   1. Resolve `Index`, `Unwrap`, `NullCoalesce`, qualified struct layouts, and
      single-assignment local types (`inferred_sym_types`).
-  2. Recognize M6 value-struct copying sinks (builtin `Array`/`Slice` `push` /
-     `insert` on non-trait slots, plain non-`mut`-param `Assign` to
-     struct/array/dict/field slots, `DictLit` value, `TupleLit`) when storing a
-     direct place read (`Var`/`Field`/`Index`, never bare `target_id`) of a
-     concrete non-generic value `struct` whose fields are recursively
-     M6-deep-copyable (`copy_struct_value_recursive(..., clone_containers = true)`
+  2. Track provably freshly-allocated local container/struct symbols and
+     recognize M6 value-struct copying sinks (builtin `Array`/`Slice` `push` /
+     `insert` on non-trait slots of frame-fresh local arrays, plain non-`mut`-param
+     `Assign` to frame-fresh local struct/array/dict/field slots, `DictLit` value,
+     `TupleLit`) when storing a direct place read (`Var`/`Field`/`Index`, never
+     bare `target_id`) of a concrete non-generic value `struct` whose fields are
+     recursively M6-deep-copyable (`copy_struct_value_recursive(..., clone_containers = true)`
      within `m6_array_copy_depth < 2`, excluding uncloned `Optional`/`Result`/`Enum`/`Any`/`Trait` fields).
-  3. Preserve strict fail-closed rejection on every mutation, non-copying
-     return/call escape, container-handle store, spoofed user-class `.push`,
-     uncloned wrapper field, deep container beyond depth 2, and `mut` parameter
-     assignment.
+  3. Enforce disjoint-frame mutation isolation (`poke_direct` aliasing guard):
+     fail closed whenever any statement or expression in `body` writes to a target
+     not rooted at a provably frame-fresh local (rejecting mutations to class
+     fields, caller parameters, module globals, or wrapped class references) or
+     invokes any `Call` / `StaticCall` / `MethodCall` / closure / operator outside
+     proven read-only builtins, complete value-struct constructors, and isolated
+     frame-fresh container mutators.
 - Added MIR lowering unit spec
   `test/01_unit/compiler/50.mir/struct_param_entry_store_clone_elision_spec.spl`
   proving `plain` emits 0 `rt_dict_keys` / `rt_dict_new` / `m6_arrfield_clone` /

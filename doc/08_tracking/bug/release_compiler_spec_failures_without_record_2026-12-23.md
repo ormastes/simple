@@ -101,3 +101,35 @@ Re-ran 8 specs on `linux_aarch64` (tip seed `e834f73b619`, `--mode=interpreter`,
   - `mir/module_global_static_mirror_source_spec.spl` (4/5 -> 5/5): Windows path character sanitization moved into `mir_global_storage_name` (`src/compiler/50.mir/_MirLowering/provider_globals.spl:25`); test now checks both `.replace(":", "_")` / `.replace("\\", "_")` there and both `mir_global_storage_name(...)` call sites in `module_lowering.spl`.
   - `mir/module_top_level_expr_initializer_spec.spl` (0/2 -> 2/2): separated the 1 `rt_panic` call in `initializer_cycle` (`global_initializer_guard.spl:67`) from the 2 user initializer calls, and updated the ordering source scan to verify the scalar-index insertion sort over `order`/`key_span`/`key_symbol`.
 - Notes for follow-up: `inferred_callback_word_abi_spec.spl` hits `E-MIR-TYPE-Any` because `src/compiler/50.mir/_MirLowering/function_lowering.spl:2459` records the non-fatal warning via `self.error(...)`; `generic_trait_object_optional_slot_spec.spl` and `native_trait_tail_module_val_conversion_spec.spl` hit `E-RTI-007` in `src/compiler/20.hir/return_type_interface_v1.spl:242` for `Point`/`Flag`.
+
+## Lane 12 re-check and fixes (2026-12-31, base `73aa56d07965` / rebased `a6a88bf53a`)
+
+Host: `linux_x86_64`, authority seed `f5c6e1a64c451055a148867f505c8d9f1b528d9b01f8c3822ca9d476e9f90cc1`, `--mode=interpreter`, one spec per run.
+
+### Already green on `origin/release/1.0.0` (14 specs)
+
+- Prior verified green (12): `mir/generic_trait_object_optional_slot_spec.spl`, `mir/module_global_function_pointer_lowering_spec.spl`, `mir/mutable_text_literal_initializer_spec.spl`, `mir/transient_owner_promotes_every_field_spec.spl`, `backend/stage4_contracts_provider_spec.spl`, `backend/interpreter_backend_walker_slice2_spec.spl`, `backend/interpreter_tier1_behavior_spec.spl`, `backend/interpreter_backend_hotpath_perf_spec.spl`, `mir/enum_payload_local_evidence_spec.spl`, `mir/generic_method_lambda_param_type_spec.spl`, `bootstrap_regressions/imported_enum_owner_logical_name_memo_guard_spec.spl`, `bootstrap/stage4_streaming_surfaces_contract_spec.spl`.
+- Newly verified already green on `73aa56d07965` (2, 0 edits):
+  - `host_bug_a08_freestanding_array_initializer_spec.spl`: 5/5 PASS.
+  - `driver/parse_shard_fresh_hir_cache_prevention_spec.spl`: 2/2 PASS.
+
+### Fixed in Lane 12 (12 specs -> 100% PASS)
+
+| spec | before | after | resolution |
+|---|---|---|---|
+| `mir/inferred_callback_word_abi_spec.spl` | 21/22 | **22/22 PASS** | Compiler fix in `src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl`: explicit `-> ()` (`HirTypeKind.Unit`) now lowers body via `lower_hir_block_unit` instead of promoting tail call into `body.value`. |
+| `mir/imported_inline_constant_address_spec.spl` | 2/4 | **4/4 PASS** | Compiler fix in `src/compiler/50.mir/_MirLowering/asm_and_targets.spl` + `calls_lambda_lift_v1.spl`: restored `MirLowering.absorb_lifted_diagnostics` and wired both lambda-lift diagnostic sites so child fatal errors and advisories are both retained (0 spec edits). |
+| `driver/bootstrap_flat_nonentry_globals_source_spec.spl` | 0/1 | **1/1 PASS** | Compiler fix in `src/compiler/80.driver/driver_bootstrap.spl:228` (restored `if added < 0:` fatal-error rejection for closure modules) + updated moved/refactored source anchors (`module_build.spl`, `bootstrap_hir_store.spl`, `_sffi_string_builder_push`). |
+| `frontend/lexer_env_save_slot_empty_array_guard_spec.spl` | 2/3 | **3/3 PASS** | Updated source guard for strengthened null/empty check `lex_env_save_enabled == nil or lex_env_save_enabled.len() <= 0` in `lexer.spl:271`. |
+| `driver/bootstrap_indexed_global_dispatch_spec.spl` | 3/4 | **4/4 PASS** | Stripped `#` comment lines before checking absence of `load_symbol_slot >> 32` (only appeared in explanatory comment at `core_codegen.spl:1947`). |
+| `parser/module_noinit_named_nil_parity_spec.spl` | 8/9 | **9/9 PASS** | Matched owner-qualified MIR function names (`named_nil_mir_parity.assign` / `named_nil_mir_parity.read`). |
+| `hir/join_point_attr_registry_epoch_spec.spl` | 4/5 | **5/5 PASS** | Updated signature anchor to `pub fn join_point_attr_reset() -> ():` (`join_point_attr_registry.spl:34`). |
+| `mir/verification_region_effects_spec.spl` | 10/11 | **11/11 PASS** | Aligned `issue_region_frame_proof_receipt_v1` assertions with intentional fail-closed `FV2-E-REGION-PROOF-EXECUTION-AUTHORITY` and `FV2-E-REGION-PROOF-EVIDENCE` (`independent replay`). |
+| `10.frontend/statement_terminator_and_deref_spec.spl` | 6/7 | **7/7 PASS** | Pure parser upgraded juxtaposed statements to hard parse error (`parser_require_statement_boundary` in `parser_stmts.spl`); spec now asserts `parse_module_silent == true` and `"expected newline or ';' after statement"`. |
+| `driver/bootstrap_module_initializer_default_arg_source_spec.spl` | 0/1 | **1/1 PASS** | Updated call-site anchor for added 4th arg `providers` (`self.lower_runtime_module_initializers(module, const_vals, -1, providers)`). |
+| `bootstrap/stage4_smoke_gate_spec.spl` | 13/17 | **17/17 PASS** | Updated drifted source anchors (`fail_smoke`/`error_smoke` in smoke script, `optional_tool_dispatch_v1("duplicate-check", ...)` in `main_and_help.spl`, `wn_name`/`_parse_mixin_ref_tail` in `fn_struct_decls.spl`, `parser_absorb_optional_suffix_for` in `parser.spl`, 4-branch `offscreen_created` in `draw_ir_adv.spl`). |
+| `interp_jit_perf/hir_execir_hotpath_regression_spec.spl` | 2/4 | **4/4 PASS** | Updated for hoisted `val tracing = interp_trace_enabled()` in `interpreter_binop.spl` and `Result<Value, BackendError>?` return type of `try_construct_struct` in `interpreter_places.spl`. |
+
+### Remaining open in this tracking shard
+
+Status remains **OPEN** for the remaining unfixed specs in the lists above: `mir/native_trait_tail_module_val_conversion_spec.spl`, `codegen/int_width_boxing_matrix_class_spec.spl` (seed interpreter `tuple.get`), `backend/vhdl_clocked_global_state_contract_spec.spl`, `backend/vhdl_hardware_call_lowering_contract_spec.spl`, `driver/native_mir_selective_worker_spec.spl`, `linker/linker_perf_lane_a_spec.spl`, `mir/folded_global_scalar_helper_spec.spl`, `mir/module_static_diagnostic_context_spec.spl`, `mir/module_static_global_addr_contract_spec.spl`, `mir/verification_obligation_module_spec.spl`, `driver/bootstrap_context_mir_source_spec.spl`, and `mir/bootstrap_hir_owner_mir_source_spec.spl`.

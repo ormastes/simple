@@ -191,6 +191,91 @@ fn push_into_opt_array_lit(names: Names, opt_seed: Item?) -> i64:
     var stack = [opt_seed]
     stack.push(names.values[0])
     stack.len()
+
+var g_poke_sink: [Item] = []
+var g_poke_flag: i64 = 0
+
+class NamesBox:
+    names: Names
+
+struct ItemHolder:
+    held: Item
+
+struct BoxWrapper:
+    boxed: NamesBox
+
+fn clobber_box_helper(b: NamesBox):
+    b.names.values[0].num = 9
+
+fn clobber_global_helper():
+    g_poke_flag = 9
+
+fn loop_accum_on_fresh_stack(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    var total = 0
+    for k in 0..2:
+        stack.push(names.values[names.at[key]])
+        total = total + stack[k].num
+    total
+
+fn poke_direct_before_push(names: Names, b: NamesBox) -> i64:
+    var out: [Item] = []
+    b.names.values[0].num = 9
+    out.push(names.values[0])
+    out[0].num
+
+fn poke_direct_after_push(names: Names, b: NamesBox) -> i64:
+    var out: [Item] = []
+    out.push(names.values[0])
+    b.names.values[0].num = 9
+    out.push(names.values[0])
+    out[1].num
+
+fn poke_direct_in_loop(names: Names, b: NamesBox) -> i64:
+    var out: [Item] = []
+    for k in 0..2:
+        out.push(names.values[0])
+        b.names.values[0].num = 9
+    out.len()
+
+fn poke_assign_other_struct(names: Names, b: NamesBox) -> i64:
+    var holder: ItemHolder = ItemHolder(held: Item(num: 0, den: 1))
+    b.names.values[0] = Item(num: 9, den: 1)
+    holder.held = names.values[0]
+    holder.held.num
+
+fn push_into_caller_array_param(names: Names, out: [Item]) -> i64:
+    out.push(names.values[0])
+    out.len()
+
+fn push_into_global_array(names: Names) -> i64:
+    g_poke_sink.push(names.values[0])
+    g_poke_sink.len()
+
+fn write_module_global_while_reading(names: Names) -> i64:
+    var out: [Item] = []
+    g_poke_flag = 9
+    out.push(names.values[0])
+    out[0].num
+
+fn poke_via_helper_call(names: Names, b: NamesBox) -> i64:
+    var out: [Item] = []
+    clobber_box_helper(b)
+    out.push(names.values[0])
+    out[0].num
+
+fn poke_via_zero_arg_helper(names: Names) -> i64:
+    var out: [Item] = []
+    clobber_global_helper()
+    out.push(names.values[0])
+    out[0].num
+
+fn poke_via_wrapped_class_local(names: Names, b: NamesBox) -> i64:
+    var w: BoxWrapper = BoxWrapper(boxed: b)
+    var out: [Item] = []
+    w.boxed.names.values[0].num = 9
+    out.push(names.values[0])
+    out[0].num
 """
 
 struct LoweredFixture:
@@ -345,3 +430,34 @@ describe "struct param read-only elision for copied value-struct entry stores":
         expect(count_mir_calls(fx.mir, "null_coalesce_get_chain", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "null_coalesce_none_fallback", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "push_into_opt_array_lit", "rt_dict_keys") > 0).to_equal(true)
+
+    it "fails closed on poke_direct caller-alias writes, caller container sinks, module globals, and helper calls while eliding fresh loop stacks":
+        step("Verify frame-fresh loop stack elides entry clones while all poke_direct aliasing mutations keep entry clones")
+        val fx = fixture()
+        expect(ro_verdict("loop_accum_on_fresh_stack", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "loop_accum_on_fresh_stack", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "loop_accum_on_fresh_stack", "m6_arrfield_clone")).to_equal(0)
+
+        expect(ro_verdict("poke_direct_before_push", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_direct_after_push", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_direct_in_loop", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_assign_other_struct", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_into_caller_array_param", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_into_global_array", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("write_module_global_while_reading", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_via_helper_call", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_via_zero_arg_helper", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("poke_via_wrapped_class_local", "app.main::Names")).to_equal(0)
+
+        expect(count_mir_calls(fx.mir, "poke_direct_before_push", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_block_prefix(fx.mir, "poke_direct_before_push", "m6_arrfield_clone") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_direct_after_push", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_block_prefix(fx.mir, "poke_direct_after_push", "m6_arrfield_clone") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_direct_in_loop", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_assign_other_struct", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "push_into_caller_array_param", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "push_into_global_array", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "write_module_global_while_reading", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_via_helper_call", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_via_zero_arg_helper", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "poke_via_wrapped_class_local", "rt_dict_keys") > 0).to_equal(true)

@@ -1,0 +1,154 @@
+# A struct slot must not refill a block that a memory scope has freed in between, whatever
+# the functions that open and close the scope are called.
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct S:
+    a: i64
+    b: i64
+struct H:
+    s: S
+    n: i64
+struct T:
+    name: text
+    k: i64
+
+fn opened() -> bool: rt_transient_array_scope_begin()
+fn halted() -> bool: rt_transient_array_scope_pause()
+fn closed() -> bool: rt_transient_array_scope_end()
+fn opened_deep() -> bool: opened()
+fn closed_deep() -> bool: closed()
+
+fn make(n: i64) -> S: S(a: n, b: n + 1)
+
+fn local_slot() -> text:
+    var src = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    val began = opened()
+    f = src
+    val seen = f.a
+    val ended = closed()
+    var other = S(a: 77, b: 78)
+    other.a = other.a + 1
+    src.a = 5
+    f = src
+    f.b = 9
+    "{began} {ended} {seen} other {other.a} {other.b} f {f.a} {f.b} src {src.a} {src.b}"
+
+fn field_slot() -> text:
+    var src = S(a: 1, b: 2)
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    val began = opened()
+    h.s = src
+    val seen = h.s.a
+    val ended = closed()
+    var other = S(a: 77, b: 78)
+    other.a = other.a + 1
+    src.a = 5
+    h.s = src
+    h.s.b = 9
+    "{began} {ended} {seen} other {other.a} {other.b} h {h.s.a} {h.s.b} src {src.a} {src.b}"
+
+fn two_calls_deep() -> text:
+    var src = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    val began = opened_deep()
+    f = src
+    val seen = f.a
+    val ended = closed_deep()
+    var other = S(a: 77, b: 78)
+    other.a = other.a + 1
+    src.a = 5
+    f = src
+    f.b = 9
+    "{began} {ended} {seen} other {other.a} {other.b} f {f.a} {f.b}"
+
+# The scope is there before the call and ends in it.
+fn ends_scope_of_caller() -> text:
+    var src = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    f = src
+    val seen = f.a
+    val ended = closed()
+    var next_src = S(a: 5, b: 6)
+    var other = S(a: 77, b: 78)
+    other.a = other.a + 1
+    f = next_src
+    f.b = 9
+    "{ended} {seen} other {other.a} {other.b} f {f.a} {f.b} src {next_src.a} {next_src.b}"
+
+# The scope of the caller is live all the time: the slot may fill its block again.
+fn sum_stores(rounds: i64) -> i64:
+    val xs = [S(a: 1, b: 2), S(a: 3, b: 4)]
+    var f = S(a: 0, b: 0)
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    var total = 0
+    for i in 0..rounds:
+        f = xs[i % 2]
+        h.s = xs[(i + 1) % 2]
+        f.a = f.a + 1
+        total = total + f.a * 10 + h.s.a
+    total + xs[0].a + xs[1].a
+
+fn scope_in_each_round() -> text:
+    val xs = [S(a: 1, b: 2), S(a: 3, b: 4)]
+    var f = S(a: 0, b: 0)
+    var keep: [[i64]] = []
+    var total = 0
+    for i in 0..6:
+        val began = opened()
+        f = xs[i % 2]
+        total = total + f.a * 10 + f.b
+        val paused = halted()
+        val ended = closed()
+        if not began or not paused or not ended: print "scope problem {began} {paused} {ended}"
+        # takes the freed address
+        keep.push([100 + i, 200 + i])
+    var sum = 0
+    for row in keep: sum = sum * 7 + row[0] + row[1]
+    "{total} {sum}"
+
+fn text_field(n: i64) -> text:
+    var src = T(name: "outside {n}", k: 1)
+    var f = T(name: "first {n}", k: 0)
+    val began = opened()
+    f = src
+    val seen = f.name.len()
+    f = T(name: "inside {n}", k: 2)
+    f = src
+    val ended = closed()
+    var other = T(name: "other {n}", k: 7)
+    other.k = other.k + 1
+    src.k = 5
+    f = src
+    f.k = f.k + 1
+    "{began} {ended} {seen} other {other.name} {other.k} f {f.name} {f.k} src {src.name} {src.k}"
+
+# Made in the scope and never touched after it: nothing may be freed again at the end.
+fn left_behind() -> i64:
+    val began = opened()
+    var src = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    f = src
+    val made = make(3)
+    val sum = f.a + src.b + made.a
+    val ended = closed()
+    val after = make(40)
+    sum + after.a
+
+fn main() -> i64:
+    print "local: {local_slot()}"
+    print "field: {field_slot()}"
+    print "two calls deep: {two_calls_deep()}"
+    val began = opened()
+    val answer = ends_scope_of_caller()
+    print "scope of the caller ends: {began} {answer}"
+    val again = opened()
+    val inside = sum_stores(100)
+    val ended = closed()
+    print "scope of the caller stays: {again} {inside} {ended} {sum_stores(100)}"
+    print "each round: {scope_in_each_round()}"
+    print "text: {text_field(4)}"
+    print "left behind: {left_behind()} {left_behind()}"
+    0
