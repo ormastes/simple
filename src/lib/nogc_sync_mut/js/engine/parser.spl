@@ -2478,28 +2478,26 @@ fn _js_parser_last_solid(expr: text, start: i64, end: i64) -> i64:
         p = p - 1
     p
 
-# The `while` at `at` closes a `do` of this statement. `do_end` is the `}` of
-# its last braced `do` body, or -1.
-# ponytail: a brace-less `do` body is assumed whenever the word `do` occurs.
-fn _js_parser_while_closes_do(expr: text, start: i64, at: i64, do_end: i64) -> bool:
-    if do_end >= start:
-        return _js_parser_last_solid(expr, start, at) == do_end
-    val stmt = expr.slice(start, at)
-    var from = stmt.index_of("do") ?? -1
-    while from >= 0:
-        val after = from + 2
-        if (from == 0 or not _js_bal_is_ident_byte(stmt.byte_at(from - 1))) and (after >= stmt.byte_len() or not _js_bal_is_ident_byte(stmt.byte_at(after))):
-            return true
-        val more = stmt.slice(after, stmt.byte_len()).index_of("do") ?? -1
-        from = if more < 0: -1 else: after + more
-    false
+# The `while` after `last` closes the innermost of `dos` open `do` statements.
+# `do_end` is the `}` of its braced body, or -1 when the body has no braces.
+fn _js_parser_while_closes_do(expr: text, last: i64, dos: i64, do_end: i64) -> bool:
+    if dos == 0:
+        return false
+    if do_end >= 0: last == do_end else: _js_parser_word_before(expr, last + 1) != "do"
+
+# A `do` keyword starts at `at`.
+fn _js_parser_is_do(expr: text, at: i64) -> bool:
+    if expr.byte_at(at + 1) != 111 or (at + 2 < expr.byte_len() and _js_bal_is_ident_byte(expr.byte_at(at + 2))):
+        return false
+    val last = _js_parser_last_solid(expr, 0, at)
+    last < 0 or not (expr.byte_at(last) == 46 or (last == at - 1 and _js_bal_is_ident_byte(expr.byte_at(last))))
 
 # Automatic semicolon insertion: true when the line break at `at` ends the
 # statement that began at `start`, because the text before it can end one and
 # the text after it cannot continue it. `head_end` is the `)` of the last
 # `if`/`for`/`while`/`with` head, whose body may start on the next line.
 # ponytail: a `{` block after a line without `;` is not split off.
-fn _js_parser_break_ends_statement(expr: text, start: i64, at: i64, head_end: i64, do_end: i64, body: bool) -> bool:
+fn _js_parser_break_ends_statement(expr: text, start: i64, at: i64, head_end: i64, dos: i64, do_end: i64, body: bool) -> bool:
     val p = _js_parser_last_solid(expr, start, at)
     if p < start or p == head_end:
         return false
@@ -2533,19 +2531,11 @@ fn _js_parser_break_ends_statement(expr: text, start: i64, at: i64, head_end: i6
     while word_end < n and _js_bal_is_ident_byte(expr.byte_at(word_end)):
         word_end = word_end + 1
     val follow = expr.slice(q, word_end)
-    if follow == "while" and _js_parser_while_closes_do(expr, start, at, do_end):
+    if follow == "while" and _js_parser_while_closes_do(expr, p, dos, do_end):
         return false
     if follow == "else":
         return body
     not ["in", "of", "instanceof", "catch", "finally", "extends", "from", "as"].contains(follow)
-
-# The `(` at `open` starts the head of a statement whose body follows it.
-fn _js_parser_opens_head(expr: text, start: i64, open: i64, do_end: i64) -> bool:
-    val end = _js_parser_last_solid(expr, start, open) + 1
-    val word = _js_parser_word_before(expr, end)
-    if word == "while":
-        return not _js_parser_while_closes_do(expr, start, end - 5, do_end)
-    word == "if" or word == "for" or word == "with" or word == "await"
 
 fn _js_parser_split_top_level_d(expr: text, sep: text, d: i64) -> [text]:
     _js_parser_split_core_d(expr, sep, d, false, false)
@@ -2561,6 +2551,7 @@ fn _js_parser_body_statement_end(rest: text, d: i64) -> i64:
 fn _js_parser_split_core_d(expr: text, sep: text, d: i64, line_ends: bool, body: bool) -> [text]:
     var head_open = false
     var head_end = -1
+    var dos = 0
     var do_open = false
     var do_end = -1
     val n = expr.byte_len()
@@ -2588,8 +2579,14 @@ fn _js_parser_split_core_d(expr: text, sep: text, d: i64, line_ends: bool, body:
                 quote = b
             elif b == 40 or b == 91 or b == 123:
                 if line_ends and depth == 0:
-                    head_open = b == 40 and _js_parser_opens_head(expr, start, i, do_end)
-                    do_open = b == 123 and _js_parser_word_before(expr, _js_parser_last_solid(expr, start, i) + 1) == "do"
+                    val end = _js_parser_last_solid(expr, start, i) + 1
+                    val word = if b == 91: "" else: _js_parser_word_before(expr, end)
+                    do_open = b == 123 and dos > 0 and word == "do"
+                    head_open = b == 40 and ["if", "for", "while", "with", "await"].contains(word)
+                    if head_open and word == "while" and _js_parser_while_closes_do(expr, _js_parser_last_solid(expr, start, end - 5), dos, do_end):
+                        head_open = false
+                        dos = dos - 1
+                        do_end = -1
                 depth = depth + 1
             elif b == 41 or b == 93 or b == 125:
                 depth = depth - 1
@@ -2600,7 +2597,7 @@ fn _js_parser_split_core_d(expr: text, sep: text, d: i64, line_ends: bool, body:
                     do_end = i
                     do_open = false
             elif line_ends and depth == 0 and b == 10:
-                if _js_parser_break_ends_statement(expr, start, i, head_end, do_end, body):
+                if _js_parser_break_ends_statement(expr, start, i, head_end, dos, do_end, body):
                     parts.push(expr.slice(start, i))
                     if body:
                         parts.push("")
@@ -2609,6 +2606,9 @@ fn _js_parser_split_core_d(expr: text, sep: text, d: i64, line_ends: bool, body:
                 # One decision per run of blanks, so blank lines stay linear.
                 while i + 1 < n and _js_is_ws_byte(expr.byte_at(i + 1)):
                     i = i + 1
+            elif line_ends and depth == 0 and b == 100 and i + 1 < n and _js_parser_is_do(expr, i):
+                dos = dos + 1
+                do_end = -1
             elif depth == 0 and slen > 0 and b == sb0 and (slen == 1 or _js_match_at(expr, i, sep)):
                 parts.push(expr.slice(start, i))
                 if body:
