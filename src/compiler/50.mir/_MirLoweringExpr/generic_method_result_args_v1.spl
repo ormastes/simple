@@ -40,6 +40,13 @@ impl MirLowering:
             return self.is_class_erased_container_owner_v1(info.name)
         false
 
+    fn generic_owner_has_tagged_fields_v1(owner: SymbolId) -> bool:
+        """A generic class with a field `T`, which holds the tagged word. A
+        typed caller decodes what its methods return."""
+        if val info = self.symbols.get_symbol_raw(owner.id):
+            return self.class_owner_has_bare_type_param_field_v1(info.name)
+        false
+
     fn hir_type_is_settled_v1(ty: HirType) -> bool:
         """No type parameter in either spelling, no Infer, Error or Any
         anywhere, and nothing that meets a trait: a slot said to hold a `Sq`
@@ -80,7 +87,7 @@ impl MirLowering:
                             if declared_owner.id != owner.id or declared_args.len() != known_args.len(): return
                         case _: return
                     var settled_ok = false
-                    if self.generic_owner_has_raw_slots_v1(owner):
+                    if self.generic_owner_has_raw_slots_v1(owner) or self.generic_owner_has_tagged_fields_v1(owner):
                         if self.canonical_module_owner_v1(self.symbols.symbol_defining_module_scalar_raw(owner.id)) == self.canonical_module_owner_v1("") and self.hir_type_is_settled_v1(declared):
                             settled_ok = true
                     else:
@@ -105,11 +112,13 @@ impl MirLowering:
         0 of `param_types` and `arg_operands` is the receiver.
         native_generic_method_result_loses_type_arguments_2026-12-26"""
         var raw_slots = false
+        var tagged_fields = false
         if val result_type = self.find_local_hir_type(result.id):
             match result_type.kind:
                 case HirTypeKind.Named(owner, owner_args):
                     if owner_args.len() == 0 or not self.hir_type_mentions_type_param(result_type, self.symbols): return
                     raw_slots = self.generic_owner_has_raw_slots_v1(owner)
+                    tagged_fields = self.generic_owner_has_tagged_fields_v1(owner)
                 case _: return
         else:
             return
@@ -151,8 +160,9 @@ impl MirLowering:
                             actual = Some(self.aggregate_literal_source_type(call_arg.value, value_local))
                         case _: ()
                 if val actual_type = actual:
-                    # Only a text is the same word plain and tagged.
-                    var usable = raw_slots and self.hir_type_is_settled_v1(actual_type)
+                    # Only a text is the same word plain and tagged, but a class
+                    # with a field `T` is read as tagged by a typed caller too.
+                    var usable = (raw_slots or tagged_fields) and self.hir_type_is_settled_v1(actual_type)
                     match actual_type.kind:
                         case HirTypeKind.Str: usable = true
                         case _: ()
