@@ -9,7 +9,8 @@ use compiler.driver.smf_group_object_adapter.{
 }
 use compiler.loader.smf_image_exec.{
     smf_image_plan_v1, smf_image_link_v1, SmfImagePlanV1,
-    _smf_image_plan_fast_v1, _smf_image_link_into_mapping_v1
+    _smf_image_plan_fast_v1, _smf_image_plan_fast_core_v1,
+    _smf_image_link_into_mapping_v1, _smf_image_link_into_mapping_with_data_v1
 }
 use compiler.loader.smf_mmap_native.{
     native_alloc_exec_memory, native_mmap_read_bytes, native_free_exec_memory,
@@ -503,4 +504,54 @@ describe "SMF fast loader multi-module scale parity":
         expect(ref_plan.init_offsets.len()).to_equal(13)
         expect(ref_plan.symbols.len() > 130).to_equal(true)
         _assert_full_bit_parity(packed, [0x7f0000001000, 0x7f0000002000], 0x7f0000009000)
+        expect(native_exec_memory_count()).to_equal(0)
+
+    it "links with borrowed zero-copy data (empty plan.data) byte-for-byte identically on x86_64 and AArch64":
+        val smf_x86 = smf_object_image_from_parts_v1(
+            ["z_init", "main_mod", "a_init"],
+            [_x86_init_module("__module_init_zeta"), _x86_full_object(), _x86_init_module("__module_init")],
+            "linux", "x86_64", _notes()).unwrap()
+        val packed_x86 = _roundtrip_packed(smf_x86, "borrowed_x86")
+        val ref_x86 = smf_image_plan_v1(packed_x86).unwrap()
+        val (fast_x86, meta_x86) = _smf_image_plan_fast_core_v1(packed_x86, false).unwrap()
+        expect(fast_x86.data.len()).to_equal(0)
+        _assert_plan_parity(ref_x86, fast_x86)
+        val base_x86 = native_alloc_exec_memory(fast_x86.total)
+        expect(base_x86 > 0).to_equal(true)
+        val ref_bytes_x86 = smf_image_link_v1(ref_x86, base_x86, [0x7f0000001000, 0x7f0000002000], 0x7f0000009000).unwrap()
+        var written_x86: i64 = -1
+        var mapped_x86: [u8] = []
+        var empty_err: Result<i64, text> = Ok(0)
+        var freed_x86 = false
+        val empty_buf: [u8] = []
+        unsafe(capabilities: [raw_ptr]):
+            empty_err = _smf_image_link_into_mapping_with_data_v1(fast_x86, meta_x86, empty_buf, base_x86, [0x7f0000001000, 0x7f0000002000], 0x7f0000009000)
+            written_x86 = _smf_image_link_into_mapping_with_data_v1(fast_x86, meta_x86, packed_x86, base_x86, [0x7f0000001000, 0x7f0000002000], 0x7f0000009000).unwrap()
+            mapped_x86 = native_mmap_read_bytes(base_x86, 0, fast_x86.total)
+            freed_x86 = native_free_exec_memory(base_x86, fast_x86.total)
+        expect(empty_err.is_err()).to_equal(true)
+        expect(freed_x86).to_equal(true)
+        expect(written_x86).to_equal(fast_x86.total)
+        expect(mapped_x86).to_equal(ref_bytes_x86)
+
+        val smf_a64 = smf_object_image_from_bytes_v1(
+            "a64_borrowed", _aarch64_synthetic_object(), "linux", "aarch64", _notes()).unwrap()
+        val packed_a64 = _roundtrip_packed(smf_a64, "borrowed_a64")
+        val ref_a64 = smf_image_plan_v1(packed_a64).unwrap()
+        val (fast_a64, meta_a64) = _smf_image_plan_fast_core_v1(packed_a64, false).unwrap()
+        expect(fast_a64.data.len()).to_equal(0)
+        _assert_plan_parity(ref_a64, fast_a64)
+        val base_a64 = native_alloc_exec_memory(fast_a64.total)
+        expect(base_a64 > 0).to_equal(true)
+        val ref_bytes_a64 = smf_image_link_v1(ref_a64, base_a64, [0x7f0000005000], 0x7f0000009000).unwrap()
+        var written_a64: i64 = -1
+        var mapped_a64: [u8] = []
+        var freed_a64 = false
+        unsafe(capabilities: [raw_ptr]):
+            written_a64 = _smf_image_link_into_mapping_with_data_v1(fast_a64, meta_a64, packed_a64, base_a64, [0x7f0000005000], 0x7f0000009000).unwrap()
+            mapped_a64 = native_mmap_read_bytes(base_a64, 0, fast_a64.total)
+            freed_a64 = native_free_exec_memory(base_a64, fast_a64.total)
+        expect(freed_a64).to_equal(true)
+        expect(written_a64).to_equal(fast_a64.total)
+        expect(mapped_a64).to_equal(ref_bytes_a64)
         expect(native_exec_memory_count()).to_equal(0)
