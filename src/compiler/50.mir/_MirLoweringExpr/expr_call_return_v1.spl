@@ -268,6 +268,24 @@ impl MirLowering:
             _mir_value_call_lists_promoted_v1 = true
         ok
 
+    me unit_value_expect_assign_v1(target: HirExpr, value: HirExpr) -> i64:
+        """An assignment needs a value unless the target discards it (`_`) or holds Unit."""
+        if _mir_value_call_key_v1(value) == "":
+            return _mir_value_call_keys_v1.len()
+        match target.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                    if sym_info.name.starts_with("_"):
+                        return _mir_value_call_keys_v1.len()
+                    if val sym_ty = sym_info.type_:
+                        match sym_ty.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _:
+                                if hir_type_can_hold_unit_v1(sym_ty):
+                                    return _mir_value_call_keys_v1.len()
+            case _: ()
+        self.unit_value_expect_v1(value, "an assignment")
+
     me unit_value_expect_parts_v1(expr: HirExpr) -> i64:
         """The arguments and elements of `expr` need a value."""
         val open = _mir_value_call_keys_v1.len()
@@ -281,6 +299,21 @@ impl MirLowering:
                 for field in fields: val _ = self.unit_value_expect_v1(field.1, "an argument")
             case HirExprKind.ArrayLit(elements, _):
                 for element in elements: val _ = self.unit_value_expect_v1(element, "a list element")
+            case HirExprKind.Binary(op, left, right):
+                val is_eq = match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq: true
+                    case _: false
+                val left_is_unit = match left.kind:
+                    case HirExprKind.UnitLit: true
+                    case _: false
+                val right_is_unit = match right.kind:
+                    case HirExprKind.UnitLit: true
+                    case _: false
+                if not (is_eq and (left_is_unit or right_is_unit)):
+                    val _ = self.unit_value_expect_v1(left, "an operand")
+                    val _ = self.unit_value_expect_v1(right, "an operand")
+            case HirExprKind.Unary(_, operand):
+                val _ = self.unit_value_expect_v1(operand, "an operand")
             case _: ()
         open
 
@@ -364,7 +397,10 @@ impl MirLowering:
             case _: ""
         # `panic` and `exit` do not return, so their value is never read.
         if name == "" or name == "panic" or name == "exit": return
-        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        var gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        if not gave_nothing:
+            if val got_hir = self.find_local_hir_type(result.id):
+                gave_nothing = got_hir.kind == HirTypeKind.Unit
         if not gave_nothing and not (is_method and (self.method_call_gave_nothing_v1(result) or self.emitted_method_gives_nothing_v1(name))): return
         self.advisory("W-UNIT-VALUE-USED", "{place} uses the value of `{name}`, but `{name}` returns nothing; write its return type (`fn {name}(..) -> T`) or do not use the value", Some(expr.span))
 

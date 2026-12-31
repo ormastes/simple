@@ -176,7 +176,7 @@ impl MirLowering:
                 case _: ()
         local
 
-    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false):
+    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false, list_len_symbol: text = ""):
         """Emit an explicit check before MIR indexed access. With `from_end`, an
         index from -len to -1 passes: only for an access by a runtime getter or
         setter, which reads element len + i. An access by address needs the plain
@@ -187,7 +187,7 @@ impl MirLowering:
         # and method_calls_literals.spl lower_method_call for the same
         # documented workaround). Use the explicit `if val` bind instead,
         # which correctly yields the bare HirType.
-        var len_symbol = ""
+        var len_symbol = list_len_symbol
         if val found_base_type = base_type:
             len_symbol = self.len_runtime_symbol_for_hir_type(found_base_type)
         if len_symbol == "":
@@ -994,6 +994,8 @@ impl MirLowering:
         val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
+        if not tuple_positional_read and not runtime_array and not is_tuple_base and not raw_pointer_base and self.is_unknown_index_base_v1(base_local, has_base_mir_type, base_mir_type):
+            return self.lower_unknown_index_get_v1(base_local, index_local)
         val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
         if not gpu_raw_pointer and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
@@ -1264,6 +1266,43 @@ impl MirLowering:
         if base.span.end <= base.span.start:
             return false
         index.span.start == base.span.start and index.span.end == base.span.end
+
+    fn is_unknown_index_base_v1(base_local: LocalId, has_mir_type: bool, mir_type: MirType) -> bool:
+        """True when nothing says what the indexed word is: a `T` value handed
+        on by an erased generic read (`l[1]` on the result of `fn f<T>() -> [T]`).
+        It is a tagged handle, never an address to add an index to. A plain
+        integer has no runtime-value mark: it may be an address."""
+        if not self.is_runtime_value_local(base_local.id): return false
+        if has_mir_type and mir_type.kind != MirTypeKind.I64:
+            return false
+        if val base_hir_type = self.find_local_hir_type(base_local.id):
+            match base_hir_type.kind:
+                case HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _): return true
+                case _: return self.hir_type_is_bare_type_param(base_hir_type)
+        true
+
+    me lower_unknown_index_get_v1(base_local: LocalId, index_local: LocalId) -> LocalId:
+        """`base[index]` on a word of unknown type. `rt_index_get` finds out
+        whether it is a list, a text or a dict before it follows the handle. It
+        answers nil past the end of a list, so a list gets the length check of
+        every other index first; a dict index is a key."""
+        var index_is_int = false
+        if val index_type = self.local_mir_type_of(index_local):
+            index_is_int = self.mir_type_is_integer(index_type)
+        if index_is_int:
+            val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", base_local)
+            var b = self.builder
+            val check_block = b.new_block(Some("unknown_index_list"))
+            val read_block = b.new_block(Some("unknown_index_read"))
+            b.terminate_if(mir_operand_copy(is_list), check_block, read_block)
+            b.switch_to_block(check_block)
+            self.builder = b
+            self.emit_bounds_check_for_index(None, base_local, index_local, true, "rt_array_len")
+            var b_read = self.builder
+            b_read.terminate_goto(read_block)
+            b_read.switch_to_block(read_block)
+            self.builder = b_read
+        self.lower_any_runtime_index_get(base_local, index_local)
 
     me lower_any_runtime_index_get(base_local: LocalId, index_local: LocalId) -> LocalId:
         val tagged_index = self.box_runtime_value(index_local)
