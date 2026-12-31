@@ -1510,7 +1510,8 @@ pub(crate) const JIR_MEM_STORE: &str = "__jir_mem_store";
 pub(crate) const JIR_MEM_SIZE: &str = "__jir_mem_size";
 
 /// Helpers that lowered JIR memory instructions call (jit_jir.rs). Every
-/// parameter and result is one 64-bit word.
+/// parameter and result is one 64-bit word. Each memory instruction costs one
+/// fuel tick, as in the WebAssembly interpreter; a load pays it in its check.
 pub(crate) const JIR_MEMORY_HELPERS: &[(&str, *const u8)] = &[
     (JIR_MEM_CHECK, jir_mem_check as *const u8),
     (JIR_MEM_LOAD, jir_mem_load as *const u8),
@@ -1542,6 +1543,7 @@ fn with_jir_memory<R>(memory: i64, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<
 
 /// 0 when the access of opcode `op` is in bounds, else the JIR trap code.
 extern "C" fn jir_mem_check(memory: i64, address: i64, offset: i64, op: i64) -> i64 {
+    crate::codegen::jit_sandbox::tick_active_task();
     let in_bounds = with_jir_memory(memory, |bytes| {
         let (width, _) = super::jit_jir::memory_access_shape(op as u8)?;
         jir_memory_range(bytes.len(), address as u64, offset as u64, width)
@@ -1580,6 +1582,7 @@ extern "C" fn jir_mem_load(memory: i64, address: i64, offset: i64, op: i64) -> i
 /// Writes the low bytes of `value`. 0 on success; an access that is out of
 /// bounds writes nothing and answers the JIR trap code.
 extern "C" fn jir_mem_store(memory: i64, address: i64, offset: i64, op: i64, value: i64) -> i64 {
+    crate::codegen::jit_sandbox::tick_active_task();
     let stored = with_jir_memory(memory, |bytes| {
         let (width, _) = super::jit_jir::memory_access_shape(op as u8)?;
         let range = jir_memory_range(bytes.len(), address as u64, offset as u64, width)?;
@@ -1596,6 +1599,7 @@ extern "C" fn jir_mem_store(memory: i64, address: i64, offset: i64, op: i64, val
 
 /// Current length in pages.
 extern "C" fn jir_mem_size(memory: i64) -> i64 {
+    crate::codegen::jit_sandbox::tick_active_task();
     with_jir_memory(memory, |bytes| (bytes.len() / super::jit_jir::JIR_PAGE_BYTES) as i64).unwrap_or(0)
 }
 
@@ -1606,18 +1610,29 @@ pub(crate) fn sandbox_add_jir_memory(handle: i64, memory: i64, pages: u32) -> Re
         .get(&handle)
         .cloned()
         .ok_or_else(|| format!("rt_jit_compile_ir: invalid JIT handle {handle}"))?;
+    charge_jir_memory(handle, &sandbox, memory, pages)
+}
+
+fn charge_jir_memory(handle: i64, sandbox: &Sandbox, memory: i64, pages: u32) -> Result<Result<(), String>, String> {
     let bytes = pages as usize * super::jit_jir::JIR_PAGE_BYTES;
     let charge = bytes as i64;
     let mut inner = lock_unpoisoned(&sandbox.inner);
-    if inner.memory_bytes > 0 && charge > inner.memory_bytes.saturating_sub(inner.memory_charged) {
-        return Ok(Err(format!("{pages} memory page(s) exceed the sandbox memory budget")));
+    // A cleanup on another thread since the lookup has taken the JIT and settled
+    // the charges; nothing would release a charge made now.
+    if inner.jit.is_none() {
+        return Err(format!("rt_jit_compile_ir: sandbox handle {handle} has no JIT"));
+    }
+    // A memory that uses up a budget leaves no call anything to run with, so it
+    // is refused here and not at each call.
+    if charge > 0 && inner.memory_bytes > 0 && charge >= inner.memory_bytes.saturating_sub(inner.memory_charged) {
+        return Ok(Err(format!("{pages} memory page(s) leave nothing of the sandbox memory budget")));
     }
     let order = std::sync::atomic::Ordering::Relaxed;
     let process_limit = PROCESS_MEMORY_LIMIT.load(order);
     let process_charged = PROCESS_MEMORY_CHARGED.fetch_add(charge, order);
-    if process_limit > 0 && charge > process_limit.saturating_sub(process_charged) {
+    if charge > 0 && process_limit > 0 && charge >= process_limit.saturating_sub(process_charged) {
         PROCESS_MEMORY_CHARGED.fetch_sub(charge, order);
-        return Ok(Err(format!("{pages} memory page(s) exceed the process memory budget")));
+        return Ok(Err(format!("{pages} memory page(s) leave nothing of the process memory budget")));
     }
     let mut data = Vec::new();
     if data.try_reserve_exact(bytes).is_err() {
@@ -1638,6 +1653,20 @@ pub(crate) fn jir_memory_snapshot(handle: i64) -> Vec<Vec<u8>> {
     let mut memories: Vec<(&i64, &Vec<u8>)> = inner.jir_memories.iter().collect();
     memories.sort();
     memories.into_iter().map(|(_, bytes)| bytes.clone()).collect()
+}
+
+/// Look a new handle up, clean it up, then charge a memory of `pages` to it, as
+/// two racing threads would. Whether that was refused, and what it left charged.
+#[cfg(test)]
+pub(crate) fn charge_after_cleanup(pages: u32) -> (bool, i64) {
+    let Ok(Value::Int(handle)) = rt_jit_sandbox_create(&[Value::text("")]) else {
+        panic!("expected sandbox handle");
+    };
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&handle).cloned().expect("sandbox");
+    rt_jit_sandbox_cleanup(&[Value::Int(handle)]).expect("cleanup");
+    let refused = charge_jir_memory(handle, &sandbox, 0, pages).is_err();
+    let inner = lock_unpoisoned(&sandbox.inner);
+    (refused, inner.memory_charged + inner.jir_memories.len() as i64)
 }
 
 /// Overwrite the only linear memory of an instance.

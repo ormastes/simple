@@ -3,7 +3,8 @@
 # WebAssembly interpreter tier, for engineers lowering a language to JIR.
 # @tag:in-development
 # Tracks: TODO 665 - needs a seed whose jit_jir.rs lowers memory opcodes; an
-# older seed refuses each module here with E-JIR-020.
+# older seed refuses each module here with E-JIR-020. The spec passes on a seed
+# built from this tree; the tag comes off when the deployed seed is replaced.
 # @cover src/lib/common/exec_contract/jir_v1.spl
 # @req REQ-SSPEC-LIB
 # design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (section 8)
@@ -30,6 +31,7 @@ use std.spec.step
 use std.spec.*
 use std.common.exec_contract.jir_v1.*
 use std.jit.sandboxed_jit.{SandboxedJitModule}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module}
 use std.nogc_sync_mut.js.wasm.wasm_exec.{
     WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, WASM_STATUS_OK
@@ -143,7 +145,7 @@ fn wasm_bytes(offset: i64, pages: i64) -> [i64]:
     out = joined(out, section(5, joined([1, 0], leb(pages))))
     joined(out, section(10, code))
 
-# [status, value] with status 3 for an out-of-bounds trap, as JIR reports it.
+# [status, value] with status 256 for an out-of-bounds trap, as JIR reports it.
 fn interpret(mut inst: WasmInstance, function: i64, args: [i64]) -> [i64]:
     if wasm_invoke(inst, function, args) == WASM_STATUS_OK:
         if inst.results.len() == 0: return [0, 0]
@@ -182,14 +184,57 @@ fn compare(offset: i64, pages: i64, addresses: [i64]) -> [i64]:
                         return [-2, trapped]
                     agreed = agreed + 1
                     if want[0] != 0:
-                        # status 3 alone could also be the sandbox memory budget
-                        expect(native.last_error()).to_equal("jir trap 3")
+                        expect(native.last_error()).to_equal("jir trap 256")
                         trapped = trapped + 1
     val size = jir_call_descriptor(JirSignature(params: [], result: JIR_TYPE_I32))
     expect(native.call_desc(1, all.len(), size, [])).to_equal([0, pages])
     expect(interpret(inst, all.len(), [])).to_equal([0, pages])
     native.close()
     [agreed, trapped]
+
+# n iterations of 2500 loads.
+fn load_loop_bytes() -> [u8]:
+    var insts: [JirInst] = []
+    for index in 0..2500:
+        insts.push(jir_load(JIR_OP_I64_LOAD, 1, 2, 0))
+    insts.push(jir_op(JIR_OP_SUB, 0, 0, 3))
+    insts.push(jir_op(JIR_OP_NE, 4, 0, 5))
+    val function = JirFunction(signature: 0,
+        locals: [JIR_TYPE_I64, JIR_TYPE_I32, JIR_TYPE_I64, JIR_TYPE_BOOL, JIR_TYPE_I64],
+        blocks: [
+            JirBlock(insts: [jir_const_i64(1, 0), jir_const_i32(2, 0), jir_const_i64(3, 1), jir_const_i64(5, 0)], term: jir_jump(1)),
+            JirBlock(insts: insts, term: jir_branch(4, 1, 2)),
+            JirBlock(insts: [], term: jir_ret(1))],
+        entry_counter: false)
+    val module = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+        signatures: [JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)], functions: [function])
+    jir_encode_with_memory(module, [], [JirMemory(min_pages: 1, max_pages: 1)])
+
+describe "JIR linear memory budgets":
+    it "stops a long run of loads at the deadline and at the step limit":
+        # @req REQ-SSPEC-LIB
+        val desc = [2u8, 2u8]
+        step("a 100 ms deadline")
+        var slow = SandboxedJitModule.compile_jir("", 1, load_loop_bytes(), [], 1000000000000, 100000, 0)
+        expect(slow.error).to_equal("")
+        val start = time_now_micros()
+        expect(slow.call_desc(1, 0, desc, [1000000])).to_equal([2, 0])
+        val took = time_now_micros() - start
+        expect(slow.last_error()).to_contain("deadline")
+        # oracle: with fuel ticks at the back edge only, this took 7.9 s
+        expect(took < 2000000).to_equal(true)
+        slow.close()
+        step("a step limit below one iteration")
+        var short = SandboxedJitModule.compile_jir("", 1, load_loop_bytes(), [], 1000, 0, 0)
+        expect(short.call_desc(1, 0, desc, [1])).to_equal([1, 0])
+        expect(short.steps_used()).to_equal(1000)
+        short.close()
+
+    it "refuses a memory that uses up the whole budget when it compiles":
+        # @req REQ-SSPEC-LIB
+        var full = SandboxedJitModule.compile_jir("", 1, load_loop_bytes(), [], 100000, 0, 65536)
+        expect(full.error).to_start_with("E-JIR-012")
+        full.close()
 
 describe "JIR linear memory against the interpreter":
     it "agrees on every width around the end of a one-page memory":

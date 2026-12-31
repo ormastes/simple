@@ -33,7 +33,7 @@
 //! base address: every access is a call to a bounds-checked helper of
 //! `jit_sandbox_native.rs` that reads the current length, so a wrong lowering
 //! can trap but cannot reach memory outside the instance. An access whose
-//! address + offset + width ends past the length traps with code 3 before it
+//! address + offset + width ends past the length traps with code 256 before it
 //! reads or writes a byte. There is no `memory.grow` opcode. The host fills
 //! and reads a memory through functions the module exports.
 //!
@@ -202,7 +202,9 @@ pub const EVIDENCE_ENTRY_COUNTER: u8 = 0x01;
 /// defines the shared table (design §8.5).
 pub const TRAP_DIV_BY_ZERO: i64 = 1;
 pub const TRAP_INT_OVERFLOW: i64 = 2;
-pub const TRAP_MEMORY_OUT_OF_BOUNDS: i64 = 3;
+/// Outside the sandbox's own status codes (codegen/jit_sandbox.rs, 1..=8), so a
+/// call status names one cause.
+pub const TRAP_MEMORY_OUT_OF_BOUNDS: i64 = 256;
 
 // Stable error codes. Tests and the Simple twin compare these numbers.
 pub const E_TRUNCATED: u16 = 1;

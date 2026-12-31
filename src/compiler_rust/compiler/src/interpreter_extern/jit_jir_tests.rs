@@ -2899,6 +2899,72 @@ fn a_memory_trap_unwinds_through_callers_and_stops_later_stores() {
     close_sandbox(handle);
 }
 
+/// `f(n)`: `n` iterations of `accesses` memory instructions.
+fn memory_loop(accesses: usize, inst: Vec<u8>) -> Vec<u8> {
+    let mut body = vec![inst; accesses];
+    body.push(op3(OP_SUB, 0, 0, 3));
+    body.push(op3(OP_NE, 4, 0, 5));
+    let function = Func {
+        signature: 0,
+        locals: vec![TYPE_I64, TYPE_I32, TYPE_I64, TYPE_BOOL, TYPE_I64, TYPE_I32],
+        blocks: vec![
+            block(
+                vec![const_i64(1, 0), const_i32(2, 0), const_i64(3, 1), const_i64(5, 0)],
+                jump(1),
+            ),
+            block(body, branch(4, 1, 2)),
+            block(vec![], ret(1)),
+        ],
+    };
+    module_with_memory(&[I64_TO_I64], &[function], (1, 1))
+}
+
+#[test]
+fn memory_instructions_pay_fuel_and_honour_the_deadline() {
+    let size = [vec![OP_MEMORY_SIZE], 6u32.to_le_bytes().to_vec()].concat();
+    let desc = [TYPE_I64, TYPE_I64];
+    for (name, inst) in [
+        ("load", op3(OP_I64_LOAD, 1, 2, 0)),
+        ("store", op3(OP_I64_STORE, 2, 1, 0)),
+        ("size", size),
+    ] {
+        let used = |accesses: usize| {
+            let handle = new_sandbox_handle("");
+            sandbox_set_budget(handle, 1_000_000, 0);
+            assert_eq!(compile(handle, 1, &memory_loop(accesses, inst.clone())), Ok(()));
+            assert_eq!(call(handle, 1, 0, &desc, &[10]), (0, 0), "{name}");
+            let Value::Int(steps) = jit_sandbox_native::rt_jit_sandbox_steps_used(&[Value::Int(handle)]).unwrap()
+            else {
+                panic!("expected steps");
+            };
+            close_sandbox(handle);
+            steps
+        };
+        assert_eq!(used(101) - used(1), 1000, "{name}: one tick per instruction");
+
+        let handle = new_sandbox_handle("");
+        sandbox_set_budget(handle, 500, 0);
+        assert_eq!(compile(handle, 1, &memory_loop(1000, inst.clone())), Ok(()));
+        assert_eq!(call(handle, 1, 0, &desc, &[1]).0, 1, "{name}: step limit");
+        close_sandbox(handle);
+
+        // One iteration holds 2500 accesses, so ticks at the back edge alone
+        // read the deadline once per 41 million accesses.
+        let handle = new_sandbox_handle("");
+        sandbox_set_budget(handle, 1 << 40, 100_000);
+        assert_eq!(compile(handle, 1, &memory_loop(2500, inst)), Ok(()));
+        let start = std::time::Instant::now();
+        assert_eq!(call(handle, 1, 0, &desc, &[1_000_000]).0, 2, "{name}: deadline");
+        assert!(start.elapsed().as_millis() < 2000, "{name}: {:?}", start.elapsed());
+        close_sandbox(handle);
+    }
+}
+
+#[test]
+fn a_memory_is_not_charged_to_a_handle_cleaned_up_since_the_lookup() {
+    assert_eq!(jit_sandbox_native::charge_after_cleanup(1), (true, 0));
+}
+
 #[test]
 fn a_memory_is_charged_to_the_sandbox_budget_and_f32_accesses_are_refused() {
     let (bytes, _) = access_module(OP_I32_LOAD, 0, 2);
@@ -2910,6 +2976,9 @@ fn a_memory_is_charged_to_the_sandbox_budget_and_f32_accesses_are_refused() {
     budget(handle, 2 * JIR_PAGE_BYTES as i64 - 1);
     assert_eq!(compile(handle, 1, &bytes).expect_err("over budget").code, E_LIMIT);
     assert!(jit_sandbox_native::jir_memory_snapshot(handle).is_empty());
+    // Exactly the budget would leave every call "memory limit reached".
+    budget(handle, 2 * JIR_PAGE_BYTES as i64);
+    assert_eq!(compile(handle, 1, &bytes).expect_err("whole budget").code, E_LIMIT);
     budget(handle, 64 << 20);
     assert_eq!(compile(handle, 1, &bytes), Ok(()));
     assert_eq!(jit_sandbox_native::jir_memory_snapshot(handle).len(), 1);
