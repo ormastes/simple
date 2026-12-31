@@ -3570,6 +3570,79 @@ pub fn driver_hir_pipeline_fpt2_satisfied_filter_v1(
             out[p] = noms
     out
 
+# Recover a MIR-shard claimed module whose HIR cache entry vanished under a
+# concurrent cache sweep (native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23).
+# Verifies the on-disk file against the frozen ModuleSurface fingerprint before
+# re-lowering from source; an edited or unreadable file still fails closed (None).
+pub fn driver_reload_vanished_mir_shard_hir_body_v1(
+    driver: CompilerDriver,
+    source_index: i64,
+    reload_key: text,
+    reload_library_mode: text,
+    is_entry: bool
+) -> HirModule?:
+    if not driver.streaming_surface_owner_ready:
+        return None
+    if source_index < 0 or source_index >= driver.ctx.sources.len():
+        return None
+    val surfaces = driver.streaming_module_surfaces_owner
+    val source = driver.ctx.sources[source_index]
+    var surface_index = -1
+    var si = 0
+    while si < surfaces.surfaces.len():
+        if surfaces.surfaces[si].source_index == source_index and surfaces.surfaces[si].canonical_path == source.path:
+            surface_index = si
+            break
+        si = si + 1
+    if surface_index < 0:
+        si = 0
+        while si < surfaces.surfaces.len():
+            if surfaces.surfaces[si].canonical_path == source.path:
+                surface_index = si
+                break
+            si = si + 1
+    if surface_index < 0:
+        return None
+    val content = if source.content != "": source.content else: (file_read_nullable(source.path) ?? "")
+    if content == "":
+        return None
+    val content_length: i64 = content.byte_len()
+    val content_hash: i64 = hash_text(content)
+    val surface = surfaces.surfaces[surface_index]
+    if not driver_stage3_surface_content_matches(
+            surface.canonical_path, surface.content_length, surface.content_hash,
+            source.path, content_length, content_hash):
+        return None
+    val parsed = driver.parse_full_frontend_in_borrowed_scope_selected_v1(content, source.path, source.module_name)
+    if parsed.is_err() or par_had_error_get():
+        return None
+    val parser_module: ParserModule = parsed.unwrap()
+    var lowering: HirLowering = hirlowering_for_module(
+        driver_module_owner_filename_v1(source.module_name, source.path), surfaces)
+    lowering.tldr_entry_only = driver.ctx.tldr_entry_only
+    lowering.tldr_imports = driver.ctx.tldr_imports
+    if driver_hir_explicit_semantic_policy(driver.ctx):
+        lowering.use_explicit_semantic_policy()
+    lowering.library_mode = if reload_library_mode != "": reload_library_mode else: driver.ctx.options.library_mode
+    lowering.forbid_written_any = driver_hir_forbids_written_any(driver.ctx)
+    lowering.forbid_interp_builtin_fallback = driver_hir_forbids_interp_builtin_fallback(driver.ctx)
+    lowering.require_declared_return_type = driver_hir_requires_declared_return_type(driver.ctx)
+    val hir_module: HirModule = lowering.lower_parser_module_unstub(parser_module, is_entry)
+    if hir_module == nil:
+        return None
+    var ei = 0
+    while ei < lowering.lowering_error_count():
+        if not lowering.lowering_error_is_recovered_at(ei):
+            return None
+        ei = ei + 1
+    if reload_key != "":
+        val parser_record = driver.native_parser_cache_record_v1(reload_key, source, source_index)
+        if parser_record != "":
+            val empty_warnings: [text] = []
+            val _stored = hir_cache_store(reload_key, hir_module, empty_warnings, parser_record, lowering.library_mode, true)
+    Some(hir_module)
+
 export DriverHirShardTransactionReceiptV1, driver_hir_source_body_custody_reset_v1
 export driver_hir_pipeline_fpt2_satisfied_filter_v1
+export driver_reload_vanished_mir_shard_hir_body_v1
 
