@@ -1,6 +1,6 @@
 # Composition drops a default that reads other names
 
-**Status:** open; repair written (seed interpreter), to be verified on a built seed. **Found:** review of #22688.
+**Status:** fixed (seed interpreter), verified on a built seed. **Found:** review of #22688.
 
 ```simple
 val f = \x, y = x + 1: x * 10 + y

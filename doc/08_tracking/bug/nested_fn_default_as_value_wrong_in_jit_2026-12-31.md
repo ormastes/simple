@@ -1,6 +1,6 @@
 # Nested `fn` with a default as a function value: wrong value in the JIT
 
-**Status:** open; repair written (seed), to be verified on a built seed. **Found:** review of #22688.
+**Status:** open until a spec covers it; repaired in the seed and verified on a built seed with the Rust test below. **Found:** review of #22688.
 
 ```simple
 fn mk() -> fn() -> i64:
