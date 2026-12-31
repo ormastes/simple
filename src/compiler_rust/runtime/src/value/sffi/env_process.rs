@@ -2558,6 +2558,44 @@ pub extern "C" fn rt_riscv_has_v_ext() -> bool {
     }
 }
 
+/// One key of the Linux `riscv_hwprobe` syscall, over all online CPUs. 0 when
+/// the kernel has no such syscall (before 6.4) or does not know the key.
+#[no_mangle]
+pub extern "C" fn rt_riscv_hwprobe(key: i64) -> i64 {
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    {
+        const NR_RISCV_HWPROBE: libc::c_long = 258;
+        #[repr(C)]
+        struct Pair {
+            key: i64,
+            value: u64,
+        }
+        let mut pair = Pair { key, value: 0 };
+        // SAFETY: the kernel writes only the one pair passed; a zero-sized null
+        // CPU set selects all online CPUs.
+        let rc = unsafe {
+            libc::syscall(
+                NR_RISCV_HWPROBE,
+                &mut pair as *mut Pair,
+                1usize,
+                0usize,
+                std::ptr::null_mut::<libc::c_void>(),
+                0u32,
+            )
+        };
+        if rc == 0 && pair.key == key {
+            pair.value as i64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
+    {
+        let _ = key;
+        0
+    }
+}
+
 /// CUDA SM discovery remains unavailable until a provider owns the query.
 #[no_mangle]
 pub extern "C" fn rt_cuda_sm_version(device: i32) -> i32 {
@@ -3610,6 +3648,8 @@ mod tests {
         assert_eq!(rt_sve_read_vl_bytes(), 0);
         #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
         assert!(!rt_riscv_has_v_ext());
+        #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
+        assert_eq!(rt_riscv_hwprobe(4), 0);
 
         #[cfg(target_arch = "x86_64")]
         {

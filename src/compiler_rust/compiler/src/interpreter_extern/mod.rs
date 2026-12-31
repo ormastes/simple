@@ -929,6 +929,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_riscv_read_vlenb", simd::rt_riscv_read_vlenb);
     insert_simple!("rt_sve_read_vl_bytes", simd::rt_sve_read_vl_bytes);
     insert_simple!("rt_riscv_has_v_ext", simd::rt_riscv_has_v_ext);
+    insert_simple!("rt_riscv_hwprobe", simd::rt_riscv_hwprobe);
     insert_simple!("rt_cuda_sm_version", simd::rt_cuda_sm_version);
     insert_simple!("rt_cargo_build", cargo::rt_cargo_build);
     insert_simple!("rt_cargo_check", cargo::rt_cargo_check);

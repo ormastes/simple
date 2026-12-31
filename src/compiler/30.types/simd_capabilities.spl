@@ -48,6 +48,10 @@ extern fn rt_sve_read_vl_bytes() -> i32
 @unsafe(reason: "raw RISC-V vector-extension probe ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
 extern fn rt_riscv_has_v_ext() -> bool
 
+# One key of the Linux riscv_hwprobe syscall over all online CPUs (RISC-V only).
+@unsafe(reason: "raw riscv_hwprobe value ABI; contract: 0 means no syscall, an unknown key, or no reported bit", capabilities: [ffi])
+extern fn rt_riscv_hwprobe(key: i64) -> i64
+
 # Arch-gate: returns 1 if compiled for x86_64, 0 otherwise
 @unsafe(reason: "raw compiler-target architecture gate ABI; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_cpu_is_x86_64() -> i32
@@ -111,6 +115,11 @@ fn _sffi_riscv_has_v_ext() -> bool:
     unsafe(capabilities: [ffi]):
         rt_riscv_has_v_ext()
 
+@always_inline
+fn _sffi_riscv_hwprobe(key: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_riscv_hwprobe(key)
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_cpu_is_x86_64", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn _sffi_cpu_is_x86_64() -> i32:
@@ -149,6 +158,17 @@ const HWCAP2_SVE2:    i64 = 1 << 1    # SVE2
 const HWCAP2_SVEAES:  i64 = 1 << 2    # SVE2 + AES
 const HWCAP2_BF16:    i64 = 1 << 14   # NEON BF16 (ARMv8.6) [UNVERIFIED bit pos]
 const HWCAP_ASIMDHP:  i64 = 1 << 10   # NEON FP16 arithmetic
+
+# ============================================================================
+# riscv_hwprobe keys and bits
+# Source: Linux arch/riscv/include/uapi/asm/hwprobe.h
+# ============================================================================
+
+const RISCV_HWPROBE_KEY_BASE_BEHAVIOR: i64 = 3
+const RISCV_HWPROBE_BASE_BEHAVIOR_IMA: i64 = 1 << 0
+const RISCV_HWPROBE_KEY_IMA_EXT_0:     i64 = 4
+const RISCV_HWPROBE_EXT_ZVFH:          i64 = 1 << 30
+const RISCV_HWPROBE_EXT_ZVFBFMIN:      i64 = 1 << 53
 
 # ============================================================================
 # SimdFeatureSet — flat capability struct for all supported ISAs
@@ -482,8 +502,8 @@ fn detect_riscv_capabilities() -> SimdFeatureSet:
     has_v: determined by rt_riscv_has_v_ext() (reads misa V bit or hwcap).
     vlen: determined by rt_riscv_read_vlenb() * 8 (VLENB CSR × 8 = bits).
 
-    has_zvfh and has_zvfbfmin cannot be detected from misa alone; set false
-    until a Linux riscv_hwprobe()/AT_HWCAP mechanism is available.
+    has_zvfh and has_zvfbfmin: read from riscv_hwprobe. Both stay false when
+    the kernel has no such syscall (before 6.4) or does not report the bit.
 
     C3b §9.3.
     """
@@ -495,10 +515,19 @@ fn detect_riscv_capabilities() -> SimdFeatureSet:
     if has_v:
         var vlenb = _sffi_riscv_read_vlenb()
         f = SimdFeatureSet(..f, vlen: vlenb * 8)
-        # Zvfh / Zvfbfmin: not detectable without riscv_hwprobe — left false
-        # TODO: wire up hwprobe when available
+        val half_floats = riscv_vector_half_floats_from_hwprobe(
+            _sffi_riscv_hwprobe(RISCV_HWPROBE_KEY_BASE_BEHAVIOR),
+            _sffi_riscv_hwprobe(RISCV_HWPROBE_KEY_IMA_EXT_0))
+        f = SimdFeatureSet(..f, has_zvfh: half_floats.0, has_zvfbfmin: half_floats.1)
 
     f
+
+# (Zvfh, Zvfbfmin) from the values of the two hwprobe keys. The bits of
+# IMA_EXT_0 have a meaning only when BASE_BEHAVIOR reports IMA.
+fn riscv_vector_half_floats_from_hwprobe(base_behavior: i64, ima_ext_0: i64) -> (bool, bool):
+    if (base_behavior & RISCV_HWPROBE_BASE_BEHAVIOR_IMA) == 0:
+        return (false, false)
+    ((ima_ext_0 & RISCV_HWPROBE_EXT_ZVFH) != 0, (ima_ext_0 & RISCV_HWPROBE_EXT_ZVFBFMIN) != 0)
 
 # ============================================================================
 # ptx_compute_capability — SM version for PTX / CUDA targets
