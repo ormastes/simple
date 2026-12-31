@@ -358,7 +358,11 @@ fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ModuleSurface
                     None
                 case _: None
         case ExprKind.Ident(name):
-            _surface_const_local_decl_type(name, span, module_local, visiting)
+            if val const_ty = _surface_const_local_decl_type(name, span, module_local, visiting):
+                return Some(const_ty)
+            if module_local.functions.contains_key(name):
+                return _surface_function_value_type_v1(module_local.functions[name], None, span)
+            None
         case _: None
 
 fn _surface_const_leaf_ref(expr: Expr, span: Span, module_local: ModuleSurfaceParserOwner, visiting: [text]) -> (bool, Type?, text):
@@ -654,8 +658,11 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
                 if other.name == name: return None
             if module_local_opt.is_none(): return None
             val module_local = module_local_opt.unwrap()
-            if not module_local.constants.contains_key(name): return None
-            _surface_default_constant_type_v1(module_local.constants[name], span)
+            if module_local.constants.contains_key(name):
+                return _surface_default_constant_type_v1(module_local.constants[name], span)
+            if module_local.functions.contains_key(name):
+                return _surface_function_value_type_v1(module_local.functions[name], module_local_opt, span)
+            None
         case _: None
 
 fn _surface_optional_type_name_v1(type_: Type?) -> text:
@@ -808,6 +815,19 @@ fn _surface_infer_simple_type_name_v1(e: Expr, params: [Param], module_local_opt
         case ExprKind.Cast(_, target):
             val target_type: Type = target
             _surface_simple_type_canonical_v1(target_type, module_local_opt)
+        case ExprKind.Call(callee, _):
+            if e.explicit_call_types.len() > 0 or module_local_opt.is_none():
+                return ""
+            val call_callee: Expr = callee
+            match call_callee.kind:
+                case ExprKind.Ident(cname):
+                    val mod_local = module_local_opt.unwrap()
+                    if mod_local.functions.contains_key(cname):
+                        val callee_fn: ParserFunction = mod_local.functions[cname]
+                        if callee_fn.type_params.len() == 0 and callee_fn.has_return_type:
+                            return _surface_simple_type_canonical_v1(callee_fn.return_type, module_local_opt)
+                    ""
+                case _: ""
         case _: ""
 
 fn _surface_tuple_name_is_shadowed_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param]) -> bool:
@@ -1712,6 +1732,120 @@ fn _surface_tail_ref_v1(function_: ParserFunction, module_: ParserModule, owner:
             if may_be_procedure: [found] else: [_surface_tail_kind_v1("value", "", [found])]
         case _: []
 
+fn _surface_callable_is_provably_unit_v1(function_: ParserFunction, owner_is_generic: bool) -> bool:
+    """True only when an untyped non-generic callable body provably returns Unit.
+
+    Distinguishes provably void bodies (empty, assignment, binding, loop,
+    bare `return`, `()` literal, `if` without `else`, sole docstring, or
+    unshadowed builtin print) from unknown-result bodies (calls, expressions,
+    value returns), which must stay `false` so importers never misclassify
+    undeclared value-returning functions or methods as Unit."""
+    if owner_is_generic or function_.has_return_type or function_.is_extern or function_.type_params.len() > 0:
+        return false
+    if function_.name == "main":
+        return false
+    if _surface_block_has_value_return_v1(function_.body, 0, _surface_return_look_v1(false)):
+        return false
+    val stmts: [Stmt] = function_.body.stmts
+    if stmts.len() == 0:
+        return true
+    val tail_index: i64 = stmts.len() - 1
+    match stmts[tail_index].kind:
+        case StmtKind.Assign(_, _, _) | StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.SharedVal(_, _, _) | StmtKind.SharedVar(_, _, _) | StmtKind.For(_, _, _) | StmtKind.While(_, _) | StmtKind.Loop(_) | StmtKind.Pass | StmtKind.Break | StmtKind.Continue:
+            true
+        case StmtKind.Return(val_opt):
+            val v_opt: Expr? = val_opt
+            if val v = v_opt:
+                return _surface_expr_is_unit_literal_v1(v)
+            true
+        case StmtKind.Expr(raw_tail_expr):
+            val tail_expr: Expr = raw_tail_expr
+            match tail_expr.kind:
+                case ExprKind.Assign(_, _, _):
+                    true
+                case ExprKind.TupleLit(items):
+                    items.len() == 0
+                case ExprKind.Return(val_opt):
+                    val v_opt: Expr? = val_opt
+                    if val v = v_opt:
+                        return _surface_expr_is_unit_literal_v1(v)
+                    true
+                case ExprKind.StringLit(_, _):
+                    tail_index == 0
+                case ExprKind.If(_, _, else_opt) | ExprKind.IfChain(_, else_opt):
+                    val e_opt: Block? = else_opt
+                    e_opt.is_none()
+                case ExprKind.Call(callee, _):
+                    val callee_expr: Expr = callee
+                    match callee_expr.kind:
+                        case ExprKind.Ident(cname):
+                            if (cname == "print" or cname == "println" or cname == "eprint") and not _surface_tuple_name_is_shadowed_v1(cname, stmts, tail_index, function_.params):
+                                return true
+                            false
+                        case _: false
+                case _:
+                    false
+        case _:
+            false
+
+fn _surface_infer_callable_simple_return_name_v1(
+    function_: ParserFunction,
+    module_local_opt: ParserModule?,
+    owner_is_generic: bool
+) -> text:
+    """Simple scalar return type name inferred from an untyped callable's tail, or ""."""
+    if owner_is_generic or function_.has_return_type or function_.is_extern or function_.type_params.len() > 0:
+        return ""
+    if function_.name == "main":
+        return ""
+    if _surface_block_has_value_return_v1(function_.body, 0, _surface_return_look_v1(false)):
+        return ""
+    val stmts: [Stmt] = function_.body.stmts
+    if stmts.len() == 0:
+        return ""
+    val tail_index: i64 = stmts.len() - 1
+    match stmts[tail_index].kind:
+        case StmtKind.Expr(raw_tail_expr):
+            val tail_expr: Expr = raw_tail_expr
+            match tail_expr.kind:
+                case ExprKind.StringLit(_, _):
+                    if tail_index == 0:
+                        return ""
+                case _: ()
+            val params: [Param] = function_.params
+            if not _surface_tuple_operand_names_are_params_v1(tail_expr, stmts, tail_index, params):
+                return ""
+            val sname = _surface_infer_simple_type_name_v1(tail_expr, params, module_local_opt)
+            if _surface_simple_type_is_known_v1(sname):
+                return sname
+            ""
+        case _:
+            ""
+
+fn _surface_function_value_type_v1(fn_: ParserFunction, module_local_opt: ParserModule?, span: Span) -> Type?:
+    """Settled function signature for a non-generic top-level function used as a value."""
+    if fn_.type_params.len() > 0:
+        return None
+    var param_types: [Type] = []
+    for raw_param in fn_.params:
+        val param: Param = raw_param
+        if not param.has_type_ or not _surface_parser_type_settled(param.type_):
+            return None
+        param_types = param_types.push(param.type_)
+    var ret_opt: Type? = None
+    if fn_.has_return_type:
+        if _surface_parser_type_settled(fn_.return_type):
+            ret_opt = Some(fn_.return_type)
+    elif fn_.is_extern or _surface_callable_is_provably_unit_v1(fn_, false):
+        ret_opt = Some(_surface_const_named_type("void", span))
+    else:
+        val sname = _surface_infer_callable_simple_return_name_v1(fn_, module_local_opt, false)
+        if sname != "":
+            ret_opt = Some(_surface_const_named_type(sname, span))
+    if val ret_t = ret_opt:
+        return Some(Type(kind: TypeKind.Function(param_types, ret_t), span: span))
+    None
+
 fn _surface_impl_owner_is_generic_v1(impl_: Impl, module_local_opt: ParserModule?) -> bool:
     if impl_.type_params.len() > 0 or parser_type_kind_named_args(impl_.type_.kind).len() > 0:
         return true
@@ -1754,6 +1888,8 @@ fn module_surface_callable_from_function_with_context_v1(
         ))
     val (inferred_tuple_elems, inferred_dyn_tuple) = _surface_infer_callable_tuple_return_v1(
         function_, module_local_opt, owner_is_generic)
+    val inferred_unit = _surface_callable_is_provably_unit_v1(function_, owner_is_generic)
+    val inferred_simple_ret = if inferred_unit or inferred_tuple_elems.len() > 0 or inferred_dyn_tuple: "" else: _surface_infer_callable_simple_return_name_v1(function_, module_local_opt, owner_is_generic)
     ModuleSurfaceCallable(
         name: function_.name,
         type_params: function_.type_params,
@@ -1779,7 +1915,9 @@ fn module_surface_callable_from_function_with_context_v1(
         signature_type_erasure_grant: module_surface_signature_type_erasure_grant_v1(function_.attributes),
         calls_unannotated_param_v1: module_surface_calls_unannotated_param_v1(function_),
         inferred_tuple_elements_v1: inferred_tuple_elems,
-        inferred_dynamic_tuple_return_v1: inferred_dyn_tuple
+        inferred_dynamic_tuple_return_v1: inferred_dyn_tuple,
+        inferred_unit_return_v1: inferred_unit,
+        inferred_simple_return_name_v1: inferred_simple_ret
     )
 
 fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSurfaceCallable:
@@ -2201,6 +2339,9 @@ pub fn module_surface_from_owner(
         callable.inferred_dynamic_tuple_return_v1 = inferred_dyn_tuple
         if callable.inferred_tuple_elements_v1.len() == 0 and not inferred_dyn_tuple:
             callable.tail_ref_v1 = _surface_tail_ref_v1(function_, module_local, None, false)
+        val inferred_unit = _surface_callable_is_provably_unit_v1(function_, false)
+        callable.inferred_unit_return_v1 = inferred_unit
+        callable.inferred_simple_return_name_v1 = if inferred_unit or inferred_tuple_elems.len() > 0 or inferred_dyn_tuple: "" else: _surface_infer_callable_simple_return_name_v1(function_, Some(module_local), false)
         if callable.params.len() == function_.params.len():
             var has_untyped_default = false
             for raw_sp in function_.params:

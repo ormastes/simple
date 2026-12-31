@@ -1,0 +1,131 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native: importer void vs unknown-result methods without `->` (prevention)
+
+Prevention suite for `native_importer_takes_value_of_function_without_result_2026-12-31`:
+- Provably void imported methods/functions propagate Unit across module surfaces
+  so importers print `()` and emit `W-UNIT-VALUE-USED`.
+- Closed warning gaps (`operand`, `==`, `if`, string interpolation, assignment)
+  all emit `W-UNIT-VALUE-USED` at the importer.
+- Discarded calls (statement, `val _x = ...`, `_ = ...`) emit zero warnings.
+- Undeclared VALUE-RETURNING imported methods/functions (`give`, `read`, `tail_call`)
+  are NOT misclassified as Unit: they return real values natively with zero warnings.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_modules_run.{native_modules_output}
+
+val PREV_LIB_SRC =
+    "pub fn helper_num(x: i64) -> i64:\n" +
+    "    x * 10\n\n" +
+    "pub class Buf:\n" +
+    "    n: i64\n" +
+    "    me plain(x: i64):\n" +
+    "        self.n = x\n" +
+    "    me bare_ret(x: i64):\n" +
+    "        self.n = x\n" +
+    "        return\n" +
+    "    fn read():\n" +
+    "        self.n\n" +
+    "    fn give(x: i64):\n" +
+    "        self.n + x\n" +
+    "    fn tail_call(x: i64):\n" +
+    "        helper_num(x)\n"
+
+fn collect_warnings(tag: text, main_body: text) -> [text]:
+    val lib_name = "void_prev_lib_" + tag
+    val main_name = "void_prev_main_" + tag
+    val main_src = "use " + lib_name + ".\{Buf, helper_num\}\n\n" + main_body
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    val names = [lib_name, main_name]
+    val sources = [PREV_LIB_SRC, main_src]
+    for i in 0..2:
+        modules[names[i]] = parse_full_frontend(sources[i], names[i] + ".spl", names[i], Logger(level: 0))
+        files.push(SourceFile(path: names[i] + ".spl", content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        val hir = lowering.lower_module(modules[name])
+        for err in lowering.errors:
+            if not err.message.starts_with("[W-"): return ["error: hir {name}: {err.message}"]
+        hirs.push(hir)
+        prescan[name] = hir
+    var mir_lowering = MirLowering.new(hirs[1].symbols)
+    for name in names: mir_lowering.prescan_module_struct_names(prescan, name)
+    val _mir = mir_lowering.lower_module(hirs[1], hirs, true)
+    for err in mir_lowering.errors:
+        if err.fatal: return ["error: mir: " + err.message]
+    var found: [text] = []
+    for adv in mir_lowering.mir_advisories:
+        if adv.message.starts_with("W-UNIT-VALUE-USED"):
+            found.push(adv.message)
+    found
+
+describe "Importer void vs unknown-result methods without -> (prevention)":
+    it "warns on operand, equality, if condition, string interpolation, and assignment":
+        step("Check W-UNIT-VALUE-USED across all newly covered value-use places")
+        val w_op = collect_warnings("op", "fn go() -> i64:\n    var b = Buf(n: 1)\n    b.plain(2) + 1\n")
+        expect(w_op.join("|")).to_contain("an operand")
+
+        val w_eq = collect_warnings("eq", "fn go() -> bool:\n    var b = Buf(n: 1)\n    b.plain(2) == 0\n")
+        expect(w_eq.join("|")).to_contain("an operand")
+
+        val w_if = collect_warnings("ifcond", "fn go() -> i64:\n    var b = Buf(n: 1)\n    if b.plain(2): 1 else: 2\n")
+        expect(w_if.join("|")).to_contain("a condition")
+
+        val w_str = collect_warnings("interp", "fn go() -> text:\n    var b = Buf(n: 1)\n    \"\{b.plain(2)\}\"\n")
+        expect(w_str.join("|")).to_contain("a string interpolation")
+
+        val w_asg = collect_warnings("assign", "fn go() -> i64:\n    var b = Buf(n: 1)\n    var x = 0\n    x = b.plain(2)\n    x\n")
+        expect(w_asg.join("|")).to_contain("an assignment")
+
+    it "does not warn on discarded calls or undeclared value-returning methods":
+        step("Verify zero false positives for statement/discard calls and value-returning methods")
+        val w_ok = collect_warnings("ok",
+            "fn go() -> i64:\n" +
+            "    var b = Buf(n: 3)\n" +
+            "    b.plain(4)\n" +
+            "    val _ignored = b.bare_ret(5)\n" +
+            "    val a = b.read()\n" +
+            "    val c = b.give(2)\n" +
+            "    val d = b.tail_call(6)\n" +
+            "    a + c + d\n")
+        expect(w_ok).to_equal([])
+
+    if host_os() != "linux":
+        skip("runs void and value-returning imported methods natively", "the link line uses Linux linker flags")
+    else:
+        it "returns real values for undeclared value-returning methods and () for void methods natively":
+            step("Compile and run multi-module native prevention program")
+            val main_native =
+                "use void_prev_nat_lib.\{Buf\}\n\n" +
+                "fn main() -> i64:\n" +
+                "    var b = Buf(n: 3)\n" +
+                "    val u1 = b.plain(4)\n" +
+                "    val u2 = b.bare_ret(5)\n" +
+                "    val r = b.read()\n" +
+                "    val g = b.give(2)\n" +
+                "    val t = b.tail_call(6)\n" +
+                "    print \"\{u1\} \{u2\} \{r\} \{g\} \{t\}\"\n" +
+                "    0\n"
+            expect(native_modules_output(["void_prev_nat_lib", "void_prev_nat_main"], [PREV_LIB_SRC, main_native], "importer_void_method_prev")).to_equal("() () 5 7 60\n")
