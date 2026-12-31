@@ -1359,6 +1359,27 @@ impl Lowerer {
         if args.iter().any(|a| matches!(a.value, Expr::StructSpread(_))) {
             return self.lower_ctor_with_spread(callee, args, ctx);
         }
+        // A direct call of a local closure that leaves out defaulted arguments.
+        if let Expr::Identifier(name) = callee {
+            let defaults = ctx.lookup(name).and_then(|slot| ctx.closure_param_defaults.get(&slot));
+            if let Some(omitted) = defaults.and_then(|d| d.get(args.len()..)).filter(|d| !d.is_empty()) {
+                let positional = args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)));
+                let filled: Option<Vec<ast::Argument>> = omitted
+                    .iter()
+                    .map(|d| d.clone().filter(Self::is_constant_default).map(|d| ast::Argument::new(None, d)))
+                    .collect();
+                let Some(filled) = filled.filter(|_| positional) else {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to closure `{name}` omits an argument whose default is not a call-site constant; \
+                         pass the argument explicitly"
+                    )));
+                };
+                let mut full_args = args.to_vec();
+                full_args.extend(filled);
+                self.expected_target_type = call_expected_target;
+                return self.lower_call(orig_callee, &full_args, ctx);
+            }
+        }
         // Check for special builtins: generator, future, spawn, await, print, etc.
         if let Expr::Identifier(name) = callee {
             if let Some(erased) = self.lower_record_unit_ctor(name, args, ctx)? {

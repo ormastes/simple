@@ -2124,6 +2124,7 @@ impl Lowerer {
                 .map(|name| ast::LambdaParam {
                     name: name.clone(),
                     ty: None,
+                    default: None,
                 })
                 .collect();
 
@@ -7870,6 +7871,9 @@ fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifie
             // Nested lambda params shadow the outer scope, so they are not free.
             let mark = bound.len();
             for p in params {
+                if let Some(default) = &p.default {
+                    collect_identifiers_recursive(default, bound, identifiers);
+                }
                 bound.push(p.name.clone());
             }
             collect_identifiers_recursive(body, bound, identifiers);

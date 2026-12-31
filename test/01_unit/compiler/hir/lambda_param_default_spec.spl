@@ -1,0 +1,57 @@
+# @cover src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-COMPILER
+"""Parameter defaults of lambdas and nested functions in the pure-Simple
+frontend, HIR lowering and HIR interpreter (todo 48). The seed twin is
+test/03_system/feature/usage/parser_default_keyword_spec.spl.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_main(body: text) -> text:
+    run_source("fn main() -> i64:\n" + body)
+
+fn run_source(source: text) -> text:
+    val ast = parse_full_frontend(source, "lambda_default.spl", "lambda_default", Logger(level: 0))
+    var lowering = HirLowering.with_filename("lambda_default.spl")
+    val hir = lowering.lower_module(ast)
+    if lowering.errors.len() > 0:
+        return "HIR:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+describe "lambda parameter defaults (pure-Simple)":
+    it "fills an omitted argument and keeps a given one":
+        expect(run_main("    val f = \\x = 10: x * 2\n    f() * 100 + f(5)\n")).to_equal("2010")
+
+    it "accepts a default in the list, grouped, typed and pipe forms":
+        expect(run_main("    val f = \\x, y = 3: x * 10 + y\n    f(1) * 100 + f(1, 2)\n")).to_equal("1312")
+        expect(run_main("    val f = \\(x, y = 4): x * 10 + y\n    f(1) * 100 + f(1, 2)\n")).to_equal("1412")
+        expect(run_main("    val f = fn(x: i64, y: i64 = 6) -> i64: x * 10 + y\n    f(1) * 100 + f(1, 2)\n")).to_equal("1612")
+        expect(run_main("    val f = |x = 7| x + 1\n    f() * 100 + f(1)\n")).to_equal("802")
+
+    it "fills a default of a nested function":
+        expect(run_main("    fn f(x: i64 = 10) -> i64:\n        x * 3\n    f() * 100 + f(2)\n")).to_equal("3006")
+
+    it "refuses to leave out an argument that has no usable default":
+        expect(run_main("    val f = \\x, y = 2: x + y\n    f()\n")).to_contain("[E-CLOSURE-ARITY]")
+        expect(run_main("    val k = 1\n    val f = \\x = k: x\n    f()\n")).to_contain("[E-CLOSURE-DEFAULT]")
+        expect(run_main("    val k = 1\n    val f = \\x = k: x\n    f(4)\n")).to_equal("4")
+
+    it "fills the default of a module-level val":
+        expect(run_source("val h = \\x = 10: x * 2\nfn main() -> i64:\n    h() * 100 + h(1)\n")).to_equal("2002")
+
+    it "does not use the first default of a var that holds another closure":
+        val local_var = "    var f: fn(i64) -> i64 = \\x = 10: x * 2\n    f = \\x = 7: x + 1\n"
+        expect(run_main(local_var + "    f(1)\n")).to_equal("2")
+        expect(run_main(local_var + "    f()\n")).to_contain("ERR:missing argument")
+        val module_var = "var g: fn(i64) -> i64 = \\x = 10: x * 2\nfn main() -> i64:\n    g = \\x = 7: x + 1\n"
+        expect(run_source(module_var + "    g()\n")).to_contain("ERR:missing argument")

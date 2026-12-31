@@ -3147,6 +3147,25 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        let statements = self.lower_node_inner(node, ctx)?;
+        if let Node::Let(ast::LetStmt {
+            pattern: Pattern::Identifier(name),
+            value: Some(Expr::Lambda { params, .. }),
+            mutability: Mutability::Immutable,
+            ..
+        }) = node
+        {
+            if params.iter().any(|p| p.default.is_some()) {
+                if let Some(slot) = ctx.lookup(name) {
+                    let defaults = params.iter().map(|p| p.default.clone()).collect();
+                    ctx.closure_param_defaults.insert(slot, defaults);
+                }
+            }
+        }
+        Ok(statements)
+    }
+
+    fn lower_node_inner(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
         if let Some(span) = node.span() {
             self.current_stmt_line = Some(span.line);
         }
@@ -4925,6 +4944,7 @@ impl Lowerer {
                         .map(|p| ast::LambdaParam {
                             name: p.name.clone(),
                             ty: p.ty.clone(),
+                            default: p.default.clone(),
                         })
                         .collect(),
                     body: Box::new(Expr::DoBlock(f.body.statements.clone())),
