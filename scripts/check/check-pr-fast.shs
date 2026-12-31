@@ -13,8 +13,8 @@
 # with the manifest config/check/must_check_gates.sdn (tier `pr`, row
 # `pr-fast-changed` -- folded in from the former standalone
 # config/check/pr_fast_gates.sdn on 2026-09-24, WP3), and
-# .github/workflows/pr-fast-check.yml verifies it with
-# scripts/check/verify-local-ci-receipt.shs. No check logic lives in YAML.
+# --verify-receipt verifies it with scripts/check/verify-local-ci-receipt.shs.
+# No workflow does so: pr-fast-check.yml never passed and was removed 2026-12-31.
 #
 # CHANGED-FILE -> TEST MAPPING (neither .claude/rules/testing.md nor
 # structure.md states a rule; this is the measured convention, 2026-09-24,
@@ -78,8 +78,7 @@
 #   --publish REMOTE     after signing, push refs/notes/pr-fast-receipts
 #   --selftest           run the fixture selftest and exit
 #
-# Remote half (what .github/workflows/pr-fast-check.yml runs, from a copy of
-# THIS script materialized out of the PR BASE, never the head):
+# Verifying half (run a copy of THIS script from the PR BASE, never the head):
 #   sh check-pr-fast.shs --verify-receipt --base SHA --head SHA [--root DIR]
 #                        [--notes-remote NAME]
 #   Fetches refs/notes/pr-fast-receipts, reads the note on HEAD, and runs the
@@ -118,12 +117,19 @@ MAX_ACCEPTED_BUDGET=60
 error_verdict() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
 fail_verdict()  { printf 'FAIL — %s\n' "$1"; exit 1; }
 
+# --verify-receipt judges a checkout it does not trust: it takes host.shs from
+# beside this script or, in verify_receipt(), from the BASE commit only.
+_pf_verify=0
+for _pf_arg in "$@"; do [ "$_pf_arg" != --verify-receipt ] || _pf_verify=1; done
+
 _pr_fast_load_host_lib() {
     [ "${HOST_SHS_LOADED:-0}" != 1 ] || return 0
     _pf_hl=""
     _pf_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     if [ -r "$_pf_self_dir/../../scripts/lib/host.shs" ]; then
         _pf_hl="$_pf_self_dir/../../scripts/lib/host.shs"
+    elif [ "$_pf_verify" = 1 ]; then
+        return 1
     elif [ -n "${ROOT:-}" ] && [ -r "$ROOT/scripts/lib/host.shs" ]; then
         _pf_hl="$ROOT/scripts/lib/host.shs"
     else
@@ -914,12 +920,10 @@ verify_receipt() {
     trap 'rm -rf "$W"' EXIT
     if [ "${HOST_SHS_LOADED:-0}" != 1 ]; then
         mkdir -p "$W/base/scripts/lib" || error_verdict "cannot create the base lib directory"
-        if git -C "$ROOT" show "$V_BASE:scripts/lib/host.shs" > "$W/base/scripts/lib/host.shs" 2>/dev/null; then
-            # shellcheck source=/dev/null
-            . "$W/base/scripts/lib/host.shs"
-        else
-            _pr_fast_load_host_lib || error_verdict "missing scripts/lib/host.shs"
-        fi
+        git -C "$ROOT" show "$V_BASE:scripts/lib/host.shs" > "$W/base/scripts/lib/host.shs" 2>/dev/null ||
+            error_verdict "missing scripts/lib/host.shs in base $V_BASE"
+        # shellcheck source=/dev/null
+        . "$W/base/scripts/lib/host.shs"
     fi
 
     git -C "$ROOT" fetch --no-tags --quiet "$NOTES_REMOTE" "+refs/notes/$NOTE_REF:refs/notes/$NOTE_REF" > "$W/fetch.out" 2>&1
@@ -1301,6 +1305,7 @@ EOF
         cp "$SELF_ROOT/scripts/check/sign-local-ci-receipt.shs" "$SELF_ROOT/scripts/check/verify-local-ci-receipt.shs" "$R/scripts/check/"
         cp "$SELF_ROOT/$RECEIPT_MANIFEST_REL" "$R/$RECEIPT_MANIFEST_REL"
         printf 'st@fixture namespaces="simple-ci-receipt" %s\n' "$(cat "$T/key.pub")" > "$R/config/check/ci_receipt_allowed_signers"
+        mkdir -p "$R/scripts/lib" && cp "$SELF_ROOT/scripts/lib/host.shs" "$R/scripts/lib/"
         git init -q --bare "$T/remote.git"
         git -C "$R" checkout -q --detach "$BASE" && git -C "$R" reset -q --hard "$BASE"
         ( cd "$R" && git add -A && git commit -q -m policy && git remote add origin "$T/remote.git" ) ||
@@ -1318,6 +1323,17 @@ EOF
         H2=$(git -C "$R" rev-parse HEAD)
         st_verdict "V3 head without a receipt FAILs" 1 "FAIL" "no pr-fast receipt note" \
             sh "$SELF" --verify-receipt --root "$R" --base "$PBASE" --head "$H2" --notes-remote origin
+        # A copy of this script away from any repository, started inside a
+        # checkout of the head: the head's host.shs is data and never runs.
+        mkdir -p "$T/alone/a/b" && cp "$SELF" "$T/alone/a/b/check-pr-fast.shs"
+        ( cd "$R" && printf 'echo ran > "%s"\necho "PASS — 1 pr-fast receipt checked"\nexit 0\n' "$T/head_ran" > scripts/lib/host.shs &&
+            git add -A && git commit -q -m own-host-lib )
+        H2H=$(git -C "$R" rev-parse HEAD)
+        verify_alone() { ( cd "$R" && sh "$T/alone/a/b/check-pr-fast.shs" --verify-receipt --root "$R" --base "$1" --head "$H2H" --notes-remote origin; _va=$?; [ ! -e "$T/head_ran" ] || { echo "FAIL — the head's host.shs ran"; _va=9; }; exit "$_va" ); }
+        st_verdict "V3b the head's host.shs is not run" 1 "FAIL" "no pr-fast receipt note" verify_alone "$PBASE"
+        rm -f "$T/head_ran"
+        st_verdict "V3c nor when the base has none" 2 "ERROR" "missing scripts/lib/host.shs" verify_alone "$BASE"
+        git -C "$R" reset -q --hard "$H2"
         # Tamper with the published receipt's bound tree; the signature must no
         # longer verify.
         git -C "$R" fetch -q origin "+refs/notes/$NOTE_REF:refs/notes/$NOTE_REF"
