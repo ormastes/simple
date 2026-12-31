@@ -1,0 +1,547 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A repeated struct store writes into the block its target already owns
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+`f = e` and `h.s = e` in a loop took one new block a round and dropped the old
+one. The lowering now fills the target's own block again when nothing else can
+hold that block. The block is named by a hidden word: 0 until the first store,
+then the block that store made. A store refills only while the target still
+holds the named block, and copies otherwise.
+
+Every program is lowered twice, with the Cranelift JIT passes and with the
+ahead-of-time (LLVM) passes, and both results run on the kernel-facing JIT lane.
+The refused programs give a name, a list, a closure or a call the chance to hold
+the block: they must have no refill at all, and with the ahead-of-time passes
+they must give the values of a copy. (With the JIT passes a plain store still
+shares the source, see native_struct_assignment_shares_value_2026-12-30.md.)
+"""
+
+# @tag: unit, compiler, backend, jit, memory
+
+use std.spec.*
+use std.io_runtime.{file_read, host_os}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult, CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val TYPES = r"""struct S:
+    a: i64
+    b: i64
+struct F:
+    x: f64
+    k: i64
+    on: bool
+struct H:
+    s: S
+    n: i64
+struct T:
+    name: text
+    k: i64
+struct O:
+    s: S?
+struct G<T>:
+    v: T
+    k: i64
+struct L:
+    xs: [i64]
+    d: Dict<text, i64>
+class Keep:
+    var s: S
+"""
+
+val READERS = r"""fn back(k: Keep) -> S: k.s
+fn change(k: Keep): k.s.a = 1
+fn replace(k: Keep): k.s = S(a: 1, b: 1)
+fn first(xs: [S]) -> i64:
+    for x in xs: return x.a
+    0
+fn change_and_read(p: S, k: Keep) -> i64:
+    change(k)
+    p.a
+fn replace_and_read(p: S, k: Keep) -> i64:
+    replace(k)
+    p.a
+"""
+
+fn lowered(src: text, aot: bool, suspends: bool = false) -> MirModule:
+    # The JIT release passes are on only with the Cranelift lane installed.
+    if not install_selected_k1_backend_table_v1(): fail("no Cranelift JIT lane")
+    val content = TYPES + src
+    val ast = parse_full_frontend(content, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "app/main.spl", content: content, module_name: "app.main")]).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    var hir = lowering.lower_module(ast)
+    if suspends:
+        # `async fn` needs the whole async library; the flag is all that the plan reads.
+        for id in hir.functions.keys():
+            var suspended = hir.functions[id]
+            suspended.has_suspension = true
+            hir.functions[id] = suspended
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var o = CompileOptions.default()
+    o.mode = if aot: CompileMode.Aot else: CompileMode.Jit
+    o.backend = if aot: "llvm" else: "cranelift"
+    var m = MirLowering.new_for_target(hir.symbols, mir_target_context_from("aarch64-unknown-linux-gnu", "aarch64", "linux", o.backend, -1))
+    m.use_release_passes(driver_mir_release_passes(o))
+    m.prescan_module_struct_names(providers, "app.main")
+    val mir = m.lower_module(hir)
+    for e in m.errors:
+        if e.fatal: fail("lowering failed: {e.message}")
+    mir
+
+fn refills(mir: MirModule) -> i64:
+    var count = 0
+    for f in mir.functions.values():
+        for b in f.blocks:
+            if (b.label ?? "").contains("struct_refill_own"): count = count + 1
+    count
+
+fn run(mir: MirModule) -> text:
+    match k1_jit_lane_run_modules_v1([mir]):
+        case Success(value): value ?? "nil"
+        case CodegenError(m): "codegen: " + m
+        case RuntimeError(m): "runtime: " + m
+        case _: "other"
+
+fn check_program(src: text, stores: i64, expected: text):
+    for aot in [false, true]:
+        val mir = lowered(src, aot)
+        expect("aot={aot} refills={refills(mir)}").to_equal("aot={aot} refills={stores}")
+        # Without a refill the JIT passes still share the source: values are checked for the copy only.
+        if aot or stores > 0:
+            expect("aot={aot} {run(mir)}").to_equal("aot={aot} {expected}")
+
+fn check_refills(src: text, stores: i64, expected: text): check_program(src, stores, expected)
+fn check_refused(src: text, expected: text): check_program(src, 0, expected)
+
+fn check_shape(src: text, stores: i64):
+    """Lists, closures and options need runtime calls this JIT lane does not link: their values are pinned by
+    the native fixture test/fixtures/native/struct_assign_refill."""
+    for aot in [false, true]:
+        expect("aot={aot} refills={refills(lowered(src, aot))}").to_equal("aot={aot} refills={stores}")
+
+val BOTH = [false, true]
+
+fn check_reader(reader: text, kept: text, passes: [bool]):
+    """`kept` stays 3 when the field of the object it was read from is changed in place or stored anew."""
+    for change in ["change", "replace"]:
+        val src = READERS + "fn main() -> i64:\n    val home = Keep(s: S(a: 3, b: 4))\n    " + reader + "\n    " + change + "(home)\n    " + kept + " * 10 + home.s.a\n"
+        for aot in passes:
+            expect("{change} aot={aot} {run(lowered(src, aot))}").to_equal("{change} aot={aot} 31")
+
+fn rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn memory_program(rounds: i64) -> text:
+    r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < ROUNDS:
+        f = e
+        f.a = i
+        h.s = e
+        h.s.b = 1
+        t = t + e.a + f.a + f.b + h.s.b
+        i = i + 1
+    t
+""".replace("ROUNDS", rounds.to_text())
+
+describe "a struct store into a block only the target holds":
+    it "refills a local and leaves the source alone":
+        check_refills(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        f = e
+        f.a = i
+        t = t + e.a + f.a + f.b
+        i = i + 1
+    t
+""", 1, "502500")
+
+    it "refills a struct field and leaves the source alone":
+        check_refills(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        h.s = e
+        h.s.a = i
+        t = t + e.a + h.s.a + h.s.b
+        i = i + 1
+    t
+""", 1, "502500")
+
+    it "keeps the first source apart when the target was made from it":
+        check_refills(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 5, b: 6)
+    var h = H(s: e, n: 0)
+    h.s = g
+    h.s.a = 9
+    h.s = g
+    h.s.b = 8
+    e.a * 1000 + e.b * 100 + g.a * 10 + g.b + h.s.a * 10000 + h.s.b * 100000
+""", 2, "851256")
+
+    it "copies floats and flags, and text by the rule of a field store":
+        check_refills(r"""fn main() -> i64:
+    var e = F(x: 2.5, k: 3, on: true)
+    var f = F(x: 0.0, k: 0, on: false)
+    var u = T(name: "one", k: 1)
+    var v = T(name: "two", k: 2)
+    var t = 0
+    var i = 0
+    while i < 10:
+        f = e
+        f.k = i
+        v = u
+        v.k = i
+        if f.on and f.x == 2.5 and v.name == "one" and u.k == 1: t = t + e.k + f.k
+        i = i + 1
+    t
+""", 2, "75")
+
+    it "refills from a source made anew in each round":
+        check_refills(r"""fn main() -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 10:
+        var e = S(a: i, b: 1)
+        f = e
+        f.b = 5
+        t = t + e.a + e.b * 10 + f.a + f.b
+        i = i + 1
+    t * 10 + f.a
+""", 1, "2409")
+
+    it "refills in both arms, after a break and in a returned local":
+        check_refills(r"""fn pick(n: i64) -> S:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 3, b: 4)
+    var f = S(a: 0, b: 0)
+    var i = 0
+    while true:
+        if i % 2 == 0: f = e
+        else: f = g
+        f.b = f.b + i
+        if i == n: break
+        i = i + 1
+    f
+fn main() -> i64:
+    val x = pick(4)
+    val y = pick(5)
+    x.a * 1000 + x.b * 100 + y.a * 10 + y.b
+""", 2, "1639")
+
+    it "refills from list elements, and keeps them":
+        check_shape(r"""fn main() -> i64:
+    var xs = [S(a: 1, b: 2), S(a: 3, b: 4)]
+    var best = xs[0]
+    var t = 0
+    var i = 0
+    while i < 10:
+        best = xs[i % 2]
+        t = t + best.a
+        best.a = 50
+        i = i + 1
+    t * 100 + xs[0].a * 10 + xs[1].a
+""", 1)
+
+    it "takes a new block after a store it did not make":
+        check_refills(r"""fn mk(i: i64) -> S: S(a: i, b: i)
+fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 4:
+        f = e
+        f.a = 10
+        t = t + f.a + f.b
+        f = mk(i)
+        f.b = 7
+        t = t + f.a + f.b
+        i = i + 1
+    t * 10 + e.a
+""", 1, "821")
+
+describe "a struct store into a block something else may hold":
+    it "refuses a struct with a struct inside, and both sides stay apart":
+        check_refused(r"""fn main() -> i64:
+    var p = H(s: S(a: 1, b: 2), n: 3)
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < 10:
+        q = p
+        q.s.a = i
+        t = t + p.s.a + q.s.a + q.n
+        i = i + 1
+    p.s.b = 7
+    t * 100 + p.s.b * 10 + q.s.b
+""", "8572")
+
+    it "refuses a struct with a list or dict inside, and both sides stay apart":
+        check_shape(r"""fn main() -> i64:
+    var p = L(xs: [1, 2], d: {"k": 1})
+    var q = L(xs: [0], d: {})
+    var i = 0
+    while i < 3:
+        q = p
+        q.xs.push(i)
+        q.d["k"] = 5
+        i = i + 1
+    p.xs.push(9)
+    p.xs.push(9)
+    p.xs.len() * 100 + q.xs.len() * 10 + (p.d["k"] ?? 0)
+""", 0)
+
+    it "refuses a list element, also one read into another name":
+        check_shape(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var xs = [S(a: 3, b: 4)]
+    val b = xs[0]
+    xs[0] = e
+    xs[0].a = 9
+    b.a * 100 + e.a * 10 + xs[0].a
+""", 0)
+
+    it "refuses a field that was read into another name":
+        check_refused(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var h = H(s: S(a: 3, b: 4), n: 0)
+    h.s = e
+    val b = h.s
+    e.a = 5
+    h.s = e
+    h.s.b = 9
+    b.a * 100 + b.b * 10 + h.s.a
+""", "125")
+
+    it "refuses a local that a second name shares, and the second name keeps its value":
+        for aot in [false, true]:
+            val mir = lowered(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var e2 = S(a: 3, b: 4)
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 3:
+        f = e
+        val g = f
+        f = e2
+        t = t * 100 + g.a * 10 + f.a
+        i = i + 1
+    t
+""", aot)
+            expect("aot={aot} refills={refills(mir)} {run(mir)}").to_equal("aot={aot} refills=0 131313")
+
+    it "refuses a target a closure captures":
+        check_shape(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    val g = \: f.a
+    f = e
+    f.b = 9
+    e.b * 10 + g() * 0 + f.b
+""", 0)
+
+    it "refuses a target stored in a list or a class instance":
+        check_shape(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    var g = S(a: 5, b: 6)
+    var xs: [S] = []
+    xs.push(f)
+    var k = Keep(s: g)
+    f = e
+    f.b = 9
+    g = e
+    g.b = 8
+    xs[0].a * 1000 + xs[0].b * 100 + k.s.a * 10 + k.s.b
+""", 0)
+
+    it "refuses a target passed to a call, also from its own new value":
+        check_refused(r"""fn next(p: S) -> S: S(a: p.a + 1, b: p.b)
+fn look(p: S) -> i64: p.a
+fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    var g = S(a: 7, b: 8)
+    f = next(f)
+    f.b = 5
+    g = e
+    g.b = look(g)
+    f.a * 1000 + f.b * 100 + g.a * 10 + g.b
+""", "4511")
+
+    it "refuses a field of an object another road reaches":
+        # `kept` and the parameter were read through another name: the second store must not change them.
+        check_refused(r"""fn reach(k: Keep) -> Keep: k
+fn read(k: Keep) -> S: k.s
+fn look(p: S, k: Keep, e: S, g: S) -> i64:
+    var m = reach(k)
+    m.s = e
+    m.s = g
+    p.a * 10 + p.b
+fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 3, b: 4)
+    val home = Keep(s: S(a: 0, b: 0))
+    var h = reach(home)
+    h.s = e
+    val kept = read(home)
+    h.s = g
+    val seen = kept.a * 10 + kept.b
+    h.s = e
+    val argument = look(home.s, home, g, S(a: 5, b: 6))
+    seen * 10000 + argument * 100 + h.s.a * 10 + h.s.b
+""", "121256")
+
+    it "refuses a field of a struct that came from a call or a whole store":
+        check_shape(r"""var room: H = H(s: S(a: 0, b: 0), n: 0)
+fn reach() -> H: room
+fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var h = reach()
+    var k = H(s: S(a: 0, b: 0), n: 0)
+    h.s = e
+    k = reach()
+    k.s = e
+    h.s = e
+    k.s = e
+    h.s.a + k.s.b
+""", 0)
+
+    it "refuses a store of the target into itself":
+        check_refused(r"""fn main() -> i64:
+    var f = S(a: 3, b: 4)
+    var h = H(s: S(a: 5, b: 6), n: 0)
+    f = f
+    f.a = 1
+    h.s = h.s
+    h.s.a = 2
+    f.a * 1000 + f.b * 100 + h.s.a * 10 + h.s.b
+""", "1426")
+
+    it "refuses a local declared with an option or any":
+        check_shape(r"""fn main() -> i64:
+    val e = S(a: 1, b: 2)
+    var f: S? = S(a: 3, b: 4)
+    var g: any = S(a: 5, b: 6)
+    f = e
+    g = e
+    e.a
+""", 0)
+
+    it "refuses the store of a larger struct into the block of a smaller one":
+        check_shape(r"""struct Wide:
+    a: i64
+    b: i64
+    c: i64
+fn main() -> i64:
+    val e = S(a: 1, b: 2)
+    val w = Wide(a: 3, b: 4, c: 5)
+    var f = S(a: 0, b: 0)
+    f = e
+    f = w
+    e.a + w.c
+""", 1)
+
+    it "refuses an optional payload and a generic struct":
+        check_shape(r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var o = O(s: Some(S(a: 3, b: 4)))
+    var p = G<i64>(v: 5, k: 6)
+    var q = G<i64>(v: 0, k: 0)
+    o.s = Some(e)
+    q = p
+    q.k = 7
+    e.a * 1000 + p.v * 100 + p.k * 10 + q.k
+""", 0)
+
+    it "refuses in a function that suspends":
+        val src = r"""fn main() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = 5
+    e.a + f.a
+"""
+        expect(refills(lowered(src, true))).to_equal(1)
+        expect(refills(lowered(src, true, suspends: true))).to_equal(0)
+
+    it "refuses a parameter and a module variable":
+        check_refused(r"""var shared: S = S(a: 0, b: 0)
+fn change(p: S, e: S) -> i64:
+    var q = p
+    shared = e
+    shared.b = 9
+    q.a + e.b * 10
+fn main() -> i64:
+    change(S(a: 3, b: 4), S(a: 1, b: 2)) + shared.b * 100
+""", "923")
+
+    if host_os() == "linux":
+        it "does not grow the memory over 3 million rounds":
+            # Cranelift tags struct addresses: a tag test for untagged ones alone never refilled here.
+            # The ahead-of-time side is measured by native_struct_store_refill_spec.
+            expect(run(lowered(memory_program(10), false))).to_equal("85")
+            val long = lowered(memory_program(3000000), false)
+            val before = rss_kb()
+            expect(run(long)).to_equal("4500010500000")
+            val grown = rss_kb() - before
+            expect(before).to_be_greater_than(0)
+            expect(grown).to_be_less_than(16384)
+
+describe "a reader of a struct field through one name of an object":
+    # The guard for a wider plan: a field may be refilled in an object with a second name only while all of these copy.
+    # The same forms run natively in test/fixtures/native/struct_assign_refill.
+    it "copies into a name":
+        check_reader("val kept = home.s", "kept.a", BOTH)
+    it "copies a returned value":
+        check_reader("val kept = back(home)", "kept.a", BOTH)
+    it "copies into a struct literal":
+        check_reader("val kept = H(s: home.s, n: 0)", "kept.s.a", BOTH)
+    it "copies into a class literal":
+        check_reader("val kept = Keep(s: home.s)", "kept.s.a", BOTH)
+    it "copies in a store into a local":
+        check_reader("var kept = S(a: 0, b: 0)\n    kept = home.s", "kept.a", BOTH)
+    it "copies in a store into a field":
+        check_reader("var kept = H(s: S(a: 0, b: 0), n: 0)\n    kept.s = home.s", "kept.s.a", BOTH)
+    it "copies a pushed list element, with the ahead-of-time passes":
+        # The JIT passes share it: 11, native_struct_assignment_shares_value_2026-12-30.md, open 2. A wider plan needs that first.
+        check_reader("var kept: [S] = []\n    kept.push(home.s)", "first(kept)", [true])
+    it "copies a call argument":
+        check_reader("val kept = change_and_read(home.s, home)", "kept", BOTH)
+        check_reader("val kept = replace_and_read(home.s, home)", "kept", BOTH)
