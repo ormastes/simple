@@ -21,10 +21,30 @@ dictionaries of the argument.
 | calls itself with the whole parameter | 137 ms (one run) |
 | calls a method of a struct: `stack[0].value()` | 50 to 138 ms (three runs) |
 
+## More forms, measured on 7a5f7e5a99e
+
+Windows, native, release source run by a seed, busy PC, median of six rounds. 2,000 entries, 100 calls, everything in one
+file. An accepted form takes 0.1 to 0.2 ms.
+
+| Form in the body | Time |
+|---|---|
+| pushes a call's result: `stack.push(negated(a))` | 87 ms |
+| `val r = checked(a)?`, then returns `Ok(...)` | 94 ms |
+| pushes an `if`: `stack.push(if a.num < 0: Quantity(...) else: a)` | 77 ms |
+| calls nothing, but returns `Ok(...)` or `Err(...)` | 131 ms |
+
+`?` itself is not refused (read in the source). A function that uses it returns a `Result`, so it ends in `Ok(...)`, and that is
+the refused form.
+
+A way around for the first: `val r = negated(a)`, then push a new struct built from the fields of `r`: 0.2 ms.
+The evaluator of `ormastes/simple-engineering` has all of these forms and also calls another file, see
+`struct_param_copied_when_callee_is_imported_2026-12-31`. The programs are described there.
+
 ## What a repair has to prove
 
 - **Call result:** the callee returns a fresh struct. A function can return an entry of its parameter without a copy
   (form (a) of `struct_read_from_list_shares_with_its_place_2026-12-31`), so a call result is not fresh by itself.
+  The record of that form says c072ae26b37 repairs it. Check that natively before relying on it.
 - **Recursion:** a function met again while it is audited is refused. It can be accepted when the whole group passes.
 - **Method:** the body of the method that is called, which must be the only one that the call can reach.
 
