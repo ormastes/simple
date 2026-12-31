@@ -1,6 +1,8 @@
 # Temporary, only on branch work/r5-caret-ide-trial-20261231, never merged.
 # Builds and runs the specs of simple-caret-suite (#102) and simple-ide (#55) with the
-# compiler and library of release commit 3bc027ac5fe, 13 GB for each job, no swap.
+# compiler and library of release commit 3bc027ac5fe, second round: memory, swap and
+# time as in their own CI, 240 minutes for a build, at most 4 jobs at once.
+# Caret runs with two patches that are not reviewed yet (.github/trial).
 name: tmp r5 caret ide trial
 
 on:
@@ -12,19 +14,54 @@ permissions:
   actions: read
 
 concurrency:
-  group: tmp-r5-caret-ide-trial
+  group: tmp-r5-caret-ide-trial-2
   cancel-in-progress: false
 
 env:
   COMPILER_SHA256: c78c65cd4b1f59d8768e1a94f8dcd04caf2b14e652d9c722b113816544141264
 
 jobs:
-  # A fault of this file or of the package shows here, before 40 jobs start.
-  ready:
+  caret:
+    name: Caret ${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    outputs:
-      groups: ${{ steps.groups.outputs.groups }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # Other sessions need runners for their required checks.
+      max-parallel: 2
+      matrix:
+        group:
+          - test/03_system/app/orchestrator/feature/container_primary_attach_v1_spec.spl
+          - test/03_system/app/orchestrator/feature/container_terminal_session_v1_spec.spl
+          - devhub-1
+          - devhub-2
+          - with_devhub-1
+          - other-1
+          - compiler-1
+          - llm_caret-1
+          - large_g-1
+          - large_c-1
+          - llm_caret-2
+          - graphics-1
+          - large_e-1
+          - llm_caret-3
+          - large_a-1
+          - llm_caret-4
+          - provider_cli-1
+          - llm_caret-5
+          - large_b-1
+          - large_d-1
+          - orchestrator-1
+          - scv-1
+          - large_f-1
+          - scv_merge-1
+          - devhub-3
+          - with_scv-1
+          - scv-2
+          - scv-3
+          - browser-1
+          - llm_caret-6
+          - orchestrator-2
     steps:
       - &caret
         name: simple-caret-suite, head of 102
@@ -138,34 +175,45 @@ jobs:
             sed -i '/complete_library/d' scripts/ci/run_specs.shs
             sed -i '/ | waits for the next release candidate/d' test/specs_not_in_ci.txt
           fi
-          # Name, then a command: 13 GB for it and its children, no swap. The compiler is
+          # Name, then a command, with $LIMITS for it and its children. The compiler is
           # killed, this script is not.
           cat > "$RUNNER_TEMP/inside.sh" <<'E'
           name=$1; shift; s=$(date +%s); rc=0
-          /usr/bin/time -o "$RUNNER_TEMP/rss" -f %M timeout -k 30 5280 "$@" || rc=$?
+          /usr/bin/time -o "$RUNNER_TEMP/rss" -f %M timeout -k 30 18000 "$@" || rc=$?
           g=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
           modules=$(cat build/*.log 2>/dev/null | tr -d '\0' | grep -aoE '(done|current)=[0-9]+ total=[0-9]+' | tail -n 1)
           units=$(cat build/*.log 2>/dev/null | tr -d '\0' | grep -aoE 'unit-dispatch total=[0-9]+' | tail -n 1)
-          echo "TRIAL $name: exit=$rc minutes=$((($(date +%s) - s) / 60)) largest_process_mb=$(($(tail -n 1 "$RUNNER_TEMP/rss") / 1024)) group_peak_mb=$(($(cat "$g/memory.peak") / 1048576)) killed=$(sed -n 's/^oom_kill //p' "$g/memory.events") last_progress=[$modules] [$units]" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "TRIAL $name: exit=$rc minutes=$((($(date +%s) - s) / 60)) largest_process_mb=$(($(tail -n 1 "$RUNNER_TEMP/rss") / 1024)) group_peak_mb=$(($(cat "$g/memory.peak") / 1048576)) swap_peak_mb=$(($(cat "$g/memory.swap.peak") / 1048576)) killed=$(sed -n 's/^oom_kill //p' "$g/memory.events") last_progress=[$modules] [$units]" | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
           E
           cat > "$RUNNER_TEMP/capped.sh" <<'E'
-          exec sudo -E systemd-run --scope -q --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue \
+          exec sudo -E systemd-run --scope -q --uid="$(id -u)" --gid="$(id -g)" $LIMITS -p OOMPolicy=continue \
             env PATH="$PATH" HOME="$HOME" bash "$RUNNER_TEMP/inside.sh" "$@"
           E
-          sudo swapoff -a; free -m; df -h . | tail -n 1
+          # As the CI of both repositories does.
+          swap=/swap.specs
+          if mountpoint -q /mnt && [ "$(df --output=avail -k /mnt | tail -1)" -gt 27000000 ]; then swap=/mnt/swap.specs; fi
+          sudo fallocate -l 24G "$swap"; sudo chmod 600 "$swap"; sudo mkswap "$swap"; sudo swapon "$swap"
+          free -m; df -h . | tail -n 1
           "$sdk/bin/simple" --version 2>&1 | head -n 3 || true
-      - name: Spec groups
-        id: groups
-        run: |
-          groups=$(sh scripts/ci/spec_groups.shs)
-          echo "$groups"; sh scripts/ci/spec_groups.shs counts
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
-      - name: A wrong expectation is built, fails and names its line
+      - name: The two patches of this trial
+        uses: actions/checkout@v5
+        with:
+          path: _trial
+          persist-credentials: false
+          sparse-checkout: .github/trial
+      - name: Build and run, with fixes that are not reviewed
         shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
-          export BUILD_SECONDS=1500
-          bash "$RUNNER_TEMP/capped.sh" prove-red sh scripts/ci/run_specs.shs --prove-red
+          set -euo pipefail
+          mv _trial "$RUNNER_TEMP/trial"; p=$RUNNER_TEMP/trial/.github/trial
+          git apply "$p/devhub-imports.patch"
+          case "$GROUP" in */container_*) git apply "$p/container-errors.patch" ;; esac
+          git diff --stat | tail -n 1
+          export BUILD_SECONDS=14400 LIMITS="-p MemoryMax=13G -p MemorySwapMax=20G"
+          bash "$RUNNER_TEMP/capped.sh" "$GROUP" sh scripts/ci/run_specs.shs "$GROUP"
       - &logs
         name: Keep the build logs
         if: always()
@@ -178,55 +226,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  caret-first:
-    name: Caret ${{ matrix.name }}
-    needs: ready
-    runs-on: ubuntu-24.04
-    timeout-minutes: 105
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: memo, group: test/01_unit/app/scv/settlement_queue_item_memo_spec.spl }
-          - { name: container-attach, group: test/03_system/app/orchestrator/feature/container_primary_attach_v1_spec.spl }
-          - { name: container-terminal, group: test/03_system/app/orchestrator/feature/container_terminal_session_v1_spec.spl }
-    steps: &caret_steps
-      - *caret
-      - *caret_library
-      - *smux
-      - *sdk
-      - *compiler
-      - *prepare
-      - name: Build and run
-        shell: bash
-        env:
-          GROUP: ${{ matrix.group }}
-        run: |
-          export BUILD_SECONDS=4800
-          bash "$RUNNER_TEMP/capped.sh" "$GROUP" sh scripts/ci/run_specs.shs "$GROUP"
-      - *logs
-
-  caret-groups:
-    name: Caret group ${{ matrix.group }}
-    needs: ready
-    runs-on: ubuntu-24.04
-    timeout-minutes: 105
-    strategy:
-      fail-fast: false
-      # Other sessions need runners for their required checks.
-      max-parallel: 6
-      matrix:
-        group: ${{ fromJSON(needs.ready.outputs.groups) }}
-    steps: *caret_steps
-
   ide:
     name: IDE group ${{ matrix.group }}
-    needs: ready
     runs-on: ubuntu-24.04
-    timeout-minutes: 105
+    timeout-minutes: 330
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         group: [documents, sheets, office, parts, ide, gui, desktop]
     steps:
@@ -278,13 +284,14 @@ jobs:
           cp -RL --update=none _simple_stdlib/src/app/. src/app/
           mkdir -p tools/electron-shell
           cp -RL --update=none _simple_stdlib/tools/electron-shell/. tools/electron-shell/
-          sed -i 's/timeout 18000/timeout 4800/' scripts/ci_specs.shs
-          [ "$(grep -c 'timeout 4800' scripts/ci_specs.shs)" = 2 ]
+          sed -i 's/timeout 18000/timeout 14400/' scripts/ci_specs.shs
+          [ "$(grep -c 'timeout 14400' scripts/ci_specs.shs)" = 2 ]
       - name: Build and run
         shell: bash
         env:
           GROUP: ${{ matrix.group }}
         run: |
           export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+          export LIMITS="-p MemoryHigh=13G -p MemoryMax=33G -p MemorySwapMax=20G"
           bash "$RUNNER_TEMP/capped.sh" "ide-$GROUP" sh scripts/ci_specs.shs run "$GROUP"
       - *logs
