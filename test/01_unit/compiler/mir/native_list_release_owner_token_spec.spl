@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+"""
+The release of a local list asks for the owner token taken when the list was made, as the release of a local
+struct does: a list from a call, a literal, a list of structs, a second list of the same local, a list in a
+result, an early return, a scope that lives longer than the list, and the scratch bytes of a digest.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_set}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val DIR = "test/fixtures/native/list_release_scope/"
+
+fn questions(source: text, advice: bool) -> i64:
+    val failed = native_program_build(source, "list_release_advice", advice)
+    if failed != "": return -1
+    file_read("build/test/native_program_run/list_release_advice/main0.ll").split("call i64 @rt_object_unscoped").len()
+
+fn printed(file: text, name: text) -> [text]:
+    """What the program prints without and with checked memory: one build, two runs. Checked memory is not given to a
+    new owner, so a release of its list shows only without the check."""
+    val failed = native_program_build(file_read(DIR + file), name)
+    if failed != "": return [failed, failed]
+    var runs: [text] = []
+    for checked in ["0", "1"]:
+        val _ = env_set("SIMPLE_MEM_HARDEN", checked)
+        runs.push(native_program_run_case(name, 0))
+    runs
+
+describe "the release of a native list":
+    it "leaves a list alone that a memory scope has released":
+        val runs = printed("main.spl", "list_release_scope")
+        expect(runs[0]).to_equal(file_read(DIR + "expected.txt"))
+        expect(runs[1]).to_equal(file_read(DIR + "expected.txt"))
+
+    it "leaves a part alone that a memory scope has released before its owner dies":
+        val runs = printed("parts.spl", "list_release_parts")
+        expect(runs[0]).to_equal(file_read(DIR + "parts_expected.txt"))
+        expect(runs[1]).to_equal(file_read(DIR + "parts_expected.txt"))
+
+    it "asks for a pushed part also when only an operator, a text or a static call can end the scope":
+        val runs = printed("hidden_calls.spl", "list_release_hidden")
+        expect(runs[0]).to_equal(file_read(DIR + "hidden_calls_expected.txt"))
+        expect(runs[1]).to_equal(file_read(DIR + "hidden_calls_expected.txt"))
+
+    it "asks at each push when the program has advice, which is woven after the lowering":
+        val source = "struct S:\n    a: i64\n    b: i64\nfn main() -> i64:\n    var xs: [S] = []\n    for i in 0..3: xs.push(S(a: i, b: 1))\n    xs[0].a\n"
+        val plain = questions(source, false)
+        expect(plain).to_be_greater_than(1)
+        expect(questions(source, true)).to_be_greater_than(plain)

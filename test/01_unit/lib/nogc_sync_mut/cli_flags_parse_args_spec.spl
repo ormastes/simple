@@ -1,0 +1,59 @@
+# @cover src/lib/nogc_sync_mut/cli/flags.spl
+"""
+`parse_args` of the command-line module, run by the self-hosted HIR interpreter:
+a flag or option that was found is opened before its parts are read.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+# The self-hosted front end has no free `substring`, so the program brings one.
+# Every call starts with a known command: `get_command` answers nil through a
+# plain `tuple` for any other first word, and the interpreter stops on that.
+val MAIN = """
+
+fn substring(s: text, from: i64, to: i64) -> text:
+    s[from:to]
+
+fn main() -> text:
+    val flags = [("verbose", "v", "verbose", "say more", false)]
+    val options = [("out", "o", "out", "output file", "FILE", "", false)]
+    val parser = ("tool", "a tool", flags, options, [], [("run", "run it")])
+    val result = parse_args(parser, ["run", ARGS])
+    val found_flags = result[0]
+    val found_options = result[1]
+    var shown = "errors={len(result[5])}"
+    for f in found_flags:
+        shown = shown + " {f[0]}={f[4]}"
+    for o in found_options:
+        shown = shown + " {o[0]}={o[5]}"
+    shown
+"""
+
+fn parsed(args: text) -> text:
+    val source = file_read("src/lib/nogc_sync_mut/cli/flags.spl") + MAIN.replace("ARGS", args)
+    val module = parse_full_frontend(source, "cli_flags_main.spl", "cli_flags_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("cli_flags_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "parse_args":
+    it "reads long flags and options":
+        expect(parsed("\"--verbose\", \"--out=a.txt\"")).to_equal("errors=0 verbose=true out=a.txt")
+        expect(parsed("\"--out\", \"b.txt\"")).to_equal("errors=0 verbose=false out=b.txt")
+
+    it "reads short flags and options":
+        expect(parsed("\"-v\", \"-o\", \"c.txt\"")).to_equal("errors=0 verbose=true out=c.txt")
+
+    it "reports what it does not know":
+        expect(parsed("\"--nope\", \"-x\", \"--no=1\"")).to_equal("errors=3 verbose=false out=")

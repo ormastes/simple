@@ -252,7 +252,15 @@ fn execute_callable_with_arg(
         } => {
             // For lambdas, always use the captured env (they are closures)
             let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(env);
-            let mut local_env = super::lambda_body::bind_lambda_params(env, params, &[arg]);
+            let mut local_env = super::lambda_body::bind_lambda_params(
+                env,
+                params,
+                &[arg],
+                &mut ctx.functions,
+                &mut ctx.classes,
+                &ctx.enums,
+                &ctx.impl_methods,
+            ).map_err(|e| format!("{:?}", e))?;
             super::lambda_body::eval_lambda_body(
                 body,
                 &mut local_env,

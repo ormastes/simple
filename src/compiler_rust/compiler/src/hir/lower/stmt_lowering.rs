@@ -1366,6 +1366,9 @@ fn optional_place_uses(
                 }
                 Expr::DoBlock(nodes) => self.visit_scoped_nodes(nodes, false),
                 Expr::Lambda { params, body, .. } => {
+                    for default in params.iter().filter_map(|p| p.default.as_ref()) {
+                        self.visit_expr(default);
+                    }
                     if !params.iter().any(|p| p.name == self.name) {
                         let prev_in_lambda = self.in_lambda;
                         let saved_locals = self.local_types.clone();
@@ -3147,6 +3150,30 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        let defaults: Option<(&String, Vec<Option<Expr>>)> = match node {
+            Node::Let(ast::LetStmt {
+                pattern: Pattern::Identifier(name),
+                value: Some(Expr::Lambda { params, .. }),
+                mutability: Mutability::Immutable,
+                ..
+            }) if params.iter().any(|p| p.default.is_some()) => {
+                Some((name, params.iter().map(|p| p.default.clone()).collect()))
+            }
+            _ => None,
+        };
+        ctx.lowering_val_lambda = defaults.is_some();
+        let statements = self.lower_node_inner(node, ctx)?;
+        ctx.lowering_val_lambda = false;
+        if let Some((name, defaults)) = defaults {
+            if let Some(slot) = ctx.lookup(name) {
+                ctx.closure_param_defaults.insert(slot, defaults);
+                ctx.default_lambda_slots.insert(slot);
+            }
+        }
+        Ok(statements)
+    }
+
+    fn lower_node_inner(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
         if let Some(span) = node.span() {
             self.current_stmt_line = Some(span.line);
         }
@@ -4925,6 +4952,7 @@ impl Lowerer {
                         .map(|p| ast::LambdaParam {
                             name: p.name.clone(),
                             ty: p.ty.clone(),
+                            default: p.default.clone(),
                         })
                         .collect(),
                     body: Box::new(Expr::DoBlock(f.body.statements.clone())),
@@ -4963,6 +4991,9 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
+                if let Some(slot) = ctx.lookup(&f.name) {
+                    ctx.default_lambda_slots.remove(&slot);
+                }
                 if !f.generic_params.is_empty() {
                     if let Some(slot) = ctx.lookup(&f.name) {
                         ctx.generic_function_slots.insert(slot);

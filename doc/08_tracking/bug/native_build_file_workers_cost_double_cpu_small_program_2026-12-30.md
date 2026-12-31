@@ -121,10 +121,20 @@ result in every row.
 
 The table is from the first version. With the repair (compiler of 9e2a35bf0c4), A
 to C gave the same results again. In D for the frozen source the new compiler
-first finished with the unedited program while the old one refused. The test
-script may have edited the snapshot of another revision, which that build did not
-use. With the revision fixed before the build, every finished build refused: 4 of
-4 old, 2 of 2 new. A control that edits the other snapshot on purpose is still open.
+once finished with the unedited program while the old one refused. Cause: the
+test script edited the snapshot of another revision. Snapshots share a file
+through hard links to the chunk store, so such an edit normally hits both. Case C
+had deleted all chunks just before, so here each snapshot had its own file. The
+reviewer of PR #22680 ran the four cells with that history:
+
+| Edited snapshot | Old compiler | New compiler |
+| --- | --- | --- |
+| not used by this build | finishes, unedited program | finishes, unedited program |
+| used by this build | refused, `frozen-source-content-mismatch` | refused, the same |
+
+Frozen sources are not remembered: each load reads and hashes the file, before
+and after this change. An edit after the last read of the file is not noticed
+(seen with the old compiler: 31 opens, edit after the last one, unedited program).
 
 The compiler file (new code only): writing in place is refused by the kernel, and
 a changed copy moved over it is hashed again. Not tested: the runtime file, which

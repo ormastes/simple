@@ -4080,6 +4080,38 @@ impl<'a> IntoIterator for &'a ArrayData {
     }
 }
 
+/// Parameter names of a lambda value, and the default of each parameter a call
+/// may leave out. Derefs to the names.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LambdaParams {
+    names: Vec<String>,
+    /// Empty when no parameter has a default.
+    defaults: Vec<Option<Expr>>,
+}
+
+impl LambdaParams {
+    pub fn new(names: Vec<String>, defaults: Vec<Option<Expr>>) -> Self {
+        Self { names, defaults }
+    }
+
+    pub fn default_of(&self, index: usize) -> Option<&Expr> {
+        self.defaults.get(index).and_then(Option::as_ref)
+    }
+}
+
+impl From<Vec<String>> for LambdaParams {
+    fn from(names: Vec<String>) -> Self {
+        Self::new(names, Vec::new())
+    }
+}
+
+impl std::ops::Deref for LambdaParams {
+    type Target = Vec<String>;
+    fn deref(&self) -> &Vec<String> {
+        &self.names
+    }
+}
+
 /// Runtime value representation.
 #[derive(Debug)]
 pub enum Value {
@@ -4147,7 +4179,7 @@ pub enum Value {
     /// Immutable frozen dict (created via freeze(), copy-on-freeze semantics)
     FrozenDict(Arc<DictMap>),
     Lambda {
-        params: Vec<String>,
+        params: Arc<LambdaParams>,
         body: Box<Expr>,
         env: Arc<Env>,
     },
