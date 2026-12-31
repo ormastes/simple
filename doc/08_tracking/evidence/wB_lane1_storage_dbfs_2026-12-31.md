@@ -1,5 +1,9 @@
 # Wave B Lane 1 — Storage / DBFS / NVFS / FAT32 Repair Evidence (2026-12-31)
 
+> **Taken back on 2026-12-31:** the DBFSNS4 layout described below lost the newest checkpoint of existing
+> DBFSNS3 volumes (`dbfs_v4_layout_loses_newest_v3_checkpoint_2026-12-31`). `dbfs_durable_commit_spec` is at 10 of 15 again.
+> The zero-byte change is out too: it broke `dbfs_pwrite_append_in_place_spec`. `dbfs_posix_shim_spec` is at 8 of 9 again.
+
 - **Branch:** `work/rel100-wB-lane1-storage-dbfs`
 - **Base:** `52752f6257` (`release/1.0.0` at checkout)
 - **Bug record:** `doc/08_tracking/bug/db/fs_driver_specs_red_on_release_2026-12-31.sdn` (kept `open` honestly: 4 parent-owned unimplemented post-1.0 API specs and 15 frozen `simple-os` specs remain red)
