@@ -58,8 +58,8 @@ because copying it broke Stage 2 on 2026-12-05
      `M6_POINTER_IDENTITY_CALLEES` (including `promote_and_release_transient_owner_roots` and
      `rt_transient_heap_promote`), and `function_lowering.spl:950` sets it inside pointer-identity helper bodies,
      keeping single-mention `[x]` carriers aliased.
-  4. When value ownership is off (JIT/baremetal/wasm/`@no_alloc`/`@gpu_kernel`/`@no_gc(strict)`), single-mention
-     `[q]` stays aliased (matching Open 2).
+  4. When value ownership is off (baremetal/wasm/`@no_alloc`/`@gpu_kernel`/`@no_gc(strict)`), single-mention
+     `[q]` stays aliased. The hosted Cranelift JIT copies it (Open 2).
 - **Remaining:** rebuild Stage 2 from this tip to natively verify `lit_local=one:x` and complete a full bootstrap
   covering the 64 unreviewed list-mutating literals from the text census.
 
@@ -79,20 +79,30 @@ and `elf_utils.rs`) lacks `rt_dict_free_deep` (no Rust runtime definition) and
 (`rt_alloc` / `rt_struct_alloc_typed`, both present in JIT), and stack
 `Store`/`Load` — zero paired-drop symbols. Decoupled
 `m6_materialize_stored_record_v1`, `allow_var_container_record_copy`, and
-`copy_array_literal_place_element_v1` from `m6_release_drops_enabled` (no new
-public method on `MirLowering`, so `compiler_mir` Carbon iface stays unchanged:
-`version_bump_required: 0`). Value-struct copy runs when not `@no_gc(strict)` /
-`@no_alloc` / `@gpu_kernel` / noalloc-baremetal-wasm and
-`m6_release_drops_enabled or free_literal_object_locals or backend == "cranelift"`.
+`copy_array_literal_place_element_v1` from `m6_release_drops_enabled`. One predicate,
+`copies_stored_structs_v1`, decides: value ownership is on, or the build puts every struct Aggregate in a heap
+block (`heap_struct_aggregates`, set by the release passes in JIT mode with the Cranelift lane) and the function
+is not `@no_gc(strict)` / `@no_alloc` / `@gpu_kernel` / noalloc-baremetal-wasm.
+The backend name does not decide. `CompilerBackendImpl.process_module` (`k1_jit_lane_process_hir_jit_v1`, the HIR-JIT)
+also lowers for `cranelift`, but `CodegenPipeline` (`70.backend/codegen.spl`) builds an aggregate in a stack slot:
+a copy that `fn put(k, h): k.s = h.s` stores would dangle after the return. That lane still shares, and so does a
+Cranelift target that is not a known host.
 `m6_materialize_stored_array_v1` and paired M6 drop insertion stay strictly
 under `m6_value_ownership_enabled_v1()` / `m6_release_drops_enabled`.
 
 Pinned by `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl`:
-fail-before 8/9 (Cranelift JIT did not copy stored structs) -> pass-after 9/9
+fail-before 8/9 (Cranelift JIT did not copy stored structs) -> pass-after 12/12
 (Cranelift JIT builds `assign_var=2`, `assign_field=1`, `bind_element=2`,
 `assign_element=2`, `push_local=2`, `lit_local=2`, skips fresh/class/carrier,
 keeps `value_ownership == false`, and emits zero `rt_dict_free_deep` /
 `rt_rc_release_value` calls).
+
+**List and dict fields are not cloned on the JIT.** Ahead-of-time builds also clone the containers inside a copied struct
+(`m6_deep_clone_struct_field_value_v1`, value ownership only); on the JIT the copy and its source still share them.
+
+The copying forms have more `rt_num_box_rc_release` sites because they also have more `rt_num_box_rc_retain` sites: the copy reads
+each field and stores it again (`boxed_number_rc_v1`). `put` goes from 23 retains and 12 releases to 27 and 14. A program that
+copies a struct with an `f64` and a wide `u64` 100,000 times and then overwrites the copy keeps the right numbers in both.
 
 ### Memory of the copies on the JIT (accepted by the owner on 2026-12-31)
 
@@ -116,7 +126,8 @@ lowering run in the Cranelift JIT, aarch64 Linux, release `d5b061d1c2e` (with PR
 All values are right after the change. **The owner accepted this growth on 2026-12-31**: right values come first.
 
 Not measured: a struct with a list field, `xs[i] = e` and `d[k] = e`. The JIT refuses to link them (`rt_value_int_wide`,
-`__simple_intrinsic_bounds_check`).
+`__simple_intrinsic_bounds_check`). Also not measured: option and enum payloads, dict values, dict literals, module variables and
+`insert`.
 
 The two missing runtime symbols are not the main cause. Forcing `value_ownership`, `returned_structs` and `param_struct_copies` on
 in the JIT makes none of the growing forms flat (only the target passed to a call falls, from 254 to 128 MB). Open work, a rule for
