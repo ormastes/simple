@@ -36,8 +36,8 @@ hardening — physics items in the phased plan below.
 - 3D world (`fd8e2e4b02a`):
   [src/lib/nogc_sync_mut/engine/physics/world3d.spl](../../../../src/lib/nogc_sync_mut/engine/physics/world3d.spl)
   (`PhysicsWorld3D`) — full 3-axis impulse solver: `vec3_cross`,
-  `contact_velocity_3d(idx, rx, ry, rz)`, `angular_term_3d(idx, r, d)`,
-  `solve_tangent_3d(...)` applied for BOTH tangent directions, 3-axis
+  `angular_term_3d(idx, r, d)`, friction rows (`solver/contact_solver3d.spl`)
+  for BOTH tangent directions, 3-axis
   angular impulses on all 3 body axes, `events() -> [ContactEvent3D]`.
 - [src/lib/nogc_sync_mut/engine/physics/data/constraint3d.spl](../../../../src/lib/nogc_sync_mut/engine/physics/data/constraint3d.spl)
   (new) — `ContactConstraint3DSoA`: xyz normal/point + auto-derived
@@ -127,8 +127,8 @@ hardening — physics items in the phased plan below.
 
 - One substep: `integrate`, `broadphase` (`broadphase/sweep3d.spl`), narrow phase
   (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). Every stage
-  writes into arrays and objects that the world keeps; a settled scene takes no new
-  storage. Keep it so: in a native build a returned `[f64]` or tuple costs about
+  writes into arrays and objects that the world keeps; a settled scene
+  reuses them. Keep it so: in a native build a returned `[f64]` or tuple costs about
   300 ns and is never freed.
 - An `[f64]` field must start as `float_array()`, not `[]`; the bare literal stores
   boxed numbers in a native build. `Collider3D` is a class so that no pair copies it.
@@ -141,7 +141,9 @@ hardening — physics items in the phased plan below.
   added in ascending pair order.
 - Measured with a native `--release` build on a shared aarch64 machine, one thread:
   1,025 boxes at rest with 4,096 contact points take 15 to 24 ms per 1/120 s step
-  (975 to 1,438 ms before). Not there yet: sleeping (`sleep_enabled` is ignored in 3D),
+  (975 to 1,438 ms before). A native run still grows, about
+  16 kB per step with 257 resting boxes (the per-step events are the likely cause, not
+  profiled). Not there yet: sleeping (`sleep_enabled` is ignored in 3D),
   SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
 - Manual specs: `test/03_system/engine/physics_3d/` (use of the world, scene budgets),
   generated pages in `doc/06_spec/03_system/engine/physics_3d/`.

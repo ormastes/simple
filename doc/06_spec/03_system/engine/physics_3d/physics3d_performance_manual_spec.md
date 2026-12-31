@@ -50,7 +50,8 @@ boxes at rest with 4,096 points, in three runs. A frame at 60 Hz has two steps.
 
 Unsupported: bodies at rest do not fall asleep, so a pile costs the same whether it
 moves or not, and one world runs on one thread. Joints cost far more than contacts:
-about 1 millisecond per joint and step in the same measurement.
+about 1 millisecond per joint and step in the same measurement. Native builds do not
+free everything yet: a pile of 257 boxes at rest grew by about 16 kB per step.
 
 ## Verification guidance and troubleshooting
 
@@ -95,6 +96,9 @@ expect(world.constraints.count).to_equal(108)  # oracle: 27 pairs with 4 points
 - Four times the bodies need less than five times the comparisons
    - Expected: few > 0 is true
    - Expected: many < 5 * few is true
+- The sweep cut both fields into lanes, which is what keeps it so
+   - Expected: small.broadphase.lane_count > 1 is true
+   - Expected: large.broadphase.lane_count > small.broadphase.lane_count is true
 - That is under a tenth of all pairs
    - Expected: many * 10 < 197 * 196 / 2 is true
 
@@ -102,7 +106,7 @@ expect(world.constraints.count).to_equal(108)  # oracle: 27 pairs with 4 points
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -118,6 +122,9 @@ val many = large.broadphase.compared_count
 # Testing every pair would need 16 times as many, a sweep along one axis 8 times.
 expect(few > 0).to_equal(true)
 expect(many < 5 * few).to_equal(true)
+step("The sweep cut both fields into lanes, which is what keeps it so")
+expect(small.broadphase.lane_count > 1).to_equal(true)
+expect(large.broadphase.lane_count > small.broadphase.lane_count).to_equal(true)
 step("That is under a tenth of all pairs")
 expect(many * 10 < 197 * 196 / 2).to_equal(true)
 ```
@@ -131,12 +138,15 @@ expect(many * 10 < 197 * 196 / 2).to_equal(true)
 - Every list is the same, number for number
    - Expected: different equals `0)  # oracle: the plain double loop is the reference`
    - Expected: seen > 50 is true
+- The same holds for a wide field that is cut into lanes
+   - Expected: field.broadphase.lane_count > 1 is true
+   - Expected: contact_list(field) == fast_field is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -156,6 +166,14 @@ for _round in 0..5:
 step("Every list is the same, number for number")
 expect(different).to_equal(0)  # oracle: the plain double loop is the reference
 expect(seen > 50).to_equal(true)
+step("The same holds for a wide field that is cut into lanes")
+val field = columns(7, 1)
+run_ticks(field, 1)
+field.detect_contacts()
+expect(field.broadphase.lane_count > 1).to_equal(true)
+val fast_field = contact_list(field)
+field.detect_contacts_bruteforce()
+expect(contact_list(field) == fast_field).to_equal(true)
 ```
 
 </details>
@@ -171,7 +189,7 @@ expect(seen > 50).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 17 lines folded for reproduction.
+Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -190,13 +208,14 @@ for _round in 0..3:
     val finish = time_now_micros()
     if middle - start < fast: fast = middle - start
     if finish - middle < plain: plain = finish - middle
+print "every pair / sweep: {plain / fast}"
 step("The ratio is at least three")
 expect(plain > 3 * fast).to_equal(true)
 ```
 
 </details>
 
-#### takes no new storage once a scene has settled
+#### reuses its lists once a scene has settled
 
 - Settle four columns of two boxes
 - Step for another quarter of a second
