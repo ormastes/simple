@@ -1,0 +1,59 @@
+"""
+# Visible Text Mask Specification
+
+**Requirements:** REPORT-04 (no secret and no invisible text in anything that is published or sent)
+"""
+
+# @feature incident_visible_text
+# tag: unit
+# @cover src/lib/common/redaction/visible_text_v1.spl 90%
+
+use std.spec.*
+use std.common.redaction.visible_text_v1.*
+
+val TOKEN: text = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+val HEAD: text = "ghp_abcdefghijklmnop"
+val TAIL: text = "qrstuvwxyz0123456789"
+
+describe "visible text mask":
+    it "drops hidden characters and keeps ordinary text":
+        # @req REPORT-04
+        expect(visible_mask_v1("a\u{1BCA0}b\u{1BCA1}c\u{1BCA2}d\u{1BCA3}e\u{202E}\x1b é한\nnext\tline\r")).to_equal("abcde é한\nnext line")
+        expect(visible_mask_inline_v1("one\ntwo")).to_equal("onetwo")
+        expect(visible_mask_v1("stall password=hunter2 here\nthen more words")).to_equal("stall password=[REDACTED] here\nthen more words")
+
+    it "withholds a secret split over lines":
+        # @req REPORT-04
+        for bad in [HEAD + "\n" + TAIL, "saw " + HEAD + "\n  " + TAIL + " in env", "ghp_abcdefgh\nijklmnopqrst\nuvwxyz0123456789",
+            TOKEN + "\n" + TAIL, "password=\nhunter2", "password\n= hunter2"]:
+            expect(visible_mask_v1(bad)).to_equal("[REDACTED LINE]")
+
+    it "keeps the lines around a secret that is complete on its own line":
+        # @req REPORT-04
+        expect(visible_mask_v1("error: password=hunter2\nSegfault")).to_equal("error: password=[REDACTED]\nSegfault")
+        expect(visible_mask_v1("saw " + TOKEN + "\nthen it stopped at 12:01")).to_equal("saw [REDACTED]\nthen it stopped at 12:01")
+        # A line that could be the rest of the token is not published.
+        expect(visible_mask_v1("saw " + TOKEN + "\nabc123")).to_equal("[REDACTED LINE]")
+
+    it "withholds a secret spread over neighbouring fields":
+        # @req REPORT-04
+        expect(visible_mask_fields_v1(["Build: " + HEAD, "Target: " + TAIL])).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_fields_v1([HEAD, TAIL])).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_fields_v1(["Build: b1", "Target: x86_64-linux", "frame password=x"])).to_equal(
+            ["Build: b1", "Target: x86_64-linux", "frame password=[REDACTED]"])
+        var frames: [text] = []
+        for i in 0..32:
+            frames.push("compiler::mir::lower_{i}::h00007f3a1b2c3d4e5f60")
+        expect(visible_mask_fields_v1(frames)).to_equal(frames)
+
+    it "publishes harmless text with many hidden characters and still finds a secret in it":
+        # @req REPORT-04
+        val many = "ok\u{FE0F} go ".repeat(40)
+        expect(visible_mask_inline_v1(many)).to_equal("ok go ".repeat(40))
+        expect(visible_mask_inline_v1(many + "word\u{200B}" + HEAD + "\u{200B}" + TAIL)).to_equal("[REDACTED LINE]")
+        var spelled = ""
+        for ch in TOKEN.chars():
+            spelled = spelled + ch + "\u{200B}"
+        expect(visible_mask_inline_v1(many + spelled)).to_equal("[REDACTED LINE]")
+        # Beyond the check budget the answer is to withhold.
+        expect(visible_mask_inline_v1("a\u{200B}".repeat(400))).to_equal("[REDACTED LINE]")

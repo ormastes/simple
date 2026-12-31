@@ -1,0 +1,130 @@
+"""Masking for text that leaves this host: only visible characters, no secrets.
+
+secret_mask_v1 looks at one line of clean text. A secret can be hidden from it by
+an invisible character or a line break inside the token, so those are handled
+here first. Text in which a removal or a line break touches a secret is withheld
+as a whole. Pure: no host I/O.
+"""
+
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+
+pub val VISIBLE_TEXT_WITHHELD_V1: text = "[REDACTED LINE]"
+const _MASKED_PREFIX: text = "[REDACTED"
+const _FULL_RUN: i64 = 16
+const _MAX_CHECKS: i64 = 4096
+const _TOKEN_CHARS: text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.+/="
+
+# Controls other than newline, zero-width and bidi marks, blank fillers, format
+# controls of shorthand and music, variation selectors and tag characters.
+fn _is_hidden(code: i64) -> bool:
+    ((code < 32 and code != 10) or (code >= 127 and code <= 159) or code == 0xAD or code == 0x34F or
+        code == 0x61C or code == 0x115F or code == 0x1160 or (code >= 0x17B4 and code <= 0x17B5) or
+        (code >= 0x180B and code <= 0x180F) or (code >= 0x200B and code <= 0x200F) or
+        (code >= 0x2028 and code <= 0x202E) or (code >= 0x2060 and code <= 0x206F) or code == 0x2800 or code == 0x3164 or
+        (code >= 0xFE00 and code <= 0xFE0F) or code == 0xFEFF or code == 0xFFA0 or
+        (code >= 0xFFF0 and code <= 0xFFFB) or (code >= 0x1BCA0 and code <= 0x1BCA3) or
+        (code >= 0x1D173 and code <= 0x1D17A) or (code >= 0xE0000 and code <= 0xE0FFF))
+
+fn _holds_secret(line: text) -> bool:
+    secret_mask_v1(RedactRawText(body: line)).masked.count > 0
+
+# The text between removed characters, without empty pieces.
+fn _visible_pieces(line: text) -> [text]:
+    var pieces: [text] = []
+    var piece: [text] = []
+    for ch in line.replace("\t", " ").chars():
+        if ch != "\n" and not _is_hidden(ch.char_code_at(0)):
+            piece.push(ch)
+        elif piece.len() > 0:
+            pieces.push(piece.join(""))
+            piece = []
+    if piece.len() > 0:
+        pieces.push(piece.join(""))
+    pieces
+
+# True when joining neighbours makes a secret. Joining can complete one, and can
+# also glue a word to one so that the mask no longer sees where it starts, so
+# every run is checked. A run longer than `full_run` goes on only through parts
+# without a space, as a token does. Too many runs to check counts as a secret.
+fn _join_makes_secret(parts: [text], full_run: i64) -> bool:
+    var checks = 0
+    var first = 0
+    while first + 1 < parts.len():
+        var run = parts[first]
+        var next = first + 1
+        while next < parts.len():
+            run = run + parts[next]
+            checks = checks + 1
+            if checks > _MAX_CHECKS or _holds_secret(run):
+                return true
+            if next - first >= full_run and parts[next].trim().contains(" "):
+                break
+            next = next + 1
+        first = first + 1
+    false
+
+fn _removal_touches_secret(pieces: [text]) -> bool:
+    if pieces.len() < 2:
+        return false
+    for piece in pieces:
+        if piece.contains(_MASKED_PREFIX) or _holds_secret(piece):
+            return true
+    _join_makes_secret(pieces, _FULL_RUN)
+
+# Could this line be the rest of a token? A lone word such as "Segfault" is not.
+fn _is_token_rest(line: text) -> bool:
+    var has_digit = false
+    for ch in line.chars():
+        if not _TOKEN_CHARS.contains(ch):
+            return false
+        if "0123456789".contains(ch):
+            has_digit = true
+    line != "" and (has_digit or line.len() >= _FULL_RUN)
+
+fn _trimmed(lines: [text]) -> [text]:
+    var out: [text] = []
+    for line in lines:
+        out.push(line.trim())
+    out
+
+pub fn visible_mask_inline_v1(value: text) -> text:
+    """Mask a field that is shown on one line. Newlines are removed too."""
+    val pieces = _visible_pieces(value)
+    if _removal_touches_secret(pieces):
+        return VISIBLE_TEXT_WITHHELD_V1
+    secret_mask_v1(RedactRawText(body: pieces.join(""))).body
+
+pub fn visible_mask_v1(value: text) -> text:
+    """Mask a text of several lines; the line breaks stay."""
+    var lines: [text] = []
+    for line in value.split("\n"):
+        val pieces = _visible_pieces(line)
+        if _removal_touches_secret(pieces):
+            return VISIBLE_TEXT_WITHHELD_V1
+        lines.push(pieces.join(""))
+    val masked = secret_mask_v1(RedactRawText(body: lines.join("\n"))).body
+    val shown = _trimmed(masked.split("\n"))
+    var i = 0
+    while i + 1 < shown.len():
+        # The mask took the first part of a token; this line is the rest of it.
+        if shown[i].ends_with("[REDACTED]") and _is_token_rest(shown[i + 1]):
+            return VISIBLE_TEXT_WITHHELD_V1
+        i = i + 1
+    if _join_makes_secret(shown, 1): VISIBLE_TEXT_WITHHELD_V1 else: masked
+
+pub fn visible_mask_fields_v1(fields: [text]) -> [text]:
+    """Mask one-line fields that are shown together, such as `Label: value` lines.
+    All are withheld when a secret is spread over neighbours."""
+    var masked: [text] = []
+    var values: [text] = []
+    for field in fields:
+        val clean = visible_mask_inline_v1(field)
+        masked.push(clean)
+        val colon = clean.index_of(": ") ?? -1
+        values.push(if colon < 0: clean else: clean.substring(colon + 2))
+    if not _join_makes_secret(_trimmed(masked), 1) and not _join_makes_secret(_trimmed(values), 1):
+        return masked
+    var withheld: [text] = []
+    for _field in fields:
+        withheld.push(VISIBLE_TEXT_WITHHELD_V1)
+    withheld
