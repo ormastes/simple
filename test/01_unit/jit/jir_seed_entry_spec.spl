@@ -22,21 +22,18 @@ instruction sequence in the compiled function's own prologue and read back
 through `rt_jit_entry_count`. A returned value alone would not be evidence,
 because an interpreter computes the same value.
 
-The entry has no fuel yet, so the extern is disabled unless the process sets
-`SIMPLE_JIT_IR_UNFUELLED=1`; without it every compile here answers `E-JIR-060`.
+Every module here compiles on a fuelled sandbox handle, the only kind a guest
+path may use. A raw `rt_jit_create` handle has no fuel and answers `E-JIR-060`
+unless the process sets `SIMPLE_JIT_IR_UNFUELLED=1`.
 
 Run (seed with the IR entry):
-`SIMPLE_JIT_IR_UNFUELLED=1 simple test test/01_unit/jit/jir_seed_entry_spec.spl`.
+`simple test test/01_unit/jit/jir_seed_entry_spec.spl`.
 """
 
 use std.spec.step
 use std.spec.*
 use std.common.exec_contract.jir_v1.*
 
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_create() -> i64
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_cleanup(handle: i64) -> i64
 @unsafe(reason: "raw native JIT provider boundary; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_jit_compile_ir(handle: i64, module_id: i64, module: [u8], limits: [u8]) -> text
 @unsafe(reason: "raw native JIT provider boundary; contract: 0 means the operation failed", capabilities: [ffi])
@@ -55,6 +52,11 @@ extern fn rt_jit_sandbox_error(handle: i64) -> text
 extern fn rt_jit_sandbox_steps_used(handle: i64) -> i64
 @unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
 extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
+
+fn fuelled_handle() -> i64:
+    val handle = rt_jit_sandbox_create("")
+    rt_jit_sandbox_set_budget(handle, 100000, 0, 0)
+    handle
 
 fn i64_to_i64() -> JirSignature:
     JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
@@ -91,7 +93,7 @@ describe "seed IR entry":
         step("compile the validated sum_to module with the evidence flag")
         val module = sum_to_module(true)
         expect(jir_validate(module, jir_limits_hard())).to_equal(0)
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         expect(rt_jit_compile_ir(handle, 1, jir_encode(module), [])).to_equal("")
         expect(rt_jit_ir_function_count(handle, 1)).to_equal(1)
         expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
@@ -104,21 +106,21 @@ describe "seed IR entry":
             expect(result).to_equal([0, n * (n + 1) / 2])
             calls = calls + 1
             expect(rt_jit_entry_count(handle, 1, 0)).to_equal(calls)
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "reads zero entries for the same module compiled without the evidence flag":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(false)), [])).to_equal("")
         val desc = jir_call_descriptor(i64_to_i64())
         expect(rt_jit_call_desc(handle, 1, 0, desc, [10])).to_equal([0, 55])
         expect(rt_jit_call_desc(handle, 1, 0, desc, [10])).to_equal([0, 55])
         expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "compiles nothing from a refused module and answers a stable code":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         var bytes = jir_encode(sum_to_module(true))
         bytes[0] = 0x58u8
         expect(rt_jit_compile_ir(handle, 1, bytes, [])).to_start_with("E-JIR-002")
@@ -135,19 +137,19 @@ describe "seed IR entry":
         step("the id is still free for a valid module")
         expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(true)), [])).to_equal("")
         expect(rt_jit_call_desc(handle, 1, 0, jir_call_descriptor(i64_to_i64()), [4])).to_equal([0, 10])
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "refuses a module over the caller's limits":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         val tight = jir_encode_limits(JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 10, max_registers: 5))
         expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(false)), tight)).to_start_with("E-JIR-012")
         expect(rt_jit_ir_function_count(handle, 1)).to_equal(-1)
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "traps on division by zero and on signed overflow instead of faulting the host":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         val module = div_module()
         expect(rt_jit_compile_ir(handle, 1, jir_encode(module), [])).to_equal("")
         val desc = jir_call_descriptor(module.signatures[0])
@@ -159,20 +161,20 @@ describe "seed IR entry":
         expect(rt_jit_call_desc(handle, 1, 0, desc, [-9, 3])).to_equal([0, -3])
         # oracle: the trapping calls entered the function too
         expect(rt_jit_entry_count(handle, 1, 0)).to_equal(4)
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "refuses a call whose descriptor differs from the compiled signature":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(true)), [])).to_equal("")
         val wrong = jir_call_descriptor(JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_BOOL))
         expect(rt_jit_call_desc(handle, 1, 0, wrong, [3])).to_equal([-2, 0])
         expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "dispatches a switch on negative and extreme case values":
         # @req REQ-SSPEC-LIB
-        val handle = rt_jit_create()
+        val handle = fuelled_handle()
         val min = 0 - 9223372036854775807 - 1
         val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
             JirBlock(insts: [], term: jir_switch(0, [-1, min, 9223372036854775807, 0], [1, 2, 3, 4], 5)),
@@ -191,7 +193,7 @@ describe "seed IR entry":
         expect(rt_jit_call_desc(handle, 1, 0, desc, [9223372036854775807])).to_equal([0, 33])
         expect(rt_jit_call_desc(handle, 1, 0, desc, [0])).to_equal([0, 44])
         expect(rt_jit_call_desc(handle, 1, 0, desc, [-2])).to_equal([0, 99])
-        rt_jit_cleanup(handle)
+        rt_jit_sandbox_cleanup(handle)
 
     it "compiles and executes JIR inside a fuelled sandbox handle without SIMPLE_JIT_IR_UNFUELLED":
         # @req REQ-SSPEC-LIB

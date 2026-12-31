@@ -459,11 +459,12 @@ are masked with `& 63`; a `switch` with a negative case lowers to a compare
 chain. A malformed or hostile container is refused by validation
 (`E-JIR-0xx`) and never reaches codegen; `E-JIR-050` means a seed defect.
 
-**Unfuelled gate.** Compiled JIR has no fuel, so a module that never returns
-holds the process-wide JIT lock. Until JIR compiles on a fuelled sandbox handle
-(§8.5), `rt_jit_compile_ir` refuses with `E-JIR-060` unless the process sets
-`SIMPLE_JIT_IR_UNFUELLED=1`. No guest path (item 661, §8.6) may set it; the
-change that adds fuel deletes the gate.
+**Unfuelled gate.** JIR on a raw `rt_jit_create` handle has no fuel, so a module
+that never returns holds the process-wide JIT lock. `rt_jit_compile_ir` refuses
+such a handle with `E-JIR-060` unless the process sets
+`SIMPLE_JIT_IR_UNFUELLED=1`; no guest path (item 661, §8.6) may set it. On a
+sandbox handle (`rt_jit_sandbox_create`) JIR runs under the instance's step,
+time, memory and stack budgets and needs no variable.
 
 Differences from the first draft of this section: `module_id` is passed to
 compile, call and evidence (the draft's compile call returned no id), and
