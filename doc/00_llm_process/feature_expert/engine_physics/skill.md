@@ -123,6 +123,29 @@ hardening — physics items in the phased plan below.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
 
+## Performance (3D)
+
+- One substep: `integrate`, `broadphase` (`broadphase/sweep3d.spl`), narrow phase
+  (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). Every stage
+  writes into arrays and objects that the world keeps; a settled scene takes no new
+  storage. Keep it so: in a native build a returned `[f64]` or tuple costs about
+  300 ns and is never freed.
+- An `[f64]` field must start as `float_array()`, not `[]`; the bare literal stores
+  boxed numbers in a native build. `Collider3D` is a class so that no pair copies it.
+- The broadphase sweeps along x with the order kept from the last substep, and cuts y
+  or z, whichever spreads wider, into lanes. `broadphase.compared_count` tells its work.
+- Effective masses and levers are computed once per substep in `ContactSolver3D.prepare`.
+  The joint solver may change velocities between contact iterations, not positions.
+- Contacts warm start from the impulses of the same collider pair and feature pair in
+  the last substep (`ContactConstraint3DSoA.tag_last`), which relies on contacts being
+  added in ascending pair order.
+- Measured with a native `--release` build on a shared aarch64 machine, one thread:
+  1,025 boxes at rest with 4,096 contact points take 15 to 24 ms per 1/120 s step
+  (975 to 1,438 ms before). Not there yet: sleeping (`sleep_enabled` is ignored in 3D),
+  SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
+- Manual specs: `test/03_system/engine/physics_3d/` (use of the world, scene budgets),
+  generated pages in `doc/06_spec/03_system/engine/physics_3d/`.
+
 ## Gotchas
 
 - **STALE Gen-1 code exists in parallel — do not edit it by mistake.**
@@ -157,13 +180,12 @@ hardening — physics items in the phased plan below.
   `detect_contacts()`, comparing the current step's deduped pair set
   against the previous step's — consume via `world.events()` after
   `step()` returns.
-- **`ContactConstraint3DSoA` has no persistent-manifold/warm-start yet**
-  (explicitly ponytail-flagged in-file) — cleared every substep by
-  `detect_contacts()`. `feature_id_a`/`feature_id_b` are carried through so
-  a later tranche can add cross-step contact matching without a layout
-  change.
 
 ## Open Bugs
+
+- `physics_joints3d_allocates_per_row_2026_12_31`: joints cost about 1 ms each per step.
+- Compiler: `native_float_array_literal_in_constructor_is_boxed_2026_12_31`,
+  `native_small_array_and_tuple_returns_leak_2026_12_31`.
 
 None filed by either commit (`4c9697fa5d4`, `fd8e2e4b02a`) — both landed
 with green specs/probes and no new `doc/08_tracking/bug/` entries. The
