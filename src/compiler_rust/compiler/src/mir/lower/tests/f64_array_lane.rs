@@ -299,3 +299,128 @@ fn concat_with_a_known_scalar_is_a_lowering_error() {
         assert!(error.contains("concat expects an array argument"), "{argument}: {error}");
     }
 }
+
+#[test]
+fn f64_repeat_in_declared_and_inferred_slots_uses_packed_lane() {
+    for source in [
+        "fn test(n: i64):\n    var a: [f64] = [1.0; n]\n",
+        "fn test(n: i64):\n    val a = [1.0; n]\n",
+        "fn test(n: i64, v: f64):\n    var a: [f64] = [v; n]\n",
+        "fn test(n: i64):\n    var a: [f64] = []\n    a = [1.0; n]\n",
+        "fn test():\n    var a: [f64] = [1.0; 300]\n",
+        "fn test(v: f64):\n    var a: [f64] = [v; 300]\n",
+    ] {
+        let mir = compile_to_mir(source).unwrap();
+        assert!(calls(&mir, "rt_array_new_with_cap_f64") >= 1, "{source}");
+        assert_eq!(calls(&mir, "rt_typed_f64_push"), 1, "{source}");
+        assert_eq!(calls(&mir, "rt_array_repeat"), 0, "{source}");
+        assert_eq!(box_floats(&mir), 0, "{source}");
+    }
+}
+
+#[test]
+fn f64_repeat_in_struct_field_and_return_uses_packed_lane() {
+    let source = concat!(
+        "struct DepthBuf:\n",
+        "    zbuf: [f64]\n",
+        "fn empty_depth(n: i64) -> [f64]:\n",
+        "    [1.0; n]\n",
+        "fn explicit_depth(n: i64) -> [f64]:\n",
+        "    return [1.0; n]\n",
+        "fn make_buf(n: i64) -> DepthBuf:\n",
+        "    DepthBuf(zbuf: [1.0; n])\n",
+    );
+    let mir = compile_to_mir(source).unwrap();
+    assert_eq!(calls(&mir, "rt_array_new_with_cap_f64"), 3);
+    assert_eq!(calls(&mir, "rt_typed_f64_push"), 3);
+    assert_eq!(calls(&mir, "rt_array_repeat"), 0);
+    assert_eq!(box_floats(&mir), 0);
+}
+
+#[test]
+fn f64_repeat_bound_to_any_slot_or_return_stays_boxed() {
+    let source = concat!(
+        "struct AnyHolder:\n",
+        "    items: [any]\n",
+        "fn make_any(n: i64) -> [any]:\n",
+        "    [1.0; n]\n",
+        "fn test(n: i64):\n",
+        "    var a: [any] = [1.0; n]\n",
+        "    val h = AnyHolder(items: [1.0; n])\n",
+    );
+    let mir = compile_to_mir(source).unwrap();
+    assert_eq!(f64_lane_calls(&mir), 0);
+    assert_eq!(calls(&mir, "rt_array_repeat"), 3);
+    assert_eq!(box_floats(&mir), 3);
+}
+
+#[test]
+fn f64_repeat_lane_off_stays_boxed() {
+    let source = "fn empty_depth(n: i64) -> [f64]:\n    val a: [f64] = [1.0; n]\n    return [1.0; n]\n";
+    let off = lower_with_lane(source, false);
+    assert_eq!(f64_lane_calls(&off), 0);
+    assert_eq!(calls(&off, "rt_array_repeat"), 2);
+}
+
+#[test]
+fn f64_repeat_in_fn_return_if_branches_uses_packed_lane() {
+    let source = concat!(
+        "fn empty_depth_if(c: bool, n: i64) -> [f64]:\n",
+        "    if c:\n",
+        "        val d = 1\n",
+        "        [1.0; n]\n",
+        "    else:\n",
+        "        val d = 2\n",
+        "        [2.0; n]\n",
+    );
+    let mir = compile_to_mir(source).unwrap();
+    assert_eq!(calls(&mir, "rt_array_new_with_cap_f64"), 2);
+    assert_eq!(calls(&mir, "rt_typed_f64_push"), 2);
+    assert_eq!(calls(&mir, "rt_array_repeat"), 0);
+    assert_eq!(box_floats(&mir), 0);
+}
+
+#[test]
+fn f64_repeat_in_non_return_if_blocks_and_lambdas_stays_boxed() {
+    let source = concat!(
+        "fn take_any(xs: [any]):\n",
+        "    val n = xs.len()\n",
+        "fn make_any_ret(cond: bool, n: i64) -> [any]:\n",
+        "    return if cond:\n",
+        "        val dummy = 1\n",
+        "        [1.0; n]\n",
+        "    else:\n",
+        "        val dummy = 2\n",
+        "        [2.0; n]\n",
+        "fn test(cond: bool, n: i64) -> [f64]:\n",
+        "    var a: [any] = if cond:\n",
+        "        val dummy = 1\n",
+        "        [1.0; n]\n",
+        "    else:\n",
+        "        val dummy = 2\n",
+        "        [1.0; 300]\n",
+        "    a = if cond:\n",
+        "        val dummy = 3\n",
+        "        [1.0; n]\n",
+        "    else:\n",
+        "        val dummy = 4\n",
+        "        [2.0; n]\n",
+        "    take_any(if cond: [1.0; n] else: [2.0; n])\n",
+        "    var d: [any] = match cond:\n",
+        "        case true:\n",
+        "            val dummy = 5\n",
+        "            [1.0; n]\n",
+        "        case _:\n",
+        "            val dummy = 6\n",
+        "            [2.0; n]\n",
+        "    val mk = \\k: [1.0; k]\n",
+        "    val _ignored = mk(n)\n",
+        "    [1.0; n]\n",
+    );
+    let mir = compile_to_mir(source).unwrap();
+    // Only the genuine top-level function return `[1.0; n]` in `test` takes the packed lane.
+    assert_eq!(calls(&mir, "rt_array_new_with_cap_f64"), 1);
+    assert_eq!(calls(&mir, "rt_typed_f64_push"), 1);
+    // All 11 non-return / `[any]` / `match` / lambda repeats stay boxed via `rt_array_repeat`.
+    assert_eq!(calls(&mir, "rt_array_repeat"), 11);
+}
