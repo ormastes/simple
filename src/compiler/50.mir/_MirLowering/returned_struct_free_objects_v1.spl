@@ -16,6 +16,7 @@ use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_exp
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 
 fn rsf_factory_method_name_ok_v1(method: text) -> bool:
     """Method names eligible for static/instance factory summaries (excludes
@@ -195,10 +196,6 @@ fn m6_trait_param_borrowed_v1(body: HirBlock, target_id: i64) -> bool:
             for child in hir_children_of(node):
                 work.push(child)
     true
-
-fn rsf_parts_key_v1(sym_id: i64) -> i64:
-    """Key in `returned_struct_scope_tokens` of the word that tells whether the parts of `sym_id` share its token."""
-    return -2 - sym_id
 
 impl MirLowering:
     fn rsf_object_symbol_ok_v1(symbol_id: i64) -> i64:
@@ -916,144 +913,6 @@ impl MirLowering:
             if not dropped.has(name):
                 kept.push(name)
         kept
-
-    me rsf_record_object_unscoped_v1(sym_id: i64, bound_local: LocalId):
-        """Capture rt_object_unscoped creation token for scope-safe block-end release (todo 1149 parity).
-        A later object of the same local renews the token of the first."""
-        if bound_local.id < 0 or self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
-            return
-        var b = self.builder
-        val word = b.emit_bitcast(mir_operand_copy(bound_local), MirType.i64())
-        val untag_mask = b.emit_const_int(-8)
-        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(untag_mask), MirType.i64())
-        val zero = b.emit_const_int(0)
-        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(untagged), mir_operand_copy(zero), MirType.bool())
-        val special_mask = b.emit_const_int(6)
-        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(special_mask), MirType.i64())
-        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
-        val is_obj_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
-        val token_local = if self.returned_struct_scope_tokens.has(sym_id): LocalId(id: self.returned_struct_scope_tokens[sym_id]) else: b.new_local(None, MirType.i64(), LocalKind.Var)
-        val init_zero = b.emit_const_int(0)
-        b.emit_copy(token_local, init_zero)
-        val probe_block = b.new_block(Some("obj_unscoped_probe"))
-        val join_block = b.new_block(Some("obj_unscoped_done"))
-        b.terminate_if(mir_operand_copy(is_obj_ptr), probe_block, join_block)
-        b.switch_to_block(probe_block)
-        val tag_one = b.emit_const_int(1)
-        val tagged = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(word), mir_operand_copy(tag_one), MirType.i64())
-        val probed_opt = b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [MirType.i64()], MirType.i64()),
-            [mir_operand_copy(tagged)], MirType.i64())
-        if val probed = probed_opt:
-            b.emit_copy(token_local, probed)
-        b.terminate_goto(join_block)
-        b.switch_to_block(join_block)
-        self.builder = b
-        self.returned_struct_scope_tokens[sym_id] = token_local.id
-
-    me rsf_object_token_v1(part: LocalId) -> LocalId:
-        var b = self.builder
-        val word = b.emit_bitcast(mir_operand_copy(part), MirType.i64())
-        val one = b.emit_const_int(1)
-        val tagged = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(word), mir_operand_copy(one), MirType.i64())
-        val token = b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [MirType.i64()], MirType.i64()), [mir_operand_copy(tagged)], MirType.i64()) ?? one
-        self.builder = b
-        token
-
-    fn rsf_scope_quiet_v1(fn_: HirFunction, ix: RsfBodyIndexV1, list_sid: i64) -> bool:
-        """True when nothing in this body can begin or end a memory scope. Code of the user also runs without a
-        visible call (an operator, "{x}", `[]`, an iterator, a default value), so only the forms named here count:
-        numbers and their operators, plain control flow, constructors with every field given, functions of
-        `scope_quiet_links`, and `push` / `len` / `[]` of the list `list_sid`."""
-        for p in fn_.params:
-            if p.has_default:
-                return false
-        val numbers = self.rsf_collect_unboxed_scalar_syms_v1(fn_)
-        for node in ix.nodes:
-            match node:
-                case HirNode.Expr(expr):
-                    if not self.rsf_expr_scope_quiet_v1(expr, list_sid, numbers):
-                        return false
-                case HirNode.Stmt(stmt):
-                    match stmt.kind:
-                        case HirStmtKind.Expr(_) | HirStmtKind.Let(_, _, _) | HirStmtKind.Block(_): ()
-                        case HirStmtKind.Assign(_, op, _):
-                            if op.?:
-                                return false
-                        case _: return false
-                case HirNode.Type_(_): ()
-                case _: return false
-        true
-
-    fn rsf_expr_scope_quiet_v1(expr: HirExpr, list_sid: i64, numbers: Dict<i64, bool>) -> bool:
-        """`rsf_scope_quiet_v1` of one node; its children are nodes of their own."""
-        match expr.kind:
-            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit: true
-            case HirExprKind.StringLit(_, parts): not parts.?
-            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _): true
-            case HirExprKind.ArrayLit(_, _) | HirExprKind.TupleLit(_) | HirExprKind.Range(_, _, _, _): true
-            case HirExprKind.Block(_) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _): true
-            case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_): true
-            case HirExprKind.For(_, iter, _, _): rsf_is_range_expr_v1(iter)
-            case HirExprKind.Index(base, _): list_sid >= 0 and rsf_bare_symbol_v1(base) == list_sid
-            case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _) | HirExprKind.Cast(_, _): self.rsf_expr_is_unboxed_scalar_v1(expr, numbers, 0)
-            case HirExprKind.MethodCall(receiver, method, _, _):
-                list_sid >= 0 and rsf_bare_symbol_v1(receiver) == list_sid and (method == "push" or method == "len")
-            case HirExprKind.StructLit(_, fields): self.rsf_ctor_gives_all_fields_v1(expr, fields.len())
-            case HirExprKind.Call(_, args, _):
-                self.rsf_ctor_gives_all_fields_v1(expr, args.len()) or self.scope_quiet_links.has(self.rsf_expr_fresh_call_link_v1(expr))
-            case _: false
-
-    fn rsf_ctor_gives_all_fields_v1(expr: HirExpr, given: i64) -> bool:
-        val layout = self.rsf_fresh_ctor_layout_key_v1(expr)
-        if layout == "" or not self.struct_field_order.has(layout):
-            return false
-        self.struct_field_order[layout].len() == given
-
-    me rsf_start_parts_of_owner_v1(sym_id: i64):
-        """The word of `rsf_parts_key_v1`: 1 while every part stored so far has the owner token of the local itself."""
-        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.? or not self.returned_struct_scope_tokens.has(sym_id):
-            return
-        var b = self.builder
-        val same = b.new_local(None, MirType.i64(), LocalKind.Var)
-        b.emit_copy(same, b.emit_const_int(1))
-        self.builder = b
-        self.returned_struct_scope_tokens[rsf_parts_key_v1(sym_id)] = same.id
-
-    me rsf_note_part_of_owner_v1(sym_id: i64, part: LocalId, is_part: LocalId?):
-        """`part` was just stored in the local `sym_id`. A memory scope may own one of the two and end before the
-        other dies, so the local releases its parts only if both have the same token. A false `is_part` counts as no part."""
-        if part.id < 0 or not self.returned_struct_scope_tokens.has(rsf_parts_key_v1(sym_id)):
-            return
-        val same = LocalId(id: self.returned_struct_scope_tokens[rsf_parts_key_v1(sym_id)])
-        val token = self.rsf_object_token_v1(part)
-        var b = self.builder
-        val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(token), mir_operand_copy(LocalId(id: self.returned_struct_scope_tokens[sym_id])), MirType.bool())
-        var kept = b.emit_cast(mir_operand_copy(equal), MirType.i64())
-        if val present = is_part:
-            val absent = b.emit_binop(MirBinOp.Eq, mir_operand_copy(present), mir_operand_copy(b.emit_const_int(0)), MirType.bool())
-            val absent_word = b.emit_cast(mir_operand_copy(absent), MirType.i64())
-            kept = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(kept), mir_operand_copy(absent_word), MirType.i64())
-        b.emit_copy(same, b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(same), mir_operand_copy(kept), MirType.i64()))
-        self.builder = b
-
-    me rsf_note_pushed_part_v1(list: HirExpr, part: LocalId):
-        self.rsf_note_part_of_owner_v1(rsf_bare_symbol_v1(list), part, None)
-
-    me rsf_note_payload_of_owner_v1(sym_id: i64, box: LocalId, enum_name: text):
-        """The payload of an `Ok` / `Some` box, released with it."""
-        self.rsf_start_parts_of_owner_v1(sym_id)
-        if not self.returned_struct_scope_tokens.has(rsf_parts_key_v1(sym_id)):
-            return
-        val enum_id = self.enum_runtime_id(enum_name)
-        var b = self.builder
-        val payload = b.emit_call(rsf_rt_operand_v1("rt_enum_payload", [MirType.i64()], MirType.i64()), [mir_operand_copy(box)], MirType.i64()) ?? box
-        val id_const = b.emit_const_int(enum_id)
-        val disc_const = b.emit_const_int(0)
-        val present = b.emit_call(rsf_rt_operand_v1("rt_enum_check_variant", [MirType.i64(), MirType.i64(), MirType.i64()], MirType.bool()),
-            [mir_operand_copy(box), mir_operand_copy(id_const), mir_operand_copy(disc_const)], MirType.bool()) ?? id_const
-        val present_word = b.emit_cast(mir_operand_copy(present), MirType.i64())
-        self.builder = b
-        self.rsf_note_part_of_owner_v1(sym_id, payload, Some(present_word))
 
     me emit_object_release_body_v1(sid: i64, lid: i64):
         """Emit list, wrapped or guarded-struct release for `sid`/`lid`. Without its parts when they have another
