@@ -1,0 +1,307 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @tag: unit, compiler, mir, llvm
+"""
+# Indexed text and char receivers for char_code_at, ord, byte_at, byte_len, and char_count
+
+Bug: `text_index_receiver_refused_by_char_code_at_2026-12-31` (rc.91 regression after
+`SIMPLE_TEXT_INDEX_CHAR` default-ON switched `s[i]` on `text` to unboxed `char`).
+
+Verifies:
+1. Positive cases under default-ON `SIMPLE_TEXT_INDEX_CHAR` lower with 0 HIR/MIR
+   errors and execute natively via `MirToLlvm` + `clang` + C runtime:
+   - `s[0].char_code_at(0)`, `s[i].char_code_at(0)`, out-of-bounds `char_code_at(1)` / `-1`
+   - `s[0].ord()`, `s[0..1].char_code_at(0)`, `s[0:1].char_code_at(0)`
+   - `arr[0][0].char_code_at(0)` and `arr[0].char_code_at(0)` for `arr: [text]`
+   - `s[i].byte_at(k)`, `s[i].byte_len()`, `s[i].char_count()` across 1/2/3/4-byte UTF-8
+   - `s[0].char_code_at(0).to_i64()`
+2. Explicit rollback `SIMPLE_TEXT_INDEX_CHAR=0` continues to lower all indexed-text
+   cases cleanly with 0 HIR/MIR errors.
+3. Negative cases (`nums[0].char_code_at(0)`, `nums[0].ord()`, `nums[0].byte_at(0)`,
+   `nums[0].byte_len()`, `nums[0].char_count()`, and `n.char_code_at(0)` on `i64`)
+   are STILL rejected with the exact fatal MIR lowering error.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn text_index_host_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+struct TextIndexLowerReport:
+    hir_error_count: i64
+    mir_error_count: i64
+    first_hir_error: text
+    first_mir_error: text
+    llvm_ir: text
+
+fn lower_text_index_probe(src: text, switch_val: text, emit_llvm: bool) -> TextIndexLowerReport:
+    val prev_sw = env_get("SIMPLE_TEXT_INDEX_CHAR")
+    val prev_ci = env_get("SIMPLE_CHAR_INT_CONTEXT")
+    val _a = env_set("SIMPLE_TEXT_INDEX_CHAR", switch_val)
+    val _b = env_set("SIMPLE_CHAR_INT_CONTEXT", "error")
+
+    val parsed = parse_full_frontend(src, "testdata/text_index_cca.spl", "text_index_cca", Logger(level: 0))
+    var hl = HirLowering.with_filename("testdata/text_index_cca.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [])
+    var ir = ""
+    if emit_llvm and hl.errors.len() == 0 and ml.errors.len() == 0:
+        var tr = MirToLlvm.create("text_index_cca", text_index_host_target(), None)
+        ir = tr.translate_module_with_entry(mir, true)
+
+    val _ra = env_set("SIMPLE_TEXT_INDEX_CHAR", prev_sw)
+    val _rb = env_set("SIMPLE_CHAR_INT_CONTEXT", prev_ci)
+
+    val first_hir = if hl.errors.len() > 0: hl.errors[0].message else: ""
+    val first_mir = if ml.errors.len() > 0: ml.errors[0].message else: ""
+    TextIndexLowerReport(
+        hir_error_count: hl.errors.len(),
+        mir_error_count: ml.errors.len(),
+        first_hir_error: first_hir,
+        first_mir_error: first_mir,
+        llvm_ir: ir
+    )
+
+describe "indexed text and char receivers for char_code_at/ord/byte_at/byte_len/char_count":
+    context "positive cases under default-ON SIMPLE_TEXT_INDEX_CHAR":
+        it "lowers and executes natively for s[0], s[i], slices, [text] indexing, and 1..4-byte UTF-8":
+            val positive_src = """
+fn first_code(s: text) -> i64:
+    s[0].char_code_at(0)
+
+fn indexed_code(s: text, i: i64, k: i64) -> i64:
+    s[i].char_code_at(k)
+
+fn nested_array_code(arr: [text], row: i64, col: i64) -> i64:
+    arr[row][col].char_code_at(0)
+
+fn array_elem_code(arr: [text], row: i64) -> i64:
+    arr[row].char_code_at(0)
+
+fn run_checks(c2: i64, c3: i64, c4: i64) -> i64:
+    val s = "A" + c2.chr() + c3.chr() + c4.chr()
+    if first_code("A") != 65:
+        return 1
+    if indexed_code(s, 0, 0) != 65:
+        return 2
+    if indexed_code(s, 1, 0) != 233:
+        return 3
+    if indexed_code(s, 2, 0) != 8364:
+        return 4
+    if indexed_code(s, 3, 0) != 128512:
+        return 5
+    if indexed_code(s, 0, 1) != 0:
+        return 6
+    if indexed_code(s, 0, -1) != 0:
+        return 7
+    if s[0].ord() != 65:
+        return 8
+    if s[1].ord() != 233:
+        return 9
+    if s[0..1].char_code_at(0) != 65:
+        return 10
+    if s[0:1].char_code_at(0) != 65:
+        return 11
+    val arr: [text] = ["BC", "DE"]
+    if nested_array_code(arr, 0, 0) != 66:
+        return 12
+    if nested_array_code(arr, 1, 1) != 69:
+        return 13
+    if array_elem_code(arr, 0) != 66:
+        return 14
+    if s[0].byte_len() != 1:
+        return 15
+    if s[1].byte_len() != 2:
+        return 16
+    if s[2].byte_len() != 3:
+        return 17
+    if s[3].byte_len() != 4:
+        return 18
+    if s[0].char_count() != 1 or s[3].char_count() != 1:
+        return 19
+    if s[0].byte_at(0) != 65 or s[0].byte_at(1) != 0 or s[0].byte_at(-1) != 0:
+        return 20
+    if s[1].byte_at(0) != 195 or s[1].byte_at(1) != 169 or s[1].byte_at(2) != 0:
+        return 21
+    if s[2].byte_at(0) != 226 or s[2].byte_at(1) != 130 or s[2].byte_at(2) != 172 or s[2].byte_at(3) != 0:
+        return 22
+    if s[3].byte_at(0) != 240 or s[3].byte_at(1) != 159 or s[3].byte_at(2) != 152 or s[3].byte_at(3) != 128 or s[3].byte_at(4) != 0:
+        return 23
+    if s[0].char_code_at(0).to_i64() != 65:
+        return 24
+    val c_ascii: text = s[0]
+    val c_emoji: text = s[3]
+    if c_ascii.byte_len() != 1:
+        return 25
+    if c_emoji.byte_len() != 4:
+        return 26
+    if c_ascii.char_code_at(0) != 65 or c_emoji.char_code_at(0) != 128512:
+        return 27
+    if c_emoji.byte_at(0) != 240 or c_emoji.byte_at(3) != 128 or c_emoji.char_count() != 1:
+        return 28
+    val idx_list: [i64] = [0, 1, 2, 3]
+    if s[3].byte_at(idx_list[0]) != 240 or s[3].byte_at(idx_list[3]) != 128:
+        return 29
+    0
+
+fn main() -> i64:
+    val st = run_checks(233, 8364, 128512)
+    print "status={st}"
+    st
+"""
+            val rep = lower_text_index_probe(positive_src, "", true)
+            if rep.hir_error_count != 0 or rep.mir_error_count != 0:
+                print "errors: hir={rep.first_hir_error} mir={rep.first_mir_error}"
+            expect(rep.hir_error_count).to_equal(0)
+            expect(rep.mir_error_count).to_equal(0)
+
+            val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+            val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+            expect(rt_objs_res.is_ok()).to_equal(true)
+            val rt_objs = rt_objs_res.unwrap()
+
+            val work_dir = "build/test/text_index_cca_{getpid()}_{time_now_unix_micros()}"
+            expect(dir_create_all(work_dir)).to_equal(true)
+            val ll_path = work_dir + "/probe.ll"
+            val entry_ll_path = work_dir + "/entry.ll"
+            val bin_path = work_dir + "/probe"
+            expect(file_write(ll_path, rep.llvm_ir)).to_equal(true)
+            expect(file_write(entry_ll_path, generate_entry_point_ir("text_index_cca"))).to_equal(true)
+
+            var link_args: [text] = ["-O1", "-Wno-override-module", ll_path, entry_ll_path]
+            for obj in rt_objs:
+                link_args.push(obj)
+            link_args.push("-Wl,--allow-multiple-definition")
+            link_args.push("-lm")
+            link_args.push("-lpthread")
+            link_args.push("-ldl")
+            link_args.push("-o")
+            link_args.push(bin_path)
+
+            val (_cout, cerr, ccode) = process_run_timeout(clang_bin, link_args, 120000)
+            if ccode != 0:
+                print "clang link stderr: {cerr}"
+            expect(ccode).to_equal(0)
+
+            val (nout, _nerr, ncode) = process_run_timeout("./" + bin_path, [], 30000)
+            expect(ncode).to_equal(0)
+            expect(nout).to_contain("status=0")
+
+    context "rollback mode SIMPLE_TEXT_INDEX_CHAR=0":
+        it "continues to lower indexed text receivers with 0 HIR/MIR errors":
+            val rollback_src = """
+fn f(s: text, i: i64, arr: [text]) -> i64:
+    val a = s[0].char_code_at(0)
+    val b = s[i].char_code_at(0)
+    val c = s[0].ord()
+    val d = s[0..1].char_code_at(0)
+    val e = arr[0][0].char_code_at(0)
+    val g = s[0].byte_at(0)
+    val h = s[0].byte_len()
+    val k = s[0].char_count()
+    a + b + c + d + e + g + h + k
+
+fn main() -> i64:
+    f("A", 0, ["B"])
+"""
+            val rep = lower_text_index_probe(rollback_src, "0", false)
+            if rep.hir_error_count != 0 or rep.mir_error_count != 0:
+                print "rollback errors: hir={rep.first_hir_error} mir={rep.first_mir_error}"
+            expect(rep.hir_error_count).to_equal(0)
+            expect(rep.mir_error_count).to_equal(0)
+
+    context "negative non-text receivers remain rejected":
+        it "rejects nums[0].char_code_at(0) for nums: [i64]":
+            val src = """
+fn bad(nums: [i64]) -> i64:
+    nums[0].char_code_at(0)
+
+fn main() -> i64:
+    bad([65])
+"""
+            val rep = lower_text_index_probe(src, "", false)
+            expect(rep.mir_error_count > 0).to_equal(true)
+            expect(rep.first_mir_error).to_contain("char_code_at receiver is not text")
+
+        it "rejects nums[0].ord() for nums: [i64]":
+            val src = """
+fn bad(nums: [i64]) -> i64:
+    nums[0].ord()
+
+fn main() -> i64:
+    bad([65])
+"""
+            val rep = lower_text_index_probe(src, "", false)
+            expect(rep.mir_error_count > 0).to_equal(true)
+            expect(rep.first_mir_error).to_contain("ord receiver is not text")
+
+        it "rejects nums[0].byte_at(0) for nums: [i64]":
+            val src = """
+fn bad(nums: [i64]) -> i64:
+    nums[0].byte_at(0)
+
+fn main() -> i64:
+    bad([65])
+"""
+            val rep = lower_text_index_probe(src, "", false)
+            expect(rep.mir_error_count > 0).to_equal(true)
+            expect(rep.first_mir_error).to_contain("byte_at receiver is not text")
+
+        it "rejects nums[0].byte_len() and nums[0].char_count() for nums: [i64]":
+            val src_bl = """
+fn bad(nums: [i64]) -> i64:
+    nums[0].byte_len()
+
+fn main() -> i64:
+    bad([65])
+"""
+            val rep_bl = lower_text_index_probe(src_bl, "", false)
+            expect(rep_bl.mir_error_count > 0).to_equal(true)
+            expect(rep_bl.first_mir_error).to_contain("byte_len receiver is not text")
+
+            val src_cc = """
+fn bad(nums: [i64]) -> i64:
+    nums[0].char_count()
+
+fn main() -> i64:
+    bad([65])
+"""
+            val rep_cc = lower_text_index_probe(src_cc, "", false)
+            expect(rep_cc.mir_error_count > 0).to_equal(true)
+            expect(rep_cc.first_mir_error).to_contain("char_count receiver is not text")
+
+        it "rejects plain i64.char_code_at(0)":
+            val src = """
+fn bad(n: i64) -> i64:
+    n.char_code_at(0)
+
+fn main() -> i64:
+    bad(65)
+"""
+            val rep = lower_text_index_probe(src, "", false)
+            expect(rep.mir_error_count > 0).to_equal(true)
+            expect(rep.first_mir_error).to_contain("char_code_at receiver is not text")
