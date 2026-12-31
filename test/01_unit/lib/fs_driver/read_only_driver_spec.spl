@@ -1,0 +1,168 @@
+# Purpose and audience: executable specification for drivers that are mounted read-only.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/mount_driver_dispatch.spl 20%
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_stub.{FsFat32Driver, RamBlockDevice}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_driver_dispatch.{_driver_open_path, _driver_mkdir_path, _driver_rmdir_path_text,
+    _driver_unlink_path_text, _driver_rename_path_text, _driver_link_path_text, _driver_write_text_handle,
+    _driver_pwrite_text_handle, _driver_pread_text_handle, _driver_ftruncate_handle, _driver_close_handle, _driver_name}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.nvfs_driver.{NvfsDriver}
+use std.fs_driver.nvfs_posix_driver.{NvfsPosixDriver}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{MountOptions, OpenFlags, Path}
+
+var g_writes: i64 = 0
+# Number of the write after which the disk takes no more; -1 for never.
+var g_cut: i64 = -1
+
+struct CountingDisk:
+    inner: RamBlockDevice
+
+impl BlockDevice for CountingDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        var disk = self.inner
+        disk.read_sector(lba)
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if g_cut >= 0 and g_writes >= g_cut:
+            return Err("power is off")
+        g_writes = g_writes + 1
+        var disk = self.inner
+        disk.write_sector(lba, data)
+
+    fn sector_size() -> u32:
+        512
+
+fn _fat32() -> DriverInstance:
+    DriverInstance.Fat32(FsFat32Driver.new("counted", CountingDisk(inner: RamBlockDevice.new_with_file("FILE", "abc"))))
+
+fn _drivers() -> [DriverInstance]:
+    [_fat32(), DriverInstance.DbFs(DbFsDriver.new_hosted()), DriverInstance.Nvfs(NvfsDriver.new("nvfs")),
+        DriverInstance.NvfsPosix(NvfsPosixDriver.new("nvfs-posix")), DriverInstance.RamFs(RamFsDriver.new())]
+
+fn _prepare(driver: DriverInstance) -> DriverInstance:
+    """FILE on a writable mount. Gives the driver back as it is after that mount."""
+    var table = MountTable.new()
+    table.mount("/", driver, MountOptions.default()).unwrap()
+    table.close(table.open("/FILE", OpenFlags.create_write()).unwrap()).unwrap()
+    table.mounts[0].driver
+
+fn _taken(driver: DriverInstance, options: MountOptions) -> DriverInstance:
+    """The driver itself, as code gets it that does not use the calls of the table."""
+    var table = MountTable.new()
+    table.mount("/", driver, options).unwrap()
+    table.resolve_driver("/FILE").unwrap()
+
+fn _answer(result: Result<(), FsError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(FsError.Permission): "permission"
+        case Err(FsError.Unsupported): "unsupported"
+        case Err(other): "{other}"
+
+fn _changes(start: DriverInstance, file: text) -> [text]:
+    """Name and answer of each changing call, made on the driver."""
+    var out: [text] = []
+    var d = start
+    for (name, flags) in [("write only", OpenFlags.write_only()), ("read and write", OpenFlags.read_write()),
+            ("create", OpenFlags.read_only().with_create()), ("truncate", OpenFlags.write_only().with_trunc())]:
+        val (next, opened) = _driver_open_path(d, Path(raw: file), flags)
+        d = next
+        val answer = match opened:
+            case Ok(handle):
+                d = _driver_close_handle(d, handle).0
+                "ok"
+            case Err(error): _answer(Err(error))
+        out.push("open {name} {answer}")
+    val (reading, opened) = _driver_open_path(d, Path(raw: file), OpenFlags.read_only())
+    d = reading
+    val handle = opened.unwrap()
+    val written = _driver_write_text_handle(d, handle, "xyz")
+    out.push("write {_answer(written.1)}")
+    val patched = _driver_pwrite_text_handle(written.0, handle, "xyz", 0)
+    out.push("pwrite {_answer(patched.1)}")
+    val shortened = _driver_ftruncate_handle(patched.0, handle, 1)
+    out.push("ftruncate {_answer(shortened.1)}")
+    d = _driver_close_handle(shortened.0, handle).0
+    val made = _driver_mkdir_path(d, "/NEW", 0o755u32)
+    out.push("mkdir {_answer(made.1)}")
+    val removed = _driver_rmdir_path_text(made.0, "/NEW")
+    out.push("rmdir {_answer(removed.1)}")
+    val linked = _driver_link_path_text(removed.0, file, "/LINK")
+    out.push("link {_answer(linked.1)}")
+    val moved = _driver_rename_path_text(linked.0, file, "/MOVED")
+    out.push("rename {_answer(moved.1)}")
+    val gone = _driver_unlink_path_text(moved.0, "/MOVED")
+    out.push("unlink {_answer(gone.1)}")
+    out
+
+fn _whole_under(start: DriverInstance, names: [text]) -> i64:
+    """Under how many of the names the file has its full content; wrong content fails."""
+    var d = start
+    var found: i64 = 0
+    for name in names:
+        val opened = _driver_open_path(d, Path(raw: name), OpenFlags.read_only())
+        d = opened.0
+        if opened.1.is_ok():
+            val bytes = _driver_pread_text_handle(d, opened.1.unwrap(), 0, 16)
+            expect(bytes.unwrap()).to_equal("abc")
+            found = found + 1
+    found
+
+describe "a driver mounted read-only":
+    it "refuses every changing call itself, also outside the mount table":
+        for driver in _drivers():
+            step(_driver_name(driver))
+            val prepared = _prepare(driver)
+            g_writes = 0
+            val answers = _changes(_taken(prepared, MountOptions.read_only()), "/FILE")
+            expect(answers.len()).to_equal(12)
+            expect(answers.filter(\line: not (line.ends_with(" permission") or line.ends_with(" unsupported")))).to_equal([])
+            for call in ["open write only", "open read and write", "open create", "open truncate", "write", "pwrite", "mkdir"]:
+                if not answers.contains("{call} permission"): fail("{_driver_name(driver)} {call}: {answers}")
+            expect(g_writes).to_equal(0)
+
+    it "changes a writable mount with the same calls":
+        for driver in _drivers():
+            step(_driver_name(driver))
+            val prepared = _prepare(driver)
+            g_writes = 0
+            val answers = _changes(_taken(prepared, MountOptions.default()), "/FILE")
+            expect(answers.filter(\line: line.ends_with(" permission"))).to_equal([])
+            for call in ["open write only", "write", "mkdir"]:
+                if not answers.contains("{call} ok"): fail("{_driver_name(driver)} {call}: {answers}")
+            if _driver_name(driver) == "counted":
+                expect(g_writes).to_be_greater_than(0)
+
+    it "takes the options of the last mount":
+        val prepared = _prepare(_fat32())
+        val answers = _changes(_taken(_taken(prepared, MountOptions.read_only()), MountOptions.default()), "/FILE")
+        expect(answers.filter(\line: line.ends_with(" permission"))).to_equal([])
+
+    it "leaves a cut rename on the disk as it is, and still reads the file":
+        var repairs: i64 = 0
+        var cut: i64 = 1
+        while cut < 9:
+            g_cut = -1
+            val disk = CountingDisk(inner: RamBlockDevice.new_with_file("FILE", "abc"))
+            val fresh = _taken(DriverInstance.Fat32(FsFat32Driver.new("counted", disk)), MountOptions.default())
+            g_writes = 0
+            g_cut = cut
+            val _cut = _driver_rename_path_text(fresh, "/FILE", "/MOVED")
+            g_cut = -1
+            g_writes = 0
+            val reader = _taken(DriverInstance.Fat32(FsFat32Driver.new("counted", disk)), MountOptions.read_only())
+            expect(_whole_under(reader, ["/FILE", "/MOVED"])).to_be_greater_than(0)
+            val _answers = _driver_mkdir_path(reader, "/NEW", 0o755u32)
+            expect(g_writes).to_equal(0)
+            val _repaired = _taken(DriverInstance.Fat32(FsFat32Driver.new("counted", disk)), MountOptions.default())
+            if g_writes > 0: repairs = repairs + 1
+            cut = cut + 1
+        step("a writable mount does repair one of these disks, so there was something to do")
+        expect(repairs).to_be_greater_than(0)
