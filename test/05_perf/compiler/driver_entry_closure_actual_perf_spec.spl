@@ -1,4 +1,6 @@
-use app.io._CliCompile.compile_targets.{_native_build_entry_closure}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
+use std.io_runtime.{env_get_nullable, env_set, env_remove_process, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 
 extern fn rt_time_now_monotonic_ms() -> i64
 extern fn rt_file_write_text(path: text, content: text) -> bool
@@ -29,13 +31,32 @@ fn path_checksum(paths: [text]) -> i64:
         i = i + 1
     checksum
 
+fn restore_env(name: text, saved: text?):
+    if val value = saved:
+        expect(env_set(name, value)).to_be(true)
+    else:
+        expect(env_remove_process(name)).to_be(true)
+
 describe "production native-build entry closure":
     it "walks one thousand imports in deterministic order":
-        val root = "build/perf/startup/closure_actual_fixture"
+        # Outside the checkout. A fixture under build/ made the walk first take
+        # a source inventory of the whole checkout (about 68,000 files), so the
+        # spec ran out of time before it reached the code it measures.
+        val root = (env_get_nullable("TMPDIR") ?? "/tmp") + "/closure_actual_fixture_{getpid()}"
         expect(write_fixture(root, 1000)).to_be(true)
+        val saved_root = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT")
+        val saved_fallback = env_get_nullable("SIMPLE_SCV_FREEZE_FALLBACK")
+        val saved_mcdc = env_get_nullable("SIMPLE_MCDC_MODE")
+        expect(env_remove_process("SIMPLE_SCV_SNAPSHOT_ROOT")).to_be(true)
+        expect(env_remove_process("SIMPLE_MCDC_MODE")).to_be(true)
+        expect(env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")).to_be(true)
         val start = rt_time_now_monotonic_ms()
         val paths = _native_build_entry_closure(root + "/fixture/mod0.spl", [root])
         val elapsed = rt_time_now_monotonic_ms() - start
+        restore_env("SIMPLE_SCV_SNAPSHOT_ROOT", saved_root)
+        restore_env("SIMPLE_SCV_FREEZE_FALLBACK", saved_fallback)
+        restore_env("SIMPLE_MCDC_MODE", saved_mcdc)
+        val _ = dir_remove_all(root)
         val checksum = path_checksum(paths)
         print "[driver-entry-closure] elapsed_ms={elapsed} files={paths.len()} checksum={checksum} first={paths[0]} middle={paths[499]} last={paths[999]}"
         # Timing assertion: prove the measured workload, not only fixture setup,

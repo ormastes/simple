@@ -1,0 +1,123 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: fix the complete answer of the native-build entry-closure walk (exit
+status, ordered path list, diagnostics) before anybody makes its resolver
+faster. The walk's order decides module ownership and later diagnostics, so a
+faster resolver is acceptable only if every byte below stays the same.
+Audience: compiler engineers who change
+`src/app/io/_CliCompile/native_build_closure.spl` or the closure-import resolver.
+
+Each scenario starts a child process, because the diagnostics go to stderr. The
+expected order is breadth first in the order the imports are written; it was
+derived by hand from the fixture, not copied from a run.
+
+## Operator workflow
+
+1. Run `bin/simple test test/05_perf/compiler/driver/entry_closure_ordered_walk_contract_spec.spl`.
+2. Every scenario must pass before and after a resolver change.
+"""
+
+# doc-path: doc/08_tracking/bug/stage4_cli_entry_closure_resolver_probe_unverified_2026-07-26.md
+# @manual: primary
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+val PROBE = "test/fixtures/compiler/entry_closure_contract/walk_probe.spl"
+
+fn put(root: text, relative: text, content: text):
+    val cut = relative.split("/")
+    var dir = root
+    var i = 0
+    while i < cut.len() - 1:
+        dir = dir + "/" + cut[i]
+        i = i + 1
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(root + "/" + relative, content)).to_equal(true)
+
+# Outside the checkout: a tree inside it would be frozen into a source snapshot
+# first, and the walk would answer with snapshot paths.
+fn fixture(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = (if base != "": base else: "/tmp") + "/entry-closure-order-{tag}-{getpid()}"
+    # first, first again, a relative helper, a numbered compiler directory, a
+    # plain library module, a library module found only through its tier, and a
+    # bare name that has no file.
+    put(root, "src/app/probe/main.spl",
+        "use app.probe.first.\{a}\nuse app.probe.first.\{a2}\nuse .helper.\{h}\n" +
+        "use compiler.tools.leak.main.\{leak}\nuse std.common.words.\{w}\n" +
+        "use std.tiered.\{t}\nuse nowhere_a\nfn main(): 0\n")
+    # The same missing name again (a cached miss), and a cycle through second.
+    put(root, "src/app/probe/first.spl",
+        "use app.probe.second.\{s}\nuse nowhere_a\npub fn a() -> i64: 0\npub fn a2() -> i64: 0\n")
+    put(root, "src/app/probe/second.spl",
+        "use app.probe.first.\{a}\nuse .helper.\{h}\npub fn s() -> i64: 0\n")
+    # One relative spelling, two importers, two files.
+    put(root, "src/app/probe/helper.spl", "pub fn h() -> i64: 0\n")
+    put(root, "src/compiler/90.tools/leak/main.spl", "use .helper.\{lh}\npub fn leak() -> i64: 0\n")
+    put(root, "src/compiler/90.tools/leak/helper.spl", "pub fn lh() -> i64: 0\n")
+    put(root, "src/lib/common/words.spl", "pub fn w() -> i64: 0\n")
+    put(root, "src/lib/nogc_sync_mut/tiered.spl", "pub fn t() -> i64: 0\n")
+    # Two refusals.
+    put(root, "src/app/probe/broken.spl", "use app.probe.first.\{a}\nuse app.probe.gone.\{x}\nfn main(): 0\n")
+    put(root, "src/app/probe/ambiguous.spl", "use compiler.dup.one.\{d}\nfn main(): 0\n")
+    put(root, "src/compiler/40.dup/one.spl", "pub fn d() -> i64: 0\n")
+    put(root, "src/compiler/41.dup/one.spl", "pub fn d() -> i64: 0\n")
+    root
+
+# "exit status", then stdout's CLOSURE lines, then stderr between the markers,
+# with the fixture root written as ROOT.
+fn walk(root: text, entry: text) -> text:
+    val pick = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; else S=bin/simple; fi; "
+    val run = "env -u SIMPLE_SCV_SNAPSHOT_ROOT -u SIMPLE_MCDC_MODE -u SIMPLE_NATIVE_BUILD_TRACE_CLOSURE " +
+        "SIMPLE_SCV_FREEZE_FALLBACK=1 SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB=src " +
+        "\"$S\" run {PROBE} --mode=interpreter '{root}' '{entry}' >'{root}/out' 2>'{root}/err'; echo \"exit $?\"; "
+    val show = "grep '^CLOSURE|' '{root}/out' | sed 's/^CLOSURE|//'; " +
+        "sed -n '/^WALK|begin$/,/^WALK|end$/p' '{root}/err' | sed '1d;$d' | grep -v '^SCV-'"
+    shell(pick + run + show).stdout.replace(root, "ROOT")
+
+describe "native-build entry closure: the whole answer of the walk":
+    it "lists every file once, breadth first, in the order the imports are written":
+        step("Walk an entry with repeated, relative, numbered, tier and missing imports")
+        val root = fixture("ok")
+        val answer = walk(root, "src/app/probe/main.spl")
+        val _ = dir_remove_all(root)
+        expect(answer).to_equal([
+            "exit 0",
+            "ROOT/src/app/probe/main.spl",
+            "ROOT/src/app/probe/first.spl",
+            "ROOT/src/app/probe/helper.spl",
+            "ROOT/src/compiler/90.tools/leak/main.spl",
+            "ROOT/src/lib/common/words.spl",
+            "ROOT/src/lib/nogc_sync_mut/tiered.spl",
+            "ROOT/src/app/probe/second.spl",
+            "ROOT/src/compiler/90.tools/leak/helper.spl",
+            ""].join("\n"))
+
+    it "answers an unresolvable dotted import with one message and no file":
+        step("Walk an entry whose second import has no source file")
+        val root = fixture("broken")
+        val answer = walk(root, "src/app/probe/broken.spl")
+        val _ = dir_remove_all(root)
+        expect(answer).to_equal([
+            "exit 3",
+            "unresolved import 'app.probe.gone' (used in ROOT/src/app/probe/broken.spl): no source file found for this module path",
+            ""].join("\n"))
+
+    it "refuses two numbered directories of one name instead of choosing":
+        step("Walk an entry that imports a module owned by 40.dup and 41.dup")
+        val root = fixture("ambiguous")
+        val answer = walk(root, "src/app/probe/ambiguous.spl")
+        val _ = dir_remove_all(root)
+        expect(answer).to_equal([
+            "exit 3",
+            "SOURCE_ROOT_AMBIGUOUS: import 'compiler.dup.one' has competing numbered directories under 'ROOT/src/compiler/dup'",
+            ""].join("\n"))
