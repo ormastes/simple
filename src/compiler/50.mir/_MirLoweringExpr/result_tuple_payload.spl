@@ -581,6 +581,7 @@ impl MirLowering:
             return result
         var bound: MirType? = None
         var bound_hir: HirType? = None
+        var written: HirType? = None
         var index = 0
         while index < params.len():
             var slot: HirType = params[index]
@@ -602,6 +603,9 @@ impl MirLowering:
                         if val prior = bound:
                             if serialize_mir_type(prior) != serialize_mir_type(tuple_type): return result
                         bound = Some(tuple_type)
+                        if written.is_none():
+                            val src_type = self.find_local_hir_type(src_local.id) ?? self.generic_spec_static_type_v1(args[index].value)
+                            written = if is_element: self.tuple_list_element_v1(src_type) else: src_type
                         if not is_element:
                             if val src_hir = self.find_local_hir_type(src_local.id):
                                 match src_hir.kind:
@@ -618,6 +622,12 @@ impl MirLowering:
             # Only the erased word: a specialised clone may already return a tuple.
             if val result_type = self.local_mir_type_of(result):
                 if result_type.kind != MirTypeKind.I64: return result
+            # `pick(d, "x", ("z", 9))` of a `Dict<text, any>`: the body may return
+            # the runtime tuple of an `any` as well as the native one it was given.
+            if val tuple_hir = written:
+                val fields = self.tuple_slot_types_v1(tuple_hir)
+                if fields.len() > 0 and serialize_mir_type(MirType(kind: MirTypeKind.Tuple(fields))) == serialize_mir_type(tuple_type):
+                    return self.tuple_of_type_param_v1(result, tuple_hir, fields)
             val recovered = self.recover_result_tuple_payload(result, tuple_type)
             if val src_hir = bound_hir:
                 self.remember_local_hir_type(recovered.id, src_hir, 0, 0)

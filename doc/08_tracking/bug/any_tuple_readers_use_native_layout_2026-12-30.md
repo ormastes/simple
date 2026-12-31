@@ -37,7 +37,7 @@ An `any` always holds a runtime tuple.
 - Out: a positional read calls `rt_index_get`. A place declared as a tuple goes
   through `tuple_of_any_v1`, which builds the native block. Both ask the runtime
   first, so a word that is no tuple gives nil and is never dereferenced.
-- A bare `T` keeps the native block.
+- A bare `T` keeps the form it was given (see the next section but one).
 - A `nil` member keeps its nil word. It was boxed as the number 3.
 
 ## Joins and containers
@@ -55,11 +55,32 @@ Two more places gave a tuple the form of its neighbour instead of its place:
 
 Still open: an `any?` passed to an `any` parameter arrives as the Option object.
 
+## Callbacks and generic functions
+
+- `filter`, `count`, `any`, `all` and `fold` over an `[any]` lowered a lambda as
+  a word callback that read a native tuple. Such a lambda is now lowered at the
+  call and reads the tagged word. A named function that takes an `any`, or a
+  tuple, gets the element in that form.
+- `T` bound to `any` (`id(v)`, `check(v, \t: ..)`): the lambda parameter and the
+  call result are now an `any` too.
+- A tuple in a `T` whose body hands it to an `any` (`fn wrap<T>(v: T)` calling
+  `name(v: any)`) takes a clone of the body for that tuple, by the same plan as a
+  body that compares a `T`. This is one more reason for a clone beside "one
+  erased body".
+- `fn first<T>(xs: [any]) -> T` returns a runtime tuple, `fn id<T>(x: T) -> T`
+  the native one it was given. A `T` result that is opened as a tuple asks
+  `rt_tuple_len`, which answers -1 for a native block.
+- A text plus an `any` is typed as a text, so `fold("", ..)` over an `[any]`
+  is no longer refused.
+- `var q: [any] = [7]`, then `q[0] = v`: `v` was read as an integer, because the
+  list had the type of its literal.
+
 ## Regression test
 
 `sh test/01_unit/compiler/50.mir/native/check_any_tuple.shs <simple>` builds and
-runs seven programs: every join, every `any` place, and a tuple beside a text,
-an int, a float, a nil and a tuple in each container.
+runs ten programs: every join, every `any` place, a tuple beside a text, an int,
+a float, a nil and a tuple in each container, callbacks, and generic functions.
+`any_tuple_callback_spec.spl` and `any_tuple_generic_spec.spl` run the last three through this tree's compiler.
 
 `any_tuple_read_spec.spl` and `any_tuple_store_spec.spl` in
 `test/01_unit/compiler/50.mir/` compile and run four
@@ -104,6 +125,29 @@ runs (1.71 and 1.87 s), 1.20x on the medians, and 1.13x the memory. A float read
 from a dict with `any` values now looks at the word instead of trusting the kind
 of the last store: 1.17x on the fastest runs, 1.12x on the medians.
 
+### Refcount calls on words that are no number
+
+An independent review measured a JSON object program with numbers at 1.38x to
+1.40x. Reproduced: 40,000 rounds of `json_object` with three `json_number`,
+`json_object_set` and three `json_to_number`, both sides lowered from source by
+the seed and linked with clang -O2: 1.39x to 1.41x (medians, 21 to 25 alternated
+runs). A sampling profile put most of the difference in `rt_num_box_rc_retain`
+and `_release`. A tuple in an `any` is now a tagged object, so each copy took the
+heap lock and a table lookup to learn that it is no counted number: 5.5 M tagged
+retains, 0.72 M of them for a number. Both calls now return before the lock for
+a pointer outside the float slab that never entered the table.
+
+| JSON objects with numbers, 40,000 rounds | median user + system |
+| --- | --- |
+| release 61ff35bc0f4 | 0.750 s |
+| this change, old runtime | 1.046 s (1.39x) |
+| this change | 0.763 s (1.02x) |
+| release code, new runtime | 0.656 s |
+
+A second set of 25 runs gave 1.04x (0.728 and 0.754 s). With the new runtime on
+both sides the tuple change alone costs 1.16x. Peak memory is 138 MB, 125 MB on
+the release.
+
 ## The transient scope gate
 
 `check-mir-transient-scope-boundary.shs` was already red on `release/1.0.0`,
@@ -113,6 +157,12 @@ the gate can block.
 
 ## Open
 
+- `SIMPLE_BOOTSTRAP=1`: a tuple in a `T` whose body hands it to an `any` reads as
+  nil. That lane makes no clone of a generic function. The release has it too.
+- `var g: any = 0` in a module, then a tuple stored into `g`: wrong value or a
+  stop. The slot starts as a raw word. The release has it too.
+- `fn look<T>(d: Dict<text, T>, k: text) -> T` with tuple values and no `any`:
+  the result reads wrong. The release has it too.
 - `SIMPLE_BOOTSTRAP=1`: a function without a declared return type that returns a
   tuple gives nil to an `any` caller.
 - `("a", 3)` passed to a `(text, i64?)` reads as absent. Older than this bug.
