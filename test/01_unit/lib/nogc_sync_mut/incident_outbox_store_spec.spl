@@ -139,3 +139,21 @@ describe "OutboxStoreV1 read-only absence, redaction, idempotency, quotas and tr
         expect(exhausted.status == OutboxStatusV1.Exhausted).to_equal(true)
         expect(outbox_decide_v1(exhausted, OutboxTimestampUsV1(value: 9000000)) == OutboxReconcileDecisionV1.AlreadyTerminal).to_equal(true)
         val _rm = dir_remove_all(dir)
+
+    it "refuses a transition decided from an outdated read":
+        # @req REPORT-03
+        val dir = _scratch_dir("stale")
+        var store = OutboxStoreV1.default_at(dir)
+        val id = OutboxEntryIdV1(value: "obx_s1")
+        val seen = _make_entry("obx_s1", "gh:org/simple:s1", "occ_s1", "payload_s1")
+        expect(store.enqueue(seen).is_ok()).to_equal(true)
+        val claimed = store.mark_in_flight(id, OutboxTimestampUsV1(value: 20000), Some(seen)).unwrap()
+        for refused in [
+            store.mark_in_flight(id, OutboxTimestampUsV1(value: 30000), Some(seen)),
+            store.mark_uncertain(id, "x", OutboxTimestampUsV1(value: 30000), Some(seen)),
+            store.mark_retryable_failure(id, default_outbox_backoff_policy_v1(), "x", OutboxTimestampUsV1(value: 30000), Some(seen))
+        ]:
+            expect(refused.unwrap_err()).to_equal("outbox entry changed since it was read")
+        val held = store.mark_uncertain(id, "x", OutboxTimestampUsV1(value: 30000), Some(claimed)).unwrap()
+        expect(held.updated_at_us.value).to_equal(30000)
+        dir_remove_all(dir)

@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+"""
+Prevention spec for `struct_read_from_list_shares_with_its_place_2026-12-31`:
+covers an optional struct constructor from a list entry, empty recursive
+lists, and class reference sharing preservation. The recursive trees are in
+`struct_recursive_copy_shares_inner_nodes_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_PROGRAM = """
+struct Item:
+    num: i64
+struct OptHold:
+    it: Item?
+struct Node:
+    num: i64
+    kids: [Node]
+    next: Node?
+class CBox:
+    num: i64
+class CHold:
+    it: CBox
+
+fn copy_node(n: Node) -> Node:
+    var out = n
+    out.num = 90
+    if out.kids.len() > 0:
+        out.kids[0].num = 91
+        if out.kids[0].kids.len() > 0:
+            out.kids[0].kids[0].num = 92
+    if val nxt = out.next:
+        var m = nxt
+        m.num = 93
+        out.next = Some(m)
+    out
+
+fn main() -> i64:
+    # Empty recursive kids + None next terminates cleanly
+    val empty_n = Node(num: 7, kids: [], next: None)
+    val empty_c = copy_node(empty_n)
+    print "empty={empty_n.num}|copy={empty_c.num}"
+
+    # Optional struct field constructor from list entry
+    val items = [Item(num: 5), Item(num: 6)]
+    var oh = OptHold(it: items[1])
+    if val inner = oh.it:
+        var m = inner
+        m.num = 77
+        oh.it = Some(m)
+    val oh_num = if val inner2 = oh.it: inner2.num else: -1
+    print "opt_ctor={items[1].num}|hold={oh_num}"
+
+    # Class reference semantics preserved (must still share)
+    val cs = [CBox(num: 10)]
+    val ch = CHold(it: cs[0])
+    ch.it.num = 55
+    print "class_ref={cs[0].num}"
+    0
+"""
+
+describe "struct read from list value semantics (prevention)":
+    it "copies an optional and an empty recursive struct while preserving class sharing":
+        val out = native_program_output(PREVENTION_PROGRAM, "struct_read_list_prevention")
+        expect(out).to_contain("empty=7|copy=90")
+        expect(out).to_contain("opt_ctor=6|hold=77")
+        expect(out).to_contain("class_ref=55")
