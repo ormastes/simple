@@ -248,7 +248,7 @@ describe "BrowserSession script-navigation reference security":
         match sequenced.take_pending_request():
             Some(request):
                 expect(request.url).to_equal("https://safe.test/a/data")
-                expect(request.headers).to_contain("Cookie: scoped=a")
+                expect(request.headers.contains("Cookie:")).to_be(false)
                 expect(request.script_cookie_writes).to_equal([
                     "scoped=a; Secure"
                 ])
@@ -257,7 +257,7 @@ describe "BrowserSession script-navigation reference security":
         match sequenced.take_pending_request():
             Some(request):
                 expect(request.url).to_equal("https://safe.test/b/data")
-                expect(request.headers).to_contain("Cookie: scoped=b")
+                expect(request.headers.contains("Cookie:")).to_be(false)
                 expect(request.script_cookie_writes).to_equal([
                     "scoped=b; Secure"
                 ])
@@ -271,6 +271,43 @@ describe "BrowserSession script-navigation reference security":
         )).to_equal("scoped=b")
         expect(sequenced.cookies.count()).to_equal(2)
         expect(sequenced.take_pending_script_cookie_writes().len()).to_equal(0)
+
+        step("Attach call-time path-scoped Cookie headers directly without broker policy")
+        var direct_sequenced = BrowserSession.new()
+        match direct_sequenced.open_html(
+            "https://safe.test/old/page",
+            "<html><body>direct sequenced fetches</body></html>"
+        ):
+            Ok(_):
+                expect(direct_sequenced.document_url).to_equal(
+                    "https://safe.test/old/page"
+                )
+            Err(e):
+                fail("Expected the direct sequenced-fetch document to open: {e}")
+        match direct_sequenced.eval_script(
+            "history.pushState(2, '', '/a/page'); " +
+            "document.cookie = 'scoped=a; Secure'; fetch('data'); " +
+            "history.pushState(3, '', '/b/page'); " +
+            "document.cookie = 'scoped=b; Secure'; fetch('data')"
+        ):
+            Ok(_):
+                expect(direct_sequenced.document_url).to_equal(
+                    "https://safe.test/b/page"
+                )
+            Err(e):
+                fail("Expected direct sequenced History and fetch effects: {e}")
+        match direct_sequenced.take_pending_request():
+            Some(request):
+                expect(request.url).to_equal("https://safe.test/a/data")
+                expect(request.headers).to_contain("Cookie: scoped=a")
+            None:
+                fail("Expected the direct /a fetch")
+        match direct_sequenced.take_pending_request():
+            Some(request):
+                expect(request.url).to_equal("https://safe.test/b/data")
+                expect(request.headers).to_contain("Cookie: scoped=b")
+            None:
+                fail("Expected the direct /b fetch")
 
         step("Keep rejected cross-origin History effects on the old document")
         var rejected = BrowserSession.new()
@@ -308,7 +345,7 @@ describe "BrowserSession script-navigation reference security":
         match rejected.take_pending_request():
             Some(request):
                 expect(request.url).to_equal("https://safe.test/old/data")
-                expect(request.headers).to_contain("Cookie: scoped=old")
+                expect(request.headers.contains("Cookie:")).to_be(false)
                 expect(request.script_cookie_writes).to_equal([
                     "scoped=old; Secure"
                 ])

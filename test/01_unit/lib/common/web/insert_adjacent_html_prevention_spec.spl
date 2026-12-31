@@ -1,0 +1,60 @@
+# Prevention spec for browser_top100_first_five_replayed_sites_render_defects_2026-12-22:
+# the markup that insertAdjacentHTML takes is parsed as HTML, and a wrong call
+# is an error of the page, not a silent loss.
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_serialize_children}
+
+fn session_after(script: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val page = "<!doctype html><html><head><title>before</title></head><body><div id='host'></div>" +
+        "<script>" + script + "</script></body></html>"
+    expect(session.open_html("https://example.test/", page).is_ok()).to_equal(true)
+    session
+
+fn host_of(session: BrowserSession) -> text:
+    val html = be_dom_serialize_children(session.dom_root())
+    val from = html.index_of("<div") ?? 0
+    html.substring(from, html.index_of("<script>") ?? 0)
+
+fn inserted(markup: text) -> text:
+    host_of(session_after("document.getElementById('host').insertAdjacentHTML('beforeend', " + markup + ");"))
+
+describe "Markup given to insertAdjacentHTML":
+    it "keeps attributes, void elements and entities, and drops comments":
+        expect(inserted("'<a href=\"/x?a=1&amp;b=2\" class=k>A &lt; B</a><br><!-- c -->end'"))
+            .to_equal("<div id=\"host\"><a class=\"k\" href=\"/x?a=1&amp;b=2\">A &lt; B</a><br>end</div>")
+
+    it "closes an open paragraph or list item at the next one":
+        expect(inserted("'<p>a<p>b'")).to_equal("<div id=\"host\"><p>a</p><p>b</p></div>")
+
+    it "ends with markup that stops in the middle":
+        expect(inserted("'<b>x</b></i><p title=\"open'")).to_contain("<b>x</b>")
+
+    it "makes the new elements visible to the same script":
+        val session = session_after(
+            "var host = document.getElementById('host');" +
+            "host.insertAdjacentHTML('beforeend', '<em id=\"late\">found</em>');" +
+            "document.title = document.getElementById('late').textContent + host.querySelectorAll('em').length;"
+        )
+        expect(session.current_title).to_equal("found1")
+
+    it "does not run a script in the markup":
+        val session = session_after(
+            "document.getElementById('host').insertAdjacentHTML('beforeend', '<script>document.title=\"ran\";<' + '/script>');"
+        )
+        expect(session.current_title).to_equal("before")
+
+    it "throws SyntaxError for an unknown position":
+        val session = session_after(
+            "try \{ document.body.insertAdjacentHTML('middle', 'x'); \} catch (e) \{ document.title = e.name; \}"
+        )
+        expect(session.current_title).to_equal("SyntaxError")
+
+    it "throws when the element has no parent":
+        val session = session_after(
+            "try \{ document.createElement('p').insertAdjacentHTML('afterend', 'x'); \} catch (e) \{ document.title = 'refused'; \}"
+        )
+        expect(session.current_title).to_equal("refused")

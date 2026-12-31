@@ -71,8 +71,20 @@ hardening — physics items in the phased plan below.
 ## Joints (3D)
 
 - `PhysicsWorld3D.add_ball_joint`, `add_hinge_joint`, `add_weld_joint`,
-  `set_hinge_spring`, `hinge_angle`, `remove_joint`; the solver is
+  `add_slider_joint`,
+  `set_hinge_spring`, `set_hinge_limits`, `set_hinge_motor`,
+  `hinge_motor_torque`, `hinge_angle`, `remove_joint`; the solver is
   `joints3d.spl`. A joint to the world uses a static body.
+- A slider keeps the centre of `node_b` on a line fixed to `node_a`, without
+  turning. `set_slider_spring`, `set_slider_limits`, `set_slider_motor`,
+  `slider_motor_force` and `slider_offset` run through the hinge code: offset
+  for angle, force for torque, and `grip` is the axis itself. Its lever on `a`
+  is where the anchor of `b` is now (`lever_a`), so spin and momentum stay right
+  while it is far out. A held load sits lower by up to 2 g h^2.
+- What a motor or stop holds is part of `solve_motion` too (`hold_drive`): left
+  to `solve_position`, spinning bodies lost up to 30 % of their spin in 4 s. Its
+  impulse carries over to the next substep; without that, motors in series need
+  far more passes.
 - Jointed bodies do not collide with each other. Cluster bodies are refused.
 - `solve_motion` gives the impulse that keeps a joint closed during the move to
   the velocity too, along the levers from before the move. Do not fold it into
@@ -91,7 +103,22 @@ hardening — physics items in the phased plan below.
   link gained up to 13.6 J in one step out of 840 J, then settled.
 - A static body with a floor collider makes a poor anchor: its jointed body
   falls through the floor. Use a separate static body without colliders.
-- No limits or motors. 1000 kg on four 1 kg links stretches the chain by 7 % at
+- Both hinge stops share one impulse (`stop`): the rate the hinge would have
+  without it is clamped to what the next move may turn. A speed set from
+  outside gets one move before the stop sees it, so 100 rad/s can jump past.
+- A motor that is not at its torque limit also takes back what the move strayed
+  from `goal`, which adds up over substeps. Without that, or with a small `LEAD`,
+  a loaded chain sinks. It stops when a contact blocks the hinge (`keeps_up`), or
+  it would push the body through. A long loaded chain sags a little before it
+  settles: 0.034 rad with 10 kg on four links.
+- Motors and stops apply their twist together with the anchor push that goes
+  with it (`grip`), and aim at the rate the hinge has once its anchor is closed
+  (`closed_rate`). Aiming at the rate of now made two motors in series blow up.
+- Contacts are solved after joints in each pass, so a motor cannot drive its arm
+  through a floor. Give motors a real torque all the same: with 1e9 N m an arm
+  that crushes a free box against a wall gets through after 3 to 4 s.
+- A free slider gains 1 % energy in 2 s at 100 rad/s.
+- Balls and welds have no limits. 1000 kg on four 1 kg links stretches the chain by 7 % at
   the default iterations. `joins` scans all joints for each close pair.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
