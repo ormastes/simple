@@ -88,6 +88,11 @@ Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
 - Before the warning can be an error: `src/os/crypto/pbkdf2.spl` 83 and 96, `src/os/tls13/hkdf.spl` 136 and 137, and
   `src/os/crypto/rsa_pss.spl` 210 pass a `list` with the right elements. `src/os` belongs to `ormastes/simple-os`.
 - The copies are never freed, as for the typed form (see Cost). A repair of when lists are freed is prepared elsewhere.
+- A `val` read from a parameter changes when the caller passes the owner beside it: `fn f(xs: list, h: H)` with
+  `val v = xs[0]`, then `h.set(60)`, called as `f(h.rows, h)`. A wrong value, not a memory fault (14 programs under ASan).
+  - `rows: list` with inner lists, `set` does `self.rows[0][0] = n`: `v` is `[60]` instead of `[5]`. The interpreter gives 60 too.
+  - `rows: [R]` with a struct `R`, `set` does `self.rows[0].x = n`: `v.x` is 60 in native code, 5 in the interpreter.
+  - Right: `[[i64]]` and `[[text]]`, and every form where `set` replaces the whole element.
 - `var r = v.get(0) ?? []` shares the list with a typed `v: [[i64]]` too (50 on release). Not a fault of `list`.
 - `var r = [1, 2]`, then `r = t.get(0) ?? []`, then `r` returns the list of `t` itself (77 instead of 20 after a write, on release too).
 - Freestanding targets keep the old behaviour: their runtime has no `rt_value_is_array`.
