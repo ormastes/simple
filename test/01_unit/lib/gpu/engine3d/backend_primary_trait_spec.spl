@@ -5,6 +5,7 @@ use std.spec.{describe, it, expect}
 use std.spec.step
 use std.gpu.engine3d.backend.{RenderBackend3D}
 use std.gpu.engine3d.backend_software.{SoftwareBackend3D}
+use std.gpu.engine3d.types3d.{vertex3d_pos_normal, material_unlit, mat4_identity, CULL_NONE}
 use std.gpu.engine3d.backend_cuda.{CudaBackend3D}
 use std.gpu.engine3d.backend_rocm.{RocmBackend3D}
 
@@ -41,3 +42,25 @@ describe "Engine3D primary backend trait completeness":
         val backend = RocmBackend3D.create()
         expect(primary_trait_backend_name(backend)).to_equal("rocm3d")
         expect(primary_trait_occlusion_counts(backend)).to_equal([0, 2, 1, 0])
+
+describe "Engine3D software depth":
+    it "shows the nearer triangle in either order and gives its depth back":
+        step("Draw a near and a far triangle over the whole target, in both orders")
+        for near_first in [true, false]:
+            val backend = SoftwareBackend3D.create()
+            expect(backend.init(8, 8)).to_equal(true)
+            backend.set_cull_mode(CULL_NONE)
+            backend.clear(0xFF000000u32)
+            expect(backend.read_depth()[0]).to_equal(1.0)
+            # Whole numbers: native code leaks a box for each float stored.
+            expect(backend.depth[0]).to_equal(1073741824)
+            for turn in 0..2:
+                val near = (turn == 0) == near_first
+                val z: f32 = if near: 0.25 else: 0.5
+                val coat = material_unlit(if near: 0xFF00FF00u32 else: 0xFFFF0000u32)
+                backend.submit_triangle(vertex3d_pos_normal(-4.0, -4.0, z, 0.0, 0.0, 1.0), vertex3d_pos_normal(4.0, -4.0, z, 0.0, 0.0, 1.0), vertex3d_pos_normal(0.0, 6.0, z, 0.0, 0.0, 1.0), coat, mat4_identity())
+            expect(backend.read_pixels()[4 * 8 + 4]).to_equal(0xFF00FF00u32)
+            val drawn = backend.read_depth()[4 * 8 + 4]
+            backend.clear_depth()
+            expect(drawn < 1.0).to_equal(true)
+            expect(backend.read_depth()[4 * 8 + 4]).to_equal(1.0)

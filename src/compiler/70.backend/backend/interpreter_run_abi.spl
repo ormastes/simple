@@ -3675,6 +3675,46 @@ fn interpreter_dns_abi(name: text, args: [Value], optional_return: bool) -> Resu
         return Some(Ok(Value.Bool(io_dns_lookup_cancel(handle))))
     None
 
+val _INTERP_JIT_UNAVAILABLE = "sandbox: no JIT provider in this runtime"
+
+fn _interp_jit_arity(name: text) -> i64:
+    match name:
+        case "rt_jit_create": 0
+        case "rt_jit_create_for_target" | "rt_jit_backend_name" | "rt_jit_cleanup": 1
+        case "rt_jit_sandbox_create" | "rt_jit_sandbox_result_i64" | "rt_jit_sandbox_error": 1
+        case "rt_jit_sandbox_steps_used" | "rt_jit_sandbox_cleanup": 1
+        case "rt_jit_compile_source" | "rt_jit_call_void" | "rt_jit_has_function": 2
+        case "rt_jit_sandbox_has_function" | "rt_jit_sandbox_arg_i64" | "rt_jit_sandbox_invoke": 2
+        case "rt_jit_ir_function_count": 2
+        case "rt_jit_call_i64" | "rt_jit_sandbox_compile" | "rt_jit_entry_count": 3
+        case "rt_jit_sandbox_set_budget" | "rt_jit_compile_ir": 4
+        case "rt_jit_call_desc": 5
+        case _: -1
+
+# This interpreter links no JIT provider, so every `rt_jit_*` entry refuses with
+# the value of its stub in src/runtime/runtime_native.c. Callers see a handle
+# below 1 and keep the program in the interpreter tier, which is also the only
+# tier a W^X baremetal target has.
+fn interpreter_jit_unavailable_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if not name.starts_with("rt_jit_"):
+        return None
+    val arity = _interp_jit_arity(name)
+    if arity < 0:
+        return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    match name:
+        case "rt_jit_has_function" | "rt_jit_sandbox_has_function":
+            Some(Ok(Value.Bool(false)))
+        case "rt_jit_sandbox_result_i64" | "rt_jit_sandbox_steps_used":
+            Some(Ok(Value.Int(0)))
+        case "rt_jit_backend_name" | "rt_jit_compile_source" | "rt_jit_sandbox_compile" | "rt_jit_sandbox_error" | "rt_jit_compile_ir":
+            Some(Ok(Value.String(_INTERP_JIT_UNAVAILABLE)))
+        case "rt_jit_call_desc":
+            Some(Ok(backend_value_array_v1([])))
+        case _:
+            Some(Ok(Value.Int(-1)))
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
@@ -3703,6 +3743,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(dns_res)
     if val memtrack_res = interpreter_memtrack_abi(name, args):
         return Some(memtrack_res)
+    if val jit_res = interpreter_jit_unavailable_abi(name, args):
+        return Some(jit_res)
     # A registered extern handles errors too. Dispatch by arity so that
     # Some(Err(...)) cannot fall through an interpreted optional binding.
     val io_arity = _io_rt_arity(name)

@@ -383,6 +383,8 @@ fn mir_stmts_hir_types_agree(a: HirType, b: HirType, symbols: SymbolTable) -> bo
             mir_stmts_hir_types_agree(oa, ob, symbols) and mir_stmts_hir_types_agree(ea, eb, symbols)
         case (HirTypeKind.Tuple(aa), HirTypeKind.Tuple(ab)):
             mir_stmts_hir_type_lists_agree(aa, ab, symbols)
+        case (HirTypeKind.Function(pa, ra, _), HirTypeKind.Function(pb, rb, _)):
+            mir_stmts_hir_type_lists_agree(pa, pb, symbols) and mir_stmts_hir_types_agree(ra, rb, symbols)
         case _:
             false
 
@@ -1321,7 +1323,7 @@ impl MirLowering:
                                             # this is safe to call unconditionally
                                             # here.
                                             if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
-                                                init_local = self.box_runtime_value(self.box_unit_for_any_v1(init_local))
+                                                init_local = self.box_runtime_value(self.box_value_for_any_v1(init_local, let_init))
                                         case HirTypeKind.TypeParam(_, _):
                                             # Non-Dict class-erased generic methods
                                             # keep bare T as raw/bitcast words;
@@ -1365,8 +1367,14 @@ impl MirLowering:
                                             # word (3 on miss) until lower_if's decode_present_collection
                                             # decodes them ONLY on the present edge; unwrapping here
                                             # turns 3 into NULL/garbage and drops presence metadata.
-                                            if not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                            val tuple_view: LocalId? = if let_init.implicit_option_binding: None else: self.tuple_view_of_any_v1(symbol_value_id, init_local, declared_type)
+                                            if val viewed = tuple_view:
+                                                init_local = viewed
+                                            elif not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
                                                 init_local = self.option_non_scalar_payload_argument_v1(let_init, init_local, declared_type)
+                                            elif not let_init.implicit_option_binding:
+                                                # `val p: (A, B) = w` with the `w` of `if val w = v`.
+                                                init_local = self.tuple_of_any_v1(init_local, declared_type)
                                         case _:
                                             ()
                         # Bug (any?/any receiver-type erasure, 2026-09-01):
@@ -1834,6 +1842,8 @@ impl MirLowering:
                                     self.option_value_locals[local.id] = true
                                 if self.native_trait_concrete_option_locals.contains(init_local.id):
                                     self.native_trait_concrete_option_locals[local.id] = true
+                                if self.any_tuple_views.contains(init_local.id):
+                                    self.any_tuple_views[local.id] = true
                                 if self.erased_flat_opt_tuple_slots.contains(init_local.id):
                                     self.erased_flat_opt_tuple_slots[local.id] = self.erased_flat_opt_tuple_slots[init_local.id]
                                 if self.nil_locals.contains(init_local.id):
@@ -2434,8 +2444,10 @@ impl MirLowering:
                         if not op.? and declared_list.is_none():
                             packed_literal = self.lower_assigned_u64_array_lit_v1(target, stored)
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
+                        val assign_value_open = self.unit_value_expect_assign_v1(target, stored)
                         val typed_lambda = if op.?: None else: self.lower_assigned_lambda_v1(target, stored) ?? self.lower_assigned_function_field_v1(target, stored)
                         val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_assigned_value_v1(target, op.?, stored)
+                        self.unit_value_done_v1(assign_value_open)
                         if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
                             if not self.builder.current_block_has_explicit_terminator():
                                 self.builder.terminate_abort("unreachable after diverging assignment value")
