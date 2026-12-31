@@ -497,6 +497,32 @@ describe "incident GitHub outbox worker":
         expect(json_value_text_or(json_value_field(sent, "title"), "")).to_equal("[high] bug_42: compiler.x")
         dir_remove_all(root)
 
+    it "publishes no token that a newline splits in a one-line field":
+        # @req REPORT-04
+        val root = _setup("split")
+        val token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        val split = "ghp_abcdefghijklmnop\nqrstuvwxyz0123456789"
+        var spool = OccurrenceStoreV1.default_at(root + "/spool")
+        var record = _record("occ_5")
+        record.component = IncidentComponentV1(value: split)
+        record.normalized_frames = [split]
+        record.build_id = split
+        spool.write_occurrence(record).unwrap()
+        _queue(root, "occ_5", GitHubTargetStateV1.Open, "").unwrap()
+        val preview = github_worker_preview_v1(_config(root, GitHubPublishModeV1.DryRun))[0].draft
+        expect(preview.title).to_equal("[high] bug_42: [REDACTED LINE]")
+        expect(preview.body).to_contain("- Component: `[REDACTED LINE]`\n")
+        expect(preview.body).to_contain("### Normalized Frames\n- `[REDACTED LINE]`\n")
+        expect(preview.body).to_contain("### Curated Evidence\n- [REDACTED LINE]\n")
+        var hub = FakeGitHub.new()
+        expect(_deliver(root, hub).created.value).to_equal(1)
+        val sent = json_parse_value(hub.last_create).unwrap()
+        expect(json_value_text_or(json_value_field(sent, "body"), "")).to_equal(preview.body)
+        for published in [preview.title, preview.body, hub.last_create]:
+            expect(published.contains(token)).to_equal(false)
+            expect(published.contains("qrstuvwxyz0123456789")).to_equal(false)
+        dir_remove_all(root)
+
     it "records a moved issue and continues, but stops on authentication and rate limits":
         # @req REPORT-04
         for status in [301, 410, 401, 403, 429, 503]:
