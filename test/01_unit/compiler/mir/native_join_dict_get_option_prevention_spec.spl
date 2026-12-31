@@ -1,0 +1,88 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: Decoded text optionals and HirTypeKind.Optional rejected by join
+
+Prevention spec for `native_join_accepts_dict_get_option_2026-12-24`:
+Verifies that `join_literal_element_non_text_kind_v1` and
+`emit_join_operand_check_v1` reject decoded text optionals and `Optional(_)`
+locals before any `local_is_str` / `is_tagged_text_local` fast path, even when
+advisories are disabled (`*=off`), while unwrapped text values continue to join
+cleanly.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_verify_levels_from_spec}
+
+fn fatal_mir_errors_off(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "join_dict_prev.spl", "join_dict_prev", Logger(level: 0))
+    var hl = HirLowering.with_filename("join_dict_prev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.mir_advisory_levels = mir_verify_levels_from_spec("*=off").levels
+    val _mir = ml.lower_module(hir)
+    var out: [text] = []
+    for err in ml.errors:
+        if err.fatal:
+            out.push(err.message)
+    out
+
+describe "native join decoded text option prevention contract":
+    it "emits fatal E-JOIN-NON-TEXT for direct and bound Dict<text, text>.get() even with advisories off":
+        val direct_errs = fatal_mir_errors_off(
+            "fn main() -> i64:\n" +
+            "    var d: Dict<text, text> = {}\n" +
+            "    d[\"k\"] = \"v\"\n" +
+            "    val s = [d.get(\"k\"), \"e\"].join(\",\")\n" +
+            "    0\n")
+        expect(direct_errs.len()).to_equal(1)
+        expect(direct_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements")
+
+        val bound_errs = fatal_mir_errors_off(
+            "fn main() -> i64:\n" +
+            "    var d: Dict<text, text> = {}\n" +
+            "    d[\"k\"] = \"v\"\n" +
+            "    val w = d.get(\"missing\")\n" +
+            "    val s = [\"a\", w].join(\",\")\n" +
+            "    0\n")
+        expect(bound_errs.len()).to_equal(1)
+        expect(bound_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements")
+
+    it "rejects annotated text? bindings and Result<text, text>.ok decoded text options":
+        val opt_errs = fatal_mir_errors_off(
+            "fn f(maybe: text?) -> text:\n" +
+            "    [maybe, \"tail\"].join(\",\")\n" +
+            "fn main() -> i64:\n" +
+            "    0\n")
+        expect(opt_errs.len()).to_equal(1)
+        expect(opt_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements")
+
+        val res_ok_errs = fatal_mir_errors_off(
+            "fn f(r: Result<text, text>) -> text:\n" +
+            "    val ok_opt = r.ok\n" +
+            "    [ok_opt, \"tail\"].join(\",\")\n" +
+            "fn main() -> i64:\n" +
+            "    0\n")
+        expect(res_ok_errs.len()).to_equal(1)
+        expect(res_ok_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements")
+
+    it "accepts unwrapped Dict.get() via if-val, coalesce, and direct indexing with zero fatal errors":
+        val errs = fatal_mir_errors_off(
+            "fn main() -> i64:\n" +
+            "    var d: Dict<text, text> = {}\n" +
+            "    d[\"k\"] = \"v\"\n" +
+            "    val a = [d[\"k\"], \"e\"].join(\",\")\n" +
+            "    val b = [d.get(\"k\") ?? \"none\", \"e\"].join(\",\")\n" +
+            "    var c = \"\"\n" +
+            "    if val s = d.get(\"k\"):\n" +
+            "        c = [s, \"e\"].join(\",\")\n" +
+            "    print a + b + c\n" +
+            "    0\n")
+        expect(errs).to_equal([])

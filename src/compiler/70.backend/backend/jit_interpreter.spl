@@ -21,6 +21,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.backend.interpreter_calls.{interp_build_module_index}
 use compiler.interp.execution.mod.{LocalExecutionManager, get_jit_backend}
 use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
 use compiler.mir.mir_serialization.serialize_mir_function
 use compiler.backend.backend_helpers.{get_effective_backend_name}
 use compiler.backend.mir_target_context_provider.{backend_mir_target_context}
@@ -111,6 +112,15 @@ fn _ret_type_kind_code(ret_type: text) -> i64:
         case "char": 5
         case "nil" | "()" | "unit": 6
         case _: 1
+
+fn _jit_fn_key(module: HirModule, fn_: HirFunction) -> text:
+    """Module-qualified key for free-function JIT state so same-named functions
+    in different modules never collide in call_counts, jit_compiled, jit_failed,
+    jit_ret_kinds, or the execution manager."""
+    if module.name != "":
+        "{module.name}::{fn_.name}"
+    else:
+        fn_.name
 
 # ============================================================================
 # JIT Interpreter Backend Implementation
@@ -703,19 +713,20 @@ impl JitInterpreterBackend:
                 return Err(BackendError.compile_error("JIT cannot key method {fn_.name} by bare function name", Some(fn_.span)))
             return Ok(())
 
-        if self.jit_compiled.contains(fn_.name):
+        val fn_key = _jit_fn_key(module, fn_)
+        if self.jit_compiled.contains(fn_key):
             return Ok(())  # Already compiled
 
-        if self.config.mode != JitMode.AlwaysJit and self.jit_failed.has(fn_.name):
+        if self.config.mode != JitMode.AlwaysJit and self.jit_failed.has(fn_key):
             return Ok(())  # Cached negative result
 
-        if not self.should_jit_compile(fn_.name):
+        if not self.should_jit_compile(fn_key):
             return Ok(())  # Not ready yet
 
         self.compile_attempts = self.compile_attempts + 1
 
         if self.config.verbose:
-            print "[jit] Compiling function: {fn_.name}"
+            print "[jit] Compiling function: {fn_key}"
 
         # Step 1: Lower HIR to MIR (fresh MirLowering seeded from cached module prescan + cfg_winners)
         val backend = get_effective_backend_name(self.config.backend, false)
@@ -726,36 +737,38 @@ impl JitInterpreterBackend:
             if lowering.errors.len() > 0 or cfg_err != "":
                 val raw_err = if lowering.errors.len() > 0: lowering.errors[0].message else: cfg_err
                 val malformed_msg = "malformed @cfg guard: {raw_err}"
-                self.jit_failed[fn_.name] = malformed_msg
+                self.jit_failed[fn_key] = malformed_msg
                 return Err(BackendError.compile_error(malformed_msg, Some(fn_.span)))
             val cfg_msg = "@cfg-disabled function {fn_.name} for this target"
             if self.config.mode == JitMode.AlwaysJit:
                 return Err(BackendError.compile_error(cfg_msg, Some(fn_.span)))
-            self.jit_failed[fn_.name] = cfg_msg
+            self.jit_failed[fn_key] = cfg_msg
             return Ok(())
-        val mir_fn = lowering.lower_function(fn_)
-        val lower_err_msg = if lowering.errors.len() > 0:
-            lowering.errors[0].message
-        elif cfg_err != "":
-            cfg_err
-        else:
-            ""
+        var mir_fn = lowering.lower_function(fn_)
+        mir_fn.name = fn_key
+        var lower_err_msg = ""
+        for err in lowering.errors:
+            if mir_error_is_fatal(err):
+                lower_err_msg = err.message
+                break
+        if lower_err_msg == "" and cfg_err != "":
+            lower_err_msg = cfg_err
 
         if lower_err_msg != "":
             val full_mir_err = "MIR lowering failed: {lower_err_msg}"
             if self.config.mode == JitMode.AlwaysJit:
                 return Err(BackendError.compile_error(full_mir_err, Some(fn_.span)))
             else:
-                self.jit_failed[fn_.name] = full_mir_err
+                self.jit_failed[fn_key] = full_mir_err
                 if self.config.verbose:
-                    print "[jit] MIR lowering failed for {fn_.name}, will interpret: {lower_err_msg}"
+                    print "[jit] MIR lowering failed for {fn_key}, will interpret: {lower_err_msg}"
                 return Ok(())
 
         # Step 2: Serialize MIR to JSON
         val mir_data = serialize_mir_function(mir_fn)
 
         if self.config.verbose:
-            print "[jit] Serialized MIR for {fn_.name} ({mir_data.len()} bytes)"
+            print "[jit] Serialized MIR for {fn_key} ({mir_data.len()} bytes)"
 
         # Step 3: Get execution manager and compile
         var em = match self.ensure_exec_manager():
@@ -764,9 +777,9 @@ impl JitInterpreterBackend:
             case Err(err):
                 if self.config.mode == JitMode.AlwaysJit:
                     return Err(err)
-                self.jit_failed[fn_.name] = err.message
+                self.jit_failed[fn_key] = err.message
                 if self.config.verbose:
-                    print "[jit] Execution manager unavailable for {fn_.name}, will interpret: {err.message}"
+                    print "[jit] Execution manager unavailable for {fn_key}, will interpret: {err.message}"
                 return Ok(())
 
         val compile_result = em.compile(mir_data)
@@ -774,21 +787,21 @@ impl JitInterpreterBackend:
         match compile_result:
             case Ok(_):
                 val ret_name = _mir_return_type_name(mir_fn.signature.return_type)
-                em.set_return_type(fn_.name, ret_name)
-                self.jit_ret_kinds[fn_.name] = _ret_type_kind_code(ret_name)
+                em.set_return_type(fn_key, ret_name)
+                self.jit_ret_kinds[fn_key] = _ret_type_kind_code(ret_name)
                 self.exec_manager = Some(em)
-                self.jit_compiled = self.jit_compiled.insert(fn_.name)
+                self.jit_compiled = self.jit_compiled.insert(fn_key)
                 if self.config.verbose:
-                    print "[jit] Successfully compiled: {fn_.name}"
+                    print "[jit] Successfully compiled: {fn_key}"
                 Ok(())
             case Err(msg):
                 val full_compile_err = "JIT compilation failed: {msg}"
                 if self.config.mode == JitMode.AlwaysJit:
                     Err(BackendError.compile_error(full_compile_err, Some(fn_.span)))
                 else:
-                    self.jit_failed[fn_.name] = full_compile_err
+                    self.jit_failed[fn_key] = full_compile_err
                     if self.config.verbose:
-                        print "[jit] Compilation failed for {fn_.name}, will interpret: {msg}"
+                        print "[jit] Compilation failed for {fn_key}, will interpret: {msg}"
                     Ok(())
 
     # reason: JIT dispatch probes compiled symbol by function name and marshals runtime Value arguments
@@ -890,21 +903,22 @@ fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalConte
         b.fallback_calls = b.fallback_calls + 1
         _jit_backends[slot] = b
         return b.interp.call_hir_function(fn_, args, ctx)
-    b.record_call(fn_.name)
+    val fn_key = _jit_fn_key(module, fn_)
+    b.record_call(fn_key)
     if b.config.mode != JitMode.AlwaysInterpret:
         if b.jit_compiled.len() > 0:
-            val jit_result = b.try_jit_execute(fn_.name, args)
+            val jit_result = b.try_jit_execute(fn_key, args)
             if jit_result.?:
                 _jit_backends[slot] = b
                 return jit_result.unwrap()
-        if b.should_jit_compile(fn_.name):
+        if b.should_jit_compile(fn_key):
             match b.try_jit_compile(fn_, module):
                 case Ok(_): ()
                 case Err(e):
                     _jit_backends[slot] = b
                     return Err(e)
             if b.jit_compiled.len() > 0:
-                val jit_result2 = b.try_jit_execute(fn_.name, args)
+                val jit_result2 = b.try_jit_execute(fn_key, args)
                 if jit_result2.?:
                     _jit_backends[slot] = b
                     return jit_result2.unwrap()
@@ -972,7 +986,7 @@ impl JitInterpreterBackend:
         # Try to JIT compile main function eagerly only in AlwaysJit mode;
         # cold single-shot Auto/Hybrid scripts defer Cranelift initialization
         # until hot callees cross threshold.
-        if main_fn.? and module.aop_advices.len() == 0 and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
+        if main_fn.? and module.aop_advices.len() == 0 and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile(_jit_fn_key(module, main_fn.unwrap())):
             self.try_jit_compile(main_fn.unwrap(), module)?
 
         # Execute main (routing outer and inner HIR calls through JitInterpreterBackend)
@@ -1051,23 +1065,24 @@ impl JitInterpreterBackend:
             self.fallback_calls = self.fallback_calls + 1
             return self.interp.call_hir_function(fn_, args, ctx)
 
+        val fn_key = _jit_fn_key(module, fn_)
         # Record call for threshold tracking
-        self.record_call(fn_.name)
+        self.record_call(fn_key)
 
         if self.config.mode != JitMode.AlwaysInterpret:
             # Try JIT execution first
             if self.jit_compiled.len() > 0:
-                val jit_result = self.try_jit_execute(fn_.name, args)
+                val jit_result = self.try_jit_execute(fn_key, args)
                 if jit_result.?:
                     return jit_result.unwrap()
 
             # Try to JIT compile if threshold reached
-            if self.should_jit_compile(fn_.name):
+            if self.should_jit_compile(fn_key):
                 self.try_jit_compile(fn_, module)?
 
                 # Try JIT execution again
                 if self.jit_compiled.len() > 0:
-                    val jit_result2 = self.try_jit_execute(fn_.name, args)
+                    val jit_result2 = self.try_jit_execute(fn_key, args)
                     if jit_result2.?:
                         return jit_result2.unwrap()
 
