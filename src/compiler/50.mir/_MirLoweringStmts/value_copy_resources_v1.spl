@@ -191,26 +191,63 @@ fn _struct_clone_resolve_nested_field_v1(ml: MirLowering, effective_struct_name:
             return Some((nested_layout, ml.canonical_mir_type_symbol(valid_nested_sym)))
     None
 
-fn _struct_clone_fields_hit_chain_v1(ml: MirLowering, layout: text, copy_chain: [text], visited: [text]) -> bool:
-    if visited.len() >= 16:
-        return true
-    val field_names = ml.struct_field_order.get(layout) ?? []
-    val nested_names = ml.struct_field_type_name.get(layout) ?? []
-    val nested_ownership_keys = ml.struct_field_type_ownership_key.get(layout) ?? []
-    val declared_field_types = ml.struct_field_hir_type.get(layout) ?? []
-    var cfi = 0
-    while cfi < field_names.len():
-        if val resolved = _struct_clone_resolve_nested_field_v1(ml, layout, cfi, nested_names, nested_ownership_keys, declared_field_types):
-            val nested_layout = resolved.0
-            if copy_chain.contains(nested_layout) or visited.contains(nested_layout):
-                return true
-            var next_visited: [text] = []
-            for v in visited:
-                next_visited.push(v)
-            next_visited.push(nested_layout)
-            if _struct_clone_fields_hit_chain_v1(ml, nested_layout, copy_chain, next_visited):
-                return true
-        cfi = cfi + 1
+fn _struct_clone_held_types_v1(t: HirType) -> [HirType]:
+    match t.kind:
+        case HirTypeKind.Optional(inner): [inner]
+        case HirTypeKind.Array(element, _): [element]
+        case HirTypeKind.Slice(element): [element]
+        case HirTypeKind.Dict(key, value): [key, value]
+        case HirTypeKind.Result(ok, err): [ok, err]
+        case HirTypeKind.Tuple(members): members
+        case HirTypeKind.Union(members): members
+        case HirTypeKind.Named(_, args): args
+        case _: []
+
+fn _struct_clone_named_layout_v1(ml: MirLowering, t: HirType) -> text:
+    """The layout of a named struct, a generic one included; empty for a class, an enum or another type."""
+    if val HirTypeKind.Named(sym, _) = t.kind:
+        if val info = ml.symbols.get_symbol_raw(sym.id):
+            if info.kind == SymbolKind.Struct:
+                val key = ml.declared_struct_layout_key(ml.composite_layout_key(info))
+                val layout = if ml.struct_field_order.contains(key): key else: info.name
+                return if ml.class_type_names.contains(layout): "" else: layout
+    ""
+
+fn _struct_clone_reaches_chain_v1(ml: MirLowering, layout: text, copy_chain: [text]) -> bool:
+    """A struct on the copy chain, `layout` itself included, can be held by a value of
+    `layout`: directly or in an option, list, dict, tuple, result or type argument.
+    A helper starts a new chain, so a copy in place stops at that struct and the
+    helper would copy the whole tree again (#22756). A copy shares what an enum or
+    a class holds, so nothing is reached through those."""
+    var seen: [text] = [layout]
+    var si = 0
+    while si < seen.len():
+        val owner = seen[si]
+        val field_names = ml.struct_field_order.get(owner) ?? []
+        val nested_names = ml.struct_field_type_name.get(owner) ?? []
+        val nested_ownership_keys = ml.struct_field_type_ownership_key.get(owner) ?? []
+        val declared_field_types = ml.struct_field_hir_type.get(owner) ?? []
+        var held: [text] = []
+        var cfi = 0
+        while cfi < field_names.len():
+            if val resolved = _struct_clone_resolve_nested_field_v1(ml, owner, cfi, nested_names, nested_ownership_keys, declared_field_types):
+                held.push(resolved.0)
+            if cfi < declared_field_types.len():
+                var types: [HirType] = [ml.declared_field_type_in_current_table(owner, cfi, declared_field_types[cfi])]
+                var ti = 0
+                while ti < types.len():
+                    held.push(_struct_clone_named_layout_v1(ml, types[ti]))
+                    for part in _struct_clone_held_types_v1(types[ti]):
+                        types.push(part)
+                    ti = ti + 1
+            cfi = cfi + 1
+        for name in held:
+            if name != "":
+                if copy_chain.contains(name) or name == layout:
+                    return true
+                if not seen.contains(name):
+                    seen.push(name)
+        si = si + 1
     false
 
 fn _struct_clone_field_triggers_m6_clone_v1(ml: MirLowering, field_hir: HirType) -> bool:
@@ -264,7 +301,7 @@ fn _struct_clone_should_outline_v1(ml: MirLowering, init_local: LocalId, effecti
     val declared_field_types = ml.struct_field_hir_type.get(effective_struct_name) ?? []
     if _struct_clone_is_generic_layout_v1(ml, effective_struct_name, generic_owner_key, declared_field_types):
         return false
-    if _struct_clone_fields_hit_chain_v1(ml, effective_struct_name, copy_chain, []):
+    if _struct_clone_reaches_chain_v1(ml, effective_struct_name, copy_chain):
         return false
     if field_names.len() >= 4:
         return true

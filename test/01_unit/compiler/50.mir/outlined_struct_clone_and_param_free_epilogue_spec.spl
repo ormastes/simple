@@ -217,6 +217,138 @@ fn copy_fn(f: FnRec) -> i64:
     c.v
 """
 
+# Each group of structs can hold itself again, except Holder, which only holds one, and the pair joined by an enum.
+val CYCLE_SOURCE = """
+struct OptA:
+    v: i64
+    p: i64
+    q: i64
+    b: OptB?
+
+struct OptB:
+    v: i64
+    p: i64
+    q: i64
+    a: OptA?
+
+struct ListA:
+    v: i64
+    p: i64
+    q: i64
+    bs: [ListB]
+
+struct ListB:
+    v: i64
+    p: i64
+    q: i64
+    xs: [ListA]
+
+struct Own:
+    v: i64
+    p: i64
+    q: i64
+    next: Own?
+
+struct RingA:
+    v: i64
+    p: i64
+    q: i64
+    b: Dict<text, RingB>
+
+struct RingB:
+    v: i64
+    p: i64
+    q: i64
+    c: (i64, RingC)
+
+struct RingC:
+    v: i64
+    p: i64
+    q: i64
+    a: [RingA?]
+
+struct Wrap<T>:
+    item: T
+    back: GenA?
+
+struct GenA:
+    v: i64
+    p: i64
+    q: i64
+    w: [Wrap<i64>]
+
+struct Holder:
+    v: i64
+    p: i64
+    q: i64
+    a: OptA
+
+enum Link:
+    Nothing
+    To(EnumA)
+
+struct EnumA:
+    v: i64
+    p: i64
+    q: i64
+    link: Link
+
+fn copy_opt_a(x: OptA) -> OptA:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_opt_b(x: OptB) -> OptB:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_list_a(x: ListA) -> ListA:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_list_b(x: ListB) -> ListB:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_own(x: Own) -> Own:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_ring_a(x: RingA) -> RingA:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_ring_b(x: RingB) -> RingB:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_ring_c(x: RingC) -> RingC:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_gen_a(x: GenA) -> GenA:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_holder(x: Holder) -> Holder:
+    var y = x
+    y.v = 1
+    y
+
+fn copy_enum_a(x: EnumA) -> EnumA:
+    var y = x
+    y.v = 1
+    y
+"""
+
 fn lower_nested_fixture() -> MirModule:
     val ast = parse_full_frontend(NESTED_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, ParserModule> = {}
@@ -284,12 +416,12 @@ fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_re
 fn lower_outline_fixture(m6_enabled: bool, free_param_copies: bool) -> (MirModule, text):
     lower_outline_fixture_full(m6_enabled, free_param_copies, false, false, "")
 
-fn lower_lane_fixture(heap: bool, module_id: text) -> (MirLowering, MirModule):
+fn lower_lane_source(source: text, heap: bool, module_id: text) -> (MirLowering, MirModule):
     """The program in one build lane. `heap`: a struct aggregate is a heap block, not a stack slot."""
-    val ast = parse_full_frontend(OUTLINE_SOURCE, "app/main.spl", module_id, Logger(level: 0))
+    val ast = parse_full_frontend(source, "app/main.spl", module_id, Logger(level: 0))
     var modules: Dict<text, ParserModule> = {}
     modules[module_id] = ast
-    val sources = [SourceFile(path: "app/main.spl", content: OUTLINE_SOURCE, module_name: module_id)]
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: module_id)]
     var hl = hirlowering_for_module(module_id, module_surfaces_from_modules(modules, sources).unwrap())
     val hir = hl.lower_module(ast)
     var ml = MirLowering.new(hir.symbols)
@@ -297,6 +429,9 @@ fn lower_lane_fixture(heap: bool, module_id: text) -> (MirLowering, MirModule):
     ml.prescan_module_struct_names({module_id: hir}, module_id)
     val mir = ml.lower_module(hir)
     (ml, mir)
+
+fn lower_lane_fixture(heap: bool, module_id: text) -> (MirLowering, MirModule):
+    lower_lane_source(OUTLINE_SOURCE, heap, module_id)
 
 fn copy_in_lane(heap: bool, strict: bool, no_alloc_fn: bool) -> (i64, i64):
     """One copy of a BigRec in a function of that lane: (calls of a clone helper, inline copies)."""
@@ -493,6 +628,24 @@ describe "outlined value-struct deep-clone helpers":
         for mir in [lower_lane_fixture(false, "app.main").1, lower_lane_fixture(true, "app.main_noalloc").1]:
             expect(count_helpers_with_prefix(mir, "__simple_m6_clone_")).to_equal(0)
             expect(count_blocks_with_label(find_fn(mir, "multi_copy_big").unwrap(), "structcopy_present")).to_be_greater_than(0)
+
+    it "makes no helper for a struct that can hold itself, in itself or through others":
+        # A helper starts a new chain, so two of them called each other and copied the whole tree.
+        val mir = lower_lane_source(CYCLE_SOURCE, true, "app.main").1
+        for name in ["copy_opt_a", "copy_opt_b", "copy_list_a", "copy_list_b", "copy_own", "copy_ring_a", "copy_ring_b", "copy_ring_c", "copy_gen_a"]:
+            val f = find_fn(mir, name).unwrap()
+            expect("{name} helpers={count_calls_with_prefix(f, "__simple_m6_clone_")}").to_equal("{name} helpers=0")
+            expect("{name} in place={count_blocks_with_label(f, "structcopy_present") > 0}").to_equal("{name} in place=true")
+
+    it "still makes one for a struct that only holds such a struct, or meets itself in an enum":
+        # A copy shares what an enum holds, so it cannot go round there.
+        val mir = lower_lane_source(CYCLE_SOURCE, true, "app.main").1
+        for name in ["copy_holder", "copy_enum_a"]:
+            val called = count_calls_with_prefix(find_fn(mir, name).unwrap(), "__simple_m6_clone_")
+            expect("{name} helper={called > 0}").to_equal("{name} helper=true")
+        for f in mir.functions.values():
+            if f.name.starts_with("__simple_m6_clone_"):
+                expect(count_calls_with_prefix(f, "__simple_m6_clone_")).to_equal(0)
 
     it "keeps the elided tuple slots of a loop whose list makes a new helper":
         # `for t in f(big).zip(ys)`: the flag is set while the list is lowered, and a helper made there must not clear it.
