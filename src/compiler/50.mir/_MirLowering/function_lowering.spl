@@ -1484,10 +1484,14 @@ impl MirLowering:
                         # in legacy mode. Strict short parameters have already
                         # taken the direct binding branch above.
                         # Advice is woven in later and may write what the parameter shares with the caller.
+                        val harmless_callees = if self.advice_follows:
+                            rsf_harmless_empty_v1(0)
+                        else:
+                            self.rsf_harmless_callees_for_fn_v1(fn_, param_symbol_id, parameter_type_name)
                         val entry_clone_containers = self.advice_follows or not rsf_param_is_container_read_only_v1(
                             fn_.body, param_symbol_id, self.symbols, parameter_type_name,
                             self.struct_field_order, self.struct_field_hir_type,
-                            self.rsf_harmless_callees_v1(fn_.params, fn_.body, 0, 0))
+                            harmless_callees, fn_.params)
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name], entry_clone_containers)
                         val actual_copy_inner = self.rsf_last_copied_struct_inner_tree_v1()
                         self.bind_local(param_symbol_id, copy_local)
@@ -1518,7 +1522,8 @@ impl MirLowering:
                                 val plain_copy_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_fn_has_transient_scope_control_v1(fn_)
                                 val free_cloned_containers = entry_clone_containers and plain_copy_frame and rsf_param_cloned_containers_can_free_on_exit_v1(
                                     fn_.body, param_symbol_id, self.symbols, parameter_type_name,
-                                    self.struct_field_order, self.struct_field_hir_type)
+                                    self.struct_field_order, self.struct_field_hir_type,
+                                    harmless_callees, fn_.params)
                                 freed_copy_cloned_containers.push(free_cloned_containers)
                 case _:
                     ()
@@ -3736,6 +3741,10 @@ fn _emit_param_copy_free_chain_v1(ml: MirLowering, incoming_words: [LocalId], co
         val rc3_on = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         val copy_layout = if ci < copy_layouts.len(): copy_layouts[ci] else: ""
         val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
+        if not rc3_on and containers_cloned and ml.m6_value_ownership_enabled_v1() and copy_layout != "":
+            ml.builder = b
+            ml.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
+            b = ml.builder
         if inner_lists[ci].len() > 0:
             ml.builder = b
             val eff_copy = if rc3_on: ml.rsf_effective_struct_layout_v1(copy_layout) else: ""
@@ -3760,10 +3769,6 @@ fn _emit_param_copy_free_chain_v1(ml: MirLowering, incoming_words: [LocalId], co
                 val rc_word = b.emit_get_field(mir_operand_copy(copy_words[ci]), rc_fi, MirType.i64())
                 _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
                     [mir_operand_copy(rc_word)], MirType.i64())
-        elif containers_cloned and ml.m6_value_ownership_enabled_v1() and copy_layout != "":
-            ml.builder = b
-            ml.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
-            b = ml.builder
         val untag_mask = b.emit_const_int(-8)
         val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
         val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
@@ -3936,9 +3941,235 @@ fn _mir_clo_collect_usage(func: MirFunction) -> _MirCloUsage:
     _MirCloUsage(ok: true, defs: defs, uses: uses)
 
 impl MirLowering:
-    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text):
-        """Release deep-cloned array/dict container fields of a non-escaping
-        entry-copied value struct right before its outer `rt_free`."""
+    me m6_emit_copied_struct_elem_free_v1(elem_word: LocalId, layout: text, depth: i64, free_chain: [text]):
+        """Free one deep-cloned value-struct element from a copied container field
+        (guarded identically to `copy_struct_value_recursive_tracked_v1` so NULL,
+        nil, non-pointer tags, and boxed Option/None handles are never freed)."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        val word = b.emit_bitcast(mir_operand_copy(elem_word), MirType.i64())
+        val untag_mask = b.emit_const_int(-8)
+        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(untag_mask), MirType.i64())
+        val zero = b.emit_const_int(0)
+        val non_null_base = b.emit_binop(MirBinOp.Ne, mir_operand_copy(untagged), mir_operand_copy(zero), MirType.bool())
+        val special_mask = b.emit_const_int(6)
+        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(special_mask), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
+        val ptr_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null_base), mir_operand_copy(tag_ok), MirType.bool())
+        val tag_check_blk = b.new_block(Some("param_elem_tagcheck"))
+        val none_check_blk = b.new_block(Some("param_elem_nonecheck"))
+        val free_blk = b.new_block(Some("param_elem_free"))
+        val done_blk = b.new_block(Some("param_elem_free_done"))
+        b.terminate_if(mir_operand_copy(ptr_ok), tag_check_blk, done_blk)
+        b.switch_to_block(tag_check_blk)
+        val tag_mask = b.emit_const_int(7)
+        val heap_tag = b.emit_const_int(1)
+        val addr_tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(tag_mask), MirType.i64())
+        val is_heap_tagged = b.emit_binop(MirBinOp.Eq, mir_operand_copy(addr_tag), mir_operand_copy(heap_tag), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_heap_tagged), none_check_blk, free_blk)
+        b.switch_to_block(none_check_blk)
+        val is_boxed_none = b.emit_call(rsf_rt_operand_v1("rt_is_none", [MirType.i64()], MirType.bool()), [mir_operand_copy(word)], MirType.bool()) ?? LocalId(id: 0)
+        val boxed_enum_id = b.emit_call(rsf_rt_operand_v1("rt_enum_id", [MirType.i64()], MirType.i64()), [mir_operand_copy(word)], MirType.i64()) ?? LocalId(id: 0)
+        val opt_enum_id = b.emit_const_int(1)
+        val is_boxed_opt = b.emit_binop(MirBinOp.Eq, mir_operand_copy(boxed_enum_id), mir_operand_copy(opt_enum_id), MirType.bool())
+        val skip_free = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_boxed_none), mir_operand_copy(is_boxed_opt), MirType.bool())
+        b.terminate_if(mir_operand_copy(skip_free), done_blk, free_blk)
+        b.switch_to_block(free_blk)
+        self.builder = b
+        var next_chain: [text] = []
+        for seen in free_chain:
+            next_chain.push(seen)
+        next_chain.push(layout)
+        if depth < 2:
+            self.m6_emit_copied_struct_container_field_frees_depth_v1(word, layout, depth, next_chain)
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff != "" and self.struct_field_hir_type.has(eff):
+            val ftypes: [HirType] = self.struct_field_hir_type[eff]
+            var nfi = 0
+            while nfi < ftypes.len():
+                val nft = self.rsf_rebound_field_type_v1(eff, nfi, ftypes[nfi])
+                val sub_layout = self.rsf_value_struct_layout_key_v1(nft)
+                if sub_layout != "" and not self.layout_is_unit_v1(sub_layout) and not next_chain.contains(sub_layout):
+                    var fb = self.builder
+                    val sub_w = fb.emit_get_field(mir_operand_copy(word), nfi, MirType.i64())
+                    self.builder = fb
+                    self.m6_emit_copied_struct_elem_free_v1(sub_w, sub_layout, depth, next_chain)
+                nfi = nfi + 1
+        var bf = self.builder
+        val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+        val untagged_pointer = bf.emit_cast(mir_operand_copy(untagged), free_pointer_type)
+        _ = bf.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
+        bf.terminate_goto(done_blk)
+        bf.switch_to_block(done_blk)
+        self.builder = bf
+
+    me m6_emit_copied_array_word_free_v1(arr_w: LocalId, elem_t_opt: HirType?, depth: i64, free_chain: [text]):
+        """Free a cloned array field buffer, first freeing every cloned value-struct
+        or nested-array element when `depth < 2` (matching `m6_array_copy_depth < 2`)."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val zero = b.emit_const_int(0)
+        val mask_ptr = b.emit_const_int(-8)
+        val mask_spec = b.emit_const_int(6)
+        val ptr_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arr_w), mir_operand_copy(mask_ptr), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(ptr_bits), mir_operand_copy(zero), MirType.bool())
+        val spec_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arr_w), mir_operand_copy(mask_spec), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero), MirType.bool())
+        val present = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val free_blk = b.new_block(Some("param_arrfield_free"))
+        val done_blk = b.new_block(Some("param_arrfield_done"))
+        b.terminate_if(mir_operand_copy(present), free_blk, done_blk)
+        b.switch_to_block(free_blk)
+        self.builder = b
+        var handled = false
+        if val elem_t = elem_t_opt:
+            val elem_layout = self.rsf_value_struct_layout_key_v1(elem_t)
+            if elem_layout != "" and not self.layout_is_unit_v1(elem_layout) and not free_chain.contains(elem_layout) and depth < 2:
+                val len_op = self.rt_array_len_operand()
+                val get_op = self.rt_array_get_operand()
+                var bl = self.builder
+                val idx = bl.new_local(None, MirType.i64(), LocalKind.Var)
+                val z0 = bl.emit_const_int(0)
+                val one = bl.emit_const_int(1)
+                bl.emit_copy(idx, z0)
+                val cond_blk = bl.new_block(Some("param_arrel_cond"))
+                val body_blk = bl.new_block(Some("param_arrel_body"))
+                val exit_blk = bl.new_block(Some("param_arrel_exit"))
+                bl.terminate_goto(cond_blk)
+                bl.switch_to_block(cond_blk)
+                val arr_len = bl.emit_call(len_op, [mir_operand_copy(arr_w)], MirType.i64()) ?? z0
+                val more = bl.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(arr_len), MirType.bool())
+                bl.terminate_if(mir_operand_copy(more), body_blk, exit_blk)
+                bl.switch_to_block(body_blk)
+                val elem_w = bl.emit_call(get_op, [mir_operand_copy(arr_w), mir_operand_copy(idx)], MirType.i64()) ?? z0
+                self.builder = bl
+                self.m6_emit_copied_struct_elem_free_v1(elem_w, elem_layout, depth + 1, free_chain)
+                var bn = self.builder
+                val next_i = bn.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_copy(one), MirType.i64())
+                bn.emit_copy(idx, next_i)
+                bn.terminate_goto(cond_blk)
+                bn.switch_to_block(exit_blk)
+                self.builder = bn
+                self.emit_array_buffer_free_v1(arr_w)
+                handled = true
+            else:
+                match elem_t.kind:
+                    case HirTypeKind.Array(inner_t, _) | HirTypeKind.Slice(inner_t):
+                        var inner_scalar = false
+                        match inner_t.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Unit:
+                                inner_scalar = true
+                            case _: ()
+                        if inner_scalar and depth == 0:
+                            var bd = self.builder
+                            _ = bd.emit_call(rsf_rt_operand_v1("rt_array_free_deep", [MirType.i64()], MirType.i64()),
+                                [mir_operand_copy(arr_w)], MirType.i64())
+                            self.builder = bd
+                            handled = true
+                        elif depth + 1 < 2:
+                            val inner_layout = self.rsf_value_struct_layout_key_v1(inner_t)
+                            if inner_layout != "" and not self.layout_is_unit_v1(inner_layout) and not free_chain.contains(inner_layout):
+                                val len_op = self.rt_array_len_operand()
+                                val get_op = self.rt_array_get_operand()
+                                var bl = self.builder
+                                val idx = bl.new_local(None, MirType.i64(), LocalKind.Var)
+                                val z0 = bl.emit_const_int(0)
+                                val one = bl.emit_const_int(1)
+                                bl.emit_copy(idx, z0)
+                                val cond_blk = bl.new_block(Some("param_arr2_cond"))
+                                val body_blk = bl.new_block(Some("param_arr2_body"))
+                                val exit_blk = bl.new_block(Some("param_arr2_exit"))
+                                bl.terminate_goto(cond_blk)
+                                bl.switch_to_block(cond_blk)
+                                val arr_len = bl.emit_call(len_op, [mir_operand_copy(arr_w)], MirType.i64()) ?? z0
+                                val more = bl.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(arr_len), MirType.bool())
+                                bl.terminate_if(mir_operand_copy(more), body_blk, exit_blk)
+                                bl.switch_to_block(body_blk)
+                                val inner_arr_w = bl.emit_call(get_op, [mir_operand_copy(arr_w), mir_operand_copy(idx)], MirType.i64()) ?? z0
+                                self.builder = bl
+                                self.m6_emit_copied_array_word_free_v1(inner_arr_w, Some(inner_t), depth + 1, free_chain)
+                                var bn = self.builder
+                                val next_i = bn.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_copy(one), MirType.i64())
+                                bn.emit_copy(idx, next_i)
+                                bn.terminate_goto(cond_blk)
+                                bn.switch_to_block(exit_blk)
+                                self.builder = bn
+                                self.emit_array_buffer_free_v1(arr_w)
+                                handled = true
+                    case _: ()
+        if not handled:
+            self.emit_array_buffer_free_v1(arr_w)
+        var be = self.builder
+        be.terminate_goto(done_blk)
+        be.switch_to_block(done_blk)
+        self.builder = be
+
+    me m6_emit_copied_dict_word_free_v1(dict_w: LocalId, val_t_opt: HirType?, depth: i64, free_chain: [text]):
+        """Free a cloned dict field, first freeing cloned value-struct entries when `depth < 2`."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val zero = b.emit_const_int(0)
+        val mask_ptr = b.emit_const_int(-8)
+        val mask_spec = b.emit_const_int(6)
+        val ptr_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(dict_w), mir_operand_copy(mask_ptr), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(ptr_bits), mir_operand_copy(zero), MirType.bool())
+        val spec_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(dict_w), mir_operand_copy(mask_spec), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero), MirType.bool())
+        val present = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val free_blk = b.new_block(Some("param_dictfield_free"))
+        val done_blk = b.new_block(Some("param_dictfield_done"))
+        b.terminate_if(mir_operand_copy(present), free_blk, done_blk)
+        b.switch_to_block(free_blk)
+        self.builder = b
+        if val val_t = val_t_opt:
+            val val_layout = self.rsf_value_struct_layout_key_v1(val_t)
+            if val_layout != "" and not self.layout_is_unit_v1(val_layout) and not free_chain.contains(val_layout) and depth < 2:
+                val len_op = self.rt_array_len_operand()
+                val get_op = self.rt_array_get_operand()
+                var bd = self.builder
+                val z0 = bd.emit_const_int(0)
+                val one = bd.emit_const_int(1)
+                val keys = bd.emit_call(rsf_rt_operand_v1("rt_dict_keys", [MirType.i64()], MirType.i64()), [mir_operand_copy(dict_w)], MirType.i64()) ?? z0
+                val klen = bd.emit_call(len_op, [mir_operand_copy(keys)], MirType.i64()) ?? z0
+                val idx = bd.new_local(None, MirType.i64(), LocalKind.Var)
+                bd.emit_copy(idx, z0)
+                val cond_blk = bd.new_block(Some("param_dictel_cond"))
+                val body_blk = bd.new_block(Some("param_dictel_body"))
+                val exit_blk = bd.new_block(Some("param_dictel_exit"))
+                bd.terminate_goto(cond_blk)
+                bd.switch_to_block(cond_blk)
+                val more = bd.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(klen), MirType.bool())
+                bd.terminate_if(mir_operand_copy(more), body_blk, exit_blk)
+                bd.switch_to_block(body_blk)
+                val key_w = bd.emit_call(get_op, [mir_operand_copy(keys), mir_operand_copy(idx)], MirType.i64()) ?? z0
+                val val_w = bd.emit_call(rsf_rt_operand_v1("rt_dict_get", [MirType.i64(), MirType.i64()], MirType.i64()), [mir_operand_copy(dict_w), mir_operand_copy(key_w)], MirType.i64()) ?? z0
+                self.builder = bd
+                self.m6_emit_copied_struct_elem_free_v1(val_w, val_layout, depth + 1, free_chain)
+                var bn = self.builder
+                val next_i = bn.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_copy(one), MirType.i64())
+                bn.emit_copy(idx, next_i)
+                bn.terminate_goto(cond_blk)
+                bn.switch_to_block(exit_blk)
+                self.builder = bn
+                self.emit_array_buffer_free_v1(keys)
+        var bdc = self.builder
+        _ = bdc.emit_call(rsf_rt_operand_v1("rt_dict_clear", [MirType.i64()], MirType(kind: MirTypeKind.I8)),
+            [mir_operand_copy(dict_w)], MirType(kind: MirTypeKind.I8))
+        _ = bdc.emit_call(rsf_rt_operand_v1("rt_dict_free_deep", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(dict_w)], MirType.i64())
+        bdc.terminate_goto(done_blk)
+        bdc.switch_to_block(done_blk)
+        self.builder = bdc
+
+    me m6_emit_copied_struct_container_field_frees_depth_v1(struct_word: LocalId, layout: text, depth: i64, free_chain: [text]):
+        if depth >= 2:
+            return
         val eff = self.rsf_effective_struct_layout_v1(layout)
         if eff == "" or not self.struct_field_hir_type.has(eff):
             return
@@ -3950,38 +4181,55 @@ impl MirLowering:
                 var b = self.builder
                 val arr_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
                 self.builder = b
-                self.emit_array_buffer_free_v1(arr_w)
+                self.m6_emit_copied_array_word_free_v1(arr_w, None, depth, free_chain)
             else:
                 match ft.kind:
                     case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t):
                         var b = self.builder
                         val arr_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
                         self.builder = b
-                        var nested_container = false
-                        match elem_t.kind:
-                            case HirTypeKind.Array(inner_t, _) | HirTypeKind.Slice(inner_t):
-                                match inner_t.kind:
-                                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Unit:
-                                        nested_container = true
-                                    case _: ()
-                            case _: ()
-                        if nested_container:
-                            var bd = self.builder
-                            _ = bd.emit_call(rsf_rt_operand_v1("rt_array_free_deep", [MirType.i64()], MirType.i64()),
-                                [mir_operand_copy(arr_w)], MirType.i64())
-                            self.builder = bd
-                        else:
-                            self.emit_array_buffer_free_v1(arr_w)
-                    case HirTypeKind.Dict(_, _):
+                        self.m6_emit_copied_array_word_free_v1(arr_w, Some(elem_t), depth, free_chain)
+                    case HirTypeKind.Dict(_, val_t):
                         var b = self.builder
                         val dict_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
-                        _ = b.emit_call(rsf_rt_operand_v1("rt_dict_clear", [MirType.i64()], MirType(kind: MirTypeKind.I8)),
-                            [mir_operand_copy(dict_w)], MirType(kind: MirTypeKind.I8))
-                        _ = b.emit_call(rsf_rt_operand_v1("rt_dict_free_deep", [MirType.i64()], MirType.i64()),
-                            [mir_operand_copy(dict_w)], MirType.i64())
                         self.builder = b
+                        self.m6_emit_copied_dict_word_free_v1(dict_w, Some(val_t), depth, free_chain)
+                    case HirTypeKind.Named(_, _):
+                        if depth == 0:
+                            val sub_layout = self.rsf_value_struct_layout_key_v1(ft)
+                            if sub_layout != "" and not self.layout_is_unit_v1(sub_layout) and not free_chain.contains(sub_layout):
+                                var bs = self.builder
+                                val sub_w = bs.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
+                                val z0 = bs.emit_const_int(0)
+                                val mptr = bs.emit_const_int(-8)
+                                val mspec = bs.emit_const_int(6)
+                                val pbits = bs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(sub_w), mir_operand_copy(mptr), MirType.i64())
+                                val nn = bs.emit_binop(MirBinOp.Ne, mir_operand_copy(pbits), mir_operand_copy(z0), MirType.bool())
+                                val sbits = bs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(sub_w), mir_operand_copy(mspec), MirType.i64())
+                                val tok = bs.emit_binop(MirBinOp.Eq, mir_operand_copy(sbits), mir_operand_copy(z0), MirType.bool())
+                                val sub_ok = bs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(nn), mir_operand_copy(tok), MirType.bool())
+                                val sub_blk = bs.new_block(Some("param_subc_free"))
+                                val sub_done = bs.new_block(Some("param_subc_done"))
+                                bs.terminate_if(mir_operand_copy(sub_ok), sub_blk, sub_done)
+                                bs.switch_to_block(sub_blk)
+                                self.builder = bs
+                                var sub_chain: [text] = []
+                                for sc in free_chain:
+                                    sub_chain.push(sc)
+                                sub_chain.push(sub_layout)
+                                self.m6_emit_copied_struct_container_field_frees_depth_v1(sub_w, sub_layout, depth, sub_chain)
+                                var bse = self.builder
+                                bse.terminate_goto(sub_done)
+                                bse.switch_to_block(sub_done)
+                                self.builder = bse
                     case _: ()
             fi = fi + 1
+
+    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text):
+        """Release deep-cloned array/dict container fields (and their deep-cloned
+        value-struct elements) of a non-escaping entry-copied value struct right
+        before its inner/outer `rt_free`."""
+        self.m6_emit_copied_struct_container_field_frees_depth_v1(struct_word, layout, 0, [layout])
 
     fn run_m6_drop_insertion_for_fn_v1(func: MirFunction) -> MirFunction:
         var class_canon: Dict<i64, bool> = {}

@@ -68,6 +68,9 @@ impl UserSink:
         x.num = 99
         self.total = self.total + x.num
 
+extern fn extern_item_helper(x: Item) -> i64
+extern fn extern_list_helper(xs: [Item]) -> i64
+
 fn unknown_helper(x: Item) -> i64:
     x.num
 
@@ -137,6 +140,12 @@ fn pass_elem_to_unknown(names: Names, i: i64) -> i64:
 
 fn pass_list_to_unknown(names: Names) -> i64:
     unknown_list_helper(names.values)
+
+fn pass_elem_to_extern(names: Names, i: i64) -> i64:
+    extern_item_helper(names.values[i])
+
+fn pass_list_to_extern(names: Names) -> i64:
+    extern_list_helper(names.values)
 
 fn return_elem(names: Names, i: i64) -> Item:
     names.values[i]
@@ -356,6 +365,16 @@ fn read_after_class_write(names: Names, b: NamesBox) -> i64:
 fn read_after_mut_param(names: Names, b: NamesBox) -> i64:
     val h = clobber_mut_param(b.names)
     names.values[0].num
+
+fn mut_count_down(n: i64) -> i64:
+    if n <= 0:
+        g_poke_flag = 1
+        return 0
+    mut_count_down(n - 1)
+
+fn read_with_mutating_recursion(names: Names) -> i64:
+    val h = mut_count_down(2)
+    names.values.len() + h
 
 fn read_with_recursion(names: Names) -> i64:
     val h = count_down(2)
@@ -597,9 +616,9 @@ describe "struct param read-only elision for copied value-struct entry stores":
         expect(ro_verdict("null_coalesce_get_chain", "app.main::Names")).to_equal(0)
         expect(ro_verdict("null_coalesce_none_fallback", "app.main::Names")).to_equal(0)
         expect(ro_verdict("push_into_opt_array_lit", "app.main::Names")).to_equal(0)
-        # Confirm MIR still emits entry container clones on mutating/escaping functions
+        # Confirm MIR still emits entry container clones on mutating/escaping/extern functions
         expect(count_mir_calls(fx.mir, "mut_elem_field", "rt_dict_keys") > 0).to_equal(true)
-        expect(count_mir_calls(fx.mir, "pass_elem_to_unknown", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "pass_elem_to_extern", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "push_to_user_sink", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_block_prefix(fx.mir, "push_deep_item", "m6_arrfield_clone") > 0).to_equal(true)
         expect(count_mir_block_prefix(fx.mir, "push_opt_arr_item", "m6_arrfield_clone") > 0).to_equal(true)
@@ -639,17 +658,17 @@ describe "struct param read-only elision for copied value-struct entry stores":
         expect(count_mir_calls(fx.mir, "poke_via_zero_arg_helper", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "poke_via_wrapped_class_local", "rt_dict_keys") > 0).to_equal(true)
 
-    it "elides entry clones when every call in the body is print or a helper that writes nothing outside":
-        step("Verify harmless helpers, a chain of them and print keep the parameter uncopied")
+    it "elides entry clones when every call in the body is print, a harmless helper, or harmless recursion":
+        step("Verify harmless helpers, same-module read-only entry/list helpers, harmless recursion and print keep the parameter uncopied")
         val fx = fixture()
-        for reader in ["read_with_helper", "store_with_helper_chain", "read_with_print"]:
+        for reader in ["read_with_helper", "store_with_helper_chain", "read_with_print", "pass_elem_to_unknown", "pass_list_to_unknown", "read_with_recursion", "read_with_mutual_recursion"]:
             expect("{reader} {count_mir_calls(fx.mir, reader, "rt_dict_keys")}").to_equal("{reader} 0")
             expect("{reader} {count_mir_block_prefix(fx.mir, reader, "m6_arrfield_clone")}").to_equal("{reader} 0")
 
     it "keeps entry clones when a callee may write outside its frame or is not known":
-        step("Verify transitive writes, recursion, extern, trait, lambda, defaulted and unknown callees copy")
+        step("Verify transitive writes, mutating recursion, extern, trait, lambda, and defaulted callees copy")
         val fx = fixture()
-        for writer in ["read_after_global_chain", "read_after_class_write", "read_after_mut_param", "read_with_recursion", "read_with_mutual_recursion", "read_with_extern_helper", "read_with_trait_helper", "read_with_lambda_helper", "read_with_defaulted_helper", "pass_list_to_unknown"]:
+        for writer in ["read_after_global_chain", "read_after_class_write", "read_after_mut_param", "read_with_mutating_recursion", "read_with_extern_helper", "read_with_trait_helper", "read_with_lambda_helper", "read_with_defaulted_helper", "pass_elem_to_extern", "pass_list_to_extern"]:
             expect("{writer} {count_mir_calls(fx.mir, writer, "rt_dict_keys") > 0}").to_equal("{writer} true")
 
     it "gives the value before the call natively, with the copy skipped and with it kept":
