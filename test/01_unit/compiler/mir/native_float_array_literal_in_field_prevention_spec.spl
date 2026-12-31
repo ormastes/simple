@@ -1,0 +1,168 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native typed array literals in struct/class fields prevention suite
+
+Prevention tests for `native_float_array_literal_in_constructor_is_boxed_2026_12_31`:
+Covers class and struct constructors (positional & named), default field values,
+`self.m = []` and `outer.inner.m = []` field assignments, `[f64]`/`[u64]`/`[u8]`/`[i64]`
+fields, nested structs, and non-empty float literals `[1.5, 2.5]` in fields.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_program_output}
+
+val FIELD_PREV_SRC = r"""struct StructHolder:
+    fs: [f64]
+    bs: [u8]
+    us: [u64]
+    is_: [i64]
+
+class InnerBox:
+    m: [f64]
+
+class OuterBox:
+    inner: InnerBox
+
+class DefaultBox:
+    m: [f64] = []
+
+fn build_struct_named() -> StructHolder:
+    StructHolder(fs: [], bs: [], us: [], is_: [])
+
+fn build_struct_positional() -> StructHolder:
+    StructHolder([], [], [], [])
+
+fn build_nonempty() -> InnerBox:
+    InnerBox(m: [1.5, 2.5])
+
+fn build_default() -> DefaultBox:
+    DefaultBox()
+
+fn reset_nested(outer: OuterBox):
+    outer.inner.m = []
+    outer.inner.m.push(9.75)
+
+fn main() -> i64:
+    val sn = build_struct_named()
+    sn.fs.push(2.25)
+    sn.bs.push(200)
+    sn.us.push(10000000000000000000u64)
+    sn.is_.push(-42)
+
+    val sp = build_struct_positional()
+    sp.fs.push(3.5)
+    sp.bs.push(7)
+    sp.us.push(99u64)
+    sp.is_.push(11)
+
+    val ne = build_nonempty()
+    ne.m[0] = ne.m[0] + 0.5
+
+    val df = build_default()
+    df.m.push(6.5)
+
+    val outer = OuterBox(inner: InnerBox(m: [0.5]))
+    reset_nested(outer)
+
+    print "sn:{sn.fs[0]} {sn.bs[0]} {sn.us[0]} {sn.is_[0]}"
+    print "sp:{sp.fs[0]} {sp.bs[0]} {sp.us[0]} {sp.is_[0]}"
+    print "ne:{ne.m[0]} {ne.m[1]}"
+    print "df:{df.m[0]}"
+    print "nested:{outer.inner.m[0]}"
+    0
+"""
+
+fn lower_prev_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var ml = MirLowering.new(hir.symbols)
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    ml.prescan_module_struct_names(closure, name)
+    val mir = ml.lower_module(hir)
+    if ml.errors.len() > 0:
+        return "mir:" + ml.errors[0].message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm:" + llvm.codegen_errors[0]
+    ir
+
+fn extract_prev_fn_ir(ir: text, fn_fragment: text) -> text:
+    val lines = ir.split("\n")
+    var out = ""
+    var inside = false
+    for line in lines:
+        if line.starts_with("define ") and line.contains(fn_fragment):
+            inside = true
+        if inside:
+            out = out + line + "\n"
+            if line == "}":
+                inside = false
+    out
+
+describe "Native typed array literals in struct/class fields (prevention)":
+    it "emits packed array constructors for named, positional, default, nested, and non-empty fields":
+        step("Lower all prevention constructor and field assignment shapes to LLVM IR")
+        val ir = lower_prev_ir(FIELD_PREV_SRC, "f64_field_lit_prev_ir")
+        expect(ir.starts_with("hir:")).to_equal(false)
+        expect(ir.starts_with("mir:")).to_equal(false)
+        expect(ir.starts_with("llvm:")).to_equal(false)
+
+        step("Verify named struct constructor emits packed f64, u8, and u64 arrays")
+        val sn_ir = extract_prev_fn_ir(ir, "build_struct_named")
+        expect(sn_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(sn_ir).to_contain("@rt_byte_array_new(")
+        expect(sn_ir).to_contain("@rt_array_new_with_cap_u64(")
+
+        step("Verify positional struct constructor emits packed f64, u8, and u64 arrays")
+        val sp_ir = extract_prev_fn_ir(ir, "build_struct_positional")
+        expect(sp_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(sp_ir).to_contain("@rt_byte_array_new(")
+        expect(sp_ir).to_contain("@rt_array_new_with_cap_u64(")
+
+        step("Verify non-empty [1.5, 2.5] in field emits packed f64 array + rt_typed_f64_push")
+        val ne_ir = extract_prev_fn_ir(ir, "build_nonempty")
+        expect(ne_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(ne_ir).to_contain("@rt_typed_f64_push(")
+
+        step("Verify default field m: [f64] = [] emits packed f64 array")
+        val df_ir = extract_prev_fn_ir(ir, "build_default")
+        expect(df_ir).to_contain("@rt_array_new_with_cap_f64(")
+
+        step("Verify nested field assignment outer.inner.m = [] emits packed f64 array")
+        val nested_ir = extract_prev_fn_ir(ir, "reset_nested")
+        expect(nested_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(nested_ir.contains("@rt_array_new(")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("executes all prevention field shapes natively", "native_program_output uses Linux linker flags")
+    else:
+        it "runs all struct/class/nested/non-empty typed field array shapes with exact results":
+            step("Execute prevention program natively")
+            val out = native_program_output(FIELD_PREV_SRC, "f64_field_lit_prev_run")
+            val expected =
+                "sn:2.25 200 10000000000000000000 -42\n" +
+                "sp:3.5 7 99 11\n" +
+                "ne:2.0 2.5\n" +
+                "df:6.5\n" +
+                "nested:9.75"
+            expect(out.trim()).to_equal(expected)
