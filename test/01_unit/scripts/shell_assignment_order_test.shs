@@ -1,0 +1,96 @@
+#!/bin/sh
+# In a command made only of assignments, FreeBSD sh expands every value before
+# it assigns the first one; dash and bash go from left to right. So
+# `a=${a#:} b=${a%%:*}` gives b the old a there, and the Stage 3 worker refused
+# every per-file lane. No bootstrap or check script may read a name that the
+# same command assigns earlier.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/scan.awk" <<'AWK'
+function finish(   i, j, rest) {
+  if (count > 1 && !other)
+    for (i = 2; i <= count; i++)
+      for (j = 1; j < i; j++) {
+        rest = value[i]
+        gsub(/[$][{]#?/, "$", rest)
+        if ((rest "#") ~ ("[$]" name[j] "[^A-Za-z0-9_]")) {
+          print FILENAME ":" FNR ": " name[i] " reads " name[j]; i = count; break
+        }
+      }
+  count = other = 0
+}
+function word(w, bare) {
+  if (w == "") return
+  if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+    if (other) return
+    count++; name[count] = substr(w, 1, index(w, "=") - 1)
+    value[count] = substr(bare, index(bare, "=") + 1)
+  } else if (count || w !~ /^(if|then|else|elif|do|while|until|!|[{]|.*[)])$/) other = 1
+}
+!/=.*[$].*/ || !/=.*=/ { next }
+# Words of one line. Single-quoted text and escaped characters expand nothing.
+{
+  n = length($0); w = bare = ""; quote = ""; depth = 0; count = other = 0
+  for (k = 1; k <= n; k++) {
+    c = substr($0, k, 1)
+    if (quote == "'") { w = w c; if (c == "'") quote = ""; continue }
+    if (c == "\\") { w = w c substr($0, k + 1, 1); bare = bare "\\"; k++; continue }
+    if (c == "'" && quote == "" ) { quote = "'"; w = w c; continue }
+    if (c == "\"") { quote = (quote == "\"") ? "" : "\""; w = w c; continue }
+    if (c == "$" && substr($0, k + 1, 1) ~ /[({]/) {
+      depth++; w = w c substr($0, k + 1, 1); bare = bare c substr($0, k + 1, 1); k++; continue
+    }
+    if (depth && c == "(") depth++
+    else if (depth && (c == ")" || c == "}")) depth--
+    else if (!depth && quote == "") {
+      if (c == "#" && w == "") break
+      if (c ~ /[ \t]/) { word(w, bare); w = bare = ""; continue }
+      if (c ~ /[;&|]/) { word(w, bare); w = bare = ""; finish(); continue }
+    }
+    w = w c; bare = bare c
+  }
+  word(w, bare); finish()
+}
+AWK
+
+# Controls: the scan finds each bad form and accepts the good ones.
+cat >"$tmp/bad" <<'SH'
+        lane_rest=${lane_rest#:} lane_item=${lane_rest%%:*}
+source=$1 target=$2 directory=${target%/*}
+config="$root/prepare.env" tmp="$config.tmp"; mkdir -p "$tmp"
+if x; then a=1 b=$a; fi
+SH
+cat >"$tmp/good" <<'SH'
+a=1; b=$a
+a=1 b=$ab
+a=1 b='$a'
+a=1 b=$a command
+a=1 && b=$a
+# a=1 b=$a
+export a=1 b=$a
+SH
+bad=$(awk -f "$tmp/scan.awk" "$tmp/bad" | wc -l)
+good=$(awk -f "$tmp/scan.awk" "$tmp/good" | wc -l)
+if [ "$bad" -ne 4 ] || [ "$good" -ne 0 ]; then
+  echo "ERROR: nothing was checked (scan found $bad of 4 bad and $good of 0 good lines)" >&2
+  exit 2
+fi
+
+cd "$root"
+# This file is left out: its controls are bad on purpose.
+find scripts test/01_unit/scripts -type f \( -name '*.sh' -o -name '*.shs' \) \
+  ! -name shell_assignment_order_test.shs >"$tmp/files"
+files=$(wc -l <"$tmp/files" | tr -d ' ')
+[ "$files" -ge 1000 ] || { echo "ERROR: nothing was checked ($files scripts)" >&2; exit 2; }
+: >"$tmp/found"
+while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
+awk -f "$tmp/scan.awk" "$@" >"$tmp/found"
+if [ -s "$tmp/found" ]; then
+  echo 'FAIL: these commands depend on the order of their own assignments:' >&2
+  cat "$tmp/found" >&2
+  exit 1
+fi
+echo "PASS: $files scripts, no assignment reads an earlier one of its own command"
