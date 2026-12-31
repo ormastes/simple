@@ -87,6 +87,18 @@ fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
         case _: ()
     value
 
+fn list_element_kind_v1(t: HirType) -> i64:
+    """Types whose elements a list keeps in the same way have one number; 0 = not known."""
+    match t.kind:
+        case HirTypeKind.Int(_, _): 1
+        case HirTypeKind.Float(_): 2
+        case HirTypeKind.Bool: 3
+        # A char of a list is read right as a text.
+        case HirTypeKind.Char | HirTypeKind.Str: 4
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): 5
+        case HirTypeKind.Tuple(_): 6
+        case _: 0
+
 impl MirLowering:
     fn numeric_int_const_for(value: i64, ty: MirType) -> MirConstValue:
         """The NUMBER `value` as a constant of type `ty`. A float type takes
@@ -1701,7 +1713,54 @@ impl MirLowering:
             self.remember_local_hir_type(init_local.id, HirType(kind: HirTypeKind.Int(64, false), span: init_expr.span), 0, 0)
             self.exists_scalar_word_locals[init_local.id] = true
 
+    fn slot_type_text_v1(t: HirType) -> text:
+        """A type as it is written, for a message."""
+        match t.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): "[" + self.slot_type_text_v1(element) + "]"
+            case HirTypeKind.Tuple(parts): "(" + parts.map(\part: self.slot_type_text_v1(part)).join(", ") + ")"
+            case HirTypeKind.Optional(inner): self.slot_type_text_v1(inner) + "?"
+            case HirTypeKind.Named(owner, _): self.symbols.symbol_name_scalar_raw(owner.id)
+            case HirTypeKind.Any: "any"
+            case _: join_scalar_type_name_v1(t)
+
+    me check_list_for_slot_v1(value: HirExpr, local: LocalId, declared: HirType):
+        """A `list` that enters a slot `[T]`: refused when its literal or pushes show
+        elements of another kind, a warning when nothing shows their kind."""
+        var slot = declared
+        match slot.kind:
+            case HirTypeKind.Optional(inner): slot = inner
+            case _: ()
+        match slot.kind:
+            case HirTypeKind.Array(want, _) | HirTypeKind.Slice(want):
+                match want.kind:
+                    case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _): return
+                    case _: ()
+                if self.hir_type_is_bare_type_param(want): return
+                match value.kind:
+                    case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): return
+                    case _: ()
+                val name = self.slot_type_text_v1(slot)
+                if self.local_is_untyped_list_v1(local.id):
+                    # Each element is checked where the list enters.
+                    if self.is_integer_list_type_v1(slot) and self.packed_f64_lane_target_v1(): return
+                    self.advisory("W-LIST-TO-TYPED-LIST", "a `list` is used as `{name}` and the kind of its elements is not checked; declare it `{name}` where it is made or received (this becomes an error)", Some(value.span))
+                elif self.place_is_list_v1(value):
+                    if val known = self.find_local_hir_type(local.id):
+                        match known.kind:
+                            case HirTypeKind.Array(have, _):
+                                val have_kind = list_element_kind_v1(have)
+                                val want_kind = list_element_kind_v1(want)
+                                if have_kind != 0 and want_kind != 0 and have_kind != want_kind:
+                                    self.error_fatal("E-LIST-TO-TYPED-LIST: a `list` of `{self.slot_type_text_v1(have)}` is used as `{name}`; declare it `{self.slot_type_text_v1(known)}`, or build a `{name}` from its elements", Some(value.span))
+                            case _: ()
+            case _: ()
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
+        val local = self.lower_expr_for_slot_unchecked_v1(source_value, declared)
+        self.check_list_for_slot_v1(source_value, local, declared)
+        local
+
+    me lower_expr_for_slot_unchecked_v1(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
 

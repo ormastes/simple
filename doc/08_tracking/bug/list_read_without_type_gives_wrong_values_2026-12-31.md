@@ -45,6 +45,19 @@ that enters a float place and is not used there. A `[u8]` in an `[i64]` place st
 `[9, 200, 3]` as `9 25 0`; only its length, and by luck some elements, were right.
 A variable that was declared `list` counts by its declaration, not by the kind recorded last.
 
+## 3. A `list` in a place `[T]` of another type (a warning, or an error)
+
+`[1, 2]` through a `list` in a place `[f64]` prints numbers near 0, and in a place `[text]` nothing.
+A list with elements of the right kind is read right there, and library code does that. So:
+
+- The code shows another kind (a literal or pushes in the same function): `E-LIST-TO-TYPED-LIST`, an error, also for `[i64]`.
+- Nothing shows the kind: `W-LIST-TO-TYPED-LIST` names the type to declare. Not for `[i64]`, where each element is checked at run time.
+  `SIMPLE_MIR_VERIFY_LEVELS=W-LIST-TO-TYPED-LIST=error` makes it an error; it is to become one everywhere.
+
+Slots: argument, declared variable, field in a constructor, result, `return`, assignment to a declared variable,
+the payload of a `match`, and a trait method. `web_framework/auth_middleware.spl` and `web_framework/rbac.spl` declare their claims now.
+Spec: `test/01_unit/compiler/mir/list_into_typed_list_spec.spl`.
+
 ## Cost
 
 - Copies: 500,000 calls that copy a list of 100 elements end at 421 MB, the same as the typed form `v: [[i64]]` has on release. Before, nothing was copied (10 MB). A function that only reads stays at 10 MB.
@@ -64,7 +77,11 @@ Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
 
 - A dict out of a `list` is not copied (read in the source, not run).
 - An element store is not checked: `rows.push(v)` or `rows[0] = v` with `rows: [[i64]]` and a `list` of texts.
-- Places of other types, such as `[text]` and `[f64]`, are not checked.
+- Places of other types, such as `[text]` and `[f64]`, give a warning only where nothing shows the kind.
+- No warning yet: `Ok(..)`, `Some(..)`, a part of a tuple or an enum, a field `[T]?`, an element of a list or dict literal,
+  `d.push(..)`, `d[0] = ..`, `c.x = ..`, an arm of `if`, the right side of `??`, and a list read out of a list.
+- Before the warning can be an error: `src/os/crypto/pbkdf2.spl` 83 and 96, `src/os/tls13/hkdf.spl` 136 and 137, and
+  `src/os/crypto/rsa_pss.spl` 210 pass a `list` with the right elements. `src/os` belongs to `ormastes/simple-os`.
 - The copies are never freed, as for the typed form (see Cost). A repair of when lists are freed is prepared elsewhere.
 - `var r = v.get(0) ?? []` shares the list with a typed `v: [[i64]]` too (50 on release). Not a fault of `list`.
 - `var r = [1, 2]`, then `r = t.get(0) ?? []`, then `r` returns the list of `t` itself (77 instead of 20 after a write, on release too).
