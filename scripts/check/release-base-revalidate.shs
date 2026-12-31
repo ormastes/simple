@@ -541,6 +541,9 @@ wait_gates() {
 # validate_round <prev tip> <live> <head> <event-base> <candidate>: sets
 # RV_MERGE and RV_TREE. A non-empty <candidate> (round 1) is first reproduced.
 validate_round() {
+    # The rewind row reads no attributes of the merge; an older git cannot do that.
+    git --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 version >/dev/null 2>&1 ||
+        refuse "git 2.41 or newer is needed, this is $(git --version 2>/dev/null)"
     vr_prev=$1 RV_LIVE=$2 vr_head=$3 vr_base=$4 vr_cand=$5
     vr_t0=$(date +%s)
     vr_laps=""
@@ -1428,6 +1431,14 @@ SEALS
         st_run "$d" "$d/work"; rc=$?
         st_expect "the PR deletes only a bug record with a quote in its name" "$d" "$rc" 1 "tripped" "gate bug-records(exit 1) failed on the merge with live base"
     }
+    st_c16_oldgit() {
+        st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' && mkdir "$d/old-git" || return 1
+        printf '#!/bin/sh\ncase "$1" in --attr-source*) exit 129 ;; esac\nexec "%s" "$@"\n' "$(command -v git)" > "$d/old-git/git"
+        chmod +x "$d/old-git/git"
+        PATH="$d/old-git:$PATH"
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "a git without --attr-source" "$d" "$rc" 1 "FAIL — git 2.41 or newer is needed, this is git version"
+    }
     st_c16_sparse() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         git -C "$d/work" sparse-checkout set --cone scripts config doc >/dev/null 2>&1 || return 1
@@ -1584,6 +1595,7 @@ SEALS
     # Windows has no file name with a quote.
     [ "${OS:-}" = Windows_NT ] || st_spawn 16_bugq st_c16_bugq
     st_spawn 16_sparse st_c16_sparse
+    st_spawn 16_oldgit st_c16_oldgit
     # 18. the rewind scan and the seals check are required rows; 19. the time limit.
     st_spawn 18_missing st_c18_bound "a manifest without the rewind row" \
         'sed "/local-no-stale-snapshot-rewind,/d" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
@@ -1624,7 +1636,7 @@ SEALS
     ST_FAIL=0
     # Every check runs: a case that is not started, or stops early, is no pass.
     # Change the number together with the cases.
-    ST_WANT=95
+    ST_WANT=96
     [ -f "$st_wf" ] || ST_WANT=$((ST_WANT - 3))
     [ "${OS:-}" != Windows_NT ] || ST_WANT=$((ST_WANT - 1))
     for _sn in $ST_CASE_NAMES; do
@@ -1653,6 +1665,7 @@ SEALS
 }
 
 if [ "${1:-}" = "--selftest" ]; then
+    unset GIT_NO_LAZY_FETCH # the fixtures fetch, whatever the caller exports
     selftest
     exit $?
 fi
