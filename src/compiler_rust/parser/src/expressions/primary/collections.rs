@@ -201,6 +201,7 @@ impl<'a> Parser<'a> {
                 Expr::Identifier(name) => params.push(LambdaParam {
                     name: name.clone(),
                     ty: None,
+                    default: None,
                 }),
                 _ => return Ok(None),
             }

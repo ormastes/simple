@@ -826,6 +826,17 @@ pub(super) fn eval_op_expr(
                             ("__compose_f", "__compose_g", left_arity)
                         };
                         let params: Vec<String> = (0..inner_arity.max(1)).map(|i| format!("__c{i}")).collect();
+                        // An omitted argument of the composition takes the inner
+                        // default; one that reads other names cannot move here.
+                        let inner_value = if backward { &right_val } else { &left_val };
+                        let defaults: Vec<Option<Expr>> = (0..params.len())
+                            .map(|i| match inner_value {
+                                Value::Lambda { params, .. } => params.default_of(i).cloned(),
+                                Value::Function { def, .. } => def.params.get(i).and_then(|p| p.default.clone()),
+                                _ => None,
+                            })
+                            .map(|d| d.filter(|d| super::control::collect_free_vars(d).is_empty()))
+                            .collect();
                         let inner_call = Expr::Call {
                             callee: Box::new(Expr::Identifier(inner.to_string())),
                             args: params
@@ -841,7 +852,7 @@ pub(super) fn eval_op_expr(
                         captured_env.insert("__compose_f".to_string(), left_val);
                         captured_env.insert("__compose_g".to_string(), right_val);
                         return Ok(Some(Value::Lambda {
-                            params,
+                            params: Arc::new(crate::value::LambdaParams::new(params, defaults)),
                             body: Box::new(outer_call),
                             env: Arc::new(captured_env),
                         }));
@@ -886,7 +897,11 @@ pub(super) fn eval_op_expr(
                                         &lambda_env,
                                         &params,
                                         &all_args,
-                                    );
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
                                         &mut local_env,
@@ -950,7 +965,11 @@ pub(super) fn eval_op_expr(
                                         &lambda_env,
                                         &params,
                                         &[left_val],
-                                    );
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
                                         &mut local_env,

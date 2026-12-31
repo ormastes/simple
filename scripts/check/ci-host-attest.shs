@@ -148,6 +148,9 @@ run_attest() {
 
     COMMIT=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{commit}" 2>/dev/null) || COMMIT=""
     [ -n "$COMMIT" ] || error_verdict "cannot resolve $REV^{commit}"
+    # The checks run on the checked-out files, so only HEAD can be attested.
+    [ "$COMMIT" = "$(git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}")" ] || \
+        fail_verdict "$REV is not the checked-out commit; check it out before signing"
     TREE=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{tree}" 2>/dev/null) || TREE=""
     [ -n "$TREE" ] || error_verdict "cannot resolve $REV^{tree}"
 
@@ -346,7 +349,16 @@ EOF
     _rc5=$?
     [ "$_rc5" -eq 1 ] || fail_verdict "selftest(5) dirty tree MUST be refused (got $_rc5)"
 
-    pass_verdict "all 5 closed execution-only signer selftests passed (no bypass flags, real execution, 0600 & clean tree enforced)"
+    # 6. A commit other than the checked-out one -> FAIL, nothing written
+    git -C "$_r" stash -q -u >/dev/null 2>&1
+    _other=$(git -C "$_r" commit-tree 'HEAD^{tree}' -p HEAD -m other)
+    _o6=$(sh "$0" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks smoke-ok --rev "$_other" --out "$_t/rev.attest" 2>&1)
+    [ "$?" -eq 1 ] && [ ! -f "$_t/rev.attest" ] || fail_verdict "selftest(6) other commit MUST be refused: $_o6"
+    case "$_o6" in *"is not the checked-out commit"*) ;; *) fail_verdict "selftest(6) wrong reason: $_o6" ;; esac
+
+    pass_verdict "all 6 closed execution-only signer selftests passed (no bypass flags, real execution, 0600 & clean tree & checked-out commit enforced)"
 }
 
 while [ $# -gt 0 ]; do

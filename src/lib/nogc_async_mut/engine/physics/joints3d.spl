@@ -77,11 +77,10 @@ class SolverJoint3D:
     old_rb: [f64]
     old_gap: [f64]
     old_turn: [f64]
-    # Slider: the two directions across its axis, the axis and the offset
+    # Slider: the two directions across its axis
     old_sides: [[f64]]
-    old_axis: [f64]
     old_place: f64
-    # What stop and motor of a slider gave for the move. Counts towards max_torque.
+    # What stop and motor gave for the move. Counts towards max_torque.
     move_stop: f64
     move_drive: f64
     old_axes: [[f64]]
@@ -305,13 +304,23 @@ fn rate_now(bodies: SolverBodyStore3D, j: SolverJoint3D) -> f64:
     if j.kind != JOINT_SLIDER: return hinge_rate(bodies, j, axis)
     dot3(axis, sub3(point_speed(bodies, j.body_b, to_world(bodies, j.body_b, j.anchor_b)), point_speed(bodies, j.body_a, lever_a(bodies, j))))
 
-# The part of solve_motion along the axis of a slider that a motor or stop holds. Left
-# to solve_position, it would take spin from bodies that turn.
-fn hold_slider(mut bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [f64], dt: f64):
-    val response = dot3(to_world(bodies, j.body_a, j.frame_a[0]), anchor_response(bodies, j, j.old_ra, j.old_rb, ra, rb, j.old_axis))
+# Sets axis, grip and response for where the bodies are.
+fn read_drive(bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [f64]):
+    val axis = to_world(bodies, j.body_a, j.frame_a[0])
+    val slides = j.kind == JOINT_SLIDER
+    j.axis = if slides: [0.0, 0.0, 0.0] else: axis
+    j.grip = if slides: axis else: axis_grip(bodies, j, axis, ra, rb)
+    j.response = if slides: dot3(axis, anchor_response(bodies, j, ra, rb, ra, rb, axis)) else: axis_response(bodies, j, axis, j.grip, ra, rb)
+
+# The part of solve_motion that a motor or stop holds. Left to solve_position, it would
+# take spin from bodies that turn.
+fn hold_drive(mut bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [f64], dt: f64):
+    val slides = j.kind == JOINT_SLIDER
+    val response = if slides: dot3(to_world(bodies, j.body_a, j.frame_a[0]), anchor_response(bodies, j, j.old_ra, j.old_rb, ra, rb, j.grip)) else: j.response
     if response <= 0.0: return
     val was = j.move_stop + j.move_drive
     var place = place_now(bodies, j)
+    if not slides: place = place - dot3(j.grip, sub3(joint_gap(bodies, j, ra, rb), j.old_gap))
     if j.keeps_up:
         val most = j.max_torque * dt * dt
         val drive = clamp(j.move_drive + (j.old_place + j.speed * dt - place) / response, 0.0 - most, most)
@@ -322,9 +331,9 @@ fn hold_slider(mut bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [
         val low = if j.old_place < j.low: j.old_place else: j.low
         val high = if j.old_place > j.high: j.old_place else: j.high
         j.move_stop = (clamp(free, low, high) - free) / response
-    val push = scale3(j.old_axis, j.move_stop + j.move_drive - was)
-    push_joint(bodies, j, push, j.old_ra, j.old_rb, [0.0, 0.0, 0.0], true)
-    push_joint(bodies, j, scale3(push, 1.0 / dt), j.old_ra, j.old_rb, [0.0, 0.0, 0.0], false)
+    val more = j.move_stop + j.move_drive - was
+    push_joint(bodies, j, scale3(j.grip, more), j.old_ra, j.old_rb, scale3(j.axis, more), true)
+    push_joint(bodies, j, scale3(j.grip, more / dt), j.old_ra, j.old_rb, scale3(j.axis, more / dt), false)
 
 fn is_driven(j: SolverJoint3D) -> bool: j.kind == JOINT_HINGE or j.kind == JOINT_SLIDER
 
@@ -371,7 +380,7 @@ impl JointSet3D:
             stiffness: 0.0, damping: 0.0, rest: 0.0, angle: 0.0, within: 0.0, turns: 0.0,
             low: 0.0 - FAR, high: FAR, stop: 0.0, speed: 0.0, max_torque: 0.0, drive: 0.0, goal: 0.0, keeps_up: false,
             axis: [0.0, 0.0, 0.0], grip: [0.0, 0.0, 0.0], response: 0.0, active: true,
-            old_ra: [0.0, 0.0, 0.0], old_rb: [0.0, 0.0, 0.0], old_gap: [0.0, 0.0, 0.0], old_turn: [0.0, 0.0, 0.0], old_sides: [], old_axis: [0.0, 0.0, 0.0], old_place: 0.0, move_stop: 0.0, move_drive: 0.0, old_axes: [],
+            old_ra: [0.0, 0.0, 0.0], old_rb: [0.0, 0.0, 0.0], old_gap: [0.0, 0.0, 0.0], old_turn: [0.0, 0.0, 0.0], old_sides: [], old_place: 0.0, move_stop: 0.0, move_drive: 0.0, old_axes: [],
             carrier: if ease_of_turning(bodies, a) > ease_of_turning(bodies, b): a else: b,
             move_push: [0.0, 0.0, 0.0], move_twist: [0.0, 0.0, 0.0], hold_push: [0.0, 0.0, 0.0], hold_twist: [0.0, 0.0, 0.0]
         ))
@@ -431,15 +440,13 @@ impl JointSet3D:
             j.old_ra = lever_a(bodies, j)
             j.old_rb = to_world(bodies, j.body_b, j.anchor_b)
             j.old_gap = joint_gap(bodies, j, j.old_ra, j.old_rb)
-            j.move_stop = 0.0
-            j.move_drive = 0.0
-            if j.kind == JOINT_SLIDER:
-                j.old_sides = sides(bodies, j)
-                j.old_axis = to_world(bodies, j.body_a, j.frame_a[0])
+            if j.kind == JOINT_SLIDER: j.old_sides = sides(bodies, j)
+            if j.keeps_up or has_stops(j):
+                read_drive(bodies, j, j.old_ra, j.old_rb)
                 j.old_place = place_now(bodies, j)
             if j.kind != JOINT_BALL: j.old_turn = joint_turn(bodies, j)
             # What a body with a broken place or speed left behind must not outlive it.
-            val kept = dot3(j.move_push, j.move_push) + dot3(j.move_twist, j.move_twist) + dot3(j.hold_push, j.hold_push) + dot3(j.hold_twist, j.hold_twist) + j.stop + j.drive
+            val kept = dot3(j.move_push, j.move_push) + dot3(j.move_twist, j.move_twist) + dot3(j.hold_push, j.hold_push) + dot3(j.hold_twist, j.hold_twist) + j.stop + j.drive + j.move_stop + j.move_drive
             if kept - kept != 0.0:
                 j.move_push = [0.0, 0.0, 0.0]
                 j.move_twist = [0.0, 0.0, 0.0]
@@ -447,6 +454,8 @@ impl JointSet3D:
                 j.hold_twist = [0.0, 0.0, 0.0]
                 j.stop = 0.0
                 j.drive = 0.0
+                j.move_stop = 0.0
+                j.move_drive = 0.0
             j.old_axes = [body_axis(bodies, j.carrier, 0), body_axis(bodies, j.carrier, 1), body_axis(bodies, j.carrier, 2)]
             j.move_push = scale3(to_world(bodies, j.carrier, j.move_push), ratio)
             j.move_twist = scale3(to_world(bodies, j.carrier, j.move_twist), ratio)
@@ -457,7 +466,11 @@ impl JointSet3D:
             if j.keeps_up:
                 val next = place_now(bodies, j) + rate_now(bodies, j) * dt
                 j.goal = clamp(j.goal + j.speed * dt, next - LEAD, next + LEAD)
+            j.move_stop = if has_stops(j): j.move_stop * ratio * ratio else: 0.0
+            j.move_drive = if j.keeps_up: j.move_drive * ratio * ratio else: 0.0
+            val held = (j.move_stop + j.move_drive) / dt
             push_joint(bodies, j, j.move_push, j.old_ra, j.old_rb, j.move_twist, false)
+            if held != 0.0: push_joint(bodies, j, scale3(j.grip, held), j.old_ra, j.old_rb, scale3(j.axis, held), false)
 
     # Takes back what the move of the last dt opened, from place and velocity alike. A
     # gap from before, as when a body was put elsewhere, is left to solve_position.
@@ -479,8 +492,10 @@ impl JointSet3D:
             val swung = if j.kind == JOINT_SLIDER: dot3(sides(bodies, j)[0], j.old_sides[0]) < 0.5 or dot3(sides(bodies, j)[1], j.old_sides[1]) < 0.5 else: dot3(ra, j.old_ra) < 0.5 * dot3(ra, ra)
             if swung or dot3(rb, j.old_rb) < 0.5 * dot3(rb, rb):
                 j.move_push = none
+                j.move_stop = 0.0
+                j.move_drive = 0.0
                 continue
-            if j.kind == JOINT_SLIDER and (j.keeps_up or has_stops(j)): hold_slider(bodies, j, ra, rb, dt)
+            if j.keeps_up or has_stops(j): hold_drive(bodies, j, ra, rb, dt)
             val opened = sub3(joint_gap(bodies, j, ra, rb), j.old_gap)
             if is_closed(opened): continue
             val push = if j.kind == JOINT_SLIDER: slider_impulse(bodies, j, j.old_ra, j.old_rb, ra, rb, j.old_sides, opened) else: anchor_impulse(bodies, j, j.old_ra, j.old_rb, ra, rb, opened)
@@ -501,7 +516,6 @@ impl JointSet3D:
             j.hold_twist = to_world(bodies, j.carrier, j.hold_twist)
             push_joint(bodies, j, j.hold_push, ra, rb, j.hold_twist, false)
             if not is_driven(j): continue
-            val axis = to_world(bodies, j.body_a, j.frame_a[0])
             # A jump of more than half a turn is the angle passing from one end to the other.
             val before = j.angle
             if j.kind == JOINT_SLIDER: j.angle = place_now(bodies, j)
@@ -517,12 +531,8 @@ impl JointSet3D:
                 j.drive = 0.0
                 j.keeps_up = false
             if j.stiffness == 0.0 and j.damping == 0.0 and j.max_torque == 0.0 and not has_stops(j): continue
-            val slides = j.kind == JOINT_SLIDER
-            val grip = if slides: axis else: axis_grip(bodies, j, axis, ra, rb)
-            val response = if slides: dot3(axis, anchor_response(bodies, j, ra, rb, ra, rb, axis)) else: axis_response(bodies, j, axis, grip, ra, rb)
-            j.axis = if slides: none else: axis
-            j.grip = grip
-            j.response = response
+            read_drive(bodies, j, ra, rb)
+            val response = j.response
             if response <= 0.0: continue
             # The damper answers the smaller of the rate and what the hinge really turned,
             # so that it carries almost no load at rest and never drives the hinge. Bodies
@@ -534,7 +544,7 @@ impl JointSet3D:
             val limit = 1.0 / (dt * dt * response)
             val k = if j.stiffness < limit: j.stiffness else: limit
             val sum = brake - k * (j.angle - j.rest) * dt + j.stop + j.drive
-            push_joint(bodies, j, if slides: scale3(axis, sum) else: none, ra, rb, scale3(j.axis, sum), false)
+            push_joint(bodies, j, if j.kind == JOINT_SLIDER: scale3(j.grip, sum) else: none, ra, rb, scale3(j.axis, sum), false)
             if not j.keeps_up: j.goal = j.angle
 
     me solve_velocity(mut bodies: SolverBodyStore3D, dt: f64):

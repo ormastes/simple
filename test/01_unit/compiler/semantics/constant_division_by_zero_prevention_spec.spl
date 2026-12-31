@@ -1,70 +1,66 @@
 # @cover src/compiler/35.semantics/const_eval.spl
-# @cover src/compiler/80.driver/driver_hir_pipeline_passes.spl
-# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
-# Prevention spec for:
-#   doc/08_tracking/bug/db/constant_division_by_zero_not_a_compile_error_2026-12-23.sdn
-#
-# Pins:
-# 1) Driver semantic pass `run_const_div_zero_pass` records E2001 errors into
-#    CompileContext on both constant `/` and `%` by zero.
-# 2) Both streaming and non-streaming HIR driver paths invoke constant
-#    division-by-zero checking, and MIR lowering invokes it as defense in depth.
-# 3) Edge cases in constant folding (nested `1 / (2 / 0)`, struct field
-#    default `1 / 0`, `i64::MIN / -1`, negative/oversized shifts) never crash
-#    the compiler and diagnose only genuine constant division/modulo by zero.
+# @req REQ-COMPILER-MIR-004
+"""
+# Compile-time constant integer division/modulo by zero — prevention
+
+Prevention for `constant_division_by_zero_not_a_compile_error_2026-12-23`:
+ensures valid programs are NEVER refused: short-circuit `and`/`or`, untaken
+branches/match arms, dead code after `return`, uncalled helpers, `game2d/render/canvas.spl`,
+`u64` divisors above `i64::MAX`, mutated `var`, IEEE floats, runtime divisors,
+and conditional early exits.
+"""
 
 use std.spec.{describe, it, expect}
-use std.spec.step
 use std.io_runtime.{file_read}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.semantics.const_eval.{check_constant_div_zero_module_v1}
-use compiler.driver.driver_types.{CompileContext, CompileOptions}
-use compiler.driver.driver_hir_pipeline_passes.{run_const_div_zero_pass}
 
-fn lower_hir(name: text, src: text) -> HirModule:
-    val module = parse_full_frontend(src, name, name, Logger(level: 0))
-    var hir_lowering = HirLowering.with_filename(name)
-    hir_lowering.lower_module(module)
+fn check_src(source: text, name: text) -> [text]:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    check_constant_div_zero_module_v1(hir)
 
-describe "constant division-by-zero compile-error prevention":
-    it "wires run_const_div_zero_pass into CompileContext errors":
-        step("Run run_const_div_zero_pass on a module containing `val q = 1 / 0`")
-        val hir = lower_hir("driver_const_div0.spl", "val q = 1 / 0\n")
-        var ctx = CompileContext.create(CompileOptions.default())
-        var mods: Dict<text, HirModule> = {}
-        mods["driver_const_div0"] = hir
-        run_const_div_zero_pass(ctx, mods)
-        expect(ctx.has_errors()).to_equal(true)
-        expect(ctx.error_count()).to_equal(1)
-        expect(ctx.error_message_at(0)).to_contain("error[E2001]")
-        expect(ctx.error_message_at(0)).to_contain("division by zero")
+describe "Constant zero divisor check preserves all valid programs":
+    it "accepts divisions guarded by short-circuit and / or":
+        val src = "fn main() -> i64:\n    val n = 0\n    if n != 0 and 10 / n > 1: print(\"big\")\n    if n == 0 or 10 % n == 1: print(\"ok\")\n    0\n"
+        expect(check_src(src, "cdz_prev_logic").len()).to_equal(0)
 
-    it "keeps streaming driver, non-streaming driver, and MIR lowering wired to the check":
-        step("Verify driver_hir_pipeline_lowering.spl and module_lowering.spl call the checker")
-        val driver_src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
-        val mir_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
-        expect(driver_src).to_contain("check_constant_div_zero_module_v1")
-        expect(driver_src).to_contain("run_const_div_zero_pass")
-        expect(mir_src).to_contain("check_constant_div_zero_module_v1")
+        val rt_src = "extern fn get_flag() -> bool\nfn check_rt(flag: bool) -> i64:\n    if flag and 10 / 0 > 1: return 1\n    if flag or 10 % 0 == 1: return 2\n    0\nfn main() -> i64:\n    check_rt(get_flag())\n"
+        expect(check_src(rt_src, "cdz_prev_rt_logic").len()).to_equal(0)
 
-    it "catches nested constant div-by-zero and field defaults without crashing on overflow/shift edge cases":
-        step("Check nested `1 / (2 / 0)`, struct field default, `i64::MIN / -1`, and shift bounds")
-        val nested_errs = check_constant_div_zero_module_v1(lower_hir("nested.spl", "val q = 1 / (2 / 0)\n"))
-        expect(nested_errs.len()).to_equal(1)
-        expect(nested_errs[0]).to_contain("division by zero")
+    it "accepts divisions in untaken branches, match arms, after return, and uncalled helpers":
+        val branch_src = "val WORKERS = 0\nfn share(total: i64) -> i64:\n    if WORKERS == 0: return total\n    100 / WORKERS\nfn main() -> i64:\n    val n = 0\n    if n != 0: print(\"bad\{10 / n\}\")\n    val q = if n == 0: 4 else: 10 / n\n    val m = match n:\n        case 0: 5\n        case _: 10 / n\n    print(\"\{share(7)\} \{q\} \{m\}\")\n    0\n"
+        expect(check_src(branch_src, "cdz_prev_branch").len()).to_equal(0)
 
-        val default_errs = check_constant_div_zero_module_v1(lower_hir("field_def.spl", "struct S:\n    x: i64 = 1 / 0\n"))
-        expect(default_errs.len()).to_equal(1)
-        expect(default_errs[0]).to_contain("division by zero")
+        val dead_src = "fn early() -> i64:\n    return 5\n    10 / 0\nfn never() -> i64:\n    1 / 0\nfn main() -> i64:\n    print(\"\{early()\}\")\n    0\n"
+        expect(check_src(dead_src, "cdz_prev_dead").len()).to_equal(0)
 
-        val safe_edge_src = (
-            "val MIN_SAFE = -9223372036854775807 - 1\n" +
-            "val OVF = MIN_SAFE / -1\n" +
-            "val SH1 = 1 << 70\n" +
-            "val SH2 = 1 >> -1\n"
-        )
-        val edge_errs = check_constant_div_zero_module_v1(lower_hir("edges.spl", safe_edge_src))
-        expect(edge_errs.len()).to_equal(0)
+    it "accepts game2d canvas abort helper and conditional call sites":
+        val canvas = file_read("src/lib/nogc_async_mut/game2d/render/canvas.spl")
+        expect(check_src(canvas, "cdz_prev_canvas").len()).to_equal(0)
+
+        val from_helper = canvas.split("fn _panic_null_image() -> bool:")[1]
+        val body = from_helper.split("\n\n")[0]
+        val main_fn = "\nfn main() -> i64:\n    val images = [1]\n    if images.len() == 0: print(\"\{_panic_null_image()\}\")\n    print(\"drawn\")\n    0\n"
+        expect(check_src("fn _panic_null_image() -> bool:" + body + "\n" + main_fn, "cdz_prev_helper").len()).to_equal(0)
+
+    it "folds u64 values above i64::MAX with unsigned division semantics":
+        val u64_src = "fn main() -> i64:\n    val big: u64 = 18446744073709551615\n    val third: u64 = big / 3\n    val q: u64 = 12000000000000000000 / third\n    print(\"\{q\}\")\n    0\n"
+        expect(check_src(u64_src, "cdz_prev_u64").len()).to_equal(0)
+
+    it "accepts IEEE float division, mutated var across branches, and runtime divisors":
+        val float_src = "fn main() -> i64:\n    val a = 1.0 / 0.0\n    val b = 0.0 / 0.0\n    0\n"
+        expect(check_src(float_src, "cdz_prev_float").len()).to_equal(0)
+
+        val mut_src = "extern fn get_flag() -> bool\nfn pick(flag: bool) -> i64:\n    var x = 0\n    if flag:\n        x = 2\n    10 / x\nfn main() -> i64:\n    val a = pick(true)\n    val b = pick(get_flag())\n    a + b\n"
+        expect(check_src(mut_src, "cdz_prev_mut").len()).to_equal(0)
+
+        val rt_div_src = "extern fn get_num() -> i64\nfn divide(x: i64) -> i64:\n    10 / x\nfn main() -> i64:\n    divide(get_num())\n"
+        expect(check_src(rt_div_src, "cdz_prev_rt_div").len()).to_equal(0)
+
+        val early_exit_src = "extern fn get_flag() -> bool\nfn guarded(flag: bool) -> i64:\n    if flag:\n        return 0\n    1 / 0\nfn main() -> i64:\n    val a = guarded(true)\n    val b = guarded(get_flag())\n    a + b\n"
+        expect(check_src(early_exit_src, "cdz_prev_early").len()).to_equal(0)

@@ -1,6 +1,6 @@
 # HIR drops the n of a declared `[T; n]`
 
-**Status:** VERIFICATION PENDING (P3) — fixed in pure-Simple (`747c6256cf`), awaiting Stage-2 native proof.
+**Status:** OPEN (P3)
 **Date:** 2026-12-23
 
 `src/compiler/20.hir/hir_lowering/types.spl` lowers an array type with `HirTypeKind.Array(lowered_elem, None)`, so `[i64; 8]` and
@@ -18,3 +18,8 @@ median is no clean number, but some cost is likely.
 
 Repair: keep n in HIR when it is a constant, refuse `pop`, `remove`, `clear`, `push` and `insert` on a `[T; n]`, and give the static its size.
 Without the refusal the size is no proof.
+
+**2026-12-31.** The length was kept for a short time and is taken back. It made `[f64; 3]` and `[f64]` two types, so
+`pick<T>(a: T, b: T, c: bool)` with one of each returned 72057594037927936 in place of 9.5, and `var b = a; b.push(4)` with
+`a: [i64; 3]` was a compile error. A declared array length is not used until values entering the slot are length-checked:
+arguments, assignments, fields and returned values. Pinned by `test/01_unit/compiler/mir/native_declared_array_length_spec.spl`.

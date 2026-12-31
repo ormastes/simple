@@ -2393,3 +2393,9 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - `for_tuple_slot_copy_elidable_v1` skips the copy only when the loop takes the tuple apart first and changes no source.
 - Tuple lists are never freed, also not those of a literal, so each stored copy stays allocated.
 - Row: `native_zip_enumerate_struct_shared_2026-12-31` (a list as element is still shared).
+
+## A declared array length is not used (2026-12-31)
+
+`[T; n]` and `[T]` are one type from HIR on. The parser and the flat pool know n, HIR drops it: kept, it split `T` in a
+generic call with one of each (a wrong f64) and refused `push` on a copy. It can come back when values entering the slot
+(arguments, assignments, fields, returned values) are length-checked. `native_declared_array_length_spec`.

@@ -61,6 +61,7 @@ pub fn force_transform_placeholder_lambda(expr: Expr) -> Expr {
             .map(|i| LambdaParam {
                 name: format!("__p{}", i),
                 ty: None,
+                default: None,
             })
             .collect();
 
@@ -88,6 +89,7 @@ pub fn force_transform_placeholder_lambda(expr: Expr) -> Expr {
         .map(|i| LambdaParam {
             name: format!("__p{}", i),
             ty: None,
+            default: None,
         })
         .collect();
 
