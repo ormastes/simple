@@ -144,7 +144,8 @@ _seal_inventory() {
         fi
         sed -n -e 's|^\(.*\)\.[^./]*_[^./]*\.csm$|\1.sdn|' -e '/\.sdn$/p' "$_work/changed.txt" > "$_work/scope.txt" || return 1
     fi
-    git -C "$_root" -c core.quotePath=false ls-tree -r --name-only "$_tip_oid" > "$_work/all_tree.txt" || return 1
+    git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 1
+    cut -f2- "$_work/oids.txt" > "$_work/all_tree.txt" || return 1
     # An absent policy permits defaults. A listed but unreadable policy does not.
     if grep -Fx "$POLICY_REL" "$_work/all_tree.txt" >/dev/null; then
         git -C "$_root" show "$_tip_oid:$POLICY_REL" > "$_work/policy.sdn" || return 1
@@ -207,7 +208,9 @@ _seal_cache_lookup() {
     [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ ! -L "$CACHE/good.tsv" ] || return 1
     [ -e "$CACHE/good.tsv" ] || : > "$CACHE/good.tsv" || return 1
     : > "$_work/todo_paths.txt" && : > "$_work/todo_idx.tsv" || return 1
-    git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 1
+    if [ ! -f "$_work/oids.txt" ]; then
+        git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 1
+    fi
     awk -v out="$_work" '
         BEGIN { FS = "\t" }
         FILENAME == ARGV[1] {
@@ -240,6 +243,216 @@ _seal_cache_store() {
         cat "$_work/new.tsv" >> "$CACHE/good.tsv"
 }
 
+# Fast single-pass scan for pure-xxh3 trees with no legacy candidates:
+# streams each unique blob once from `git cat-file --batch`, checks glued
+# tables and computes LF-normalized XXH3_64bits via libxxhash.so.0 (KAT-checked)
+# without `git read-tree` or checking thousands of files out to disk.
+# Returns 0 on success, 3 to fall back to the checkout-index path, 2 on error.
+_seal_fast_xxh3_scan() {
+    [ "${SDN_SEAL_HASHER:-}" != simple ] || return 3
+    command -v python3 >/dev/null 2>&1 || return 3
+    [ -s "$_work/todo_paths.txt" ] || return 3
+    if [ ! -f "$_work/oids.txt" ]; then
+        git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 2
+    fi
+    _fast_rc=0
+    python3 - "$_root" "$_work" <<'PY' || _fast_rc=$?
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import threading
+
+root, work = sys.argv[1], sys.argv[2]
+KAT_XXH3_EMPTY = 0x2d06800538d394c2
+HEX_RE = re.compile(rb"^[0-9a-f]{16}$")
+HEADER_RE = re.compile(rb"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\|[^|]+\|[ \t\r]*$")
+
+lib = None
+for soname in ("libxxhash.so.0", "libxxhash.so"):
+    try:
+        lib = ctypes.CDLL(soname)
+        break
+    except OSError:
+        continue
+if lib is None:
+    sys.exit(3)
+
+try:
+    xxh3_64 = lib.XXH3_64bits
+    xxh3_64.restype = ctypes.c_uint64
+    xxh3_64.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+except AttributeError:
+    sys.exit(3)
+
+if xxh3_64(b"", 0) != KAT_XXH3_EMPTY:
+    sys.stderr.write("csm: libxxhash XXH3 empty-input KAT failed\n")
+    sys.exit(2)
+
+# Parse todo_idx.tsv, seals.tsv, legacy.txt
+todo = []
+todo_paths = set()
+with open(os.path.join(work, "todo_idx.tsv"), "rb") as f:
+    for raw in f:
+        line = raw.rstrip(b"\r\n")
+        if not line:
+            continue
+        tab = line.find(b"\t")
+        if tab <= 0:
+            sys.exit(2)
+        idx = line[:tab]
+        path = line[tab + 1:]
+        todo.append((idx, path))
+        todo_paths.add(path)
+
+with open(os.path.join(work, "legacy.txt"), "rb") as f:
+    for raw in f:
+        lp = raw.rstrip(b"\r\n")
+        if lp and lp in todo_paths:
+            sys.exit(3)
+
+seal_cnt = {}
+seal_tag = {}
+with open(os.path.join(work, "seals.tsv"), "rb") as f:
+    for raw in f:
+        line = raw.rstrip(b"\r\n")
+        if not line:
+            continue
+        tab = line.find(b"\t")
+        if tab <= 0:
+            continue
+        p = line[:tab]
+        tag = line[tab + 1:]
+        seal_cnt[p] = seal_cnt.get(p, 0) + 1
+        seal_tag[p] = tag
+
+todo_need_hash = []
+for idx, path in todo:
+    need = False
+    if seal_cnt.get(path, 0) == 1:
+        t = seal_tag[path]
+        u = t.find(b"_")
+        if u > 0:
+            algo = t[:u]
+            if algo == b"crc32" or algo == b"blake3":
+                sys.exit(3)
+            if algo == b"xxh3":
+                need = True
+    todo_need_hash.append((idx, path, need))
+
+# Map todo paths to blob OIDs from ls-tree output
+oids = {}
+with open(os.path.join(work, "oids.txt"), "rb") as f:
+    for raw in f:
+        if not raw.endswith(b".sdn\n") and not raw.endswith(b".sdn"):
+            continue
+        line = raw.rstrip(b"\n")
+        tab = line.find(b"\t")
+        if tab <= 0:
+            continue
+        path = line[tab + 1:]
+        if path not in todo_paths:
+            continue
+        parts = line[:tab].split(b" ")
+        if len(parts) == 3 and parts[1] == b"blob":
+            oids[path] = parts[2]
+        else:
+            sys.exit(3)
+
+unique_oids = []
+seen_oids = set()
+oid_need_hash = set()
+for _, path, need in todo_need_hash:
+    oid = oids.get(path)
+    if oid is None:
+        sys.exit(3)
+    if oid not in seen_oids:
+        seen_oids.add(oid)
+        unique_oids.append(oid)
+    if need:
+        oid_need_hash.add(oid)
+
+proc = subprocess.Popen(
+    ["git", "-C", root, "cat-file", "--batch"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+)
+
+def feed_oids():
+    try:
+        proc.stdin.write(b"\n".join(unique_oids) + b"\n")
+        proc.stdin.close()
+    except OSError:
+        pass
+
+feeder = threading.Thread(target=feed_oids, daemon=True)
+feeder.start()
+
+oid_hash = {}
+oid_glued = {}
+out = proc.stdout
+try:
+    for want_oid in unique_oids:
+        hdr = out.readline()
+        if not hdr:
+            sys.exit(2)
+        parts = hdr.rstrip(b"\n").split(b" ")
+        if len(parts) != 3 or parts[0] != want_oid or parts[1] != b"blob":
+            sys.exit(2)
+        size = int(parts[2])
+        data = out.read(size)
+        if len(data) != size:
+            sys.exit(2)
+        nl = out.read(1)
+        if nl != b"\n":
+            sys.exit(2)
+
+        # Glued-table check matching csm_glued_tables (awk RS="\n") exactly
+        lines = data.split(b"\n")
+        if data.endswith(b"\n"):
+            lines.pop()
+        is_open = False
+        for lineno, line in enumerate(lines, 1):
+            if not line or line == b"\r":
+                is_open = False
+                continue
+            m = HEADER_RE.match(line)
+            if not m:
+                continue
+            if is_open:
+                oid_glued[want_oid] = (m.group(1), lineno)
+                break
+            is_open = True
+
+        if want_oid in oid_need_hash:
+            norm = data.replace(b"\r", b"") if b"\r" in data else data
+            digest = f"{xxh3_64(norm, len(norm)):016x}".encode("ascii")
+            if not HEX_RE.match(digest):
+                sys.exit(2)
+            oid_hash[want_oid] = digest
+finally:
+    out.close()
+    rc = proc.wait()
+    feeder.join(timeout=5)
+
+if rc != 0:
+    sys.exit(2)
+
+with open(os.path.join(work, "h", "hashes.tsv"), "wb") as hf, \
+     open(os.path.join(work, "glued.tsv"), "wb") as gf:
+    for idx, path, need in todo_need_hash:
+        oid = oids[path]
+        if need:
+            hf.write(idx + b"\t" + oid_hash[oid] + b"\n")
+        g = oid_glued.get(oid)
+        if g is not None:
+            gf.write(path + b"\t" + g[0] + b"\t" + str(g[1]).encode("ascii") + b"\n")
+PY
+    return "$_fast_rc"
+}
+
 scan() {
     _root=$1; _rev=$2; _base=${3:-}
     _work=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
@@ -268,76 +481,89 @@ scan() {
     ' "$_work/all_tree.txt" "$_work/files.txt" || { _seal_pass_error "cannot partition candidates"; return 2; }
 
     _seal_cache_lookup || { _seal_pass_error "cannot use the seal cache $CACHE"; return 2; }
-    if [ -s "$_work/todo_paths.txt" ]; then
-        GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" read-tree "$_tip_oid" 2>/dev/null ||
-            { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot read tree $_rev)"; return 2; }
-        GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false \
-            checkout-index -f --ignore-skip-worktree-bits --prefix="$_work/tree/" --stdin < "$_work/todo_paths.txt" 2>/dev/null ||
-            { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot checkout $_rev blobs)"; return 2; }
-    fi
-
-    # PASS 1: group single-sealed existing files by algorithm & hash in chunked batches
     for _out in algos.list hashes.tsv empty; do
         : > "$_work/h/$_out" || { _seal_pass_error "cannot initialize $_out"; return 2; }
     done
-    awk -v outdir="$_work/h" -v treedir="$_work/tree/" '
-        BEGIN { FS = "\t" }
-        FILENAME == ARGV[1] {
-            cnt[$1]++
-            tag[$1] = $2
-            next
-        }
-        {
-            idx = $1; p = $2
-            if (cnt[p] == 1) {
-                t = tag[p]
-                u = index(t, "_")
-                if (u > 1) {
-                    a = substr(t, 1, u - 1)
-                    if (a == "crc32" || a == "xxh3" || a == "blake3") {
-                        has_algo[a] = 1
-                        print treedir p > (outdir "/in." a)
-                        print idx "\t" p > (outdir "/idx." a)
+    _fast_used=0
+    if [ -s "$_work/todo_paths.txt" ]; then
+        _fast_rc=0
+        _seal_fast_xxh3_scan || _fast_rc=$?
+        if [ "$_fast_rc" -eq 0 ]; then
+            _fast_used=1
+        elif [ "$_fast_rc" -ne 3 ]; then
+            _seal_pass_error "cannot scan xxh3 blobs at $_rev"; return 2
+        fi
+    fi
+
+    if [ "$_fast_used" -eq 0 ]; then
+        if [ -s "$_work/todo_paths.txt" ]; then
+            GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" read-tree "$_tip_oid" 2>/dev/null ||
+                { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot read tree $_rev)"; return 2; }
+            GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false \
+                checkout-index -f --ignore-skip-worktree-bits --prefix="$_work/tree/" --stdin < "$_work/todo_paths.txt" 2>/dev/null ||
+                { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot checkout $_rev blobs)"; return 2; }
+        fi
+
+        # PASS 1: group single-sealed existing files by algorithm & hash in chunked batches
+        awk -v outdir="$_work/h" -v treedir="$_work/tree/" '
+            BEGIN { FS = "\t" }
+            FILENAME == ARGV[1] {
+                cnt[$1]++
+                tag[$1] = $2
+                next
+            }
+            {
+                idx = $1; p = $2
+                if (cnt[p] == 1) {
+                    t = tag[p]
+                    u = index(t, "_")
+                    if (u > 1) {
+                        a = substr(t, 1, u - 1)
+                        if (a == "crc32" || a == "xxh3" || a == "blake3") {
+                            has_algo[a] = 1
+                            print treedir p > (outdir "/in." a)
+                            print idx "\t" p > (outdir "/idx." a)
+                        }
                     }
                 }
             }
-        }
-        END {
-            for (a in has_algo) print a > (outdir "/algos.list")
-        }
-    ' "$_work/seals.tsv" "$_work/todo_idx.tsv" ||
-        { _seal_pass_error "cannot group seal inputs"; return 2; }
-
-    while IFS= read -r _a; do
-        [ -n "$_a" ] || continue
-        case "$_a" in
-            xxh3) _kat=$CSM_KAT_XXH3_EMPTY ;;
-            blake3) _kat=$CSM_KAT_BLAKE3_EMPTY ;;
-            crc32) _kat=00000000 ;;
-            *) _seal_pass_error "invalid hash group"; return 2 ;;
-        esac
-        { printf '%s\n' "$_work/h/empty" && cat "$_work/h/in.$_a"; } > "$_work/h/kat_in.$_a" ||
-            { _seal_pass_error "cannot assemble $_a inputs"; return 2; }
-        _scan_hash_list "$_a" "$_work/h/out.$_a" "$_work/h/kat_in.$_a" ||
-            { _seal_pass_error "cannot hash $_a batch"; return 2; }
-        # An incomplete batch is an infrastructure error, even when all of
-        # its paths are outside the range. Only actual drift may be advisory.
-        awk -v kat="$_kat" '
-            FILENAME == ARGV[1] {
-                if (FNR == 1) { if ("x" $0 != "x" kat) exit 1; next }
-                if (length($0) != length(kat) || $0 !~ /^[0-9a-f]+$/) exit 1
-                h[++n] = $0
-                next
+            END {
+                for (a in has_algo) print a > (outdir "/algos.list")
             }
-            { if ($1 !~ /^[1-9][0-9]*$/ || seen[$1]++) exit 1; print $1 "\t" h[++i] }
-            END { if (!n || i != n) exit 1 }
-        ' "$_work/h/out.$_a" "$_work/h/idx.$_a" >> "$_work/h/hashes.tsv" ||
-            { _seal_pass_error "invalid $_a digest count, format or known answer"; return 2; }
-    done < "$_work/h/algos.list" || { _seal_pass_error "cannot read hash groups"; return 2; }
+        ' "$_work/seals.tsv" "$_work/todo_idx.tsv" ||
+            { _seal_pass_error "cannot group seal inputs"; return 2; }
 
-    # A correct seal does not show that a file loads with all its tables.
-    csm_glued_tables "$_work/tree/" < "$_work/todo_paths.txt" > "$_work/glued.tsv" ||
-        { _seal_pass_error "cannot read table layout"; return 2; }
+        while IFS= read -r _a; do
+            [ -n "$_a" ] || continue
+            case "$_a" in
+                xxh3) _kat=$CSM_KAT_XXH3_EMPTY ;;
+                blake3) _kat=$CSM_KAT_BLAKE3_EMPTY ;;
+                crc32) _kat=00000000 ;;
+                *) _seal_pass_error "invalid hash group"; return 2 ;;
+            esac
+            { printf '%s\n' "$_work/h/empty" && cat "$_work/h/in.$_a"; } > "$_work/h/kat_in.$_a" ||
+                { _seal_pass_error "cannot assemble $_a inputs"; return 2; }
+            _scan_hash_list "$_a" "$_work/h/out.$_a" "$_work/h/kat_in.$_a" ||
+                { _seal_pass_error "cannot hash $_a batch"; return 2; }
+            # An incomplete batch is an infrastructure error, even when all of
+            # its paths are outside the range. Only actual drift may be advisory.
+            awk -v kat="$_kat" '
+                FILENAME == ARGV[1] {
+                    if (FNR == 1) { if ("x" $0 != "x" kat) exit 1; next }
+                    if (length($0) != length(kat) || $0 !~ /^[0-9a-f]+$/) exit 1
+                    h[++n] = $0
+                    next
+                }
+                { if ($1 !~ /^[1-9][0-9]*$/ || seen[$1]++) exit 1; print $1 "\t" h[++i] }
+                END { if (!n || i != n) exit 1 }
+            ' "$_work/h/out.$_a" "$_work/h/idx.$_a" >> "$_work/h/hashes.tsv" ||
+                { _seal_pass_error "invalid $_a digest count, format or known answer"; return 2; }
+        done < "$_work/h/algos.list" || { _seal_pass_error "cannot read hash groups"; return 2; }
+
+        # A correct seal does not show that a file loads with all its tables.
+        csm_glued_tables "$_work/tree/" < "$_work/todo_paths.txt" > "$_work/glued.tsv" ||
+            { _seal_pass_error "cannot read table layout"; return 2; }
+    fi
 
     # A cached file was hashed and laid out correctly for this same seal.
     cat "$_work/cached.tsv" >> "$_work/h/hashes.tsv" || { _seal_pass_error "cannot read cached hashes"; return 2; }
@@ -844,7 +1070,7 @@ if [ "$SKIP_SELFTEST" -eq 0 ]; then
         # Trusted worktrees have random paths; hash only bytes and tool identity.
         _sdn_st_hash=$( {
             ( cd "$SELF_DIR" && sha256sum check-sdn-crc32-sealed.shs sdn-seal-lib.shs ) 2>/dev/null
-            printf '%s|%s|%s\n' "${SDN_SEAL_HASHER:-}" "$(command -v xxhsum 2>/dev/null || true)" "$(command -v b3sum 2>/dev/null || true)"
+            printf '%s|%s|%s|%s\n' "${SDN_SEAL_HASHER:-}" "$(command -v xxhsum 2>/dev/null || true)" "$(command -v b3sum 2>/dev/null || true)" "$(command -v python3 2>/dev/null || true)"
         } | sha256sum | awk '{print $1}' )
     fi
     _sdn_st_cache="${TMPDIR:-/tmp}/.sdn-crc32-sealed-selftest.$_sdn_st_hash"
