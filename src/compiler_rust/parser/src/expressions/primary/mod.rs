@@ -473,6 +473,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                     move_mode: enums::MoveMode::Copy,
                     capture_all: false,
+                    return_type: None,
                 })
             }
             _ => Err(ParseError::unexpected_token(

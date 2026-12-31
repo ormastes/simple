@@ -300,17 +300,19 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => *element,
             _ => return lowered,
         };
-        // MIR builds the Option of an f32/f64 from the call itself (raw read
-        // for `[f64]`, then inlined by `float_option_inline` with zero boxes).
-        if matches!(element, TypeId::F32 | TypeId::F64) {
-            return self.scalar_accessor_as_optional(lowered);
-        }
-        if !matches!(
-            element,
-            TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
-        ) || lowered.ty != element
+        if element == TypeId::ANY
+            || self.is_optional_source_type(element)
+            || matches!(self.module.types.get(element), Some(HirType::Enum { name, .. }) if name == "Result")
+            || lowered.ty != element
         {
             return lowered;
+        }
+        // MIR builds the Option of an f32/f64 from the nullary accessor call
+        // itself (raw read for `[f64]`, then inlined by `float_option_inline`
+        // with zero boxes). `min`/`max`/`remove` fall through below to the
+        // tagged runtime call.
+        if matches!(element, TypeId::F32 | TypeId::F64) && self.is_scalar_array_accessor(&lowered) {
+            return self.scalar_accessor_as_optional(lowered);
         }
         let (rt_name, arity) = match method.as_str() {
             "first" => ("rt_array_first", 0),
@@ -325,9 +327,34 @@ impl Lowerer {
         if args.len() != arity || (arity == 1 && args[0].ty != TypeId::I64) {
             return lowered;
         }
+        let optional_ty = self.module.types.register_optional(element);
+        if !matches!(
+            element,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        ) {
+            // Non-scalar elements (`text`, `char`, structs, arrays, enums,
+            // tuples, dicts, ...) already carry a tagged RuntimeValue or nil
+            // word through MIR without unboxing. Keep the `MethodCall` node
+            // and retype it to `T?` so MIR ownership/copy passes still see
+            // the array accessor.
+            // Bug: seed_jit_match_on_accessor_refused_2026-12-24
+            return HirExpr {
+                kind: lowered.kind,
+                ty: optional_ty,
+            };
+        }
         let mut call_args = vec![(**receiver).clone()];
         call_args.extend(args.iter().cloned());
-        let optional_ty = self.module.types.register_optional(element);
         let tagged_call = HirExpr {
             kind: HirExprKind::BuiltinCall {
                 name: rt_name.to_string(),

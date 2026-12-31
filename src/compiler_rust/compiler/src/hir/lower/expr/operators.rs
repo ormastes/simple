@@ -391,9 +391,9 @@ impl Lowerer {
         // when known.
         let param_types: Vec<TypeId> = expected_params.or(inner_params).unwrap_or_default();
         let lambda = if param_types.is_empty() {
-            self.lower_lambda(&params, &body, false, ctx)?
+            self.lower_lambda(&params, &body, false, None, ctx)?
         } else {
-            self.lower_lambda_with_param_types(&params, &body, false, ctx, &param_types)?
+            self.lower_lambda_with_param_types(&params, &body, false, None, ctx, &param_types)?
         };
         // The composition is typed `fn(..)` for the same reason: a call
         // through the composed value is a declared boundary.

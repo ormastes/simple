@@ -835,6 +835,70 @@ impl MirLowering:
             return copied
         None
 
+    me copy_optional_struct_handle_v1(opt_local: LocalId, option_type: HirType, inner_layout: text, copy_chain: [text] = []) -> LocalId:
+        """Clone the value-struct payload inside an Option<Struct> handle if present (`Some`).
+        Leaves `None` / `nil` absent, skips classes/enums/cycles (`copy_chain`), and preserves
+        Option handle metadata (Open 3 of native_struct_assignment_shares_value_2026-12-30)."""
+        if inner_layout == "" or copy_chain.contains(inner_layout):
+            return opt_local
+        if self.class_type_names.contains(inner_layout) or self.mir_layout_or_runtime_key_is_enum(inner_layout):
+            return opt_local
+        if not self.struct_field_order.contains(inner_layout):
+            return opt_local
+        var inner_sym: SymbolId? = self.struct_symbol_for_layout_key(inner_layout)
+        if inner_sym.is_none():
+            val bare_sym = self.symbols.lookup_or_invalid(inner_layout)
+            if bare_sym.is_valid():
+                if val info = self.symbols.get_symbol_raw(bare_sym.id):
+                    if info.kind == SymbolKind.Struct:
+                        inner_sym = Some(bare_sym)
+        if inner_sym.is_none():
+            return opt_local
+        val resolved_sym = inner_sym.unwrap()
+        if custom_primitive_bound_or_key_v1(self.symbols, resolved_sym.id, inner_layout) or self.layout_is_unit_v1(inner_layout):
+            return opt_local
+        val canonical_sym = self.canonical_mir_type_symbol(resolved_sym)
+        val record_ty = MirType(kind: MirTypeKind.Struct(canonical_sym))
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_entry_alloc(MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(opt_local))
+        val is_some = b.emit_call(is_some_op, [mir_operand_copy(opt_local)], MirType.bool())
+        if is_some.is_none():
+            self.builder = b
+            return opt_local
+        val some_blk = b.new_block(Some("opt_struct_copy_some"))
+        val done_blk = b.new_block(Some("opt_struct_copy_done"))
+        b.terminate_if(mir_operand_copy(is_some.unwrap()), some_blk, done_blk)
+        b.switch_to_block(some_blk)
+        val raw_payload = b.emit_call(unwrap_op, [mir_operand_copy(opt_local)], MirType.i64()) ?? opt_local
+        val struct_payload = b.emit_cast(mir_operand_copy(raw_payload), record_ty)
+        self.builder = b
+        self.struct_value_syms[struct_payload.id] = inner_layout
+        var next_chain: [text] = []
+        for seen_name in copy_chain:
+            next_chain.push(seen_name)
+        next_chain.push(inner_layout)
+        val copied_struct = self.copy_struct_value_recursive(struct_payload, inner_layout, canonical_sym, next_chain)
+        val wrapped = self.emit_option_handle_with_disc(copied_struct, option_type, 0)
+        var b_end = self.builder
+        b_end.emit_store(mir_operand_copy(slot), mir_operand_copy(wrapped))
+        b_end.terminate_goto(done_blk)
+        b_end.switch_to_block(done_blk)
+        val result = b_end.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = b_end
+        self.option_value_locals[result.id] = true
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, option_type, 2, 0)
+        result
+
     fn record_read_shares_v1(kind: HirExprKind, read: LocalId, struct_sym: text?) -> bool:
         match kind:
             case HirExprKind.Index(_, _): struct_sym != None or self.optional_record_type_v1(read)
@@ -1763,6 +1827,10 @@ impl MirLowering:
                             self.struct_value_syms[field_val.id] = layout
                             if val copied_rec = self.maybe_copy_struct_value(field_val, Some(layout), true, true, copy_chain):
                                 return self.stored_element_word_v1(copied_rec)
+            case HirTypeKind.Optional(opt_inner):
+                val opt_inner_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
+                if opt_inner_layout != "" and not copy_chain.contains(opt_inner_layout):
+                    return self.copy_optional_struct_handle_v1(field_val, field_hir, opt_inner_layout, copy_chain)
             case HirTypeKind.Tuple(telems):
                 if telems.len() > 0 and self.m6_array_copy_depth < 2:
                     var has_mutable_member = false
