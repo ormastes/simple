@@ -1,6 +1,6 @@
 # The baseline of `check-spec-vacuity.shs` does not describe the tree: 27 new, 69 stale
 
-**Status:** open. 19 of the 27 are real empty specs; they need their cases back.
+**Status:** closed (fixed 2026-12-31, Lane 9). All 19 `F2_PENDING_STUB` specs restored or dead stubs removed, all 7 `F1_EXPECT_TAIL` specs fixed with explicit matchers, `.expect(...)` / `fn expect(...)` false positives eliminated in `check-spec-vacuity.shs` with `LC_ALL=C`, and all 70 stale baseline entries dropped (`sh scripts/check/check-spec-vacuity.shs` PASS: 0 new vacuous findings, 0 stale entries).
 **Date:** 2026-12-23
 
 `sh scripts/check/check-spec-vacuity.shs` fails with 27 findings that are not in

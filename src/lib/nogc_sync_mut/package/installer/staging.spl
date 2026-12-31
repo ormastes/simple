@@ -32,38 +32,69 @@ fn create_staging_dir(config: InstallerConfig, platform: InstallerPlatform) -> R
 
 fn create_unix_layout(config: InstallerConfig, staging: text) -> Result<text, text>:
     """Create FHS-compliant directory layout for Linux/macOS/FreeBSD.
-    Layout:
-      usr/local/bin/simple              (symlink)
-      usr/local/lib/simple/simple       (binary)
-      usr/local/lib/simple/lib/         (stdlib)
-      usr/local/share/doc/simple-lang/  (docs)
+    Layout (mirrors .github/workflows/release.yml):
+      usr/local/bin/simple                         (launcher)
+      usr/local/share/simple/bin/simple            (binary)
+      usr/local/share/simple/src/lib/              (stdlib)
+      usr/local/share/simple/src/compiler/00.common/
+      usr/local/share/simple/src/runtime/          (native-build C runtime)
+      usr/local/share/simple/tools/counterpart/sdk/c/
+      usr/local/share/doc/simple-lang/             (docs)
     """
     dir_create("{staging}/usr/local/bin", recursive: true)
-    dir_create("{staging}/usr/local/lib/simple/lib", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/bin", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/src/lib", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/src/compiler", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/src/runtime", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/tools/counterpart/sdk", recursive: true)
+    dir_create("{staging}/usr/local/share/simple/scripts/check", recursive: true)
     dir_create("{staging}/usr/local/share/doc/simple-lang", recursive: true)
     dir_create("{staging}/usr/local/share/simple/assets/fonts", recursive: true)
 
-    # Copy binary
+    # Copy binary under /usr/local/share/simple/bin so upward walk from the
+    # binary and SIMPLE_ASSET_ROOT both locate src/runtime and src/lib.
     val binary_src = "{config.source_dir}/simple"
     if not file_exists(binary_src):
         return Err("Release binary not found at {binary_src}")
 
-    file_copy(binary_src, "{staging}/usr/local/lib/simple/simple")
-    val (_, _, chmod_code) = process_run("chmod", ["755", "{staging}/usr/local/lib/simple/simple"])
+    if not file_copy(binary_src, "{staging}/usr/local/share/simple/bin/simple"):
+        return Err("Failed to copy release binary from {binary_src}")
+    val (_, _, chmod_code) = process_run("chmod", ["755", "{staging}/usr/local/share/simple/bin/simple"])
     if chmod_code != 0:
         return Err("Failed to set binary permissions")
 
     # Keep the installed asset root stable regardless of the caller's cwd.
-    val wrapper = "#!/bin/sh\nexport SIMPLE_ASSET_ROOT=/usr/local/share/simple\nexec /usr/local/lib/simple/simple \"$@\"\n"
+    val wrapper = "#!/bin/sh\nexport SIMPLE_ASSET_ROOT=/usr/local/share/simple\nexec /usr/local/share/simple/bin/simple \"$@\"\n"
     if not file_write("{staging}/usr/local/bin/simple", wrapper):
         return Err("Failed to create launcher")
     val (_, _, wrapper_chmod_code) = process_run("chmod", ["755", "{staging}/usr/local/bin/simple"])
     if wrapper_chmod_code != 0:
         return Err("Failed to set launcher permissions")
 
-    # Copy stdlib
+    # Copy stdlib and compiler.common (imported by std.spec)
     if is_dir("src/lib"):
-        val (_, _, _) = process_run("cp", ["-r", "src/lib/.", "{staging}/usr/local/lib/simple/lib/"])
+        val (_, _, stdlib_code) = process_run("cp", ["-r", "src/lib/.", "{staging}/usr/local/share/simple/src/lib/"])
+        if stdlib_code != 0:
+            return Err("Failed to stage stdlib")
+    if is_dir("src/compiler/00.common"):
+        val (_, _, common_code) = process_run("cp", ["-r", "src/compiler/00.common", "{staging}/usr/local/share/simple/src/compiler/"])
+        if common_code != 0:
+            return Err("Failed to stage compiler common sources")
+
+    # Copy native-build C runtime sources (excluding test/ and build temps)
+    # and counterpart C SDK headers included by runtime C sources.
+    if is_dir("src/runtime"):
+        val (_, _, rt_code) = process_run("cp", ["-RL", "src/runtime/.", "{staging}/usr/local/share/simple/src/runtime/"])
+        if rt_code != 0:
+            return Err("Failed to stage runtime sources")
+        if is_dir("{staging}/usr/local/share/simple/src/runtime/test"):
+            dir_remove("{staging}/usr/local/share/simple/src/runtime/test", recursive: true)
+    if is_dir("tools/counterpart/sdk/c"):
+        val (_, _, sdk_code) = process_run("cp", ["-RL", "tools/counterpart/sdk/c", "{staging}/usr/local/share/simple/tools/counterpart/sdk/c"])
+        if sdk_code != 0:
+            return Err("Failed to stage counterpart C SDK headers")
+    if file_exists("scripts/check/private_import_baseline.txt"):
+        file_copy("scripts/check/private_import_baseline.txt", "{staging}/usr/local/share/simple/scripts/check/private_import_baseline.txt")
 
     # Copy docs
     if file_exists("README.md"):
@@ -71,6 +102,8 @@ fn create_unix_layout(config: InstallerConfig, staging: text) -> Result<text, te
 
     if file_exists("LICENSE"):
         file_copy("LICENSE", "{staging}/usr/local/share/doc/simple-lang/LICENSE")
+    if file_exists("THIRD_PARTY_NOTICES.md"):
+        file_copy("THIRD_PARTY_NOTICES.md", "{staging}/usr/local/share/doc/simple-lang/THIRD_PARTY_NOTICES.md")
 
     if not is_dir("assets/fonts"):
         return Err("Bundled font assets not found at assets/fonts")
