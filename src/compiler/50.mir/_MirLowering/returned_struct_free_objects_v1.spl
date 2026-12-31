@@ -1956,16 +1956,196 @@ impl MirLowering:
                     work.push(child)
         true
 
+    fn m6_hir_type_is_dict_v1(t: HirType) -> bool:
+        match t.kind:
+            case HirTypeKind.Dict(_, _): true
+            case _: false
+
+    fn m6_hir_type_is_dict_or_inferred_v1(t: HirType) -> bool:
+        match t.kind:
+            case HirTypeKind.Dict(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+            case _: false
+
+    fn m6_dict_read_only_method_v1(method: text) -> bool:
+        method == "len" or method == "size" or method == "is_empty" or method == "contains" or method == "contains_key" or method == "has" or method == "has_key" or method == "get" or method == "keys" or method == "values"
+
+    fn m6_dict_mut_method_v1(method: text) -> bool:
+        method == "set" or method == "insert" or method == "remove" or method == "clear"
+
+    fn m6_dict_sym_mentions_safe_v1(
+        fn_def: HirFunction,
+        sid: i64,
+        is_param: bool,
+        fn_m6_copy_ok: bool,
+        dict_borrowing: Dict<text, [bool]>,
+        fresh_dicts: Dict<text, bool>,
+        allow_overwrites: bool
+    ) -> bool:
+        val bare = rsf_escape_scan_ex_v1(fn_def.body, sid, if is_param: -1 else: sid, true, allow_overwrites)
+        if bare < 0:
+            return false
+        var safe_count: i64 = 0
+        if fn_m6_copy_ok and self.m6_hir_type_is_dict_v1(fn_def.return_type):
+            val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+            for leaf in leaves:
+                if rsf_bare_symbol_v1(leaf) == sid:
+                    safe_count = safe_count + 1
+        var work: [HirNode] = hir_children_of_block(fn_def.body)
+        var wi = 0
+        while wi < work.len():
+            val node: HirNode = work[wi]
+            wi = wi + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(lsym, _, init_expr):
+                            if lsym.id != sid and rsf_bare_symbol_v1(init_expr) == sid and self.symbol_is_reassignable(lsym.id):
+                                val ty_ok = if rsf_let_type_present_v1(stmt.kind):
+                                    self.m6_hir_type_is_dict_or_inferred_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()))
+                                else:
+                                    true
+                                if ty_ok:
+                                    safe_count = safe_count + 1
+                        case HirStmtKind.Assign(target, op, rhs):
+                            if rsf_bare_symbol_v1(target) == sid:
+                                if not allow_overwrites or op.?:
+                                    return false
+                                val rhs_fresh = match rhs.kind:
+                                    case HirExprKind.DictLit(_, _, _): true
+                                    case _: self.m6_expr_fresh_call_in_v1(rhs, fresh_dicts)
+                                if not rhs_fresh:
+                                    return false
+                                safe_count = safe_count + 1
+                            elif is_param:
+                                match target.kind:
+                                    case HirExprKind.Index(tbase, _):
+                                        if rsf_bare_symbol_v1(tbase) == sid:
+                                            return false
+                                    case _: ()
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(recv, method, args, _):
+                            if rsf_bare_symbol_v1(recv) == sid:
+                                var args_mention = false
+                                for a in args:
+                                    if rsf_count_symbol_mentions_expr_v1(a.value, sid) > 0:
+                                        args_mention = true
+                                val m_ok = self.m6_dict_read_only_method_v1(method) or (not is_param and self.m6_dict_mut_method_v1(method))
+                                if m_ok and not args_mention:
+                                    safe_count = safe_count + 1
+                        case HirExprKind.Index(base, idx):
+                            if rsf_bare_symbol_v1(base) == sid and rsf_count_symbol_mentions_expr_v1(idx, sid) == 0:
+                                safe_count = safe_count + 1
+                        case HirExprKind.Call(callee, args, type_args):
+                            if type_args.len() == 0:
+                                val clink = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
+                                if clink != "" and dict_borrowing.has(clink):
+                                    val bflags: [bool] = dict_borrowing[clink]
+                                    var ai = 0
+                                    while ai < args.len():
+                                        val arg: HirCallArg = args[ai]
+                                        if not arg.has_name and ai < bflags.len() and bflags[ai] and rsf_bare_symbol_v1(arg.value) == sid:
+                                            safe_count = safe_count + 1
+                                        ai = ai + 1
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work.push(child)
+        bare == safe_count
+
+    fn m6_def_returns_fresh_dict_v1(
+        fn_def: HirFunction,
+        fresh_dicts: Dict<text, bool>,
+        dict_borrowing: Dict<text, [bool]>
+    ) -> bool:
+        if not self.m6_hir_type_is_dict_v1(fn_def.return_type):
+            return false
+        val fn_m6_copy_ok = (self.m6_value_ownership_enabled_v1() and not fn_def.func_attr.is_no_alloc and not fn_def.func_attr.is_boot and not fn_def.func_attr.is_naked and not fn_def.func_attr.is_interrupt and not rsf_m6_fn_is_pointer_identity_helper_v1(fn_def.name))
+        if not fn_m6_copy_ok:
+            return false
+        val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+        if leaves.len() == 0:
+            return false
+        var param_is_mut: Dict<i64, bool> = {}
+        var param_is_dict: Dict<i64, bool> = {}
+        for p in fn_def.params:
+            param_is_mut[p.symbol.id] = p.is_mutable
+            param_is_dict[p.symbol.id] = self.m6_hir_type_is_dict_v1(p.type_)
+        var leaf_syms: [i64] = []
+        var leaf_sym_seen: Dict<i64, bool> = {}
+        for leaf in leaves:
+            match leaf.kind:
+                case HirExprKind.DictLit(_, _, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+                    ()
+                case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                    if not self.m6_expr_fresh_call_in_v1(leaf, fresh_dicts):
+                        return false
+                case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                    if param_is_mut.has(sym.id):
+                        if param_is_mut[sym.id]:
+                            return false
+                    elif not leaf_sym_seen.has(sym.id):
+                        leaf_sym_seen[sym.id] = true
+                        leaf_syms.push(sym.id)
+                case _:
+                    return false
+        for sid in leaf_syms:
+            var let_count: i64 = 0
+            var init_ok = false
+            var let_ty_ok = true
+            var saw_assign = false
+            var work: [HirNode] = hir_children_of_block(fn_def.body)
+            var wi = 0
+            while wi < work.len():
+                val node: HirNode = work[wi]
+                wi = wi + 1
+                match node:
+                    case HirNode.Stmt(stmt):
+                        match stmt.kind:
+                            case HirStmtKind.Let(symbol, _, init):
+                                if symbol.id == sid:
+                                    let_count = let_count + 1
+                                    if rsf_let_type_present_v1(stmt.kind):
+                                        let_ty_ok = self.m6_hir_type_is_dict_or_inferred_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()))
+                                    if let_count == 1:
+                                        match init.kind:
+                                            case HirExprKind.DictLit(_, _, _):
+                                                init_ok = true
+                                            case HirExprKind.Var(psym) | HirExprKind.NamedVar(psym, _):
+                                                if param_is_mut.has(psym.id) and not param_is_mut[psym.id] and (param_is_dict.get(psym.id) ?? false):
+                                                    init_ok = true
+                                            case _:
+                                                if self.m6_expr_fresh_call_in_v1(init, fresh_dicts):
+                                                    init_ok = true
+                            case HirStmtKind.Assign(target, _, _):
+                                if rsf_bare_symbol_v1(target) == sid:
+                                    saw_assign = true
+                            case _: ()
+                    case _: ()
+                for child in hir_children_of(node):
+                    work.push(child)
+            if let_count == 0:
+                # Module global / outer symbol: cloned by m6_materialize_returned_array_v1 on return.
+                continue
+            if let_count != 1 or not init_ok or not let_ty_ok:
+                return false
+            if not self.m6_dict_sym_mentions_safe_v1(fn_def, sid, false, fn_m6_copy_ok, dict_borrowing, fresh_dicts, saw_assign):
+                return false
+        true
+
     me compute_m6_extra_summaries_v1(module: HirModule):
         """Module-wide summaries consumed solely by post-MIR M6 drop insertion:
-        - `m6_borrowing_params`: per-callable non-escaping struct/unit/class params
+        - `m6_borrowing_params`: per-callable non-escaping struct/unit/class/dict params
           (including `unit` types and operator methods such as `__add__`/`0unit_value`),
         - `m6_fresh_unit_returns`: fresh struct/unit factories (including operators),
         - `m6_fresh_class_returns`: fresh class factories (`make(n) -> Counter`),
-        - `m6_fresh_option_returns`: fresh scalar `Option` factories (`-> i64?`)."""
+        - `m6_fresh_option_returns`: fresh scalar `Option` factories (`-> i64?`),
+        - `m6_fresh_dict_returns`: fresh `Dict` factories (`make`/`step`/`same`)."""
         self.m6_fresh_class_returns = {}
         self.m6_fresh_unit_returns = {}
         self.m6_fresh_option_returns = {}
+        self.m6_fresh_dict_returns = {}
         self.m6_borrowing_params = {}
         self.m6_fresh_struct_prim_fields = {}
         self.m6_struct_ctor_copy_params = {}
@@ -2091,6 +2271,51 @@ impl MirLowering:
                 fi2 = fi2 + 1
             self.m6_borrowing_params[flink] = merged
 
+        # 1c. Non-escaping Dict parameter flags (least-fixpoint).
+        var dict_borrowing: Dict<text, [bool]> = {}
+        var empty_fresh_dicts: Dict<text, bool> = {}
+        var grew_db = true
+        var pass_db = 0
+        while grew_db and pass_db < 4:
+            grew_db = false
+            pass_db = pass_db + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name):
+                    continue
+                val fn_m6_copy_ok = (self.m6_value_ownership_enabled_v1() and not fn_def.func_attr.is_no_alloc and not fn_def.func_attr.is_boot and not fn_def.func_attr.is_naked and not fn_def.func_attr.is_interrupt and not rsf_m6_fn_is_pointer_identity_helper_v1(fn_def.name))
+                val prev_flags: [bool] = dict_borrowing.get(link_name) ?? []
+                var next_flags: [bool] = []
+                var updated = false
+                var pi = 0
+                while pi < fn_def.params.len():
+                    val param: HirParam = fn_def.params[pi]
+                    var is_db = if pi < prev_flags.len(): prev_flags[pi] else: false
+                    if not is_db and not param.is_mutable and not param.has_default and param.name != "self" and param.name != "me" and self.m6_hir_type_is_dict_v1(param.type_):
+                        if self.m6_dict_sym_mentions_safe_v1(fn_def, param.symbol.id, true, fn_m6_copy_ok, dict_borrowing, empty_fresh_dicts, false):
+                            is_db = true
+                            updated = true
+                    next_flags.push(is_db)
+                    pi = pi + 1
+                if updated:
+                    dict_borrowing[link_name] = next_flags
+                    grew_db = true
+        for dlink in dict_borrowing.keys():
+            val dflags: [bool] = dict_borrowing[dlink]
+            var merged_d: [bool] = self.m6_borrowing_params.get(dlink) ?? []
+            var di2 = 0
+            while di2 < dflags.len():
+                if di2 < merged_d.len():
+                    if dflags[di2]:
+                        merged_d[di2] = true
+                else:
+                    merged_d.push(dflags[di2])
+                di2 = di2 + 1
+            self.m6_borrowing_params[dlink] = merged_d
+
         # 2. Fresh struct / unit returns (including operator methods & forwarding wrappers, 2-pass fixpoint).
         var fresh_su: Dict<text, bool> = {}
         for flink in self.fresh_struct_returns.keys():
@@ -2199,6 +2424,26 @@ impl MirLowering:
                     fresh_opt[link_name] = true
                     self.m6_fresh_option_returns[link_name] = true
                     grew_opt = true
+
+        # 4b. Fresh Dict returns (4-pass fixpoint: literals, copied locals,
+        #     callee-copied non-mut params/fields/indices/globals, and forwarding wrappers).
+        var fresh_dict: Dict<text, bool> = {}
+        var grew_dict = true
+        var pass_dict = 0
+        while grew_dict and pass_dict < 4:
+            grew_dict = false
+            pass_dict = pass_dict + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name) or fresh_dict.has(link_name):
+                    continue
+                if self.m6_def_returns_fresh_dict_v1(fn_def, fresh_dict, dict_borrowing):
+                    fresh_dict[link_name] = true
+                    self.m6_fresh_dict_returns[link_name] = true
+                    grew_dict = true
 
         # 5. Fresh tuple-return array slots (`fn make(...) -> ([T], ...)` returning a TupleLit
         #    whose array slot is freshly constructed, a fresh-initialized un-reassigned local, or a
