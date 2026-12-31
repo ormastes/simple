@@ -1869,6 +1869,7 @@ fn eval_kernel_launch(
         }),
         move_mode: MoveMode::default(),
         capture_all: false,
+        return_type: None,
     };
     let closure = evaluate_expr(&closure_expr, env, functions, classes, enums, impl_methods)?;
     exec_function_with_values(
