@@ -3,8 +3,8 @@
 
 Verifies Wave 5F-46:
 1. Non-trivial non-generic value-struct deep copies outline to a single
-   module-private helper (`__simple_m6_clone_*`) with raw-word `(i64) -> i64`
-   ABI, deduplicated across copy sites and functions so caller block counts
+   module-private helper (`__simple_m6_clone_*`) that takes and returns the
+   record, deduplicated across copy sites and functions so caller block counts
    stay O(1) instead of O(N * F).
 2. `compute_struct_copied_inner_tree_v1` matches the inline recursive path
    word-for-word so Site-J exit frees still release every deep-copied inner
@@ -507,6 +507,11 @@ fn count_calls_exact(f: MirFunction, target: text) -> i64:
                 case _: ()
     n
 
+fn is_struct_type(t: MirType) -> bool:
+    match t.kind:
+        case MirTypeKind.Struct(_): true
+        case _: false
+
 fn count_ret_blocks(f: MirFunction) -> i64:
     var n: i64 = 0
     for b in f.blocks:
@@ -516,7 +521,7 @@ fn count_ret_blocks(f: MirFunction) -> i64:
     n
 
 describe "outlined value-struct deep-clone helpers":
-    it "synthesizes one shared helper with raw-word ABI and deduplicates across copy sites":
+    it "synthesizes one shared helper that takes and returns the record and deduplicates across copy sites":
         val res = lower_outline_fixture(false, false)
         expect(res.1).to_equal("")
         val mir = res.0
@@ -531,14 +536,14 @@ describe "outlined value-struct deep-clone helpers":
         # Caller block count stays O(1) instead of multiplying by copy sites * fields.
         expect(big_fn.blocks.len()).to_be_less_than(4)
 
-        # Verify helper uses raw-word (i64) -> i64 ABI and deduplicates across functions.
+        # The helper is typed as the record: the RC passes count a user call's i64 result. It deduplicates across functions.
         var helper_names: [text] = []
         for f in mir.functions.values():
             if f.name.starts_with("__simple_m6_clone_"):
                 helper_names.push(f.name)
                 expect(f.signature.params.len()).to_equal(1)
-                expect(f.signature.params[0].kind == MirTypeKind.I64).to_equal(true)
-                expect(f.signature.return_type.kind == MirTypeKind.I64).to_equal(true)
+                expect(is_struct_type(f.signature.params[0])).to_equal(true)
+                expect(is_struct_type(f.signature.return_type)).to_equal(true)
         # Only BigRec should be outlined in c0 mode (MidRec and LeafRec are tiny 1-2 field structs,
         # TinyPt is 2 scalar fields, BagRec has 2 fields with m6 off, GenBig is generic).
         expect(helper_names.len()).to_equal(1)

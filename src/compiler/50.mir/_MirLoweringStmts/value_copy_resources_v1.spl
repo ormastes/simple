@@ -67,8 +67,11 @@ use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
-fn _struct_clone_helper_signature_v1() -> MirSignature:
-    MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+fn _struct_clone_helper_signature_v1(record_type: MirType) -> MirSignature:
+    """Record in, record out, like a function that returns the struct. With an
+    i64 result the RC passes take the block for a counted word and release its
+    stale address after the block was freed and reused."""
+    MirSignature(params: [record_type], return_type: record_type, is_variadic: false, params_known: true)
 
 fn _struct_clone_hex_digit_v1(nibble: i64) -> text:
     if nibble == 0: return "0"
@@ -363,7 +366,7 @@ fn _compute_struct_copied_inner_tree_v1(ml: MirLowering, effective_struct_name: 
 
 fn _define_struct_clone_helper_v1(ml: MirLowering, effective_struct_name: text, canonical_type_symbol: SymbolId, eff_clone_containers: bool) -> text:
     """Synthesize (on first demand) a module-private value-struct deep-clone
-    helper in ml.native_trait_thunks using the raw-word (i64) -> i64 ABI. The
+    helper in ml.native_trait_thunks that takes and returns the record. The
     body keeps the container depth of the copy that asks for it, and the name
     carries it: from depth 0 again, a copy would clone the whole nested tree."""
     val clone_flag = if eff_clone_containers: "c1" else: "c0"
@@ -372,7 +375,8 @@ fn _define_struct_clone_helper_v1(ml: MirLowering, effective_struct_name: text, 
     for existing in ml.native_trait_thunks:
         if existing.name == name:
             return name
-    val signature = _struct_clone_helper_signature_v1()
+    val record_type = MirType(kind: MirTypeKind.Struct(canonical_type_symbol))
+    val signature = _struct_clone_helper_signature_v1(record_type)
     val private_vis = MirStatic(symbol: SymbolId(id: 0), name: "", type_: MirType.i64(), init: None, is_mutable: false).visibility
     val symbol = ml.symbols.define(name, SymbolKind.Function, None,
         Span.empty(), private_vis, false, None)
@@ -453,21 +457,18 @@ fn _define_struct_clone_helper_v1(ml: MirLowering, effective_struct_name: text, 
     var builder = MirBuilder.new()
     builder.module = outer_builder.module
     builder.begin_function(symbol, name, signature, Span.empty())
-    var src_word = LocalId(id: -1)
+    var typed_src = LocalId(id: -1)
     for local in builder.locals:
         match local.kind:
-            case LocalKind.Arg(0): src_word = local.id
+            case LocalKind.Arg(0): typed_src = local.id
             case _: ()
-    val record_type = MirType(kind: MirTypeKind.Struct(canonical_type_symbol))
-    val typed_src = builder.emit_bitcast(mir_operand_copy(src_word), record_type)
     ml.builder = builder
     ml.struct_value_syms[typed_src.id] = effective_struct_name
     val body_chain: [text] = ["__body__" + effective_struct_name, effective_struct_name]
     val body_pair = ml.copy_struct_value_recursive_tracked_v1(
         typed_src, effective_struct_name, canonical_type_symbol, body_chain, eff_clone_containers)
     var done = ml.builder
-    val ret_word = done.emit_bitcast(mir_operand_copy(body_pair.0), MirType.i64())
-    done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(ret_word))))
+    done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(body_pair.0))))
     val raw_function = done.end_function()
     var outer = outer_builder
     outer.module = done.module
@@ -990,7 +991,7 @@ impl MirLowering:
         val eff_clone_containers = clone_containers and self.m6_value_ownership_enabled_v1()
         if _struct_clone_should_outline_v1(self, init_local, effective_struct_name, early_generic_owner_key, copy_chain, eff_clone_containers):
             val helper_name = _define_struct_clone_helper_v1(self, effective_struct_name, canonical_type_symbol, eff_clone_containers)
-            val clone_sig = _struct_clone_helper_signature_v1()
+            val clone_sig = _struct_clone_helper_signature_v1(record_type)
             val clone_fn_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str(helper_name),
                 MirType(kind: MirTypeKind.FuncPtr(clone_sig))
@@ -1012,9 +1013,7 @@ impl MirLowering:
                     )
                     call_mod.types = call_types
                     call_bldr.module = call_mod
-            val in_word = call_bldr.emit_bitcast(mir_operand_copy(init_local), MirType.i64())
-            val out_word = call_bldr.emit_call(clone_fn_op, [mir_operand_copy(in_word)], MirType.i64()) ?? in_word
-            val outlined_result = call_bldr.emit_bitcast(mir_operand_copy(out_word), record_type)
+            val outlined_result = call_bldr.emit_call(clone_fn_op, [mir_operand_copy(init_local)], record_type) ?? init_local
             self.builder = call_bldr
             self.struct_value_syms[outlined_result.id] = effective_struct_name
             self.copy_local_hir_type_metadata(init_local.id, outlined_result.id)
