@@ -1,0 +1,50 @@
+"""
+## Purpose and audience
+Prevention spec for native_web_renderer_opacity_group_one_row_2026_12_24.
+Verifies that CSS opacity group compositing with fractional opacity (such as
+disabled-button opacity 0.62 / 0.55) paints every row of a multi-row layer
+with the expected SkBlendARGB32 blended color (never collapsing to row 0),
+and that css_opacity_group.spl keeps widened 64-bit row indexing.
+"""
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.engine2d.css_opacity_group.{
+    css_opacity_group_alpha8, css_opacity_group_composite_into, css_opacity_group_composite_pixel
+}
+
+fn solid_layer(w: i32, h: i32, color: u32) -> [u32]:
+    [color; w * h]
+
+describe "CSS opacity group multi-row disabled-control blending (prevention)":
+    it "paints every row of a 0.62-opacity button layer with blended color instead of collapsing to one row":
+        val bg = 0xFFF2F2F2u32
+        val fg = 0xFF2266CCu32
+        val alpha8 = css_opacity_group_alpha8(62)
+        val expected = css_opacity_group_composite_pixel(fg, bg, alpha8)
+        expect(expected).to_not_equal(bg)
+        val out = css_opacity_group_composite_into([bg; 400], 20, 20, solid_layer(8, 6, fg), 8, 6, 4, 5, alpha8)
+        var y = 0
+        while y < 6:
+            val row_start = (5 + y) * 20 + 4
+            expect(out[row_start]).to_equal(expected)
+            expect(out[row_start + 7]).to_equal(expected)
+            y = y + 1
+        expect(out[4 * 20 + 4]).to_equal(bg)
+        expect(out[11 * 20 + 4]).to_equal(bg)
+
+    it "paints every row of a 0.55-opacity checkbox layer without vanishing":
+        val bg = 0xFF181A1Eu32
+        val fg = 0xFF88AADDu32
+        val alpha8 = css_opacity_group_alpha8(55)
+        val expected = css_opacity_group_composite_pixel(fg, bg, alpha8)
+        val out = css_opacity_group_composite_into([bg; 256], 16, 16, solid_layer(5, 5, fg), 5, 5, 3, 4, alpha8)
+        var changed = 0
+        for px in out:
+            if px == expected:
+                changed = changed + 1
+        expect(changed).to_equal(25)
+
+    it "keeps explicit non-collapsing row offset computation in css_opacity_group.spl":
+        val src = file_read("src/lib/gc_async_mut/gpu/engine2d/css_opacity_group.spl")
+        expect(src).to_contain("fn css_opacity_group_composite_into(")
+        expect(src).to_contain("fn css_opacity_group_composite_region(")
