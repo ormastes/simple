@@ -13,9 +13,10 @@
 
 use std.common.engine.math3d.{Vec3}
 use std.common.math.{MATH_PI}
-use std.common.math.math.{math_abs, math_clamp, math_max, math_sqrt}
+use std.common.math.math.{math_abs, math_clamp, math_lerp, math_max, math_sqrt}
 use std.nogc_async_mut.engine.component.mesh.{Vertex3D}
 use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, MaterialSample3D}
+use std.nogc_async_mut.engine.render.unit_vector3d.{UnitVector3D}
 
 # Below this perceptual roughness a point highlight is narrower than any pixel
 # and D approaches a division by zero.
@@ -51,8 +52,11 @@ fn smith_ggx_visibility(n_dot_l: f64, n_dot_v: f64, alpha: f64) -> f64:
     0.5 / (view + light)
 
 fn schlick_fresnel(v_dot_h: f64, f0: LinearRgb) -> LinearRgb:
+    f0.lerp(LinearRgb.gray(1.0), _schlick_weight(v_dot_h))
+
+fn _schlick_weight(v_dot_h: f64) -> f64:
     val m = 1.0 - math_clamp(v_dot_h, 0.0, 1.0)
-    f0.lerp(LinearRgb.gray(1.0), m * m * m * m * m)
+    m * m * m * m * m
 
 fn pbr_f0(base_color: LinearRgb, metallic: f64) -> LinearRgb:
     """Reflectance at normal incidence."""
@@ -62,19 +66,57 @@ fn pbr_diffuse_albedo(base_color: LinearRgb, metallic: f64) -> LinearRgb:
     """Share of the base colour that scatters diffusely. Metals have none."""
     base_color.scale(1.0 - math_clamp(metallic, 0.0, 1.0))
 
+class PbrLightSum3D:
+    """Radiance leaving one point, added up light by light without allocating.
+
+    Set r, g and b to what the point emits, then call add_light per light.
+    """
+    r: f64
+    g: f64
+    b: f64
+    half_dir: UnitVector3D
+
+impl PbrLightSum3D:
+    static fn create() -> PbrLightSum3D:
+        PbrLightSum3D(r: 0.0, g: 0.0, b: 0.0, half_dir: UnitVector3D.create())
+
+    me add_light(surface: MaterialSample3D, n: UnitVector3D, v: UnitVector3D, l: UnitVector3D, light_r: f64, light_g: f64, light_b: f64):
+        """Add BRDF times NdotL times the light's irradiance.
+
+        n is the normal, v points to the viewer and l to the light.
+        """
+        val n_dot_l = n.dot(l.x, l.y, l.z)
+        if n_dot_l <= 0.0:
+            return
+        val n_dot_v = math_max(n.dot(v.x, v.y, v.z), _MIN_N_DOT_V)
+        self.half_dir.point_along(l.x + v.x, l.y + v.y, l.z + v.z)
+        val h = self.half_dir
+        val alpha = ggx_alpha(surface.roughness)
+        val fresnel = _schlick_weight(v.dot(h.x, h.y, h.z))
+        val lobe = ggx_distribution(math_clamp(n.dot(h.x, h.y, h.z), 0.0, 1.0), alpha) * smith_ggx_visibility(n_dot_l, n_dot_v, alpha)
+        val metallic = math_clamp(surface.metallic, 0.0, 1.0)
+        val base = surface.base_color
+        self.r = self.r + _reflected(base.r, metallic, fresnel, lobe) * n_dot_l * light_r
+        self.g = self.g + _reflected(base.g, metallic, fresnel, lobe) * n_dot_l * light_g
+        self.b = self.b + _reflected(base.b, metallic, fresnel, lobe) * n_dot_l * light_b
+
+fn _reflected(base: f64, metallic: f64, fresnel: f64, lobe: f64) -> f64:
+    """Diffuse plus specular BRDF of one colour channel."""
+    val f0 = math_lerp(_DIELECTRIC_F0, base, metallic)
+    val f = math_lerp(f0, 1.0, fresnel)
+    base * (1.0 - metallic) * (1.0 + f * -1.0) * (1.0 / MATH_PI) + f * lobe
+
 fn pbr_reflect(surface: MaterialSample3D, normal: Vec3, to_view: Vec3, to_light: Vec3) -> LinearRgb:
-    """BRDF times NdotL: multiply by the light's irradiance for radiance."""
-    val n_dot_l = normal.dot(to_light)
-    if n_dot_l <= 0.0:
-        return LinearRgb.black()
-    val n_dot_v = math_max(normal.dot(to_view), _MIN_N_DOT_V)
-    val half_dir = to_light.add(to_view).normalize()
-    val alpha = ggx_alpha(surface.roughness)
-    val fresnel = schlick_fresnel(to_view.dot(half_dir), pbr_f0(surface.base_color, surface.metallic))
-    val lobe = ggx_distribution(math_clamp(normal.dot(half_dir), 0.0, 1.0), alpha) * smith_ggx_visibility(n_dot_l, n_dot_v, alpha)
-    val transmitted = LinearRgb.gray(1.0).add(fresnel.scale(-1.0))
-    val diffuse = pbr_diffuse_albedo(surface.base_color, surface.metallic).mul(transmitted).scale(1.0 / MATH_PI)
-    diffuse.add(fresnel.scale(lobe)).scale(n_dot_l)
+    """BRDF times NdotL: multiply by the light's irradiance for radiance.
+
+    For many points keep a PbrLightSum3D.
+    """
+    var sum = PbrLightSum3D.create()
+    sum.add_light(surface, _as_unit(normal), _as_unit(to_view), _as_unit(to_light), 1.0, 1.0, 1.0)
+    LinearRgb(r: sum.r, g: sum.g, b: sum.b)
+
+fn _as_unit(v: Vec3) -> UnitVector3D:
+    UnitVector3D(x: v.x, y: v.y, z: v.z)
 
 # ============================================================================
 # Tangent space
@@ -119,4 +161,4 @@ fn perturb_normal(texel: LinearRgb, tangent: SurfaceTangent3D, normal: Vec3) -> 
     t.scale(x).add(b.scale(y)).add(normal.scale(z)).normalize()
 
 export SurfaceTangent3D, ggx_alpha, ggx_distribution, smith_ggx_visibility, schlick_fresnel
-export pbr_f0, pbr_diffuse_albedo, pbr_reflect, triangle_tangent, perturb_normal
+export pbr_f0, pbr_diffuse_albedo, pbr_reflect, PbrLightSum3D, triangle_tangent, perturb_normal

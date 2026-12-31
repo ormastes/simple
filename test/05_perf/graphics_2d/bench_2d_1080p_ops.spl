@@ -1,0 +1,110 @@
+# Offscreen 1080p cost per 2D operation, for the CPU, CPU-SIMD and Vulkan lanes.
+#
+# Every scene line names the backend that was asked for, the backend that ran
+# and the source of the pixels, so a CPU fallback cannot pass for a GPU result.
+# A frame is: clear, N identical operations, present. The readback is timed on
+# its own. The hash covers every pixel of the last frame.
+#
+# Compile natively for speed figures:
+#   simple compile <this> --format=native --release -o build/bench_2d && build/bench_2d vulkan
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.io_runtime.{time_now_unix_micros, get_args}
+
+val WIDTH: i32 = 1920
+val HEIGHT: i32 = 1080
+val FRAMES: i64 = 9
+val BACKGROUND: u32 = 0xFF202830u32
+
+fn sprite(size: i32, alpha: bool) -> [u32]:
+    var out: [u32] = []
+    var i = 0
+    while i < size * size:
+        val x = i % size
+        val y = i / size
+        val a = if alpha: ((x + y) * 255 / (size * 2)) else: 255
+        out.push((a * 16777216 + (x * 255 / size) * 65536 + (y * 255 / size) * 256 + 128).to_u32())
+        i = i + 1
+    out
+
+fn draw(engine: Engine2D, scene: text, count: i32, opaque: [u32], blended: [u32]):
+    var i: i32 = 0
+    while i < count:
+        val x: i32 = (i * 97) % 1600
+        val y: i32 = (i * 61) % 800
+        val color: u32 = 0xFF000000u32 | ((i * 2654435) % 16777216).to_u32()
+        if scene == "rects":
+            engine.draw_rect_filled(x, y, 240, 160, color)
+        elif scene == "alpha_rects":
+            engine.draw_rect_blend(x, y, 240, 160, 0x80000000u32 | (color & 0x00FFFFFFu32))
+        elif scene == "blits":
+            engine.draw_image(x, y, 128, 128, opaque)
+        elif scene == "image_blends":
+            engine.draw_image_blend(x, y, 128, 128, blended)
+        elif scene == "text":
+            engine.draw_text(x, y, "The quick brown fox jumps over it", 0xFFF0F0F0u32, 14)
+        elif scene == "circles":
+            engine.draw_circle_filled(x + 60, y + 60, 60, color)
+        i = i + 1
+
+fn image_hash(pixels: [u32]) -> i64:
+    var h = 17
+    var i = 0
+    while i < pixels.len():
+        h = (h * 31 + pixels[i].to_i64()) % 1000000007
+        i = i + 1
+    h
+
+fn median(times: [i64]) -> i64:
+    var sorted = times
+    sorted.sort()
+    sorted[sorted.len() / 2]
+
+fn run_scene(engine: Engine2D, asked: text, scene: text, count: i32, opaque: [u32], blended: [u32]):
+    var draws: [i64] = []
+    var presents: [i64] = []
+    var reads: [i64] = []
+    var source = ""
+    var hash = 0
+    var f = 0
+    while f < FRAMES:
+        val t0 = time_now_unix_micros()
+        engine.clear(BACKGROUND)
+        draw(engine, scene, count, opaque, blended)
+        val t1 = time_now_unix_micros()
+        engine.present()
+        val t2 = time_now_unix_micros()
+        val shot = engine.read_pixels_with_source()
+        val t3 = time_now_unix_micros()
+        draws.push(t1 - t0)
+        presents.push(t2 - t1)
+        reads.push(t3 - t2)
+        source = shot.source
+        if f == FRAMES - 1:
+            hash = image_hash(shot.pixels)
+        f = f + 1
+    print "asked={asked} ran={engine.backend_name()} source={source} scene={scene} n={count} draw_us={median(draws)} present_us={median(presents)} readback_us={median(reads)} hash={hash}"
+
+fn main():
+    val opaque = sprite(128, false)
+    val blended = sprite(128, true)
+    var lanes: [text] = []
+    for arg in get_args():
+        if arg == "cpu" or arg == "cpu_simd" or arg == "vulkan":
+            lanes.push(arg)
+    if lanes.len() == 0:
+        lanes = ["cpu", "cpu_simd", "vulkan"]
+    for lane in lanes:
+        val made = Engine2D.create_requested_backend(WIDTH, HEIGHT, lane)
+        match made:
+            Ok(engine):
+                run_scene(engine, lane, "clear", 0, opaque, blended)
+                run_scene(engine, lane, "rects", 200, opaque, blended)
+                run_scene(engine, lane, "alpha_rects", 200, opaque, blended)
+                run_scene(engine, lane, "blits", 200, opaque, blended)
+                run_scene(engine, lane, "image_blends", 200, opaque, blended)
+                run_scene(engine, lane, "text", 100, opaque, blended)
+                run_scene(engine, lane, "circles", 100, opaque, blended)
+                engine.shutdown()
+            Err(reason):
+                print "asked={lane} ran=none reason={reason}"
