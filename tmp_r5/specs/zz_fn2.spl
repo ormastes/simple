@@ -1,0 +1,519 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+val P1 = r"""== own
+pub fn k(n: i32) -> i32:
+    n
+== app
+use own.{k}
+
+fn main():
+    val f = k
+    val a = k(-5i32)
+    print("{a} {f(6i32)}")
+"""
+
+val P2 = r"""== own
+pub fn k<T>(n: T) -> T:
+    n
+== app
+use own.{k}
+
+fn main():
+    val f = k
+    val a = k(1.5)
+    val b: f64 = f(3.5)
+    print("{a} {b}")
+"""
+
+val P3 = r"""== own
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn k<T: Area>(x: T) -> f64:
+    x.area()
+== app
+use own.{k, Sq}
+
+fn main():
+    val f: fn(Sq) -> f64 = k
+    val a = k(Sq(w: 1.5))
+    print("{a} {f(Sq(w: 3.5))}")
+"""
+
+val P4 = r"""== own
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn k<T: Area>(x: T) -> T:
+    x
+== app
+use own.{k, Sq}
+
+fn main():
+    val f: fn(Sq) -> Sq = k
+    val a = k(Sq(w: 1.5))
+    val b = f(Sq(w: 3.5))
+    print("{a.w} {b.w}")
+"""
+
+val P5 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k as kk}
+
+fn main():
+    val f = kk
+    val a = kk(1.5)
+    print("{a} {f(3.5)}")
+"""
+
+val P6 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== mid
+export use own.{k}
+== app
+use mid.{k}
+
+fn main():
+    val f = k
+    val a = k(1.5)
+    print("{a} {f(3.5)}")
+"""
+
+val P7 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== own2
+pub fn k(n: i64) -> text:
+    "t{n}"
+== app
+use own.{k}
+use own2.{k as k2}
+
+fn main():
+    val f = k
+    val g = k2
+    val a = k(1.5)
+    val b = k2(2)
+    print("{a} {b} {f(3.5)} {g(4)}")
+"""
+
+val P8 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== own2
+pub fn k(n: i64) -> i64:
+    n
+== app
+use own.{k as k1}
+use own2.{k as k2}
+
+fn main():
+    val g = k2
+    val f = k1
+    val b = k2(2)
+    val a = k1(1.5)
+    print("{b} {a} {g(4)} {f(3.5)}")
+"""
+
+val P9 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== own2
+pub fn k(n: i64) -> text:
+    "t{n}"
+== mid
+use own2.{k}
+
+pub fn m() -> text:
+    val g = k
+    val b = k(7)
+    b + " " + g(8)
+== app
+use own.{k}
+use mid.{m}
+
+fn main():
+    val f = k
+    val s = m()
+    val a = k(1.5)
+    print("{s} {a} {f(3.5)}")
+"""
+
+val P10 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k as k1}
+
+fn k(n: i64) -> text:
+    "t{n}"
+
+fn main():
+    val g = k
+    val f = k1
+    val b = k(2)
+    val a = k1(1.5)
+    print("{b} {a} {g(4)} {f(3.5)}")
+"""
+
+val P11 = r"""== app
+extern fn rt_math_sqrt(x: f64) -> f64
+
+fn main():
+    val f = rt_math_sqrt
+    val a = rt_math_sqrt(2.25)
+    print("{a} {f(6.25)}")
+"""
+
+val P12 = r"""== own
+pub extern fn rt_math_sqrt(x: f64) -> f64
+== app
+use own.{rt_math_sqrt}
+
+fn main():
+    val f = rt_math_sqrt
+    val a = rt_math_sqrt(2.25)
+    print("{a} {f(6.25)}")
+"""
+
+val P13 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k}
+
+fn run(f = k) -> f64:
+    val r: f64 = f(3.5)
+    r
+
+fn main():
+    val b = run()
+    print("{b} {k(1.5)}")
+"""
+
+val P14 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k}
+
+fn run(f: fn(f64) -> f64 = k) -> f64:
+    f(3.5)
+
+fn main():
+    val b = run()
+    print("{b} {k(1.5)}")
+"""
+
+val P15 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+
+pub fn run(f: fn(f64) -> f64 = k) -> f64:
+    f(3.5)
+== app
+use own.{k, run}
+
+fn main():
+    val b = run()
+    print("{b} {k(1.5)}")
+"""
+
+val P16 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k}
+
+fn main():
+    val f = k
+    val c = \x: f(x) + 1.0
+    val a = k(1.5)
+    print("{a} {c(3.5)}")
+"""
+
+val P17 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+
+pub fn twice(n: f64) -> f64:
+    n * 2.0
+== app
+use own.{k, twice}
+
+var hook = k
+
+fn change():
+    hook = twice
+
+fn main():
+    val a: f64 = hook(3.5)
+    val b = k(1.5)
+    change()
+    val c: f64 = hook(3.5)
+    print("{a} {b} {c}")
+"""
+
+val P18 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+
+pub fn twice(n: f64) -> f64:
+    n * 2.0
+== app
+use own.{k, twice}
+
+var hook: fn(f64) -> f64 = k
+
+fn change():
+    hook = twice
+
+fn main():
+    val a = hook(3.5)
+    val b = k(1.5)
+    change()
+    print("{a} {b} {hook(3.5)}")
+"""
+
+val P19 = r"""== app
+fn k(n: f64) -> f64:
+    n
+
+fn main():
+    val f = k
+    val a = k(1.5)
+    print("{a} {f(3.5)}")
+"""
+
+val P20 = r"""== app
+use own.{k}
+
+fn main():
+    val f = k
+    val a = k(1.5)
+    print("{a} {f(3.5)}")
+== own
+pub fn k(n: f64) -> f64:
+    n
+"""
+
+val P21 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k}
+
+fn main() -> i64:
+    val a = k(1.5)
+    val b = k(3.5)
+    (a * 10.0) as i64 * 1000 + (b * 10.0) as i64
+"""
+
+val P22 = r"""== own
+pub fn k(n: f64) -> f64:
+    n
+== app
+use own.{k}
+
+fn main() -> i64:
+    val f = k
+    val a = k(1.5)
+    val b = f(3.5)
+    (a * 10.0) as i64 * 1000 + (b * 10.0) as i64
+"""
+
+val P23 = r"""== own
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn k<T: Area>(x: T) -> f64:
+    x.area()
+== app
+use own.{k, Sq}
+
+fn main() -> i64:
+    val f: fn(Sq) -> f64 = k
+    val a = k(Sq(w: 1.5))
+    val b = f(Sq(w: 3.5))
+    (a * 10.0) as i64 * 1000 + (b * 10.0) as i64
+"""
+
+val P24 = r"""== own
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn k<T: Area>(x: T) -> T:
+    x
+== app
+use own.{k, Sq}
+
+fn main() -> i64:
+    val f: fn(Sq) -> Sq = k
+    val p = k(Sq(w: 1.5))
+    val q = f(Sq(w: 3.5))
+    val a = p.w
+    val b = q.w
+    (a * 10.0) as i64 * 1000 + (b * 10.0) as i64
+"""
+
+val ROWS = [
+    ("i32", P1, "-5 6"),
+    ("generic, no written type", P2, "1.5 3.5"),
+    ("bounded generic, f64", P3, "2.25 12.25"),
+    ("bounded generic, T", P4, "1.5 3.5"),
+    ("alias", P5, "1.5 3.5"),
+    ("re-export", P6, "1.5 3.5"),
+    ("two k, one by alias", P7, "1.5 t2 3.5 t4"),
+    ("two k, f64 and i64", P8, "2 1.5 4 3.5"),
+    ("two k, two importers", P9, "t7 t8 1.5 3.5"),
+    ("own k beside imported k", P10, "t2 1.5 t4 3.5"),
+    ("extern", P11, "1.5 2.5"),
+    ("extern of another module", P12, "1.5 2.5"),
+    ("default value", P13, "3.5 1.5"),
+    ("default value, typed", P14, "3.5 1.5"),
+    ("default value, imported run", P15, "3.5 1.5"),
+    ("closure", P16, "1.5 4.5"),
+    ("module variable", P17, "3.5 1.5 7.0"),
+    ("module variable, typed", P18, "3.5 1.5 7.0"),
+    ("local, module order", P19, "1.5 3.5"),
+    ("app before own", P20, "1.5 3.5"),
+    ("cranelift: f64, call only", P21, "15035"),
+    ("cranelift: f64", P22, "15035"),
+    ("cranelift: bounded generic, f64", P23, "22122"),
+    ("cranelift: bounded generic, T", P24, "15035")]
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                parts.push(piece.substring(cut + 1, piece.len()))
+                names.push(stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zz_fn2_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zz_fn2/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zz_fn2.txt", out)
+        expect(out.contains("want")).to_equal(true)

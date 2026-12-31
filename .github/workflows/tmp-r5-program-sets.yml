@@ -1,0 +1,145 @@
+# Temporary: native program sets for three draft PRs. Lives only on this branch.
+name: tmp-r5-program-sets
+
+on:
+  push:
+    branches: [work/r5-program-sets-20261231]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-r5-program-sets
+  cancel-in-progress: true
+
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Pinned LLVM 23.1.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y libfreetype6-dev libunwind-dev
+          archive="$RUNNER_TEMP/LLVM-23.1.1-Linux-X64.tar.xz"
+          gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
+            --pattern 'LLVM-23.1.1-Linux-X64.tar.xz' --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' 832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c "$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/llvm"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm "$archive"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+      - name: Build the seed
+        working-directory: src/compiler_rust
+        run: cargo build --profile bootstrap -p simple-driver
+      - name: Pack seed, clang and specs
+        run: |
+          set -eu
+          p="$RUNNER_TEMP/r5"
+          mkdir -p "$p/llvm/bin" "$p/llvm/lib"
+          cp src/compiler_rust/target/bootstrap/simple "$p/simple"
+          cp -a "$RUNNER_TEMP"/llvm/bin/clang* "$RUNNER_TEMP"/llvm/bin/ld.lld "$RUNNER_TEMP"/llvm/bin/lld "$p/llvm/bin/"
+          cp -a "$RUNNER_TEMP/llvm/lib/clang" "$p/llvm/lib/"
+          cp -a tmp_r5/specs "$p/specs"
+          "$p/llvm/bin/clang" --version | head -1
+          sha256sum "$p/simple"
+          tar -C "$RUNNER_TEMP" -czf r5-seed.tar.gz r5
+          ls -l r5-seed.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r5-seed
+          path: r5-seed.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  sets:
+    needs: seed
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Leave runners for the other sessions.
+      max-parallel: 12
+      matrix:
+        include:
+          - { name: 22727-zz_fn-base, set: zz_fn, sha: fdbc96e708804d6156ee66d3c8a2148b61b8c014 }
+          - { name: 22727-zz_fn-branch, set: zz_fn, sha: fc4b1b1cdf4eb4583d8e1601faf49419f004cf33 }
+          - { name: 22727-zz_fn2-base, set: zz_fn2, sha: fdbc96e708804d6156ee66d3c8a2148b61b8c014 }
+          - { name: 22727-zz_fn2-branch, set: zz_fn2, sha: fc4b1b1cdf4eb4583d8e1601faf49419f004cf33 }
+          - { name: 22727-zz_fv-base, set: zz_fv, sha: fdbc96e708804d6156ee66d3c8a2148b61b8c014 }
+          - { name: 22727-zz_fv-branch, set: zz_fv, sha: fc4b1b1cdf4eb4583d8e1601faf49419f004cf33 }
+          - { name: 22727-fnspec-base, set: fnspec, sha: fdbc96e708804d6156ee66d3c8a2148b61b8c014 }
+          - { name: 22727-fnspec-branch, set: fnspec, sha: fc4b1b1cdf4eb4583d8e1601faf49419f004cf33 }
+          - { name: 22723-zz_rv-base, set: zz_rv, sha: 74cc8a75e2d685e1a7a07d11e922e92091c9fefc }
+          - { name: 22723-zz_rv-branch, set: zz_rv, sha: e1b23237382121f2bc536f3528eabe261aa155d6 }
+          - { name: 22723-zz_defs-base, set: zz_defs, sha: 74cc8a75e2d685e1a7a07d11e922e92091c9fefc }
+          - { name: 22723-zz_defs-branch, set: zz_defs, sha: e1b23237382121f2bc536f3528eabe261aa155d6 }
+          - { name: 22723-zz_mv6-base, set: zz_mv6, sha: 74cc8a75e2d685e1a7a07d11e922e92091c9fefc }
+          - { name: 22723-zz_mv6-branch, set: zz_mv6, sha: e1b23237382121f2bc536f3528eabe261aa155d6 }
+          - { name: 22723-mvspec-base, set: mvspec, sha: 74cc8a75e2d685e1a7a07d11e922e92091c9fefc }
+          - { name: 22723-mvspec-branch, set: mvspec, sha: e1b23237382121f2bc536f3528eabe261aa155d6 }
+          - { name: 22698-zz_fv-base, set: zz_fv, sha: d5b061d1c2e5cea847a7e1b5ee6890c901a69f73 }
+          - { name: 22698-zz_fv-branch, set: zz_fv, sha: 09b0aef9a1f5cde653ef25a5908cacdde16fbff5 }
+          - { name: 22698-zz_def2-base, set: zz_def2, sha: d5b061d1c2e5cea847a7e1b5ee6890c901a69f73 }
+          - { name: 22698-zz_def2-branch, set: zz_def2, sha: 09b0aef9a1f5cde653ef25a5908cacdde16fbff5 }
+          - { name: 22698-zz_imp2-base, set: zz_imp2, sha: d5b061d1c2e5cea847a7e1b5ee6890c901a69f73 }
+          - { name: 22698-zz_imp2-branch, set: zz_imp2, sha: 09b0aef9a1f5cde653ef25a5908cacdde16fbff5 }
+          - { name: 22698-zz_imps-base, set: zz_imps, sha: d5b061d1c2e5cea847a7e1b5ee6890c901a69f73 }
+          - { name: 22698-zz_imps-branch, set: zz_imps, sha: 09b0aef9a1f5cde653ef25a5908cacdde16fbff5 }
+          - { name: 22698-impspec-base, set: impspec, sha: d5b061d1c2e5cea847a7e1b5ee6890c901a69f73 }
+          - { name: 22698-impspec-branch, set: impspec, sha: 09b0aef9a1f5cde653ef25a5908cacdde16fbff5 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: r5-seed
+          path: ${{ runner.temp }}
+      - name: Run one spec under a 13 GB cap
+        env:
+          SET: ${{ matrix.set }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$SHA"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfreetype6-dev libunwind-dev >/dev/null
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/r5-seed.tar.gz"
+          r5="$RUNNER_TEMP/r5"
+          export PATH="$r5/llvm/bin:$PATH"
+          export SIMPLE_BIN="$r5/simple" SIMPLE_TEST_BINARY="$r5/simple" SIMPLE_BINARY="$r5/simple"
+          clang --version | head -1
+          spec="test/01_unit/compiler/driver/zz_tmp_${SET}_spec.spl"
+          cp "$r5/specs/$SET.spl" "$spec"
+          mkdir -p build
+          rc=0
+          sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 \
+            --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
+            timeout 3300 "$r5/simple" test --timeout 3200 "$spec" > "$RUNNER_TEMP/run.log" 2>&1 || rc=$?
+          echo "exit $rc"
+          echo "=== cells"
+          if [ -f "build/$SET.txt" ]; then cat "build/$SET.txt"; fi
+          echo "=== spec"
+          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/run.log" | grep -aE '✗|✓|expected|semantic:|VERDICT|Killed|^error' | awk '!s[$0]++' | cut -c1-400 | tail -60 || true
+          echo "=== tail"
+          tail -n 15 "$RUNNER_TEMP/run.log" | cut -c1-400
+          grep -aE 'SPEC FILE VERDICT: .*outcome=OK .*executed=[1-9]' "$RUNNER_TEMP/run.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r5-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/run.log
+            build/zz_*.txt
+          retention-days: 7

@@ -1,0 +1,184 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val S1 = r"""
+fn main():
+    print("2")
+"""
+
+val A2 = r"""
+
+pub fn s(n = [1, "a"]) -> text:
+    "<{n}>"
+
+pub fn i(n = [1, "a"]) -> i64:
+    7
+"""
+
+val B2 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i([3])
+    print(s() + " " + s([3]) + " {i()} {second}")
+"""
+
+val A3 = r"""
+
+pub fn s(n = [1, 2.5]) -> text:
+    "<{n}>"
+
+pub fn i(n = [1, 2.5]) -> i64:
+    7
+"""
+
+val B3 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i([3])
+    print(s() + " " + s([3]) + " {i()} {second}")
+"""
+
+val A4 = r"""
+
+pub fn s(n = [[1u8], [2u8]]) -> text:
+    "<{n}>"
+
+pub fn i(n = [[1u8], [2u8]]) -> i64:
+    7
+"""
+
+val B4 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i([[3u8]])
+    print(s() + " " + s([[3u8]]) + " {i()} {second}")
+"""
+
+val A5 = r"""
+
+pub fn s(n = [4u8; 2]) -> text:
+    "<{n}>"
+
+pub fn i(n = [4u8; 2]) -> i64:
+    7
+"""
+
+val B5 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i([3u8])
+    print(s() + " " + s([3u8]) + " {i()} {second}")
+"""
+
+val A6 = r"""
+
+pub fn s(n = [nil, nil]) -> text:
+    "<{n}>"
+
+pub fn i(n = [nil, nil]) -> i64:
+    7
+"""
+
+val B6 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i([3])
+    print(s() + " " + s([3]) + " {i()} {second}")
+"""
+
+val A7 = r"""
+
+pub fn s(n = {"a": 1u8}) -> text:
+    "<{n}>"
+
+pub fn i(n = {"a": 1u8}) -> i64:
+    7
+"""
+
+val B7 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i({"a": 3u8})
+    print(s() + " " + s({"a": 3u8}) + " {i()} {second}")
+"""
+
+val A8 = r"""
+
+pub fn s(n = {"a": 1, "b": "x"}) -> text:
+    "<{n}>"
+
+pub fn i(n = {"a": 1, "b": "x"}) -> i64:
+    7
+"""
+
+val B8 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i({"a": 3})
+    print(s() + " " + s({"a": 3}) + " {i()} {second}")
+"""
+
+val A9 = r"""
+
+pub fn s(n = [1, 2].len()) -> text:
+    "<{n}>"
+
+pub fn i(n = [1, 2].len()) -> i64:
+    7
+"""
+
+val B9 = r"""
+use own.{s, i}
+
+fn main():
+    val second = i(1)
+    print(s() + " " + s(1) + " {i()} {second}")
+"""
+
+val CELLS = [
+    ("single module", S1, "2")]
+
+val MODS = [
+    ("mixed list", A2, B2, "<[1, a]> <[3]> 7 7"),
+    ("mixed numbers", A3, B3, "<[1, 2.5]> <[3]> 7 7"),
+    ("nested cast list", A4, B4, "<[[1], [2]]> <[[3]]> 7 7"),
+    ("repeat cast", A5, B5, "<[4, 4]> <[3]> 7 7"),
+    ("list of nil", A6, B6, "<[nil, nil]> <[3]> 7 7"),
+    ("dict of cast", A7, B7, "<{a: 1}> <{a: 3}> 7 7"),
+    ("mixed dict", A8, B8, "<{a: 1, b: x}> <{a: 3}> 7 7"),
+    ("method call", A9, B9, "<2> <1> 7 7")]
+
+fn interpreted(dir: text, own: text, app: text) -> text:
+    if not dir_create_all(dir): return "no dir"
+    if own != "": file_write(dir + "/own.spl", own)
+    file_write(dir + "/app.spl", app)
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.replace("WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool. Build and use the pure-Simple bin/simple instead.", "").trim()
+
+fn row(name: text, want: text, native: text, interp: text) -> text:
+    (if native == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + native.replace("\n", " ").substring(0, 200) + " | interp " + interp.replace("\n", " ").substring(0, 160) + "\n"
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in CELLS:
+            i = i + 1
+            out = out + row(name, want, native_program_output(src, "zz_def2_{i}").trim(), interpreted("build/zz_def2/s{i}", "", src))
+            file_write("build/zz_def2.txt", out)
+        for (name, own, app, want) in MODS:
+            i = i + 1
+            out = out + row(name, want, native_modules_output(["own{i}", "app{i}"], [own, app.replace("use own.", "use own{i}.")], "zz_def2_{i}").trim(), interpreted("build/zz_def2/m{i}", own, app))
+            file_write("build/zz_def2.txt", out)
+        expect(out.contains("want")).to_equal(true)

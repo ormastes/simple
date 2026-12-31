@@ -1,0 +1,154 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val S1 = r"""
+fn k(n: f64) -> f64:
+    n
+
+fn main():
+    val f = k
+    print("{k(1.5)} {f(3.5)}")
+"""
+
+val S2 = r"""
+fn k(n: f64 = 1.5) -> f64:
+    n
+
+fn main():
+    val f = k
+    print("{k()} {f(3.5)}")
+"""
+
+val A3 = r"""
+pub fn k(n: f64) -> f64:
+    n
+"""
+
+val B3 = r"""
+use own.{k}
+
+fn main():
+    val f = k
+    print("{k(1.5)} {f(3.5)}")
+"""
+
+val A4 = r"""
+pub fn k(n: f64) -> f64:
+    n
+"""
+
+val B4 = r"""
+use own.{k}
+
+fn main():
+    val a = k(1.5)
+    val f = k
+    print("{a} {f(3.5)}")
+"""
+
+val A5 = r"""
+pub fn k(n: f64 = 1.5) -> f64:
+    n
+"""
+
+val B5 = r"""
+use own.{k}
+
+fn main():
+    val f = k
+    print("{k()} {f(3.5)}")
+"""
+
+val A6 = r"""
+pub fn k(n: f64 = 1.5) -> f64:
+    n
+"""
+
+val B6 = r"""
+use own.{k}
+
+fn main():
+    val a = k()
+    val f = k
+    print("{a} {f(3.5)}")
+"""
+
+val A7 = r"""
+pub fn k(n: f64 = 1.5) -> f64:
+    n
+"""
+
+val B7 = r"""
+use own.{k}
+
+fn main():
+    val f = k
+    print("{k(1.5)} {f(3.5)}")
+"""
+
+val A8 = r"""
+pub fn k(n: text = "a") -> text:
+    n
+"""
+
+val B8 = r"""
+use own.{k}
+
+fn main():
+    val f = k
+    print("{k()} {f("b")}")
+"""
+
+val A9 = r"""
+pub fn k(n: i64 = 1) -> i64:
+    n
+"""
+
+val B9 = r"""
+use own.{k}
+
+fn main():
+    val f = k
+    print("{k()} {f(2)}")
+"""
+
+val CELLS = [
+    ("one typed", S1, "1.5 3.5"),
+    ("one typed default", S2, "1.5 3.5")]
+
+val MODS = [
+    ("no default, value first", A3, B3, "1.5 3.5"),
+    ("no default, call first", A4, B4, "1.5 3.5"),
+    ("default, value first", A5, B5, "1.5 3.5"),
+    ("default, call first", A6, B6, "1.5 3.5"),
+    ("default given", A7, B7, "1.5 3.5"),
+    ("text result", A8, B8, "a b"),
+    ("i64 result", A9, B9, "1 2")]
+
+fn interpreted(dir: text, own: text, app: text) -> text:
+    if not dir_create_all(dir): return "no dir"
+    if own != "": file_write(dir + "/own.spl", own)
+    file_write(dir + "/app.spl", app)
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.replace("WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool. Build and use the pure-Simple bin/simple instead.", "").trim()
+
+fn row(name: text, want: text, native: text, interp: text) -> text:
+    (if native == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + native.replace("\n", " ").substring(0, 200) + " | interp " + interp.replace("\n", " ").substring(0, 160) + "\n"
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in CELLS:
+            i = i + 1
+            out = out + row(name, want, native_program_output(src, "zz_fv_{i}").trim(), interpreted("build/zz_fv/s{i}", "", src))
+            file_write("build/zz_fv.txt", out)
+        for (name, own, app, want) in MODS:
+            i = i + 1
+            out = out + row(name, want, native_modules_output(["own{i}", "app{i}"], [own, app.replace("use own.", "use own{i}.")], "zz_fv_{i}").trim(), interpreted("build/zz_fv/m{i}", own, app))
+            file_write("build/zz_fv.txt", out)
+        expect(out.contains("want")).to_equal(true)

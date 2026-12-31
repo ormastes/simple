@@ -1,0 +1,249 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val S1 = r"""
+val K = 10u8
+
+fn k(n = K) -> i64:
+    n as i64 + 1
+
+fn main():
+    val a = k()
+    print("{a} {k(7)} {k()}")
+"""
+
+val S2 = r"""
+fn opt() -> i64?:
+    4
+
+var x = (1u64, (opt(), 2))
+
+fn set():
+    x = (1u64, (3, 2))
+
+fn main():
+    var out = "{x.1.0} {x.1.1} "
+    set()
+    print(out + "{x.1.0} {x.1.1}")
+"""
+
+val S3 = r"""
+fn opt() -> i64?:
+    4
+
+var x = (1, (opt(), 2))
+
+fn set():
+    x = (1, (3, 2))
+
+fn main():
+    var out = "{x.1.0} {x.1.1} "
+    set()
+    print(out + "{x.1.0} {x.1.1}")
+"""
+
+val S4 = r"""
+fn opt() -> i64?:
+    4
+
+var x = (1u64, [(opt(), 2)])
+
+fn set():
+    x = (1u64, [(3, 2)])
+
+fn main():
+    var out = "{x.1[0].0} "
+    set()
+    print(out + "{x.1[0].0}")
+"""
+
+val S5 = r"""
+val D = {"a": 1u8}
+var E = {"a": 1u8}
+
+fn set():
+    E = {"a": 200u8}
+
+fn main():
+    set()
+    print("{D["a"]} {D} {E["a"]}")
+"""
+
+val S6 = r"""
+val R = [1.5f32; 3]
+var Q = [1.5f32; 3]
+
+fn set():
+    Q = [2.5f32]
+
+fn main():
+    set()
+    print("{R} {R.len()} {R[2] * 2.0f32} {Q}")
+"""
+
+val S7 = r"""
+fn f() -> i64:
+    300
+
+var x = f() as u8
+
+fn set():
+    x = 201u8
+
+fn main():
+    val a = x
+    set()
+    print("{a} {x} {x / 2u8}")
+"""
+
+val A8 = r"""
+pub val XS = [1i32, -2i32]
+"""
+
+val B8 = r"""
+use own.{XS}
+
+fn main():
+    print("{XS[1]} {XS.len()} {XS} {XS[1] * 2i32}")
+"""
+
+val A9 = r"""
+pub val BIG = 18446744073709551615u64
+"""
+
+val B9 = r"""
+use own.{BIG}
+
+fn main():
+    print("{BIG} {BIG / 2u64}")
+"""
+
+val A10 = r"""
+pub var level = 200u8
+
+pub fn read() -> u8:
+    level
+"""
+
+val B10 = r"""
+use own.{level, read}
+
+fn main():
+    val a = read()
+    level = 201u8
+    print("{a} {read()} {level} {read() / 2u8}")
+"""
+
+val A11 = r"""
+pub var rate = 1.5f32
+"""
+
+val B11 = r"""
+use own.{rate}
+
+fn main():
+    print("{rate * 2.0f32} {rate}")
+"""
+
+val A12 = r"""
+pub val OFF = not true
+"""
+
+val B12 = r"""
+use own.{OFF}
+
+fn main():
+    val a = if OFF: "yes" else: "no"
+    val b = if not OFF: "yes" else: "no"
+    print("{a} {b} {OFF}")
+"""
+
+val A13 = r"""
+pub val W = 300 as u8
+pub val N = -128i8
+"""
+
+val B13 = r"""
+use own.{W, N}
+
+fn main():
+    print("{W} {N} {W / 2u8} {N + 1i8}")
+"""
+
+val A14 = r"""
+pub val K = 10u8
+
+pub fn k(n = K) -> i64:
+    n as i64 + 1
+
+pub fn inside() -> text:
+    "{k()} {k(7)}"
+"""
+
+val B14 = r"""
+use own.{k, inside}
+
+fn main():
+    print(inside() + " {k()} {k(7)}")
+"""
+
+val A15 = r"""
+pub val K = 10u8
+
+pub fn k(n = K) -> i64:
+    n as i64 + 1
+"""
+
+val B15 = r"""
+use own.{k, K}
+
+fn main():
+    print("{k()} {k(7)} {K}")
+"""
+
+val CELLS = [
+    ("7 own module default", S1, "11 8 11"),
+    ("8 nested optional", S2, "4 2 3 2"),
+    ("8 nested optional without suffix", S3, "4 2 3 2"),
+    ("8 list of optional tuples", S4, "4 3"),
+    ("9 dict of u8", S5, "1 {a: 1} 200"),
+    ("9 repeat f32", S6, "[1.5, 1.5, 1.5] 3 3.0 [2.5]"),
+    ("9 call as u8", S7, "44 201 100")]
+
+val MODS = [
+    ("1 list i32", A8, B8, "-2 2 [1, -2] -4"),
+    ("2 big", A9, B9, "18446744073709551615 9223372036854775807"),
+    ("3 app sets level", A10, B10, "200 201 201 100"),
+    ("4 rate", A11, B11, "3.0 1.5"),
+    ("5 off", A12, B12, "no yes false"),
+    ("6 300 as u8 and -128i8", A13, B13, "44 -128 22 -127"),
+    ("7 default both modules", A14, B14, "11 8 11 8"),
+    ("7 default and the value imported", A15, B15, "11 8 10")]
+
+fn interpreted(dir: text, own: text, app: text) -> text:
+    if not dir_create_all(dir): return "no dir"
+    if own != "": file_write(dir + "/own.spl", own)
+    file_write(dir + "/app.spl", app)
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.replace("WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool. Build and use the pure-Simple bin/simple instead.", "").trim()
+
+fn row(name: text, want: text, native: text, interp: text) -> text:
+    (if native == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + native.replace("\n", " ").substring(0, 200) + " | interp " + interp.replace("\n", " ").substring(0, 160) + "\n"
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in CELLS:
+            i = i + 1
+            out = out + row(name, want, native_program_output(src, "zz_rv_{i}").trim(), interpreted("build/zz_rv/s{i}", "", src))
+            file_write("build/zz_rv.txt", out)
+        for (name, own, app, want) in MODS:
+            i = i + 1
+            out = out + row(name, want, native_modules_output(["own{i}", "app{i}"], [own, app.replace("use own.", "use own{i}.")], "zz_rv_{i}").trim(), interpreted("build/zz_rv/m{i}", own, app))
+            file_write("build/zz_rv.txt", out)
+        expect(out.contains("want")).to_equal(true)
