@@ -548,17 +548,29 @@ fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<Fat32Sear
             complete = false
             continue
         val image = read.unwrap()
-        var record = fat32_next_entry(image, 0)
-        while not record.at_end:
-            val marked = (image[record.entry_offset + 12].to_i64() & _FAT32_RENAME_SOURCE) != 0
-            if marked or clusters.contains(record.cluster):
-                found.push(Fat32FoundEntry(directory: directory, record: record,
-                    bytes: image.slice(record.entry_offset, record.entry_offset + FAT32_ENTRY_BYTES)))
-            val is_dir = (record.attr & FAT32_ATTR_DIRECTORY) != 0u8
-            if is_dir and record.cluster >= 2u32 and not visited.contains_key(record.cluster.to_i64()):
-                visited[record.cluster.to_i64()] = true
-                directories.push(record.cluster)
-            record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
+        # A name costs memory that a kernel does not get back, so one is read only for
+        # an entry that is wanted. `start` is where the long name of the entry begins.
+        var start: i64 = 0
+        var at: i64 = 0
+        while at + FAT32_ENTRY_BYTES <= image.len() and image[at] != 0x00u8:
+            val attr = image[at + 11]
+            if image[at] != 0xE5u8 and attr == FAT32_ATTR_LONG_NAME:
+                at = at + FAT32_ENTRY_BYTES
+                continue
+            val marked = (image[at + 12].to_i64() & _FAT32_RENAME_SOURCE) != 0
+            val cluster = fat32_entry_cluster(image, at)
+            val new_directory = (attr & FAT32_ATTR_DIRECTORY) != 0u8 and cluster >= 2u32 and not visited.contains_key(cluster.to_i64())
+            if image[at] != 0xE5u8 and (marked or new_directory or clusters.contains(cluster)):
+                val record = fat32_next_entry(image, start)
+                if not record.at_end and record.entry_offset == at:
+                    if marked or clusters.contains(cluster):
+                        found.push(Fat32FoundEntry(directory: directory, record: record,
+                            bytes: image.slice(at, at + FAT32_ENTRY_BYTES)))
+                    if new_directory:
+                        visited[cluster.to_i64()] = true
+                        directories.push(cluster)
+            at = at + FAT32_ENTRY_BYTES
+            start = at
     Ok(Fat32Search(entries: found, complete: complete))
 
 fn fat32_finish_cut_renames(mut core: Fat32Core):
