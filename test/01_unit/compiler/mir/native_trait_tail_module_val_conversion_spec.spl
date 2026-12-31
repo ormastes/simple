@@ -27,6 +27,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_json.{serialize_mir_function}
 
 val CAST = "__simple_trait_cast_"
+val VTABLE_PREFIX = "__simple_trait_table_"
 
 val DECLS = "trait Tag:\n    fn tag() -> i64\n\n" +
     "trait Reader<T>:\n    fn read(node: i64) -> T?\n\n" +
@@ -39,6 +40,19 @@ class Lowered:
     errors: text
     functions: [text]
     mirs: [text]
+    vtable_symbols: [i64]
+
+fn static_tuple_contains_cast(static_: MirStatic) -> bool:
+    if val init = static_.init:
+        match init.value:
+            case MirConstValue.Tuple(items):
+                for item in items:
+                    match item:
+                        case MirConstValue.Str(name):
+                            if name.starts_with(CAST): return true
+                        case _: ()
+            case _: ()
+    false
 
 fn lower_bootstrap(src: text) -> Lowered:
     val parsed = parse_and_build_module(src, "tail_probe.spl")
@@ -61,7 +75,11 @@ fn lower_bootstrap(src: text) -> Lowered:
     for function in mir.functions.values():
         names.push(function.name)
         mirs.push(serialize_mir_function(function))
-    Lowered(errors: errors, functions: names, mirs: mirs)
+    var vtable_symbols: [i64] = []
+    for static_ in mir.statics.values():
+        if static_.name.starts_with(VTABLE_PREFIX) and static_tuple_contains_cast(static_):
+            vtable_symbols.push(static_.symbol.id)
+    Lowered(errors: errors, functions: names, mirs: mirs, vtable_symbols: vtable_symbols)
 
 fn mir_of(l: Lowered, suffix: text) -> text:
     var i = 0
@@ -70,8 +88,15 @@ fn mir_of(l: Lowered, suffix: text) -> text:
         i = i + 1
     ""
 
-fn casts(m: text) -> i64:
-    m.split(CAST).len() - 1
+fn casts(l: Lowered, m: text) -> i64:
+    var total = m.split(CAST).len() - 1
+    for sym_id in l.vtable_symbols:
+        val marker = "\"symbol\":{sym_id},\"mutable\":false"
+        total = total + (m.split(marker).len() - 1)
+    total
+
+fn has_conversion(l: Lowered, m: text) -> bool:
+    casts(l, m) > 0
 
 fn any_mir_has(l: Lowered, needle: text) -> bool:
     for m in l.mirs:
@@ -87,22 +112,22 @@ describe "trait-object conversion at implicit tails (bootstrap HIR)":
     it "converts a non-generic `-> Tag` implicit tail":
         val l = lower_bootstrap(DECLS + "fn make_tag(k: i64) -> Tag:\n    Alpha(k: k)\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "make_tag")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "make_tag"))).to_equal(true)
 
     it "converts a generic `-> Reader<i64>` implicit tail":
         val l = lower_bootstrap(DECLS + "fn make_reader(v: i64) -> Reader<i64>:\n    ICell(cell: Some(v))\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "make_reader")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "make_reader"))).to_equal(true)
 
     it "converts both arms of an if/else tail":
         val l = lower_bootstrap(DECLS + "fn pick(b: bool) -> Tag:\n    if b: Alpha(k: 1) else: Beta(k: 2)\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "pick").split(CAST).len() >= 3).to_equal(true)
+        expect(casts(l, mir_of(l, "pick")) >= 2).to_equal(true)
 
     it "converts every arm of a match tail":
         val l = lower_bootstrap(DECLS + "fn pick_match(n: i64) -> Tag:\n    match n:\n        case 0: Alpha(k: 10)\n        case _: Beta(k: 20)\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "pick_match").split(CAST).len() >= 3).to_equal(true)
+        expect(casts(l, mir_of(l, "pick_match")) >= 2).to_equal(true)
 
     # Every conditional dispatcher must thread the trait type into its arms:
     # the joined result is typed as the trait without a second conversion,
@@ -110,37 +135,37 @@ describe "trait-object conversion at implicit tails (bootstrap HIR)":
     it "converts every concrete arm of other conditional tail shapes":
         val opt = lower_bootstrap(DECLS + "fn by_opt(o: i64?) -> Tag:\n    match o:\n        case Some(v): Alpha(k: v)\n        case None: Beta(k: 0)\n")
         expect(opt.errors).to_equal("")
-        expect(casts(mir_of(opt, "by_opt"))).to_equal(2)
+        expect(casts(opt, mir_of(opt, "by_opt"))).to_equal(2)
         val en = lower_bootstrap("enum Color:\n    Red\n    Green\n    Blue\n\n" + DECLS + "fn by_enum(c: Color) -> Tag:\n    match c:\n        case Red: Alpha(k: 1)\n        case Green: Beta(k: 2)\n        case Blue: Alpha(k: 3)\n")
         expect(en.errors).to_equal("")
-        expect(casts(mir_of(en, "by_enum"))).to_equal(3)
+        expect(casts(en, mir_of(en, "by_enum"))).to_equal(3)
         val gd = lower_bootstrap(DECLS + "fn by_guard(n: i64) -> Tag:\n    match n:\n        case x if x > 5: Alpha(k: x)\n        case _: Beta(k: n)\n")
         expect(gd.errors).to_equal("")
-        expect(casts(mir_of(gd, "by_guard"))).to_equal(2)
+        expect(casts(gd, mir_of(gd, "by_guard"))).to_equal(2)
         val el = lower_bootstrap(DECLS + "fn by_elif(n: i64) -> Tag:\n    if n == 0:\n        Alpha(k: 0)\n    elif n == 1:\n        Beta(k: 1)\n    else:\n        Alpha(k: 2)\n")
         expect(el.errors).to_equal("")
-        expect(casts(mir_of(el, "by_elif"))).to_equal(3)
+        expect(casts(el, mir_of(el, "by_elif"))).to_equal(3)
         val ns = lower_bootstrap(DECLS + "fn nested(a: bool, b: bool) -> Tag:\n    if a:\n        if b: Alpha(k: 1) else: Beta(k: 2)\n    else:\n        Beta(k: 3)\n")
         expect(ns.errors).to_equal("")
-        expect(casts(mir_of(ns, "nested"))).to_equal(3)
+        expect(casts(ns, mir_of(ns, "nested"))).to_equal(3)
         val mx = lower_bootstrap(DECLS + "fn pass_through(t: Tag, b: bool) -> Tag:\n    if b: t else: Alpha(k: 1)\n")
         expect(mx.errors).to_equal("")
-        expect(casts(mir_of(mx, "pass_through"))).to_equal(1)
+        expect(casts(mx, mir_of(mx, "pass_through"))).to_equal(1)
 
     it "converts every arm of a desugared text match tail":
         val tx = lower_bootstrap(DECLS + "fn by_text(s: text) -> Tag:\n    match s:\n        case \"a\": Alpha(k: 1)\n        case _: Beta(k: 2)\n")
         expect(tx.errors).to_equal("")
-        expect(casts(mir_of(tx, "by_text"))).to_equal(2)
+        expect(casts(tx, mir_of(tx, "by_text"))).to_equal(2)
 
     it "converts a method's implicit trait tail":
         val l = lower_bootstrap(DECLS + "class Factory:\n    base: i64\n\nimpl Factory:\n    fn build() -> Tag:\n        Alpha(k: self.base)\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "build")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "build"))).to_equal(true)
 
     it "converts a `-> Tag?` Some tail":
         val l = lower_bootstrap(DECLS + "fn some_tag(k: i64) -> Tag?:\n    Some(Alpha(k: k))\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "some_tag")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "some_tag"))).to_equal(true)
         # The converted, re-wrapped Some must be what is returned: the
         # implicit tail lowers exactly like `return Some(..)`. Returning the
         # original handle hands the caller a raw struct payload (native
@@ -225,7 +250,7 @@ describe "script main replays a top-level binding with its annotation":
         val l = lower_bootstrap(DECLS + "var assigned: Tag = Alpha(k: 0)\nassigned = Beta(k: 12)\nprint assigned.tag()\n")
         expect(l.errors).to_equal("")
         val m = mir_of(l, "main")
-        expect(casts(m)).to_equal(2)
+        expect(casts(l, m)).to_equal(2)
         expect(m.contains("tail_probe.Alpha.tag")).to_equal(false)
         expect(m).to_contain("CallIndirect")
 
@@ -243,22 +268,22 @@ describe "controls that already converted":
     it "explicit return":
         val l = lower_bootstrap(DECLS + "fn explicit_tag(k: i64) -> Tag:\n    return Beta(k: k)\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "explicit_tag")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "explicit_tag"))).to_equal(true)
 
     it "argument passing":
         val l = lower_bootstrap(DECLS + "fn tag_of(t: Tag) -> i64:\n    t.tag()\n\nfn use_it() -> i64:\n    tag_of(Alpha(k: 11))\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "use_it")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "use_it"))).to_equal(true)
 
     it "assignment to a typed local":
         val l = lower_bootstrap(DECLS + "fn reassign() -> i64:\n    var t: Tag = Alpha(k: 0)\n    t = Beta(k: 12)\n    t.tag()\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "reassign").split(CAST).len() >= 3).to_equal(true)
+        expect(casts(l, mir_of(l, "reassign")) >= 2).to_equal(true)
 
     it "field init":
         val l = lower_bootstrap(DECLS + "class Holder:\n    t: Tag\n\nfn hold() -> i64:\n    val h = Holder(t: Alpha(k: 13))\n    h.t.tag()\n")
         expect(l.errors).to_equal("")
-        expect(mir_of(l, "hold")).to_contain(CAST)
+        expect(has_conversion(l, mir_of(l, "hold"))).to_equal(true)
 
     it "in-function typed val refusal":
         expect(lower_bootstrap(DECLS + "fn local_reader() -> i64:\n    val r: Reader<i32> = JCell(cell: Some(3))\n    0\n").errors).to_contain("method read: return type argument T=optional[int:32:true] is not supported")
