@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
-use crate::value::{Env, Value, BUILTIN_RANGE};
+use crate::value::{Env, LambdaParams, Value, BUILTIN_RANGE};
 use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef, LambdaParam, Pattern};
 use std::collections::HashMap;
 
@@ -43,14 +43,23 @@ fn is_condition_present(condition_expr: &Expr, val: &Value) -> bool {
 }
 
 /// Setup environment with single parameter binding for a lambda
-fn bind_lambda_param(captured: &Env, params: &[String], value: &Value) -> Env {
-    bind_lambda_params(captured, params, std::slice::from_ref(value))
+fn bind_lambda_param(
+    captured: &Env,
+    params: &LambdaParams,
+    value: &Value,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Env, CompileError> {
+    let args = std::slice::from_ref(value);
+    bind_lambda_params(captured, params, args, functions, classes, enums, impl_methods)
 }
 
 /// Helper for array predicate operations (filter, find, any, all)
 fn with_lambda_predicate<F>(func: Value, operation: &str, mut process: F) -> Result<Value, CompileError>
 where
-    F: FnMut(&[String], &Expr, &Env) -> Result<Value, CompileError>,
+    F: FnMut(&LambdaParams, &Expr, &Env) -> Result<Value, CompileError>,
 {
     if let Value::Lambda {
         params,
@@ -103,7 +112,7 @@ pub(crate) fn eval_array_filter(
             let mut results = Vec::new();
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = bind_lambda_param(captured, params, item);
+                let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
                 let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     results.push(item.clone());
@@ -156,9 +165,25 @@ pub(crate) fn eval_array_reduce(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = if params.len() >= 2 {
-                    bind_lambda_params(&captured, &params, &[acc, item.clone()])
+                    bind_lambda_params(
+                        &captured,
+                        &params,
+                        &[acc, item.clone()],
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?
                 } else {
-                    bind_lambda_params(&captured, &params, std::slice::from_ref(item))
+                    bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?
                 };
                 acc = eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)?;
             }
@@ -212,7 +237,7 @@ pub(crate) fn eval_array_find(
         _ => with_lambda_predicate(func, "find", |params, body, captured| {
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = bind_lambda_param(captured, params, item);
+                let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
                 let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(item.clone());
@@ -259,7 +284,7 @@ pub(crate) fn eval_array_any(
         _ => with_lambda_predicate(func, "any", |params, body, captured| {
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = bind_lambda_param(captured, params, item);
+                let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
                 let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(true));
@@ -306,7 +331,7 @@ pub(crate) fn eval_array_all(
         _ => with_lambda_predicate(func, "all", |params, body, captured| {
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = bind_lambda_param(captured, params, item);
+                let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
                 let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
                 if !is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(false));
@@ -320,7 +345,7 @@ pub(crate) fn eval_array_all(
 /// Helper for dict operations with lambda
 fn with_dict_lambda<F>(func: Value, operation: &str, process: F) -> Result<Value, CompileError>
 where
-    F: FnOnce(&[String], &Expr, &Env) -> Result<Value, CompileError>,
+    F: FnOnce(&LambdaParams, &Expr, &Env) -> Result<Value, CompileError>,
 {
     if let Value::Lambda {
         params,
@@ -348,7 +373,15 @@ pub(crate) fn eval_dict_map_values(
         let mut new_map = crate::value::DictMap::new();
         for (k, v) in map {
             crate::interpreter::check_execution_limit()?;
-            let mut local_env = bind_lambda_param(captured, params, Value::dict_entry_value_ref(v));
+            let mut local_env = bind_lambda_param(
+                captured,
+                params,
+                Value::dict_entry_value_ref(v),
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?;
             let new_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
             new_map.insert(k.clone(), Value::rewrap_dict_entry(v, new_val));
         }
@@ -373,13 +406,22 @@ pub(crate) fn eval_dict_filter(
                 bind_lambda_params(
                     captured,
                     params,
-                    &[
-                        Value::dict_entry_key_for_iteration(v, k),
-                        Value::dict_entry_value_for_iteration(v),
-                    ],
-                )
+                    &[ Value::dict_entry_key_for_iteration(v, k), Value::dict_entry_value_for_iteration(v), ],
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?
             } else {
-                bind_lambda_params(captured, params, &[Value::dict_entry_value_for_iteration(v)])
+                bind_lambda_params(
+                    captured,
+                    params,
+                    &[Value::dict_entry_value_for_iteration(v)],
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?
             };
             let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
             if is_condition_present(body, &pred_val) {
@@ -438,7 +480,7 @@ pub(crate) fn eval_dict_for_each(
         }
     }
 
-    let bound: Vec<String> = params.clone();
+    let bound: Vec<String> = params.to_vec();
     // Remember what the parameter names meant before the call so the binding
     // cannot outlive the traversal.
     let saved: Vec<(String, Option<Value>)> = bound.iter().map(|n| (n.clone(), env.get(n).cloned())).collect();
@@ -456,8 +498,12 @@ pub(crate) fn eval_dict_for_each(
             if params.len() >= 2 {
                 env.insert(params[0].clone(), Value::dict_entry_key_for_iteration(stored, k));
                 env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(stored));
-                for extra in params.iter().skip(2) {
-                    env.insert(extra.clone(), Value::Nil);
+                for (i, extra) in params.iter().enumerate().skip(2) {
+                    let val = match params.default_of(i) {
+                        Some(default) => eval_lambda_body(default, env, functions, classes, enums, impl_methods)?,
+                        None => Value::Nil,
+                    };
+                    env.insert(extra.clone(), val);
                 }
             } else if let Some(param) = params.first() {
                 env.insert(param.clone(), Value::dict_entry_value_for_iteration(stored));

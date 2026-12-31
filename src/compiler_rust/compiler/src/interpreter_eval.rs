@@ -520,7 +520,15 @@ pub(crate) fn call_value_with_args(
         } => {
             let _closure_origin = ClosureOriginGuard::enter_closure(&captured);
             // Execute lambda with given args
-            let mut local_env = super::interpreter_helpers::bind_lambda_params(captured, params, &args);
+            let mut local_env = super::interpreter_helpers::bind_lambda_params(
+                captured,
+                params,
+                &args,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?;
             super::interpreter_helpers::eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)
         }
         Value::Function { def, captured_env, .. } => {

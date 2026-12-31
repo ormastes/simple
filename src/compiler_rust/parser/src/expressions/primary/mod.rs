@@ -460,6 +460,7 @@ impl<'a> Parser<'a> {
                 let param = LambdaParam {
                     name: "__p0".to_string(),
                     ty: None,
+                    default: None,
                 };
                 let body = Expr::MethodCall {
                     receiver: Box::new(Expr::Identifier("__p0".to_string())),
