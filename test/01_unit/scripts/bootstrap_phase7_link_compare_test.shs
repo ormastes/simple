@@ -1,0 +1,97 @@
+#!/bin/sh
+# Drives scripts/bootstrap/phase7.shs with a mock phase-4 compiler: one healthy
+# run, then one planted defect per case that phase 7 must refuse (TODO 804).
+# This checks the script's verdicts, not a real link.
+set -u
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/phase7-link-compare.XXXXXX") || exit 2
+trap 'rm -rf "$tmp"' EXIT
+expected="$root/test/fixtures/linker/phase7_sections/expected.txt"
+[ -s "$expected" ] || { echo "ERROR — nothing was checked (missing $expected)"; exit 2; }
+
+# The mock writes shell scripts as "binaries". A relinked compiler is a copy of
+# the mock itself, so the second-generation hello link also runs through it.
+cat > "$tmp/simple" <<'MOCK'
+#!/bin/sh
+# Linker: Ubuntu LLD 23.1.0
+mode=${PHASE7_MOCK_MODE:-ok}
+if [ "${1:-}" = --version ]; then
+  case "$mode:$0" in
+    version-differs:*/p7-internal-linker/*) echo "Simple v0.0.0" ;;
+    *) echo "Simple v9.9.9" ;;
+  esac
+  exit 0
+fi
+[ "${1:-}" = native-build ] || exit 2
+out='' last='' entry=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift ;;
+    --entry) entry=$2; shift ;;
+    *main.spl|*hello_world.spl) last=$1 ;;
+  esac
+  shift
+done
+case "$SIMPLE_LINKER" in internal) ident='Simple ELF linker' ;; *) ident='Ubuntu LLD 23.1.0' ;; esac
+[ "$mode:$SIMPLE_LINKER" != "lld-is-internal:lld" ] || ident='Simple ELF linker'
+marker=1
+[ "$SIMPLE_LINKER" = internal ] || marker=0
+case "$mode:$entry:$last" in
+  cmp-no-marker::*phase7_sections*|release-no-marker:?*:*|hello-no-marker::*hello_world*) marker=0 ;;
+  cmp-link-fails::*phase7_sections*) [ "$SIMPLE_LINKER" != internal ] || exit 1 ;;
+esac
+[ "$marker" -eq 0 ] || echo "[linker] engine=internal:elf output=$out" >&2
+if [ -n "$entry" ]; then cp "$0" "$out"; exit 0; fi
+case "$last" in
+  *hello_world.spl) printf '#!/bin/sh\necho hello\n' > "$out" ;;
+  *)
+    rc=3; extra=':'
+    [ "$mode:$SIMPLE_LINKER" != "internal-wrong-output:internal" ] || extra='echo stray'
+    [ "$mode:$SIMPLE_LINKER" != "internal-crash:internal" ] || rc=139
+    [ "$mode" != both-wrong ] || extra='echo stray'
+    printf '#!/bin/sh\n# Linker: %s\ncat "%s"\n%s\nexit %s\n' "$ident" "$PHASE7_MOCK_EXPECTED" "$extra" "$rc" > "$out" ;;
+esac
+# A later "LLD" in the image must not count as the linker identity.
+[ "$mode:$SIMPLE_LINKER" != "lld-is-internal:lld" ] || printf 'Linker: Simple ELF linker\000LLD\n' >> "$out"
+chmod +x "$out"
+MOCK
+chmod +x "$tmp/simple"
+
+checked=0 failed=0
+run_case() { # <mode> <expected rc> <expected text> [<phase 4 compiler>]
+  mkdir -p "$tmp/$1/p7-internal-linker"
+  echo PASS > "$tmp/$1/p7-internal-linker/STATUS" # stale verdict of an older run
+  PHASE7_MOCK_MODE=$1 PHASE7_MOCK_EXPECTED=$expected sh "$root/scripts/bootstrap/phase7.shs" \
+    --p4-bin="${4:-$tmp/simple}" --output="$tmp/$1" --runtime-path="$tmp" \
+    --target=x86_64-unknown-linux-gnu --p4-stage5-tools=none > "$tmp/$1.log" 2>&1
+  rc=$?
+  checked=$((checked + 1))
+  status=none
+  [ ! -f "$tmp/$1/p7-internal-linker/STATUS" ] || status=$(cat "$tmp/$1/p7-internal-linker/STATUS")
+  want_status=none
+  [ "$2" -ne 0 ] || want_status=PASS
+  if [ "$rc" -ne "$2" ] || [ "$status" != "$want_status" ] || ! grep -Fq "$3" "$tmp/$1.log"; then
+    failed=$((failed + 1))
+    echo "case $1: rc=$rc (want $2) STATUS=$status (want $want_status), wanted text: $3"
+    tail -n 5 "$tmp/$1.log"
+  fi
+}
+
+if [ "$(uname -s)" != Linux ]; then
+  echo "ERROR — nothing was checked (the internal-vs-lld comparison runs on Linux only)"
+  exit 2
+fi
+run_case ok 0 "PHASE7_LINK_CMP|scope=sections-program|engines=internal,lld|result=match"
+run_case cmp-link-fails 1 "[P7:link-cmp] internal link failed"
+run_case cmp-no-marker 1 "[P7:link-cmp] no pure-Simple linker marker"
+run_case internal-wrong-output 1 "[P7:link-cmp] program linked by internal gave rc=3"
+run_case internal-crash 1 "[P7:link-cmp] program linked by internal gave rc=139"
+run_case both-wrong 1 "[P7:link-cmp] program linked by internal gave rc=3"
+run_case lld-is-internal 1 "does not carry the lld linker identity"
+run_case release-no-marker 1 "[P7:release] no pure-Simple linker marker"
+run_case version-differs 1 "[P7:release] --version differs from the lld-linked reference"
+run_case hello-no-marker 1 "[P7:relink-smoke] no pure-Simple linker marker"
+run_case no-p4 75 "SKIP: phase-4 release compiler not built" "$tmp/absent"
+
+[ "$failed" -eq 0 ] || { echo "FAIL — $failed of $checked phase 7 case(s) gave the wrong verdict"; exit 1; }
+echo "PASS — $checked phase 7 case(s) checked"
