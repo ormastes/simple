@@ -139,7 +139,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_kib_v1, shard_hir_worker_price_note_v1, shard_pool_clamp_workers,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
-    shard_worker_subtree_peak_kib_v1, shard_worker_exported_cap_kib_v1,
+    shard_worker_subtree_peak_kib_v1, shard_worker_held_subtree_kib_v1,
+    shard_worker_slots_compact_kib_v1, shard_worker_exported_cap_kib_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
     shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1, shard_pool_joining_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
@@ -345,6 +346,12 @@ fn self_exe() -> text:
         val macos_exe = _cli_self_exe_via_pid_query(true)
         if macos_exe != "":
             return macos_exe
+    # Resolve /proc/self/exe in-process before shelling out: Linux admission
+    # and bootstrap snapshots run under renamed filenames (e.g.
+    # compiler.snapshot) where argv[0] does not end with /simple.
+    val proc_exe = path_absolute("/proc/self/exe")
+    if proc_exe != "" and proc_exe != "/proc/self/exe" and not proc_exe.ends_with(".spl") and file_exists(proc_exe):
+        return proc_exe
     val pid = getpid()
     val (out, _err, code) = process_run_timeout("readlink", ["-f", "/proc/{pid}/exe"], 2000)
     if code == 0 and out != "":
@@ -1914,6 +1921,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var indices: [i64] = []
         var started_ms: [i64] = []
         var armed_claims: [i64] = []
+        var slot_last_subtree_kib: [i64] = []
         var now_headroom: i64 = -1
         var live_avail_kib: i64 = -1
         var live_cg_spare_kib: i64 = -1
@@ -1979,16 +1987,25 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     var workers_rss_kib: i64 = 0
                     var heaviest_slot_pid: i64 = -1
                     var heaviest_slot_kib: i64 = 0
+                    var probe_cgroup_kib: i64 = -2
                     var slot: i64 = 0
                     while slot < pids.len():
                         val slot_pid = pids[slot]
                         if slot_pid > 1:
                             val content = file_read_nullable("/proc/{slot_pid}/status") ?? ""
                             val slot_subtree_kib = if content != "": native_build_proc_subtree_rss_kib_v1(slot_pid) else: 0
+                            val prev_subtree_kib = if slot < slot_last_subtree_kib.len(): slot_last_subtree_kib[slot] else: 0
+                            if slot < slot_last_subtree_kib.len():
+                                slot_last_subtree_kib[slot] = slot_subtree_kib
                             if content != "":
+                                var held_subtree_kib = shard_worker_held_subtree_kib_v1(prev_subtree_kib, slot_subtree_kib, 0)
+                                if held_subtree_kib > pid_peak_kib and held_subtree_kib > children_peak_kib:
+                                    if probe_cgroup_kib == -2:
+                                        probe_cgroup_kib = shard_cgroup_used_kib_v1(pids)
+                                    held_subtree_kib = shard_worker_held_subtree_kib_v1(prev_subtree_kib, slot_subtree_kib, probe_cgroup_kib)
                                 val slot_peak_kib = shard_worker_subtree_peak_kib_v1(
                                     native_build_proc_status_peak_kib_v1(content),
-                                    slot_subtree_kib)
+                                    held_subtree_kib)
                                 if slot_peak_kib > children_peak_kib:
                                     children_peak_kib = slot_peak_kib
                             if slot_subtree_kib > 0:
@@ -2162,6 +2179,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 indices = indices.push(index)
                 started_ms = started_ms.push(time_now_monotonic_ms())
                 armed_claims = armed_claims.push(0)
+                slot_last_subtree_kib = slot_last_subtree_kib.push(0)
                 live_private = live_private.push(0)
                 live_grants = live_grants.push(if child_grant_kib > 0: child_grant_kib else: 0)
                 if pids.len() > peak_live: peak_live = pids.len()
@@ -2364,6 +2382,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             indices = kept_indices
             started_ms = kept_started
             armed_claims = kept_armed
+            slot_last_subtree_kib = shard_worker_slots_compact_kib_v1(slot_last_subtree_kib, ready_flags)
             if preserve_live_private:
                 live_private = kept_live_private
             elif pids.len() == 0:

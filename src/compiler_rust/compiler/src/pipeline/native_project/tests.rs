@@ -8573,7 +8573,7 @@ int main(void) {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_simple_core_source_tree_emits_partial_runtime_archive() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -8614,9 +8614,14 @@ fn test_simple_core_source_tree_emits_partial_runtime_archive() {
     let missing = simple_common::CORE_REQUIRED_RUNTIME_SYMBOLS
         .iter()
         .filter(|symbol| {
-            !stdout
-                .lines()
-                .any(|line| line.split_whitespace().last() == Some(**symbol))
+            !stdout.lines().any(|line| {
+                let Some(sym) = line.split_whitespace().last() else {
+                    return false;
+                };
+                #[cfg(target_os = "macos")]
+                let sym = sym.strip_prefix('_').unwrap_or(sym);
+                sym == **symbol
+            })
         })
         .copied()
         .collect::<Vec<_>>();
@@ -8899,6 +8904,54 @@ int main(void) {
     );
 }
 
+/// Regression for `seed_test_simple_core_archive_rt_alloc_not_declared_2026-12-23`:
+/// when a runtime-provider module (such as `src/runtime/simple_core/core_memory.spl`
+/// on `linux_aarch64`) both defines `pub fn rt_alloc` locally and initializes a
+/// function-valued or struct-valued module global, `ensure_runtime_functions_declared`
+/// keeps `rt_alloc` in `func_ids` rather than `runtime_funcs`. `compile_module_init`
+/// must resolve `rt_alloc` from `func_ids` instead of failing with `rt_alloc not declared`.
+#[test]
+fn test_module_init_resolves_locally_defined_rt_alloc_for_fn_global() {
+    let temp = tempfile::tempdir().unwrap();
+    let src_dir = temp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("local_alloc_provider.spl"),
+        concat!(
+            "struct Pair:\n",
+            "    a: i64\n",
+            "    b: i64\n",
+            "\n",
+            "pub fn rt_alloc(size: i64) -> i64:\n",
+            "    size\n",
+            "\n",
+            "fn default_hook(kind: i64, ptr: i64, generation: i64) -> i8:\n",
+            "    0\n",
+            "\n",
+            "var g_hook: fn(i64, i64, i64) -> i8 = default_hook\n",
+            "var g_pair: Pair = Pair(a: 1, b: 2)\n",
+            "\n",
+            "pub fn read_pair_sum() -> i64:\n",
+            "    g_pair.a + g_pair.b\n",
+        ),
+    )
+    .unwrap();
+    let archive = temp.path().join("liblocal_alloc_provider.a");
+    let result = NativeProjectBuilder::new(temp.path().to_path_buf(), archive.clone())
+        .config(NativeBuildConfig {
+            emit_archive: true,
+            clean: true,
+            incremental: false,
+            no_mangle: true,
+            ..NativeBuildConfig::default()
+        })
+        .source_dir(src_dir)
+        .build()
+        .unwrap();
+    assert_eq!(result.output, archive);
+    assert!(archive.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades() {
@@ -8934,7 +8987,7 @@ fn test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -8946,9 +8999,8 @@ fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let output_dir = PathBuf::from("/tmp/simple-lsp-mcp-core-c-startup");
-    let _ = std::fs::create_dir_all(&output_dir);
-    let output = output_dir.join("simple_lsp_mcp_startup");
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("simple_lsp_mcp_startup");
 
     let result = NativeProjectBuilder::new(repo_root.clone(), output.clone())
         .config(NativeBuildConfig {
@@ -8964,8 +9016,13 @@ fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
         .build()
         .unwrap();
 
+    // Reduced-closure core-c simple_lsp_mcp now statically includes in-process
+    // lsp_query, saml, query_visibility, code_mode, and parent_watch (~1.17 MB
+    // stripped on Linux ELF, ~1.80 MB stripped on macOS Mach-O), staying an
+    // order of magnitude smaller than a full native_all link while catching
+    // accidental broad-runtime bloat.
     assert!(
-        result.binary_size < 512_000,
+        result.binary_size < 3_000_000,
         "startup-only simple_lsp_mcp too large: {}",
         result.binary_size
     );

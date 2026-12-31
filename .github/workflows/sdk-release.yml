@@ -34,9 +34,9 @@ on:
         type: string
         default: ""
       simple_rc_tag:
-        description: "Published rc-*/compiler-v* tag supplying pure-Simple compiler binaries (empty = newest)"
+        description: "Published rc-*/compiler-v* tag supplying pure-Simple compiler binaries (required: no automatic choice)"
         type: string
-        default: ""
+        required: true
       tools_rc_tag:
         description: "Published tools-*/tools-v* tag supplying build/test runner & spm (empty = newest)"
         type: string
@@ -81,6 +81,7 @@ jobs:
       tools_rc_tag: ${{ steps.plan.outputs.tools_rc_tag }}
       platforms_csv: ${{ steps.plan.outputs.platforms_csv }}
       matrix_json: ${{ steps.plan.outputs.matrix_json }}
+      smoke_json: ${{ steps.plan.outputs.smoke_json }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -105,6 +106,27 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          [ -n "$INPUT_SIMPLE_RC_TAG" ] || {
+            echo "::error::simple_rc_tag is required: name the compiler release this SDK is built with"
+            exit 1
+          }
+          # Later jobs run the target commit's scripts. Name every one it lacks
+          # now, not hours later.
+          missing_scripts=""
+          for _s in $(grep -v '^ *#' .github/workflows/sdk-release.yml | grep -oE 'scripts/[A-Za-z0-9_./-]+\.shs' | sort -u); do
+            [ -f "$_s" ] || continue
+            [ "$_s" != scripts/release/compiler-native-smoke.shs ] || continue
+            git cat-file -e "$TARGET_COMMIT:$_s" 2>/dev/null || missing_scripts="$missing_scripts $_s"
+          done
+          [ -z "$missing_scripts" ] || {
+            echo "::error::Commit $TARGET_COMMIT is too old for this workflow. It lacks:$missing_scripts"
+            exit 1
+          }
+          # The tools release check belongs to this workflow revision: the
+          # target commit may predate it.
+          workflow_owner="$RUNNER_TEMP/workflow-owner"
+          mkdir -p "$workflow_owner"
+          git archive HEAD scripts/release/platform-wide-tools-manifest.shs scripts/lib | tar -xf - -C "$workflow_owner"
           git checkout --detach "$TARGET_COMMIT"
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
@@ -113,21 +135,12 @@ jobs:
           BASE_MM_RE=$(printf '%s' "$BASE_MM" | sed 's/\./\\./g')
 
           ALL_RELEASE_TAGS=""
-          if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
+          if [ -z "$INPUT_TOOLS_RC_TAG" ]; then
             ALL_RELEASE_TAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft != true) | .tag_name')
+              --jq '.[] | select(.draft != true) | select((.name // "")|contains("WITHDRAWN")|not) | .tag_name')
           fi
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
-          if [ -z "$SIMPLE_RC_TAG" ]; then
-            SIMPLE_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
-              | grep -E '^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
-              | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
-          fi
-          [ -n "$SIMPLE_RC_TAG" ] || {
-            echo "No published rc-*/compiler-v* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
-            exit 1
-          }
 
           TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
           if [ -z "$TOOLS_RC_TAG" ]; then
@@ -168,10 +181,6 @@ jobs:
                 | head -n 1 || true)
             fi
           fi
-          if [ -z "$TOOLS_RC_TAG" ]; then
-            echo "::warning::No published tools-*/tools-v* release found; assemble will use source fallback for simple_build_runner, simple_test_runner, and spm."
-          fi
-
           require_published_producer() {
             local kind="$1" tag="$2" draft
             if ! draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) ||
@@ -179,6 +188,9 @@ jobs:
               echo "::error::$kind producer release '$tag' must be published in $GITHUB_REPOSITORY"
               return 1
             fi
+            case "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json name --jq .name 2>/dev/null || true)" in
+              *WITHDRAWN*) echo "::warning::$kind producer release '$tag' is WITHDRAWN; using it because it was named" ;;
+            esac
           }
           require_published_producer Compiler "$SIMPLE_RC_TAG"
           if [ -n "$TOOLS_RC_TAG" ]; then
@@ -217,9 +229,9 @@ jobs:
             *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
           esac
 
-          MATRIX_JSON=$(python3 - "$PLATFORMS_CSV" <<'PY'
+          MATRIX_JSON=$(python3 - "$PLATFORMS_CSV" "$INPUT_CHANNEL" <<'PY'
           import json, sys
-          csv = sys.argv[1]
+          csv, channel = sys.argv[1:3]
           runners = {
               "linux-x86_64": ("gnu", "stable", "ubuntu-24.04"),
               "linux-aarch64": ("gnu", "stable", "ubuntu-24.04-arm"),
@@ -247,12 +259,53 @@ jobs:
                   asm_runner = "windows-2025"
               else:
                   asm_runner = "ubuntu-24.04"
-              out.append({"platform": p, "abi": abi, "tier": tier, "runner": runner, "asm_runner": asm_runner})
+              # The only place that says which platforms may fail without failing the run.
+              may_fail = tier != "stable" or (channel == "rc" and p == "windows-x86_64-msvc")
+              out.append({"platform": p, "abi": abi, "may_fail": may_fail, "runner": runner, "asm_runner": asm_runner})
           if not out:
               raise SystemExit("No platforms selected")
           print(json.dumps(out))
           PY
           )
+
+          # Building several missing tools inside one assemble job does not fit
+          # its time limit, so refuse now and name them. A platform whose
+          # assembly may fail without failing the run goes on, with a warning.
+          # SimpleOS SDKs take no tools release.
+          # No tools release at all counts as one that lacks every tool.
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p platform-wide-tools-rc-manifest.sdn -D "$RUNNER_TEMP/tools-release"
+          fi
+          tools_release=${TOOLS_RC_TAG:-"(none published)"}
+          required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ' | tr -s ' ' ',' | sed 's/^,//; s/,$//')
+          may_fail=$(python3 -c 'import json, sys; print(",".join(r["platform"] for r in json.loads(sys.argv[1]) if r["may_fail"]))' "$MATRIX_JSON")
+          refused=""
+          for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            case "$platform" in simpleos-*) continue ;; esac
+            check_rc=1
+            if [ -n "$TOOLS_RC_TAG" ]; then
+              check_rc=0
+              sh "$workflow_owner/scripts/release/platform-wide-tools-manifest.shs" --check-required \
+                "$RUNNER_TEMP/tools-release/platform-wide-tools-rc-manifest.sdn" "$platform" "$required_tools" || check_rc=$?
+            fi
+            case "$check_rc" in
+              0) continue ;;
+              1) ;;
+              *)
+                echo "::error::The tools release check could not run for $platform (exit $check_rc, see above)"
+                exit 1 ;;
+            esac
+            case ",$may_fail," in
+              *",$platform,"*)
+                echo "::warning::Tools release $tools_release lacks tools for $platform; its assembly builds them from source, which can exceed the time limit" ;;
+              *) refused="$refused $platform" ;;
+            esac
+          done
+          if [ -n "$refused" ]; then
+            echo "::error::Tools release $tools_release is incomplete for:$refused (see above). Publish a tools release that has these tools, pass another tools_rc_tag, or leave these platforms out."
+            exit 1
+          fi
 
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
           echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"
@@ -263,16 +316,115 @@ jobs:
           echo "tools_rc_tag=$TOOLS_RC_TAG" >> "$GITHUB_OUTPUT"
           echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
           echo "matrix_json=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          # Compilers to try before assembly: each shipped one with a runner, in
+          # the variant that ships, and the release one for Linux that builds the
+          # other platforms on ubuntu-24.04. macOS is not covered.
+          # "none" keeps the job green: a skipped job would skip every later one.
+          SMOKE_JSON=$(python3 - "$MATRIX_JSON" "$INPUT_VARIANT" <<'PY'
+          import json, sys
+          rows = [r for r in json.loads(sys.argv[1]) if not r["platform"].startswith("simpleos-")]
+          sfx = "-debug" if sys.argv[2] == "debug" else ""
+          runners = {"linux-x86_64": "ubuntu-24.04", "linux-aarch64": "ubuntu-24.04-arm", "windows-x86_64": "windows-2025"}
+          want = {(r["platform"], sfx) for r in rows if r["platform"] in runners}
+          if any(r["asm_runner"] == "ubuntu-24.04" and r["platform"] != "linux-x86_64" for r in rows):
+              want.add(("linux-x86_64", ""))
+          print(json.dumps([{"platform": p, "sfx": x, "runner": runners[p]} for p, x in sorted(want)]
+                           or [{"platform": "none", "sfx": "", "runner": "ubuntu-24.04"}]))
+          PY
+          )
+          echo "smoke_json=$SMOKE_JSON" >> "$GITHUB_OUTPUT"
+
+  compiler-smoke:
+    name: Compiler native smoke (${{ matrix.target.platform }}${{ matrix.target.sfx }})
+    needs: select
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.smoke_json) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: build/workflow-owner
+          sparse-checkout: scripts/release
+          persist-credentials: false
+      - name: Install Linux toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev
+      - name: Setup MinGW UCRT toolchain (windows-x86_64)
+        if: matrix.target.platform == 'windows-x86_64'
+        run: |
+          set -euo pipefail
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+          mingw_root="${SIMPLE_TOOLCHAINS_ROOT:-$HOME/.simple/toolchains}"
+          if command -v cygpath >/dev/null 2>&1; then
+            mingw_root=$(cygpath -u "$mingw_root")
+          fi
+          mingw_bin=$(find "$mingw_root" -maxdepth 3 -type f -name 'clang.exe' -path '*/llvm-mingw-*/bin/*' -exec dirname {} \; | sort | tail -n 1 || true)
+          [ -n "$mingw_bin" ] && [ -d "$mingw_bin" ] || { echo "Missing llvm-mingw bin dir under $mingw_root" >&2; exit 1; }
+          mingw_bin_win=$(cygpath -w "$mingw_bin")
+          mingw_home_win=$(cygpath -w "$(dirname "$mingw_bin")")
+          echo "$mingw_bin_win" >> "$GITHUB_PATH"
+          echo "SIMPLE_MINGW_ROOT=$mingw_home_win" >> "$GITHUB_ENV"
+          echo "SIMPLE_WINDOWS_ABI=gnu" >> "$GITHUB_ENV"
+      - name: Build and run two small programs with the released compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.target.platform }}
+          VAR_SFX: ${{ matrix.target.sfx }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+        run: |
+          set -euo pipefail
+          . ./scripts/lib/host.shs
+          case "$PLATFORM" in
+            none) echo "No compiler to try for these platforms"; exit 0 ;;
+            linux-x86_64) triple=x86_64-unknown-linux-gnu ;;
+            linux-aarch64) triple=aarch64-unknown-linux-gnu ;;
+            windows-x86_64) triple=x86_64-pc-windows-gnu ;;
+          esac
+          asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+            | grep -E "^simple-bootstrap-.*-($PLATFORM|$triple)$VAR_SFX\.spk$" | grep -Ev -- '-phase1-' | head -n 1 || true)
+          [ -n "$asset" ] || { echo "::error::$SIMPLE_RC_TAG has no compiler for $PLATFORM$VAR_SFX"; exit 1; }
+          work=build/compiler-smoke-in
+          mkdir -p "$work/x"
+          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$work"
+          want=$(awk 'NR == 1 { print tolower($1) }' "$work/$asset.sha256")
+          [ -n "$want" ] && [ "$(host_sha256_file "$work/$asset" | tr 'A-F' 'a-f')" = "$want" ] || { echo "::error::SHA-256 mismatch for $asset"; exit 1; }
+          tar -xzf "$work/$asset" -C "$work/x"
+          bin=""
+          for name in simple-runtime simple-bootstrap simple.exe simple-debug.exe simple; do
+            [ -n "$bin" ] || bin=$(find "$work/x" -type f -name "$name" | head -n 1)
+          done
+          [ -n "$bin" ] || { echo "::error::$asset holds no compiler binary"; exit 1; }
+          chmod +x "$bin"
+          sh build/workflow-owner/scripts/release/compiler-native-smoke.shs "$PWD/$bin" \
+            --target "$triple" --backend llvm --runtime-bundle core-c-bootstrap || {
+            echo "::error::The $PLATFORM$VAR_SFX compiler of $SIMPLE_RC_TAG cannot build a small program. Choose another simple_rc_tag."
+            exit 1
+          }
 
   assemble:
     name: Assemble SDK (${{ matrix.target.platform }})
-    needs: select
+    needs: [select, compiler-smoke]
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.target.platform] || 'freebsd' }}
+      queue: max
     runs-on: ${{ matrix.target.asm_runner }}
     timeout-minutes: 340
-    continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
+    continue-on-error: ${{ matrix.target.may_fail }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         target: ${{ fromJSON(needs.select.outputs.matrix_json) }}
     defaults:
@@ -384,8 +536,6 @@ jobs:
           CHANNEL: ${{ needs.select.outputs.channel }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
-          ALLOW_SIMPLE_FALLBACK: ${{ inputs.simple_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
-          ALLOW_TOOLS_FALLBACK: ${{ inputs.tools_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           . ./scripts/lib/host.shs
@@ -426,33 +576,8 @@ jobs:
           esac
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
-          BASE_VER_RE=$(printf '%s' "$BASE_VER" | sed 's/\./\\./g')
           RELEASES_INDEX=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft != true) | .tag_name as $t | .prerelease as $p | .assets[].name | "\($t)\t\($p)\t\(.)"')
-
-          rank_rc_tags_desc() {
-            local _tag_re="$1"
-            printf '%s\n' "$RELEASES_INDEX" | _tag_re="$_tag_re" awk -F '\t' '
-              $2 == "true" && $1 ~ ENVIRON["_tag_re"] {
-                t = $1
-                if (seen[t]++) next
-                v = t
-                sub(/^(tools-v|tools-|compiler-v|rc-)/, "", v)
-                rc_num = 0; rc_sub = 0
-                if (v ~ /-rc\./) {
-                  split(v, parts, "-rc\\.")
-                  base = parts[1]
-                  split(parts[2], rcs, "\\.")
-                  rc_num = rcs[1] + 0
-                  rc_sub = (rcs[2] != "") ? (rcs[2] + 0) : 0
-                } else {
-                  base = v
-                }
-                split(base, nums, "\\.")
-                printf "%06d.%06d.%06d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, rc_num, rc_sub, t
-              }
-            ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
-          }
 
           match_asset_in_tag() {
             local _tag="$1" _asset_re="$2" _exclude_re="${3:-}" _lines="" _hit=""
@@ -469,46 +594,15 @@ jobs:
             printf '%s\n' "$_hit"
           }
 
+          # Only the named release: nothing is taken from another one.
           find_release_asset() {
-            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _exclude_re="${5:-}" _mm_tag_re="${6:-}" _asset="" _cand="" _ranked="" _re=""
             _found_tag=""
             _found_asset=""
-            if [ -n "$_pref" ]; then
-              _asset=$(match_asset_in_tag "$_pref" "$_asset_re" "$_exclude_re")
-              if [ -n "$_asset" ]; then
-                _found_tag="$_pref"
-                _found_asset="$_asset"
-                return 0
-              fi
-            fi
-            if [ "$_allow_fb" != "true" ]; then
-              return 1
-            fi
-            for _re in "$_tag_re" "$_mm_tag_re"; do
-              [ -n "$_re" ] || continue
-              _ranked=$(rank_rc_tags_desc "$_re")
-              while IFS= read -r _cand; do
-                [ -n "$_cand" ] || continue
-                [ "$_cand" = "$_pref" ] && continue
-                _asset=$(match_asset_in_tag "$_cand" "$_asset_re" "$_exclude_re")
-                if [ -n "$_asset" ]; then
-                  _found_tag="$_cand"
-                  _found_asset="$_asset"
-                  return 0
-                fi
-              done <<< "$_ranked"
-            done
-            return 1
+            [ -n "$1" ] || return 1
+            _found_asset=$(match_asset_in_tag "$1" "$2" "${3:-}")
+            [ -n "$_found_asset" ] || return 1
+            _found_tag="$1"
           }
-
-          BASE_MM=$(printf '%s' "$BASE_VER" | awk -F. '{ print $1 "." $2 }')
-          BASE_MM_RE=$(printf '%s' "$BASE_MM" | sed 's/\./\\./g')
-          compiler_tag_re="^(rc-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?)$"
-          compiler_mm_tag_re="^(rc-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
-          compiler_any_rc_re="^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
-          tools_tag_re="^(tools-${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
-          tools_mm_tag_re="^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
-          tools_any_rc_re="^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
 
           # Exclude Phase-1 Rust seed SPKs (seed binaries fail --emit-shared and are refused by assemble-sdk-spk.shs).
           spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
@@ -518,18 +612,11 @@ jobs:
           compiler_dir=""
           need_compiler_build="false"
           need_fallback_build="false"
-          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat" "$spk_exclude_re" "$compiler_mm_tag_re"; then
-            spk_tag="$_found_tag"
-            spk_asset="$_found_asset"
-          elif [ "$ALLOW_SIMPLE_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
-               find_release_asset "" "true" "$compiler_any_rc_re" "$spk_pat" "$spk_exclude_re"; then
+          if find_release_asset "$SIMPLE_RC_TAG" "$spk_pat" "$spk_exclude_re"; then
             spk_tag="$_found_tag"
             spk_asset="$_found_asset"
           fi
           if [ -n "$spk_asset" ]; then
-            if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
-              echo "::warning::Using compiler SPK $spk_asset from fallback release $spk_tag for $PLATFORM (preferred $SIMPLE_RC_TAG had no match)"
-            fi
             gh release download "$spk_tag" --repo "$GITHUB_REPOSITORY" \
               -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
             verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
@@ -543,9 +630,9 @@ jobs:
             need_fallback_build="true"
             spk_tag=""
             compiler_dir=""
-            echo "::warning::No non-seed compiler SPK matching $spk_pat found in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will cold-build windows-x86_64-msvc compiler from pinned source SHA"
+            echo "::warning::No non-seed compiler SPK matching $spk_pat found in $SIMPLE_RC_TAG (channel=$CHANNEL, base=$BASE_VER); will cold-build windows-x86_64-msvc compiler from pinned source SHA"
           else
-            echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2
+            echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (channel=$CHANNEL, base=$BASE_VER)" >&2
             exit 1
           fi
 
@@ -554,18 +641,12 @@ jobs:
           tools_asset=""
           tools_dir=""
           if [ -n "$TOOLS_RC_TAG" ]; then
-            if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat" "" "$tools_mm_tag_re"; then
-              tools_tag="$_found_tag"
-              tools_asset="$_found_asset"
-            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
-                 find_release_asset "" "true" "$tools_any_rc_re" "$tools_pat"; then
+            # Only the release that the select job checked.
+            if find_release_asset "$TOOLS_RC_TAG" "$tools_pat"; then
               tools_tag="$_found_tag"
               tools_asset="$_found_asset"
             fi
             if [ -n "$tools_asset" ]; then
-              if [ "$tools_tag" != "$TOOLS_RC_TAG" ]; then
-                echo "::warning::Using tools archive $tools_asset from fallback release $tools_tag for $PLATFORM (preferred $TOOLS_RC_TAG had no match)"
-              fi
               gh release download "$tools_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
@@ -592,7 +673,7 @@ jobs:
               done
             else
               need_fallback_build="true"
-              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (fallback=$ALLOW_TOOLS_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will compile missing SDK binaries from pinned source SHA" >&2
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (channel=$CHANNEL, base=$BASE_VER); will compile missing SDK binaries from pinned source SHA" >&2
             fi
           else
             need_fallback_build="true"
@@ -604,18 +685,11 @@ jobs:
           libs_tag=""
           libs_asset=""
           if [ -n "$libs_pref" ]; then
-            if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat" "" "$tools_mm_tag_re"; then
-              libs_tag="$_found_tag"
-              libs_asset="$_found_asset"
-            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
-                 find_release_asset "" "true" "$tools_any_rc_re" "$libs_pat"; then
+            if find_release_asset "$libs_pref" "$libs_pat"; then
               libs_tag="$_found_tag"
               libs_asset="$_found_asset"
             fi
             if [ -n "$libs_asset" ]; then
-              if [ "$libs_tag" != "$libs_pref" ]; then
-                echo "::warning::Using libs archive $libs_asset from fallback release $libs_tag for $PLATFORM (preferred $libs_pref had no match)"
-              fi
               gh release download "$libs_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
@@ -983,21 +1057,9 @@ jobs:
                 macos-15) host_pat='^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$' ;;
                 *) echo "Unsupported fallback asm_runner=$ASM_RUNNER for $TARGET_PLATFORM" >&2; exit 1 ;;
               esac
-              tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-                --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+(\\.[0-9]+)?)?)$"))' \
-                | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
-              host_asset=""
-              for _t in "$SIMPLE_RC_TAG" $tags; do
-                [ -n "$_t" ] || continue
-                _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
-                  --jq '.assets[].name' | grep -E "$host_pat" | grep -Ev -- '-phase1-' | head -n 1 || true)
-                if [ -n "$_hit" ]; then
-                  host_rc_tag="$_t"
-                  host_asset="$_hit"
-                  break
-                fi
-              done
-              [ -n "$host_asset" ] || { echo "No non-seed host compiler SPK matching $host_pat found" >&2; exit 1; }
+              host_asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' | grep -E "$host_pat" | grep -Ev -- '-phase1-' | head -n 1 || true)
+              [ -n "$host_asset" ] || { echo "$SIMPLE_RC_TAG has no host compiler matching $host_pat" >&2; exit 1; }
               host_work="$tmp_base/sdk-host-compiler"
               mkdir -p "$host_work/dl" "$host_work/extract"
               gh release download "$host_rc_tag" --repo "$GITHUB_REPOSITORY" \
@@ -1168,12 +1230,15 @@ jobs:
   install-and-qualify:
     name: Clean-Install Qualify (${{ matrix.target.platform }})
     needs: [select, assemble]
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.target.platform] || 'freebsd' }}
+      queue: max
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 60
-    continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
+    continue-on-error: ${{ matrix.target.may_fail }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         target: ${{ fromJSON(needs.select.outputs.matrix_json) }}
     defaults:

@@ -25,16 +25,18 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rul
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
     CssReading, CssRuleNeeds, css_declaration_priority_split, css_media_applies, css_read_sheet, css_root_attrs,
     css_rule_needs, css_scan_sheet, extract_css_vw, filter_rules_for_dom, filter_rules_with_needs,
-    simple_web_current_media_preferences
+    simple_web_current_media_preferences, css_sheet_stands_alone, css_page_has_own_rules, css_apply_page_steps,
+    css_page_steps_again
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
     CssMaskSite, css_mask, css_mask_sites, css_page_names, css_sites_to_mask, simple_web_prune_unmatched_rule_css_vars
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
-    HNode, HtmlGeneratedRule, html_generated_rules, html_source_fits
+    HNode, HtmlGeneratedRule, WEB_STYLE_RULE_QUOTA, html_generated_rules, html_source_fits
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{css_strip_comments, web_find_from}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes, KeyframeRegistry}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{simple_web_interaction_armed}
 
 # A smaller sheet costs less than the look at the page. A desktop theme has 172 KB.
 val KEPT_SHEET_MIN_BYTES: i32 = 16384
@@ -419,6 +421,8 @@ fn _only_uses_vars(body: text) -> bool:
 # the rules stand at the same places whatever a page masks; where that is not sure,
 # the answer is `apart: false`.
 fn _sheet_masks(css: text) -> SheetMasks:
+    if not css_sheet_stands_alone(css):
+        return _no_masks()
     val sites = css_mask_sites(css)
     var sets: [bool] = []
     var uses: [bool] = []
@@ -511,6 +515,21 @@ fn _names_of(nodes: [HNode]) -> text:
                 parts.push("{name.byte_len()}:{name}")
     parts.join("")
 
+# All that a selector can ask of the elements of a page, in the order of the page: the
+# rules of the page reader are cut down to these elements, not to names alone. A text
+# only counts as there or not. The first letter tells it from _names_of, which starts
+# with a digit, and says whether a state (:hover and the like) waits for this picture.
+fn _tree_of(nodes: [HNode]) -> text:
+    var parts: [text] = [if simple_web_interaction_armed(): "S" else: "T"]
+    for nd in nodes:  # cpu-lane-loop-ok: once over the page
+        if nd.tag == "#text":
+            parts.push(if nd.text_trimmed == "": "e{nd.parent};" else: "x{nd.parent};")
+            continue
+        parts.push("n{nd.parent},{nd.attr_mask};")
+        for value in [nd.tag, nd.id_attr, nd.class_attr, nd.style_attr, nd.role_attr, nd.type_attr, nd.attrs_raw]:
+            parts.push("{value.byte_len()}:{value}")
+    parts.join("")
+
 # The memory of a set of rules: 64 bytes for every text and every list besides the
 # letters. With `parsed`, that of the buckets too: a ParsedSel has 15 fields, eight of
 # them lists, and up to a list of texts for every few letters of its selector.
@@ -550,6 +569,13 @@ pub fn web_no_page_rules() -> KeptPageRules:
 # @allow(primitive_api)
 pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], viewport_w: i32, viewport_h: i32) -> KeptPageRules:
     """The rules of a page with a kept sheet: the kept ones, or read and kept."""
+    if css_page_has_own_rules(split.page, split.root_attrs):
+        # Such a page changes the rules, and its nodes with them: nothing is kept of it.
+        val page_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), viewport_w, false, viewport_h)
+        val page_filtered = filter_rules_for_dom(page_rules, nodes)
+        return KeptPageRules(
+            sheet: 0, window: "", media: "", root_attrs: "", names: "", bytes: 0, rules: page_rules,
+            filtered: page_filtered, buckets: build_rule_buckets(page_filtered, false))
     val media = simple_web_current_media_preferences()
     val masks = split.sheet.masks
     val names = _names_of(nodes)
@@ -560,6 +586,7 @@ pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], vie
     for kept in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
         if (kept.sheet == split.sheet.number and (kept.window == answers or kept.window == size) and
             kept.media == media and kept.root_attrs == split.root_attrs and kept.names == names):
+            css_apply_page_steps(kept.rules, kept.filtered, nodes)
             return kept
     val masked = if masks.apart: _sites_to_mask(masks, nodes) else: []
     val kept_reading = _reading_for(split, masked, viewport_w, viewport_h)
@@ -567,19 +594,31 @@ pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], vie
         _rules_of_reading(masks, masked, kept_reading.reading, viewport_w, viewport_h)
     else:
         extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), viewport_w, false, viewport_h)
+    # What the page reader read may depend on the page, so the page is always read (it keeps
+    # its last sets). Only for the same set and equal elements the rest is known.
+    var page_key = names
+    val numbered = rules.page_cascade and rules.number > 0
+    if numbered:
+        page_key = _tree_of(nodes)
+        for kept in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+            if kept.rules.number == rules.number and kept.names == page_key:
+                css_page_steps_again(rules, kept.filtered, nodes)
+                return kept
     val filtered = if kept_reading.usable:
         filter_rules_with_needs(rules, kept_reading.needs, nodes)
     else:
         filter_rules_for_dom(rules, nodes)
     # The texts of a kept reading are counted there; a page has its own lists of them.
     val own_bytes = if kept_reading.usable: 64 * rules.decls.len() else: _rules_bytes(rules, false)
-    val bytes = own_bytes + _rules_bytes(filtered, true) + names.byte_len() + split.root_attrs.byte_len()
+    val bytes = own_bytes + _rules_bytes(filtered, true) + page_key.byte_len() + split.root_attrs.byte_len()
     val found = KeptPageRules(
         sheet: split.sheet.number, window: if kept_reading.usable: answers else: size, media: media,
-        root_attrs: split.root_attrs, names: names, bytes: bytes, rules: rules, filtered: filtered,
+        root_attrs: split.root_attrs, names: page_key, bytes: bytes, rules: rules, filtered: filtered,
         buckets: build_rule_buckets(filtered, false))
     _kept_page_rule_reads = _kept_page_rule_reads + 1
-    if bytes <= KEPT_PAGE_RULES_BYTES - _readings_bytes():
+    # At the limit the filter leaves out rules that the steps for the nodes have to see.
+    val all_there = not rules.page_cascade or numbered and (filtered.group_parts.len() as i32) < WEB_STYLE_RULE_QUOTA
+    if all_there and bytes <= KEPT_PAGE_RULES_BYTES - _readings_bytes():
         _keep_page_rules(found)
     found
 
@@ -678,7 +717,8 @@ fn _rules_of_reading(masks: SheetMasks, masked: [bool], reading: CssReading, vie
                 decls.push(rules.decls[r])
                 important_decls.push(rules.important_decls[r])
         r = r + 1
-    Rules(group_parts: group_parts, group_specificities: group_specificities, decls: decls, important_decls: important_decls)
+    Rules(group_parts: group_parts, group_specificities: group_specificities, decls: decls, important_decls: important_decls,
+        custom_props: rules.custom_props)
 
 fn _keep_page_rules(newest: KeptPageRules):
     var sizes: [i64] = []

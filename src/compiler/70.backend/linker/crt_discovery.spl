@@ -178,43 +178,62 @@ fn find_gcc_lib_dirs() -> [text]:
     if not trace and _GCC_LIB_DIRS_CACHE.contains_key(gcc_cache_key):
         return _GCC_LIB_DIRS_CACHE[gcc_cache_key]
 
-    # Method 1: Ask the selected clang driver for the crtbegin.o location. The
-    # directory it names is GCC's crt install dir (clang reuses it on glibc);
-    # that is a filesystem artifact, not a gcc invocation. Clang-only policy
-    # (CLAUDE.md: Never use GCC): the gcc binary itself is never executed.
-    if trace:
-        print "[GCC] method 1: {clang_cc} -print-file-name..."
-    val gcc_crtbegin = if clang_cc == "": "" else: shell_output("{clang_cc} -print-file-name=crtbegin.o 2>/dev/null")
-    if trace:
-        print "[GCC] gcc_crtbegin returned"
-    val gcc_trimmed = gcc_crtbegin.trim()
-    if trace:
-        print "[GCC] gcc_trimmed={gcc_trimmed}"
-    val check1 = gcc_trimmed != ""
-    if trace:
-        print "[GCC] check1={check1}"
-    val check2 = gcc_trimmed != "crtbegin.o"
-    if trace:
-        print "[GCC] check2={check2}"
-    val check3 = file_exists(gcc_trimmed)
-    if trace:
-        print "[GCC] check3={check3}"
-    if check1 and check2 and check3:
+    # Fast path (zero subprocess): when using a standard system clang with no
+    # custom sysroot, probe /usr/lib/gcc/<triplet>/<ver>/crtbegin.o from newest
+    # to oldest (matching Clang Generic_GCC::GCCInstallationDetector) before
+    # spawning `clang -print-file-name=crtbegin.o` (~34 ms).
+    val custom_sysroot = (env_get("SIMPLE_SYSROOT") ?? "") != "" or (env_get("SYSROOT") ?? "") != ""
+    val is_standard_clang = clang_cc == "" or clang_cc == "clang" or clang_cc.starts_with("/usr/bin/clang") or clang_cc.starts_with("clang-")
+    if not custom_sysroot and is_standard_clang:
+        val fast_triplet = gcc_triplet(host_arch())
+        var fast_ver = 16
+        while fast_triplet != "" and fast_ver >= 9:
+            val try_dir = "/usr/lib/gcc/{fast_triplet}/{fast_ver}"
+            if file_exists("{try_dir}/crtbegin.o"):
+                dirs.push(try_dir)
+                if trace:
+                    print "[GCC] fast probe: found dir={try_dir}"
+                break
+            fast_ver = fast_ver - 1
+
+    # Method 1: Ask the selected clang driver for the crtbegin.o location when
+    # the zero-fork system probe did not match or a custom toolchain/sysroot is
+    # active. Clang-only policy (CLAUDE.md: Never use GCC): gcc is never run.
+    if dirs.len() == 0:
         if trace:
-            print "[GCC] conditions passed, calling path_dirname..."
-        val dir = path_dirname(gcc_trimmed)
+            print "[GCC] method 1: {clang_cc} -print-file-name..."
+        val gcc_crtbegin = if clang_cc == "": "" else: shell_output("{clang_cc} -print-file-name=crtbegin.o 2>/dev/null")
         if trace:
-            print "[GCC] dir={dir}"
-        if dir != "":
-            dirs.push(dir)
+            print "[GCC] gcc_crtbegin returned"
+        val gcc_trimmed = gcc_crtbegin.trim()
+        if trace:
+            print "[GCC] gcc_trimmed={gcc_trimmed}"
+        val check1 = gcc_trimmed != ""
+        if trace:
+            print "[GCC] check1={check1}"
+        val check2 = gcc_trimmed != "crtbegin.o"
+        if trace:
+            print "[GCC] check2={check2}"
+        val check3 = file_exists(gcc_trimmed)
+        if trace:
+            print "[GCC] check3={check3}"
+        if check1 and check2 and check3:
             if trace:
-                print "[GCC] method 1: found dir={dir}"
+                print "[GCC] conditions passed, calling path_dirname..."
+            val dir = path_dirname(gcc_trimmed)
+            if trace:
+                print "[GCC] dir={dir}"
+            if dir != "":
+                dirs.push(dir)
+                if trace:
+                    print "[GCC] method 1: found dir={dir}"
 
     # Method 2 (bare `cc -print-file-name`) was removed: on Ubuntu `cc` is gcc.
     if trace:
         print "[GCC] dirs.len()={dirs.len()}"
 
-    # Method 3: Probe common GCC installation paths
+    # Method 3: Probe common GCC installation paths (fallback when custom clang
+    # could not report crtbegin.o).
     if trace:
         print "[GCC] after method 2: dirs.len()={dirs.len()}"
     if dirs.len() == 0:
@@ -222,8 +241,8 @@ fn find_gcc_lib_dirs() -> [text]:
             print "[GCC] method 3: probing common paths..."
         val triplet = gcc_triplet(host_arch())
 
-        # Try GCC versions 14 down to 9
-        var ver = 14
+        # Try GCC versions 16 down to 9
+        var ver = 16
         while triplet != "" and ver >= 9:
             val try_dir = "/usr/lib/gcc/{triplet}/{ver}"
             if trace:

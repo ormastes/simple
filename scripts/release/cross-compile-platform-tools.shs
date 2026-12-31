@@ -24,6 +24,8 @@
 #   simple_dev_server : local HTTP dev server & static file preview CLI
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
+#   simple_trace_runner : trace worker for SIMPLE_TRACE_WORKER; holds the compiler,
+#                   so it is in no set and must be named
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
 #                   (simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
@@ -69,6 +71,7 @@ Options:
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
   --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names (e.g. simple_browser,simple_dev_server)
+                             simple_trace_runner is in no set (it holds the compiler): name it
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -286,6 +289,17 @@ resolve_tool() {
       ;;
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    simple_trace_runner)
+      # Trace worker and qualification parent (SIMPLE_TRACE_WORKER). It holds
+      # the compiler, so it is large and in no default list: ask for it by name.
+      TOOL_ENTRY="src/app/test_runner_new/trace_runner_main.spl"
       TOOL_KIND="cli"
       if [ "$COMPOSITION" = "core-host-slim" ]; then
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
@@ -698,6 +712,26 @@ verify_lib_artifact() {
   return 0
 }
 
+# simple_test_runner holds no compiler. Named as SIMPLE_TRACE_WORKER it must
+# refuse both trace roles and name the program that can do them.
+smoke_test_runner_trace_refusal() {
+  _tr_rc=0
+  _tr_out=$($_timeout_cmd "$1" --qualify-trace-parent 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    2:*simple_trace_runner*) ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: qualification was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+  _tr_rc=0
+  _tr_sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  _tr_out=$(SIMPLE_TRACE_CASE_EVENTS=1 SIMPLE_TEST_SDN_WORKER_AUTH=1 SIMPLE_TEST_DEPTH=1 \
+    $_timeout_cmd "$1" test --test-sdn-worker --test-sdn-result=/nonexistent/result.sdn \
+    "--test-sdn-trace-sha256=$_tr_sha" --mode=interpreter x_spec.spl 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    3:*simple_trace_runner*) echo "smoke PASS [cli] simple_test_runner refuses trace work" ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: trace worker was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+}
+
 smoke_tool_on_host() {
   _tname=$1
   _tkind=$2
@@ -729,6 +763,9 @@ smoke_tool_on_host() {
           return 0
         fi
         echo "smoke FAIL [cli] $_tname (--help did not contain devhub)" >&2
+        return 1
+      fi
+      if [ "$_tname" = "simple_test_runner" ] && ! smoke_test_runner_trace_refusal "$_art"; then
         return 1
       fi
       if $_timeout_cmd "$_art" --help >/dev/null 2>&1 || $_timeout_cmd "$_art" --version >/dev/null 2>&1; then
@@ -961,8 +998,15 @@ EOF
   [ "$_mac_prefix_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin LLVM_PREFIX mock compiler failed rc=$_mac_prefix_rc" >&2; exit 1; }
   _mac_prefix_env="$_st_tmp/mac-prefix/bin/macos_sandbox_worker.env"
   grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs/bin" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN from LLVM_PREFIX" >&2; exit 1; }
-  grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
-  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
+  # On an x86_64 host this is a cross build, and CC is a wrapper around that clang.
+  _mac_prefix_cc="$_mock_llvm_abs/bin/clang"
+  _mac_prefix_wrap="$_st_tmp/mac-prefix/toolchain/darwin-clang"
+  if [ -f "$_mac_prefix_wrap" ]; then
+    grep -Fq "$_mac_prefix_cc" "$_mac_prefix_wrap" || { echo "SELFTEST FAIL: darwin wrapper does not call clang from LLVM_PREFIX" >&2; exit 1; }
+    _mac_prefix_cc="$_mac_prefix_wrap"
+  fi
+  grep -Fqx "CC=$_mac_prefix_cc" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mac_prefix_cc" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
@@ -1067,7 +1111,33 @@ EOF
   grep -Fqx 'overall_status: failed' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" && \
     grep -Fqx '    status: failed_libunwind' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" || {
     echo "SELFTEST FAIL: missing libunwind.dll must record failed_libunwind receipt" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt + windows libunwind.dll staging verified)"
+  # Cross-arch Darwin build (e.g. darwin-x86_64 on arm64/aarch64) must wrap clang with --target=<triple>.
+  _cur_arch=$(host_arch 2>/dev/null || true)
+  case "$_cur_arch" in
+    arm64|aarch64) _xplat="darwin-x86_64"; _xtriple="x86_64-apple-darwin" ;;
+    x86_64) _xplat="darwin-arm64"; _xtriple="aarch64-apple-darwin" ;;
+    *) _xplat=""; _xtriple="" ;;
+  esac
+  if [ -n "$_xplat" ]; then
+    _mac_x_rc=0
+    (
+      cd "$_st_tmp" && \
+      SIMPLE_RELEASE_LINK_JOBS=1 SIMPLE_RELEASE_LINK_THREADS=1 \
+      LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+        --platform "$_xplat" \
+        --compiler "$_st_tmp/mock-darwin-compiler" \
+        --out "$_st_tmp/mac-cross" \
+        --tools macos_sandbox >/dev/null
+    ) || _mac_x_rc=$?
+    [ "$_mac_x_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin cross ($_xplat) mock compiler failed rc=$_mac_x_rc" >&2; exit 1; }
+    _mac_x_cc="$_st_tmp/mac-cross/toolchain/darwin-clang"
+    [ -x "$_mac_x_cc" ] || { echo "SELFTEST FAIL: missing darwin cross clang wrapper $_mac_x_cc" >&2; exit 1; }
+    grep -Fq -- "--target=$_xtriple" "$_mac_x_cc" || {
+      echo "SELFTEST FAIL: darwin cross wrapper missing --target=$_xtriple" >&2; exit 1; }
+    grep -Fqx "CC=$_mac_x_cc" "$_st_tmp/mac-cross/bin/macos_sandbox_worker.env" || {
+      echo "SELFTEST FAIL: darwin cross build did not export wrapped CC" >&2; exit 1; }
+  fi
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + darwin cross target + per-tool receipt + windows libunwind.dll staging verified)"
   exit 0
 }
 
@@ -1425,10 +1495,20 @@ run_tool_build() {
         elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
           _darwin_cc=$(command -v clang)
         fi
-        if [ -n "$_darwin_cc" ] && [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; then
+        _darwin_host_arch=$(host_arch 2>/dev/null || true)
+        _darwin_is_cross=0
+        case "$T_PLATFORM:$_darwin_host_arch" in
+          darwin-x86_64:arm64|darwin-x86_64:aarch64|darwin-arm64:x86_64) _darwin_is_cross=1 ;;
+        esac
+        if [ -n "$_darwin_cc" ] && { [ "$_darwin_is_cross" -eq 1 ] || [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; }; then
           _darwin_cc_wrap="$OUT_DIR/toolchain/darwin-clang"
-          write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
-            "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          if [ "$_darwin_is_cross" -eq 1 ]; then
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc" "--target=$T_CLANG_TRIPLE"
+          else
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          fi
           _darwin_cc="$_darwin_cc_wrap"
         fi
         _darwin_path="$PATH"

@@ -399,8 +399,7 @@ impl MirLowering:
                 case _: ()
             return Some(dest)
         # Immutable (`val`) case: no real storage (lower_static gates on
-        # is_mutable) -- inline the folded constant value/type instead, the
-        # same way the existing OUTPUT_LIMIT hardcoded case already does via
+        # is_mutable) -- inline the folded constant value/type instead via
         # `emit_const`. Restricted to SCALAR constant kinds (Int/Float/Bool/Str/Zero) deliberately: `emit_const`'s
         # backend (`translate_const_value`, core_codegen.spl) only renders a
         # scalar LLVM literal -- it is not the same lowering strategy as a
@@ -1325,16 +1324,29 @@ impl MirLowering:
                                                     if declaration.kind == SymbolKind.Struct:
                                                         nested_name = ""
                                                         val ownership_key = ownership_keys[field_idx]
+                                                        if ownership_key != "":
+                                                            self.provider_layout_demand_v1(ownership_key)
                                                         val layout_key = self.declared_struct_layout_key(ownership_key)
                                                         if ownership_key != "" and self.symbol_matches_ownership_key(field_symbol.id, ownership_key) and self.struct_field_order.has(layout_key):
                                                             nested_name = layout_key
+                                            case HirTypeKind.Error:
+                                                match field_types[field_idx].kind:
+                                                    case HirTypeKind.Named(_, _):
+                                                        val ownership_key = ownership_keys[field_idx]
+                                                        if ownership_key != "":
+                                                            self.provider_layout_demand_v1(ownership_key)
+                                                            val layout_key = self.declared_struct_layout_key(ownership_key)
+                                                            if self.struct_field_order.has(layout_key) and not self.struct_field_order_conflict_warned.contains(layout_key):
+                                                                nested_name = layout_key
+                                                    case _: ()
                                             case _: ()
                         if nested_name != "":
-                            self.struct_value_syms[result.id] = nested_name
+                            self.provider_layout_demand_v1(nested_name)
+                            self.struct_value_syms[result.id] = self.declared_struct_layout_key(nested_name)
             if self.struct_field_array_element_type_name.contains(name):
                 if val element_types = self.struct_field_array_element_type_name.get(name):
                     if field_idx >= 0 and field_idx < element_types.len():
-                        val element_name = element_types[field_idx]
+                        var element_name = element_types[field_idx]
                         if element_name != "":
                             self.runtime_array_locals[result.id] = true
                             self.mark_runtime_value_local(result.id)
@@ -1357,6 +1369,9 @@ impl MirLowering:
                             # mir_lowering_stmts.spl) and the copy-forward sites
                             # only test `!= ""`, so storing it is inert for them
                             # and adds only the element-is-an-array signal.
+                            if element_name != "__runtime_array__":
+                                self.provider_layout_demand_v1(element_name)
+                                element_name = self.declared_struct_layout_key(element_name)
                             self.array_element_struct_syms[result.id] = element_name
             # Dict-typed FIELD provenance. Without this the projection temp for
             # `self.some_dict_field` is typed i64 and carries no HIR type, so

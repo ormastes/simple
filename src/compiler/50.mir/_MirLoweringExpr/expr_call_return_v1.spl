@@ -79,6 +79,7 @@ use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_root}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
 use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
@@ -101,6 +102,23 @@ var _mir_last_call_symbol_id_v1: i64 = -1
 # field layout.
 var _mir_value_call_keys_v1: [text] = []
 var _mir_value_call_places_v1: [text] = []
+var _mir_value_call_lists_promoted_v1: bool = false
+
+pub fn mir_value_call_lists_discard_unpromoted_v1() -> ():
+    # Called only after an aborted transient scope has ended: if lazy module
+    # init allocated the list headers inside the doomed scope before their
+    # first promotion, replace them on the persistent heap; otherwise drain in place.
+    if not _mir_value_call_lists_promoted_v1:
+        _mir_value_call_keys_v1 = []
+        _mir_value_call_places_v1 = []
+        _mir_value_call_lists_promoted_v1 = true
+    else:
+        while _mir_value_call_keys_v1.len() > 0:
+            val _ = _mir_value_call_keys_v1.pop()
+        while _mir_value_call_places_v1.len() > 0:
+            val _ = _mir_value_call_places_v1.pop()
+    _mir_last_call_result_local_v1 = -1
+    _mir_last_call_symbol_id_v1 = -1
 
 fn _mir_value_call_key_v1(expr: HirExpr) -> text:
     match expr.kind:
@@ -224,9 +242,31 @@ impl MirLowering:
         _mir_value_call_keys_v1.len()
 
     me unit_value_done_v1(open: i64):
-        if _mir_value_call_keys_v1.len() > open:
-            _mir_value_call_keys_v1 = _mir_value_call_keys_v1[0:open]
-            _mir_value_call_places_v1 = _mir_value_call_places_v1[0:open]
+        val target = if open < 0: 0 else: open
+        while _mir_value_call_keys_v1.len() > target:
+            val _ = _mir_value_call_keys_v1.pop()
+        while _mir_value_call_places_v1.len() > target:
+            val _ = _mir_value_call_places_v1.pop()
+
+    me unit_value_reset_v1():
+        """Drain any residual per-function unit-value tracking entries in place
+        so transient text elements never survive across a function or scope end."""
+        self.unit_value_done_v1(0)
+        _mir_last_call_result_local_v1 = -1
+        _mir_last_call_symbol_id_v1 = -1
+
+    me unit_value_promote_v1() -> bool:
+        """Drain per-function entries and promote the unit-value tracking list
+        headers once across a paused transient scope so lazy module init inside
+        an active scope can never leave a freed header in the module globals."""
+        self.unit_value_reset_v1()
+        if _mir_value_call_lists_promoted_v1:
+            return true
+        var ok = promote_and_release_transient_owner_root(_mir_value_call_keys_v1)
+        ok = promote_and_release_transient_owner_root(_mir_value_call_places_v1) and ok
+        if ok:
+            _mir_value_call_lists_promoted_v1 = true
+        ok
 
     me unit_value_expect_parts_v1(expr: HirExpr) -> i64:
         """The arguments and elements of `expr` need a value."""
@@ -303,10 +343,12 @@ impl MirLowering:
         val key = _mir_value_call_key_v1(expr)
         if key == "": return
         var place = ""
-        var i = 0
-        while i < _mir_value_call_keys_v1.len():
-            if _mir_value_call_keys_v1[i] == key: place = _mir_value_call_places_v1[i]
-            i = i + 1
+        var i = _mir_value_call_keys_v1.len() - 1
+        while i >= 0:
+            if _mir_value_call_keys_v1[i] == key:
+                place = _mir_value_call_places_v1[i]
+                break
+            i = i - 1
         if place == "": return
         val is_method = match expr.kind:
             case HirExprKind.MethodCall(_, _, _, _): true

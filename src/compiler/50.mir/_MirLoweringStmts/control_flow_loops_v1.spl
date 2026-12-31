@@ -31,6 +31,7 @@ use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.collection_join_lowering.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
@@ -1284,6 +1285,8 @@ impl MirLowering:
                 val x = _iter.next()
                 body
         """
+        if val joined = self.try_lower_collection_equijoin_v1(var_, iter, body, source_span):
+            return joined
         # Check if the iterable is a Range expression for direct lowering
         # NOTE: this arm was previously dead in practice for every native
         # `for i in start..end:` loop -- NOT because this match is broken,
@@ -1693,7 +1696,18 @@ impl MirLowering:
         rather than crashing on a null call.
         """
         # Step 1: Lower the iterable expression
+        var slot_lists: [HirExpr] = [iter]
+        match iter.kind:
+            case HirExprKind.MethodCall(slot_receiver, slot_method, slot_args, _):
+                if slot_method == "zip" and slot_args.len() == 1:
+                    slot_lists = [slot_receiver, slot_args[0].value]
+                elif slot_args.len() == 0 and (slot_method == "enumerate" or slot_method == "items" or slot_method == "entries"):
+                    slot_lists = [slot_receiver]
+            case _: ()
+        val slot_copy_elided = self.for_tuple_slot_copy_elidable_v1(body, mir_stmt_symbol_id_value(var_), slot_lists)
+        self.tuple_slot_copy_elided = slot_copy_elided
         val collection_local: LocalId = self.lower_plain_operand_v1(iter)
+        self.tuple_slot_copy_elided = false
         var element_type = MirType.i64()
         # HirSymbol.type_ is `HirType?` (hir_types.spl:106) and is a MIXED
         # population -- only 13 of 56 `symbols.define(` sites box it -- so the
@@ -1966,7 +1980,9 @@ impl MirLowering:
                 if val entry_v = dict_value_hir:
                     if self.native_trait_value_type(entry_v):
                         entry_declared_hir = Some(HirType(kind: HirTypeKind.Tuple([entry_k, entry_v]), span: source_span))
+            self.tuple_slot_copy_elided = slot_copy_elided
             val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
+            self.tuple_slot_copy_elided = false
             return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, entry_declared_hir, None, collection_sym_id)
 
         # Non-array iterable: no supported lowering (#143). Fail loudly.

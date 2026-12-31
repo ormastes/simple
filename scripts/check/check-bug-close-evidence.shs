@@ -157,10 +157,154 @@ snapshot() {
     fi
 }
 
+# Fast committed-shard reader when bug_db.sdn is unchanged and no shard was
+# deleted/type-changed. Verifies the exact same full ls-tree safety invariants
+# (modes, decoy db/.sdn, nested dirs named *.sdn) and committed export-ignore
+# absence before streaming only the changed shard blobs via cat-file --batch.
+# Returns 3 when the caller must fall back to full snapshot() (e.g. export-ignore).
+snapshot_subset() {
+    _rev=$1
+    _dir=$2
+    _want_list=$3
+    _SNAP_OUT=""
+    mkdir -p "$_dir" || return 1
+    git -c core.quotePath=false ls-tree -r "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || return 1
+    # On small shard trees (e.g. unit fixtures), full snapshot() is already fast.
+    _entry_n=$(wc -l < "$_dir/entries" | tr -d ' ')
+    [ "${_entry_n:-0}" -ge 50 ] || return 3
+    # git quotes a path that holds a quote, backslash or control character even
+    # with quotePath off. The prefix match below would skip such a shard; the
+    # full snapshot() compares names and refuses it.
+    ! LC_ALL=C grep -q "$_TAB\"" "$_dir/entries" || return 3
+    # Check committed .gitattributes that could affect $DB or $SHARDS with export-ignore.
+    _attr_rc=0
+    git grep 'export-ignore' "$_rev" -- \
+        .gitattributes doc/.gitattributes doc/08_tracking/.gitattributes \
+        doc/08_tracking/bug/.gitattributes "$SHARDS/.gitattributes" > "$_dir/attr_hits" 2>/dev/null || _attr_rc=$?
+    if [ "$_attr_rc" -gt 1 ]; then
+        return 3
+    fi
+    if [ "$_attr_rc" -eq 0 ] && [ -s "$_dir/attr_hits" ]; then
+        if LC_ALL=C "$AWK_BIN" '
+            {
+                p = index($0, ":")
+                if (!p) { bad = 1; exit }
+                rest = substr($0, p + 1)
+                c = index(rest, ":")
+                if (!c) { bad = 1; exit }
+                f = substr(rest, 1, c - 1)
+                line = substr(rest, c + 1)
+                sub(/\r$/, "", line)
+                if (line ~ /[\001-\010\013-\037\177]/) { bad = 1; exit }
+                sub(/^[ \t]+/, "", line)
+                if (line ~ /^#/ || line == "") next
+                pat = line; sub(/[ \t].*/, "", pat)
+                lpat = tolower(pat)
+                safe = (f == ".gitattributes" && pat !~ /["\\]/ &&
+                        ((pat ~ /^\/[A-Za-z0-9_.-]+(\/|$)/ && lpat !~ /^\/doc(\/|$)/) ||
+                         (pat ~ /^[A-Za-z0-9_.-]+\/./ && lpat !~ /^doc\//)))
+                if (!safe) { bad = 1; exit }
+            }
+            END { exit (bad ? 0 : 1) }
+        ' "$_dir/attr_hits"; then
+            return 3
+        fi
+    fi
+    LC_ALL=C SNAP_DB="$DB" SNAP_PREFIX="$SHARDS/" SNAP_WANT_LIST="$_want_list" SNAP_REQ="$_dir/req" "$AWK_BIN" -F '\t' '
+        BEGIN {
+            db = ENVIRON["SNAP_DB"]
+            prefix = ENVIRON["SNAP_PREFIX"]
+            wl = ENVIRON["SNAP_WANT_LIST"]
+            reqf = ENVIRON["SNAP_REQ"]
+            while ((rc = (getline p < wl)) > 0) {
+                if (p != "") want[p] = 1
+            }
+            if (rc < 0) { err = 1; exit 1 }
+            close(wl)
+        }
+        { p = substr($0, index($0, "\t") + 1); split($1, m, " ") }
+        p == db {
+            if (m[1] != "100644" && m[1] != "100755") bad = 1
+            next
+        }
+        index(p, prefix) == 1 {
+            rel = substr(p, length(prefix) + 1)
+            if (rel ~ /(^|\/)[^\/]*\.sdn\//) { bad = 1; next }
+            if (rel ~ /(^|\/)[^\/]*\.sdn$/ && m[1] != "100644" && m[1] != "100755") { bad = 1; next }
+            if (rel ~ /^[^\/]*\.sdn$/) {
+                if (rel == ".sdn") { bad = 1; next }
+                if (p in want) {
+                    print m[3] > reqf
+                    print p "\t" m[3] > (reqf ".meta")
+                }
+            }
+        }
+        END {
+            if (err) exit 1
+            if (bad) exit 1
+            close(reqf)
+            close(reqf ".meta")
+        }
+    ' "$_dir/entries" || return 1
+    if [ -s "$_dir/req" ]; then
+        git cat-file --batch='%(objectname) %(objecttype) %(objectsize)' < "$_dir/req" > "$_dir/stream" 2>/dev/null || return 1
+        LC_ALL=C SNAP_META="$_dir/req.meta" "$AWK_BIN" -v BINMODE=3 '
+            BEGIN {
+                mf = ENVIRON["SNAP_META"]
+                while ((rc = (getline line < mf)) > 0) {
+                    sub(/\r$/, "", line)
+                    tab = index(line, "\t")
+                    if (!tab) { err = 1; exit 1 }
+                    nm++; paths[nm] = substr(line, 1, tab - 1); oids[nm] = substr(line, tab + 1)
+                }
+                if (rc < 0) { err = 1; exit 1 }
+                close(mf)
+            }
+            rem > 0 {
+                rem -= length($0) + 1
+                if (rem < 0) { err = 1; exit 1 }
+                if (rem == 0 && length($0) == 0) next
+                if ($0 ~ /^#/) next
+                if ($0 ~ /^[A-Za-z_]+ \|/) {
+                    t = $0; sub(/ .*/, "", t)
+                    if (!(t in hdr)) { hdr[t] = $0; order[++no] = t }
+                    next
+                }
+                if (t != "" && t != "strings" && $0 ~ /^[ \t]+[^ \t#]/) {
+                    lines[t, ++cnt[t]] = $0
+                }
+                next
+            }
+            {
+                k++; t = ""
+                if (NF != 3 || $1 != oids[k] || $2 != "blob" || $3 !~ /^[0-9]+$/) { err = 1; exit 1 }
+                rem = $3 + 1
+            }
+            END {
+                if (err || rem > 0 || k != nm) exit 1
+                for (i = 1; i <= no; i++) {
+                    tbl = order[i]
+                    if (cnt[tbl] > 0) {
+                        print hdr[tbl]
+                        for (j = 1; j <= cnt[tbl]; j++) print lines[tbl, j]
+                        printf "\n"
+                    }
+                }
+            }
+        ' "$_dir/stream" > "$_dir/merged.sdn" || return 1
+    else
+        : > "$_dir/merged.sdn" || return 1
+    fi
+    _SNAP_OUT="$_dir/merged.sdn"
+}
+
 # Emit "<bug_id>\t<kind>\t<payload>" for every bug closed in new_sdn
 # that was not closed in old_sdn. Verified split-repo superseded transfers
 # (status=closed + effective bug_disposition=superseded + immutable 40-hex
 # ormastes/simple-* blob URL matching <bug_id>.sdn) emit kind=superseded;
+# verified obsolete closures (status=closed + effective bug_disposition=obsolete
+# + non-empty repo-relative decision_ref existing at tip, mirroring Tracking v2
+# §9 Step 1 allowed_non_fix_terminal) emit kind=obsolete;
 # all other transitions (including status=fixed) require close_evidence specs.
 # When POLICY_OUT is set, also write "<bug_id>\t<reason>" lines for v2
 # tracking-policy violations detectable without a Simple binary (mirroring
@@ -198,6 +342,13 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shard
     }
     function split_csv(line, out,    n, i, len, ch, inq, cur) {
         delete out
+        if (index(line, "\"") == 0) {
+            n = split(line, out, ",")
+            for (i = 1; i <= n; i++) {
+                sub(/^[ \t]+/, "", out[i]); sub(/[ \t]+$/, "", out[i])
+            }
+            return n
+        }
         n = 0; inq = 0; cur = ""
         len = length(line)
         for (i = 1; i <= len; i++) {
@@ -348,6 +499,13 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shard
         if (length(sha) != 40) return 0
         tail = substr(rest, p)
         return (tail == "/doc/08_tracking/bug/db/" id ".sdn")
+    }
+    function valid_obsolete_ref(ref) {
+        if (ref == "") return 0
+        if (substr(ref, 1, 1) == "/" || substr(ref, length(ref), 1) == "/") return 0
+        if (index(ref, "..") > 0 || index(ref, "//") > 0 || index(ref, "\\") > 0 || index(ref, ":") > 0) return 0
+        if (ref ~ /(^|\/)\.($|\/)/ || ref ~ /[ \t\r\n]/) return 0
+        return 1
     }
     BEGIN {
         oldf = ENVIRON["OLD_SDN"]
@@ -550,6 +708,8 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shard
             id = closed[i]
             if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "superseded" && valid_superseded_ref(id, eff_dref[id])) {
                 printf "%s\tsuperseded\t%s\n", id, eff_dref[id]
+            } else if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "obsolete" && valid_obsolete_ref(eff_dref[id])) {
+                printf "%s\tobsolete\t%s\n", id, eff_dref[id]
             } else {
                 printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
                 if (polf != "") {
@@ -729,34 +889,104 @@ run_scan() {
     fi
     [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
     _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; _scan_end 2; return $?; }
-    _old_sdn=""
-    if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ] && [ -f "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" ]; then
-        _old_sdn="$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn"
-    else
-        if ! snapshot "$_mb" "$_tmp/base"; then
+    _used_subset=0
+    if git diff --quiet "$_mb" "$_new" -- "$DB" 2>/dev/null &&
+       git -c core.quotePath=false diff --no-renames --name-status "$_mb" "$_new" -- ":(glob)$SHARDS/*.sdn" > "$_tmp/chg_ns" 2>/dev/null; then
+        _chg_n=$(wc -l < "$_tmp/chg_ns" | tr -d ' ')
+        if [ "${_chg_n:-0}" -le 200 ] && ! "$AWK_BIN" -F '\t' '$1 != "M" && $1 != "A" { found=1; exit } END { exit !found }' "$_tmp/chg_ns"; then
+            cut -f 2- "$_tmp/chg_ns" > "$_tmp/changed_shards"
+            # If any shard was Added (A), extract only matching legacy rows from bug_db.sdn into old_sdn.
+            # Every Added shard exists at _new and overrides bug_db.sdn there, matching snapshot() identically.
+            _added_ok=1
+            : > "$_tmp/mb_db_added.sdn"
+            "$AWK_BIN" -F '\t' '$1 == "A" { p = $2; sub(/.*\//, "", p); sub(/\.sdn$/, "", p); if (p != "") print p }' "$_tmp/chg_ns" > "$_tmp/added_ids"
+            if [ -s "$_tmp/added_ids" ]; then
+                if git cat-file blob "$_mb:$DB" > "$_tmp/mb_db" 2>/dev/null; then
+                    "$AWK_BIN" '
+                        function rowid(s) { sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }
+                        FILENAME == ARGV[1] { if ($0 != "") want[$0] = 1; next }
+                        /^[A-Za-z_]+ \|/ { cur = $0; next }
+                        /^[ \t]*$/ { cur = ""; next }
+                        cur != "" && /^[ \t]+[^ \t#]/ {
+                            if (rowid($0) in want) {
+                                lines[cur, ++cnt[cur]] = $0
+                                if (!(cur in seen_h)) { seen_h[cur] = 1; order[++no] = cur }
+                            }
+                        }
+                        END {
+                            for (i = 1; i <= no; i++) {
+                                h = order[i]
+                                print h
+                                for (j = 1; j <= cnt[h]; j++) print lines[h, j]
+                                printf "\n"
+                            }
+                        }
+                    ' "$_tmp/added_ids" "$_tmp/mb_db" > "$_tmp/mb_db_added.sdn" || _added_ok=0
+                else
+                    _added_ok=0
+                fi
+            fi
+            if [ "$_added_ok" -eq 1 ]; then
+                _ss_rc=0
+                _SNAP_OUT=""
+                ( snapshot_subset "$_mb" "$_tmp/base" "$_tmp/changed_shards"; _rc=$?; [ "$_rc" -ne 0 ] || printf '%s\n' "$_SNAP_OUT" > "$_tmp/base.out"; exit "$_rc" ) &
+                _ss_bpid=$!
+                _SNAP_OUT=""
+                snapshot_subset "$_new" "$_tmp/tip" "$_tmp/changed_shards" || _ss_rc=$?
+                [ "$_ss_rc" -ne 0 ] || _new_sdn=$_SNAP_OUT
+                _ss_brc=0
+                wait "$_ss_bpid" || _ss_brc=$?
+                if [ "$_ss_rc" -eq 0 ] && [ "$_ss_brc" -eq 0 ]; then
+                    IFS= read -r _old_sdn < "$_tmp/base.out" || { echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"; _scan_end 2; return $?; }
+                    if [ -s "$_tmp/mb_db_added.sdn" ]; then
+                        cat "$_tmp/mb_db_added.sdn" "$_old_sdn" > "$_tmp/base/combined.sdn" || { echo "ERROR — nothing was checked (cannot merge legacy added rows for $_range)"; _scan_end 2; return $?; }
+                        _old_sdn="$_tmp/base/combined.sdn"
+                    fi
+                    _used_subset=1
+                elif { [ "$_ss_rc" -ne 0 ] && [ "$_ss_rc" -ne 3 ]; } || { [ "$_ss_brc" -ne 0 ] && [ "$_ss_brc" -ne 3 ]; }; then
+                    echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
+                    _scan_end 2; return $?
+                fi
+            fi
+        fi
+    fi
+    if [ "$_used_subset" -eq 0 ]; then
+        rm -rf "$_tmp/base" "$_tmp/tip" "$_tmp/base.out"
+        _old_sdn=""
+        _base_pid=""
+        if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ] && [ -f "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" ]; then
+            _old_sdn="$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn"
+        else
+            ( snapshot "$_mb" "$_tmp/base" && printf '%s\n' "$_SNAP_OUT" > "$_tmp/base.out" ) &
+            _base_pid=$!
+        fi
+        if ! snapshot "$_new" "$_tmp/tip"; then
+            [ -z "$_base_pid" ] || wait "$_base_pid" 2>/dev/null || true
             echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
             _scan_end 2; return $?
         fi
-        _old_sdn=$_SNAP_OUT
-        if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ]; then
-            cp "$_old_sdn" "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" || { echo "ERROR — nothing was checked (cache write failed)"; _scan_end 2; return $?; }
+        _new_sdn=$_SNAP_OUT
+        if [ -n "$_base_pid" ]; then
+            if ! wait "$_base_pid"; then
+                echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
+                _scan_end 2; return $?
+            fi
+            IFS= read -r _old_sdn < "$_tmp/base.out" || { echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"; _scan_end 2; return $?; }
+            if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ]; then
+                cp "$_old_sdn" "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" || { echo "ERROR — nothing was checked (cache write failed)"; _scan_end 2; return $?; }
+            fi
         fi
-    fi
-    if ! snapshot "$_new" "$_tmp/tip"; then
-        echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
-        _scan_end 2; return $?
-    fi
-    _new_sdn=$_SNAP_OUT
-    if ! git -c core.quotePath=false diff --name-only --diff-filter=d "$_mb" "$_new" -- ":(glob)$SHARDS/*.sdn" > "$_tmp/changed_shards"; then
-        echo "ERROR — nothing was checked (cannot list changed bug shards for $_range)"
-        _scan_end 2; return $?
+        if ! git -c core.quotePath=false diff --name-only --diff-filter=d "$_mb" "$_new" -- ":(glob)$SHARDS/*.sdn" > "$_tmp/changed_shards"; then
+            echo "ERROR — nothing was checked (cannot list changed bug shards for $_range)"
+            _scan_end 2; return $?
+        fi
     fi
     : > "$_tmp/policy_bad"
     if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" "$_tmp/policy_bad" "$_tmp/changed_shards" > "$_tmp/closed_ev"; then
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
         _scan_end 2; return $?
     fi
-    _checked=0; _superseded=0; _bad=""
+    _checked=0; _superseded=0; _obsolete=0; _bad=""
     while IFS= read -r _pline; do
         [ -n "$_pline" ] || continue
         _pid=${_pline%%"$_TAB"*}
@@ -766,6 +996,8 @@ run_scan() {
     done < "$_tmp/policy_bad"
     : > "$_tmp/need_cat"
     : > "$_tmp/cat.in"
+    : > "$_tmp/need_obs"
+    : > "$_tmp/obs.in"
     while IFS= read -r _line; do
         [ -n "$_line" ] || continue
         _id=${_line%%"$_TAB"*}
@@ -775,6 +1007,11 @@ run_scan() {
         _checked=$((_checked + 1))
         if [ "$_kind" = superseded ]; then
             _superseded=$((_superseded + 1))
+            continue
+        fi
+        if [ "$_kind" = obsolete ]; then
+            printf '%s\t%s\n' "$_id" "$_ev" >> "$_tmp/need_obs"
+            printf '%s:%s\n' "$_new" "$_ev" >> "$_tmp/obs.in"
             continue
         fi
         if [ -n "$_ev" ]; then _r=${_ev%% *}; _p=${_ev#* }; else _r=""; _p=""; fi
@@ -822,13 +1059,40 @@ run_scan() {
         done < "$_tmp/need_cat"
         exec 3<&-
     fi
+    if [ -s "$_tmp/obs.in" ]; then
+        if ! git cat-file --batch-check='%(objecttype) %(objectname)' < "$_tmp/obs.in" > "$_tmp/obs.out" 2>/dev/null; then
+            echo "ERROR — nothing was checked (cannot verify obsolete decision_ref files at $_new)"
+            _scan_end 2; return $?
+        fi
+        exec 3< "$_tmp/obs.out"
+        while IFS= read -r _line; do
+            [ -n "$_line" ] || continue
+            _id=${_line%%"$_TAB"*}
+            _dref=${_line#*"$_TAB"}
+            if ! IFS= read -r _cat_obs <&3; then
+                exec 3<&-
+                echo "ERROR — nothing was checked (cannot verify obsolete decision_ref files at $_new)"
+                _scan_end 2; return $?
+            fi
+            case "$_cat_obs" in
+                'blob '[0-9a-f]*) _obsolete=$((_obsolete + 1)) ;;
+                *) _bad="$_bad
+  $_id: obsolete decision_ref file not found at $_new: $_dref" ;;
+            esac
+        done < "$_tmp/need_obs"
+        exec 3<&-
+    fi
     if [ -n "$_bad" ]; then
         printf '%s\n' "$_bad"
         echo "FAIL — $_checked transition(s) checked in $_range, close evidence missing or invalid (see above)"
         _scan_end 1; return $?
     fi
-    if [ "$_superseded" -gt 0 ]; then
+    if [ "$_superseded" -gt 0 ] && [ "$_obsolete" -gt 0 ]; then
+        echo "PASS — $_checked transition(s) checked in $_range ($_superseded verified split-repo superseded, $_obsolete verified obsolete), every close valid"
+    elif [ "$_superseded" -gt 0 ]; then
         echo "PASS — $_checked transition(s) checked in $_range ($_superseded verified split-repo superseded), every close valid"
+    elif [ "$_obsolete" -gt 0 ]; then
+        echo "PASS — $_checked transition(s) checked in $_range ($_obsolete verified obsolete), every close valid"
     else
         echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
     fi
@@ -964,6 +1228,18 @@ selftest() (
     _commit_tracked sup-non-sha; _expect "superseded URL with non-40-hex ref fails" 1
     _shard_disp b1 closed wontfix "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
     _commit_tracked sup-wontfix; _expect "closed with wontfix disposition fails" 1
+    printf '# b1 obsolete decision\n' > doc/08_tracking/bug/b1.md
+    _shard b1 open ""; git add doc/08_tracking/bug/b1.md "$SHARDS/b1.sdn" && git commit -qm shard-reopen-obs; _head_sha || return 2
+    _shard_disp b1 closed obsolete "doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-valid; _expect "closed obsolete with existing repo decision_ref passes" 0
+    _shard_disp b1 fixed obsolete "doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-fixed; _expect "fixed status is never exempted by obsolete" 1
+    _shard_disp b1 closed obsolete ""
+    _commit_tracked obs-empty-ref; _expect "closed obsolete with empty decision_ref fails" 1
+    _shard_disp b1 closed obsolete "doc/08_tracking/bug/missing.md"
+    _commit_tracked obs-missing-ref; _expect "closed obsolete with missing decision_ref file fails" 1
+    _shard_disp b1 closed obsolete "/abs/doc/08_tracking/bug/b1.md"
+    _commit_tracked obs-abs-ref; _expect "closed obsolete with absolute decision_ref fails" 1
     _shard_pol() { # <id> <status> <component_id> <route_ref> <extra_selectors>
         { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
           _row "$1" "$2"; echo
@@ -1098,11 +1374,104 @@ selftest() (
         "    b1, crit_1, t/a_spec.spl, primary, specific_env, doc.md" \
         "    b1, crit_1, r1, pass, 1, linux_x86_64, native, llvm, stage2, abc123, , doc.md, 2026-12-29" ""
     _commit_tracked v2-scoped-good; _expect "closing scoped bug with matching selectors and pass receipt passes" 0
+    # snapshot_subset() fast-path fixtures (>= 50 shards triggers fast path directly).
+    # Create 50 open shards (including multi-byte UTF-8 content) in one batch.
+    _s_i=1
+    while [ "$_s_i" -le 50 ]; do
+        _sid=$(printf 'pad_%02d' "$_s_i")
+        _shard "$_sid" open ""
+        _s_i=$((_s_i + 1))
+    done
+    # Also seed a legacy open row and legacy closed row in bug_db.sdn for A-shard merge tests.
+    _db open ""
+    _tmp_db="$_d/db.rewritten"
+    "$AWK_BIN" '
+        /^[A-Za-z_]+ \|/ { sec = $1; print; next }
+        sec == "bugs" && /^    b1,/ { print; printf "    leg_open, P2, open, \"legacy — café 中文\", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n"; printf "    leg_closed, P2, closed, \"legacy closed\", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n"; next }
+        { print }
+    ' "$DB" > "$_tmp_db" && mv "$_tmp_db" "$DB"
+    git add "$DB" "$SHARDS" && git commit -qm subset-base; _head_sha || return 2
+    _sb=$_b
+    # (1) M-shard with multi-byte UTF-8 content closed WITHOUT evidence must FAIL (1)
+    _utf8_shard() { # <id> <status> <log>
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          printf '    %s, P2, %s, "버그 — résumé — 日本語 — éàü", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n' "$1" "$2"
+          echo
+          echo "bug_investigation_logs |bug_id, line_num, content|"
+          [ -z "$3" ] || printf '    %s, 1, "%s"\n' "$1" "$3"; } > "$SHARDS/$1.sdn"
+    }
+    _utf8_shard pad_01 closed "메모 — テスト — no close evidence"
+    _commit_tracked subset-m-utf8-fail
+    LC_ALL=C.UTF-8 _expect "subset fast path: UTF-8 M-shard closed without evidence fails" 1
+    # (2) M-shard with multi-byte UTF-8 content closed WITH valid evidence must PASS (0)
+    _utf8_shard pad_01 closed "메모 — テスト — close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
+    _commit_tracked subset-m-utf8-pass
+    LC_ALL=C.UTF-8 _expect "subset fast path: UTF-8 M-shard with valid evidence passes" 0
+    git reset -q --hard "$_sb"
+    # (3) A-shard migrating legacy open row -> closed WITHOUT evidence must FAIL (1)
+    _utf8_shard leg_open closed "migrated — café"
+    git add "$SHARDS/leg_open.sdn" && git commit -qm subset-a-open-fail
+    LC_ALL=C.UTF-8 _expect "subset fast path: A-shard closing legacy open row without evidence fails" 1
+    # (4) A-shard migrating legacy open row -> closed WITH evidence must PASS (0)
+    _utf8_shard leg_open closed "migrated — café close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
+    _commit_tracked subset-a-open-pass
+    LC_ALL=C.UTF-8 _expect "subset fast path: A-shard closing legacy open row with evidence passes" 0
+    git reset -q --hard "$_sb"
+    # (5) A-shard migrating legacy closed row -> closed (no transition) must PASS (0)
+    _utf8_shard leg_closed closed "already closed — 日本語"
+    git add "$SHARDS/leg_closed.sdn" && git commit -qm subset-a-closed-noop
+    LC_ALL=C.UTF-8 _expect "subset fast path: A-shard keeping legacy closed row closed passes" 0
+    git reset -q --hard "$_sb"
+    # (6) export-ignore in subdir .gitattributes must fall back and ERROR (2)
+    printf 'pad_01.sdn export-ignore\n' > "$SHARDS/.gitattributes"
+    _utf8_shard pad_01 open "ok"
+    git add "$SHARDS/.gitattributes" "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-subdir
+    _expect "subset fast path: subdir .gitattributes export-ignore falls back and errors" 2
+    git reset -q --hard "$_sb"
+    # (7) unslashed root .gitattributes 'db export-ignore' must fall back and ERROR (2)
+    printf 'db export-ignore\n' > .gitattributes
+    _utf8_shard pad_01 open "ok"
+    git add .gitattributes "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-unslashed
+    _expect "subset fast path: unslashed root export-ignore falls back and errors" 2
+    git reset -q --hard "$_sb"
+    # (8) nested symlink *.sdn at deeper depth under $SHARDS must ERROR (2)
+    mkdir -p "$SHARDS/sub"
+    _utf8_shard pad_01 open "ok"
+    git add "$SHARDS/pad_01.sdn"
+    git update-index --add --cacheinfo "120000,$_lt,$SHARDS/sub/link.sdn" && git commit -qm subset-nested-symlink
+    _expect "subset fast path: nested symlink sub/link.sdn errors" 2
+    git reset -q --hard "$_sb"
+    # (9) decoy db/.sdn on 50+ shard tree must ERROR (2)
+    : > "$SHARDS/.sdn"
+    git add "$SHARDS/.sdn" && git commit -qm subset-decoy
+    _expect "subset fast path: decoy db/.sdn errors" 2
+    git reset -q --hard "$_sb"
+    # (10) embedded CR in root .gitattributes must fall back and ERROR (2)
+    printf 'db/\rexport-ignore\n' > .gitattributes
+    _utf8_shard pad_01 open "ok"
+    git add .gitattributes "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-cr
+    _expect "subset fast path: embedded CR in .gitattributes falls back and errors" 2
+    git reset -q --hard "$_sb"
+    # (11) case-insensitive DOC/ export-ignore with core.ignoreCase=true must fall back and ERROR (2)
+    git config core.ignoreCase true
+    printf 'DOC/08_tracking/bug/db/*.sdn export-ignore\n' > .gitattributes
+    _utf8_shard pad_01 open "ok"
+    git add .gitattributes "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-case
+    _expect "subset fast path: case-insensitive DOC/ export-ignore falls back and errors" 2
+    git config core.ignoreCase false
+    git reset -q --hard "$_sb"
+    # (12) a shard name that git quotes must not be skipped: ERROR (2)
+    _utf8_shard pad_01 closed "no close evidence"
+    _qo=$(git hash-object -w "$SHARDS/pad_01.sdn") || return 2
+    git checkout -q -- "$SHARDS/pad_01.sdn"
+    git update-index --add --cacheinfo "100644,$_qo,$SHARDS/q\"q.sdn" && git commit -qm subset-quoted-name
+    _expect "subset fast path: shard with a quoted name errors" 2
+    git reset -q --hard "$_sb"
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (49 fixtures)"; return 0
+    echo "selftest ok (66 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 49 fixtures.
+# Cache only a successful implicit run of the hermetic 66 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -1156,7 +1525,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (49 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (66 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"

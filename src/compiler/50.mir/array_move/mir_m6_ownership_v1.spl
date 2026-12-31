@@ -155,12 +155,43 @@ fn m6_stmt_has_lambda_mention_v1(stmt: HirStmt, target_sym: i64) -> bool:
             work.push(child)
     false
 
+fn m6_tally_candidate_syms_in_node_v1(root: HirNode, cand_set: Dict<i64, bool>) -> Dict<i64, i64>:
+    var counts: Dict<i64, i64> = {}
+    var work: [HirNode] = [root]
+    var wi = 0
+    while wi < work.len():
+        val node = work[wi]
+        wi = wi + 1
+        match node:
+            case HirNode.Expr(e):
+                val sid = m6_expr_bare_sym_v1(e)
+                if sid >= 0 and cand_set.has(sid):
+                    counts[sid] = (counts.get(sid) ?? 0) + 1
+                for child in hir_children_of(node):
+                    match child:
+                        case HirNode.Expr(_) | HirNode.Stmt(_):
+                            work.push(child)
+                        case _: ()
+            case HirNode.Stmt(s):
+                match s.kind:
+                    case HirStmtKind.Let(sym, _, _):
+                        if cand_set.has(sym.id):
+                            counts[sym.id] = (counts.get(sym.id) ?? 0) + 1
+                    case _: ()
+                for child in hir_children_of(node):
+                    match child:
+                        case HirNode.Expr(_) | HirNode.Stmt(_):
+                            work.push(child)
+                        case _: ()
+            case _: ()
+    counts
+
 fn m6_block_preserves_sole_owner_v1(blk: HirBlock, target_sym: i64) -> bool:
     for s in blk.stmts:
-        if not m6_stmt_preserves_sole_owner_v1(s, target_sym):
+        if not m6_stmt_preserves_sole_owner_inner_v1(s, target_sym, false):
             return false
     if blk.has and m6_count_sym_in_expr_v1(blk.value, target_sym) > 0:
-        return m6_stmt_preserves_sole_owner_v1(HirStmt(kind: HirStmtKind.Expr(blk.value), span: blk.value.span), target_sym)
+        return m6_stmt_preserves_sole_owner_inner_v1(HirStmt(kind: HirStmtKind.Expr(blk.value), span: blk.value.span), target_sym, true)
     true
 
 fn m6_expr_is_non_escaping_field_use_v1(expr: HirExpr, target_sym: i64) -> bool:
@@ -205,14 +236,9 @@ fn m6_expr_is_non_escaping_field_use_v1(expr: HirExpr, target_sym: i64) -> bool:
         case _:
             false
 
-fn m6_stmt_preserves_sole_owner_v1(stmt: HirStmt, target_sym: i64) -> bool:
-    """True when `stmt` only mutates/reads `target_sym` in place (`.push`,
-    `.clear`, `.len()`, field `.push`/`.len()`, scalar index read/write, or
-    loops/conditionals doing the same) without creating any alias."""
-    if m6_count_sym_in_stmt_v1(stmt, target_sym) == 0:
+fn m6_stmt_preserves_sole_owner_inner_v1(stmt: HirStmt, target_sym: i64, known_mentioned: bool) -> bool:
+    if not known_mentioned and m6_count_sym_in_stmt_v1(stmt, target_sym) == 0:
         return true
-    if m6_stmt_has_lambda_mention_v1(stmt, target_sym):
-        return false
     match stmt.kind:
         case HirStmtKind.Block(inner_b):
             m6_block_preserves_sole_owner_v1(inner_b, target_sym)
@@ -274,6 +300,19 @@ fn m6_stmt_preserves_sole_owner_v1(stmt: HirStmt, target_sym: i64) -> bool:
             false
         case _:
             false
+
+fn m6_stmt_preserves_sole_owner_mentioned_v1(stmt: HirStmt, target_sym: i64) -> bool:
+    if not m6_stmt_preserves_sole_owner_inner_v1(stmt, target_sym, true):
+        return false
+    not m6_stmt_has_lambda_mention_v1(stmt, target_sym)
+
+fn m6_stmt_preserves_sole_owner_v1(stmt: HirStmt, target_sym: i64) -> bool:
+    """True when `stmt` only mutates/reads `target_sym` in place (`.push`,
+    `.clear`, `.len()`, field `.push`/`.len()`, scalar index read/write, or
+    loops/conditionals doing the same) without creating any alias."""
+    if m6_count_sym_in_stmt_v1(stmt, target_sym) == 0:
+        return true
+    m6_stmt_preserves_sole_owner_mentioned_v1(stmt, target_sym)
 
 fn m6_extract_single_store_source_v1(stmt: HirStmt, target_sym: i64, symbols: SymbolTable) -> Span?:
     """When `stmt` is a direct single-mention store of `target_sym` with non-empty
@@ -369,6 +408,9 @@ fn m6_find_store_arg_span_in_expr_v1(expr: HirExpr, target_sym: i64, symbols: Sy
 fn m6_collect_dead_store_sites_in_block_v1(blk: HirBlock, symbols: SymbolTable, param_ids: Dict<i64, bool>, out: Dict<text, bool>) -> Dict<text, bool>:
     var acc = out
     val n = blk.stmts.len()
+    var cand_di: [i64] = []
+    var cand_sid: [i64] = []
+    var cand_set: Dict<i64, bool> = {}
     var di = 0
     while di < n:
         val stmt = blk.stmts[di]
@@ -379,50 +421,91 @@ fn m6_collect_dead_store_sites_in_block_v1(blk: HirBlock, symbols: SymbolTable, 
                 if val sinfo = symbols.get_symbol_raw(sid):
                     is_mut_let = sinfo.is_mutable
                 if sid >= 0 and not param_ids.has(sid) and m6_init_is_fresh_owned_v1(init, symbols, is_mut_let):
-                    # Find last statement mentioning `sid` in this same block
-                    var tail_mentions: i64 = if blk.has: m6_count_sym_in_expr_v1(blk.value, sid) else: 0
-                    if tail_mentions == 0:
-                        var last_si: i64 = -1
+                    cand_di.push(di)
+                    cand_sid.push(sid)
+                    cand_set[sid] = true
+            case _: ()
+        di = di + 1
+    if cand_sid.len() > 0:
+        val tail_counts = if blk.has: m6_tally_candidate_syms_in_node_v1(HirNode.Expr(blk.value), cand_set) else: {}
+        var mention_stmts: Dict<i64, [i64]> = {}
+        var mention_counts: Dict<i64, [i64]> = {}
+        var k = 0
+        while k < n:
+            val sc = m6_tally_candidate_syms_in_node_v1(HirNode.Stmt(blk.stmts[k]), cand_set)
+            for sid in sc.keys():
+                val cnt = sc.get(sid) ?? 0
+                if cnt > 0:
+                    var sl = mention_stmts.get(sid) ?? []
+                    sl.push(k)
+                    mention_stmts[sid] = sl
+                    var cl = mention_counts.get(sid) ?? []
+                    cl.push(cnt)
+                    mention_counts[sid] = cl
+            k = k + 1
+        var ci = 0
+        while ci < cand_sid.len():
+            val c_di = cand_di[ci]
+            val sid = cand_sid[ci]
+            val tail_mentions = tail_counts.get(sid) ?? 0
+            val m_stmts = mention_stmts.get(sid) ?? []
+            val m_cnts = mention_counts.get(sid) ?? []
+            if tail_mentions == 0:
+                var last_pos: i64 = -1
+                var p = 0
+                while p < m_stmts.len():
+                    if m_stmts[p] > c_di:
+                        last_pos = p
+                    p = p + 1
+                if last_pos >= 0:
+                    val last_si = m_stmts[last_pos]
+                    val last_cnt = m_cnts[last_pos]
+                    if last_cnt == 1:
                         var ok = true
-                        var k = di + 1
-                        while k < n:
-                            val m = m6_count_sym_in_stmt_v1(blk.stmts[k], sid)
-                            if m > 0:
-                                last_si = k
-                            k = k + 1
-                        if last_si > di:
-                            var mid = di + 1
-                            while mid < last_si:
-                                if not m6_stmt_preserves_sole_owner_v1(blk.stmts[mid], sid):
+                        var mp = 0
+                        while mp < last_pos:
+                            val mid = m_stmts[mp]
+                            if mid > c_di:
+                                if not m6_stmt_preserves_sole_owner_mentioned_v1(blk.stmts[mid], sid):
                                     ok = false
-                                mid = mid + 1
-                            if ok:
-                                if val sp = m6_extract_single_store_source_v1(blk.stmts[last_si], sid, symbols):
-                                    acc[m6_site_key_v1(sid, sp)] = true
-                                    # `lower_assign_var` passes the Assign statement's span into
-                                    # `assigned_expression_v1(value_kind, span)`, so register the
-                                    # statement span too for direct `dst = sid` hand-overs.
-                                    match blk.stmts[last_si].kind:
-                                        case HirStmtKind.Assign(_, op, rhs):
-                                            if not op.? and m6_expr_bare_sym_v1(rhs) == sid:
-                                                acc[m6_site_key_v1(sid, blk.stmts[last_si].span)] = true
-                                        case _: ()
-                    elif tail_mentions == 1 and blk.has:
-                        var tail_ok = not m6_stmt_has_lambda_mention_v1(HirStmt(kind: HirStmtKind.Expr(blk.value), span: blk.value.span), sid)
-                        var mid2 = di + 1
-                        while mid2 < n and tail_ok:
-                            if not m6_stmt_preserves_sole_owner_v1(blk.stmts[mid2], sid):
+                                    break
+                            mp = mp + 1
+                        if ok:
+                            if val sp = m6_extract_single_store_source_v1(blk.stmts[last_si], sid, symbols):
+                                acc[m6_site_key_v1(sid, sp)] = true
+                                # `lower_assign_var` passes the Assign statement's span into
+                                # `assigned_expression_v1(value_kind, span)`, so register the
+                                # statement span too for direct `dst = sid` hand-overs.
+                                match blk.stmts[last_si].kind:
+                                    case HirStmtKind.Assign(_, op, rhs):
+                                        if not op.? and m6_expr_bare_sym_v1(rhs) == sid:
+                                            acc[m6_site_key_v1(sid, blk.stmts[last_si].span)] = true
+                                    case _: ()
+            elif tail_mentions == 1 and blk.has:
+                var tail_ok = not m6_stmt_has_lambda_mention_v1(HirStmt(kind: HirStmtKind.Expr(blk.value), span: blk.value.span), sid)
+                if tail_ok:
+                    var mp2 = 0
+                    while mp2 < m_stmts.len():
+                        val mid2 = m_stmts[mp2]
+                        if mid2 > c_di:
+                            if not m6_stmt_preserves_sole_owner_mentioned_v1(blk.stmts[mid2], sid):
                                 tail_ok = false
-                            mid2 = mid2 + 1
-                        if tail_ok:
-                            if val tail_sp = m6_find_store_arg_span_in_expr_v1(blk.value, sid, symbols):
-                                acc[m6_site_key_v1(sid, tail_sp)] = true
+                                break
+                        mp2 = mp2 + 1
+                if tail_ok:
+                    if val tail_sp = m6_find_store_arg_span_in_expr_v1(blk.value, sid, symbols):
+                        acc[m6_site_key_v1(sid, tail_sp)] = true
+            ci = ci + 1
+    var ri = 0
+    while ri < n:
+        val stmt = blk.stmts[ri]
+        match stmt.kind:
             case HirStmtKind.Block(sub_blk):
                 acc = m6_collect_dead_store_sites_in_block_v1(sub_blk, symbols, param_ids, acc)
             case HirStmtKind.Expr(e):
                 acc = m6_collect_dead_store_sites_in_expr_v1(e, symbols, param_ids, acc)
             case _: ()
-        di = di + 1
+        ri = ri + 1
     if blk.has:
         acc = m6_collect_dead_store_sites_in_expr_v1(blk.value, symbols, param_ids, acc)
     acc
@@ -502,6 +585,10 @@ val M6_ARRAY_BORROW_FNS: [text] = [
     "rt_typed_words_u32_at", "rt_typed_words_u64_at", "rt_typed_f64_at",
     "rt_array_copy"
 ]
+
+# Their result holds the same element pointers as the input, so an input that
+# is freed with its elements is freed after the last read of the result.
+val M6_ARRAY_SHARE_FNS: [text] = ["rt_slice", "rt_array_concat", "rt_array_copy"]
 
 val M6_ARRAY_INPLACE_PRIM_FNS: [text] = [
     "rt_typed_bytes_u8_push", "rt_typed_words_u64_push", "rt_typed_f64_push",
@@ -967,14 +1054,17 @@ fn m6_borrowed_projection_ok(
     def_sites_of: Dict<i64, [M6MirDef]>,
     uses: Dict<i64, [M6MirUse]>,
     dom: Dict<i64, Dict<i64, bool>>,
-    succ_of: Dict<i64, [i64]>
+    succ_of: Dict<i64, [i64]>,
+    shares_elements: bool = false
 ) -> (bool, [(i64, i64)]):
     """True when a value read out of a non-escaping container (via GetField,
     rt_array_get, rt_dict_get, rt_unwrap_or_self, rt_enum_payload) only borrows
     scalars/lengths/bytes and never escapes, returning all `(block_id, index)`
     use sites so container drops are placed strictly after every projection read.
     Allows single-def copies or an `if val` join binder whose only other def is a
-    mutually-exclusive nil/zero arm dominated by `owner_home` that kills every path."""
+    mutually-exclusive nil/zero arm dominated by `owner_home` that kills every path.
+    `shares_elements`: `proj_root` is a list with the owner's element pointers, so
+    what is read or copied out of it borrows from the owner too."""
     if proj_root < 0:
         return (false, [])
     var work: [i64] = [proj_root]
@@ -1031,6 +1121,10 @@ fn m6_borrowed_projection_ok(
                     return (false, [])
             elif u.is_bounds_check or u.is_pure_scalar_op:
                 ()
+            elif shares_elements and u.is_runtime and ((u.callee == "rt_array_get" and u.arg_pos == 0) or M6_ARRAY_SHARE_FNS.contains(u.callee)):
+                if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                    return (false, [])
+                work.push(u.def_id)
             elif u.is_runtime and M6_SCALAR_UNBOX_FNS.contains(u.callee):
                 ()
             elif not u.is_runtime and u.callee == "__bitand" and u.arg_pos == 0:
@@ -1646,7 +1740,7 @@ fn mir_m6_drop_insertion_v1(
                         elif is_rt and cname == "rt_string_split":
                             cand_kind[did] = M6_DROP_ARRAY_SPLIT
                             cand_order.push(did)
-                        elif is_rt and (cname == "rt_slice" or cname == "rt_string_bytes" or cname == "rt_array_concat" or cname == "rt_array_copy" or cname == "rt_byte_array_new_len" or cname == "rt_byte_array_new" or cname == "rt_array_new_with_cap_u64" or cname == "rt_array_new_with_cap_f64"):
+                        elif is_rt and (cname == "rt_slice" or cname == "rt_string_bytes" or cname == "rt_array_concat" or cname == "rt_array_copy" or cname == "rt_byte_array_new_len" or cname == "rt_byte_array_new" or cname == "rt_byte_array_from_hex" or cname == "rt_array_new_with_cap_u64" or cname == "rt_array_new_with_cap_f64"):
                             cand_kind[did] = M6_DROP_ARRAY_SHALLOW
                             cand_order.push(did)
                         elif is_rt and cname == "rt_array_new":
@@ -2205,12 +2299,13 @@ fn mir_m6_drop_insertion_v1(
                 elif kind == M6_DROP_ARRAY_DEEP:
                     if u.is_bounds_check:
                         ()
-                    elif u.is_runtime and M6_ARRAY_BORROW_FNS.contains(u.callee) and u.arg_pos == 0:
+                    elif u.is_runtime and M6_ARRAY_BORROW_FNS.contains(u.callee) and u.arg_pos == 0 and not M6_ARRAY_SHARE_FNS.contains(u.callee):
                         ()
                     elif u.is_runtime and u.callee == "rt_array_push" and u.arg_pos == 0:
                         saw_push = true
-                    elif u.is_runtime and u.callee == "rt_array_get" and u.arg_pos == 0:
-                        val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                    elif u.is_runtime and ((u.callee == "rt_array_get" and u.arg_pos == 0) or M6_ARRAY_SHARE_FNS.contains(u.callee)):
+                        val shares = u.callee != "rt_array_get"
+                        val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of, shares)
                         if not pok:
                             ok = false
                             break
@@ -2469,13 +2564,14 @@ fn mir_m6_drop_insertion_v1(
                 elif kind == M6_DROP_ARRAY_SHALLOW or kind == M6_DROP_ARRAY_SPLIT:
                     if u.is_bounds_check:
                         ()
-                    elif u.is_runtime and M6_ARRAY_BORROW_FNS.contains(u.callee):
+                    elif u.is_runtime and M6_ARRAY_BORROW_FNS.contains(u.callee) and not (kind == M6_DROP_ARRAY_SPLIT and M6_ARRAY_SHARE_FNS.contains(u.callee)):
                         ()
                     elif kind == M6_DROP_ARRAY_SHALLOW and u.is_runtime and M6_ARRAY_INPLACE_PRIM_FNS.contains(u.callee) and u.arg_pos == 0:
                         ()
-                    elif u.is_runtime and u.callee == "rt_array_get" and u.arg_pos == 0:
+                    elif u.is_runtime and ((u.callee == "rt_array_get" and u.arg_pos == 0) or (kind == M6_DROP_ARRAY_SPLIT and M6_ARRAY_SHARE_FNS.contains(u.callee))):
                         if kind == M6_DROP_ARRAY_SPLIT:
-                            val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                            val shares = u.callee != "rt_array_get"
+                            val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of, shares)
                             if not pok:
                                 ok = false
                                 break

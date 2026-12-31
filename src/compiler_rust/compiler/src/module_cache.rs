@@ -1044,6 +1044,17 @@ pub fn is_module_namespace_dict(dict: &DictMap) -> bool {
         .is_some_and(|(held, _)| Arc::as_ptr(held) as usize == addr)
 }
 
+/// The name of the module whose namespace `dict` is (file stem, or the package
+/// directory for an `__init__.spl`), also for its filtered copy. For messages.
+pub fn module_namespace_name(dict: &Arc<DictMap>) -> Option<String> {
+    let own = Value::Dict(Arc::clone(module_dict_view(dict)?.table.own()));
+    let owner = module_exports_owner(&own)?;
+    let path = Path::new(&*owner);
+    let stem = path.file_stem()?;
+    let name = if stem == "__init__" { path.parent()?.file_name()? } else { stem };
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// The registered view of `dict` when it resolves anything beyond `dict`
 /// itself; `None` for plain dicts and modules that imported nothing whole.
 pub fn layered_view(dict: &Arc<DictMap>) -> Option<TableView> {
@@ -2089,6 +2100,22 @@ fn flattened_owner_of(class_def: &ClassDef) -> Option<Arc<str>> {
                 .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
                 .map(|raw| Arc::<str>::from(normalize_path_key(Path::new(raw)).to_string_lossy().as_ref()))
         })
+}
+
+/// Module that declares `class_def`, for the names its field defaults use.
+/// `None` for a type declared inside a block: its defaults may name locals of
+/// that block. The entry's types are known by declaration, not by allocation:
+/// they are registered more than once.
+pub fn class_declaring_module(class_def: &ClassDef) -> Option<Arc<str>> {
+    flattened_owner_of(class_def).or_else(|| {
+        FLATTEN_OWNER_CLASSES.with(|t| {
+            t.borrow()
+                .get(ENTRY_OWNER)?
+                .get(crate::interpreter::flatten_owner_source_name(&class_def.name))
+                .is_some_and(|entry| entry.span == class_def.span)
+                .then(|| Arc::from(ENTRY_OWNER))
+        })
+    })
 }
 
 /// Record a class declared by the entry/root script under [`ENTRY_OWNER`],

@@ -68,6 +68,22 @@ pub fn list_sum_copy_warnings() -> [text]:
 # W-LIST-SUM-COPY lines of this run with their file, printed or not. `run` parses
 # every module but the entry twice; a place counts once.
 var _list_sum_copies: Dict<text, bool> = {}
+var _list_sum_copies_dirty: bool = false
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in list_sum_copies_promote_transient_owner", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn list_sum_copies_promote_transient_owner() -> bool:
+    """Places counted while a parse scope is open are read again by later files."""
+    if not _list_sum_copies_dirty:
+        return true
+    val kept = unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(_list_sum_copies)
+    if kept:
+        _list_sum_copies_dirty = false
+    kept
 
 fn list_sum_copy_cap() -> i64:
     val wanted = (env_get_opt("SIMPLE_MIR_VERIFY_WARNING_CAP") ?? "").trim().to_int() ?? 0
@@ -80,6 +96,7 @@ pub fn list_sum_copy_warnings_printed(path: text, lines: [text]) -> [text]:
         val place = "{path}: {line}"
         if _list_sum_copies.contains_key(place): continue
         _list_sum_copies[place] = true
+        _list_sum_copies_dirty = true
         if _list_sum_copies.len() <= list_sum_copy_cap(): printed.push(place)
     printed
 

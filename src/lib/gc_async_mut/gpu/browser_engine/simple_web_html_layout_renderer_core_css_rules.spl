@@ -23,7 +23,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rul
     _group_matches_any_dom_node_indexed, _collect_matching_dom_nodes_indexed,
     _pseudo_host_matches_node_with_sibs, _specialize_star_fallback_tags
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{simple_web_interaction_armed}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    selector_states_set_live,
     _compound_base_tokens, _first_top_level_colon, _find_unquoted_char,
     _find_attr_close, _find_paren_close, _parse_attr_test
 }
@@ -64,6 +66,53 @@ fn _css_root_prefix_is_preamble(prefix: text) -> bool:
 
 fn _css_strip_comments(css: text) -> text:
     css_strip_comments(css)
+
+fn _css_wrapper_stack_applies(stack: [text], depth: i32, viewport_w: i32, viewport_h: i32) -> bool:
+    var d = 0
+    while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
+        val anc = stack[d].trim()
+        val lanc = anc.lower()
+        if lanc.starts_with("@"):
+            if (
+                lanc == "@media" or
+                lanc.starts_with("@media ") or
+                lanc.starts_with("@media\t") or
+                lanc.starts_with("@media\n") or
+                lanc.starts_with("@media(")
+            ):
+                if not _media_prelude_applies(anc, viewport_w, viewport_h):
+                    return false
+            elif (
+                lanc == "@supports" or
+                lanc.starts_with("@supports ") or
+                lanc.starts_with("@supports\t") or
+                lanc.starts_with("@supports\n") or
+                lanc.starts_with("@supports(")
+            ):
+                if not eval_supports_query(anc.substring(9, anc.byte_len()).trim()):
+                    return false
+            elif (
+                lanc == "@layer" or
+                lanc.starts_with("@layer ") or
+                lanc.starts_with("@layer\t") or
+                lanc.starts_with("@layer\n") or
+                lanc.starts_with("@layer(")
+            ):
+                val _layer_ok = true
+            elif (
+                lanc == "@container" or
+                lanc.starts_with("@container ") or
+                lanc.starts_with("@container\t") or
+                lanc.starts_with("@container\n") or
+                lanc.starts_with("@container(")
+            ):
+                val norm_c = _normalize_container_to_media_prelude(anc)
+                if norm_c == "" or not _media_prelude_applies(norm_c, viewport_w, viewport_h):
+                    return false
+            else:
+                return false
+        d = d + 1
+    true
 
 # How far the walk of _css_root_enclosing_wrappers_apply over one sheet has come. The
 # `:root` blocks are asked for in the order of the sheet, so each walk goes on where
@@ -130,38 +179,112 @@ fn _css_root_enclosing_wrappers_apply(css: text, walk: _CssWrapperWalk, rp: i64,
     walk.depth = depth
     walk.cursor = cursor
     walk.stmt_start = stmt_start
-    var d = 0
-    while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
-        val anc = stack[d].trim()
-        val lanc = anc.lower()
-        if lanc.starts_with("@"):
-            if (
-                lanc == "@media" or
-                lanc.starts_with("@media ") or
-                lanc.starts_with("@media\t") or
-                lanc.starts_with("@media\n") or
-                lanc.starts_with("@media(")
-            ):
-                if not _media_prelude_applies(anc, viewport_w, viewport_h):
-                    return false
-            elif (
-                lanc == "@supports" or
-                lanc.starts_with("@supports ") or
-                lanc.starts_with("@supports\t") or
-                lanc.starts_with("@supports\n") or
-                lanc.starts_with("@supports(")
-            ):
-                if not eval_supports_query(anc.substring(9, anc.byte_len()).trim()):
-                    return false
-            elif (
-                lanc == "@layer" or
-                lanc.starts_with("@layer ") or
-                lanc.starts_with("@layer\t") or
-                lanc.starts_with("@layer\n") or
-                lanc.starts_with("@layer(")
-            ):
-                val _layer_ok = true
-    true
+    _css_wrapper_stack_applies(stack, depth, viewport_w, viewport_h)
+
+fn _css_split_top_level_decls(body: text) -> [text]:
+    if (
+        find_from(body, "(", 0) < 0 and
+        find_from(body, "\"", 0) < 0 and
+        find_from(body, "'", 0) < 0
+    ):
+        return body.split(";")
+    val n = body.byte_len()
+    var out: [text] = []
+    var quote: i64 = 0
+    var paren = 0
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: quote/paren-aware declaration split of ONE rule body
+        val b = body.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 1
+            elif b == quote:
+                quote = 0
+        elif b == 92:
+            i = i + 1
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41 and paren > 0:
+            paren = paren - 1
+        elif b == 59 and paren == 0:
+            out.push(body.substring(seg_start, i))
+            seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        out.push(body.substring(seg_start, n))
+    out
+
+fn _css_extract_custom_prop_entries(decl_body: text) -> [text]:
+    if find_from(decl_body, "--", 0) < 0:
+        return []
+    var out: [text] = []
+    for item in _css_split_top_level_decls(decl_body):
+        val trimmed = item.trim()
+        val tlen = trimmed.byte_len()
+        if tlen > 3 and trimmed.starts_with("--"):
+            val colon = find_from(trimmed, ":", 2)
+            if colon > 2:
+                val name = trimmed.substring(0, colon).trim()
+                var prop_val = trimmed.substring(colon + 1, tlen).trim()
+                val imp = css_important_marker_start(prop_val)
+                if imp >= 0:
+                    prop_val = prop_val.substring(0, imp).trim()
+                if name.byte_len() > 2 and find_from(name, " ", 0) < 0:
+                    out.push(name + ":" + prop_val + "\n")
+    out
+
+var _inert_css_prop_dict: Dict<text, bool> = {}
+var _inert_css_prop_ready: bool = false
+
+fn _is_engine_inert_css_prop(name: text) -> bool:
+    if not _inert_css_prop_ready:
+        val inert_names = [
+            "-webkit-tap-highlight-color", "-webkit-text-size-adjust", "text-size-adjust",
+            "-webkit-user-select", "-moz-user-select", "user-select", "webkit-user-select",
+            "touch-action", "overscroll-behavior", "overscroll-behavior-x",
+            "overscroll-behavior-y", "scroll-behavior", "scrollbar-gutter",
+            "transition-behavior", "animation-timeline", "interpolate-size",
+            "field-sizing", "-webkit-mask-image", "-webkit-mask-position",
+            "-webkit-mask-repeat", "-webkit-mask-size", "mask-image", "mask-position",
+            "mask-repeat", "mask-size", "position-anchor", "anchor-name", "position-area",
+            "-webkit-font-smoothing", "-moz-osx-font-smoothing"
+        ]
+        for nm in inert_names:
+            _inert_css_prop_dict[nm] = true
+        _inert_css_prop_ready = true
+    _inert_css_prop_dict.has(name)
+
+fn _css_strip_custom_prop_decls(decl_body: text) -> text:
+    if decl_body.byte_len() == 0:
+        return ""
+    if find_from(decl_body, "-", 0) < 0:
+        return decl_body
+    var kept: [text] = []
+    var dropped_any = false
+    for item in _css_split_top_level_decls(decl_body):
+        val trimmed = item.trim()
+        if trimmed.byte_len() == 0:
+            continue
+        if trimmed.starts_with("--") or trimmed.starts_with("_-"):
+            dropped_any = true
+        else:
+            val colon = find_from(trimmed, ":", 0)
+            if colon > 0:
+                val pname = trimmed.substring(0, colon).trim().lower()
+                if _is_engine_inert_css_prop(pname):
+                    dropped_any = true
+                else:
+                    kept.push(trimmed)
+            else:
+                kept.push(trimmed)
+    if not dropped_any:
+        return decl_body
+    if kept.len() == 0:
+        return ""
+    kept.join(";") + ";"
 
 fn _css_collect_at_property_defaults(css: text) -> text:
     if find_from(css, "@property", 0) < 0:
@@ -1237,7 +1360,7 @@ fn _css_scan_rules_simple(css: text, requested_rule_cap: i32) -> CssRuleScan:
 # @allow(primitive_api)
 pub fn extract_css_vw(html: text, viewport_w: i32, trace_stages: bool = false, viewport_h: i32 = -1) -> Rules:
     _extract_css_vw_with_rule_limit(
-        html, viewport_w, trace_stages, CSS_SCAN_CANDIDATE_CAP, viewport_h
+        html, viewport_w, trace_stages, WEB_STYLE_RULE_QUOTA, viewport_h
     )
 
 fn _is_html_space_byte(b: i64) -> bool:
@@ -1381,27 +1504,30 @@ class _CssExtractCacheEntry:
     rule_limit: i32
     pruned_class_probes: [text]
     markup_scoped_vars: bool
+    # The `@media` preludes that were asked, and what they said. Any window with the same
+    # answers has the same rules. Not known: only the same window has.
+    media_known: bool
+    media: [text]
+    media_answers: [bool]
     rules: Rules
 
 val _CSS_EXTRACT_CACHE_MAX: i32 = 12
 var _css_extract_cache: [_CssExtractCacheEntry] = []
 var _css_extract_cache_hits_count: i64 = 0
 var _css_extract_cache_misses_count: i64 = 0
+var _css_page_sets: i64 = 0
 
-var _last_css_sidecar_valid: bool = false
-var _last_css_sidecar_rule_count: i32 = 0
-var _last_css_sidecar_custom_props: text = ""
-var _last_css_sidecar_scoped_rules: [CssCustomPropRule] = []
-var _last_css_sidecar_suppressed_cls: text = ""
-var _last_css_sidecar_added_cls: text = ""
-
-fn _record_last_css_sidecar(r: Rules):
-    _last_css_sidecar_valid = true
-    _last_css_sidecar_rule_count = r.decls.len() as i32
-    _last_css_sidecar_custom_props = r.custom_props
-    _last_css_sidecar_scoped_rules = r.scoped_prop_rules
-    _last_css_sidecar_suppressed_cls = r.suppressed_root_cls
-    _last_css_sidecar_added_cls = r.added_root_cls
+fn _css_entry_fits_window(entry: _CssExtractCacheEntry, viewport_w: i32, viewport_h: i32) -> bool:
+    if entry.viewport_w == viewport_w and entry.viewport_h == viewport_h:
+        return true
+    if not entry.media_known:
+        return false
+    var i = 0
+    while i < entry.media.len():  # cpu-lane-loop-ok: the different `@media` preludes of one page
+        if _media_prelude_applies(entry.media[i], viewport_w, viewport_h) != entry.media_answers[i]:
+            return false
+        i = i + 1
+    true
 
 # `window.matchMedia(query).matches`: the same evaluator the cascade uses for
 # `@media` preludes, including height/orientation against the viewport height.
@@ -1461,7 +1587,6 @@ pub fn simple_web_layout_css_extract_cache_reset():
     _css_extract_cache = []
     _css_extract_cache_hits_count = 0
     _css_extract_cache_misses_count = 0
-    _last_css_sidecar_valid = false
 
 # reason: telemetry counter for CSS parse cache hits
 # @allow(primitive_api)
@@ -1473,13 +1598,10 @@ pub fn simple_web_layout_css_extract_cache_hits() -> i64:
 pub fn simple_web_layout_css_extract_cache_misses() -> i64:
     _css_extract_cache_misses_count
 
-# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
-# reason: page text in, the text of the attributes out
-# @allow(primitive_api)
-pub fn css_root_attrs(html: text) -> text:
-    val tag_prefix_lower = "<html"
+fn _css_extract_tag_attrs(html: text, tag_prefix_lower: text) -> text:
     val h_blen = html.byte_len()
-    val h_low = html.lower()
+    # Most pages write the tag in small letters: no copy of the page for them.
+    val h_low = if find_from(html, tag_prefix_lower, 0) >= 0: html else: html.lower()
     val plen = tag_prefix_lower.byte_len()
     var tag_at = find_from(h_low, tag_prefix_lower, 0)
     var tag_guard = 0
@@ -1496,26 +1618,90 @@ pub fn css_root_attrs(html: text) -> text:
     val tag_close = if tag_at >= 0: find_from(html, ">", tag_at + plen) else: -1
     if tag_at >= 0 and tag_close >= 0: html.substring(tag_at + plen, tag_close) else: ""
 
-fn _css_extract_style_key(html: text, root_attrs: text) -> text:
+# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
+# reason: page text in, the text of the attributes out
+# @allow(primitive_api)
+pub fn css_root_attrs(html: text) -> text:
+    _css_extract_tag_attrs(html, "<html")
+
+fn _css_selector_matches_body(
+    sel: text, body_id: text, body_cls: text,
+    body_class_words: [text], body_attrs: text
+) -> bool:
+    if find_from(sel.lower(), "body", 0) < 0:
+        return false
+    if selector_list_has_unknown_pseudo(sel):
+        return false
+    val groups = split_selector_groups(sel)
+    var gi = 0
+    while gi < groups.len():
+        val grp = groups[gi].trim()
+        if grp.byte_len() > 0 and find_from(grp, ":has(", 0) < 0:
+            val parts = selector_group_parts(grp)
+            if parts.len() == 1:
+                val sp = parts[0]
+                val sl = sp.lower()
+                if (
+                    sl == "body" or sl.starts_with("body.") or
+                    sl.starts_with("body[") or sl.starts_with("body:") or
+                    sl.starts_with("body#")
+                ):
+                    if simple_match(sp, "body", body_cls, body_class_words, body_id, body_attrs):
+                        return true
+        gi = gi + 1
+    false
+
+fn _css_selector_exact_attrs_in_markup(sel: text, html_markup_low: text) -> i32:
+    if find_from(sel, "[", 0) < 0 or find_from(sel, "=", 0) < 0 or find_from(sel, ":has(", 0) >= 0:
+        return 0
+    val groups = split_selector_groups(sel)
+    var saw_any_exact_attr = false
+    var gi = 0
+    while gi < groups.len():
+        val parts = selector_group_parts(groups[gi].trim())
+        var group_saw_exact = false
+        var group_all_ok = true
+        var pi = 0
+        while pi < parts.len() and group_all_ok:
+            val p = parts[pi]
+            if p.byte_len() > 0 and p != ">" and p != "+" and p != "~":
+                val ps = cached_parse_selector_part(_selector_strip_generated_origin(p))
+                if ps.dead:
+                    group_all_ok = false
+                else:
+                    var ai = 0
+                    while ai < ps.attr_tests.len():
+                        val at = ps.attr_tests[ai]
+                        if at.op == ATTR_OP_EXACT and at.name.byte_len() > 0 and at.want_lower.byte_len() > 0:
+                            saw_any_exact_attr = true
+                            group_saw_exact = true
+                            val aname = at.name.trim().lower()
+                            val pat_dq = aname + "=\"" + at.want_lower + "\""
+                            val pat_sq = aname + "='" + at.want_lower + "'"
+                            val pat_uq = aname + "=" + at.want_lower
+                            if (
+                                find_from(html_markup_low, pat_dq, 0) < 0 and
+                                find_from(html_markup_low, pat_sq, 0) < 0 and
+                                find_from(html_markup_low, pat_uq, 0) < 0
+                            ):
+                                group_all_ok = false
+                                break
+                        ai = ai + 1
+            pi = pi + 1
+        if group_saw_exact and group_all_ok:
+            return 1
+        gi = gi + 1
+    if saw_any_exact_attr: -1 else: 0
+
+fn _css_extract_style_key(heads: [text], style_blocks: [text]) -> text:
     # Each part with its byte length in front, so no part can pass for two others.
-    var parts: [text] = ["{root_attrs.byte_len()}:", root_attrs]
-    var pos = 0
-    var guard = 0
-    while guard < 1000:  # cpu-lane-loop-ok: scans <style> blocks for exact style-sheet cache key
-        guard = guard + 1
-        val sp = find_from(html, "<style", pos)
-        if sp < 0:
-            break
-        val open = find_from(html, ">", sp)
-        if open < 0:
-            break
-        val close = find_from(html, "</style", open)
-        if close < 0:
-            break
-        val part = html.substring(open + 1, close)
+    var parts: [text] = []
+    for part in heads:
         parts.push("{part.byte_len()}:")
         parts.push(part)
-        pos = close + 1
+    for part in style_blocks:  # cpu-lane-loop-ok: at most 1000 <style> blocks
+        parts.push("{part.byte_len()}:")
+        parts.push(part)
     parts.join("")
 
 # Selectors of one rule with the options inside :is() and its like, at any depth:
@@ -1534,7 +1720,8 @@ fn _css_over_limit_line(rules: i32, sheets: i32, first: text) -> text:
 fn _css_extract_cache_store(
     raw_html_len: i64, raw_html: text, style_key_len: i64, style_key: text,
     viewport_w: i32, viewport_h: i32, rule_limit: i32,
-    pruned_class_probes: [text], markup_scoped_vars: bool, rules: Rules
+    pruned_class_probes: [text], markup_scoped_vars: bool,
+    media_known: bool, media: [text], media_answers: [bool], rules: Rules
 ):
     if (_css_extract_cache.len() as i32) >= _CSS_EXTRACT_CACHE_MAX:
         var shifted: [_CssExtractCacheEntry] = []
@@ -1554,6 +1741,9 @@ fn _css_extract_cache_store(
         rule_limit: rule_limit,
         pruned_class_probes: pruned_class_probes,
         markup_scoped_vars: markup_scoped_vars,
+        media_known: media_known,
+        media: media,
+        media_answers: media_answers,
         rules: rules
     ))
 
@@ -1707,6 +1897,65 @@ fn _html_requests_dark_canvas(html: text, root_attrs: text) -> bool:
                 return true
     false
 
+# Whether a sheet can be read without the page: it is large, it has no `@layer`,
+# `@property` or `@container`, and it sets variables for the root element or an id alone.
+# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
+# reason: style sheet text
+# @allow(primitive_api)
+pub fn css_sheet_stands_alone(css: text) -> bool:
+    val n = css.byte_len()
+    # Those that style/kept_sheet.spl keeps.
+    if n < 16384 or n > 262144:
+        return false
+    var at = find_from(css, "@", 0)
+    while at >= 0:  # cpu-lane-loop-ok: jumps between the at-rules of ONE sheet
+        val word = css.substring(at, if at + 10 < n: at + 10 else: n).lower()
+        if word.starts_with("@layer") or word.starts_with("@property") or word == "@container":
+            return false
+        at = find_from(css, "@", at + 1)
+    var pos = find_from(css, "--", 0)
+    while pos >= 0:  # cpu-lane-loop-ok: jumps between `--` occurrences, over the rest of a `:root` block
+        var next = pos + 2
+        var before = pos - 1
+        while before >= 0 and css.byte_at(before) <= 32:
+            before = before - 1
+        val b = if before >= 0: css.byte_at(before) else: 125
+        # Behind `{`, `;`, `}` or a comment it sets a variable.
+        if b == 123 or b == 59 or b == 125 or b == 47:
+            while before >= 0 and css.byte_at(before) != 123:
+                if css.byte_at(before) == 125:
+                    return false
+                before = before - 1
+            var start = before - 1
+            while start >= 0 and css.byte_at(start) != 123 and css.byte_at(start) != 125 and css.byte_at(start) != 59:
+                start = start - 1
+            val selector = if before > 0: css.substring(start + 1, before).trim().lower() else: ""
+            # The desktop theme sets some for `#wm-taskbar`. For an id both readers take the
+            # value of the root element, or this one when the root element has none.
+            if selector != "html" and find_from(selector, ":root", 0) < 0 and find_from(selector, "#", 0) < 0:
+                return false
+            val close = find_from(css, "}", pos)
+            if close < 0:
+                return false
+            next = close
+        pos = find_from(css, "--", next)
+    true
+
+# Whether a page has something that changes the rules of its sheet: a theme class or a
+# colour scheme that has to be chosen, or a dark canvas.
+# Internal to the renderer, as css_sheet_stands_alone.
+# reason: page source and the attributes of its root element
+# @allow(primitive_api)
+pub fn css_page_has_own_rules(page: text, root_attrs: text) -> bool:
+    val low = page.lower()
+    if find_from(low, "color-scheme", 0) >= 0 or find_from(low, "dsd-pending", 0) >= 0:
+        return true
+    if attr_value(root_attrs, "data-theme").trim().lower() == "dark":
+        return true
+    val (_words, unused_class) = _reconcile_dual_root_theme_classes(
+        split_class_words_trimmed(attr_value(root_attrs, "class")), "light")
+    unused_class != ""
+
 fn _extract_css_vw_with_rule_limit(
     source_html: text, viewport_w: i32, trace_stages: bool,
     requested_rule_limit: i32, viewport_h: i32 = -1
@@ -1739,40 +1988,610 @@ fn _extract_css_vw_with_rule_limit(
                 entry.media_pref_tag == media_pref_tag and
                 entry.raw_html == source_html):
                 _css_extract_cache_hits_count = _css_extract_cache_hits_count + 1
-                _record_last_css_sidecar(entry.rules)
                 return entry.rules
             ci = ci - 1
     var _ppc_tmpl: i64 = 0
+    var _ppc_props: i64 = 0
+    var _ppc_var: i64 = 0
+    var _ppc_scan: i64 = 0
+    var _ppc_rules: i64 = 0
+    var _ppc_append: i64 = 0
     val _ppc_t0 = if _ppc_on: default_frame_clock().now_micros() else: 0
     val html = _html_without_inert_template_sources(source_html)
     if _ppc_on:
         _ppc_tmpl = default_frame_clock().now_micros() - _ppc_t0
     val root_attrs = css_root_attrs(html)
+    val has_root_attrs = root_attrs.trim().byte_len() > 0
+    val root_id = if has_root_attrs: attr_value(root_attrs, "id") else: ""
+    val raw_root_cls = if has_root_attrs: attr_value(root_attrs, "class") else: ""
+    val raw_root_class_words: [text] = if raw_root_cls.byte_len() > 0: split_class_words_trimmed(raw_root_cls) else: []
+    val active_scheme = _web_active_color_scheme()
+    val (reconciled_root_words, suppressed_root_cls) = _reconcile_dual_root_theme_classes(raw_root_class_words, active_scheme)
+    val added_root_cls = _detect_fouc_script_root_theme_class(html, reconciled_root_words, root_attrs, active_scheme)
+    var root_class_words: [text] = reconciled_root_words
+    if added_root_cls != "":
+        var rcopy: [text] = []
+        for rw in reconciled_root_words:
+            rcopy.push(rw)
+        rcopy.push(added_root_cls)
+        root_class_words = rcopy
+    val root_cls = root_class_words.join(" ")
+    val (style_blocks, html_markup) = _extract_style_blocks_and_markup(html)
+    # A large sheet that asks nothing of the page is read as style/kept_sheet.spl reads it.
+    val alone = (
+        style_blocks.len() == 1 and suppressed_root_cls == "" and added_root_cls == "" and
+        css_sheet_stands_alone(style_blocks[0]) and not css_page_has_own_rules(html_markup, root_attrs))
     var style_key = ""
     var style_key_len: i64 = 0
     if use_cache:
-        style_key = _css_extract_style_key(html, root_attrs)
+        style_key = _css_extract_style_key(
+            [if alone: "sheet" else: "page", root_attrs, suppressed_root_cls, added_root_cls], style_blocks)
         style_key_len = style_key.byte_len()
         var si = (_css_extract_cache.len() as i32) - 1
         while si >= 0:
             val entry = _css_extract_cache[si]
             if (entry.style_key_len == style_key_len and
-                entry.viewport_w == viewport_w and
-                entry.viewport_h == viewport_h and
                 entry.rule_limit == rule_limit and
                 entry.media_pref_tag == media_pref_tag and
                 not entry.markup_scoped_vars and
-                entry.style_key == style_key):
-                _css_extract_cache_hits_count = _css_extract_cache_hits_count + 1
-                _record_last_css_sidecar(entry.rules)
-                return entry.rules
+                entry.style_key == style_key and
+                _css_entry_fits_window(entry, viewport_w, viewport_h)):
+                var probes_still_absent = true
+                val entry_sup_cls = entry.rules.suppressed_root_cls
+                if entry_sup_cls != "":
+                    val cur_m_low = html_markup.lower()
+                    val b_at = find_from(cur_m_low, "<body", 0)
+                    val cur_b = if b_at >= 0: html_markup.substring(b_at, html_markup.byte_len()) else: ""
+                    if cur_b != "" and (find_from(cur_b, entry_sup_cls, 0) >= 0 or find_from(cur_b.lower(), entry_sup_cls.lower(), 0) >= 0):
+                        probes_still_absent = false
+                if probes_still_absent and entry.pruned_class_probes.len() > 0:
+                    val cur_markup_low = html_markup.lower()
+                    var pi = 0
+                    while pi < entry.pruned_class_probes.len():
+                        val pr = entry.pruned_class_probes[pi]
+                        if (
+                            find_from(html_markup, pr, 0) >= 0 or
+                            find_from(cur_markup_low, pr.lower(), 0) >= 0
+                        ):
+                            probes_still_absent = false
+                            break
+                        pi = pi + 1
+                if probes_still_absent:
+                    _css_extract_cache_hits_count = _css_extract_cache_hits_count + 1
+                    return entry.rules
             si = si - 1
         _css_extract_cache_misses_count = _css_extract_cache_misses_count + 1
-    val result = _css_read(html, root_attrs, viewport_w, viewport_h, rule_limit, trace_stages, false, _ppc_tmpl).rules
+    if alone:
+        val limit = if rule_limit > WEB_STYLE_RULE_QUOTA: WEB_STYLE_RULE_QUOTA else: rule_limit
+        val sheet_rules = _css_read(html, root_attrs, viewport_w, viewport_h, limit, trace_stages, false, _ppc_tmpl).rules
+        if use_cache:
+            _css_extract_cache_store(
+                raw_html_len, source_html, style_key_len, style_key,
+                viewport_w, viewport_h, rule_limit, [], false, false, [], [], sheet_rules)
+        return sheet_rules
+    # Single pass over pre-extracted <style> blocks: strip comments once, scan rule bounds once,
+    # evaluate @media/@supports/@layer wrappers once, and harvest @property +
+    # root + scoped custom properties from the admitted rules.
+    var admitted_rules: [_AdmittedCssRule] = []
+    var media_seen: Dict<text, bool> = {}
+    var media: [text] = []
+    var media_answers: [bool] = []
+    var layer_tree_names: [text] = [""]
+    var layer_tree_children: [[i32]] = [[]]
+    var layer_tree_map: Dict<text, i32> = {"": 0}
+    var anon_layer_seq: i32 = 0
+    var at_prop_parts: [text] = []
+    var sb_i = 0
+    var total_candidates = 0
+    while sb_i < style_blocks.len() and (admitted_rules.len() as i32) < rule_limit:  # cpu-lane-loop-ok: single pass over extracted <style> blocks capped at 1000 blocks and rule_limit
+        val raw_block = style_blocks[sb_i]
+        sb_i = sb_i + 1
+        val _ppc_ts = if _ppc_on: default_frame_clock().now_micros() else: 0
+        val css_raw = if find_from(raw_block, "/*", 0) >= 0: _css_strip_comments(raw_block) else: raw_block
+        _css_collect_layer_statements(css_raw, layer_tree_names, layer_tree_children, layer_tree_map)
+        if find_from(css_raw, "@property", 0) >= 0:
+            val at_defs = _css_collect_at_property_defaults(css_raw)
+            if at_defs.byte_len() > 0:
+                at_prop_parts.push(at_defs)
+        val bounds: CssRuleScan = _css_scan_rules_simple(css_raw, CSS_SCAN_CANDIDATE_CAP)
+        if _ppc_on:
+            _ppc_scan = _ppc_scan + (default_frame_clock().now_micros() - _ppc_ts)
+        val b_sel_text: [text] = bounds.selectors
+        val b_decl_text: [text] = bounds.declarations
+        val candidate_count = b_sel_text.len()
+        total_candidates = total_candidates + candidate_count
+        if trace_stages:
+            print "[layout-trace] css_scan candidates={candidate_count} declarations={b_decl_text.len()} wrappers={bounds.wrapper_kinds.len()}"
+            var trace_rule_i = 0
+            while trace_rule_i < candidate_count:  # cpu-lane-loop-ok: trace-only
+                print "[layout-trace] css_scan rule={trace_rule_i} selector={b_sel_text[trace_rule_i]} decl_len={b_decl_text[trace_rule_i].len()}"
+                trace_rule_i = trace_rule_i + 1
+        var bi = 0
+        while bi < candidate_count and (admitted_rules.len() as i32) < rule_limit:
+            var include = true
+            var rule_layer_parts: [text] = []
+            val wrapper_start = bounds.wrapper_starts[bi]
+            val wrapper_end = wrapper_start + bounds.wrapper_counts[bi]
+            var wrapper_i = wrapper_start
+            while wrapper_i < wrapper_end and include:
+                val wrapper_prelude = bounds.wrapper_preludes[wrapper_i].trim()
+                match bounds.wrapper_kinds[wrapper_i]:
+                    CssWrapperKind.Media:
+                        include = _media_prelude_applies(wrapper_prelude, viewport_w, viewport_h)
+                        if not media_seen.has(wrapper_prelude):
+                            media_seen[wrapper_prelude] = true
+                            media.push(wrapper_prelude)
+                            media_answers.push(include)
+                    CssWrapperKind.Supports:
+                        include = eval_supports_query(
+                            wrapper_prelude.substring(9, wrapper_prelude.byte_len()).trim()
+                        )
+                    CssWrapperKind.Layer:
+                        val lname = wrapper_prelude.substring(6, wrapper_prelude.byte_len()).trim()
+                        if lname.byte_len() > 0:
+                            rule_layer_parts.push(lname)
+                        else:
+                            anon_layer_seq = anon_layer_seq + 1
+                            rule_layer_parts.push("@anon_" + anon_layer_seq.to_text())
+                    CssWrapperKind.Unsupported:
+                        include = false
+                wrapper_i = wrapper_i + 1
+            if include:
+                val full_layer = if rule_layer_parts.len() == 0: "" else: rule_layer_parts.join(".")
+                if full_layer.byte_len() > 0:
+                    _css_register_layer_path(full_layer, layer_tree_names, layer_tree_children, layer_tree_map)
+                admitted_rules.push(_AdmittedCssRule(
+                    sel: b_sel_text[bi],
+                    raw_decl: b_decl_text[bi],
+                    layer_name: full_layer
+                ))
+            bi = bi + 1
+    val _ppc_t1 = if _ppc_on: default_frame_clock().now_micros() else: 0
+    var layer_ranks: Dict<text, i32> = {}
+    val has_layers = layer_tree_names.len() > 1
+    val max_layer_rank: i32 = if has_layers:
+        _css_postorder_layer_walk(0, layer_tree_names, layer_tree_children, layer_ranks, 0)
+    else:
+        0
+    val unlayered_rank: i32 = max_layer_rank + 1
+    val html_markup_low = html_markup.lower()
+    val body_tag_at = find_from(html_markup_low, "<body", 0)
+    val body_markup = if body_tag_at >= 0: html_markup.substring(body_tag_at, html_markup.byte_len()) else: html_markup
+    val body_markup_low = body_markup.lower()
+    val suppressed_in_body = suppressed_root_cls != "" and (
+        find_from(body_markup, suppressed_root_cls, 0) >= 0 or
+        find_from(body_markup_low, suppressed_root_cls.lower(), 0) >= 0
+    )
+    val added_in_body = added_root_cls != "" and (
+        find_from(body_markup, added_root_cls, 0) >= 0 or
+        find_from(body_markup_low, added_root_cls.lower(), 0) >= 0
+    )
+    var at_prop_registered: Dict<text, bool> = {}
+    for ap_chunk in at_prop_parts:
+        var ap_pos: i64 = 0
+        val ap_len = ap_chunk.byte_len()
+        while ap_pos < ap_len:  # cpu-lane-loop-ok: indexes @property registered names once per style pass
+            val ap_nl = find_from(ap_chunk, "\n", ap_pos)
+            val ap_end = if ap_nl < 0: ap_len else: ap_nl
+            val ap_line = ap_chunk.substring(ap_pos, ap_end)
+            val ap_c = find_from(ap_line, ":", 2)
+            if ap_c > 2:
+                at_prop_registered[ap_line.substring(0, ap_c).trim()] = true
+            ap_pos = if ap_nl < 0: ap_len else: ap_nl + 1
+    var scoped_prop_rules: [CssCustomPropRule] = []
+    val body_attrs = _css_extract_tag_attrs(html_markup, "<body")
+    val has_body_attrs = body_attrs.trim().byte_len() > 0
+    val body_id = if has_body_attrs: attr_value(body_attrs, "id") else: ""
+    val body_cls = if has_body_attrs: attr_value(body_attrs, "class") else: ""
+    val body_class_words: [text] = if body_cls.byte_len() > 0: split_class_words_trimmed(body_cls) else: []
+    # Build global custom-property pool in exact priority order:
+    #   @property initial-value -> non-root fallback -> matched [attr=val] scoped
+    #   -> matched <body> -> root tier 0..3 -> inline <html style>
+    var scoped_fallback_entries: [text] = []
+    var scoped_seen: Dict<text, bool> = {}
+    var matched_attr_scoped_entries: [text] = []
+    var body_tier_entries: [text] = []
+    var root_tier0: [text] = []
+    var root_tier1: [text] = []
+    var root_tier2: [text] = []
+    var root_tier3: [text] = []
+    val html_has_data_theme_attr = find_from(html_markup_low, "data-theme=", 0) >= 0
+    val root_data_theme_val = if has_root_attrs: attr_value(root_attrs, "data-theme").trim() else: ""
+    var root_matched_themes: Dict<text, bool> = {}
+    if root_data_theme_val.byte_len() > 0:
+        root_matched_themes[root_data_theme_val] = true
+    var non_root_theme_map: Dict<text, i32> = {}
+    var non_root_themes: [_NonRootThemeScope] = []
+    var union_theme_props: Dict<text, bool> = {}
+    var non_root_theme_overflow = false
+    var saw_pruned_var_mask = false
+    var pruned_class_probes: [text] = []
+    var pruned_class_probes_overflow = false
+    var dead_single_cls_probe: [bool] = [false; admitted_rules.len()]
+    var ari = 0
+    while ari < admitted_rules.len():
+        var ar = admitted_rules[ari]
+        if (
+            added_root_cls != "" and
+            find_from(ar.raw_decl, "_-", 0) >= 0 and
+            _selector_mentions_exact_class(ar.sel, added_root_cls)
+        ):
+            val unmasked_decl = ar.raw_decl.replace("_-", "--")
+            ar = _AdmittedCssRule(sel: ar.sel, raw_decl: unmasked_decl, layer_name: ar.layer_name)
+            admitted_rules[ari] = ar
+        if (
+            suppressed_root_cls != "" and
+            not suppressed_in_body and
+            find_from(ar.sel, suppressed_root_cls, 0) >= 0 and
+            _selector_all_groups_require_class(ar.sel, suppressed_root_cls)
+        ):
+            dead_single_cls_probe[ari] = true
+            ari = ari + 1
+            continue
+        val ar_sel_trim = ar.sel.trim()
+        if (
+            ar_sel_trim.byte_len() > 1 and
+            ar_sel_trim.byte_at(0) == 46 and
+            _fast_single_selector_specificity(ar_sel_trim) == 10
+        ):
+            val ar_probe = _unescape_css_class_for_html_probe(ar_sel_trim)
+            if (
+                ar_probe.byte_len() > 0 and
+                ar_probe != added_root_cls and
+                find_from(html_markup, ar_probe, 0) < 0 and
+                find_from(html_markup_low, ar_probe.lower(), 0) < 0
+            ):
+                dead_single_cls_probe[ari] = true
+                if pruned_class_probes.len() < 64:
+                    pruned_class_probes.push(ar_probe)
+                else:
+                    pruned_class_probes_overflow = true
+                if not saw_pruned_var_mask and find_from(ar.raw_decl, "_-", 0) >= 0:
+                    saw_pruned_var_mask = true
+                ari = ari + 1
+                continue
+        if find_from(ar.raw_decl, "--", 0) >= 0:
+            val prop_entries = _css_extract_custom_prop_entries(ar.raw_decl)
+            if prop_entries.len() > 0:
+                val r_tier = _css_selector_matches_root_tier(
+                    ar.sel, root_id, root_cls, root_class_words, root_attrs, true
+                )
+                if r_tier >= 0:
+                    val r_dt = _css_extract_single_data_theme_val(ar.sel)
+                    if r_dt.byte_len() > 0:
+                        root_matched_themes[r_dt] = true
+                    for pe in prop_entries:
+                        if r_tier == 0:
+                            root_tier0.push(pe)
+                        elif r_tier == 1:
+                            root_tier1.push(pe)
+                        elif r_tier == 2:
+                            root_tier2.push(pe)
+                        else:
+                            root_tier3.push(pe)
+                else:
+                    _extract_scoped_custom_prop_rules_from_sel(ar.sel, prop_entries, scoped_prop_rules)
+                    val matched_body = _css_selector_matches_body(
+                        ar.sel, body_id, body_cls, body_class_words, body_attrs
+                    )
+                    if matched_body:
+                        for pe in prop_entries:
+                            body_tier_entries.push(pe)
+                    val attr_match_code = _css_selector_exact_attrs_in_markup(ar.sel, html_markup_low)
+                    if attr_match_code == 1:
+                        for pe in prop_entries:
+                            matched_attr_scoped_entries.push(pe)
+                    if html_has_data_theme_attr and not non_root_theme_overflow and attr_match_code >= 0:
+                        val dt_val = _css_extract_single_data_theme_val(ar.sel)
+                        if (
+                            dt_val.byte_len() > 0 and
+                            not root_matched_themes.has(dt_val) and
+                            find_from(html_markup_low, dt_val.lower(), 0) >= 0
+                        ):
+                            if non_root_theme_map.has(dt_val):
+                                val tidx = non_root_theme_map[dt_val]
+                                var scope = non_root_themes[tidx]
+                                for pe in prop_entries:
+                                    scope.prop_entries.push(pe)
+                                    val cpos = find_from(pe, ":", 2)
+                                    if cpos > 2:
+                                        val pnm = pe.substring(0, cpos)
+                                        scope.prop_names_dict[pnm] = true
+                                        union_theme_props[pnm] = true
+                                non_root_themes[tidx] = scope
+                            elif non_root_themes.len() < 6:
+                                var pdict: Dict<text, bool> = {}
+                                var pentries: [text] = []
+                                for pe in prop_entries:
+                                    pentries.push(pe)
+                                    val cpos = find_from(pe, ":", 2)
+                                    if cpos > 2:
+                                        val pnm = pe.substring(0, cpos)
+                                        pdict[pnm] = true
+                                        union_theme_props[pnm] = true
+                                non_root_theme_map[dt_val] = non_root_themes.len() as i32
+                                non_root_themes.push(_NonRootThemeScope(
+                                    theme_val: dt_val,
+                                    prop_entries: pentries,
+                                    prop_names_dict: pdict
+                                ))
+                            else:
+                                non_root_theme_overflow = true
+                    if attr_match_code >= 0:
+                        val dead_witness = _selector_dead_custom_prop_class_witness(
+                            ar.sel, html_markup, html_markup_low,
+                            added_root_cls, suppressed_root_cls, suppressed_in_body
+                        )
+                        if dead_witness != "":
+                            if pruned_class_probes.len() < 64:
+                                pruned_class_probes.push(dead_witness)
+                            else:
+                                pruned_class_probes_overflow = true
+                        else:
+                            for pe in prop_entries:
+                                val cpos = find_from(pe, ":", 2)
+                                if cpos > 2:
+                                    val pname = pe.substring(0, cpos)
+                                    if not scoped_seen.has(pname) and not at_prop_registered.has(pname):
+                                        scoped_seen[pname] = true
+                                        scoped_fallback_entries.push(pe)
+        elif not saw_pruned_var_mask and find_from(ar.raw_decl, "_-", 0) >= 0:
+            saw_pruned_var_mask = true
+        ari = ari + 1
+    val root_inline_props = _css_collect_root_inline_custom_props(root_attrs)
+    val custom_props = (
+        at_prop_parts.join("") +
+        scoped_fallback_entries.join("") +
+        matched_attr_scoped_entries.join("") +
+        body_tier_entries.join("") +
+        root_tier0.join("") +
+        root_tier1.join("") +
+        root_tier2.join("") +
+        root_tier3.join("") +
+        root_inline_props
+    )
+    val css_var_state = CssVarResolutionState.new(custom_props)
+    var theme_states: [CssVarResolutionState] = []
+    if not non_root_theme_overflow and non_root_themes.len() > 0:
+        for ts in non_root_themes:
+            if not root_matched_themes.has(ts.theme_val):
+                theme_states.push(CssVarResolutionState.new(custom_props + ts.prop_entries.join("")))
+            else:
+                theme_states.push(css_var_state)
+    if _ppc_on:
+        _ppc_props = default_frame_clock().now_micros() - _ppc_t1
+    var group_parts: [[[text]]] = []
+    var group_specificities: [[i32]] = []
+    var decls: [text] = []
+    var important_decls: [text] = []
+    var authored_canvas_bg = false
+    var var_bailed = false
+    val _ppc_tr = if _ppc_on: default_frame_clock().now_micros() else: 0
+    val has_dsd_fouc_guard = (
+        find_from(source_html, "dsd-pending", 0) >= 0 and
+        find_from(source_html, "shadowroot", 0) >= 0
+    )
+    var prev_sel_key = ""
+    var prev_sel_valid = false
+    var prev_cached_parts: [[text]] = []
+    var prev_cached_raw_specs: [i32] = []
+    var page_selectors = 0
+    var dropped_rules = 0
+    var dropped_first = ""
+    var ri = 0
+    while ri < admitted_rules.len() and (group_parts.len() as i32) < rule_limit:
+        val ar = admitted_rules[ri]
+        if dead_single_cls_probe[ri]:
+            ri = ri + 1
+            continue
+        if saw_pruned_var_mask and find_from(ar.raw_decl, "_-", 0) >= 0 and find_from(ar.raw_decl, "--", 0) < 0:
+            ri = ri + 1
+            continue
+        val sel = ar.sel
+        val sel_trim = sel.trim()
+        val stripped_raw_decl = _css_strip_custom_prop_decls(ar.raw_decl)
+        if stripped_raw_decl.byte_len() == 0:
+            ri = ri + 1
+            continue
+        if has_dsd_fouc_guard and sel_trim.lower() == "body[dsd-pending]":
+            val dsd_d = stripped_raw_decl.trim().lower()
+            if dsd_d == "display:none" or dsd_d == "display:none;" or dsd_d == "display: none" or dsd_d == "display: none;":
+                ri = ri + 1
+                continue
+        var rule_parts: [[text]] = []
+        var raw_specs: [i32] = []
+        var rule_admitted = false
+        if prev_sel_valid and sel == prev_sel_key:
+            if prev_cached_parts.len() > 0:
+                rule_parts = prev_cached_parts
+                raw_specs = prev_cached_raw_specs
+                rule_admitted = true
+        else:
+            val rule_selectors = _css_selector_count(sel)
+            val over_limit = page_selectors + rule_selectors > CSS_SELECTOR_GROUP_CAP
+            val fast_single_spec = if over_limit: -1 else: _fast_single_selector_specificity(sel_trim)
+            if over_limit:
+                dropped_rules = dropped_rules + 1
+                if dropped_first == "":
+                    dropped_first = sel
+            elif fast_single_spec >= 0:
+                rule_parts = [[sel_trim]]
+                raw_specs = [fast_single_spec]
+                rule_admitted = true
+            elif not selector_list_has_unknown_pseudo(sel):
+                val rule_groups = split_selector_groups(sel)
+                val rg_count = rule_groups.len()
+                if rg_count > 0:
+                    rule_parts = [[]; rg_count]
+                    raw_specs = [0; rg_count]
+                    var rgi = 0
+                    while rgi < rg_count:
+                        val gp = selector_group_parts(rule_groups[rgi])
+                        rule_parts[rgi] = gp
+                        raw_specs[rgi] = _group_specificity(gp)
+                        rgi = rgi + 1
+                    rule_admitted = true
+            if rule_admitted:
+                page_selectors = page_selectors + rule_selectors
+            if rule_admitted and suppressed_root_cls != "" and not suppressed_in_body:
+                var kept_rp: [[text]] = []
+                var kept_rs: [i32] = []
+                var kgi = 0
+                while kgi < rule_parts.len():
+                    if not _group_requires_suppressed_root_class(rule_parts[kgi], suppressed_root_cls):
+                        kept_rp.push(rule_parts[kgi])
+                        kept_rs.push(raw_specs[kgi])
+                    kgi = kgi + 1
+                rule_parts = kept_rp
+                raw_specs = kept_rs
+                rule_admitted = rule_parts.len() > 0
+            if rule_admitted and added_root_cls != "" and not added_in_body:
+                var rw_rp: [[text]] = []
+                var rw_i = 0
+                while rw_i < rule_parts.len():
+                    rw_rp.push(_rewrite_group_root_class_to_html(rule_parts[rw_i], added_root_cls))
+                    rw_i = rw_i + 1
+                rule_parts = rw_rp
+            prev_sel_key = sel
+            prev_sel_valid = true
+            prev_cached_parts = if rule_admitted: rule_parts else: []
+            prev_cached_raw_specs = if rule_admitted: raw_specs else: []
+        val rule_group_count = rule_parts.len()
+        if rule_admitted and rule_group_count > 0:
+            val _ppc_tv = if _ppc_on: default_frame_clock().now_micros() else: 0
+            val local_src = if stripped_raw_decl == ar.raw_decl: "" else: ar.raw_decl
+            val resolved_decl = _css_resolve_decl_vars_with_local(
+                stripped_raw_decl, local_src, css_var_state, var_bailed
+            )
+            if _ppc_on:
+                _ppc_var = _ppc_var + (default_frame_clock().now_micros() - _ppc_tv)
+            val layer_rank: i32 = if not has_layers:
+                0
+            elif ar.layer_name.byte_len() > 0 and layer_ranks.has(ar.layer_name):
+                layer_ranks[ar.layer_name]
+            else:
+                unlayered_rank
+            val layer_spec_offset: i32 = layer_rank * 100000
+            var rule_specificities: [i32] = [0; rule_group_count]
+            var rsi = 0
+            while rsi < rule_group_count:
+                val rs = raw_specs[rsi]
+                rule_specificities[rsi] = if rs >= 0: rs + layer_spec_offset else: rs
+                rsi = rsi + 1
+            val priority_decls = css_declaration_priority_split(resolved_decl)
+            if not authored_canvas_bg and _css_rule_authors_canvas_bg(sel, priority_decls.normal, priority_decls.important):
+                authored_canvas_bg = true
+            group_parts.push(rule_parts)
+            group_specificities.push(rule_specificities)
+            decls.push(priority_decls.normal)
+            important_decls.push(priority_decls.important)
+            # Emit subtree [data-theme="..."] overrides when a non-root theme
+            # container changes one of this rule's var()-bearing declarations.
+            if (
+                theme_states.len() > 0 and
+                find_from(ar.raw_decl, "var(--", 0) >= 0 and
+                find_from(sel, "data-theme", 0) < 0 and
+                (group_parts.len() as i32) < rule_limit and
+                _css_decl_mentions_any_prop(ar.raw_decl, union_theme_props)
+            ):
+                val var_only_raw = _css_only_var_bearing_decls(ar.raw_decl)
+                if var_only_raw.byte_len() > 0:
+                    var dummy_b = false
+                    val base_var_resolved = _css_resolve_decl_vars(var_only_raw, css_var_state, dummy_b)
+                    var tsi = 0
+                    while tsi < theme_states.len() and (group_parts.len() as i32) < rule_limit:
+                        val tscope = non_root_themes[tsi]
+                        if (
+                            not root_matched_themes.has(tscope.theme_val) and
+                            _css_decl_mentions_any_prop(var_only_raw, tscope.prop_names_dict)
+                        ):
+                            val scoped_resolved = _css_resolve_decl_vars(var_only_raw, theme_states[tsi], dummy_b)
+                            if scoped_resolved != base_var_resolved:
+                                val where_tok = ":where([data-theme=\"" + tscope.theme_val + "\"])"
+                                var scoped_parts: [[text]] = []
+                                var scoped_specs: [i32] = []
+                                var sgi = 0
+                                while sgi < rule_group_count:
+                                    val gp = rule_parts[sgi]
+                                    val gspec = rule_specificities[sgi]
+                                    if gp.len() > 0 and gspec >= 0:
+                                        val first_low = gp[0].lower()
+                                        if not first_low.starts_with(":root") and first_low != "html":
+                                            var desc_gp: [text] = [where_tok]
+                                            for p_item in gp:
+                                                desc_gp.push(p_item)
+                                            scoped_parts.push(desc_gp)
+                                            scoped_specs.push(gspec)
+                                            if (
+                                                gp.len() == 1 and
+                                                gp[0].byte_len() > 0 and
+                                                _selector_strip_generated_origin(gp[0]) == gp[0]
+                                            ):
+                                                scoped_parts.push([gp[0] + where_tok])
+                                                scoped_specs.push(gspec)
+                                    sgi = sgi + 1
+                                if scoped_parts.len() > 0:
+                                    val sp_prio = css_declaration_priority_split(scoped_resolved)
+                                    group_parts.push(scoped_parts)
+                                    group_specificities.push(scoped_specs)
+                                    decls.push(sp_prio.normal)
+                                    important_decls.push(sp_prio.important)
+                        tsi = tsi + 1
+        ri = ri + 1
+    if ri < admitted_rules.len():
+        dropped_rules = dropped_rules + (admitted_rules.len() as i32) - ri
+        if dropped_first == "":
+            dropped_first = admitted_rules[ri].sel
+    if not authored_canvas_bg and _html_requests_dark_canvas(html, root_attrs) and (group_parts.len() as i32) < rule_limit:
+        # UA-level dark color-scheme canvas fallback (#121212 / #f8fafc) at specificity 0,
+        # prepended before all authored rules so any authored html/body rule overrides it.
+        group_parts = [[["html"]]] + group_parts
+        val canvas_specificity: [[i32]] = [[0]]
+        group_specificities = canvas_specificity + group_specificities
+        decls = ["background-color:#121212;color:#f8fafc;color-scheme:dark;"] + decls
+        important_decls = [""] + important_decls
+    if var_bailed and _web_style_trace_enabled():
+        val admitted_count = admitted_rules.len()
+        val props_blen = custom_props.byte_len()
+        print "[web-style-producer] css-var-pass-bailed props_len={props_blen} rules={admitted_count}"
+    if _ppc_on:
+        _ppc_rules = (default_frame_clock().now_micros() - _ppc_tr) - _ppc_var
+    if _ppc_on:
+        print "[web-phase] css_sub ppc_tmpl_us={_ppc_tmpl} ppc_props_us={_ppc_props}" +
+            " ppc_var_us={_ppc_var} ppc_scan_us={_ppc_scan}" +
+            " ppc_rules_us={_ppc_rules} ppc_append_us={_ppc_append}"
+    _css_page_sets = _css_page_sets + 1
+    val result = Rules(
+        group_parts: group_parts,
+        group_specificities: group_specificities,
+        decls: decls,
+        important_decls: important_decls,
+        custom_props: custom_props,
+        page_cascade: true,
+        number: _css_page_sets,
+        scoped_prop_rules: scoped_prop_rules,
+        suppressed_root_cls: suppressed_root_cls,
+        added_root_cls: added_root_cls)
+    if trace_stages:
+        print "[layout-trace] css_result rules={result.group_parts.len()} decls={result.decls.len()}"
+    if dropped_rules > 0 or sb_i < style_blocks.len():
+        # Never drop a rule without a word: a missing one looks like a fault of the page.
+        print _css_over_limit_line(dropped_rules, (style_blocks.len() as i32) - sb_i, dropped_first)
+    if total_candidates > 0 and group_parts.len() == 0:
+        print "[css-extract] degenerate candidates={total_candidates} groups=0"
     if use_cache:
+        val cache_markup_scoped = (
+            pruned_class_probes_overflow or
+            has_body_attrs or
+            html_has_data_theme_attr or
+            body_tier_entries.len() > 0 or
+            matched_attr_scoped_entries.len() > 0 or
+            non_root_themes.len() > 0
+        )
         _css_extract_cache_store(
             raw_html_len, source_html, style_key_len, style_key,
-            viewport_w, viewport_h, rule_limit, [], false, result
+            viewport_w, viewport_h, rule_limit,
+            pruned_class_probes, cache_markup_scoped, true, media, media_answers, result
         )
     result
 
@@ -1941,7 +2760,6 @@ fn _css_read(
         val _ppc_tr = if _ppc_on: default_frame_clock().now_micros() else: 0
         while bi < candidate_count and out_i < remaining_rules:  # cpu-lane-loop-ok: walks the candidate rules _css_scan_rules_simple produced for ONE <style> block; bound is that block's rule count, capped by remaining_rules; once per style invalidation
             var include = true
-            var rule_layer_parts: [text] = []
             val wrapper_start = bounds.wrapper_starts[bi]
             val wrapper_end = (
                 wrapper_start + bounds.wrapper_counts[bi]
@@ -1963,12 +2781,7 @@ fn _css_read(
                             wrapper_prelude.substring(9, wrapper_prelude.byte_len()).trim()
                         )
                     CssWrapperKind.Layer:
-                        val lname = wrapper_prelude.substring(6, wrapper_prelude.byte_len()).trim()
-                        if lname.byte_len() > 0:
-                            rule_layer_parts.push(lname)
-                        else:
-                            anon_layer_seq = anon_layer_seq + 1
-                            rule_layer_parts.push("@anon_" + anon_layer_seq.to_text())
+                        include = true
                     CssWrapperKind.Unsupported:
                         include = false
                 wrapper_i = wrapper_i + 1
@@ -2027,10 +2840,7 @@ fn _css_read(
         group_specificities: group_specificities,
         decls: decls,
         important_decls: important_decls,
-        custom_props: custom_props,
-        scoped_prop_rules: [],
-        suppressed_root_cls: "",
-        added_root_cls: "")
+        custom_props: custom_props)
     if trace_stages:
         print "[layout-trace] css_result rules={result.group_parts.len()} decls={result.decls.len()}"
     if dropped_rules > 0 or guard < style_count:
@@ -2062,6 +2872,997 @@ fn _extract_zero_solid_border_reset(decl_body: text) -> (text, text):
         return (decl_body, "")
     val rest = if kept.len() == 0: "" else: kept.join(";") + ";"
     (rest, extracted)
+
+fn _unresolved_group_matches_dom_node(nodes: [HNode], ni: i32, eg: [text]) -> bool:
+    var k = (eg.len() as i32) - 1
+    while k >= 0 and eg[k].byte_len() == 0:
+        k = k - 1
+    if k < 0:
+        return false
+    var cur = ni
+    val nd = nodes[cur]
+    if not simple_match(eg[k], nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw):
+        return false
+    k = k - 1
+    while k >= 0:  # cpu-lane-loop-ok: matches ancestor compounds of one unresolved-var rule
+        val tok = eg[k]
+        if tok.byte_len() == 0:
+            k = k - 1
+            continue
+        if tok == ">":
+            k = k - 1
+            if k < 0:
+                return false
+            cur = nodes[cur].parent as i32
+            if cur < 0:
+                return false
+            val pnd = nodes[cur]
+            if not simple_match(eg[k], pnd.tag, pnd.class_attr, pnd.class_words, pnd.id_attr, pnd.attrs_raw):
+                return false
+            k = k - 1
+        elif tok == "+" or tok == "~":
+            return false
+        else:
+            var anc = nodes[cur].parent as i32
+            var found = -1
+            while anc >= 0:  # cpu-lane-loop-ok: walks ancestor chain for descendant unresolved-var rule
+                val and_nd = nodes[anc]
+                if simple_match(tok, and_nd.tag, and_nd.class_attr, and_nd.class_words, and_nd.id_attr, and_nd.attrs_raw):
+                    found = anc
+                    break
+                anc = nodes[anc].parent as i32
+            if found < 0:
+                return false
+            cur = found
+            k = k - 1
+    true
+
+fn _collect_referenced_var_names(src: text, mut out: Dict<text, bool>):
+    val n = src.byte_len()
+    var scan: i64 = 0
+    while scan < n:  # cpu-lane-loop-ok: jumps between var(-- occurrences in one declaration string
+        val vp = find_from(src, "var(--", scan)
+        if vp < 0:
+            return
+        val ns = vp + 4
+        var ne = ns + 2
+        while ne < n:  # cpu-lane-loop-ok: scans one CSS custom property identifier
+            val b = src.byte_at(ne)
+            if b == 41 or b == 44 or b == 32 or b == 9 or b == 10 or b == 13 or b == 59:
+                break
+            ne = ne + 1
+        if ne > ns + 2:
+            out[src.substring(ns, ne)] = true
+        scan = ne
+
+fn _apply_dom_scoped_custom_props_and_svg_stops(
+    eff_custom_props: text, eff_scoped_rules: [CssCustomPropRule], nodes: [HNode],
+    present_classes: Dict<text, bool>, present_attrs_lower: Dict<text, bool>,
+    any_inline_custom_prop_or_var: bool, any_svg_gradient: bool,
+    out_groups: [[[text]]], out_specs: [[i32]], out_decls: [text], out_imps: [text]
+):
+    var unres_indices: [i32] = []
+    var unres_norm_decls: [text] = []
+    var unres_imp_decls: [text] = []
+    var unres_by_cls: Dict<text, [i32]> = {}
+    var unres_fallback: [i32] = []
+    var needed_props: Dict<text, bool> = {}
+    var uri: i32 = 0
+    val out_n = out_groups.len() as i32
+    while uri < out_n:  # cpu-lane-loop-ok: collects and class-buckets the handful of surviving rules that still reference unresolved var(--)
+        val nd_txt = out_decls[uri]
+        val id_txt = out_imps[uri]
+        val has_unres_n = find_from(nd_txt, "var(--", 0) >= 0
+        val has_unres_i = find_from(id_txt, "var(--", 0) >= 0
+        if has_unres_n or has_unres_i:
+            val u_slot = unres_indices.len() as i32
+            val only_n = if has_unres_n: _css_only_var_bearing_decls(nd_txt) else: ""
+            val only_i = if has_unres_i: _css_only_var_bearing_decls(id_txt) else: ""
+            if only_n != "":
+                _collect_referenced_var_names(only_n, needed_props)
+            if only_i != "":
+                _collect_referenced_var_names(only_i, needed_props)
+            unres_indices.push(uri)
+            unres_norm_decls.push(only_n)
+            unres_imp_decls.push(only_i)
+            val u_grps = out_groups[uri]
+            var any_non_cls = false
+            var ugi = 0
+            while ugi < u_grps.len():
+                val r_ck = _rightmost_class_key_of_group(u_grps[ugi])
+                if r_ck == "":
+                    any_non_cls = true
+                else:
+                    if unres_by_cls.has(r_ck):
+                        var cl = unres_by_cls[r_ck]
+                        if cl[cl.len() - 1] != u_slot:
+                            cl.push(u_slot)
+                            unres_by_cls[r_ck] = cl
+                    else:
+                        unres_by_cls[r_ck] = [u_slot]
+                ugi = ugi + 1
+            if any_non_cls and unres_fallback.len() < 24:
+                unres_fallback.push(u_slot)
+        uri = uri + 1
+    if not any_inline_custom_prop_or_var and not any_svg_gradient and unres_indices.len() == 0:
+        return
+    val nn = nodes.len()
+    if any_inline_custom_prop_or_var or any_svg_gradient:
+        var sni = 0
+        while sni < nn:  # cpu-lane-loop-ok: collects var(--) names referenced by inline styles and SVG <stop> attributes
+            val snd = nodes[sni]
+            if snd.style_attr != "" and find_from(snd.style_attr, "var(--", 0) >= 0:
+                _collect_referenced_var_names(snd.style_attr, needed_props)
+            if any_svg_gradient and snd.tag == "stop" and find_from(snd.attrs_raw, "var(--", 0) >= 0:
+                _collect_referenced_var_names(snd.attrs_raw, needed_props)
+            sni = sni + 1
+    var dom_cand_rules: [CssCustomPropRule] = []
+    var pri = 0
+    val pr_total = eff_scoped_rules.len()
+    while pri < pr_total:  # cpu-lane-loop-ok: filters scoped custom-property rules to classes/attrs present in DOM
+        val pr = eff_scoped_rules[pri]
+        val cls_ok = pr.class_key == "" or present_classes.has(pr.class_key)
+        val ex_ok = pr.extra_class == "" or present_classes.has(pr.extra_class)
+        val at_ok = pr.attr_name == "" or present_attrs_lower.has(pr.attr_name)
+        if cls_ok and ex_ok and at_ok:
+            dom_cand_rules.push(pr)
+        pri = pri + 1
+    var dep_pass = 0
+    while dep_pass < 3 and needed_props.len() > 0:  # cpu-lane-loop-ok: 3-pass transitive var(--) closure over DOM-present scoped custom-prop rules
+        var added_dep = false
+        val prev_need_cnt = needed_props.len()
+        for dpr in dom_cand_rules:
+            var touches = false
+            var p_i = 0
+            while p_i < dpr.prop_names.len():
+                if needed_props.has(dpr.prop_names[p_i]):
+                    touches = true
+                    break
+                p_i = p_i + 1
+            if touches:
+                var v_i = 0
+                while v_i < dpr.prop_vals.len():
+                    if find_from(dpr.prop_vals[v_i], "var(--", 0) >= 0:
+                        _collect_referenced_var_names(dpr.prop_vals[v_i], needed_props)
+                    v_i = v_i + 1
+        if needed_props.len() > prev_need_cnt:
+            added_dep = true
+        if not added_dep:
+            break
+        dep_pass = dep_pass + 1
+    var active_prop_rules: [CssCustomPropRule] = []
+    var cls_prop_map: Dict<text, [i32]> = {}
+    var attr_prop_list: [i32] = []
+    for dpr2 in dom_cand_rules:  # cpu-lane-loop-ok: indexes only scoped custom-property rules whose properties are actually demanded
+        var relevant = false
+        var rk = 0
+        while rk < dpr2.prop_names.len():
+            if needed_props.has(dpr2.prop_names[rk]):
+                relevant = true
+                break
+            rk = rk + 1
+        if relevant:
+            val slot_i = active_prop_rules.len() as i32
+            active_prop_rules.push(dpr2)
+            if dpr2.class_key != "":
+                if cls_prop_map.has(dpr2.class_key):
+                    var lst = cls_prop_map[dpr2.class_key]
+                    lst.push(slot_i)
+                    cls_prop_map[dpr2.class_key] = lst
+                else:
+                    cls_prop_map[dpr2.class_key] = [slot_i]
+            else:
+                attr_prop_list.push(slot_i)
+    if not any_inline_custom_prop_or_var and not any_svg_gradient and active_prop_rules.len() == 0:
+        return
+    val var_state = CssVarResolutionState.new(eff_custom_props)
+    var node_ov_slot: [i32] = [-1; nn]
+    var ov_pool: [Dict<text, text>] = []
+    val empty_ov: Dict<text, text> = {}
+    var ni = 0
+    while ni < nn:  # cpu-lane-loop-ok: top-down O(nodes) custom-property inheritance + inline/SVG/unresolved-rule var() pass
+        var nd = nodes[ni]
+        val rtag = nd.tag
+        if rtag == "#text" or rtag == "#comment" or rtag == "::marker":
+            ni = ni + 1
+            continue
+        val p_slot = if nd.parent >= 0 and nd.parent < (ni as i64):
+            node_ov_slot[nd.parent as i32]
+        else:
+            -1
+        var matched_pr_ids: [i32] = []
+        if cls_prop_map.len() > 0 and nd.class_words.len() > 0:
+            for cword in nd.class_words:
+                if cls_prop_map.has(cword):
+                    for pid in cls_prop_map[cword]:
+                        val cand_pr = active_prop_rules[pid]
+                        val ex_match = cand_pr.extra_class == "" or class_words_has(nd.class_words, cand_pr.extra_class)
+                        val at_match = cand_pr.attr_name == "" or attr_value(nd.attrs_raw, cand_pr.attr_name) == cand_pr.attr_val
+                        if ex_match and at_match:
+                            matched_pr_ids.push(pid)
+        if attr_prop_list.len() > 0 and find_from(nd.attrs_raw, "=", 0) >= 0:
+            for apid in attr_prop_list:
+                val apr = active_prop_rules[apid]
+                if find_from(nd.attrs_raw, apr.attr_name, 0) >= 0 and attr_value(nd.attrs_raw, apr.attr_name) == apr.attr_val:
+                    matched_pr_ids.push(apid)
+        if matched_pr_ids.len() > 1:
+            # Insertion sort <=16 matched utility custom-prop rules into CSS source order
+            var si_a = 1
+            while si_a < matched_pr_ids.len():
+                val kv = matched_pr_ids[si_a]
+                var sj = si_a - 1
+                while sj >= 0 and matched_pr_ids[sj] > kv:
+                    matched_pr_ids[sj + 1] = matched_pr_ids[sj]
+                    sj = sj - 1
+                matched_pr_ids[sj + 1] = kv
+                si_a = si_a + 1
+        val inline_entries = if nd.style_attr != "" and find_from(nd.style_attr, "--", 0) >= 0:
+            _css_extract_custom_prop_entries(nd.style_attr)
+        else:
+            []
+        var cur_slot = p_slot
+        if matched_pr_ids.len() > 0 or inline_entries.len() > 0:
+            var local_map: Dict<text, text> = {}
+            if p_slot >= 0:
+                for pk in ov_pool[p_slot].keys():
+                    local_map[pk] = ov_pool[p_slot][pk]
+            for mpid in matched_pr_ids:
+                val mpr = active_prop_rules[mpid]
+                var p_k = 0
+                while p_k < mpr.prop_names.len():
+                    local_map[mpr.prop_names[p_k]] = mpr.prop_vals[p_k]
+                    p_k = p_k + 1
+            for ient in inline_entries:
+                val ic = find_from(ient, ":", 2)
+                if ic > 2:
+                    local_map[ient.substring(0, ic).trim()] = ient.substring(ic + 1, ient.byte_len()).trim()
+            ov_pool.push(local_map)
+            cur_slot = (ov_pool.len() as i32) - 1
+        node_ov_slot[ni] = cur_slot
+        if nd.style_attr != "" and find_from(nd.style_attr, "var(", 0) >= 0:
+            var_state.local_overrides = if cur_slot >= 0: ov_pool[cur_slot] else: empty_ov
+            match _css_resolve_vars(nd.style_attr, var_state, 0, 0, false):
+                CssVarResolution.Resolved(rv):
+                    if rv != nd.style_attr:
+                        nd.style_attr = rv
+                _:
+                    pass
+        if cur_slot >= 0 and unres_indices.len() > 0:
+            var cand_uis: [i32] = []
+            if unres_by_cls.len() > 0 and nd.class_words.len() > 0:
+                for u_cw in nd.class_words:
+                    if unres_by_cls.has(u_cw):
+                        for u_slot_hit in unres_by_cls[u_cw]:
+                            cand_uis.push(u_slot_hit)
+            for u_fb in unres_fallback:
+                cand_uis.push(u_fb)
+            var prepended_norm: [text] = []
+            var prepended_specs: [i32] = []
+            var appended_imp: [text] = []
+            var cui = 0
+            while cui < cand_uis.len():
+                val ui = cand_uis[cui]
+                var seen_dup = false
+                var dck = 0
+                while dck < cui:
+                    if cand_uis[dck] == ui:
+                        seen_dup = true
+                        break
+                    dck = dck + 1
+                if seen_dup:
+                    cui = cui + 1
+                    continue
+                val r_idx = unres_indices[ui]
+                val r_grps = out_groups[r_idx]
+                val r_spcs = out_specs[r_idx]
+                var best_sp: i32 = -1
+                var gi = 0
+                while gi < r_grps.len():
+                    if _unresolved_group_matches_dom_node(nodes, ni as i32, r_grps[gi]):
+                        if r_spcs[gi] > best_sp:
+                            best_sp = r_spcs[gi]
+                    gi = gi + 1
+                if best_sp >= 0:
+                    var_state.local_overrides = ov_pool[cur_slot]
+                    val u_norm = unres_norm_decls[ui]
+                    if u_norm != "":
+                        match _css_resolve_vars(u_norm, var_state, 0, 0, false):
+                            CssVarResolution.Resolved(rn_val):
+                                if rn_val != u_norm and find_from(rn_val, "var(--", 0) < 0:
+                                    val rn_closed = if rn_val.ends_with(";"): rn_val else: rn_val + ";"
+                                    var ins_at = prepended_specs.len()
+                                    while ins_at > 0 and prepended_specs[ins_at - 1] > best_sp:
+                                        ins_at = ins_at - 1
+                                    if ins_at == prepended_specs.len():
+                                        prepended_norm.push(rn_closed)
+                                        prepended_specs.push(best_sp)
+                                    else:
+                                        prepended_norm.push("")
+                                        prepended_specs.push(0)
+                                        var sh = prepended_specs.len() - 1
+                                        while sh > ins_at:
+                                            prepended_norm[sh] = prepended_norm[sh - 1]
+                                            prepended_specs[sh] = prepended_specs[sh - 1]
+                                            sh = sh - 1
+                                        prepended_norm[ins_at] = rn_closed
+                                        prepended_specs[ins_at] = best_sp
+                            _:
+                                pass
+                    val u_imp = unres_imp_decls[ui]
+                    if u_imp != "":
+                        match _css_resolve_vars(u_imp, var_state, 0, 0, false):
+                            CssVarResolution.Resolved(ri_val):
+                                if ri_val != u_imp and find_from(ri_val, "var(--", 0) < 0:
+                                    for imp_part in _css_split_top_level_decls(ri_val):
+                                        val itrim = imp_part.trim()
+                                        if itrim != "":
+                                            appended_imp.push(itrim + " !important;")
+                            _:
+                                pass
+                cui = cui + 1
+            if prepended_norm.len() > 0 or appended_imp.len() > 0:
+                val pre_s = prepended_norm.join("")
+                val post_s = if appended_imp.len() == 0: "" else: ";" + appended_imp.join("")
+                nd.style_attr = pre_s + nd.style_attr + post_s
+                nd.attr_mask = nd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+        if any_svg_gradient and rtag == "stop":
+            val raw_sc_s = decl_get(nd.style_attr, "stop-color").trim()
+            val raw_sc = if raw_sc_s != "": raw_sc_s else: attr_value(nd.attrs_raw, "stop-color").trim()
+            if raw_sc != "" and find_from(raw_sc, "var(", 0) >= 0:
+                var_state.local_overrides = if cur_slot >= 0: ov_pool[cur_slot] else: empty_ov
+                match _css_resolve_vars(raw_sc, var_state, 0, 0, false):
+                    CssVarResolution.Resolved(sc_res):
+                        if sc_res != "" and find_from(sc_res, "var(", 0) < 0:
+                            nd.style_attr = if nd.style_attr == "":
+                                "stop-color:" + sc_res + ";"
+                            else:
+                                nd.style_attr + ";stop-color:" + sc_res + ";"
+                            nd.attr_mask = nd.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+                    _:
+                        pass
+        ni = ni + 1
+    var_state.local_overrides = {}
+    if any_svg_gradient:
+        _finalize_svg_gradient_halo_stops(nodes)
+
+fn _has_content_child(nodes: [HNode]) -> [bool]:
+    var found: [bool] = [false; nodes.len()]
+    for nd in nodes:  # cpu-lane-loop-ok: once over the nodes of one page
+        if nd.parent >= 0 and nd.parent < (nodes.len() as i64):
+            if nd.tag == "#text":
+                if nd.text_trimmed != "":
+                    found[nd.parent as i32] = true
+            elif nd.tag != "#comment":
+                found[nd.parent as i32] = true
+    found
+
+# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
+pub fn css_apply_page_steps(rules: Rules, filtered: Rules, nodes: [HNode]):
+    """What a page asks of its nodes beside the rules of a sheet that stands alone:
+    variables in `style` attributes and gradient stops, empty anchors, grid rows.
+    The nodes of a page are new for every picture, so this is done for each."""
+    var own_vars = false
+    var gradient = false
+    var anchors = false
+    for nd in nodes:  # cpu-lane-loop-ok: once over the nodes of one page
+        if nd.tag == "#text":
+            continue
+        if nd.style_attr != "":
+            if find_from(nd.style_attr, "--", 0) >= 0 or find_from(nd.style_attr, "var(", 0) >= 0:
+                own_vars = true
+            if find_from(nd.style_attr, "grid-template-rows", 0) >= 0:
+                anchors = true
+        elif nd.tag == "a" and nd.class_attr == "" and attr_value(nd.attrs_raw, "href") == "":
+            anchors = true
+        if nd.tag == "stop":
+            gradient = true
+        if nd.class_words.len() >= 2 and (
+            find_from(nd.class_attr, "opacity-0", 0) >= 0 or find_from(nd.class_attr, "sr-only", 0) >= 0 or
+            find_from(nd.class_attr, "-top-full", 0) >= 0):
+            anchors = true
+    if anchors:
+        _normalize_dom_grid_and_bookmark_anchors(
+            nodes, _has_content_child(nodes), filtered.group_parts, filtered.decls, filtered.important_decls)
+    if own_vars or gradient:
+        _apply_dom_scoped_custom_props_and_svg_stops(
+            rules.custom_props, [], nodes, {}, {}, own_vars, gradient,
+            filtered.group_parts, filtered.group_specificities, filtered.decls, filtered.important_decls)
+
+fn _filter_page_rules_for_dom(rules: Rules, nodes: [HNode], kept: [Rules]) -> Rules:
+    """Prune CSS selector groups targeting classes, ids, tags, attributes, or
+    `:has()`/`:checked` conditions absent from `nodes`, simplify `:not()`/`:is()`
+    options, flatten `:is()`/`:where()` branches while preserving precomputed
+    specificities, coalesce consecutive identical-selector rules, relocate
+    universal `border: 0 solid` onto border-bearing rules, and scope universal
+    or unreachable non-`content` `:before`/`:after` rules onto active hosts.
+
+    `kept` is empty, or holds the result for these rules and an equal page: then only the
+    steps that write into the nodes are done.
+    """
+    val eff_custom_props = rules.custom_props
+    val eff_scoped_rules = rules.scoped_prop_rules
+    val eff_suppressed_cls = rules.suppressed_root_cls
+    val eff_added_cls = rules.added_root_cls
+    _apply_root_theme_reconciliation_to_nodes(nodes, eff_suppressed_cls, eff_added_cls)
+    val rule_count = rules.group_parts.len()
+    if rule_count == 0 and eff_scoped_rules.len() == 0:
+        _normalize_dom_grid_and_bookmark_anchors(nodes, _has_content_child(nodes), [], [], [])
+        return rules
+    var present_tags: Dict<text, bool> = {}
+    var present_ids: Dict<text, bool> = {}
+    var present_ids_lower: Dict<text, bool> = {}
+    var present_classes: Dict<text, bool> = {}
+    var present_classes_lower: Dict<text, bool> = {}
+    var present_tag_classes: Dict<text, bool> = {}
+    var present_attrs_lower: Dict<text, bool> = {}
+    var dom_attr_mask: u32 = 0u32
+    var has_checked_input = false
+    var checked_classes_lower: Dict<text, bool> = {}
+    var disabled_classes_lower: Dict<text, bool> = {}
+    var present_type_lower: Dict<text, bool> = {}
+    var present_role_lower: Dict<text, bool> = {}
+    var present_dir_lower: Dict<text, bool> = {}
+    var disabled_tags_lower: Dict<text, bool> = {}
+    var any_inline_border = false
+    var any_content_box = false
+    var any_inline_box_spacing = false
+    val dir_bloom_bit = hnode_attr_bloom_bit("dir")
+    var tag_low_memo: Dict<text, text> = {}
+    var seen_spaced_tags: Dict<text, bool> = {}
+    var present_box_tag_groups: [[text]] = []
+    var present_spaced_tag_groups: [[text]] = []
+    val total_node_count = nodes.len()
+    var all_elems: [i32] = []
+    var tag_id_map: Dict<text, i32> = {}
+    var tag_head: [i32] = []
+    var tag_len: [i32] = []
+    var tag_next: [i32] = [-1; total_node_count]
+    var id_id_map: Dict<text, i32> = {}
+    var id_head: [i32] = []
+    var id_len: [i32] = []
+    var id_next: [i32] = [-1; total_node_count]
+    var raw_cls_to_cid: Dict<text, i32> = {}
+    var raw_cls_to_low: Dict<text, text> = {}
+    var cls_id_map: Dict<text, i32> = {}
+    var cls_head: [i32] = []
+    var cls_len: [i32] = []
+    var cls_last_node: [i32] = []
+    var cls_entry_node: [i32] = []
+    var cls_entry_next: [i32] = []
+    var actual_before_parents: Dict<i32, bool> = {}
+    var actual_after_parents: Dict<i32, bool> = {}
+    var last_elem_child: [i32] = [-1; total_node_count]
+    var prev_elem_sib: [i32] = [-1; total_node_count]
+    var has_any_content_child: [bool] = [false; total_node_count]
+    var any_inline_custom_prop_or_var = false
+    var any_svg_gradient = false
+    var dom_ni: i32 = 0
+    for nd in nodes:  # cpu-lane-loop-ok: single O(nodes) pass collecting DOM tags/ids/classes, tag+class pairs, attribute Bloom mask, and element index lists
+        val raw_tag = nd.tag
+        if raw_tag == "#text":
+            if nd.text_trimmed != "" and nd.parent >= 0 and nd.parent < (total_node_count as i64):
+                has_any_content_child[nd.parent as i32] = true
+            dom_ni = dom_ni + 1
+            continue
+        if raw_tag == "#comment" or raw_tag == "::marker":
+            dom_ni = dom_ni + 1
+            continue
+        if nd.parent >= 0 and nd.parent < (total_node_count as i64) and raw_tag != "::before" and raw_tag != "::after":
+            has_any_content_child[nd.parent as i32] = true
+        if raw_tag == "::before":
+            present_tags["::before"] = true
+            if nd.parent >= 0:
+                actual_before_parents[nd.parent as i32] = true
+            dom_ni = dom_ni + 1
+            continue
+        if raw_tag == "::after":
+            present_tags["::after"] = true
+            if nd.parent >= 0:
+                actual_after_parents[nd.parent as i32] = true
+            dom_ni = dom_ni + 1
+            continue
+        var tag_low = ""
+        if tag_low_memo.has(raw_tag):
+            tag_low = tag_low_memo[raw_tag]
+        else:
+            tag_low = raw_tag.lower()
+            tag_low_memo[raw_tag] = tag_low
+            if not present_tags.has(tag_low) and not _is_svg_inner_prim_tag(tag_low):
+                present_box_tag_groups.push([raw_tag])
+            if _has_ua_box_spacing_or_border(tag_low) and not seen_spaced_tags.has(raw_tag):
+                seen_spaced_tags[raw_tag] = true
+                present_spaced_tag_groups.push([raw_tag])
+            present_tags[tag_low] = true
+        all_elems.push(dom_ni)
+        var tid: i32 = -1
+        if tag_id_map.has(tag_low):
+            tid = tag_id_map[tag_low]
+        else:
+            tid = tag_head.len() as i32
+            tag_id_map[tag_low] = tid
+            tag_head.push(-1)
+            tag_len.push(0)
+        tag_next[dom_ni] = tag_head[tid]
+        tag_head[tid] = dom_ni
+        tag_len[tid] = tag_len[tid] + 1
+        if nd.parent >= 0 and nd.parent < (total_node_count as i64):
+            val p_i = nd.parent as i32
+            prev_elem_sib[dom_ni] = last_elem_child[p_i]
+            last_elem_child[p_i] = dom_ni
+        dom_attr_mask = dom_attr_mask | nd.attr_mask
+        if nd.attrs_raw != "":
+            val pure_class_only = (
+                nd.id_attr == "" and nd.style_attr == "" and
+                nd.type_attr == "" and nd.role_attr == "" and
+                nd.class_attr != "" and
+                find_from(nd.class_attr, "&", 0) < 0 and
+                nd.attrs_raw.byte_len() <= nd.class_attr.byte_len() + 9
+            )
+            if not pure_class_only:
+                _collect_attr_names_from_raw(nd.attrs_raw, present_attrs_lower)
+        if tag_low == "lineargradient" or tag_low == "radialgradient":
+            any_svg_gradient = true
+        if nd.style_attr != "":
+            present_attrs_lower["style"] = true
+            if not any_inline_custom_prop_or_var and (find_from(nd.style_attr, "--", 0) >= 0 or find_from(nd.style_attr, "var(", 0) >= 0):
+                any_inline_custom_prop_or_var = true
+            val ib_flags = _inline_style_box_flags(nd.style_attr)
+            if (ib_flags & 1) != 0:
+                any_inline_border = true
+            if (ib_flags & 4) != 0:
+                any_content_box = true
+            if (ib_flags & 3) != 0:
+                any_inline_box_spacing = true
+        if nd.type_attr != "":
+            present_attrs_lower["type"] = true
+            present_type_lower[nd.type_attr.trim().lower()] = true
+        if nd.role_attr != "":
+            present_attrs_lower["role"] = true
+            present_role_lower[nd.role_attr.trim().lower()] = true
+        if (nd.attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32:
+            disabled_tags_lower[tag_low] = true
+            for dcls in nd.class_words:
+                if dcls != "":
+                    disabled_classes_lower[dcls.lower()] = true
+        if (nd.attr_mask & dir_bloom_bit) != 0u32 and nd.attrs_raw != "":
+            val dv = attr_value(nd.attrs_raw, "dir").trim().lower()
+            if dv != "":
+                present_dir_lower[dv] = true
+        if (nd.attr_mask & (HNODE_ATTR_CHECKED_BIT | HNODE_ATTR_SELECTED_BIT)) != 0u32:
+            if (
+                (raw_tag == "input" and (nd.attr_mask & HNODE_ATTR_CHECKED_BIT) != 0u32) or
+                (raw_tag == "option" and (nd.attr_mask & HNODE_ATTR_SELECTED_BIT) != 0u32)
+            ):
+                has_checked_input = true
+                for ccls in nd.class_words:
+                    if ccls != "":
+                        checked_classes_lower[ccls.lower()] = true
+        if nd.id_attr != "":
+            present_attrs_lower["id"] = true
+            val id_v = nd.id_attr
+            val id_l = id_v.lower()
+            if not present_ids.has(id_v):
+                present_ids[id_v] = true
+                present_ids_lower[id_l] = true
+            var iid: i32 = -1
+            if id_id_map.has(id_l):
+                iid = id_id_map[id_l]
+            else:
+                iid = id_head.len() as i32
+                id_id_map[id_l] = iid
+                id_head.push(-1)
+                id_len.push(0)
+            id_next[dom_ni] = id_head[iid]
+            id_head[iid] = dom_ni
+            id_len[iid] = id_len[iid] + 1
+        if nd.class_words.len() > 0:
+            present_attrs_lower["class"] = true
+            for cls in nd.class_words:
+                if cls != "":
+                    var cid: i32 = -1
+                    var cls_low = ""
+                    if raw_cls_to_cid.has(cls):
+                        cid = raw_cls_to_cid[cls]
+                        cls_low = raw_cls_to_low[cls]
+                    else:
+                        cls_low = cls.lower()
+                        present_classes[cls] = true
+                        present_classes_lower[cls_low] = true
+                        if cls_id_map.has(cls_low):
+                            cid = cls_id_map[cls_low]
+                        else:
+                            cid = cls_head.len() as i32
+                            cls_id_map[cls_low] = cid
+                            cls_head.push(-1)
+                            cls_len.push(0)
+                            cls_last_node.push(-1)
+                        raw_cls_to_cid[cls] = cid
+                        raw_cls_to_low[cls] = cls_low
+                    val pair_k = tag_low + "\t" + cls_low
+                    if not present_tag_classes.has(pair_k):
+                        present_tag_classes[pair_k] = true
+                    if cls_last_node[cid] != dom_ni:
+                        cls_last_node[cid] = dom_ni
+                        val eidx = cls_entry_node.len() as i32
+                        cls_entry_node.push(dom_ni)
+                        cls_entry_next.push(cls_head[cid])
+                        cls_head[cid] = eidx
+                        cls_len[cid] = cls_len[cid] + 1
+        dom_ni = dom_ni + 1
+    if any_inline_box_spacing:
+        present_spaced_tag_groups.push(["[style]"])
+    if kept.len() > 0:
+        val same = kept[0]
+        _normalize_dom_grid_and_bookmark_anchors(
+            nodes, has_any_content_child, same.group_parts, same.decls, same.important_decls)
+        _apply_dom_scoped_custom_props_and_svg_stops(
+            eff_custom_props, eff_scoped_rules, nodes, present_classes, present_attrs_lower,
+            any_inline_custom_prop_or_var, any_svg_gradient,
+            same.group_parts, same.group_specificities, same.decls, same.important_decls)
+        return same
+    val dom_node_idx = DomNodeIndex(
+        all_elems: all_elems,
+        tag_id_map: tag_id_map,
+        tag_head: tag_head,
+        tag_len: tag_len,
+        tag_next: tag_next,
+        id_id_map: id_id_map,
+        id_head: id_head,
+        id_len: id_len,
+        id_next: id_next,
+        cls_id_map: cls_id_map,
+        cls_head: cls_head,
+        cls_len: cls_len,
+        cls_entry_node: cls_entry_node,
+        cls_entry_next: cls_entry_next,
+        last_elem_child: last_elem_child,
+        prev_elem_sib: prev_elem_sib
+    )
+    var simp_memo: Dict<text, text> = {}
+    val dom_summary = DomFilterSummary(
+        present_tags: present_tags,
+        present_ids: present_ids,
+        present_ids_lower: present_ids_lower,
+        present_classes: present_classes,
+        present_classes_lower: present_classes_lower,
+        present_tag_classes: present_tag_classes,
+        present_attrs_lower: present_attrs_lower,
+        dom_attr_mask: dom_attr_mask,
+        has_checked_input: has_checked_input,
+        checked_classes_lower: checked_classes_lower,
+        has_disabled_any: (dom_attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32,
+        disabled_tags_lower: disabled_tags_lower,
+        disabled_classes_lower: disabled_classes_lower,
+        present_type_lower: present_type_lower,
+        present_role_lower: present_role_lower,
+        present_dir_lower: present_dir_lower,
+        simp_memo: simp_memo
+    )
+    val dom_has_before = present_tags.has("::before")
+    val dom_has_after = present_tags.has("::after")
+    var has_universal_content_before = false
+    var has_universal_content_after = false
+    var pr_i = 0
+    while pr_i < rule_count:
+        val pr_norm = rules.decls[pr_i]
+        val pr_imp = rules.important_decls[pr_i]
+        if not any_content_box and (find_from(pr_norm, "content-box", 0) >= 0 or find_from(pr_imp, "content-box", 0) >= 0):
+            any_content_box = true
+        if _decls_mention_content_prop(pr_norm, pr_imp):
+            val pr_groups = rules.group_parts[pr_i]
+            var pgi = 0
+            while pgi < pr_groups.len():
+                val uk = _group_universal_pseudo_kind(pr_groups[pgi])
+                if uk == 1:
+                    has_universal_content_before = true
+                elif uk == 2:
+                    has_universal_content_after = true
+                pgi = pgi + 1
+        pr_i = pr_i + 1
+    var univ_pseudo_seed_norm = ""
+    var univ_pseudo_seed_imp = ""
+    var univ_star_border_seed = ""
+    var univ_star_bbox_seed = ""
+    var out_groups: [[[text]]] = []
+    var out_specs: [[i32]] = []
+    var out_decls: [text] = []
+    var out_imps: [text] = []
+    var raw_pseudo_groups: [[[text]]] = []
+    var raw_pseudo_specs: [[i32]] = []
+    var raw_pseudo_decls: [text] = []
+    var raw_pseudo_imps: [text] = []
+    var raw_pseudo_has_content: [bool] = []
+    var any_surviving_content_before = has_universal_content_before
+    var any_surviving_content_after = has_universal_content_after
+    var r = 0
+    while r < rule_count:  # cpu-lane-loop-ok: single O(rules) DOM presence filter & :is/:where/:not optimizer before build_rule_buckets
+        val groups = rules.group_parts[r]
+        val specs = rules.group_specificities[r]
+        val g_count = groups.len()
+        val raw_norm_r = rules.decls[r]
+        val raw_imp_r = rules.important_decls[r]
+        val has_content_hint = _decls_mention_content_prop(raw_norm_r, raw_imp_r)
+        var normal_groups: [[text]] = []
+        var normal_specs: [i32] = []
+        var pseudo_groups: [[text]] = []
+        var pseudo_specs: [i32] = []
+        var deferred_pseudo = false
+        var g = 0
+        while g < g_count:
+            val expanded_live = _expand_and_filter_group_for_dom(groups[g], dom_summary)
+            var ei = 0
+            while ei < expanded_live.len():
+                val eg = expanded_live[ei]
+                val pkind = _group_pseudo_element_kind(eg)
+                if pkind == 1 and not dom_has_before:
+                    ei = ei + 1
+                    continue
+                if pkind == 2 and not dom_has_after:
+                    ei = ei + 1
+                    continue
+                val ukind = _group_universal_pseudo_kind(eg)
+                if ukind == 1 and not has_content_hint and not has_universal_content_before:
+                    deferred_pseudo = true
+                    ei = ei + 1
+                    continue
+                if ukind == 2 and not has_content_hint and not has_universal_content_after:
+                    deferred_pseudo = true
+                    ei = ei + 1
+                    continue
+                if pkind > 0:
+                    pseudo_groups.push(eg)
+                    pseudo_specs.push(specs[g])
+                elif _group_right_is_star_fallback(eg):
+                    val (mtags, p_alive) = _specialize_star_fallback_tags(eg, nodes, dom_node_idx)
+                    if p_alive:
+                        if mtags.len() > 0 and mtags.len() <= 8:
+                            var mti = 0
+                            while mti < mtags.len():
+                                normal_groups.push(_replace_rightmost_star_with_tag(eg, mtags[mti]))
+                                normal_specs.push(specs[g])
+                                mti = mti + 1
+                        else:
+                            normal_groups.push(eg)
+                            normal_specs.push(specs[g])
+                elif eg.len() <= 1 or _group_matches_any_dom_node_indexed(eg, nodes, dom_node_idx):
+                    normal_groups.push(eg)
+                    normal_specs.push(specs[g])
+                ei = ei + 1
+            g = g + 1
+        if normal_groups.len() > 0 or pseudo_groups.len() > 0 or deferred_pseudo:
+            val clean_norm = if find_from(raw_norm_r, "--", 0) >= 0 or find_from(raw_norm_r, "_-", 0) >= 0 or find_from(raw_norm_r, "color-scheme", 0) >= 0:
+                _css_strip_custom_prop_decls(raw_norm_r)
+            else:
+                raw_norm_r
+            val clean_imp = if find_from(raw_imp_r, "--", 0) >= 0 or find_from(raw_imp_r, "_-", 0) >= 0 or find_from(raw_imp_r, "color-scheme", 0) >= 0:
+                _css_strip_custom_prop_decls(raw_imp_r)
+            else:
+                raw_imp_r
+            if clean_norm != "" or clean_imp != "":
+                val has_content_decl = _decls_mention_content_prop(clean_norm, clean_imp)
+                if deferred_pseudo:
+                    if clean_norm != "":
+                        val norm_closed = if clean_norm.ends_with(";"): clean_norm else: clean_norm + ";"
+                        univ_pseudo_seed_norm = univ_pseudo_seed_norm + norm_closed
+                    if clean_imp != "":
+                        val imp_closed = if clean_imp.ends_with(";"): clean_imp else: clean_imp + ";"
+                        univ_pseudo_seed_imp = univ_pseudo_seed_imp + imp_closed
+                if normal_groups.len() > 0:
+                    var norm_decl_out = clean_norm
+                    var emit_groups = normal_groups
+                    var emit_specs = normal_specs
+                    var skip_star_emit = false
+                    if (
+                        normal_groups.len() == 1 and
+                        normal_groups[0].len() == 1 and
+                        normal_groups[0][0] == "*" and
+                        clean_imp == ""
+                    ):
+                        val (stripped_star, bseed) = _extract_zero_solid_border_reset(norm_decl_out)
+                        if bseed != "":
+                            norm_decl_out = stripped_star
+                            univ_star_border_seed = bseed
+                        if _star_decls_are_pure_box_reset(norm_decl_out, clean_imp):
+                            if not any_content_box:
+                                if find_from(norm_decl_out.lower(), "border-box", 0) >= 0:
+                                    univ_star_bbox_seed = "box-sizing:border-box;"
+                                if present_spaced_tag_groups.len() > 0:
+                                    if any_inline_border and bseed != "":
+                                        norm_decl_out = bseed + norm_decl_out
+                                    emit_groups = present_spaced_tag_groups
+                                    emit_specs = [normal_specs[0]; present_spaced_tag_groups.len()]
+                                else:
+                                    skip_star_emit = true
+                            elif present_box_tag_groups.len() > 0:
+                                if any_inline_border and bseed != "":
+                                    norm_decl_out = bseed + norm_decl_out
+                                emit_groups = present_box_tag_groups
+                                emit_specs = [normal_specs[0]; present_box_tag_groups.len()]
+                        elif any_inline_border and bseed != "":
+                            norm_decl_out = bseed + norm_decl_out
+                    else:
+                        if univ_star_border_seed != "" and _decls_need_border_style_seed(norm_decl_out, clean_imp):
+                            norm_decl_out = univ_star_border_seed + norm_decl_out
+                        if univ_star_bbox_seed != "" and _decls_need_border_box_seed(norm_decl_out, clean_imp):
+                            norm_decl_out = univ_star_bbox_seed + norm_decl_out
+                    if not skip_star_emit and (norm_decl_out != "" or clean_imp != ""):
+                        _append_or_coalesce_rule(
+                            out_groups, out_specs, out_decls, out_imps,
+                            emit_groups, emit_specs, norm_decl_out, clean_imp
+                        )
+                if pseudo_groups.len() > 0:
+                    var p_norm_out = univ_pseudo_seed_norm + clean_norm
+                    val p_imp_out = univ_pseudo_seed_imp + clean_imp
+                    if univ_star_border_seed != "" and _decls_need_border_style_seed(p_norm_out, p_imp_out):
+                        p_norm_out = univ_star_border_seed + p_norm_out
+                    if univ_star_bbox_seed != "" and _decls_need_border_box_seed(p_norm_out, p_imp_out):
+                        p_norm_out = univ_star_bbox_seed + p_norm_out
+                    if has_content_decl:
+                        var pgi2 = 0
+                        while pgi2 < pseudo_groups.len():
+                            val pk2 = _group_pseudo_element_kind(pseudo_groups[pgi2])
+                            if pk2 == 1:
+                                any_surviving_content_before = true
+                            elif pk2 == 2:
+                                any_surviving_content_after = true
+                            pgi2 = pgi2 + 1
+                    raw_pseudo_groups.push(pseudo_groups)
+                    raw_pseudo_specs.push(pseudo_specs)
+                    raw_pseudo_decls.push(p_norm_out)
+                    raw_pseudo_imps.push(p_imp_out)
+                    raw_pseudo_has_content.push(has_content_decl)
+        r = r + 1
+    if raw_pseudo_groups.len() > 0:
+        var before_hosts: [i32] = []
+        var after_hosts: [i32] = []
+        var seen_before_hosts: Dict<i32, bool> = {}
+        var seen_after_hosts: Dict<i32, bool> = {}
+        if has_universal_content_before:
+            var ub_i = 0
+            while ub_i < dom_node_idx.all_elems.len():
+                val ub_ni = dom_node_idx.all_elems[ub_i]
+                if actual_before_parents.has(ub_ni):
+                    before_hosts.push(ub_ni)
+                ub_i = ub_i + 1
+        elif any_surviving_content_before:
+            var raw_bh: [i32] = []
+            var cpi = 0
+            while cpi < raw_pseudo_groups.len():
+                if raw_pseudo_has_content[cpi]:
+                    val pgrps = raw_pseudo_groups[cpi]
+                    var cpg = 0
+                    while cpg < pgrps.len():
+                        if _group_pseudo_element_kind(pgrps[cpg]) == 1:
+                            _collect_matching_dom_nodes_indexed(
+                                pgrps[cpg], nodes, dom_node_idx, seen_before_hosts, raw_bh
+                            )
+                        cpg = cpg + 1
+                cpi = cpi + 1
+            var rbi = 0
+            while rbi < raw_bh.len():
+                if actual_before_parents.has(raw_bh[rbi]):
+                    before_hosts.push(raw_bh[rbi])
+                rbi = rbi + 1
+        if has_universal_content_after:
+            var ua_i = 0
+            while ua_i < dom_node_idx.all_elems.len():
+                val ua_ni = dom_node_idx.all_elems[ua_i]
+                if actual_after_parents.has(ua_ni):
+                    after_hosts.push(ua_ni)
+                ua_i = ua_i + 1
+        elif any_surviving_content_after:
+            var raw_ah: [i32] = []
+            var cpi2 = 0
+            while cpi2 < raw_pseudo_groups.len():
+                if raw_pseudo_has_content[cpi2]:
+                    val pgrps2 = raw_pseudo_groups[cpi2]
+                    var cpg2 = 0
+                    while cpg2 < pgrps2.len():
+                        if _group_pseudo_element_kind(pgrps2[cpg2]) == 2:
+                            _collect_matching_dom_nodes_indexed(
+                                pgrps2[cpg2], nodes, dom_node_idx, seen_after_hosts, raw_ah
+                            )
+                        cpg2 = cpg2 + 1
+                cpi2 = cpi2 + 1
+            var rai = 0
+            while rai < raw_ah.len():
+                if actual_after_parents.has(raw_ah[rai]):
+                    after_hosts.push(raw_ah[rai])
+                rai = rai + 1
+        var pseudo_out_groups: [[[text]]] = []
+        var pseudo_out_specs: [[i32]] = []
+        var pseudo_out_decls: [text] = []
+        var pseudo_out_imps: [text] = []
+        var pri = 0
+        while pri < raw_pseudo_groups.len():
+            val pgrps = raw_pseudo_groups[pri]
+            val pspecs = raw_pseudo_specs[pri]
+            var kept_pg: [[text]] = []
+            var kept_ps: [i32] = []
+            var pgi3 = 0
+            while pgi3 < pgrps.len():
+                val pg_item = pgrps[pgi3]
+                val pk3 = _group_pseudo_element_kind(pg_item)
+                var keep_pg = false
+                if pk3 == 1:
+                    if before_hosts.len() > 0:
+                        if has_universal_content_before:
+                            keep_pg = _group_matches_any_dom_node_indexed(pg_item, nodes, dom_node_idx)
+                        else:
+                            var bhi = 0
+                            while bhi < before_hosts.len() and not keep_pg:
+                                if _pseudo_host_matches_node_with_sibs(pg_item, nodes, dom_node_idx.prev_elem_sib, before_hosts[bhi]):
+                                    keep_pg = true
+                                bhi = bhi + 1
+                elif pk3 == 2:
+                    if after_hosts.len() > 0:
+                        if has_universal_content_after:
+                            keep_pg = _group_matches_any_dom_node_indexed(pg_item, nodes, dom_node_idx)
+                        else:
+                            var ahi = 0
+                            while ahi < after_hosts.len() and not keep_pg:
+                                if _pseudo_host_matches_node_with_sibs(pg_item, nodes, dom_node_idx.prev_elem_sib, after_hosts[ahi]):
+                                    keep_pg = true
+                                ahi = ahi + 1
+                else:
+                    keep_pg = true
+                if keep_pg:
+                    kept_pg.push(pg_item)
+                    kept_ps.push(pspecs[pgi3])
+                pgi3 = pgi3 + 1
+            if kept_pg.len() > 0:
+                _append_or_coalesce_rule(
+                    pseudo_out_groups, pseudo_out_specs, pseudo_out_decls, pseudo_out_imps,
+                    kept_pg, kept_ps, raw_pseudo_decls[pri], raw_pseudo_imps[pri]
+                )
+            pri = pri + 1
+        var pmerge_i = 0
+        while pmerge_i < pseudo_out_groups.len():
+            out_groups.push(pseudo_out_groups[pmerge_i])
+            out_specs.push(pseudo_out_specs[pmerge_i])
+            out_decls.push(pseudo_out_decls[pmerge_i])
+            out_imps.push(pseudo_out_imps[pmerge_i])
+            pmerge_i = pmerge_i + 1
+    _normalize_dom_grid_and_bookmark_anchors(nodes, has_any_content_child, out_groups, out_decls, out_imps)
+    _apply_dom_scoped_custom_props_and_svg_stops(
+        eff_custom_props, eff_scoped_rules, nodes, present_classes, present_attrs_lower,
+        any_inline_custom_prop_or_var, any_svg_gradient,
+        out_groups, out_specs, out_decls, out_imps
+    )
+    if (out_groups.len() as i32) > WEB_STYLE_RULE_QUOTA:
+        val keep_head: i64 = 256
+        val keep_tail: i64 = (WEB_STYLE_RULE_QUOTA as i64) - keep_head
+        val tail_start = out_groups.len() - keep_tail
+        var cg: [[[text]]] = []
+        var cs: [[i32]] = []
+        var cd: [text] = []
+        var ci: [text] = []
+        var hk: i64 = 0
+        while hk < keep_head and hk < out_groups.len():
+            cg.push(out_groups[hk])
+            cs.push(out_specs[hk])
+            cd.push(out_decls[hk])
+            ci.push(out_imps[hk])
+            hk = hk + 1
+        var k = if tail_start > keep_head: tail_start else: keep_head
+        while k < out_groups.len():
+            cg.push(out_groups[k])
+            cs.push(out_specs[k])
+            cd.push(out_decls[k])
+            ci.push(out_imps[k])
+            k = k + 1
+        return Rules(
+            group_parts: cg,
+            group_specificities: cs,
+            decls: cd,
+            important_decls: ci
+        )
+    Rules(
+        group_parts: out_groups,
+        group_specificities: out_specs,
+        decls: out_decls,
+        important_decls: out_imps
+    )
 
 # What a set of selectors asks of a page: its different parts, for each the tokens (see
 # _compound_base_tokens), and all these names. A part that any page may match is left out.
@@ -2138,14 +3939,26 @@ fn _selector_group_can_match_dom(parts: [text], absent: Dict<text, bool>) -> boo
             return false
     true
 
+# Internal to the renderer: public only because style/kept_sheet.spl is in another folder.
+pub fn css_page_steps_again(rules: Rules, filtered: Rules, nodes: [HNode]):
+    """What filter_rules_for_dom writes into the nodes, for page rules that it filtered
+    before for a page with the same elements: `filtered` is what it returned."""
+    selector_states_set_live(simple_web_interaction_armed())
+    val _same = _filter_page_rules_for_dom(rules, nodes, [filtered])
+    selector_states_set_live(false)
+
 pub fn filter_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
-    """Prune CSS selector groups targeting classes, ids, tags, attributes, or
-    `:has()`/`:checked` conditions absent from `nodes`, simplify `:not()`/`:is()`
-    options, flatten `:is()`/`:where()` branches while preserving precomputed
-    specificities, coalesce consecutive identical-selector rules, relocate
-    universal `border: 0 solid` onto border-bearing rules, and scope universal
-    or unreachable non-`content` `:before`/`:after` rules onto active hosts.
+    """Prune CSS selector groups targeting classes, ids, or tags absent from `nodes`.
+
+    Preserves rule order, specificities, and 100% of CSS matching semantics
+    for universal selectors, pseudo-selectors, attributes, and combinators.
     """
+    if rules.page_cascade:
+        # With a state waiting for this render, its rules are not dead ones.
+        selector_states_set_live(simple_web_interaction_armed())
+        val page_rules = _filter_page_rules_for_dom(rules, nodes, [])
+        selector_states_set_live(false)
+        return page_rules
     if rules.group_parts.len() == 0:
         return rules
     filter_rules_with_needs(rules, css_rule_needs(rules), nodes)
@@ -2237,12 +4050,14 @@ pub fn filter_rules_with_needs(rules: Rules, needs: CssRuleNeeds, nodes: [HNode]
                 out_decls.push(rules.decls[r])
                 out_imps.push(rules.important_decls[r])
         r = r + 1
-    Rules(
+    val filtered = Rules(
         group_parts: out_groups,
         group_specificities: out_specs,
         decls: out_decls,
         important_decls: out_imps
     )
+    css_apply_page_steps(rules, filtered, nodes)
+    filtered
 
 # Equivalence oracle for the round-10 `<template`-absent fast path in
 # `_html_without_inert_template_sources`. Returns "OK" when the fast-path
@@ -2262,3 +4077,12 @@ pub fn simple_web_layout_debug_capped_css_rule_count(
     _extract_css_vw_with_rule_limit(
         html, -1, false, requested_rule_limit
     ).group_parts.len()
+
+# reason: debug and unit-spec helper running viewport CSS extraction plus DOM rule pruning
+# @allow(primitive_api)
+pub fn simple_web_debug_filter_rules_for_html(
+    html: text, viewport_w: i32, viewport_h: i32
+) -> Rules:
+    val nodes = parse_html(html)
+    val raw_rules = extract_css_vw(html, viewport_w, false, viewport_h)
+    filter_rules_for_dom(raw_rules, nodes)

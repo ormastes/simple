@@ -2,7 +2,7 @@
 
 - **Found:** 2026-12-24, while adding `native_web_fallback_css`.
 - **Severity:** P2.
-- **Status:** open. The change is written, not compiled and not part of the theme landing.
+- **Status:** verification_pending (2026-12-31, commit `78b0e08c83`). Non-frozen `src/app/ui.browser/backend.spl` path wired and verified (`browser_native_fallback_css_routing_spec.spl` 2/2 PASS); frozen `src/os/compositor/simple_web_window_renderer.spl` remains in `ormastes/simple-os`.
 
 ## Fault
 

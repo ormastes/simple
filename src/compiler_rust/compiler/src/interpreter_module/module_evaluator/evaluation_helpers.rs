@@ -43,6 +43,26 @@ fn track_static_overload(mangled: &str, method: &Arc<FunctionDef>) {
     });
 }
 
+/// Stamps the declaring module on a type, as the flattening loader does: a type
+/// without methods has no other carrier, and its field defaults need it.
+fn tag_type_owner_attr(attributes: &mut Vec<Attribute>, span: simple_parser::Span, owner_attr: Option<&str>) {
+    let Some(name) = owner_attr else {
+        return;
+    };
+    if !attributes
+        .iter()
+        .any(|attr| attr.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+    {
+        attributes.push(Attribute {
+            span,
+            name: name.to_string(),
+            value: None,
+            args: None,
+            named_args: None,
+        });
+    }
+}
+
 fn tag_methods_owner_attr(methods: &mut [FunctionDef], owner_attr: Option<&str>) {
     let Some(attr_name) = owner_attr else {
         return;
@@ -360,6 +380,7 @@ pub(super) fn register_definitions(
             Node::Class(c) => {
                 let mut class = c.clone();
                 tag_methods_owner_attr(&mut class.methods, owner_attr_name.as_deref());
+                tag_type_owner_attr(&mut class.attributes, c.span, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&c.name, module_ident.as_ref());
                 class.name = identity.clone();
                 let arc_c = Arc::new(class);
@@ -398,6 +419,7 @@ pub(super) fn register_definitions(
                 // Include struct methods so they're available for method calls
                 let mut class_def = crate::interpreter::core_types::struct_def_to_class_def(s);
                 tag_methods_owner_attr(&mut class_def.methods, owner_attr_name.as_deref());
+                tag_type_owner_attr(&mut class_def.attributes, s.span, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&s.name, module_ident.as_ref());
                 class_def.name = identity.clone();
                 let arc_class_def = Arc::new(class_def);
@@ -682,12 +704,13 @@ pub(super) fn register_definitions(
             Node::Trait(t) => {
                 TRAITS.with(|cell| {
                     let mut registry = cell.borrow_mut();
+                    // Default methods stay code of this module in every `impl`.
+                    let mut owned = t.clone();
+                    tag_methods_owner(&mut owned.methods, module_ident.as_ref());
                     if let Some(owner) = &module_ident {
-                        let mut owned = t.clone();
-                        tag_methods_owner(&mut owned.methods, Some(owner));
-                        registry.insert(format!("{owner}::{}", t.name), owned);
+                        registry.insert(format!("{owner}::{}", t.name), owned.clone());
                     }
-                    registry.insert(t.name.clone(), t.clone());
+                    registry.insert(t.name.clone(), owned);
                 });
                 // Export trait as TraitType so trait exports work
                 let trait_type = Value::TraitType {
@@ -741,9 +764,14 @@ pub(super) fn process_imports_and_assignments(
     // Classes visible to module-level initializers: this module's own plus
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
-    // Only explicitly selected function definitions belong in a helper's
-    // call scope during initialization. The module environment already sees
-    // import layers, but a local function starts with its own call frame.
+    // Initializers and top-level statements run with `global_functions`, the
+    // table the eager lane uses: the callee frames inherit it, so an imported
+    // function called here reaches the helpers of its own module. A table of
+    // only this module's names made each of them "function not found".
+    // Which same-named definition a call means is decided by module owner
+    // (interpreter_call), not by this table.
+    // `init_functions` holds the names visible in this module; an AOP
+    // interceptor is looked up among them.
     let mut init_functions = InitializerFunctions::default();
     let mut selective = crate::interpreter::interpreter_eval::SelectiveFunctions::default();
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
@@ -785,6 +813,9 @@ pub(super) fn process_imports_and_assignments(
                 )?;
             }
             Node::Let(stmt) => {
+                // The initializer is written here: its names resolve through the
+                // imports of this module, not those of the module that loads it.
+                let _exec_owner = enter_module_exec_owner(module_path);
                 if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(stmt) {
                     return Err(CompileError::semantic(message));
                 }
@@ -801,7 +832,7 @@ pub(super) fn process_imports_and_assignments(
                     let evaluated = evaluate_expr(
                         init,
                         env,
-                        init_functions.view(local_functions),
+                        global_functions,
                         init_classes,
                         local_enums,
                         impl_methods,
@@ -854,7 +885,7 @@ pub(super) fn process_imports_and_assignments(
                         evaluate_expr(
                             &size_expr,
                             env,
-                            init_functions.view(local_functions),
+                            global_functions,
                             local_classes,
                             local_enums,
                             impl_methods,
@@ -877,7 +908,7 @@ pub(super) fn process_imports_and_assignments(
                     // construction, never nil. Classes/enums were registered in
                     // the first pass, so later-declared and imported types resolve.
                     if let Some(value) = crate::interpreter::node_exec_noinit_named_type_default_decl(
-                        stmt, env, init_functions.view(local_functions), local_classes, local_enums, impl_methods,
+                        stmt, env, global_functions, local_classes, local_enums, impl_methods,
                     ) {
                         env.insert(name.clone(), value.clone());
                         exports.insert(name.clone(), value.clone());
@@ -886,6 +917,7 @@ pub(super) fn process_imports_and_assignments(
                 }
             }
             Node::Const(stmt) => {
+                let _exec_owner = enter_module_exec_owner(module_path);
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
                 if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
@@ -896,7 +928,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -907,6 +939,7 @@ pub(super) fn process_imports_and_assignments(
                 record_owned_global(module_path, &stmt.name, &value);
             }
             Node::Static(stmt) => {
+                let _exec_owner = enter_module_exec_owner(module_path);
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
                 if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
@@ -917,7 +950,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -934,6 +967,7 @@ pub(super) fn process_imports_and_assignments(
             }
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
+                let _exec_owner = enter_module_exec_owner(module_path);
                 if let Expr::Identifier(name) = &stmt.target {
                     if let Some(value) = initialized.get(name, Some(&stmt.value)) {
                         env.insert(name.clone(), value.clone());
@@ -950,7 +984,7 @@ pub(super) fn process_imports_and_assignments(
                         evaluate_expr(
                             &stmt.value,
                             env,
-                            init_functions.view(local_functions),
+                            global_functions,
                             local_classes,
                             local_enums,
                             impl_methods,
@@ -969,11 +1003,10 @@ pub(super) fn process_imports_and_assignments(
                     }
                 } else if strict {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    let _exec_owner = enter_module_exec_owner(module_path);
                     crate::interpreter::exec_node(
                         item,
                         env,
-                        init_functions.view(local_functions),
+                        global_functions,
                         init_classes,
                         local_enums,
                         impl_methods,
@@ -998,7 +1031,7 @@ pub(super) fn process_imports_and_assignments(
                 crate::interpreter::exec_node(
                     item,
                     env,
-                    init_functions.view(local_functions),
+                    global_functions,
                     init_classes,
                     local_enums,
                     impl_methods,

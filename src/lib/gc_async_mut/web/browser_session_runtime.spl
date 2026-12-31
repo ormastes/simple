@@ -100,22 +100,6 @@ use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
 
-fn _browser_dom_with_transition_styles(
-    node: BeDomNode, overrides: Dict<text, text>
-) -> BeDomNode:
-    var new_children: [BeDomNode] = []
-    var any_child_changed = false
-    for child in node.children:
-        val patched_child = _browser_dom_with_transition_styles(child, overrides)
-        new_children.push(patched_child)
-    val ov_opt = overrides.get("{node.node_id}")
-    var patched = be_dom_set_children(node, new_children)
-    if val Some(ov) = ov_opt:
-        val prev_style = be_dom_get_attr(patched, "style")
-        val next_style = if prev_style != "": prev_style + ";" + ov else: ov
-        be_dom_set_attr(patched, "style", next_style)
-    patched
-
 fn _browser_dom_with_video_frames(
     node: BeDomNode, engine: BrowserMseSessionEngine, start_ordinal: i32
 ) -> (BeDomNode, i32):
@@ -2548,7 +2532,9 @@ impl BrowserSession:
             val result = runtime.eval(script)
             state.runtime = runtime
             self.runtime_state = Some(state)
-            val flushed = self._flush_runtime_side_effects_and_pump_history(false)
+            val flushed = self._flush_runtime_side_effects_and_pump_history(
+                false, result.is_ok()
+            )
             if val Err(error) = flushed:
                 runtime.close()
                 self.runtime_state = previous_runtime_state
@@ -2718,7 +2704,11 @@ impl BrowserSession:
                     progress = true
             if val Some(timer_state) = self.runtime_state:
                 var runtime = timer_state.runtime
-                if runtime.drain_due_timers(0) > 0:
+                val microtasks_empty = (
+                    runtime.interpreter.pending_promise_task_head >=
+                    runtime.interpreter.pending_promise_tasks.len()
+                )
+                if microtasks_empty and runtime.drain_due_timers(0) > 0:
                     timer_state.runtime = runtime
                     self.runtime_state = Some(timer_state)
                     progress = true
@@ -3288,7 +3278,9 @@ impl BrowserSession:
         if val Some(init_state) = self.runtime_state:
             var state = init_state
             var runtime = state.runtime
-            val body_text = if skip_text_content:
+            # The kept text is that of the kept HTML: a body that was written out
+            # anew can read differently from the page source it was made from.
+            val body_text = if skip_text_content and spliced_body_html.is_some():
                 match runtime.interpreter.host_body_text_content_value:
                     JsValue.String(cached): cached
                     _: html_to_text(next_body_html)
@@ -5365,7 +5357,7 @@ impl BrowserSession:
     me render(width: i32, height: i32) -> BeRenderResult:
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
+        val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         # Fetched before arming: it may run page script, which may style too.
@@ -5433,7 +5425,7 @@ impl BrowserSession:
         # delivered at the next pump point (advance_time / script flush).
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
+        val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
         val overlay = self.css_render_overlay()
         var active_scroll_id = ""
@@ -5494,53 +5486,6 @@ impl BrowserSession:
         self._mark_css_animation_reconcile(false)
         self.layout_readback_dirty = true
         Ok(true)
-
-    me _render_html_document_with_transitions() -> text:
-        if self.css_transitions.len() == 0:
-            return self.render_html_document()
-        var overrides: Dict<text, text> = {}
-        for tr in self.css_transitions:
-            if not tr.fired_end:
-                val key = "{tr.node_id}"
-                val decl = "{tr.property}:{tr.current_css_text(self.monotonic_time_ms)};"
-                val prev = overrides.get(key) ?? ""
-                overrides[key] = prev + decl
-        if overrides.len() == 0:
-            return self.render_html_document()
-        val title = if self.current_title != "": self.current_title else: self.current_url
-        val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
-            var patched_body = _browser_dom_with_transition_styles(bodies[0], overrides)
-            if val Some(eng) = self.mse_engine:
-                if eng.has_active_video_frames():
-                    val (with_vid, _ord) = _browser_dom_with_video_frames(patched_body, eng, 0)
-                    patched_body = with_vid
-            be_dom_serialize_html_for_render(patched_body)
-        else:
-            "<body>" + self.current_body_html + "</body>"
-        val style_html = bind_render_stylesheet_image_urls(
-            self.current_style_html, self.document_url,
-            self.admitted_image_sources
-        )
-        val html_nodes = be_dom_find_by_tag(self.current_dom, "html")
-        var html_open = "<html>"
-        if html_nodes.len() > 0:
-            val hnode = html_nodes[0]
-            var html_attrs = ""
-            val hid = be_dom_get_attr(hnode, "id")
-            if hid != "":
-                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
-            val hcls = be_dom_get_attr(hnode, "class")
-            if hcls != "":
-                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
-            var hstyle = be_dom_get_attr(hnode, "style")
-            if val Some(h_ov) = overrides.get("{hnode.node_id}"):
-                hstyle = if hstyle != "": hstyle + ";" + h_ov else: h_ov
-            if hstyle != "":
-                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
-            if html_attrs != "":
-                html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
 
     me render_html_document() -> text:
         self._sync_script_animations()
@@ -6050,7 +5995,7 @@ impl BrowserSession:
         val next_dom = form_capture_defaults(visible_parse.doc)
         var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
         var page_needs_worker = false
-        if self.runtime_enabled and next_sandbox_policy.allow_scripts:
+        if self.runtime_enabled and next_sandbox_policy.allow_scripts and (page_needs_dom or _admitted_blocks_have_js(admitted_script_blocks)):
             for blk in admitted_script_blocks:
                 if blk.script_type == "module" or browser_script_type_is_classic_js(blk.script_type):
                     if blk.src != "":
@@ -6411,9 +6356,13 @@ impl BrowserSession:
         # pushState/replaceState calls queued earlier in this turn apply
         # first, in call order; while the page loads they wait (with this
         # turn's latest call) until the load entry is committed.
+        val history_urls = self._preview_history_op_urls(state, self.document_url)
         val history_loading = self.active_load.is_some() or self.is_loading
         if not history_loading:
             self._apply_queued_history_ops(state)
+            state.runtime.set_host_property(
+                state.history_id, "__simple_op_seq", JsValue.Number(v: 0.0)
+            )
 
         val old_url = self.current_url
         val active_document_url = self.document_url
@@ -6560,9 +6509,16 @@ impl BrowserSession:
                             else:
                                 next_href = active_document_url
                                 navigation_mode = ""
-                                self._append_warning(
-                                    "invalid history URL blocked"
-                                )
+                                if (candidate_valid and document_origin != "" and
+                                    text_to_bytes(candidate).len() <= 8192 and
+                                    url_origin(candidate) != document_origin):
+                                    self._append_warning(
+                                        "cross-origin history URL blocked: {candidate}"
+                                    )
+                                else:
+                                    self._append_warning(
+                                        "invalid history URL blocked"
+                                    )
                         val history_state_val = state.runtime.get_host_property(
                             state.location_id,
                             "__simple_history_state"
@@ -6959,13 +6915,24 @@ impl BrowserSession:
         val cookie_writes = (
             cookie_interpreter.pending_host_document_cookie_writes
         )
+        val cookie_write_seqs = (
+            cookie_interpreter.pending_host_document_cookie_write_seqs
+        )
         cookie_interpreter.pending_host_document_cookie_writes = []
+        cookie_interpreter.pending_host_document_cookie_write_seqs = []
         state.runtime.interpreter = cookie_interpreter
-        for cookie_write in cookie_writes:
+        var cw_idx = 0
+        while cw_idx < cookie_writes.len():
+            val cw_url = if cw_idx < cookie_write_seqs.len():
+                self._history_op_url_for_seq(history_urls, cookie_write_seqs[cw_idx])
+            else:
+                self.document_url
             self._store_cookie_text(
-                cookie_write, active_document_url, false
+                cookie_writes[cw_idx], cw_url, false
             )
+            cw_idx = cw_idx + 1
 
+        val current_cookie_doc_url = self.document_url
         if _js_is_undefined(state.runtime.interpreter.host_document_cookie_value):
             val cookie_val = state.runtime.get_host_property(
                 state.document_id,
@@ -6973,14 +6940,14 @@ impl BrowserSession:
             )
             match cookie_val:
                 JsValue.String(cookie_text):
-                    val visible_cookie_before_sync = self._script_cookie_for_url(active_document_url)
+                    val visible_cookie_before_sync = self._script_cookie_for_url(current_cookie_doc_url)
                     if (cookie_writes.len() == 0 and
                         cookie_text != visible_cookie_before_sync):
-                        self._store_cookie_text(cookie_text, active_document_url, false)
+                        self._store_cookie_text(cookie_text, current_cookie_doc_url, false)
                 _:
                     pass_dn
 
-        val visible_cookie_text = self._script_cookie_for_url(active_document_url)
+        val visible_cookie_text = self._script_cookie_for_url(current_cookie_doc_url)
         var runtime = state.runtime
         var interpreter = runtime.interpreter
         interpreter.host_document_cookie_value = (
@@ -7222,27 +7189,14 @@ impl BrowserSession:
             script.contains("transitioncancel") or
             _script_uses_waapi(script)
 
+    # The target styles, without the values of running transitions.
     me _compute_raw_layout_readback() -> LayoutReadbackResult:
-        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
-        val vh: i32 = self.viewport_height
-        val html = self.render_html_document()
-        self.prepare_css_animation_instances_with_html(vw, html)
-        val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
-        val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
-        layout_compute_dom_readback(
-            self.current_dom,
-            html,
-            vw,
-            vh,
-            anim_time_ms,
-            self.css_animation_instances,
-            [],
-            self.monotonic_time_ms,
-            self.viewport_scroll_x,
-            self.viewport_scroll_y
-        )
+        self._layout_readback_with([])
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
+        self._layout_readback_with(self.css_transitions)
+
+    me _layout_readback_with(transitions: [CssTransitionState]) -> LayoutReadbackResult:
         self.layout_pass_count = self.layout_pass_count + 1
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
@@ -7258,7 +7212,7 @@ impl BrowserSession:
             vh,
             anim_time_ms,
             self.css_animation_instances,
-            self.css_transitions,
+            transitions,
             self.monotonic_time_ms,
             self.viewport_scroll_x,
             self.viewport_scroll_y,
@@ -7483,15 +7437,12 @@ impl BrowserSession:
             )
             self._queue_css_transition_cancels(self.css_transitions, next_trs, self.monotonic_time_ms)
             self.css_transitions = next_trs
-            var restarted = next_trs.len() != prev_len
-            for tr in next_trs:
-                if tr.start_time_ms == self.monotonic_time_ms:
-                    restarted = true
-            if restarted:
-                val tr_res = self._compute_current_layout_readback()
-                self._publish_layout_readback_to_runtime(tr_res)
-            else:
-                self._publish_layout_readback_to_runtime(raw_res)
+            if self.layout_readback_active:
+                if self.css_transitions.len() > 0:
+                    val tr_res = self._compute_current_layout_readback()
+                    self._publish_layout_readback_to_runtime(tr_res)
+                else:
+                    self._publish_layout_readback_to_runtime(raw_res)
         else:
             if self.layout_readback_active:
                 self._publish_layout_readback_to_runtime(raw_res)
@@ -7585,10 +7536,13 @@ impl BrowserSession:
                 if val Some(route) = self._route_for_node_id(nid):
                     self.pending_fx_event_name = ev.name
                     self.pending_fx_event_elapsed_ms = ev.elapsed_ms
+                    val cb_before = self.dom_callback_count
+                    self.last_dispatch_ran_js = false
                     val _ = self.dispatch_dom_event_route(route, ev.event_type, true, false)
                     self.pending_fx_event_name = ""
                     self.pending_fx_event_elapsed_ms = 0
-                ran = ran + 1
+                    if self.last_dispatch_ran_js or self.dom_callback_count > cb_before:
+                        ran = ran + 1
         self._publish_document_timeline()
         if script_due:
             self._run_script_animation_update()
@@ -7827,6 +7781,68 @@ impl BrowserSession:
                 )
             _:
                 pass_dn
+
+    fn _history_op_url_for_seq(urls: [text], seq: i64) -> text:
+        if urls.len() == 0:
+            return self.document_url
+        if seq >= 0 and seq < urls.len():
+            return urls[seq]
+        urls[urls.len() - 1]
+
+    me _preview_history_op_urls(
+        state: BrowserRuntimeState, base_url: text
+    ) -> [text]:
+        var urls: [text] = [base_url]
+        var cur_url = base_url
+        val count = self._queued_history_op_count(state)
+        if count > 0:
+            match state.runtime.get_host_property(state.history_id, "__simple_ops"):
+                JsValue.Object(queue_id):
+                    var i: i64 = 0
+                    while i < count:
+                        var mode = ""
+                        match state.runtime.get_host_property(queue_id, "m{i}"):
+                            JsValue.String(m): mode = m
+                            _: pass_dn
+                        if mode == "pushState" or mode == "replaceState":
+                            val op_url = state.runtime.get_host_property(queue_id, "u{i}")
+                            match _browser_validate_history_op_url(
+                                cur_url, cur_url,
+                                self.csp_sandbox_policy.allow_top_navigation,
+                                op_url
+                            ):
+                                Ok(valid_url): cur_url = valid_url
+                                Err(_): pass_dn
+                            urls.push(cur_url)
+                        i = i + 1
+                _:
+                    pass_dn
+        var mailbox_mode = ""
+        match state.runtime.get_host_property(state.location_id, "__simple_navigation_mode"):
+            JsValue.String(m): mailbox_mode = m
+            _: pass_dn
+        match state.runtime.get_host_property(state.history_id, "__simple_navigation_mode"):
+            JsValue.String(m):
+                if m != "":
+                    mailbox_mode = m
+            _: pass_dn
+        if mailbox_mode == "pushState" or mailbox_mode == "replaceState":
+            var mailbox_url = state.runtime.get_host_property(
+                state.location_id, "__simple_history_url"
+            )
+            if _js_is_undefined(mailbox_url):
+                mailbox_url = state.runtime.get_host_property(
+                    state.history_id, "__simple_url"
+                )
+            match _browser_validate_history_op_url(
+                cur_url, cur_url,
+                self.csp_sandbox_policy.allow_top_navigation,
+                mailbox_url
+            ):
+                Ok(valid_url): cur_url = valid_url
+                Err(_): pass_dn
+            urls.push(cur_url)
+        urls
 
     me _apply_queued_history_ops(state: BrowserRuntimeState) -> bool:
         """Apply the pushState/replaceState calls the history shim queued, in
@@ -8153,8 +8169,13 @@ impl BrowserSession:
 
     me _build_request(
         kind: text, url: text, method: text, headers: text, body: text,
-        content_type: text, credentials: text = "include"
+        content_type: text, credentials: text = "include",
+        doc_url_override: text = ""
     ) -> BrowserRequest:
+        val effective_doc_url = if doc_url_override != "":
+            doc_url_override
+        else:
+            self.document_url
         val request_url = without_fragment(self._hsts_upgrade_url(url))
         val normalized_method = if method.trim() != "": method.upper() else: "GET"
         val opaque_initiator = (
@@ -8164,11 +8185,11 @@ impl BrowserSession:
         val initiator_origin = if opaque_initiator:
             "null"
         else:
-            url_origin(self.document_url)
+            url_origin(effective_doc_url)
         val site_for_cookies_url = if opaque_initiator:
             ""
         else:
-            self.document_url
+            effective_doc_url
         val effective_credentials = if opaque_initiator:
             "omit"
         else:
@@ -8313,9 +8334,10 @@ fn _browser_validate_history_op_url(
             Err(_):
                 valid = false
     val origin = url_origin(document_url)
-    if (not valid or origin == "" or url_origin(candidate) != origin or
-        text_to_bytes(candidate).len() > 8192):
+    if not valid or origin == "" or text_to_bytes(candidate).len() > 8192:
         return Err("invalid history URL blocked")
+    if url_origin(candidate) != origin:
+        return Err("cross-origin history URL blocked: {candidate}")
     if candidate != current_url and not allow_top_navigation:
         return Err("CSP sandbox blocked top navigation")
     Ok(candidate)

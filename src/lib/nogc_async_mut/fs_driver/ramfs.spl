@@ -87,6 +87,7 @@ struct RamFsDriver:
     fd_table: [FdEntry]
     next_fd:  u64
     mounted:  bool
+    read_only: bool
 
 val RAMFS_MAX_FILE_BYTES: i64 = 1073741824
 
@@ -112,10 +113,17 @@ impl RamFsDriver:
             next_ino: 2,
             fd_table: [],
             next_fd:  1,
-            mounted:  false
+            mounted:  false,
+            read_only: false
         )
 
     # --- Inode helpers ---
+
+    fn _check_change() -> Result<(), FsError>:
+        """Asked by every call that changes this file system."""
+        if self.read_only:
+            return Err(FsError.Permission)
+        Ok(())
 
     me fn alloc_ino() -> u64:
         val n = self.next_ino
@@ -267,6 +275,7 @@ impl FsDriver for RamFsDriver:
     # --- Lifecycle ---
 
     me fn mount(opts: MountOptions) -> Result<(), FsError>:
+        self.read_only = opts.read_only
         self.mounted = true
         Ok(())
 
@@ -277,6 +286,7 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn remount(opts: MountOptions) -> Result<(), FsError>:
+        self.read_only = opts.read_only
         Ok(())
 
     fn statfs() -> Result<FsStatfs, FsError>:
@@ -305,6 +315,8 @@ impl FsDriver for RamFsDriver:
     me fn open(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
         if not self.mounted:
             return Err(FsError.InvalidArg)
+        if (flags.bits & (3 | 64 | 512 | 1024)) != 0:
+            self._check_change()?
         val raw = path.raw
         if not _ramfs_path_valid(raw):
             return Err(FsError.InvalidArg)
@@ -405,6 +417,7 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn write(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
+        self._check_change()?
         if offset < 0:
             return Err(FsError.InvalidArg)
         if offset > RAMFS_MAX_FILE_BYTES or buf.len() as i64 > RAMFS_MAX_FILE_BYTES - offset:
@@ -517,6 +530,7 @@ impl FsDriver for RamFsDriver:
             case _: Err(FsError.InvalidArg)
 
     me fn truncate(path: Path, length: i64) -> Result<(), FsError>:
+        self._check_change()?
         if length < 0:
             return Err(FsError.InvalidArg)
         if length > RAMFS_MAX_FILE_BYTES:
@@ -550,6 +564,7 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn ftruncate(handle: FileHandle, length: i64) -> Result<(), FsError>:
+        self._check_change()?
         if length < 0:
             return Err(FsError.InvalidArg)
         if length > RAMFS_MAX_FILE_BYTES:
@@ -613,6 +628,7 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn mkdir(path: Path, mode: u32) -> Result<(), FsError>:
+        self._check_change()?
         val raw = path.raw
         if not _ramfs_path_valid(raw):
             return Err(FsError.InvalidArg)
@@ -639,6 +655,7 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn rmdir(path: Path) -> Result<(), FsError>:
+        self._check_change()?
         val raw = path.raw
         val ino_i64 = self.resolve_path(raw)
         if ino_i64 < 0:
@@ -666,6 +683,7 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn unlink(path: Path) -> Result<(), FsError>:
+        self._check_change()?
         val raw = path.raw
         val ino_i64 = self.resolve_path(raw)
         if ino_i64 < 0:
@@ -689,6 +707,7 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn rename(old: Path, new: Path) -> Result<(), FsError>:
+        self._check_change()?
         val old_raw = old.raw
         val new_raw = new.raw
         if not _ramfs_path_valid(old_raw) or not _ramfs_path_valid(new_raw):
@@ -715,6 +734,7 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn symlink(target: Path, link: Path) -> Result<(), FsError>:
+        self._check_change()?
         val link_raw = link.raw
         if not _ramfs_path_valid(link_raw):
             return Err(FsError.InvalidArg)
@@ -751,6 +771,7 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn link(target: Path, link: Path) -> Result<(), FsError>:
+        self._check_change()?
         val target_raw = target.raw
         val link_raw = link.raw
         if not _ramfs_path_valid(target_raw) or not _ramfs_path_valid(link_raw):
@@ -814,4 +835,5 @@ impl FsDriver for RamFsDriver:
         Ok("")
 
     me fn mkdir_path(path: text, mode: u32) -> Result<(), FsError>:
+        self._check_change()?
         Ok(())

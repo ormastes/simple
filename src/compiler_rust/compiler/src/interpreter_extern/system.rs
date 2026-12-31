@@ -1315,6 +1315,62 @@ pub fn rt_sosix_directory_pair_v1_unavailable(_args: &[Value]) -> Result<Value, 
     ))
 }
 
+unsafe extern "C" {
+    fn spl_interp_sosix_directory_pair_check_v1(
+        shared: *const std::ffi::c_char,
+        private_root: *const std::ffi::c_char,
+    ) -> i64;
+}
+
+fn extract_sosix_path_bytes(value: &Value) -> Option<Vec<u8>> {
+    match value {
+        Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Some(bytes.iter().copied().collect()),
+        Value::Array(items) | Value::FrozenArray(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Int(v) if (0..=255).contains(v) => Some(*v as u8),
+                Value::UInt { value, .. } if *value <= 255 => Some(*value as u8),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Interpreter bridge for `rt_sosix_directory_pair_check_v1(shared: [u8], private_root: [u8]) -> i64`.
+/// Mirrors `rt_sdr_values_paths_v1` + `rt_sdr_check_v1` in `src/runtime/runtime_native.c`
+/// and `src/runtime/runtime_sosix_directory_roots_v1.h`.
+pub fn rt_sosix_directory_pair_check_v1(args: &[Value]) -> Result<Value, CompileError> {
+    const RT_SDR_PATH_V1: usize = 4096;
+    const NEG_EINVAL: i64 = -22;
+    if args.len() != 2 {
+        return Ok(Value::Int(NEG_EINVAL));
+    }
+    let (Some(shared), Some(private_root)) = (
+        extract_sosix_path_bytes(&args[0]),
+        extract_sosix_path_bytes(&args[1]),
+    ) else {
+        return Ok(Value::Int(NEG_EINVAL));
+    };
+    if shared.is_empty()
+        || shared.len() >= RT_SDR_PATH_V1
+        || private_root.is_empty()
+        || private_root.len() >= RT_SDR_PATH_V1
+        || shared.contains(&0)
+        || private_root.contains(&0)
+    {
+        return Ok(Value::Int(NEG_EINVAL));
+    }
+    let Ok(c_shared) = std::ffi::CString::new(shared) else {
+        return Ok(Value::Int(NEG_EINVAL));
+    };
+    let Ok(c_private) = std::ffi::CString::new(private_root) else {
+        return Ok(Value::Int(NEG_EINVAL));
+    };
+    let status = unsafe { spl_interp_sosix_directory_pair_check_v1(c_shared.as_ptr(), c_private.as_ptr()) };
+    Ok(Value::Int(status))
+}
+
 /// Fork parent resource metrics require native fork() mode.
 pub fn rt_fork_parent_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
     Err(CompileError::runtime(
@@ -3957,6 +4013,87 @@ mod tests {
             Value::Nil,
         ]);
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn sosix_directory_pair_check_v1_rejects_bad_args_and_paths() {
+        let valid_bytes = |s: &str| Value::ByteArray(std::sync::Arc::new(s.as_bytes().to_vec()));
+        // Arity and type validation return -EINVAL (-22), matching rt_sdr_values_paths_v1.
+        assert_eq!(rt_sosix_directory_pair_check_v1(&[]).unwrap(), Value::Int(-22));
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[Value::Int(1), Value::Int(2)]).unwrap(),
+            Value::Int(-22)
+        );
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[valid_bytes(""), valid_bytes("/tmp/a")]).unwrap(),
+            Value::Int(-22)
+        );
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[valid_bytes("/tmp/a\0b"), valid_bytes("/tmp/c")]).unwrap(),
+            Value::Int(-22)
+        );
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[valid_bytes("relative/path"), valid_bytes("/tmp/c")]).unwrap(),
+            Value::Int(-22)
+        );
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[valid_bytes("/tmp/../etc"), valid_bytes("/tmp/c")]).unwrap(),
+            Value::Int(-22)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sosix_directory_pair_check_v1_admits_disjoint_and_rejects_overlap_and_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).expect("create shared");
+        let private_root = tmp.path().join("private");
+
+        let to_bytes = |p: &std::path::Path| Value::ByteArray(std::sync::Arc::new(p.to_string_lossy().as_bytes().to_vec()));
+        let to_u8_array = |p: &std::path::Path| {
+            Value::array(
+                p.to_string_lossy()
+                    .as_bytes()
+                    .iter()
+                    .map(|b| Value::Int(*b as i64))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // First call creates the disjoint private root and admits the pair.
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[to_bytes(&shared), to_bytes(&private_root)]).unwrap(),
+            Value::Int(0)
+        );
+        assert!(private_root.is_dir(), "private root should be created");
+
+        // Second call (including [u8] as Value::Array) revalidates cleanly.
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[to_u8_array(&shared), to_u8_array(&private_root)]).unwrap(),
+            Value::Int(0)
+        );
+
+        // Overlapping / nested roots return RT_SDR_OVERLAP_V1 (-1001).
+        let nested = shared.join("nested");
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[to_bytes(&shared), to_bytes(&shared)]).unwrap(),
+            Value::Int(-1001)
+        );
+        assert_eq!(
+            rt_sosix_directory_pair_check_v1(&[to_bytes(&shared), to_bytes(&nested)]).unwrap(),
+            Value::Int(-1001)
+        );
+
+        // Symlinked root is rejected with a negative errno (-ELOOP).
+        let link = tmp.path().join("shared_link");
+        std::os::unix::fs::symlink(&shared, &link).expect("symlink");
+        let other_private = tmp.path().join("private_for_link");
+        let link_rc = rt_sosix_directory_pair_check_v1(&[to_bytes(&link), to_bytes(&other_private)])
+            .unwrap()
+            .as_int()
+            .expect("int");
+        assert!(link_rc < 0, "symlink root must be rejected, got {link_rc}");
     }
 
     // Note: Can't test sys_exit() as it terminates the process

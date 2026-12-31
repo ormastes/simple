@@ -115,10 +115,10 @@ pub use objects::jit_literal_index_reader;
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
 pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 pub use value_struct_layout::{
-    alloc_typed_struct_raw, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
-    register_value_struct_layout, rt_struct_type_id_of, unregister_value_struct_layout,
-    write_struct_i64, write_struct_u32, write_struct_u64, ValueStructFieldKind, ValueStructFieldLayout,
-    ValueStructLayout,
+    alloc_typed_struct_raw, decode_struct_char_slot, lookup_struct_display_layout, lookup_value_struct,
+    read_struct_i64, read_struct_u32, read_struct_u64, register_class_display_layout, register_value_struct_layout,
+    rt_struct_type_id_of, unregister_value_struct_layout, write_struct_i64, write_struct_u32, write_struct_u64,
+    ValueStructFieldKind, ValueStructFieldLayout, ValueStructLayout,
 };
 
 // Re-export SFFI object types
@@ -186,7 +186,9 @@ pub use collections::{
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
-pub use collections::{sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, SandboxHeap};
+pub use collections::{
+    sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, sandbox_string_set_shared, SandboxHeap,
+};
 pub(crate) use collections::{byte_array_bytes, byte_array_write, rt_array_new_uninit, word_array_le_bytes};
 pub use collections::{
     rt_any_add, rt_tagged_add, rt_array_all, rt_array_any, rt_array_each, rt_array_filter, rt_array_find, rt_array_map,
@@ -279,7 +281,7 @@ pub(crate) use objects::{heap_pin, heap_unpin};
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
-    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_release_fresh_unless_returned, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
+    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_new_raw_f64, rt_enum_payload, rt_enum_payload_tagged, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_release_fresh_unless_returned, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
     rt_option_release_local,
     rt_try_is_absent,
     rt_option_map,
@@ -293,7 +295,7 @@ pub use objects::{
     rt_box_flat_bool_option_for_any,
     rt_box_flat_f64_option_for_any,
     rt_box_tagged_option_for_any,
-    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
+    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_trap_tagged, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
 // Re-export unique pointer SFFI functions

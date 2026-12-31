@@ -1,0 +1,98 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+"""
+# A module with more than 16 functions that use calls as values builds
+
+Reproducer for native_build_sigsegv_function_checkpoint_with_call_values_2026-12-30.
+The compiler closes its transient scope after every 16 functions of a module.
+rc.90 kept two lists of call values that belonged to the closed scope and stopped
+with SIGSEGV. The scope of a module closes in the same way, so `compile` crashed on small
+modules lowered one after another: rc90_two_module_loop_print_sigsegv_2026-12-30.
+The crash needs a compiled compiler: set SIMPLE_NATIVE_COMPILER to a
+self-hosted one; without it the case is skipped.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+
+# `count` functions with calls as values, and a main that calls all of them.
+fn call_value_program(count: i64) -> text:
+    var functions = "fn half(n: i64) -> i64:\n    n / 2\n\n"
+    var calls = ""
+    for i in 0..count:
+        functions = functions + "fn step_{i}(n: i64) -> i64:\n    half(half(n)) + half(n)\n\n"
+        calls = calls + "    s = step_{i}(s) + {i}\n"
+    functions + "fn main() -> i64:\n    var s = 1000\n" + calls + "    print s\n    0\n"
+
+# What the program prints after a native build, or why there is none.
+fn build_and_run(compiler: text, count: i64) -> text:
+    val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+    if version_code != 0 or version_err.contains("bootstrap seed"):
+        return "not a self-hosted compiler: {compiler}"
+    val directory = "build/test/native_checkpoint_call_values_{getpid()}_{time_now_unix_micros()}"
+    if not dir_create_all(directory) or not file_write(directory + "/main.spl", call_value_program(count)):
+        return "cannot write {directory}"
+    # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
+    val (_, build_err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--source", directory, "--source", "src/lib", "--entry-closure", "--entry", directory + "/main.spl", "-o", directory + "/probe"], 600000)
+    if build_code != 0:
+        dir_remove_all(directory)
+        return "build rc={build_code}: {build_err}"
+    val (out, _, code) = process_run_timeout("./" + directory + "/probe", [], 60000)
+    dir_remove_all(directory)
+    "rc={code}\n{out}"
+
+# Module number `index`: a loop around a statement that is a call.
+fn loop_module(index: i64) -> text:
+    "pub fn said_{index}(s: text) -> text:\n    for i in 0..2:\n        print s\n    s\n"
+
+# A main that calls `said_N` of `count` modules.
+fn loop_modules_main(count: i64) -> text:
+    var uses = ""
+    var calls = ""
+    for i in 0..count:
+        uses = uses + "use loops.part_{i}.\{said_{i}\}\n"
+        calls = calls + "    print said_{i}(\"m{i}\")\n"
+    uses + "\nfn main() -> i64:\n" + calls + "    0\n"
+
+# `compile` lowers all modules in one process; `native-build` does not show the crash.
+# It wants its sources in a git repository, so the program gets a small one, and it
+# leaves out sources below a folder named `test`.
+fn compile_and_run(compiler: text, count: i64) -> text:
+    val (root, _, _) = process_run_timeout("pwd", [], 20000)
+    val directory = "{root.trim()}/build/native_modules_{getpid()}_{time_now_unix_micros()}"
+    val sources = directory + "/src/loops"
+    if not dir_create_all(sources) or not file_write(sources + "/main.spl", loop_modules_main(count)):
+        return "cannot write {sources}"
+    for i in 0..count:
+        if not file_write("{sources}/part_{i}.spl", loop_module(i)): return "cannot write {sources}"
+    val (_, git_err, git_code) = process_run_timeout("git", ["init", "-q", directory], 20000)
+    val (_, add_err, add_code) = process_run_timeout("git", ["-C", directory, "add", "src"], 20000)
+    val (_, commit_err, commit_code) = process_run_timeout("git", ["-C", directory, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "t"], 20000)
+    if git_code != 0 or add_code != 0 or commit_code != 0:
+        dir_remove_all(directory)
+        return "git: {git_err}{add_err}{commit_err}"
+    val (_, build_err, build_code) = process_run_timeout("env", ["-C", directory, "SIMPLE_BINARY=" + compiler, "SIMPLE_LIB=" + root.trim() + "/src", compiler, "compile", "src/loops/main.spl", "--format=native", "-o", directory + "/probe"], 600000)
+    if build_code != 0:
+        dir_remove_all(directory)
+        return "build rc={build_code}: {build_err}"
+    val (out, _, code) = process_run_timeout(directory + "/probe", [], 60000)
+    dir_remove_all(directory)
+    "rc={code}\n{out}"
+
+describe "A module that crosses a function checkpoint":
+    it "builds when its functions use calls as values":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        if compiler == "":
+            skip("builds when its functions use calls as values", "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
+            return
+        expect(build_and_run(compiler, 40)).to_equal("rc=0\n144\n")
+
+describe "Small modules lowered one after another":
+    it "compile when a loop in each of them runs a call":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        if compiler == "":
+            skip("compile when a loop in each of them runs a call", "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
+            return
+        var expected = "rc=0\n"
+        for i in 0..12:
+            expected = expected + "m{i}\nm{i}\nm{i}\n"
+        expect(compile_and_run(compiler, 12)).to_equal(expected)

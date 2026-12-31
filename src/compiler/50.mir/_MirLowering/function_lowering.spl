@@ -40,6 +40,7 @@ use compiler.mir.array_move.text_array_elem_release_v1.{text_array_elem_release_
 use compiler.mir.array_move.mir_m6_ownership_v1.{m6_fn_is_pointer_identity_helper_v1, m6_compute_dead_store_sites_v1, mir_m6_drop_insertion_v1}
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
 use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
+use compiler.mir.array_move.text_literal_box_v1.{text_literal_box_v1}
 use compiler.mir.mir_aop_injection.{mir_field_access_marker_v1}
 use compiler.hir.generated.hir_visit.{hir_expr_kind_name}
 use compiler.hir.hir_types.*
@@ -667,6 +668,7 @@ impl MirLowering:
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
         self.for_destructure_elided_syms = {}
+        self.tuple_slot_copy_elided = false
 
     me lower_function(fn_: HirFunction) -> MirFunction:
         val attr = fn_.func_attr
@@ -893,6 +895,8 @@ impl MirLowering:
         self.element_alias_changed = {}
         # todo 611: the literal / factory / lend release state is per function too.
         val caller_literal_syms: Dict<i64, bool> = self.literal_object_release_syms
+        val caller_refill_plan: Dict<i64, [text]> = self.struct_refill_plan
+        val caller_refill_own: Dict<text, i64> = self.struct_refill_own
         val caller_owned_field_plan: Dict<i64, [text]> = self.literal_object_owned_field_plan
         val caller_factory_syms: Dict<i64, text> = self.factory_object_release_syms
         val caller_lend_expected: Dict<i64, i64> = self.object_lend_expected
@@ -1952,7 +1956,8 @@ impl MirLowering:
                     case _: ()
         val text_rc_fn = if frees_structs: native_text_rc_v1(elem_released_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: elem_released_fn
         val frees_boxed_nums = (self.free_returned_structs or self.free_boxed_numbers) and not fn_is_noalloc
-        var fn_result = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
+        val num_rc_fn = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
+        var fn_result = if frees_boxed_nums: text_literal_box_v1(num_rc_fn) else: num_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
         fn_result.cold = cold_for_mir_v1(fn_.cold)
@@ -2012,6 +2017,8 @@ impl MirLowering:
         self.element_alias_places = caller_element_places
         self.element_alias_changed = caller_element_changed
         self.literal_object_release_syms = caller_literal_syms
+        self.struct_refill_plan = caller_refill_plan
+        self.struct_refill_own = caller_refill_own
         self.literal_object_owned_field_plan = caller_owned_field_plan
         self.factory_object_release_syms = caller_factory_syms
         self.object_lend_expected = caller_lend_expected
@@ -3333,8 +3340,9 @@ impl MirLowering:
         # entry-closure build. A lowered local's name-keyed provenance is
         # therefore authoritative when available.
         if self.struct_value_syms.contains(base_local.id):
-            val value_name = self.struct_value_syms[base_local.id]
-            self.provider_layout_demand_v1(value_name)
+            val raw_value_name = self.struct_value_syms[base_local.id]
+            self.provider_layout_demand_v1(raw_value_name)
+            val value_name = self.declared_struct_layout_key(raw_value_name)
             # A bare name registered with conflicting field lists is ambiguous:
             # skip it so the module-qualified tier below decides.
             if self.struct_field_order.contains(value_name) and not self.struct_field_order_conflict_warned.contains(value_name):
@@ -3463,7 +3471,7 @@ impl MirLowering:
                 if self.provider_layout_missed_v1(fallback_symbol.name):
                     self.error_fatal("provider layout for '{fallback_symbol.name}' was never registered in this consumer (field '{field_name}')", Some(base.span))
         if self.struct_value_syms.contains(base_local.id):
-            val unresolved_owner = self.struct_value_syms[base_local.id]
+            val unresolved_owner = self.declared_struct_layout_key(self.struct_value_syms[base_local.id])
             if self.struct_field_order_conflict_warned.contains(unresolved_owner):
                 self.error_fatal("field '{field_name}' on ambiguous struct/class owner '{unresolved_owner}': no exact layout", Some(base.span))
         if (mir_lower_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
@@ -3534,8 +3542,9 @@ impl MirLowering:
         defaults the second lookup to field index 0.
         """
         if self.struct_value_syms.contains(base_local.id):
-            val value_owner = self.struct_value_syms[base_local.id]
-            self.provider_layout_demand_v1(value_owner)
+            val raw_value_owner = self.struct_value_syms[base_local.id]
+            self.provider_layout_demand_v1(raw_value_owner)
+            val value_owner = self.declared_struct_layout_key(raw_value_owner)
             if not self.struct_field_order_conflict_warned.contains(value_owner):
                 return Some(value_owner)
         val type_sym = self.expr_type_symbol(base)

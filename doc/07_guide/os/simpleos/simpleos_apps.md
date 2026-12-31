@@ -217,7 +217,7 @@ use os.apps.terminal.terminal.{Terminal}
 
 ## See Also
 
-- [UI Stack Guide](ui_stack_guide.md) -- full UI rendering stack
-- [SimpleOS Dev Guide](platform/simpleos_dev_guide.md) -- SimpleOS tooling, bootstrap, build and run
-- [Library UI Guide](library/ui.md) -- UI framework (.sui files)
-- [Stitch SimpleOS Theme](theme/stitch_simple_os_theme.md) -- theme design tokens
+- [UI Stack Guide](../../ui/ui_stack_guide.md) -- full UI rendering stack
+- [SimpleOS Dev Guide](../../platform/simpleos/simpleos_dev_guide.md) -- SimpleOS tooling, bootstrap, build and run
+- [Library UI Guide](../../lib/misc/ui.md) -- UI framework (.sui files)
+- [Stitch SimpleOS Theme](../../ui/stitch_simple_os_theme.md) -- theme design tokens

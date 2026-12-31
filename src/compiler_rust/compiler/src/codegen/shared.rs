@@ -36,6 +36,22 @@ pub(crate) fn enum_constructor_symbol(enum_name: &str, variant_name: &str) -> &'
     }
 }
 
+/// Runtime constructor of an enum value whose single payload may carry raw
+/// IEEE-754 `f64` bits (`f64` or promoted `f32`). Stamps
+/// `RT_ENUM_FLAG_RAW_F64_PAYLOAD` on the object header so the interpreter
+/// bridge, equality, and display decode it without a concrete declaration.
+pub(crate) fn enum_constructor_symbol_with_raw_f64(
+    enum_name: &str,
+    variant_name: &str,
+    raw_f64: bool,
+) -> &'static str {
+    if raw_f64 {
+        "rt_enum_new_raw_f64"
+    } else {
+        enum_constructor_symbol(enum_name, variant_name)
+    }
+}
+
 /// Stable runtime type ID shared by native enum constructors and match checks.
 /// IDs 0 and 1 are reserved for the built-in Result and Option types.
 pub(crate) fn enum_runtime_type_id(runtime_name: &str) -> u32 {
@@ -319,6 +335,10 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
         for _param in &func.params {
             sig.params.push(AbiParam::new(types::I64));
         }
+        if crate::codegen::jit_sandbox::is_sandbox_regfuel_body(func) {
+            // Extra register argument: `reg_fuel`.
+            sig.params.push(AbiParam::new(types::I64));
+        }
     }
 
     // Return type: main() must return I32 for process exit code.
@@ -333,6 +353,10 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
             .find(|spec| spec.name == func.name)
             .and_then(|spec| spec.returns.first().copied());
         sig.returns.push(AbiParam::new(runtime_return.unwrap_or(types::I64)));
+        if crate::codegen::jit_sandbox::is_sandbox_regfuel_body(func) {
+            // Second return register: updated `fuel`.
+            sig.returns.push(AbiParam::new(types::I64));
+        }
     }
 
     sig
@@ -775,7 +799,7 @@ fn create_outlined_function(
             &func.name,
         );
     } else {
-        if kind == BodyKind::Future {
+        if matches!(kind, BodyKind::Future | BodyKind::Actor) {
             outlined.params.clear();
         }
         outlined.params.push(MirLocal {
@@ -784,6 +808,20 @@ fn create_outlined_function(
             kind: LocalKind::Parameter,
             is_ghost: false,
         });
+        if kind == BodyKind::Actor && original_param_count != 1 {
+            // Actor entry takes a single `ctx` parameter (`extern "C" fn(*const u8)`).
+            // Shift local slots (`>= original_param_count`) so LocalAddr matches
+            // `outlined.params.len() == 1`.
+            for block in &mut outlined.blocks {
+                for inst in &mut block.instructions {
+                    if let MirInst::LocalAddr { local_index, .. } = inst {
+                        if *local_index >= original_param_count {
+                            *local_index = 1 + (*local_index - original_param_count);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Compute and record live-ins

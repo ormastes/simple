@@ -41,9 +41,17 @@ fn synthetic_many_fn_source(count: i64) -> text:
         i = i + 1
     out
 
-fn lower_synthetic_module_with_errors(count: i64) -> (Result<MirModule, text>, i64):
+# `count` functions that hand the value of a call on, plus `half`.
+fn call_value_source(count: i64) -> text:
+    var out = "fn half(n: i64) -> i64:\n    n / 2\n\n"
+    var i = 0
+    while i < count:
+        out = out + "pub fn f_{i}(n: i64) -> i64:\n    half(half(n)) + half(n)\n\n"
+        i = i + 1
+    out
+
+fn lower_source_with_errors(src: text) -> (Result<MirModule, text>, i64):
     val log = Logger(level: 0)
-    val src = synthetic_many_fn_source(count)
     val ast = parse_full_frontend(src, "app/many.spl", "app.many", log)
     var modules: Dict<text, ParserModule> = {}
     modules["app.many"] = ast
@@ -54,6 +62,9 @@ fn lower_synthetic_module_with_errors(count: i64) -> (Result<MirModule, text>, i
     var mir_lowering = MirLowering.new(hir_mod.symbols)
     val res = mir_lowering.lower_module_transient_scoped(hir_mod, [hir_mod], true)
     (res, mir_lowering.errors.len())
+
+fn lower_synthetic_module_with_errors(count: i64) -> (Result<MirModule, text>, i64):
+    lower_source_with_errors(synthetic_many_fn_source(count))
 
 fn lower_synthetic_module(count: i64) -> Result<MirModule, text>:
     lower_synthetic_module_with_errors(count).0
@@ -147,6 +158,34 @@ describe "MIR per-chunk transient scope checkpointing":
         val mod_cp = res_cp.unwrap()
         expect(mod_cp.functions.len()).to_equal(40)
         expect(cp_count).to_be_greater_than(8)
+
+    it "lowers call values on both sides of a checkpoint":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        step("lower 41 functions that use calls as values with the default interval")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res, errors) = lower_source_with_errors(call_value_source(40))
+        val cp_count = mir_fn_scope_checkpoint_count_v1()
+        if val prev = saved: env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+
+        expect(res.is_ok()).to_equal(true)
+        expect(errors).to_equal(0)
+        expect(res.unwrap().functions.len()).to_equal(41)
+        expect(cp_count).to_be_greater_than(1)
+
+    # rc.90 cut these lists with a slice: a new list in the transient scope, freed at
+    # the next checkpoint and then read. The interpreter frees nothing there, so only a
+    # compiled run can crash; mir_checkpoint_call_values_native_spec.spl does that.
+    it "shortens the call value lists in place":
+        val src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl")
+        val mod_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        for name in ["_mir_value_call_keys_v1", "_mir_value_call_places_v1"]:
+            expect(src.contains("{name}.pop()")).to_equal(true)
+            expect(src.contains("{name} = {name}[")).to_equal(false)
+        expect(src.contains("promote_and_release_transient_owner_root(_mir_value_call_keys_v1)")).to_equal(true)
+        expect(src.contains("promote_and_release_transient_owner_root(_mir_value_call_places_v1)")).to_equal(true)
+        expect(mod_src.contains("self.unit_value_reset_v1()")).to_equal(true)
+        expect(mod_src.contains("self.unit_value_promote_v1()")).to_equal(true)
 
     it "keeps checkpointing structurally isolated from by-value HirModule frames":
         val src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")

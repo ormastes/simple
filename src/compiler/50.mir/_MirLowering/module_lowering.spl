@@ -1,4 +1,5 @@
 use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
+use compiler.semantics.const_eval.{check_constant_div_zero_module_v1}
 use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS, collection_site_selected_count_v1}
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
@@ -124,6 +125,7 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
+    mir_value_call_lists_discard_unpromoted_v1()
     aborted and ended
 
 pub fn module_lowering_publish_initializer_dependency_v1(subject: text,
@@ -3411,7 +3413,10 @@ impl MirLowering:
            heap-typed globals are `mir_data.spl:_mir_trace_scope_slot` (an
            i64 array whose writes store no heap value) and
            `mir_bitfield.spl:BITFIELD_REGISTRY` (read-only — it has no write
-           site anywhere in the tree); 25.traits and 30.types
+           site anywhere in the tree). The scan results that later functions
+           or modules read are promoted (`rsf_scan_results_promote_v1`); the
+           other `_rsf_*` globals are replaced when a function starts.
+           25.traits and 30.types
            declare no heap-typed globals; the only 35.semantics import is the
            bool READER `rt_hal_compilation_requires_finalize`; the only
            15.blocks import is the `BlockValue` type; and none of the std
@@ -3704,10 +3709,14 @@ impl MirLowering:
             val _ended_lambda_lift = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
             return Err("lambda lift counter promotion failed for {module.name}")
-        if not mir_no_mangle_leaf_owners_promote_v1():
+        if not mir_no_mangle_leaf_owners_promote_v1() or not rsf_scan_results_promote_v1():
             val _ended_no_mangle = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
-            return Err("no-mangle leaf owner promotion failed for {module.name}")
+            return Err("no-mangle leaf owner or record release scan promotion failed for {module.name}")
+        if not self.unit_value_promote_v1():
+            val _ended_unit_value = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
+            return Err("unit-value tracking list promotion failed for {module.name}")
         scope_decisions = scope_decisions | 32
         mir_section_profile_mark("s4_promote_fn_registries", module.name)
         if not reverse_reference_module_seal_v1(reverse_token):
@@ -3868,6 +3877,8 @@ impl MirLowering:
         # Assign both true and false so policy never leaks between consumers.
         self.nogc_strict = module.nogc_strict
         self.short_call_contracts = {}
+        for const_div_err in check_constant_div_zero_module_v1(module):
+            self.error_fatal(const_div_err, None)
         mir_section_profile_mark("p0_start", module.name)
         self.unsafe_depth = 0
         # Demand rows never cross a module boundary: no provider list is
@@ -4441,7 +4452,7 @@ impl MirLowering:
             bs_ci = 0
             while bs_ci < bs_const_vals.len():
                 val bs_static_const: HirConst = bs_const_vals[bs_ci]
-                self.lower_static(bs_static_const)
+                self.lower_static(bs_static_const, module.name)
                 bs_ci = bs_ci + 1
             bootstrap_mir_functions_reset()
             # `lower_static` deliberately defers every dict-literal global
@@ -4949,7 +4960,7 @@ impl MirLowering:
             coni = 0
             while coni < const_vals.len():
                 val const_pass: HirConst = const_vals[coni]
-                self.lower_static(const_pass)
+                self.lower_static(const_pass, module.name)
                 coni = coni + 1
 
             self.lower_runtime_module_initializers(module, const_vals, -1, providers)
@@ -5037,6 +5048,7 @@ impl MirLowering:
         bldr.next_block_id = 1
         bldr.locals = []
         bldr.blocks = []
+        bldr.block_incoming_count_v1 = {}
         bldr.instructions = []
         bldr.current_span = None
         bldr.enum_semantic_recording = false
@@ -5093,6 +5105,8 @@ impl MirLowering:
         self.element_alias_places = {}
         self.element_alias_changed = {}
         self.literal_object_release_syms = {}
+        self.struct_refill_plan = {}
+        self.struct_refill_own = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
         self.last_literal_object_owned_indices = []
@@ -5127,6 +5141,7 @@ impl MirLowering:
         self.verification_default_symbols = []
         self.verification_default_indices = []
         self.verification_default_depth = 0
+        self.unit_value_reset_v1()
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh
     # method. Receipts from the cycle-97 binary proved the loop's dict walks
@@ -5177,6 +5192,8 @@ impl MirLowering:
         if ok: ok = bootstrap_fn_registries_promote()
         if ok: ok = mir_lambda_lift_counters_promote_v1()
         if ok: ok = mir_no_mangle_leaf_owners_promote_v1()
+        if ok: ok = rsf_scan_results_promote_v1()
+        if ok: ok = self.unit_value_promote_v1()
         if ok: ok = reverse_reference_module_seal_v1(_mir_fn_checkpoint_reverse_token_v1)
         if not ok:
             self.trait_impl_provider_modules = borrowed_trait_providers
@@ -5259,10 +5276,15 @@ impl MirLowering:
             eprint("[enum-reg] fn-keys: module={self.current_module_id} values_len={fn_values_count}")
         val cp_interval = mir_fn_scope_checkpoint_interval_v1(
             mir_lower_env_get("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL") ?? "")
-        val use_checkpoint = cp_interval > 0 and fn_values_count > cp_interval
+        val cp_max_insts: i64 = 16384
+        val cp_max_blocks: i64 = 512
+        val use_checkpoint = cp_interval > 0 and fn_values_count > 1
         var persisted_fns: [MirFunction] = []
         var emit_fns_persisted = false
         var emitted_since_cp: i64 = 0
+        var chunk_insts: i64 = 0
+        var chunk_blocks: i64 = 0
+        var counted_fn_syms: Dict<i64, bool> = {}
         var fni = 0
         while fni < fn_values_count:
             # workaround(p2_add): values() draws corrupt PER READ (smoke8: the
@@ -5275,8 +5297,37 @@ impl MirLowering:
                 self.lower_module_emit_fn_named_v1(self.current_module_id, emit_fn,
                         no_archive_symbols, bootstrap_trace, trace_enabled, fni)
                 emitted_since_cp = emitted_since_cp + 1
+                if use_checkpoint and emitted_since_cp < cp_interval and fni + 1 < fn_values_count:
+                    val emit_sym = emit_fn.symbol
+                    val emit_sym_id = emit_sym.id
+                    val fn_map_len = self.builder.module.functions.len()
+                    if fn_map_len == counted_fn_syms.len() + 1 and not counted_fn_syms.contains_key(emit_sym_id) and self.builder.module.functions.contains_key(emit_sym):
+                        val cf: MirFunction = self.builder.module.functions[emit_sym]
+                        val bcount = cf.blocks.len()
+                        chunk_blocks = chunk_blocks + bcount
+                        var bi: i64 = 0
+                        while bi < bcount and chunk_insts < cp_max_insts:
+                            chunk_insts = chunk_insts + cf.blocks[bi].instructions.len()
+                            bi = bi + 1
+                        counted_fn_syms[emit_sym_id] = true
+                    elif fn_map_len > counted_fn_syms.len():
+                        val chunk_fns: [MirFunction] = self.builder.module.functions.values()
+                        var cfi: i64 = 0
+                        while cfi < chunk_fns.len() and chunk_blocks < cp_max_blocks and chunk_insts < cp_max_insts:
+                            val cf_opt: MirFunction? = chunk_fns[cfi]
+                            if val cf = cf_opt:
+                                val cf_sym_id = cf.symbol.id
+                                if not counted_fn_syms.contains_key(cf_sym_id):
+                                    val bcount = cf.blocks.len()
+                                    chunk_blocks = chunk_blocks + bcount
+                                    var bi: i64 = 0
+                                    while bi < bcount and chunk_insts < cp_max_insts:
+                                        chunk_insts = chunk_insts + cf.blocks[bi].instructions.len()
+                                        bi = bi + 1
+                                    counted_fn_syms[cf_sym_id] = true
+                            cfi = cfi + 1
             fni = fni + 1
-            if use_checkpoint and emitted_since_cp >= cp_interval and fni < fn_values_count:
+            if use_checkpoint and (emitted_since_cp >= cp_interval or chunk_insts >= cp_max_insts or chunk_blocks >= cp_max_blocks) and fni < fn_values_count:
                 val (next_persisted, cp_ok) = self.checkpoint_fn_transient_scope_v1(
                     emit_fns_persisted, persisted_fns)
                 persisted_fns = next_persisted
@@ -5286,6 +5337,9 @@ impl MirLowering:
                     return false
                 emit_fns_persisted = true
                 emitted_since_cp = 0
+                chunk_insts = 0
+                chunk_blocks = 0
+                counted_fn_syms = {}
         self.generic_spec_drain_v1()
         if use_checkpoint and emit_fns_persisted:
             val (all_persisted, final_ok) = self.checkpoint_fn_transient_scope_v1(
@@ -5440,10 +5494,14 @@ impl MirLowering:
     # `mir_lowering_stmts.spl`/`var_reassign_ssa.spl`). This method makes
     # `MirModule.statics` real and populated; wiring an actual read/write
     # through it is the documented follow-up.
-    me lower_static(const_: HirConst):
+    me lower_static(const_: HirConst, module_name: text = ""):
         """Lower a module-level HIR binding that needs storage into a MIR
         static. Literal immutable bindings remain compile-time constants;
         non-folded bindings receive runtime initialization."""
+        val effective_module_name = if module_name != "": module_name else: self.current_module_id
+        val static_span = const_.value.span
+        val static_file = if static_span.file != "": static_span.file else: self.current_module_path
+        val static_context = "module='{effective_module_name}' static='{const_.name}' source='{static_file}:{static_span.line}:{static_span.col}'"
         # Unit has no storage; the runtime initializer evaluates such an
         # initializer for its side effects only (see
         # lower_runtime_module_initializers_named).
@@ -5490,7 +5548,7 @@ impl MirLowering:
                         if val derived_type = self.mir_folded_const_type(const_.value, const_value):
                             derived_type
                         else:
-                            self.error_fatal("cannot derive module static type from folded value; add an explicit annotation", Some(const_.value.span))
+                            self.error_fatal("cannot derive module static type from folded value ({static_context}); add an explicit annotation", Some(const_.value.span))
                             MirType.i64()
                     case _: self.lower_type(const_.type_)
             case _:
@@ -5509,7 +5567,7 @@ impl MirLowering:
                         elif val inferred = self.infer_unfolded_static_expr_type(const_.value):
                             inferred
                         else:
-                            self.error_fatal("cannot derive module static type from unresolved binary initializer; add an explicit annotation", Some(const_.value.span))
+                            self.error_fatal("cannot derive module static type from unresolved binary initializer ({static_context}); add an explicit annotation", Some(const_.value.span))
                             MirType.i64()
                     case MethodCall(_, _, _, _): MirType(kind: MirTypeKind.Opaque("str"))
                     case _:
@@ -5518,7 +5576,7 @@ impl MirLowering:
                                 if val inferred = self.infer_unfolded_static_expr_type(const_.value):
                                     inferred
                                 else:
-                                    self.error_fatal("cannot derive module static type from unresolved initializer; add an explicit annotation", Some(const_.value.span))
+                                    self.error_fatal("cannot derive module static type from unresolved initializer ({static_context}); add an explicit annotation", Some(const_.value.span))
                                     MirType.i64()
                             case Str: MirType(kind: MirTypeKind.Opaque("str"))
                             case _: self.lower_type(const_.type_)
@@ -5644,10 +5702,15 @@ impl MirLowering:
         self.register_local_dict_const_symbol_type_v1(const_)
         # The size of the literal is only the first size of the array: any
         # function of the module may shorten it, through a `val` name as well,
-        # so a read must not take that size for a proof. HIR does not keep the
-        # n of a declared `[T; n]`, so such an array loses the proof too.
+        # so a read must not take that size for a proof — EXCEPT when declared
+        # `[T; n]`, where HIR keeps `n` and refuses length-changing methods.
+        var declared_fixed_len: i64 = 0
+        match const_.type_.kind:
+            case HirTypeKind.Array(_, Some(n)):
+                if n > 0: declared_fixed_len = n
+            case _: pass_do_nothing
         match value_type.kind:
-            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, declared_fixed_len))
             case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call

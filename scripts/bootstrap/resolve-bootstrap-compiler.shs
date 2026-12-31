@@ -214,13 +214,20 @@ try_release() {
   command -v gh >/dev/null 2>&1 || { printf 'resolve-bootstrap-compiler: gh not found; no release binary\n' >&2; return 1; }
   if [ "$release" = latest ]; then
     list_status=0
-    release_list=$(gh release list --limit 50 --json tagName --jq '.[].tagName' 2>"$diagnostic_dir/list.raw") || list_status=$?
+    release_list=$(gh release list --limit 50 --json tagName,name \
+      --jq '.[]|select((.name // "")|contains("WITHDRAWN")|not)|.tagName' 2>"$diagnostic_dir/list.raw") || list_status=$?
     list_class=success
     [ "$list_status" -eq 0 ] || list_class=release_list_failed
     record_operation release-list latest "$list_status" "$list_class" "$diagnostic_dir/list.raw"
     tags=$(printf '%s\n' "$release_list" | grep -E '^(rc-|compiler-v|v)')
+    if [ "$list_status" -eq 0 ] && [ -z "$tags" ]; then
+      printf 'resolve-bootstrap-compiler: no release to pick (WITHDRAWN ones are skipped); compiler_release can name one\n' >&2
+    fi
   else
     tags=$release
+    case $(gh release view "$release" --json name --jq .name 2>/dev/null) in
+      *WITHDRAWN*) printf 'resolve-bootstrap-compiler: warning: release %s is WITHDRAWN; using it because it was named\n' "$release" >&2 ;;
+    esac
   fi
   for tag in $tags; do
     dl=$work_dir/release-$tag

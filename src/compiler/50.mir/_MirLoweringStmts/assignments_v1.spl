@@ -41,6 +41,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_rt_operand_v1}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
@@ -127,11 +128,7 @@ impl MirLowering:
 
     me refill_list_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val flag = MirType(kind: MirTypeKind.I8)
-        _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
-        var b = self.builder
-        val all = b.emit_const_int(-1)
-        self.builder = b
-        _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, all], flag)
+        var can_steal = false
         if not self.local_is_symbol_bound(source):
             val call_link = self.rsf_kind_array_call_link_v1(value_kind)
             val fresh_call = call_link != "" and self.last_plain_struct_call_local == source.id and self.last_plain_struct_call_name == call_link
@@ -139,12 +136,25 @@ impl MirLowering:
                 case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
                 case _: false)
             val fresh_copy = self.m6_copied_array_locals.has(source.id)
-            if fresh_lit or fresh_call or fresh_copy:
-                # Clear before shallow rt_array_free so source's Wave 5C num-RC
-                # counts on boxed numbers are released (target owns its own +1
-                # from rt_array_extend_i64) without touching non-numeric elements.
-                _ = self.emit_word_call_v1("rt_array_clear", [source], flag)
-                _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
+            can_steal = fresh_lit or fresh_call or fresh_copy
+        _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
+        var b = self.builder
+        # Pass RT_ARRAY_EXTEND_STEAL_EMPTY_DST (-2147483647) when source is an
+        # unshared fresh list that we are about to free: matching runtimes swap
+        # (data, cap, len) in O(1) without O(N) element copies or num-RC churn,
+        # and fall back to copying all elements (count < 0) if layouts differ or
+        # source is RC-rooted.
+        val extend_count = if can_steal: b.emit_const_int(-2147483647) else: b.emit_const_int(-1)
+        self.builder = b
+        _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, extend_count], flag)
+        if can_steal:
+            # When steal succeeded, source.len is already 0 so rt_array_clear is
+            # an O(1) no-op and rt_array_free releases source's header + target's
+            # old empty buffer. When steal fell back to copying (e.g. layout
+            # mismatch or RC-rooted source), rt_array_clear releases source's
+            # Wave 5C num-RC counts before shallow rt_array_free.
+            _ = self.emit_word_call_v1("rt_array_clear", [source], flag)
+            _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
 
     me refill_dict_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val word = MirType.i64()
@@ -218,6 +228,132 @@ impl MirLowering:
                 if self.last_literal_object_local == own.id:
                     self.last_literal_object_local = -1
                 self.emit_guarded_struct_free_v1(own)
+
+    me start_struct_refill_v1(sid: i64):
+        """At the `Let` of a planned local: no slot has made a block yet."""
+        for planned in self.struct_refill_plan.get(sid) ?? []:
+            val slot = planned.substring(0, planned.find(":"))
+            var b = self.builder
+            self.struct_refill_own["{sid}.{slot}"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.struct_refill_own["{sid}.{slot}#scope"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.builder = b
+            self.forget_own_block_v1("{sid}.{slot}")
+
+    me forget_own_block_v1(key: text):
+        var b = self.builder
+        val zero = b.emit_const_int(0)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key]), zero)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key + "#scope"]), zero)
+        self.builder = b
+
+    me store_struct_into_own_block_v1(sid: i64, slot: text, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
+        """`f = e` / `h.s = e` for a planned slot and a place `e`: fill the block again that the last such store
+        made, if the slot still holds it, else store a copy and name its block. False: not such a store, the
+        caller stores as before and the slot has no block of its own."""
+        val key = "{sid}.{slot}"
+        if not self.struct_refill_own.contains(key):
+            return false
+        val source = assigned_expression_v1(value_kind, span)
+        if self.struct_store_refills_v1(source, value) and self.refill_fits_v1(sid, slot, value):
+            self.emit_store_into_own_block_v1(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value)
+            return true
+        self.forget_own_block_v1(key)
+        false
+
+    fn refill_fits_v1(sid: i64, slot: text, value: LocalId) -> bool:
+        """The struct has the layout of the slot: a store of another struct passes the type check, and its
+        fields may not fit into the block."""
+        val record = self.struct_value_syms.get(value.id) ?? ""
+        val planned = self.struct_refill_plan.get(sid) ?? []
+        planned.contains("{slot}:{record}") or planned.contains("{slot}:{self.declared_struct_layout_key(record)}")
+
+    fn struct_store_refills_v1(source: HirExpr, value: LocalId) -> bool:
+        """`value` is a struct read from the place `source` that stays in use there."""
+        val record = self.struct_value_syms.get(value.id) ?? ""
+        if self.m6_in_pointer_identity_context_v1() or record == "" or not mir_expr_kind_is_place(source.kind) or self.m6_is_dead_store_site_v1(source):
+            return false
+        if self.option_value_locals.contains(value.id) or self.local_hir_type_isolation_state(value.id) == 1:
+            return false
+        if self.class_type_names.contains(record) or not self.struct_field_order.contains(record):
+            return false
+        if val value_type = self.find_local_hir_type(value.id):
+            if self.native_trait_value_type(value_type):
+                return false
+        true
+
+    me emit_store_into_own_block_v1(own: LocalId, scope: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId):
+        """`own` is the block the slot made last and `scope` its rt_object_unscoped token. A memory scope that
+        owned the block may have ended since, in any callee: its token no longer answers, and the store makes
+        a new block."""
+        val word = MirType.i64()
+        val record = self.struct_value_syms[value.id]
+        var b = self.builder
+        val held = if is_local: holder else: b.emit_get_field(mir_operand_copy(holder), field_index, self.local_mir_type_of(value) ?? word)
+        val held_word = b.emit_bitcast(mir_operand_copy(held), word)
+        val value_word = b.emit_bitcast(mir_operand_copy(value), word)
+        val zero = b.emit_const_int(0)
+        val made = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own), mir_operand_copy(zero), MirType.bool())
+        val still = b.emit_binop(MirBinOp.Eq, mir_operand_copy(own), mir_operand_copy(held_word), MirType.bool())
+        # A nil or boxed source (an element that is not there) has no fields to read: the copy guards it.
+        val address = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(-8)), word)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(7)), word)
+        val there = b.emit_binop(MirBinOp.Ne, mir_operand_copy(address), mir_operand_copy(zero), MirType.bool())
+        # Cranelift tags a struct address with 1, LLVM does not.
+        val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+        val struct_tag = if tags_structs: b.emit_const_int(1) else: zero
+        val untagged = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(struct_tag), MirType.bool())
+        var refill = made
+        for test in [still, there, untagged]:
+            refill = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(refill), mir_operand_copy(test), MirType.bool())
+        val refill_block = b.new_block(Some("struct_refill_own"))
+        val unscoped_block = b.new_block(Some("struct_refill_unscoped"))
+        val scope_block = b.new_block(Some("struct_refill_scope"))
+        val copy_block = b.new_block(Some("struct_refill_new"))
+        val done_block = b.new_block(Some("struct_refill_done"))
+        if tags_structs:
+            # A boxed option has the same tag: the copy keeps it as it is, a refill would read its header.
+            val probe_block = b.new_block(Some("struct_refill_probe"))
+            b.terminate_if(mir_operand_copy(refill), probe_block, copy_block)
+            b.switch_to_block(probe_block)
+            val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word], return_type: word, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val enum_id = b.emit_call(enum_id_fn, [mir_operand_copy(value_word)], word) ?? zero
+            refill = b.emit_binop(MirBinOp.Lt, mir_operand_copy(enum_id), mir_operand_copy(zero), MirType.bool())
+        val one = b.emit_const_int(1)
+        b.terminate_if(mir_operand_copy(refill), unscoped_block, copy_block)
+        b.switch_to_block(unscoped_block)
+        val unowned = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(unowned), refill_block, scope_block)
+        b.switch_to_block(scope_block)
+        val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+        val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(still_live), refill_block, copy_block)
+        b.switch_to_block(refill_block)
+        self.builder = b
+        # The plan admits only scalar and text fields, so the source needs no copy of its own first.
+        self.refill_struct_v1(held, value, record, HirExprKind.NilLit)
+        var b_copy = self.builder
+        b_copy.terminate_goto(done_block)
+        b_copy.switch_to_block(copy_block)
+        self.builder = b_copy
+        val copied = self.maybe_copy_struct_value(value, Some(record), true, true) ?? value
+        self.last_struct_value_copy_local = -1
+        var b_done = self.builder
+        if is_local: b_done.emit_copy(holder, copied)
+        else: b_done.emit_set_field(mir_operand_copy(holder), field_index, mir_operand_copy(copied))
+        # Without a copy the source keeps the block: the slot made none.
+        if copied.id == value.id:
+            b_done.emit_copy(own, zero)
+        else:
+            val made_word = b_done.emit_bitcast(mir_operand_copy(copied), word)
+            b_done.emit_copy(own, made_word)
+            val tagged = b_done.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
+            b_done.emit_copy(scope, b_done.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
 
     me lower_assign_var(symbol_id: i64, op: HirAssignOp?, value_local: LocalId, span: Span, value_kind: HirExprKind):
         self.ensure_imported_global_initialized(symbol_id)
@@ -389,6 +525,8 @@ impl MirLowering:
                 self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
                 self.check_result_var_payload_records(value_local, symbol_id, span)
+                if self.store_struct_into_own_block_v1(symbol_id, "", local, -1, value_local, value_kind, span):
+                    return
                 var assigned_value = value_local
                 val assigned_rhs_expr = assigned_expression_v1(value_kind, span)
                 val is_mut_dict_param_assign = self.mut_param_syms.contains(symbol_id) and (match self.find_local_hir_type(local.id):
@@ -411,12 +549,12 @@ impl MirLowering:
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
-                elif self.m6_value_ownership_enabled_v1() or self.free_literal_object_locals or self.target_context.backend == "cranelift":
+                elif assigned_value.id != local.id and (self.m6_value_ownership_enabled_v1() or self.free_literal_object_locals or self.target_context.backend == "cranelift"):
                     if self.local_is_runtime_array(assigned_value):
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, self.local_mir_type_of(local))
                     else:
                         assigned_value = self.m6_materialize_stored_record_v1(assigned_rhs_expr, assigned_value)
-                if assigned_value.id == value_local.id and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)):
+                if assigned_value.id != local.id and assigned_value.id == value_local.id and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)):
                     if self.m6_owned_local_array_syms.contains(symbol_id):
                         self.m6_owned_local_array_syms = i64_map_without(self.m6_owned_local_array_syms, symbol_id)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, assigned_value, value_kind)
@@ -443,7 +581,7 @@ impl MirLowering:
                                 assigned_value = self.option_payload_for_int_sink(assigned_value, declared_type)
                             match declared_type.kind:
                                 case HirTypeKind.Optional(_):
-                                    if self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(assigned_value):
+                                    if assigned_value.id != local.id and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(assigned_value):
                                         assigned_value = self.m6_materialize_stored_array_v1(assigned_expression_v1(value_kind, span), assigned_value, None)
                                     val assign_int_opt_src_hir = self.find_local_hir_type(assigned_value.id)
                                     val assign_before_opt = assigned_value
@@ -972,6 +1110,8 @@ impl MirLowering:
                 # Scoped to the plain (non-compound, `op` nil) store only --
                 # a compound `obj.f += a` combines through a binop and is
                 # never itself a place-read transfer of `a`.
+                if not op.? and self.store_struct_into_own_block_v1(self.assigned_symbol_v1(base), field, receiver, field_index, assigned_field_value, value_kind, target.span):
+                    return
                 var store_value = assigned_field_value
                 if not op.? and mir_expr_kind_is_place(value_kind) and self.local_hir_type_isolation_state(assigned_field_value.id) == 1:
                     var b_fmove = self.builder

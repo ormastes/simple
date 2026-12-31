@@ -54,7 +54,12 @@ impl Lowerer {
     fn explicit_type_args_on_value(&self, name: &str, ctx: &FunctionContext) -> bool {
         match ctx.lookup(name) {
             Some(slot) => !ctx.generic_function_slots.contains(&slot),
-            None => self.declared_function_value_types.contains_key(name),
+            // `ExternDef` keeps no type parameters, so `extern fn f<T>` cannot be
+            // told from `extern fn f` here: never refuse an extern.
+            None => {
+                self.declared_function_value_types.contains_key(name)
+                    && !self.module.extern_param_types.contains_key(name)
+            }
         }
     }
 
@@ -2758,12 +2763,80 @@ impl Lowerer {
                 let mut res = self.lower_static_member_call_with_sugar(recv_name, method, args, ctx)?;
                 if let Expr::GenericInst { type_args, .. } = receiver {
                     if !type_args.is_empty() {
-                        if let Ok(concrete_ty) = self.resolve_type(&ast::Type::Generic {
-                            name: recv_name.to_string(),
-                            args: type_args.clone(),
-                        }) {
-                            if concrete_ty != TypeId::ANY {
-                                res.ty = concrete_ty;
+                        // Only instantiate `recv_name<type_args>` into `res.ty` when the
+                        // static method actually returns `recv_name` (or is a builtin
+                        // `Option`/`Result` variant constructor or unannotated `new`
+                        // initializer). A fallible factory like `Ring<A, B>.create(..) ->
+                        // Result<Ring<A, B>, E>` must keep its `Result` outer type (refining
+                        // its `Ok` payload when that payload is `recv_name`), and an unknown
+                        // static method (`TypeId::ANY`) must stay `ANY` rather than guessing
+                        // `struct Ring`.
+                        let returns_recv_directly = matches!(
+                            self.module.types.get(res.ty),
+                            Some(HirType::Struct { name, .. } | HirType::Enum { name, .. })
+                                if name == recv_name || name.ends_with(&format!(".{recv_name}"))
+                        ) || (matches!(recv_name.as_str(), "Result" | "Option")
+                            && matches!(method, "Ok" | "Err" | "Some" | "None"))
+                            || (method == "new"
+                                && res.ty == TypeId::ANY
+                                && self.initializer_new_types.contains(recv_name));
+                        if returns_recv_directly {
+                            if let Ok(concrete_ty) = self.resolve_type(&ast::Type::Generic {
+                                name: recv_name.to_string(),
+                                args: type_args.clone(),
+                            }) {
+                                if concrete_ty != TypeId::ANY {
+                                    res.ty = concrete_ty;
+                                }
+                            }
+                        } else if let Some(HirType::Enum {
+                            name: enum_name,
+                            variants,
+                            generic_params,
+                            is_generic_template,
+                            type_bindings,
+                        }) = self.module.types.get(res.ty).cloned()
+                        {
+                            if enum_name == "Result" {
+                                let ok_matches_recv = variants.iter().find_map(|(v, payload)| {
+                                    (v == "Ok")
+                                        .then(|| payload.as_ref().and_then(|p| p.first()).copied())
+                                        .flatten()
+                                }).is_some_and(|ok_ty| {
+                                    matches!(
+                                        self.module.types.get(ok_ty),
+                                        Some(HirType::Struct { name, .. } | HirType::Enum { name, .. })
+                                            if name == recv_name || name.ends_with(&format!(".{recv_name}"))
+                                    )
+                                });
+                                if ok_matches_recv {
+                                    if let Ok(concrete_ty) = self.resolve_type(&ast::Type::Generic {
+                                        name: recv_name.to_string(),
+                                        args: type_args.clone(),
+                                    }) {
+                                        if concrete_ty != TypeId::ANY {
+                                            let refined_variants = variants
+                                                .into_iter()
+                                                .map(|(v, payload)| {
+                                                    if v == "Ok" {
+                                                        (v, Some(vec![concrete_ty]))
+                                                    } else {
+                                                        (v, payload)
+                                                    }
+                                                })
+                                                .collect();
+                                            let mut refined_bindings = type_bindings;
+                                            refined_bindings.insert("T".to_string(), concrete_ty);
+                                            res.ty = self.module.types.register(HirType::Enum {
+                                                name: enum_name,
+                                                variants: refined_variants,
+                                                generic_params,
+                                                is_generic_template,
+                                                type_bindings: refined_bindings,
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3010,6 +3083,7 @@ impl Lowerer {
 
         self.reject_unknown_result_method(receiver_hir.ty, method)?;
         self.reject_optional_len_method(receiver_hir.ty, method)?;
+        self.reject_default_of_unknown_receiver(receiver_hir.ty, method, args)?;
 
         // Lower arguments for generic method call
         // A lambda passed positionally to a `fn(...)`-typed METHOD parameter

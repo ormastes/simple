@@ -256,6 +256,10 @@ jobs:
     name: Prepare host compiler (linux-aarch64)
     needs: resolve
     if: needs.resolve.outputs.cross_platforms_json != '[]'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-linux-aarch64
+      queue: max
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     outputs:
@@ -512,6 +516,10 @@ jobs:
     name: Cross-compile ${{ matrix.platform }} (${{ matrix.variant }})
     needs: [resolve, host-compiler]
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.host-compiler.result == 'success'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.platform] || 'freebsd' }}
+      queue: max
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     # Stable (blocking): linux-aarch64, windows-x86_64 (linux-x86_64 runs in linux-x86_64-build).
@@ -522,7 +530,6 @@ jobs:
     continue-on-error: ${{ !(matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.cross_platforms_json) }}
         variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
@@ -789,6 +796,10 @@ jobs:
     name: Native Linux linux-x86_64 (${{ matrix.variant }})
     needs: resolve
     if: needs.resolve.outputs.linux_x86_64_enabled == 'true'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-linux-x86_64
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     # Stable (blocking): no continue-on-error.
@@ -1041,6 +1052,10 @@ jobs:
     name: Native macOS ${{ matrix.platform }} (${{ matrix.variant }})
     needs: resolve
     if: needs.resolve.outputs.darwin_platforms_json != '[]'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-darwin
+      queue: max
     runs-on: macos-15
     timeout-minutes: 340
     # Stable (blocking): darwin-arm64. Experimental (continue-on-error): darwin-x86_64.
@@ -1287,6 +1302,10 @@ jobs:
     name: Native Windows MSVC windows-x86_64-msvc (${{ matrix.variant }})
     needs: resolve
     if: needs.resolve.outputs.win_msvc_enabled == 'true'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-windows-x86_64-msvc
+      queue: max
     runs-on: windows-2025
     timeout-minutes: 340
     strategy:
@@ -1551,6 +1570,10 @@ jobs:
     name: Experimental SimpleOS ${{ matrix.platform }} (OS + sysroot/toolchain)
     needs: resolve
     if: needs.resolve.outputs.simpleos_platforms_json != '[]'
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-riscv64
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable RC publication.
@@ -1821,13 +1844,16 @@ jobs:
     name: Phase 3 ${{ matrix.platform }} (${{ matrix.variant }})
     needs: [resolve, host-compiler]
     if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.linux_phase3_matrix_json != '[]' && (github.event_name == 'schedule' || inputs.include_phase3 != false)
+    # One hosted slot per platform family, shared by all heavy workflows and refs.
+    concurrency:
+      group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.platform] || 'freebsd' }}
+      queue: max
     runs-on: ${{ matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 340
     # Optional companion Phase 3 SPKs: never block Phase 4 RC publication.
     continue-on-error: true
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.linux_phase3_matrix_json) }}
         variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
@@ -2054,11 +2080,18 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.target_commit }}
           persist-credentials: false
+      # Not actions/download-artifact: it puts a single matching artifact straight
+      # into `path`, and then its platform has no folder. Same as phase-ladder.yml.
       - name: Download platform artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: platform-rc-*
-          path: build/platform-rc/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/platform-rc/in
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name')
+          if printf '%s\n' "$names" | grep '^platform-rc-' > /dev/null; then
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'platform-rc-*' -D build/platform-rc/in
+          fi
       - name: Select next numbered RC tag
         id: tag
         env:

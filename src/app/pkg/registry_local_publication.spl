@@ -1,8 +1,10 @@
 # Linux first rollout: cooperative writer under protected, stable owned roots.
 # Path lock/rename/fsync do NOT protect against the operator replacing roots.
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.pkg.registry_snapshot_export.{PackageUnsignedSnapshotExport}
-use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignatures, PackageSnapshotSigningScope, _signing_bytes_equal}
+use app.pkg.registry_release_shard.{PackageEd25519SeedSignInputV1, sign_package_ed25519_seed_checked_v1}
+use app.pkg.registry_snapshot_export.{PackageSnapshotSigningRole, PackageUnsignedSnapshotExport}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignature, PackageSnapshotDetachedSignatures,
+    PackageSnapshotRoleSeeds, PackageSnapshotSigningScope, _preflight_snapshot_signing, _signing_bytes_equal}
 use app.pkg.registry_binding.{PackageRegistryBinding}
 use app.pkg.registry_hosted_readback.{_hosted_publication_binding, verify_hosted_package_snapshot_dependencies_v1,
     verify_hosted_package_snapshot_pointer_v1}
@@ -432,3 +434,30 @@ fn _local_after_cleanup(result: Result<PackageLocalPublicationOutcomeV1, text>, 
         case Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, previous)):
             Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, previous + ";" + diagnostic))
         case Err(error): Err(error + ";" + diagnostic)
+
+# Checked SFFI detached signing entrypoint at the host publication boundary.
+# Keeps registry_snapshot_signing.spl pure while sharing its exact preflight.
+pub fn sign_package_snapshot_export_checked_v1(unsigned: PackageUnsignedSnapshotExport,
+        scope: PackageSnapshotSigningScope,
+        seeds: PackageSnapshotRoleSeeds) -> Result<PackageSnapshotDetachedSignatures, text>:
+    if seeds.snapshot_seed.len() != 32 or seeds.release_shard_seed.len() != 32:
+        return Err("Registry signing requires explicit 32-byte seeds for both roles")
+    val requests = _preflight_snapshot_signing(unsigned, scope)?
+    val _snapshot_probe = sign_package_ed25519_seed_checked_v1(PackageEd25519SeedSignInputV1(
+        seed: seeds.snapshot_seed, expected_public_key: scope.snapshot_public_key, message: []))?
+    val _shard_probe = sign_package_ed25519_seed_checked_v1(PackageEd25519SeedSignInputV1(
+        seed: seeds.release_shard_seed, expected_public_key: scope.release_shard_public_key, message: []))?
+    var signatures: [PackageSnapshotDetachedSignature] = []
+    for request in requests:
+        val seed = match request.role:
+            case PackageSnapshotSigningRole.Snapshot: seeds.snapshot_seed
+            case PackageSnapshotSigningRole.ReleaseShard: seeds.release_shard_seed
+        val key = match request.role:
+            case PackageSnapshotSigningRole.Snapshot: scope.snapshot_public_key
+            case PackageSnapshotSigningRole.ReleaseShard: scope.release_shard_public_key
+        val signature = sign_package_ed25519_seed_checked_v1(PackageEd25519SeedSignInputV1(
+            seed: seed, expected_public_key: key, message: request.object.bytes))?
+        signatures.push(PackageSnapshotDetachedSignature(role: request.role, object_path: request.object.relative_path,
+            object_sha256: request.object.sha256, signature_path: request.signature_path, public_key: key, bytes: signature))
+    Ok(PackageSnapshotDetachedSignatures(registry: scope.registry, snapshot_sha256: scope.snapshot_sha256,
+        denial_content_sha256: scope.denial_content_sha256, signatures: signatures))

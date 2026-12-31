@@ -32,6 +32,9 @@ pub struct JitCompiler {
     backend: CodegenBackend<JITModule>,
     /// Map of function names to their native function pointers
     compiled_funcs: HashMap<String, *const u8>,
+    /// Host-callable compiled functions (uniform I64 ABI, no implicit local slots)
+    /// exposed to nested `rt_jit_sandbox_invoke` callbacks during hybrid `simple run`.
+    host_callable_fns: HashMap<String, super::jit_sandbox::HostJitFnEntry>,
     /// Runtime symbol provider (kept alive for the lifetime of the compiler;
     /// also queried by `unresolved_imports_called` to detect NULL-jump imports).
     provider: Arc<dyn RuntimeSymbolProvider>,
@@ -103,6 +106,7 @@ impl JitCompiler {
         Ok(Self {
             backend,
             compiled_funcs: HashMap::new(),
+            host_callable_fns: HashMap::new(),
             provider,
             module_init_ran: AtomicBool::new(false),
             module_global_count: 0,
@@ -160,6 +164,7 @@ impl JitCompiler {
         Ok(Self {
             backend,
             compiled_funcs: HashMap::new(),
+            host_callable_fns: HashMap::new(),
             provider,
             module_init_ran: AtomicBool::new(false),
             module_global_count: 0,
@@ -259,6 +264,19 @@ impl JitCompiler {
     /// has published executable code addresses into `compiled_funcs`.
     pub fn release_compile_state(&mut self) {
         self.backend.release_compile_tables();
+    }
+
+    /// Reclaim finalized `JITModule` memory regions (`code`, `readonly`, `writable`).
+    ///
+    /// # Safety
+    /// No function compiled into this `JitCompiler` may be executing or called afterwards.
+    pub unsafe fn free_memory(self) {
+        self.backend.into_module().free_memory();
+    }
+
+    /// Directory of host-callable compiled functions published by this `JitCompiler`.
+    pub fn host_callable_fns(&self) -> &HashMap<String, super::jit_sandbox::HostJitFnEntry> {
+        &self.host_callable_fns
     }
 
     fn validate_mir_before_compile(&self, mir: &MirModule) -> JitResult<()> {
@@ -397,6 +415,24 @@ impl JitCompiler {
                     eprintln!("[jit-addr] {} {:p}", func.name, ptr);
                 }
                 self.compiled_funcs.insert(func.name.clone(), ptr);
+                if !self.sandboxed
+                    && !crate::codegen::shared::returns_c_int_exit_code(&func.name)
+                    && !func.name.starts_with("__")
+                    && crate::codegen::shared::implicit_local_param_slots(func) == 0
+                {
+                    self.host_callable_fns.insert(
+                        func.name.clone(),
+                        super::jit_sandbox::HostJitFnEntry {
+                            ptr: ptr as usize,
+                            params: func
+                                .params
+                                .iter()
+                                .map(|p| super::jit_sandbox::HostJitArgKind::from_type_id(p.ty))
+                                .collect(),
+                            ret: super::jit_sandbox::HostJitArgKind::from_type_id(func.return_type),
+                        },
+                    );
+                }
             }
         }
         if let Some(&func_id) = self.backend.func_ids.get("__module_init") {
@@ -1024,6 +1060,8 @@ fn compiler_owned_symbol(name: &str) -> Option<*const u8> {
         "rt_linux_group_launch_stream_broker_profiled_v3" => {
             Some(jit_rt_linux_group_launch_stream_broker_profiled_v3 as *const u8)
         }
+        "rt_process_spawn_session_value" => Some(jit_rt_process_spawn_session_value as *const u8),
+        "spl_thread_sleep" => Some(simple_runtime::executor::rt_thread_sleep as *const u8),
         _ => None,
     }
 }
@@ -1090,6 +1128,8 @@ pub const COMPILER_OWNED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_linux_group_launch_stream_broker_v2",
     "rt_linux_group_stream_admit_profiled_v3",
     "rt_linux_group_launch_stream_broker_profiled_v3",
+    "rt_process_spawn_session_value",
+    "spl_thread_sleep",
 ];
 
 /// True if `name` is resolvable purely through the compiler-owned table.
@@ -1106,7 +1146,23 @@ pub fn compiler_owned_symbol_resolves(name: &str) -> bool {
 /// an elf_utils name the builder did not bind made `rt_process_run_bounded_bytes`
 /// finalize to a NULL GOT slot and SIGSEGV on Windows (b52cbe7a2b7); the lookup
 /// fn now binds every elf_utils name, so accepting them is truthful again.
+/// True for interpreter-only JIT sandbox / JIR externs (`rt_jit_sandbox_*` and
+/// the four `rt_jit_*` JIR sandbox entrypoints). In a seed linked with
+/// `--export-dynamic`, `dlsym` would otherwise find the refusing C-lane twins in
+/// `simple_runtime::jit_sandbox_twins` instead of splicing through `rt_interp_call`
+/// to `interpreter_extern::jit_sandbox_native`.
+pub fn is_interpreter_only_jit_sandbox_extern(name: &str) -> bool {
+    name.starts_with("rt_jit_sandbox_")
+        || matches!(
+            name,
+            "rt_jit_compile_ir" | "rt_jit_ir_function_count" | "rt_jit_call_desc" | "rt_jit_entry_count"
+        )
+}
+
 pub fn jit_import_resolves(provider: &dyn RuntimeSymbolProvider, name: &str) -> bool {
+    if is_interpreter_only_jit_sandbox_extern(name) {
+        return false;
+    }
     jit_import_resolves_without_dlsym(provider, name) || dlsym_resolves(name)
 }
 

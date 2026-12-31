@@ -1024,6 +1024,7 @@ impl Lowerer {
                 let ret_ty = self.resolve_type_opt(&e.return_type)?;
                 self.globals.insert(e.name.clone(), ret_ty);
                 let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
+                let has_owner = owner.is_some();
                 self.flatten_extern_owner_returns
                     .entry(e.name.clone())
                     .or_default()
@@ -1045,6 +1046,25 @@ impl Lowerer {
                     .iter()
                     .map(|p| self.resolve_type_opt(&p.ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                // Preserve the extern's function value type (`fn(params) -> ret`)
+                // so `val f = some_extern; f(x)` types `f` as a function instead
+                // of falling back to `self.globals` (which stores `ret_ty`).
+                let fn_params: Vec<TypeId> = e
+                    .params
+                    .iter()
+                    .map(|p| self.signature_param_type(p.ty.as_ref()))
+                    .collect();
+                let fn_ty = self.module.types.register(HirType::Function {
+                    params: fn_params,
+                    ret: ret_ty,
+                });
+                if !has_owner {
+                    self.declared_function_value_types.insert(e.name.clone(), fn_ty);
+                } else {
+                    self.declared_function_value_types
+                        .entry(e.name.clone())
+                        .or_insert(fn_ty);
+                }
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
@@ -2272,6 +2292,7 @@ impl Lowerer {
             }
             if let Node::Class(class) = item {
                 self.record_method_callback_param_types(&class.name, &class.generic_params, &class.methods);
+                self.record_initializer_new(&class.name, &class.methods);
                 let module_owner = Self::flatten_owner_of(class.attributes.iter().map(|a| a.name.as_str()));
                 for method in &class.methods {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -2288,6 +2309,7 @@ impl Lowerer {
             }
             if let Node::Struct(struct_) = item {
                 self.record_method_callback_param_types(&struct_.name, &struct_.generic_params, &struct_.methods);
+                self.record_initializer_new(&struct_.name, &struct_.methods);
                 let module_owner = Self::flatten_owner_of(struct_.attributes.iter().map(|a| a.name.as_str()));
                 for method in &struct_.methods {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -2326,6 +2348,64 @@ impl Lowerer {
                         &method.params[1..]
                     } else { &method.params[..] };
                     self.record_method_param_type_names(&trait_.name, &method.name, user_params, method.is_static);
+                }
+                self.record_trait_defaulted_methods(&trait_.methods);
+            }
+        }
+    }
+
+    pub(in crate::hir::lower) fn record_initializer_new(&mut self, type_name: &str, methods: &[ast::FunctionDef]) {
+        if methods.iter().any(|m| m.name == "new" && m.return_type.is_none()) {
+            self.initializer_new_types.insert(type_name.to_string());
+        }
+    }
+
+    pub(in crate::hir::lower) fn record_trait_defaulted_methods(&mut self, methods: &[ast::FunctionDef]) {
+        for method in methods {
+            let params = user_params(method);
+            if params.iter().any(|p| p.default.is_some()) {
+                let arity = self.trait_defaulted_method_arity.entry(method.name.clone()).or_default();
+                *arity = params.len().max(*arity);
+            }
+        }
+    }
+
+    /// `T.method` rows of the trait default methods the types of this module inherit,
+    /// so an omitting call is filled like a call of an own method. Without a row the
+    /// slot stayed unset and read back as tagged nil. An own method of `T`, in any
+    /// body or `impl` block, already has a names row and wins.
+    fn collect_inherited_default_rows(&mut self, items: &[Node]) {
+        for item in items {
+            let (type_name, trait_names, methods) = match item {
+                Node::Impl(b) => (Self::impl_target_type_name(&b.target_type), b.trait_name.iter().cloned().collect(), &b.methods),
+                Node::Class(c) => (Some(c.name.clone()), c.mixins.iter().map(|m| m.name.clone()).collect(), &c.methods),
+                Node::Struct(s) => (Some(s.name.clone()), struct_implements_trait(s).into_iter().collect::<Vec<_>>(), &s.methods),
+                _ => continue,
+            };
+            let Some(type_name) = type_name else { continue };
+            let own: std::collections::HashSet<&str> = methods.iter().map(|m| m.name.as_str()).collect();
+            for trait_name in trait_names {
+                let Some((trait_def, source)) = self.select_impl_trait_or_imported(items, &trait_name, &own, methods) else {
+                    continue;
+                };
+                let owner = methods_owner(&trait_def.methods);
+                for method in trait_def.methods.iter().filter(|m| !m.is_abstract) {
+                    let key = format!("{type_name}.{}", method.name);
+                    let params = user_params(method);
+                    if self.method_param_names.contains_key(&key) || params.iter().all(|p| p.default.is_none()) {
+                        continue;
+                    }
+                    self.record_method_param_type_names(&type_name, &method.name, params, method.is_static);
+                    // The native project's row has the constants of the trait's file
+                    // resolved. Without one, a trait read from another file keeps the
+                    // names in its defaults: they are not this module's constants.
+                    let project_row = self.global_method_param_defaults.as_ref().and_then(|rows| rows.get(&key)).cloned();
+                    let defaults = match project_row {
+                        Some(row) => row,
+                        None if source.is_some() => params.iter().map(|p| p.default.clone()).collect(),
+                        None => self.call_site_defaults(owner.as_deref(), params),
+                    };
+                    self.fn_param_defaults.insert(key, defaults);
                 }
             }
         }
@@ -3426,6 +3506,7 @@ impl Lowerer {
             }
         }
 
+        self.collect_inherited_default_rows(&ast_module.items);
         self.refine_module_global_types(ast_module);
         Self::reject_unsound_field_defaults(ast_module)?;
 
@@ -3791,6 +3872,7 @@ impl Lowerer {
             self.register_declarations_from_node(item)?;
         }
 
+        self.collect_inherited_default_rows(&ast_module.items);
         self.refine_module_global_types(ast_module);
         Self::reject_unsound_field_defaults(ast_module)?;
 
@@ -4337,6 +4419,14 @@ impl Lowerer {
         })();
         self.restore_impl_signature_scope(saved_scope);
         res
+    }
+}
+
+/// Parameters a caller passes: all but `self`.
+fn user_params(method: &ast::FunctionDef) -> &[ast::Parameter] {
+    match method.params.first() {
+        Some(first) if first.name == "self" => &method.params[1..],
+        _ => &method.params,
     }
 }
 

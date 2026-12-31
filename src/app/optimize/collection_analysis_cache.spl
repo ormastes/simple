@@ -1,0 +1,453 @@
+# Bounded collection profile admission, hot-path zero-I/O observation, and
+# single-traversal + SCC-propagated incremental collection summary cache (AC07).
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveTextSet, AdaptiveSetAttribute, AdaptiveSetWorkloadProfile,
+    adaptive_set_clear_feedback, adaptive_set_feedback_search_count
+}
+use std.nogc_sync_mut.src.collections.adaptive_text_map.{AdaptiveTextMap}
+use std.nogc_sync_mut.src.collections.adaptive_set.{AdaptiveSet}
+use std.nogc_sync_mut.src.collections.adaptive_map.{AdaptiveMap}
+use app.optimize.sprof_collection_profile.{
+    SprofCollectionLoad, sprof_load_collection_profile_text,
+    sprof_install_collection_feedback
+}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, CollectionOperationSummary,
+    HirPerfReceiverKind, HirPerfOperationKind, HirPerfCostClass,
+    HirPerfCardinality, HirPerfEnumerationClass, HirPerfAllocationClass,
+    HirPerfEffectFacts
+}
+use compiler.semantics.perf_facts.collector.{collect_hir_perf_facts}
+use compiler.semantics.perf.collection_plan_analysis.{
+    CollectionRegionAnalysisV1, analyze_collection_module_v1
+}
+use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
+use compiler.semantics.perf.perf_hir_pipeline_v1.{
+    HirPerfModuleFunctionV1, HirPerfModuleSnapshotV1,
+    HirPerfModuleRequestV1, HirPerfModuleResultV1,
+    run_hir_perf_module_propagation_v1
+}
+
+val COLLECTION_PLAN_MAX_CANDIDATES_PER_REGION: i64 = 4
+
+struct ProcSelfIoCountersV1:
+    available: bool
+    syscr: i64
+    syscw: i64
+    read_bytes: i64
+    write_bytes: i64
+
+struct CollectionHotPathReceiptV1:
+    proc_io_available: bool
+    construction_feedback_searches: i64
+    hot_feedback_searches: i64
+    hot_file_read_ops: i64
+    hot_file_write_ops: i64
+    hot_storage_read_bytes: i64
+    hot_storage_write_bytes: i64
+    control_file_read_ops: i64
+    operations_executed: i64
+
+struct CollectionIncrementalCompileReceiptV1:
+    hir_frames_visited: i64
+    single_pass_oracle_frames: i64
+    single_traversal_verified: bool
+    plan_regions_discovered: i64
+    max_candidates_per_region: i64
+    candidates_bounded: bool
+    recomputed_functions: [text]
+    reused_functions: [text]
+    invalidated_callers: [text]
+    recursive_scc_count: i64
+
+class CollectionModuleCompileCacheV1:
+    file: text
+    config_fingerprint: text
+    registry_version: text
+    snapshot: Option<HirPerfModuleSnapshotV1>
+    compile_count: i64
+
+    static fn new(file: text) -> CollectionModuleCompileCacheV1:
+        CollectionModuleCompileCacheV1(
+            file: file,
+            config_fingerprint: "",
+            registry_version: "",
+            snapshot: None,
+            compile_count: 0
+        )
+
+    me invalidate_all():
+        self.snapshot = None
+        self.config_fingerprint = ""
+        self.registry_version = ""
+
+fn _parse_proc_io_value(line: text, prefix: text) -> i64:
+    if not line.starts_with(prefix):
+        return -1
+    val raw = line.replace(prefix, "").trim()
+    raw.to_int() ?? -1
+
+fn read_proc_self_io_v1() -> ProcSelfIoCountersV1:
+    # Prefer /proc/thread-self/io (Linux >= 3.17) so background runtime
+    # watchdog/monitor threads cannot contaminate the hot container thread's
+    # exact syscall I/O counters; fall back to /proc/self/io if absent.
+    val io_path = if file_exists("/proc/thread-self/io"):
+        "/proc/thread-self/io"
+    elif file_exists("/proc/self/io"):
+        "/proc/self/io"
+    else:
+        ""
+    if io_path == "":
+        return ProcSelfIoCountersV1(
+            available: false, syscr: 0, syscw: 0, read_bytes: 0, write_bytes: 0
+        )
+    val body = file_read(io_path)
+    if body == "":
+        return ProcSelfIoCountersV1(
+            available: false, syscr: 0, syscw: 0, read_bytes: 0, write_bytes: 0
+        )
+    var syscr: i64 = 0
+    var syscw: i64 = 0
+    var rbytes: i64 = 0
+    var wbytes: i64 = 0
+    for raw in body.split("\n"):
+        val line = raw.trim()
+        val v_cr = _parse_proc_io_value(line, "syscr:")
+        if v_cr >= 0: syscr = v_cr
+        val v_cw = _parse_proc_io_value(line, "syscw:")
+        if v_cw >= 0: syscw = v_cw
+        val v_rb = _parse_proc_io_value(line, "read_bytes:")
+        if v_rb >= 0: rbytes = v_rb
+        val v_wb = _parse_proc_io_value(line, "write_bytes:")
+        if v_wb >= 0: wbytes = v_wb
+    ProcSelfIoCountersV1(
+        available: true, syscr: syscr, syscw: syscw,
+        read_bytes: rbytes, write_bytes: wbytes
+    )
+
+fn observe_hot_container_isolation_v1(
+    admitted_profile: SprofCollectionLoad,
+    target_profile_id: text,
+    site_id: text,
+    control_probe_path: text,
+    iterations: i64
+) -> CollectionHotPathReceiptV1:
+    """Install admitted feedback once, then observe OS I/O and feedback searches over hot ops."""
+    adaptive_set_clear_feedback()
+    val _ = sprof_install_collection_feedback(admitted_profile, target_profile_id)
+
+    # Calibrate the minimum deterministic syscr/syscw delta across 3 consecutive
+    # thread-local /proc/thread-self/io reads so transient jitter cannot over-subtract.
+    val cal_a = read_proc_self_io_v1()
+    val cal_b = read_proc_self_io_v1()
+    val cal_c = read_proc_self_io_v1()
+    val self_syscr_overhead = if cal_a.available and cal_b.available and cal_c.available and cal_b.syscr >= cal_a.syscr and cal_c.syscr >= cal_b.syscr:
+        val d1 = cal_b.syscr - cal_a.syscr
+        val d2 = cal_c.syscr - cal_b.syscr
+        if d1 < d2: d1 else: d2
+    else:
+        0
+    val self_syscw_overhead = if cal_a.available and cal_b.available and cal_c.available and cal_b.syscw >= cal_a.syscw and cal_c.syscw >= cal_b.syscw:
+        val w1 = cal_b.syscw - cal_a.syscw
+        val w2 = cal_c.syscw - cal_b.syscw
+        if w1 < w2: w1 else: w2
+    else:
+        0
+
+    # Positive control: one real file read must register as >= 1 OS read op when /proc/self/io exists.
+    var control_reads: i64 = 0
+    if control_probe_path != "" and file_exists(control_probe_path):
+        val ctrl_before = read_proc_self_io_v1()
+        val _ctrl_body = file_read(control_probe_path)
+        val ctrl_after = read_proc_self_io_v1()
+        if ctrl_before.available and ctrl_after.available:
+            val delta = (ctrl_after.syscr - ctrl_before.syscr) - self_syscr_overhead
+            control_reads = if delta > 0: delta else: 0
+
+    # Warm Linear + Hash + Ordered (including >32 collision promotion and
+    # Ordered.remove) before opening /proc/self/io so an interpreted runner's
+    # deferred lazy .spl module loads (beyond depth=50) are completed upfront.
+    val warm_n = if iterations > 36: iterations else: 36
+    for mode_idx in 0..2:
+        var w_ts = AdaptiveTextSet.attributed_at_site(AdaptiveTextSet.new(), "auto", site_id)
+        var w_tm = AdaptiveTextMap.attributed_at_site(AdaptiveTextMap.new(), "auto", site_id)
+        var w_is: AdaptiveSet<i64> = AdaptiveSet.attributed_at_site(AdaptiveSet.new(), "auto", site_id)
+        var w_im: AdaptiveMap<i64, i64> = AdaptiveMap.attributed_at_site(AdaptiveMap.new(), "auto", site_id)
+        if mode_idx == 1:
+            w_ts.set_attribute(AdaptiveSetAttribute.Ordered)
+            w_tm.set_attribute(AdaptiveSetAttribute.Ordered)
+            w_is.set_attribute(AdaptiveSetAttribute.Ordered)
+            w_im.set_attribute(AdaptiveSetAttribute.Ordered)
+        var wi: i64 = 0
+        while wi < warm_n:
+            val wk = "w" + wi.to_text()
+            val _ = w_ts.insert(wk)
+            val _ = w_tm.put(wk, wk)
+            val _ = w_is.insert(wi)
+            val _ = w_im.put(wi, wi)
+            wi = wi + 1
+        wi = 0
+        while wi < warm_n:
+            val wk = "w" + wi.to_text()
+            val _ = w_ts.contains(wk)
+            val _ = w_tm.get(wk)
+            val _ = w_is.contains(wi)
+            val _ = w_im.get(wi)
+            val _ = w_ts.remove(wk)
+            val _ = w_tm.remove(wk)
+            val _ = w_is.remove(wi)
+            val _ = w_im.remove(wi)
+            wi = wi + 1
+
+    val search_before_construct = adaptive_set_feedback_search_count()
+    var text_set = AdaptiveTextSet.attributed_at_site(AdaptiveTextSet.new(), "auto", site_id)
+    var text_map = AdaptiveTextMap.attributed_at_site(AdaptiveTextMap.new(), "auto", site_id)
+    var int_set: AdaptiveSet<i64> = AdaptiveSet.attributed_at_site(AdaptiveSet.new(), "auto", site_id)
+    var int_map: AdaptiveMap<i64, i64> = AdaptiveMap.attributed_at_site(AdaptiveMap.new(), "auto", site_id)
+    val search_after_construct = adaptive_set_feedback_search_count()
+    val construction_searches = search_after_construct - search_before_construct
+
+    # Pre-build keys before entering the measured hot container window so text
+    # formatting never clouds container operation observation.
+    var keys: [text] = []
+    var i: i64 = 0
+    while i < iterations:
+        keys.push("k" + i.to_text())
+        i = i + 1
+
+    # Re-calibrate right before the hot window across 3 consecutive thread-local samples.
+    val warm_cal_a = read_proc_self_io_v1()
+    val warm_cal_b = read_proc_self_io_v1()
+    val warm_cal_c = read_proc_self_io_v1()
+    val hot_syscr_overhead = if warm_cal_a.available and warm_cal_b.available and warm_cal_c.available and warm_cal_b.syscr >= warm_cal_a.syscr and warm_cal_c.syscr >= warm_cal_b.syscr:
+        val hr1 = warm_cal_b.syscr - warm_cal_a.syscr
+        val hr2 = warm_cal_c.syscr - warm_cal_b.syscr
+        if hr1 < hr2: hr1 else: hr2
+    else:
+        self_syscr_overhead
+    val hot_syscw_overhead = if warm_cal_a.available and warm_cal_b.available and warm_cal_c.available and warm_cal_b.syscw >= warm_cal_a.syscw and warm_cal_c.syscw >= warm_cal_b.syscw:
+        val hw1 = warm_cal_b.syscw - warm_cal_a.syscw
+        val hw2 = warm_cal_c.syscw - warm_cal_b.syscw
+        if hw1 < hw2: hw1 else: hw2
+    else:
+        self_syscw_overhead
+
+    val io_before = read_proc_self_io_v1()
+    val search_before_hot = adaptive_set_feedback_search_count()
+    var ops: i64 = 0
+    var idx: i64 = 0
+    while idx < iterations:
+        val k_str = keys[idx]
+        val _ = text_set.insert(k_str)
+        val _ = text_map.put(k_str, k_str)
+        val _ = int_set.insert(idx)
+        val _ = int_map.put(idx, idx * 10)
+        ops = ops + 4
+        idx = idx + 1
+    idx = 0
+    while idx < iterations:
+        val k_str = keys[idx]
+        val _ = text_set.contains(k_str)
+        val _ = text_map.get(k_str)
+        val _ = int_set.contains(idx)
+        val _ = int_map.get(idx)
+        val _ = text_set.remove(k_str)
+        val _ = text_map.remove(k_str)
+        val _ = int_set.remove(idx)
+        val _ = int_map.remove(idx)
+        ops = ops + 8
+        idx = idx + 1
+    val search_after_hot = adaptive_set_feedback_search_count()
+    val io_after = read_proc_self_io_v1()
+    adaptive_set_clear_feedback()
+
+    var hot_reads: i64 = 0
+    var hot_writes: i64 = 0
+    var hot_rbytes: i64 = 0
+    var hot_wbytes: i64 = 0
+    if io_before.available and io_after.available:
+        val raw_r = (io_after.syscr - io_before.syscr) - hot_syscr_overhead
+        val raw_w = (io_after.syscw - io_before.syscw) - hot_syscw_overhead
+        hot_reads = if raw_r > 0: raw_r else: 0
+        hot_writes = if raw_w > 0: raw_w else: 0
+        hot_rbytes = if io_after.read_bytes > io_before.read_bytes: io_after.read_bytes - io_before.read_bytes else: 0
+        hot_wbytes = if io_after.write_bytes > io_before.write_bytes: io_after.write_bytes - io_before.write_bytes else: 0
+
+    CollectionHotPathReceiptV1(
+        proc_io_available: io_before.available and io_after.available,
+        construction_feedback_searches: construction_searches,
+        hot_feedback_searches: search_after_hot - search_before_hot,
+        hot_file_read_ops: hot_reads,
+        hot_file_write_ops: hot_writes,
+        hot_storage_read_bytes: hot_rbytes,
+        hot_storage_write_bytes: hot_wbytes,
+        control_file_read_ops: control_reads,
+        operations_executed: ops
+    )
+
+fn _slice_function_sources(source: text, hir: HirModule) -> ([HirPerfModuleFunctionV1], text, Dict<i64, text>):
+    """Extract per-function source text slices by declaration order for PerfCacheKeyV1."""
+    val lines = source.split("\n")
+    var fn_list: [HirFunction] = []
+    var known_symbols: Dict<i64, text> = {}
+    for f in hir.functions.values():
+        if not f.is_extern:
+            fn_list.push(f)
+        known_symbols[f.symbol.id] = f.name
+
+    # Sort functions by start line so each function owns lines[start..next_fn_start].
+    var n = fn_list.len()
+    var a: i64 = 0
+    while a < n:
+        var b: i64 = a + 1
+        while b < n:
+            if fn_list[b].span.line < fn_list[a].span.line:
+                val tmp = fn_list[a]
+                fn_list[a] = fn_list[b]
+                fn_list[b] = tmp
+            b = b + 1
+        a = a + 1
+
+    var context_lines: [text] = []
+    val first_fn_line = if n > 0 and fn_list[0].span.line > 1: fn_list[0].span.line - 1 else: 0
+    var cl: i64 = 0
+    while cl < first_fn_line and cl < lines.len():
+        context_lines.push(lines[cl])
+        cl = cl + 1
+
+    var out_fns: [HirPerfModuleFunctionV1] = []
+    var fi: i64 = 0
+    while fi < n:
+        val cur = fn_list[fi]
+        val start_idx = if cur.span.line > 0: cur.span.line - 1 else: 0
+        val end_idx = if fi + 1 < n and fn_list[fi + 1].span.line > 0:
+            fn_list[fi + 1].span.line - 1
+        else:
+            lines.len()
+        var slice_lines: [text] = []
+        var li = start_idx
+        while li < end_idx and li < lines.len():
+            val trimmed = lines[li].trim()
+            if trimmed != "":
+                slice_lines.push(lines[li])
+            li = li + 1
+        out_fns.push(HirPerfModuleFunctionV1(
+            function: cur,
+            source_text: slice_lines.join("\n")
+        ))
+        fi = fi + 1
+    (out_fns, context_lines.join("\n"), known_symbols)
+
+fn compile_collection_module_cached_v1(
+    cache: CollectionModuleCompileCacheV1,
+    source: text,
+    policy: text,
+    target_triple: text,
+    memory_budget_bytes: i64,
+    registry: CollectionOperationRegistry
+) -> CollectionIncrementalCompileReceiptV1:
+    """Run single-traversal HIR collection analysis + SCC-invalidated summary cache."""
+    val parsed = parse_full_frontend(source, cache.file, "ac07_mod", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(cache.file)
+    val hir = hir_lowering.lower_module(parsed)
+
+    # 1. Single local HIR traversal + bounded candidate verification.
+    val one_pass_facts = collect_hir_perf_facts(hir, registry)
+    val analysis: CollectionRegionAnalysisV1 = analyze_collection_module_v1(hir, registry)
+    val single_traversal = analysis.hir_frames_visited == one_pass_facts.frames_visited and
+        analysis.hir_frames_visited > 0
+    val max_candidates = COLLECTION_PLAN_MAX_CANDIDATES_PER_REGION
+    var bounded = true
+    for plan in analysis.plans:
+        if plan.nodes.len() <= 0 or plan.nodes.len() > max_candidates:
+            bounded = false
+
+    # 2. Configuration/identity change invalidates snapshots across the module;
+    #    same configuration reuses unaffected functions and invalidates only
+    #    modified functions + their transitive callers / recursive SCCs.
+    val config_fp = policy + "|" + target_triple + "|" + memory_budget_bytes.to_text() + "|" + registry.metadata_version
+    if cache.config_fingerprint != config_fp or cache.registry_version != registry.metadata_version:
+        cache.snapshot = None
+        cache.config_fingerprint = config_fp
+        cache.registry_version = registry.metadata_version
+
+    var sum_cfg = default_perf_summarizer_config_v1()
+    sum_cfg.configuration_fingerprint = config_fp
+    val sliced = _slice_function_sources(source, hir)
+    val req = HirPerfModuleRequestV1(
+        file: cache.file,
+        functions: sliced.0,
+        registry: registry,
+        known_symbols: sliced.2,
+        context_text: sliced.1,
+        library_implementation_identity: "adaptive-collections-v1:" + registry.metadata_version,
+        summarizer_config: sum_cfg,
+        analysis_profile: policy,
+        previous: cache.snapshot
+    )
+    val prop: HirPerfModuleResultV1 = run_hir_perf_module_propagation_v1(req)
+    cache.snapshot = Some(prop.snapshot)
+    cache.compile_count = cache.compile_count + 1
+
+    CollectionIncrementalCompileReceiptV1(
+        hir_frames_visited: analysis.hir_frames_visited,
+        single_pass_oracle_frames: one_pass_facts.frames_visited,
+        single_traversal_verified: single_traversal,
+        plan_regions_discovered: analysis.plans.len(),
+        max_candidates_per_region: max_candidates,
+        candidates_bounded: bounded,
+        recomputed_functions: prop.recomputed_ids,
+        reused_functions: prop.reused_ids,
+        invalidated_callers: prop.invalidated_caller_ids,
+        recursive_scc_count: prop.snapshot.propagation.recursive_sccs.len()
+    )
+
+fn build_collection_cache_registry_v1(version: text) -> CollectionOperationRegistry:
+    """Create a structurally valid, non-empty CollectionOperationRegistry for module analysis."""
+    val ver = if version != "": version else: "psc-registry-v1"
+    var reg = CollectionOperationRegistry.new(ver)
+    val pure_effects = HirPerfEffectFacts(
+        reads: true,
+        writes: false,
+        allocates: false,
+        throws: false,
+        suspends: false,
+        observable: false,
+        unknown: false
+    )
+    reg.register(CollectionOperationSummary(
+        symbol_id: 900001,
+        stable_name: "AdaptiveSet.contains",
+        operation: HirPerfOperationKind.ContainsLookup,
+        cost: HirPerfCostClass.ExpectedConstant,
+        output_cardinality: HirPerfCardinality.Exact(1),
+        enumeration: HirPerfEnumerationClass.None,
+        expected_receiver: HirPerfReceiverKind.Named("AdaptiveSet"),
+        signature_fingerprint: "fn(AdaptiveSet<K>,K)->bool",
+        explicit_argument_count: 1,
+        effects: pure_effects,
+        allocation: HirPerfAllocationClass.None,
+        preserves_order: true,
+        materializes: false,
+        metadata_version: ver,
+        provenance: "std.nogc_sync_mut.src.collections.adaptive_set",
+        evidence_receipt: "item07-ac07-registry-v1",
+        worst_cost: HirPerfCostClass.NLogNReceiver,
+        key_contract: "Hash+Eq+Ord",
+        supported_backends: ["interpreter", "jit", "llvm"]
+    ))
+    reg
+
+export COLLECTION_PLAN_MAX_CANDIDATES_PER_REGION
+export ProcSelfIoCountersV1, CollectionHotPathReceiptV1
+export CollectionIncrementalCompileReceiptV1, CollectionModuleCompileCacheV1
+export read_proc_self_io_v1, observe_hot_container_isolation_v1
+export compile_collection_module_cached_v1, build_collection_cache_registry_v1

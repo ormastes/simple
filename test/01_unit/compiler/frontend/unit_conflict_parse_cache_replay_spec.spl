@@ -6,11 +6,59 @@
 # src/compiler/10.frontend/frontend_parse_cache.spl,
 # src/compiler/10.frontend/core/unit_constraint.spl.
 use std.spec.*
-use std.io_runtime.{file_write_exact, dir_create_all, env_set, getpid}
+use std.spec.{skip_on_interpreter}
+use std.common.crypto.sha256.{sha256_text, sha256_text_native_or_empty}
+use std.common.binary_inspect.{byte_to_hex}
+use std.nogc_sync_mut.io.file_ops.{
+    file_create_exclusive, file_publish_noreplace,
+    file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io_runtime.{
+    cwd, dir_create_all, dir_exists, dir_list_or_empty, dir_remove_all,
+    env_get_opt, env_remove_process, env_set, file_delete, file_exists,
+    file_write_exact, getpid}
 use compiler.common.config.{Logger}
-use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, frontend_parse_cache_hits}
+use compiler.core.parser_preprocessor.{pp_declare_parse_scope}
+use compiler.frontend.frontend.{
+    FrontendSharedHitRestoreInputV1, frontend_private_parse_key_v1,
+    frontend_restore_from_shared_cas_hit_v1, parse_full_frontend}
+use compiler.frontend.frontend_parse_cache.{
+    frontend_parse_cache_enabled, frontend_parse_cache_hits,
+    frontend_parse_cache_load, frontend_parse_cache_load_unit_conflicts,
+    frontend_parse_cache_misses}
+use compiler.frontend.frontend_shared_parse_cas_v1.{
+    SHARED_PARSE_CELL_VERSION_V1, SHARED_PARSE_MAX_CELL_BYTES_V1,
+    SharedParseCellPairDecodeInputV1, SharedParseCellPairEncodeInputV1,
+    SharedParseLoadedCellV1, SharedParseSidecarDecodeInputV1,
+    SharedParseSidecarPublishStateV1, SharedParseSpcPublishStateV1,
+    SharedParseU006CleanupDecisionV1, SharedParseWinnerCleanupInputV1,
+    frontend_shared_parse_cell_decode_v1, frontend_shared_parse_cell_encode_v1,
+    frontend_shared_parse_cell_pair_decode_v1, frontend_shared_parse_cell_pair_encode_v1,
+    frontend_shared_parse_feature_identity_v1, frontend_shared_parse_key_v1,
+    frontend_shared_parse_u006_cleanup_decision_v1,
+    frontend_shared_parse_unit_conflicts_decode_v1,
+    frontend_shared_parse_unit_conflicts_encode_v1}
 use compiler.core.unit_constraint.{unit_constraint_drain_conflicts, unit_constraint_drain_conflicts_for}
+
+fn _u006_path_hex_v1(path: text) -> text:
+    var encoded = ""
+    for byte in path.bytes():
+        encoded = encoded + byte_to_hex(byte as i64)
+    encoded
+
+fn _u006_restore_env_v1(name: text, prior: text?):
+    if val previous = prior:
+        val _set = env_set(name, previous)
+    else:
+        val _rm = env_remove_process(name)
+
+fn _u006_count_suffix_v1(dir: text, suffix: text) -> i64:
+    if not dir_exists(dir):
+        return 0
+    var count: i64 = 0
+    for name in dir_list_or_empty(dir):
+        if name.ends_with(suffix):
+            count = count + 1
+    count
 
 fn enable_isolated_parse_cache(run: text):
     val _on = env_set("SIMPLE_FRONTEND_CACHE", "1")
@@ -20,9 +68,10 @@ fn enable_isolated_parse_cache(run: text):
 describe "SPL-UNIT-006 on a parse-cache hit":
     it "reports the conflict on the cold parse and again on the cached parse":
         val run = "unit006-replay-{getpid()}"
+        val base = "build/test_unit_conflict_cache_replay/" + run
         enable_isolated_parse_cache(run)
         expect(frontend_parse_cache_enabled()).to_be(true)
-        val dir = "build/test_unit_conflict_cache_replay/" + run + "/src"
+        val dir = base + "/src"
         expect(dir_create_all(dir)).to_be(true)
         val path = dir + "/u6c_mod.spl"
         val src = "unit U6cPort: u16 as u6cp in 1..=100\nunit U6cPort: u16 as u6cp in 1..=200\nfn main():\n    0\n"
@@ -41,11 +90,13 @@ describe "SPL-UNIT-006 on a parse-cache hit":
         val warm = unit_constraint_drain_conflicts_for(path)
         expect(warm.len()).to_equal(1)
         expect(warm[0]).to_equal(cold[0])
+        val _cleaned = dir_remove_all(base)
 
     it "replays nothing for a cached module without a conflict":
         val run = "unit006-clean-{getpid()}"
+        val base = "build/test_unit_conflict_cache_replay/" + run
         enable_isolated_parse_cache(run)
-        val dir = "build/test_unit_conflict_cache_replay/" + run + "/src"
+        val dir = base + "/src"
         expect(dir_create_all(dir)).to_be(true)
         val path = dir + "/u6c_clean.spl"
         val src = "unit U6cOne: u16 as u6co in 1..=100\nfn main():\n    0\n"
@@ -57,3 +108,448 @@ describe "SPL-UNIT-006 on a parse-cache hit":
         val _warm = parse_full_frontend(src, path, "u6c_clean", Logger(level: 0))
         expect(frontend_parse_cache_hits()).to_equal(hits_before + 1)
         expect(unit_constraint_drain_conflicts_for(path).len()).to_equal(0)
+        val _cleaned = dir_remove_all(base)
+
+    it "replays SPL-UNIT-006 on a shared-CAS hit after clearing the private cache and hydrates private replay":
+        val prior_spab = env_get_opt("SIMPLE_FRONTEND_SPAB")
+        val prior_enabled = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prior_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val prior_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+
+        val base = cwd().replace("\\", "/") + "/build/test_unit_conflict_cache_replay/shared-cell-{getpid()}"
+        val shared_dir = base + "/shared/parse-v1"
+        val src_dir = base + "/admitted/src"
+        val private_a = base + "/private-a"
+        val private_b = base + "/private-b"
+        val logical_conflict = "src/u6c_shared_cell_conflict.spl"
+        val logical_clean = "src/u6c_shared_cell_clean.spl"
+        val conflict_path = base + "/admitted/" + logical_conflict
+        val clean_path = base + "/admitted/" + logical_clean
+        val conflict_src = "unit U6sPort: u16 as u6sp in 1..=100\nunit U6sPort: u16 as u6sp in 1..=200\nfn main():\n    0\n"
+        val clean_src = "unit U6sClean: u16 as u6sc in 1..=100\nfn main():\n    0\n"
+
+        expect(dir_create_all(shared_dir)).to_be(true)
+        expect(dir_create_all(src_dir)).to_be(true)
+        expect(dir_create_all(private_a)).to_be(true)
+        expect(dir_create_all(private_b)).to_be(true)
+        expect(file_write_exact(conflict_path, conflict_src)).to_be(true)
+        expect(file_write_exact(clean_path, clean_src)).to_be(true)
+
+        val _s0 = env_set("SIMPLE_FRONTEND_SPAB", "0")
+        val _e0 = env_set("SIMPLE_FRONTEND_CACHE", "1")
+        val _sc = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit006-shared-cell-{getpid()}")
+        val _da = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_a)
+
+        # 1. Cold store: capture real flat-pool AST and cold SPL-UNIT-006 conflict, then publish immutable shared-CAS .spc + .u006 cells.
+        val _stale = unit_constraint_drain_conflicts()
+        val _cold = parse_full_frontend(conflict_src, conflict_path, "u6c_shared_cell_conflict", Logger(level: 0))
+        val cold = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(cold.len()).to_equal(1)
+        expect(cold[0]).to_contain("SPL-UNIT-006")
+        expect(cold[0]).to_contain("U6sPort")
+
+        val priv_key = frontend_private_parse_key_v1(conflict_src)
+        val parse_sha = sha256_text_native_or_empty(conflict_src)
+        val real_blob = frontend_parse_cache_load(priv_key, parse_sha)
+        expect(real_blob.len()).to_be_greater_than(16)
+
+        val parser_id = sha256_text("u006-shared-parser-id-v1")
+        val target_id = sha256_text("target-cfg-v1|x86_64-unknown-linux-gnu|" + conflict_src)
+        val cas_key = frontend_shared_parse_key_v1(
+            sha256_text(conflict_src), sha256_text(conflict_src),
+            parser_id, target_id, logical_conflict,
+            frontend_shared_parse_feature_identity_v1())
+        expect(cas_key.len()).to_equal(64)
+
+        val encoded_pair = frontend_shared_parse_cell_pair_encode_v1(
+            SharedParseCellPairEncodeInputV1(
+                key: cas_key, blob: real_blob, unit_conflicts: cold))
+        val spc_cell = encoded_pair.spc_cell
+        val u006_cell = encoded_pair.u006_cell
+        expect(u006_cell.len()).to_be_greater_than(64)
+        expect(spc_cell.len()).to_be_greater_than(64)
+
+        val spc_tmp = shared_dir + "/.spc-{getpid()}.tmp"
+        val u006_tmp = shared_dir + "/.u006-{getpid()}.tmp"
+        val spc_dest = shared_dir + "/" + cas_key + ".spc"
+        val u006_dest = shared_dir + "/" + cas_key + ".u006"
+        expect(file_create_exclusive(u006_tmp, u006_cell)).to_be(true)
+        expect(file_publish_noreplace(u006_tmp, u006_dest).unwrap_or(false)).to_be(true)
+        expect(file_create_exclusive(spc_tmp, spc_cell)).to_be(true)
+        expect(file_publish_noreplace(spc_tmp, spc_dest).unwrap_or(false)).to_be(true)
+
+        # Clean modules encode "" (zero .u006 sidecar written to shared CAS) and decode with 0 .u006 files.
+        val clean_cas_key = frontend_shared_parse_key_v1(
+            sha256_text(clean_src), sha256_text(clean_src),
+            parser_id, target_id, logical_clean,
+            frontend_shared_parse_feature_identity_v1())
+        val clean_pair = frontend_shared_parse_cell_pair_encode_v1(
+            SharedParseCellPairEncodeInputV1(
+                key: clean_cas_key, blob: real_blob, unit_conflicts: []))
+        expect(clean_pair.u006_cell).to_equal("")
+        expect(frontend_shared_parse_unit_conflicts_encode_v1(clean_cas_key, [])).to_equal("")
+        val clean_spc_dest = shared_dir + "/" + clean_cas_key + ".spc"
+        expect(file_write_exact(clean_spc_dest, clean_pair.spc_cell)).to_be(true)
+        val raw_clean_spc = file_read_regular_no_follow_bounded(clean_spc_dest, SHARED_PARSE_MAX_CELL_BYTES_V1).unwrap_or("")
+        val clean_loaded = frontend_shared_parse_cell_pair_decode_v1(
+            SharedParseCellPairDecodeInputV1(
+                key: clean_cas_key, spc_cell: raw_clean_spc, u006_cell: ""))
+        expect(clean_loaded.blob).to_equal(real_blob)
+        expect(clean_loaded.unit_conflicts.len()).to_equal(0)
+        expect(file_exists(shared_dir + "/" + clean_cas_key + ".u006")).to_be(false)
+
+        # 2. Clear private-a and switch to fresh empty private-b: private cache is a complete miss.
+        val _rm_priv_a = dir_remove_all(private_a)
+        val _db = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_b)
+        expect(frontend_parse_cache_load(priv_key, parse_sha)).to_equal("")
+        expect(frontend_parse_cache_load_unit_conflicts(priv_key).len()).to_equal(0)
+
+        # 3. Read back bounded no-follow shared-CAS .spc + .u006 cells from disk and restore via production frontend_restore_from_shared_cas_hit_v1.
+        val raw_spc = file_read_regular_no_follow_bounded(spc_dest, SHARED_PARSE_MAX_CELL_BYTES_V1).unwrap_or("")
+        val raw_u006 = file_read_regular_no_follow_bounded(u006_dest, SHARED_PARSE_MAX_CELL_BYTES_V1).unwrap_or("")
+        val pair_loaded = frontend_shared_parse_cell_pair_decode_v1(
+            SharedParseCellPairDecodeInputV1(
+                key: cas_key, spc_cell: raw_spc, u006_cell: raw_u006))
+        val decoded_blob = pair_loaded.blob
+        val decoded_conflicts = pair_loaded.unit_conflicts
+        expect(decoded_blob).to_equal(real_blob)
+        expect(decoded_conflicts.len()).to_equal(1)
+        # Blob-only clean decoder must reject a conflict-bearing .spc when no .u006 is verified.
+        expect(frontend_shared_parse_cell_decode_v1(cas_key, raw_spc)).to_equal("")
+
+        val hits_before_shared = frontend_parse_cache_hits()
+        val restored_opt = frontend_restore_from_shared_cas_hit_v1(
+            FrontendSharedHitRestoreInputV1(
+                key: priv_key,
+                fpc_identity: parse_sha,
+                parse_source_sha: parse_sha,
+                parse_source: conflict_src,
+                file_path: conflict_path,
+                shared_loaded: SharedParseLoadedCellV1(
+                    blob: decoded_blob,
+                    unit_conflicts: decoded_conflicts)))
+        expect(restored_opt.is_some()).to_be(true)
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_shared + 1)
+        val shared_replayed = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(shared_replayed.len()).to_equal(1)
+        expect(shared_replayed[0]).to_equal(cold[0])
+
+        # 4. Remove shared CAS directory completely: subsequent parse_full_frontend hits hydrated private-b (.fpc + .u006) and still replays SPL-UNIT-006.
+        val _rm_shared = dir_remove_all(base + "/shared")
+        val hits_before_hydrated = frontend_parse_cache_hits()
+        val misses_before_hydrated = frontend_parse_cache_misses()
+        val _hydrated_mod = parse_full_frontend(conflict_src, conflict_path, "u6c_shared_cell_conflict", Logger(level: 0))
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_hydrated + 1)
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_hydrated)
+        val hydrated_replayed = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(hydrated_replayed.len()).to_equal(1)
+        expect(hydrated_replayed[0]).to_equal(cold[0])
+
+        _u006_restore_env_v1("SIMPLE_FRONTEND_SPAB", prior_spab)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE", prior_enabled)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_SCOPE", prior_scope)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_DIR", prior_dir)
+        val _cleaned = dir_remove_all("build/test_unit_conflict_cache_replay")
+
+    it "gates private .fpc hydration on .u006 succeeding so a failed .u006 write never drops SPL-UNIT-006":
+        val prior_spab = env_get_opt("SIMPLE_FRONTEND_SPAB")
+        val prior_enabled = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prior_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val prior_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+
+        val base = cwd().replace("\\", "/") + "/build/test_unit_conflict_cache_replay/hydrate-gate-{getpid()}"
+        val src_dir = base + "/src"
+        val private_seed = base + "/private-seed"
+        val private_empty_id = base + "/private-empty-id"
+        val private_u006_fail = base + "/private-u006-fail"
+        val conflict_path = src_dir + "/u6c_hydrate_gate.spl"
+        val conflict_src = "unit U6gPort: u16 as u6gp in 1..=100\nunit U6gPort: u16 as u6gp in 1..=200\nfn main():\n    0\n"
+
+        expect(dir_create_all(src_dir)).to_be(true)
+        expect(dir_create_all(private_seed)).to_be(true)
+        expect(dir_create_all(private_empty_id)).to_be(true)
+        expect(dir_create_all(private_u006_fail)).to_be(true)
+        expect(file_write_exact(conflict_path, conflict_src)).to_be(true)
+
+        val _s0 = env_set("SIMPLE_FRONTEND_SPAB", "0")
+        val _e0 = env_set("SIMPLE_FRONTEND_CACHE", "1")
+        val _sc = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit006-hydrate-gate-{getpid()}")
+        val _d0 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_seed)
+
+        val _stale = unit_constraint_drain_conflicts()
+        val _cold = parse_full_frontend(conflict_src, conflict_path, "u6c_hydrate_gate", Logger(level: 0))
+        val cold = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(cold.len()).to_equal(1)
+        expect(cold[0]).to_contain("SPL-UNIT-006")
+
+        val priv_key = frontend_private_parse_key_v1(conflict_src)
+        val parse_sha = sha256_text_native_or_empty(conflict_src)
+        val real_blob = frontend_parse_cache_load(priv_key, parse_sha)
+        expect(real_blob.len()).to_be_greater_than(16)
+
+        # Case A: fpc_identity == "" must skip hydrating .u006 as well as .fpc.
+        val _d1 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_empty_id)
+        val restored_no_id = frontend_restore_from_shared_cas_hit_v1(
+            FrontendSharedHitRestoreInputV1(
+                key: priv_key,
+                fpc_identity: "",
+                parse_source_sha: parse_sha,
+                parse_source: conflict_src,
+                file_path: conflict_path,
+                shared_loaded: SharedParseLoadedCellV1(
+                    blob: real_blob,
+                    unit_conflicts: cold)))
+        expect(restored_no_id.is_some()).to_be(true)
+        expect(unit_constraint_drain_conflicts_for(conflict_path)).to_equal(cold)
+        expect(file_exists(private_empty_id + "/" + priv_key + ".fpc")).to_be(false)
+        expect(file_exists(private_empty_id + "/" + priv_key + ".u006")).to_be(false)
+
+        # Case B: Force private <key>.u006 write failure by occupying <key>.u006 with a directory.
+        val _d2 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_u006_fail)
+        expect(dir_create_all(private_u006_fail + "/" + priv_key + ".u006")).to_be(true)
+        val restored_fail = frontend_restore_from_shared_cas_hit_v1(
+            FrontendSharedHitRestoreInputV1(
+                key: priv_key,
+                fpc_identity: parse_sha,
+                parse_source_sha: parse_sha,
+                parse_source: conflict_src,
+                file_path: conflict_path,
+                shared_loaded: SharedParseLoadedCellV1(
+                    blob: real_blob,
+                    unit_conflicts: cold)))
+        expect(restored_fail.is_some()).to_be(true)
+        expect(unit_constraint_drain_conflicts_for(conflict_path)).to_equal(cold)
+        # .fpc MUST NOT be published when .u006 failed to write.
+        expect(file_exists(private_u006_fail + "/" + priv_key + ".fpc")).to_be(false)
+
+        # Subsequent parse against private_u006_fail misses private cache (no poisoned .fpc) and still reports SPL-UNIT-006.
+        val misses_before = frontend_parse_cache_misses()
+        val _reparsed = parse_full_frontend(conflict_src, conflict_path, "u6c_hydrate_gate", Logger(level: 0))
+        expect(frontend_parse_cache_misses()).to_equal(misses_before + 1)
+        expect(unit_constraint_drain_conflicts_for(conflict_path)).to_equal(cold)
+        expect(file_exists(private_u006_fail + "/" + priv_key + ".fpc")).to_be(false)
+
+        _u006_restore_env_v1("SIMPLE_FRONTEND_SPAB", prior_spab)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE", prior_enabled)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_SCOPE", prior_scope)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_DIR", prior_dir)
+        val _cleaned = dir_remove_all("build/test_unit_conflict_cache_replay")
+
+    it "treats a conflict-bearing .spc missing its .u006 sidecar as a miss and preserves .u006 when .spc readback is indeterminate":
+        val prior_spab = env_get_opt("SIMPLE_FRONTEND_SPAB")
+        val prior_enabled = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prior_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val prior_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+
+        val base = cwd().replace("\\", "/") + "/build/test_unit_conflict_cache_replay/missing-u006-{getpid()}"
+        val shared_dir = base + "/shared/parse-v1"
+        val src_dir = base + "/src"
+        val private_seed = base + "/private-seed"
+        val private_miss = base + "/private-miss"
+        val conflict_path = src_dir + "/u6c_missing_sidecar.spl"
+        val conflict_src = "unit U6mPort: u16 as u6mp in 1..=100\nunit U6mPort: u16 as u6mp in 1..=200\nfn main():\n    0\n"
+
+        expect(dir_create_all(shared_dir)).to_be(true)
+        expect(dir_create_all(src_dir)).to_be(true)
+        expect(dir_create_all(private_seed)).to_be(true)
+        expect(dir_create_all(private_miss)).to_be(true)
+        expect(file_write_exact(conflict_path, conflict_src)).to_be(true)
+
+        val _s0 = env_set("SIMPLE_FRONTEND_SPAB", "0")
+        val _e0 = env_set("SIMPLE_FRONTEND_CACHE", "1")
+        val _sc = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit006-missing-sidecar-{getpid()}")
+        val _d0 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_seed)
+
+        val _stale = unit_constraint_drain_conflicts()
+        val _cold = parse_full_frontend(conflict_src, conflict_path, "u6c_missing_sidecar", Logger(level: 0))
+        val cold = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(cold.len()).to_equal(1)
+
+        val priv_key = frontend_private_parse_key_v1(conflict_src)
+        val parse_sha = sha256_text_native_or_empty(conflict_src)
+        val real_blob = frontend_parse_cache_load(priv_key, parse_sha)
+        val cas_key = frontend_shared_parse_key_v1(
+            sha256_text(conflict_src), sha256_text(conflict_src),
+            sha256_text("u006-parser-id"), sha256_text("u006-target-id"),
+            "src/u6c_missing_sidecar.spl", frontend_shared_parse_feature_identity_v1())
+
+        val pair = frontend_shared_parse_cell_pair_encode_v1(
+            SharedParseCellPairEncodeInputV1(
+                key: cas_key, blob: real_blob, unit_conflicts: cold))
+        val spc_dest = shared_dir + "/" + cas_key + ".spc"
+        val u006_dest = shared_dir + "/" + cas_key + ".u006"
+        expect(file_write_exact(u006_dest, pair.u006_cell)).to_be(true)
+        expect(file_write_exact(spc_dest, pair.spc_cell)).to_be(true)
+
+        # Remove .u006 while leaving conflict-bearing .spc on disk: MUST decode as a miss (""), never as a clean module.
+        expect(file_delete(u006_dest)).to_be(true)
+        expect(file_exists(u006_dest)).to_be(false)
+        expect(file_exists(spc_dest)).to_be(true)
+        val raw_spc = file_read_regular_no_follow_bounded(spc_dest, SHARED_PARSE_MAX_CELL_BYTES_V1).unwrap_or("")
+        val raw_missing_u006 = file_read_regular_no_follow_bounded(u006_dest, SHARED_PARSE_MAX_CELL_BYTES_V1).unwrap_or("")
+        expect(raw_missing_u006).to_equal("")
+
+        val loaded_missing = frontend_shared_parse_cell_pair_decode_v1(
+            SharedParseCellPairDecodeInputV1(
+                key: cas_key, spc_cell: raw_spc, u006_cell: raw_missing_u006))
+        expect(loaded_missing.blob).to_equal("")
+        expect(loaded_missing.unit_conflicts.len()).to_equal(0)
+        expect(frontend_shared_parse_cell_decode_v1(cas_key, raw_spc)).to_equal("")
+
+        val _d1 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_miss)
+        val restored_missing = frontend_restore_from_shared_cas_hit_v1(
+            FrontendSharedHitRestoreInputV1(
+                key: priv_key,
+                fpc_identity: parse_sha,
+                parse_source_sha: parse_sha,
+                parse_source: conflict_src,
+                file_path: conflict_path,
+                shared_loaded: loaded_missing))
+        expect(restored_missing.is_none()).to_be(true)
+        val _reparsed = parse_full_frontend(conflict_src, conflict_path, "u6c_missing_sidecar", Logger(level: 0))
+        expect(unit_constraint_drain_conflicts_for(conflict_path)).to_equal(cold)
+
+        # spc-winner-mismatch cleanup guard: never delete .u006 when .spc readback is indeterminate/unreadable.
+        val expected_tag = sha256_text(pair.u006_cell)
+        expect(frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: SharedParseSidecarPublishStateV1.OwnedNewSidecar,
+                spc_state: SharedParseSpcPublishStateV1.ExistingSpcAtPublish,
+                winner_u006_tag: "",
+                expected_u006_tag: expected_tag))).to_equal(SharedParseU006CleanupDecisionV1.KeepSidecar)
+        expect(frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: SharedParseSidecarPublishStateV1.OwnedNewSidecar,
+                spc_state: SharedParseSpcPublishStateV1.FailedPublishSpcPresent,
+                winner_u006_tag: "",
+                expected_u006_tag: expected_tag))).to_equal(SharedParseU006CleanupDecisionV1.KeepSidecar)
+        expect(frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: SharedParseSidecarPublishStateV1.OwnedNewSidecar,
+                spc_state: SharedParseSpcPublishStateV1.ExistingSpcAtPublish,
+                winner_u006_tag: expected_tag,
+                expected_u006_tag: expected_tag))).to_equal(SharedParseU006CleanupDecisionV1.KeepSidecar)
+        expect(frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: SharedParseSidecarPublishStateV1.OwnedNewSidecar,
+                spc_state: SharedParseSpcPublishStateV1.ExistingSpcAtPublish,
+                winner_u006_tag: "0",
+                expected_u006_tag: expected_tag))).to_equal(SharedParseU006CleanupDecisionV1.DeleteUnusedSidecar)
+        expect(frontend_shared_parse_u006_cleanup_decision_v1(
+            SharedParseWinnerCleanupInputV1(
+                sidecar_state: SharedParseSidecarPublishStateV1.OwnedNewSidecar,
+                spc_state: SharedParseSpcPublishStateV1.FailedPublishSpcAbsent,
+                winner_u006_tag: "",
+                expected_u006_tag: expected_tag))).to_equal(SharedParseU006CleanupDecisionV1.DeleteUnusedSidecar)
+
+        _u006_restore_env_v1("SIMPLE_FRONTEND_SPAB", prior_spab)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE", prior_enabled)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_SCOPE", prior_scope)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_DIR", prior_dir)
+        val _cleaned = dir_remove_all("build/test_unit_conflict_cache_replay")
+
+    skip_on_interpreter("replays SPL-UNIT-006 end-to-end through native SOSIX SIMPLE_SHARED_PARSE_CAS_ROOT", fn():
+        val prior_root = env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT")
+        val prior_source = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_ROOT")
+        val prior_auth = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH")
+        val prior_digest = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST")
+        val prior_parser = env_get_opt("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY")
+        val prior_bootstrap = env_get_opt("SIMPLE_BOOTSTRAP")
+        val prior_enabled = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prior_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val prior_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+        val prior_target = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")
+
+        val base = cwd().replace("\\", "/") + "/build/test_unit_conflict_cache_replay/shared-u006-{getpid()}"
+        val shared = base + "/shared"
+        val admitted = base + "/admitted"
+        val private_a = base + "/private-a"
+        val private_b = base + "/private-b"
+        val logical_conflict = "src/u6c_shared_conflict.spl"
+        val logical_clean = "src/u6c_shared_clean.spl"
+        val conflict_path = admitted + "/" + logical_conflict
+        val clean_path = admitted + "/" + logical_clean
+        val conflict_src = "unit U6sPort: u16 as u6sp in 1..=100\nunit U6sPort: u16 as u6sp in 1..=200\nfn main():\n    0\n"
+        val clean_src = "unit U6sClean: u16 as u6sc in 1..=100\nfn main():\n    0\n"
+        val conflict_sha = sha256_text(conflict_src)
+        val clean_sha = sha256_text(clean_src)
+        val authority = "file-hex:{logical_conflict.bytes().len()}:" + _u006_path_hex_v1(logical_conflict) + ":0:" + conflict_sha + "\n" +
+            "file-hex:{logical_clean.bytes().len()}:" + _u006_path_hex_v1(logical_clean) + ":0:" + clean_sha + "\n"
+        val authority_path = base + "/authority.txt"
+
+        expect(dir_create_all(shared)).to_be(true)
+        expect(dir_create_all(admitted + "/src")).to_be(true)
+        expect(dir_create_all(private_a)).to_be(true)
+        expect(dir_create_all(private_b)).to_be(true)
+        expect(file_write_exact(conflict_path, conflict_src)).to_be(true)
+        expect(file_write_exact(clean_path, clean_src)).to_be(true)
+        expect(file_write_exact(authority_path, authority)).to_be(true)
+
+        val _e1 = env_set("SIMPLE_SHARED_PARSE_CAS_ROOT", shared)
+        val _e2 = env_set("SIMPLE_SHARED_PARSE_SOURCE_ROOT", admitted)
+        val _e3 = env_set("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH", authority_path)
+        val _e4 = env_set("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST", sha256_text(authority))
+        val _e5 = env_set("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY", sha256_text("u006-shared-parser-id-v1"))
+        val _e6 = env_set("SIMPLE_BOOTSTRAP", "0")
+        val _e7 = env_set("SIMPLE_FRONTEND_CACHE", "1")
+        val _e8 = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit006-shared-cas-{getpid()}")
+        val _e9 = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_a)
+        pp_declare_parse_scope(false, "x86_64-unknown-linux-gnu")
+
+        val _stale = unit_constraint_drain_conflicts()
+        val misses_before_cold = frontend_parse_cache_misses()
+        val _cold = parse_full_frontend(conflict_src, conflict_path, "u6c_shared_conflict", Logger(level: 0))
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_cold + 1)
+        val cold = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(cold.len()).to_equal(1)
+        expect(cold[0]).to_contain("SPL-UNIT-006")
+        expect(cold[0]).to_contain("U6sPort")
+        expect(_u006_count_suffix_v1(shared + "/parse-v1", ".spc")).to_equal(1)
+        expect(_u006_count_suffix_v1(shared + "/parse-v1", ".u006")).to_equal(1)
+
+        val _cold_clean = parse_full_frontend(clean_src, clean_path, "u6c_shared_clean", Logger(level: 0))
+        expect(unit_constraint_drain_conflicts_for(clean_path).len()).to_equal(0)
+        expect(_u006_count_suffix_v1(shared + "/parse-v1", ".spc")).to_equal(2)
+        expect(_u006_count_suffix_v1(shared + "/parse-v1", ".u006")).to_equal(1)
+
+        val _rm_priv_a = dir_remove_all(private_a)
+        val _switch_b = env_set("SIMPLE_FRONTEND_CACHE_DIR", private_b)
+        val hits_before_shared = frontend_parse_cache_hits()
+        val misses_before_shared = frontend_parse_cache_misses()
+        val _shared_hit = parse_full_frontend(conflict_src, conflict_path, "u6c_shared_conflict", Logger(level: 0))
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_shared + 1)
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_shared)
+        val shared_replayed = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(shared_replayed.len()).to_equal(1)
+        expect(shared_replayed[0]).to_equal(cold[0])
+
+        val hits_before_clean_shared = frontend_parse_cache_hits()
+        val _clean_shared_hit = parse_full_frontend(clean_src, clean_path, "u6c_shared_clean", Logger(level: 0))
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_clean_shared + 1)
+        expect(unit_constraint_drain_conflicts_for(clean_path).len()).to_equal(0)
+        expect(_u006_count_suffix_v1(private_b, ".u006")).to_equal(1)
+
+        val _rm_shared = dir_remove_all(shared)
+        val _off_shared = env_set("SIMPLE_SHARED_PARSE_CAS_ROOT", "")
+        val hits_before_hydrated = frontend_parse_cache_hits()
+        val misses_before_hydrated = frontend_parse_cache_misses()
+        val _hydrated_hit = parse_full_frontend(conflict_src, conflict_path, "u6c_shared_conflict", Logger(level: 0))
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_hydrated + 1)
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_hydrated)
+        val hydrated_replayed = unit_constraint_drain_conflicts_for(conflict_path)
+        expect(hydrated_replayed.len()).to_equal(1)
+        expect(hydrated_replayed[0]).to_equal(cold[0])
+
+        pp_declare_parse_scope(false, "")
+        _u006_restore_env_v1("SIMPLE_SHARED_PARSE_CAS_ROOT", prior_root)
+        _u006_restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_ROOT", prior_source)
+        _u006_restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH", prior_auth)
+        _u006_restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST", prior_digest)
+        _u006_restore_env_v1("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY", prior_parser)
+        _u006_restore_env_v1("SIMPLE_BOOTSTRAP", prior_bootstrap)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE", prior_enabled)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_SCOPE", prior_scope)
+        _u006_restore_env_v1("SIMPLE_FRONTEND_CACHE_DIR", prior_dir)
+        _u006_restore_env_v1("SIMPLE_NATIVE_BUILD_TARGET", prior_target)
+        val _cleaned = dir_remove_all("build/test_unit_conflict_cache_replay")
+    )

@@ -39,23 +39,47 @@ done
 
 SUITES=0
 FAILS=0
+_pm_tmp=$(mktemp -d) || {
+  echo "ERROR — nothing was checked (mktemp failed)"
+  exit 2
+}
+trap 'rm -rf "$_pm_tmp"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 
-for _suite in \
+set -- \
   "$HERE/check-bootstrap-path-matrix-unix.shs" \
   "$HERE/check-bootstrap-path-matrix-windows.shs" \
-  "$HERE/check-bootstrap-path-matrix-simpleos.shs"; do
+  "$HERE/check-bootstrap-path-matrix-simpleos.shs"
+for _suite in "$@"; do
   if [ ! -f "$_suite" ]; then
+    rm -rf "$_pm_tmp"
     echo "ERROR — nothing was checked (missing suite $_suite)"
     exit 2
   fi
+done
+
+_pm_pids=""
+for _suite in "$@"; do
   SUITES=$((SUITES + 1))
-  set --
-  [ -n "$FAST_ARG" ] && set -- "$@" "$FAST_ARG"
-  [ -n "$ROOT_DIR" ] && set -- "$@" "--root" "$ROOT_DIR"
-  if ! sh "$_suite" "$@"; then
+  (
+    _s_args_fast=$FAST_ARG
+    _s_args_root=$ROOT_DIR
+    set --
+    [ -n "$_s_args_fast" ] && set -- "$@" "$_s_args_fast"
+    [ -n "$_s_args_root" ] && set -- "$@" "--root" "$_s_args_root"
+    sh "$_suite" "$@"
+  ) >"$_pm_tmp/$SUITES.out" 2>&1 &
+  _pm_pids="$_pm_pids $SUITES:$!"
+done
+
+for _pair in $_pm_pids; do
+  _idx=${_pair%%:*}
+  _pid=${_pair#*:}
+  if ! wait "$_pid"; then
     FAILS=$((FAILS + 1))
   fi
+  cat "$_pm_tmp/$_idx.out"
 done
+rm -rf "$_pm_tmp"
 
 if [ "$SUITES" -eq 0 ]; then
   echo "ERROR — nothing was checked (0 suites executed)"

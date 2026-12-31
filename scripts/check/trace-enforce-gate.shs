@@ -683,6 +683,29 @@ evaluate_range_or_snapshot() {
     fi
 }
 
+# A blob-filtered clone (the CI checkout) downloads each file it reads on its
+# own. A release promotion changes about 5800 governed files, which passed the
+# job limit of 10 minutes (PR #22486). Fetch them together. A failed fetch is
+# only slower: each read still fetches its own file or fails.
+prefetch_governed_blobs() {
+    case "$_head_rev" in INDEX|WORKTREE) return 0 ;; esac
+    _promisor=$(git -C "$REPO_DIR" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
+        awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
+    [ -n "$_promisor" ] || return 0
+    git -C "$REPO_DIR" -c core.quotePath=false ls-tree -r "$_head_rev" > "$_temp_dir/head-tree" || return 0
+    awk -F '\t' 'NR == FNR { if ($1 !~ /^D/) want[$2]; next }
+        ($2 in want) && split($1, m, " ") == 3 && m[2] == "blob" { print m[3] }' \
+        "$_governed_tmp" "$_temp_dir/head-tree" | sort -u > "$_temp_dir/governed-blobs"
+    [ -s "$_temp_dir/governed-blobs" ] || return 0
+    if git -C "$REPO_DIR" -c fetch.negotiationAlgorithm=noop fetch "$_promisor" --no-tags \
+        --no-write-fetch-head --recurse-submodules=no --filter=blob:none --quiet --stdin \
+        < "$_temp_dir/governed-blobs" >&2; then
+        echo "trace-enforce-gate: fetched $(wc -l < "$_temp_dir/governed-blobs" | tr -d ' ') governed blob(s) in one batch"
+    else
+        echo "trace-enforce-gate: NOTE batched fetch failed; reading file by file" >&2
+    fi
+}
+
 evaluate_structural_snapshot() {
     _temp_dir=$(mktemp -d)
     _changed_tmp="$_temp_dir/changed"
@@ -742,6 +765,7 @@ evaluate_structural_snapshot() {
     if [ -n "$_base_rev" ]; then
         require_policy_file "$_base_rev" BASE || return 2
     fi
+    prefetch_governed_blobs
 
     _rc=0
     _docs_read=0
@@ -1214,6 +1238,17 @@ run_selftest_queue_hydration() {
         sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
     )
     check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
+
+    # A blob-filtered clone reads its governed files after one batched fetch.
+    git -C "$_tmp" config uploadpack.allowFilter true
+    git -C "$_tmp" config uploadpack.allowAnySHA1InWant true
+    git clone -q --no-checkout --filter=blob:none "file://$_tmp" "$_tmp/.git/trace-blobless"
+    sh "$0" --repo "$_tmp/.git/trace-blobless" --range "$_merge_base..$_fixed_sha" > "$_tmp/.git/blobless.log" 2>&1 &&
+        grep -Eq 'fetched [1-9][0-9]* governed blob' "$_tmp/.git/blobless.log" || {
+            echo 'FAIL: expected one batched fetch in a blob-filtered clone' >&2
+            cat "$_tmp/.git/blobless.log" >&2
+            return 1
+        }
 
     # A deeper queue must work too. Build a same-tree history in one Git
     # process and verify it outgrows the bounded deepen step.

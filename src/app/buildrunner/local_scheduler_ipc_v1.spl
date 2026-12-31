@@ -1,0 +1,307 @@
+# BuildRunner Local Scheduler Authenticated Loopback TCP IPC (v1)
+#
+# Low-latency cross-platform transport over std.nogc_async_mut.net_service.local_framed_tcp_v1
+# (127.0.0.1:<ephemeral>) with a per-daemon random auth token published in
+# <dir>/ipc/scheduler.ipc (owner only) and a bounded line-based framed codec. Gracefully falls
+# back to None when the endpoint file is absent, malformed, or unreachable so
+# callers seamlessly use std.daemon_sdk file-spool IPC.
+#
+# Note: std.nogc_sync_mut.io.local_ipc_v1's rt_local_unix_accept_v1 enforces
+# distinct-UID peer credentials (cross-user gateway only), so same-UID local
+# daemon IPC uses authenticated loopback TCP instead.
+
+use std.daemon_sdk.types.{DaemonRequest, DaemonResponse}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.random_hex_sffi.{random_hex}
+use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_private}
+use std.nogc_sync_mut.io.file_ops.{file_mode_bits_opt}
+use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.nogc_async_mut.net_service.local_framed_tcp_v1.{
+    LocalFramedTcpListenerV1, LocalFramedTcpConnV1,
+    local_framed_tcp_listen_v1, local_framed_tcp_close_listener_v1,
+    local_framed_tcp_close_conn_v1, local_framed_tcp_accept_read_frame_v1,
+    local_framed_tcp_write_and_close_v1, local_framed_tcp_roundtrip_v1
+}
+use std.io_runtime.{
+    file_read_nullable, file_delete, getpid
+}
+
+pub val SCHED_IPC_MAX_FRAME_BYTES_V1: i64 = 65536
+pub val SCHED_IPC_ENDPOINT_NAME_V1: text = "scheduler.ipc"
+
+pub struct LocalSchedulerIpcListenerV1:
+    listener: LocalFramedTcpListenerV1
+    addr: text
+    token: text
+    endpoint_path: text
+
+pub struct LocalSchedulerIpcConnV1:
+    conn: LocalFramedTcpConnV1
+
+# The endpoint lies in its own private folder; the scheduler folder itself may be older and open.
+fn _ipc_dir_v1(scheduler_dir: text) -> text:
+    scheduler_dir + "/ipc"
+
+pub fn local_scheduler_ipc_endpoint_path_v1(scheduler_dir: text) -> text:
+    _ipc_dir_v1(scheduler_dir) + "/" + SCHED_IPC_ENDPOINT_NAME_V1
+
+fn _escape_wire_v1(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+fn _unescape_wire_v1(s: text) -> text:
+    var out = ""
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "\\" and i + 1 < n:
+            val nxt = s.substring(i + 1, i + 2)
+            if nxt == "n":
+                out = out + "\n"
+            elif nxt == "r":
+                out = out + "\r"
+            elif nxt == "\\":
+                out = out + "\\"
+            else:
+                out = out + nxt
+            i = i + 2
+        else:
+            out = out + ch
+            i = i + 1
+    out
+
+# True when only the owner can use `path`: mode bits on POSIX, the protected
+# owner-only DACL on Windows (there the folder is not judged, the file is).
+fn _ipc_owner_only_v1(path: text) -> bool:
+    if host_is_windows_host():
+        return secret_file_is_owner_only_v1(path)
+    match file_mode_bits_opt(path):
+        case Some(mode): (mode & 0o077) == 0
+        case None: false
+
+# Encode a DaemonRequest into a bounded framed wire payload.
+pub fn local_scheduler_ipc_encode_request_v1(req: DaemonRequest, auth_token: text = "") -> text:
+    var lines: [text] = ["REQ_V1"]
+    if auth_token != "":
+        lines.push("tok=" + _escape_wire_v1(auth_token))
+    lines.push("id=" + _escape_wire_v1(req.id))
+    lines.push("kind={req.kind}")
+    lines.push("ts={req.timestamp}")
+    for k in req.fields.keys():
+        val v = req.fields[k] ?? ""
+        lines.push("f:" + _escape_wire_v1(k) + "=" + _escape_wire_v1(v))
+    lines.push("END")
+    lines.join("\n") + "\n"
+
+# Decode a framed DaemonRequest; returns None on malformed, truncated, oversized, or unauthorized input.
+pub fn local_scheduler_ipc_decode_request_v1(raw: text, expected_token: text = "") -> DaemonRequest?:
+    if raw.byte_len() == 0 or raw.byte_len() > SCHED_IPC_MAX_FRAME_BYTES_V1:
+        return None
+    val lines = raw.split("\n")
+    if lines.len() < 5 or lines[0].trim() != "REQ_V1":
+        return None
+    var req_id = ""
+    var tok = ""
+    var kind_set = false
+    var kind: i64 = 0
+    var ts: i64 = 0
+    var fields: {text: text} = {}
+    var saw_end = false
+    for i in 1..lines.len():
+        val line = lines[i].replace("\r", "")
+        if line == "":
+            continue
+        if line == "END":
+            saw_end = true
+            break
+        if line.starts_with("tok="):
+            tok = _unescape_wire_v1(line.substring(4))
+        elif line.starts_with("id="):
+            req_id = _unescape_wire_v1(line.substring(3))
+        elif line.starts_with("kind="):
+            val parsed = line.substring(5).to_int()
+            if parsed.is_none():
+                return None
+            kind = parsed.unwrap()
+            kind_set = true
+        elif line.starts_with("ts="):
+            val parsed = line.substring(3).to_int()
+            if parsed.is_none():
+                return None
+            ts = parsed.unwrap()
+        elif line.starts_with("f:"):
+            val body = line.substring(2)
+            val eq = body.find("=")
+            if eq < 0:
+                return None
+            val k = _unescape_wire_v1(body.substring(0, eq))
+            val v = _unescape_wire_v1(body.substring(eq + 1))
+            fields[k] = v
+        else:
+            return None
+    if not saw_end or not kind_set or req_id == "":
+        return None
+    if expected_token != "" and not constant_time_compare(tok, expected_token):
+        return None
+    Some(DaemonRequest(id: req_id, kind: kind, timestamp: ts, fields: fields))
+
+# Encode a DaemonResponse into a bounded framed wire payload.
+pub fn local_scheduler_ipc_encode_response_v1(resp: DaemonResponse) -> text:
+    var lines: [text] = [
+        "RESP_V1",
+        "id=" + _escape_wire_v1(resp.request_id),
+        "status={resp.status}",
+        "ts={resp.timestamp}"
+    ]
+    for k in resp.fields.keys():
+        val v = resp.fields[k] ?? ""
+        lines.push("f:" + _escape_wire_v1(k) + "=" + _escape_wire_v1(v))
+    lines.push("END")
+    lines.join("\n") + "\n"
+
+# Decode a framed DaemonResponse; returns None on malformed, truncated, or oversized input.
+pub fn local_scheduler_ipc_decode_response_v1(raw: text) -> DaemonResponse?:
+    if raw.byte_len() == 0 or raw.byte_len() > SCHED_IPC_MAX_FRAME_BYTES_V1:
+        return None
+    val lines = raw.split("\n")
+    if lines.len() < 5 or lines[0].trim() != "RESP_V1":
+        return None
+    var req_id = ""
+    var status_set = false
+    var status: i64 = 0
+    var ts: i64 = 0
+    var fields: {text: text} = {}
+    var saw_end = false
+    for i in 1..lines.len():
+        val line = lines[i].replace("\r", "")
+        if line == "":
+            continue
+        if line == "END":
+            saw_end = true
+            break
+        if line.starts_with("id="):
+            req_id = _unescape_wire_v1(line.substring(3))
+        elif line.starts_with("status="):
+            val parsed = line.substring(7).to_int()
+            if parsed.is_none():
+                return None
+            status = parsed.unwrap()
+            status_set = true
+        elif line.starts_with("ts="):
+            val parsed = line.substring(3).to_int()
+            if parsed.is_none():
+                return None
+            ts = parsed.unwrap()
+        elif line.starts_with("f:"):
+            val body = line.substring(2)
+            val eq = body.find("=")
+            if eq < 0:
+                return None
+            val k = _unescape_wire_v1(body.substring(0, eq))
+            val v = _unescape_wire_v1(body.substring(eq + 1))
+            fields[k] = v
+        else:
+            return None
+    if not saw_end or not status_set:
+        return None
+    Some(DaemonResponse(request_id: req_id, status: status, timestamp: ts, fields: fields))
+
+fn _parse_endpoint_v1(scheduler_dir: text) -> (text, text, bool):
+    val path = local_scheduler_ipc_endpoint_path_v1(scheduler_dir)
+    # A file that others could open is not the daemon's: nobody but its owner can read a private one.
+    if not _ipc_owner_only_v1(path):
+        return ("", "", false)
+    val content = file_read_nullable(path) ?? ""
+    if content == "":
+        return ("", "", false)
+    var addr = ""
+    var token = ""
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with("addr="):
+            addr = line.substring(5).trim()
+        elif line.starts_with("token="):
+            token = line.substring(6).trim()
+    if not addr.starts_with("127.0.0.1:") or token == "":
+        return ("", "", false)
+    (addr, token, true)
+
+# Start the authenticated loopback TCP listener and publish <dir>/ipc/scheduler.ipc.
+# Caller must already hold the singleton scheduler.lock before invoking.
+pub fn local_scheduler_ipc_listen_v1(scheduler_dir: text) -> LocalSchedulerIpcListenerV1?:
+    val ipc_dir = _ipc_dir_v1(scheduler_dir)
+    if not directory_create_private(ipc_dir) or not (host_is_windows_host() or _ipc_owner_only_v1(ipc_dir)):
+        return None
+    val token = random_hex(32) ?? ""
+    if token == "":
+        return None
+    val endpoint_path = local_scheduler_ipc_endpoint_path_v1(scheduler_dir)
+    val lopt = local_framed_tcp_listen_v1()
+    if lopt.is_none():
+        return None
+    val l = lopt.unwrap()
+    val content = "addr={l.addr}\ntoken={token}\npid={getpid()}\n"
+    if not file_atomic_write_mode(endpoint_path, content, 0o600) or not _ipc_owner_only_v1(endpoint_path):
+        val _ = file_delete(endpoint_path)
+        val _ = local_framed_tcp_close_listener_v1(l)
+        return None
+    Some(LocalSchedulerIpcListenerV1(listener: l, addr: l.addr, token: token, endpoint_path: endpoint_path))
+
+@allow(primitive_api) # reason: boolean close status for IPC listener shutdown
+pub fn local_scheduler_ipc_close_v1(listener: LocalSchedulerIpcListenerV1?) -> bool:
+    if listener.is_none():
+        return true
+    val l = listener.unwrap()
+    val _ = file_delete(l.endpoint_path)
+    local_framed_tcp_close_listener_v1(l.listener)
+
+# Accept one connection waiting up to wait_ms, verify auth token, and decode request frame.
+@allow(primitive_api) # reason: accept timeout in milliseconds
+pub fn local_scheduler_ipc_accept_and_read_v1(
+        listener: LocalSchedulerIpcListenerV1,
+        wait_ms: i64 = 0) -> (LocalSchedulerIpcConnV1?, DaemonRequest?):
+    val rr = local_framed_tcp_accept_read_frame_v1(
+        listener.listener, wait_ms, 500, SCHED_IPC_MAX_FRAME_BYTES_V1, "END"
+    )
+    if rr.0.is_none():
+        return (None, None)
+    val conn = rr.0.unwrap()
+    val req_opt = local_scheduler_ipc_decode_request_v1(rr.1, listener.token)
+    if req_opt.is_none():
+        val _ = local_framed_tcp_close_conn_v1(conn)
+        return (None, None)
+    (Some(LocalSchedulerIpcConnV1(conn: conn)), req_opt)
+
+# Send an encoded response frame and close the connection cleanly.
+@allow(primitive_api) # reason: boolean send-and-close status for IPC response
+pub fn local_scheduler_ipc_respond_and_close_v1(conn: LocalSchedulerIpcConnV1,
+        resp: DaemonResponse) -> bool:
+    val payload = local_scheduler_ipc_encode_response_v1(resp)
+    local_framed_tcp_write_and_close_v1(conn.conn, payload, SCHED_IPC_MAX_FRAME_BYTES_V1)
+
+# Perform one synchronous authenticated loopback TCP RPC roundtrip.
+# Returns None cleanly when <dir>/ipc/scheduler.ipc is absent or transport fails (caller falls back to file-spool).
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_ipc_roundtrip_v1(scheduler_dir: text, req: DaemonRequest,
+        timeout_ms: i64 = 5000) -> DaemonResponse?:
+    val ep = _parse_endpoint_v1(scheduler_dir)
+    if not ep.2:
+        return None
+    val payload = local_scheduler_ipc_encode_request_v1(req, ep.1)
+    val reply_opt = local_framed_tcp_roundtrip_v1(
+        ep.0, payload, timeout_ms, SCHED_IPC_MAX_FRAME_BYTES_V1, "END"
+    )
+    if reply_opt.is_none():
+        return None
+    local_scheduler_ipc_decode_response_v1(reply_opt.unwrap())
+
+export SCHED_IPC_MAX_FRAME_BYTES_V1, SCHED_IPC_ENDPOINT_NAME_V1
+export LocalSchedulerIpcListenerV1, LocalSchedulerIpcConnV1
+export local_scheduler_ipc_endpoint_path_v1
+export local_scheduler_ipc_encode_request_v1, local_scheduler_ipc_decode_request_v1
+export local_scheduler_ipc_encode_response_v1, local_scheduler_ipc_decode_response_v1
+export local_scheduler_ipc_listen_v1, local_scheduler_ipc_close_v1
+export local_scheduler_ipc_accept_and_read_v1, local_scheduler_ipc_respond_and_close_v1
+export local_scheduler_ipc_roundtrip_v1

@@ -430,6 +430,7 @@ impl Lowerer {
         own_consts: &super::module_lowering::ConstLiteralCensus,
         declaration_file: Option<&Path>,
     ) {
+        self.record_initializer_new(owner, methods);
         for method in methods {
             let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
                 &method.params[1..]
@@ -1963,6 +1964,7 @@ impl Lowerer {
                     if self.should_import_symbol(&trait_def.name, target) {
                         self.register_trait_in_file(trait_def, Some(declaration_file))?;
                         self.record_imported_method_defaults(&trait_def.name, &trait_def.methods, items, &own_consts, Some(declaration_file));
+                        self.record_trait_defaulted_methods(&trait_def.methods);
                         imported_count += 1;
                     }
                 }
@@ -2105,6 +2107,17 @@ impl Lowerer {
                             .iter()
                             .map(|p| self.resolve_type_opt(&p.ty))
                             .collect::<Result<Vec<_>, _>>()?;
+                        let fn_params: Vec<TypeId> = extern_fn
+                            .params
+                            .iter()
+                            .map(|p| self.signature_param_type(p.ty.as_ref()))
+                            .collect();
+                        let fn_ty = self.module.types.register(HirType::Function {
+                            params: fn_params,
+                            ret: ret_ty,
+                        });
+                        self.imported_function_value_types
+                            .insert(extern_fn.name.clone(), fn_ty);
                         self.module.record_extern_system_abi(
                             &extern_fn.name,
                             &extern_fn.attributes,

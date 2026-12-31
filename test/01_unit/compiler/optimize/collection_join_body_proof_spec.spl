@@ -1,0 +1,113 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/collection_join_lowering.spl
+# @req REQ-PSC-003 REQ-PSC-005
+#
+# The equijoin caches keys, so the loop body must not be able to change a key.
+# The body is admitted only when it is proven to read scalars and write scalar
+# locals. Each program runs at -O0 (the nested loops) and at -O2.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use app.optimize.collection_typed_plan_cli.{collection_typed_plan_options}
+use app.optimize.collection_typed_join_lowering.{
+    lower_typed_collection_source_v1, execute_typed_collection_mir_fn_v1
+}
+
+val _TARGET: text = "x86_64-unknown-linux-gnu"
+val _LEFT: text = "R(k: 5, v: 1), R(k: 5, v: 2), R(k: 7, v: 3), R(k: 3, v: 4), R(k: 7, v: 5), R(k: 4, v: 6)"
+val _RIGHT: text = "R(k: 1, v: 1), R(k: 3, v: 1), R(k: 5, v: 2), R(k: 7, v: 1), R(k: 3, v: 2), R(k: 9, v: 1), R(k: 7, v: 3), R(k: 13, v: 1), R(k: 3, v: 3), R(k: 17, v: 1), R(k: 5, v: 4), R(k: 21, v: 1)"
+val _DECLS: text =
+    "class R:\n    k: i64\n    v: i64\n\n" +
+    "    me len() -> i64:\n        self.k = self.k + 2\n        1\n\n" +
+    "struct K2:\n    a: i64\n    b: i64\n\n" +
+    "struct Listed:\n    ks: [K2]\n    v: i64\n\n" +
+    "struct Maybe:\n    p: K2?\n    v: i64\n\n" +
+    "fn poke(x: R) -> i64:\n    x.k = 0 - 7\n    1\n\n"
+
+fn _join_fn(name: text, before: text, body: text) -> text:
+    var out = "fn " + name + "() -> i64:\n    var n: i64 = 1\n"
+    out = out + "    val left: [R] = [" + _LEFT + "]\n    val right: [R] = [" + _RIGHT + "]\n"
+    out = out + before
+    out = out + "    for l in left:\n        for r in right:\n            if l.k == r.k:\n"
+    out = out + "                n = (n * 7 + l.v * 10 + r.v) % 1000003\n"
+    out + body + "    n\n\n"
+
+fn _consumed(receipts: text) -> i64:
+    receipts.split("typed_mir=consumed").len() - 1
+
+fn _expect_same_values(source: text, names: [text], policy: text):
+    val o0 = lower_typed_collection_source_v1(source, policy, "8192", _TARGET, "O0")
+    val o2 = lower_typed_collection_source_v1(source, policy, "8192", _TARGET, "O2")
+    for name in names:
+        val plain = execute_typed_collection_mir_fn_v1(o0, name)
+        val joined = execute_typed_collection_mir_fn_v1(o2, name)
+        expect(plain.error).to_equal("")
+        expect(joined.error).to_equal("")
+        expect("{name}={joined.value}").to_equal("{name}={plain.value}")
+
+describe "equijoin body proof":
+    it "keeps the nested loops when the body can change a key through a name bound before them":
+        val source = _DECLS +
+            _join_fn("alias_right_row", "    val x = right[1]\n", "                x.k = 0 - 7\n") +
+            _join_fn("alias_left_row", "    val x = left[0]\n", "                x.k = 0 - 7\n") +
+            _join_fn("alias_passed_to_call", "    val x = right[1]\n", "                n = n + poke(x)\n") +
+            _join_fn("alias_of_list", "    val other = right\n", "                other[2].k = 0 - 7\n") +
+            _join_fn("method_named_like_a_reader", "", "                n = n + r.len()\n") +
+            _join_fn("left_method_named_like_a_reader", "", "                n = n + l.len()\n")
+        val names = ["alias_right_row", "alias_left_row", "alias_passed_to_call",
+            "alias_of_list", "method_named_like_a_reader", "left_method_named_like_a_reader"]
+        val o2 = lower_typed_collection_source_v1(source, "moderate", "8192", _TARGET, "O2")
+        expect(_consumed(o2.receipts)).to_equal(0)
+        expect(o2.receipts.split("key_contract=refused:mutation-during-traversal").len() - 1).to_equal(names.len())
+        _expect_same_values(source, names, "moderate")
+        _expect_same_values(source, names, "robust")
+
+    it "still joins bodies that only read scalars and write scalar locals, with the same result":
+        val source = _DECLS +
+            _join_fn("plain", "", "") +
+            _join_fn("local_copy", "", "                val c = r.v\n                n = n + c * 2\n") +
+            _join_fn("branches", "", "                if r.v == 2:\n                    n = n + 11\n") +
+            _join_fn("match_arms", "", "                match r.v:\n                    case 1: n = n + 3\n                    case w: n = n + w\n")
+        val names = ["plain", "local_copy", "branches", "match_arms"]
+        for policy in ["moderate", "robust"]:
+            val o2 = lower_typed_collection_source_v1(source, policy, "8192", _TARGET, "O2")
+            expect(_consumed(o2.receipts)).to_equal(names.len())
+            _expect_same_values(source, names, policy)
+
+    it "does not take a list or an optional of a key struct for the key struct itself":
+        val listed = "Listed(ks: [K2(a: 1, b: 2)], v: 1)"
+        val maybe = "Maybe(p: K2(a: 1, b: 2), v: 1)"
+        val source = _DECLS +
+            "fn list_key() -> i64:\n    var n: i64 = 0\n    val left: [Listed] = [{listed}]\n    val right: [Listed] = [{listed}, {listed}]\n" +
+            "    for l in left:\n        for r in right:\n            if l.ks == r.ks:\n                n = n + r.v\n    n\n\n" +
+            "fn optional_key() -> i64:\n    var n: i64 = 0\n    val left: [Maybe] = [{maybe}]\n    val right: [Maybe] = [{maybe}, {maybe}]\n" +
+            "    for l in left:\n        for r in right:\n            if l.p == r.p:\n                n = n + r.v\n    n\n\n"
+        val o2 = lower_typed_collection_source_v1(source, "moderate", "8192", _TARGET, "O2")
+        expect(o2.receipts).to_contain("join_consumer=equijoin-v1")
+        expect(_consumed(o2.receipts)).to_equal(0)
+
+    it "takes no static length from a list that can still grow":
+        val source = _DECLS +
+            "fn grows_in_outer_loop() -> i64:\n    var n: i64 = 1\n    val left: [R] = [" + _LEFT + "]\n" +
+            "    var right: [R] = [R(k: 3, v: 1), R(k: 5, v: 2)]\n    var w: i64 = 0\n    while w < 3:\n" +
+            "        for l in left:\n            for r in right:\n                if l.k == r.k:\n" +
+            "                    n = (n * 7 + l.v * 10 + r.v) % 1000003\n" +
+            "        right.push(R(k: 7, v: w))\n        w = w + 1\n    n\n"
+        val o2 = lower_typed_collection_source_v1(source, "moderate", "8192", _TARGET, "O2")
+        expect(_consumed(o2.receipts)).to_equal(0)
+        _expect_same_values(source, ["grows_in_outer_loop"], "moderate")
+
+    it "does nothing at -O2 when no memory budget is given":
+        val source = _join_fn("plain", "", "")
+        val parsed = parse_full_frontend("class R:\n    k: i64\n    v: i64\n\n" + source, "testdata/no_budget.spl", "no_budget", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/no_budget.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        var options = collection_typed_plan_options("moderate", "8192", _TARGET, "O2").unwrap()
+        options.collection_memory_budget_bytes = -1
+        var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+        val lowered = lowering.lower_module(hir)
+        expect(lowered.collection_plan_explanations.join("\n").contains("join_consumer")).to_be(false)

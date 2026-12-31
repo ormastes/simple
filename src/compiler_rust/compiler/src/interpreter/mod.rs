@@ -218,7 +218,7 @@ use interpreter_call::{
 mod module_cache;
 pub(crate) use module_cache::bump_registry_generation;
 pub use module_cache::{
-    clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_entry_owner_enum, record_flattened_owner_class,
+    class_declaring_module, clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_entry_owner_enum, record_flattened_owner_class,
     record_flattened_owner_enum, refresh_cached_class, resolve_class_for_instance, resolve_class_for_receiver,
     resolve_class_in_scope, resolve_namespace_class, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
 };
@@ -241,6 +241,7 @@ pub(crate) use module_cache::normalize_path_key;
 pub(crate) use module_cache::{
     filter_functions_from_value, module_dict_contains, module_dict_flat, module_dict_for_each_visible, module_dict_get,
     module_dict_len, module_dict_make_mut, layered_view as module_dict_layers, is_module_namespace_dict,
+    module_namespace_name,
 };
 
 // Module loading and resolution

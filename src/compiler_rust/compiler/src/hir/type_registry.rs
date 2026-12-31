@@ -219,7 +219,7 @@ impl TypeRegistry {
             for (index, (variant, fields)) in variants.iter().enumerate() {
                 let arity = fields.as_ref().map_or(0, |f| f.len() as u32);
                 simple_runtime::value::register_enum_display_name(enum_id, index as u32, name, variant, arity);
-                if concrete && fields.as_ref().is_some_and(|f| f.len() == 1 && f[0] == TypeId::F64) {
+                if concrete && fields.as_ref().is_some_and(|f| f.len() == 1 && matches!(f[0], TypeId::F64 | TypeId::F32)) {
                     simple_runtime::value::rt_enum_register_raw_f64_payload(enum_id, index as u32);
                 }
             }

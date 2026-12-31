@@ -51,6 +51,7 @@ fn has_equivalent_defined_symbol(sym: &str, defined: &std::collections::HashSet<
 }
 
 fn is_optional_weak_hook_symbol(sym: &str) -> bool {
+    let bare = sym.strip_prefix('_').unwrap_or(sym);
     matches!(
         sym,
         "spl_main"
@@ -58,6 +59,15 @@ fn is_optional_weak_hook_symbol(sym: &str) -> bool {
             | "__simple_runtime_init"
             | "__simple_runtime_shutdown"
             | "__simple_call_module_inits"
+    ) || matches!(
+        bare,
+        // Optional C runtime weak / weak_import hooks guarded by NULL checks
+        // and linked with `-Wl,-U,_<name>` on Mach-O (see linker.rs
+        // MACOS_OPTIONAL_WEAK_RUNTIME_HOOKS). Never fabricate nil stubs for them.
+        "worker_loop_entry"
+            | "simple_note_user_threads_started"
+            | "spl_immortal_registry_freeze_for_fork_child_v1"
+            | "rt_heap_set_external_ptr_checker"
     )
 }
 
@@ -158,6 +168,7 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
         sym,
         "rt_enum_new"
             | "rt_enum_new_none"
+            | "rt_enum_new_raw_f64"
             | "rt_is_none_variant"
             | "rt_enum_check_discriminant"
             | "rt_enum_check_variant"
@@ -165,6 +176,8 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_enum_id"
             | "rt_enum_discriminant"
             | "rt_enum_payload"
+            | "rt_enum_payload_tagged"
+            | "rt_unwrap_or_trap_tagged"
             | "rt_enum_box_free"
             | "rt_option_release_local"
             | "rt_enum_release_fresh"
@@ -2804,6 +2817,27 @@ mod tests {
         .collect();
         let _ = std::fs::remove_dir_all(&sdk);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn optional_weak_hook_symbols_match_macos_weak_runtime_hooks() {
+        for sym in [
+            "worker_loop_entry",
+            "_worker_loop_entry",
+            "simple_note_user_threads_started",
+            "_simple_note_user_threads_started",
+            "spl_immortal_registry_freeze_for_fork_child_v1",
+            "_spl_immortal_registry_freeze_for_fork_child_v1",
+            "rt_heap_set_external_ptr_checker",
+            "_rt_heap_set_external_ptr_checker",
+        ] {
+            assert!(
+                is_optional_weak_hook_symbol(sym),
+                "optional weak runtime hook {sym} must be exempted from nil-stub fabrication"
+            );
+        }
+        assert!(!is_optional_weak_hook_symbol("user_missing_symbol"));
+        assert!(!is_optional_weak_hook_symbol("_user_missing_symbol"));
     }
 
     #[cfg(target_os = "macos")]

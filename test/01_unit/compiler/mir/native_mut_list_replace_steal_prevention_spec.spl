@@ -1,0 +1,288 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/runtime/runtime.h
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/simple_core/core_array_ops.spl
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""
+# Native mut list replacement O(1) steal safety prevention spec
+
+Prevention companion for `native_mut_list_handed_back_new_copies_all_elements_2026-12-25`:
+1. MIR lowering (`refill_list_v1`) must NOT emit `RT_ARRAY_EXTEND_STEAL_EMPTY_DST`
+   or free `source` when replacing a `mut` list parameter from a symbol-bound
+   variable (`buf = other`) or from a non-fresh callee returning a shared global
+   (`buf = shared_global()`): it must pass `-1` so the caller's list copies
+   without mutating the other holder.
+2. Live C runtime (`rt_array_extend_i64`) must fall back to copying (leaving
+   `src` intact with a distinct backing buffer and unmodified RC count) when:
+   - `count == -1` (normal extend),
+   - `src` is RC-rooted (`rt_rc_share(src)` — and `rt_rc_count(src)` must not drop),
+   - `dst` is non-empty,
+   - `dst == src` (self-extend),
+   - storage layouts differ (`[u8]` dst <- tagged `[i64]` src, `[f64]` dst <- tagged `[f64]` src),
+   - `src` is a tuple (`rt_tuple_new`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val COPY_ALL_SENTINEL: i64 = -1
+
+fn lower_mir_module(src: text) -> MirModule:
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC")
+    env_unset("SIMPLE_NATIVE_TEXT_RC")
+    val ast: ParserModule = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if prev != "":
+        env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    mir
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn callee_name(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn const_ints_in_block(bb: MirBasicBlock) -> Dict<i64, i64>:
+    var vals: Dict<i64, i64> = {}
+    for inst in bb.instructions:
+        match inst.kind:
+            case Const(dest, MirConstValue.Int(v), _):
+                vals[dest.id] = v
+            case _: ()
+    vals
+
+fn extend_counts_in_refill_blocks(f: MirFunction) -> [i64]:
+    var counts: [i64] = []
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("mut_param_refill"):
+            val consts = const_ints_in_block(bb)
+            for inst in bb.instructions:
+                if callee_name(inst) == "rt_array_extend_i64":
+                    match inst.kind:
+                        case Call(_, _, args):
+                            if args.len() >= 3:
+                                match args[2].kind:
+                                    case Const(MirConstValue.Int(v), _):
+                                        counts.push(v)
+                                    case Copy(loc) | Move(loc):
+                                        if consts.has(loc.id):
+                                            counts.push(consts[loc.id])
+                                    case _: ()
+                        case _: ()
+    counts
+
+fn count_calls_in_refill_blocks(f: MirFunction, target: text) -> i64:
+    var total = 0
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("mut_param_refill"):
+            for inst in bb.instructions:
+                if callee_name(inst) == target:
+                    total = total + 1
+    total
+
+describe "Native mut list replacement O(1) steal safety prevention":
+    it "keeps -1 copy sentinel and omits source free for non-fresh callees and isolates live local variables":
+        step("Lower mut list replacements from non-fresh callees and a live local variable")
+        val src = """extern fn rt_opaque_shared_list() -> [i64]
+
+fn passthrough_mut(mut other: [i64]) -> [i64]:
+    other.push(9)
+    other
+
+fn replace_from_nonfresh(mut buf: [i64], mut other: [i64]):
+    buf = passthrough_mut(other)
+
+fn replace_from_extern(mut buf: [i64]):
+    buf = rt_opaque_shared_list()
+
+fn replace_from_var(mut buf: [i64]):
+    var live = [7, 8]
+    buf = live
+    live.push(9)
+"""
+        val mir = lower_mir_module(src)
+
+        val f_nonfresh = find_mir_fn(mir, "replace_from_nonfresh").unwrap()
+        val nf_counts = extend_counts_in_refill_blocks(f_nonfresh)
+        expect(nf_counts.len()).to_equal(1)
+        expect(nf_counts[0]).to_equal(COPY_ALL_SENTINEL)
+        expect(count_calls_in_refill_blocks(f_nonfresh, "rt_array_clear")).to_equal(1)
+        expect(count_calls_in_refill_blocks(f_nonfresh, "rt_array_free")).to_equal(0)
+
+        val f_ext = find_mir_fn(mir, "replace_from_extern").unwrap()
+        val ext_counts = extend_counts_in_refill_blocks(f_ext)
+        expect(ext_counts.len()).to_equal(1)
+        expect(ext_counts[0]).to_equal(COPY_ALL_SENTINEL)
+        expect(count_calls_in_refill_blocks(f_ext, "rt_array_clear")).to_equal(1)
+        expect(count_calls_in_refill_blocks(f_ext, "rt_array_free")).to_equal(0)
+
+        # When assigning from a still-live local variable (`live`), M6 first
+        # isolates `live` via `rt_array_copy` (never stealing `live` directly),
+        # or if no copy is made, keeps `-1` without freeing `live`.
+        val f_var = find_mir_fn(mir, "replace_from_var").unwrap()
+        var total_copies = 0
+        for bb in f_var.blocks:
+            for inst in bb.instructions:
+                if callee_name(inst) == "rt_array_copy":
+                    total_copies = total_copies + 1
+        val var_counts = extend_counts_in_refill_blocks(f_var)
+        expect(var_counts.len()).to_equal(1)
+        if var_counts[0] == -2147483647:
+            expect(total_copies).to_be_greater_than(0)
+        else:
+            expect(var_counts[0]).to_equal(COPY_ALL_SENTINEL)
+            expect(count_calls_in_refill_blocks(f_var, "rt_array_free")).to_equal(0)
+
+    it "refuses stealing and falls back to safe copying on RC-rooted, non-empty, aliased, mismatched, or tuple inputs":
+        step("Compile and execute a standalone C runtime steal-fallback safety probe")
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.mut_list_steal_prev_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "runtime.h"
+
+static int64_t H(SplArray* a) { return (int64_t)(intptr_t)a; }
+
+int main(void) {
+    __simple_runtime_init();
+
+    /* 1. Normal -1 sentinel copies and preserves src */
+    SplArray* dst1 = rt_array_new(4);
+    SplArray* src1 = rt_array_new(4);
+    if (!rt_array_push(src1, rt_value_int(7)) || !rt_array_push(src1, rt_value_int(8))) return 10;
+    int64_t src1_ptr = rt_array_data_ptr(src1);
+    if (!rt_array_extend_i64(H(dst1), H(src1), -1)) return 11;
+    if (rt_array_data_ptr(dst1) == src1_ptr) return 12;
+    if (rt_array_len(src1) != 2 || rt_array_len(dst1) != 2) return 13;
+    rt_array_free(dst1);
+    rt_array_free(src1);
+
+    /* 2. RC-rooted src must NOT be stolen and its RC count must NOT be mutated */
+    SplArray* dst2 = rt_array_new(4);
+    SplArray* src2 = rt_array_new(4);
+    if (!rt_array_push(src2, rt_value_int(11)) || !rt_array_push(src2, rt_value_int(22))) return 20;
+    if (!rt_rc_share(H(src2))) return 21;
+    int64_t rc_before = rt_rc_count(H(src2));
+    if (rc_before < 1) return 22;
+    int64_t src2_ptr = rt_array_data_ptr(src2);
+    if (!rt_array_extend_i64(H(dst2), H(src2), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 23;
+    if (rt_array_data_ptr(dst2) == src2_ptr) return 24;
+    if (rt_rc_count(H(src2)) != rc_before) return 25;
+    if (rt_array_len(src2) != 2 || rt_value_as_int(rt_array_get(src2, 0)) != 11) return 26;
+    if (rt_array_len(dst2) != 2 || rt_value_as_int(rt_array_get(dst2, 1)) != 22) return 27;
+    if (!rt_rc_release(H(src2))) return 28;
+    rt_array_free(dst2);
+
+    /* 3. Non-empty dst appends without stealing */
+    SplArray* dst3 = rt_array_new(4);
+    SplArray* src3 = rt_array_new(4);
+    if (!rt_array_push(dst3, rt_value_int(1)) || !rt_array_push(src3, rt_value_int(2))) return 30;
+    int64_t src3_ptr = rt_array_data_ptr(src3);
+    if (!rt_array_extend_i64(H(dst3), H(src3), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 31;
+    if (rt_array_data_ptr(dst3) == src3_ptr) return 32;
+    if (rt_array_len(dst3) != 2 || rt_array_len(src3) != 1) return 33;
+    rt_array_free(dst3);
+    rt_array_free(src3);
+
+    /* 4. Self-extend (dst == src) is a safe no-op */
+    SplArray* self_a = rt_array_new(4);
+    if (!rt_array_extend_i64(H(self_a), H(self_a), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 40;
+    if (rt_array_len(self_a) != 0) return 41;
+    rt_array_free(self_a);
+
+    /* 5. Layout mismatch: [u8] dst <- tagged [i64] src, and [f64] dst <- tagged [f64] src */
+    SplArray* dst_b = rt_byte_array_new(4);
+    SplArray* src_i = rt_array_new(4);
+    if (!rt_array_push(src_i, rt_value_int(42)) || !rt_array_push(src_i, rt_value_int(43))) return 50;
+    if (!rt_array_extend_i64(H(dst_b), H(src_i), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 51;
+    if (rt_array_len(dst_b) != 2 || rt_bytes_u8_at(dst_b, 0) != 42 || rt_bytes_u8_at(dst_b, 1) != 43) return 52;
+    if (rt_array_len(src_i) != 2) return 53;
+    rt_array_free(dst_b);
+    rt_array_free(src_i);
+
+    SplArray* dst_f = rt_array_new_with_cap_f64(4);
+    SplArray* src_tf = rt_array_new(4);
+    if (!rt_array_push(src_tf, rt_value_float(3.5)) || !rt_array_push(src_tf, rt_value_float(4.5))) return 54;
+    if (!rt_array_extend_i64(H(dst_f), H(src_tf), RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 55;
+    if (rt_array_len(dst_f) != 2 || rt_value_as_float(rt_array_get(dst_f, 0)) != 3.5) return 56;
+    if (rt_array_len(src_tf) != 2) return 57;
+    rt_array_free(dst_f);
+    rt_array_clear(src_tf);
+    rt_array_free(src_tf);
+
+    /* 6. Tuple src refuses stealing */
+    SplArray* dst_t = rt_array_new(4);
+    int64_t tup_h = rt_tuple_new(2);
+    if (!tup_h) return 60;
+    SplArray* tup = (SplArray*)(intptr_t)tup_h;
+    int64_t tup_ptr = rt_array_data_ptr(tup);
+    if (!rt_array_extend_i64(H(dst_t), tup_h, RT_ARRAY_EXTEND_STEAL_EMPTY_DST)) return 61;
+    if (rt_array_data_ptr(dst_t) == tup_ptr) return 62;
+    rt_array_free(dst_t);
+    rt_array_free(tup);
+
+    printf("FALLBACK_OK\n");
+    __simple_runtime_shutdown();
+    return 0;
+}
+EOF
+CC_BIN=$(command -v clang || command -v cc)
+PIE_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  UNDEF_FLAG="-Wl,-undefined,dynamic_lookup"
+else
+  PIE_FLAGS="-fno-pie -no-pie"
+  UNDEF_FLAG="-Wl,--unresolved-symbols=ignore-all"
+fi
+"$CC_BIN" $PIE_FLAGS -std=gnu11 -O1 -D_GNU_SOURCE -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -w \
+  "$WORK/probe.c" \
+  src/runtime/runtime_native.c src/runtime/runtime_any_ops.c src/runtime/runtime_memory.c \
+  src/runtime/runtime_legacy_core.c src/runtime/runtime_memtrack.c src/runtime/runtime_simd_utf8.c \
+  src/runtime/runtime_db.c \
+  -lm -lpthread -ldl "$UNDEF_FLAG" -o "$WORK/probe"
+MallocScribble=1 MallocGuardEdges=1 "$WORK/probe"
+""")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("FALLBACK_OK\n")

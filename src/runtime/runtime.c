@@ -1455,6 +1455,13 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return rt_enum_new(enum_id, discriminant, payload);
 }
 
+/* This legacy lane has no object header to stamp: raw f64 payloads store the
+ * payload word directly just like rt_enum_new. */
+SPL_WEAK
+int64_t rt_enum_new_raw_f64(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    return rt_enum_new(enum_id, discriminant, payload);
+}
+
 SPL_WEAK
 int64_t rt_enum_id(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
@@ -1471,6 +1478,11 @@ SPL_WEAK
 int64_t rt_enum_payload(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
     return enum_value ? enum_value->payload : 0;
+}
+
+SPL_WEAK
+int64_t rt_enum_payload_tagged(int64_t value) {
+    return rt_enum_payload(value);
 }
 
 /* Keep every legacy enum operation weak: mixed bundles use the registered
@@ -3021,8 +3033,9 @@ int64_t rt_atexit_check(void) {
  * Byte / Encoding / Crypto / Network Externs
  * ================================================================ */
 
-/* ---- rt_byte_char: integer 0-255 -> 1-byte string ---- */
-const char* rt_byte_char(int64_t v) {
+/* ---- rt_byte_char: integer 0-255 -> 1-byte string ----
+ * Weak on ELF/Mach-O so runtime_tls_hosted.o can link without muldefs. */
+SPL_RUNTIME_OWNER_TWIN const char* rt_byte_char(int64_t v) {
     /* Returns a malloc'd 2-byte buffer: [byte_value, '\0'].
      * Note: rt_byte_char(0) returns a string whose first byte is NUL,
      * so strlen() will report 0. This is intentional for binary wire use. */
@@ -3038,8 +3051,9 @@ int64_t rt_time_now_seconds(void) {
 }
 
 /* ---- rt_random_i64: cryptographically random i64 ----
- * Aborts when the source fails, see runtime_core_exports.c. */
-int64_t rt_random_i64(void) {
+ * Aborts when the source fails, see runtime_core_exports.c.
+ * Weak on ELF/Mach-O so runtime_tls_hosted.o can link without muldefs. */
+SPL_RUNTIME_OWNER_TWIN int64_t rt_random_i64(void) {
     int64_t val = 0;
     if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;

@@ -112,6 +112,14 @@ extern fn rt_dir_create_all(path: text) -> bool
 extern fn rt_getpid() -> i64
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 extern fn rt_file_delete(path: text) -> bool
+@unsafe(reason: "opens a runtime SHA-256 state; contract: 0 or less means no state", capabilities: [ffi])
+extern fn rt_sha256_new() -> i64
+@unsafe(reason: "feeds a runtime SHA-256 state; contract: len is the length of data", capabilities: [ffi])
+extern fn rt_sha256_write(hasher: i64, data: [u8], len: i64)
+@unsafe(reason: "ends and frees a runtime SHA-256 state; contract: the handle is dead afterwards, nil on failure", capabilities: [ffi])
+extern fn rt_sha256_finish(hasher: i64) -> text
+@unsafe(reason: "raw runtime text bytes for the cache checksum; callers check for nil and the length", capabilities: [ffi])
+extern fn rt_text_to_bytes(s: text) -> [u8]
 @unsafe(reason: "raw nullable HIR cache entry read; nil is an absent or unreadable entry", capabilities: [ffi])
 extern fn rt_file_read_text(path: text) -> text?
 
@@ -1088,13 +1096,24 @@ fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     [old_root, new_root]
 
 # Body reload of a module first loaded interface-only (MIR shard residency
+var _hir_cache_reload_body_vanished: bool = false
+
+# True when the last hir_cache_reload_body_v1 missed because the cache entry
+# vanished on disk (e.g. concurrent sweep), rather than corrupt/foreign data.
+# reason: yes/no predicate matching hir_unit_import_entry_vanished_v1
+@allow(primitive_api)
+pub fn hir_cache_reload_body_vanished_v1() -> bool:
+    _hir_cache_reload_body_vanished
+
 # claim, driver_pipeline_lowering.spl). That first load already replayed the
 # entry's warnings, so the retained root is drained instead of re-armed: lease
 # consumers (hir_body_*_lease_v1, collection_archive_analysis_v1) refuse on a
 # non-empty root. Same guard as the HIR stage drain: only outside a transient
 # scope, where the root is persistent.
 fn hir_cache_reload_body_v1(key: text, parser_binding: text, source_path: text, library_mode: text) -> HirModule?:
+    val absent_before = hir_cache_rejected("absent")
     val loaded = hir_cache_load_parsed_v1(key, parser_binding, source_path, library_mode, false)
+    _hir_cache_reload_body_vanished = loaded.is_none() and hir_cache_rejected("absent") > absent_before
     if transient_array_scope_state_v1() == 0:
         hir_cache_clear_last_warnings()
     loaded
@@ -1328,33 +1347,144 @@ fn hir_cache_entry_parse(raw: text, expected_header: text, parser_binding: text 
         lines: envelope.lines, body_line_start: envelope.body_line_start)
 
 # Pure: the exact bytes `hir_cache_entry_parse` accepts back, for a given
-# header, warning list and codec blob.
-fn hir_cache_entry_encode(header: text, warnings: [text], blob: text) -> text:
-    header + "\n" + hir_cache_entry_encode_body(warnings, blob)
-
-# Everything after the header line: the checksum line, then the body it covers.
-fn hir_cache_entry_encode_body(warnings: [text], blob: text, parser_classification: text = "") -> text:
-    var parts: [text] = ["W\n{warnings.len()}\n"]
+# header, warning list and codec blob. Streams the prefix and blob directly into
+# the incremental runtime SHA-256 in bounded chunks so large entries (20-32 MiB)
+# do not allocate temporary full-size body or byte-array copies during encoding.
+fn _hir_cache_body_prefix_v1(warnings: [text], parser_classification: text = "") -> text:
+    var parts: [text] = []
+    if parser_classification != "":
+        parts.push("P\n")
+        parts.push(parser_classification)
+        parts.push("\n")
+    parts.push("W\n{warnings.len()}\n")
     for w in warnings:
-        parts.push(flat_pool_escape(w) + "\n")
-    val prefix = if parser_classification != "": "P\n" + parser_classification + "\n" else: ""
-    val body = prefix + parts.join("") + blob
-    HIR_CACHE_CHECKSUM_PREFIX + hir_cache_body_checksum(body) + "\n" + body
+        parts.push(flat_pool_escape(w))
+        parts.push("\n")
+    parts.join("")
 
-# sha256 rather than a pure-Simple CRC: sha256_text is runtime-backed
-# (rt_tls13_sha256), so it costs microseconds per module under the
-# interpreter, where a per-byte CRC loop would cost seconds.
-# The one-time note lives here, not in std.common: a build that silently took
-# the pure-Simple digest path looks like a ~25% parse-cost regression with
-# nothing in the log to explain it.
-var _hir_cache_sha_fallback_noted: bool = false
+fn _hir_cache_sha256_write_whole_v1(handle: i64, chunk: text) -> i64:
+    val expected = chunk.byte_len()
+    if expected == 0:
+        return 0
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val chunk_bytes = unsafe(capabilities: [ffi]):
+            rt_text_to_bytes(chunk)
+        val has_bytes = unsafe(capabilities: [ffi]):
+            chunk_bytes != nil
+        var written: i64 = -1
+        if has_bytes and chunk_bytes.len() == expected:
+            unsafe(capabilities: [ffi]):
+                rt_sha256_write(handle, chunk_bytes, expected)
+            written = expected
+        val ended = transient_scope_end()
+        if not ended:
+            return -1
+        return written
+    val chunk_bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(chunk)
+    val has_bytes = unsafe(capabilities: [ffi]):
+        chunk_bytes != nil
+    if not has_bytes or chunk_bytes.len() != expected:
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_sha256_write(handle, chunk_bytes, expected)
+    expected
 
-fn hir_cache_body_checksum(body: text) -> text:
-    val sum = sha256_text(body)
+fn _hir_cache_sha256_write_slice_v1(handle: i64, content: text, pos: i64, end: i64) -> i64:
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val chunk = content.substring(pos, end)
+        val expected = chunk.byte_len()
+        val chunk_bytes = unsafe(capabilities: [ffi]):
+            rt_text_to_bytes(chunk)
+        val has_bytes = unsafe(capabilities: [ffi]):
+            chunk_bytes != nil
+        var written: i64 = -1
+        if has_bytes and chunk_bytes.len() == expected:
+            if expected > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_sha256_write(handle, chunk_bytes, expected)
+            written = expected
+        val ended = transient_scope_end()
+        if not ended:
+            return -1
+        return written
+    val chunk = content.substring(pos, end)
+    val expected = chunk.byte_len()
+    val chunk_bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(chunk)
+    val has_bytes = unsafe(capabilities: [ffi]):
+        chunk_bytes != nil
+    if not has_bytes or chunk_bytes.len() != expected:
+        return -1
+    if expected > 0:
+        unsafe(capabilities: [ffi]):
+            rt_sha256_write(handle, chunk_bytes, expected)
+    expected
+
+fn _hir_cache_sha256_write_text_v1(handle: i64, content: text) -> bool:
+    val chunk_units: i64 = 65536
+    val expected_bytes = content.byte_len()
+    if expected_bytes == 0:
+        return true
+    if expected_bytes <= chunk_units:
+        return _hir_cache_sha256_write_whole_v1(handle, content) == expected_bytes
+    val byte_indexed = "한a".substring(0, 3) == "한"
+    val limit = if byte_indexed: expected_bytes else: content.len()
+    var pos: i64 = 0
+    var total_bytes: i64 = 0
+    while pos < limit:
+        var end = pos + chunk_units
+        if end > limit:
+            end = limit
+        if byte_indexed and end < limit:
+            while end < limit and (content.byte_at(end) & 192) == 128:
+                end = end + 1
+        val written = _hir_cache_sha256_write_slice_v1(handle, content, pos, end)
+        if written <= 0:
+            return false
+        total_bytes = total_bytes + written
+        pos = end
+    total_bytes == expected_bytes
+
+fn _hir_cache_checksum_parts_v1(prefix: text, blob: text) -> text:
+    val handle = unsafe(capabilities: [ffi]):
+        rt_sha256_new()
+    if handle > 0:
+        val ok_prefix = _hir_cache_sha256_write_text_v1(handle, prefix)
+        val ok_blob = ok_prefix and _hir_cache_sha256_write_text_v1(handle, blob)
+        val digest = unsafe(capabilities: [ffi]):
+            rt_sha256_finish(handle)
+        val has_digest = unsafe(capabilities: [ffi]):
+            digest != nil
+        if ok_blob and has_digest and digest.len() == 64:
+            return digest
+    if (env_get_opt("SIMPLE_HIR_CACHE_STREAM_STRICT") ?? "") == "1":
+        return ""
+    val full = if prefix == "": blob else: prefix + blob
+    val sum = sha256_text(full)
     if not _hir_cache_sha_fallback_noted and sha256_runtime_fallback_used():
         _hir_cache_sha_fallback_noted = true
         eprint("[hir-cache] runtime sha256 unavailable on this engine; entry checksums use the pure-Simple fallback for this process")
     sum
+
+fn hir_cache_entry_encode(header: text, warnings: [text], blob: text) -> text:
+    val body_prefix = _hir_cache_body_prefix_v1(warnings, "")
+    val checksum = _hir_cache_checksum_parts_v1(body_prefix, blob)
+    [header, "\n", HIR_CACHE_CHECKSUM_PREFIX, checksum, "\n", body_prefix, blob].join("")
+
+# Everything after the header line: the checksum line, then the body it covers.
+fn hir_cache_entry_encode_body(warnings: [text], blob: text, parser_classification: text = "") -> text:
+    val body_prefix = _hir_cache_body_prefix_v1(warnings, parser_classification)
+    val checksum = _hir_cache_checksum_parts_v1(body_prefix, blob)
+    [HIR_CACHE_CHECKSUM_PREFIX, checksum, "\n", body_prefix, blob].join("")
+
+# sha256 rather than a pure-Simple CRC: incremental runtime sha256 streams in
+# 64 KiB chunks so large cache entries avoid allocating a full-size [u8] copy
+# alongside the entry text while staying bit-identical to sha256_text.
+var _hir_cache_sha_fallback_noted: bool = false
+
+fn hir_cache_body_checksum(body: text) -> text:
+    _hir_cache_checksum_parts_v1("", body)
 
 fn _hir_cache_reject_index(reason: text) -> i64:
     var i = 0

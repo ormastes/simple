@@ -32,6 +32,7 @@ pub struct MinimalCompileCampaignRequest:
     baseline_p50_us: i64
     baseline_p95_us: i64
     baseline_max_rss_kb: i64
+    backend: text = "cranelift"
 
 pub struct MinimalCompileCampaignResult:
     status: text
@@ -44,6 +45,25 @@ pub struct MinimalCompileCampaignResult:
 
 fn _decision(accepted: bool, reason: text) -> MinimalCompileDecision:
     MinimalCompileDecision(accepted: accepted, reason: reason)
+
+pub fn minimal_compile_effective_backend(backend: text) -> text:
+    val trimmed = backend.trim().to_lower()
+    if trimmed == "":
+        return "cranelift"
+    trimmed
+
+pub fn minimal_compile_backend_decision(backend: text) -> MinimalCompileDecision:
+    val eff = minimal_compile_effective_backend(backend)
+    if eff == "cranelift" or eff == "llvm":
+        return _decision(true, "backend-admitted")
+    _decision(false, "backend-unsupported")
+
+fn _fixture_parent_dir(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.last_index_of("/") ?? -1
+    if slash <= 0:
+        return "."
+    norm.substring(0, slash)
 
 fn _receipt_has_line(receipt: text, expected: text) -> bool:
     for line in receipt.split("\n"):
@@ -170,6 +190,7 @@ pub fn minimal_compile_campaign_report_text(
         "reason=" + result.reason,
         "compiler_path=" + request.compiler_path,
         "compiler_sha256=" + compiler_sha256,
+        "backend=" + minimal_compile_effective_backend(request.backend),
         "fixture_path=" + request.fixture_path,
         "fixture_sha256=" + fixture_sha256,
         "run_count=" + "{result.sample_count}",
@@ -211,6 +232,10 @@ pub fn run_minimal_native_compile_campaign(
 ) -> MinimalCompileCampaignResult:
     if request.run_count != 5:
         return _campaign_result("blocked", "run-count-must-be-five", 0, 0, 0, 0, "")
+    val backend_check = minimal_compile_backend_decision(request.backend)
+    if not backend_check.accepted:
+        return _campaign_result("blocked", backend_check.reason, 0, 0, 0, 0, "")
+    val effective_backend = minimal_compile_effective_backend(request.backend)
     if request.timeout_ms <= 0:
         return _campaign_result("blocked", "timeout-invalid", 0, 0, 0, 0, "")
     if not file_exists(request.compiler_path):
@@ -263,12 +288,20 @@ pub fn run_minimal_native_compile_campaign(
         if file_exists(rss_path):
             file_delete(rss_path)
 
+        val cache_dir = request.work_dir + "/cache-" + "{run_index}"
+        val fixture_dir = _fixture_parent_dir(request.fixture_path)
         val args = [
             "-f", "%M", "-o", rss_path,
             request.compiler_path,
-            "native-build", request.fixture_path,
-            "--backend", "cranelift",
+            "native-build",
+            "--source", fixture_dir,
+            "--entry", request.fixture_path,
+            "--entry-closure",
+            "--mode", "one-binary",
+            "--runtime-bundle", "core-c-bootstrap",
+            "--backend", effective_backend,
             "--no-incremental",
+            "--cache-dir", cache_dir,
             "--output", output_path
         ]
         val started_us = time_now_unix_micros()

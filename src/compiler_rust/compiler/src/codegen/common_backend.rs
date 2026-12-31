@@ -853,11 +853,14 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_tuple_set"
             | "rt_enum_new"
             | "rt_enum_new_none"
+            | "rt_enum_new_raw_f64"
             | "rt_enum_register_name"
             | "rt_enum_register_raw_f64_payload"
             | "rt_enum_discriminant"
             | "rt_enum_id"
             | "rt_enum_payload"
+            | "rt_enum_payload_tagged"
+            | "rt_unwrap_or_trap_tagged"
             // P1 fix (2026-09-06): the `.is_some()` / `.is_none()` /
             // `.is_ok()` / `.is_err()` arms in
             // codegen/instr/closures_structs.rs::try_compile_builtin_method_call
@@ -2590,6 +2593,9 @@ impl<M: Module> CodegenBackend<M> {
                     data_desc.define_zeroinit(size);
                 }
 
+                // The slot can hold a pointer: a collector that scans data word by
+                // word only sees it on a word boundary. Unset means 1.
+                data_desc.set_align(8);
                 self.module
                     .define_data(data_id, &data_desc)
                     .map_err(|e| BackendError::ModuleError(e.to_string()))?;
@@ -3174,6 +3180,7 @@ impl<M: Module> CodegenBackend<M> {
 
             let mut data_desc = cranelift_module::DataDescription::new();
             data_desc.define(vec![0u8; n * 8].into_boxed_slice());
+            data_desc.set_align(8);
 
             // For each method slot, write a relocation pointing to the implementing
             // function — skipping slots this impl doesn't override (left zero).
@@ -3331,6 +3338,13 @@ impl<M: Module> CodegenBackend<M> {
         self.capture_code = None;
     }
 
+    /// Consume the backend and return the inner Cranelift module (e.g. so
+    /// `JITModule::free_memory` can reclaim finalized segments).
+    pub fn into_module(mut self) -> M {
+        self.release_compile_tables();
+        self.module
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
         self.compile_all_functions_inner(mir, None, None, None)
@@ -3418,6 +3432,11 @@ impl<M: Module> CodegenBackend<M> {
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
             super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+            for func in &functions {
+                self.function_return_types
+                    .entry(func.name.clone())
+                    .or_insert(func.return_type);
+            }
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
@@ -3809,7 +3828,7 @@ impl<M: Module> CodegenBackend<M> {
 
     fn register_jit_value_struct_layouts(&self, mir: &MirModule) {
         use simple_runtime::value::{
-            register_value_struct_layout, unregister_value_struct_layout, ValueStructFieldKind,
+            register_class_display_layout, register_value_struct_layout, ValueStructFieldKind,
             ValueStructFieldLayout, ValueStructLayout,
         };
         fn classify_field_kind(registry: &crate::hir::TypeRegistry, ty: TypeId) -> ValueStructFieldKind {
@@ -3819,6 +3838,7 @@ impl<M: Module> CodegenBackend<M> {
                 TypeId::F64 => ValueStructFieldKind::F64,
                 TypeId::F32 => ValueStructFieldKind::F32,
                 TypeId::BOOL => ValueStructFieldKind::Bool,
+                TypeId::CHAR => ValueStructFieldKind::Char,
                 _ => match registry.get(ty) {
                     Some(crate::hir::HirType::Int { signedness, .. }) if signedness.is_signed() => {
                         ValueStructFieldKind::I64
@@ -3827,7 +3847,14 @@ impl<M: Module> CodegenBackend<M> {
                     Some(crate::hir::HirType::Float { bits: 32 }) => ValueStructFieldKind::F32,
                     Some(crate::hir::HirType::Float { .. }) => ValueStructFieldKind::F64,
                     Some(crate::hir::HirType::Bool) => ValueStructFieldKind::Bool,
+                    Some(crate::hir::HirType::Char) => ValueStructFieldKind::Char,
                     Some(crate::hir::HirType::UnitType { repr, .. }) => classify_field_kind(registry, *repr),
+                    Some(crate::hir::HirType::Enum { name, .. })
+                        if name == "Option" || name.starts_with("Option<") =>
+                    {
+                        ValueStructFieldKind::OptionalTagged
+                    }
+                    _ if registry.optional_inner(ty).is_some() => ValueStructFieldKind::OptionalTagged,
                     _ => ValueStructFieldKind::Tagged,
                 },
             }
@@ -3846,31 +3873,29 @@ impl<M: Module> CodegenBackend<M> {
                 continue;
             }
             let type_id = crate::codegen::shared::struct_runtime_type_id(name);
-            match mir.type_value_kinds.get(name).copied() {
-                Some(true) => {
-                    let vtable_shift = if self.vtable_data_ids.contains_key(name) { 8u32 } else { 0u32 };
-                    let field_layouts = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (fname, fty))| ValueStructFieldLayout {
-                            name: fname.clone(),
-                            byte_offset: vtable_shift + (index as u32) * 8,
-                            kind: classify_field_kind(&mir.type_registry, *fty),
-                        })
-                        .collect();
-                    let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
-                    register_value_struct_layout(
-                        type_id,
-                        ValueStructLayout {
-                            display_name,
-                            fields: field_layouts,
-                        },
-                    );
-                }
-                Some(false) => {
-                    unregister_value_struct_layout(type_id);
-                }
-                None => {}
+            let vtable_shift = if self.vtable_data_ids.contains_key(name) {
+                8u32
+            } else {
+                0u32
+            };
+            let field_layouts = fields
+                .iter()
+                .enumerate()
+                .map(|(index, (fname, fty))| ValueStructFieldLayout {
+                    name: fname.clone(),
+                    byte_offset: vtable_shift + (index as u32) * 8,
+                    kind: classify_field_kind(&mir.type_registry, *fty),
+                })
+                .collect();
+            let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
+            let layout = ValueStructLayout {
+                display_name,
+                fields: field_layouts,
+            };
+            if crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, name) {
+                register_value_struct_layout(type_id, layout);
+            } else {
+                register_class_display_layout(type_id, layout);
             }
         }
     }
@@ -3969,9 +3994,15 @@ impl<M: Module> CodegenBackend<M> {
 
         let init_name = module_init_symbol(self.module_prefix.as_deref());
         let module_init_trace_id = if module_init_trace_enabled() {
-            Some(*self.runtime_funcs.get("rt_eprintln_str").ok_or_else(|| {
-                BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
-            })?)
+            Some(
+                self.func_ids
+                    .get("rt_eprintln_str")
+                    .copied()
+                    .or_else(|| self.runtime_funcs.get("rt_eprintln_str").copied())
+                    .ok_or_else(|| {
+                        BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
+                    })?,
+            )
         } else {
             None
         };
@@ -3994,6 +4025,14 @@ impl<M: Module> CodegenBackend<M> {
             .map_err(|e| BackendError::ModuleError(format!("declare __module_init: {e}")))?;
         self.func_ids.insert(init_name.clone(), func_id);
 
+        let resolve_init_helper = |name: &str| -> BackendResult<cranelift_module::FuncId> {
+            self.func_ids
+                .get(name)
+                .copied()
+                .or_else(|| self.runtime_funcs.get(name).copied())
+                .ok_or_else(|| BackendError::ModuleError(format!("{name} not declared")))
+        };
+
         let needs_string_new = !init_strings.is_empty()
             || init_arrays.values().any(|init| init.string_values.is_some())
             || init_structs.values().any(|init| {
@@ -4004,12 +4043,7 @@ impl<M: Module> CodegenBackend<M> {
         let string_new_id = if !needs_string_new {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_string_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_string_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_string_new")?)
         };
         let structs_need_array = init_structs.values().any(|init| {
             init.fields
@@ -4019,50 +4053,25 @@ impl<M: Module> CodegenBackend<M> {
         let array_new_id = if init_arrays.is_empty() && !structs_need_array {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_new")?)
         };
         let array_push_id = if init_arrays.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_push")?)
         };
         let byte_array_new_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_byte_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_byte_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_byte_array_new")?)
         } else {
             None
         };
         let byte_push_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_typed_bytes_u8_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_typed_bytes_u8_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_typed_bytes_u8_push")?)
         } else {
             None
         };
         let bool_value_id = if init_arrays.values().any(|init| init.element_type == TypeId::BOOL) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_value_bool")
-                    .ok_or_else(|| BackendError::ModuleError("rt_value_bool not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_value_bool")?)
         } else {
             None
         };
@@ -4072,15 +4081,15 @@ impl<M: Module> CodegenBackend<M> {
         // receiver-validation registry and is not a constructor primitive.
         // Module init stores the same raw aggregate representation used by
         // ordinary struct initialization.
+        // Note: runtime-provider modules such as `simple_core/core_memory.spl`
+        // define `rt_alloc` locally, so `ensure_runtime_functions_declared`
+        // keeps it in `func_ids` rather than `runtime_funcs`. Resolving via
+        // `resolve_init_helper` handles both locally-defined and imported
+        // runtime helpers (matching `instr/helpers.rs::resolve_runtime_func`).
         let alloc_id = if init_functions.is_empty() && init_structs.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_alloc")
-                    .ok_or_else(|| BackendError::ModuleError("rt_alloc not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_alloc")?)
         };
 
         // Build the function body

@@ -22,7 +22,7 @@ pub(crate) use bdd::{
 pub(crate) use core::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
     reject_accessor_args, reject_accessor_payload, reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self,
-    captured_env_with_live_globals,
+    captured_env_with_live_globals, evaluate_default, with_definition_env,
     exec_function,
     exec_function_with_captured_env, exec_function_with_values,
     exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
@@ -666,6 +666,29 @@ pub(crate) fn gate_module_namespace_handout(map: &DictMap) -> Result<(), Compile
         return Ok(());
     }
     gate_namespace_private_entries(map)
+}
+
+/// The refusal of `m.f(..)` where the module `m` has no function `f`, in the
+/// words of the JIT (`hir/lower/expr/mod.rs`). A module is a `Value::Dict`
+/// here, but `f` never means the dictionary method of that name.
+/// Bug: seed_module_call_runs_dictionary_method_2026-12-31.
+pub(crate) fn missing_module_function(receiver: Option<&Expr>, map: &Arc<DictMap>, method: &str) -> CompileError {
+    fn spelled(expr: &Expr) -> Option<String> {
+        match expr {
+            // The scratch local of `m?.f()` is no name the program wrote.
+            Expr::Identifier(name) if !name.starts_with("__") => Some(name.clone()),
+            Expr::FieldAccess { receiver, field } => Some(format!("{}.{field}", spelled(receiver)?)),
+            _ => None,
+        }
+    }
+    let module = receiver
+        .and_then(spelled)
+        .or_else(|| crate::interpreter::module_namespace_name(map))
+        .unwrap_or_else(|| "?".to_string());
+    let ctx = ErrorContext::new()
+        .with_code(codes::UNDEFINED_FUNCTION)
+        .with_help("check the name, or import the module that defines the function");
+    CompileError::semantic_with_context(format!("module `{module}` has no function `{method}`"), ctx)
 }
 
 /// `module_dict_make_mut` for a program's `d[k] = v`: the write copies a
@@ -2730,7 +2753,10 @@ pub(crate) fn evaluate_call(
     }
     if let Some(type_args) = &call_type_args {
         let is_value = |n: &str| {
-            env.get(n).is_some() && !functions.contains_key(n) && !classes.contains_key(n) && !enums.contains_key(n)
+            env.get(n).is_some_and(|v| !is_env_type_binding(v))
+                && !functions.contains_key(n)
+                && !classes.contains_key(n)
+                && !enums.contains_key(n)
         };
         if let Some(n) = crate::hir::lower::value_named_type_arg(type_args, &is_value) {
             return Err(CompileError::Semantic(crate::hir::lower::type_arg_names_value_message(n)));
@@ -4259,12 +4285,223 @@ mod qualified_namespace_constructor_tests {
         }
         clear_module_cache();
     }
+
+    #[test]
+    fn evaluate_call_accepts_builtin_and_imported_type_bindings_as_generic_args() {
+        use simple_parser::Parser;
+
+        let mut env = Env::new();
+        for builtin in ["Dict", "List", "Set", "Array", "Tuple", "Option", "Result"] {
+            env.insert(
+                builtin.to_string(),
+                Value::Constructor {
+                    class_name: builtin.to_string(),
+                },
+            );
+        }
+        env.insert(
+            "MyTrait".to_string(),
+            Value::TraitType {
+                trait_name: "MyTrait".to_string(),
+            },
+        );
+        env.insert(
+            "AliasedStruct".to_string(),
+            Value::Constructor {
+                class_name: "OriginalStruct".to_string(),
+            },
+        );
+        env.insert(
+            "AliasedEnum".to_string(),
+            Value::EnumType {
+                enum_name: "OriginalEnum".to_string(),
+            },
+        );
+
+        let fn_item = Parser::new("fn id<T>(x: T) -> T:\n    x\n")
+            .parse()
+            .expect("parse generic fn")
+            .items
+            .into_iter()
+            .next()
+            .expect("fn item");
+        let fn_def = match fn_item {
+            Node::Function(f) => Arc::new(f),
+            other => panic!("expected Function, got {other:?}"),
+        };
+        let mut functions = HashMap::new();
+        functions.insert("id".to_string(), fn_def);
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        for call_src in [
+            "res = id<Dict<text, text>>(42)\n",
+            "res = id<List<i64>>(42)\n",
+            "res = id<Set<i64>>(42)\n",
+            "res = id<Option<i64>>(42)\n",
+            "res = id<Result<i64, text>>(42)\n",
+            "res = id<MyTrait>(42)\n",
+            "res = id<AliasedStruct>(42)\n",
+            "res = id<AliasedEnum>(42)\n",
+        ] {
+            let expr = match &Parser::new(call_src).parse().expect(call_src).items[0] {
+                Node::Assignment(a) => a.value.clone(),
+                other => panic!("expected assignment, got {other:?}"),
+            };
+            let result = crate::interpreter::evaluate_expr(
+                &expr,
+                &mut env,
+                &mut functions,
+                &mut classes,
+                &enums,
+                &impl_methods,
+            )
+            .unwrap_or_else(|e| panic!("expected {call_src:?} to succeed, got {e:?}"));
+            assert_eq!(result.as_int().ok(), Some(42), "call: {call_src}");
+        }
+    }
+
+    #[test]
+    fn evaluate_call_rejects_value_and_shadowed_type_args_with_e1003() {
+        use simple_parser::Parser;
+
+        let mut env = Env::new();
+        env.insert("xs".to_string(), Value::array(vec![Value::Int(1)]));
+        // Runtime value shadowing builtin type name Dict must still be rejected.
+        env.insert("Dict".to_string(), Value::Int(1));
+        env.insert(
+            "List".to_string(),
+            Value::Constructor {
+                class_name: "List".to_string(),
+            },
+        );
+        env.insert("v".to_string(), Value::Int(7));
+
+        let fn_item = Parser::new("fn id<T>(x: T) -> T:\n    x\n")
+            .parse()
+            .expect("parse generic fn")
+            .items
+            .into_iter()
+            .next()
+            .expect("fn item");
+        let fn_def = match fn_item {
+            Node::Function(f) => Arc::new(f),
+            other => panic!("expected Function, got {other:?}"),
+        };
+        let mut functions = HashMap::new();
+        functions.insert("id".to_string(), fn_def);
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        for (call_src, expected_name) in [
+            ("res = id<xs>(1)\n", "xs"),
+            ("res = id<Dict>(1)\n", "Dict"),
+            ("res = id<List<v>>(1)\n", "v"),
+        ] {
+            let expr = match &Parser::new(call_src).parse().expect(call_src).items[0] {
+                Node::Assignment(a) => a.value.clone(),
+                other => panic!("expected assignment, got {other:?}"),
+            };
+            let err = crate::interpreter::evaluate_expr(
+                &expr,
+                &mut env,
+                &mut functions,
+                &mut classes,
+                &enums,
+                &impl_methods,
+            )
+            .expect_err(&format!("expected E1003 for {call_src:?}"));
+            let msg = format!("{err}");
+            assert!(msg.contains("E1003"), "expected E1003 for {call_src:?}, got: {msg}");
+            assert!(
+                msg.contains(&format!("type argument `{expected_name}` names a value")),
+                "unexpected message for {call_src:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_type_args_rejected_allows_type_bindings_and_rejects_values() {
+        use simple_parser::Parser;
+
+        let mut env = Env::new();
+        env.insert(
+            "Dict".to_string(),
+            Value::Constructor {
+                class_name: "Dict".to_string(),
+            },
+        );
+        env.insert(
+            "AliasedEnum".to_string(),
+            Value::EnumType {
+                enum_name: "Color".to_string(),
+            },
+        );
+        env.insert(
+            "MyTrait".to_string(),
+            Value::TraitType {
+                trait_name: "MyTrait".to_string(),
+            },
+        );
+        env.insert("local_val".to_string(), Value::Int(5));
+
+        let plain_fn = match Parser::new("fn plain(x: i64) -> i64:\n    x\n")
+            .parse()
+            .expect("parse plain fn")
+            .items
+            .into_iter()
+            .next()
+            .expect("fn")
+        {
+            Node::Function(f) => Arc::new(f),
+            other => panic!("expected Function, got {other:?}"),
+        };
+        env.insert(
+            "env_plain".to_string(),
+            Value::Function {
+                name: "env_plain".to_string(),
+                def: Arc::clone(&plain_fn),
+                captured_env: Arc::new(Env::new()),
+            },
+        );
+
+        let mut functions = HashMap::new();
+        functions.insert("plain".to_string(), plain_fn);
+        let classes = HashMap::new();
+        let enums = HashMap::new();
+
+        assert!(!explicit_type_args_rejected("Dict", &env, &functions, &classes, &enums));
+        assert!(!explicit_type_args_rejected("AliasedEnum", &env, &functions, &classes, &enums));
+        assert!(!explicit_type_args_rejected("MyTrait", &env, &functions, &classes, &enums));
+        assert!(explicit_type_args_rejected("local_val", &env, &functions, &classes, &enums));
+        assert!(explicit_type_args_rejected("plain", &env, &functions, &classes, &enums));
+        assert!(explicit_type_args_rejected("env_plain", &env, &functions, &classes, &enums));
+
+        // Shadowing Dict with a runtime value must reject explicit type arguments.
+        env.insert("Dict".to_string(), Value::Int(1));
+        assert!(explicit_type_args_rejected("Dict", &env, &functions, &classes, &enums));
+    }
+}
+
+/// Whether an `env` binding names a type or type constructor (class/struct
+/// constructor, enum type, or trait type) rather than a runtime value.
+/// Builtin types (`Dict`, `List`, `Set`, `Array`, `Tuple`, `Option`, `Result`),
+/// traits, and imported/aliased types live in `env` without entries in the
+/// local `classes`/`enums` tables.
+fn is_env_type_binding(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Constructor { .. } | Value::EnumType { .. } | Value::TraitType { .. }
+    )
 }
 
 /// Whether explicit type arguments on the callee `name` are an E1003 error:
-/// `name` is a local value (any env binding that is not a function, class or
-/// enum), or a declared function with no type parameters. Shared by the call
-/// and value-position (`a<b>`) checks (Fable ruling 2026-12-11 item 1).
+/// `name` is a local value (any env binding that is not a function, class,
+/// enum, trait, or type constructor), or a declared function with no type
+/// parameters. Shared by the call and value-position (`a<b>`) checks (Fable
+/// ruling 2026-12-11 item 1).
 pub(crate) fn explicit_type_args_rejected(
     name: &str,
     env: &Env,
@@ -4279,6 +4516,7 @@ pub(crate) fn explicit_type_args_rejected(
         Some(f) => f.generic_params.is_empty(),
         None => match env.get(name) {
             Some(Value::Function { def, .. }) => def.generic_params.is_empty(),
+            Some(v) if is_env_type_binding(v) => false,
             Some(_) => true,
             None => false,
         },

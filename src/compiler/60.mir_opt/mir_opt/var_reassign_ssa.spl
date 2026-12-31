@@ -151,7 +151,11 @@ fn ssa_local_map_get(keys: [i64], values: [i64], local_id: i64) -> i64:
 fn ssa_local_map_set(keys: [i64], values: [i64], local_id: i64, latest_id: i64) -> ([i64], [i64]):
     val idx = local_count_index(keys, local_id)
     if idx < 0:
-        (keys.push(local_id), values.push(latest_id))
+        var next_keys = keys
+        next_keys.push(local_id)
+        var next_values = values
+        next_values.push(latest_id)
+        (next_keys, next_values)
     else:
         # Index-assign, never a push-rebuild loop: `.push()` clones the whole
         # array every call, so rebuilding N elements is O(N^2) for ONE update
@@ -443,6 +447,14 @@ fn ssa_rewrite_inst(inst: MirInst, keys: [i64], values: [i64], next_local_id: i6
                 (MirInst(kind: MirInstKind.Call(None, ssa_rewrite_operand(func, keys, values), new_args), span: inst.span), keys, values, next_local_id, false)
         case SetField(base, field, value):
             (MirInst(kind: MirInstKind.SetField(ssa_rewrite_operand(base, keys, values), field, ssa_rewrite_operand(value, keys, values)), span: inst.span), keys, values, next_local_id, false)
+        case LoadGlobal(dest, symbol):
+            val next = ssa_rewrite_dest(dest, keys, values, next_local_id)
+            (MirInst(kind: MirInstKind.LoadGlobal(next[0], symbol), span: inst.span), next[1], next[2], next[3], next[4])
+        case GlobalAddr(dest, symbol, mutable):
+            val next = ssa_rewrite_dest(dest, keys, values, next_local_id)
+            (MirInst(kind: MirInstKind.GlobalAddr(next[0], symbol, mutable), span: inst.span), next[1], next[2], next[3], next[4])
+        case StoreGlobal(symbol, value):
+            (MirInst(kind: MirInstKind.StoreGlobal(symbol, ssa_rewrite_operand(value, keys, values)), span: inst.span), keys, values, next_local_id, false)
         case _:
             (inst, keys, values, next_local_id, false)
 
@@ -556,6 +568,16 @@ fn ssa_replace_inst_dest_for_local(inst: MirInst, original_id: i64, replacement_
                     MirInst(kind: MirInstKind.Call(dest, new_func, new_args), span: inst.span)
             else:
                 MirInst(kind: MirInstKind.Call(None, new_func, new_args), span: inst.span)
+        case LoadGlobal(dest, symbol):
+            if ssa_local_id_value(dest) == original_id:
+                MirInst(kind: MirInstKind.LoadGlobal(ssa_local(replacement_id), symbol), span: inst.span)
+            else:
+                inst
+        case GlobalAddr(dest, symbol, mutable):
+            if ssa_local_id_value(dest) == original_id:
+                MirInst(kind: MirInstKind.GlobalAddr(ssa_local(replacement_id), symbol, mutable), span: inst.span)
+            else:
+                inst
         case _:
             inst
 
@@ -720,7 +742,8 @@ fn ssa_block_can_reach(blocks: [MirBlock], start_id: i64, target_id: i64, visite
         return true
     if local_list_contains(visited, start_id):
         return false
-    var seen = visited.push(start_id)
+    var seen = visited
+    seen.push(start_id)
     var frontier: [i64] = [start_id]
     var i = 0
     while i < frontier.len():
@@ -1046,8 +1069,11 @@ fn ssa_instructions_supported_for_alloca(blocks: [MirBlock]) -> bool:
     reads -> load) even though the hand-built phi renamer never supported it.
     Rejecting a whole function over one CallIndirect left every OTHER
     reassigned local un-slotted -> duplicate `%lN` SSA defs at llc (#135)."""
-    for block in blocks:
-        for inst in block.instructions:
+    var bi = 0
+    while bi < blocks.len():
+        var ii = 0
+        while ii < blocks[bi].instructions.len():
+            val inst = blocks[bi].instructions[ii]
             if not ssa_inst_operand_payloads_valid(inst):
                 return false
             if not ssa_var_transform_inst_supported(inst):
@@ -1094,6 +1120,8 @@ fn ssa_instructions_supported_for_alloca(blocks: [MirBlock]) -> bool:
                         pass_do_nothing
                     case _:
                         return false
+            ii = ii + 1
+        bi = bi + 1
     true
 
 fn ssa_phi_plan_pred_value_for_block(plan: SsaPhiPlan, block_id: i64) -> i64?:
@@ -1236,8 +1264,11 @@ pub fn ssa_reassigned_locals_for_blocks(blocks: [MirBlock]) -> [i64]:
     # first-seen/count arrays for every instruction. This removes quadratic
     # counting work when a large function mostly defines distinct locals.
     var counts: Dict<i64, i64> = {}
-    for block in blocks:
-        for inst in block.instructions:
+    var bi = 0
+    while bi < blocks.len():
+        var ii = 0
+        while ii < blocks[bi].instructions.len():
+            val inst = blocks[bi].instructions[ii]
             # NOTE: explicit match, not `if written.?:` -- local id 0
             # landmine, see ssa_max_local_from_operand. This one is
             # especially dangerous: it feeds the multi-def/slotting
@@ -1260,17 +1291,21 @@ pub fn ssa_reassigned_locals_for_blocks(blocks: [MirBlock]) -> [i64]:
                             counts[out_id] = prev_out + 1
                 case _:
                     pass_do_nothing
+            ii = ii + 1
+        bi = bi + 1
     var reassigned: [i64] = []
     # Revisit the original graph rather than iterating the dictionary: slot
     # allocation must retain first-definition order, not second-write order.
     # Clear an emitted count so later writes cannot append the same id again.
-    # Output .push retains its existing cost; only counting is indexed here.
-    for block in blocks:
-        for inst in block.instructions:
+    bi = 0
+    while bi < blocks.len():
+        var ii = 0
+        while ii < blocks[bi].instructions.len():
+            val inst = blocks[bi].instructions[ii]
             val written_id = _ssa_written_local_id(inst)
             if written_id >= 0 and counts.contains_key(written_id):
                 if counts[written_id] > 1:
-                    reassigned = reassigned.push(written_id)
+                    reassigned.push(written_id)
                     counts[written_id] = 0
             match inst.kind:
                 case InlineAsm(_, _, _, outputs, _, _, _):
@@ -1278,10 +1313,12 @@ pub fn ssa_reassigned_locals_for_blocks(blocks: [MirBlock]) -> [i64]:
                         val out_id = _ssa_asm_output_local_id(outp)
                         if out_id >= 0 and counts.contains_key(out_id):
                             if counts[out_id] > 1:
-                                reassigned = reassigned.push(out_id)
+                                reassigned.push(out_id)
                                 counts[out_id] = 0
                 case _:
                     pass_do_nothing
+            ii = ii + 1
+        bi = bi + 1
     reassigned
 
 fn ssa_local_first_indices(mir_locals: [MirLocal]) -> Dict<i64, i64>:
@@ -1577,10 +1614,10 @@ fn _ssa_collect_raw_operand_local(locals: [i64], operand: MirOperand) -> [i64]:
                 match kind:
                     case Copy(local):
                         if ssa_local_payload_valid(local):
-                            out = out.push(ssa_local_id_value(local))
+                            out.push(ssa_local_id_value(local))
                     case Move(local):
                         if ssa_local_payload_valid(local):
-                            out = out.push(ssa_local_id_value(local))
+                            out.push(ssa_local_id_value(local))
                     case Const(_, _):
                         pass_do_nothing
             case _:
@@ -1591,11 +1628,11 @@ fn _ssa_collect_raw_inst_operand_locals(locals: [i64], inst: MirInst) -> [i64]:
     var result = locals
     match inst.kind:
         case Ref(_, _, place):
-            result = result.push(ssa_local_id_value(place.local))
+            result.push(ssa_local_id_value(place.local))
         case Copy(_, src):
-            result = result.push(ssa_local_id_value(src))
+            result.push(ssa_local_id_value(src))
         case Move(_, src):
-            result = result.push(ssa_local_id_value(src))
+            result.push(ssa_local_id_value(src))
         case BinOp(_, _, left, right):
             result = _ssa_collect_raw_operand_local(result, left)
             result = _ssa_collect_raw_operand_local(result, right)
@@ -1675,30 +1712,34 @@ fn ssa_cross_block_live_locals(blocks: [MirBlock], mir_locals: [MirLocal]) -> [i
     val params = ssa_param_local_ids(mir_locals)
     var result: [i64] = []
     var result_seen: Dict<i64, bool> = {}
-    for block in blocks:
-        val written = ssa_block_written_local_ids(block)
+    var bi = 0
+    while bi < blocks.len():
+        val written = ssa_block_written_local_ids(blocks[bi])
         # One fresh use list per instruction, filtered in the same order. A
         # single block-wide list threaded through the by-value collectors is
         # copied whole on every push and the copies outlive the pass: 8*N*N/2
         # bytes for N operand uses in one block (2.4 GiB for the unrolled
         # SHA-512 loop body of _pbkdf2_s5_iterate).
-        for inst in block.instructions:
+        var ii = 0
+        while ii < blocks[bi].instructions.len():
             var inst_used: [i64] = []
-            inst_used = _ssa_collect_raw_inst_operand_locals(inst_used, inst)
+            inst_used = _ssa_collect_raw_inst_operand_locals(inst_used, blocks[bi].instructions[ii])
             for local_id in inst_used:
                 if not result_seen.contains_key(local_id):
                     if not params.contains_key(local_id):
                         if not written.contains_key(local_id):
                             result_seen[local_id] = true
-                            result = result.push(local_id)
+                            result.push(local_id)
+            ii = ii + 1
         var term_used: [i64] = []
-        term_used = _ssa_collect_raw_term_operand_locals(term_used, block.terminator)
+        term_used = _ssa_collect_raw_term_operand_locals(term_used, blocks[bi].terminator)
         for local_id in term_used:
             if not result_seen.contains_key(local_id):
                 if not params.contains_key(local_id):
                     if not written.contains_key(local_id):
                         result_seen[local_id] = true
-                        result = result.push(local_id)
+                        result.push(local_id)
+        bi = bi + 1
     result
 
 fn ssa_reassigned_param_locals(blocks: [MirBlock], mir_locals: [MirLocal]) -> [i64]:
@@ -1713,21 +1754,26 @@ fn ssa_reassigned_param_locals(blocks: [MirBlock], mir_locals: [MirLocal]) -> [i
     val params = ssa_param_local_ids(mir_locals)
     var result: [i64] = []
     var seen: Dict<i64, bool> = {}
-    for block in blocks:
-        for inst in block.instructions:
+    var bi = 0
+    while bi < blocks.len():
+        var ii = 0
+        while ii < blocks[bi].instructions.len():
+            val inst = blocks[bi].instructions[ii]
             val written_id = _ssa_written_local_id(inst)
             if written_id >= 0 and params.contains_key(written_id) and not seen.contains_key(written_id):
                 seen[written_id] = true
-                result = result.push(written_id)
+                result.push(written_id)
             match inst.kind:
                 case InlineAsm(_, _, _, outputs, _, _, _):
                     for outp in outputs:
                         val out_id = _ssa_asm_output_local_id(outp)
                         if out_id >= 0 and params.contains_key(out_id) and not seen.contains_key(out_id):
                             seen[out_id] = true
-                            result = result.push(out_id)
+                            result.push(out_id)
                 case _:
                     pass_do_nothing
+            ii = ii + 1
+        bi = bi + 1
     result
 
 # --- read-side: rewrite a use of a possibly-reassigned local into a Load ---
@@ -1769,9 +1815,9 @@ fn ssa_alloca_rewrite_operand_list(operands: [MirOperand], slots: SsaAllocaSlots
     var next_temp = next_temp_start
     for op in operands:
         val r = ssa_alloca_rewrite_operand(op, slots, next_temp)
-        new_ops = new_ops.push(r[0])
+        new_ops.push(r[0])
         for p in r[1]:
-            prepend = prepend.push(p)
+            prepend.push(p)
         next_temp = r[2]
     (new_ops, prepend, next_temp)
 
@@ -1809,7 +1855,7 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             val rr = ssa_alloca_rewrite_operand(right, slots, rl[2])
             var prepend = rl[1]
             for p in rr[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.BinOp(dest, op, rl[0], rr[0]), span: inst.span), prepend, rr[2])
         case UnaryOp(dest, op, operand):
             val r = ssa_alloca_rewrite_operand(operand, slots, next_temp)
@@ -1819,7 +1865,7 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             val rr = ssa_alloca_rewrite_operand(right, slots, rl[2])
             var prepend = rl[1]
             for p in rr[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.CheckedBinOp(dest, op, rl[0], rr[0]), span: inst.span), prepend, rr[2])
         case Load(dest, ptr):
             val r = ssa_alloca_rewrite_operand(ptr, slots, next_temp)
@@ -1829,14 +1875,14 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             val rv = ssa_alloca_rewrite_operand(value, slots, rp[2])
             var prepend = rp[1]
             for p in rv[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.Store(rp[0], rv[0]), span: inst.span), prepend, rv[2])
         case GetElementPtr(dest, base, indices):
             val rb = ssa_alloca_rewrite_operand(base, slots, next_temp)
             val ri = ssa_alloca_rewrite_operand_list(indices, slots, rb[2])
             var prepend = rb[1]
             for p in ri[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.GetElementPtr(dest, rb[0], ri[0]), span: inst.span), prepend, ri[2])
         case Aggregate(dest, kind, operands):
             val r = ssa_alloca_rewrite_operand_list(operands, slots, next_temp)
@@ -1855,14 +1901,14 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             val ra = ssa_alloca_rewrite_operand_list(args, slots, rf[2])
             var prepend = rf[1]
             for p in ra[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.Call(dest, rf[0], ra[0]), span: inst.span), prepend, ra[2])
         case CallIndirect(dest, ptr, args, sig):
             val rp = ssa_alloca_rewrite_operand(ptr, slots, next_temp)
             val ra = ssa_alloca_rewrite_operand_list(args, slots, rp[2])
             var prepend = rp[1]
             for p in ra[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.CallIndirect(dest, rp[0], ra[0], sig), span: inst.span), prepend, ra[2])
         case Intrinsic(dest, name, args):
             val r = ssa_alloca_rewrite_operand_list(args, slots, next_temp)
@@ -1872,7 +1918,7 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             val rv = ssa_alloca_rewrite_operand(value, slots, rb[2])
             var prepend = rb[1]
             for p in rv[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             SsaAllocaOperandRewriteResult(MirInst(kind: MirInstKind.SetField(rb[0], field, rv[0]), span: inst.span), prepend, rv[2])
         # StoreGlobal's value operand may reference a slotted local -> load it
         # from the slot first (native_module_var_alloca_global_insts). LoadGlobal
@@ -1887,7 +1933,7 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
             var cur_temp = next_temp
             for inp in inputs:
                 val r = ssa_alloca_rewrite_operand(inp.operand, slots, cur_temp)
-                new_inputs = new_inputs.push(MirAsmOperand(
+                new_inputs.push(MirAsmOperand(
                     name: inp.name,
                     kind: inp.kind,
                     location: inp.location,
@@ -1895,7 +1941,7 @@ fn ssa_alloca_rewrite_inst_operands(inst: MirInst, slots: SsaAllocaSlots, next_t
                     constraint_index: inp.constraint_index
                 ))
                 for p in r[1]:
-                    prepend = prepend.push(p)
+                    prepend.push(p)
                 cur_temp = r[2]
             SsaAllocaOperandRewriteResult(
                 MirInst(
@@ -2010,14 +2056,14 @@ fn ssa_alloca_apply_def_store(inst: MirInst, slots: SsaAllocaSlots, next_temp: i
                         val new_dest = out_next
                         out_next = out_next + 1
                         changed_outputs = true
-                        new_outputs = new_outputs.push(MirAsmOperand(
+                        new_outputs.push(MirAsmOperand(
                             name: outp.name,
                             kind: outp.kind,
                             location: outp.location,
                             operand: MirOperand(kind: MirOperandKind.Copy(ssa_local(new_dest))),
                             constraint_index: outp.constraint_index
                         ))
-                        out_stores = out_stores.push(MirInst(
+                        out_stores.push(MirInst(
                             kind: MirInstKind.Store(
                                 MirOperand(kind: MirOperandKind.Copy(ssa_local(slot_id))),
                                 MirOperand(kind: MirOperandKind.Copy(ssa_local(new_dest)))
@@ -2025,7 +2071,7 @@ fn ssa_alloca_apply_def_store(inst: MirInst, slots: SsaAllocaSlots, next_temp: i
                             span: None
                         ))
                     else:
-                        new_outputs = new_outputs.push(outp)
+                        new_outputs.push(outp)
                 if changed_outputs:
                     out_inst = MirInst(
                         kind: MirInstKind.InlineAsm(asm_template, is_volatile, inputs, new_outputs, clobbers, clobber_abis, options),
@@ -2066,7 +2112,7 @@ fn ssa_alloca_rewrite_term(term: MirTerminator, slots: SsaAllocaSlots, next_temp
             val ra = ssa_alloca_rewrite_operand_list(args, slots, rf[2])
             var prepend = rf[1]
             for p in ra[1]:
-                prepend = prepend.push(p)
+                prepend.push(p)
             # A recoverable call defines `dest` on both its normal and unwind
             # edges.  When that local is cross-block-live the alloca transform
             # has already assigned it a slot; pass the slot to LLVM codegen so
@@ -2096,13 +2142,13 @@ fn ssa_alloca_rewrite_term(term: MirTerminator, slots: SsaAllocaSlots, next_temp
             val rp = ssa_alloca_rewrite_operand(payload, slots, next_temp)
             val rt = ssa_alloca_rewrite_operand(type_tag, slots, rp[2])
             var prep = rp[1]
-            for p in rt[1]: prep = prep.push(p)
+            for p in rt[1]: prep.push(p)
             (prep, MirTerminator.Throw(rp[0], rt[0]), rt[2])
         case Resume(payload, type_tag):
             val rp = ssa_alloca_rewrite_operand(payload, slots, next_temp)
             val rt = ssa_alloca_rewrite_operand(type_tag, slots, rp[2])
             var prep = rp[1]
-            for p in rt[1]: prep = prep.push(p)
+            for p in rt[1]: prep.push(p)
             (prep, MirTerminator.Resume(rp[0], rt[0]), rt[2])
         case _:
             ([], term, next_temp)
@@ -2198,9 +2244,9 @@ pub fn ssa_alloca_transform_blocks(blocks: [MirBlock], mir_locals: [MirLocal], e
         next_id = next_id + 1
         if not slot_indices.contains_key(local_id):
             slot_indices[local_id] = slot_values.len()
-        slot_values = slot_values.push(slot_id)
+        slot_values.push(slot_id)
         val elem_type = ssa_local_type_lookup(mir_locals, first_indices, local_id)
-        alloc_insts = alloc_insts.push(MirInst(kind: MirInstKind.Alloc(ssa_local(slot_id), elem_type), span: None))
+        alloc_insts.push(MirInst(kind: MirInstKind.Alloc(ssa_local(slot_id), elem_type), span: None))
     # Seed each reassigned-param slot with the incoming arg value. These run
     # AFTER the allocs (append order) so the slot exists, and BEFORE the entry
     # block's rewritten reads (prepended raw, bypassing operand rewriting) so
@@ -2209,7 +2255,7 @@ pub fn ssa_alloca_transform_blocks(blocks: [MirBlock], mir_locals: [MirLocal], e
         val pidx = if slot_indices.contains_key(param_id): slot_indices[param_id] else: -1
         if pidx >= 0:
             val pslot = slot_values[pidx]
-            alloc_insts = alloc_insts.push(MirInst(
+            alloc_insts.push(MirInst(
                 kind: MirInstKind.Store(MirOperand(kind: MirOperandKind.Copy(ssa_local(pslot))), MirOperand(kind: MirOperandKind.Copy(ssa_local(param_id)))),
                 span: None
             ))

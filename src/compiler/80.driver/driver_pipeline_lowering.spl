@@ -81,7 +81,8 @@ use compiler.driver.driver_mir_physical_owners.{driver_mir_physical_source_indic
     driver_mir_unit_provider_keys_v1, driver_mir_excluded_owner_v1,
     LibraryUnitOwnScopeV1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_hir_loads_restricted_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_reload_body_v1, hir_cache_ir_shm_enabled_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_reload_body_v1, hir_cache_reload_body_vanished_v1, hir_cache_ir_shm_enabled_v1}
+use compiler.driver.driver_hir_pipeline_lowering.{driver_reload_vanished_mir_shard_hir_body_v1}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{
     mir_shard_hir_residency_kind_v1, mir_shard_hir_residency_reload_key_v1,
     mir_shard_hir_residency_mark_full_v1, mir_shard_hir_residency_mark_evicted_v1,
@@ -97,6 +98,7 @@ use compiler.mir._MirLowering.transient_owner_sffi.{
     transient_heap_promote_share_end_v1
 }
 use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_registries_promote}
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.{rsf_scan_results_promote_v1}
 use compiler.mir.mir_data.{bootstrap_fn_registries_promote, bootstrap_fn_registries_promote_inventory_cut_v1, bootstrap_fn_registries_discard_delta_v1}
 use compiler.common.module_path_naming.{module_logical_name_cache_warm}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_module_count, bootstrap_hir_module_name_at}
@@ -197,6 +199,7 @@ pub fn driver_mir_inventory_scope_end_phase_v1(lowering: MirLowering, promote_bo
     val _owner_share_opened = transient_heap_promote_share_begin_v1()
     var promoted = lowering.promote_transient_owner()
     if promote_bootstrap_registries:
+        promoted = rsf_scan_results_promote_v1() and promoted
         promoted = bootstrap_mir_registries_promote() and promoted
         promoted = bootstrap_fn_registries_promote_inventory_cut_v1() and promoted
     val _owner_share_closed = transient_heap_promote_share_end_v1()
@@ -1469,6 +1472,7 @@ impl CompilerDriver:
             log_bootstrap_flat_warning("mir:bootstrap_fixed")
             log_phase("aot:bootstrap_fixed:start module=app.cli.bootstrap_main functions={bootstrap_hir.functions.len()}")
             var bootstrap_lowering = mir_lowering_for_target(bootstrap_hir.symbols, collection_target)
+            bootstrap_lowering.mark_field_access = self.ctx.marks_field_access()
             bootstrap_lowering.use_release_passes(driver_mir_release_passes(self.ctx.options))
             bootstrap_lowering.provider_session_requested_key = mir_provider_session_content_key_v1(self.ctx.mir_feed_modules)
             bootstrap_lowering.configure_mcdc_mode(_driver_mcdc_mir_mode(self.ctx), _driver_mcdc_budget(self.ctx, "mcdc_owner_bytes", 1048576), _driver_mcdc_budget(self.ctx, "mcdc_global_bytes", 67108864), self.ctx.config["mcdc_include"] ?? "", self.ctx.config["mcdc_exclude"] ?? "")
@@ -2262,19 +2266,20 @@ impl CompilerDriver:
                             val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
-                    if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
-                        val reuse_inc_dir = aop_reuse_parent_dir_v1(reuse_plan)
-                        aop_ledger_matches_copy_v1(
-                            aop_cache_matches_path_v1(reuse_inc_dir, src_direct.path),
-                            aop_ledger_matches_path_v1(mir_shard_queue, ledger_direct))
-                        if not native_mir_shard_publish_pass_v1(mir_shard_queue, ledger_direct,
-                                reused.cached_object, reused.functions, reused.statics, reused.capsule):
-                            self.ctx.add_error("MIR shard ledger refused cached object for {ledger_direct}")
-                            val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
-                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
-                            return false
-                        direct_pos = direct_pos + 1
-                        continue
+                    if not direct_lowering.mark_field_access:
+                        if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
+                            val reuse_inc_dir = aop_reuse_parent_dir_v1(reuse_plan)
+                            aop_ledger_matches_copy_v1(
+                                aop_cache_matches_path_v1(reuse_inc_dir, src_direct.path),
+                                aop_ledger_matches_path_v1(mir_shard_queue, ledger_direct))
+                            if not native_mir_shard_publish_pass_v1(mir_shard_queue, ledger_direct,
+                                    reused.cached_object, reused.functions, reused.statics, reused.capsule):
+                                self.ctx.add_error("MIR shard ledger refused cached object for {ledger_direct}")
+                                val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
+                                _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
+                                return false
+                            direct_pos = direct_pos + 1
+                            continue
                     self.native_staged_codegen.shard_claimed_names =
                         self.native_staged_codegen.shard_claimed_names.push(name_direct)
                     if ledger_direct != name_direct:
@@ -2289,10 +2294,16 @@ impl CompilerDriver:
                     # restores its body (never lowered bodiless).
                     if hir_residency_any_armed_v1() and mir_shard_hir_residency_kind_v1(src_direct.path) == "interface":
                         val residency_reload = mir_shard_hir_residency_reload_key_v1(src_direct.path)
-                        val residency_full: HirModule? = if residency_reload.len() == 3:
+                        var residency_full: HirModule? = if residency_reload.len() == 3:
                             hir_cache_reload_body_v1(residency_reload[0], residency_reload[1], src_direct.path, residency_reload[2])
                         else:
                             None
+                        if residency_full.is_none() and residency_reload.len() == 3 and hir_cache_reload_body_vanished_v1():
+                            residency_full = driver_reload_vanished_mir_shard_hir_body_v1(
+                                self, direct_idx, residency_reload[0], residency_reload[2],
+                                driver_source_matches_entry(self.ctx, src_direct.path, name_direct))
+                            if residency_full.is_some():
+                                print "[mir-shard] hir-residency body vanished module={name_direct} path={src_direct.path}; re-lowered from source"
                         if residency_full.is_some():
                             self.ctx.hir_modules[source_lookup_name] = residency_full.unwrap()
                             mir_shard_hir_residency_mark_full_v1(src_direct.path)

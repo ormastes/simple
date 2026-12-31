@@ -102,15 +102,22 @@ run_worker() {
     --stage3-source-policy-v1 --source src/compiler --source src/app --source src/lib --entry-closure \
     2> "$work/$1.err"
 }
+# with_env NAME=VALUE... -- COMMAND: export, then run. FreeBSD sh does not export
+# the assignment prefix of a function call to the commands that function starts.
+with_env() (
+  while [ "$1" != -- ]; do export "$1"; shift; done
+  shift
+  "$@"
+)
 unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
 # The derived cap travels as CAP:SOURCE:BOUND (bootstrap_tree_rss_stage3_default_cap_attributed)
 # and the owner's receipt records that attribution, not an operator pair.
-SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_BOOTSTRAP_STAGE3=0 run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=1:gte=1 ||
+with_env SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_BOOTSTRAP_STAGE3=0 -- run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=1:gte=1 ||
   fail "worker refused derived cap + lane items: $(tail -n 3 "$work/lane.err")"
 checks=$((checks + 1))
 expect 'compiler sees both lane items' 'fw=1 gte=1' "$(grep '^fw=' "$work/lane.log")"
-if SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 run_worker lane-fw0 '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1; then
+if with_env SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 -- run_worker lane-fw0 '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1; then
   fail 'worker accepted phased fw=0 lane even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1'
 fi
 checks=$((checks + 1))
@@ -182,7 +189,7 @@ expect 'parent hash == worker vector (fw=1 gte=1)' "$(worker_hash "$work/lane.tr
 # The compiler selects the Stage 3 dynlib path from the explicit stage marker.
 # Exercise env -i with a conflicting ambient marker in both cases.
 expect 'default worker uses its existing environment' 'units=unset stage=unset' "$(grep '^units=' "$work/lane.log")"
-SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_BOOTSTRAP_STAGE3=0 run_worker units '' 27262976 per-file ||
+with_env SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_BOOTSTRAP_STAGE3=0 -- run_worker units '' 27262976 per-file ||
   fail "activated worker refused: $(tail -n 3 "$work/units.err")"
 expect 'activated compiler sees Stage 3' 'units=1 stage=1' "$(grep '^units=' "$work/units.log")"
 expect 'activated parent hash == actual worker vector' "$(worker_hash "$work/units.transcript")" \

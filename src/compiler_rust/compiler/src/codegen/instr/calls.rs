@@ -134,8 +134,19 @@ fn compile_user_function_call<M: Module>(
     }
     let callee_ref = ctx.module.declare_func_in_func(callee_id, builder.func);
     let arg_vals: Vec<_> = args.iter().map(|a| get_vreg_or_default(ctx, builder, a)).collect();
-    let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
-    let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let mut arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+    let mut arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let regfuel_self_call = if let (Some(fuel_var), true) = (ctx.sandbox_fuel_var, ctx.sandbox_regfuel_body) {
+        if func_name == ctx.func.name {
+            arg_vals.push(builder.use_var(fuel_var));
+            arg_signed.push(Some(true));
+            Some(fuel_var)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let arg_vals = adapt_args_to_signature_with_signedness(builder, callee_ref, arg_vals, Some(&arg_signed));
     let proven_factory = dest.and_then(|d| {
         ctx.func.fresh_closure_call_ids.as_ref()?.get(&d).copied().filter(|(id, _)| {
@@ -209,7 +220,14 @@ fn compile_user_function_call<M: Module>(
         Some(chosen)
     } else {
         let call = adapted_call(builder, callee_ref, &arg_vals);
-        builder.inst_results(call).first().copied()
+        let call_results = builder.inst_results(call);
+        let primary = call_results.first().copied();
+        if let Some(fuel_var) = regfuel_self_call {
+            if let Some(&updated_fuel) = call_results.get(1) {
+                builder.def_var(fuel_var, updated_fuel);
+            }
+        }
+        primary
     };
     if let (Some(d), Some(handle), Some(_)) = (dest, result, proven_factory) {
         let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);
@@ -377,6 +395,22 @@ mod tests {
         assert!(!check("sffi_env_get_i64"));
         assert!(!check("to_string"));
         assert!(!check("__module_init_foo"));
+    }
+
+    #[test]
+    fn private_provider_text_crosses_as_pointer_and_length() {
+        for (name, texts, machine_args) in [
+            ("rt_shared_parse_cell_read_v1", &[0][..], 3),
+            ("rt_cache_daemon_route_v1", &[0][..], 2),
+            ("rt_cache_daemon_serve_v1", &[0][..], 2),
+            ("rt_counterpart_open", &[0, 1][..], 4),
+            ("rt_counterpart_probe_abi", &[0][..], 3),
+            ("rt_counterpart_invoke", &[1, 2][..], 5),
+        ] {
+            assert_eq!(text_arg_indices(name), Some(texts), "{name}");
+            let spec = crate::codegen::runtime_sffi::RUNTIME_FUNCS.iter().find(|spec| spec.name == name);
+            assert_eq!(spec.map(|spec| spec.params.len()), Some(machine_args), "{name}");
+        }
     }
 
     #[test]
@@ -4404,6 +4438,11 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cache_host_publish_noreplace_v1" => Some(&[1]),
         "rt_cache_host_publish_retained_noreplace_v2" => Some(&[1]),
         "rt_cache_host_quarantine_v1" => Some(&[2]),
+        "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" => Some(&[0]),
+        "rt_shared_parse_cell_read_v1" => Some(&[0]),
+        "rt_counterpart_open" => Some(&[0, 1]),
+        "rt_counterpart_probe_abi" => Some(&[0]),
+        "rt_counterpart_invoke" => Some(&[1, 2]),
 
         // Host dynamic-library loader (runtime/src/value/wsffi_native.rs): the
         // path and symbol name cross as (ptr, len). Absent here, the JIT passed

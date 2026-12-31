@@ -5235,6 +5235,16 @@ impl Lowerer {
                     .iter()
                     .map(|p| self.resolve_type_opt(&p.ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                let fn_params: Vec<TypeId> = e
+                    .params
+                    .iter()
+                    .map(|p| self.signature_param_type(p.ty.as_ref()))
+                    .collect();
+                let fn_ty = self.module.types.register(HirType::Function {
+                    params: fn_params,
+                    ret: ret_ty,
+                });
+                self.declared_function_value_types.insert(e.name.clone(), fn_ty);
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
@@ -7190,10 +7200,11 @@ impl Lowerer {
                         });
                     }
                     let diag_file = self.body_diagnostic_file();
-                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                         None,
                         "nil",
-                        self.module.types.get(subject_ty),
+                        subject_ty,
+                        &self.module.types,
                         "statement form",
                         crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                             file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
@@ -7290,16 +7301,18 @@ impl Lowerer {
                     &self.module.types,
                     self.current_function_name.as_deref(),
                 )?;
-                // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
+                // Error by default for both Some/None on non-Option and Ok/Err on
+                // provably non-Result (`SIMPLE_DIAG_OPTION_PATTERN_SHAPE` overrides Ok/Err).
                 // This is the statement-form half of the JIT's pattern decision --
                 // proved by instrumentation to be the only site reached for
                 // `match x: case Some(v)` and for `if val Some(v) = x`. See
                 // hir/lower/option_pattern_shape_diag.rs.
                 let diag_file = self.body_diagnostic_file();
-                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                     Some(pattern_enum.as_str()),
                     variant,
-                    self.module.types.get(subject_ty),
+                    subject_ty,
+                    &self.module.types,
                     "statement form",
                     crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                         file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),

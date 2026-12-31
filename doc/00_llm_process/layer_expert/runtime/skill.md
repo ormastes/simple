@@ -248,10 +248,15 @@ isolated and limited threads share one table there.
 
 ## Tables keyed by an object's address (2026-12-30)
 
-`rt_pointer_hash` (`src/runtime/rt_pointer_hash_private.h`) keeps the objects of one
-kilobyte together, so neighbours in memory share cache lines in the table; a hash that
-scatters each object cost 44 % of a rendered web page. A wider window clusters too much:
-with 4 KiB a miss takes three times as long at 70 % load. Not for the heap
+`rt_pointer_hash` (`src/runtime/rt_pointer_hash_private.h`) depends on malloc's smallest
+distance between blocks. On 64-bit glibc (32 bytes) the objects of 256 bytes stay together,
+so neighbours in memory share cache lines in the table; scattering each object made scope
+ends four times and a native program with 4 million structs 13 % slower. The windows are
+spaced evenly by a searched multiplier, with an offset per 64 MiB heap; at random places
+they pile up (1 KiB windows: runs of 3,000 slots, #22542). Elsewhere (macOS: 16 bytes) each
+object is scattered, because several dense heaps make any window cost 14 probes and more.
+Change it only with `rt_pointer_hash_clustering_selfcheck.c`, which sweeps table sizes,
+distances and heaps: three hand-picked sizes hid a bad multiplier. Not for the heap
 registry: `core_dict_scope_read_heap_v1` gives up after 64 slots, so it needs short runs. Tables and arrays from 4 MB up
 ask for huge pages (`rt_huge_pages`, `runtime_oom_private.h`). A changing 1280x800 web
 page went from 65 to 49 ms and at 4K from 116 to 86 ms, with the same pixels, together

@@ -175,6 +175,7 @@ impl SessionHeap {
     fn adopt(&mut self, value: RuntimeValue) {
         self.drain_pending();
         if value.is_heap() {
+            set_scope_owned(value, true);
             self.owned.insert(value.as_heap_ptr() as usize);
         }
     }
@@ -184,8 +185,8 @@ impl SessionHeap {
     fn release_reachable(&mut self, reachable: &super::heap::HeapPtrSet<u64>) {
         for bits in reachable.iter() {
             let value = RuntimeValue(*bits);
-            if value.is_heap() {
-                self.owned.remove(&(value.as_heap_ptr() as usize));
+            if value.is_heap() && self.owned.remove(&(value.as_heap_ptr() as usize)) {
+                set_scope_owned(value, false);
             }
         }
     }
@@ -254,6 +255,36 @@ struct TransientHeapScope {
     inbox_reg: Option<InboxRegistration>,
 }
 
+/// The object is live: its owner sets the bit when it takes the object and
+/// clears it when it lets go of an object that stays alive.
+fn set_scope_owned(value: RuntimeValue, owned: bool) {
+    let hdr = value.as_heap_ptr();
+    unsafe {
+        if owned {
+            header_flag_set(hdr, super::heap::HEAP_FLAG_SCOPE_OWNED);
+        } else {
+            header_flag_clear(hdr, super::heap::HEAP_FLAG_SCOPE_OWNED);
+        }
+    }
+}
+
+/// Another thread may own heap objects, or a pin alone keeps one alive.
+fn heap_owned_elsewhere_possible() -> bool {
+    ACTIVE_SCOPE_OR_SESSION_COUNT.load(AtomicOrdering::Acquire) > LOCAL_OPEN_OWNERS.with(|c| c.get() as usize)
+        || super::objects::heap_orphans_live()
+}
+
+/// `value`, a registered heap object that this thread's scope does not own, is
+/// freed at the end of a scope or session of another thread: a promote or an
+/// adopt here cannot keep it. A string shared with a cache is never freed.
+fn heap_owned_elsewhere(value: RuntimeValue) -> bool {
+    let hdr = value.as_heap_ptr();
+    let has = |flag| unsafe { header_flag_is_set(hdr, flag) };
+    has(super::heap::HEAP_FLAG_SCOPE_OWNED)
+        && !(value.heap_type() == Some(HeapObjectType::String) && has(RT_STRING_FLAG_SHARED))
+        && !session_heap_owns(value)
+}
+
 impl TransientHeapScope {
     fn drain_pending(&mut self) {
         if HAS_PENDING_SCOPE_UNTRACK
@@ -307,7 +338,8 @@ impl TransientHeapScope {
 
     /// Drop every tracked object whose exact value bits are in `reachable`.
     /// With `released`, also report each object that left the scope (BSM:
-    /// it moves to the live session instead of becoming permanent).
+    /// it moves to the live session instead of becoming permanent, so it keeps
+    /// its owned mark).
     fn release_reachable(
         &mut self,
         reachable: &super::heap::HeapPtrSet<u64>,
@@ -325,8 +357,9 @@ impl TransientHeapScope {
                     && self.by_ptr.contains_key(&(value.as_heap_ptr() as usize))
                     && self.promoted.insert(bits)
                 {
-                    if let Some(out) = released.as_deref_mut() {
-                        out.push(value);
+                    match released.as_deref_mut() {
+                        Some(out) => out.push(value),
+                        None => set_scope_owned(value, false),
                     }
                 }
             }
@@ -344,8 +377,9 @@ impl TransientHeapScope {
                     // the free order of the survivors is unchanged.
                     self.objects[position] = RuntimeValue::NIL;
                     self.by_ptr.remove(&ptr);
-                    if let Some(out) = released.as_deref_mut() {
-                        out.push(value);
+                    match released.as_deref_mut() {
+                        Some(out) => out.push(value),
+                        None => set_scope_owned(value, false),
                     }
                 }
             }
@@ -416,6 +450,7 @@ pub(crate) fn adopt_joined_orphans(result: RuntimeValue, inputs: &[RuntimeValue]
     };
     for input in inputs.iter().filter(|input| !leaf || input.0 == result.0) {
         if super::objects::heap_pin_unorphan(input.as_heap_ptr() as usize) {
+            set_scope_owned(*input, false);
             track_transient_heap(*input);
         }
     }
@@ -557,6 +592,7 @@ pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
         if let Some(scope) = slot.borrow_mut().as_mut() {
             if !scope.paused {
                 scope.drain_pending();
+                set_scope_owned(value, true);
                 scope.objects.push(value);
             }
         }
@@ -3589,13 +3625,20 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
 /// limitation for SIMD packed-byte bulk copy (bug_simd_bulk_copy_blocked_by_spl_array_layout
 /// workaround Option B).
 ///
+/// Negative count sentinel for `rt_array_extend_i64`: like any `count < 0` it
+/// appends all elements of `src`, and when `dst` is empty, distinct from `src`,
+/// layouts match, neither array is lazy-packed/pinned, and `src` is not
+/// RC-rooted, moves `src`'s backing buffer into `dst` in O(1) by swapping
+/// `(data, capacity, len)` without copying elements.
+pub const RT_ARRAY_EXTEND_STEAL_EMPTY_DST: i64 = -2147483647;
+
 /// Returns `false` if either pointer is invalid or allocation fails.
 #[no_mangle]
 pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, count: i64) -> bool {
     let Some(dst_arr) = get_typed_ptr_mut::<RuntimeArray>(dst, HeapObjectType::Array) else {
         array_extend_non_array_trap()
     };
-    let Some(src_arr) = get_typed_ptr::<RuntimeArray>(src, HeapObjectType::Array) else {
+    let Some(src_arr) = get_typed_ptr_mut::<RuntimeArray>(src, HeapObjectType::Array) else {
         array_extend_non_array_trap()
     };
     if count == 0 {
@@ -3612,6 +3655,23 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         }
         let layout =
             |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if count == RT_ARRAY_EXTEND_STEAL_EMPTY_DST
+            && dst_arr != src_arr
+            && (*dst_arr).len == 0
+            && src_len > 0
+            && !(*src_arr).data.is_null()
+            && layout(dst_arr) == layout(src_arr)
+            && (((*dst_arr).header.gc_flags | (*src_arr).header.gc_flags)
+                & (gc_flags::LAZY_WORDS | gc_flags::PINNED))
+                == 0
+            && !super::rc_graph::rc_is_rooted(src)
+        {
+            std::mem::swap(&mut (*dst_arr).data, &mut (*src_arr).data);
+            std::mem::swap(&mut (*dst_arr).capacity, &mut (*src_arr).capacity);
+            (*dst_arr).len = src_len;
+            (*src_arr).len = 0;
+            return true;
+        }
         if layout(dst_arr) != layout(src_arr) {
             // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
             // or a mapped list tagged values: re-encode element by element, as
@@ -4278,7 +4338,7 @@ extern "C" {
     fn spl_transient_ptrmap_mode_v1(mode: i32) -> i32;
     fn spl_transient_ptrmap_recorded_v1(value: i64) -> u64;
     fn spl_transient_ptrmap_census_note_v1(block: usize, words: u64, map: u64, slot: u64, word: u64);
-    fn rt_transient_raw_promote(ptr: usize) -> i32;
+    fn spl_transient_raw_promote_all_v1(ptrs: *const usize, count: i64) -> i32;
 }
 
 /// `SIMPLE_TRANSIENT_PTRMAP=census`: the walk stays conservative and reports
@@ -4516,7 +4576,13 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
         }
         HeapObjectType::Enum => {
             let ptr = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)?;
-            unsafe { Some(vec![(*ptr).payload]) }
+            unsafe {
+                if ((*ptr).header.reserved & super::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                    Some(Vec::new())
+                } else {
+                    Some(vec![(*ptr).payload])
+                }
+            }
         }
         HeapObjectType::Unit => {
             let ptr = get_typed_ptr::<super::heap::HeapUnit>(value, HeapObjectType::Unit)?;
@@ -4559,6 +4625,9 @@ pub(crate) fn free_transient_heap(value: RuntimeValue) {
 }
 
 /// Keep transient heap objects reachable from a retained graph when the scope ends.
+/// True only if all of them are kept: a heap object that the scope or session of
+/// another thread frees gives false, and then nothing was changed. Raw blocks of
+/// another thread's open scope are taken over.
 #[no_mangle]
 pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
     // Only persistent leaves can skip traversal. Persistent containers may
@@ -4581,6 +4650,9 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
                 .is_some_and(|scope| scope.owns_heap_ptr(root_ptr))
         });
         if !scope_owned && super::heap::is_registered_heap_ptr(root_ptr) {
+            if heap_owned_elsewhere_possible() && heap_owned_elsewhere(value) {
+                return false;
+            }
             // An unowned root can still hold scope-owned children: allocations
             // made while the scope is paused are never tracked, so e.g. a
             // fresh `Some(batch)` built in reverse_reference_module_seal_v1
@@ -4641,6 +4713,7 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
         let mut pending = vec![value];
         let mut reachable_heap = super::heap::HeapPtrSet::<u64>::default();
         let mut reachable_raw = super::heap::HeapPtrSet::<usize>::default();
+        let elsewhere_possible = heap_owned_elsewhere_possible();
         // The root is always walked; only reached children may be skipped as
         // committed earlier in an open share window.
         let mut is_root = true;
@@ -4679,17 +4752,25 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
             if !reachable_heap.insert(current.0) {
                 continue;
             }
+            if elsewhere_possible
+                && current.heap_type().is_some()
+                && !scope.owns_heap_ptr(current.as_heap_ptr())
+                && heap_owned_elsewhere(current)
+            {
+                if raw_debug {
+                    eprintln!("[raw-promote] false exit=owned-elsewhere current={:#x} root_word={:#x}", current.0, value.0);
+                }
+                return false;
+            }
             if let Some(children) = transient_heap_children(current) {
                 pending.extend(children);
             }
         }
-        for ptr in reachable_raw.iter() {
-            if unsafe { rt_transient_raw_promote(*ptr) } == 0 {
-                if raw_debug {
-                    eprintln!("[raw-promote] false exit=promote-refused ptr={:#x} root_word={:#x} raw_len={}", ptr, value.0, reachable_raw.len());
-                }
-                return false;
+        if !promote_raw_blocks(&reachable_raw) {
+            if raw_debug {
+                eprintln!("[raw-promote] false exit=promote-refused root_word={:#x} raw_len={}", value.0, reachable_raw.len());
             }
+            return false;
         }
         // BSM compatibility alias (design §4): with a live session, the
         // module-owned nodes move to the SESSION instead of becoming
@@ -4724,6 +4805,12 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
         });
         true
     })
+}
+
+/// All of them or, on false, none.
+fn promote_raw_blocks(blocks: &super::heap::HeapPtrSet<usize>) -> bool {
+    let blocks: Vec<usize> = blocks.iter().copied().collect();
+    unsafe { spl_transient_raw_promote_all_v1(blocks.as_ptr(), blocks.len() as i64) != 0 }
 }
 
 fn transient_promote_share_committed(heap: bool, addr: usize) -> bool {
@@ -4822,7 +4909,13 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
                 return false;
             }
             match (*ptr).object_type {
-                HeapObjectType::String => (*ptr).reserved & RT_STRING_FLAG_SHARED == 0,
+                HeapObjectType::String => {
+                    let shared = (*ptr).reserved & RT_STRING_FLAG_SHARED != 0;
+                    if shared {
+                        set_scope_owned(value, false);
+                    }
+                    !shared
+                }
                 HeapObjectType::Array | HeapObjectType::Tuple | HeapObjectType::Dict => true,
                 HeapObjectType::Object
                 | HeapObjectType::Enum
@@ -5019,6 +5112,23 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     drop(heap);
 }
 
+/// Set or clear `RT_STRING_FLAG_SHARED` on a per-sandbox-instance cached literal
+/// string so `rt_string_free` refuses to drop it while the instance lives, while
+/// `rt_jit_sandbox_cleanup` can clear the flag right before `sandbox_heap_free`
+/// sweeps and reclaims all instance-owned objects.
+pub fn sandbox_string_set_shared(value: RuntimeValue, shared: bool) {
+    let Some(ptr) = get_typed_ptr_mut::<RuntimeString>(value, HeapObjectType::String) else {
+        return;
+    };
+    unsafe {
+        if shared {
+            (*ptr).header.reserved |= RT_STRING_FLAG_SHARED;
+        } else {
+            (*ptr).header.reserved &= !RT_STRING_FLAG_SHARED;
+        }
+    }
+}
+
 /// Move the module-owned part of `value`'s graph to the live session: nodes
 /// the ACTIVE paused module scope owns leave its list and join the session;
 /// the walk stops at any node the module scope does not own (I2), so the cost
@@ -5051,6 +5161,7 @@ pub extern "C" fn rt_transient_heap_adopt(value: RuntimeValue) -> bool {
             return false;
         };
         let census = transient_ptrmap_census_enabled();
+        let elsewhere_possible = heap_owned_elsewhere_possible();
         let mut pending = vec![value];
         while let Some(current) = pending.pop() {
             let mut words = std::ptr::null();
@@ -5080,7 +5191,10 @@ pub extern "C" fn rt_transient_heap_adopt(value: RuntimeValue) -> bool {
             }
             visits += 1;
             if !scope.owns_heap_ptr(current.as_heap_ptr()) {
-                continue; // I2 prune: session-owned, permanent or foreign
+                if elsewhere_possible && heap_owned_elsewhere(current) {
+                    return false;
+                }
+                continue; // I2 prune: session-owned or permanent
             }
             if !moved.insert(current.0) {
                 continue;
@@ -5089,10 +5203,8 @@ pub extern "C" fn rt_transient_heap_adopt(value: RuntimeValue) -> bool {
                 pending.extend(children);
             }
         }
-        for ptr in reachable_raw.iter() {
-            if unsafe { rt_transient_raw_promote(*ptr) } == 0 {
-                return false;
-            }
+        if !promote_raw_blocks(&reachable_raw) {
+            return false;
         }
         let mut released = Vec::with_capacity(moved.len());
         scope.release_reachable(&moved, Some(&mut released));
@@ -6568,6 +6680,12 @@ pub(crate) unsafe fn header_flag_is_set(hdr: *mut HeapHeader, flag: u16) -> bool
 pub(crate) unsafe fn header_flag_set(hdr: *mut HeapHeader, flag: u16) {
     let cell = &*(std::ptr::addr_of!((*hdr).reserved) as *const std::sync::atomic::AtomicU16);
     cell.fetch_or(flag, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) unsafe fn header_flag_clear(hdr: *mut HeapHeader, flag: u16) {
+    let cell = &*(std::ptr::addr_of!((*hdr).reserved) as *const std::sync::atomic::AtomicU16);
+    cell.fetch_and(!flag, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
