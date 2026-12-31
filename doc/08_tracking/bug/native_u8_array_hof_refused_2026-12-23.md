@@ -1,6 +1,6 @@
 # Native: `zip`, `find`, `reduce`, `enumerate` and `sum` are refused on `[u8]`
 
-**Status:** OPEN (P3)
+**Status:** verification_pending (P3)
 **Date:** 2026-12-23
 
 An rc.78 `native-build` of a program that calls one of them on a `[u8]` stops with a message:

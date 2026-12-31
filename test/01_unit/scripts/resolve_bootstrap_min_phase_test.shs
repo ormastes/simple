@@ -276,6 +276,36 @@ esac
 grep -Fq "rel-phase3" "$fx/invoked.log" || fail "target-triple compiler never probed"
 if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "target-triple phase 2 compiler was probed"; fi
 
+# 13b. A withdrawn newest release is skipped, a null title is fine, a named one
+# warns, and only withdrawn releases left is reported.
+mv "$fx/fakebin/gh" "$fx/fakebin/gh-releases"
+cat > "$fx/fakebin/gh" <<EOF
+#!/bin/sh
+case "\$2:\$*" in
+  list:*) while [ "\$1" != --jq ]; do shift; done; exec jq -r "\$2" "$fx/releases.json" ;;
+  view:*"--json name"*) exec jq -r --arg t "\$3" '.[]|select(.tagName == \$t)|.name' "$fx/releases.json" ;;
+esac
+exec "$fx/fakebin/gh-releases" "\$@"
+EOF
+chmod +x "$fx/fakebin/gh"
+pick_release() {
+  (cd "$fx/repo" && PATH="$fx/fakebin:$PATH" SIMPLE_BOOTSTRAP_COMPILER=release \
+    sh "$resolver" --platform windows-x86_64 --config "$1" --work-dir "$fx/$2" 2>"$fx/err-$2")
+}
+echo '[{"tagName":"rc-1.0.0-rc.3","name":"rc-1.0.0-rc.3 (WITHDRAWN: test)"},{"tagName":"rc-1.0.0-rc.2","name":null}]' > "$fx/releases.json"
+out=$(pick_release config/bootstrap.sdn wd-newest) || fail "no release picked beside a withdrawn one"
+case "$out" in
+  *"/release-rc-1.0.0-rc.2/"*" 2") ;;
+  *) fail "expected rc.2 because rc.3 is withdrawn, got '$out'" ;;
+esac
+printf 'compiler: release\ncompiler_release: rc-1.0.0-rc.3\n' > "$fx/named.sdn"
+out=$(pick_release "$fx/named.sdn" wd-named) || fail "a named withdrawn release must still work"
+[ "$(grep -c 'warning: release .* is WITHDRAWN' "$fx/err-wd-named")" -eq 1 ] || fail "expected one warning for the named withdrawn release"
+echo '[{"tagName":"rc-1.0.0-rc.3","name":"rc-1.0.0-rc.3 (WITHDRAWN: test)"}]' > "$fx/releases.json"
+if out=$(pick_release config/bootstrap.sdn wd-only); then fail "picked a withdrawn release: '$out'"; fi
+grep -Fq 'WITHDRAWN ones are skipped' "$fx/err-wd-only" || fail "expected the withdrawn diagnostic"
+mv "$fx/fakebin/gh-releases" "$fx/fakebin/gh"
+
 # 14-15. A different ABI and two matching archives must both be refused.
 for naming in triple ambiguous; do
   platform=windows-x86_64
@@ -406,4 +436,4 @@ out=$(cd "$fx/repo" && SIMPLE_MEM_SNAPSHOT_FILE="$fx/mem" SIMPLE_SPY_TRACE_FILE=
 [ -f "$fx/captured-evidence" ] || fail "evidence check never reached the Hello compile"
 [ ! -s "$fx/captured-evidence" ] || fail "Hello probe inherited evidence files: $(cat "$fx/captured-evidence")"
 
-echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (21 checks)"
+echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (24 checks)"

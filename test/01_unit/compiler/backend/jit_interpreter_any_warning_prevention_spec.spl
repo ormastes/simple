@@ -1,0 +1,85 @@
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: try_jit_compile filters MIR errors via mir_error_is_fatal
+
+Prevention spec for `jit_interpreter_spec_any_signature_example_fails_2026-12-22`:
+Verifies that `try_jit_compile` ignores non-fatal MIR lowering diagnostics
+(such as default-profile `E-MIR-TYPE-Any` warnings with `fatal: false`), while
+still failing on genuine fatal MIR lowering errors.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.backend.jit_interpreter.{
+    JitInterpreterConfig,
+    JitInterpreterBackend
+}
+
+fn _any_prev_lower(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn _any_prev_find_fn(hir: HirModule, name: text) -> HirFunction:
+    var found: HirFunction? = None
+    for fn_item in hir.functions.values():
+        val f: HirFunction = fn_item
+        if f.name == name and not f.is_method and not f.is_static:
+            found = Some(f)
+    found.unwrap()
+
+describe "JitInterpreterBackend MIR fatality filtering prevention":
+    it "does not treat non-fatal E-MIR-TYPE-Any warnings as MIR lowering failures in Auto or AlwaysJit":
+        val src = "fn accept_any(a: Any, x: i64) -> i64:\n    x + 1\n"
+        val hir = _any_prev_lower(src, "jit_any_warn_mod")
+        val fn_ = _any_prev_find_fn(hir, "accept_any")
+
+        var auto_backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        auto_backend.record_call("jit_any_warn_mod::accept_any")
+        val auto_res = auto_backend.try_jit_compile(fn_, hir)
+        expect(auto_res.is_ok()).to_equal(true)
+        val auto_err = auto_backend.jit_failed["jit_any_warn_mod::accept_any"] ?? ""
+        expect(auto_err.contains("MIR lowering failed")).to_equal(false)
+        expect(auto_err.contains("E-MIR-TYPE-Any")).to_equal(false)
+
+        var strict_backend = JitInterpreterBackend.new(JitInterpreterConfig.always_jit())
+        val strict_res = strict_backend.try_jit_compile(fn_, hir)
+        match strict_res:
+            case Ok(_): pass
+            case Err(err):
+                expect(err.message.contains("MIR lowering failed")).to_equal(false)
+                expect(err.message.contains("E-MIR-TYPE-Any")).to_equal(false)
+
+    it "still rejects fatal MIR lowering errors and caches them under module-qualified key":
+        val src = "pub enum Gate:\n    Open\n    Closed\n\nfn gate_code(g: Gate) -> i64:\n    match g:\n        Gate.Open: 1\n        Gate.Closed: 0\n"
+        val full_hir = _any_prev_lower(src, "jit_fatal_mir_mod")
+        val gate_fn = _any_prev_find_fn(full_hir, "gate_code")
+        var stripped_hir = full_hir
+        stripped_hir.enums = {}
+
+        var auto_backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        auto_backend.record_call("jit_fatal_mir_mod::gate_code")
+        val auto_res = auto_backend.try_jit_compile(gate_fn, stripped_hir)
+        expect(auto_res.is_ok()).to_equal(true)
+        expect(auto_backend.jit_failed.has("jit_fatal_mir_mod::gate_code")).to_equal(true)
+        expect(auto_backend.jit_failed["jit_fatal_mir_mod::gate_code"]).to_contain("MIR lowering failed")
+
+        var strict_backend = JitInterpreterBackend.new(JitInterpreterConfig.always_jit())
+        val strict_res = strict_backend.try_jit_compile(gate_fn, stripped_hir)
+        expect(strict_res.is_err()).to_equal(true)
+        expect(strict_res.unwrap_err().message).to_contain("MIR lowering failed")
