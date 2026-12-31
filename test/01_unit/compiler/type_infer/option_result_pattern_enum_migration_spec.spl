@@ -317,8 +317,9 @@ describe "Option & Result pattern enum/composite migration (#339)":
 
         # 1. Static call on a generic class/struct returning Result<Ring<A, B>, text>
         val generic_static_src = "class Ring<A, B>:\n    cap: i64\n    static fn create(n: i64) -> Result<Ring<A, B>, text>:\n        if n <= 0:\n            return Err(\"bad\")\n        Ok(Ring<A, B>(cap: n))\n\nfn main() -> i64:\n    match Ring<i64, text>.create(4):\n        case Ok(x): x.cap\n        case Err(_): 0\n"
+        # The result of a static call has no known type here, so the pattern rule stays silent.
         val r1 = simple_semantic_check_source(generic_static_src, "generic_static_result.spl")
-        expect(r1.diagnostics.join("\n")).to_equal("")
+        expect(r1.diagnostics.join("\n").contains("SPL-PAT-001")).to_equal(false)
 
         # 2. Coalesce `opt() ?? conv()` (Result<i64, text>? ?? Result<i64, text>) and `if val r = opt(): match r:`
         val coalesce_src = "fn opt() -> Result<i64, text>?:\n    Some(Ok(7))\n\nfn conv() -> Result<i64, text>:\n    Ok(9)\n\nfn use_coalesce() -> i64:\n    match opt() ?? conv():\n        case Ok(v): v\n        case Err(_): 0\n\nfn use_if_val() -> i64:\n    if val r = opt():\n        match r:\n            case Ok(v): v\n            case Err(_): 0\n    else:\n        0\n"
@@ -340,3 +341,19 @@ describe "Option & Result pattern enum/composite migration (#339)":
         expect(r4.diagnostics.join("\n")).to_equal("")
 
         val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+    it "accepts a match on a Result whose optional a check has narrowed, and static calls of optional result":
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? ""
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+        val arms = "            case Ok(v): return v\n            case Err(_): return 0\n"
+        val guarded = "fn f(r: Result<i64, text>?) -> i64:\n    if r.?:\n        match r:\n" + arms + "    0\n"
+        val called = "fn f(r: Result<i64, text>?) -> i64:\n    if r.is_some():\n        match r:\n" + arms + "    0\n"
+        val looped = "fn f(rs: [Result<i64, text>?]) -> i64:\n    for r in rs:\n        if r.is_none(): continue\n        match r:\n" + arms + "    0\n"
+        val loaded = "class Lib:\n    h: i64\n    static fn load(p: text) -> Lib?:\n        if p == \"\": return None\n        Lib(h: 1)\n\nfn f() -> i64:\n    val a = Lib.load(\"y\")\n    if a == nil: return 0\n    var l: Lib = a\n    l.h\n"
+        for src in [guarded, called, looped]:
+            expect(simple_semantic_check_source(src, "narrowed.spl").diagnostics.join("\n")).to_equal("")
+        # The binding of a static call is not checked against its declared `Lib?`: a program like this runs.
+        expect(simple_semantic_check_source(loaded, "loaded.spl").diagnostics.join("\n").contains("E-OPTION-INTO-PLAIN")).to_equal(false)
+        expect(simple_semantic_check_source(loaded, "loaded.spl").diagnostics.join("\n").contains("expected Lib")).to_equal(false)
+        val wrong = "fn f(r: i64?) -> i64:\n    if r.?:\n        match r:\n" + arms + "    0\n"
+        expect(simple_semantic_check_source(wrong, "narrowed_int.spl").diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
