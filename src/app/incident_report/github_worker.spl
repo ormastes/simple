@@ -5,15 +5,33 @@ GitHub has no idempotent create, so duplicates are prevented here:
   for that marker (local acks first, then GitHub) before it creates anything;
 - an entry is durably `in_flight_uncertain` before the request is sent, so a crash
   or lost response is reconciled by lookup and never blindly resent;
-- an uncertain entry whose issue is absent waits `settle_us` before a retry, which
-  covers listing lag and a request another worker still has in flight.
+- every transition is refused if another worker changed the entry since this pass
+  read it, so a pass never undoes a live claim or acts on an outdated lookup;
+- an uncertain entry whose issue is absent waits `settle_us` before a retry. That
+  covers listing lag and a sender that is still running: `settle_us` must stay
+  well above the request timeout plus the clock difference between worker hosts.
+
+What may be sent:
+- AuthorizedPrivate asks GitHub before every write and refuses unless the
+  repository is private.
+- AuthorizedHumanApproved sends only drafts whose preview digest is in `approved`.
+
+Limits:
+- A marker counts only on an issue made by the authenticated account and carrying
+  our label. That needs GET /user, so a GitHub App installation token is refused.
+- The lookup reads up to 10,000 issues of that account in the repository; beyond
+  that nothing is created.
+- An update keeps the title, other labels and the rest of the body. An edit made
+  by a person between the read and the write of one update is still lost.
+- An exhausted entry is only counted; its file must be removed to queue it again.
 """
 
 use std.array.{array_sort_by}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.incident.github_adapter_v1.{
     GitHubIssueDraftV1, GitHubIssueNumberV1, GitHubIssueRefV1, GitHubPolicyV1,
     GitHubPublishModeV1, GitHubReconcileActionV1, GitHubTargetStateV1,
-    github_idempotency_key_v1, github_plan_publication_v1
+    github_idempotency_key_v1, github_plan_publication_v1, github_target_state_to_text
 }
 use std.common.incident.outbox_v1.{
     OutboxAttemptCountV1, OutboxBackoffPolicyV1, OutboxDelayMsV1, OutboxEntryV1,
@@ -21,26 +39,31 @@ use std.common.incident.outbox_v1.{
     default_outbox_backoff_policy_v1, outbox_decide_v1
 }
 use std.common.json.value.{
-    JsonValue, json_parse_value, json_value_as_array, json_value_as_i64, json_value_field,
-    json_value_object_from, json_value_serialize, json_value_str_array, json_value_text_or
+    JsonValue, json_parse_value, json_value_as_array, json_value_as_bool, json_value_as_i64, json_value_field,
+    json_value_items, json_value_object_from, json_value_serialize, json_value_str_array, json_value_text_or
 }
 use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
-use std.nogc_sync_mut.incident.outbox_store_v1.{OutboxStoreV1}
-use std.nogc_sync_mut.package.lockfile.{format_iso8601_from_micros}
+use std.nogc_sync_mut.incident.outbox_store_v1.{OUTBOX_ENTRY_CHANGED_V1, OutboxStoreV1}
 use app.incident_report.github_exchange.{GitHubExchangeResponseV1, GitHubExchangeV1}
 use app.incident_report.publication.{
     IncidentPublicationV1, incident_publication_decode_v1, incident_publication_input_v1
 }
 
 pub val GITHUB_WORKER_SETTLE_US: i64 = 600000000
-const _DAY_US: i64 = 86400000000
+const _MARKER: text = "<!-- simple-idempotency-key:"
 const _PAGE_SIZE: i64 = 100
-const _MAX_PAGES: i64 = 10
+const _MAX_PAGES: i64 = 100
 
 pub struct GitHubWorkerConfigV1:
     outbox_dir: text
     policy: GitHubPolicyV1
     settle_us: i64
+    # Digests from github_worker_preview_v1; read in AuthorizedHumanApproved only.
+    approved: [text]
+
+pub struct GitHubPreviewV1:
+    digest: text
+    draft: GitHubIssueDraftV1
 
 pub struct GitHubWorkerReportV1:
     created: i64
@@ -53,13 +76,17 @@ pub struct GitHubWorkerReportV1:
     failed: i64
     # Undeliverable as queued (undecodable payload or refused by policy).
     blocked: i64
+    # Waiting for a person to approve the previewed draft.
+    unapproved: i64
+    # Gave up for good; nothing retries these.
+    exhausted: i64
     # Why the pass ended early; "" when it saw every entry.
     stopped: text
 
 enum _LookupV1:
     Found(number: i64)
     Absent
-    Unknown(status: i64)
+    Unknown
 
 fn _is_authorized(policy: GitHubPolicyV1) -> bool:
     policy.mode == GitHubPublishModeV1.AuthorizedPrivate or policy.mode == GitHubPublishModeV1.AuthorizedHumanApproved
@@ -76,30 +103,19 @@ fn _ref_number(policy: GitHubPolicyV1, external_ref: text) -> i64:
 fn _issue_ref(policy: GitHubPolicyV1, number: i64) -> GitHubIssueRefV1:
     GitHubIssueRefV1(repo: policy.repo, issue_number: GitHubIssueNumberV1(value: number), url: "")
 
-fn _lookup(exchange: GitHubExchangeV1, policy: GitHubPolicyV1, issue_key: text, filter: text) -> _LookupV1:
-    val marker = "<!-- simple-idempotency-key:{issue_key} -->"
-    var page = 1
-    while page <= _MAX_PAGES:
-        val response = exchange.send("GET",
-            "/repos/{policy.repo.value}/issues?state=all&per_page={_PAGE_SIZE}&page={page}&{filter}", "")
-        if response.status != 200:
-            return _LookupV1.Unknown(status: response.status)
-        val issues = match json_parse_value(response.body):
-            case Err(_): return _LookupV1.Unknown(status: -1)
-            case Ok(parsed):
-                match json_value_as_array(parsed):
-                    case Some(items): items
-                    case None: return _LookupV1.Unknown(status: -1)
-        for issue in issues:
-            if json_value_text_or(json_value_field(issue, "body"), "").contains(marker):
-                val number = json_value_as_i64(json_value_field(issue, "number")) ?? 0
-                if number > 0:
-                    return _LookupV1.Found(number: number)
-        if issues.len() < _PAGE_SIZE:
-            return _LookupV1.Absent
-        page = page + 1
-    # The listing was cut off: absence is not proven.
-    _LookupV1.Unknown(status: 200)
+fn _marker_key(body: text) -> text:
+    val at = body.index_of(_MARKER) ?? -1
+    if at < 0:
+        return ""
+    val tail = body.substring(at + _MARKER.byte_len())
+    val end = tail.index_of(" -->") ?? -1
+    if end < 0: "" else: tail.substring(0, end)
+
+fn _label_names(issue: JsonValue) -> [text]:
+    var names: [text] = []
+    for label in json_value_items(json_value_field(issue, "labels")):
+        names.push(json_value_text_or(json_value_field(label, "name"), ""))
+    names
 
 fn _create_body(draft: GitHubIssueDraftV1) -> text:
     json_value_serialize(json_value_object_from([
@@ -111,16 +127,45 @@ fn _create_body(draft: GitHubIssueDraftV1) -> text:
 fn _is_closing(state: GitHubTargetStateV1) -> bool:
     state == GitHubTargetStateV1.VerifiedClosed or state == GitHubTargetStateV1.Wontfix
 
-# Title and labels are left alone: people edit them after the issue exists.
-fn _update_body(draft: GitHubIssueDraftV1) -> text:
+# Changes the state only: the state label and the state line this worker wrote.
+# Everything else in the issue may have been edited by people since.
+fn _update_body(draft: GitHubIssueDraftV1, regression_test_id: text, issue: JsonValue) -> text:
+    val state = github_target_state_to_text(draft.target_state)
+    var labels: [text] = []
+    for name in _label_names(issue):
+        if not name.starts_with("state:"):
+            labels.push(name)
+    labels.push("state:" + state)
     var pairs: [(text, JsonValue)] = [
-        ("body", JsonValue.Str(draft.body)),
+        ("labels", json_value_str_array(labels)),
         ("state", JsonValue.Str(if _is_closing(draft.target_state): "closed" else: "open"))
     ]
     if _is_closing(draft.target_state):
         pairs.push(("state_reason", JsonValue.Str(
             if draft.target_state == GitHubTargetStateV1.Wontfix: "not_planned" else: "completed")))
+    val body = json_value_text_or(json_value_field(issue, "body"), "")
+    var lines: [text] = []
+    var replaced = false
+    for line in body.split("\n"):
+        if replaced or not line.starts_with("- State: `"):
+            lines.push(line)
+            continue
+        replaced = true
+        val line_end = if line.ends_with("\r"): "\r" else: ""
+        lines.push("- State: `{state}`" + line_end)
+        if regression_test_id != "" and not body.contains("- Regression Test: "):
+            for drafted in draft.body.split("\n"):
+                if drafted.starts_with("- Regression Test: "):
+                    lines.push(drafted + line_end)
+    if replaced:
+        pairs.push(("body", JsonValue.Str(lines.join("\n"))))
     json_value_serialize(json_value_object_from(pairs))
+
+fn _draft_digest(entry: OutboxEntryV1, draft: GitHubIssueDraftV1) -> text:
+    sha256_u8_hex(json_value_serialize(json_value_str_array([
+        entry.entry_id.value, draft.repo.value, draft.title, draft.body, draft.labels.join("\n"),
+        github_target_state_to_text(draft.target_state)
+    ])).bytes())
 
 fn _backoff(retry_after_s: i64) -> OutboxBackoffPolicyV1:
     val policy = default_outbox_backoff_policy_v1()
@@ -143,13 +188,18 @@ class _PassV1:
     clock: fn() -> i64
     store: OutboxStoreV1
     report: GitHubWorkerReportV1
+    # One listing per pass: marker key -> issue number, or 0 for an issue of ours
+    # that lost its label. It is newer than every entry this pass has read.
+    listed: Dict<text, i64>
+    listed_at_us: i64
 
     fn _now() -> OutboxTimestampUsV1:
         val clock = self.clock
         OutboxTimestampUsV1(value: clock())
 
     # Returns the issue number once the ack is durable, else 0. An entry whose
-    # ack fails stays uncertain and is reconciled by lookup.
+    # ack fails stays uncertain and is reconciled by lookup. This is not refused
+    # when the entry changed: the issue exists, whoever sent it.
     me _ack(entry: OutboxEntryV1, number: i64) -> i64:
         match self.store.mark_acked(entry.entry_id, _external_ref(self.config.policy, number), self._now()):
             case Ok(_): number
@@ -157,46 +207,120 @@ class _PassV1:
                 self.report.stopped = "outbox_write_failed"
                 0
 
+    me _refused(reason: text):
+        if reason == OUTBOX_ENTRY_CHANGED_V1:
+            # Another worker owns the entry now; its state stands.
+            self.report.held = self.report.held + 1
+        else:
+            self.report.stopped = "outbox_write_failed"
+
+    # `entry` is the state this decision was made from.
     me _fail(entry: OutboxEntryV1, reason: text, retry_after_s: i64):
-        match self.store.mark_retryable_failure(entry.entry_id, _backoff(retry_after_s), reason, self._now()):
+        match self.store.mark_retryable_failure(entry.entry_id, _backoff(retry_after_s), reason, self._now(), Some(entry)):
             case Ok(_): self.report.failed = self.report.failed + 1
-            case Err(_): self.report.stopped = "outbox_write_failed"
+            case Err(refusal): self._refused(refusal)
+
+    me _get(path: text, what: text) -> JsonValue?:
+        val response = self.exchange.send("GET", path, "")
+        if response.status == 200:
+            if val Ok(parsed) = json_parse_value(response.body):
+                return Some(parsed)
+        self.report.stopped = "{what}, status {response.status}"
+        None
+
+    # Asked before every write: visibility can change between two of them.
+    me _repository_accepts() -> bool:
+        if self.config.policy.mode != GitHubPublishModeV1.AuthorizedPrivate:
+            return true
+        val repo = self.config.policy.repo.value
+        match self._get("/repos/" + repo, "repository visibility unknown"):
+            case None: false
+            case Some(found):
+                val is_private = json_value_as_bool(json_value_field(found, "private")) ?? false
+                if (is_private and json_value_text_or(json_value_field(found, "visibility"), "") == "private" and
+                        json_value_text_or(json_value_field(found, "full_name"), "").lower() == repo.lower()):
+                    return true
+                self.report.stopped = "repository is not private"
+                false
 
     me _send(entry: OutboxEntryV1, method: text, path: text, json_body: text, known: i64) -> i64:
-        if self.store.mark_in_flight(entry.entry_id, self._now()).is_err():
-            # Another worker claimed it, or the claim is not durable: do not send.
-            self.report.held = self.report.held + 1
+        if not self._repository_accepts():
             return 0
+        val claimed = match self.store.mark_in_flight(entry.entry_id, self._now(), Some(entry)):
+            case Ok(value): value
+            case Err(refusal):
+                self._refused(refusal)
+                return 0
         val response = self.exchange.send(method, path, json_body)
         if response.status >= 200 and response.status < 300:
             val number = if known > 0: known else: _response_number(response)
             if number > 0:
                 return self._ack(entry, number)
         if _is_definite_failure(response.status):
-            self._fail(entry, "github http {response.status}", response.retry_after_s)
+            self._fail(claimed, "github http {response.status}", response.retry_after_s)
             if _stops_pass(response.status):
                 self.report.stopped = "github http {response.status}"
             return 0
-        self.report.held = self.report.held + 1
-        if self.store.mark_uncertain(entry.entry_id, "github outcome unknown, status {response.status}", self._now()).is_err():
-            self.report.stopped = "outbox_write_failed"
+        match self.store.mark_uncertain(entry.entry_id, "github outcome unknown, status {response.status}", self._now(), Some(claimed)):
+            case Ok(_): self.report.held = self.report.held + 1
+            case Err(refusal): self._refused(refusal)
         0
 
-    me _find(issue_key: text, known: i64, filter: text) -> _LookupV1:
+    # Filtered by account, not by label: GitHub drops labels when the credential
+    # may not set them, and an issue missed here would become a duplicate.
+    # Oldest first, so that a new issue cannot shift the pages being read.
+    me _list_issues() -> bool:
+        val started = self._now().value
+        val login = match self._get("/user", "github account unknown"):
+            case None: return false
+            case Some(user): json_value_text_or(json_value_field(user, "login"), "")
+        if login == "":
+            self.report.stopped = "github account unknown, status 200"
+            return false
+        val policy = self.config.policy
+        var page = 1
+        while page <= _MAX_PAGES:
+            val query = "creator={_query_escape(login)}&state=all&sort=created&direction=asc&per_page={_PAGE_SIZE}&page={page}"
+            val issues = match self._get("/repos/{policy.repo.value}/issues?{query}", "github lookup failed"):
+                case None: return false
+                case Some(parsed):
+                    match json_value_as_array(parsed):
+                        case Some(items): items
+                        case None:
+                            self.report.stopped = "github lookup failed, status 200"
+                            return false
+            for issue in issues:
+                val key = _marker_key(json_value_text_or(json_value_field(issue, "body"), ""))
+                val creator = json_value_text_or(json_value_field(json_value_field(issue, "user"), "login"), "")
+                if key == "" or creator != login:
+                    continue
+                val number = json_value_as_i64(json_value_field(issue, "number")) ?? 0
+                val labelled = _label_names(issue).contains(policy.label_prefix)
+                val earlier = if self.listed.contains_key(key): self.listed[key] else: 0
+                if earlier == 0:
+                    self.listed[key] = if labelled: number else: 0
+            if issues.len() < _PAGE_SIZE:
+                self.listed_at_us = started
+                return true
+            page = page + 1
+        # The listing was cut off: absence is not proven.
+        self.report.stopped = "github lookup incomplete"
+        false
+
+    me _find(issue_key: text, known: i64) -> _LookupV1:
         if known > 0:
             return _LookupV1.Found(number: known)
-        val found = _lookup(self.exchange, self.config.policy, issue_key, filter)
-        match found:
-            case _LookupV1.Unknown(status): self.report.stopped = "github lookup failed, status {status}"
-            case _: pass
-        found
+        if self.listed_at_us < 0 and not self._list_issues():
+            return _LookupV1.Unknown
+        if not self.listed.contains_key(issue_key):
+            return _LookupV1.Absent
+        if self.listed[issue_key] > 0:
+            return _LookupV1.Found(number: self.listed[issue_key])
+        # Ours, but without the label: neither link it nor create a second one.
+        _LookupV1.Unknown
 
     me _reconcile(entry: OutboxEntryV1, publication: IncidentPublicationV1, issue_key: text, known: i64) -> i64:
-        # Filtered by time, not label: GitHub drops labels when the credential
-        # may not set them, and a missed issue here would become a duplicate.
-        val since = entry.created_at_us.value - _DAY_US
-        val since_text = format_iso8601_from_micros(if since < 0: 0 else: since)
-        match self._find(issue_key, known, "since={since_text}"):
+        match self._find(issue_key, known):
             case _LookupV1.Found(number):
                 if publication.target_state == GitHubTargetStateV1.Open:
                     self.report.linked = self.report.linked + 1
@@ -204,25 +328,44 @@ class _PassV1:
                 # An update only sets values, so it is safe to send again.
                 self._fail(entry, "update outcome unknown; resending", 0)
             case _LookupV1.Absent:
-                if self._now().value - entry.updated_at_us.value < self.config.settle_us:
+                if self.listed_at_us - entry.updated_at_us.value < self.config.settle_us:
                     self.report.held = self.report.held + 1
                 else:
                     self._fail(entry, "no issue exists after the settle window", 0)
-            case _LookupV1.Unknown(_):
+            case _LookupV1.Unknown:
                 self.report.held = self.report.held + 1
         0
+
+    me _update(entry: OutboxEntryV1, publication: IncidentPublicationV1, issue_path: text, number: i64, draft: GitHubIssueDraftV1) -> i64:
+        val response = self.exchange.send("GET", issue_path, "")
+        if _is_definite_failure(response.status) and not _stops_pass(response.status):
+            self._fail(entry, "github http {response.status}", 0)
+            return 0
+        val issue = match json_parse_value(response.body):
+            case Ok(parsed): parsed
+            case Err(_): JsonValue.Null
+        if response.status != 200 or (json_value_as_i64(json_value_field(issue, "number")) ?? 0) != number:
+            self.report.stopped = "issue unreadable, status {response.status}"
+            return 0
+        self._send(entry, "PATCH", issue_path, _update_body(draft, publication.regression_test_id, issue), number)
 
     me _publish(entry: OutboxEntryV1, publication: IncidentPublicationV1, issue_key: text, known: i64) -> i64:
         val policy = self.config.policy
         match github_plan_publication_v1(policy, incident_publication_input_v1(publication, None, None)):
-            case GitHubReconcileActionV1.CreateNew(_, _): pass
+            case GitHubReconcileActionV1.CreateNew(draft, _):
+                if (policy.mode == GitHubPublishModeV1.AuthorizedHumanApproved and
+                        not self.config.approved.contains(_draft_digest(entry, draft))):
+                    self.report.unapproved = self.report.unapproved + 1
+                    return 0
             case _:
                 self.report.blocked = self.report.blocked + 1
                 return 0
-        val existing = match self._find(issue_key, known, "labels=" + _query_escape(policy.label_prefix)):
+        val existing = match self._find(issue_key, known):
             case _LookupV1.Found(number): Some(_issue_ref(policy, number))
             case _LookupV1.Absent: None
-            case _LookupV1.Unknown(_): return 0
+            case _LookupV1.Unknown:
+                self.report.held = self.report.held + 1
+                return 0
         val issues_path = "/repos/{policy.repo.value}/issues"
         match github_plan_publication_v1(policy, incident_publication_input_v1(publication, existing, None)):
             case GitHubReconcileActionV1.LinkExisting(issue, _):
@@ -230,7 +373,7 @@ class _PassV1:
                 self._ack(entry, issue.issue_number.value)
             case GitHubReconcileActionV1.UpdateTransition(issue, draft):
                 val number = issue.issue_number.value
-                val acked = self._send(entry, "PATCH", "{issues_path}/{number}", _update_body(draft), number)
+                val acked = self._update(entry, publication, "{issues_path}/{number}", number, draft)
                 if acked > 0:
                     self.report.updated = self.report.updated + 1
                 acked
@@ -267,11 +410,11 @@ fn _entries_in_order(store: OutboxStoreV1, policy: GitHubPolicyV1) -> [OutboxEnt
         else: 0
     )
 
-pub fn github_worker_preview_v1(config: GitHubWorkerConfigV1) -> [GitHubIssueDraftV1]:
+pub fn github_worker_preview_v1(config: GitHubWorkerConfigV1) -> [GitHubPreviewV1]:
     """Drafts for the pending entries. No network, credential or outbox change."""
     val policy = GitHubPolicyV1(mode: GitHubPublishModeV1.DryRun, repo: config.policy.repo,
         label_prefix: config.policy.label_prefix)
-    var drafts: [GitHubIssueDraftV1] = []
+    var drafts: [GitHubPreviewV1] = []
     for entry in _entries_in_order(OutboxStoreV1.default_at(config.outbox_dir), policy):
         if entry.status != OutboxStatusV1.Pending:
             continue
@@ -279,7 +422,8 @@ pub fn github_worker_preview_v1(config: GitHubWorkerConfigV1) -> [GitHubIssueDra
             case Err(_): pass
             case Ok(publication):
                 match github_plan_publication_v1(policy, incident_publication_input_v1(publication, None, None)):
-                    case GitHubReconcileActionV1.DryRunPreview(draft): drafts.push(draft)
+                    case GitHubReconcileActionV1.DryRunPreview(draft):
+                        drafts.push(GitHubPreviewV1(digest: _draft_digest(entry, draft), draft: draft))
                     case _: pass
     drafts
 
@@ -292,7 +436,9 @@ pub fn github_worker_pass_v1(
     """Deliver what is due, once. The caller schedules the passes."""
     var pass_state = _PassV1(config: config, exchange: exchange, clock: clock,
         store: OutboxStoreV1.default_at(config.outbox_dir),
-        report: GitHubWorkerReportV1(created: 0, updated: 0, linked: 0, held: 0, failed: 0, blocked: 0, stopped: ""))
+        report: GitHubWorkerReportV1(created: 0, updated: 0, linked: 0, held: 0, failed: 0, blocked: 0,
+            unapproved: 0, exhausted: 0, stopped: ""),
+        listed: {}, listed_at_us: -1)
     if not _is_authorized(config.policy):
         pass_state.report.stopped = "github publication is not authorized"
         return pass_state.report
@@ -300,6 +446,8 @@ pub fn github_worker_pass_v1(
     var publications: [IncidentPublicationV1?] = []
     var known: Dict<text, i64> = {}
     for entry in entries:
+        if entry.status == OutboxStatusV1.Exhausted:
+            pass_state.report.exhausted = pass_state.report.exhausted + 1
         match incident_publication_decode_v1(entry.payload_sdn):
             case Err(_): publications.push(None)
             case Ok(publication):

@@ -37,41 +37,72 @@ class FakeGitHub:
     creates: i64
     updates: i64
     calls: i64
-    last_get: text
+    last_list: text
+    last_create: text
     last_update: text
     # "" | "drop_response" (acts, then the response is lost) | "http_<n>" (does not act)
     fault: text
-    fault_method: text
+    # The fault applies to requests whose "METHOD path" starts with this.
+    fault_on: text
     retry_after_s: i64
+    repository: text
 
     static fn new() -> FakeGitHub:
         FakeGitHub(token: SENTINEL, issues: [], creates: 0, updates: 0, calls: 0,
-            last_get: "", last_update: "", fault: "", fault_method: "POST", retry_after_s: 0)
+            last_list: "", last_create: "", last_update: "", fault: "", fault_on: "POST", retry_after_s: 0,
+            repository: _repository(true, "private", "org/simple"))
+
+fn _repository(is_private: bool, visibility: text, full_name: text) -> text:
+    json_value_serialize(json_value_object_from([("private", JsonValue.Bool(is_private)),
+        ("visibility", JsonValue.Str(visibility)), ("full_name", JsonValue.Str(full_name))]))
+
+fn _issue(number: i64, login: text, labels: [text], body: text) -> JsonValue:
+    var named: [JsonValue] = []
+    for label in labels:
+        named.push(json_value_object_from([("name", JsonValue.Str(label))]))
+    json_value_object_from([("number", JsonValue.Int(number)), ("body", JsonValue.Str(body)),
+        ("user", json_value_object_from([("login", JsonValue.Str(login))])), ("labels", JsonValue.Array(named))])
+
+fn _reply(body: text) -> GitHubExchangeResponseV1:
+    GitHubExchangeResponseV1(status: 200, retry_after_s: 0, body: body)
 
 impl GitHubExchangeV1 for FakeGitHub:
     me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1:
         self.calls = self.calls + 1
-        val faulty = self.fault != "" and self.fault_method == method
+        val faulty = self.fault != "" and "{method} {path}".starts_with(self.fault_on)
         if faulty and self.fault.starts_with("http_"):
             return GitHubExchangeResponseV1(status: self.fault.substring(5).parse_i64() ?? 0,
                 retry_after_s: self.retry_after_s, body: "bad credentials: Bearer {self.token}")
+        if path == "/user":
+            return _reply("\{\"login\":\"reporter\"\}")
+        if path == "/repos/org/simple":
+            return _reply(self.repository)
+        if method == "GET" and path.contains("?"):
+            self.last_list = path
+            return _reply(json_value_serialize(JsonValue.Array(self.issues)))
         if method == "GET":
-            self.last_get = path
-            return GitHubExchangeResponseV1(status: 200, retry_after_s: 0,
-                body: json_value_serialize(JsonValue.Array(self.issues)))
+            for issue in self.issues:
+                if path == "/repos/org/simple/issues/{json_value_as_i64(json_value_field(issue, "number")) ?? 0}":
+                    return _reply(json_value_serialize(issue))
+            return GitHubExchangeResponseV1(status: 404, retry_after_s: 0, body: "")
         var number = 7
         if method == "POST":
             self.creates = self.creates + 1
             number = 6 + self.creates
+            self.last_create = json_body
             val sent = json_parse_value(json_body).unwrap()
-            self.issues.push(json_value_object_from([
-                ("number", JsonValue.Int(number)), ("body", json_value_field(sent, "body"))]))
+            var labels: [text] = []
+            for label in json_value_items(json_value_field(sent, "labels")):
+                labels.push(json_value_text_or(label, ""))
+            self.issues.push(_issue(number, "reporter", labels, json_value_text_or(json_value_field(sent, "body"), "")))
         else:
             self.updates = self.updates + 1
             self.last_update = path + " " + json_body
         if faulty:
             return GitHubExchangeResponseV1(status: -1, retry_after_s: 0, body: "reset, sent Bearer {self.token}")
-        GitHubExchangeResponseV1(status: 200, retry_after_s: 0, body: "\{\"number\":{number},\"token\":\"{self.token}\"\}")
+        _reply("\{\"number\":{number},\"token\":\"{self.token}\"\}")
+
+val MARKER: text = "<!-- simple-idempotency-key:gh:org/simple:bug_42 -->"
 
 fn _record(occ: text) -> IncidentRecordV1:
     IncidentRecordV1(
@@ -103,7 +134,7 @@ fn _config(root: text, mode: GitHubPublishModeV1) -> GitHubWorkerConfigV1:
     val base = github_default_policy_v1("org/simple")
     GitHubWorkerConfigV1(outbox_dir: root + "/outbox",
         policy: GitHubPolicyV1(mode: mode, repo: base.repo, label_prefix: base.label_prefix),
-        settle_us: GITHUB_WORKER_SETTLE_US)
+        settle_us: GITHUB_WORKER_SETTLE_US, approved: [])
 
 fn _deliver(root: text, hub: FakeGitHub) -> GitHubWorkerReportV1:
     github_worker_pass_v1(_config(root, GitHubPublishModeV1.AuthorizedPrivate), hub, _clock)
@@ -121,6 +152,23 @@ fn _all_text(dir: text) -> text:
         out = out + base + "\n" + (if is_dir(path): _all_text(path) else: file_read(path))
     out
 
+var _race_root: text = ""
+var _race_armed: bool = false
+
+class RacingHub:
+    inner: FakeGitHub
+
+impl GitHubExchangeV1 for RacingHub:
+    me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1:
+        val listed = self.inner.send(method, path, json_body)
+        if path.contains("?") and _race_armed:
+            _race_armed = false
+            expect(_deliver(_race_root, self.inner).failed).to_equal(1)
+            _now_us = _now_us + 60000000
+            var store = OutboxStoreV1.default_at(_race_root + "/outbox")
+            store.mark_in_flight(_entries(_race_root)[0].entry_id, OutboxTimestampUsV1(value: _now_us)).unwrap()
+        listed
+
 describe "incident GitHub outbox worker":
     it "publishes a queued entry once and leaves it alone afterwards":
         # @req REPORT-04
@@ -131,7 +179,7 @@ describe "incident GitHub outbox worker":
         val first = _deliver(root, hub)
         expect(first.created).to_equal(1)
         expect(first.stopped).to_equal("")
-        expect(hub.last_get).to_contain("labels=simple-incident")
+        expect(hub.last_list).to_equal("/repos/org/simple/issues?creator=reporter&state=all&sort=created&direction=asc&per_page=100&page=1")
         val entry = _entries(root)[0]
         expect(entry.status == OutboxStatusV1.Acked).to_equal(true)
         expect(entry.external_ref).to_equal("github:org/simple#7")
@@ -179,7 +227,6 @@ describe "incident GitHub outbox worker":
         expect(_entries(root)[0].last_error).to_equal("github outcome unknown, status -1")
         hub.fault = ""
         expect(_deliver(root, hub).linked).to_equal(1)
-        expect(hub.last_get).to_contain("since=2027-01-14T08:00:00Z")
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#7")
         expect(hub.creates).to_equal(1)
         dir_remove_all(root)
@@ -194,8 +241,7 @@ describe "incident GitHub outbox worker":
         var store = OutboxStoreV1.default_at(root + "/outbox")
         val in_flight = store.mark_in_flight(_entries(root)[0].entry_id, OutboxTimestampUsV1(value: T0)).unwrap()
         val in_flight_disk = file_read(pending_file)
-        hub.issues.push(json_value_object_from([("number", JsonValue.Int(41)),
-            ("body", JsonValue.Str("x\n<!-- simple-idempotency-key:gh:org/simple:bug_42 -->\n"))]))
+        hub.issues.push(_issue(41, "reporter", ["simple-incident"], "x\n" + MARKER + "\n"))
         expect(_deliver(root, hub).linked).to_equal(1)
         expect(_entries(root)[0].external_ref).to_equal("github:org/simple#41")
         expect(hub.creates).to_equal(0)
@@ -221,15 +267,20 @@ describe "incident GitHub outbox worker":
         val root = _setup("lookup")
         var hub = FakeGitHub.new()
         _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
-        hub.fault = "http_502"
-        hub.fault_method = "GET"
-        expect(_deliver(root, hub).stopped).to_equal("github lookup failed, status 502")
+        for step_path in [("GET /user", "github account unknown, status 502"),
+                ("GET /repos/org/simple/issues", "github lookup failed, status 502"),
+                ("GET /repos/org/simple", "github lookup failed, status 502")]:
+            hub.fault = "http_502"
+            hub.fault_on = step_path.0
+            expect(_deliver(root, hub).stopped).to_equal(step_path.1)
         expect(_entries(root)[0].status == OutboxStatusV1.Pending).to_equal(true)
         expect(_entries(root)[0].attempts.value).to_equal(0)
         hub.fault = ""
+        # Every page is full, so the end of the listing is never seen.
         while hub.issues.len() < 100:
-            hub.issues.push(json_value_object_from([("number", JsonValue.Int(1)), ("body", JsonValue.Null)]))
-        expect(_deliver(root, hub).stopped).to_equal("github lookup failed, status 200")
+            hub.issues.push(_issue(1, "reporter", [], ""))
+        expect(_deliver(root, hub).stopped).to_equal("github lookup incomplete")
+        expect(hub.last_list).to_end_with("&page=100")
         expect(hub.creates).to_equal(0)
         dir_remove_all(root)
 
@@ -245,6 +296,7 @@ describe "incident GitHub outbox worker":
         expect(report.created).to_equal(1)
         expect(report.updated).to_equal(1)
         expect(hub.last_update).to_start_with("/repos/org/simple/issues/7 ")
+        expect(hub.last_update).to_contain("- State: `closed`\\n- Regression Test: `gc_spec`\\n")
         expect(hub.last_update).to_contain("\"state\":\"closed\"")
         expect(hub.last_update).to_contain("\"state_reason\":\"completed\"")
         expect(hub.creates).to_equal(1)
@@ -265,7 +317,7 @@ describe "incident GitHub outbox worker":
         expect(hub.calls).to_equal(0)
         val drafts = github_worker_preview_v1(_config(root, GitHubPublishModeV1.DryRun))
         expect(drafts.len()).to_equal(1)
-        expect(drafts[0].idempotency_key).to_equal("gh:org/simple:bug_42")
+        expect(drafts[0].draft.idempotency_key).to_equal("gh:org/simple:bug_42")
         expect(_entries(root)[0].status == OutboxStatusV1.Pending).to_equal(true)
         dir_remove_all(root)
 
@@ -296,4 +348,150 @@ describe "incident GitHub outbox worker":
         expect(hub.calls).to_equal(0)
         expect(github_retry_after_s_v1("Date: x\r\nRetry-After: 42\r\n")).to_equal(42)
         expect(github_retry_after_s_v1("Retry-After: soon\r\n")).to_equal(0)
+        dir_remove_all(root)
+
+    it "refuses to undo another worker's live claim":
+        # @req REPORT-04
+        val root = _setup("race")
+        var hub = FakeGitHub.new()
+        _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
+        var store = OutboxStoreV1.default_at(root + "/outbox")
+        store.mark_in_flight(_entries(root)[0].entry_id, OutboxTimestampUsV1(value: T0)).unwrap()
+        _now_us = T0 + GITHUB_WORKER_SETTLE_US
+        step("While B lists, A gives the entry up; a later A pass claims it and is sending")
+        _race_root = root
+        _race_armed = true
+        val b = github_worker_pass_v1(_config(root, GitHubPublishModeV1.AuthorizedPrivate), RacingHub(inner: hub), _clock)
+        expect(_race_armed).to_equal(false)
+        expect(b.held).to_equal(1)
+        expect(b.failed).to_equal(0)
+        expect(b.stopped).to_equal("")
+        expect(_entries(root)[0].status == OutboxStatusV1.InFlightUncertain).to_equal(true)
+        expect(_entries(root)[0].attempts.value).to_equal(2)
+        step("A third pass holds; then A's create lands and is linked")
+        _now_us = _now_us + 10000000
+        expect(_deliver(root, hub).held).to_equal(1)
+        expect(hub.creates).to_equal(0)
+        hub.issues.push(_issue(51, "reporter", ["simple-incident"], MARKER))
+        expect(_deliver(root, hub).linked).to_equal(1)
+        expect(_entries(root)[0].external_ref).to_equal("github:org/simple#51")
+        expect(hub.creates).to_equal(0)
+        dir_remove_all(root)
+
+    it "keeps reporting an exhausted entry":
+        # @req REPORT-03
+        val root = _setup("exhausted")
+        var hub = FakeGitHub.new()
+        _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
+        hub.fault = "http_422"
+        for attempt in 1..6:
+            val report = _deliver(root, hub)
+            expect(report.failed).to_equal(1)
+            expect(report.exhausted).to_equal(0)
+            expect(_entries(root)[0].attempts.value).to_equal(attempt)
+            _now_us = _now_us + 600000000
+        expect(_entries(root)[0].status == OutboxStatusV1.Exhausted).to_equal(true)
+        hub.fault = ""
+        for again in 0..2:
+            val report = _deliver(root, hub)
+            expect(report.exhausted).to_equal(1)
+            expect(report.created).to_equal(0)
+        expect(hub.creates).to_equal(0)
+        dir_remove_all(root)
+
+    it "writes nothing in private mode unless GitHub says the repository is private":
+        # @req REPORT-04
+        val root = _setup("visibility")
+        var hub = FakeGitHub.new()
+        _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
+        for answer in [
+            (_repository(false, "public", "org/simple"), "repository is not private"),
+            (_repository(true, "internal", "org/simple"), "repository is not private"),
+            (_repository(true, "private", "org/other"), "repository is not private"),
+            ("\{\}", "repository is not private"),
+            ("not json", "repository visibility unknown, status 200")
+        ]:
+            hub.repository = answer.0
+            expect(_deliver(root, hub).stopped).to_equal(answer.1)
+        hub.repository = _repository(true, "private", "org/simple")
+        hub.fault = "http_404"
+        hub.fault_on = "GET /repos/org/simple"
+        hub.issues = []
+        expect(_deliver(root, hub).stopped).to_equal("github lookup failed, status 404")
+        expect(hub.creates).to_equal(0)
+        expect(_entries(root)[0].status == OutboxStatusV1.Pending).to_equal(true)
+        expect(_entries(root)[0].attempts.value).to_equal(0)
+        hub.fault = ""
+        expect(_deliver(root, hub).created).to_equal(1)
+        dir_remove_all(root)
+
+    it "sends only the previewed drafts in human-approved mode":
+        # @req REPORT-04
+        val root = _setup("approved")
+        var hub = FakeGitHub.new()
+        hub.repository = _repository(false, "public", "org/simple")
+        _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
+        var config = _config(root, GitHubPublishModeV1.AuthorizedHumanApproved)
+        val previews = github_worker_preview_v1(config)
+        expect(previews.len()).to_equal(1)
+        expect(previews[0].digest.byte_len()).to_equal(64)
+        step("Queue another bug after the preview")
+        incident_queue_publication_v1(root + "/spool", root + "/outbox", github_default_policy_v1("org/simple"),
+            OccurrenceIdV1(value: "occ_2"), "bug_43", GitHubTargetStateV1.Open, "", OutboxTimestampUsV1(value: T0)).unwrap()
+        expect(github_worker_pass_v1(config, hub, _clock).unapproved).to_equal(2)
+        expect(hub.calls).to_equal(0)
+        config.approved = [previews[0].digest]
+        val report = github_worker_pass_v1(config, hub, _clock)
+        expect(report.created).to_equal(1)
+        expect(report.unapproved).to_equal(1)
+        expect(hub.creates).to_equal(1)
+        val sent = json_value_text_or(json_value_field(json_parse_value(hub.last_create).unwrap(), "body"), "")
+        expect(sent).to_equal(previews[0].draft.body)
+        dir_remove_all(root)
+
+    it "sends no mention, image or HTML from the summary":
+        # @req REPORT-04
+        val root = _setup("markdown")
+        var spool = OccurrenceStoreV1.default_at(root + "/spool")
+        var record = _record("occ_3")
+        record.summary = "cc @octocat ![p](https://evil.example/b.png) <img src=x>"
+        spool.write_occurrence(record).unwrap()
+        var hub = FakeGitHub.new()
+        _queue(root, "occ_3", GitHubTargetStateV1.Open, "").unwrap()
+        expect(_deliver(root, hub).created).to_equal(1)
+        val body = json_value_text_or(json_value_field(hub.issues[0], "body"), "")
+        expect(body.contains("@octocat")).to_equal(false)
+        val at = body.index_of("cc @") ?? -1
+        # The three bytes after "@" are U+200B.
+        expect([body.byte_at(at + 4) as i64, body.byte_at(at + 5) as i64, body.byte_at(at + 6) as i64]).to_equal([226, 128, 139])
+        expect(body.contains("octocat ! [p](https://evil.example/b.png) &lt;img src=x>")).to_equal(true)
+        expect(body.contains("![")).to_equal(false)
+        expect(body.contains("<img")).to_equal(false)
+        dir_remove_all(root)
+
+    it "accepts a marker only on our own labelled issue":
+        # @req REPORT-04
+        val root = _setup("spoof")
+        var hub = FakeGitHub.new()
+        _queue(root, "occ_1", GitHubTargetStateV1.Open, "").unwrap()
+        step("Ours without the label: neither linked nor duplicated")
+        hub.issues = [_issue(9, "reporter", [], MARKER)]
+        expect(_deliver(root, hub).held).to_equal(1)
+        expect(hub.creates).to_equal(0)
+        step("Someone else's issue is ignored, even with the label")
+        hub.issues = [_issue(666, "outsider", ["simple-incident"], MARKER)]
+        expect(_deliver(root, hub).created).to_equal(1)
+        expect(_entries(root)[0].external_ref).to_equal("github:org/simple#7")
+        dir_remove_all(root)
+
+    it "keeps human edits when it updates an issue":
+        # @req REPORT-04
+        val root = _setup("edits")
+        var hub = FakeGitHub.new()
+        hub.issues = [_issue(9, "reporter", ["simple-incident", "state:open", "triaged"],
+            MARKER + "\r\n- State: `open`\r\nworkaround added by a person")]
+        _queue(root, "occ_1", GitHubTargetStateV1.Confirmed, "").unwrap()
+        expect(_deliver(root, hub).updated).to_equal(1)
+        val body = json_value_serialize(JsonValue.Str(MARKER + "\r\n- State: `confirmed`\r\nworkaround added by a person"))
+        expect(hub.last_update).to_equal("/repos/org/simple/issues/9 \{\"labels\":[\"simple-incident\",\"triaged\",\"state:confirmed\"],\"state\":\"open\",\"body\":" + body + "\}")
         dir_remove_all(root)

@@ -3,6 +3,11 @@
   serve  --spool DIR --port N
   queue  --spool DIR --outbox DIR --repo OWNER/NAME --occurrence ID --bug ID --state STATE [--regression-test ID]
   work   --outbox DIR --repo OWNER/NAME [--publish disabled|dry-run|private|human-approved]
+         [--approve DIGEST[,DIGEST...]]
+
+`private` refuses any repository GitHub does not report as private.
+`human-approved` sends only the drafts whose digests, printed by `dry-run`, are
+given to --approve. Both print the entries that were given up (`exhausted`).
 
 `serve` reads SIMPLE_INCIDENT_INGEST_TOKEN and refuses to start when a GitHub
 credential is in its environment. Only `work` in an authorized mode reads
@@ -67,16 +72,20 @@ fn _work(argv: [text]) -> Result<(), text>:
     val base = github_default_policy_v1(_flag(argv, "--repo", ""))
     val config = GitHubWorkerConfigV1(outbox_dir: _flag(argv, "--outbox", ""),
         policy: GitHubPolicyV1(mode: mode, repo: base.repo, label_prefix: base.label_prefix),
-        settle_us: GITHUB_WORKER_SETTLE_US)
+        settle_us: GITHUB_WORKER_SETTLE_US, approved: _flag(argv, "--approve", "").split(","))
     if config.outbox_dir == "":
         return Err("--outbox is required")
     if mode == GitHubPublishModeV1.DryRun:
-        for draft in github_worker_preview_v1(config):
-            print "--- {draft.title}\n{draft.body}"
+        for preview in github_worker_preview_v1(config):
+            val draft = preview.draft
+            val labels = draft.labels.join(", ")
+            print "--- {preview.digest}\ntitle: {draft.title}\nlabels: {labels}\n{draft.body}"
         return Ok(())
+    if mode == GitHubPublishModeV1.AuthorizedHumanApproved and _flag(argv, "--approve", "") == "":
+        return Err("human-approved needs --approve with digests from --publish dry-run")
     val exchange = HttpsGitHubExchangeV1.from_env(mode)?
     val report = github_worker_pass_v1(config, exchange, time_now_unix_micros)
-    print "created={report.created} updated={report.updated} linked={report.linked} held={report.held} failed={report.failed} blocked={report.blocked}"
+    print "created={report.created} updated={report.updated} linked={report.linked} held={report.held} failed={report.failed} blocked={report.blocked} unapproved={report.unapproved} exhausted={report.exhausted}"
     if report.stopped != "":
         return Err("pass stopped: {report.stopped}")
     Ok(())
