@@ -206,7 +206,9 @@ fn _surface_const_type_simple_name(type_: Type) -> text:
             if arguments.len() == 0: name else: ""
         case _: ""
 
-fn _surface_const_local_decl_type(name: text, span: Span, module_local: ParserModule, visiting: [text]) -> Type?:
+# These take the owner object: a ParserModule value is copied at every step of
+# the recursion.
+fn _surface_const_local_decl_type(name: text, span: Span, module_local: ModuleSurfaceParserOwner, visiting: [text]) -> Type?:
     if not module_local.constants.contains_key(name):
         return None
     if visiting.contains(name):
@@ -220,7 +222,7 @@ fn _surface_const_local_decl_type(name: text, span: Span, module_local: ParserMo
     next_visiting.push(name)
     _surface_infer_const_type(target.value, span, module_local, next_visiting)
 
-fn _surface_const_nongeneric_record(name: text, module_local: ParserModule) -> bool:
+fn _surface_const_nongeneric_record(name: text, module_local: ModuleSurfaceParserOwner) -> bool:
     if module_local.structs.contains_key(name):
         val st: ParserStruct = module_local.structs[name]
         return st.type_params.len() == 0
@@ -236,7 +238,7 @@ fn _surface_cast_number_name_v1(target: Type) -> text:
         case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64": name
         case _: ""
 
-fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ParserModule, visiting: [text]) -> Type?:
+fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ModuleSurfaceParserOwner, visiting: [text]) -> Type?:
     """Infer syntax type for an unannotated module constant without retaining AST expressions."""
     match expr.kind:
         case ExprKind.IntLit(_):
@@ -359,7 +361,7 @@ fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ParserModule,
             _surface_const_local_decl_type(name, span, module_local, visiting)
         case _: None
 
-fn _surface_const_leaf_ref(expr: Expr, span: Span, module_local: ParserModule, visiting: [text]) -> (bool, Type?, text):
+fn _surface_const_leaf_ref(expr: Expr, span: Span, module_local: ModuleSurfaceParserOwner, visiting: [text]) -> (bool, Type?, text):
     if val settled = _surface_infer_const_type(expr, span, module_local, visiting):
         return (true, Some(settled), "")
     match expr.kind:
@@ -378,7 +380,7 @@ fn _surface_const_leaf_ref(expr: Expr, span: Span, module_local: ParserModule, v
             (true, None, name)
         case _: (false, None, "")
 
-fn _surface_infer_const_ref_chain(expr: Expr, span: Span, module_local: ParserModule, visiting: [text], depth: i64) -> (bool, Type?, [text], i64):
+fn _surface_infer_const_ref_chain(expr: Expr, span: Span, module_local: ModuleSurfaceParserOwner, visiting: [text], depth: i64) -> (bool, Type?, [text], i64):
     if depth > 8:
         return (false, None, [], 0)
     match expr.kind:
@@ -632,14 +634,14 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
         case ExprKind.StructLit(name, _):
             if module_local_opt.is_none(): return None
             val module_local = module_local_opt.unwrap()
-            if _surface_const_nongeneric_record(name, module_local): Some(_surface_const_named_type(name, span)) else: None
+            if _surface_tuple_nongeneric_record_v1(name, module_local): Some(_surface_const_named_type(name, span)) else: None
         case ExprKind.Call(callee, _):
             if expr.explicit_call_types.len() > 0 or module_local_opt.is_none(): return None
             val module_local = module_local_opt.unwrap()
             val call_callee: Expr = callee
             match call_callee.kind:
                 case ExprKind.Ident(name):
-                    if _surface_const_nongeneric_record(name, module_local):
+                    if _surface_tuple_nongeneric_record_v1(name, module_local):
                         return Some(_surface_const_named_type(name, span))
                     if not module_local.functions.contains_key(name): return None
                     val fn_: ParserFunction = module_local.functions[name]
@@ -655,10 +657,6 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
             if not module_local.constants.contains_key(name): return None
             _surface_default_constant_type_v1(module_local.constants[name], span)
         case _: None
-
-fn _surface_untyped_default_type_v1(param: Param, params: [Param], module_local_opt: ParserModule?) -> Type?:
-    if param.has_type_ or not param.has_default: return None
-    _surface_default_type_v1(param.default, params, module_local_opt)
 
 fn _surface_optional_type_name_v1(type_: Type?) -> text:
     if type_.is_none(): "" else: _surface_const_type_simple_name(type_.unwrap())
@@ -1374,7 +1372,7 @@ fn module_surface_callable_from_function_with_context_v1(
     for raw_param in function_.params:
         # ANY-transport hazard sweep round 3: annotated rebind.
         val param: Param = raw_param
-        val default_type = _surface_untyped_default_type_v1(param, function_.params, module_local_opt)
+        val default_type = if param.has_default and not param.has_type_: _surface_default_type_v1(param.default, function_.params, module_local_opt) else: None
         params = params.push(ModuleSurfaceParam(
             name: param.name,
             has_type_: param.has_type_,
@@ -1843,7 +1841,7 @@ pub fn module_surface_from_owner(
                 while pi < callable.params.len():
                     val existing_p: ModuleSurfaceParam = callable.params[pi]
                     val src_p: Param = function_.params[pi]
-                    val default_type = _surface_untyped_default_type_v1(src_p, function_.params, Some(module_local))
+                    val default_type = if src_p.has_default and not src_p.has_type_: _surface_default_type_v1(src_p.default, function_.params, Some(module_local)) else: None
                     rebuilt_params = rebuilt_params.push(ModuleSurfaceParam(
                         name: existing_p.name,
                         has_type_: existing_p.has_type_,
@@ -2047,11 +2045,11 @@ pub fn module_surface_from_owner(
         var inferred_ref_names: [text] = []
         var inferred_array_depth = 0
         if not constant.has_type_:
-            if val settled = _surface_infer_const_type(constant.value, constant.span, module_local, [name]):
+            if val settled = _surface_infer_const_type(constant.value, constant.span, owner, [name]):
                 has_inferred = true
                 inferred_type = settled
             else:
-                val ref_chain = _surface_infer_const_ref_chain(constant.value, constant.span, module_local, [name], 0)
+                val ref_chain = _surface_infer_const_ref_chain(constant.value, constant.span, owner, [name], 0)
                 if ref_chain.0:
                     if val hint_t = ref_chain.1:
                         inferred_has_elem_hint = true

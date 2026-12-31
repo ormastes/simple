@@ -302,6 +302,275 @@ describe "PhysicsWorld3D joints":
         expect(loads[0] > 9.0).to_equal(true)
         expect(within(loads[1], loads[0], 0.3)).to_equal(true)
 
+    it "speeds a hinge up with the motor's torque, then keeps the speed":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val set = world.set_hinge_motor(hinge, 3.0, 2.0)
+        expect(set).to_equal(true)
+        for _k in 0..120: world.step(H)
+        step("torque / inertia * t = 2 / 1 * 1 = 2 rad/s")
+        expect(within(world.get_angular_velocity(node(2)).z, 2.0, 0.000001)).to_equal(true)
+        expect(within(world.hinge_motor_torque(hinge), 2.0, 0.000001)).to_equal(true)
+        for _k in 0..120: world.step(H)
+        expect(within(world.get_angular_velocity(node(2)).z, 3.0, 0.000001)).to_equal(true)
+        expect(within(world.hinge_motor_torque(hinge), 0.0, 0.000001)).to_equal(true)
+
+    it "holds and lifts a load with a motor, and gives way to a heavier one":
+        for torque in [10.0, 2.0]:
+            var world = world_with(-9.81)
+            add_body(world, 2, 0.5, 0.0, 1.0)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val _ = world.set_hinge_motor(hinge, 0.0, torque)
+            for _k in 0..60: world.step(H)
+            if torque == 10.0:
+                step("Holding takes m g l = 4.905 N m")
+                expect(within(world.hinge_angle(hinge), 0.0, 0.001)).to_equal(true)
+                expect(within(world.hinge_motor_torque(hinge), 4.905, 0.001)).to_equal(true)
+                val _ = world.set_hinge_motor(hinge, 0.5, torque)
+                for _k in 0..120: world.step(H)
+                val start = world.hinge_angle(hinge)
+                for _k in 0..120: world.step(H)
+                expect(within(world.hinge_angle(hinge) - start, 0.5, 0.0001)).to_equal(true)
+            else:
+                expect(world.hinge_angle(hinge) < -0.2).to_equal(true)
+                expect(within(world.hinge_motor_torque(hinge), 2.0, 0.000001)).to_equal(true)
+
+    it "stops a hinge at its limits, however fast":
+        for speed in [-1.0, -30.0]:
+            var world = world_with(-9.81)
+            add_body(world, 2, 1.0, 0.0, 1.0)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val set = world.set_hinge_limits(hinge, -0.5, 0.25)
+            expect(set).to_equal(true)
+            world.bodies.vel_y[1] = speed
+            world.bodies.ang_vel_z[1] = speed
+            var low = 0.0
+            for _k in 0..120:
+                world.step(H)
+                if world.hinge_angle(hinge) < low: low = world.hinge_angle(hinge)
+            expect(low > -0.51).to_equal(true)
+            expect(within(world.hinge_angle(hinge), -0.5, 0.001)).to_equal(true)
+            step("The stop only pushes: the body can leave it, up to the other one")
+            world.config.gravity = Vec3(x: 0.0, y: 9.81, z: 0.0)
+            for _k in 0..240: world.step(H)
+            expect(within(world.hinge_angle(hinge), 0.25, 0.001)).to_equal(true)
+
+    it "drives a hinge against a limit more than a turn away":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val zero = 0.0
+        val one_sided = world.set_hinge_limits(hinge, -1.0 / zero, 8.0)
+        expect(one_sided).to_equal(true)
+        val _ = world.set_hinge_motor(hinge, 10.0, 50.0)
+        for _k in 0..180: world.step(H)
+        expect(within(world.hinge_angle(hinge), 8.0, 0.001)).to_equal(true)
+        expect(within(world.get_angular_velocity(node(2)).z, 0.0, 0.001)).to_equal(true)
+        val _ = world.set_hinge_motor(hinge, 0.0, 0.0)
+        for _k in 0..10: world.step(H)
+        step("Nothing of the motor or the stop is left")
+        expect(within(world.get_angular_velocity(node(2)).z, 0.0, 0.001)).to_equal(true)
+        expect(world.hinge_motor_torque(hinge)).to_equal(0.0)
+
+    it "turns two free bodies against each other with a motor":
+        var world = world_with(0.0)
+        add_body(world, 2, -1.0, 0.0, 1.0)
+        add_body(world, 3, 1.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(2), node(3), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val _ = world.set_hinge_motor(hinge, 2.0, 100.0)
+        for _k in 0..60: world.step(H)
+        val a = world.get_angular_velocity(node(2)).z
+        val b = world.get_angular_velocity(node(3)).z
+        expect(within(b - a, 2.0, 0.001) and within(a + b, 0.0, 0.000001)).to_equal(true)
+        val p = world.get_position(node(2))
+        val q = world.get_position(node(3))
+        expect(within(p.y + q.y, 0.0, 0.000001) and within(p.x + q.x, 0.0, 0.000001)).to_equal(true)
+
+    it "keeps strong motors in series on their speeds":
+        for torque in [1000.0, 1000000000.0]:
+            var world = world_with(-9.81)
+            world.config.velocity_iterations = 6
+            var last = 0
+            for i in 0..2:
+                add_body(world, 2 + i, 0.5 + i as f64, 0.0, if i == 1: 3.0 else: 1.0)
+                world.bodies.set_inverse_inertia(1 + i, [12.0, 12.0, 12.0, 0.0, 0.0, 0.0])
+                last = world.add_hinge_joint(node(1 + i), node(2 + i), i as f64, 0.0, 0.0, 0.0, 0.0, 1.0)
+                val _ = world.set_hinge_motor(last, 1.0, torque)
+            var fastest = 0.0
+            for _k in 0..180:
+                world.step(H)
+                val w = math_abs(world.get_angular_velocity(node(3)).z)
+                if not (w < fastest): fastest = w
+            expect(fastest < 4.0).to_equal(true)
+            step("The outer link turns at the sum of both speeds")
+            expect(within(world.get_angular_velocity(node(3)).z, 2.0, 0.01)).to_equal(true)
+
+    it "holds a loaded chain without sinking":
+        var world = world_with(-9.81)
+        world.config.velocity_iterations = 6
+        var first = 0
+        for i in 0..2:
+            add_body(world, 2 + i, 0.5 + i as f64, 0.0, if i == 1: 3.0 else: 1.0)
+            world.bodies.set_inverse_inertia(1 + i, [12.0, 12.0, 12.0, 0.0, 0.0, 0.0])
+            val hinge = world.add_hinge_joint(node(1 + i), node(2 + i), i as f64, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val _ = world.set_hinge_motor(hinge, 0.0, 1000.0)
+            if i == 0: first = hinge
+        for _k in 0..120: world.step(H)
+        val early = world.hinge_angle(first)
+        for _k in 0..480: world.step(H)
+        expect(within(early, 0.0, 0.02)).to_equal(true)
+        expect(within(world.hinge_angle(first), early, 0.0001)).to_equal(true)
+        step("m g l: 9.81 * (1 * 0.5 + 3 * 1.5) = 49.05 N m")
+        expect(within(world.hinge_motor_torque(first), 49.05, 0.1)).to_equal(true)
+
+    it "does not push a body through a contact with a motor of any strength":
+        for ease in [1.0, 100.0]:
+            var world = world_with(-9.81)
+            world.config.velocity_iterations = 6
+            add_body(world, 2, 1.0, 0.0, 1.0)
+            world.bodies.set_inverse_inertia(1, [ease, ease, ease, 0.0, 0.0, 0.0])
+            val _ = world.add_sphere_collider(node(2), 0.1)
+            val _ = world.add_static_body(node(3), 0.0, -1.0, 0.0)
+            val _ = world.add_box_collider(node(3), 10.0, 0.5, 10.0)
+            val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            val _ = world.set_hinge_motor(hinge, -1.0, 1000000000.0)
+            for _k in 0..120: world.step(H)
+            val early = world.get_position(node(2)).y
+            for _k in 0..120: world.step(H)
+            step("The ball rests on the floor at y = -0.4, pressed in a little but no further")
+            expect(within(early, -0.4, 0.05)).to_equal(true)
+            expect(within(world.get_position(node(2)).y, early, 0.0001)).to_equal(true)
+
+    it "lets a slider move along its axis only":
+        var world = world_with(-9.81)
+        add_body(world, 2, 1.0, 0.5, 2.0)
+        val slider = world.add_slider_joint(node(1), node(2), 1.0, -1.0, 0.0)
+        world.bodies.vel_z[1] = 3.0
+        world.bodies.ang_vel_x[1] = 5.0
+        for _k in 0..120: world.step(H)
+        step("Down a slope of 45 degrees: a = g / sqrt(2) = 6.9367, v = 6.9367 m/s after 1 s, s = 3.468 m")
+        val v = world.get_velocity(node(2))
+        val p = world.get_position(node(2))
+        expect(within(v.x, 4.905, 0.0001) and within(v.y, -4.905, 0.0001) and within(v.z, 0.0, 0.000001)).to_equal(true)
+        expect(within(world.slider_offset(slider), 3.468, 0.04)).to_equal(true)
+        expect(within(p.x + p.y, 1.5, 0.000001) and within(p.z, 0.0, 0.000001)).to_equal(true)
+        expect(within(world.get_angular_velocity(node(2)).x, 0.0, 0.000001)).to_equal(true)
+
+    it "swings a slider on a spring and rests it where the force law says":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 2.0)
+        val slider = world.add_slider_joint(node(1), node(2), 0.0, 1.0, 0.0)
+        val set = world.set_slider_spring(slider, 50.0, 0.0, 0.0)
+        expect(set).to_equal(true)
+        world.bodies.vel_y[1] = 1.0
+        var worst = 0.0
+        for k in 0..240:
+            world.step(H)
+            step("x = v / w * sin(w t) with w = sqrt(50 / 2) = 5 rad/s")
+            val gap = math_abs(world.slider_offset(slider) - 0.2 * cos_f64(5.0 * (k + 1) as f64 * H - 1.5707963267948966))
+            if gap > worst: worst = gap
+        expect(worst < 0.005).to_equal(true)
+        world.config.gravity = Vec3(x: 0.0, y: -9.81, z: 0.0)
+        val _ = world.set_slider_spring(slider, 50.0, 20.0, 0.0)
+        for _k in 0..480: world.step(H)
+        step("m g / k = 0.3924 m")
+        expect(within(world.slider_offset(slider), -0.3924, 0.0001)).to_equal(true)
+
+    it "drives, holds and stops a slider":
+        var world = world_with(-9.81)
+        add_body(world, 2, 0.0, 0.0, 2.0)
+        val slider = world.add_slider_joint(node(1), node(2), 0.0, 1.0, 0.0)
+        val _ = world.set_slider_motor(slider, 0.0, 100.0)
+        for _k in 0..240: world.step(H)
+        step("Holding takes m g = 19.62 N")
+        expect(within(world.slider_offset(slider), 0.0, 0.002) and within(world.slider_motor_force(slider), 19.62, 0.001)).to_equal(true)
+        val _ = world.set_slider_motor(slider, 0.5, 100.0)
+        val _ = world.set_slider_limits(slider, -0.2, 0.75)
+        for _k in 0..120: world.step(H)
+        expect(within(world.slider_offset(slider), 0.5, 0.01)).to_equal(true)
+        for _k in 0..120: world.step(H)
+        expect(within(world.slider_offset(slider), 0.75, 0.001)).to_equal(true)
+        val _ = world.set_slider_motor(slider, 0.0, 0.0)
+        for _k in 0..240: world.step(H)
+        step("Without the motor it falls onto the other stop")
+        expect(within(world.slider_offset(slider), -0.2, 0.001) and within(world.get_velocity(node(2)).y, 0.0, 0.001)).to_equal(true)
+
+    it "keeps momentum and energy when two spinning bodies slide apart":
+        var world = world_with(0.0)
+        add_body(world, 2, -0.5, 0.0, 1.0)
+        add_body(world, 3, 0.5, 0.0, 1.0)
+        val slider = world.add_slider_joint(node(2), node(3), 1.0, 0.0, 0.0)
+        for i in 0..2:
+            world.bodies.ang_vel_z[1 + i] = 2.0
+            world.bodies.vel_y[1 + i] = if i == 0: -1.0 else: 1.0
+        for _k in 0..120: world.step(H)
+        val a = world.get_velocity(node(2))
+        val b = world.get_velocity(node(3))
+        val p = world.get_position(node(2))
+        val q = world.get_position(node(3))
+        val wa = world.get_angular_velocity(node(2)).z
+        val wb = world.get_angular_velocity(node(3)).z
+        expect(world.slider_offset(slider) > 0.5).to_equal(true)
+        expect(within(a.x + b.x, 0.0, 0.000001) and within(a.y + b.y, 0.0, 0.000001)).to_equal(true)
+        step("Angular momentum 2 * 1 * 2 + 2 * 0.5 * 1 = 5, energy 0.5 * (2 * 4 + 2 * 1) = 5")
+        val turn = p.x * a.y - p.y * a.x + q.x * b.y - q.y * b.x + wa + wb
+        val energy = 0.5 * (a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y + wa * wa + wb * wb)
+        expect(within(turn, 5.0, 0.0001)).to_equal(true)
+        expect(within(energy, 5.0, 0.01)).to_equal(true)
+        expect(within(wa, wb, 0.0001)).to_equal(true)
+
+    it "keeps the spin of two bodies that a slider motor or stop holds together":
+        for held in [true, false]:
+            var world = world_with(0.0)
+            add_body(world, 2, -0.5, 0.0, 1.0)
+            add_body(world, 3, 0.5, 0.0, 1.0)
+            val slider = world.add_slider_joint(node(2), node(3), 1.0, 0.0, 0.0)
+            var set = false
+            if held: set = world.set_slider_motor(slider, 0.0, 1000.0)
+            else: set = world.set_slider_limits(slider, -1.0, 0.0)
+            expect(set).to_equal(true)
+            for i in 0..2:
+                world.bodies.ang_vel_z[1 + i] = 5.0
+                world.bodies.vel_y[1 + i] = if i == 0: -2.5 else: 2.5
+            for _k in 0..240: world.step(H)
+            expect(within(world.get_angular_velocity(node(2)).z, 5.0, 0.002)).to_equal(true)
+            expect(within(world.slider_offset(slider), 0.0, 0.001)).to_equal(true)
+            step("m w^2 r = 1 * 25 * 0.5 = 12.5 N")
+            if held: expect(within(world.slider_motor_force(slider), -12.5, 0.01)).to_equal(true)
+
+    it "keeps the spin of two bodies that a hinge motor or stop holds together":
+        for held in [true, false]:
+            var world = world_with(0.0)
+            add_body(world, 2, -0.5, 0.0, 1.0)
+            add_body(world, 3, 0.5, 0.0, 1.0)
+            step("The hinge lies off the line between the centres, so holding it takes torque")
+            val hinge = world.add_hinge_joint(node(2), node(3), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            var set = false
+            if held: set = world.set_hinge_motor(hinge, 0.0, 1000.0)
+            else: set = world.set_hinge_limits(hinge, 0.0, 0.0)
+            expect(set).to_equal(true)
+            for i in 0..2:
+                world.bodies.ang_vel_z[1 + i] = 20.0
+                world.bodies.vel_y[1 + i] = if i == 0: -10.0 else: 10.0
+            for _k in 0..240: world.step(H)
+            expect(within(world.get_angular_velocity(node(2)).z, 20.0, 0.1)).to_equal(true)
+            expect(within(world.hinge_angle(hinge), 0.0, 0.02)).to_equal(true)
+
+    it "keeps the spin of three sliders in series on a turning table":
+        var world = world_with(0.0)
+        add_body(world, 2, 0.0, 0.0, 1.0)
+        val _ = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        for i in 0..3:
+            add_body(world, 3 + i, 0.5 + 0.5 * i as f64, 0.0, 1.0)
+            val slider = world.add_slider_joint(node(2 + i), node(3 + i), 1.0, 0.0, 0.0)
+            val _ = world.set_slider_motor(slider, 0.0, 1000000.0)
+        for i in 0..4:
+            world.bodies.ang_vel_z[1 + i] = 10.0
+            world.bodies.vel_y[1 + i] = 10.0 * world.bodies.pos_x[1 + i]
+        for _k in 0..240: world.step(H)
+        expect(within(world.get_angular_velocity(node(2)).z, 10.0, 0.1)).to_equal(true)
+
     it "refuses joints that cannot work":
         var world = world_with(0.0)
         add_body(world, 2, 1.0, 0.0, 1.0)
@@ -322,3 +591,16 @@ describe "PhysicsWorld3D joints":
         expect(world.set_hinge_spring(ball, 1.0, 0.0, 0.0)).to_equal(false)
         val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
         expect(world.set_hinge_spring(hinge, -1.0, 0.0, 0.0)).to_equal(false)
+        val slider = world.add_slider_joint(node(1), node(2), 1.0, 0.0, 0.0)
+        expect(world.add_slider_joint(node(1), node(2), 0.0, 0.0, 0.0)).to_equal(-1)
+        expect(world.set_slider_motor(slider, 1.0, -1.0)).to_equal(false)
+        expect(world.set_slider_limits(slider, 1.0, -1.0)).to_equal(false)
+        expect(world.set_slider_spring(hinge, 1.0, 0.0, 0.0)).to_equal(false)
+        expect(world.set_hinge_motor(slider, 1.0, 1.0)).to_equal(false)
+        expect(world.set_hinge_motor(ball, 1.0, 1.0)).to_equal(false)
+        expect(world.set_hinge_motor(hinge, 1.0, -1.0)).to_equal(false)
+        expect(world.set_hinge_motor(hinge, zero / zero, 1.0)).to_equal(false)
+        expect(world.set_hinge_limits(ball, -1.0, 1.0)).to_equal(false)
+        expect(world.set_hinge_limits(hinge, 1.0, -1.0)).to_equal(false)
+        expect(world.set_hinge_limits(hinge, zero / zero, 1.0)).to_equal(false)
+        expect(world.set_hinge_limits(hinge, 1.0 / zero, 1.0 / zero)).to_equal(false)

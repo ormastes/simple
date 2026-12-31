@@ -18,15 +18,18 @@
 # pieces that come loose get bodies of their own (see break_clusters).
 
 use std.common.engine.ids.{NodeId}
-use std.common.math.{math_sqrt, math_abs}
+use std.common.math.{math_sqrt}
 use std.common.numeric_round.{is_nan_f64, is_inf_f64}
 use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D, Vec3}
 use std.nogc_async_mut.engine.physics.backend.{PhysicsBackend, select_backend}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
-use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D, JOINT_BALL, JOINT_HINGE, JOINT_WELD}
+use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D, JOINT_BALL, JOINT_HINGE, JOINT_WELD, JOINT_SLIDER}
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
-use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_manifold_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
+use std.nogc_async_mut.engine.physics.narrowphase.manifold3d.{BoxManifold3D, TouchPoint3D}
+use std.nogc_async_mut.engine.physics.solver.contact_solver3d.{ContactSolver3D}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
 use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
 use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion, ClusterPiece, ClusterBody3D, ClusterBreak3D}
@@ -37,7 +40,8 @@ enum ShapeType3D:
     Capsule
 
 # `offset` is the shape's centre relative to the body's centre of mass, in body axes.
-struct Collider3D:
+# A class, because a struct would be copied for every pair; replace it, do not change it.
+class Collider3D:
     body_index: i64
     node_id: NodeId
     shape_type: ShapeType3D
@@ -76,6 +80,12 @@ class PhysicsWorld3D:
     collider_count: i64
     broadphase: SweepBroadphase3D
     constraints: ContactConstraint3DSoA
+    solver: ContactSolver3D
+    # Kept for the narrow phase of every pair
+    manifold: BoxManifold3D
+    touch: TouchPoint3D
+    # Separation of every contact along its normal when it was detected
+    detected: [f64]
     pair_tracker: ContactPairTracker3D
     last_events: [ContactEvent3D]
     accumulator: f64
@@ -101,12 +111,16 @@ impl PhysicsWorld3D:
             collider_count: 0,
             broadphase: SweepBroadphase3D.create(),
             constraints: ContactConstraint3DSoA.create(),
+            solver: ContactSolver3D.create(),
+            manifold: BoxManifold3D.create(),
+            touch: TouchPoint3D.create(),
+            detected: float_array(),
             pair_tracker: ContactPairTracker3D.create(),
             last_events: [],
             accumulator: 0.0,
             node_to_body: [],
             max_node_index: 0,
-            collider_impulse: [],
+            collider_impulse: float_array(),
             clusters: [],
             piece_nodes: [],
             used_piece_nodes: 0,
@@ -430,8 +444,11 @@ impl PhysicsWorld3D:
     me detect_contacts():
         self.constraints.start_update()
         self.refresh_bounds()
-        for pair in self.broadphase.candidate_pairs():
-            self.add_contact(pair.0, pair.1)
+        self.broadphase.find_pairs()
+        var p = 0
+        while p < self.broadphase.candidate_count:
+            self.add_contact(self.broadphase.pair_low[p], self.broadphase.pair_high[p])
+            p = p + 1
 
     # The oracle for detect_contacts: tests every pair.
     me detect_contacts_bruteforce():
@@ -452,124 +469,91 @@ impl PhysicsWorld3D:
     fn is_movable(c: Collider3D) -> bool:
         self.bodies.inv_mass[c.body_index] != 0.0
 
+    # Puts a box of the manifold where a collider is; for other shapes only the centre
+    # counts.
+    me place_collider(c: Collider3D, first: bool):
+        val b = c.body_index
+        val box = if first: self.manifold.a else: self.manifold.b
+        box.place(
+            self.bodies.pos_x[b], self.bodies.pos_y[b], self.bodies.pos_z[b], c.half_x, c.half_y, c.half_z,
+            self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
+        if c.offset_x != 0.0 or c.offset_y != 0.0 or c.offset_z != 0.0:
+            box.x = box.x + box.r[0] * c.offset_x + box.r[1] * c.offset_y + box.r[2] * c.offset_z
+            box.y = box.y + box.r[3] * c.offset_x + box.r[4] * c.offset_y + box.r[5] * c.offset_z
+            box.z = box.z + box.r[6] * c.offset_x + box.r[7] * c.offset_y + box.r[8] * c.offset_z
+
     # World bounds of every collider as the narrow phase sees it: boxes turn with
     # their body, capsules always stand upright.
     me refresh_bounds():
         self.broadphase.clear_bounds()
-        for c in self.colliders:
-            val b = c.body_index
+        var i = 0
+        while i < self.collider_count:
+            val c = self.colliders[i]
+            self.place_collider(c, true)
+            val box = self.manifold.a
             var ex = c.half_x
             var ey = c.half_y
             var ez = c.half_z
             if c.shape_type == ShapeType3D.Capsule:
                 ey = c.half_y + c.radius
             elif c.shape_type == ShapeType3D.Box:
-                val r = rotation_matrix_3d(self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
-                ex = math_abs(r[0]) * c.half_x + math_abs(r[1]) * c.half_y + math_abs(r[2]) * c.half_z
-                ey = math_abs(r[3]) * c.half_x + math_abs(r[4]) * c.half_y + math_abs(r[5]) * c.half_z
-                ez = math_abs(r[6]) * c.half_x + math_abs(r[7]) * c.half_y + math_abs(r[8]) * c.half_z
-            val center = self.collider_center(c)
-            self.broadphase.push_bounds(self.is_movable(c), center.0, center.1, center.2, ex, ey, ez)
+                ex = box.reach(0)
+                ey = box.reach(1)
+                ez = box.reach(2)
+            self.broadphase.push_bounds(self.is_movable(c), box.x, box.y, box.z, ex, ey, ez)
+            i = i + 1
 
-    # Runs the narrow phase on colliders i and j and stores their contacts. Colliders
-    # of one body never touch each other.
+    # Runs the narrow phase on colliders i and j and stores their contacts, up to four
+    # for boxes, else one. Colliders of one body never touch each other.
     me add_contact(i: i64, j: i64):
         val ca = self.colliders[i]
         val cb = self.colliders[j]
         if ca.body_index == cb.body_index or self.joints.joins(ca.body_index, cb.body_index):
             return
-        for contact in self.collide_3d(ca, cb):
-            self.constraints.add(
-                ca.body_index, cb.body_index,
-                contact.normal_x, contact.normal_y, contact.normal_z,
-                contact.point_x, contact.point_y, contact.point_z,
-                contact.penetration,
-                self.config.restitution,
-                self.config.friction,
-                contact.feature_id_a, contact.feature_id_b
-            )
-            self.constraints.tag_last(i, j)
-
-    # The contact points of two colliders: up to four for boxes, else one.
-    me collide_3d(ca: Collider3D, cb: Collider3D) -> [NarrowContact3D]:
+        self.place_collider(ca, true)
+        self.place_collider(cb, false)
+        val m = self.manifold
         if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Box:
-            val pa = self.collider_center(ca)
-            val pb = self.collider_center(cb)
-            return collide_obb_obb_manifold_3d(
-                pa.0, pa.1, pa.2, ca.half_x, ca.half_y, ca.half_z,
-                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
-                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index],
-                pb.0, pb.1, pb.2, cb.half_x, cb.half_y, cb.half_z,
-                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
-                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
-            )
-        val contact = self.collide_round_3d(ca, cb)
-        if contact.has_contact: [contact] else: []
-
-    # The contact of two colliders of which at least one is a sphere or a capsule.
-    me collide_round_3d(ca: Collider3D, cb: Collider3D) -> NarrowContact3D:
-        val pa = self.collider_center(ca)
-        val pb = self.collider_center(cb)
-        val ax = pa.0
-        val ay = pa.1
-        val az = pa.2
-        val bx = pb.0
-        val by = pb.1
-        val bz = pb.2
+            m.collide()
+            var k = 0
+            while k < m.count:
+                self.store_contact(ca, cb, m.nx, m.ny, m.nz, m.px[k], m.py[k], m.pz[k], m.deep[k], m.feature_a, m.feature_b[k])
+                self.constraints.tag_last(i, j)
+                k = k + 1
+            return
+        # The normal of a round shape on a box points box -> round shape, the solver
+        # wants a -> b.
+        val t = self.touch
+        val flip = cb.shape_type == ShapeType3D.Box
+        var touching = false
         if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Sphere:
-            return collide_sphere_sphere(ax, ay, az, ca.radius, bx, by, bz, cb.radius)
-        if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Sphere:
-            # Helper normal points box -> sphere == a -> b here.
-            return collide_sphere_obb_3d(
-                bx, by, bz, cb.radius, ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
-                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
-                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index]
-            )
-        if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Box:
-            val c = collide_sphere_obb_3d(
-                ax, ay, az, ca.radius, bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
-                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
-                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
-            )
-            if not c.has_contact:
-                return c
-            # Flip: helper normal is box -> sphere, solver wants a -> b.
-            return NarrowContact3D(
-                point_x: c.point_x, point_y: c.point_y, point_z: c.point_z,
-                normal_x: -c.normal_x, normal_y: -c.normal_y, normal_z: -c.normal_z,
-                penetration: c.penetration,
-                feature_id_a: c.feature_id_b, feature_id_b: c.feature_id_a,
-                has_contact: true
-            )
-        if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Capsule:
-            return collide_capsule_obb_3d(
-                bx, by, bz, cb.radius, cb.half_y,
-                ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
-                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
-                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index]
-            )
-        if ca.shape_type == ShapeType3D.Capsule and cb.shape_type == ShapeType3D.Box:
-            val cc = collide_capsule_obb_3d(
-                ax, ay, az, ca.radius, ca.half_y,
-                bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
-                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
-                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
-            )
-            if not cc.has_contact:
-                return cc
-            return NarrowContact3D(
-                point_x: cc.point_x, point_y: cc.point_y, point_z: cc.point_z,
-                normal_x: -cc.normal_x, normal_y: -cc.normal_y, normal_z: -cc.normal_z,
-                penetration: cc.penetration,
-                feature_id_a: cc.feature_id_b, feature_id_b: cc.feature_id_a,
-                has_contact: true
-            )
-        NarrowContact3D(
-            point_x: 0.0, point_y: 0.0, point_z: 0.0,
-            normal_x: 0.0, normal_y: 1.0, normal_z: 0.0,
-            penetration: 0.0, feature_id_a: 0, feature_id_b: 0,
-            has_contact: false
-        )
+            touching = t.spheres(m.a.x, m.a.y, m.a.z, ca.radius, m.b.x, m.b.y, m.b.z, cb.radius)
+        elif ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Sphere:
+            touching = t.sphere_on_box(m.b.x, m.b.y, m.b.z, cb.radius, m.a)
+        elif ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Box:
+            touching = t.sphere_on_box(m.a.x, m.a.y, m.a.z, ca.radius, m.b)
+        elif ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Capsule:
+            touching = self.touch_capsule(cb, m.b.x, m.b.y, m.b.z, ca, m.a.x, m.a.y, m.a.z)
+        elif ca.shape_type == ShapeType3D.Capsule and cb.shape_type == ShapeType3D.Box:
+            touching = self.touch_capsule(ca, m.a.x, m.a.y, m.a.z, cb, m.b.x, m.b.y, m.b.z)
+        if not touching: return
+        if flip: self.store_contact(ca, cb, 0.0 - t.nx, 0.0 - t.ny, 0.0 - t.nz, t.x, t.y, t.z, t.depth, t.feature_b, t.feature_a)
+        else: self.store_contact(ca, cb, t.nx, t.ny, t.nz, t.x, t.y, t.z, t.depth, t.feature_a, t.feature_b)
+        self.constraints.tag_last(i, j)
+
+    me store_contact(ca: Collider3D, cb: Collider3D, nx: f64, ny: f64, nz: f64, x: f64, y: f64, z: f64, depth: f64, feature_a: i64, feature_b: i64):
+        self.constraints.add(ca.body_index, cb.body_index, nx, ny, nz, x, y, z, depth, self.config.restitution, self.config.friction, feature_a, feature_b)
+
+    # Capsule `c` centred at (cx, cy, cz) on box `box` centred at (x, y, z), into `touch`.
+    me touch_capsule(c: Collider3D, cx: f64, cy: f64, cz: f64, box: Collider3D, x: f64, y: f64, z: f64) -> bool:
+        val b = box.body_index
+        val found = collide_capsule_obb_3d(
+            cx, cy, cz, c.radius, c.half_y, x, y, z, box.half_x, box.half_y, box.half_z,
+            self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
+        if not found.has_contact: return false
+        self.touch.write(found.point_x, found.point_y, found.point_z, found.normal_x, found.normal_y, found.normal_z, found.penetration, found.feature_id_b)
+        self.touch.feature_a = found.feature_id_a
+        true
 
     me solve_contacts():
         if self.constraints.count == 0:
@@ -585,8 +569,9 @@ impl PhysicsWorld3D:
         self.apply_warm_start()
         self.joints.begin_velocity(self.bodies, dt)
         for _i in 0..self.config.velocity_iterations:
-            self.solve_velocity_inline_3d(1)
+            # Contacts last, so that they win against a motor.
             self.joints.solve_velocity(self.bodies, dt)
+            self.solve_velocity_inline_3d(1)
         self.joints.end_velocity(self.bodies)
         self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
         for _i in 0..self.config.position_iterations: self.joints.solve_position(self.bodies)
@@ -612,6 +597,12 @@ impl PhysicsWorld3D:
         val b = self.get_position(node_b)
         self.add_joint(JOINT_WELD, node_a, node_b, [(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0], [0.0, 0.0, 1.0])
 
+    # The centre of node_b keeps to the line through it along (ax, ay, az), which is fixed
+    # to node_a, and the bodies do not turn against each other.
+    me add_slider_joint(node_a: NodeId, node_b: NodeId, ax: f64, ay: f64, az: f64) -> i64:
+        val b = self.get_position(node_b)
+        self.add_joint(JOINT_SLIDER, node_a, node_b, [b.x, b.y, b.z], [ax, ay, az])
+
     me add_joint(kind: i64, node_a: NodeId, node_b: NodeId, anchor: [f64], axis: [f64]) -> i64:
         val a = self.body_of(node_a)
         val b = self.body_of(node_b)
@@ -626,70 +617,57 @@ impl PhysicsWorld3D:
     # finite. A substep longer than about 1 / sqrt(stiffness / inertia) softens it.
     # Very stiff dampers on hinges in a chain act too weakly.
     me set_hinge_spring(joint: i64, stiffness: f64, damping: f64, rest_angle: f64) -> bool:
-        val sum = stiffness + damping + rest_angle
-        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE or sum - sum != 0.0 or stiffness < 0.0 or damping < 0.0: return false
-        self.joints.joints[joint].stiffness = stiffness
-        self.joints.joints[joint].damping = damping
-        self.joints.joints[joint].rest = rest_angle
-        true
+        self.joints.is_kind(joint, JOINT_HINGE) and self.joints.set_spring(joint, stiffness, damping, rest_angle)
+
+    # Keeps hinge_angle between two stops, which may lie more than a turn apart. An
+    # infinite value means no stop on that side. A hinge outside its stops is turned back
+    # at once, through whatever is in the way. False when it is no hinge, no angle lies
+    # between the stops or a value is not a number.
+    me set_hinge_limits(joint: i64, low: f64, high: f64) -> bool:
+        self.joints.is_kind(joint, JOINT_HINGE) and self.joints.set_stops(joint, low, high)
+
+    # Drives hinge_angle at `speed` rad/s with a torque of at most `max_torque` N m; a
+    # speed of zero holds the angle, a torque of zero switches the motor off. False when
+    # it is no hinge, the torque is negative or a value is not finite.
+    me set_hinge_motor(joint: i64, speed: f64, max_torque: f64) -> bool:
+        self.joints.is_kind(joint, JOINT_HINGE) and self.joints.set_motor(joint, speed, max_torque)
+
+    # Torque the motor gave in the last substep, in N m.
+    fn hinge_motor_torque(joint: i64) -> f64:
+        if self.joints.is_kind(joint, JOINT_HINGE): self.joints.motor_effort(joint) else: 0.0
 
     # Turn of node_b against node_a in radians since the hinge was made, as of the last
     # substep. It counts whole turns. Zero for other joints.
     fn hinge_angle(joint: i64) -> f64:
-        if self.joints.is_active(joint): self.joints.joints[joint].angle else: 0.0
+        if self.joints.is_kind(joint, JOINT_HINGE): self.joints.joints[joint].angle else: 0.0
+
+    # The same for sliders, along the axis: offset in m, N/m, N s/m, m/s and N.
+    me set_slider_spring(joint: i64, stiffness: f64, damping: f64, rest_offset: f64) -> bool:
+        self.joints.is_kind(joint, JOINT_SLIDER) and self.joints.set_spring(joint, stiffness, damping, rest_offset)
+
+    me set_slider_limits(joint: i64, low: f64, high: f64) -> bool:
+        self.joints.is_kind(joint, JOINT_SLIDER) and self.joints.set_stops(joint, low, high)
+
+    me set_slider_motor(joint: i64, speed: f64, max_force: f64) -> bool:
+        self.joints.is_kind(joint, JOINT_SLIDER) and self.joints.set_motor(joint, speed, max_force)
+
+    fn slider_motor_force(joint: i64) -> f64:
+        if self.joints.is_kind(joint, JOINT_SLIDER): self.joints.motor_effort(joint) else: 0.0
+
+    # Way of node_b along the axis since the slider was made.
+    fn slider_offset(joint: i64) -> f64:
+        if self.joints.is_kind(joint, JOINT_SLIDER): self.joints.joints[joint].angle else: 0.0
 
     me remove_joint(joint: i64) -> bool: self.joints.remove(joint)
 
-    # The bounce depends on the speed at impact, so it is taken once, before any impulse.
+    # Reads contacts and bodies into the solver. The bounce depends on the speed at
+    # impact, so this comes before any impulse.
     me record_bounce():
-        var ci = 0
-        while ci < self.constraints.count:
-            val a = self.constraints.body_a[ci]
-            val b = self.constraints.body_b[ci]
-            val px = self.constraints.point_x[ci]
-            val py = self.constraints.point_y[ci]
-            val pz = self.constraints.point_z[ci]
-            val va = self.contact_velocity_3d(a, px - self.bodies.pos_x[a], py - self.bodies.pos_y[a], pz - self.bodies.pos_z[a])
-            val vb = self.contact_velocity_3d(b, px - self.bodies.pos_x[b], py - self.bodies.pos_y[b], pz - self.bodies.pos_z[b])
-            val vn = (vb[0] - va[0]) * self.constraints.normal_x[ci] + (vb[1] - va[1]) * self.constraints.normal_y[ci] + (vb[2] - va[2]) * self.constraints.normal_z[ci]
-            if vn < -1.0: self.constraints.bounce[ci] = self.constraints.restitution[ci] * vn
-            ci = ci + 1
+        self.solver.prepare(self.bodies, self.constraints)
 
-    # Applies the impulses that contacts kept from the previous substep. The solver
-    # then only has to correct them.
+    # Applies the impulses that contacts kept from the previous substep.
     me apply_warm_start():
-        var ci = 0
-        while ci < self.constraints.count:
-            val jn = self.constraints.lambda_normal[ci]
-            val j1 = self.constraints.lambda_tangent1[ci]
-            val j2 = self.constraints.lambda_tangent2[ci]
-            if jn != 0.0 or j1 != 0.0 or j2 != 0.0:
-                val jx = self.constraints.normal_x[ci] * jn + self.constraints.tangent1_x[ci] * j1 + self.constraints.tangent2_x[ci] * j2
-                val jy = self.constraints.normal_y[ci] * jn + self.constraints.tangent1_y[ci] * j1 + self.constraints.tangent2_y[ci] * j2
-                val jz = self.constraints.normal_z[ci] * jn + self.constraints.tangent1_z[ci] * j1 + self.constraints.tangent2_z[ci] * j2
-                self.push_body_3d(self.constraints.body_a[ci], ci, -jx, -jy, -jz)
-                self.push_body_3d(self.constraints.body_b[ci], ci, jx, jy, jz)
-            ci = ci + 1
-
-    # Applies an impulse to body `idx` at the point of contact `ci`.
-    me push_body_3d(idx: i64, ci: i64, jx: f64, jy: f64, jz: f64):
-        self.bodies.apply_impulse_at(idx, jx, jy, jz)
-        val spin = vec3_cross(
-            self.constraints.point_x[ci] - self.bodies.pos_x[idx],
-            self.constraints.point_y[ci] - self.bodies.pos_y[idx],
-            self.constraints.point_z[ci] - self.bodies.pos_z[idx],
-            jx, jy, jz)
-        self.add_spin_3d(idx, spin[0], spin[1], spin[2])
-
-    # Velocity at the contact point for body `idx`, given the lever arm r
-    # (contact point minus body center): v_linear + omega x r. Returned as
-    # a 3-element array, read immediately by the caller.
-    me contact_velocity_3d(idx: i64, rx: f64, ry: f64, rz: f64) -> [f64]:
-        val wx = self.bodies.ang_vel_x[idx]
-        val wy = self.bodies.ang_vel_y[idx]
-        val wz = self.bodies.ang_vel_z[idx]
-        val c = vec3_cross(wx, wy, wz, rx, ry, rz)
-        [self.bodies.vel_x[idx] + c[0], self.bodies.vel_y[idx] + c[1], self.bodies.vel_z[idx] + c[2]]
+        self.solver.warm_start(self.bodies, self.constraints.count)
 
     # Angular contribution to the effective mass along direction d for
     # body `idx`: d . ((Iinv * (r x d)) x r), with the
@@ -700,134 +678,9 @@ impl PhysicsWorld3D:
         val ang = vec3_cross(spin[0], spin[1], spin[2], rx, ry, rz)
         ang[0] * dx + ang[1] * dy + ang[2] * dz
 
-    # Applies an angular impulse to body `idx`.
-    me add_spin_3d(idx: i64, lx: f64, ly: f64, lz: f64):
-        val spin = self.bodies.world_inv_inertia_mul(idx, lx, ly, lz)
-        self.bodies.ang_vel_x[idx] = self.bodies.ang_vel_x[idx] + spin[0]
-        self.bodies.ang_vel_y[idx] = self.bodies.ang_vel_y[idx] + spin[1]
-        self.bodies.ang_vel_z[idx] = self.bodies.ang_vel_z[idx] + spin[2]
-
     me solve_velocity_inline_3d(iterations: i64):
-        var iter = 0
-        while iter < iterations:
-            var ci = 0
-            while ci < self.constraints.count:
-                val a = self.constraints.body_a[ci]
-                val b = self.constraints.body_b[ci]
-                val nx = self.constraints.normal_x[ci]
-                val ny = self.constraints.normal_y[ci]
-                val nz = self.constraints.normal_z[ci]
-                val px = self.constraints.point_x[ci]
-                val py = self.constraints.point_y[ci]
-                val pz = self.constraints.point_z[ci]
-                val ra_x = px - self.bodies.pos_x[a]
-                val ra_y = py - self.bodies.pos_y[a]
-                val ra_z = pz - self.bodies.pos_z[a]
-                val rb_x = px - self.bodies.pos_x[b]
-                val rb_y = py - self.bodies.pos_y[b]
-                val rb_z = pz - self.bodies.pos_z[b]
-
-                val va = self.contact_velocity_3d(a, ra_x, ra_y, ra_z)
-                val vb = self.contact_velocity_3d(b, rb_x, rb_y, rb_z)
-                val rel_vx = vb[0] - va[0]
-                val rel_vy = vb[1] - va[1]
-                val rel_vz = vb[2] - va[2]
-                val vn = rel_vx * nx + rel_vy * ny + rel_vz * nz
-
-                val ang_a_n = self.angular_term_3d(a, ra_x, ra_y, ra_z, nx, ny, nz)
-                val ang_b_n = self.angular_term_3d(b, rb_x, rb_y, rb_z, nx, ny, nz)
-                val eff_mass = self.bodies.inv_mass[a] + self.bodies.inv_mass[b] + ang_a_n + ang_b_n
-
-                if eff_mass > 0.0:
-                    val lambda_raw = -(vn + self.constraints.bounce[ci]) / eff_mass
-                    val old_lambda = self.constraints.lambda_normal[ci]
-                    var new_lambda = old_lambda + lambda_raw
-                    if new_lambda < 0.0:
-                        new_lambda = 0.0
-                    self.constraints.lambda_normal[ci] = new_lambda
-                    val j = new_lambda - old_lambda
-                    val jx = nx * j
-                    val jy = ny * j
-                    val jz = nz * j
-
-                    self.bodies.vel_x[a] = self.bodies.vel_x[a] - jx * self.bodies.inv_mass[a]
-                    self.bodies.vel_y[a] = self.bodies.vel_y[a] - jy * self.bodies.inv_mass[a]
-                    self.bodies.vel_z[a] = self.bodies.vel_z[a] - jz * self.bodies.inv_mass[a]
-                    self.bodies.vel_x[b] = self.bodies.vel_x[b] + jx * self.bodies.inv_mass[b]
-                    self.bodies.vel_y[b] = self.bodies.vel_y[b] + jy * self.bodies.inv_mass[b]
-                    self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
-
-                    val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-                    self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
-
-                    val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-                    self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
-
-                    val max_friction = math_abs(new_lambda) * self.constraints.friction[ci]
-
-                    val t1x = self.constraints.tangent1_x[ci]
-                    val t1y = self.constraints.tangent1_y[ci]
-                    val t1z = self.constraints.tangent1_z[ci]
-                    self.solve_tangent_3d(ci, a, b, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, t1x, t1y, t1z, max_friction, true)
-
-                    val t2x = self.constraints.tangent2_x[ci]
-                    val t2y = self.constraints.tangent2_y[ci]
-                    val t2z = self.constraints.tangent2_z[ci]
-                    self.solve_tangent_3d(ci, a, b, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, t2x, t2y, t2z, max_friction, false)
-
-                ci = ci + 1
-            iter = iter + 1
-
-    # Applies one tangent-direction friction impulse (Coulomb, clamped to
-    # +/- max_friction) for contact `ci`. `is_t1` selects which of the two
-    # accumulated tangent lambdas to read/update — each tangent axis is
-    # clamped independently (box friction, not a combined friction cone).
-    me solve_tangent_3d(ci: i64, a: i64, b: i64, ra_x: f64, ra_y: f64, ra_z: f64, rb_x: f64, rb_y: f64, rb_z: f64, tx: f64, ty: f64, tz: f64, max_friction: f64, is_t1: bool):
-        val va = self.contact_velocity_3d(a, ra_x, ra_y, ra_z)
-        val vb = self.contact_velocity_3d(b, rb_x, rb_y, rb_z)
-        val rel_vx = vb[0] - va[0]
-        val rel_vy = vb[1] - va[1]
-        val rel_vz = vb[2] - va[2]
-        val vt = rel_vx * tx + rel_vy * ty + rel_vz * tz
-
-        val ang_a_t = self.angular_term_3d(a, ra_x, ra_y, ra_z, tx, ty, tz)
-        val ang_b_t = self.angular_term_3d(b, rb_x, rb_y, rb_z, tx, ty, tz)
-        val eff_mass_t = self.bodies.inv_mass[a] + self.bodies.inv_mass[b] + ang_a_t + ang_b_t
-        if eff_mass_t <= 0.0:
-            return
-
-        val jt_raw = 0.0 - vt / eff_mass_t
-        var old_lambda_t = 0.0
-        if is_t1:
-            old_lambda_t = self.constraints.lambda_tangent1[ci]
-        else:
-            old_lambda_t = self.constraints.lambda_tangent2[ci]
-        var new_lambda_t = old_lambda_t + jt_raw
-        if new_lambda_t > max_friction:
-            new_lambda_t = max_friction
-        if new_lambda_t < 0.0 - max_friction:
-            new_lambda_t = 0.0 - max_friction
-        if is_t1:
-            self.constraints.lambda_tangent1[ci] = new_lambda_t
-        else:
-            self.constraints.lambda_tangent2[ci] = new_lambda_t
-        val jt = new_lambda_t - old_lambda_t
-        val jx = tx * jt
-        val jy = ty * jt
-        val jz = tz * jt
-
-        self.bodies.vel_x[a] = self.bodies.vel_x[a] - jx * self.bodies.inv_mass[a]
-        self.bodies.vel_y[a] = self.bodies.vel_y[a] - jy * self.bodies.inv_mass[a]
-        self.bodies.vel_z[a] = self.bodies.vel_z[a] - jz * self.bodies.inv_mass[a]
-        self.bodies.vel_x[b] = self.bodies.vel_x[b] + jx * self.bodies.inv_mass[b]
-        self.bodies.vel_y[b] = self.bodies.vel_y[b] + jy * self.bodies.inv_mass[b]
-        self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
-
-        val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-        self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
-
-        val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-        self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
+        if not self.constraints.prepared: self.record_bounce()
+        self.solver.solve(self.bodies, self.constraints, iterations)
 
     # Distance of body b from body a along the normal of contact `ci`.
     fn separation_3d(ci: i64) -> f64:
@@ -840,16 +693,17 @@ impl PhysicsWorld3D:
     # Moves bodies apart by a part of the remaining depth. The depth is updated for
     # what earlier corrections moved, so several points never push past the slop.
     me solve_position_inline_3d(iterations: i64, baumgarte: f64, slop: f64):
-        var detected: [f64] = []
+        while self.detected.len() < self.constraints.count:
+            self.detected.push(0.0)
         var i = 0
         while i < self.constraints.count:
-            detected.push(self.separation_3d(i))
+            self.detected[i] = self.separation_3d(i)
             i = i + 1
         var iter = 0
         while iter < iterations:
             var ci = 0
             while ci < self.constraints.count:
-                val pen = self.constraints.penetration[ci] - (self.separation_3d(ci) - detected[ci])
+                val pen = self.constraints.penetration[ci] - (self.separation_3d(ci) - self.detected[ci])
                 if pen > slop:
                     val a = self.constraints.body_a[ci]
                     val b = self.constraints.body_b[ci]

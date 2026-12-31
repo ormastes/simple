@@ -1,0 +1,77 @@
+# Prevention spec for dom_text_lost_when_children_change_2026-12-31: the other
+# child operations, and markup that is hard to split into text and elements.
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_serialize_children}
+
+fn body_after(body: text, script: text) -> text:
+    var session = BrowserSession.new()
+    val page = "<!doctype html><html><body>" + body + "<script>" + script + "</script></body></html>"
+    expect(session.open_html("https://example.test/", page).is_ok()).to_equal(true)
+    expect(session.warnings.len()).to_equal(0)
+    val html = be_dom_serialize_children(session.dom_root())
+    val from = (html.index_of("<body>") ?? 0) + 6
+    html.substring(from, html.index_of("<script>") ?? 0)
+
+describe "Text beside children that a script changes":
+    it "stays when a child is removed":
+        expect(body_after("<p>a<b>b</b>c</p>", "document.querySelector('b').remove();")).to_equal("<p>ac</p>")
+
+    it "stays when a child is inserted before or after another one":
+        expect(body_after("<p>a<b>b</b>c</p>",
+            "var b = document.querySelector('b'); b.before(document.createElement('i')); b.after(document.createElement('u'));"
+        )).to_equal("<p>a<i></i><b>b</b><u></u>c</p>")
+
+    it "comes after a prepended child":
+        expect(body_after("<p>a</p>", "document.querySelector('p').prepend(document.createElement('i'));"))
+            .to_equal("<p><i></i>a</p>")
+
+    it "is found behind nested elements of the same name, void elements and quoted brackets":
+        expect(body_after("<div>1<div>2<div>3</div></div>4<br>5<a title=\"x>y\">6</a>7</div>",
+            "document.querySelector('div').appendChild(document.createElement('i'));"
+        )).to_end_with("7<i></i></div>")
+
+    it "is found when the text of a child was changed in the same script":
+        expect(body_after("<p>a<b>b</b>c</p>",
+            "document.querySelector('b').textContent = 'longer'; document.querySelector('p').appendChild(document.createElement('i'));"
+        )).to_equal("<p>a<b>longer</b>c<i></i></p>")
+
+    it "keeps its entities":
+        expect(body_after("<p>1 &lt; 2 &amp; 3<b></b></p>",
+            "document.querySelector('p').appendChild(document.createElement('i'));"
+        )).to_equal("<p>1 &lt; 2 &amp; 3<b></b><i></i></p>")
+
+    it "is not doubled by a second change":
+        expect(body_after("<p>a</p>",
+            "var p = document.querySelector('p'); p.appendChild(document.createElement('i')); p.appendChild(document.createElement('u'));"
+        )).to_equal("<p>a<i></i><u></u></p>")
+
+    it "reports text nodes in childNodes, firstChild, lastChild, and sibling links on an untouched element":
+        expect(body_after("<p>a<b>b</b>c</p><div id=\"out\"></div>",
+            "var p = document.querySelector('p'); var b = document.querySelector('b'); var out = document.getElementById('out'); out.textContent = [p.childNodes.length, p.children.length, p.firstChild.nodeType, p.firstChild.data, p.lastChild.data, p.firstChild.nextSibling === b, b.previousSibling === p.firstChild, b.nextSibling === p.lastChild, b.previousElementSibling === null, b.nextElementSibling === null].join('|');"
+        )).to_equal("<p>a<b>b</b>c</p><div id=\"out\">3|1|3|a|c|true|true|true|true|true</div>")
+
+    it "clears old children when innerHTML or textContent is set to empty before appendChild":
+        expect(body_after("<div id=\"a\">old<b>x</b></div><div id=\"b\">old<b>x</b></div>",
+            "var a = document.getElementById('a'); a.innerHTML = ''; a.appendChild(document.createElement('i')); var b = document.getElementById('b'); b.textContent = ''; b.appendChild(document.createElement('i'));"
+        )).to_equal("<div id=\"a\"><i></i></div><div id=\"b\"><i></i></div>")
+
+    it "preserves innerHTML write before prepend and insertAdjacentHTML in the same script":
+        expect(body_after("<div id=\"d\">old</div>",
+            "var d = document.getElementById('d'); d.innerHTML = 'a<b>b</b>c'; d.prepend(document.createElement('i')); d.insertAdjacentHTML('afterbegin', '<u></u>');"
+        )).to_equal("<div id=\"d\"><u></u><i></i>a<b>b</b>c</div>")
+
+    it "escapes entities when textContent replaces children before appendChild":
+        expect(body_after("<div id=\"d\"><span>old</span></div>",
+            "var d = document.getElementById('d'); d.textContent = '1 < 2 & 3'; d.appendChild(document.createElement('i'));"
+        )).to_equal("<div id=\"d\">1 &lt; 2 &amp; 3<i></i></div>")
+
+    it "keeps text nodes visible in childNodes across separate script blocks":
+        var session = BrowserSession.new()
+        val page = "<!doctype html><html><body><p>a<b>b</b>c</p><div id=\"out\"></div><script>document.getElementById('out').setAttribute('data-s1', '1');</script><script>var p = document.querySelector('p'); var out = document.getElementById('out'); out.textContent = String(p.childNodes.length) + ':' + p.firstChild.data + ':' + p.lastChild.data;</script></body></html>"
+        expect(session.open_html("https://example.test/", page).is_ok()).to_equal(true)
+        expect(session.warnings.len()).to_equal(0)
+        val html = be_dom_serialize_children(session.dom_root())
+        expect(html).to_contain("<div id=\"out\" data-s1=\"1\">3:a:c</div>")

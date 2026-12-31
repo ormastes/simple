@@ -1,0 +1,220 @@
+"""
+## Purpose and audience
+
+How to size a `PhysicsWorld3D` scene for a time budget.
+
+Written for people who decide how
+many bodies a level or a tool may hold. The pages show which counts drive the cost, how to
+read them from a running world, and that the fast paths give the results of the plain ones.
+
+## Operator workflow
+
+1. Build the scene and let it settle.
+2. Read `world.constraints.count`, the contact points. They cost the most: a flat box on
+   another one has four, a ball has one.
+3. Multiply by the cost per point on your machine. Measure that in a native build
+   (`simple compile --release`); an interpreted run says nothing about it.
+4. Over budget? In this order: use balls where boxes are not needed, use one collider in
+   place of several, lower `velocity_iterations` (default 6) or `sub_steps` (default 2)
+   and check that stacks still stand.
+
+One measurement to start from: a native `--release` build on a shared 2.6 GHz ARM machine
+took 4 to 6 microseconds per contact point and step on one thread: 15 to 24 ms for 1,024
+boxes at rest with 4,096 points, in three runs. A frame at 60 Hz has two steps.
+
+## Compatibility and limitations
+
+Unsupported: bodies at rest do not fall asleep, so a pile costs the same whether it
+moves or not, and one world runs on one thread. Joints cost far more than contacts:
+about 1 millisecond per joint and step in the same measurement. Native builds do not
+free everything yet: a pile of 257 boxes at rest grew by about 16 kB per step.
+
+## Verification guidance and troubleshooting
+
+The checks here count work instead of taking times, so that they hold on a busy machine.
+The one timing compares two paths within the same process. If `broadphase_candidate_count`
+is far above the pairs that touch, look for colliders that are much too large.
+"""
+# doc-path: doc/03_plan/app/game_engine/collision_physics_plan.md
+# Lifecycle: doc/01_research/app/game_engine/collision_physics_audit.md
+# @manual_section: physics-3d-performance
+
+use std.spec.{describe, it, expect}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+
+val TICK: f64 = 0.008333333333333333
+
+fn node(i: i64) -> NodeId: NodeId(raw: RawHandle.new(i, 1))
+
+fn world_with_floor() -> PhysicsWorld3D:
+    val world = PhysicsWorld3D.create(default_physics_config_3d())
+    world.add_static_body(node(0), 0.0, -5.0, 0.0)
+    world.add_box_collider(node(0), 200.0, 5.0, 200.0)
+    world
+
+# `side` x `side` columns of `levels` boxes of 1 m, 0.5 m apart.
+fn columns(side: i64, levels: i64) -> PhysicsWorld3D:
+    val world = world_with_floor()
+    var i = 0
+    while i < side * side * levels:
+        val x = (i % side).to_f64() * 1.5
+        val z = ((i / side) % side).to_f64() * 1.5
+        world.add_dynamic_body(node(i + 1), x, 0.5 + (i / (side * side)).to_f64(), z, 1.0)
+        world.add_box_collider(node(i + 1), 0.5, 0.5, 0.5)
+        i = i + 1
+    world
+
+# A loose block of side^3 balls and boxes that falls and scatters.
+fn tumbling_block(side: i64) -> PhysicsWorld3D:
+    val world = world_with_floor()
+    var i = 0
+    while i < side * side * side:
+        val level = i / (side * side)
+        val x = (i % side).to_f64() * 1.1 + (level % 3).to_f64() * 0.21
+        val z = ((i / side) % side).to_f64() * 1.1 + (level % 2).to_f64() * 0.33
+        world.add_dynamic_body(node(i + 1), x, 0.6 + level.to_f64() * 1.1, z, 1.0)
+        if i % 2 == 0: world.add_sphere_collider(node(i + 1), 0.5)
+        else: world.add_box_collider(node(i + 1), 0.45, 0.45, 0.45)
+        i = i + 1
+    world
+
+fn run_ticks(world: PhysicsWorld3D, ticks: i64):
+    for _i in 0..ticks:
+        world.step(TICK)
+
+# Every number of the present contacts, in order.
+fn contact_list(world: PhysicsWorld3D) -> text:
+    var lines: [text] = []
+    for i in 0..world.constraints.count:
+        val c = world.constraints
+        lines.push("{c.collider_a[i]} {c.collider_b[i]} {c.feature_id_a[i]} {c.feature_id_b[i]} {c.point_x[i]} {c.point_y[i]} {c.point_z[i]} {c.penetration[i]}")
+    lines.join("|")
+
+fn placement(world: PhysicsWorld3D) -> text:
+    var lines: [text] = []
+    for i in 0..world.bodies.body_count:
+        lines.push("{world.bodies.pos_x[i]} {world.bodies.pos_y[i]} {world.bodies.pos_z[i]} {world.bodies.rot_w[i]}")
+    lines.join("|")
+
+describe "Sizing a 3D physics scene":
+
+    it "counts the contact points that a scene has to solve":
+        # @req REQ-PHYSICS3D-PERF-001
+        step("Stack 3 x 3 columns of three boxes and step once")
+        val world = columns(3, 3)
+        run_ticks(world, 1)
+        step("Read the pairs that were tested and the contact points")
+        # oracle: 27 boxes, each on the floor or on another box, with four corners each
+        expect(world.broadphase_candidate_count()).to_equal(27)  # oracle: one pair below each box
+        expect(world.constraints.count).to_equal(108)  # oracle: 27 pairs with 4 points
+
+    it "compares about as many bounds per body in a large scene as in a small one":
+        # @req REQ-PHYSICS3D-PERF-002
+        step("Step a field of 49 boxes and one of 196")
+        val small = columns(7, 1)
+        val large = columns(14, 1)
+        run_ticks(small, 1)
+        run_ticks(large, 1)
+        step("Four times the bodies need less than five times the comparisons")
+        val few = small.broadphase.compared_count
+        val many = large.broadphase.compared_count
+        # Testing every pair would need 16 times as many, a sweep along one axis 8 times.
+        expect(few > 0).to_equal(true)
+        expect(many < 5 * few).to_equal(true)
+        step("The sweep cut both fields into lanes, which is what keeps it so")
+        expect(small.broadphase.lane_count > 1).to_equal(true)
+        expect(large.broadphase.lane_count > small.broadphase.lane_count).to_equal(true)
+        step("That is under a tenth of all pairs")
+        expect(many * 10 < 197 * 196 / 2).to_equal(true)
+
+    it "finds the contacts that testing every pair finds, while bodies tumble":
+        # @req REQ-PHYSICS3D-PERF-003
+        step("Drop 27 balls and boxes")
+        val world = tumbling_block(3)
+        step("Compare both ways every tenth of a second")
+        var different = 0
+        var seen = 0
+        for _round in 0..5:
+            run_ticks(world, 12)
+            world.detect_contacts()
+            val fast = contact_list(world)
+            seen = seen + world.constraints.count
+            world.detect_contacts_bruteforce()
+            if contact_list(world) != fast: different = different + 1
+        step("Every list is the same, number for number")
+        expect(different).to_equal(0)  # oracle: the plain double loop is the reference
+        expect(seen > 50).to_equal(true)
+        step("The same holds for a wide field that is cut into lanes")
+        val field = columns(7, 1)
+        run_ticks(field, 1)
+        field.detect_contacts()
+        expect(field.broadphase.lane_count > 1).to_equal(true)
+        val fast_field = contact_list(field)
+        field.detect_contacts_bruteforce()
+        expect(contact_list(field) == fast_field).to_equal(true)
+
+    it "detects contacts several times faster than testing every pair":
+        # @req REQ-PHYSICS3D-PERF-004
+        step("Settle a field of 196 boxes")
+        val world = columns(14, 1)
+        run_ticks(world, 2)
+        step("Time both ways in turn, three times each, and keep the best")
+        var fast = 1000000000
+        var plain = 1000000000
+        for _round in 0..3:
+            val start = time_now_micros()
+            world.detect_contacts()
+            val middle = time_now_micros()
+            world.detect_contacts_bruteforce()
+            val finish = time_now_micros()
+            if middle - start < fast: fast = middle - start
+            if finish - middle < plain: plain = finish - middle
+        print "every pair / sweep: {plain / fast}"
+        step("The ratio is at least three")
+        expect(plain > 3 * fast).to_equal(true)
+
+    it "reuses its lists once a scene has settled":
+        # @req REQ-PHYSICS3D-PERF-005
+        step("Settle four columns of two boxes")
+        val world = columns(2, 2)
+        run_ticks(world, 20)
+        val points = world.constraints.point_x.len()
+        val pairs = world.broadphase.pair_low.len()
+        val rows = world.solver.rows.len()
+        step("Step for another quarter of a second")
+        run_ticks(world, 30)
+        step("The lists have the size they had")
+        expect(world.constraints.count).to_equal(32)  # oracle: 8 pairs with 4 points
+        expect(world.constraints.point_x.len()).to_equal(points)
+        expect(world.broadphase.pair_low.len()).to_equal(pairs)
+        expect(world.solver.rows.len()).to_equal(rows)
+
+    it "repeats a run exactly":
+        # @req REQ-PHYSICS3D-PERF-006
+        step("Drop the same 27 bodies in two worlds for half a second")
+        val first = tumbling_block(3)
+        val second = tumbling_block(3)
+        run_ticks(first, 60)
+        run_ticks(second, 60)
+        step("All positions and rotations agree in every digit")
+        expect(placement(first) == placement(second)).to_equal(true)
+        step("and nothing fell through the floor")
+        var lowest = 100.0
+        for i in 1..first.bodies.body_count:
+            if first.bodies.pos_y[i] < lowest: lowest = first.bodies.pos_y[i]
+        # A box lying on its side has its centre 0.45 m above the floor.
+        expect(lowest > 0.43).to_equal(true)
+
+    it "drops contacts at once when a body is taken away, the boundary of a scene that shrinks":
+        # @req REQ-PHYSICS3D-PERF-007
+        step("Rest two boxes side by side")
+        val world = columns(2, 1)
+        run_ticks(world, 5)
+        expect(world.constraints.count).to_equal(16)  # oracle: 4 boxes with 4 points
+        step("Put one of them far above the scene")
+        world.set_body_position(node(1), 0.0, 50.0, 0.0)
+        run_ticks(world, 1)
+        expect(world.constraints.count).to_equal(12)  # oracle: 3 boxes with 4 points

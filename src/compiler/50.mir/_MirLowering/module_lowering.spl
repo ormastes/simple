@@ -53,6 +53,7 @@ use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLowering.short_call_contracts.*
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -1255,7 +1256,9 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         m6_array_copy_depth: 0,
         m6_fresh_struct_prim_fields: {},
         m6_struct_ctor_copy_params: {},
-        rsf_body_flags_cache: {}
+        rsf_body_flags_cache: {},
+        rsf_harmless_fns: {},
+        rsf_module_fn_index: {}
     )
 
 impl MirLowering:
@@ -1270,6 +1273,8 @@ impl MirLowering:
         self.free_param_struct_copies = passes.param_struct_copies
         self.free_returned_structs = passes.returned_structs
         self.free_literal_object_locals = passes.literal_object_locals
+        # That pass is on exactly where nothing but rt_alloc builds a struct Aggregate.
+        self.heap_struct_aggregates = passes.literal_object_locals
         self.free_boxed_numbers = passes.boxed_number_rc or passes.returned_structs
         self.m6_release_drops_enabled = passes.returned_structs or passes.value_ownership
 
@@ -3904,6 +3909,7 @@ impl MirLowering:
         # per-module lowering session, not a process-lifetime trace cache.
         self.begin_expr_trace_session()
         self.symbols = module.symbols
+        self.local_annotation_provenance = module.local_annotation_provenance
         # Capture the consumer's own symbol watermark BEFORE p1_native_traits
         # relocates provider trait-signature types into self.symbols. Seeding
         # provider layout demand from this initial range prevents unrelated
@@ -4449,7 +4455,7 @@ impl MirLowering:
             bs_ci = 0
             while bs_ci < bs_const_vals.len():
                 val bs_static_const: HirConst = bs_const_vals[bs_ci]
-                self.lower_static(bs_static_const)
+                self.lower_static(bs_static_const, module.name)
                 bs_ci = bs_ci + 1
             bootstrap_mir_functions_reset()
             # `lower_static` deliberately defers every dict-literal global
@@ -4957,7 +4963,7 @@ impl MirLowering:
             coni = 0
             while coni < const_vals.len():
                 val const_pass: HirConst = const_vals[coni]
-                self.lower_static(const_pass)
+                self.lower_static(const_pass, module.name)
                 coni = coni + 1
 
             self.lower_runtime_module_initializers(module, const_vals, -1, providers)
@@ -5491,10 +5497,14 @@ impl MirLowering:
     # `mir_lowering_stmts.spl`/`var_reassign_ssa.spl`). This method makes
     # `MirModule.statics` real and populated; wiring an actual read/write
     # through it is the documented follow-up.
-    me lower_static(const_: HirConst):
+    me lower_static(const_: HirConst, module_name: text = ""):
         """Lower a module-level HIR binding that needs storage into a MIR
         static. Literal immutable bindings remain compile-time constants;
         non-folded bindings receive runtime initialization."""
+        val effective_module_name = if module_name != "": module_name else: self.current_module_id
+        val static_span = const_.value.span
+        val static_file = if static_span.file != "": static_span.file else: self.current_module_path
+        val static_context = "module='{effective_module_name}' static='{const_.name}' source='{static_file}:{static_span.line}:{static_span.col}'"
         # Unit has no storage; the runtime initializer evaluates such an
         # initializer for its side effects only (see
         # lower_runtime_module_initializers_named).
@@ -5541,7 +5551,7 @@ impl MirLowering:
                         if val derived_type = self.mir_folded_const_type(const_.value, const_value):
                             derived_type
                         else:
-                            self.error_fatal("cannot derive module static type from folded value; add an explicit annotation", Some(const_.value.span))
+                            self.error_fatal("cannot derive module static type from folded value ({static_context}); add an explicit annotation", Some(const_.value.span))
                             MirType.i64()
                     case _: self.lower_type(const_.type_)
             case _:
@@ -5560,7 +5570,7 @@ impl MirLowering:
                         elif val inferred = self.infer_unfolded_static_expr_type(const_.value):
                             inferred
                         else:
-                            self.error_fatal("cannot derive module static type from unresolved binary initializer; add an explicit annotation", Some(const_.value.span))
+                            self.error_fatal("cannot derive module static type from unresolved binary initializer ({static_context}); add an explicit annotation", Some(const_.value.span))
                             MirType.i64()
                     case MethodCall(_, _, _, _): MirType(kind: MirTypeKind.Opaque("str"))
                     case _:
@@ -5569,7 +5579,7 @@ impl MirLowering:
                                 if val inferred = self.infer_unfolded_static_expr_type(const_.value):
                                     inferred
                                 else:
-                                    self.error_fatal("cannot derive module static type from unresolved initializer; add an explicit annotation", Some(const_.value.span))
+                                    self.error_fatal("cannot derive module static type from unresolved initializer ({static_context}); add an explicit annotation", Some(const_.value.span))
                                     MirType.i64()
                             case Str: MirType(kind: MirTypeKind.Opaque("str"))
                             case _: self.lower_type(const_.type_)
@@ -5695,15 +5705,10 @@ impl MirLowering:
         self.register_local_dict_const_symbol_type_v1(const_)
         # The size of the literal is only the first size of the array: any
         # function of the module may shorten it, through a `val` name as well,
-        # so a read must not take that size for a proof — EXCEPT when declared
-        # `[T; n]`, where HIR keeps `n` and refuses length-changing methods.
-        var declared_fixed_len: i64 = 0
-        match const_.type_.kind:
-            case HirTypeKind.Array(_, Some(n)):
-                if n > 0: declared_fixed_len = n
-            case _: pass_do_nothing
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
         match value_type.kind:
-            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, declared_fixed_len))
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
             case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call

@@ -14,13 +14,14 @@ use std.fs_driver.fat32_parsers.{
     _lfn_slot_metadata_valid, _lfn_short_name_checksum, _split_path, _lower_text
 }
 use std.fs_driver.fat32_dir_ops.{
-    fat32_create_file, fat32_mkdir, fat32_unlink, fat32_rmdir, fat32_rename, fat32_finish_cut_renames
+    fat32_create_file, fat32_mkdir, fat32_unlink, fat32_rmdir, fat32_rename, fat32_finish_cut_renames,
+    fat32_repair_at_mount
 }
 use std.fs_driver.fat32_consts.{
     FAT32_FREE, FAT32_EOC, FAT32_CLEAN_VOLUME, FAT32_DIR_ENTRY_SIZE, FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME,
     FAT32_MAX_OPEN_FILES, FAT32_MAX_FILE_GENERATIONS, FAT32_FILE_GENERATION_MAX,
     FAT32_HANDLE_GEN_SHIFT, FAT32_HANDLE_SLOT_MASK, FAT32_HANDLE_MAX_GENERATION, FAT32_MAX_PATH_BYTES,
-    FAT32_NO_RENAME_MARKS, FAT32_CHANGES_BLOCKED, FAT32_CUT_RENAME_REPAIRED
+    FAT32_NO_RENAME_MARKS, FAT32_MARKS_PER_MOUNT, FAT32_CHANGES_BLOCKED, FAT32_CUT_RENAME_REPAIRED, FAT32_MAX_DIRECTORY_BYTES
 }
 
 @repr(C)
@@ -156,6 +157,8 @@ class Fat32Core:
     data_start_sector: u32
     total_clusters: u32
     mounted: bool
+    # Set by the driver before mount; then nothing is written to the disk.
+    read_only: bool
     durable_flush_supported: bool
     open_files: [OpenFile]
     file_generations: [Fat32FileGeneration]
@@ -189,6 +192,12 @@ class Fat32Core:
     # See FAT32_CHANGES_BLOCKED.
     _changes_blocked: bool
     _device_failed: bool        # a sector could not be read since this was reset
+    # What _end_changes gives back: 0 no change yet, 1 the mark "clean", 2 the note,
+    # 3 nothing, the volume was "not clean" without a note.
+    _marked: i64
+    _keep_marked: bool          # a write or a flush failed: clusters can be lost
+    _rename_open: bool
+    _marks: i64                 # how often this mount has marked the volume
     _external_write_gen: u64    # last external writer generation observed by caches
 
 impl Fat32Core:
@@ -204,6 +213,7 @@ impl Fat32Core:
             data_start_sector: 0,
             total_clusters: 0,
             mounted: false,
+            read_only: false,
             durable_flush_supported: false,
             open_files: [],
             file_generations: [],
@@ -236,6 +246,10 @@ impl Fat32Core:
             _no_rename_marks: false,
             _changes_blocked: false,
             _device_failed: false,
+            _marked: 0,
+            _keep_marked: false,
+            _rename_open: false,
+            _marks: 0,
             _external_write_gen: 0u64
         )
 
@@ -264,9 +278,13 @@ impl Fat32Core:
         result
 
     me fn _device_write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if self.read_only:
+            return Err("FAT32 volume is mounted read-only")
         var dev: BlockDevice = self.device
         val result = dev.write_sector(lba, data)
         self.device = dev
+        if result.is_err() or not result.unwrap():
+            self._keep_marked = true
         if result.is_ok() and not result.unwrap():
             return Err("device refused to write sector {lba}")
         result
@@ -413,7 +431,7 @@ impl Fat32Core:
             return Err("failed to flush the disk: " + flush_probe.unwrap_err())
         self.mounted = true
         self._load_free_count(bpb.fs_info_sector.to_u32())
-        fat32_finish_cut_renames(self)
+        fat32_repair_at_mount(self)
         Ok(())
 
     me fn unmount() -> Result<(), text>:
@@ -421,6 +439,11 @@ impl Fat32Core:
             self.flush_dirty_clusters()?
             self._save_free_count()
             self._order_writes()?
+            self._marks = 0
+            if self._marked != 0:
+                self._end_changes()
+                # The files are safe: without this the next mount may only search in vain.
+                val _kept = self._order_writes()
         self.mounted = false
         self.durable_flush_supported = false
         self.bytes_per_sector = 512
@@ -442,6 +465,9 @@ impl Fat32Core:
         self._free_count_saved = -1
         self._no_rename_marks = false
         self._changes_blocked = false
+        self._marked = 0
+        self._keep_marked = false
+        self._rename_open = false
         self._external_write_gen = 0u64
         Ok(())
 
@@ -556,8 +582,55 @@ impl Fat32Core:
         names, and could delete the one that is now the only one."""
         if not self._changes_blocked:
             return Ok(())
-        fat32_finish_cut_renames(self)
+        val _search = fat32_finish_cut_renames(self)
         Err(if self._changes_blocked: FAT32_CHANGES_BLOCKED else: FAT32_CUT_RENAME_REPAIRED)
+
+    me fn _begin_changes() -> Result<(), text>:
+        """Before a change that a cut can leave half done, so that clusters are in use
+        and in no file: the disk says "not clean", and the next mount looks for them.
+        Once until _end_changes."""
+        if self._marked != 0:
+            return Ok(())
+        # The note can be there on a clean volume as well: a disk checker leaves it.
+        val noted = self._no_rename_marks
+        if noted:
+            self._set_no_rename_marks(false)?
+        # From the disk: another engine can have changed the mark since we read it.
+        self._fat_cache_valid = false
+        val state = self.read_fat_entry(1u32)?
+        val clean = (state & FAT32_CLEAN_VOLUME) != 0u32
+        if clean:
+            self.write_fat_entry(1u32, state - FAT32_CLEAN_VOLUME)?
+        if clean or noted:
+            self._order_writes()?
+        self._marked = if clean: 1 else: (if noted: 2 else: 3)
+        self._marks = self._marks + 1
+        Ok(())
+
+    me fn _end_changes():
+        """Only after a flush that worked. A deleted file that is still open has
+        clusters without a name, so it keeps the mark. An error here loses nothing:
+        the next mount then searches. A mark costs a flush, so a volume with many
+        changes keeps it until unmount."""
+        if self._marks > FAT32_MARKS_PER_MOUNT:
+            return
+        if self._marked == 0 or self._marked == 3 or self._keep_marked or self._rename_open or self._changes_blocked:
+            return
+        for file in self.file_generations:
+            if file.pending_unlink:
+                return
+        for file in self.open_files:
+            if file.is_open and file.entry_offset == FAT32_MAX_DIRECTORY_BYTES:
+                return
+        val was = self._marked
+        self._marked = 0
+        if was == 2:
+            val _noted = self._set_no_rename_marks(true)
+            return
+        self._fat_cache_valid = false
+        val state = self.read_fat_entry(1u32)
+        if state.is_ok():
+            val _clean = self.write_fat_entry(1u32, state.unwrap() | FAT32_CLEAN_VOLUME)
 
     me fn _save_free_count():
         if self._free_count == self._free_count_saved:
@@ -803,7 +876,9 @@ impl Fat32Core:
         self.flush_dirty_clusters()?
         self._drop_dir_image_cache()
         self._save_free_count()
-        self._order_writes()
+        self._order_writes()?
+        self._end_changes()
+        Ok(())
 
     me fn sync_durable(handle: FileHandle) -> Result<(), text>:
         self.get_open_file(handle)?
@@ -812,7 +887,9 @@ impl Fat32Core:
         self.flush_dirty_clusters()?
         self._drop_dir_image_cache()
         self._save_free_count()
-        self._order_writes()
+        self._order_writes()?
+        self._end_changes()
+        Ok(())
 
     me fn dirty_cluster_count_for_test() -> i32:
         self._dirty_clusters.len()
@@ -898,6 +975,8 @@ impl Fat32Core:
         if self.bytes_per_sector == 0u32 or cluster.to_u64() >= self.total_clusters.to_u64() + 2u64 or cluster >= 0x10000000u32:
             return Err("FAT32 cluster number is outside the volume")
         self._allow_changes()?
+        if cluster >= 2:
+            self._begin_changes()?
         val fat_offset = cluster.to_u64() * 4u64
         val fat_sector = self.reserved_sectors.to_u64() + (fat_offset / self.bytes_per_sector.to_u64())
         val entry_offset = (fat_offset % self.bytes_per_sector.to_u64()).to_i32()

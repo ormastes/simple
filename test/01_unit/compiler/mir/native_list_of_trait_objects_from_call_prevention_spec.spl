@@ -1,0 +1,139 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native list of trait objects from calls and bindings — prevention
+
+Prevention for `native_list_of_trait_objects_from_call_not_converted_2026-12-31`:
+verifies conversion across multi-element calls, empty lists, local value-copy
+structs, reference-shared classes, parameters, returns, mutable assignments,
+struct fields, optional trait lists, nested lists, already-trait lists, and
+rejection of non-implementing element types.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val PREVENTION_SOURCE = r"""trait Shape:
+    fn area() -> i64
+
+struct A:
+    x: i64
+
+class Boxed:
+    w: i64
+    h: i64
+
+impl Shape for A:
+    fn area() -> i64: self.x
+
+impl Shape for Boxed:
+    fn area() -> i64: self.w * self.h
+
+struct Holder:
+    items: [Shape]
+
+fn made_many(n: i64) -> [A]:
+    [A(x: n), A(x: n + 2), A(x: n + 5)]
+
+fn made_empty() -> [A]:
+    []
+
+fn made_boxed(b: Boxed) -> [Boxed]:
+    [b]
+
+fn total(xs: [Shape]) -> i64:
+    var s = 0
+    for item in xs:
+        s = s + item.area()
+    s
+
+fn as_shapes(n: i64) -> [Shape]:
+    made_many(n)
+
+fn made_opt(n: i64) -> [A?]:
+    [Some(A(x: n)), nil]
+
+fn made_nested(n: i64) -> [[A]]:
+    [[A(x: n)], [A(x: n + 1), A(x: n + 2)]]
+
+fn main() -> i64:
+    val many: [Shape] = made_many(2)
+    val empty: [Shape] = made_empty()
+    var local_as: [A] = [A(x: 11)]
+    val copied: [Shape] = local_as
+    local_as[0] = A(x: 99)
+    val bx = Boxed(w: 3, h: 4)
+    val shared: [Shape] = made_boxed(bx)
+    bx.w = 5
+    val via_param = total(made_many(1))
+    val via_ret = total(as_shapes(3))
+    var assigned: [Shape] = []
+    assigned = made_many(4)
+    val holder = Holder(items: made_many(5))
+    val opts_from_concrete: [Shape?] = made_many(6)
+    val opts_from_opt: [Shape?] = made_opt(8)
+    val nested: [[Shape]] = made_nested(1)
+    val passthrough: [Shape] = many
+    var opt_val: i64 = 0
+    if val o0 = opts_from_concrete[0]:
+        opt_val = o0.area()
+    var opt_val2: i64 = 0
+    if val o1 = opts_from_opt[0]:
+        opt_val2 = o1.area()
+    print "{total(many)} {empty.len()} {copied[0].area()} {shared[0].area()} {via_param} {via_ret} {total(assigned)} {total(holder.items)} {opt_val} {opt_val2} {opts_from_opt[1].is_none()} {total(nested[0]) + total(nested[1])} {total(passthrough)}"
+    0
+"""
+
+val BAD_IMPL_SOURCE = r"""trait Shape:
+    fn area() -> i64
+
+struct NotAShape:
+    x: i64
+
+fn made_bad() -> [NotAShape]:
+    [NotAShape(x: 1)]
+
+fn main() -> i64:
+    val shapes: [Shape] = made_bad()
+    print "{shapes.len()}"
+    0
+"""
+
+fn collect_mir_errors(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    val options = native_program_options()
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    ml.use_release_passes(driver_mir_release_passes(options))
+    val _ = ml.lower_module(hir)
+    var errs: [text] = []
+    for err in ml.errors:
+        if not err.message.contains("(warning under profile"):
+            errs.push(err.message)
+    errs.join("; ")
+
+describe "Native list of trait objects from calls and bindings (prevention)":
+    it "rejects binding a list of non-implementing structs to a trait list":
+        step("Lower val shapes: [Shape] = made_bad() and expect missing native trait implementation error")
+        val errs = collect_mir_errors(BAD_IMPL_SOURCE, "native_list_trait_bad_impl")
+        expect(errs).to_contain("missing native trait implementation")
+
+    if host_os() != "linux":
+        skip("converts calls, locals, classes, params, returns, fields, optionals, and nested lists natively", "the link line uses Linux linker flags")
+    else:
+        it "converts calls, locals, classes, params, returns, fields, optionals, and nested lists natively":
+            step("Compile and execute comprehensive prevention fixture via LLVM")
+            # many: 2+4+7=13, empty: 0, copied: 11, shared: 5*4=20, via_param: 1+3+6=10,
+            # via_ret: 3+5+8=16, assigned: 4+6+9=19, holder: 5+7+10=22, opt_val: 6,
+            # opt_val2: 8, is_none: true, nested: 1+(2+3)=6, passthrough: 13
+            expect(native_program_output(PREVENTION_SOURCE, "native_list_trait_call_prev")).to_equal("13 0 11 20 10 16 19 22 6 8 true 6 13\n")

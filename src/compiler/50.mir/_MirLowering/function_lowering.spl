@@ -7,6 +7,7 @@ use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.struct_param_read_only_v1.*
 use compiler.mir._MirLowering.bootstrap_globals.*
 use compiler.mir._MirLowering.asm_and_targets.*
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -668,6 +669,7 @@ impl MirLowering:
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
         self.for_destructure_elided_syms = {}
+        self.tuple_slot_copy_elided = false
 
     me lower_function(fn_: HirFunction) -> MirFunction:
         val attr = fn_.func_attr
@@ -1481,9 +1483,11 @@ impl MirLowering:
                         # that is neither a `me` receiver nor `mut`-marked,
                         # in legacy mode. Strict short parameters have already
                         # taken the direct binding branch above.
-                        val entry_clone_containers = not rsf_param_is_container_read_only_v1(
+                        # Advice is woven in later and may write what the parameter shares with the caller.
+                        val entry_clone_containers = self.advice_follows or not rsf_param_is_container_read_only_v1(
                             fn_.body, param_symbol_id, self.symbols, parameter_type_name,
-                            self.struct_field_order, self.struct_field_hir_type)
+                            self.struct_field_order, self.struct_field_hir_type,
+                            self.rsf_harmless_callees_v1(fn_.params, fn_.body, 0, 0))
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name], entry_clone_containers)
                         val actual_copy_inner = self.rsf_last_copied_struct_inner_tree_v1()
                         self.bind_local(param_symbol_id, copy_local)
@@ -1815,6 +1819,7 @@ impl MirLowering:
                                 returned_tail_local = self.decode_runtime_value(returned_tail_local, tail_decode_type)
                         if tail_plain_expected.kind == HirTypeKind.Char:
                             returned_tail_local = self.coerce_local_to_char_v1(returned_tail_local, fn_.span)
+                        returned_tail_local = self.float_to_int_slot_local_v1(returned_tail_local, tail_plain_expected)
                     case HirTypeKind.Named(ret_type_sym, ret_type_args):
                         # Value structs returned from a place/alias-yielding tail
                         # (module var, field, match arm, unwrap) must hand the
@@ -1842,7 +1847,7 @@ impl MirLowering:
                                                             case _: ()
                                                     if not tail_has_generic_args:
                                                         self.remember_local_hir_type(returned_tail_local.id, tail_plain_expected, 2, 0)
-                                                if val copied_ret = self.maybe_copy_struct_value(returned_tail_local, Some(ret_layout), true):
+                                                if val copied_ret = self.maybe_copy_struct_value(returned_tail_local, Some(ret_layout), true, true):
                                                     returned_tail_local = copied_ret
                     case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
                         if fn_.body.has and self.m6_value_ownership_enabled_v1():
@@ -3950,7 +3955,8 @@ impl MirLowering:
             rc3_mode,
             record_prim_array_fields,
             self.m6_fresh_struct_prim_fields,
-            self.m6_struct_ctor_copy_params
+            self.m6_struct_ctor_copy_params,
+            self.m6_fresh_dict_returns
         )
 
 fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:

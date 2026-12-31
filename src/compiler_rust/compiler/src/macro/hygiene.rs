@@ -334,11 +334,13 @@ pub(super) fn apply_macro_hygiene_expr(expr: &Expr, ctx: &mut MacroHygieneContex
             params,
             body,
             move_mode,
+            return_type,
         } => {
             ctx.push_scope();
             let new_params = params
                 .iter()
                 .map(|param| LambdaParam {
+                    default: param.default.as_ref().map(|d| apply_macro_hygiene_expr(d, ctx)),
                     name: ctx.bind(&param.name, false),
                     ty: param.ty.clone(),
                 })
@@ -350,6 +352,7 @@ pub(super) fn apply_macro_hygiene_expr(expr: &Expr, ctx: &mut MacroHygieneContex
                 params: new_params,
                 body: Box::new(new_body),
                 move_mode: *move_mode,
+                return_type: return_type.clone(),
             }
         }
         Expr::If {

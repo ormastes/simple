@@ -233,10 +233,7 @@ impl HdrImage3D:
     static fn filled(width: i64, height: i64, color: LinearRgb) -> HdrImage3D:
         if width <= 0 or height <= 0 or width > 8192 or height > 8192:
             return HdrImage3D(width: 0, height: 0, texels: [])
-        var texels: [LinearRgb] = []
-        for _i in 0..(width * height):
-            texels.push(color)
-        HdrImage3D(width: width, height: height, texels: texels)
+        HdrImage3D(width: width, height: height, texels: [color; width * height])
 
     fn at(x: i64, y: i64) -> LinearRgb:
         if x < 0 or y < 0 or x >= self.width or y >= self.height:
@@ -369,14 +366,47 @@ fn resolve_to_display(image: HdrImage3D, exposure: f64, bloom: BloomConfig?) -> 
     var scene = image
     if val Some(config) = bloom:
         scene = apply_bloom(image, config)
-    var pixels: [i64] = []
-    for texel in scene.texels:
-        val c = aces_fitted_narkowicz(texel.scale(exposure))
-        pixels.push(
-            linear_channel_to_srgb(c.r) * 16777216 + linear_channel_to_srgb(c.g) * 65536
-            + linear_channel_to_srgb(c.b) * 256 + 255
-        )
+    val encoder = _SrgbEncoder.create(scene.texels.len())
+    var pixels: [i64] = [255; scene.texels.len()]
+    var at = 0
+    while at < pixels.len():
+        val texel = scene.texels[at]
+        pixels[at] = encoder.encode(_narkowicz(texel.r * exposure)) * 16777216
+            + encoder.encode(_narkowicz(texel.g * exposure)) * 65536
+            + encoder.encode(_narkowicz(texel.b * exposure)) * 256 + 255
+        at = at + 1
     pixels
+
+val _SRGB_STEPS = 4096
+# The table costs as much as encoding this many pixels directly.
+val _SRGB_TABLE_PIXELS = 2048
+
+class _SrgbEncoder:
+    """linear_channel_to_srgb, mostly from a table.
+
+    Entry i is the code of i / 4096. The encoding never falls, so between two
+    entries with the same code every value has that code. Only values between
+    different entries are computed, and the result is always exact.
+    """
+    codes: [i64]
+
+impl _SrgbEncoder:
+    static fn create(pixel_count: i64) -> _SrgbEncoder:
+        """An encoder for an image. Small images do without the table."""
+        var codes: [i64] = []
+        if pixel_count >= _SRGB_TABLE_PIXELS:
+            for i in 0..(_SRGB_STEPS + 1):
+                codes.push(linear_channel_to_srgb(i.to_f64() / _SRGB_STEPS.to_f64()))
+        _SrgbEncoder(codes: codes)
+
+    fn encode(linear: f64) -> i64:
+        """8-bit sRGB code of a linear value from 0 to 1."""
+        if self.codes.len() > 0 and linear >= 0.0 and linear < 1.0:
+            val step = (linear * _SRGB_STEPS.to_f64()).to_i64()
+            val code = self.codes[step]
+            if code == self.codes[step + 1]:
+                return code
+        linear_channel_to_srgb(linear)
 
 export PostEffectType, BloomConfig, BlurConfig, ColorGradeConfig, VignetteConfig, ChromaticAberrationConfig
 export PostEffect, PostProcessStack

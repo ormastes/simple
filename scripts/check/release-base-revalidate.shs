@@ -35,7 +35,6 @@
 #                             (only when the merge modifies or deletes a bug
 #                             record, the same scope as the seal step)
 #        merge-tree-size      check-tree-size-push.shs --merge-result <live> <m>
-#        stale-rewind         check-no-stale-snapshot-rewind.shs --range <live>..<m>
 #        traceability         trace-enforce-gate.shs --range <live>..<m>
 #                             (its policy is read from the base)
 #        guide-links          check-guide-links-and-fences.shs --range <live>..<m>
@@ -51,6 +50,9 @@
 #                             (b) the `tree` rows listed in TREE_IDS below,
 #                             which can break only in the combination of the
 #                             PR with what landed after the event base.
+#                             The stale-snapshot rewind scan of <live>..<m> is
+#                             one of the range rows: that row must be there,
+#                             run exactly REWIND_CMD, and end in a pass.
 #                             It runs in a private worktree of <m>: a checkout
 #                             of the job's own sparse cone, with scripts/check,
 #                             scripts/lib and config/check of the live tip put
@@ -116,6 +118,10 @@
 # "nothing was checked") and exit 0 without a verdict line refuse with the same message
 # the step always printed. Nothing is skipped for being slow.
 #
+# Time limit: the workflow stops this step after 300 s without a word. The
+# script refuses by itself after DEADLINE seconds, and on SIGTERM, and names
+# what was still running.
+#
 # Usage:
 #   release-base-revalidate.shs --release-ref <branch> --event-base <sha> \
 #       --candidate <merge sha> [--remote origin]
@@ -142,6 +148,9 @@ REMOTE=origin
 # (`local`, or blocking `push`) in the live tip's manifest, or the round is
 # refused.
 TREE_IDS="local-render-single-owner local-shs-host-constructs local-module-file-dir-ambiguity local-torch-dyn-facade-lexical-owner local-silent-default-baseline local-host-shs-standalone-copy local-cli-help-surface-codegen local-bootstrap-unified-scripts-contract local-stage2-build-input-app-dirs local-runtime-link-completeness local-no-global-git-config-write push-stage2-parent-runtime-inheritance push-stage2-parent-runtime-launcher push-private-import-baseline"
+REWIND_ROW=local-no-stale-snapshot-rewind
+REWIND_CMD='sh scripts/check/check-no-stale-snapshot-rewind.shs --range {range}'
+DEADLINE=280
 RV_WT2=""
 RED_ROWS=""
 WORK=""
@@ -153,6 +162,46 @@ refuse() {
     say "FAIL — $*"
     echo "$STALE_MSG"
     exit 1
+}
+
+# pids_under <pid>...: those of the given processes that still run, and
+# everything they started.
+pids_under() {
+    ps -A -o pid= -o ppid= -o stat= | awk -v tops=" $* " '
+        $3 !~ /^Z/ { up[$1] = $2 }
+        END { for (p in up) for (q = p; q in up; q = up[q]) if (index(tops, " " q " ")) { print p; break } }'
+}
+
+# out_of_time: SIGTERM, from the watchdog or from outside. Gates that still
+# run are stopped, with SIGKILL when they are still there after three seconds.
+out_of_time() {
+    trap '' TERM
+    ot_open=""
+    ot_pids=""
+    if [ -f "$WORK/gate.pids" ]; then
+        while read -r ot_name ot_pid; do
+            [ ! -f "$WORK/gate.$ot_name.secs" ] || continue
+            ot_open="$ot_open $ot_name"
+            ot_pids="$ot_pids $ot_pid"
+        done < "$WORK/gate.pids"
+    fi
+    # Each time from the survivors: a child of a dead parent stays listed.
+    for ot_sig in TERM TERM TERM KILL KILL; do
+        ot_pids=$(pids_under $ot_pids)
+        [ -n "$ot_pids" ] || break
+        kill "-$ot_sig" $ot_pids 2>/dev/null
+        sleep 1
+    done
+    refuse "out of time: not finished after $(( $(date +%s) - RV_T0 )) s, in round $rv_round of $MAX_ROUNDS${ot_open:+; still running:$ot_open}"
+}
+
+# seconds_left <n>: n, or what is left of DEADLINE when that is less. A shell
+# runs no trap while it waits for a foreground command, so none may outlast it.
+seconds_left() {
+    sl=$(( RV_T0 + DEADLINE - $(date +%s) ))
+    [ "$sl" -ge 1 ] || sl=1
+    [ "$sl" -le "$1" ] || sl=$1
+    echo "$sl"
 }
 
 is_sha() {
@@ -168,7 +217,7 @@ remote_git() {
     shift
     rg_err=$(mktemp "$WORK/remote.XXXXXX") || return 1
     # No maintenance after a fetch: it would prune the worktree made next.
-    timeout "$rg_secs" git -c maintenance.auto=false "$@" 2>"$rg_err"
+    timeout -k 3 "$(seconds_left "$rg_secs")" git -c maintenance.auto=false "$@" 2>"$rg_err"
     rg_rc=$?
     cat "$rg_err" >&2
     return "$rg_rc"
@@ -326,7 +375,7 @@ verify_raw() {
 # refuses moved-base PRs until this script learns it). Kept: every `range`
 # and `ref` row, and the TREE_IDS rows, each exactly once as local/tree.
 select_rows() {
-    awk -v ids="$TREE_IDS" '
+    awk -v ids="$TREE_IDS" -v rewind="$REWIND_ROW" -v rewindcmd="$REWIND_CMD" '
         BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
         /^[[:space:]]*$/ { next }
         /^[[:space:]]*#/ || /^must_check_gates \|/ { print; next }
@@ -350,9 +399,20 @@ select_rows() {
                 print
                 next
             }
+            if (id == rewind) {
+                rewinds++
+                if (f[2] != "local" || f[4] != "range" || f[5] != "\"" rewindcmd "\"") {
+                    printf "manifest row %s is not a local range row that runs: %s\n", id, rewindcmd > "/dev/stderr"
+                    bad = 1
+                }
+            }
             if (f[4] == "range" || f[4] == "ref") print
         }
         END {
+            if (rewinds != 1) {
+                printf "manifest has %d row(s) with id %s, wanted exactly 1\n", rewinds, rewind > "/dev/stderr"
+                bad = 1
+            }
             for (i = 1; i <= n; i++) if (seen[a[i]] != 1) {
                 printf "manifest has %d row(s) with id %s, wanted exactly 1\n", seen[a[i]], a[i] > "/dev/stderr"
                 bad = 1
@@ -377,7 +437,7 @@ row_plain_fail() {
     rp_cmd=$(sed -n "s/^[[:space:]]*$2, [a-z]*, [a-z]*, tree, \"\([^\"]*\)\", .*/\1/p" "$WORK/base.manifest")
     [ -n "$rp_cmd" ] || refuse "cannot read the command of row $2"
     rp_rc=0
-    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout 240 sh -c "$rp_cmd" ) \
+    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout -k 3 "$(seconds_left 240)" sh -c "$rp_cmd" ) \
         > "$WORK/$3.$2.log" 2>&1 </dev/null || rp_rc=$?
     rp_last=$(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/$3.$2.log")
     ROW_SAYS="exit $rp_rc, $rp_last"
@@ -469,6 +529,7 @@ wait_gates() {
             continue
         fi
         say "  gate $wg_name ($(cat "$WORK/gate.$wg_name.secs" 2>/dev/null)s): $wg_last"
+        [ "$wg_name" != tier-rows ] || sed -n 's/^run-gate-tier: slowest rows/release-base-revalidate:   slowest rows/p' "$WORK/gate.$wg_name.log"
         GATES_RUN=$((GATES_RUN + 1))
     done < "$WORK/gate.pids"
     [ -z "$wg_bad" ] || refuse "gate$wg_bad$wg_tier failed on the merge with live base $RV_LIVE"
@@ -554,7 +615,11 @@ validate_round() {
     # from the candidate only after its permission check; that check is not
     # reproduced here, so a merge that changes it against the live tip is
     # refused rather than judged with the wrong manifest.
-    if awk '{ p = $0; sub(/^[^\t]*\t/, "", p); if (p ~ /^config\/check\/bootstrap_protected_scripts/) { hit = 1; exit 0 } } END { exit !hit }' "$WORK/diff.raw"; then
+    # git selects the paths, here and for the two lists below: --raw quotes an
+    # odd name, and an error of the filter must not read as "not changed".
+    git diff --raw --no-renames "$RV_LIVE" "$RV_MERGE" -- ':(top)config/check/bootstrap_protected_scripts*' > "$WORK/protected.raw" ||
+        refuse "could not tell whether the merge changes config/check/bootstrap_protected_scripts* against live base $RV_LIVE"
+    if [ -s "$WORK/protected.raw" ]; then
         refuse "the merge changes config/check/bootstrap_protected_scripts* against live base $RV_LIVE; its permission check is not re-run here"
     fi
     drop_worktree
@@ -583,10 +648,10 @@ validate_round() {
         refuse "cannot read doc/08_tracking/todo/todo_db.sdn of the merge with live base $RV_LIVE"
     # Same scope as the seal step: this gate answers "nothing was checked" for
     # a merge that modifies or deletes no bug record.
-    vr_bugs=$(awk '{ p = $0; sub(/^[^\t]*\t/, "", p); st = substr($5, 1, 1); if ((st == "M" || st == "D" || st == "T") && p ~ /^doc\/08_tracking\/bug\/.*\.md$/) print p }' "$WORK/diff.raw") ||
+    vr_bugs=$(git diff --name-only --no-renames --diff-filter=MDT "$RV_LIVE" "$RV_MERGE" -- ':(top)doc/08_tracking/bug/*.md') ||
         refuse "could not list the bug records the merge changes"
     # A second seal that is already on the live tip is not this PR's fault.
-    vr_todo=$(awk '{ p = $0; sub(/^[^\t]*\t/, "", p); if (p == "doc/08_tracking/todo/todo_db.sdn" || p ~ /^doc\/08_tracking\/todo\/.*\.csm$/) print p }' "$WORK/diff.raw") ||
+    vr_todo=$(git diff --name-only --no-renames "$RV_LIVE" "$RV_MERGE" -- ':(top)doc/08_tracking/todo/todo_db.sdn' ':(top)doc/08_tracking/todo/*.csm') ||
         refuse "could not list the todo seals the merge changes"
     say "  merge $RV_MERGE (tree $RV_TREE) built; elapsed:$vr_laps"
     vr_range="$RV_LIVE..$RV_MERGE"
@@ -602,11 +667,14 @@ validate_round() {
         start_gate bug-records sh "$vr_c/check-bug-records-not-truncated.shs" "$RV_LIVE" "$RV_MERGE"
     fi
     start_gate merge-tree-size sh "$vr_c/check-tree-size-push.shs" --merge-result "$RV_LIVE" "$RV_MERGE"
-    start_gate stale-rewind sh "$vr_c/check-no-stale-snapshot-rewind.shs" --range "$vr_range"
     start_gate traceability sh "$vr_c/trace-enforce-gate.shs" --range "$vr_range"
     start_gate guide-links sh "$vr_c/check-guide-links-and-fences.shs" --range "$vr_range"
     start_gate tier-rows tier_rows "$vr_g" "$WORK/tier.manifest" "$WORK/tier.results"
     wait_gates
+    # The rewind scan is not started a second time beside its row: select_rows
+    # bound the row to this range and program, and the tier must report it.
+    [ "$(grep "^$REWIND_ROW " "$WORK/tier.results")" = "$REWIND_ROW pass" ] ||
+        refuse "the tier run on the merge with live base $RV_LIVE has no pass of row $REWIND_ROW"
     [ "$vr_bug_gate" -eq 1 ] || say "  gate bug-records: not applicable, the merge modifies or deletes no bug record"
     [ -n "$vr_todo" ] || say "  gate todo-seal-count: not applicable, the merge changes neither todo_db.sdn nor a seal beside it"
     drop_worktree
@@ -638,7 +706,14 @@ revalidate() {
     is_sha "$rv_base" && is_sha "$rv_cand" || refuse "the event base and the candidate must be full commit shas"
     rv_top=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$rv_top" || refuse "not inside a git work tree"
     WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-base-revalidate.XXXXXX") || refuse "cannot create a scratch directory"
-    trap 'drop_worktree; rm -rf "$WORK"' EXIT
+    rv_round=0
+    RV_T0=$(date +%s)
+    # $$ is the outer shell inside a subshell; the parent of a child is not.
+    rv_self=$(exec sh -c 'echo "$PPID"')
+    sh -c 'sleep "$1" & s=$!; trap "kill $s; exit" TERM; wait "$s" && kill -TERM "$2"' watchdog "$DEADLINE" "$rv_self" >/dev/null 2>&1 </dev/null &
+    RV_DOG=$!
+    trap out_of_time TERM
+    trap 'kill "$RV_DOG" 2>/dev/null; drop_worktree; rm -rf "$WORK"' EXIT
 
     RV_CAND=$rv_cand
     # Every git command of this run, and of the gates it starts, reads
@@ -811,6 +886,7 @@ STUB
 must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|
     local-fixture-range, local, false, range, "sh scripts/check/tier-range-row.shs {range}", fast-gates, -, "fixture"
     local-fixture-ref, local, false, ref, "sh scripts/check/tier-ref-row.shs --rev {rev} --base {base}", fast-gates, -, "fixture"
+    local-no-stale-snapshot-rewind, local, false, range, "sh scripts/check/check-no-stale-snapshot-rewind.shs --range {range}", fast-gates, -, "fixture"
     local-fixture-tree, local, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
     push-fixture-tree, push, false, tree, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
     job-fixture-tree, job, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
@@ -998,7 +1074,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         live=$(git -C "$d/peer" rev-parse HEAD)
         st_run "$d" "$d/work"; rc=$?
-        st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1; the job checked base $ST_BASE"
+        st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1; the job checked base $ST_BASE"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ] && ! grep -Fq "$ST_CAND" "$d/gates" &&
                 [ "$(grep -c "$live" "$d/gates")" = 10 ] &&
@@ -1066,7 +1142,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' &&
             git -C "$d/peer" push -q origin "$ST_CAND:refs/heads/release/other" 2>/dev/null || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "head landed on another line only" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "passed 11 gate(s) in round 1"
+        st_expect "head landed on another line only" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "passed 10 gate(s) in round 1"
     }
     st_c6_rewritten() {
         st_fixture "$d" || return 1
@@ -1111,7 +1187,7 @@ selftest() {
         st_fixture "$d" && st_pr_add "$d" 'git checkout -q release/fixture -- doc/08_tracking/todo' &&
             st_move "$d" trip 'mkdir -p trip && echo x > trip/check-todo-seal-sidecar-count.shs' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "todo seal count is not run for a PR that leaves the todo files alone" "$d" "$rc" 0 "gate todo-seal-count: not applicable" "passed 10 gate(s) in round 1"
+        st_expect "todo seal count is not run for a PR that leaves the todo files alone" "$d" "$rc" 0 "gate todo-seal-count: not applicable" "passed 9 gate(s) in round 1"
     }
     st_c9_missing_prog() {
         st_fixture "$d" && st_move "$d" drop 'git rm -q scripts/check/check-tree-size-push.shs' || return 1
@@ -1139,7 +1215,7 @@ selftest() {
             echo "  [selftest FAIL] shallow fixture is not shallow"; ST_FAIL=$((ST_FAIL + 1))
         fi
         st_run "$d" "$d/shallow"; rc=$?
-        st_expect "shallow clone, unrelated move" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1"
+        st_expect "shallow clone, unrelated move" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(git -C "$d/shallow" rev-parse --is-shallow-repository)" = false ]; then
             echo "  [selftest ok] shallow clone was completed before merging"
@@ -1169,7 +1245,7 @@ selftest() {
         st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
         st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" ", 1 in range), 0 stale" "passed 10 gate(s) in round 1"
+        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" ", 1 in range), 0 stale" "passed 9 gate(s) in round 1"
         (
             cd "$d/peer" || exit 1
             sed 's/1, open/1, done/' doc/tasks.sdn > doc/next && mv doc/next doc/tasks.sdn &&
@@ -1207,7 +1283,7 @@ selftest() {
         st_run "$d" "$d/work"; rc=$?
         st_expect "a listed row already red on the live base is not blamed on the PR" "$d" "$rc" 0 \
             "NOTE — tree row(s) $st_id already FAIL on live base" \
-            "passed 11 gate(s) in round 1" "; not judged, already red on that base: $st_id"
+            "passed 10 gate(s) in round 1" "; not judged, already red on that base: $st_id"
     }
     st_c14_error() {
         st_id=local-runtime-link-completeness
@@ -1270,7 +1346,7 @@ selftest() {
         st_fixture "$d" && st_pr_add "$d" "printf '* text eol=crlf\n' > .gitattributes" &&
             st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
+        st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 10 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ]; then
             echo "  [selftest ok] every gate program ran as written on the live tip"
@@ -1317,11 +1393,33 @@ selftest() {
         st_run "$d" "$d/work"; rc=$?
         st_expect "the PR changes protected bootstrap data" "$d" "$rc" 1 "changes config/check/bootstrap_protected_scripts* against live base"
     }
+    st_c16_proterr() {
+        st_fixture "$d" && st_pr_add "$d" 'echo x > config/check/bootstrap_protected_scripts.sdn' &&
+            st_move "$d" unrelated 'echo other > src/c.txt' && mkdir "$d/shim" || return 1
+        # The tool that looks for the protected paths fails: that is not "unchanged".
+        for st_t in awk git; do
+            printf '#!/bin/sh\ncase "$*" in *config*check*bootstrap_protected_scripts*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v "$st_t")" > "$d/shim/$st_t" &&
+                chmod +x "$d/shim/$st_t" || return 1
+        done
+        ( PATH="$d/shim:$PATH"; st_run "$d" "$d/work" ); rc=$?
+        st_expect "the protected bootstrap check itself fails" "$d" "$rc" 1 "FAIL — could not tell whether the merge changes config/check/bootstrap_protected_scripts*"
+    }
+    st_c16_bugq() {
+        st_fixture "$d" && st_move "$d" record 'printf "a\nb\n" > "doc/08_tracking/bug/a\"b.md"' || return 1
+        ( cd "$d/peer" && git checkout -q pr && st_git merge -q -m sync release/fixture &&
+            git checkout release/fixture -- doc/08_tracking/bug/rec.md && git rm -q 'doc/08_tracking/bug/a"b.md' &&
+            st_git commit -qm del && git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
+        rm -rf "$d/work"
+        st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
+        st_move "$d" trip 'mkdir -p trip && echo x > trip/check-bug-records-not-truncated.shs' || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "the PR deletes only a bug record with a quote in its name" "$d" "$rc" 1 "tripped" "gate bug-records(exit 1) failed on the merge with live base"
+    }
     st_c16_sparse() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         git -C "$d/work" sparse-checkout set --cone scripts config doc >/dev/null 2>&1 || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
+        st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 10 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(grep -c '^tier-tree-row.shs [a-z0-9-]* src=no data=yes attr=[a-z]* pass$' "$d/gates")" = 14 ]; then
             echo "  [selftest ok] the private checkout kept the clone's sparse cone"
@@ -1338,7 +1436,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         live=$(git -C "$d/peer" rev-parse HEAD)
         st_step; rc=$?
-        st_expect "workflow step revalidates a moved base" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1"
+        st_expect "workflow step revalidates a moved base" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1"
         st_fixture "$d" || return 1
         ( cd "$d/peer" && git checkout -q pr && printf '#!/bin/sh\necho "PASS — forged"\n' > scripts/check/release-base-revalidate.shs &&
             st_git commit -qam 'pr rewrites the revalidator' && git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
@@ -1352,6 +1450,47 @@ selftest() {
             echo "  [selftest FAIL] the PR's revalidator ran"; ST_FAIL=$((ST_FAIL + 1))
         else
             echo "  [selftest ok] the PR's revalidator did not run"
+        fi
+    }
+
+    # The rewind scan runs only as its row of the tier.
+    st_c18_rewind() { # <label> <change on the release line> <expected text>
+        st_fixture "$d" && st_move "$d" rewind "$2" || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "$1" "$d" "$rc" 1 "$3"
+    }
+    st_c19_late() {
+        st_fixture "$d" && st_move "$d" slow 'echo "sleep 60; echo PASS" > scripts/check/tier-ref-row.shs' || return 1
+        DEADLINE=6
+        st_t0=$(date +%s)
+        st_run "$d" "$d/work"; rc=$?
+        # A slow host refuses later than the limit and may still run other gates.
+        st_secs=$(sed -n 's/.*FAIL — out of time: not finished after \([0-9]*\) s, in round 1 of 3; still running:.* tier-rows$/\1/p' "$d/out")
+        [ "${st_secs:-0}" -ge "$DEADLINE" ] && [ "$st_secs" -le 30 ] || st_secs="6 to 30"
+        st_expect "a round that outlasts the time limit is refused with its reason" "$d" "$rc" 1 \
+            "FAIL — out of time: not finished after $st_secs s, in round 1 of 3; still running:"
+        ST_COUNT=$((ST_COUNT + 1))
+        if [ $(( $(date +%s) - st_t0 )) -lt 45 ] && [ -z "$(git -C "$d/work" worktree list --porcelain | sed -n '2,$s/^worktree //p')" ]; then
+            echo "  [selftest ok] the refusal did not wait for the slow row and left no worktree"
+        else
+            echo "  [selftest FAIL] the refusal waited for the slow row or left a worktree"; ST_FAIL=$((ST_FAIL + 1))
+        fi
+    }
+    # Every process of the row ignores TERM, and it starts new ones.
+    st_c19_stubborn() {
+        st_mark=$d/row.pids
+        st_fixture "$d" && st_move "$d" stubborn 'printf "%s\n" "trap \"\" TERM" "echo \$\$ >> $st_mark" "n=0; while [ \$n -lt 60 ]; do sleep 1; n=\$((n + 1)); done" "echo PASS" > scripts/check/tier-ref-row.shs' || return 1
+        DEADLINE=6
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "a row that ignores SIGTERM is refused" "$d" "$rc" 1 "FAIL — out of time" "still running: tier-rows"
+        ST_COUNT=$((ST_COUNT + 1))
+        st_left=""
+        for st_p in $(cat "$st_mark"); do ! kill -0 "$st_p" 2>/dev/null || st_left="$st_left $st_p"; done
+        if [ -s "$st_mark" ] && [ -z "$st_left" ]; then
+            echo "  [selftest ok] and it does not outlive the refusal"
+        else
+            echo "  [selftest FAIL] the row still runs after the refusal, or never ran (pids:$st_left)"; ST_FAIL=$((ST_FAIL + 1))
+            kill -KILL $st_left 2>/dev/null
         fi
     }
 
@@ -1413,7 +1552,7 @@ selftest() {
     st_other='echo other > src/c.txt'
     st_spawn 14c_1 st_base_case "the PR fixes a site and removes its rows while the release line adds one" 0 "$st_fix" \
         'echo x > legacy/z; for b in private_import $ST_SHRINK; do echo z >> scripts/check/${b}_baseline.txt; done' \
-        "passed 11 gate(s) in round 1"
+        "passed 10 gate(s) in round 1"
     st_spawn 14c_2 st_base_case "a fixed site swapped for a new one with its own rows" 1 \
         "$st_fix $st_new for b in private_import $ST_SHRINK; do echo n >> scripts/check/\${b}_baseline.txt; done" "$st_other" \
         "$st_amb new:n" "$st_txt new:n" "$st_ren new:n" "$st_tor new:n" "$st_pri added:n"
@@ -1428,7 +1567,22 @@ selftest() {
     st_spawn 15_kind st_c15_kind
     # 16. protected bootstrap data; sparse clone.
     st_spawn 16_prot st_c16_prot
+    st_spawn 16_proterr st_c16_proterr
+    # Windows has no file name with a quote.
+    [ "${OS:-}" = Windows_NT ] || st_spawn 16_bugq st_c16_bugq
     st_spawn 16_sparse st_c16_sparse
+    # 18. the rewind scan is a required row; 19. the time limit.
+    st_spawn 18_missing st_c18_rewind "a manifest without the rewind row" \
+        'sed "/local-no-stale-snapshot-rewind,/d" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
+        "0 row(s) with id local-no-stale-snapshot-rewind, wanted exactly 1"
+    st_spawn 18_other st_c18_rewind "a rewind row that runs another command" \
+        'sed "s/rewind.shs --range {range}/rewind.shs --expect-rewinds 9 --range {range}/" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
+        "manifest row local-no-stale-snapshot-rewind is not"
+    st_spawn 18_dropped st_c18_rewind "a tier run without a result for the rewind row" \
+        'printf "%s\n" "while [ \$# -gt 1 ]; do [ \"\$1\" != --results ] || echo local-fixture-range pass > \"\$2\"; shift; done" "echo PASS — 1 row" > scripts/check/run-gate-tier.shs' \
+        "has no pass of row local-no-stale-snapshot-rewind"
+    st_spawn 19_late st_c19_late
+    st_spawn 19_stubborn st_c19_stubborn
     # 17. workflow step, when present beside this script.
     st_wf="$st_self_dir/../../.github/workflows/required-gates.yml"
     if [ -f "$st_wf" ]; then
@@ -1446,6 +1600,11 @@ selftest() {
     done
     ST_COUNT=0
     ST_FAIL=0
+    # Every check runs: a case that is not started, or stops early, is no pass.
+    # Change the number together with the cases.
+    ST_WANT=92
+    [ -f "$st_wf" ] || ST_WANT=$((ST_WANT - 3))
+    [ "${OS:-}" != Windows_NT ] || ST_WANT=$((ST_WANT - 1))
     for _sn in $ST_CASE_NAMES; do
         [ -f "$st_root/c_$_sn.log" ] && cat "$st_root/c_$_sn.log"
         if [ ! -f "$st_root/c_$_sn.stats" ]; then
@@ -1467,6 +1626,7 @@ selftest() {
         echo "FAIL — $ST_FAIL of $ST_COUNT selftest check(s) failed"
         return 1
     fi
+    [ "$ST_COUNT" -eq "$ST_WANT" ] || { echo "FAIL — $ST_COUNT selftest check(s) ran, wanted $ST_WANT"; return 1; }
     echo "PASS — $ST_COUNT selftest check(s) passed"
 }
 

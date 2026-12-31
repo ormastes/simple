@@ -6,6 +6,8 @@
 
 use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jo3, escape_json, extract_field, find_simple_binary, clean_command_output, strip_ansi, make_tool_result, make_tool_error, jsonrpc_result, _char_at, _char_len, _slice_text, _is_ws}
 use app.io.minimal_runtime_ops.{env_get, file_exists, file_is_regular_no_follow, file_read_text, file_size, is_interpreter_runtime, process_run_bounded, time_now_unix_micros}
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.sffi.transient.{transient_promote}
 use .lsp_command_metrics.{lsp_note_command_start}
 
 pub struct LspPerfCostPayloadV1:
@@ -102,8 +104,6 @@ pub struct LspDiagTaskEntryV1:
     status: text
     completeness: text
     reason: text
-    envelope_json: text
-    created_micros: i64
 
 pub struct LspStructuredDiagnosticsEnvelopeV1:
     schema_version: i64
@@ -121,7 +121,9 @@ pub struct LspStructuredDiagnosticsEnvelopeV1:
     next_actions: [LspNextActionV1]
 
 var _LSP_DIAG_TASK_SEQ: i64 = 0
-var _LSP_DIAG_TASK_ENTRIES: [LspDiagTaskEntryV1] = []
+# One byte list per task, see `_lsp_diag_task_row`. At most `_lsp_diag_task_cap()`; the oldest is written over in
+# place, because a promoted value is never freed: a new list or text per task would stay for ever.
+var _LSP_DIAG_TASK_ROWS: [[u8]] = []
 
 fn _lsp_diag_task_cap() -> i64:
     64
@@ -264,6 +266,11 @@ fn _lsp_detect_source_mode(binary: text) -> bool:
         return false
     file_exists("src/app/cli/query.spl")
 
+# The file is last: it is the only part that may hold a line break.
+fn _lsp_diag_task_row(entry: LspDiagTaskEntryV1) -> text:
+    val reason = entry.reason.replace("\n", " ")
+    "{entry.task_handle}\n{entry.status}\n{entry.completeness}\n{entry.snapshot_hash}\n{reason}\n{entry.file}"
+
 # reason: Bounded task registry mints opaque string task handle for MCP JSON polling
 @allow(primitive_api)
 pub fn lsp_diag_task_register_v1(
@@ -271,73 +278,56 @@ pub fn lsp_diag_task_register_v1(
     snapshot_hash: text,
     status: text,
     completeness: text,
-    reason: text,
-    envelope_json: text
+    reason: text
 ) -> text:
+    val slot = _LSP_DIAG_TASK_SEQ % _lsp_diag_task_cap()
     _LSP_DIAG_TASK_SEQ = _LSP_DIAG_TASK_SEQ + 1
     val handle = "lsp-diag-task-" + str(_LSP_DIAG_TASK_SEQ)
-    val entry = LspDiagTaskEntryV1(
+    val row = _lsp_diag_task_row(LspDiagTaskEntryV1(
         task_handle: handle,
         file: file,
         snapshot_hash: snapshot_hash,
         status: status,
         completeness: completeness,
-        reason: reason,
-        envelope_json: envelope_json,
-        created_micros: time_now_unix_micros()
-    )
-    val cap = _lsp_diag_task_cap()
-    if _LSP_DIAG_TASK_ENTRIES.len() >= cap:
-        var trimmed: [LspDiagTaskEntryV1] = []
-        var idx = _LSP_DIAG_TASK_ENTRIES.len() - cap + 1
-        while idx < _LSP_DIAG_TASK_ENTRIES.len():
-            trimmed.push(_LSP_DIAG_TASK_ENTRIES[idx])
-            idx = idx + 1
-        _LSP_DIAG_TASK_ENTRIES = trimmed
-    _LSP_DIAG_TASK_ENTRIES.push(entry)
+        reason: reason
+    ))
+    if slot == _LSP_DIAG_TASK_ROWS.len():
+        _LSP_DIAG_TASK_ROWS.push([])
+    _LSP_DIAG_TASK_ROWS[slot].clear()
+    for b in row.bytes():
+        _LSP_DIAG_TASK_ROWS[slot].push(b)
     handle
 
-fn _lsp_diag_task_update_envelope(handle: text, envelope_json: text):
-    var updated: [LspDiagTaskEntryV1] = []
-    var i = 0
-    while i < _LSP_DIAG_TASK_ENTRIES.len():
-        val cur = _LSP_DIAG_TASK_ENTRIES[i]
-        if cur.task_handle == handle:
-            updated.push(LspDiagTaskEntryV1(
-                task_handle: cur.task_handle,
-                file: cur.file,
-                snapshot_hash: cur.snapshot_hash,
-                status: cur.status,
-                completeness: cur.completeness,
-                reason: cur.reason,
-                envelope_json: envelope_json,
-                created_micros: cur.created_micros
-            ))
-        else:
-            updated.push(cur)
-        i = i + 1
-    _LSP_DIAG_TASK_ENTRIES = updated
+"""Keeps the tasks past the end of the request that registered them."""
+pub fn lsp_diag_tasks_promote():
+    val _p = transient_promote(_LSP_DIAG_TASK_ROWS)
 
 # reason: MCP task poll looks up registered task entry by opaque string handle
 @allow(primitive_api)
 pub fn lsp_diag_task_lookup_v1(task_handle: text) -> Option<LspDiagTaskEntryV1>:
     if task_handle == "":
         return None
-    var i = _LSP_DIAG_TASK_ENTRIES.len() - 1
-    while i >= 0:
-        if _LSP_DIAG_TASK_ENTRIES[i].task_handle == task_handle:
-            return Some(_LSP_DIAG_TASK_ENTRIES[i])
-        i = i - 1
+    for row in _LSP_DIAG_TASK_ROWS:
+        val parts = bytes_to_text(row).split("\n")
+        if parts[0] == task_handle:
+            return Some(LspDiagTaskEntryV1(
+                task_handle: parts[0],
+                file: parts[5:].join("\n"),
+                snapshot_hash: parts[3],
+                status: parts[1],
+                completeness: parts[2],
+                reason: parts[4]
+            ))
     None
 
 pub fn lsp_diag_task_reset_v1():
     _LSP_DIAG_TASK_SEQ = 0
-    _LSP_DIAG_TASK_ENTRIES = []
+    _LSP_DIAG_TASK_ROWS = []
 
 # reason: Test and diagnostic telemetry inspects bounded task count
 @allow(primitive_api)
 pub fn lsp_diag_task_count_v1() -> i64:
-    _LSP_DIAG_TASK_ENTRIES.len()
+    _LSP_DIAG_TASK_ROWS.len()
 
 fn _digit_val_local(ch: text) -> i64:
     if ch == "0": return 0
@@ -1651,14 +1641,13 @@ pub fn lsp_envelope_from_command_output_v1(
         )
         val handle = lsp_diag_task_register_v1(
             file, snapshot_hash, "timed_out", "timed_out",
-            provisional.reason, ""
+            provisional.reason
         )
         val final_env = lsp_build_structured_diagnostics_envelope_v1(
             file, "timed_out", "timed_out", timeout_cov,
             snapshot_hash, policy_digest, handle,
             provisional.reason, [], [], []
         )
-        _lsp_diag_task_update_envelope(handle, lsp_render_structured_envelope_json_v1(final_env))
         return final_env
 
     val clean_out = clean_command_output(stdout)
@@ -1840,14 +1829,13 @@ pub fn lsp_collect_structured_diagnostics_v1(
         )
         val reason = "diagnostics live spawn disabled unless SIMPLE_LSP_ENABLE_DIAGNOSTICS=1 or admitted batch cache matches snapshot"
         val handle = lsp_diag_task_register_v1(
-            file, snapshot_hash, "unavailable", "unavailable", reason, ""
+            file, snapshot_hash, "unavailable", "unavailable", reason
         )
         val unavail = lsp_build_structured_diagnostics_envelope_v1(
             file, "unavailable", "unavailable", gate_cov,
             snapshot_hash, policy_digest, handle,
             reason, [], [], []
         )
-        _lsp_diag_task_update_envelope(handle, lsp_render_structured_envelope_json_v1(unavail))
         return unavail
 
     if not file_exists(file):
@@ -1936,6 +1924,7 @@ export lsp_build_diagnostics_command_v1
 export lsp_diag_task_register_v1
 export lsp_diag_task_lookup_v1
 export lsp_diag_task_reset_v1
+export lsp_diag_tasks_promote
 export lsp_diag_task_count_v1
 export lsp_parse_admitted_batch_json_v1
 export lsp_read_admitted_batch_cache_v1
