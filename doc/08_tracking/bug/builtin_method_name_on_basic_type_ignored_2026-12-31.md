@@ -27,16 +27,27 @@ method is never called.
 
 ## Which method runs
 
-(m) = measured 2026-12-31; the other cells are from reading the source.
+Measured 2026-12-31 with 25 programs, each run natively before #22591 (adbaa759039) and on
+release/1.0.0 (325a5bbd6b3), by the seed's interpreter and by the compiler's own one. The
+result was the same for a trait and an inherent method, and for a user's method with the
+built-in's result type and with another.
 
-| Receiver | Native before #22591 | Native, release | Seed interpreter | Compiler's own interpreter |
+| Receiver and method | Native before #22591 | Native, release | Seed interpreter | Compiler's own interpreter |
 |---|---|---|---|---|
-| text `len`, `trim` | not checked | built-in | built-in | built-in |
-| array `map` | not checked | built-in | built-in | built-in |
+| text `len`, `trim` | built-in | built-in | built-in | built-in |
+| array `len` | built-in | built-in | built-in | built-in |
+| array `map` | refused | refused | refused | refused |
 | i64 `abs` | built-in | built-in | built-in | built-in |
 | f64 `abs`, `sqrt` | built-in | built-in | built-in | built-in |
-| f64 `cosh` | user's | built-in (m) | built-in (m) | built-in (m) |
-| f64 `sin` | user's | built-in (m) | built-in (m) | built-in |
+| f64 `sin`, `cosh` | user's | built-in | built-in | built-in |
+| a name that is no built-in, on text, i64, f64 | user's | user's | user's | user's |
+| a name that is no built-in, on `[i64]` | refused | refused | user's | refused |
+| f64 `sqrt` through `T: Wave` or `x: Wave` | refused | refused | built-in | refused |
+
+"Refused" is an error, not a wrong value. The native message of the last row is "missing
+native trait implementation: app::Wave for"; whether it also comes for a name that is no
+built-in was not run. The seed's compiled code (JIT) was read, not run: it tries the
+built-in first as well.
 
 #22591 made the remaining math methods of a decimal number built-in in native code, so
 `sin` and `cosh` now behave as `abs` and `sqrt` did before.
