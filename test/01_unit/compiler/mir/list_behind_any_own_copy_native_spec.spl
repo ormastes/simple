@@ -1,0 +1,209 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `list` that holds lists, and a `list` in an `[i64]` place, native
+
+Regression for `list_read_without_type_gives_wrong_values_2026-12-31`. The static
+type of an element of a `list` is `Any`, so it does not say that the element is a
+list. A variable that took one shared it with the list of the caller. A `list`
+in an `[i64]` place was not checked, so the bytes of an address came out of a text.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val OWN_COPY_SRC = """extern fn native_program_case() -> i64
+
+class C:
+    items: list
+
+fn head(v: list) -> Any: v[0]
+
+fn chosen(v: list, c: bool) -> i64:
+    var r = if c: v[0] else: v[1]
+    r[0] = 50
+    r[0]
+
+impl C:
+    fn index(v: list) -> i64:
+        var r = v[0]
+        r[0] = 50
+        r[0]
+    fn got(v: list) -> i64:
+        var r = v.get(0)
+        r[0] = 50
+        r[0]
+    fn none(v: list) -> bool:
+        var r = v.get(9)
+        r.is_none()
+    fn option(v: list) -> i64:
+        if val x = v.get(0):
+            var r = x
+            r[0] = 50
+            return r[0]
+        0
+    fn first(v: list) -> i64:
+        var r = v.first() ?? []
+        r[0] = 50
+        r[0]
+    fn pushed(v: list) -> i64:
+        var r = v[0]
+        r.push(9)
+        r.len()
+    fn whole(v: list) -> i64:
+        var w = v
+        w[0][0] = 50
+        w[0][0]
+    fn each(v: list) -> i64:
+        var n = 0
+        for x in v:
+            var r = x
+            r[0] = 50
+            n = n + r[0]
+        n
+    fn stored(v: list) -> i64:
+        var b: list = []
+        b.push(v[0])
+        b[0][0] = 50
+        b[0][0]
+    fn returned(v: list) -> i64:
+        var r = head(v)
+        r[0] = 50
+        r[0]
+    fn assigned(v: list) -> i64:
+        var r: Any = 0
+        r = v[0]
+        r[0] = 50
+        r[0]
+    fn bound(v: list) -> i64:
+        val a = v[0]
+        var r = a
+        r[0] = 50
+        r[0]
+    fn deep(v: list) -> i64:
+        var r = v[0]
+        r[0][0] = 50
+        r[0][0]
+    fn held() -> i64:
+        var a = self.items
+        a[0][0] = 50
+        a[0][0]
+    fn kinds(v: list) -> text:
+        var t = v[0]
+        var i = v[1]
+        var f = v[2]
+        "{t} {i} {f}"
+
+fn main() -> i64:
+    val c = C(items: [[1, 2]])
+    val s = [[1, 2]]
+    val n = native_program_case()
+    if n == 0: print "{c.index(s)} {s[0][0]}"
+    if n == 1: print "{c.got(s)} {s[0][0]}"
+    if n == 2: print "{c.pushed(s)} {s[0].len()}"
+    if n == 3: print "{c.whole(s)} {s[0][0]}"
+    if n == 4: print "{c.each(s)} {s[0][0]}"
+    if n == 5: print "{c.stored(s)} {s[0][0]}"
+    if n == 6: print "{c.returned(s)} {s[0][0]}"
+    if n == 7: print "{c.assigned(s)} {s[0][0]}"
+    if n == 8: print "{c.bound(s)} {s[0][0]}"
+    if n == 9:
+        val d = [[[1, 2]]]
+        print "{c.deep(d)} {d[0][0][0]}"
+    if n == 10: print "{c.held()} {c.items[0][0]}"
+    if n == 11: print "{chosen(s, true)} {s[0][0]}"
+    if n == 12: print c.kinds(["tx", 5, 2.5])
+    if n == 13: print "{c.none(s)} {c.option(s)} {s[0][0]}"
+    if n == 14: print "{c.first(s)} {s[0][0]}"
+    0
+"""
+
+val INTEGER_PLACE_SRC = """extern fn native_program_case() -> i64
+
+trait Summed:
+    fn sum(xs: [i64]) -> i64
+
+class C:
+    k: i64
+
+struct Held:
+    xs: [i64]
+
+fn total(xs: [i64]) -> i64:
+    var s = 0
+    for x in xs: s = s + x
+    s
+
+impl Summed for C:
+    fn sum(xs: [i64]) -> i64: total(xs)
+
+fn through(t: Summed, v: list) -> i64: t.sum(v)
+
+impl C:
+    fn result(v: list) -> [i64]: v
+    fn early(v: list) -> [i64]:
+        if v.len() > 0: return v
+        []
+    fn argument(v: list) -> i64: total(v)
+    fn method(v: list) -> i64: self.sum(v)
+    fn binding(v: list) -> i64:
+        val xs: [i64] = v
+        total(xs)
+    fn assignment(v: list) -> i64:
+        var xs: [i64] = []
+        xs = v
+        total(xs)
+    fn field(v: list) -> i64: total(Held(xs: v).xs)
+
+fn all(c: C, v: list, n: i64) -> i64:
+    if n == 0: return total(c.result(v))
+    if n == 1: return total(c.early(v))
+    if n == 2: return c.argument(v)
+    if n == 3: return c.method(v)
+    if n == 4: return c.binding(v)
+    if n == 5: return c.assignment(v)
+    if n == 6: return c.field(v)
+    through(c, v)
+
+fn main() -> i64:
+    val c = C(k: 1)
+    val n = native_program_case()
+    if n < 8: print "{all(c, ["hi"], n)}"
+    if n == 8:
+        var out = ""
+        for i in 0..8: out = out + "{all(c, [7, -1, 4611686018427387904], i)};{all(c, [], i)} "
+        print out
+    val floats: list = [1.5]
+    if n == 9: print "{total(floats)}"
+    val bytes: [u8] = [1, 2]
+    val listed: list = bytes
+    if n == 10: print "{total(listed)}"
+    val words: list = ["hi"]
+    if n == 11: print "{total(words)}"
+    0
+"""
+
+describe "a list behind Any, native":
+    if host_os() != "linux":
+        skip("a variable takes its own copy", "the link line uses Linux linker flags")
+    else:
+        it "gives a variable its own copy of a list out of a list":
+            expect(native_program_build(OWN_COPY_SRC, "list_behind_any_own_copy")).to_equal("")
+            val wanted = ["50 1", "50 1", "3 2", "50 1", "50 1", "50 1", "50 1", "50 1", "50 1", "50 1", "50 1", "50 1", "tx 5 2.5", "true 50 1", "50 1"]
+            for n in 0..wanted.len():
+                expect("{n}: " + native_program_run_case("list_behind_any_own_copy", n)).to_equal("{n}: " + wanted[n] + "\n")
+
+        it "stops when a list with another kind of element enters an [i64] place":
+            expect(native_program_build(INTEGER_PLACE_SRC, "list_in_integer_place")).to_equal("")
+            for n in [0, 1, 2, 3, 4, 5, 6, 7, 9, 11]:
+                expect("{n}: " + native_program_run_case("list_in_integer_place", n)).to_contain("list element is not an integer")
+            val sum = "4611686018427387910;0 "
+            expect(native_program_run_case("list_in_integer_place", 8)).to_equal(sum + sum + sum + sum + sum + sum + sum + sum + "\n")
+
+        it "stops when the packed storage of bytes enters an [i64] place":
+            expect(native_program_run_case("list_in_integer_place", 10)).to_contain("panic")

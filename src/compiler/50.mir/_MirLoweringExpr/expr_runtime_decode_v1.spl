@@ -649,6 +649,63 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    fn local_list_may_hold_other_kinds_v1(list: LocalId) -> bool:
+        """A `list`, or a local declared `list` that still shows the kind of its
+        literal. ponytail: a `[u64]` that went through a `list` is not seen here."""
+        if val known = self.find_local_hir_type(list.id):
+            match known.kind:
+                case HirTypeKind.Array(element, _):
+                    return match element.kind:
+                        case HirTypeKind.Any | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Bool: true
+                        case HirTypeKind.Int(width, signed): width == 8 and not signed
+                        case _: false
+                case _: ()
+        false
+
+    me check_list_at_integer_list_v1(list: LocalId, declared: HirType):
+        """A `list` enters a place declared `[i64]`: stop when an element is not an
+        integer. The readers behind the place take each word as an integer, so a
+        text there gave an address. The packed storage of a `[u8]` or `[u64]`
+        stops as well: these readers do not expect it. One pass over the list for each entry.
+        Bug: list_read_without_type_gives_wrong_values_2026-12-31"""
+        val wants_integers = match declared.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Int(64, true)
+            case _: false
+        if not wants_integers or not self.packed_f64_lane_target_v1() or not self.local_list_may_hold_other_kinds_v1(list):
+            return
+        val loop_ty = MirType.i64()
+        var b = self.builder
+        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(list)], loop_ty)
+        val counter = b.new_local(None, loop_ty, LocalKind.Var)
+        b.emit_copy(counter, b.emit_const_int(0))
+        val cond_block = b.new_block(Some("list_entry_cond"))
+        val body_block = b.new_block(Some("list_entry_body"))
+        val exit_block = b.new_block(Some("list_entry_exit"))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(length), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        val stored = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(list), mir_operand_copy(counter)], loop_ty)
+        self.builder = b
+        val word = self.lower_any_runtime_index_get(list, counter)
+        self.emit_integer_element_check_v1(word, true)
+        b = self.builder
+        val same = b.emit_binop(MirBinOp.Eq, mir_operand_copy(stored), mir_operand_copy(word), MirType.bool())
+        val next_block = b.new_block(Some("list_entry_next"))
+        val stop_block = b.new_block(Some("list_entry_packed"))
+        b.terminate_if(mir_operand_copy(same), next_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("a list with the storage of another number type is given where [i64] is needed")
+        b = self.builder
+        b.switch_to_block(next_block)
+        val advanced = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_const_int(1), loop_ty)
+        b.emit_copy(counter, advanced)
+        b.terminate_goto(cond_block)
+        b.switch_to_block(exit_block)
+        self.builder = b
+
     me emit_float_element_check_v1(word: LocalId, name: text):
         """Stop when a value behind `any` that is stored into a list of `name`
         (f64 or f32) is not a float. The runtime's own check is not enough: a list that is stored
