@@ -3603,6 +3603,11 @@ impl Lowerer {
                     });
                 }
 
+                if let_stmt.mutability == Mutability::Immutable
+                    && value.as_ref().is_some_and(|value| self.is_thread_safe_function(value, ctx))
+                {
+                    ctx.thread_safe_functions.insert(local_index);
+                }
                 Ok(vec![HirStmt::Let { local_index, ty, value }])
             }
 
@@ -4088,7 +4093,7 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         let expr = expr?;
                         let expr = match lambda_expected {
-                            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+                            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, true, ctx)?,
                             None => expr,
                         };
                         if let Some(expected_ret) = lambda_expected {

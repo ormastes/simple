@@ -805,7 +805,7 @@ impl MirLowering:
                             elif self.is_scalar_optional_type(slot_elem_check):
                                 local = self.scalar_option_slot_word_v1(local, slot_elem_check)
                             elif slot_elem_check.kind == HirTypeKind.Any:
-                                local = self.box_unit_for_any_v1(local)
+                                local = self.box_value_for_any_v1(local, elem)
                             else:
                                 local = self.option_payload_for_slot_v1(elem, local, slot_elem_check, true)
                                 local = self.f32_slot_local_v1(local, slot_elem_check)
@@ -838,6 +838,8 @@ impl MirLowering:
                 val elem_moves_entry = self.array_literal_elem_moves_v1(elements, elem_index)
                 val elem_is_dup = self.array_literal_elem_is_dup_v1(elements, elem_index)
                 local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
+                if not elem_moves_entry and local.id != elem_before_copy.id:
+                    self.rsf_refill_confirm_source_copy_v2(elem.kind)
                 if not elem_moves_entry and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(local):
                     local = self.m6_materialize_stored_array_v1(elem, local, None)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
@@ -1136,7 +1138,7 @@ impl MirLowering:
         runtime_dict_locals so a later `d[k]` read routes to rt_dict_get (see
         expr_dispatch `case Index`). All keys/values use the flat i64 runtime
         ABI; string-literal keys are tagged via lower_dict_key.
-        `slot_value` is the declared value type when the values are trait objects or scalar optionals.
+        `slot_value` is the declared value type when it is `any`, a tuple, a trait or a scalar optional.
         """
         var effective_any_key = any_key
         if val kc = key_context:
@@ -1285,6 +1287,7 @@ impl MirLowering:
                     return self.builder.emit_const_int(0)
                 if val slot = slot_value:
                     self.check_result_slot_payload_records(value_local, slot, "Result dict value", value_expr.span)
+                    value_local = self.tuple_of_any_v1(value_local, slot)
                     val slot_is_float = match slot.kind:
                         case HirTypeKind.Float(_): true
                         case _: false
@@ -1342,20 +1345,20 @@ impl MirLowering:
                 # registers struct_value_syms on the value local, and boxing
                 # would hand back a different local id.
                 var val_is_any_slot = false
-                if val slot_chk = slot_value:
-                    if slot_chk.kind == HirTypeKind.Any:
-                        val_is_any_slot = true
                 if val vc_chk = value_context:
                     if vc_chk.kind == HirTypeKind.Any:
                         val_is_any_slot = true
                 if value_struct_name == "" and not val_is_any_slot:
                     value_struct_name = self.struct_value_syms.get(value_local.id) ?? ""
+                if val slot_chk = slot_value:
+                    if slot_chk.kind == HirTypeKind.Any:
+                        val_is_any_slot = true
                 if self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(value_local):
                         value_local = self.m6_materialize_stored_array_v1(value_expr, value_local, None)
                     else:
                         value_local = self.m6_materialize_stored_record_v1(value_expr, value_local)
-                val value_for_box = if val_is_any_slot: self.box_unit_for_any_v1(value_local) else: value_local
+                val value_for_box = if val_is_any_slot: self.box_value_for_any_v1(value_local, value_expr) else: value_local
                 val boxed_value = self.box_runtime_value(value_for_box)
                 val set_op = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_dict_set"),
@@ -1372,6 +1375,11 @@ impl MirLowering:
             if not key_context.? and not complete_key_hir and first_word_struct_key != "":
                 self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{first_word_struct_key}' keys a dict literal with mixed (inferred 'any') key types; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(first_word_struct_span))
                 return self.builder.emit_const_int(0)
+            if val any_value = slot_value:
+                if any_value.kind == HirTypeKind.Any:
+                    match value_type.kind:
+                        case MirTypeKind.Tuple(_): value_type = MirType.i64()
+                        case _: ()
             val dict_type = MirType(kind: MirTypeKind.Dict(key_type, value_type))
             var b_typed = self.builder
             val typed = b_typed.new_temp(dict_type)
@@ -1389,6 +1397,13 @@ impl MirLowering:
             # from its values it was one of f64, and `d.get(k)` read the tagged word as the number.
             # Bug: native_dict_of_bare_floats_get_reads_bits_2026-12-25
             if val declared_value = slot_value:
+                if declared_value.kind == HirTypeKind.Any:
+                    if val shown = resolved_val_hir:
+                        match shown.kind:
+                            case HirTypeKind.Tuple(_):
+                                # Every tuple was boxed for the `any` slot.
+                                resolved_val_hir = slot_value
+                            case _: ()
                 val slot_is_float_dict = match declared_value.kind:
                     case HirTypeKind.Float(_): true
                     case _: false
@@ -2098,6 +2113,10 @@ impl MirLowering:
                             if val known = kind: hir_elements = hir_elements.push(HirType(kind: known, span: elem.span)) else: hir_elements_complete = false
                         case HirExprKind.BoolLit(_): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
                         case HirExprKind.StringLit(_, _): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
+                        case HirExprKind.NilLit if current_slot_idx >= slot_types.len():
+                            # As a plain i64 the nil word is the number 3.
+                            hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Any, span: elem.span))
+                            hir_elements_have_word = true
                         case _:
                             # `(d[0], n)`: beside a tagged word the slot types are
                             # needed, or `t.1` reads the word as a plain integer.

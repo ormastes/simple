@@ -68,13 +68,22 @@ fn decode_inline_actor_message(message: Message) -> Option<RuntimeValue> {
 
 /// Spawn a new actor. `body_func` is a pointer to the actor body.
 /// Returns a heap-allocated actor handle.
+///
+/// With `body_func` 0 and a closure in `ctx` the actor runs that closure without
+/// arguments: this is what `spawn` compiles to. The compiler copied the
+/// closure's captures, so the actor owns them.
 #[no_mangle]
 pub extern "C" fn rt_actor_spawn(body_func: u64, ctx: RuntimeValue) -> RuntimeValue {
     crate::value::note_user_threads_started();
     // Passing a heap context would donate a process-local pointer to another
     // execution domain. Reject it until actor construction accepts an owned or
     // encoded transfer packet.
-    if ctx.is_heap() {
+    let closure_entry = if body_func == 0 {
+        super::objects::rt_closure_func_ptr(ctx) as usize
+    } else {
+        0
+    };
+    if ctx.is_heap() && closure_entry == 0 {
         return RuntimeValue::NIL;
     }
     // Interpret body_func as an extern "C" fn(ctx: *const u8) and run it inside the actor thread.
@@ -91,6 +100,11 @@ pub extern "C" fn rt_actor_spawn(body_func: u64, ctx: RuntimeValue) -> RuntimeVa
 
         if let Some(f) = func {
             f(std::ptr::null());
+        } else if closure_entry != 0 {
+            // The closure's boxed entry: the closure itself is the one argument.
+            let entry =
+                unsafe { std::mem::transmute::<usize, extern "C" fn(RuntimeValue) -> RuntimeValue>(closure_entry) };
+            entry(ctx);
         }
 
         CURRENT_ACTOR_INBOX.with(|cell| *cell.borrow_mut() = None);
@@ -189,7 +203,8 @@ pub extern "C" fn rt_wait(target: RuntimeValue) -> RuntimeValue {
 }
 
 /// Join an actor, waiting for it to complete.
-/// Returns 1 on success, 0 on failure (invalid actor or already joined).
+/// Returns 1 on success (also for a second join), 0 when the actor's body
+/// panicked. A value that is no actor ends the program.
 #[no_mangle]
 pub extern "C" fn rt_actor_join(actor: RuntimeValue) -> i64 {
     if let Some(actor_ptr) = as_actor_ptr(actor) {
@@ -215,8 +230,13 @@ pub extern "C" fn rt_actor_join(actor: RuntimeValue) -> i64 {
                 }
             }
         }
+        // A handle leaves the registry when it is joined: joining it again is fine.
+        return 1;
     }
-    0
+    // The interpreter raises the same error. 0 would be taken for a finished wait.
+    crate::sandbox_exit::before_fatal();
+    eprintln!("error: join target must be an actor");
+    std::process::exit(1);
 }
 
 /// Return the recorded death reason for an actor whose body panicked,

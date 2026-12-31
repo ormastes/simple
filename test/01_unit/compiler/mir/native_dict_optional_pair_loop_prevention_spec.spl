@@ -1,0 +1,154 @@
+"""
+Prevention spec for `native_dict_of_optional_i64_literal_pair_loop_raw_word_2026-12-31`:
+verifies mutated optional dicts, parameter and returned optional dicts, struct-field
+dicts, single-tuple iteration, direct body operations (`??`, `if val`, `match`,
+interpolation), `Dict<text, Struct?>`, narrow/wide integer optionals (`0`, negative,
+64-bit boxed integers), empty dicts, and non-regression for plain non-optional dicts.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_PROG = r"""
+struct Pt:
+    x: i64
+    y: i64
+
+struct Holder:
+    m: Dict<text, i64?>
+
+fn si(v: i64?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn sf(v: f64?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn sp(v: Pt?) -> text:
+    if val p = v: "{p.x}:{p.y}" else: "nil"
+
+fn scan_param(d: Dict<text, i64?>) -> text:
+    var out = ""
+    for (k, v) in d:
+        out = out + k + "=" + si(v) + ","
+    out
+
+fn make_dict() -> Dict<text, i64?>:
+    val d: Dict<text, i64?> = {"a": 3, "b": Some(4), "c": nil}
+    d
+
+fn main() -> i64:
+    # 1. Mutated optional dicts including overwrites and wide boxed i64
+    var dm: Dict<text, i64?> = {}
+    dm["a"] = 3
+    dm["b"] = Some(4)
+    dm["c"] = nil
+    dm["z"] = 0
+    dm["neg"] = -5
+    dm["big"] = 4000000000000000000
+    dm["negbig"] = -4000000000000000000
+    dm["a"] = 7
+    var mut_out = ""
+    for (k, v) in dm: mut_out = mut_out + k + "=" + si(v) + ","
+
+    var mf: Dict<text, f64?> = {}
+    mf["a"] = 2.5
+    mf["b"] = Some(3.5)
+    mf["c"] = nil
+    mf["z"] = 0.0
+    var mf_out = ""
+    for (k, v) in mf: mf_out = mf_out + k + "=" + sf(v) + ","
+
+    # 2. Parameter, returned dict (direct, items, values), and struct field
+    val d_lit: Dict<text, i64?> = {"x": 3, "y": nil}
+    val p_out = scan_param(d_lit)
+    val r_out = scan_param(make_dict())
+    var r_direct = ""
+    for (k, v) in make_dict(): r_direct = r_direct + k + "=" + si(v) + ","
+    var r_items = ""
+    for (k, v) in make_dict().items(): r_items = r_items + k + "=" + si(v) + ","
+    var r_vals = ""
+    for v in make_dict().values(): r_vals = r_vals + si(v) + ","
+
+    val h = Holder(m: {"p": 3, "q": Some(9), "r": nil})
+    var h_out = ""
+    for (k, v) in h.m: h_out = h_out + k + "=" + si(v) + ","
+
+    # 3. Single tuple variable `for e in d`
+    var e_out = ""
+    for e in d_lit: e_out = e_out + e.0 + "=" + si(e.1) + ","
+
+    # 4. Direct body operations: ??, if val, match, interpolation
+    var direct_i = ""
+    for (k, v) in d_lit:
+        val iv = if val x = v: "{x}" else: "nil"
+        val co = "{v ?? -1}"
+        val mt = match v:
+            case Some(x): "{x}"
+            case None: "nil"
+        direct_i = direct_i + "{k}:{iv}/{co}/{mt}/{v},"
+
+    val dt: Dict<text, text?> = {"a": "hi", "b": Some("yo"), "c": nil}
+    var direct_t = ""
+    for (k, v) in dt:
+        val iv = if val x = v: x else: "nil"
+        val co = v ?? "none"
+        val mt = match v:
+            case Some(x): x
+            case None: "nil"
+        direct_t = direct_t + "{k}:{iv}/{co}/{mt},"
+
+    # 5. Optional struct value (helper + direct if val / match)
+    val dp: Dict<text, Pt?> = {"a": Pt(x: 3, y: 4), "b": Some(Pt(x: 5, y: 6)), "c": nil}
+    var dp_out = ""
+    for (k, v) in dp:
+        val d_iv = if val p = v: "{p.x}:{p.y}" else: "nil"
+        dp_out = dp_out + k + "=" + sp(v) + "/" + d_iv + ","
+
+    # 6. Empty optional dict
+    val empty_d: Dict<text, i64?> = {}
+    var empty_count = 0
+    for (k, v) in empty_d: empty_count = empty_count + 1
+
+    # 7. Plain non-optional dicts (non-regression)
+    val plain_i: Dict<text, i64> = {"a": 3, "b": 0, "c": -5}
+    var pi_out = ""
+    for (k, v) in plain_i: pi_out = pi_out + "{k}={v},"
+
+    val plain_f: Dict<text, f64> = {"a": 1.5, "b": 0.0}
+    var pf_out = ""
+    for (k, v) in plain_f: pf_out = pf_out + "{k}={v},"
+
+    val plain_b: Dict<text, bool> = {"a": true, "b": false}
+    var pb_out = ""
+    for (k, v) in plain_b: pb_out = pb_out + "{k}={v},"
+
+    val plain_t: Dict<text, text> = {"a": "hi", "b": "bye"}
+    var pt_out = ""
+    for (k, v) in plain_t: pt_out = pt_out + "{k}={v},"
+
+    print "mut=" + mut_out
+    print "mf=" + mf_out
+    print "param=" + p_out
+    print "ret=" + r_out
+    print "r_direct=" + r_direct
+    print "r_items=" + r_items
+    print "r_vals=" + r_vals
+    print "holder=" + h_out
+    print "tuple_e=" + e_out
+    print "direct_i=" + direct_i
+    print "direct_t=" + direct_t
+    print "struct=" + dp_out
+    print "empty={empty_count}"
+    print "plain_i=" + pi_out
+    print "plain_f=" + pf_out
+    print "plain_b=" + pb_out
+    print "plain_t=" + pt_out
+    0
+"""
+
+val EXPECTED = "mut=a=7,b=4,c=nil,z=0,neg=-5,big=4000000000000000000,negbig=-4000000000000000000,\nmf=a=2.5,b=3.5,c=nil,z=0.0,\nparam=x=3,y=nil,\nret=a=3,b=4,c=nil,\nr_direct=a=3,b=4,c=nil,\nr_items=a=3,b=4,c=nil,\nr_vals=3,4,nil,\nholder=p=3,q=9,r=nil,\ntuple_e=x=3,y=nil,\ndirect_i=x:3/3/3/3,y:nil/-1/nil/nil,\ndirect_t=a:hi/hi/hi,b:yo/yo/yo,c:nil/none/nil,\nstruct=a=3:4/3:4,b=5:6/5:6,c=nil/nil,\nempty=0\nplain_i=a=3,b=0,c=-5,\nplain_f=a=1.5,b=0.0,\nplain_b=a=true,b=false,\nplain_t=a=hi,b=bye,"
+
+describe "native dict optional pair loop prevention":
+    it "handles mutated, param, returned, field, struct, wide i64, direct ops, and plain dicts":
+        val out = native_program_output(PREVENTION_PROG, "native_dict_opt_pair_loop_prevention")
+        expect(out.trim()).to_equal(EXPECTED)
