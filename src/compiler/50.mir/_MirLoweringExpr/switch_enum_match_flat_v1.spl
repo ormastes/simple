@@ -105,7 +105,8 @@ impl MirLowering:
         `Err` (match_on_undeclared_optional_result_reads_box_2026-12-31).
 
         `rt_enum_id` answers 1 only for a registered enum object that is an `Option`. A Result (0), a user
-        enum (2 and up), a record, a number or nil (-1) stays as it is; `T??` opens to the last box."""
+        enum (2 and up), a record, a number or nil (-1) stays as it is; `T??` opens to the last box. An absent
+        optional opens to nil: its box holds 0, not nil."""
         if val known = subject_type:
             match known.kind:
                 case HirTypeKind.Optional(_) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
@@ -121,12 +122,15 @@ impl MirLowering:
         if not names_variant: return subject
         val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
         val id_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_id"), MirType(kind: MirTypeKind.FuncPtr(signature))), call_origin: MirCallOrigin.Runtime)
+        val some_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_is_some"), MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
         val payload_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_payload"), MirType(kind: MirTypeKind.FuncPtr(signature))), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
         val value = b.new_temp(MirType.i64())
         b.emit_copy(value, subject)
         val test_block = b.new_block(Some("ematch_untyped_test"))
         val open_block = b.new_block(Some("ematch_untyped_open"))
+        val present_block = b.new_block(Some("ematch_untyped_present"))
+        val absent_block = b.new_block(Some("ematch_untyped_absent"))
         val done_block = b.new_block(Some("ematch_untyped_done"))
         b.terminate_goto(test_block)
         b.switch_to_block(test_block)
@@ -135,11 +139,19 @@ impl MirLowering:
         val is_box = b.emit_binop(MirBinOp.Eq, mir_operand_copy(id), mir_operand_copy(option_id), MirType.bool())
         b.terminate_if(mir_operand_copy(is_box), open_block, done_block)
         b.switch_to_block(open_block)
+        val present = b.emit_call(some_fn, [mir_operand_copy(value)], MirType.bool()) ?? is_box
+        b.terminate_if(mir_operand_copy(present), present_block, absent_block)
+        b.switch_to_block(present_block)
         b.emit_copy(value, b.emit_call(payload_fn, [mir_operand_copy(value)], MirType.i64()) ?? value)
         b.terminate_goto(test_block)
+        b.switch_to_block(absent_block)
+        b.emit_copy(value, b.emit_const_int(3))
+        b.terminate_goto(done_block)
         b.switch_to_block(done_block)
         self.builder = b
-        self.copy_local_hir_type_metadata(subject.id, value.id)
+        # The payload types are looked up by local.
+        self.copy_enum_slot_extraction_provenance_v1(subject, value)
+        self.copy_untyped_result_payload_type(subject.id, value.id)
         value
 
     me lower_enum_match_flat(scrutinee: HirExpr, source_arms: [HirMatchArm], expected_type: HirType?, semantic_source_indices: [i64] = [], reowned_binding_syms: [i64] = []) -> LocalId:
@@ -151,6 +163,7 @@ impl MirLowering:
         # the handle its bit describes; the word alone reads a present 3 as nil.
         val scrut_word = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
         var scrutinee_enum_type = self.enum_match_subject_type(scrutinee, scrut_word.id)
+        # The arms test and read `scrut_local`; a name for the whole subject binds `scrut_word`.
         val scrut_local = self.open_untyped_match_subject_v1(scrut_word, scrutinee_enum_type, source_arms)
         if scrut_local.id != scrut_word.id:
             if val boxed_type = scrutinee_enum_type:
@@ -161,7 +174,7 @@ impl MirLowering:
         # never an unbound local (same as the re-own loop below).
         for reowned_sym_id in reowned_binding_syms:
             val reowned_id: i64 = reowned_sym_id
-            self.bind_local(reowned_id, scrut_local)
+            self.bind_local(reowned_id, scrut_word)
         var enum_semantic_capture: i64 = -1
         if self.enum_semantic_capture_enabled:
             var eligible = false
@@ -340,7 +353,7 @@ impl MirLowering:
                                 # HIR defined this symbol as a binding; keep it bound
                                 # to the subject (like bind_catch_all_arm) so a body
                                 # that names it does not read an unbound local.
-                                self.bind_local(own_sym.id, scrut_local)
+                                self.bind_local(own_sym.id, scrut_word)
                                 own_pat = HirPattern(
                                     kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
                                     has_type_: false,
@@ -1742,7 +1755,7 @@ impl MirLowering:
             self.enum_semantic_start_pattern_v1(enum_semantic_capture, gd_arm.pattern)
             if enum_semantic_capture >= 0 and self.builder.enum_semantic_node < 0:
                 return result
-            self.bind_catch_all_arm(gd_arm, scrut_local)
+            self.bind_catch_all_arm(gd_arm, scrut_word)
             val semantic_default_entry = self.builder.current_block
             val semantic_default_offset = self.builder.instructions.len()
             val semantic_default_arm = self.enum_semantic_arm_v1(enum_semantic_capture,
@@ -2032,7 +2045,7 @@ impl MirLowering:
                 self.enum_semantic_start_pattern_v1(enum_semantic_capture, default_arm.pattern)
                 if enum_semantic_capture >= 0 and self.builder.enum_semantic_node < 0:
                     return result
-                self.bind_catch_all_arm(default_arm, scrut_local)
+                self.bind_catch_all_arm(default_arm, scrut_word)
                 semantic_final_default = self.enum_semantic_arm_v1(enum_semantic_capture,
                     (if enum_semantic_capture >= 0: semantic_source_indices[default_arm_srcidx] else: default_arm_srcidx), default_arm.pattern, None, None,
                     self.builder.current_block, BlockId(id: -1))
