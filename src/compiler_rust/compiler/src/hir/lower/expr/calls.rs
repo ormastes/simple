@@ -170,7 +170,7 @@ impl Lowerer {
         })
     }
 
-    fn named_call_slots<T>(
+    pub(super) fn named_call_slots<T>(
         callee: &str,
         names: &[String],
         args: &[ast::Argument],
@@ -242,6 +242,12 @@ impl Lowerer {
                     Some(TypeId::F32 | TypeId::F64)
                 )
         };
+        let is_optional_elem_array = |t: TypeId| {
+            matches!(
+                self.module.types.get(t),
+                Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
+            )
+        };
         let target = |i: usize| {
             params.get(i).copied().filter(|t| {
                 *t == TypeId::BOOL
@@ -255,6 +261,7 @@ impl Lowerer {
                     let t = target(i)?;
                     if t == TypeId::BOOL
                         || is_float_or_opt_float(t)
+                        || is_optional_elem_array(t)
                         || matches!(args[i].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
                     {
                         Some(t)
@@ -279,6 +286,7 @@ impl Lowerer {
                 if let Some(t) = target(i) {
                     if t == TypeId::BOOL
                         || is_float_or_opt_float(t)
+                        || is_optional_elem_array(t)
                         || matches!(args[source].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
                     {
                         by_source[source] = Some(t);
@@ -1765,20 +1773,57 @@ impl Lowerer {
         } else {
             None
         };
-        // A lambda passed positionally to a fn-typed parameter takes that
-        // parameter's declared callback param types. Without this, a
-        // placeholder lambda (`apply(_1 + 1, 4)`) defaulted its params to ANY
-        // while the callee invokes it with raw scalars, so the JIT computed on
-        // a tagged/raw mix (`apply(_1 + 1, 4)` returned 40, not 5).
-        let callee_fn_param_types: Vec<Option<Vec<TypeId>>> = match self.module.types.get(func_hir.ty) {
+        // A lambda passed positionally OR by name to a fn-typed parameter takes
+        // that parameter's declared callback param types AND its full
+        // `fn(...) -> R` expected target type (so an optional result like
+        // `fn([f64]) -> f64?` lifts a direct accessor body to `T?` instead of
+        // bare `T`).
+        // Bug: seed_jit_lambda_accessor_refused_for_optional_result_2026-12-24
+        let callee_sig_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+        let callee_fn_param_types: Vec<Option<(TypeId, Vec<TypeId>)>> = match self.module.types.get(callee_sig_ty) {
             Some(HirType::Function { params, .. }) if args.iter().all(|a| a.name.is_none()) => params
                 .clone()
                 .into_iter()
                 .map(|p| match self.module.types.get(p) {
-                    Some(HirType::Function { params, .. }) => Some(params.clone()),
+                    Some(HirType::Function { params, .. }) => Some((p, params.clone())),
                     _ => None,
                 })
                 .collect(),
+            Some(HirType::Function { params, .. }) if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) => {
+                let param_fns: Vec<Option<(TypeId, Vec<TypeId>)>> = params
+                    .clone()
+                    .into_iter()
+                    .map(|p| match self.module.types.get(p) {
+                        Some(HirType::Function { params, .. }) => Some((p, params.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let mut by_source = vec![None; args.len()];
+                if let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &func_hir.kind) {
+                    let names = self.fn_param_names.get(symbol).or_else(|| {
+                        if self.own_declared_function_names.contains(name) {
+                            return None;
+                        }
+                        self.current_file.as_ref().and_then(|path| {
+                            self.imported_fn_param_names
+                                .get(&crate::interpreter::normalize_path_key(path))?
+                                .get(name)
+                        })
+                    });
+                    if let Some(names) = names.cloned() {
+                        if let Ok(slots) = Self::named_call_slots(name, &names, args, std::iter::repeat(())) {
+                            for (i, slot) in slots.into_iter().enumerate() {
+                                if let Some((source, ())) = slot {
+                                    if let Some(Some(cb)) = param_fns.get(i) {
+                                        by_source[source] = Some(cb.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                by_source
+            }
             _ => Vec::new(),
         };
         let has_typed_lambda_arg = args.iter().enumerate().any(|(i, a)| {
@@ -1790,9 +1835,29 @@ impl Lowerer {
             let mut out = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
                 match (&arg.value, callee_fn_param_types.get(i)) {
-                    (Expr::Lambda { params, body, capture_all, .. }, Some(Some(param_tys))) => {
+                    (
+                        Expr::Lambda {
+                            params,
+                            body,
+                            capture_all,
+                            return_type,
+                            ..
+                        },
+                        Some(Some((fn_param_ty, param_tys))),
+                    ) => {
+                        let fn_param_ty = *fn_param_ty;
                         let param_tys = param_tys.clone();
-                        out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &param_tys)?);
+                        let saved = std::mem::replace(&mut self.expected_target_type, Some(fn_param_ty));
+                        let res = self.lower_lambda_with_param_types(
+                            params,
+                            body,
+                            *capture_all,
+                            return_type.as_deref(),
+                            ctx,
+                            &param_tys,
+                        );
+                        self.expected_target_type = saved;
+                        out.push(res?);
                     }
                     (_, _) if array_targets.get(i).copied().flatten().is_some() => {
                         let target_ty = array_targets[i];
@@ -1821,11 +1886,24 @@ impl Lowerer {
             let first = self.lower_expr(&args[0].value, ctx)?;
             let callback = if let (
                 Some(HirType::Array { element, .. }),
-                Expr::Lambda { params, body, capture_all, .. },
+                Expr::Lambda {
+                    params,
+                    body,
+                    capture_all,
+                    return_type,
+                    ..
+                },
             ) = (self.module.types.get(first.ty), &args[1].value)
             {
                 let element = *element;
-                self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &[element, element])?
+                self.lower_lambda_with_param_types(
+                    params,
+                    body,
+                    *capture_all,
+                    return_type.as_deref(),
+                    ctx,
+                    &[element, element],
+                )?
             } else {
                 self.lower_expr(&args[1].value, ctx)?
             };
@@ -3907,7 +3985,7 @@ impl Lowerer {
             callee: Box::new(kernel.clone()),
             args: args.to_vec(),
         };
-        let closure_hir = self.lower_lambda(&[], &call_body, false, ctx)?;
+        let closure_hir = self.lower_lambda(&[], &call_body, false, None, ctx)?;
 
         let launcher_expr = Expr::Identifier(LAUNCHER.to_string());
         let launcher_hir = self.lower_expr(&launcher_expr, ctx)?;
