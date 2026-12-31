@@ -1154,6 +1154,7 @@ impl Lowerer {
     /// `G<i64>` and `G<text>`, `Dict<text, i64>` and `Dict<text, f64>`. Nothing
     /// converts the contents, so the slot would read them as the wrong type. An
     /// open or erased argument (`any`) is no conflict, but for a float payload.
+    /// A struct literal `G(v: x)` names no argument, so it is one.
     fn type_arguments_conflict(&self, a: TypeId, b: TypeId, depth: usize) -> bool {
         let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
             return false;
@@ -1181,7 +1182,7 @@ impl Lowerer {
             (HirType::Struct { name: n, type_bindings: xs, .. }, HirType::Struct { name: m, type_bindings: ys, .. })
                 if n == m =>
             {
-                xs.iter().any(|(name, x)| ys.get(name).is_some_and(|y| differ(x, y)))
+                xs.len() != ys.len() || xs.iter().any(|(name, x)| ys.get(name).is_none_or(|y| differ(x, y)))
             }
             // The payload of an open enum (`Result<any, text>` from a generic
             // call) is a tagged word: a float slot would read it as raw bits.
@@ -1190,9 +1191,11 @@ impl Lowerer {
             {
                 let float = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Float { .. }));
                 let open = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Any));
-                xs.iter().any(|(name, x)| {
-                    ys.get(name).is_some_and(|y| differ(x, y) || (open(x) && float(y)) || (float(x) && open(y)))
-                })
+                xs.len() != ys.len()
+                    || xs.iter().any(|(name, x)| {
+                        ys.get(name)
+                            .is_none_or(|y| differ(x, y) || (open(x) && float(y)) || (float(x) && open(y)))
+                    })
             }
             // The contents of a container are not converted.
             _ => depth > 0 && !self.fn_positions_unify(a, b),
