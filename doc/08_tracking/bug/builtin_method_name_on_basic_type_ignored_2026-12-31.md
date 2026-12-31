@@ -29,7 +29,8 @@ method is never called.
 
 Measured 2026-12-31 with 25 programs, each run natively before #22591 (adbaa759039) and on
 release/1.0.0 (325a5bbd6b3), by the seed's interpreter and by the compiler's own one. The
-result was the same for a trait and an inherent method, and for a user's method with the
+result was the same for a trait and an inherent method where both were run (`len`, `trim`,
+i64 `abs`, `sqrt`), and for a method with the
 built-in's result type and with another.
 
 | Receiver and method | Native before #22591 | Native, release | Seed interpreter | Compiler's own interpreter |
