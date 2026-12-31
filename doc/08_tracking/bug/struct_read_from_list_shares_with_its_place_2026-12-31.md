@@ -1,0 +1,93 @@
+# A struct read out of a list is sometimes the list's own struct
+
+- **Id:** struct_read_from_list_shares_with_its_place_2026-12-31
+- **Severity:** P1: values change silently
+- **Status:** open
+- **Found:** 2026-12-31, while repairing `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`
+
+A struct is a value, so changing a copy must not change the original. In native code five forms break that. None is a
+regression of rc.90 or rc.91: rc.87 has all five.
+
+## Measured, linux-x86_64, 2026-12-31
+
+`compile --format=native`, one run each. e44 is a compiler built from e44cbc7d45a (the head of #22541).
+
+| | Form | Right | rc.87 | rc.90 | e44 |
+|---|---|---|---|---|---|
+| a | a function returns an entry of its parameter, the caller changes the result | caller's list `0,1,2,3,4` | `0,41,40,3,4` | `0,41,40,3,4` | `0,41,40,3,4` |
+| b | `Hold(it: n.values[1])`, then `s.it.num = 70` | `0,1,2,3,4` | `0,70,2,3,4` | `0,70,2,3,4` | `0,70,2,3,4` |
+| c | `[p.values[1], p.values[1], p.values[2]]`, then `s[0].num = 21` | `21,1,2` | `21,21,2`, and the caller's list is changed too | `21,21,2` | `21,21,2` |
+| d | the callee changes the module variable that was passed to it, then reads its parameter | `1` | `900` | `900` | `900` |
+| e | a struct with a list of its own type is pushed, then a member of the pushed one is changed | `1 2` | `50 51` | `1 51` | `1 51` |
+
+In (d) the parameter is only read, so its lists are not copied at entry; the change through the module variable is then
+visible. A callee that also stores an entry of the parameter gets the copy: that form is right in rc.90 and e44 and wrong
+in rc.87.
+
+## Reproduce
+
+```simple
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+struct Hold:
+    it: Item
+
+fn names() -> Names:
+    var items: [Item] = []
+    for i in 0..5: items.push(Item(num: i))
+    Names(values: items)
+
+fn nums(l: [Item]) -> text:
+    var s = ""
+    for x in l: s = s + "{x.num},"
+    s
+
+fn entry(p: Names) -> Item: p.values[2]
+fn literal(p: Names) -> [Item]:
+    var s = [p.values[1], p.values[1], p.values[2]]
+    s[0].num = 21
+    s
+var G: Names = names()
+fn change() -> i64:
+    G.values[1].num = 900
+    1
+fn reads(p: Names) -> i64:
+    val z = change()
+    p.values[1].num
+
+fn main():
+    val a = names()
+    var got = entry(a)
+    got.num = 40
+    print "a want 0,1,2,3,4, got {nums(a.values)}"
+    val b = names()
+    var s = Hold(it: b.values[1])
+    s.it.num = 70
+    print "b want 0,1,2,3,4, got {nums(b.values)}"
+    print "c want 21,1,2, got {nums(literal(names()))}"
+    print "d want 1 got {reads(G)}"
+```
+
+With e44 this prints `0,1,40,3,4,`, `0,70,2,3,4,`, `21,21,2,` and `900`. The table comes from four separate programs with
+a second field in `Item` and a dictionary in `Names`; its (a) also changes a second entry that was returned with `return`.
+
+## Form (e)
+
+```simple
+struct Node:
+    num: i64
+    kids: [Node]
+
+fn f(roots: [Node]) -> [Node]:
+    var s: [Node] = []
+    s.push(roots[0])
+    s[0].num = 50
+    s[0].kids[0].num = 51
+    s
+```
+
+The table shows `roots[0].num` and `roots[0].kids[0].num` of the caller; there `roots` is a field of a struct parameter.
+Read in the source: a copy does not go into a type that it is already copying (`copy_chain` in `value_copy_resources_v1.spl`),
+so the list `kids` is new but its members are the old ones.
