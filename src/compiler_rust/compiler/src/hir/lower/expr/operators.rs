@@ -381,7 +381,11 @@ impl Lowerer {
         let body = call(outer, vec![call(inner, xs)]);
         let params: Vec<ast::LambdaParam> = x_names
             .into_iter()
-            .map(|name| ast::LambdaParam { name, ty: None })
+            .map(|name| ast::LambdaParam {
+                name,
+                ty: None,
+                default: None,
+            })
             .collect();
         // Otherwise the composed closure takes what the inner function takes,
         // when known.

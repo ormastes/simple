@@ -339,6 +339,7 @@ pub(super) fn apply_macro_hygiene_expr(expr: &Expr, ctx: &mut MacroHygieneContex
             let new_params = params
                 .iter()
                 .map(|param| LambdaParam {
+                    default: param.default.as_ref().map(|d| apply_macro_hygiene_expr(d, ctx)),
                     name: ctx.bind(&param.name, false),
                     ty: param.ty.clone(),
                 })

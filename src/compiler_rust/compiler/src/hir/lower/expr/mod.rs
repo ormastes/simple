@@ -1011,6 +1011,12 @@ impl Lowerer {
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
             Expr::Identifier(name) => {
+                if !std::mem::take(&mut ctx.lowering_direct_callee)
+                    && !ctx.default_lambda_slots.is_empty()
+                    && ctx.lookup(name).is_some_and(|slot| ctx.default_lambda_slots.contains(&slot))
+                {
+                    return Err(LowerError::Unsupported(control::DEFAULT_LAMBDA_AS_VALUE.to_string()));
+                }
                 let lowered = self.lower_identifier(name, ctx)?;
                 let lowered = Self::narrowed_value_use(lowered, ctx);
                 if ctx.tested_accessor_locals.is_empty()

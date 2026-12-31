@@ -1,0 +1,62 @@
+# Prevention spec for seed_jit_spawn_function_call_illegal_instruction_2026-12-31
+#
+# Prevents regressions where `lower_actor_spawn_expr` leaves an empty
+# `Terminator::Unreachable` body block or `create_outlined_function` keeps
+# parent parameters on `BodyKind::Actor` outlined functions.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var G_PREV_A: i64 = 0
+var G_PREV_B: i64 = 0
+
+fn prev_set_a() -> i64:
+    G_PREV_A = 11
+    11
+
+fn prev_set_b() -> i64:
+    G_PREV_B = 22
+    22
+
+fn spawn_inside_param_fn(unused1: i64, unused2: i64) -> i64:
+    spawn prev_set_a()
+    val h = spawn prev_set_b()
+    if h == nil:
+        return 0
+    unused1 + unused2
+
+describe "Seed JIT spawn function call SIGILL prevention":
+    it "runs statement and value-returning spawns without SIGILL":
+        spawn prev_set_a()
+        val h = spawn prev_set_b()
+        expect(h != nil).to_equal(true)
+
+    it "spawns cleanly from a function with multiple parameters":
+        val total = spawn_inside_param_fn(3, 4)
+        expect(total).to_equal(7)
+
+    it "runs spawn + join and verifies global state in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val tmp_path = "/tmp/seed_jit_spawn_prev_probe.spl"
+            val prog = "var G = 0\nfn gset(x: i64) -> i64:\n    G = x\n    x\nfn launch(a: i64, b: i64) -> i64:\n    val h = spawn gset(42)\n    val ok = join(h)\n    if ok == 0:\n        return -1\n    a + b + G\nfn main():\n    print(launch(3, 4))\n"
+            file_write(tmp_path, prog)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, [tmp_path], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            file_delete(tmp_path)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("49")
+        else:
+            val h2 = spawn prev_set_a()
+            expect(h2 != nil).to_equal(true)

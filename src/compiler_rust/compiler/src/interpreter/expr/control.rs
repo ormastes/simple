@@ -94,8 +94,13 @@ pub(super) fn eval_control_expr(
             };
             crate::interpreter::interpreter_module::stamp_closure_origin(&mut captured);
             let captured_env = Arc::new(captured);
+            let defaults = if params.iter().any(|p| p.default.is_some()) {
+                params.iter().map(|p| p.default.clone()).collect()
+            } else {
+                Vec::new()
+            };
             Ok(Some(Value::Lambda {
-                params: names,
+                params: Arc::new(crate::value::LambdaParams::new(names, defaults)),
                 body: body.clone(),
                 env: captured_env,
             }))
@@ -461,7 +466,7 @@ pub(super) fn eval_control_expr(
 /// honoured so an inner binder never drags the wrong outer value into the env --
 /// and it is honoured *sequentially*, so `val x = x` still captures the outer
 /// `x` for its own initializer.
-fn collect_free_vars(expr: &Expr) -> HashSet<String> {
+pub(super) fn collect_free_vars(expr: &Expr) -> HashSet<String> {
     let mut vars = HashSet::new();
     let mut bound: Vec<String> = Vec::new();
     collect_free_vars_recursive(expr, &mut bound, &mut vars);
@@ -495,9 +500,16 @@ fn macro_free_variables_exclude_quoted_and_ignored_arguments() {
 /// The lambda's own parameters are lexical bindings, not free reads.  Seeding
 /// them here is important when an imported module has the same bare name: the
 /// module binding must not be copied into the closure under a parameter name.
+/// A default reads the parameters before it; any other name it uses is free.
 fn collect_lambda_free_vars(expr: &Expr, params: &[LambdaParam]) -> HashSet<String> {
     let mut vars = HashSet::new();
-    let mut bound: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
+    let mut bound: Vec<String> = Vec::with_capacity(params.len());
+    for param in params {
+        if let Some(default) = &param.default {
+            collect_free_vars_recursive(default, &mut bound, &mut vars);
+        }
+        bound.push(param.name.clone());
+    }
     collect_free_vars_recursive(expr, &mut bound, &mut vars);
     vars
 }
@@ -515,6 +527,7 @@ mod lambda_capture_tests {
         let params = vec![LambdaParam {
             name: "server".to_string(),
             ty: None,
+            default: None,
         }];
 
         assert!(
@@ -874,6 +887,9 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
             // minus the names their own parameters bind.
             let mark = bound.len();
             for p in params {
+                if let Some(default) = &p.default {
+                    collect_free_vars_recursive(default, bound, vars);
+                }
                 bound.push(p.name.clone());
             }
             collect_free_vars_recursive(body, bound, vars);

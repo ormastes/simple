@@ -42,9 +42,26 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            params.push(LambdaParam { name, ty });
+            let default = self.parse_lambda_param_default(allow_types)?;
+            params.push(LambdaParam { name, ty, default });
         }
         Ok(())
+    }
+
+    /// Optional `= expr` after a lambda parameter. In the pipe form
+    /// (`|x = 1| x`) a top-level `|` closes the parameter list, so the default
+    /// stops below bitwise-or there; parenthesize one that needs it.
+    pub(super) fn parse_lambda_param_default(&mut self, in_pipes: bool) -> Result<Option<Expr>, ParseError> {
+        if !self.check(&TokenKind::Assign) {
+            return Ok(None);
+        }
+        self.advance();
+        let default = if in_pipes {
+            self.parse_bitwise_xor()?
+        } else {
+            self.parse_expression()?
+        };
+        Ok(Some(default))
     }
 
     /// Try to parse a colon-block as a trailing lambda.
