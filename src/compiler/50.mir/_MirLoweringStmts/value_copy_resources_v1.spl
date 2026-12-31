@@ -66,6 +66,13 @@ use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
+struct ListWalkV1:
+    """An open loop over a list: the index, the stored word, and the blocks to close it."""
+    counter: LocalId
+    word: LocalId
+    cond_block: BlockId
+    exit_block: BlockId
+
 impl MirLowering:
     me mir_hir_type_is_resource_direct(t: HirType) -> bool:
         match t:
@@ -1398,25 +1405,40 @@ impl MirLowering:
         val owned = symbol_id >= 0 and self.m6_owned_local_array_syms.contains(symbol_id)
         if owned or self.any_word_is_fresh_v1(value.kind): result else: self.own_list_behind_any_v1(result)
 
-    me own_inner_lists_v1(outer: LocalId):
-        """Give the fresh copy `outer` its own copy of each list it holds."""
-        val loop_ty = MirType.i64()
+    me begin_list_walk_v1(list: LocalId) -> ListWalkV1:
+        """Open a loop over the stored words of `list`; `end_list_walk_v1` closes it."""
+        val word_type = MirType.i64()
         var b = self.builder
-        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(outer)], loop_ty)
-        val counter = b.new_local(None, loop_ty, LocalKind.Var)
+        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(list)], word_type)
+        val counter = b.new_local(None, word_type, LocalKind.Var)
         b.emit_copy(counter, b.emit_const_int(0))
-        val cond_block = b.new_block(Some("any_inner_cond"))
-        val body_block = b.new_block(Some("any_inner_body"))
-        val exit_block = b.new_block(Some("any_inner_exit"))
+        val cond_block = b.new_block(Some("list_walk_cond"))
+        val body_block = b.new_block(Some("list_walk_body"))
+        val exit_block = b.new_block(Some("list_walk_exit"))
         b.terminate_goto(cond_block)
         b.switch_to_block(cond_block)
         val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(length), MirType.bool())
         b.terminate_if(mir_operand_copy(more), body_block, exit_block)
         b.switch_to_block(body_block)
-        val held = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(outer), mir_operand_copy(counter)], loop_ty)
+        val word = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(list), mir_operand_copy(counter)], word_type)
         self.builder = b
+        ListWalkV1(counter: counter, word: word, cond_block: cond_block, exit_block: exit_block)
+
+    me end_list_walk_v1(walk: ListWalkV1):
+        var b = self.builder
+        val advanced = b.emit_binop(MirBinOp.Add, mir_operand_copy(walk.counter), mir_operand_const_int(1), MirType.i64())
+        b.emit_copy(walk.counter, advanced)
+        b.terminate_goto(walk.cond_block)
+        b.switch_to_block(walk.exit_block)
+        self.builder = b
+
+    me own_inner_lists_v1(outer: LocalId):
+        """Give the fresh copy `outer` its own copy of each list it holds."""
+        val loop_ty = MirType.i64()
+        val walk = self.begin_list_walk_v1(outer)
+        val held = walk.word
         val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", held)
-        b = self.builder
+        var b = self.builder
         val copy_block = b.new_block(Some("any_inner_copy"))
         val next_block = b.new_block(Some("any_inner_next"))
         b.terminate_if(mir_operand_copy(is_list), copy_block, next_block)
@@ -1430,14 +1452,11 @@ impl MirLowering:
             MirConstValue.Str("rt_array_set"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [loop_ty, loop_ty, loop_ty], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
-        b.emit_call_value(set_fn, [mir_operand_copy(outer), mir_operand_copy(counter), mir_operand_copy(copied)], MirType(kind: MirTypeKind.I8))
+        b.emit_call_value(set_fn, [mir_operand_copy(outer), mir_operand_copy(walk.counter), mir_operand_copy(copied)], MirType(kind: MirTypeKind.I8))
         b.terminate_goto(next_block)
         b.switch_to_block(next_block)
-        val advanced = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_const_int(1), loop_ty)
-        b.emit_copy(counter, advanced)
-        b.terminate_goto(cond_block)
-        b.switch_to_block(exit_block)
         self.builder = b
+        self.end_list_walk_v1(walk)
 
     me m6_materialize_stored_array_v1(expr: HirExpr, value_local: LocalId, slot_mir_type: MirType?) -> LocalId:
         if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
