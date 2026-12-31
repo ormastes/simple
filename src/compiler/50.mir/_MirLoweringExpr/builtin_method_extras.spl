@@ -410,6 +410,8 @@ impl MirLowering:
         val loop_ty = MirType.i64()
         val word_array = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
         val tuple_type = MirType(kind: MirTypeKind.Tuple(field_types))
+        # Only `rt_dict_entries` / `rt_array_enumerate` lists are known to be fresh; an extern may keep its own.
+        val frees_source = slots_from_place and self.packed_f64_lane_target_v1()
 
         var b_init = self.builder
         val len_local = b_init.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(rt_tuples)], MirType.i64())
@@ -469,11 +471,16 @@ impl MirLowering:
         val stored_tuple = self.box_runtime_value(native_tuple)
         var b_push = self.builder
         b_push.emit_call(self.rt_array_push_operand(), [mir_operand_copy(result_arr), mir_operand_copy(stored_tuple)], MirType(kind: MirTypeKind.I8))
+        self.builder = b_push
+        if frees_source: self.emit_array_buffer_free_v1(rt_tuple)
+        b_push = self.builder
         val incremented = b_push.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
         b_push.emit_copy(counter, incremented)
         b_push.terminate_goto(cond_block)
         b_push.switch_to_block(exit_block)
         self.builder = b_push
+        # The runtime made this list and its tuples for this conversion only. (No rt_array_free when freestanding.)
+        if frees_source: self.emit_array_buffer_free_v1(rt_tuples)
         self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
 
     me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType], declared_key: HirType? = None) -> LocalId:
@@ -1006,6 +1013,7 @@ impl MirLowering:
                 val index_hir = HirType(kind: HirTypeKind.Int(64, true), span: option_hir.span)
                 val pair_hir = HirType(kind: HirTypeKind.Tuple([index_hir, option_hir]), span: option_hir.span)
                 self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: option_hir.span), 0, 0)
+            self.last_pair_list = pairs.id
             return Some(pairs)
 
         if method == "zip":
@@ -1316,7 +1324,9 @@ impl MirLowering:
         b_push.terminate_goto(cond_block)
         b_push.switch_to_block(exit_block)
         self.builder = b_push
-        self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
+        val pairs = self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
+        self.last_pair_list = pairs.id
+        pairs
 
     me lower_array_zip_inline(receiver: HirExpr, arr: LocalId, elem_type: MirType, elem_hir: HirType?, is_any_list: bool, other_expr: HirExpr) -> LocalId:
         """Inline `lhs.zip(rhs)` -> `[(T, U)]` up to `min(lhs.len(), rhs.len())`.
@@ -1391,6 +1401,7 @@ impl MirLowering:
             val rhs_hir = if other_is_any_list: HirType(kind: HirTypeKind.Any, span: other_expr.span) else: (other_elem_hir ?? HirType(kind: HirTypeKind.Any, span: other_expr.span))
             val pair_hir = HirType(kind: HirTypeKind.Tuple([lhs_hir, rhs_hir]), span: receiver.span)
             self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: receiver.span), 0, 0)
+        self.last_pair_list = pairs.id
         pairs
 
     me lower_array_find_inline(receiver: HirExpr, arr: LocalId, elem_type: MirType, elem_hir: HirType, params: [HirParam], body: HirExpr) -> LocalId:

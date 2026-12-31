@@ -1713,8 +1713,10 @@ impl MirLowering:
             case _: ()
         val slot_copy_elided = self.for_tuple_slot_copy_elidable_v1(body, mir_stmt_symbol_id_value(var_), slot_lists)
         self.tuple_slot_copy_elided = slot_copy_elided
+        self.last_pair_list = -1
         val collection_local: LocalId = self.lower_plain_operand_v1(iter)
         self.tuple_slot_copy_elided = false
+        val owns_pairs = self.frees_pairs_after_loop_v1(collection_local, body, var_)
         var element_type = MirType.i64()
         # HirSymbol.type_ is `HirType?` (hir_types.spl:106) and is a MIXED
         # population -- only 13 of 56 `symbols.define(` sites box it -- so the
@@ -1918,20 +1920,31 @@ impl MirLowering:
                     case _: ()
 
         var collection_sym_id: i64 = -1
+        var zipped_sym_id: i64 = -1
         if not optional_array_payload:
             match iter.kind:
                 case HirExprKind.Var(sym): collection_sym_id = sym.id
                 case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
                 case HirExprKind.MethodCall(enum_receiver, enum_method, enum_args, _):
-                    if enum_method == "enumerate" and enum_args.len() == 0:
+                    if enum_method == "zip" and enum_args.len() == 1:
+                        zipped_sym_id = self.list_symbol_v1(enum_args[0].value)
+                    if (enum_method == "enumerate" and enum_args.len() == 0) or zipped_sym_id >= 0:
                         match enum_receiver.kind:
                             case HirExprKind.Var(sym): collection_sym_id = sym.id
                             case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
                             case _: ()
                 case _: ()
+        val slot_layouts: [text] = if zipped_sym_id >= 0: self.pair_slot_layouts_v1(slot_lists) else: []
         val for_needs_snapshot = mir_expr_kind_may_alias_place(iter.kind) and self.for_body_may_change_list_v1(body, iter)
         if self.local_is_runtime_array(collection_local) or ((collection_is_erased_word or array_iter_local.id != collection_local.id) and element_type_from_hir):
-            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot)
+            if not owns_pairs:
+                return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot, zipped_sym_id, slot_layouts)
+            # Freed with its pairs after the loop, and by a `return` or `?` inside it (negative: a pair list).
+            self.loop_list_copies.push(-1 - collection_local.id)
+            val pairs_done = self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot, zipped_sym_id, slot_layouts)
+            self.loop_list_copies = self.loop_list_copies[0:self.loop_list_copies.len() - 1]
+            self.emit_fresh_array_release_v1(collection_local, true)
+            return pairs_done
 
         # Erased-collection lane: `for x in v` where v's declared type is the
         # type-erasure slot (`Any` / `Optional(Any)` — the JSON facade's `any?`
@@ -2091,7 +2104,9 @@ impl MirLowering:
         declared_element_type: HirType?,
         erased_element_hir: HirType?,
         collection_sym_id: i64 = -1,
-        snapshot_collection: bool = false
+        snapshot_collection: bool = false,
+        zipped_sym_id: i64 = -1,
+        slot_layouts: [text] = []
     ) -> LocalId:
         """Lower `for x in arr` over a runtime array as a counted index loop.
 
@@ -2312,7 +2327,14 @@ impl MirLowering:
         var elided_destr_syms: [i64] = []
         var saved_destr_elided: [bool] = []
         if not for_has_real_struct_name and collection_sym_id >= 0 and loop_var_id >= 0:
-            elided_destr_syms = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, collection_sym_id)
+            elided_destr_syms = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, collection_sym_id, slot_layouts)
+            if zipped_sym_id >= 0 and elided_destr_syms.len() > 0:
+                # `xs.zip(ys)`: the pair may hold a struct of either list.
+                val with_zipped = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, zipped_sym_id, slot_layouts)
+                var both: [i64] = []
+                for dsid in elided_destr_syms:
+                    if with_zipped.contains(dsid): both.push(dsid)
+                elided_destr_syms = both
             for dsid in elided_destr_syms:
                 saved_destr_elided.push(self.for_destructure_elided_syms.get(dsid) ?? false)
                 self.for_destructure_elided_syms[dsid] = true
