@@ -10,16 +10,24 @@
 ## Repro
 
 ```simple
+class Holder:
+    pixels: [i64]
+
+impl Holder:
+    me put(i: i64, x: f64, y: f64):
+        val implicit: i64 = (x * 0.25 + y * 0.5) * 255.0
+        val explicit = ((x * 0.25 + y * 0.5) * 255.0).to_i64()
+        self.pixels[i] = implicit * 256 + 255
+        self.pixels[i + 1] = explicit * 256 + 255
+
 fn main():
-    val x = 0.7
-    val implicit: i64 = (x * 0.25 + 0.15) * 255.0
-    val explicit = ((x * 0.25 + 0.15) * 255.0).to_i64()
-    print "{implicit} {explicit}"
+    var h = Holder(pixels: [0; 8])
+    h.put(0, 0.7, 0.3)
+    print "implicit={h.pixels[0]} explicit={h.pixels[1]}"
 ```
 
-Measured with the same expression stored through a class field and shifted by 8
-bits: the implicit form gave 281473013776449 and other values on every call, the
-explicit form 21247. No diagnostic. The interpreter of the Rust seed converts
+Measured: `implicit=281473013776449 explicit=21247`, and another implicit value
+at every call. No diagnostic. The interpreter of the Rust seed converts
 (truncates), so specs pass.
 
 ## Effect

@@ -119,17 +119,18 @@ expect(renderer.stats.draw_calls).to_equal(ONE_MESH)
 #### lights a shared vertex once however many triangles use it
 
 - Attach one ball, whose neighbouring triangles share their vertices
-- Compare vertices_shaded with the vertices of the mesh
+- Compare vertices_shaded with the mesh: both are 325
    - Exec capture: after_step
-   - Evidence: execution result verified by 1 expected check
+   - Evidence: execution result verified by 2 expected checks
    - Expected: renderer.vertices_shaded equals `ball.vertices.len()`
-- Lighting every corner of every triangle would cost over four times as much
+   - Expected: ball.vertices.len() equals `BALL_VERTICES`
+- Lighting all 1,728 triangle corners would cost over four times as much
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -139,10 +140,11 @@ val ball = create_sphere(1.0, 24, 12)
 var scene = scene_with_camera_and_sun()
 put_mesh(scene, ball, phong_material(EngineColor.red(), 32.0), Vec3(x: 0.0, y: 0.0, z: 5.0))
 val renderer = draw_forward(scene)
-step("Compare vertices_shaded with the vertices of the mesh")
+step("Compare vertices_shaded with the mesh: both are 325")
 print "vertices={ball.vertices.len()} corners={ball.indices.len()} vertices_shaded={renderer.vertices_shaded}"
 expect(renderer.vertices_shaded).to_equal(ball.vertices.len())
-step("Lighting every corner of every triangle would cost over four times as much")
+expect(ball.vertices.len()).to_equal(BALL_VERTICES)
+step("Lighting all 1,728 triangle corners would cost over four times as much")
 expect(ball.indices.len()).to_be_greater_than(renderer.vertices_shaded * 4)
 ```
 
@@ -151,17 +153,18 @@ expect(ball.indices.len()).to_be_greater_than(renderer.vertices_shaded * 4)
 #### tests only the pixels a triangle covers, not its bounding box
 
 - Draw a thin triangle from one corner of the image to the other
-- Compare pixels_tested with the pixels that were drawn
+- Compare pixels_tested with the pixels that were drawn: both are 45
    - Exec capture: after_step
-   - Evidence: execution result verified by 1 expected check
+   - Evidence: execution result verified by 2 expected checks
    - Expected: renderer.pixels_tested equals `covered`
-- The bounding box is almost the whole image, over ten times larger
+   - Expected: covered equals `THIN_TRIANGLE_PIXELS`
+- The bounding box is almost the whole image of 2,304 pixels
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -171,12 +174,13 @@ var scene = scene_with_camera_and_sun()
 val thin = flat_triangle(Vec3(x: -2.6, y: -2.6, z: 5.0), Vec3(x: 2.6, y: 2.5, z: 5.0), Vec3(x: 2.5, y: 2.6, z: 5.0))
 put_mesh(scene, thin, unlit_material(EngineColor.white()), Vec3.zero())
 val renderer = draw_forward(scene)
-step("Compare pixels_tested with the pixels that were drawn")
+step("Compare pixels_tested with the pixels that were drawn: both are 45")
 val covered = drawn_pixels(renderer.pixels)
 print "bounding_box={SIZE * SIZE} pixels_tested={renderer.pixels_tested} covered={covered}"
 expect(covered).to_be_greater_than(20)
 expect(renderer.pixels_tested).to_equal(covered)
-step("The bounding box is almost the whole image, over ten times larger")
+expect(covered).to_equal(THIN_TRIANGLE_PIXELS)
+step("The bounding box is almost the whole image of 2,304 pixels")
 expect(SIZE * SIZE).to_be_greater_than(renderer.pixels_tested * 10)
 ```
 
@@ -237,7 +241,7 @@ expect(wrong).to_equal(NO_PIXELS)
 
 - Draw one physically based cube that fills the image
 - Draw it again with six more cubes behind it, the farthest first
-- Compare pixels_shaded and the two images
+- Compare pixels_shaded, 2,304 both times, and the two images
    - Exec capture: after_step
    - Evidence: execution result verified by 3 expected checks
    - Expected: one.pixels_shaded equals `SIZE * SIZE`
@@ -263,7 +267,7 @@ for i in 0..6:
     put_mesh(layered, create_cube(9.0), pbr_material(EngineColor.blue(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 14.0 - i.to_f64()))
 put_mesh(layered, create_cube(9.0), pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 8.0))
 val seven = draw_reference(layered)
-step("Compare pixels_shaded and the two images")
+step("Compare pixels_shaded, 2,304 both times, and the two images")
 print "layers=1 pixels_shaded={one.pixels_shaded} layers=7 pixels_shaded={seven.pixels_shaded}"
 expect(one.pixels_shaded).to_equal(SIZE * SIZE)
 expect(seven.pixels_shaded).to_equal(one.pixels_shaded)
