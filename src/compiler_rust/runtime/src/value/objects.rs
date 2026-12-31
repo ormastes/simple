@@ -458,6 +458,11 @@ pub(crate) fn heap_pin_defer_free(addr: usize) -> bool {
     true
 }
 
+/// A scope ended while an object of it was pinned: the last unpin frees it.
+pub(crate) fn heap_orphans_live() -> bool {
+    ORPHANED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// The addresses pinned now; None when nothing is.
 pub(crate) fn heap_pinned_addrs() -> Option<std::collections::BTreeSet<usize>> {
     if PINNED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -1158,7 +1163,8 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
         let ptr = crate::oom::alloc("enum", layout) as *mut RuntimeEnum;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Enum, size as u32);
-        (*ptr).header.reserved = flags;
+        // A clone copies the flags, but not who owns the original.
+        (*ptr).header.reserved = flags & !super::heap::HEAP_FLAG_SCOPE_OWNED;
         (*ptr).enum_id = enum_id;
         (*ptr).discriminant = discriminant;
         (*ptr).payload = payload;
