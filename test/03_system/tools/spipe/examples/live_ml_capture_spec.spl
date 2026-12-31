@@ -19,8 +19,9 @@ use std.nogc_sync_mut.spec.evidence.format.ml_run_capture.{
     MlRunRequest, MlRunCaptureResult, capture_ml_run, ml_run_capture_to_evidence
 }
 use std.common.types.{DurationMs}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.spec.engine_probe.{simple_binary}
-use std.nogc_sync_mut.io_runtime.{file_write, file_delete, file_exists, getpid}
+use std.nogc_sync_mut.io_runtime.{file_write, file_delete, file_exists, file_read, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
 val TRAINER = "test/fixtures/ml_run_capture/train_linear.spl"
@@ -51,6 +52,13 @@ fn unavailable(result: MlRunCaptureResult) -> text:
         case MlRunCaptureResult.Unavailable(reason): reason
         case MlRunCaptureResult.Captured(_): "captured"
 
+# The reason for a `sh` program that writes "m" as its model and runs `script`.
+fn sample(name: text, script: text, report: text) -> text:
+    val req = request(name, "1 2\n", "sh", ["-c", "echo m > \"$1\"; {script}printf \"$2\"", "sh", scratch("{name}.model"), report])
+    val result = capture_ml_run(req)
+    clean(req)
+    unavailable(result)
+
 # Three steps with rate 1/4 on the points (1, t) and (-1, -t): b stays 0 and
 # each step halves the error t - w. So w = 7/8 t, the first error is t^2 and the
 # last one is t^2 / 64. The hashes are from sha256sum.
@@ -65,7 +73,11 @@ fn oracle(dataset_sha: text, model_sha: text, first: text, last: text, weight: t
         check_exact("ml.metric.first_mse", first),
         check_exact("ml.metric.last_mse", last),
         check_exact("ml.metric.weight", weight),
-        check_exact("ml.metric.rows", "2")
+        check_exact("ml.metric.rows", "2"),
+        check_exact("ml.metric_scale.first_mse", "1000000"),
+        check_exact("ml.metric_scale.last_mse", "1000000"),
+        check_exact("ml.metric_scale.weight", "1000000"),
+        check_exact("ml.metric_scale.rows", "1")
     ])
 
 describe "live ML run capture":
@@ -89,8 +101,8 @@ describe "live ML run capture":
             "b41580d8dd4c87ab9824d2605bef211a7043786bd424bd69c76350cbae4fe225", "4000000", "62500", "1750000")
         val three_oracle = oracle("d4a160c4bc604f13a01fa861c28150e074b25cf19d9e8327322a20d712d505b4",
             "671c8f3f38679b4d2faeec96fc3da76be646151c23fe7ec87b6e21fedaa727a6", "9000000", "140625", "2625000")
-        expect(compare_evidence(two_evidence, two_oracle).summary).to_equal("10 check(s) passed")
-        expect(compare_evidence(three_evidence, three_oracle).summary).to_equal("10 check(s) passed")
+        expect(compare_evidence(two_evidence, two_oracle).summary).to_equal("14 check(s) passed")
+        expect(compare_evidence(three_evidence, three_oracle).summary).to_equal("14 check(s) passed")
 
         step("The evidence of one run does not pass for the other")
         expect(compare_evidence(two_evidence, three_oracle).status).to_equal(EvidenceStatus.failed)
@@ -113,7 +125,7 @@ describe "live ML run capture":
         val absent = request("absent", "1 2\n", "no-such-trainer-program", [])
         val absent_result = capture_ml_run(absent)
         clean(absent)
-        expect(unavailable(absent_result)).to_start_with("no-such-trainer-program ended with ")
+        expect(unavailable(absent_result)).to_equal("no-such-trainer-program ended with 127: ")
 
         val failing = request("failing", "1 2\n", "false", [])
         expect(unavailable(capture_ml_run(failing))).to_equal("false ended with 1: ")
@@ -131,10 +143,53 @@ describe "live ML run capture":
 
     it "refuses a run that reports no metric, a bad metric or no identity":
         val head = "ml.model_id m\\nml.model_version 1\\nml.seed 1\\nml.framework f\\n"
-        for sample in [(head, "the run reported no metric"),
+        for case_ in [(head, "the run reported no metric"),
             ("{head}ml.metric.acc 0.9 1\\n", "metric line is not valid: ml.metric.acc 0.9 1"),
-            ("ml.metric.acc 9 10\\n", "the run did not report model_id, model_version, seed and framework")]:
-            val req = request("report", "1 2\n", "sh", ["-c", "echo m > \"$1\"; printf \"$2\"", "sh", scratch("report.model"), sample.0])
-            val result = capture_ml_run(req)
+            ("ml.metric.acc 9 10\\n", "the run did not report model_id, model_version, seed and framework"),
+            ("{head}ml.metric.acc 9 10\\nml.model_id other\\n", "the run reported ml.model_id more than once"),
+            ("{head}ml.metric.acc 9 10\\nml.metric.acc 8 10\\n", "the run reported ml.metric.acc more than once"),
+            ("{head}ml.metric. 9 10\\n", "metric line is not valid: ml.metric. 9 10")]:
+            expect(sample("report", "", case_.0)).to_equal(case_.1)
+
+    it "refuses the value of a run at another scale":
+        val head = "ml.model_id m\\nml.model_version 1\\nml.seed 1\\nml.framework f\\n"
+        val small = request("scale", "1 2\n", "sh", ["-c", "echo m > \"$1\"; printf \"$2\"", "sh", scratch("scale.model"), "{head}ml.metric.acc 9 1000\\n"])
+        val evidence = ml_run_capture_to_evidence(capture_ml_run(small), PROFILE)
+        clean(small)
+        val checks = [
+            check_exact("ml.model_id", "m"), check_exact("ml.model_version", "1"),
+            check_exact("ml.dataset_hash", "f251ddc12234e0da8d3b778bd0f7463fb477f16f47757f5617dc8b4ff4d4f14a"), check_exact("ml.model_hash", "01a60e35df88d8b49546cb3f8f4ba4f406870f9b8e1f394c9d48ab73548d748d"),
+            check_exact("ml.seed", "1"), check_exact("ml.framework", "f"), check_exact("ml.metric.acc", "9")]
+        expect(compare_evidence(evidence, oracle_spec(PROFILE, checks + [check_exact("ml.metric_scale.acc", "1000")])).summary).to_equal("8 check(s) passed")
+        expect(compare_evidence(evidence, oracle_spec(PROFILE, checks + [check_exact("ml.metric_scale.acc", "10")])).status).to_equal(EvidenceStatus.failed)
+
+    it "refuses a timeout that is not a limit, and a run that reaches it":
+        for limit in [0, -1, 3600001]:
+            var req = request("limit", "1 2\n", "true", [])
+            req.timeout = DurationMs(value: limit)
+            expect(unavailable(capture_ml_run(req))).to_equal("timeout must be 1 to 3600000 ms: {limit}")
             clean(req)
-            expect(unavailable(result)).to_equal(sample.1)
+        var slow = request("slow", "1 2\n", "sleep", ["20"])
+        slow.timeout = DurationMs(value: 200)
+        expect(unavailable(capture_ml_run(slow))).to_equal("sleep did not end within 200 ms")
+        clean(slow)
+
+    it "ends the processes that a run leaves behind before it hashes the model":
+        val report = "ml.model_id m\\nml.model_version 1\\nml.seed 1\\nml.framework f\\nml.metric.acc 9 10\\n"
+        val req = request("late", "1 2\n", "sh", ["-c",
+            "echo m > \"$1\"; (sleep 1; echo late > \"$1\") >/dev/null 2>&1 & printf \"$2\"", "sh", scratch("late.model"), report])
+        val result = capture_ml_run(req)
+        process_run("sleep", ["2"])
+        expect(file_read(req.model_path)).to_equal("m\n")
+        clean(req)
+        match result:
+            case MlRunCaptureResult.Captured(capture): expect(capture.run.model_hash).to_equal("01a60e35df88d8b49546cb3f8f4ba4f406870f9b8e1f394c9d48ab73548d748d")
+            case MlRunCaptureResult.Unavailable(reason): expect(reason).to_equal("captured")
+
+    it "refuses an empty model file and output over the limit":
+        val report = "ml.model_id m\\nml.model_version 1\\nml.seed 1\\nml.framework f\\nml.metric.acc 9 10\\n"
+        expect(sample("empty", ": > \"$1\"; ", report)).to_equal("the run wrote an empty model file: {scratch("empty.model")}")
+        # The report has 77 bytes.
+        expect(sample("full", "head -c 1048498 /dev/zero | tr \"\\0\" x; echo; ", report)).to_equal("captured")
+        expect(sample("over", "head -c 1048499 /dev/zero | tr \"\\0\" x; echo; ", report)).to_equal("sh wrote more than 1048576 bytes of output")
+        expect(sample("noisy", "head -c 1048577 /dev/zero | tr \"\\0\" x >&2; ", report)).to_equal("sh wrote more than 1048576 bytes of output")

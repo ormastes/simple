@@ -14,16 +14,26 @@
 # When a source is missing, the result is `Unavailable(reason)`. Its evidence
 # does not parse, so no oracle can pass on it.
 #
-# Limit: this proves that the program ran and wrote the model file in this run.
-# It does not prove that the program computed its metrics honestly.
+# The run owns its process group: processes that it leaves behind are killed
+# before the files are hashed.
+#
+# Limits: this proves that the program ran and wrote the model file in this run.
+# It does not prove that the program computed its metrics honestly. A child that
+# starts its own session (setsid) leaves the group and is not ended.
 
 use std.common.spec.evidence.model.{CanonicalEvidence, canonical_evidence_parse_error}
 use std.common.spec.evidence.format.ml_profile.{MlRun, MlMetric, ml_run_is_valid, ml_run_to_evidence}
 use std.common.types.{DurationMs}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_hash_sha256_or_empty}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_hash_sha256_or_empty, file_size_signed}
+use std.nogc_sync_mut.io.resource_scope.{process_run_observed_bounded}
+use std.common.process.resource_contract_v1.{ResourceEvidenceQuality, TerminationCause}
 
 val ML_CAPTURE_MAX_OUTPUT_BYTES: i64 = 1048576
+# ponytail: the owned process runner cuts longer timeouts to one hour. A longer
+# run needs the start/poll process API.
+val ML_CAPTURE_MAX_TIMEOUT_MS: i64 = 3600000
+
+val ML_IDENTITY_KEYS: [text] = ["ml.model_id", "ml.model_version", "ml.seed", "ml.framework"]
 
 pub struct MlRunRequest:
     command: text
@@ -49,33 +59,54 @@ fn exact_integer(word: text) -> i64?:
     None
 
 pub fn capture_ml_run(request: MlRunRequest) -> MlRunCaptureResult:
+    val command = request.command
+    val timeout_ms = request.timeout.value.to_i64()
+    if timeout_ms <= 0 or timeout_ms > ML_CAPTURE_MAX_TIMEOUT_MS:
+        return MlRunCaptureResult.Unavailable("timeout must be 1 to {ML_CAPTURE_MAX_TIMEOUT_MS} ms: {timeout_ms}")
     val dataset_hash = file_hash_sha256_or_empty(request.dataset_path)
     if dataset_hash == "":
         return MlRunCaptureResult.Unavailable("data set cannot be read: {request.dataset_path}")
     if file_exists(request.model_path):
         return MlRunCaptureResult.Unavailable("model file is older than the run: {request.model_path}")
 
-    val (stdout, stderr, code) = process_run_bounded(request.command, request.args, request.timeout.value.to_i64(), ML_CAPTURE_MAX_OUTPUT_BYTES)
-    if code != 0:
-        return MlRunCaptureResult.Unavailable("{request.command} ended with {code}: {stderr.trim()}")
+    val process = process_run_observed_bounded(command, request.args, timeout_ms, ML_CAPTURE_MAX_OUTPUT_BYTES)
+    if process.runtime_error != 0:
+        return MlRunCaptureResult.Unavailable("{command} could not be run: error {process.runtime_error}")
+    if process.usage.termination == TerminationCause.WallTimeout:
+        return MlRunCaptureResult.Unavailable("{command} did not end within {timeout_ms} ms")
+    if process.usage.exit_code.value != 0:
+        return MlRunCaptureResult.Unavailable("{command} ended with {process.usage.exit_code.value}: {process.stderr.trim()}")
+    # The fallback runner of a host without owned process groups gives no usage.
+    if process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable:
+        return MlRunCaptureResult.Unavailable("this host cannot end the processes that {command} leaves behind")
+    if process.stdout_truncated or process.stderr_truncated:
+        return MlRunCaptureResult.Unavailable("{command} wrote more than {ML_CAPTURE_MAX_OUTPUT_BYTES} bytes of output")
     if file_hash_sha256_or_empty(request.dataset_path) != dataset_hash:
         return MlRunCaptureResult.Unavailable("data set changed during the run: {request.dataset_path}")
     val model_hash = file_hash_sha256_or_empty(request.model_path)
     if model_hash == "":
         return MlRunCaptureResult.Unavailable("the run wrote no model file: {request.model_path}")
+    if file_size_signed(request.model_path) == 0:
+        return MlRunCaptureResult.Unavailable("the run wrote an empty model file: {request.model_path}")
 
     var run = MlRun(model_id: "", model_version: "", dataset_hash: dataset_hash, model_hash: model_hash, seed: "", framework: "")
     var metrics: [MlMetric] = []
-    for raw_line in stdout.split("\n"):
+    var seen: [text] = []
+    for raw_line in process.stdout.split("\n"):
         val line = raw_line.trim()
         if not line.starts_with("ml."):
             continue
         val words = line.split(" ")
         val key = words[0]
-        if key.starts_with("ml.metric."):
+        val is_metric = key.starts_with("ml.metric.")
+        if is_metric or ML_IDENTITY_KEYS.contains(key):
+            if seen.contains(key):
+                return MlRunCaptureResult.Unavailable("the run reported {key} more than once")
+            seen.push(key)
+        if is_metric:
             val value = if words.len() == 3: exact_integer(words[1]) else: None
             val scale = if words.len() == 3: exact_integer(words[2]) else: None
-            if value.is_none() or scale.is_none() or scale.unwrap() <= 0:
+            if value.is_none() or scale.is_none() or scale.unwrap() <= 0 or key == "ml.metric.":
                 return MlRunCaptureResult.Unavailable("metric line is not valid: {line}")
             metrics.push(MlMetric(
                 name: key.replace("ml.metric.", ""), value_scaled: value.unwrap(), scale: scale.unwrap(),

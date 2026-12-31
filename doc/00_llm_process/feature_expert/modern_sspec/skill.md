@@ -115,7 +115,8 @@ violating this file's own Update Rule. Corrected, verified status:
   caught in review and rewritten twice, so check for it when reviewing a new lane.
   `live_ml_capture_spec` (real training process via
   `nogc_sync_mut/spec/evidence/format/ml_run_capture.spl`; a missing source is
-  `Unavailable(reason)`, whose evidence fails every oracle; seed only, 2026-12-31).
+  `Unavailable(reason)`, whose evidence fails every oracle; seed only, 2026-12-31;
+  the scale of a metric is its own node, `ml.metric_scale.<name>`).
   Capturing a libtorch run is still blocked: libtorch is not installed.
   STILL FIXTURE-ONLY: 3D scene readback,
   and the three E8 reference manuals (which carry explicit honesty notes).
