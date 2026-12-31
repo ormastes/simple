@@ -169,7 +169,8 @@ section is the current state, checked against `origin/main` on 2026-09-24.
     from the former standalone `config/check/pr_fast_gates.sdn` on 2026-09-24
     (WP3, goal item 5: one manifest for every tier). Delivered on
     `refs/notes/pr-fast-receipts` (a different ref from `ci-receipts`),
-    consumed by `pr-fast-check.yml` / `check-pr-fast.shs`. Not required, for
+    consumed by `check-pr-fast.shs --verify-receipt` only: `pr-fast-check.yml`
+    never passed and was removed on 2026-12-31. Not required, for
     reasons unrelated to signer enrollment (practicality gaps in the
     underlying 60 s check, not trust). Its signed `session_id` binds the
     exact simple binary (size + sha256) that produced the verdicts —
