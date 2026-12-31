@@ -1,6 +1,6 @@
 # Temporary, only on branch work/r5-workbench-trial-20261231, never merged.
-# Counts instructions (callgrind) of the simple-engineering workbench (mut scope) built with rc.87 and with release 3bc027ac5fe.
-name: tmp r5 workbench profile
+# Builds and runs the simple-engineering spec examples with rc.87 (source as it is) and with release 3bc027ac5fe (mut scope).
+name: tmp r5 workbench specs
 
 on:
   push:
@@ -11,17 +11,20 @@ permissions:
   actions: read
 
 concurrency:
-  group: tmp-r5-workbench-profile
+  group: tmp-r5-workbench-specs
   cancel-in-progress: false
 
 jobs:
   workbench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 100
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
-        c: [rc87, new]
+        include:
+          - { c: rc87, v: plain }
+          - { c: new, v: mut }
     defaults:
       run:
         shell: bash
@@ -75,7 +78,7 @@ jobs:
           { "$old" --version; sdk-new/simple --version; } 2>&1 | head -n 6 || true
           { echo "BIN_new=$PWD/sdk-new/simple"; echo "BIN_rc87=$old"; } >> "$GITHUB_ENV"
           git clone -q https://github.com/ormastes/simple-engineering.git engineering
-          for c in ${{ matrix.c }}; do for v in mut; do
+          for c in ${{ matrix.c }}; do for v in ${{ matrix.v }}; do
             t=tree-$c-$v; git clone -q engineering $t; git -C $t checkout -q --detach "$ENGINEERING_SHA"
             if [ $v = mut ]; then
               f=src/engineering/partdown/expression.spl
@@ -105,32 +108,22 @@ jobs:
           E
           command -v /usr/bin/time; grep -m 1 'model name' /proc/cpuinfo | tee out/table.txt; free -m; df -h . | tail -n 1
 
-      - name: Build the workbench with mut scope
-        run: bash build.sh ${{ matrix.c }} mut src/main.spl build/workbench
-
-      - name: Install valgrind
-        run: sudo apt-get update -q > /dev/null; sudo apt-get install -y -q valgrind > /dev/null; valgrind --version
-
-      - name: Count
+      - name: The spec examples with ${{ matrix.c }}, ${{ matrix.v }}
+        if: always()
         run: |
           set -uo pipefail
-          c=${{ matrix.c }}; w=$PWD/tree-$c-mut/build/workbench; cp "$w" out/workbench-$c
-          for s in 1000 2000; do
-            f=part$s.partdown.sdn; sh tree-$c-mut/scripts/check_times.shs "$w" $s 1 "$PWD/$f" > /dev/null; cp $f out/
-            for i in 1 2 3 4 5; do /usr/bin/time -a -o out/time-$c-$s.txt -f 'wall %e user %U sys %S minor_faults %R peak_kb %M' "$w" partdown check $f > out/check-$c-$s.txt; done
-            extra=; [ $s = 1000 ] || extra=--cache-sim=yes
-            valgrind --tool=callgrind $extra --callgrind-out-file=out/cg-$c-$s.out "$w" partdown check $f > out/check-vg-$c-$s.txt 2> out/vg-$c-$s.log || echo "valgrind exit $?"
-            cmp out/check-$c-$s.txt out/check-vg-$c-$s.txt
-            callgrind_annotate --show=Ir --threshold=99.5 out/cg-$c-$s.out > out/self-$c-$s.txt
-            callgrind_annotate --show=Ir --threshold=99.9 --inclusive=yes out/cg-$c-$s.out > out/incl-$c-$s.txt
-            callgrind_annotate --show=Ir --threshold=98 --tree=caller out/cg-$c-$s.out > out/callers-$c-$s.txt
-            cat out/time-$c-$s.txt; tail -n 12 out/vg-$c-$s.log; head -n 45 out/self-$c-$s.txt | cut -c1-200
-          done
+          root=$PWD; cd tree-${{ matrix.c }}-${{ matrix.v }} || exit 1
+          sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort) > "$root/out/specs-convert.log" 2>&1 || { tail "$root/out/specs-convert.log"; exit 1; }
+          cd "$root"; bash build.sh ${{ matrix.c }} ${{ matrix.v }} src/native_specs/main.spl build/specs || exit 1
+          cd tree-${{ matrix.c }}-${{ matrix.v }}; code=0; cp build/specs "$root/out/"
+          sudo systemd-run --scope -q -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" bash "$root/capped.sh" "$root/out/run-specs" timeout 1200 ./build/specs > "$root/out/specs.txt" 2>&1 < /dev/null || code=$?
+          { cat "$root/out/run-specs"; grep -E '^FAILED|^NATIVE SPECS' "$root/out/specs.txt" | tail -n 30; } | tee -a "$root/out/table.txt"
+          [ $code = 0 ] && grep -qE '^NATIVE SPECS: .* failed=0$' "$root/out/specs.txt"
 
-      - name: Upload the profile and the binary
+      - name: Upload table and logs
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: workbench-profile-${{ matrix.c }}
+          name: workbench-specs-${{ matrix.c }}-${{ matrix.v }}
           path: out/
           retention-days: 5
