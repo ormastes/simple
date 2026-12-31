@@ -626,6 +626,8 @@ pub struct MirLowerer<'a> {
     /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
     /// valid for the current `type_registry` (cleared when it is set).
     pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
+    /// Which calls write what, for the unit being lowered.
+    pub(super) call_writes: std::cell::RefCell<super::call_writes::CallWrites>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -991,6 +993,7 @@ impl<'a> MirLowerer<'a> {
             param_struct_escapes: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
+            call_writes: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             track_struct_init_coerced_tokens: false,
@@ -1156,6 +1159,7 @@ impl<'a> MirLowerer<'a> {
             param_struct_escapes: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
+            call_writes: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             track_struct_init_coerced_tokens: false,
@@ -5611,6 +5615,11 @@ impl<'a> MirLowerer<'a> {
                 let Some(root) = super::array_move::place_storage_root(val) else {
                     continue;
                 };
+                let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(*ty, true)]);
+                let ro = super::array_move::CallFacts {
+                    reads_param_only: &ro,
+                    harmless: &harmless,
+                };
                 let origin = match &root.kind {
                     HirExprKind::Local(l) => self.local_place_origins.get(l),
                     _ => None,
@@ -5627,7 +5636,7 @@ impl<'a> MirLowerer<'a> {
                     super::array_move::stmts_may_change_place_with_reaches(
                         &list[i + 1..],
                         orig,
-                        &ro,
+                        ro,
                         orig_captured,
                         Some(&reaches),
                         Some(&is_builtin_container),
@@ -5641,7 +5650,7 @@ impl<'a> MirLowerer<'a> {
                     super::array_move::stmts_may_change_place_with_reaches(
                         &list[i + 1..],
                         owner,
-                        &ro,
+                        ro,
                         owner_captured,
                         Some(&reaches),
                         Some(&is_builtin_container),
@@ -5658,7 +5667,7 @@ impl<'a> MirLowerer<'a> {
                         origin.unwrap_or(root),
                         *ty,
                         None,
-                        &ro,
+                        ro,
                         &reaches,
                         &is_builtin_container,
                         Some(&global_reaches),
@@ -5669,7 +5678,7 @@ impl<'a> MirLowerer<'a> {
                 if super::array_move::stmts_may_change_place_with_reaches(
                     &list[i + 1..],
                     root,
-                    &ro,
+                    ro,
                     root_captured,
                     Some(&reaches),
                     Some(&is_builtin_container),
@@ -5730,7 +5739,8 @@ impl<'a> MirLowerer<'a> {
             .map_or(0, |last| last + 1);
         let rest = &rest[..live];
         let summary = &self.borrow_summary;
-        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let reads = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let ro = super::array_move::CallFacts::reads_only(&reads);
         let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
         let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
         let global_reaches = |target: TypeId| self.global_may_reach_type(target);
@@ -5751,7 +5761,7 @@ impl<'a> MirLowerer<'a> {
             if super::array_move::stmts_may_change_place_with_reaches(
                 rest,
                 root,
-                &ro,
+                ro,
                 captured,
                 Some(&reaches),
                 Some(&is_builtin_container),
@@ -5811,7 +5821,7 @@ impl<'a> MirLowerer<'a> {
                 &slot,
                 payload_ty,
                 None,
-                &ro,
+                ro,
                 &reaches,
                 &is_builtin_container,
                 Some(&global_reaches),
@@ -6100,8 +6110,13 @@ impl<'a> MirLowerer<'a> {
                                     && (Self::is_fresh_struct_array_literal(src_arr)
                                         || matches!(src_arr.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l)));
                                 let summary = &self.borrow_summary;
-                                let ro = |callee: &str, pos: usize, nargs: usize| {
+                                let reads = |callee: &str, pos: usize, nargs: usize| {
                                     summary.reads_param_only(callee, pos, nargs)
+                                };
+                                let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(copy_ty, true)]);
+                                let ro = super::array_move::CallFacts {
+                                    reads_param_only: &reads,
+                                    harmless: &harmless,
                                 };
                                 let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
                                 let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
@@ -6112,7 +6127,7 @@ impl<'a> MirLowerer<'a> {
                                     effective_src,
                                     copy_ty,
                                     None,
-                                    &ro,
+                                    ro,
                                     &reaches,
                                     &is_builtin_container,
                                     Some(&global_reaches),
@@ -8187,6 +8202,8 @@ impl<'a> MirLowerer<'a> {
             let is_mutable = !hir.immutable_globals.contains(name);
             module.globals.push((name.clone(), *ty, is_mutable));
         }
+
+        self.reset_call_writes(hir);
 
         // S2 callee summary (JIT lane only). AOP advice can wrap any call, so
         // a module with advice keeps the S1 rule (no call argument released).

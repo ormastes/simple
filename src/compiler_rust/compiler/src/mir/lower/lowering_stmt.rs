@@ -3408,8 +3408,22 @@ impl<'a> MirLowerer<'a> {
                 // Code that runs without a call in the text writes what it
                 // likes, except into a proven-fresh non-escaping local literal.
                 let body_runs_hidden_code = !iterable_is_fresh_unshared && self.stmts_run_hidden_code(body);
+                // Calls that write neither the list nor, when the loop variable
+                // is a copy of its element, anything in an element.
+                let list_ty = list_items_field.map_or(iterable.ty, |(_, field_ty)| field_ty);
+                let watched = if self.copies_as_value_struct(element_ty) {
+                    vec![(list_ty, true), (element_ty, true)]
+                } else {
+                    vec![(list_ty, false)]
+                };
+                let harmless = |e: &HirExpr| self.call_leaves_alone(e, &watched);
+                let summary = &self.borrow_summary;
+                let reads = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+                let ro = super::array_move::CallFacts {
+                    reads_param_only: &reads,
+                    harmless: &harmless,
+                };
                 let struct_alias_write = self.copies_as_value_struct(element_ty) && {
-                    let summary = &self.borrow_summary;
                     let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                     let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
                     super::array_move::stmts_may_write_struct_via_alias(
@@ -3417,7 +3431,7 @@ impl<'a> MirLowerer<'a> {
                         effective_iterable,
                         element_ty,
                         *pattern_local,
-                        &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                        ro,
                         &|ty, target| self.type_reaches(ty, target),
                         &|ty| self.is_builtin_container(ty),
                         Some(&global_reaches),
@@ -3428,7 +3442,6 @@ impl<'a> MirLowerer<'a> {
                 let body_may_change_iterable =
                     can_snapshot_for_array && iterable_is_array_place && !iterable_is_fresh_unshared && {
                     struct_alias_write || body_runs_hidden_code || {
-                        let summary = &self.borrow_summary;
                         let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
                         let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
                         let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
@@ -3439,7 +3452,7 @@ impl<'a> MirLowerer<'a> {
                             super::array_move::stmts_may_change_place_with_reaches(
                                 body,
                                 place,
-                                &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                                ro,
                                 root_captured,
                                 Some(&reaches),
                                 Some(&is_builtin_container),
