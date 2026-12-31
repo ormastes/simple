@@ -23,9 +23,6 @@ jobs:
         include:
           - { name: m-perf, kind: perf }
           - { name: m-progs, kind: progs }
-          - { name: m-count-lib, kind: count, dir: src/lib }
-          - { name: m-count-app, kind: count, dir: src/app }
-          - { name: m-count-compiler, kind: count, dir: src/compiler }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +51,7 @@ jobs:
           KIND: ${{ matrix.kind }}
           DIR: ${{ matrix.dir }}
         run: |
-          set -u
+          set -u +e
           echo "exit 0"
           mkdir -p "$RUNNER_TEMP/logs"
           run() { sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" "$@"; }
@@ -65,19 +62,26 @@ jobs:
               r=${v%%:*}; sw=${v#*:}; root="$RUNNER_TEMP/rc$r"; tag="rc$r-switch${sw:-none}"
               [ -n "$sw" ] && export SIMPLE_TEXT_INDEX_CHAR=$sw || unset SIMPLE_TEXT_INDEX_CHAR
               export SIMPLE_NATIVE_BUILD_CACHE_DIR="$RUNNER_TEMP/cache-$tag"
-              cd "$root"
-              run timeout 900 ./bin/simple native-build --source src --entry-closure --entry "$GITHUB_WORKSPACE/tmp_r5/bench/bench.spl" -o "$RUNNER_TEMP/bench-$tag" > "$RUNNER_TEMP/logs/bench-$tag.log" 2>&1
+              run timeout 900 "$root/bin/simple" native-build --source src --source tmp_r5/bench --entry-closure --entry tmp_r5/bench/bench.spl -o "$RUNNER_TEMP/bench-$tag" > "$RUNNER_TEMP/logs/bench-$tag.log" 2>&1
               echo "$tag bench build rc=$?"
               for i in 1 2 3; do /usr/bin/time -f "$tag run %es %MKB" "$RUNNER_TEMP/bench-$tag" 2>&1; done
-              run /usr/bin/time -f "$tag compile sj %es %MKB" timeout 1500 ./bin/simple native-build --source src --entry-closure --entry src/app/sj/main.spl -o "$RUNNER_TEMP/sj-$tag" > "$RUNNER_TEMP/logs/sj-$tag.log" 2>&1
+              run /usr/bin/time -f "$tag compile sj %es %MKB" timeout 1500 "$root/bin/simple" native-build --source src --entry-closure --entry src/app/sj/main.spl -o "$RUNNER_TEMP/sj-$tag" > "$RUNNER_TEMP/logs/sj-$tag.log" 2>&1
               echo "$tag sj rc=$?"; grep -a "compile sj" "$RUNNER_TEMP/logs/sj-$tag.log"
               ls -l "$RUNNER_TEMP/sj-$tag" "$RUNNER_TEMP/bench-$tag" | awk '{print $5,$9}'
               tail -n 4 "$RUNNER_TEMP/logs/bench-$tag.log" | cut -c1-240
+              tail -n 4 "$RUNNER_TEMP/logs/sj-$tag.log" | cut -c1-240
+            done
+            echo "=== one cache for both settings"
+            export SIMPLE_NATIVE_BUILD_CACHE_DIR="$RUNNER_TEMP/cache-mix"
+            for sw in 1 0 1; do
+              export SIMPLE_TEXT_INDEX_CHAR=$sw
+              run timeout 900 "$b91" native-build --source src --source tmp_r5/mix --entry-closure --entry tmp_r5/mix/mix.spl -o "$RUNNER_TEMP/mix" > "$RUNNER_TEMP/logs/mix.log" 2>&1
+              echo "switch $sw rc=$? prints $("$RUNNER_TEMP/mix" 2>&1 | head -2 | tr '\n' ' ') $(grep -aioE '(hits|misses|reused|cached)[=: ]+[0-9]+' "$RUNNER_TEMP/logs/mix.log" | tr '\n' ' ')"
             done ;;
           progs)
-            export S="$b91" HOMESRC="$RUNNER_TEMP/rc91/src"
+            export S="$b91" HOMESRC=src
             head -3 tmp_r5/progs/index.txt
-            for d in tmp_r5/progs/zz_*; do echo "$PWD/$d"; done | xargs -P 2 -n 1 sh tmp_r5/one.sh
+            for d in tmp_r5/progs/zz_*; do echo "$d"; done | xargs -P 2 -n 1 sh tmp_r5/one.sh
             echo "=== samples"; grep -ah '\[typecheck\]' "$RUNNER_TEMP"/logs/*.log | grep -ai char | cut -c1-300 | sort | uniq -c | sort -rn | head -30
             echo "=== one log"; tail -n 12 "$RUNNER_TEMP/logs/zz_all_1.log" | cut -c1-300 ;;
           count)
