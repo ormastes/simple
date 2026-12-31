@@ -1,0 +1,89 @@
+"""
+## Purpose and audience
+Purpose: Pin what `simple watch --daemon` does with its two kinds of request:
+an SMF request leaves a row that `simple run` admits, a stop request ends the
+daemon after its answer is published.
+Audience: watch and interpret-cache maintainers.
+
+Everything but the image and its row lives in a private directory. Those two
+must be under build/smf, the only place smf_cached_admit_path looks.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete, file_exists}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.daemon_sdk.types.{daemon_request_new}
+use app.watch.watcher.{FileSnapshot, diff_snapshots}
+use app.watch.watcher_daemon.{watcher_daemon_start}
+use compiler.driver.cache.cache_validator.{source_to_cache_path}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
+use compiler.driver.watcher.smf_manifest.{load_smf_manifest_default_checked, smf_manifest_remove, save_smf_manifest}
+use compiler.driver.watcher.watcher_types.{
+    WatcherConfig, WatcherRequestKind, watcher_config_default, watcher_config_to_daemon,
+    watcher_request_for_config, watcher_request_to_daemon
+}
+
+val DIR: text = "build/test/watch_daemon_{getpid()}"
+
+fn private_config() -> WatcherConfig:
+    var config = watcher_config_default()
+    config.cache_dir = DIR
+    config.shb_dir = "{DIR}/headers"
+    config.lock_path = "{DIR}/watcher.lock"
+    config.request_dir = "{DIR}/requests"
+    config
+
+fn admitted(path: text) -> text:
+    match smf_cached_admit_path(path):
+        case Ok(found): found ?? "miss"
+        case Err(reason): "refused: {reason}"
+
+describe "watch daemon requests":
+    it "records an admitted row, refuses it for edited source, and stops on request":
+        dir_create_all(DIR)
+        val source = "{DIR}/hello.spl"
+        val smf = source_to_cache_path(source, "build/smf", ".smf")
+        file_atomic_write(source, "fn main():\n    print \"one\"\n")
+        val config = private_config()
+        val client = watcher_config_to_daemon(config)
+        var daemon = watcher_daemon_start(config)
+        expect(daemon.is_running()).to_equal(true)
+        # The lock is held: a second daemon must not run.
+        expect(watcher_daemon_start(config).is_running()).to_equal(false)
+        expect(admitted(source)).to_equal("miss")
+
+        val compile = daemon_submit(watcher_request_to_daemon(
+            watcher_request_for_config(source, WatcherRequestKind.Smf, config)), client)
+        daemon.run_poll_cycle()
+        expect(daemon_poll_result(compile, client, 100).request_id).to_equal(compile)
+        expect(admitted(source)).to_equal(smf)
+        expect(daemon.is_running()).to_equal(true)
+
+        file_atomic_write(source, "fn main():\n    print \"two\"\n")
+        expect(admitted(source)).to_equal("miss")
+
+        # A changed interface is refused, not read as a miss.
+        file_atomic_write(source, "fn extra(n: i64) -> i64:\n    n\nfn main():\n    print \"three\"\n")
+        expect(admitted(source)).to_equal("refused: SMF-E-IFACE-MISMATCH: refused cached SMF for `{source}`")
+
+        val stop = daemon_submit(daemon_request_new(-1), client)
+        daemon.run_poll_cycle()
+        expect(daemon_poll_result(stop, client, 100).request_id).to_equal(stop)
+        expect(daemon.is_running()).to_equal(false)
+        expect(file_exists(config.lock_path)).to_equal(false)
+
+        file_delete(smf)
+        if val Ok(manifest) = load_smf_manifest_default_checked():
+            val _ = save_smf_manifest(smf_manifest_remove(manifest, source), "build/smf/manifest.sdn")
+        val _ = dir_remove_all(DIR)
+
+describe "diff_snapshots":
+    it "names modified, added and deleted files once each":
+        val before = FileSnapshot(entries: [("src/a.spl", 1), ("src/b.spl", 1), ("src/c.spl", 1)])
+        val after = FileSnapshot(entries: [("src/a.spl", 1), ("src/b.spl", 2), ("src/d.spl", 1)])
+        val changes = diff_snapshots(before, after)
+        expect(changes.modified).to_equal(["src/b.spl"])
+        expect(changes.added).to_equal(["src/d.spl"])
+        expect(changes.deleted).to_equal(["src/c.spl"])
