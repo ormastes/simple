@@ -8,6 +8,7 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_expr_is_static_scalar, hir_type_is_plain_scalar}
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.{hir_expr_is_tuple_literal_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_ends_of_v1, hir_optional_use_symbols_v1, hir_value_is_nil_v1}
 use compiler.hir.hir_exists_places_v1.{optional_join_strict_v1, exists_in_bool_place_v1, hir_join_has_exists_arm_v1}
 use compiler.hir.exhaustiveness.value_match_coverage.{vm_type_label}
@@ -123,12 +124,16 @@ fn place_reads_only_v1(place: HirExpr) -> bool:
 impl MirLowering:
     me lower_stored_element_v1(array: LocalId, value: HirExpr) -> LocalId:
         """The value of `array.push(value)`."""
-        if array_accessor_name_v1(value) == "":
-            return self.lower_expr(value)
         if val array_type = self.find_local_hir_type(array.id):
-            match array_type.kind:
+            var unwrapped_arr = array_type
+            match unwrapped_arr.kind:
+                case HirTypeKind.Ref(inner_ref, _): unwrapped_arr = inner_ref
+                case _: ()
+            match unwrapped_arr.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                    if self.is_plain_accessor_place_v1(element):
+                    if self.slot_holds_function_v1(element):
+                        return self.lower_expr_for_slot(value, element)
+                    if array_accessor_name_v1(value) != "" and self.is_plain_accessor_place_v1(element):
                         return self.lower_plain_operand_v1(value)
                 case _: ()
         self.lower_expr(value)
@@ -615,13 +620,31 @@ impl MirLowering:
                 case _: ()
         elements
 
+    me end_is_tuple_v1(end: HirExpr) -> i64:
+        """1 for a tuple or an optional tuple, 0 for a value of another known type, -1 for nil or an unknown type."""
+        if hir_value_is_nil_v1(end): return -1
+        if hir_expr_is_tuple_literal_v1(end): return 1
+        if self.list_element_payload_v1(end).is_some(): return 0
+        var known = self.generic_spec_static_type_v1(end) ?? self.receiver_declared_type(end) ?? HirType(kind: HirTypeKind.Error, span: end.span)
+        match known.kind:
+            case HirTypeKind.Optional(inner): known = inner
+            case _: ()
+        if self.hir_type_is_bare_type_param(known): return -1
+        match known.kind:
+            case HirTypeKind.Tuple(_): 1
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Any | HirTypeKind.Named(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): 0
+            case _: -1
+
     me option_join_of_v1(branch: HirExpr) -> HirType?:
         """`T?` for a branch without a type in HIR that has an arm known here to be a
         `T?`: `if c: p else: 0` where `p` binds a tested accessor. The slot then
-        makes the option in every arm. None where an arm has another or no known type."""
+        makes the option in every arm. None where an arm has another or no known type.
+        `any` for a tuple beside a value of another type: no other type holds both."""
         var option: HirType? = None
         var has_plain = false
         val ends = hir_ends_of_v1(branch)
+        if ends.any(\end: self.end_is_tuple_v1(end) == 1) and ends.any(\end: self.end_is_tuple_v1(end) == 0):
+            return Some(HirType(kind: HirTypeKind.Any, span: branch.span))
         for end in ends:
             if option.is_none() and not self.is_array_accessor_call_v1(end):
                 option = self.scalar_option_payload_v1(end) ?? self.text_option_payload_v1(end)

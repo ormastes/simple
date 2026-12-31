@@ -18,6 +18,8 @@ const JOIN_FLOAT: u8 = 2;
 /// it shares a slot only with a function of the same signature (todo 1110).
 const JOIN_FN: u8 = 6;
 
+/// Control never falls out of the end: every path returns, or stops the
+/// program with `panic(..)` / `exit(..)`.
 fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
     match stmts.last() {
         Some(HirStmt::Return(_)) => true,
@@ -42,6 +44,7 @@ fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
             ..
         } => hir_expr_definitely_returns(then_branch) && hir_expr_definitely_returns(else_branch),
         HirExprKind::LetIn { body, .. } => hir_expr_definitely_returns(body),
+        HirExprKind::BuiltinCall { name, .. } => name == "rt_panic" || name == "rt_exit",
         _ => false,
     }
 }
@@ -1090,6 +1093,115 @@ impl Lowerer {
         }
     }
 
+    /// A value the active lambda gives back, at its end or through `return`,
+    /// for the result type `expected`.
+    ///
+    /// A lambda that declares its result (`fn(x: i64) -> u8: 7`) takes what a
+    /// named function with that result takes (`hir_types_compatible`) and
+    /// converts it the same way: the wrapping block is lowered like the end of
+    /// a function (`lower_block_expr` boxes `x` for `-> i64?`). An integer
+    /// becomes a float and a number changes width here. An `any` stays open.
+    ///
+    /// Left as it is, so the caller refuses it (E1003): nil or nothing, a
+    /// number for `bool`, an optional for a result that is not that optional.
+    /// Also another type argument (`Result<i64, text>` for `Result<text, text>`,
+    /// see `type_arguments_conflict`), and any other `Result` in an `early`
+    /// return: only a `?` is judged by its error type alone.
+    pub(in crate::hir::lower) fn lambda_result_value(
+        &mut self,
+        expr: HirExpr,
+        expected: TypeId,
+        early: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let mut expr = self.narrowed_value_for_slot(expr, expected, ctx);
+        if !ctx.lambda_return_declared {
+            return Ok(expr);
+        }
+        self.reject_array_element_mismatch(expected, &expr, "the result of the lambda")?;
+        self.reject_out_of_range_literal(expected, &expr, "the result of the lambda")?;
+        let found = expr.ty;
+        if self.fn_positions_unify(expected, found) {
+            return Ok(expr);
+        }
+        let number = Self::is_numeric_type_id;
+        let slot = self.option_payload(expected).unwrap_or(expected);
+        if matches!(found, TypeId::NIL | TypeId::VOID)
+            || (slot == TypeId::BOOL && number(found))
+            || self.is_option_type(found)
+            || self.type_arguments_conflict(slot, found, 0)
+            || (early && matches!(self.module.types.get(found), Some(HirType::Enum { name, .. }) if name == "Result"))
+            || !(self.hir_types_compatible(slot, found) || self.is_single_char_literal_for_char(slot, &expr))
+        {
+            return Ok(expr);
+        }
+        if number(slot) && number(found) && slot != found {
+            expr = HirExpr {
+                kind: HirExprKind::Cast {
+                    expr: Box::new(expr),
+                    target: slot,
+                },
+                ty: slot,
+            };
+        }
+        Ok(HirExpr {
+            kind: HirExprKind::Block(vec![HirStmt::Expr(expr)]),
+            ty: expected,
+        })
+    }
+
+    /// Whether two types of the same shape are known to hold different types:
+    /// `G<i64>` and `G<text>`, `Dict<text, i64>` and `Dict<text, f64>`. Nothing
+    /// converts the contents, so the slot would read them as the wrong type. An
+    /// open or erased argument (`any`) is no conflict, but for a float payload.
+    /// A struct literal `G(v: x)` names no argument, so it is one.
+    fn type_arguments_conflict(&self, a: TypeId, b: TypeId, depth: usize) -> bool {
+        let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
+            return false;
+        };
+        if a == b || depth > 16 || matches!(ta, HirType::Any) || matches!(tb, HirType::Any) {
+            return false;
+        }
+        let differ = |x: &TypeId, y: &TypeId| self.type_arguments_conflict(*x, *y, depth + 1);
+        if let (Some(x), Some(y)) = (self.option_payload(a), self.option_payload(b)) {
+            return differ(&x, &y);
+        }
+        match (ta, tb) {
+            (HirType::Array { size: Some(0), .. }, _) | (_, HirType::Array { size: Some(0), .. }) => false,
+            (HirType::Array { element: x, .. }, HirType::Array { element: y, .. }) => differ(x, y),
+            (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
+                differ(ka, kb) || differ(va, vb)
+            }
+            (HirType::Tuple(xs), HirType::Tuple(ys)) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y))
+            }
+            (HirType::Function { params: xs, ret: x }, HirType::Function { params: ys, ret: y }) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y)) || differ(x, y)
+            }
+            (HirType::Pointer { inner: x, .. }, HirType::Pointer { inner: y, .. }) => differ(x, y),
+            (HirType::Struct { name: n, type_bindings: xs, .. }, HirType::Struct { name: m, type_bindings: ys, .. })
+                if n == m =>
+            {
+                xs.len() != ys.len() || xs.iter().any(|(name, x)| ys.get(name).is_none_or(|y| differ(x, y)))
+            }
+            // The payload of an open enum (`Result<any, text>` from a generic
+            // call) is a tagged word: a float slot would read it as raw bits.
+            (HirType::Enum { name: n, type_bindings: xs, .. }, HirType::Enum { name: m, type_bindings: ys, .. })
+                if n == m =>
+            {
+                let float = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Float { .. }));
+                let open = |t: &TypeId| matches!(self.module.types.get(*t), Some(HirType::Any));
+                xs.len() != ys.len()
+                    || xs.iter().any(|(name, x)| {
+                        ys.get(name)
+                            .is_none_or(|y| differ(x, y) || (open(x) && float(y)) || (float(x) && open(y)))
+                    })
+            }
+            // The contents of a container are not converted.
+            _ => depth > 0 && !self.fn_positions_unify(a, b),
+        }
+    }
+
     /// Whether an explicit early `return` of type `ret_ty` inside a lambda
     /// closure fits the declared fn-slot result type `slot_ret`.
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
@@ -2059,6 +2171,7 @@ impl Lowerer {
         let lambda_body_expected = explicit_ret.or(contextual_ret);
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, explicit_ret.is_some());
         // Isolate presence guards across lambda boundaries: a lambda may run
         // later after outer guards no longer hold, and defining an uninvoked
         // lambda must not invalidate the enclosing function's guards (TODO 1222).
@@ -2073,9 +2186,9 @@ impl Lowerer {
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
-        let body_result = body_result.map(|expr| match lambda_body_expected {
-            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
-            None => expr,
+        let body_result = body_result.and_then(|expr| match lambda_body_expected {
+            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
+            None => Ok(expr),
         });
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
@@ -2083,6 +2196,7 @@ impl Lowerer {
         ctx.presence_guarded = saved_presence_guarded;
         ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
         let mut body_ty = body_hir.ty;
@@ -2114,7 +2228,9 @@ impl Lowerer {
         }
 
         if let Some(expected_ret) = explicit_ret {
-            if body_ty == TypeId::NIL && self.is_optional_source_type(expected_ret) {
+            if body_ty == TypeId::NIL
+                && (self.is_optional_source_type(expected_ret) || hir_expr_definitely_returns(&body_hir))
+            {
                 body_ty = expected_ret;
             } else if !self.fn_position_is_open(body_ty) && !self.fn_positions_unify(expected_ret, body_ty) {
                 ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
@@ -2187,15 +2303,262 @@ impl Lowerer {
         })
     }
 
-    /// Lower a spawn expression to HIR
+    /// Lower `spawn expr` to HIR.
     ///
-    /// `spawn expr` lowers to ActorSpawn
+    /// The body runs on another thread, in a function of its own, so it is
+    /// always a closure: its captures carry the caller's values. For a call the
+    /// receiver and the arguments are evaluated here, at the spawn, into
+    /// `$spawn_<n>` locals that the closure captures; only the call itself runs
+    /// on the thread. `spawn \: ..` and `spawn f` call `f` without arguments.
+    /// Bug: doc/08_tracking/bug/db/seed_jit_spawn_function_call_illegal_instruction_2026-12-31.sdn
     pub(super) fn lower_spawn(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let body_hir = Box::new(self.lower_expr(expr, ctx)?);
+        let mut nodes = Vec::new();
+        let body = match expr {
+            Expr::Call { callee, args } => Expr::Call {
+                callee: callee.clone(),
+                args: Self::spawn_args(args, &mut nodes, ctx),
+            },
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                generic_args,
+            } => {
+                // A module or type name in front of the method is no value.
+                let receiver = if expr_root_is_value(receiver, ctx) {
+                    Box::new(Self::spawn_value(receiver, &mut nodes, ctx))
+                } else {
+                    receiver.clone()
+                };
+                Expr::MethodCall {
+                    receiver,
+                    method: method.clone(),
+                    args: Self::spawn_args(args, &mut nodes, ctx),
+                    generic_args: generic_args.clone(),
+                }
+            }
+            Expr::Lambda { params, .. } if params.is_empty() => return self.spawn_closure(expr, ctx),
+            Expr::Identifier(name) if self.spawn_target_is_function(name, ctx) => Expr::Call {
+                callee: Box::new(expr.clone()),
+                args: Vec::new(),
+            },
+            _ => expr.clone(),
+        };
+        // The closure takes no type from the place the handle goes to.
+        let saved_target = self.expected_target_type.take();
+        let lowered = (|| {
+            let mut stmts = Vec::new();
+            for node in &nodes {
+                stmts.extend(self.lower_node(node, ctx)?);
+            }
+            let closure = self.lower_lambda(&[], &body, false, None, ctx)?;
+            self.check_spawn_captures(&closure, ctx)?;
+            let spawned = HirExpr {
+                kind: HirExprKind::ActorSpawn {
+                    body: Box::new(closure),
+                },
+                ty: TypeId::ANY, // the handle, an actor object
+            };
+            if stmts.is_empty() {
+                return Ok(spawned);
+            }
+            stmts.push(HirStmt::Expr(spawned));
+            Ok(HirExpr {
+                kind: HirExprKind::Block(stmts),
+                ty: TypeId::ANY,
+            })
+        })();
+        self.expected_target_type = saved_target;
+        lowered
+    }
+
+    /// `spawn \: ..`: the closure is written out, run it.
+    fn spawn_closure(&mut self, closure: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        let saved_target = self.expected_target_type.take();
+        let closure = self.lower_expr(closure, ctx);
+        self.expected_target_type = saved_target;
+        let closure = closure?;
+        self.check_spawn_captures(&closure, ctx)?;
         Ok(HirExpr {
-            kind: HirExprKind::ActorSpawn { body: body_hir },
-            ty: TypeId::I64, // Returns thread handle
+            kind: HirExprKind::ActorSpawn {
+                body: Box::new(closure),
+            },
+            ty: TypeId::ANY,
         })
+    }
+
+    /// The thread owns copies of what it is given, and the copy is one level
+    /// deep: refuse a value whose inner list, dict or struct both sides would
+    /// share. A class object is shared by reference, as in every call, so it may
+    /// hold plain values, text and such objects only (a channel or a mutex does).
+    /// ponytail: refused by static type; a deep copy by type would allow these.
+    fn check_spawn_captures(&self, closure: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+        let HirExprKind::Lambda { captures, .. } = &closure.kind else {
+            return Ok(());
+        };
+        for &index in captures {
+            let local = &ctx.locals[index];
+            let is_argument = local.name.starts_with(SPAWN_LOCAL_PREFIX);
+            let is_function = matches!(self.module.types.get(local.ty), Some(HirType::Function { .. }));
+            let shares = if is_function {
+                !ctx.thread_safe_functions.contains(&index)
+            } else {
+                self.spawn_copy_shares(local.ty, is_argument, &mut HashSet::new())
+            };
+            if !shares {
+                continue;
+            }
+            let what = if is_argument {
+                "an argument or receiver".to_string()
+            } else {
+                format!("`{}`", local.name)
+            };
+            let why = if is_function {
+                "what the function value captures may be shared with the caller; \
+                 write the lambda in the `spawn`, or use a top-level function"
+            } else if is_argument {
+                "a list, dict, struct or function value inside it (or an `any`) would be shared with the caller; \
+                 pass the parts it needs as plain values or text; \
+                 give an untyped lambda parameter a type"
+            } else {
+                "a list, dict, struct or function value inside it (or an `any`) would be shared with the caller; \
+                 pass the parts it needs as plain values or text: `val n = self.count` before the `spawn`, \
+                 and `n` inside it; give an untyped lambda parameter a type"
+            };
+            return self.locate_in_function(Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: `spawn` cannot copy {what} of type `{}` for the thread: {why}",
+                self.signature_type_name(local.ty)
+            ))));
+        }
+        Ok(())
+    }
+
+    /// True for a function value that two threads can use at the same time: a
+    /// top-level function, or a lambda that captures nothing with a shared part.
+    pub(crate) fn is_thread_safe_function(&self, value: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &value.kind {
+            HirExprKind::Global(name) => self.declared_function_returns.contains_key(name),
+            HirExprKind::Local(index) => ctx.thread_safe_functions.contains(index),
+            HirExprKind::Lambda { captures, .. } => captures.iter().all(|index| {
+                ctx.thread_safe_functions.contains(index)
+                    || !self.holds_shared_part(ctx.locals[*index].ty, &mut HashSet::new())
+            }),
+            _ => false,
+        }
+    }
+
+    /// True when the copy MIR lowering makes of a captured `ty` shares a part.
+    /// `seen`: the types already being looked at, for recursive types.
+    fn spawn_copy_shares(&self, ty: TypeId, is_argument: bool, seen: &mut HashSet<TypeId>) -> bool {
+        match self.module.types.get(ty) {
+            // Nested structs are copied too, lists in them are not.
+            Some(HirType::Struct { name, fields, .. }) if self.module.type_is_value_kind(name) == Some(true) => {
+                seen.insert(ty)
+                    && fields.iter().any(|(_, field)| match self.module.types.get(*field) {
+                        Some(HirType::Struct { .. }) => self.spawn_copy_shares(*field, false, seen),
+                        _ => self.holds_shared_part(*field, seen),
+                    })
+            }
+            // The structs in a list are copied for an argument only.
+            Some(HirType::Array { element, .. }) => match self.module.types.get(*element) {
+                Some(HirType::Struct { .. }) if is_argument => self.spawn_copy_shares(*element, false, seen),
+                _ => self.holds_shared_part(*element, seen),
+            },
+            Some(HirType::Dict { key, value }) => {
+                self.holds_shared_part(*key, seen) || self.holds_shared_part(*value, seen)
+            }
+            _ => self.holds_shared_part(ty, seen),
+        }
+    }
+
+    /// True when a value of type `ty`, copied as one word, can be changed
+    /// through the other copy.
+    fn holds_shared_part(&self, ty: TypeId, seen: &mut HashSet<TypeId>) -> bool {
+        match self.module.types.get(ty) {
+            Some(
+                HirType::Void
+                | HirType::Bool
+                | HirType::Char
+                | HirType::Int { .. }
+                | HirType::Float { .. }
+                | HirType::String
+                | HirType::Nil
+                | HirType::UnitType { .. },
+            ) => false,
+            // A class object is shared, so all its fields are.
+            Some(HirType::Struct { name, fields, .. }) => {
+                self.module.type_is_value_kind(name) != Some(false)
+                    || (seen.insert(ty) && fields.iter().any(|(_, field)| self.holds_shared_part(*field, seen)))
+            }
+            // A type inside itself adds no new part.
+            Some(HirType::Tuple(_) | HirType::LabeledTuple(_) | HirType::Enum { .. } | HirType::Union { .. })
+                if !seen.insert(ty) =>
+            {
+                false
+            }
+            Some(HirType::Tuple(items)) => items.iter().any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::LabeledTuple(items)) => items.iter().any(|(_, item)| self.holds_shared_part(*item, seen)),
+            Some(HirType::Enum { variants, .. }) => variants
+                .iter()
+                .flat_map(|(_, payload)| payload.iter().flatten())
+                .any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::Union { variants }) => variants.iter().any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::Pointer { inner, .. }) => seen.insert(ty) && self.holds_shared_part(*inner, seen),
+            _ => true,
+        }
+    }
+
+    fn spawn_target_is_function(&self, name: &str, ctx: &FunctionContext) -> bool {
+        match ctx.lookup(name) {
+            Some(local) => matches!(
+                self.module.types.get(ctx.locals[local].ty),
+                Some(HirType::Function { params, .. }) if params.is_empty()
+            ),
+            None => self.declared_function_returns.contains_key(name),
+        }
+    }
+
+    fn spawn_args(args: &[ast::Argument], nodes: &mut Vec<ast::Node>, ctx: &FunctionContext) -> Vec<ast::Argument> {
+        args.iter()
+            .map(|arg| {
+                let mut arg = arg.clone();
+                arg.value = Self::spawn_value(&arg.value, nodes, ctx);
+                arg
+            })
+            .collect()
+    }
+
+    /// `value`, evaluated at the spawn into a new local; a literal stays.
+    fn spawn_value(value: &Expr, nodes: &mut Vec<ast::Node>, ctx: &FunctionContext) -> Expr {
+        match value {
+            Expr::Integer(_)
+            | Expr::Float(_)
+            | Expr::TypedInteger(..)
+            | Expr::TypedFloat(..)
+            | Expr::String(_)
+            | Expr::Bool(_)
+            | Expr::Nil
+            | Expr::Lambda { .. }
+            | Expr::Spread(_) => return value.clone(),
+            // These take their type from the parameter.
+            Expr::Array(items) if items.is_empty() => return value.clone(),
+            Expr::Dict(items) if items.is_empty() => return value.clone(),
+            Expr::Identifier(name) if name == "None" => return value.clone(),
+            _ => {}
+        }
+        // `$`: no program can spell this name.
+        let name = format!("{SPAWN_LOCAL_PREFIX}{}_{}", ctx.locals.len(), nodes.len());
+        nodes.push(ast::Node::Let(ast::LetStmt {
+            span: simple_parser::Span::new(0, 0, 0, 0),
+            pattern: ast::Pattern::Identifier(name.clone()),
+            ty: None,
+            value: Some(value.clone()),
+            mutability: ast::Mutability::Immutable,
+            storage_class: ast::StorageClass::Auto,
+            is_ghost: false,
+            is_suspend: false,
+        }));
+        Expr::Identifier(name)
     }
 
     /// Lower a go expression to HIR
@@ -2211,60 +2574,30 @@ impl Lowerer {
         body: &Expr,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        let has_params = !params.is_empty();
-        let has_args = !args.is_empty();
-
-        if has_params {
-            // Args form with params: go(x, y) \a, b: body
-            // Create a lambda with the parameters
-            let lambda_params: Vec<ast::LambdaParam> = params
+        let lambda = |params: &[String]| Expr::Lambda {
+            params: params
                 .iter()
                 .map(|name| ast::LambdaParam {
                     name: name.clone(),
                     ty: None,
                     default: None,
                 })
-                .collect();
-
-            let lambda_hir = self.lower_lambda(&lambda_params, body, false, None, ctx)?;
-
-            // Lower the arguments
-            let mut arg_hirs = Vec::new();
-            for arg in args {
-                arg_hirs.push(self.lower_expr(arg, ctx)?);
-            }
-
-            // Create a call to the lambda with the arguments
-            let call_hir = HirExpr {
-                kind: HirExprKind::Call {
-                    func: Box::new(lambda_hir),
-                    args: arg_hirs,
-                },
-                ty: TypeId::I64,
-            };
-
-            // Spawn the call
-            Ok(HirExpr {
-                kind: HirExprKind::ActorSpawn {
-                    body: Box::new(call_hir),
-                },
-                ty: TypeId::I64, // Returns thread handle
-            })
-        } else {
-            // Capture form: go(x, y) \*: or go \*:
-            // Empty args means capture all
-            let capture_all = !has_args;
-            let lambda_params: Vec<ast::LambdaParam> = Vec::new();
-            let lambda_hir = self.lower_lambda(&lambda_params, body, capture_all, None, ctx)?;
-
-            // Spawn the lambda
-            Ok(HirExpr {
-                kind: HirExprKind::ActorSpawn {
-                    body: Box::new(lambda_hir),
-                },
-                ty: TypeId::I64, // Returns thread handle
-            })
+                .collect(),
+            body: Box::new(body.clone()),
+            move_mode: ast::MoveMode::Copy,
+            capture_all: false,
+            return_type: None,
+        };
+        if params.is_empty() {
+            return self.spawn_closure(&lambda(&[]), ctx);
         }
+        self.lower_spawn(
+            &Expr::Call {
+                callee: Box::new(lambda(params)),
+                args: args.iter().map(|arg| ast::Argument::new(None, arg.clone())).collect(),
+            },
+            ctx,
+        )
     }
 
     /// Lower a match expression to HIR
@@ -5270,7 +5603,7 @@ impl Lowerer {
                     self.expected_target_type = prev_expected;
                     let lowered = res?;
                     let lowered = match lambda_expected {
-                        Some(expected_ret) => self.narrowed_value_for_slot(lowered, expected_ret, ctx),
+                        Some(expected_ret) => self.lambda_result_value(lowered, expected_ret, true, ctx)?,
                         None => lowered,
                     };
                     let ty = lowered.ty;
@@ -7583,6 +7916,17 @@ impl Lowerer {
             },
             ty: TypeId::ANY, // Range type - could be more specific
         })
+    }
+}
+
+/// True when a field/index/method path starts at a value: a local, `self`, a
+/// literal, a call. False for the name of a module or a type.
+fn expr_root_is_value(expr: &Expr, ctx: &FunctionContext) -> bool {
+    match expr {
+        Expr::Identifier(name) => ctx.lookup(name).is_some(),
+        Expr::Path(_) => false,
+        Expr::FieldAccess { receiver, .. } => expr_root_is_value(receiver, ctx),
+        _ => true,
     }
 }
 

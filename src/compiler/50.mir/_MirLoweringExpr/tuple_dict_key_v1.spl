@@ -8,10 +8,12 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.*
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_key_of_symbol_v1}
 use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.mir.mir_data.*
-use compiler.mir.mir_types.{LocalId, MirType}
-use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirType}
+use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy, mir_operand_const_int}
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_expr_bare_sym_v1, m6_count_sym_in_expr_v1}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
@@ -25,6 +27,7 @@ use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
 use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
 use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_type_is_plain_scalar}
 
 # Named in the refusals of a key that meets erased generic code.
 val TUPLE_KEY_NAME_V1: text = "(tuple)"
@@ -46,6 +49,45 @@ fn tuple_key_runtime_v1(name: text, words: i64, result: MirType) -> MirOperand:
         MirConstValue.Str(name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: result, is_variadic: false)))
     ), call_origin: MirCallOrigin.Runtime)
+
+fn hir_type_is_handle_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_): true
+        case HirTypeKind.Optional(inner): hir_type_is_handle_v1(inner)
+        case _: false
+
+fn hir_type_is_raw_scalar_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char: true
+        case _: false
+
+fn tuple_only_read_by_position_v1(body: HirBlock, target: i64) -> bool:
+    """Whether each mention of `target` is the base of `t.N`, outside lambdas."""
+    var work = hir_children_of_block(body)
+    var at = 0
+    while at < work.len():
+        val node = work[at]
+        at = at + 1
+        var skip = false
+        match node:
+            case HirNode.Expr(e):
+                if m6_expr_bare_sym_v1(e) == target:
+                    return false
+                match e.kind:
+                    case HirExprKind.Lambda(_, _, _):
+                        if m6_count_sym_in_expr_v1(e, target) > 0:
+                            return false
+                    case HirExprKind.Index(base, index):
+                        if m6_expr_bare_sym_v1(base) == target:
+                            match index.kind:
+                                case HirExprKind.IntLit(_, _): skip = true
+                                case _: ()
+                    case _: ()
+            case _: ()
+        if not skip:
+            for child in hir_children_of(node):
+                work.push(child)
+    true
 
 impl MirLowering:
     me tuple_dict_key_fields_v1(declared: HirType?, mir: MirType?, literal: bool = false) -> [MirType]:
@@ -149,15 +191,66 @@ impl MirLowering:
     me box_tuple_for_any_expr_v1(local: LocalId, expression: HirExpr) -> LocalId:
         self.box_tuple_for_any_v1(local, hir_expr_is_tuple_literal_v1(expression))
 
+    me box_value_for_any_v1(local: LocalId, expression: HirExpr) -> LocalId:
+        """The value of `expression` for a place declared `any` (never a bare
+        `T`, which keeps the native tuple): a unit or a tuple is boxed."""
+        self.box_tuple_for_any_expr_v1(self.box_unit_for_any_v1(local), expression)
+
+    fn tuple_literal_plain_members_v1(local: LocalId, declared: HirType?) -> [LocalId]:
+        """The members of the tuple literal just built in `local` when each is a
+        plain text / i64 / f64 / bool, else []. Boxing these leaves the native
+        block unread, so LLVM drops it."""
+        var out: [LocalId] = []
+        val at = self.builder.instructions.len() - 1
+        if at < 0:
+            return out
+        var items: [HirType] = []
+        if val held = declared:
+            match held.kind:
+                case HirTypeKind.Tuple(types): items = types
+                case _: ()
+        match self.builder.instructions[at].kind:
+            case Aggregate(dest, _, operands):
+                if dest.id == local.id and operands.len() == items.len():
+                    for i in 0..items.len():
+                        val id = match operands[i].kind:
+                            case Copy(l): l.id
+                            case Move(l): l.id
+                            case _: -1
+                        val mir_type = self.local_mir_type_of(LocalId(id: id)) ?? MirType.unit()
+                        val plain = match items[i].kind:
+                            case HirTypeKind.Str: self.mir_type_is_str(mir_type)
+                            case HirTypeKind.Int(bits, signed): bits == 64 and signed and mir_type.kind == MirTypeKind.I64
+                            case HirTypeKind.Float(bits): bits == 64 and mir_type.kind == MirTypeKind.F64
+                            case HirTypeKind.Bool: mir_type.kind == MirTypeKind.Bool
+                            case _: false
+                        if id < 0 or not plain or self.is_runtime_value_local(id) or self.nil_locals.contains(id) or self.option_value_locals.contains(id) or self.option_none_locals.contains(id) or self.tagged_text_locals.contains(id):
+                            return []
+                        out.push(LocalId(id: id))
+            case _: ()
+        out
+
     me box_tuple_for_any_v1(local: LocalId, literal: bool = false) -> LocalId:
         """Box a native tuple into a runtime tuple (`rt_tuple_new`) when it
         crosses into dynamic `any` (e.g. `expect((1, "a")).to_equal((1, "a"))`).
         Leaves non-tuples, Option/TraitObject MIR tuples, and already-runtime
         values untouched. Never called for typed generic `T` parameters so
         native tuple layout is preserved across generic identity calls."""
-        if self.nil_locals.contains(local.id) or self.is_runtime_value_local(local.id):
+        if self.nil_locals.contains(local.id):
             return local
         val declared = self.find_local_hir_type(local.id)
+        if val held = declared:
+            match held.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Tuple(_): return self.box_optional_tuple_for_any_v1(local, inner)
+                        case _: ()
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                    val listed = self.tuple_list_of_any_v1(local, HirType(kind: HirTypeKind.Any, span: held.span))
+                    if listed.id != local.id: return listed
+                case _: ()
+        if self.is_runtime_value_local(local.id):
+            return local
         val arity = self.tuple_dict_key_fields_v1(declared, self.local_mir_type_of(local), literal).len()
         if arity == 0:
             return local
@@ -166,8 +259,12 @@ impl MirLowering:
         val symbol = self.symbols.define("__tuple_any", SymbolKind.Variable, None, span, Visibility.Private, false, None)
         self.bind_local(symbol.id, local)
         val source = HirExpr(kind: HirExprKind.Var(symbol), has_type_: false, type_: unknown, span: span)
+        val plain = if literal: self.tuple_literal_plain_members_v1(local, declared) else: []
         var words: [LocalId] = []
         for i in 0..arity:
+            if plain.len() == arity:
+                words.push(self.box_runtime_generic_argument_v1(plain[i]))
+                continue
             val position = HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: unknown, span: span)
             val member = self.lower_expr(HirExpr(kind: HirExprKind.Index(source, position), has_type_: false, type_: unknown, span: span))
             if val tuple_type = declared:
@@ -192,6 +289,272 @@ impl MirLowering:
         self.mark_runtime_value_local(rt_tup.id)
         self.remember_local_hir_type(rt_tup.id, HirType(kind: HirTypeKind.Any, span: span), 0, 0)
         rt_tup
+
+    me box_optional_tuple_for_any_v1(local: LocalId, inner: HirType) -> LocalId:
+        """A `(A, B)?` as an `any`: nil or the runtime tuple."""
+        val absent = self.scalar_optional_is_none_v1(local)
+        var b = self.builder
+        val some_block = b.new_block(Some("tuple_any_some"))
+        val none_block = b.new_block(Some("tuple_any_none"))
+        val merge_block = b.new_block(Some("tuple_any_merge"))
+        val word = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(absent), none_block, some_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        val boxed = self.box_tuple_for_any_v1(self.native_tuple_of_word_v1(self.option_payload_or_self(local), inner))
+        b = self.builder
+        b.emit_copy(word, boxed)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(none_block)
+        val nil_word = b.emit_const_int(3)
+        b.emit_copy(word, nil_word)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.mark_any_word_v1(word)
+        word
+
+    me tuple_slot_types_v1(declared: HirType) -> [MirType]:
+        """The words of a native tuple of type `declared`: an option is one word."""
+        var slots: [MirType] = []
+        match declared.kind:
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    val slot = match member.kind:
+                        case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _): MirType.i64()
+                        case HirTypeKind.Str: MirType(kind: MirTypeKind.Opaque("str"))
+                        case HirTypeKind.Tuple(_): MirType(kind: MirTypeKind.Tuple(self.tuple_slot_types_v1(member)))
+                        case _: self.lower_type(member)
+                    slots.push(slot)
+            case _: ()
+        slots
+
+    me native_tuple_of_word_v1(word: LocalId, declared: HirType) -> LocalId:
+        val typed = self.recover_result_tuple_payload(word, MirType(kind: MirTypeKind.Tuple(self.tuple_slot_types_v1(declared))))
+        self.remember_local_hir_type(typed.id, declared, 0, 0)
+        typed
+
+    fn tuple_list_element_v1(declared: HirType?) -> HirType?:
+        """The element type of a `[(A, B)]`."""
+        if val list_type = declared:
+            match list_type.kind:
+                case HirTypeKind.Array(item, _) | HirTypeKind.Slice(item):
+                    match item.kind:
+                        case HirTypeKind.Tuple(_): return Some(item)
+                        case _: ()
+                case _: ()
+        None
+
+    me tuple_list_of_any_v1(local: LocalId, declared: HirType) -> LocalId:
+        """A list for the place `declared`. The elements of a `[(A, B)]` are native
+        tuples and those of a `[any]` runtime tuples, so the list is copied from
+        one to the other; any other local is returned unchanged."""
+        val held = self.tuple_list_element_v1(self.find_local_hir_type(local.id))
+        if val held_item = held:
+            if declared.kind == HirTypeKind.Any or self.hir_is_untyped_list_v1(declared):
+                return self.copy_tuple_list_v1(local, held_item, true, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: declared.span), None), span: declared.span))
+            return local
+        if val wanted = self.tuple_list_element_v1(Some(declared)):
+            if self.local_is_untyped_list_v1(local.id) or self.local_is_list_element_word_v1(local):
+                return self.copy_tuple_list_v1(local, wanted, false, declared)
+        local
+
+    me copy_tuple_list_v1(local: LocalId, item: HirType, to_any: bool, list_hir: HirType) -> LocalId:
+        val list_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+        var b = self.builder
+        val zero = b.emit_const_int(0)
+        val result = b.new_temp(list_type)
+        val copy_block = b.new_block(Some("tuple_list_copy"))
+        val cond_block = b.new_block(Some("tuple_list_cond"))
+        val body_block = b.new_block(Some("tuple_list_body"))
+        val done_block = b.new_block(Some("tuple_list_done"))
+        b.emit_copy(result, local)
+        if to_any:
+            b.terminate_goto(copy_block)
+        else:
+            # An `any` may hold something else; it is handed on as it is.
+            self.builder = b
+            val first = self.lower_any_runtime_index_get(local, zero)
+            b = self.builder
+            val arity = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_len", 1, MirType.i64()), [mir_operand_copy(first)], MirType.i64())
+            val boxed = b.emit_binop(MirBinOp.Ge, mir_operand_copy(arity), mir_operand_copy(zero), MirType.bool())
+            b.terminate_if(mir_operand_copy(boxed), copy_block, done_block)
+        b.switch_to_block(copy_block)
+        val count = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(local)], MirType.i64())
+        val made = b.emit_call_value(tuple_key_runtime_v1("rt_array_new", 1, list_type), [mir_operand_copy(count)], list_type)
+        b.emit_copy(result, made)
+        val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(counter, zero)
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(count), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, done_block)
+        b.switch_to_block(body_block)
+        self.builder = b
+        val word = self.lower_any_runtime_index_get(local, counter)
+        val moved = self.box_runtime_value(if to_any: self.box_tuple_for_any_v1(self.native_tuple_of_word_v1(word, item)) else: self.tuple_of_any_v1(word, item))
+        b = self.builder
+        b.emit_call(self.rt_array_push_operand(), [mir_operand_copy(result), mir_operand_copy(moved)], MirType(kind: MirTypeKind.I8))
+        val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_const_int(1), MirType.i64())
+        b.emit_copy(counter, next)
+        b.terminate_goto(cond_block)
+        b.switch_to_block(done_block)
+        self.builder = b
+        self.runtime_array_locals[result.id] = true
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, list_hir, 0, 0)
+        result
+
+    me tuple_of_any_v1(local: LocalId, declared: HirType) -> LocalId:
+        """The native tuple of type `declared` for an `any` word (or the payload
+        of an `any?`), the inverse of `box_tuple_for_any_v1`; any other local is
+        returned unchanged. A word that is no runtime tuple gives nil members."""
+        val fields = self.tuple_slot_types_v1(declared)
+        if fields.len() == 0:
+            return local
+        if not self.local_is_any_or_optional_any_v1(local):
+            if self.local_is_bare_type_param_v1(local) and (self.local_mir_type_of(local) ?? MirType.unit()).kind == MirTypeKind.I64:
+                return self.tuple_of_type_param_v1(local, declared, fields)
+            return local
+        val word = if self.local_is_list_element_word_v1(local): local else: self.option_payload_or_self(local)
+        val rebuilt = self.rebuild_tuple_dict_key_v1(word, Some(declared), fields, true)
+        self.remember_local_hir_type(rebuilt.id, declared, 0, 0)
+        rebuilt
+
+    me tuple_of_type_param_v1(local: LocalId, declared: HirType, fields: [MirType]) -> LocalId:
+        """The native tuple for a `T` word. A generic body hands on either form:
+        `fn first<T>(xs: [any]) -> T` a runtime tuple, `fn id<T>(x: T) -> T` the
+        native one it got; only the runtime can tell them apart."""
+        var b = self.builder
+        val arity = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_len", 1, MirType.i64()), [mir_operand_copy(local)], MirType.i64())
+        val boxed = b.emit_binop(MirBinOp.Ge, mir_operand_copy(arity), mir_operand_const_int(0), MirType.bool())
+        val opened = b.new_temp(MirType(kind: MirTypeKind.Tuple(fields)))
+        val boxed_block = b.new_block(Some("tuple_word_boxed"))
+        val native_block = b.new_block(Some("tuple_word_native"))
+        val merge_block = b.new_block(Some("tuple_word_merge"))
+        b.terminate_if(mir_operand_copy(boxed), boxed_block, native_block)
+        b.switch_to_block(boxed_block)
+        self.builder = b
+        val rebuilt = self.rebuild_tuple_dict_key_v1(local, Some(declared), fields, true)
+        b = self.builder
+        b.emit_copy(opened, rebuilt)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(native_block)
+        self.builder = b
+        val native = self.native_tuple_of_word_v1(local, declared)
+        b = self.builder
+        b.emit_copy(opened, native)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.remember_local_hir_type(opened.id, declared, 0, 0)
+        opened
+
+    fn locals_typed_v1(scalar: bool) -> Dict<i64, bool>:
+        """Locals whose every recorded type is a text / array / dict / tuple
+        handle (`scalar`: an i64 / bool / char), for `boxed_number_rc_v1`."""
+        var out: Dict<i64, bool> = {}
+        var other: Dict<i64, bool> = {}
+        var i = 0
+        while i < self.local_hir_type_ids.len():
+            val id = self.local_hir_type_ids[i]
+            val held = self.local_hir_type_values[i]
+            i = i + 1
+            if held != None and held != 0 and (if scalar: hir_type_is_raw_scalar_v1(held) else: hir_type_is_handle_v1(held)):
+                out[id] = true
+            else:
+                other[id] = true
+        for id in other.keys():
+            out.remove(id)
+        out
+
+    fn local_is_any_or_optional_any_v1(local: LocalId) -> bool:
+        if self.local_is_list_element_word_v1(local): return true
+        if val held = self.find_local_hir_type(local.id):
+            match held.kind:
+                case HirTypeKind.Optional(inner): return inner.kind == HirTypeKind.Any
+                case _: ()
+        false
+
+    me tuple_view_of_any_v1(symbol: i64, local: LocalId, declared: HirType) -> LocalId?:
+        """`val p: (A, B) = v` of an `any` when every use of `p` is `p.N`: the
+        binding holds the runtime tuple and each read decodes one member
+        (`tuple_view_member_v1`), so no native tuple is built."""
+        match declared.kind:
+            case HirTypeKind.Tuple(_): ()
+            case _: return None
+        if self.lambda_scope_body.len() != 1 or not self.local_is_any_or_optional_any_v1(local):
+            return None
+        if not tuple_only_read_by_position_v1(self.lambda_scope_body[0], symbol):
+            return None
+        val word = if self.local_is_list_element_word_v1(local): local else: self.option_payload_or_self(local)
+        val view = self.native_tuple_of_word_v1(word, declared)
+        self.any_tuple_views[view.id] = true
+        Some(view)
+
+    me tuple_view_member_v1(view: LocalId, position: i64, result_type: MirType) -> LocalId:
+        var b = self.builder
+        val word = b.emit_cast(mir_operand_copy(view), MirType.i64())
+        val at = b.emit_const_int(position)
+        val slot = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_get", 2, MirType.i64()), [mir_operand_copy(word), mir_operand_copy(at)], MirType.i64())
+        self.builder = b
+        var part = slot
+        if val held = self.find_local_hir_type(view.id):
+            match held.kind:
+                case HirTypeKind.Tuple(members):
+                    if position < members.len(): part = self.tuple_member_of_any_v1(slot, members[position])
+                case _: ()
+        val part_type = self.local_mir_type_of(part) ?? MirType.i64()
+        if part_type.kind == result_type.kind:
+            return part
+        # The slot of a native tuple converts between a word and `result_type`.
+        b = self.builder
+        val slot_tuple = b.emit_aggregate(AggregateKind.Tuple, [mir_operand_copy(part)], MirType(kind: MirTypeKind.Tuple([part_type])))
+        val converted = b.emit_get_field(mir_operand_copy(slot_tuple), 0, result_type)
+        self.builder = b
+        converted
+
+    me optional_tuple_of_any_v1(word: LocalId, option_type: HirType, inner: HirType) -> LocalId:
+        """An `any` word for a place declared `(A, B)?`."""
+        var b = self.builder
+        val absent = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(3), MirType.bool())
+        val some_block = b.new_block(Some("any_tuple_some"))
+        val merge_block = b.new_block(Some("any_tuple_merge"))
+        val handle = b.new_temp(MirType.i64())
+        b.emit_copy(handle, word)
+        b.terminate_if(mir_operand_copy(absent), merge_block, some_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        val present = self.emit_option_handle_with_disc(self.tuple_of_any_v1(word, inner), option_type, 0)
+        b = self.builder
+        b.emit_copy(handle, present)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.option_value_locals[handle.id] = true
+        self.mark_runtime_value_local(handle.id)
+        self.remember_local_hir_type(handle.id, option_type, 2, 0)
+        handle
+
+    me tuple_member_of_any_v1(slot: LocalId, declared: HirType) -> LocalId:
+        """One member of `tuple_of_any_v1`. The word may hold another kind than
+        `declared` says, so nothing here stops or follows an unchecked word."""
+        match declared.kind:
+            case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return slot
+            case HirTypeKind.Optional(_):
+                self.mark_any_word_v1(slot)
+                return self.ensure_option_handle(slot, declared)
+            case HirTypeKind.Str:
+                return self.decode_runtime_value(slot, MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")))
+            case HirTypeKind.Tuple(_):
+                self.mark_any_word_v1(slot)
+                return self.tuple_of_any_v1(slot, declared)
+            case _: ()
+        val scalar = self.unwrap_unit_hir_type_v1(declared)
+        if hir_type_is_plain_scalar(scalar):
+            val word = if self.unit_layout_of_type_v1(declared) != "": self.unwrap_unit_runtime_word_v1(slot) else: slot
+            return self.decode_runtime_value(word, self.lower_type(scalar))
+        slot
 
     me tuple_key_member_by_address_v1(type_: HirType, inside: bool, seen: [text]) -> text:
         """What in a member of this type the runtime compares by address, "" when
@@ -271,8 +634,9 @@ impl MirLowering:
         b.switch_to_block(done)
         self.builder = b
 
-    me rebuild_tuple_dict_key_v1(word: LocalId, declared: HirType?, fields: [MirType]) -> LocalId:
-        """The native tuple for one key word, the inverse of `tuple_dict_key_word_v1`."""
+    me rebuild_tuple_dict_key_v1(word: LocalId, declared: HirType?, fields: [MirType], from_any: bool = false) -> LocalId:
+        """The native tuple for one key word, the inverse of `tuple_dict_key_word_v1`.
+        `from_any`: the word was made by `box_tuple_for_any_v1`."""
         var members: [HirType] = []
         if val type_ = declared:
             match type_.kind:
@@ -286,7 +650,8 @@ impl MirLowering:
             val slot = b.emit_call_value(get_fn, [mir_operand_copy(word), mir_operand_copy(position)], MirType.i64())
             self.builder = b
             val member: HirType? = if i < members.len(): Some(members[i]) else: None
-            operands.push(mir_operand_copy(self.rebuild_tuple_key_member_v1(slot, member, fields[i])))
+            val part = if from_any and i < members.len(): self.tuple_member_of_any_v1(slot, members[i]) else: self.rebuild_tuple_key_member_v1(slot, member, fields[i])
+            operands.push(mir_operand_copy(part))
         val tuple_type = MirType(kind: MirTypeKind.Tuple(fields))
         var b_tuple = self.builder
         val rebuilt = b_tuple.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)

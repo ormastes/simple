@@ -1250,7 +1250,7 @@ fn pointer_ref_and_deref_combined() {
 #[test]
 fn actor_spawn() {
     let mir = compile_to_mir("fn test() -> i64:\n    val handle = spawn(42)\n    return handle\n").unwrap();
-    assert!(has_inst(&mir, |i| matches!(i, MirInst::ActorSpawn { .. })));
+    assert!(has_inst(&mir, |i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_actor_spawn")));
 }
 
 #[test]

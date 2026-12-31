@@ -1,0 +1,190 @@
+# Reproducer spec for seed_early_exit_array_copy_quadratic_never_freed_2026-12-30
+#
+# Verifies all remaining open early-exit loop shapes across interpreter and strict JIT:
+# (1) nested value struct `pack_v(acc.v, j)` with non-hoistable call step
+# (2) nested value struct `var nx = acc` with exit test reading `nx`
+# (3) nested value struct literal `AccV(v: V(data: acc.v.data, n: j), n: j)` with call step
+# (4) plain array `var a = buf; a.push(j); ...; buf = a` (scalar step + call step + test on `a`)
+
+use std.spec.{describe, it, expect}
+
+struct ReproV:
+    data: [i64]
+    n: i64
+
+struct ReproAccV:
+    v: ReproV
+    n: i64
+
+fn repro_pack_v(v: ReproV, n: i64) -> ReproAccV:
+    ReproAccV(v: v, n: n)
+
+fn repro_next_j(j: i64) -> i64:
+    j + 1
+
+fn repro_pack_call_break(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = repro_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            break
+        acc = nx
+    acc.v.data.len()
+
+fn repro_pack_call_continue(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = repro_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            continue
+        acc = nx
+    acc.v.data.len()
+
+fn repro_pack_call_return(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = repro_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            return acc.v.data.len()
+        acc = nx
+    acc.v.data.len()
+
+fn repro_whole_nx_test_break(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = acc
+        nx.v.data.push(j)
+        j = j + 1
+        if nx.v.data.len() == 2:
+            break
+        acc = nx
+    acc.v.data.len()
+
+fn repro_whole_nx_test_continue(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = acc
+        nx.v.data.push(j)
+        j = j + 1
+        if nx.v.data.len() == 2:
+            continue
+        acc = nx
+    acc.v.data.len()
+
+fn repro_lit_call_break(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = ReproAccV(v: ReproV(data: acc.v.data, n: j), n: j)
+        nx.v.data.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            break
+        acc = nx
+    acc.v.data.len()
+
+fn repro_array_scalar_break(n: i64) -> i64:
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = j + 1
+        if j == 2:
+            break
+        buf = a
+    buf.len()
+
+fn repro_array_scalar_continue(n: i64) -> i64:
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = j + 1
+        if j == 2:
+            continue
+        buf = a
+    buf.len()
+
+fn repro_array_call_break(n: i64) -> i64:
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            break
+        buf = a
+    buf.len()
+
+fn repro_array_call_continue(n: i64) -> i64:
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = repro_next_j(j)
+        if j == 2:
+            continue
+        buf = a
+    buf.len()
+
+fn repro_array_test_a_return(n: i64) -> i64:
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = j + 1
+        if a.len() == 2:
+            return buf.len()
+        buf = a
+    buf.len()
+
+fn repro_bounded_no_exit(n: i64) -> i64:
+    var acc = ReproAccV(v: ReproV(data: [], n: 0), n: 0)
+    var buf: [i64] = []
+    var j = 0
+    while j < n:
+        var nx = repro_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        var a = buf
+        a.push(j)
+        j = repro_next_j(j)
+        if j == -1:
+            break
+        acc = nx
+        buf = a
+    acc.v.data.len() + buf.len()
+
+describe "Seed early-exit array copy free reproducer":
+    it "preserves pre-write value on nested struct pack_v / whole / literal early exits":
+        expect(repro_pack_call_break(5)).to_equal(1)
+        expect(repro_pack_call_continue(5)).to_equal(4)
+        expect(repro_pack_call_return(5)).to_equal(1)
+        expect(repro_whole_nx_test_break(5)).to_equal(1)
+        expect(repro_whole_nx_test_continue(5)).to_equal(1)
+        expect(repro_lit_call_break(5)).to_equal(1)
+
+    it "preserves pre-write value on plain array scalar-step, call-step, and test-on-a early exits":
+        expect(repro_array_scalar_break(5)).to_equal(1)
+        expect(repro_array_scalar_continue(5)).to_equal(4)
+        expect(repro_array_call_break(5)).to_equal(1)
+        expect(repro_array_call_continue(5)).to_equal(4)
+        expect(repro_array_test_a_return(5)).to_equal(1)
+
+    it "reclaims replaced buffers across bounded iterations without exit":
+        expect(repro_bounded_no_exit(200)).to_equal(400)

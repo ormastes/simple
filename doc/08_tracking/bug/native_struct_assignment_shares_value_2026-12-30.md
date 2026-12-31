@@ -202,3 +202,17 @@ Cranelift, x86_64. No cause is established and nothing is repaired yet.
 - **Root cause:** `ensure_option_handle` ran before value-struct copy materialization in both `lower_assign_with_fixed_place_v1` (`assignments_v1.spl`, field store) and `lower_struct_construct` (`switch_try_construct_v1.spl`, struct literal), wrapping the source struct pointer in an Option handle and marking it in `option_value_locals`, which caused `m6_materialize_stored_record_v1` / Site F to skip copying.
 - **Fix:** Materialize value-struct (and `Option<Struct>` place) copies BEFORE `ensure_option_handle` in `assignments_v1.spl` and `switch_try_construct_v1.spl`, and add `copy_optional_struct_handle_v1` + an `Optional` arm in `m6_deep_clone_struct_field_value_v1` (`value_copy_resources_v1.spl`). Classes stay shared by reference, `None`/`nil` stay absent, and recursive `Option<Self>` structs stop on `copy_chain`.
 - **Verification:** `test/01_unit/compiler/mir/native_struct_option_field_copy_repro_spec.spl` (2/2 PASS), `test/01_unit/compiler/mir/native_struct_option_field_copy_prevention_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl` (7/7 PASS). Stage-2 rebuild proof pending; Open 2 (JIT/baremetal/wasm) remains open.
+
+## Open 4: a copy of an optional name, and the second level of a recursive struct
+
+Measured 2026-12-31 on `8af4337580ab` and on its parent `b02b25e5635`, native LLVM lowered by the seed. `Rec` is a value struct with
+a number and `next: Rec?`. The interpreter copies in both.
+
+| Form | Native | Interpreter |
+|---|---|---|
+| `var r: Rec? = ..`, `var q = r`, then `q.a = 9` | `r` changes too | `r` stays |
+| `b.next = a.next`, then `b.next.next.v = 30`; print `a.next.next.v` and `b.next.next.v` | `30 30` | `3 30` |
+| the same after `var c = a` | `30 30` | `3 30` |
+
+The second row is the stop on `copy_chain` that Open 3 names as intended: the first level is copied, the second is shared.
+It is a wrong value without a message, not only a limit.

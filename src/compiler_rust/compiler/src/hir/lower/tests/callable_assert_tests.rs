@@ -37,7 +37,7 @@ fn unshadowed_spawn_call_lowers_to_actor_spawn_builtin() {
     match body.first() {
         Some(HirStmt::Expr(expr)) => {
             assert!(matches!(expr.kind, HirExprKind::ActorSpawn { .. }));
-            assert_eq!(expr.ty, TypeId::I64);
+            assert_eq!(expr.ty, TypeId::ANY);
         }
         other => panic!("expected HirStmt::Expr(ActorSpawn), got {other:?}"),
     }
