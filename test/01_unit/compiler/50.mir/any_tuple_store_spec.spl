@@ -1,0 +1,179 @@
+# @req REQ-BUG-NATIVE-SPEC-MATCHER-AGGREGATE-EQ
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+#
+# A tuple in an `any` is a runtime tuple: every place that puts one in boxes it,
+# and every place that takes one out reads that layout. Each program is compiled
+# and run with SIMPLE_BOOTSTRAP unset and with SIMPLE_BOOTSTRAP=1.
+# Bug: doc/08_tracking/bug/any_tuple_readers_use_native_layout_2026-12-30.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_opt, env_set_process, env_remove_process}
+use test.helpers.native_program_run.{native_program_output}
+
+val INTO_SRC = r"""
+# where a tuple enters an any
+struct Box1:
+    v: any
+class Box2:
+    v: any
+fn rd(v: any) -> text: "{v.0}{v.1}"
+fn mk(n: i64) -> any: ("m", n)
+fn mk2(n: i64) -> any:
+    return ("m", n)
+fn mk3(n: i64) -> any:
+    val t = ("m", n)
+    t
+fn mkb(n: i64) -> any: (true, n)
+fn mko(n: i64) -> any?:
+    if n == 0: return nil
+    ("o", n)
+fn main():
+    val a: any = ("a", 1)
+    print "1 {rd(a)}"
+    var b: any = 0
+    b = ("b", 2)
+    print "2 {rd(b)}"
+    print "3 {rd(mk(3))} {rd(mk2(4))} {rd(mk3(5))} {rd(mkb(6))}"
+    val s = Box1(v: ("s", 7))
+    print "4 {rd(s.v)}"
+    val c = Box2(v: ("c", 8))
+    print "5 {rd(c.v)}"
+    c.v = ("c", 9)
+    print "6 {rd(c.v)}"
+    val xs: [any] = [("x", 10), ("x", 11)]
+    print "7 {rd(xs[1])}"
+    var ys: [any] = []
+    ys.push(("y", 12))
+    ys[0] = ("y", 13)
+    ys.push(("y", 14))
+    print "8 {rd(ys[0])} {rd(ys[1])}"
+    var d: {text: any} = {"k": ("d", 15)}
+    print "9 {rd(d["k"])}"
+    d["k"] = ("d", 16)
+    print "10 {rd(d["k"])}"
+    val o = mko(17)
+    if val got = o:
+        print "11 {rd(got)}"
+    val g: any = o ?? nil
+    print "12 {rd(g)} {mko(0) == nil}"
+"""
+val INTO_WANT = """1 a1
+2 b2
+3 m3 m4 m5 true6
+4 s7
+5 c8
+6 c9
+7 x11
+8 y13 y14
+9 d15
+10 d16
+11 o17
+12 o17 true
+"""
+
+val OTHER_SRC = r"""
+# other crossings: module values, defaults, enum payloads, lambdas, list and dict conversions, one-field record
+struct One:
+    n: i64
+enum Ev:
+    Got(v: any)
+    Nothing
+val G: any = ("g", 1)
+fn rd(v: any) -> text: "{v.0}{v.1}"
+fn dflt(v: any = ("f", 2)) -> text: rd(v)
+fn app(f: fn(i64) -> any) -> any: f(4)
+fn one(v: any) -> i64:
+    val p: (text, One) = v
+    p.1.n
+fn conv(xs: [any]) -> text:
+    val ps: [(text, i64)] = xs
+    "{ps[1].0}{ps[1].1}{ps.len()}"
+fn toany(xs: [any]) -> text: rd(xs[1])
+fn wide(v: any) -> text:
+    val p: (u64, i32, f32, char) = v
+    "{p.0} {p.1} {p.2} {p.3}"
+fn tag(v: any) -> text:
+    val p: (text, any) = v
+    "{p.0}{p.1 == nil}"
+fn pay(v: any) -> any?:
+    val p: (text, any) = v
+    val payload: any = p.1
+    payload
+fn show(v: any?) -> text:
+    val x: any = v ?? "none"
+    "{x}"
+fn optup(v: any) -> text:
+    val p: (text, i64)? = v
+    if val q = p:
+        return "{q.0}{q.1}"
+    "none"
+fn main():
+    print "1 {rd(G)}"
+    print "2 {dflt()} {dflt(("e", 3))}"
+    val e = Ev.Got(("n", 3))
+    match e:
+        case Ev.Got(v): print "3 {rd(v)}"
+        case _: print "3 no"
+    print "4 {rd(app(\x: ("l", x)))}"
+    print "5 {one(("o", One(n: 5)))}"
+    val vs: [any] = [("p", 1), ("q", 6)]
+    print "6 {conv(vs)}"
+    val ts: [(text, i64)] = [("r", 1), ("s", 7)]
+    print "7 {toany(ts)}"
+    print "8 {wide((18446744073709551615u64, 8i32, 1.5f32, 'c'))}"
+    print "9 {optup(("t", 9))} {optup(nil)}"
+    print "10 {tag(("n", nil))} {tag(("a", 1))}"
+    print "11 {show(pay(("s", "hi")))} {show(pay(("f", 2.5)))} {show(pay(("b", false)))} {pay(("n", nil)).is_none()}"
+"""
+val OTHER_WANT = """1 g1
+2 f2 e3
+3 n3
+4 l4
+5 5
+6 q62
+7 s7
+8 18446744073709551615 8 1.5 c
+9 t9 none
+10 ntrue afalse
+11 hi 2.5 false true
+"""
+
+fn restore(name: text, before: text?):
+    if val old = before: env_set_process(name, old) else: env_remove_process(name)
+
+fn output_in_mode(source: text, name: text, bootstrap: bool) -> text:
+    val mode = env_get_opt("SIMPLE_BOOTSTRAP")
+    val unit = env_get_opt("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    if bootstrap: env_set_process("SIMPLE_BOOTSTRAP", "1") else: env_remove_process("SIMPLE_BOOTSTRAP")
+    # As in a worker of native-build --entry-closure.
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+    val printed = native_program_output(source, name)
+    restore("SIMPLE_BOOTSTRAP", mode)
+    restore("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", unit)
+    printed
+
+# Open with SIMPLE_BOOTSTRAP=1: an undeclared return type is an i64 there.
+val UNDECLARED_SRC = r"""
+fn rd(v: any) -> text: "{v.0}{v.1}"
+fn unt(n): ("u", n)
+fn main():
+    print rd(unt(18))
+"""
+
+describe "a tuple stored into an any, compiled":
+    it "puts a tuple into an any at every place":
+        expect(output_in_mode(INTO_SRC, "any_tuple_into_0", false)).to_equal(INTO_WANT)
+
+    it "puts a tuple into an any at every place with SIMPLE_BOOTSTRAP=1":
+        expect(output_in_mode(INTO_SRC, "any_tuple_into_1", true)).to_equal(INTO_WANT)
+
+    it "crosses module values, defaults, enum payloads, lambdas and lists":
+        expect(output_in_mode(OTHER_SRC, "any_tuple_other_0", false)).to_equal(OTHER_WANT)
+
+    it "crosses module values, defaults, enum payloads, lambdas and lists with SIMPLE_BOOTSTRAP=1":
+        expect(output_in_mode(OTHER_SRC, "any_tuple_other_1", true)).to_equal(OTHER_WANT)
+
+    it "takes the tuple of a function without a declared return type":
+        expect(output_in_mode(UNDECLARED_SRC, "any_tuple_undeclared_0", false)).to_equal("u18\n")

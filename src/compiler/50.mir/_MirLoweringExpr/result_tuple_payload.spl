@@ -576,8 +576,12 @@ impl MirLowering:
                 case HirTypeKind.TypeParam(name, _): binder = name
                 case _: ()
         if binder == "": return result
+        if self.call_binds_any_v1(binder, args, params, source_locals):
+            self.mark_any_word_v1(result)
+            return result
         var bound: MirType? = None
         var bound_hir: HirType? = None
+        var written: HirType? = None
         var index = 0
         while index < params.len():
             var slot: HirType = params[index]
@@ -599,6 +603,9 @@ impl MirLowering:
                         if val prior = bound:
                             if serialize_mir_type(prior) != serialize_mir_type(tuple_type): return result
                         bound = Some(tuple_type)
+                        if written.is_none():
+                            val src_type = self.find_local_hir_type(src_local.id) ?? self.generic_spec_static_type_v1(args[index].value)
+                            written = if is_element: self.tuple_list_element_v1(src_type) else: src_type
                         if not is_element:
                             if val src_hir = self.find_local_hir_type(src_local.id):
                                 match src_hir.kind:
@@ -615,11 +622,31 @@ impl MirLowering:
             # Only the erased word: a specialised clone may already return a tuple.
             if val result_type = self.local_mir_type_of(result):
                 if result_type.kind != MirTypeKind.I64: return result
+            # `pick(d, "x", ("z", 9))` of a `Dict<text, any>`: the body may return
+            # the runtime tuple of an `any` as well as the native one it was given.
+            if val tuple_hir = written:
+                val fields = self.tuple_slot_types_v1(tuple_hir)
+                if fields.len() > 0 and serialize_mir_type(MirType(kind: MirTypeKind.Tuple(fields))) == serialize_mir_type(tuple_type):
+                    return self.tuple_of_type_param_v1(result, tuple_hir, fields)
             val recovered = self.recover_result_tuple_payload(result, tuple_type)
             if val src_hir = bound_hir:
                 self.remember_local_hir_type(recovered.id, src_hir, 0, 0)
             return recovered
         result
+
+    me call_binds_any_v1(binder: text, args: [HirCallArg], params: [HirType], source_locals: Dict<i64, i64>) -> bool:
+        """`id(v)`, `first(xs)` with an `any` or an `[any]`: `T` is `any` in this
+        call, so a result `T` is the tagged word and a tuple in it a runtime tuple."""
+        var found = false
+        for index in 0..params.len():
+            if index >= args.len() or args[index].has_name or not source_locals.contains(index) or not self.hir_type_param_names_into(params[index], self.symbols, []).contains(binder): continue
+            val given: HirExpr = args[index].value
+            val actual = self.construct_field_source_hir_type(given, LocalId(id: source_locals[index]), given.span)
+            val bound = self.bind_struct_type_params(params[index], actual, [binder], {})
+            if bound.has(binder):
+                if bound[binder].kind != HirTypeKind.Any: return false
+                found = true
+        found
 
     fn tuple_type_of_local_v1(local: LocalId, is_element: bool, is_literal: bool) -> MirType?:
         """The tuple type of a local, or of the elements of the array in it."""

@@ -1,7 +1,7 @@
 # Positional `t.N` on an `Any` receiver lowered to `rt_index_get` — native json values read as nil
 
 - **Date:** 2026-11-13
-- **Status:** PARTLY FIXED; the json functions listed under "JSON library fixed" work in native builds, the compiler gaps are open
+- **Status:** SUPERSEDED 2026-12-30 by `any_tuple_readers_use_native_layout_2026-12-30.md`; the JSON items under "Still open" were not re-checked
 - **Severity:** High — every `std.common.json.types` reader (`json_get_type`,
   `json_to_number`, ...) is broken in native builds; `json_to_number` then
   segfaults (rc 139)
@@ -148,3 +148,12 @@ Still open:
   bit in native code. The readers avoid that form.
 - Other library functions without a declared return type can fail the same way.
   They were not checked.
+
+## Superseded (2026-12-30)
+
+The fix above is reverted. Since PR #22281 a tuple in an `any` is a runtime
+tuple (`rt_tuple_new`), not a raw block, so a positional read on an `Any`
+receiver goes to `rt_index_get` like `x[N]`. `index_is_tuple_positional` is
+gone and the case in `any_index_read_spec.spl` expects the new route. The Open
+items above (destructuring, `SIMPLE_BOOTSTRAP=1`) are closed by the same change. See
+`any_tuple_readers_use_native_layout_2026-12-30.md`.

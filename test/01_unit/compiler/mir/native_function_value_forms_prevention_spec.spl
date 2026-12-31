@@ -1,0 +1,108 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native: function value forms (prevention)
+
+Prevention suite for `native_function_value_forms_refused_2026-12-31`:
+covers edge cases across all 6 forms without regressing direct calls,
+reassignments, HOF arguments, or local runtime-prefixed Simple functions:
+- Imported untyped-return functions calling private helpers (MIR fallback)
+- `if`/`elif`/`else` and `match` joining function values
+- Module-level `var hook = k` mutated at runtime (`hook = twice`) and `val hook = k`
+- Default function parameter called with default AND explicit override, same-module & imported
+- Static method as HOF argument, in `var`, and in `if` branch (same-module & imported)
+- Extern fn used as value alongside direct call, and local Simple `rt_*` fn still isolated
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SINGLE_MOD_PREVENTION =
+    "extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "fn rt_custom_local_probe(n: f64) -> f64:\n" +
+    "    n + 1.0\n\n" +
+    "fn twice(n: f64) -> f64:\n" +
+    "    n * 2.0\n\n" +
+    "fn triple(n: f64) -> f64:\n" +
+    "    n * 3.0\n\n" +
+    "class Calc:\n" +
+    "    static fn twice(n: f64) -> f64:\n" +
+    "        n * 2.0\n" +
+    "    static fn quad(n: f64) -> f64:\n" +
+    "        n * 4.0\n\n" +
+    "var hook = triple\n" +
+    "val fixed_hook = Calc.twice\n\n" +
+    "fn apply(f: fn(f64) -> f64, x: f64) -> f64:\n" +
+    "    f(x)\n\n" +
+    "fn run(f = triple) -> f64:\n" +
+    "    f(2.0)\n\n" +
+    "fn choose(code: i64) -> f64:\n" +
+    "    val f = if code == 0: twice elif code == 1: Calc.quad else: rt_math_sqrt\n" +
+    "    f(4.0)\n\n" +
+    "fn main() -> i64:\n" +
+    "    val a = hook(2.0)\n" +
+    "    hook = twice\n" +
+    "    val b = hook(2.0)\n" +
+    "    val c = fixed_hook(2.5)\n" +
+    "    val d = run()\n" +
+    "    val e = run(Calc.quad)\n" +
+    "    val g = apply(Calc.twice, 3.0)\n" +
+    "    val h = apply(rt_math_sqrt, 25.0)\n" +
+    "    val loc = rt_custom_local_probe\n" +
+    "    val l = loc(6.0)\n" +
+    "    print \"\{a\} \{b\} \{c\} \{d\} \{e\} \{g\} \{h\} \{l\} \{choose(0)\} \{choose(1)\} \{choose(2)\}\"\n" +
+    "    0\n"
+
+val MOD_PREV_LIB =
+    "pub extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "fn private_scale(n: f64) -> f64:\n" +
+    "    n * 5.0\n\n" +
+    "pub fn helper_ret(n: f64):\n" +
+    "    private_scale(n)\n\n" +
+    "pub fn plain_void(n: f64):\n" +
+    "    var tmp = n\n" +
+    "    tmp = tmp + 1.0\n\n" +
+    "pub fn dbl(n: f64) -> f64:\n" +
+    "    n * 2.0\n\n" +
+    "pub fn run_def(f = dbl) -> f64:\n" +
+    "    f(3.0)\n\n" +
+    "pub var shared_hook = dbl\n\n" +
+    "pub class Ops:\n" +
+    "    static fn halve(n: f64) -> f64:\n" +
+    "        n * 0.5\n"
+
+val MOD_PREV_MAIN =
+    "use fnval_prev_lib.\{helper_ret, plain_void, dbl, run_def, shared_hook, Ops, rt_math_sqrt\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    val f_helper = helper_ret\n" +
+    "    val f_void = plain_void\n" +
+    "    f_void(1.0)\n" +
+    "    val f_pick = if true: f_helper else: Ops.halve\n" +
+    "    val r_def0 = run_def()\n" +
+    "    val r_def1 = run_def(Ops.halve)\n" +
+    "    val r_hook = shared_hook(4.0)\n" +
+    "    val f_ext = rt_math_sqrt\n" +
+    "    print \"\{f_helper(2.0)\} \{f_pick(3.0)\} \{r_def0\} \{r_def1\} \{r_hook\} \{f_ext(4.0)\}\"\n" +
+    "    0\n"
+
+describe "Native function value forms (prevention)":
+    if host_os() != "linux":
+        skip("verifies function-value edge cases natively", "the link line uses Linux linker flags")
+    else:
+        it "handles reassigned module var, elif-joined values, HOF static/extern args, and local rt_* fn":
+            step("Compile and run single-module prevention program natively")
+            expect(native_program_output(SINGLE_MOD_PREVENTION, "fnval_forms_single_prev")).to_equal("6.0 4.0 5.0 6.0 8.0 6.0 5.0 7.0 8.0 16.0 2.0\n")
+
+        it "handles imported helper-inferred fn, void fn, default fn param, module var, static method, and extern":
+            step("Compile and run multi-module prevention program natively")
+            expect(native_modules_output(["fnval_prev_lib", "fnval_prev_main"], [MOD_PREV_LIB, MOD_PREV_MAIN], "fnval_forms_multi_prev")).to_equal("10.0 15.0 6.0 1.5 8.0 2.0\n")
