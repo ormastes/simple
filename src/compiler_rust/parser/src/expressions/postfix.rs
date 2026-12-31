@@ -1181,6 +1181,7 @@ impl<'a> Parser<'a> {
             body: Box::new(body),
             move_mode: MoveMode::Copy,
             capture_all,
+            return_type: None,
         })
     }
 

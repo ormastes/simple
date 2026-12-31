@@ -20,6 +20,7 @@
 #
 # Each example runs HIR -> 50.mir -> MirToLlvm in-process.
 use std.spec
+use test.helpers.native_program_run.{native_program_output}
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
 use compiler.hir.hir_lowering.types.HirLowering
@@ -105,9 +106,6 @@ fn verdict(s: Shaped, fn_name: text) -> text:
     if adds_integers(body):
         return "add"
     "neither"
-
-fn refused(s: Shaped, fn_name: text) -> bool:
-    verdict(s, fn_name).contains("operator overload for struct T")
 
 describe "type-param field: the instance record does not leak across functions":
     it "annotated parameters are not typed by text instances an earlier function built":
@@ -224,19 +222,18 @@ describe "type-param field: annotated instances survive every source route":
         # so a bare `W` is now refused before MIR with an explicit arity error.
         expect(verdict(s, "probe")).to_equal("hir: type `W` expects 1 type arguments, got 0")
 
-    it "an erased generic call result does not guess the instance from its word":
-        # `ident("a")` is an erased `T` word (i64 in MIR) with no HIR type;
-        # binding T=i64 from it would remember `W<i64>` and type the nested
-        # read as an integer add on a text. Unknown stays unknown: refused.
-        val s = shape(
-            "fn ident<T>(x: T) -> T:\n" +
-            "    x\n" +
-            "\n" +
-            "fn probe() -> i64:\n" +
-            "    val r = W(v: W(v: ident(\"a\")))\n" +
-            "    r.v.v + r.v.v\n")
-        expect(verdict(s, "probe")).to_not_equal("add")
-        expect(refused(s, "probe")).to_equal(true)
+    it "a generic call result gives the instance its argument type, not its word":
+        # `ident("a")` is a `T` word (i64 in MIR). The type comes from the
+        # argument of the call; binding T=i64 from the word would make the
+        # nested read an integer add on a text.
+        val source = "fn ident<T>(x: T) -> T:\n    x\n\n" + PRELUDE +
+            "fn main() -> i64:\n" +
+            "    val t = W(v: W(v: ident(\"a\")))\n" +
+            "    val i = W(v: W(v: ident(3)))\n" +
+            "    val f = W(v: W(v: ident(1.5)))\n" +
+            "    print \"\{t.v.v + t.v.v\} \{i.v.v + i.v.v\} \{f.v.v + f.v.v\}\"\n" +
+            "    0\n"
+        expect(native_program_output(source, "gfp_nested")).to_equal("aa 6 3.0\n")
 
     it "moving such a field without operating on it still lowers":
         val s = shape(
