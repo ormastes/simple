@@ -2121,7 +2121,9 @@ static only, with no refcount and no struct header:
   owner token than the owner: `rsf_note_part_of_owner_v1` compares the tokens when a part is stored, and a list with a
   foreign part frees only its buffer, a result nothing. Functions that run only constructors and number
   operators skip the question (`rsf_scope_quiet_v1`; an operator or "{x}" of a user type is a call too); asked at each push it cost 25 % of a loop that only pushes.
-- Not asked: the free of a discarded call result, and the overwrite registration of `SIMPLE_NATIVE_TEXT_RC=3`.
+- A field access is quiet only for a stored field (a method can be called without parentheses), and nothing is quiet in
+  a program with advice (`advice_follows`: advice is woven after the lowering). The token functions are in
+  `returned_struct_owner_token_v1.spl`.
 
 ## Narrow integer results (2026-12-22)
 

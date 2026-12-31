@@ -1,0 +1,47 @@
+"""Prevention: every operand kind of `not` is read the way `if` reads it, and
+`-`, a binding and a default still read the element.
+
+Related to not_of_untested_bool_accessor_differs_per_lane_2026-12-24.
+
+@cover src/compiler/70.backend/backend/interpreter_expr.spl
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn np_run(body: text) -> text:
+    val src = "fn main() -> text:\n    " + body.replace("|", "\n    ") + "\n"
+    val module = parse_full_frontend(src, "np_main.spl", "np_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("np_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val SETUP = "val b: [bool] = [true, false]|val n: [i64] = [7, 0]|val e: [bool] = []|val d: Dict<text, bool> = {\"k\": false}|"
+
+describe "not reads its operand as a condition":
+    it "is the opposite of if for accessors, lookups, and their combinations":
+        for c in ["b.last()", "b.first()", "n.last()", "n.first()", "e.last()", "e.first()", "d.get(\"k\")", "d.get(\"x\")",
+                  "(b.last() and true)", "(e.last() or false)", "b[0]", "b[1]", "(1 < 2)"]:
+            val plain = np_run(SETUP + "if " + c + ": \"yes\" else: \"no\"")
+            val negated = np_run(SETUP + "if not " + c + ": \"no\" else: \"yes\"")
+            val twice = np_run(SETUP + "if not (not " + c + "): \"yes\" else: \"no\"")
+            expect(c + " " + negated + " " + twice).to_equal(c + " " + plain + " " + plain)
+
+    it "answers false for a missing element and does not stop the program":
+        expect(np_run(SETUP + "if e.last(): \"yes\" else: \"no\"")).to_equal("no")
+        expect(np_run(SETUP + "if not e.last(): \"absent\" else: \"present\"")).to_equal("absent")
+
+    it "leaves the places that read the element as they were":
+        expect(np_run(SETUP + "val w = b.last()|if not w: \"true\" else: \"false\"")).to_equal("true")
+        expect(np_run(SETUP + "if not (b.last() ?? true): \"true\" else: \"false\"")).to_equal("true")
+        expect(np_run(SETUP + "val m = -n.first()|m.to_text()")).to_equal("-7")
+        expect(np_run(SETUP + "val m = ~n.last()|m.to_text()")).to_equal("-1")
+        expect(np_run(SETUP + "val xs: [i64] = []|val m = -xs.last()|m.to_text()")).to_contain("last on empty array")
