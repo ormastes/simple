@@ -1,0 +1,122 @@
+"""
+# A char entering a text slot in native code
+
+**Feature IDs:** N/A
+**Category:** Compiler
+**Status:** Active
+**Bug:** native_char_in_text_slot_wrong_value_2026-12-31
+
+`s[i]` is a `char`. Passed to a `text` parameter, stored in a text field or
+variable, returned as text or given to a text method, it kept its code point,
+which the reader took for a text handle: comparisons were silently wrong, and an
+imported function read an address that is none.
+"""
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SHOW = r"""
+fn show(u: text) -> text:
+    val digits = "0123456789"
+    "{u == "5"} {u >= "1" and u <= "9"} {u}{digits.index_of(u)}{u.len()}"
+"""
+
+val PLACES = r"""
+struct Held:
+    u: text
+
+fn tail(t: text) -> text: t[1]
+fn early(t: text) -> text:
+    return t[1]
+fn arms(t: text, first: bool) -> text:
+    if first: t[1] else: ""
+fn maybe(t: text) -> text?: t[1]
+fn pass_on(u: text) -> text: show(u)
+
+fn main():
+    val t = "x5y"
+    print(show(t[1]))
+    print(pass_on(t[1]))
+    print(show(Held(u: t[1]).u))
+    val declared: text = t[1]
+    print(show(declared))
+    var assigned = "7"
+    assigned = t[1]
+    print(show(assigned))
+    print(show(tail(t)))
+    print(show(early(t)))
+    print(show(arms(t, true)))
+    print(show(maybe(t) ?? "none"))
+    var xs: [text] = []
+    xs.push(t[1])
+    xs[0] = t[1]
+    print(show(xs[0]))
+    val named: Dict<text, text> = {"a": t[1]}
+    print(show(named["a"]))
+"""
+
+val METHODS = r"""
+fn main():
+    val t = "x5é"
+    val digits = "0123456789"
+    print("{digits.index_of(t[1])} {digits.contains(t[1])} {digits.starts_with(t[1])} {"5a".starts_with(t[1])} {"a5".ends_with(t[1])}")
+    print("{"1525".split(t[1])} {"1525".replace(t[1], "-")} {"xéz".index_of(t[2])}")
+    print("{["4", "5"].contains(t[1])} {["4", "5"].index_of(t[1])}")
+    val d: Dict<text, i64> = {"5": 7}
+    print("{d[t[1]]}")
+"""
+
+val OWNER = "pub fn shared(u: text) -> text: \"{u == \"5\"} {u < \"6\"} {u != \"4\"}\"\n"
+val USER = r"""
+use char_slot_owner.{shared}
+
+fn main():
+    val t = "x5y"
+    print(shared(t[1]))
+    print(shared(t[0]))
+"""
+
+val NUMBERS = r"""
+fn digit(c: char) -> bool: c == '5'
+fn count(n: i64) -> i64: n + 1
+
+fn main():
+    val t = "x5y"
+    val c: char = t[1]
+    print("{digit(t[1])} {digit(c)} {c as i64} {count(53)}")
+"""
+
+val LOOP = r"""
+extern fn rt_process_rss_kib() -> i64
+fn seven(u: text) -> i64: if u == "7": 1 else: 0
+
+fn main():
+    val t = "x7y"
+    val digits = "0123456789"
+    val before = rt_process_rss_kib()
+    var sum = 0
+    for i in 0..1000000:
+        sum = sum + seven(t[1]) + digits.index_of(t[1])
+    print("{sum} {rt_process_rss_kib() - before < 4096}")
+"""
+
+fn repeated(line: text, count: i64) -> text:
+    var lines: [text] = []
+    for _ in 0..count: lines.push(line)
+    lines.join("\n")
+
+describe "A char entering a text slot in native code":
+    it "is its one-letter text in every declared text place":
+        expect(native_program_output(SHOW + PLACES, "char_slot_places")).to_equal(repeated("true true 551", 11))
+
+    it "is a text for an imported function":
+        expect(native_modules_output(["char_slot_owner", "char_slot_user"], [OWNER, USER], "char_slot_modules")).to_equal("true true true\nfalse false true")
+
+    it "is a text for text methods, lists of text and dict keys":
+        expect(native_program_output(METHODS, "char_slot_methods")).to_equal("5 true false true true\n[1, 2, ] 1-2- 1\ntrue 1\n7")
+
+    it "leaves chars and numbers alone":
+        expect(native_program_output(NUMBERS, "char_slot_numbers")).to_equal("true true 53 54")
+
+    it "frees the text it makes":
+        expect(native_program_output(LOOP, "char_slot_loop")).to_equal("8000000 true")
