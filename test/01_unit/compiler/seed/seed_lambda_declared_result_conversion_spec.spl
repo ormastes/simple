@@ -1,0 +1,73 @@
+# Reproducer and prevention spec for seed_lambda_declared_result_refused_2026-12-31.
+#
+# A lambda that declares its result (`fn(x: i64) -> u8: 7`) takes the value a
+# named function with that result takes. Since #22711 the seed refused every
+# such value whose own type was not exactly the declared one (E1003), and the
+# default JIT stops at E1003 without the interpreter.
+#
+# A spec file is interpreted, and the interpreter was always right here, so
+# each program runs in a child process: `simple run` in the interpreter and in
+# the strict JIT, which cannot fall back.
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+val STRICT_JIT = "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1"
+
+fn refusal(name: text, lambda: text) -> text:
+    val path = "build/lambda_declared_result_{name}.spl"
+    expect(file_write(path, "struct P:\n    x: i64\n\nfn main():\n    val f = {lambda}\n    print \"ran\"\n\nmain()\n")).to_equal(true)
+    val (out, err, code) = run_child(STRICT_JIT, path)
+    expect(code != 0).to_equal(true)
+    expect(out.contains("ran")).to_equal(false)
+    out + err
+
+describe "Seed lambda with a declared result":
+    it "gives the same converted values in the interpreter and the strict JIT":
+        val path = "test/fixtures/repro/lambda_declared_result/accepted.spl"
+        val expected = [
+            "u8 7",
+            "i32 7",
+            "u64 7",
+            "f64 true",
+            "f64 variable true",
+            "i64? 3 0 true",
+            "f64? true",
+            "P? 4",
+            "C? true",
+            "text? a",
+            "bool? true false",
+            "return 9 8",
+            "field 0 6",
+            "passed 7 5 2 2"
+        ].join("\n")
+        val (interpreted, _, _) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(interpreted).to_contain(expected)
+        val (compiled, _, code) = run_child(STRICT_JIT, path)
+        expect(compiled).to_contain(expected)
+        expect(code).to_equal(0)
+
+    it "still refuses a value of another type":
+        expect(refusal("text", "fn(x: i64) -> i64: \"a\"")).to_contain("E1003")
+        expect(refusal("number", "fn(x: i64) -> text: 1")).to_contain("E1003")
+        expect(refusal("payload", "fn(x: i64) -> i64?: \"bad\"")).to_contain("E1003")
+        expect(refusal("struct", "fn(x: i64) -> i64: P(x: 1)")).to_contain("E1003")
+        expect(refusal("return", "fn(x: i64) -> i64:\n        if x > 1:\n            return \"a\"\n        1")).to_contain("E1003")
+
+    it "still refuses a float for an integer, a number out of range and nil":
+        expect(refusal("float", "fn(x: i64) -> i64: 1.5")).to_contain("E1003")
+        expect(refusal("float_optional", "fn(x: f64) -> i64?: x")).to_contain("E1003")
+        expect(refusal("range", "fn(x: i64) -> u8: 300")).to_contain("E1003")
+        expect(refusal("negative", "fn(x: i64) -> u8?: -1")).to_contain("E1003")
+        expect(refusal("nil", "fn(x: i64) -> i64: nil")).to_contain("E1003")

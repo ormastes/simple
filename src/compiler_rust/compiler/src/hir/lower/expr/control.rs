@@ -1090,6 +1090,57 @@ impl Lowerer {
         }
     }
 
+    /// A value the active lambda gives back, at its end or through `return`,
+    /// for the result type `expected`.
+    ///
+    /// A lambda that declares its result (`fn(x: i64) -> u8: 7`) takes what a
+    /// named function with that result takes (`hir_types_compatible`) and
+    /// converts it the same way: the wrapping block is lowered like the end of
+    /// a function (`lower_block_expr` boxes `x` for `-> i64?`). An integer
+    /// becomes a float and a number changes width here. An `any` stays open.
+    ///
+    /// Left as it is, so the caller refuses it (E1003): nil or nothing, a
+    /// number for `bool`, an optional for a result that is not that optional.
+    pub(in crate::hir::lower) fn lambda_result_value(
+        &mut self,
+        expr: HirExpr,
+        expected: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let mut expr = self.narrowed_value_for_slot(expr, expected, ctx);
+        if !ctx.lambda_return_declared {
+            return Ok(expr);
+        }
+        self.reject_array_element_mismatch(expected, &expr, "the result of the lambda")?;
+        self.reject_out_of_range_literal(expected, &expr, "the result of the lambda")?;
+        let found = expr.ty;
+        if self.fn_positions_unify(expected, found) {
+            return Ok(expr);
+        }
+        let number = Self::is_numeric_type_id;
+        let slot = self.option_payload(expected).unwrap_or(expected);
+        if matches!(found, TypeId::NIL | TypeId::VOID)
+            || (slot == TypeId::BOOL && number(found))
+            || self.is_option_type(found)
+            || !(self.hir_types_compatible(slot, found) || self.is_single_char_literal_for_char(slot, &expr))
+        {
+            return Ok(expr);
+        }
+        if number(slot) && number(found) && slot != found {
+            expr = HirExpr {
+                kind: HirExprKind::Cast {
+                    expr: Box::new(expr),
+                    target: slot,
+                },
+                ty: slot,
+            };
+        }
+        Ok(HirExpr {
+            kind: HirExprKind::Block(vec![HirStmt::Expr(expr)]),
+            ty: expected,
+        })
+    }
+
     /// Whether an explicit early `return` of type `ret_ty` inside a lambda
     /// closure fits the declared fn-slot result type `slot_ret`.
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
@@ -2059,6 +2110,7 @@ impl Lowerer {
         let lambda_body_expected = explicit_ret.or(contextual_ret);
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, explicit_ret.is_some());
         // Isolate presence guards across lambda boundaries: a lambda may run
         // later after outer guards no longer hold, and defining an uninvoked
         // lambda must not invalidate the enclosing function's guards (TODO 1222).
@@ -2073,9 +2125,9 @@ impl Lowerer {
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
-        let body_result = body_result.map(|expr| match lambda_body_expected {
-            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
-            None => expr,
+        let body_result = body_result.and_then(|expr| match lambda_body_expected {
+            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, ctx),
+            None => Ok(expr),
         });
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
@@ -2083,6 +2135,7 @@ impl Lowerer {
         ctx.presence_guarded = saved_presence_guarded;
         ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
         let mut body_ty = body_hir.ty;
@@ -5270,7 +5323,7 @@ impl Lowerer {
                     self.expected_target_type = prev_expected;
                     let lowered = res?;
                     let lowered = match lambda_expected {
-                        Some(expected_ret) => self.narrowed_value_for_slot(lowered, expected_ret, ctx),
+                        Some(expected_ret) => self.lambda_result_value(lowered, expected_ret, ctx)?,
                         None => lowered,
                     };
                     let ty = lowered.ty;
