@@ -217,6 +217,18 @@ fn copy_fn(f: FnRec) -> i64:
     c.v
 """
 
+val TREE_SOURCE = """
+struct TreeRec:
+    id: i64
+    marks: [i64]
+    kids: [TreeRec]
+
+fn copy_tree(t: TreeRec) -> i64:
+    var c = t
+    c.id = 1
+    c.id
+"""
+
 fn lower_nested_fixture() -> MirModule:
     val ast = parse_full_frontend(NESTED_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, ParserModule> = {}
@@ -263,6 +275,8 @@ fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_re
     var providers: Dict<text, HirModule> = {}
     providers["app.main"] = hir
     var ml = MirLowering.new(hir.symbols)
+    # A build whose struct aggregates are heap blocks: only there may a copy be outlined.
+    ml.heap_struct_aggregates = true
     ml.m6_release_drops_enabled = m6_enabled
     ml.free_param_struct_copies = free_param_copies
     ml.free_returned_structs = free_returned
@@ -281,6 +295,42 @@ fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_re
 
 fn lower_outline_fixture(m6_enabled: bool, free_param_copies: bool) -> (MirModule, text):
     lower_outline_fixture_full(m6_enabled, free_param_copies, false, false, "")
+
+fn lower_lane_fixture(heap: bool, module_id: text) -> (MirLowering, MirModule):
+    """The program in one build lane. `heap`: a struct aggregate is a heap block, not a stack slot."""
+    val ast = parse_full_frontend(OUTLINE_SOURCE, "app/main.spl", module_id, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[module_id] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: OUTLINE_SOURCE, module_name: module_id)]
+    var hl = hirlowering_for_module(module_id, module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.heap_struct_aggregates = heap
+    ml.prescan_module_struct_names({module_id: hir}, module_id)
+    val mir = ml.lower_module(hir)
+    (ml, mir)
+
+fn copy_in_lane(heap: bool, strict: bool, no_alloc_fn: bool) -> (i64, i64):
+    """One copy of a BigRec in a function of that lane: (calls of a clone helper, inline copies)."""
+    var ml = lower_lane_fixture(heap, "app.main").0
+    ml.native_trait_thunks = []
+    ml.nogc_strict = strict
+    ml.current_fn_is_no_alloc = no_alloc_fn
+    val big_sym = ml.symbols.lookup_or_invalid("BigRec")
+    val rec_ty = MirType(kind: MirTypeKind.Struct(ml.canonical_mir_type_symbol(big_sym)))
+    var b = ml.builder
+    b.begin_function(SymbolId(id: 99002), "lane_probe", MirSignature(params: [rec_ty], return_type: rec_ty, is_variadic: false, params_known: true), Span.empty())
+    var arg0 = LocalId(id: -1)
+    for loc in b.locals:
+        match loc.kind:
+            case LocalKind.Arg(0): arg0 = loc.id
+            case _: ()
+    ml.builder = b
+    val pair = ml.copy_struct_value_recursive_tracked_v1(arg0, "BigRec", big_sym, ["BigRec"], false)
+    var done = ml.builder
+    done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(pair.0))))
+    val probe = done.end_function()
+    (count_calls_with_prefix(probe, "__simple_m6_clone_"), count_blocks_with_label(probe, "structcopy_present"))
 
 fn find_fn(mir: MirModule, suffix: text) -> MirFunction?:
     for f in mir.functions.values():
@@ -413,6 +463,7 @@ describe "outlined value-struct deep-clone helpers":
         var providers: Dict<text, HirModule> = {}
         providers["app.main"] = hir
         var ml = MirLowering.new(hir.symbols)
+        ml.heap_struct_aggregates = true
         ml.prescan_module_struct_names(providers, "app.main")
         val _mir = ml.lower_module(hir)
         val big_sym = hir.symbols.lookup_or_invalid("BigRec")
@@ -435,6 +486,44 @@ describe "outlined value-struct deep-clone helpers":
         while i < outlined_pair.1.len():
             expect(outlined_pair.1[i]).to_equal(inline_pair.1[i])
             i = i + 1
+
+    it "outlines only where the copy may outlive the function that makes it":
+        val heap = copy_in_lane(true, false, false)
+        expect(heap.0).to_equal(1)
+        expect(heap.1).to_equal(0)
+        # Aggregates in stack slots (HIR-JIT): a helper would return the address of its own frame.
+        # Strict and no-alloc code must not take a heap block. All three copy in the function itself.
+        for lane in [copy_in_lane(false, false, false), copy_in_lane(true, true, false), copy_in_lane(true, false, true)]:
+            expect(lane.0).to_equal(0)
+            expect(lane.1).to_be_greater_than(0)
+
+    it "makes no helper for a whole program of the HIR-JIT lane or a no-alloc module":
+        expect(count_helpers_with_prefix(lower_lane_fixture(true, "app.main").1, "__simple_m6_clone_")).to_be_greater_than(0)
+        for mir in [lower_lane_fixture(false, "app.main").1, lower_lane_fixture(true, "app.main_noalloc").1]:
+            expect(count_helpers_with_prefix(mir, "__simple_m6_clone_")).to_equal(0)
+            expect(count_blocks_with_label(find_fn(mir, "multi_copy_big").unwrap(), "structcopy_present")).to_be_greater_than(0)
+
+    it "keeps the copy state of the function that needs the thunk of a recursive struct":
+        val ast = parse_full_frontend(TREE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: TREE_SOURCE, module_name: "app.main")]
+        var hl = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+        val hir = hl.lower_module(ast)
+        var ml = MirLowering.new(hir.symbols)
+        ml.m6_release_drops_enabled = true
+        ml.prescan_module_struct_names({"app.main": hir}, "app.main")
+        val _mir = ml.lower_module(hir)
+        ml.native_trait_thunks = []
+        ml.m6_copied_array_locals = {900077: true}
+        ml.last_array_value_copy_local = 900055
+        ml.for_destructure_elided_syms = {900033: true}
+        val name = ml.define_struct_copy_thunk_v1(ml.declared_struct_layout_key("app.main::TreeRec"))
+        expect(name.starts_with("__struct_copy_")).to_equal(true)
+        expect(ml.m6_copied_array_locals.len()).to_equal(1)
+        expect(ml.m6_copied_array_locals.has(900077)).to_equal(true)
+        expect(ml.last_array_value_copy_local).to_equal(900055)
+        expect(ml.for_destructure_elided_syms.has(900033)).to_equal(true)
 
 describe "shared cleanup epilogue in emit_param_copy_frees_v1":
     it "routes multi-return value functions through one shared epilogue with O(F) frees":
