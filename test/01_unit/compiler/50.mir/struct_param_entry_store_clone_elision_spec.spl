@@ -30,7 +30,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
 use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_param_is_container_read_only_v1}
 use compiler.driver.driver_mir_target.{driver_mir_release_passes}
-use test.helpers.native_program_run.{native_program_options}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
 
 val ENTRY_STORE_PROGRAM = """
 struct Item:
@@ -276,6 +276,165 @@ fn poke_via_wrapped_class_local(names: Names, b: NamesBox) -> i64:
     w.boxed.names.values[0].num = 9
     out.push(names.values[0])
     out[0].num
+
+extern fn rt_time_now_unix_micros() -> i64
+
+trait Poke:
+    fn poke() -> i64
+
+fn harmless_len(k: text) -> i64:
+    var parts: [text] = []
+    parts.push(k)
+    parts[0].len()
+
+fn harmless_chain(k: text) -> i64:
+    if k == "never":
+        print("chain {k}")
+    harmless_len(k) + 1
+
+fn clobber_chain(k: text) -> i64:
+    clobber_global_helper()
+    harmless_len(k)
+
+fn clobber_class_value(b: NamesBox) -> i64:
+    b.names.values[0].num = 9
+    1
+
+fn clobber_mut_param(mut n: Names) -> i64:
+    n.values[0].num = 9
+    1
+
+fn count_down(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    count_down(n - 1)
+
+fn ping(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    pong(n - 1)
+
+fn pong(n: i64) -> i64:
+    ping(n)
+
+fn helper_clock(k: text) -> i64:
+    rt_time_now_unix_micros() + k.len()
+
+fn helper_trait(p: Poke) -> i64:
+    p.poke()
+
+fn helper_lambda(k: text) -> i64:
+    val f = \x: x + 1
+    f(k.len())
+
+fn helper_default(k: text, extra: i64 = harmless_len("ab")) -> i64:
+    k.len() + extra
+
+fn read_with_helper(names: Names, key: text) -> i64:
+    val h = harmless_len(key)
+    names.values.len() + h
+
+fn store_with_helper_chain(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val h = harmless_chain(key)
+    stack.push(names.values[names.at[key]])
+    stack[0].num + h
+
+fn read_with_print(names: Names, key: text) -> i64:
+    if key == "never":
+        print("x {names.values.len()}")
+    names.values.len()
+
+fn read_after_global_chain(names: Names, key: text) -> i64:
+    val h = clobber_chain(key)
+    names.values[0].num
+
+fn read_after_class_write(names: Names, b: NamesBox) -> i64:
+    val h = clobber_class_value(b)
+    names.values[0].num
+
+fn read_after_mut_param(names: Names, b: NamesBox) -> i64:
+    val h = clobber_mut_param(b.names)
+    names.values[0].num
+
+fn read_with_recursion(names: Names) -> i64:
+    val h = count_down(2)
+    names.values.len() + h
+
+fn read_with_mutual_recursion(names: Names) -> i64:
+    val h = ping(2)
+    names.values.len() + h
+
+fn read_with_extern_helper(names: Names, key: text) -> i64:
+    val h = helper_clock(key)
+    names.values.len() + h
+
+fn read_with_trait_helper(names: Names, p: Poke) -> i64:
+    val h = helper_trait(p)
+    names.values.len() + h
+
+fn read_with_lambda_helper(names: Names, key: text) -> i64:
+    val h = helper_lambda(key)
+    names.values.len() + h
+
+fn read_with_defaulted_helper(names: Names, key: text) -> i64:
+    val h = helper_default(key)
+    names.values.len() + h
+"""
+
+val HARMLESS_PROGRAM = """
+struct Item:
+    num: i64
+    den: i64
+
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+
+class NamesBox:
+    names: Names
+
+fn fresh_names() -> Names:
+    Names(at: {"a": 0}, values: [Item(num: 1, den: 1)])
+
+var g_names: Names = fresh_names()
+
+fn harmless_len(k: text) -> i64:
+    k.len()
+
+fn clobber_names() -> i64:
+    g_names.values[0].num = 9
+    1
+
+fn clobber_names_chain(k: text) -> i64:
+    clobber_names() + k.len()
+
+fn clobber_class_value(b: NamesBox) -> i64:
+    b.names.values[0].num = 9
+    1
+
+fn store_with_helper(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val h = harmless_len(key)
+    stack.push(names.values[names.at[key]])
+    stack[0].num = 7
+    print("stored {stack[0].num}")
+    names.values[0].num + h
+
+fn read_after_global_write(names: Names, key: text) -> i64:
+    val h = clobber_names_chain(key)
+    names.values[0].num
+
+fn read_after_class_write(names: Names, b: NamesBox) -> i64:
+    val h = clobber_class_value(b)
+    names.values[0].num
+
+fn main() -> i64:
+    print("helper {store_with_helper(g_names, "a")} {g_names.values[0].num}")
+    print("global {read_after_global_write(g_names, "a")} {g_names.values[0].num}")
+    val b = NamesBox(names: fresh_names())
+    print("class {read_after_class_write(b.names, b)} {b.names.values[0].num}")
+    0
 """
 
 struct LoweredFixture:
@@ -461,3 +620,20 @@ describe "struct param read-only elision for copied value-struct entry stores":
         expect(count_mir_calls(fx.mir, "poke_via_helper_call", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "poke_via_zero_arg_helper", "rt_dict_keys") > 0).to_equal(true)
         expect(count_mir_calls(fx.mir, "poke_via_wrapped_class_local", "rt_dict_keys") > 0).to_equal(true)
+
+    it "elides entry clones when every call in the body is print or a helper that writes nothing outside":
+        step("Verify harmless helpers, a chain of them and print keep the parameter uncopied")
+        val fx = fixture()
+        for reader in ["read_with_helper", "store_with_helper_chain", "read_with_print"]:
+            expect("{reader} {count_mir_calls(fx.mir, reader, "rt_dict_keys")}").to_equal("{reader} 0")
+            expect("{reader} {count_mir_block_prefix(fx.mir, reader, "m6_arrfield_clone")}").to_equal("{reader} 0")
+
+    it "keeps entry clones when a callee may write outside its frame or is not known":
+        step("Verify transitive writes, recursion, extern, trait, lambda, defaulted and unknown callees copy")
+        val fx = fixture()
+        for writer in ["read_after_global_chain", "read_after_class_write", "read_after_mut_param", "read_with_recursion", "read_with_mutual_recursion", "read_with_extern_helper", "read_with_trait_helper", "read_with_lambda_helper", "read_with_defaulted_helper", "pass_list_to_unknown"]:
+            expect("{writer} {count_mir_calls(fx.mir, writer, "rt_dict_keys") > 0}").to_equal("{writer} true")
+
+    it "gives the value before the call natively, with the copy skipped and with it kept":
+        step("Build and run harmless and writing helpers")
+        expect(native_program_output(HARMLESS_PROGRAM, "struct_param_harmless_callee")).to_equal("stored 7\nhelper 2 1\nglobal 1 9\nclass 1 9\n")

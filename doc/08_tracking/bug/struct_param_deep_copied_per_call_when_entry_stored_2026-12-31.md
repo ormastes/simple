@@ -91,6 +91,15 @@ fn main():
      invokes any `Call` / `StaticCall` / `MethodCall` / closure / operator outside
      proven read-only builtins, complete value-struct constructors, and isolated
      frame-fresh container mutators.
+  4. Accept calls that write nothing the caller can reach (`rsf_harmless_callees_v1`): the print
+     builtins, `panic`, `str`, `text` and `int` with scalar or text arguments, and a plain function of
+     the same module whose body passes the audit of item 3, with everything it calls. Each function is
+     audited once per module, up to 2000 HIR nodes and 16 calls deep. Still copied: recursion, imported
+     functions (their body can change without this module being compiled again), every extern, methods,
+     closures, trait calls, `mut` or defaulted parameters, and an argument that is itself a part of the
+     struct. A callee that interpolates anything but a scalar or text is refused too.
+     3000 entries, 40 calls of a reader that calls `fn helper(k: text) -> i64: k.len()`: 534568 us
+     before this item, 10 us with it (native, busy host).
 - Added MIR lowering unit spec
   `test/01_unit/compiler/50.mir/struct_param_entry_store_clone_elision_spec.spl`
   proving `plain` emits 0 `rt_dict_keys` / `rt_dict_new` / `m6_arrfield_clone` /
