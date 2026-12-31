@@ -1,0 +1,184 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+"""
+# Struct elements in entry-copied parameter lists are freed on every exit
+
+Reproducer spec for `struct_param_copy_list_entries_never_freed_2026-12-31`:
+verifies that when a by-value struct parameter is deep-copied on entry (because
+the function mutates a container or element field in place) and does not escape
+any copied list or struct element:
+  1. MIR emits element-free loops (`param_arrel_body` / `param_elem_free`) before
+     freeing each copied list buffer (`rt_array_free`) and outer struct (`rt_free`),
+     on BOTH normal tail returns AND early `return` paths.
+  2. Native LLVM execution of the exact bug reproducer (including nested structs,
+     dicts of structs, and empty lists) produces exact stdout and leaves caller
+     state completely unchanged under glibc `mallopt(M_PERTURB, 165)`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val ENTRY_FREE_REPRO_PROGRAM = """
+struct Inner:
+    v: i64
+
+struct Q:
+    num: i64
+    name: text
+
+struct RichQ:
+    num: i64
+    inner: Inner
+    xs: [i64]
+
+struct P:
+    ints: [i64]
+    qs: [Q]
+    more: [Q]
+    n: i64
+
+struct RichP:
+    rqs: [RichQ]
+    by_key: Dict<text, Q>
+    n: i64
+
+impl Q:
+    fn value() -> i64: self.num
+
+fn one(p: P, k: i64) -> i64:
+    p.ints[0] = k
+    p.ints[0] + p.qs[2].num
+
+fn two(p: P, k: i64) -> i64:
+    p.qs[1].num = k
+    if k == 5: return p.more[0].num
+    p.qs[1].num + p.more.len() + p.n
+
+fn mut_rich(rp: RichP, k: i64) -> i64:
+    rp.rqs[0].inner.v = k
+    rp.rqs[0].xs[0] = k + 1
+    rp.n = k + 2
+    rp.rqs[0].inner.v + rp.rqs[0].xs[0] + rp.by_key["a"].num + rp.n
+
+fn mut_empty(p: P, k: i64) -> i64:
+    p.ints[0] = k
+    p.ints[0] + p.qs.len() + p.more[0].num
+
+fn reader_with_method(p: P) -> i64:
+    p.qs[0].value() + p.more[0].value()
+
+fn main() -> i64:
+    var p = P(ints: [1, 2], qs: [], more: [Q(num: 7, name: "m")], n: 1)
+    for i in 0..200: p.qs.push(Q(num: i, name: "n"))
+    var t = 0
+    for i in 0..400: t = t + one(p, i) + two(p, i)
+    print "repro {t} {p.ints[0]} {p.qs[1].num}"
+
+    val empty_p = P(ints: [10], qs: [], more: [Q(num: 3, name: "e")], n: 2)
+    print "empty {mut_empty(empty_p, 5)} {empty_p.ints[0]} {empty_p.more[0].num}"
+
+    val rp = RichP(
+        rqs: [RichQ(num: 1, inner: Inner(v: 4), xs: [9, 10])],
+        by_key: {"a": Q(num: 11, name: "k")},
+        n: 0
+    )
+    var rt = 0
+    for i in 0..200: rt = rt + mut_rich(rp, i)
+    print "rich {rt} {rp.rqs[0].inner.v} {rp.rqs[0].xs[0]} {rp.by_key["a"].num}"
+
+    var mt = 0
+    for i in 0..200: mt = mt + reader_with_method(p)
+    print "method {mt}"
+    0
+"""
+
+var _FREE_REPRO_MIR: MirModule? = None
+
+fn repro_mir() -> MirModule:
+    if val cached = _FREE_REPRO_MIR:
+        return cached
+    val ast = parse_full_frontend(ENTRY_FREE_REPRO_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ENTRY_FREE_REPRO_PROGRAM, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = lowering.lower_module(hir)
+    _FREE_REPRO_MIR = Some(mir)
+    mir
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+    count
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "entry-copied struct parameter list element frees on exit (repro)":
+    it "emits struct-element free loops on every return path of one, two, and mut_rich":
+        step("Verify MIR emits element-free loops and array frees for one, two (both exits), and mut_rich")
+        val mir = repro_mir()
+        # `one`: 1 exit * 2 [Q] fields (qs, more) -> 2 element-free loops
+        expect(count_mir_block_prefix(mir, "one", "param_arrel_body")).to_equal(2)
+        expect(count_mir_block_prefix(mir, "one", "param_elem_free")).to_be_greater_than(1)
+        expect(count_mir_calls(mir, "one", "rt_array_free")).to_be_greater_than(2)
+        # `two`: 2 exits (early return + tail) * 2 [Q] fields -> 4 element-free loops
+        expect(count_mir_block_prefix(mir, "two", "param_arrel_body")).to_equal(4)
+        expect(count_mir_calls(mir, "two", "rt_array_free")).to_be_greater_than(5)
+        # `mut_rich`: frees RichQ elements (including Inner + xs) and Dict<text, Q> values
+        expect(count_mir_block_prefix(mir, "mut_rich", "param_arrel_body")).to_equal(1)
+        expect(count_mir_block_prefix(mir, "mut_rich", "param_dictel_body")).to_equal(1)
+        # `reader_with_method`: proven read-only by Fix #1 -> zero entry container clone!
+        expect(count_mir_block_prefix(mir, "reader_with_method", "m6_arrfield_clone")).to_equal(0)
+
+    it "runs natively under M_PERTURB with exact stdout and untouched caller fields":
+        step("Compile to LLVM, link with glibc M_PERTURB=165 shim, and execute")
+        val out = native_program_output(ENTRY_FREE_REPRO_PROGRAM, "struct_param_copy_list_entries_repro")
+        expect(out).to_equal([
+            "repro 161200 1 1",
+            "empty 8 10 3",
+            "rich 62500 4 9 11",
+            "method 1400",
+            ""
+        ].join("\n"))

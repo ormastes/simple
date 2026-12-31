@@ -1,0 +1,162 @@
+# @cover src/lib/nogc_async_mut/engine/physics/joints3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Physics Joints Zero-Allocation Prevention Suite
+
+Prevention tests for `physics_joints3d_allocates_per_row_2026_12_31`:
+1. Verifies all 4 joint kinds (ball pendulum, hinge motor + stops + spring/damper,
+   weld rigid link, slider rail + stops) under the zero-allocation scalar solver.
+2. Verifies NaN/Inf carried-impulse recovery in `begin_move` without poisoning steps.
+3. Guards `src/lib/nogc_async_mut/engine/physics/joints3d.spl` against reintroducing
+   allocating `rotation_matrix_3d`, `world_inv_inertia_mul`, or array literals in hot
+   solver passes, and preserves the full exported public surface.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs, math_sqrt}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+val DT: f64 = 0.008333333333333333
+
+fn node(idx: i64) -> NodeId: NodeId(raw: RawHandle.new(idx, 1))
+
+fn near(a: f64, b: f64, tol: f64) -> bool: math_abs(a - b) < tol
+
+fn is_finite(x: f64) -> bool: x == x and (x - x) == 0.0
+
+fn make_world(gravity: f64) -> PhysicsWorld3D:
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: 0.0, y: gravity, z: 0.0)
+    config.velocity_iterations = 4
+    config.sub_steps = 1
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+    world
+
+fn add_body(mut world: PhysicsWorld3D, id: i64, x: f64, y: f64, mass: f64) -> i64:
+    val b = world.add_dynamic_body(node(id), x, y, 0.0, mass)
+    world.bodies.set_inverse_inertia(b, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    world.bodies.linear_damping[b] = 0.0
+    world.bodies.angular_damping[b] = 0.0
+    b
+
+fn extract_method_body(src: text, header: text) -> text:
+    val lines = src.split("\n")
+    var collecting = false
+    var out: [text] = []
+    for line in lines:
+        if not collecting:
+            if line.contains(header):
+                collecting = true
+                out.push(line)
+        else:
+            if line.starts_with("    me ") or line.starts_with("    fn ") or line.starts_with("    static fn ") or line.starts_with("export "):
+                break
+            out.push(line)
+    out.join("\n")
+
+fn strip_comments(src: text) -> text:
+    var out: [text] = []
+    for line in src.split("\n"):
+        val trimmed = line.trim_start()
+        if trimmed.starts_with("#"):
+            continue
+        out.push(line)
+    out.join("\n")
+
+describe "3D physics joints zero-allocation prevention":
+    it "preserves ball pendulum, hinge motor/stops/spring, weld rigid link, and slider rail/stops":
+        step("Ball pendulum keeps constant radius under gravity")
+        var w_ball = make_world(-9.81)
+        val _ = add_body(w_ball, 2, 1.0, 0.0, 1.0)
+        val jb = w_ball.add_ball_joint(node(1), node(2), 0.0, 0.0, 0.0)
+        expect(jb).to_equal(0)
+        for _k in 0..90: w_ball.step(DT)
+        val pb = w_ball.get_position(node(2))
+        val rb = math_sqrt(pb.x * pb.x + pb.y * pb.y + pb.z * pb.z)
+        expect(near(rb, 1.0, 0.001)).to_equal(true)
+        expect(pb.y < -0.5).to_equal(true)
+
+        step("Hinge motor drives up to stop limit and spring/damper settles to rest")
+        var w_hinge = make_world(0.0)
+        val _ = add_body(w_hinge, 2, 0.5, 0.0, 1.0)
+        val jh = w_hinge.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        expect(w_hinge.set_hinge_limits(jh, -0.4, 0.6)).to_equal(true)
+        expect(w_hinge.set_hinge_motor(jh, 4.0, 20.0)).to_equal(true)
+        for _k in 0..120: w_hinge.step(DT)
+        expect(near(w_hinge.hinge_angle(jh), 0.6, 0.005)).to_equal(true)
+        expect(w_hinge.set_hinge_motor(jh, 0.0, 0.0)).to_equal(true)
+        expect(w_hinge.set_hinge_spring(jh, 40.0, 12.0, -0.1)).to_equal(true)
+        for _k in 0..180: w_hinge.step(DT)
+        expect(near(w_hinge.hinge_angle(jh), -0.1, 0.01)).to_equal(true)
+
+        step("Weld holds a cantilevered beam rigid under gravity")
+        var w_weld = make_world(-9.81)
+        val _ = add_body(w_weld, 2, 1.0, 0.0, 1.0)
+        val jw = w_weld.add_weld_joint(node(1), node(2))
+        expect(jw).to_equal(0)
+        for _k in 0..90: w_weld.step(DT)
+        val pw = w_weld.get_position(node(2))
+        expect(near(pw.x, 1.0, 0.005) and near(pw.y, 0.0, 0.005)).to_equal(true)
+
+        step("Slider moves strictly along axis and clamps at stop")
+        var w_slider = make_world(-9.81)
+        val _ = add_body(w_slider, 2, 0.0, 0.0, 1.0)
+        val js = w_slider.add_slider_joint(node(1), node(2), 0.0, 1.0, 0.0)
+        expect(w_slider.set_slider_limits(js, -0.35, 0.5)).to_equal(true)
+        w_slider.bodies.vel_x[1] = 4.0
+        for _k in 0..120: w_slider.step(DT)
+        val ps = w_slider.get_position(node(2))
+        expect(near(w_slider.slider_offset(js), -0.35, 0.005)).to_equal(true)
+        expect(near(ps.x, 0.0, 0.0001) and near(ps.z, 0.0, 0.0001)).to_equal(true)
+
+    it "clears NaN and Inf carried impulses cleanly in begin_move":
+        step("Poison carried impulse state with NaN/Inf and verify clean recovery")
+        var world = make_world(-9.81)
+        val _ = add_body(world, 2, 1.0, 0.0, 1.0)
+        val jh = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        expect(world.set_hinge_motor(jh, 1.0, 10.0)).to_equal(true)
+        for _k in 0..10: world.step(DT)
+        val zero = 0.0
+        val nan = zero / zero
+        val inf = 1.0 / zero
+        world.joints.states[jh].mp_x = nan
+        world.joints.states[jh].hp_y = inf
+        world.joints.joints[jh].drive = nan
+        world.joints.joints[jh].move_stop = inf
+        for _k in 0..30: world.step(DT)
+        val p = world.get_position(node(2))
+        val v = world.get_velocity(node(2))
+        val w = world.get_angular_velocity(node(2))
+        expect(is_finite(p.x) and is_finite(p.y) and is_finite(p.z)).to_equal(true)
+        expect(is_finite(v.x) and is_finite(v.y) and is_finite(v.z)).to_equal(true)
+        expect(is_finite(w.x) and is_finite(w.y) and is_finite(w.z)).to_equal(true)
+        expect(is_finite(world.hinge_angle(jh))).to_equal(true)
+        expect(is_finite(world.hinge_motor_torque(jh))).to_equal(true)
+
+    it "never calls rotation_matrix_3d or world_inv_inertia_mul or allocates arrays in hot solver methods":
+        step("Audit src/lib/nogc_async_mut/engine/physics/joints3d.spl")
+        val src = strip_comments(file_read("src/lib/nogc_async_mut/engine/physics/joints3d.spl"))
+        expect(src.contains("rotation_matrix_3d")).to_equal(false)
+        expect(src.contains("world_inv_inertia_mul")).to_equal(false)
+        expect(src.contains("export JointSet3D, SolverJoint3D, JOINT_BALL, JOINT_HINGE, JOINT_WELD, JOINT_SLIDER")).to_equal(true)
+        val hot_methods = [
+            "me begin_move(",
+            "me solve_motion(",
+            "me begin_velocity(",
+            "me solve_velocity(",
+            "me end_velocity(",
+            "me solve_position("
+        ]
+        for hdr in hot_methods:
+            val body = extract_method_body(src, hdr)
+            expect(body.len() > 0).to_equal(true)
+            expect(body.contains("vec3_new(")).to_equal(false)
+            expect(body.contains("vec3_zero(")).to_equal(false)
+            expect(body.contains("float_array(")).to_equal(false)
+            expect(body.contains("= [")).to_equal(false)
+            expect(body.contains("return [")).to_equal(false)
+            expect(body.contains("([")).to_equal(false)

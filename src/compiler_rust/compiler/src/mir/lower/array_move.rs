@@ -372,10 +372,13 @@ fn place_owner_reachable(
 ) -> bool {
     match &place.kind {
         HirExprKind::FieldAccess { receiver, .. } => {
-            receiver.ty == ty
+            (is_shareable.is_some_and(|s| s(place.ty))
+                && (place.ty == ty || reaches.is_some_and(|r| r(ty, place.ty))))
+                || receiver.ty == ty
                 || reaches.is_some_and(|r| r(ty, receiver.ty))
                 || place_owner_reachable(receiver, ty, reaches, is_shareable)
         }
+        HirExprKind::Index { receiver, .. } => place_owner_reachable(receiver, ty, reaches, is_shareable),
         HirExprKind::Local(_) | HirExprKind::Global(_)
             if is_shareable.is_some_and(|s| s(place.ty)) =>
         {
@@ -396,8 +399,12 @@ fn place_owner_global_reachable(
     };
     match &place.kind {
         HirExprKind::FieldAccess { receiver, .. } => {
-            (is_shareable.map_or(true, |s| s(receiver.ty)) && gr(receiver.ty))
+            (is_shareable.is_some_and(|s| s(place.ty)) && gr(place.ty))
+                || (is_shareable.map_or(true, |s| s(receiver.ty)) && gr(receiver.ty))
                 || place_owner_global_reachable(receiver, global_reaches, is_shareable)
+        }
+        HirExprKind::Index { receiver, .. } => {
+            place_owner_global_reachable(receiver, global_reaches, is_shareable)
         }
         HirExprKind::Local(_) | HirExprKind::Global(_)
             if is_shareable.is_some_and(|s| s(place.ty)) =>
@@ -476,11 +483,16 @@ fn field_chain_touches_type(
 
 /// True when `target` writes a field on `element_ty` (or a nested value-struct
 /// field reachable from `element_ty`) along a chain that passes through a
-/// shareable reference holder (e.g. `other.ps[0].x = 7` when iterating a local
-/// `val ps = h.ps`).
+/// shareable reference holder (e.g. `other.ps[0].x = 7`) or through an `Index`
+/// on another container that may share element struct pointers (e.g. shallow
+/// array copy `alias[0].n = 9` or sibling parameter `l2[0].n = 9`).
+/// Excludes writes rooted at `pattern_local` (`g.pts[0].x = 7`) and direct
+/// writes through the exact iterated place (`arr[0].x = 5`).
 fn field_chain_writes_elem_through_shareable(
     target: &HirExpr,
+    iterable: &HirExpr,
     element_ty: TypeId,
+    pattern_local: Option<usize>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
 ) -> bool {
@@ -498,7 +510,97 @@ fn field_chain_writes_elem_through_shareable(
             return true;
         }
         match &cur.kind {
-            HirExprKind::FieldAccess { receiver: r, .. } | HirExprKind::Index { receiver: r, .. } => {
+            HirExprKind::FieldAccess { receiver: r, .. } => {
+                cur = r;
+            }
+            HirExprKind::Index { receiver: r, .. } => {
+                let rooted_at_loop_var = pattern_local.is_some()
+                    && place_storage_root(r).and_then(place_root_local) == pattern_local;
+                if !rooted_at_loop_var && !same_place(r, iterable) {
+                    return true;
+                }
+                cur = r;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// True when `stmts` writes a field on `element_ty` (or a nested value-struct
+/// field reachable from `element_ty`) directly through an `Index` on
+/// `iterable` itself (e.g. `for m in arr: arr[0].n = 9; arr[1].n = 9`).
+/// Used on the JIT snapshot lane (`can_snapshot_for_array`) so `snapshot_struct_elements`
+/// deep-copies each struct element without flipping AOT's per-iteration elision
+/// (`neg_plain_for_collection_mutated`).
+pub(super) fn stmts_write_elem_of_place_index(
+    stmts: &[HirStmt],
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if field_chain_writes_elem_of_place_index(target, iterable, element_ty, pattern_local, reaches) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt).into_iter().any(|list| {
+            stmts_write_elem_of_place_index(list, iterable, element_ty, pattern_local, reaches)
+        }) || stmt_direct_exprs(stmt).into_iter().any(|e| {
+            expr_writes_elem_of_place_index(e, iterable, element_ty, pattern_local, reaches)
+        })
+    })
+}
+
+fn expr_writes_elem_of_place_index(
+    e: &HirExpr,
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_write_elem_of_place_index(stmts, iterable, element_ty, pattern_local, reaches)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_writes_elem_of_place_index(c, iterable, element_ty, pattern_local, reaches))
+        }
+    }
+}
+
+fn field_chain_writes_elem_of_place_index(
+    target: &HirExpr,
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    let HirExprKind::FieldAccess { receiver, .. } = &target.kind else {
+        return false;
+    };
+    let writes_elem = !is_primitive(receiver.ty)
+        && (receiver.ty == TypeId::ANY || receiver.ty == element_ty || reaches(element_ty, receiver.ty));
+    if !writes_elem {
+        return false;
+    }
+    let mut cur = receiver.as_ref();
+    loop {
+        match &cur.kind {
+            HirExprKind::FieldAccess { receiver: r, .. } => {
+                cur = r;
+            }
+            HirExprKind::Index { receiver: r, .. } => {
+                let rooted_at_loop_var = pattern_local.is_some()
+                    && place_storage_root(r).and_then(place_root_local) == pattern_local;
+                if !rooted_at_loop_var && same_place(r, iterable) {
+                    return true;
+                }
                 cur = r;
             }
             _ => return false,
@@ -507,15 +609,17 @@ fn field_chain_writes_elem_through_shareable(
 }
 
 /// True when `stmts` writes to a field along a chain that can alias `element_ty`,
-/// calls a non-read-only method on a receiver that can alias `element_ty`, or
-/// invokes a closure/callee that may mutate `element_ty` through a second holder.
+/// calls a non-read-only method on a receiver/argument that can alias `element_ty`,
+/// or invokes a closure/callee that may mutate `element_ty` through a second holder.
 ///
-/// For field-place iterables (`h.ps`), checks field writes, non-read-only
-/// methods, calls, and global-reaching callees. For local-array iterables
-/// (`val ps = h.ps; for q in ps:`), only checks direct field writes through a
-/// shareable reference holder (`other.ps[0].x = 7`) so direct local-array
-/// elision rules (`neg_plain_for_collection_mutated`,
-/// `pos_plain_for_array_field_index_field_write`, dict-key loops) stay intact.
+/// For field-place or global iterables (`h.ps`, `G_PS`), checks field writes,
+/// non-read-only methods, calls, and global-reaching callees. For local-array
+/// iterables (`val ps = h.ps; for q in ps:` or parameter `l: [S]`), skips
+/// proven-fresh non-escaping array literals (`iterable_is_fresh_unshared`) and
+/// otherwise checks direct field writes through shareable holders as well as
+/// calls/methods/closures that may mutate `element_ty` via an alias while
+/// preserving pure local-lambda and loop-var-only call elision.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stmts_may_write_struct_via_alias(
     stmts: &[HirStmt],
     iterable: &HirExpr,
@@ -526,15 +630,33 @@ pub(super) fn stmts_may_write_struct_via_alias(
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
     is_shareable: Option<&dyn Fn(TypeId) -> bool>,
+    iterable_is_fresh_unshared: bool,
 ) -> bool {
-    let is_field_iterable = matches!(iterable.kind, HirExprKind::FieldAccess { .. });
-    if !is_field_iterable {
+    let is_field_or_global = matches!(iterable.kind, HirExprKind::FieldAccess { .. } | HirExprKind::Global(_));
+    if !is_field_or_global {
         let Some(shareable) = is_shareable else {
             return false;
         };
-        return stmts_write_elem_through_shareable(stmts, element_ty, reaches, shareable);
+        if iterable_is_fresh_unshared {
+            return false;
+        }
+        let global_hits = global_reaches.is_some_and(|gr| gr(element_ty));
+        return stmts_write_elem_through_shareable(
+            stmts,
+            stmts,
+            iterable,
+            element_ty,
+            pattern_local,
+            ro,
+            reaches,
+            is_builtin_container,
+            shareable,
+            global_hits,
+        );
     }
-    let global_hits = place_owner_global_reachable(iterable, global_reaches, is_shareable);
+    let global_hits = matches!(iterable.kind, HirExprKind::Global(_))
+        || global_reaches.is_some_and(|gr| gr(element_ty))
+        || place_owner_global_reachable(iterable, global_reaches, is_shareable);
     stmts.iter().any(|stmt| {
         if let HirStmt::Assign { target, .. } = stmt {
             if matches!(target.kind, HirExprKind::FieldAccess { .. })
@@ -556,6 +678,7 @@ pub(super) fn stmts_may_write_struct_via_alias(
                     is_builtin_container,
                     global_reaches,
                     is_shareable,
+                    iterable_is_fresh_unshared,
                 )
             })
             || stmt_direct_exprs(stmt).into_iter().any(|e| {
@@ -570,48 +693,297 @@ pub(super) fn stmts_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
     })
 }
 
-fn stmts_write_elem_through_shareable(
-    stmts: &[HirStmt],
-    element_ty: TypeId,
-    reaches: &dyn Fn(TypeId, TypeId) -> bool,
-    is_shareable: &dyn Fn(TypeId) -> bool,
-) -> bool {
-    stmts.iter().any(|stmt| {
-        if let HirStmt::Assign { target, .. } = stmt {
-            if field_chain_writes_elem_through_shareable(target, element_ty, reaches, is_shareable) {
-                return true;
+/// True when `f_idx` is a single-assignment non-reassigned local declared
+/// inside `root_body` to a `Lambda` whose body contains no calls, methods,
+/// or assignments (preserving `neg_plain_for_captured` while catching calls to
+/// pre-existing or mutating closures).
+fn local_is_pure_body_lambda(root_body: &[HirStmt], f_idx: usize) -> bool {
+    if stmts_assign_local(root_body, f_idx) {
+        return false;
+    }
+    let mut def_count = 0usize;
+    let mut lambda_body: Option<&HirExpr> = None;
+    super::returned_struct_free::visit_lists(root_body, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Let { local_index, value, .. } = stmt {
+                if *local_index == f_idx {
+                    def_count += 1;
+                    lambda_body = value.as_ref().and_then(|v| match &v.kind {
+                        HirExprKind::Lambda { body, .. } => Some(body.as_ref()),
+                        _ => None,
+                    });
+                }
             }
         }
-        child_stmt_lists(stmt)
-            .into_iter()
-            .any(|list| stmts_write_elem_through_shareable(list, element_ty, reaches, is_shareable))
-            || stmt_direct_exprs(stmt)
+    });
+    super::returned_struct_free::visit_exprs(root_body, &mut |e| {
+        if let HirExprKind::LetIn { local_idx, .. } = &e.kind {
+            if *local_idx == f_idx {
+                def_count += 1;
+                lambda_body = None;
+            }
+        }
+    });
+    def_count == 1 && lambda_body.is_some_and(expr_is_pure_no_call_or_write)
+}
+
+fn expr_is_pure_no_call_or_write(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Call { .. }
+        | HirExprKind::MethodCall { .. }
+        | HirExprKind::BuiltinCall { .. }
+        | HirExprKind::GpuIntrinsic { .. }
+        | HirExprKind::TypeParamStaticCall { .. }
+        | HirExprKind::Index { .. }
+        | HirExprKind::Yield(_)
+        | HirExprKind::Await(_) => false,
+        HirExprKind::Binary { left, right, .. } => {
+            (is_primitive(left.ty) || left.ty == TypeId::ANY)
+                && (is_primitive(right.ty) || right.ty == TypeId::ANY)
+                && expr_is_pure_no_call_or_write(left)
+                && expr_is_pure_no_call_or_write(right)
+        }
+        HirExprKind::Unary { operand, .. } => {
+            (is_primitive(operand.ty) || operand.ty == TypeId::ANY) && expr_is_pure_no_call_or_write(operand)
+        }
+        HirExprKind::If { condition, .. } if !is_primitive(condition.ty) => false,
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_are_pure_no_call_or_write(stmts)
+        }
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().all(expr_is_pure_no_call_or_write)
+        }
+    }
+}
+
+fn stmts_are_pure_no_call_or_write(stmts: &[HirStmt]) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        HirStmt::Assign { .. }
+        | HirStmt::InlineAsm { .. }
+        | HirStmt::Defer { .. }
+        | HirStmt::For { .. } => false,
+        HirStmt::If { condition, .. }
+        | HirStmt::While { condition, .. }
+        | HirStmt::Assert { condition, .. }
+        | HirStmt::Assume { condition, .. }
+        | HirStmt::Admit { condition, .. }
+            if !is_primitive(condition.ty) =>
+        {
+            false
+        }
+        _ => {
+            child_stmt_lists(stmt)
                 .into_iter()
-                .any(|e| expr_writes_elem_through_shareable(e, element_ty, reaches, is_shareable))
+                .all(stmts_are_pure_no_call_or_write)
+                && stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .all(expr_is_pure_no_call_or_write)
+        }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stmts_write_elem_through_shareable(
+    stmts: &[HirStmt],
+    root_body: &[HirStmt],
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    ro: ReadsParamOnly<'_>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+    is_builtin_container: &dyn Fn(TypeId) -> bool,
+    is_shareable: &dyn Fn(TypeId) -> bool,
+    global_hits: bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if field_chain_writes_elem_through_shareable(
+                target,
+                iterable,
+                element_ty,
+                pattern_local,
+                reaches,
+                is_shareable,
+            ) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt).into_iter().any(|list| {
+            stmts_write_elem_through_shareable(
+                list,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
+        }) || stmt_direct_exprs(stmt).into_iter().any(|e| {
+            expr_writes_elem_through_shareable(
+                e,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expr_writes_elem_through_shareable(
     e: &HirExpr,
+    root_body: &[HirStmt],
+    iterable: &HirExpr,
     element_ty: TypeId,
+    pattern_local: Option<usize>,
+    ro: ReadsParamOnly<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
+    is_builtin_container: &dyn Fn(TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
+    global_hits: bool,
 ) -> bool {
     match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            let builtin_ro = is_builtin_container(receiver.ty)
+                && READ_ONLY_CONTAINER_METHODS.contains(&method.as_str());
+            let builtin_structural = is_builtin_container(receiver.ty)
+                && matches!(method.as_str(), "push" | "append" | "pop" | "clear");
+            if !builtin_ro && !builtin_structural {
+                let recv_is_loop_var =
+                    pattern_local.is_some() && place_root_local(receiver) == pattern_local;
+                if !recv_is_loop_var
+                    && !is_primitive(receiver.ty)
+                    && (types_may_alias_struct(receiver.ty, element_ty, reaches)
+                        || field_chain_touches_type(receiver, element_ty, reaches)
+                        || (global_hits && !is_builtin_container(receiver.ty)))
+                {
+                    return true;
+                }
+                if args.iter().any(|a| {
+                    let is_loop_var =
+                        pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                    !is_loop_var
+                        && !is_primitive(a.ty)
+                        && types_may_alias_struct(a.ty, element_ty, reaches)
+                }) {
+                    return true;
+                }
+            }
+            expr_writes_elem_through_shareable(
+                receiver,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            ) || args.iter().any(|a| {
+                expr_writes_elem_through_shareable(
+                    a,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
+        }
+        HirExprKind::Call { func, args } => {
+            match &func.kind {
+                HirExprKind::Global(callee) => {
+                    if !matches!(callee.as_str(), "Some" | "Ok" | "Err")
+                        && (global_hits
+                            || args.iter().enumerate().any(|(pos, a)| {
+                                let is_loop_var =
+                                    pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                                !is_loop_var
+                                    && !is_primitive(a.ty)
+                                    && !ro(callee, pos, args.len())
+                                    && types_may_alias_struct(a.ty, element_ty, reaches)
+                            }))
+                    {
+                        return true;
+                    }
+                }
+                HirExprKind::Local(f_idx) if local_is_pure_body_lambda(root_body, *f_idx) => {}
+                _ => return true,
+            }
+            args.iter().any(|a| {
+                expr_writes_elem_through_shareable(
+                    a,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
+        }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_write_elem_through_shareable(stmts, element_ty, reaches, is_shareable)
+            stmts_write_elem_through_shareable(
+                stmts,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children
-                .into_iter()
-                .any(|c| expr_writes_elem_through_shareable(c, element_ty, reaches, is_shareable))
+            children.into_iter().any(|c| {
+                expr_writes_elem_through_shareable(
+                    c,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
         }
     }
 }
@@ -628,6 +1000,7 @@ fn expr_may_write_struct_via_alias(
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
     is_shareable: Option<&dyn Fn(TypeId) -> bool>,
     global_hits: bool,
+    iterable_is_fresh_unshared: bool,
 ) -> bool {
     match &e.kind {
         HirExprKind::MethodCall {
@@ -643,6 +1016,17 @@ fn expr_may_write_struct_via_alias(
             {
                 return true;
             }
+            if !builtin_ro
+                && args.iter().any(|a| {
+                    let is_loop_var =
+                        pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                    !is_loop_var
+                        && !is_primitive(a.ty)
+                        && types_may_alias_struct(a.ty, element_ty, reaches)
+                })
+            {
+                return true;
+            }
             expr_may_write_struct_via_alias(
                 receiver,
                 iterable,
@@ -654,6 +1038,7 @@ fn expr_may_write_struct_via_alias(
                 global_reaches,
                 is_shareable,
                 global_hits,
+                iterable_is_fresh_unshared,
             ) || args.iter().any(|a| {
                 expr_may_write_struct_via_alias(
                     a,
@@ -666,6 +1051,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -701,6 +1087,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -715,6 +1102,7 @@ fn expr_may_write_struct_via_alias(
                 is_builtin_container,
                 global_reaches,
                 is_shareable,
+                iterable_is_fresh_unshared,
             )
         }
         _ => {
@@ -732,6 +1120,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -840,6 +1229,10 @@ fn expr_may_change_place(
                 && (receiver.ty == TypeId::ANY
                     || place_owner_reachable(place, receiver.ty, reaches, is_shareable)
                     || target_writes_aliased_field_owner(receiver, place, reaches, is_shareable)
+                    || args.iter().any(|a| {
+                        a.ty == TypeId::ANY
+                            || (!is_primitive(a.ty) && place_owner_reachable(place, a.ty, reaches, is_shareable))
+                    })
                     || (is_builtin_container.map_or(false, |f| !f(receiver.ty))
                         && !is_primitive(receiver.ty)
                         && place_owner_global_reachable(place, global_reaches, is_shareable)))

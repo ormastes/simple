@@ -1,0 +1,98 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/db/struct_read_from_list_shares_with_its_place_2026-12-31.sdn (form e)
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+"""
+Form (e) of `struct_read_from_list_shares_with_its_place_2026-12-31`: a copy of a
+value struct that contains its own type must not share its inner nodes with the
+original. Copying the whole tree at every read gives the right values, but makes
+building a chain or a search tree quadratic
+(`struct_recursive_build_cost_spec.spl` has the limits a repair must keep).
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val LIST_READ_PROGRAM = """
+struct Node:
+    num: i64
+    kids: [Node]
+
+fn push_node(roots: [Node]) -> [Node]:
+    var s: [Node] = []
+    s.push(roots[0])
+    s[0].num = 50
+    s[0].kids[0].num = 51
+    s
+
+fn main() -> i64:
+    val leaf = Node(num: 2, kids: [])
+    val root = Node(num: 1, kids: [leaf])
+    val roots = [root]
+    val res_e = push_node(roots)
+    print "e={roots[0].num},{roots[0].kids[0].num}|res={res_e[0].num},{res_e[0].kids[0].num}"
+    0
+"""
+
+val TREES_PROGRAM = """
+struct Node:
+    num: i64
+    kids: [Node]
+    next: Node?
+struct TreeA:
+    val_a: i64
+    bs: [TreeB]
+struct TreeB:
+    val_b: i64
+    as_: [TreeA]
+
+fn copy_node(n: Node) -> Node:
+    var out = n
+    out.num = 90
+    if out.kids.len() > 0:
+        out.kids[0].num = 91
+        if out.kids[0].kids.len() > 0:
+            out.kids[0].kids[0].num = 92
+    if val nxt = out.next:
+        var m = nxt
+        m.num = 93
+        out.next = Some(m)
+    out
+
+fn mutate_tree_a(roots: [TreeA]) -> [TreeA]:
+    var s: [TreeA] = []
+    s.push(roots[0])
+    s[0].val_a = 80
+    s[0].bs[0].val_b = 81
+    s[0].bs[0].as_[0].val_a = 82
+    s
+
+fn main() -> i64:
+    # 3-level recursive Node tree + Some/None next link
+    val grand = Node(num: 3, kids: [], next: None)
+    val child = Node(num: 2, kids: [grand], next: None)
+    val sibling = Node(num: 4, kids: [], next: None)
+    val root = Node(num: 1, kids: [child], next: Some(sibling))
+    val copied = copy_node(root)
+    val orig_nxt = if val x = root.next: x.num else: -1
+    val copy_nxt = if val x = copied.next: x.num else: -1
+    print "tree3={root.num},{root.kids[0].num},{root.kids[0].kids[0].num},{orig_nxt}|copy={copied.num},{copied.kids[0].num},{copied.kids[0].kids[0].num},{copy_nxt}"
+
+    # Mutual recursion TreeA <-> TreeB
+    val leaf_a = TreeA(val_a: 12, bs: [])
+    val mid_b = TreeB(val_b: 11, as_: [leaf_a])
+    val top_a = TreeA(val_a: 10, bs: [mid_b])
+    val a_list = [top_a]
+    val a_res = mutate_tree_a(a_list)
+    print "mutual={a_list[0].val_a},{a_list[0].bs[0].val_b},{a_list[0].bs[0].as_[0].val_a}|res={a_res[0].val_a},{a_res[0].bs[0].val_b},{a_res[0].bs[0].as_[0].val_a}"
+    0
+"""
+
+describe "a copy of a value struct that contains its own type":
+    it "keeps the inner nodes of a struct read from a list apart":
+        val out = native_program_output(LIST_READ_PROGRAM, "struct_recursive_list_read")
+        expect(out).to_contain("e=1,2|res=50,51")
+
+    it "keeps every level of a tree, an optional link and two mutually recursive structs apart":
+        val out = native_program_output(TREES_PROGRAM, "struct_recursive_trees")
+        expect(out).to_contain("tree3=1,2,3,4|copy=90,91,92,93")
+        expect(out).to_contain("mutual=10,11,12|res=80,81,82")

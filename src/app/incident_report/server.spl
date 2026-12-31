@@ -1,0 +1,118 @@
+"""Optional central incident ingest server (plan §9.1), loopback only.
+
+Accepts one bounded IncidentRecordV1 per request into one project spool. It has
+no GitHub code path: publication is queued by an operator and delivered by the
+separate worker process. Responses carry fixed codes and never echo input.
+"""
+
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.incident.model_v1.{IncidentRecordV1}
+use std.common.incident.sdn_codec_v1.{INCIDENT_MAX_RECORD_BYTES_V1, incident_decode_sdn_v1}
+use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use std.common.types.{PortNumber}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SecureServerPolicy, SimpleHttpServer, plaintext_development_capability}
+use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse, HttpStatus}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1, OccurrenceWriteOutcomeV1}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+pub val INCIDENT_INGEST_TOKEN_ENV: text = "SIMPLE_INCIDENT_INGEST_TOKEN"
+# The worker reads the first name; the others are the names the GitHub CLI reads.
+pub val INCIDENT_GITHUB_CREDENTIAL_ENVS: [text] = ["SIMPLE_INCIDENT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+
+pub struct IncidentServerConfigV1:
+    spool_dir: text
+    ingest_token: text
+    listen_port: PortNumber
+
+pub fn incident_server_config_from_env_v1(spool_dir: text, listen_port: PortNumber) -> Result<IncidentServerConfigV1, text>:
+    """Refuse to start in a process that could read a GitHub credential."""
+    for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
+        if env_get(name) != "":
+            return Err("refusing to serve: {name} is set; the ingest server must not hold a GitHub credential")
+    val token = env_get(INCIDENT_INGEST_TOKEN_ENV)
+    if token.byte_len() < 32 or token.byte_len() > 256:
+        return Err("{INCIDENT_INGEST_TOKEN_ENV} must hold 32..256 bytes")
+    if secret_mask_text_v1(token) != token:
+        return Err("{INCIDENT_INGEST_TOKEN_ENV} has the shape of a provider credential")
+    if spool_dir == "" or listen_port.value < 1024 or listen_port.value > 65535:
+        return Err("a spool directory and a port in 1024..65535 are required")
+    Ok(IncidentServerConfigV1(spool_dir: spool_dir, ingest_token: token, listen_port: listen_port))
+
+fn _reply(status: HttpStatus, code: text) -> HttpResponse:
+    HttpResponse(status: status, body: code + "\n",
+        headers: [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")])
+
+fn _single_header(http: HttpRequest, name: text) -> text:
+    var count = 0
+    var found = ""
+    for header in http.headers:
+        if header.0.lower() == name:
+            count = count + 1
+            found = header.1
+    if count == 1: found else: ""
+
+# The occurrence store masks the free-text fields only. A secret in any other
+# field would reach the disk, so such a record is refused as a whole.
+fn _unmasked_fields_clean(record: IncidentRecordV1) -> bool:
+    for value in [
+        record.incident_id.value, record.occurrence_id.value, record.fingerprint.value,
+        record.fingerprint_version, record.target_triple, record.runtime_family,
+        record.requested_engine, record.actual_engine, record.provider,
+        record.component.value, record.rule.value, record.observed_at, record.bug_id
+    ]:
+        if secret_mask_text_v1(value) != value:
+            return false
+    true
+
+fn _ingest(config: IncidentServerConfigV1, http: HttpRequest) -> HttpResponse:
+    if _single_header(http, "content-type").lower() != "application/sdn":
+        return _reply(HttpStatus.BadRequest, "content_type_rejected")
+    if http.body.byte_len() > INCIDENT_MAX_RECORD_BYTES_V1:
+        return _reply(HttpStatus.PayloadTooLarge, "record_too_large")
+    val record = match incident_decode_sdn_v1(http.body):
+        case Ok(value): value
+        case Err(_): return _reply(HttpStatus.BadRequest, "record_malformed")
+    if not _unmasked_fields_clean(record):
+        return _reply(HttpStatus.BadRequest, "record_contains_secret")
+    var store = OccurrenceStoreV1.default_at(config.spool_dir)
+    match store.write_occurrence(record):
+        case Ok(OccurrenceWriteOutcomeV1.Written): _reply(HttpStatus.Created, "recorded")
+        case Ok(OccurrenceWriteOutcomeV1.AlreadyRecorded): _reply(HttpStatus.Ok, "already_recorded")
+        case Err(reason):
+            if reason.starts_with("occurrence_id conflict"):
+                return _reply(HttpStatus.Conflict, "occurrence_conflict")
+            if reason.starts_with("invalid occurrence_id"):
+                return _reply(HttpStatus.BadRequest, "occurrence_id_invalid")
+            _reply(HttpStatus.ServiceUnavailable, "store_unavailable")
+
+pub fn incident_server_handle_v1(config: IncidentServerConfigV1, http: HttpRequest) -> HttpResponse:
+    # Authentication comes first, before any request-controlled value is read.
+    val supplied = _single_header(http, "authorization")
+    if config.ingest_token == "" or not constant_time_compare(supplied, "Bearer " + config.ingest_token):
+        return _reply(HttpStatus.Unauthorized, "authentication_required")
+    if http.query != "":
+        return _reply(HttpStatus.BadRequest, "query_rejected")
+    if http.path == "/incident/v1/health" and http.method == HttpMethod.Get:
+        return _reply(HttpStatus.Ok, "ok")
+    if http.path != "/incident/v1/occurrence":
+        return _reply(HttpStatus.NotFound, "endpoint_unknown")
+    if http.method != HttpMethod.Post:
+        return _reply(HttpStatus.MethodNotAllowed, "method_rejected")
+    _ingest(config, http)
+
+pub fn incident_server_serve_v1(config: IncidentServerConfigV1, reason: text) -> Result<(), text>:
+    """Serve plaintext on 127.0.0.1; remote clients need a TLS proxy in front."""
+    val capability = plaintext_development_capability(reason)?
+    var policy = SecureServerPolicy.plaintext_dev(capability)
+    policy.max_header_count = 16
+    policy.max_read_iters = 18
+    policy.max_body = INCIDENT_MAX_RECORD_BYTES_V1 as i32
+    policy.max_connections = 4
+    var router = Router.new()
+    router.set_not_found(\http: incident_server_handle_v1(config, http))
+    var server = SimpleHttpServer.new("127.0.0.1", config.listen_port.value, router)
+    server = server.with_policy(policy)
+    server = server.with_inline_accept()
+    server.start_plaintext(capability)

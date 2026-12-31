@@ -1,0 +1,150 @@
+# @req: REQ-BUILD-SRC-001
+# RB-LOAD-02: state migration across an ABI change. The migration names the
+# exact old -> new ABI digest pair; anything else leaves the slot untouched.
+use std.spec.*
+use std.spec.step
+
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.hot_swap_pin.{HotSwapSlot, HotSwapMigration, hot_swap_slot_load_state, hot_swap_try, hot_swap_try_migrate, hot_swap_read_begin, hot_swap_read_end, hot_swap_reclaim, hot_swap_rollback}
+
+fn identity(iface: text, abi: text) -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: iface,
+        abi_digest: abi,
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"])
+
+fn image_of(iface: text, abi: text, code: u8) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(identity(iface, abi)).bytes()
+    generate_smf_with_options([code, 0xC3], opts)
+
+fn loaded_slot(state: [u8]) -> HotSwapSlot:
+    val id = identity("iface-1", "abi-old")
+    val row = smf_manifest_entry_new_with_identity(
+        "hs_unit.spl", "build/hs_unit.smf", 1, "cranelift", 0, true, false, false,
+        id.policy, id.capabilities, id.iface_digest, id.abi_digest, [], [], id.target_triple)
+    hot_swap_slot_load_state(row, image_of("iface-1", "abi-old", 0x90), state).unwrap()
+
+var transform_calls = 0
+
+# Old layout: one u8 counter. New layout: version byte 2, then a u16 (LE).
+fn widen_counter(old: [u8]) -> Result<[u8], text>:
+    transform_calls = transform_calls + 1
+    if old.len() != 1:
+        return Err("old state must be 1 byte, got {old.len()}")
+    Ok([2u8, old[0], 0u8])
+
+fn migration(from_abi: text, to_abi: text) -> HotSwapMigration:
+    HotSwapMigration(from_abi_digest: from_abi, to_abi_digest: to_abi, transform: widen_counter)
+
+# Generation 0 is still current, still pinned to the old ABI, with its state.
+fn expect_untouched(slot: HotSwapSlot, state: [u8]):
+    expect(slot.current_generation()).to_equal(0)
+    expect(slot.pinned.abi_digest).to_equal("abi-old")
+    val r = hot_swap_read_begin(slot).unwrap()
+    expect(r.generation()).to_equal(0)
+    expect(r.image() == image_of("iface-1", "abi-old", 0x90)).to_equal(true)
+    expect(r.state()).to_equal(state)
+    hot_swap_read_end(r)
+
+describe "RB-LOAD-02: hot-swap state migration across an ABI change":
+    it "publishes the new image and the migrated state as one generation":
+        # @req: REQ-BUILD-SRC-001
+        step("a reader holds generation 0 across the migration")
+        val slot = loaded_slot([7u8])
+        val old = hot_swap_read_begin(slot).unwrap()
+        val v1 = image_of("iface-1", "abi-new", 0x91)
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-old", "abi-new")).unwrap()).to_equal(1)
+        step("new readers see the new layout; the old reader keeps the old one")
+        val r = hot_swap_read_begin(slot).unwrap()
+        expect(r.generation()).to_equal(1)
+        expect(r.image() == v1).to_equal(true)
+        expect(r.state()).to_equal([2u8, 7u8, 0u8])
+        expect(hot_swap_reclaim(slot)).to_equal(0)
+        expect(old.image() == image_of("iface-1", "abi-old", 0x90)).to_equal(true)
+        expect(old.state()).to_equal([7u8])
+        hot_swap_read_end(old)
+        hot_swap_read_end(r)
+        expect(hot_swap_reclaim(slot)).to_equal(1)
+
+    it "moves the pin: same-ABI swaps carry the state, the old ABI is refused":
+        step("migrate, then swap within the new ABI")
+        val slot = loaded_slot([7u8])
+        expect(hot_swap_try_migrate(slot, 0, image_of("iface-1", "abi-new", 0x91), migration("abi-old", "abi-new")).unwrap()).to_equal(1)
+        expect(slot.pinned.abi_digest).to_equal("abi-new")
+        expect(hot_swap_try(slot, 1, image_of("iface-1", "abi-new", 0x92)).unwrap()).to_equal(2)
+        val r = hot_swap_read_begin(slot).unwrap()
+        expect(r.state()).to_equal([2u8, 7u8, 0u8])
+        hot_swap_read_end(r)
+        step("an old-ABI image needs its own migration")
+        expect(hot_swap_try(slot, 2, image_of("iface-1", "abi-old", 0x93)).unwrap_err()).to_contain("SMF-E-UNIT-ABI")
+        expect(slot.current_generation()).to_equal(2)
+
+    it "refuses a migration that does not match both ABI digests":
+        val slot = loaded_slot([7u8])
+        val v1 = image_of("iface-1", "abi-new", 0x91)
+        step("wrong source ABI")
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-other", "abi-new")).unwrap_err()).to_contain("SMF-E-HOTSWAP-MIGRATION-ABI")
+        step("no ABI change at all")
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-old", "abi-old")).unwrap_err()).to_contain("SMF-E-HOTSWAP-MIGRATION-ABI")
+        step("target ABI is not the image's")
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-old", "abi-third")).unwrap_err()).to_contain("SMF-E-UNIT-ABI")
+        step("a changed interface is never migrated")
+        expect(hot_swap_try_migrate(slot, 0, image_of("iface-2", "abi-new", 0x91), migration("abi-old", "abi-new")).unwrap_err()).to_contain("SMF-E-UNIT-IFACE")
+        step("the plain swap still refuses the ABI change")
+        expect(hot_swap_try(slot, 0, v1).unwrap_err()).to_contain("SMF-E-UNIT-ABI")
+        expect_untouched(slot, [7u8])
+
+    it "leaves the slot untouched when the transform refuses the state":
+        val slot = loaded_slot([])
+        val failed = hot_swap_try_migrate(slot, 0, image_of("iface-1", "abi-new", 0x91), migration("abi-old", "abi-new")).unwrap_err()
+        expect(failed).to_equal("SMF-E-HOTSWAP-MIGRATION-FAILED: old state must be 1 byte, got 0")
+        expect_untouched(slot, [])
+
+    it "does not run the transform for a stale generation or a full table":
+        val slot = loaded_slot([7u8])
+        val v1 = image_of("iface-1", "abi-new", 0x91)
+        transform_calls = 0
+        step("stale generation")
+        expect(hot_swap_try_migrate(slot, 3, v1, migration("abi-old", "abi-new")).unwrap_err()).to_equal("SMF-E-HOTSWAP-STALE: generation 3 is no longer current")
+        expect(transform_calls).to_equal(0)
+        expect_untouched(slot, [7u8])
+        step("a reader keeps generation 0, and generation 8 needs its entry")
+        val held = hot_swap_read_begin(slot).unwrap()
+        var gen: i64 = 0
+        while gen < 7:
+            gen = hot_swap_try(slot, gen, image_of("iface-1", "abi-old", 0x92)).unwrap()
+        expect(hot_swap_try_migrate(slot, 7, v1, migration("abi-old", "abi-new")).unwrap_err()).to_equal("SMF-E-HOTSWAP-FULL: entry for generation 8 still holds generation 0; reclaim first")
+        expect(transform_calls).to_equal(0)
+        expect(slot.current_generation()).to_equal(7)
+        expect(slot.pinned.abi_digest).to_equal("abi-old")
+        step("once released and reclaimed, the same call migrates once")
+        hot_swap_read_end(held)
+        expect(hot_swap_reclaim(slot)).to_equal(7)
+        expect(hot_swap_try_migrate(slot, 7, v1, migration("abi-old", "abi-new")).unwrap()).to_equal(8)
+        expect(transform_calls).to_equal(1)
+
+    it "migrates the current generation's own state, step after step":
+        val slot = loaded_slot([7u8])
+        expect(hot_swap_try_migrate(slot, 0, image_of("iface-1", "abi-new", 0x91), migration("abi-old", "abi-new")).unwrap()).to_equal(1)
+        step("the next migration gets the 3-byte layout, not the first state")
+        val failed = hot_swap_try_migrate(slot, 1, image_of("iface-1", "abi-old", 0x92), migration("abi-new", "abi-old")).unwrap_err()
+        expect(failed).to_equal("SMF-E-HOTSWAP-MIGRATION-FAILED: old state must be 1 byte, got 3")
+        expect(slot.current_generation()).to_equal(1)
+        expect(slot.pinned.abi_digest).to_equal("abi-new")
+
+    it "rollback restores the old image, ABI pin and state":
+        val slot = loaded_slot([7u8])
+        val v1 = image_of("iface-1", "abi-new", 0x91)
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-old", "abi-new")).unwrap()).to_equal(1)
+        expect(hot_swap_rollback(slot, 1).unwrap()).to_equal(0)
+        expect_untouched(slot, [7u8])
+        step("the same migration can be retried")
+        expect(hot_swap_try_migrate(slot, 0, v1, migration("abi-old", "abi-new")).unwrap()).to_equal(1)
+        val r = hot_swap_read_begin(slot).unwrap()
+        expect(r.state()).to_equal([2u8, 7u8, 0u8])
+        hot_swap_read_end(r)
