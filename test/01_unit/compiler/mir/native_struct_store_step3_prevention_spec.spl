@@ -1,0 +1,370 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+"""
+# Step Three struct-store refill and release prevention spec
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Guards every soundness boundary of Step Three (zero UAF, zero double-free, zero
+false aliasing) under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+- self-assignment (`self.s = self.s`, `xs[i] = xs[i]`, `d[k] = d[k]`) is a safe no-op
+- class reference sharing vs struct value isolation across `me set_s`
+- untyped `list` (`[Any]`) stands down from `arr_struct_refill`
+- shallow-copied `Dict<K, Struct>` (`var d2 = d1; d2["k"] = e`) stands down from `dict_struct_refill` and `owned_dict_free_do` so `d1["k"]` is never clobbered or UAF'd
+- returning owned `Dict<K, Struct>` (with conditional early return of another dict) keeps returned dict live and frees unreturned dict
+- returning `Dict<K, Struct>?` stands down from exit-free
+- returning owned `[Struct]` (from `[e]` or `xs.push(e)`) or passing `[Struct]`/`Dict<K, Struct>` to a callee stands down from exit-free
+- returning `#deep` structs with `[Struct]` / `Dict` fields keeps inner containers live
+- `#deep` structs whose `[Struct]` or `Dict` field is replaced as a whole or passed to a call stand down
+- transient memory scopes with Step Three forms never double-free
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV3_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDict:
+    m: Dict<text, i64>
+    n: i64
+
+fn peek_list(xs: [S]) -> i64: xs.len()
+fn peek_dict(d: Dict<text, S>) -> i64: d.len()
+fn peek_sdict(m: Dict<text, i64>) -> i64: m.len()
+
+fn untyped_list_store(e: S) -> i64:
+    var any_xs: list = [S(a: 1, b: 2)]
+    any_xs[0] = e
+    any_xs.len()
+
+fn borrowed_list_elem_store(e: S) -> i64:
+    var xs: [S] = [S(a: 3, b: 4)]
+    val b = xs[0]
+    xs[0] = e
+    xs[0].a = 9
+    b.a * 100 + e.a * 10 + xs[0].a
+
+fn param_list_store(mut xs: [S], i: i64, e: S):
+    xs[i] = e
+
+fn borrowed_dict_elem_store(e: S) -> i64:
+    var d: Dict<text, S> = {"k": S(a: 3, b: 4)}
+    val b = d["k"]
+    d["k"] = e
+    d["k"].a = 9
+    b.a * 100 + e.a * 10 + d["k"].a
+
+fn deep_sarr_borrowed_elem(p: SArr) -> i64:
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p
+    val b = q.items[0]
+    q = p
+    b.a + q.items[0].a
+
+fn copied_dict_store(e: S) -> i64:
+    var d1: Dict<text, S> = {"k": S(a: 1, b: 2)}
+    var d2 = d1
+    d2["k"] = e
+    d1["k"].a + d2["k"].a
+
+fn passed_dict_store(e: S) -> i64:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    peek_dict(d)
+
+fn return_optional_dict(e: S, flag: bool) -> Dict<text, S>?:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    if flag:
+        return None
+    d
+
+fn deep_sarr_replaced(p: SArr, alt: [S]) -> i64:
+    var q = SArr(items: [], n: 0)
+    q = p
+    q.items = alt
+    q.items.len()
+
+fn deep_sarr_passed(p: SArr) -> i64:
+    var q = SArr(items: [], n: 0)
+    q = p
+    peek_list(q.items)
+
+fn deep_sdict_replaced(p: SDict, alt: Dict<text, i64>) -> i64:
+    var q = SDict(m: {}, n: 0)
+    q = p
+    q.m = alt
+    q.m.len()
+
+fn deep_sdict_passed(p: SDict) -> i64:
+    var q = SDict(m: {}, n: 0)
+    q = p
+    peek_sdict(q.m)
+
+fn main() -> i64: 0
+"""
+
+fn lower_prev3_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "prev3.spl", "prev3", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("prev3.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["prev3"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "prev3")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn prev3_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "prev3." + fn_name:
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+val PREV3_MIR = lower_prev3_aot(PREV3_MIR_SOURCE)
+
+val PREV3_NATIVE_PROGRAM = r"""extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDict:
+    m: Dict<text, i64>
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class Box:
+    var s: S
+
+impl Box:
+    me set_s(x: S):
+        self.s = x
+
+    me self_noop():
+        self.s = self.s
+
+impl H:
+    me set_s(x: S):
+        self.s = x
+
+fn opened() -> bool: rt_transient_array_scope_begin()
+fn closed() -> bool: rt_transient_array_scope_end()
+
+fn test_self_assign_and_sharing() -> i64:
+    var e = S(a: 4, b: 5)
+    var b = Box(s: S(a: 1, b: 2))
+    var alias = b
+    b.self_noop()
+    b.set_s(e)
+    b.s.a = 9
+    var h1 = H(s: S(a: 1, b: 2), n: 3)
+    var h2 = h1
+    h1.set_s(e)
+    h1.s.a = 8
+    alias.s.a * 1000 + h1.s.a * 100 + h2.s.a * 10 + e.a
+
+fn test_array_clone_and_self_assign() -> i64:
+    var xs: [S] = [S(a: 1, b: 2), S(a: 3, b: 4)]
+    var ys = xs
+    xs[0] = xs[0]
+    ys[0] = S(a: 9, b: 8)
+    xs[0].a * 100 + ys[0].a * 10 + xs[1].a
+
+fn test_dict_shallow_copy_isolation() -> i64:
+    var d1: Dict<text, S> = {"k": S(a: 1, b: 2)}
+    var d2 = d1
+    d2["k"] = S(a: 9, b: 8)
+    d1["k"].a * 10 + d2["k"].a
+
+fn pick_owned_dict(give_d: bool, e: S) -> Dict<text, S>:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    d["k"].a = 55
+    if not give_d:
+        return {"k": S(a: 99, b: 88)}
+    d
+
+fn return_opt_dict(e: S, flag: bool) -> Dict<text, S>?:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    d["k"].a = 77
+    if flag:
+        return None
+    d
+
+fn return_array_lit(e: S) -> [S]:
+    val xs = [e]
+    xs[0].a = 41
+    xs
+
+fn return_array_push(e: S) -> [S]:
+    var xs: [S] = []
+    xs.push(e)
+    xs[0].a = 62
+    xs
+
+fn pick_deep_sarr(give_q: bool, p: SArr) -> SArr:
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p
+    q.items[0].a = 33
+    q.items.push(S(a: 44, b: 55))
+    if not give_q:
+        return SArr(items: [S(a: 11, b: 22)], n: 9)
+    q
+
+fn pick_deep_sdicts(give_q: bool, p: SDictS) -> SDictS:
+    var q = SDictS(m: {}, n: 0)
+    q = p
+    q.m["x"].a = 66
+    q.m["y"] = S(a: 77, b: 88)
+    if not give_q:
+        return SDictS(m: {"x": S(a: 12, b: 13)}, n: 4)
+    q
+
+fn step3_scope_left_behind() -> i64:
+    val b = opened()
+    var box = Box(s: S(a: 1, b: 2))
+    var e = S(a: 3, b: 4)
+    box.set_s(e)
+    var xs: [S] = []
+    xs.push(e)
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    val p = SArr(items: [S(a: 5, b: 6)], n: 7)
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p
+    q.items[0].a = 9
+    val sum = box.s.a + xs[0].b + d["k"].a + p.items[0].a + q.items[0].a + q.n
+    val cl = closed()
+    val after = S(a: 10, b: 20)
+    if b and cl: sum + after.a else: -1
+
+fn test_borrowed_container_elems() -> i64:
+    var e = S(a: 1, b: 2)
+    var xs: [S] = [S(a: 3, b: 4)]
+    val bx = xs[0]
+    xs[0] = e
+    xs[0].a = 9
+    var d: Dict<text, S> = {"k": S(a: 3, b: 4)}
+    val bd = d["k"]
+    d["k"] = e
+    d["k"].a = 8
+    val p1 = SArr(items: [S(a: 5, b: 6)], n: 1)
+    val p2 = SArr(items: [S(a: 7, b: 8)], n: 2)
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p1
+    val bq = q.items[0]
+    q = p2
+    val pd1 = SDictS(m: {"a": S(a: 4, b: 5)}, n: 1)
+    val pd2 = SDictS(m: {"a": S(a: 6, b: 7)}, n: 2)
+    var qd = SDictS(m: {}, n: 0)
+    qd = pd1
+    val bqd = qd.m["a"]
+    qd = pd2
+    bx.a * 10000 + bd.a * 1000 + bq.a * 100 + bqd.a * 10 + e.a
+
+fn main() -> i64:
+    val e = S(a: 1, b: 2)
+    print "self_share: {test_self_assign_and_sharing()}"
+    print "arr_clone: {test_array_clone_and_self_assign()}"
+    print "dict_copy: {test_dict_shallow_copy_isolation()}"
+    val d1 = pick_owned_dict(true, e)
+    val d2 = pick_owned_dict(false, e)
+    print "pick_d: {d1[\"k\"].a} {d1[\"k\"].b} {d2[\"k\"].a} {e.a}"
+    val od1 = return_opt_dict(e, false)
+    val od2 = return_opt_dict(e, true)
+    val od1_a = if val dm = od1: dm["k"].a else: -1
+    val od2_a = if val dm = od2: dm["k"].a else: -1
+    print "opt_d: {od1_a} {od2_a} {e.a}"
+    val a1 = return_array_lit(e)
+    val a2 = return_array_push(e)
+    print "ret_arr: {a1[0].a} {a1[0].b} {a2[0].a} {a2[0].b} {e.a}"
+    val ps = SArr(items: [S(a: 5, b: 6)], n: 7)
+    val sa1 = pick_deep_sarr(true, ps)
+    val sa2 = pick_deep_sarr(false, ps)
+    print "deep_sa: {sa1.items[0].a} {sa1.items[1].a} {sa1.items.len()} {sa2.items[0].a} {ps.items[0].a} {ps.items.len()}"
+    val pds = SDictS(m: {"x": S(a: 5, b: 6)}, n: 7)
+    val ds1 = pick_deep_sdicts(true, pds)
+    val ds2 = pick_deep_sdicts(false, pds)
+    print "deep_ds: {ds1.m[\"x\"].a} {ds1.m[\"y\"].a} {ds2.m[\"x\"].a} {pds.m[\"x\"].a} {pds.m.len()}"
+    print "scope: {step3_scope_left_behind()} {step3_scope_left_behind()}"
+    print "borrowed: {test_borrowed_container_elems()}"
+    0
+"""
+
+val PREV3_NATIVE_EXPECTED = """self_share: 9814
+arr_clone: 193
+dict_copy: 19
+pick_d: 55 2 99 1
+opt_d: 77 -1 1
+ret_arr: 41 2 62 2 1
+deep_sa: 33 44 2 11 5 1
+deep_ds: 66 77 12 5 1
+scope: 41 41
+borrowed: 33541
+"""
+
+describe "Step Three struct-store safety stand-downs (MIR)":
+    it "refuses arr_struct_refill on untyped list, param list, and list with borrowed element":
+        for name in ["untyped_list_store", "borrowed_list_elem_store", "param_list_store"]:
+            expect(prev3_has_label(PREV3_MIR, name, "arr_struct_refill")).to_equal(false)
+
+    it "refuses dict_struct_refill and owned_dict_free_do on shallow-copied, passed, or element-borrowed dicts":
+        for name in ["copied_dict_store", "passed_dict_store", "borrowed_dict_elem_store"]:
+            expect(prev3_has_label(PREV3_MIR, name, "dict_struct_refill")).to_equal(false)
+            expect(prev3_has_label(PREV3_MIR, name, "owned_dict_free_do")).to_equal(false)
+
+    it "stands down from owned dict exit-free when returning through an Optional wrapper":
+        expect(prev3_has_label(PREV3_MIR, "return_optional_dict", "dict_struct_refill")).to_equal(true)
+        expect(prev3_has_label(PREV3_MIR, "return_optional_dict", "owned_dict_free_do")).to_equal(false)
+
+    it "refuses deep refill when [Struct] or Dict field is replaced, passed to a call, or element-borrowed":
+        for name in ["deep_sarr_replaced", "deep_sarr_passed", "deep_sarr_borrowed_elem", "deep_sdict_replaced", "deep_sdict_passed"]:
+            expect(prev3_has_label(PREV3_MIR, name, "struct_deep_refill")).to_equal(false)
+            expect(prev3_has_label(PREV3_MIR, name, "struct_refill_exit_free")).to_equal(false)
+
+describe "Step Three struct-store soundness under SIMPLE_MEM_HARDEN=1":
+    it "survives self-assign, class sharing, struct isolation, dict shallow-copy, returned containers, deep returns, and transient scopes":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        expect(native_program_output(PREV3_NATIVE_PROGRAM, "struct_store_step3_prevention")).to_equal(PREV3_NATIVE_EXPECTED)
