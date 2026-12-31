@@ -88,6 +88,8 @@ Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
 - Before the warning can be an error: `src/os/crypto/pbkdf2.spl` 83 and 96, `src/os/tls13/hkdf.spl` 136 and 137, and
   `src/os/crypto/rsa_pss.spl` 210 pass a `list` with the right elements. `src/os` belongs to `ormastes/simple-os`.
 - The copies are never freed, as for the typed form (see Cost). A repair of when lists are freed is prepared elsewhere.
+- A list of texts that comes out of an `any` is not checked at an `[i64]` place: `val xs: [i64] = v` with `v: any` holding `["hi"]`
+  (also as a part of a tuple) prints a number near 200 trillion. The interpreter does too. No memory fault under ASan.
 - A `val` read from a parameter changes when the caller passes the owner beside it: `fn f(xs: list, h: H)` with
   `val v = xs[0]`, then `h.set(60)`, called as `f(h.rows, h)`. A wrong value, not a memory fault (14 programs under ASan).
   - `rows: list` with inner lists, `set` does `self.rows[0][0] = n`: `v` is `[60]` instead of `[5]`. The interpreter gives 60 too.
