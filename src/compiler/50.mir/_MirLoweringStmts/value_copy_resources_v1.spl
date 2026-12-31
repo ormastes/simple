@@ -36,6 +36,7 @@ use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_bound_or_key_v1}
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
 use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -65,6 +66,42 @@ use compiler.mir._MirLoweringStmts.call_args_v1.*
 use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+
+@allow(primitive_api)  # reason: the ids that MIR lowering keys its symbols by
+fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
+    """The variables that `body` assigns (without those that start as a number literal) when it holds nothing that could change a list or
+    keep one: only values, reads, `len`, arithmetic, loops and conditions. None for any
+    other body; a kind that is not named here counts as other."""
+    var assigned: [i64] = []
+    var numbers: [i64] = []
+    var open: [HirNode] = hir_children_of_block(body)
+    var at = 0
+    while at < open.len():
+        val node = open[at]
+        at = at + 1
+        match node:
+            case HirNode.Type_(_): continue
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Assign(target, _, _): assigned.push(am_var_symbol(target))
+                    case HirStmtKind.Let(symbol, _, init):
+                        match init.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): numbers.push(symbol.id)
+                            case _: ()
+                    case HirStmtKind.Expr(_) | HirStmtKind.Block(_): ()
+                    case _: return None
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.UnitLit: ()
+                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Index(_, _) | HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _): ()
+                    case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.For(_, _, _, _) | HirExprKind.Range(_, _, _, _): ()
+                    case HirExprKind.Block(_) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _): ()
+                    case HirExprKind.MethodCall(_, method, args, _):
+                        if method != "len" or args.len() > 0: return None
+                    case _: return None
+            case _: return None
+        for child in hir_children_of(node): open.push(child)
+    Some(assigned.filter(\id: not numbers.contains(id)))
 
 struct ListWalkV1:
     """An open loop over a list: the index, the stored word, and the blocks to close it."""
@@ -1369,6 +1406,17 @@ impl MirLowering:
             return false
         true
 
+    fn copies_stored_structs_v1() -> bool:
+        """A value struct is copied when a place is stored, bound, pushed or inserted. The copy outlives the
+        function, so it needs a backend that builds an aggregate in a heap block (`heap_struct_aggregates`,
+        from the release passes of the build). CodegenPipeline (HIR-JIT) builds it in a stack slot: there the
+        stored copy would dangle, and the store keeps sharing the source."""
+        if self.m6_value_ownership_enabled_v1():
+            return true
+        if not self.heap_struct_aggregates or self.nogc_strict or self.current_fn_is_no_alloc:
+            return false
+        self.current_gpu_kernel_target == "" and not self.m6_module_or_target_is_noalloc_v1()
+
     fn m6_in_pointer_identity_context_v1() -> bool:
         self.m6_pointer_identity_depth > 0
 
@@ -1391,6 +1439,25 @@ impl MirLowering:
         if self.array_release_syms.contains(sym_id) or self.returned_struct_release_syms.contains(sym_id) or self.literal_struct_release_syms.contains(sym_id) or self.literal_object_release_syms.contains(sym_id):
             self.object_release_revoked_syms[sym_id] = true
         true
+
+    @allow(primitive_api)  # reason: a yes-or-no question about the function being lowered
+    fn function_only_reads_lists_v1() -> bool:
+        """The function being lowered returns a number or nothing, assigns only numbers and
+        changes no list: a list that it reads out of a `list` needs no copy of its own."""
+        match self.accessor_tests_result.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Unit: ()
+            case _: return false
+        if val body = self.any_list_body:
+            if val assigned = assigned_symbols_of_reader_v1(body):
+                for symbol_id in assigned:
+                    if self.global_symbol_ids.contains(symbol_id): return false
+                    val declared = self.symbols.get_symbol_type_raw(symbol_id)
+                    if declared.is_none(): return false
+                    match declared.unwrap().kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+                        case _: return false
+                return true
+        false
 
     me own_list_behind_any_v1(word: LocalId) -> LocalId:
         """The word of an element of a `list`, with a copy of its own when it holds
@@ -1543,7 +1610,7 @@ impl MirLowering:
         value_local
 
     me m6_materialize_stored_record_v1(expr: HirExpr, value_local: LocalId) -> LocalId:
-        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+        if not self.copies_stored_structs_v1() or self.m6_in_pointer_identity_context_v1():
             return value_local
         if self.local_hir_type_isolation_state(value_local.id) == 1:
             return value_local

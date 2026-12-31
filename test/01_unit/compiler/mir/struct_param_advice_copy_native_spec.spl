@@ -1,0 +1,186 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# A struct argument keeps its value while advice or a called function changes the caller's variable
+
+A function may read a by-value struct parameter without copying its lists when
+nothing it runs can write to them. Advice is woven in after that decision, so a
+program with advice keeps the copy. The programs go through the real driver,
+weaving included.
+Row: `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.mir.mir_data.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_ir_output, native_program_output}
+
+val PROGRAM = """
+struct Item:
+    num: i64
+    den: i64
+
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+
+var shared: Names = Names(at: {}, values: [])
+
+fn change_shared():
+    shared.values[0].num = shared.values[0].num + 100
+
+fn helper(key: text) -> i64: key.len()
+
+fn calls_helper(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val more = helper(key)
+    stack.push(names.values[0])
+    stack[0].num + more
+
+fn reads_field(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val place = names.at[key]
+    stack.push(names.values[place])
+    stack[0].num
+
+fn main() -> i64:
+    shared = Names(at: {"a": 0}, values: [Item(num: 5, den: 1)])
+    print "helper {calls_helper(shared, "a")} then {shared.values[0].num}"
+    shared = Names(at: {"a": 0}, values: [Item(num: 5, den: 1)])
+    print "field {reads_field(shared, "a")} then {shared.values[0].num}"
+    0
+"""
+val HELPER_ADVICE = """
+on pc{ execution(* helper(..)) } use change_shared before priority 10
+"""
+val FIELD_ADVICE = """
+on pc{ get(Names.at) } use change_shared before priority 10
+"""
+
+val CALLED_WRITES = """
+struct Q:
+    num: i64
+    name: text
+
+struct P:
+    qs: [Q]
+    ns: [i64]
+
+class G:
+    p: P
+
+fn mk(n: i64) -> P: P(qs: [Q(num: n, name: "nm{n}"), Q(num: n + 1, name: "nx{n}")], ns: [n, n + 1])
+var g = G(p: mk(1))
+
+fn write_number(): g.p.qs[0].num = 50
+fn write_text(): g.p.qs[0].name = "new{g.p.ns[0]}"
+fn write_entry(): g.p.qs[0] = Q(num: 9, name: "n{g.p.ns[0]}")
+fn write_push():
+    for i in 0..40: g.p.qs.push(Q(num: i, name: "p{i}"))
+fn write_pop(): g.p.qs.pop()
+
+fn seen(p: P) -> text: "{p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+
+fn number(p: P) -> text:
+    val q = p.qs[0]
+    write_number()
+    "{q.num} {p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+fn name(p: P) -> text:
+    val q = p.qs[0]
+    write_text()
+    "{q.name} {p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+fn entry(p: P) -> text:
+    val q = p.qs[0]
+    write_entry()
+    "{q.num} {p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+fn push(p: P) -> text:
+    val q = p.qs[0]
+    write_push()
+    "{q.num} {p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+fn pop(p: P) -> text:
+    val q = p.qs[0]
+    write_pop()
+    "{q.num} {p.qs.len()} {p.qs[0].num} {p.qs[0].name}"
+
+fn main() -> i64:
+    print "number {number(g.p)}, then {seen(g.p)}"
+    g.p = mk(1)
+    print "name {name(g.p)}, then {seen(g.p)}"
+    g.p = mk(1)
+    print "entry {entry(g.p)}, then {seen(g.p)}"
+    g.p = mk(1)
+    print "push {push(g.p)}, then {seen(g.p)}"
+    g.p = mk(1)
+    print "pop {pop(g.p)}, then {seen(g.p)}"
+    0
+"""
+
+fn copies_in(ir: text, function: text) -> i64:
+    var inside = false
+    var count = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "): inside = line.contains("." + function + "(")
+        elif inside and (line.contains("@rt_array_copy(") or line.contains("@rt_dict_new(")): count = count + 1
+    count
+
+fn driver_ir(source: text, name: text) -> text:
+    """The LLVM text of the program after the driver lowered and wove it, or its first error."""
+    val path = "build/test/{name}.spl"
+    if not file_write(path, source): return "cannot write {path}"
+    # A coverage run of this spec must not put its probes into the program.
+    val mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+    env_set("SIMPLE_MCDC_MODE", "off")
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.backend = "llvm"
+    opts.input_files = [path]
+    var driver = compiler_driver_create(opts)
+    val (_, _loaded) = driver.load_sources_impl()
+    val (_, _parsed) = driver.parse_all_impl()
+    val (_, _checked) = driver.lower_and_check_impl()
+    val _mir = driver.lower_to_mir_for_explicit_target(driver_mir_target_context(opts))
+    driver.weave_aop_for_explicit_compilation()
+    env_set("SIMPLE_MCDC_MODE", mcdc)
+    if driver.ctx.error_count() > 0: return "driver: " + driver.ctx.error_message_at(0)
+    if driver.ctx.mir_modules.len() != 1: return "modules: {driver.ctx.mir_modules.len()}"
+    for key in driver.ctx.mir_modules.keys():
+        val module: MirModule = driver.ctx.mir_modules[key]
+        var llvm = MirToLlvm.create(key, CodegenTarget.Host, None)
+        val ir = llvm.translate_module(module)
+        if llvm.codegen_errors.len() > 0: return "llvm: " + llvm.codegen_errors[0]
+        val at = ir.index_of(".main(") ?? -1
+        if at < 0: return ir
+        var start = at
+        while ir.substring(start - 1, start) != "@": start = start - 1
+        return ir.replace("@" + ir.substring(start, at) + ".main(", "@__simple_main(")
+    ""
+
+describe "a struct argument while the caller's variable changes":
+    it "keeps its value when advice on a helper changes the caller's variable":
+        step("Build with advice before the helper and run")
+        expect(native_ir_output([driver_ir(PROGRAM + HELPER_ADVICE, "param_advice_helper")], "param_advice_helper")).to_equal(
+            "helper 6 then 105\nfield 5 then 5\n")
+
+    it "keeps its value when advice on a field read changes the caller's variable":
+        step("Build with advice before each read of the field and run")
+        expect(native_ir_output([driver_ir(PROGRAM + FIELD_ADVICE, "param_advice_field")], "param_advice_field")).to_equal(
+            "helper 6 then 5\nfield 5 then 105\n")
+
+    it "is not copied in the same program without advice":
+        step("Build without advice, count the copies and run")
+        val ir = driver_ir(PROGRAM, "param_advice_none")
+        expect(copies_in(ir, "calls_helper")).to_equal(0)
+        expect(copies_in(ir, "reads_field")).to_equal(0)
+        expect(native_ir_output([ir], "param_advice_none")).to_equal("helper 6 then 5\nfield 5 then 5\n")
+
+    it "keeps its value when a function it calls changes the caller's variable":
+        step("Write a number, a text and a whole entry, push and pop, each in a called function")
+        expect(native_program_output(CALLED_WRITES, "param_called_writes")).to_equal([
+            "number 1 2 1 nm1, then 2 50 nm1", "name nm1 2 1 nm1, then 2 1 new1", "entry 1 2 1 nm1, then 2 9 n1",
+            "push 1 2 1 nm1, then 42 1 nm1", "pop 1 2 1 nm1, then 1 1 nm1", ""].join("\n"))

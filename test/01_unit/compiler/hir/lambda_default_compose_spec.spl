@@ -1,0 +1,65 @@
+# @cover src/compiler_rust/compiler/src/interpreter/expr/ops.rs
+# @req REQ-SSPEC-COMPILER
+"""An omitted argument of `f >> g` and `g << f` takes the default of `f`, also
+when that default reads other names. Before, such a default was dropped and `f`
+got nil. Bug: composition_drops_default_that_reads_names_2026-12-31.
+"""
+
+use std.spec.{describe, it, expect}
+
+val BASE = 4
+
+fn base() -> i64: BASE
+fn from_call(x: i64 = base()) -> i64: x * 10
+fn from_module(x: i64, y: i64 = BASE) -> i64: x * 10 + y
+fn shown(n: i64) -> text: "got {n}"
+
+fn scaled() -> fn(i64) -> i64:
+    val k = 6
+    val f = \x, y = k: x * 10 + y
+    f >> (\n: n)
+
+describe "defaults of a composed function":
+    it "reads an earlier parameter":
+        val f = \x, y = x + 1: x * 10 + y
+        val h = f >> shown
+        expect(h(1)).to_equal("got 12")
+        expect(h(1, 5)).to_equal("got 15")
+        val back = shown << f
+        expect(back(2)).to_equal("got 23")
+
+    it "reads the parameters before it, one after the other":
+        val f = \x, y = x + 1, z = x + y: x * 100 + y * 10 + z
+        val h = f >> shown
+        expect(h(1)).to_equal("got 123")
+        expect(h(1, 5)).to_equal("got 156")
+        expect(h(1, 5, 9)).to_equal("got 159")
+
+    it "reads a captured name of the inner function":
+        val k = 9
+        expect(k).to_equal(9)
+        val h = scaled()
+        expect(h(1)).to_equal(16)
+        val f = \x = k: x
+        expect((f >> shown)()).to_equal("got 9")
+
+    it "reads a module value or calls a function":
+        val h = from_call >> shown
+        expect(h()).to_equal("got 40")
+        expect(h(1)).to_equal("got 10")
+        val m = from_module >> shown
+        expect(m(1)).to_equal("got 14")
+        expect(m(1, 2)).to_equal("got 12")
+
+    it "fills the default through a second composition and a built-in":
+        val f = \x, y = x + 1: x * 10 + y
+        val same = \n: n
+        val h = (f >> same) >> shown
+        expect(h(1)).to_equal("got 12")
+        expect([1, 2].map(f >> same)).to_equal([12, 23])
+
+    it "evaluates the default only when the argument is omitted":
+        val none: [i64] = []
+        val f = \x = none[3]: x
+        val h = f >> shown
+        expect(h(5)).to_equal("got 5")

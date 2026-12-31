@@ -15,6 +15,7 @@ in an `[i64]` place was not checked, so the bytes of an address came out of a te
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_native_ir}
 use test.helpers.native_program_run.{native_program_build, native_program_run_case}
 
 val OWN_COPY_SRC = """extern fn native_program_case() -> i64
@@ -139,6 +140,8 @@ fn total(xs: [i64]) -> i64:
     for x in xs: s = s + x
     s
 
+fn count(xs: [i64]) -> i64: xs.len()
+
 impl Summed for C:
     fn sum(xs: [i64]) -> i64: total(xs)
 
@@ -218,8 +221,125 @@ fn main() -> i64:
     val unsigned: [u64] = [1, 2]
     val from_unsigned: list = unsigned
     if n == 18: print "{total(from_unsigned)}"
+    if n == 19:
+        var late: list = []
+        for i in 0..100: late.push(i)
+        late[99] = 2.5
+        print "{count(late)}"
+    if n == 20: print "{count(bytes)}"
     0
 """
+
+val REASSIGNED_SRC = """extern fn native_program_case() -> i64
+
+fn s1(v: list, t: [[i64]]) -> [i64]:
+    var r = v[0]
+    r = t.get(0) ?? []
+    r
+
+fn l1(v: list, t: [[i64]], n: i64) -> [i64]:
+    var r = v[0]
+    var i = 0
+    while i < n:
+        if i == 1: return r
+        r = t.get(0) ?? []
+        i = i + 1
+    r
+
+fn arm(v: list, t: [[i64]], n: i64) -> [i64]:
+    var r = v[0]
+    match n:
+        case 1: r = t.get(0) ?? []
+        case _: r.push(5)
+    r
+
+fn twice(v: list, t: [[i64]]) -> i64:
+    var r = v[0]
+    r = t.get(0) ?? []
+    r = [1]
+    for i in 0..300:
+        r = t.get(0) ?? []
+        r = [i]
+    r[0]
+
+fn later(v: list, w: [i64]) -> [i64]:
+    var r = v[0]
+    r = w
+    r
+
+fn main() -> i64:
+    val n = native_program_case()
+    val s = [[5, 6], [7, 8]]
+    var t = [[10, 20], [30, 40]]
+    var x: [i64] = [0, 0]
+    if n == 0: x = s1(s, t)
+    if n == 1: x = l1(s, t, 2)
+    if n == 2: x = l1(s, t, 1)
+    if n == 3: x = l1(s, t, 0)
+    if n == 4: x = arm(s, t, 1)
+    if n == 5: x = arm(s, t, 2)
+    if n == 6: x[0] = twice(s, t)
+    if n == 7: x = later(s, t[0])
+    x[1] = 77
+    print "{x[0]} {x[1]} {t[0][0]} {t[0][1]} {s[0][0]} {s[0][1]}"
+    0
+"""
+
+val READER_SRC = """extern fn native_program_case() -> i64
+fn grow(v: list) -> i64:
+    var r = v[0]
+    r[0]
+fn sum(v: list) -> i64:
+    var r = v[0]
+    var s = 0
+    for i in 0..r.len(): s = s + r[i]
+    s
+fn each(v: list) -> i64:
+    var r = v[0]
+    var s = 0
+    for x in r: s = s + x
+    if s > 5: return r[1]
+    s
+fn after(v: list) -> i64:
+    var r = v[0]
+    v[0][0] = 9
+    r[0]
+fn gone(w: list) -> i64:
+    var v = w
+    var r = v[0]
+    v = [[8, 8]]
+    r[0]
+fn grown(v: list) -> i64:
+    var r = v[0]
+    r.push(4)
+    r.len()
+fn put(v: list) -> i64:
+    var r = v[0]
+    r[0] = 50
+    r[0]
+var kept: list = []
+fn hold(v: list) -> i64:
+    var r = v[0]
+    kept = r
+    r[0]
+fn main() -> i64:
+    val n = native_program_case()
+    val s = [[5, 6], [7, 8]]
+    if n == 0: print "{grow(s)} {sum(s)} {each(s)}"
+    if n == 1: print "{after(s)}"
+    if n == 2: print "{gone(s)} {s[0][0]}"
+    if n == 3: print "{grown(s)} {s[0].len()}"
+    if n == 4: print "{put(s)} {s[0][0]}"
+    if n == 5:
+        val h = hold(s)
+        kept[0] = 70
+        print "{h} {s[0][0]}"
+    0
+"""
+
+fn body_of(ir: text, name: text) -> text:
+    val from_name = ir.split("." + name + "(")[1]
+    from_name.split("\n}")[0]
 
 describe "a list behind Any, native":
     if host_os() != "linux":
@@ -246,3 +366,22 @@ describe "a list behind Any, native":
         it "stops when the packed storage of bytes or u64 enters an [i64] place":
             for n in [10, 18]:
                 expect("{n}: " + native_program_run_case("list_in_integer_place", n)).to_contain("storage of another number type")
+
+        it "copies at a return when the variable got another list in between":
+            expect(native_program_build(REASSIGNED_SRC, "list_behind_any_reassigned")).to_equal("")
+            val first = ["10", "10", "10", "5", "10", "5", "299", "10"]
+            for n in 0..first.len():
+                expect("{n}: " + native_program_run_case("list_behind_any_reassigned", n)).to_equal("{n}: " + first[n] + " 77 10 20 5 6\n")
+
+        it "reads without a copy only in a function that changes and keeps no list":
+            expect(native_program_build(READER_SRC, "list_behind_any_reader")).to_equal("")
+            val wanted = ["5 11 6", "5", "5 5", "3 2", "50 5", "5 5"]
+            for n in 0..wanted.len():
+                expect("{n}: " + native_program_run_case("list_behind_any_reader", n)).to_equal("{n}: " + wanted[n] + "\n")
+            val ir = ae_native_ir(READER_SRC, true)
+            for name in ["grow", "sum", "each"]: expect(body_of(ir, name)).to_not_contain("rt_array_copy")
+            for name in ["after", "gone", "grown", "put", "hold"]: expect(body_of(ir, name)).to_contain("rt_array_copy")
+
+        it "checks where the list enters, also when it is only counted":
+            expect(native_program_run_case("list_in_integer_place", 19)).to_contain("list element is not an integer")
+            expect(native_program_run_case("list_in_integer_place", 20)).to_contain("storage of another number type")
