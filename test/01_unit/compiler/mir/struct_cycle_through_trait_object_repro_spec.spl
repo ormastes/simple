@@ -1,0 +1,95 @@
+# Covers: src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/native_trait_thunks.spl
+"""
+Reproducer spec for `struct_cycle_through_trait_object_copied_whole_2026-12-31`:
+building a chain where `A` holds `Tr?` and `impl Tr for B` holds `A?` must NOT
+copy the entire chain built so far on every store (quadratic O(N^2) allocations
+and memory). Both N=300 and N=1,500 must walk every link with exact values and
+stay within linear RSS/time bounds.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val bsd_marker = "maximum resident set size"
+    for line in stderr_text.split("\n"):
+        if line.contains(bsd_marker):
+            val trimmed = line.trim()
+            val num_str = trimmed.split(" ")[0].trim()
+            val raw = num_str.to_int() ?? -1
+            if raw > 0:
+                return if host_os() == "macos": raw / 1024 else: raw
+    -1
+
+fn make_chain_program(n: i64) -> text:
+    val n_str = n.to_text()
+    """
+trait Tr:
+    fn val() -> i64
+    fn next_a() -> A?
+struct A:
+    v: i64
+    p: i64
+    q: i64
+    b: Tr?
+struct B:
+    v: i64
+    p: i64
+    q: i64
+    a: A?
+impl Tr for B:
+    fn val() -> i64: self.v
+    fn next_a() -> A?: self.a
+fn main() -> i64:
+    val limit = """ + n_str + """
+    var a = A(v: 0, p: 0, q: 0, b: None)
+    for i in 0..limit:
+        val b = B(v: i, p: 0, q: 0, a: Some(a))
+        a = A(v: i, p: 0, q: 0, b: Some(b))
+    var cur: A? = Some(a)
+    var count = 0
+    var sum = 0
+    var ok = 1
+    var expected = limit - 1
+    while true:
+        if val node = cur:
+            if val tb = node.b:
+                if node.v != expected or tb.val() != expected:
+                    ok = 0
+                sum = sum + node.v
+                count = count + 1
+                expected = expected - 1
+                cur = tb.next_a()
+            else:
+                if node.v != 0:
+                    ok = 0
+                break
+        else:
+            break
+    print "{a.v},{count},{sum},{ok}"
+    0
+"""
+
+fn run_timed_cost(name: text, source: text, expected: text, limit_kb: i64):
+    expect(native_program_build(source, name)).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", [time_flag, exe], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    print "[repro {name}] peak_rss_kb={peak} limit_kb={limit_kb}"
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+describe "struct cycle through trait object build cost (repro)":
+    it "builds and walks a 300-link A -> Tr? -> B -> A? chain with bounded memory":
+        run_timed_cost("struct_cycle_trait_repro_300", make_chain_program(300), "299,300,44850,1", 16384)
+
+    it "builds and walks a 1500-link A -> Tr? -> B -> A? chain with linear memory":
+        run_timed_cost("struct_cycle_trait_repro_1500", make_chain_program(1500), "1499,1500,1124250,1", 24576)
