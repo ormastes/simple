@@ -5,9 +5,11 @@ it never receives the token or transport error text.
 """
 
 use std.common.incident.github_adapter_v1.{GitHubPublishModeV1}
+use std.common.types.{Millis}
+use std.nogc_sync_mut.http_client.{
+    create_request, request_add_header, request_set_body, response_get_header, send_request_with_timeout
+}
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
-use std.nogc_sync_mut.io.http_sffi.{http_request_v2_raw}
 
 const _API: text = "https://api.github.com"
 const _TOKEN_ENV: text = "SIMPLE_INCIDENT_GITHUB_TOKEN"
@@ -23,14 +25,16 @@ pub struct GitHubExchangeResponseV1:
 pub trait GitHubExchangeV1:
     me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1
 
-@allow(primitive_api)  # reason: seconds exactly as the HTTP header carries them
-pub fn github_retry_after_s_v1(raw_headers: text) -> i64:
-    for line in raw_headers.split("\n"):
-        val colon = line.index_of(":") ?? -1
-        if colon > 0 and line.substring(0, colon).trim().lower() == "retry-after":
-            val seconds = line.substring(colon + 1).trim().parse_i64() ?? 0
-            return if seconds < 0: 0 elif seconds > 86400: 86400 else: seconds
-    0
+fn _retry_after_s(value: text) -> i64:
+    val seconds = value.trim().parse_i64() ?? 0
+    if seconds < 0: 0 elif seconds > 86400: 86400 else: seconds
+
+pub fn github_exchange_response_v1(raw: (i64, text, list, text)) -> GitHubExchangeResponseV1:
+    """What the worker may see of an http_client response: never the error text."""
+    if raw.0 < 0:
+        return GitHubExchangeResponseV1(status: -1, retry_after_s: 0, body: "")
+    GitHubExchangeResponseV1(status: raw.0,
+        retry_after_s: _retry_after_s(response_get_header(raw, "Retry-After") ?? ""), body: raw.3)
 
 pub class HttpsGitHubExchangeV1:
     token: text
@@ -46,17 +50,13 @@ pub class HttpsGitHubExchangeV1:
 
 impl GitHubExchangeV1 for HttpsGitHubExchangeV1:
     me send(method: text, path: text, json_body: text) -> GitHubExchangeResponseV1:
-        val headers: [text] = [
-            "Authorization: Bearer " + self.token,
-            "Accept: application/vnd.github+json",
-            "Content-Type: application/json",
-            "User-Agent: simple-incident-worker",
-            "X-GitHub-Api-Version: 2022-11-28"
-        ]
-        val raw = http_request_v2_raw(method, _API + path, headers, json_body.bytes(), _TIMEOUT_MS)
-        if raw.4 != "":
-            return GitHubExchangeResponseV1(status: -1, retry_after_s: 0, body: "")
-        val body = match io_legacy_utf8(raw.3):
-            case Ok(value): value
-            case Err(_): ""
-        GitHubExchangeResponseV1(status: raw.0, retry_after_s: github_retry_after_s_v1(raw.2), body: body)
+        var request = request_set_body(create_request(method, _API + path), json_body)
+        for header in [
+            ("Authorization", "Bearer " + self.token),
+            ("Accept", "application/vnd.github+json"),
+            ("Content-Type", "application/json"),
+            ("User-Agent", "simple-incident-worker"),
+            ("X-GitHub-Api-Version", "2022-11-28")
+        ]:
+            request = request_add_header(request, header.0, header.1)
+        github_exchange_response_v1(send_request_with_timeout(request, Millis(value: _TIMEOUT_MS)))
