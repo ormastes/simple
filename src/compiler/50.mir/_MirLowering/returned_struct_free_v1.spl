@@ -328,6 +328,25 @@ fn rsf_struct_layout_key_v1(
         return info.name
     ""
 
+fn rsf_expr_is_none_lit_v1(expr: HirExpr, symbols: SymbolTable) -> bool:
+    match expr.kind:
+        case HirExprKind.NilLit:
+            true
+        case HirExprKind.NamedVar(sym, name):
+            if name == "None":
+                return true
+            if val info = symbols.get_symbol_raw(sym.id):
+                return info.name == "None"
+            false
+        case HirExprKind.Var(sym):
+            if val info = symbols.get_symbol_raw(sym.id):
+                return info.name == "None"
+            false
+        case HirExprKind.EnumLit(_, variant, payload_opt):
+            not payload_opt.? and variant == "None"
+        case _:
+            false
+
 fn rsf_lookup_struct_field_hir_type_v1(
     owner_key: text,
     field_name: text,
@@ -412,13 +431,37 @@ fn rsf_resolve_expr_hir_type_v1(
                         return Some(opt_inner)
                     case _: ()
             return None
-        case HirExprKind.NullCoalesce(left, _):
+        case HirExprKind.NullCoalesce(left, right):
             if val left_ty = rsf_resolve_expr_hir_type_v1(left, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
                 match left_ty.kind:
                     case HirTypeKind.Optional(opt_inner):
-                        return Some(opt_inner)
+                        if rsf_expr_is_none_lit_v1(right, symbols):
+                            return Some(left_ty)
+                        val right_ty_opt = rsf_resolve_expr_hir_type_v1(right, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types)
+                        if not right_ty_opt.?:
+                            return Some(left_ty)
+                        val right_ty = right_ty_opt.unwrap()
+                        if not rsf_hir_type_is_resolved_v1(right_ty):
+                            return Some(left_ty)
+                        match right_ty.kind:
+                            case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                return Some(left_ty)
+                            case _:
+                                return Some(opt_inner)
                     case _:
-                        return Some(left_ty)
+                        if rsf_expr_is_none_lit_v1(right, symbols):
+                            return None
+                        val right_ty_opt = rsf_resolve_expr_hir_type_v1(right, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types)
+                        if not right_ty_opt.?:
+                            return None
+                        val right_ty = right_ty_opt.unwrap()
+                        if not rsf_hir_type_is_resolved_v1(right_ty):
+                            return None
+                        match right_ty.kind:
+                            case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                return None
+                            case _:
+                                return Some(left_ty)
             return None
         case HirExprKind.Binary(op, left, _):
             val bin_op: HirBinOp = op
@@ -737,9 +780,11 @@ fn rsf_assign_target_copies_value_struct_v1(
                 return rsf_slot_accepts_m6_struct_copy_v1(target_ty, symbols, false)
             false
         case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
-            if val info = symbols.get_symbol_raw(sym.id):
-                if info.kind == SymbolKind.Parameter:
-                    return false
+            val info_opt = symbols.get_symbol_raw(sym.id)
+            if not info_opt.?:
+                return false
+            if info_opt.unwrap().kind == SymbolKind.Parameter:
+                return false
             if val target_ty = rsf_resolve_expr_hir_type_v1(target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
                 return rsf_slot_accepts_m6_struct_copy_v1(target_ty, symbols, false)
             false
@@ -811,9 +856,41 @@ fn rsf_param_is_container_read_only_v1(
                                     resolved_let_ty = rsf_resolve_expr_hir_type_v1(init, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
                                 if not resolved_let_ty.?:
                                     match init.kind:
-                                        case HirExprKind.ArrayLit(_, elem_opt):
-                                            val elem_ty = elem_opt ?? HirType(kind: HirTypeKind.Infer(0, 0), span: init.span)
-                                            resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(elem_ty, None), span: init.span))
+                                        case HirExprKind.ArrayLit(elems, elem_opt):
+                                            var has_resolved_elem = false
+                                            if val explicit_el = elem_opt:
+                                                if rsf_hir_type_is_resolved_v1(explicit_el):
+                                                    resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(explicit_el, None), span: init.span))
+                                                    has_resolved_elem = true
+                                            if not has_resolved_elem:
+                                                if elems.len() == 0:
+                                                    resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Infer(0, 0), span: init.span), None), span: init.span))
+                                                else:
+                                                    if val first_el_ty = rsf_resolve_expr_hir_type_v1(elems[0], target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                                        var all_elems_ok = rsf_hir_type_is_resolved_v1(first_el_ty)
+                                                        var ei = 1
+                                                        while all_elems_ok and ei < elems.len():
+                                                            val next_ty_opt = rsf_resolve_expr_hir_type_v1(elems[ei], target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+                                                            if not next_ty_opt.?:
+                                                                all_elems_ok = false
+                                                            else:
+                                                                val next_ty = next_ty_opt.unwrap()
+                                                                if not rsf_hir_type_is_resolved_v1(next_ty):
+                                                                    all_elems_ok = false
+                                                                else:
+                                                                    match next_ty.kind:
+                                                                        case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                                                            all_elems_ok = false
+                                                                        case HirTypeKind.Named(nsym, _):
+                                                                            if val ninfo = symbols.get_symbol_raw(nsym.id):
+                                                                                if ninfo.kind == SymbolKind.Trait:
+                                                                                    all_elems_ok = false
+                                                                            else:
+                                                                                all_elems_ok = false
+                                                                        case _: ()
+                                                            ei = ei + 1
+                                                        if all_elems_ok:
+                                                            resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(first_el_ty, None), span: init.span))
                                         case _: ()
                                 if val rlt = resolved_let_ty:
                                     inferred_sym_types[let_sym.id] = rlt
