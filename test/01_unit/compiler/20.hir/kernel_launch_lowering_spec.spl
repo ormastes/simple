@@ -1,0 +1,123 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/kernel_launch.spl
+# Tracks: doc/08_tracking/bug/kernel_launch_grammar_no_stream_slot_2026-08-25.md
+# The pure-Simple HIR lowers `k<<<grid, block[, stream][, shared]>>>(args)` to
+# `gpu_launch_emulated(grid, block, \: k(args))`, as the Rust seed does. Before
+# this every launch died as "unsupported expression kind".
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val LAUNCHER = "fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:\n    0\n"
+val DECLS = "struct CudaStream:\n    handle: i64\n" +
+    "struct Other:\n    size: i64\n" +
+    "fn k(n: i64):\n    print \"k\"\n"
+
+fn expr_shape(e: HirExpr) -> text:
+    match e.kind:
+        case HirExprKind.IntLit(v, _): "{v}"
+        case HirExprKind.StringLit(s, _): "text"
+        case HirExprKind.NamedVar(_, name): name
+        case HirExprKind.Var(_): "var"
+        case HirExprKind.TupleLit(items): "(" + exprs_shape(items) + ")"
+        case HirExprKind.ConvertCall(inner, _): "i64<" + expr_shape(inner) + ">"
+        case HirExprKind.Lambda(params, body, _): "fn/{params.len()}[" + expr_shape(body) + "]"
+        case HirExprKind.Block(b): "Block[" + block_shape(b) + "]"
+        case HirExprKind.Error: "Error"
+        case HirExprKind.Call(callee, args, _):
+            var parts: [HirExpr] = []
+            for a in args:
+                parts.push(a.value)
+            expr_shape(callee) + "(" + exprs_shape(parts) + ")"
+        case _: "Other"
+
+fn exprs_shape(items: [HirExpr]) -> text:
+    var parts: [text] = []
+    for item in items:
+        parts.push(expr_shape(item))
+    parts.join(", ")
+
+fn block_shape(b: HirBlock) -> text:
+    var out: [text] = []
+    for s in b.stmts:
+        match s.kind:
+            case HirStmtKind.Expr(e): out.push(expr_shape(e))
+            case HirStmtKind.Let(_, _, init): out.push("let " + expr_shape(init))
+            case _: out.push("Other")
+    if b.has:
+        out.push("-> " + expr_shape(b.value))
+    out.join("; ")
+
+# [hard errors joined, body shape] of `fn probe(<params>): <body>`.
+fn lower_with(decls: text, params: text, body: text) -> [text]:
+    val src = decls + "fn probe(" + params + "):\n    " + body + "\n"
+    val parsed = parse_full_frontend(src, "testdata/kernel_launch.spl", "kernel_launch", Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/kernel_launch.spl")
+    val module = lowering.lower_module(parsed)
+    var hard: [text] = []
+    for i in 0..lowering.diagnostic_recovered.len():
+        if not lowering.diagnostic_recovered[i]:
+            hard.push(lowering.errors[i].message)
+    var shape = ""
+    for f in module.functions.values():
+        if f.name == "probe":
+            shape = block_shape(f.body)
+    [hard.join("; "), shape]
+
+fn lower(params: text, body: text) -> [text]:
+    lower_with(LAUNCHER + DECLS, params, body)
+
+describe "kernel launch HIR lowering":
+    it "lowers a launch without the optional slots to the host executor call":
+        expect(lower("", "k<<<grid: 2, block: 4>>>(5)")).to_equal(
+            ["", "gpu_launch_emulated((2, 1, 1), (4, 1, 1), fn/0[k(5)])"])
+        expect(lower("", "k<<<(2, 3, 4), (5, 6, 7)>>>(5)")).to_equal(
+            ["", "gpu_launch_emulated((2, 3, 4), (5, 6, 7), fn/0[k(5)])"])
+
+    it "evaluates shared and stream before the launch and keeps them out of the kernel arguments":
+        expect(lower("", "k<<<grid: 2, block: 1, stream: 7, shared: 64>>>(5)")).to_equal(
+            ["", "Block[64; 7; -> gpu_launch_emulated((2, 1, 1), (1, 1, 1), fn/0[k(5)])]"])
+        expect(lower("s: CudaStream", "k<<<grid: 2, block: 1, stream: s>>>(5)")).to_equal(
+            ["", "Block[s; -> gpu_launch_emulated((2, 1, 1), (1, 1, 1), fn/0[k(5)])]"])
+
+    it "lowers a launch in value position":
+        expect(lower("", "val n = k<<<grid: 2, block: 1>>>(5)")).to_equal(
+            ["", "let gpu_launch_emulated((2, 1, 1), (1, 1, 1), fn/0[k(5)])"])
+
+    it "accepts typed dimensions and widens a narrow int":
+        expect(lower("g: i64, b: (i64, i64, i64)", "k<<<grid: g, block: b>>>(5)")).to_equal(
+            ["", "gpu_launch_emulated((g, 1, 1), b, fn/0[k(5)])"])
+        expect(lower("g: i32", "k<<<grid: g, block: 1>>>(5)")).to_equal(
+            ["", "gpu_launch_emulated((i64<g>, 1, 1), (1, 1, 1), fn/0[k(5)])"])
+        expect(lower("", "val g = 3\n    val b = (2, 1, 1)\n    k<<<grid: g, block: b>>>(5)")[0]).to_equal("")
+
+    it "refuses a dimension that is not an int or a 3-tuple of ints":
+        val wanted = "grid must be an int or a 3-tuple of ints"
+        expect(lower("", "k<<<grid: \"x\", block: 1>>>(5)")[0]).to_contain(wanted)
+        expect(lower("", "k<<<grid: (1, 2), block: 1>>>(5)")[0]).to_contain(wanted)
+        expect(lower("g: (i64, i64)", "k<<<grid: g, block: 1>>>(5)")[0]).to_contain(wanted)
+
+    it "types arithmetic in a dimension or slot as the seed does":
+        expect(lower("n: i64", "k<<<grid: n * 2, block: (n + 1, -n, 1), shared: n * 4>>>(5)")[0]).to_equal("")
+        expect(lower("n: i64", "val g = (n * 2, 1, 1)\n    val s = n * 2\n    k<<<grid: g, block: s>>>(5)")[0]).to_equal("")
+        val dim = "kernel launch `<<<>>>` grid must be an int or a 3-tuple of ints, got "
+        val slot = "kernel launch `<<<>>>` shared slot must be a non-negative int byte count, got "
+        expect(lower("f: f64", "k<<<grid: (f * 2.0, 1, 1), block: 1>>>(5)")[0]).to_equal(dim + "(f64, i64, i64)")
+        expect(lower("f: f64", "k<<<grid: f * 2.0, block: 1>>>(5)")[0]).to_equal(dim + "f64")
+        expect(lower("f: f64", "val g = (f * 2.0, 1, 1)\n    k<<<grid: g, block: 1>>>(5)")[0]).to_equal(dim + "(f64, i64, i64)")
+        expect(lower("n: i64", "k<<<grid: (n > 1, 1, 1), block: 1>>>(5)")[0]).to_equal(dim + "(bool, i64, i64)")
+        expect(lower("f: f64", "k<<<grid: 1, block: 1, shared: f * 2.0>>>(5)")[0]).to_equal(slot + "f64")
+        expect(lower("n: i64, f: f64", "val h = n * f\n    k<<<grid: 1, block: 1, shared: h>>>(5)")[0]).to_equal(slot + "f64")
+        expect(lower("f: f64", "k<<<grid: 1, block: 1, stream: f * 2.0>>>(5)")[0]).to_equal(
+            "kernel launch `<<<>>>` stream slot must be a non-negative int handle or CudaStream, got f64")
+
+    it "refuses a slot value of the wrong kind":
+        expect(lower("", "k<<<grid: 1, block: 1, shared: -1>>>(5)")[0]).to_contain("shared slot must be a non-negative int byte count")
+        expect(lower("", "k<<<grid: 1, block: 1, shared: \"x\">>>(5)")[0]).to_contain("shared slot must be a non-negative int byte count")
+        expect(lower("o: Other", "k<<<grid: 1, block: 1, stream: o>>>(5)")[0]).to_contain("stream slot must be a non-negative int handle or CudaStream")
+
+    it "refuses a launch without the host executor in scope":
+        expect(lower_with(DECLS, "", "k<<<grid: 1, block: 1>>>(5)")[0]).to_contain("requires `use std.gc_async_mut.gpu_ops.*`")
