@@ -16,6 +16,9 @@ pub fn visibility_manifest_inventory_maps_v1(snapshot_root: text,
         complete[path] = entry.content_digest
     if manifest_rows.len() == 0:
         return Err("visibility-manifest-snapshot-row-invalid")
+    val ordered = _visibility_manifest_ordered_selection_v1(snapshot_root, inventory, manifest_rows)
+    if ordered.len() == manifest_rows.len():
+        return Ok((complete, ordered))
     var wanted: Dict<text, bool> = {}
     for row in manifest_rows:
         val fields = row.split("|")
@@ -35,5 +38,26 @@ pub fn visibility_manifest_inventory_maps_v1(snapshot_root: text,
         if selected.contains_key(path): return Err("visibility-manifest-snapshot-duplicate")
         selected[path] = complete[path]
     Ok((complete, selected))
+
+# SCV writes both lists in one order, so one forward cursor joins them. Every
+# row must equal the row rendered from its inventory entry. A list in another
+# order, a repeated row or an unknown row gives a short result, and the caller
+# then takes the general path, which also names the error.
+fn _visibility_manifest_ordered_selection_v1(snapshot_root: text,
+        inventory: CompileSourceInventoryV1, manifest_rows: [text]) -> Dict<text, text>:
+    var selected: Dict<text, text> = {}
+    var position = 0
+    for row in manifest_rows:
+        val separator = row.index_of("|")
+        if separator <= 0: return {}
+        val identity = row.substring(0, separator)
+        while position < inventory.entries.len() and inventory.entries[position].source_identity != identity:
+            position = position + 1
+        if position >= inventory.entries.len(): return {}
+        val entry = inventory.entries[position]
+        if row != "{identity}|sha256_{entry.content_digest}|{entry.byte_count}": return {}
+        selected[snapshot_root + "/" + identity] = entry.content_digest
+        position = position + 1
+    selected
 
 export visibility_manifest_inventory_maps_v1

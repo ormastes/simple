@@ -1,0 +1,35 @@
+# SHA-256 of the running compiler image, hashed once per process.
+#
+# A native-build process asks for the digest of its own 170 MB executable at
+# several admission and cache-key boundaries. The kernel pins a running image:
+# it cannot be written until exec or exit. So after the first full measurement
+# a later question only needs proof that the path still names that image:
+# held_running_file_matches_v1 compares both descriptors with the measured
+# identity (device, inode, size, mtime, ctime, mode, links). Anything else is
+# measured in full, and no digest crosses a process boundary.
+use std.nogc_sync_mut.io.held_file_digest_v1.{HeldFileDigestV1, held_file_digest_v1,
+    held_running_file_matches_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
+
+var _running_image_measured_v1: [HeldFileDigestV1] = []
+var _running_image_measurements_v1: i64 = 0
+
+# Full measurements of the running image in this process (cost observability).
+@allow(primitive_api)  # reason: a plain counter, as compile_source_inventory_full_read_count_v1
+pub fn running_image_measure_count_v1() -> i64:
+    _running_image_measurements_v1
+
+# The measured digest of `path`, compared with the running image.
+pub fn running_image_digest_v1(path: text) -> HeldFileDigestV1?:
+    if _running_image_measured_v1.len() > 0:
+        val known = _running_image_measured_v1[0]
+        if held_running_file_matches_v1(path, known): return Some(known)
+    val measurement = held_file_digest_v1(path, true)
+    if val measured = measurement:
+        if measured.running_image:
+            _running_image_measurements_v1 = _running_image_measurements_v1 + 1
+            if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+                _running_image_measured_v1 = [measured]
+    measurement
+
+export running_image_measure_count_v1, running_image_digest_v1
