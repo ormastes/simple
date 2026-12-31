@@ -3,8 +3,8 @@
 # 20 seconds. Run by foreign_quic_client_spec.spl.
 
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
-use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
-use nogc_async_mut.quic.quic_connection.{quic_config_server_tls}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{quic_config_server_tls, quic_handle_has_hello}
 use nogc_async_mut.quic.h3_server.{H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
 
 fn filled(value: i64) -> [u8]:
@@ -18,10 +18,16 @@ fn main():
     var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), QuicUnixTime(seconds: 1735689600)))
     eprint("port {server.port}")
     var was_connected = false
+    var has_waited = false
     val start = time_now_monotonic_ms()
     while not (was_connected and server.quic.handle == 0) and time_now_monotonic_ms() - start < 20000:
         val (next, events) = h3_server_process(server)
         server = next
+        # openssl s_client uses one stream, the first that is there. The client has all
+        # that it needs now: let its request come before the control stream of the server.
+        if not has_waited and quic_handle_has_hello(server.quic.handle):
+            has_waited = true
+            thread_sleep(2000)
         was_connected = was_connected or server.quic.established
         for event in events:
             match event:

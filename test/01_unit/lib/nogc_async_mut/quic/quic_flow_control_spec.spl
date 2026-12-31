@@ -1,0 +1,228 @@
+# @timeout_secs 300
+# How much each side of a QUIC connection may send, and how many streams it may
+# have open (RFC 9000 §4).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_crypto.{QuicCryptoState, QuicPacketKeys, quic_pn_replay_check}
+use std.io.quic.quic_frames.{quic_wire_frame}
+use std.io.quic.quic_packet.{quic_varint_encode}
+use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config, _qtls_decode_tp}
+use nogc_async_mut.quic.quic_connection.{
+    QuicConnection, _QSESS, _QuicLiveSess, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_frame,
+    _qfac_stream_out, _qfac_take_events, _qfac_use_limits, quic_stream_recv_bytes, quic_take_stream_events
+}
+
+val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
+
+fn filled(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count: out.push(value as u8)
+    out
+
+# A server session after its handshake, whose frames are read without packets. The
+# client lets it send this much in all, on each stream, and so many streams.
+fn session(data: i64, stream_data: i64, streams: i64) -> _QuicLiveSess:
+    val cfg = QuicTls13Config(
+        is_server: true, server_name: "", alpn: "h3", cert_chain: [], private_key_der_or_seed: [], trust_anchors: [],
+        now: QuicUnixTime(seconds: 1735689600), local_cid: [1u8], expected_peer_cid: [], max_idle_timeout_ms: 30000, initial_max_data: 0,
+        initial_max_stream_data: 0, initial_max_streams_bidi: 0, initial_max_streams_uni: 0, require_client_cert: false)
+    var s = _qfac_session(cfg, [9u8], QuicCryptoState.create(), None)
+    s.crypto.server_app_keys = NO_KEYS
+    s.established = true
+    s.peer_validated = true
+    _qfac_use_limits(s, QuicPeerLimits(max_data: data, stream_data_of_peer: stream_data, stream_data_of_own: stream_data,
+        stream_data_uni: stream_data, streams_bidi: streams, streams_uni: streams))
+    s
+
+var number: i64 = 0
+
+# A packet of the client. The ACK for it is not looked at here.
+fn receive(s: _QuicLiveSess, payload: [u8]):
+    val (_, largest, mask) = quic_pn_replay_check(s.crypto.app_largest_pn, s.crypto.app_pn_mask, number)
+    s.crypto.app_largest_pn = largest
+    s.crypto.app_pn_mask = mask
+    number = number + 1
+    _qfac_frames_in(s, s.app, payload)
+    s.app.ack_due = false
+
+fn limit(kind: i64, numbers: [i64]) -> [u8]:
+    var out: [u8] = [kind as u8]
+    for one in numbers: out = out + quic_varint_encode(one)
+    out
+
+# The frames that can be sent now: for data the stream, offset, length and end; for
+# the others the type, stream and number.
+fn sent(s: _QuicLiveSess) -> text:
+    var out: [text] = []
+    for _ in 0..50:
+        val payload = _qfac_payload(s, s.app).0
+        if payload.len() == 0:
+            break
+        s.crypto.app_pn = s.crypto.app_pn + 1
+        var pos: i64 = 0
+        while pos >= 0 and pos < payload.len():
+            val frame = quic_wire_frame(payload, pos)
+            if frame.kind >= 0x08 and frame.kind <= 0x0f:
+                out.push("{frame.id}:{frame.offset}+{frame.data.len()}{if frame.fin: "." else: ""}")
+            else:
+                out.push("type {frame.kind}/{frame.id}/{frame.offset}")
+            pos = frame.next
+    out.join(" ")
+
+# How the session has ended: the error code of its last frame, or "open".
+fn outcome(s: _QuicLiveSess) -> text:
+    if s.closed: "error {_qfac_payload(s, s.app).0[1].to_i64()}" else: "open"
+
+describe "what the client may send":
+    it "grows on a stream when the application has taken more than half":
+        var s = session(0, 0, 0)
+        receive(s, _qfac_stream_frame(0, 0, filled(1, 32769), false))
+        expect(sent(s)).to_equal("")
+        _qfac_take_events(s)
+        # 32769 bytes and 65536 more. In all there is still enough.
+        expect(sent(s)).to_equal("type 17/0/98305")
+        receive(s, _qfac_stream_frame(0, 32769, filled(1, 1), false))
+        _qfac_take_events(s)
+        expect(sent(s)).to_equal("")
+        for one in [(98304, "open"), (98305, "error 3")]:
+            receive(s, _qfac_stream_frame(0, one.0, [1u8], false))
+            expect("{one.0}: {outcome(s)}").to_equal("{one.0}: {one.1}")
+
+    it "does not grow on a stream whose end is known, or at half":
+        var s = session(0, 0, 0)
+        receive(s, _qfac_stream_frame(0, 0, filled(1, 32768), false) + _qfac_stream_frame(4, 40000, [], true) + _qfac_stream_frame(4, 0, filled(1, 39000), false))
+        _qfac_take_events(s)
+        expect(sent(s)).to_equal("")
+
+    it "grows in all with what is taken, and with what is given up":
+        var s = session(0, 0, 0)
+        # RESET_STREAM of nine streams with 60000 bytes each.
+        for i in 0..9: receive(s, limit(4, [4 * i, 0, 60000]))
+        _qfac_take_events(s)
+        expect(sent(s)).to_equal("type 16/0/1588576")
+        expect(outcome(s)).to_equal("open")
+
+    it "opens all streams before the one that is used":
+        var s = session(0, 0, 0)
+        receive(s, _qfac_stream_frame(8, 0, [1u8], false))
+        expect(s.streams.keys().sort()).to_equal([0, 4, 8])
+
+    it "is one more stream for each that has ended on both sides, told at 50":
+        var s = session(1048576, 65536, 0)
+        for i in 0..50:
+            expect(sent(s)).to_equal("")
+            receive(s, _qfac_stream_frame(4 * i, 0, [1u8], true))
+            _qfac_take_events(s)
+            expect(_qfac_stream_out(s, 4 * i, [2u8], true)).to_equal(1)
+            expect(sent(s)).to_equal("{4 * i}:0+1." + (if i == 49: " type 18/0/150" else: ""))
+        expect(s.streams.len()).to_equal(0)
+        # What comes late for one of them changes nothing.
+        receive(s, _qfac_stream_frame(0, 0, [1u8], true) + limit(5, [0, 9]) + limit(17, [0, 99]) + limit(4, [0, 0, 1]))
+        expect("{outcome(s)} {s.pending_events.len()} {sent(s)}").to_equal("open 0 ")
+        for one in [(596, "open"), (600, "error 4")]:
+            receive(s, _qfac_stream_frame(one.0, 0, [1u8], false))
+            expect("{one.0}: {outcome(s)}").to_equal("{one.0}: {one.1}")
+
+    it "comes to the application once, as an event or as bytes of a stream":
+        var s = session(0, 0, 0)
+        _QSESS[901] = s
+        val conn = QuicConnection { handle: 901, is_server: true, established: true, closed: false }
+        receive(s, _qfac_stream_frame(0, 0, [1u8, 2u8, 3u8], true))
+        expect(quic_stream_recv_bytes(conn, 0, 2).data).to_equal([1u8, 2u8])
+        val events = quic_take_stream_events(conn).1
+        expect("{events.len()} {events[0].data.map(\b: b.to_i64())} {events[0].fin}").to_equal("1 [3] true")
+        expect(quic_stream_recv_bytes(conn, 0, 2).data_len).to_equal(0)
+        expect(s.bytes_taken).to_equal(3)
+        _QSESS.remove(901)
+
+describe "what this side sends":
+    it "stays within the limits of the client on a stream and in all":
+        var s = session(15, 10, 0)
+        receive(s, _qfac_stream_frame(0, 0, [1u8], true) + _qfac_stream_frame(4, 0, [1u8], true))
+        for id in [0, 4]: expect(_qfac_stream_out(s, id, filled(7, 20), true)).to_equal(20)
+        expect(sent(s)).to_equal("0:0+10 4:0+5")
+        # A higher limit for the stream alone does not help; a lower one is ignored.
+        # Stream 0 has the next turn.
+        receive(s, limit(17, [0, 30]))
+        expect(sent(s)).to_equal("")
+        receive(s, limit(16, [18]))
+        expect(sent(s)).to_equal("0:10+3")
+        receive(s, limit(16, [17]) + limit(17, [0, 5]))
+        expect(sent(s)).to_equal("")
+        receive(s, limit(16, [100]))
+        expect(sent(s)).to_equal("4:5+5 0:13+7.")
+        receive(s, limit(17, [4, 20]))
+        expect(sent(s)).to_equal("4:10+10.")
+        expect("{s.bytes_out} {s.waiting}").to_equal("40 0")
+
+    it "ends a stream although a limit is reached":
+        var s = session(5, 5, 0)
+        receive(s, _qfac_stream_frame(0, 0, [1u8], true))
+        _qfac_stream_out(s, 0, filled(7, 5), false)
+        expect(sent(s)).to_equal("0:0+5")
+        _qfac_stream_out(s, 0, [], true)
+        expect(sent(s)).to_equal("0:5+0.")
+
+    it "takes turns between streams, in frames of 1024 bytes":
+        var s = session(1048576, 65536, 0)
+        receive(s, _qfac_stream_frame(4, 0, [1u8], true))
+        _qfac_stream_out(s, 0, filled(7, 2100), true)
+        _qfac_stream_out(s, 4, filled(7, 1030), true)
+        # The last 52 bytes of stream 0 and the last 6 of stream 4 share a packet.
+        expect(sent(s)).to_equal("0:0+1024 4:0+1024 0:1024+1024 4:1024+6. 0:2048+52.")
+
+    it "opens as many streams as the client allows":
+        var s = session(100, 100, 1)
+        expect("{_qfac_stream_out(s, 3, [1u8], false)} {_qfac_stream_out(s, 7, [1u8], false)} {_qfac_stream_out(s, 5, [1u8], false)}").to_equal("1 -1 -1")
+        receive(s, limit(0x13, [2]))
+        expect("{_qfac_stream_out(s, 7, [1u8], false)} {_qfac_stream_out(s, 5, [1u8], false)}").to_equal("1 -1")
+        receive(s, limit(0x12, [2]))
+        expect(_qfac_stream_out(s, 5, [1u8], false)).to_equal(1)
+
+    it "waits in 4194304 bytes at most":
+        var s = session(0, 0, 1)
+        s.waiting = 4194302
+        expect(_qfac_stream_out(s, 3, [1u8, 2u8, 3u8], false)).to_equal(-1)
+        expect(_qfac_stream_out(s, 3, [1u8, 2u8], false)).to_equal(2)
+        expect(_qfac_stream_out(s, 3, [1u8], false)).to_equal(-1)
+
+    it "tells with RESET_STREAM how much of the stream was sent":
+        var s = session(1024, 65536, 0)
+        receive(s, _qfac_stream_frame(0, 0, [1u8], true))
+        _qfac_stream_out(s, 0, filled(7, 3000), true)
+        expect(sent(s)).to_equal("0:0+1024")
+        receive(s, limit(5, [0, 9]))
+        expect("{sent(s)}, {s.waiting} wait, {s.app.sent[0].frames.len()} to repeat").to_equal("type 4/0/1024, 0 wait, 0 to repeat")
+
+    it "keeps an idle connection for its time after the first packet that asks for an ACK":
+        var s = session(100, 100, 1)
+        for one in [(1000, 31000), (2000, 31000)]:
+            s.now_ms = one.0
+            _qfac_stream_out(s, 3, [1u8], false)
+            sent(s)
+            expect(s.idle_deadline_ms).to_equal(one.1)
+
+describe "the transport parameters of the peer":
+    it "are 0 when they are left out":
+        val none = _qtls_decode_tp([], true).unwrap()
+        val l = none.limits
+        expect([none.idle_ms, l.max_data, l.stream_data_of_peer, l.stream_data_of_own, l.stream_data_uni, l.streams_bidi, l.streams_uni]).to_equal([0, 0, 0, 0, 0, 0, 0])
+
+    it "are read one by one, and unknown ones are ignored":
+        var data: [u8] = []
+        for one in [(1, 11), (4, 12), (5, 13), (6, 14), (7, 15), (8, 16), (9, 17), (0x1b, 1), (0x1b, 1)]: data = data + [one.0 as u8, 1u8, one.1 as u8]
+        val all = _qtls_decode_tp(data, true).unwrap()
+        val l = all.limits
+        expect([all.idle_ms, l.max_data, l.stream_data_of_peer, l.stream_data_of_own, l.stream_data_uni, l.streams_bidi, l.streams_uni]).to_equal([11, 12, 13, 14, 15, 16, 17])
+
+    it "end the handshake when they are wrong":
+        for one in [
+            ([4, 1, 9, 4, 1, 9], "tp 4 comes twice"), ([0, 1, 9], "tp 0 comes from a client"), ([2, 0], "tp 2 comes from a client"),
+            ([4, 2, 9, 9], "tp 4: a wrong length"), ([4, 5, 9], "tp truncated"),
+            # A packet size of 1199, an exponent of 21, a delay of 16384, one connection id.
+            ([3, 2, 68, 175], "tp out of range"), ([10, 1, 21], "tp out of range"), ([11, 4, 128, 0, 64, 0], "tp out of range"), ([14, 1, 1], "tp out of range")
+        ]:
+            expect(_qtls_decode_tp(one.0.map(\n: n as u8), true).unwrap_err()).to_equal(one.1)
+        expect(_qtls_decode_tp([0u8, 1u8, 9u8], false).is_ok()).to_equal(true)

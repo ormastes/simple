@@ -6,9 +6,9 @@ use std.io_runtime.{env_get, process_run_timeout}
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
 use std.io.quic.quic_crypto.{QuicCryptoState, QuicPacketKeys}
 use std.io.quic.quic_frames.{quic_wire_frame}
-use std.io.quic.quic_tls13.{QuicTls13Config}
+use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config}
 use nogc_async_mut.quic.quic_connection.{
-    _QuicLiveSess, _qfac_deadline, _qfac_drop_space, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_tick
+    _QuicLiveSess, _qfac_deadline, _qfac_drop_space, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_tick, _qfac_use_limits
 }
 
 val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
@@ -17,21 +17,22 @@ val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
 fn session(is_server: bool) -> _QuicLiveSess:
     val cfg = QuicTls13Config(
         is_server: is_server, server_name: "", alpn: "h3", cert_chain: [], private_key_der_or_seed: [], trust_anchors: [],
-        now: QuicUnixTime(seconds: 1735689600), local_cid: [1u8], expected_peer_cid: [], max_idle_timeout_ms: 30000, initial_max_data: 0,
+        now: QuicUnixTime(seconds: 1735689600), local_cid: [1u8], expected_peer_cid: [], max_idle_timeout_ms: 0, initial_max_data: 0,
         initial_max_stream_data: 0, initial_max_streams_bidi: 0, initial_max_streams_uni: 0, require_client_cert: false)
     var s = _qfac_session(cfg, [9u8], QuicCryptoState.create(), None)
     s.crypto.server_app_keys = NO_KEYS
     s.crypto.client_app_keys = NO_KEYS
+    _qfac_use_limits(s, QuicPeerLimits(max_data: 1048576, stream_data_of_peer: 65536, stream_data_of_own: 65536, stream_data_uni: 65536, streams_bidi: 100, streams_uni: 100))
     s.established = true
     s.peer_validated = true
     s.now_ms = 1000
     s
 
-# Queue this many frames of 1000 bytes, each with bytes of its own.
+# Queue data for this many frames of 1024 bytes, each with bytes of its own.
 fn queue(s: _QuicLiveSess, first: i64, count: i64):
     for i in first..first + count:
         var data: [u8] = []
-        for _ in 0..1000: data.push(i as u8)
+        for _ in 0..1024: data.push(i as u8)
         _qfac_stream_out(s, 3, data, false)
 
 # Packet number and what it carries, for each packet that can be sent now.
@@ -134,16 +135,16 @@ describe "the window for packets without an ACK":
     it "starts at 12000 bytes, doubles with each round trip and halves at a loss":
         var s = session(true)
         queue(s, 1, 40)
-        # 1074 bytes for packet 0 and 1076 for each other one; a twelfth could pass 12000.
-        expect(sent(s)).to_equal("0:1 1:2 2:3 3:4 4:5 5:6 6:7 7:8 8:9 9:10 10:11")
-        expect(s.in_flight).to_equal(11834)
-        acknowledge(s, 0, 10, 1050)
-        expect(s.window).to_equal(23834)
+        # 1098 bytes for packet 0 and 1100 for each other one; an eleventh could pass 12000.
+        expect(sent(s)).to_equal("0:1 1:2 2:3 3:4 4:5 5:6 6:7 7:8 8:9 9:10")
+        expect(s.in_flight).to_equal(10998)
+        acknowledge(s, 0, 9, 1050)
+        expect(s.window).to_equal(22998)
         sent(s)
-        # Packets 11 and 12 are lost with one ACK: that is one loss.
+        # Packets 10 to 12 are lost with one ACK: that is one loss.
         acknowledge(s, 15, 15, 1100)
-        expect(s.window).to_equal((23834 + 1076) / 2)
-        expect(s.slow_start_end).to_equal(12455)
+        expect(s.window).to_equal((22998 + 1100) / 2)
+        expect(s.slow_start_end).to_equal(12049)
 
     it "is not used up by an ACK, and goes to 2400 bytes at the third timeout":
         var s = session(true)
@@ -152,7 +153,7 @@ describe "the window for packets without an ACK":
         s.crypto.app_largest_pn = 0
         s.crypto.app_pn_mask = 1
         _qfac_frames_in(s, s.app, [1u8])
-        expect(sent(s)).to_equal("11:type 2")
+        expect(sent(s)).to_equal("10:type 2")
         _qfac_tick(s, 2024)
         _qfac_tick(s, 4072)
         expect(s.window).to_equal(12000)
@@ -183,5 +184,5 @@ describe "two ends that lose a third of the packets":
         expect("{code} {out.trim()}{if code == 0: "" else: err}").to_equal(
             "0 established: client true, server true\n" +
             "server got 3000 bytes, all right true, end true\n" +
-            "client got 20000 bytes, all right true, end true\n" +
+            "client got 100000 bytes, all right true, end true\n" +
             "lost packets: true, nothing left to repeat: true, still open: true")

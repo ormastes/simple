@@ -7,7 +7,7 @@ use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
 use std.io.quic.quic_frames.{quic_wire_frame}
-use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet}
+use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, protect_quic_short_packet, quic_varint_encode, unprotect_quic_packet}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
 use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
 use nogc_async_mut.quic.quic_connection.{
@@ -123,7 +123,7 @@ fn main():
     print "its own: [{listed(h3_server_process(server).1)}]"
 
     # An answer that is not sent leaves the request open for another one.
-    val long = h3_server_respond(server, 0, 200, [], "x".repeat(65532))
+    val long = h3_server_respond(server, 0, 200, [], "x".repeat(4194304))
     print "long: {if long.is_err(): long.unwrap_err() else: "sent"}"
     print "short: {h3_server_respond(server, 0, 200, [], "x").is_ok()}, again: {h3_server_respond(server, 0, 200, [], "x").unwrap_err()}"
 
@@ -138,16 +138,18 @@ fn main():
     # A request and the end of the connection in one datagram: 1-RTT packets have no
     # length, so both are frames of one packet.
     val s = _QSESS[client.handle]
-    quic_stream_send_bytes(client, 4, h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
-        (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")])), true)
-    socket.send_to(protect_quic_short_packet(CID.slice(0, 0) + s.remote_cid, s.crypto.app_pn, s.app.unsent[0] + [0x1du8, 0u8, 0u8], s.crypto.client_app_keys), address)
+    val asked = h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")]))
+    # STREAM with a length and the end, for stream 4.
+    val frames: [u8] = [0x0bu8, 4u8] + quic_varint_encode(asked.len()) + asked + [0x1du8, 0u8, 0u8]
+    socket.send_to(protect_quic_short_packet(CID.slice(0, 0) + s.remote_cid, s.crypto.app_pn, frames, s.crypto.client_app_keys), address)
     val (ended, events) = h3_server_process(server)
     print "with a close: [{listed(events)}], {state_of(ended)}"
 
     # What ends a connection with an error of HTTP/3, and leaves the server.
     for one in [("bad SETTINGS", 2, [0u8, 4u8, 1u8, 0xffu8], false), ("no SETTINGS", 2, [0u8, 7u8, 1u8, 0u8], false),
         ("control stream ends", 2, [0u8, 4u8, 0u8], true), ("push stream", 2, [1u8], false),
-        ("type in two bytes", 2, [0x40u8, 0u8, 4u8, 1u8, 0xffu8], false), ("server closes", 2, [], false)]:
+        ("QPACK stream ends", 2, [2u8], true), ("type in two bytes", 2, [0x40u8, 0u8, 4u8, 1u8, 0xffu8], false), ("server closes", 2, [], false)]:
         client = connected(server, socket, config)
         if one.2.len() == 0:
             server = h3_server_close(server)

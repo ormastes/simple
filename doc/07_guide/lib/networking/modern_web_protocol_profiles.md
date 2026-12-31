@@ -56,9 +56,14 @@ version than 1 or a packet that fails authentication gets no answer and no state
 A datagram above 1500 bytes is dropped, and the rest of one after three bad packets.
 `H3Server` tries at most 20 packets of strangers in a second.
 Before a Handshake packet arrives, the server sends at most three times the bytes
-it got. A connection keeps at most 16 KiB of ClientHello, 128 gaps for each
-stream, 64 KiB for each stream, 100 streams of each direction and 1 MiB in all;
-these limits are the announced ones, and more ends the connection.
+it got. A connection keeps at most 16 KiB of ClientHello and 128 gaps for each
+stream. The peer may send 64 KiB on a stream and 1 MiB in all ahead of what the
+application has taken, and have 100 streams of each direction open; more ends the
+connection. `quic_take_stream_events` and `quic_stream_recv_bytes` take the same
+bytes, each once, and that raises the limits.
+
+`quic_stream_send_bytes` queues data, which goes out as the limits of the peer
+allow. It returns -1 when more than 4 MiB would wait on the connection.
 
 Loss recovery follows RFC 9002: a packet is lost when one sent three later has an
 ACK, or 9/8 of a round trip after it was sent, and its frames go into a new packet.
@@ -73,11 +78,13 @@ run a program of `test/fixtures/http3` as compiled code.
 `h3_server_process` until you close the server. A client that has not finished its
 handshake is left after 10 seconds. If its address is not proven it gives way after
 one second to a new client whose ClientHello is accepted. `h3_server_respond` returns an error when the client gets
-no answer, for example for more than 65536 bytes.
+no answer, for example when more than 4 MiB would wait for it. A request that is
+malformed, longer than 1 MiB or given up by the client gets RESET_STREAM and does not
+reach the application. So does one that would bring the incomplete requests of the
+connection above 4 MiB.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise
-H3. Missing are more than 100 streams on a connection
-or 64 KiB on a stream, more than one connection for a server,
-request bodies that are not UTF-8, and answers to refused requests. The list is
+H3. Missing are more than one connection for a server and request bodies that are
+not UTF-8. The list is
 kept in the tracking row `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1
 and HTTP/2 servers.
