@@ -1,0 +1,68 @@
+# `repeat`, `replace`, `trim_start_matches` and `trim_end_matches` give back a new
+# text, or the receiver itself when nothing changes. The new text must be freed,
+# the receiver must not: `base` and the literals are read again after every call.
+extern fn rt_process_rss_kib() -> i64
+
+struct Holder:
+    name: text
+
+fn pad(cell: text, n: i64) -> text:
+    cell + "_".repeat(n) + "|"
+
+fn count_same(base: text, n: i64) -> i64:
+    # Each of these gives back `base` itself for every n.
+    val a = base.repeat(1).len()
+    val b = base.replace("zz", "yy").len()
+    val c = base.trim_start_matches("zz").len()
+    val d = base.trim_end_matches("zz").len()
+    a + b + c + d + n - n
+
+fn count_fresh(base: text, n: i64) -> i64:
+    val a = base.repeat(n % 4 + 2).len()
+    val b = base.replace("ab", "abcdef").len()
+    val c = base.trim_start_matches("ab").len()
+    val d = base.trim_end_matches("yz").len()
+    a - base.len() * (n % 4 + 2) + b + c + d
+
+fn chained(base: text) -> text:
+    base.replace("ab", "ba").replace("yz", "zy") + "."
+
+fn keep_repeat(base: text, n: i64) -> text:
+    base.repeat(n)
+
+fn keep_field(base: text, n: i64) -> Holder:
+    Holder(name: base.repeat(n))
+
+fn main():
+    var wrong = 0
+    var kept: [text] = []
+    var start = 0
+    var i = 0
+    while i < 400000:
+        if i == 40000: start = rt_process_rss_kib()
+        val base = "ab{i % 1000 + 1000}" + "-a longer text so that every copy counts-" + "yz"
+        val size = base.len()
+        if count_same(base, i) != size * 4: wrong = wrong + 1
+        if count_fresh(base, i) != size * 3: wrong = wrong + 1
+        val cell = pad("c{i % 10}", i % 4)
+        val want = if i % 4 == 0: "" elif i % 4 == 1: "_" elif i % 4 == 2: "__" else: "___"
+        if cell != "c{i % 10}{want}|": wrong = wrong + 1
+        if pad("lit", 40).len() != 44: wrong = wrong + 1
+        if "literal text".repeat(1).len() + "literal text".replace("q", "r").len() != 24: wrong = wrong + 1
+        if chained(base).len() != size + 1: wrong = wrong + 1
+        if not base.starts_with("ab1") or not base.ends_with("-yz"): wrong = wrong + 1
+        if i % 20000 == 0:
+            kept.push(keep_repeat(base, 1))
+            kept.push(keep_repeat(base, 2))
+            kept.push(keep_field(base, i % 3).name)
+        i = i + 1
+    val grew = rt_process_rss_kib() - start
+    var k = 0
+    while k < kept.len():
+        val at = (k / 3) * 20000
+        val want = "ab{at % 1000 + 1000}" + "-a longer text so that every copy counts-" + "yz"
+        val times = if k % 3 == 0: 1 elif k % 3 == 1: 2 else: at % 3
+        if kept[k].len() != want.len() * times: wrong = wrong + 1
+        if times > 0 and not kept[k].starts_with(want): wrong = wrong + 1
+        k = k + 1
+    print "wrong={wrong} held={kept.len()} grew {grew} KiB"
