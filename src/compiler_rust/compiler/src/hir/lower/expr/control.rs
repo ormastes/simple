@@ -2187,15 +2187,262 @@ impl Lowerer {
         })
     }
 
-    /// Lower a spawn expression to HIR
+    /// Lower `spawn expr` to HIR.
     ///
-    /// `spawn expr` lowers to ActorSpawn
+    /// The body runs on another thread, in a function of its own, so it is
+    /// always a closure: its captures carry the caller's values. For a call the
+    /// receiver and the arguments are evaluated here, at the spawn, into
+    /// `$spawn_<n>` locals that the closure captures; only the call itself runs
+    /// on the thread. `spawn \: ..` and `spawn f` call `f` without arguments.
+    /// Bug: doc/08_tracking/bug/db/seed_jit_spawn_function_call_illegal_instruction_2026-12-31.sdn
     pub(super) fn lower_spawn(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let body_hir = Box::new(self.lower_expr(expr, ctx)?);
+        let mut nodes = Vec::new();
+        let body = match expr {
+            Expr::Call { callee, args } => Expr::Call {
+                callee: callee.clone(),
+                args: Self::spawn_args(args, &mut nodes, ctx),
+            },
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                generic_args,
+            } => {
+                // A module or type name in front of the method is no value.
+                let receiver = if expr_root_is_value(receiver, ctx) {
+                    Box::new(Self::spawn_value(receiver, &mut nodes, ctx))
+                } else {
+                    receiver.clone()
+                };
+                Expr::MethodCall {
+                    receiver,
+                    method: method.clone(),
+                    args: Self::spawn_args(args, &mut nodes, ctx),
+                    generic_args: generic_args.clone(),
+                }
+            }
+            Expr::Lambda { params, .. } if params.is_empty() => return self.spawn_closure(expr, ctx),
+            Expr::Identifier(name) if self.spawn_target_is_function(name, ctx) => Expr::Call {
+                callee: Box::new(expr.clone()),
+                args: Vec::new(),
+            },
+            _ => expr.clone(),
+        };
+        // The closure takes no type from the place the handle goes to.
+        let saved_target = self.expected_target_type.take();
+        let lowered = (|| {
+            let mut stmts = Vec::new();
+            for node in &nodes {
+                stmts.extend(self.lower_node(node, ctx)?);
+            }
+            let closure = self.lower_lambda(&[], &body, false, None, ctx)?;
+            self.check_spawn_captures(&closure, ctx)?;
+            let spawned = HirExpr {
+                kind: HirExprKind::ActorSpawn {
+                    body: Box::new(closure),
+                },
+                ty: TypeId::ANY, // the handle, an actor object
+            };
+            if stmts.is_empty() {
+                return Ok(spawned);
+            }
+            stmts.push(HirStmt::Expr(spawned));
+            Ok(HirExpr {
+                kind: HirExprKind::Block(stmts),
+                ty: TypeId::ANY,
+            })
+        })();
+        self.expected_target_type = saved_target;
+        lowered
+    }
+
+    /// `spawn \: ..`: the closure is written out, run it.
+    fn spawn_closure(&mut self, closure: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        let saved_target = self.expected_target_type.take();
+        let closure = self.lower_expr(closure, ctx);
+        self.expected_target_type = saved_target;
+        let closure = closure?;
+        self.check_spawn_captures(&closure, ctx)?;
         Ok(HirExpr {
-            kind: HirExprKind::ActorSpawn { body: body_hir },
-            ty: TypeId::I64, // Returns thread handle
+            kind: HirExprKind::ActorSpawn {
+                body: Box::new(closure),
+            },
+            ty: TypeId::ANY,
         })
+    }
+
+    /// The thread owns copies of what it is given, and the copy is one level
+    /// deep: refuse a value whose inner list, dict or struct both sides would
+    /// share. A class object is shared by reference, as in every call, so it may
+    /// hold plain values, text and such objects only (a channel or a mutex does).
+    /// ponytail: refused by static type; a deep copy by type would allow these.
+    fn check_spawn_captures(&self, closure: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+        let HirExprKind::Lambda { captures, .. } = &closure.kind else {
+            return Ok(());
+        };
+        for &index in captures {
+            let local = &ctx.locals[index];
+            let is_argument = local.name.starts_with(SPAWN_LOCAL_PREFIX);
+            let is_function = matches!(self.module.types.get(local.ty), Some(HirType::Function { .. }));
+            let shares = if is_function {
+                !ctx.thread_safe_functions.contains(&index)
+            } else {
+                self.spawn_copy_shares(local.ty, is_argument, &mut HashSet::new())
+            };
+            if !shares {
+                continue;
+            }
+            let what = if is_argument {
+                "an argument or receiver".to_string()
+            } else {
+                format!("`{}`", local.name)
+            };
+            let why = if is_function {
+                "what the function value captures may be shared with the caller; \
+                 write the lambda in the `spawn`, or use a top-level function"
+            } else if is_argument {
+                "a list, dict, struct or function value inside it (or an `any`) would be shared with the caller; \
+                 pass the parts it needs as plain values or text; \
+                 give an untyped lambda parameter a type"
+            } else {
+                "a list, dict, struct or function value inside it (or an `any`) would be shared with the caller; \
+                 pass the parts it needs as plain values or text: `val n = self.count` before the `spawn`, \
+                 and `n` inside it; give an untyped lambda parameter a type"
+            };
+            return self.locate_in_function(Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: `spawn` cannot copy {what} of type `{}` for the thread: {why}",
+                self.signature_type_name(local.ty)
+            ))));
+        }
+        Ok(())
+    }
+
+    /// True for a function value that two threads can use at the same time: a
+    /// top-level function, or a lambda that captures nothing with a shared part.
+    pub(crate) fn is_thread_safe_function(&self, value: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &value.kind {
+            HirExprKind::Global(name) => self.declared_function_returns.contains_key(name),
+            HirExprKind::Local(index) => ctx.thread_safe_functions.contains(index),
+            HirExprKind::Lambda { captures, .. } => captures.iter().all(|index| {
+                ctx.thread_safe_functions.contains(index)
+                    || !self.holds_shared_part(ctx.locals[*index].ty, &mut HashSet::new())
+            }),
+            _ => false,
+        }
+    }
+
+    /// True when the copy MIR lowering makes of a captured `ty` shares a part.
+    /// `seen`: the types already being looked at, for recursive types.
+    fn spawn_copy_shares(&self, ty: TypeId, is_argument: bool, seen: &mut HashSet<TypeId>) -> bool {
+        match self.module.types.get(ty) {
+            // Nested structs are copied too, lists in them are not.
+            Some(HirType::Struct { name, fields, .. }) if self.module.type_is_value_kind(name) == Some(true) => {
+                seen.insert(ty)
+                    && fields.iter().any(|(_, field)| match self.module.types.get(*field) {
+                        Some(HirType::Struct { .. }) => self.spawn_copy_shares(*field, false, seen),
+                        _ => self.holds_shared_part(*field, seen),
+                    })
+            }
+            // The structs in a list are copied for an argument only.
+            Some(HirType::Array { element, .. }) => match self.module.types.get(*element) {
+                Some(HirType::Struct { .. }) if is_argument => self.spawn_copy_shares(*element, false, seen),
+                _ => self.holds_shared_part(*element, seen),
+            },
+            Some(HirType::Dict { key, value }) => {
+                self.holds_shared_part(*key, seen) || self.holds_shared_part(*value, seen)
+            }
+            _ => self.holds_shared_part(ty, seen),
+        }
+    }
+
+    /// True when a value of type `ty`, copied as one word, can be changed
+    /// through the other copy.
+    fn holds_shared_part(&self, ty: TypeId, seen: &mut HashSet<TypeId>) -> bool {
+        match self.module.types.get(ty) {
+            Some(
+                HirType::Void
+                | HirType::Bool
+                | HirType::Char
+                | HirType::Int { .. }
+                | HirType::Float { .. }
+                | HirType::String
+                | HirType::Nil
+                | HirType::UnitType { .. },
+            ) => false,
+            // A class object is shared, so all its fields are.
+            Some(HirType::Struct { name, fields, .. }) => {
+                self.module.type_is_value_kind(name) != Some(false)
+                    || (seen.insert(ty) && fields.iter().any(|(_, field)| self.holds_shared_part(*field, seen)))
+            }
+            // A type inside itself adds no new part.
+            Some(HirType::Tuple(_) | HirType::LabeledTuple(_) | HirType::Enum { .. } | HirType::Union { .. })
+                if !seen.insert(ty) =>
+            {
+                false
+            }
+            Some(HirType::Tuple(items)) => items.iter().any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::LabeledTuple(items)) => items.iter().any(|(_, item)| self.holds_shared_part(*item, seen)),
+            Some(HirType::Enum { variants, .. }) => variants
+                .iter()
+                .flat_map(|(_, payload)| payload.iter().flatten())
+                .any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::Union { variants }) => variants.iter().any(|item| self.holds_shared_part(*item, seen)),
+            Some(HirType::Pointer { inner, .. }) => seen.insert(ty) && self.holds_shared_part(*inner, seen),
+            _ => true,
+        }
+    }
+
+    fn spawn_target_is_function(&self, name: &str, ctx: &FunctionContext) -> bool {
+        match ctx.lookup(name) {
+            Some(local) => matches!(
+                self.module.types.get(ctx.locals[local].ty),
+                Some(HirType::Function { params, .. }) if params.is_empty()
+            ),
+            None => self.declared_function_returns.contains_key(name),
+        }
+    }
+
+    fn spawn_args(args: &[ast::Argument], nodes: &mut Vec<ast::Node>, ctx: &FunctionContext) -> Vec<ast::Argument> {
+        args.iter()
+            .map(|arg| {
+                let mut arg = arg.clone();
+                arg.value = Self::spawn_value(&arg.value, nodes, ctx);
+                arg
+            })
+            .collect()
+    }
+
+    /// `value`, evaluated at the spawn into a new local; a literal stays.
+    fn spawn_value(value: &Expr, nodes: &mut Vec<ast::Node>, ctx: &FunctionContext) -> Expr {
+        match value {
+            Expr::Integer(_)
+            | Expr::Float(_)
+            | Expr::TypedInteger(..)
+            | Expr::TypedFloat(..)
+            | Expr::String(_)
+            | Expr::Bool(_)
+            | Expr::Nil
+            | Expr::Lambda { .. }
+            | Expr::Spread(_) => return value.clone(),
+            // These take their type from the parameter.
+            Expr::Array(items) if items.is_empty() => return value.clone(),
+            Expr::Dict(items) if items.is_empty() => return value.clone(),
+            Expr::Identifier(name) if name == "None" => return value.clone(),
+            _ => {}
+        }
+        // `$`: no program can spell this name.
+        let name = format!("{SPAWN_LOCAL_PREFIX}{}_{}", ctx.locals.len(), nodes.len());
+        nodes.push(ast::Node::Let(ast::LetStmt {
+            span: simple_parser::Span::new(0, 0, 0, 0),
+            pattern: ast::Pattern::Identifier(name.clone()),
+            ty: None,
+            value: Some(value.clone()),
+            mutability: ast::Mutability::Immutable,
+            storage_class: ast::StorageClass::Auto,
+            is_ghost: false,
+            is_suspend: false,
+        }));
+        Expr::Identifier(name)
     }
 
     /// Lower a go expression to HIR
@@ -2211,60 +2458,30 @@ impl Lowerer {
         body: &Expr,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        let has_params = !params.is_empty();
-        let has_args = !args.is_empty();
-
-        if has_params {
-            // Args form with params: go(x, y) \a, b: body
-            // Create a lambda with the parameters
-            let lambda_params: Vec<ast::LambdaParam> = params
+        let lambda = |params: &[String]| Expr::Lambda {
+            params: params
                 .iter()
                 .map(|name| ast::LambdaParam {
                     name: name.clone(),
                     ty: None,
                     default: None,
                 })
-                .collect();
-
-            let lambda_hir = self.lower_lambda(&lambda_params, body, false, None, ctx)?;
-
-            // Lower the arguments
-            let mut arg_hirs = Vec::new();
-            for arg in args {
-                arg_hirs.push(self.lower_expr(arg, ctx)?);
-            }
-
-            // Create a call to the lambda with the arguments
-            let call_hir = HirExpr {
-                kind: HirExprKind::Call {
-                    func: Box::new(lambda_hir),
-                    args: arg_hirs,
-                },
-                ty: TypeId::I64,
-            };
-
-            // Spawn the call
-            Ok(HirExpr {
-                kind: HirExprKind::ActorSpawn {
-                    body: Box::new(call_hir),
-                },
-                ty: TypeId::I64, // Returns thread handle
-            })
-        } else {
-            // Capture form: go(x, y) \*: or go \*:
-            // Empty args means capture all
-            let capture_all = !has_args;
-            let lambda_params: Vec<ast::LambdaParam> = Vec::new();
-            let lambda_hir = self.lower_lambda(&lambda_params, body, capture_all, None, ctx)?;
-
-            // Spawn the lambda
-            Ok(HirExpr {
-                kind: HirExprKind::ActorSpawn {
-                    body: Box::new(lambda_hir),
-                },
-                ty: TypeId::I64, // Returns thread handle
-            })
+                .collect(),
+            body: Box::new(body.clone()),
+            move_mode: ast::MoveMode::Copy,
+            capture_all: false,
+            return_type: None,
+        };
+        if params.is_empty() {
+            return self.spawn_closure(&lambda(&[]), ctx);
         }
+        self.lower_spawn(
+            &Expr::Call {
+                callee: Box::new(lambda(params)),
+                args: args.iter().map(|arg| ast::Argument::new(None, arg.clone())).collect(),
+            },
+            ctx,
+        )
     }
 
     /// Lower a match expression to HIR
@@ -7583,6 +7800,17 @@ impl Lowerer {
             },
             ty: TypeId::ANY, // Range type - could be more specific
         })
+    }
+}
+
+/// True when a field/index/method path starts at a value: a local, `self`, a
+/// literal, a call. False for the name of a module or a type.
+fn expr_root_is_value(expr: &Expr, ctx: &FunctionContext) -> bool {
+    match expr {
+        Expr::Identifier(name) => ctx.lookup(name).is_some(),
+        Expr::Path(_) => false,
+        Expr::FieldAccess { receiver, .. } => expr_root_is_value(receiver, ctx),
+        _ => true,
     }
 }
 

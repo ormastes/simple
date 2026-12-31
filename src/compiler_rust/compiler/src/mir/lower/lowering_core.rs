@@ -417,6 +417,8 @@ pub struct MirLowerer<'a> {
     /// A hosted backend whose runtime supports private array captures and
     /// their allocation-owner checks. Independent of ordinary local releases.
     pub(super) snapshot_captured_arrays: bool,
+    /// The next lambda is the body of a `spawn`: copy all its captures.
+    pub(super) owned_captures: bool,
     pub(super) builtin_capture_length: bool,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
@@ -924,6 +926,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            owned_captures: false,
             builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
@@ -1089,6 +1092,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            owned_captures: false,
             builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,

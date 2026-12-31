@@ -367,7 +367,7 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
         ),
         (
             "go expression spawns task",
-            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = go \\: self.touch()\n            return self.v\n        d\n",
+            "fn poke():\n    val _ = 0\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = go \\: poke()\n            return self.v\n        d\n",
         ),
         (
             "elif val callback invoked after diverging absence guard",
@@ -691,11 +691,11 @@ fn generic_option_field_guard_loop_pattern_compound_cond_and_spawn_followup() {
         ),
         (
             "spawn call form clears guarded field places",
-            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn(\\: self.touch())\n            return self.v\n        d\n",
+            "fn poke():\n    val _ = 0\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn(\\: poke())\n            return self.v\n        d\n",
         ),
         (
             "spawn keyword form clears guarded field places",
-            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn \\: self.touch()\n            return self.v\n        d\n",
+            "fn poke():\n    val _ = 0\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn \\: poke()\n            return self.v\n        d\n",
         ),
     ];
     for (label, src) in positive_cases {
@@ -703,6 +703,16 @@ fn generic_option_field_guard_loop_pattern_compound_cond_and_spawn_followup() {
         assert!(
             msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
             "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+    // The `self` of a generic class may hold a list, so the thread cannot have it.
+    for form in ["spawn(\\: self.touch())", "spawn \\: self.touch()", "go \\: self.touch()"] {
+        let msg = lower_err(&format!(
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = {form}\n            return self.v\n        d\n"
+        ));
+        assert!(
+            msg.contains("`spawn` cannot copy `self`") && msg.contains("pass the parts it needs as plain values or text"),
+            "{form}: expected the spawn refusal, got: {msg}"
         );
     }
 

@@ -3603,6 +3603,11 @@ impl Lowerer {
                     });
                 }
 
+                if let_stmt.mutability == Mutability::Immutable
+                    && value.as_ref().is_some_and(|value| self.is_thread_safe_function(value, ctx))
+                {
+                    ctx.thread_safe_functions.insert(local_index);
+                }
                 Ok(vec![HirStmt::Let { local_index, ty, value }])
             }
 
