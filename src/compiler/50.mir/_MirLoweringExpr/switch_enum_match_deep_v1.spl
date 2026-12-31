@@ -412,13 +412,63 @@ impl MirLowering:
         if not payload_needed:
             return
         self.builder.enum_semantic_node = semantic_node
-        var bw = self.builder
-        val pf = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str(payload_fn),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        val pr = bw.emit_call(pf, [mir_operand_copy(enum_local)], MirType.i64())
-        self.builder = bw
+        var deep_untyped_single_bind = false
+        if not top_level and pats.len() == 1:
+            match pats[0].kind:
+                case Binding(_, _):
+                    if self.deep_binding_declared_slot(slot_owner, slot_variant, 0) == None:
+                        val (_, pre_deep_inst) = self.deep_slot_instantiated_hir_type_v1(slot_owner, slot_variant, 0, slot_enum_type, top_level, 1, subject_payload_type, pats[0])
+                        if val inst_ty = pre_deep_inst:
+                            match inst_ty.kind:
+                                case HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                                    deep_untyped_single_bind = true
+                                case _: ()
+                        elif val subj_ty = subject_payload_type:
+                            match subj_ty.kind:
+                                case HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                                    deep_untyped_single_bind = true
+                                case _: ()
+                        else:
+                            deep_untyped_single_bind = true
+                case _: ()
+        var pr: LocalId? = None
+        if deep_untyped_single_bind and payload_fn == "rt_unwrap_or_self":
+            var bw_opt = self.builder
+            val id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val pt_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_payload_tagged"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val eid = bw_opt.emit_call(id_fn, [mir_operand_copy(enum_local)], MirType.i64()) ?? enum_local
+            val opt_id_c = bw_opt.emit_const_int(1)
+            val is_opt_box = bw_opt.emit_binop(MirBinOp.Eq, mir_operand_copy(eid), mir_operand_copy(opt_id_c), MirType.bool())
+            val opt_box_blk = bw_opt.new_block(Some("ematch_deep_opt_untyped_box"))
+            val opt_flat_blk = bw_opt.new_block(Some("ematch_deep_opt_untyped_flat"))
+            val opt_merge_blk = bw_opt.new_block(Some("ematch_deep_opt_untyped_merge"))
+            val opt_pl = bw_opt.new_temp(MirType.i64())
+            bw_opt.terminate_if(mir_operand_copy(is_opt_box), opt_box_blk, opt_flat_blk)
+            bw_opt.switch_to_block(opt_box_blk)
+            val boxed_pl = bw_opt.emit_call(pt_fn, [mir_operand_copy(enum_local)], MirType.i64()) ?? enum_local
+            bw_opt.emit_copy(opt_pl, boxed_pl)
+            bw_opt.terminate_goto(opt_merge_blk)
+            bw_opt.switch_to_block(opt_flat_blk)
+            bw_opt.emit_copy(opt_pl, enum_local)
+            bw_opt.terminate_goto(opt_merge_blk)
+            bw_opt.switch_to_block(opt_merge_blk)
+            self.builder = bw_opt
+            pr = Some(opt_pl)
+        else:
+            val actual_deep_fn = if deep_untyped_single_bind and payload_fn == "rt_enum_payload": "rt_enum_payload_tagged" else: payload_fn
+            var bw = self.builder
+            val pf = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(actual_deep_fn),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            pr = bw.emit_call(pf, [mir_operand_copy(enum_local)], MirType.i64())
+            self.builder = bw
         var payload_local = LocalId(id: 0)
         if val pl = pr:
             payload_local = pl
