@@ -1,0 +1,141 @@
+# Purpose and audience: executable specification for read-only mounts of the mount table.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/mount_table.spl 20%
+
+use std.spec.{describe, it, expect, step}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_format.{Fat32FormatAuthorization, fat32_format_plan, fat32_format}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.mount_table_support.{PositionedDriverKind}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{ExecuteTrust, FileHandle, MountOptions, OpenFlags, Path}
+
+val DATA: [u8] = [1u8, 2u8, 3u8]
+
+fn _filled() -> MountTable:
+    """A writable RamFS with /file, /old and the empty directory /dir."""
+    var table = MountTable.new()
+    var disk = RamFsDriver.new()
+    disk.mkdir(Path(raw: "/dir"), 0o755u32).unwrap()
+    table.mount("/", DriverInstance.RamFs(driver: disk), MountOptions.default()).unwrap()
+    for path in ["/file", "/old"]:
+        val file = table.open(path, OpenFlags.create_write()).unwrap()
+        table.positioned_write_bytes(file.id, PositionedDriverKind.Auto, 0u64, DATA).unwrap()
+        table.close(file).unwrap()
+    table
+
+fn _fat32() -> MountTable:
+    """The same names on FAT32, which supports the calls that RamFS lacks."""
+    val disk = MemBlockDevice.new(70000u64, 512u32)
+    val plan = fat32_format_plan(512u32, 70000u64, 1u32).unwrap()
+    val allowed = Fat32FormatAuthorization(approved: true, identity_hash: "sha256:device", challenge: "exact-device-challenge")
+    fat32_format(disk, plan, allowed, 1u32, "SIMPLEOS").unwrap()
+    var table = MountTable.new()
+    table.mount("/", DriverInstance.Fat32(driver: FsFat32Driver.new("fat32", disk)), MountOptions.default()).unwrap()
+    for path in ["/file", "/old"]:
+        table.close(table.open(path, OpenFlags.create_write()).unwrap()).unwrap()
+    table.mkdir("/dir", 0o755u32).unwrap()
+    table
+
+fn _answer(result: Result<(), FsError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(FsError.Permission): "permission"
+        case Err(FsError.Unsupported): "unsupported"
+        case Err(_): "other"
+
+fn _open_answer(opened: Result<FileHandle, FsError>) -> text:
+    match opened:
+        case Ok(_): "ok"
+        case Err(error): _answer(Err(error))
+
+fn _every_writing_call(start: MountTable, handle: FileHandle) -> (MountTable, [text]):
+    """Name and answer of each call that can change the file system."""
+    var t = start
+    var out: [text] = []
+    out.push("mkdir {_answer(t.mkdir("/new", 0o755u32))}")
+    out.push("rmdir {_answer(t.rmdir("/dir"))}")
+    out.push("link {_answer(t.link("/file", "/second"))}")
+    out.push("unlink {_answer(t.unlink("/old"))}")
+    out.push("rename {_answer(t.rename("/file", "/moved"))}")
+    out.push("rename to itself {_answer(t.rename("/file", "/file"))}")
+    val flags = [("write only", OpenFlags.write_only()), ("read and write", OpenFlags.read_write()),
+        ("create", OpenFlags.read_only().with_create()), ("truncate", OpenFlags.read_only().with_trunc()),
+        ("append", OpenFlags.read_only().with_append())]
+    for (name, bits) in flags:
+        out.push("open {name} {_open_answer(t.open("/file", bits))}")
+    out.push("open a new file {_open_answer(t.open("/fresh", OpenFlags.create_write()))}")
+    out.push("write {_answer(t.write(handle, "xyz"))}")
+    out.push("pwrite {_answer(t.pwrite(handle, "xyz", 0))}")
+    val written = match t.positioned_write_bytes(handle.id, PositionedDriverKind.Auto, 0u64, [9u8]):
+        case Ok(_): "ok"
+        case Err(error): _answer(Err(error))
+    out.push("positioned write {written}")
+    out.push("ftruncate {_answer(t.ftruncate(handle, 0))}")
+    out.push("mmap {_answer(t.mmap_shared_writable(handle, 0, 1))}")
+    (t, out)
+
+describe "a read-only mount":
+    it "refuses every call that can write, before the driver is asked, and keeps the content":
+        var table = _filled()
+        val handle = table.open("/file", OpenFlags.read_only()).unwrap()
+        table.mounts[0].opts = MountOptions.read_only()
+        val names = table.mounts[0].namespace_generation
+        val content = table.mounts[0].content_generation
+        val (after, answers) = _every_writing_call(table, handle)
+        table = after
+        expect(answers.len()).to_equal(17)
+        expect(answers.filter(\line: not line.ends_with(" permission"))).to_equal([])
+        step("nothing changed")
+        expect(table.mounts[0].namespace_generation).to_equal(names)
+        expect(table.mounts[0].content_generation).to_equal(content)
+        for path in ["/file", "/old"]:
+            val file = table.open(path, OpenFlags.read_only()).unwrap()
+            expect(table.positioned_read_bytes(file.id, PositionedDriverKind.Auto, 0u64, 16u64).unwrap()).to_equal(DATA)
+        for path in ["/new", "/second", "/moved", "/fresh"]:
+            expect(_open_answer(table.open(path, OpenFlags.read_only()))).to_equal("other")
+        match table.mounts[0].driver:
+            case DriverInstance.RamFs(d):
+                step("root, the two files and the directory")
+                expect(d.inodes.len()).to_equal(4)
+            case _: fail("not RamFS")
+
+    it "still reads, runs, syncs and closes":
+        var table = _filled()
+        table.mounts[0].opts = MountOptions.read_only()
+        val file = table.open("/file", OpenFlags.read_only()).unwrap()
+        expect(_answer(table.fsync(file)) == "permission").to_equal(false)
+        expect(_answer(table.fdatasync(file)) == "permission").to_equal(false)
+        expect(table.close(file).is_ok()).to_equal(true)
+        val program = table.open_for_execute("/file", ExecuteTrust.Trusted).unwrap()
+        expect(table.close(program.file_handle).is_ok()).to_equal(true)
+        val snapshot = match table.open_stable_snapshot("/file", 16u64):
+            case Ok(_): "ok"
+            case Err(error): _answer(Err(error))
+        expect(snapshot == "permission").to_equal(false)
+
+    it "refuses none of these calls when the mount is writable":
+        for (start, works) in [
+                (_filled(), ["rmdir", "link", "open a new file", "write", "pwrite", "positioned write"]),
+                (_fat32(), ["mkdir", "rmdir", "unlink", "rename", "open a new file", "positioned write", "ftruncate"])]:
+            var t = start
+            val handle = t.open("/file", OpenFlags.read_write()).unwrap()
+            val (_, answers) = _every_writing_call(t, handle)
+            expect(answers.len()).to_equal(17)
+            expect(answers.filter(\line: line.ends_with(" permission"))).to_equal([])
+            for call in works:
+                if not answers.contains("{call} ok"): fail("{call}: {answers}")
+
+describe "a file opened for reading":
+    it "is not written through its handle on a writable mount":
+        var table = _filled()
+        val file = table.open("/file", OpenFlags.read_only()).unwrap()
+        expect(_answer(table.write(file, "xyz"))).to_equal("permission")
+        expect(_answer(table.pwrite(file, "xyz", 0))).to_equal("permission")
+        expect(_answer(table.ftruncate(file, 0))).to_equal("permission")
+        expect(_answer(table.mmap_shared_writable(file, 0, 1))).to_equal("permission")
+        expect(table.positioned_write_bytes(file.id, PositionedDriverKind.Auto, 0u64, DATA).unwrap_err()).to_equal(FsError.Permission)
+        expect(table.positioned_read_bytes(file.id, PositionedDriverKind.Auto, 0u64, 16u64).unwrap()).to_equal(DATA)
