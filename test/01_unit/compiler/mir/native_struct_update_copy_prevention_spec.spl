@@ -1,0 +1,338 @@
+"""
+Prevention spec for native_struct_update_shares_nested_struct_2026-12-31.
+
+Verifies:
+1. Class fields inherited by a struct update stay shared by reference (no copy).
+2. Overridden value-struct fields (`Pl(..n, b: s)`) copy `s` so base `s` stays unchanged.
+3. Primitive-only struct updates emit zero unnecessary nested struct copy calls.
+4. Generic function `bump<A, B>(n: Two<A, B>, a2: A)` safely preserves erased `B`
+   without bogus struct dereference, while `bump_s<A>(n: Two<A, S>, a2: A)` copies `S`.
+5. Target and attribute gating (no-alloc function, strict nogc module, os.kernel
+   module, baremetal target) emits zero heap copy calls, and hosted Cranelift JIT
+   copies nested value structs without M6 drop externs.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_MIR_SOURCE = r"""struct S:
+    q: f64
+class BoxClass:
+    var q: f64
+struct WithClass:
+    a: i64
+    c: BoxClass
+struct Pl:
+    a: i64
+    b: S
+struct Prim:
+    a: i64
+    b: f64
+    c: bool
+struct Two<A, B>:
+    a: A
+    b: B
+
+fn make_wc() -> WithClass: WithClass(a: 7, c: BoxClass(q: 1.5))
+fn make_pl() -> Pl: Pl(a: 7, b: S(q: 1.5))
+fn make_s() -> S: S(q: 2.5)
+fn make_prim() -> Prim: Prim(a: 7, b: 1.5, c: true)
+
+fn update_class_field() -> WithClass:
+    val n = make_wc()
+    WithClass(..n, a: 8)
+
+fn update_override_struct() -> Pl:
+    val n = make_pl()
+    val s = make_s()
+    Pl(..n, b: s)
+
+fn update_prim_only() -> Prim:
+    val p = make_prim()
+    Prim(..p, a: 8)
+
+fn bump_erased<A, B>(n: Two<A, B>, a2: A) -> Two<A, B>:
+    Two(..n, a: a2)
+
+fn bump_twice<A, B>(n: Two<A, B>, a1: A, a2: A) -> (Two<A, B>, Two<A, B>):
+    val x = Two(..n, a: a1)
+    val y = Two(..x, a: a2)
+    (x, y)
+
+fn bump_concrete_s<A>(n: Two<A, S>, a2: A) -> Two<A, S>:
+    Two(..n, a: a2)
+
+fn read_two_class_q(t: Two<i64, BoxClass>) -> f64:
+    t.b.q
+
+fn update_noalloc_pl() -> Pl:
+    val _ = bump_erased(Two(a: 7, b: S(q: 1.5)), 8)
+    val n = make_pl()
+    Pl(..n, a: 8)
+
+fn update_noalloc_override() -> Pl:
+    val n = make_pl()
+    val s = make_s()
+    Pl(..n, b: s)
+
+fn poly_rec<B>(n: Two<i64, B>, k: i64) -> i64:
+    if k <= 0:
+        return n.a
+    poly_rec(Two(a: 1, b: n), k - 1)
+
+fn call_poly_rec() -> i64:
+    poly_rec(Two(a: 1, b: S(q: 1.5)), 2)
+
+fn main() -> i64:
+    0
+"""
+
+fn lower_prevention_for(
+    module_name: text,
+    mode: CompileMode,
+    backend: text,
+    triple: text,
+    os_name: text,
+    strict_nogc: bool,
+    mark_noalloc_fns: bool
+) -> MirModule:
+    val ast = parse_full_frontend(PREVENTION_MIR_SOURCE, module_name + ".spl", module_name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(module_name + ".spl")
+    var hir = hir_lowering.lower_module(ast)
+    if strict_nogc:
+        hir.nogc_strict = true
+    if mark_noalloc_fns:
+        var updated_fns = hir.functions
+        for fk in updated_fns.keys():
+            var fn_def = updated_fns[fk]
+            if fn_def.name == "update_noalloc_pl" or fn_def.name == "update_noalloc_override":
+                var attr = fn_def.func_attr
+                attr.is_no_alloc = true
+                fn_def.func_attr = attr
+                updated_fns[fk] = fn_def
+        hir.functions = updated_fns
+    var options = CompileOptions.default()
+    options.mode = mode
+    options.backend = backend
+    options.native_target = triple
+    val ctx = mir_target_context_from(triple, "x86_64", os_name, backend, -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, ctx)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure[module_name] = hir
+    mir_lowering.prescan_module_struct_names(closure, module_name)
+    mir_lowering.lower_module(hir)
+
+fn find_fn(module: MirModule, suffix: text) -> MirFunction?:
+    for function in module.functions.values():
+        if function.name == suffix or function.name.ends_with("." + suffix):
+            return Some(function)
+    None
+
+fn struct_aggregates_in(module: MirModule, name: text) -> i64:
+    if val function = find_fn(module, name):
+        var count = 0
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                        count = count + 1
+                    case _: ()
+        return count
+    -1
+
+fn calls_symbol_in(module: MirModule, name: text, sym: text) -> bool:
+    if val function = find_fn(module, name):
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(value, _):
+                                if value == MirConstValue.Str(sym):
+                                    return true
+                            case _: ()
+                    case _: ()
+    false
+
+fn module_calls_symbol(module: MirModule, sym: text) -> bool:
+    for function in module.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(value, _):
+                                if value == MirConstValue.Str(sym):
+                                    return true
+                            case _: ()
+                    case _: ()
+    false
+
+val LANE_INSTALLED = install_selected_k1_backend_table_v1()
+val AOT_MIR = lower_prevention_for("upd_prev", CompileMode.Aot, "llvm", "x86_64-unknown-linux-gnu", "linux", false, true)
+val NOGC_MIR = lower_prevention_for("upd_prev", CompileMode.Aot, "llvm", "x86_64-unknown-linux-gnu", "linux", true, false)
+val KERNEL_MIR = lower_prevention_for("os.kernel.sched", CompileMode.Aot, "llvm", "x86_64-unknown-linux-gnu", "linux", false, false)
+val BM_MIR = lower_prevention_for("upd_prev", CompileMode.Aot, "llvm", "x86_64-unknown-none", "none", false, false)
+val JIT_MIR = lower_prevention_for("upd_prev", CompileMode.Jit, "cranelift", "x86_64-unknown-linux-gnu", "linux", false, false)
+
+describe "struct update copy prevention and target gating":
+    it "keeps class fields shared by reference without copying":
+        # Only the outer WithClass struct is built (1 aggregate), never BoxClass.
+        expect(struct_aggregates_in(AOT_MIR, "update_class_field")).to_equal(1)
+        expect(calls_symbol_in(AOT_MIR, "update_class_field", "rt_is_none")).to_equal(false)
+
+    it "copies overridden value-struct fields in Pl(..n, b: s)":
+        # Outer Pl + copied s = 2 aggregates.
+        expect(struct_aggregates_in(AOT_MIR, "update_override_struct")).to_equal(2)
+
+    it "emits no unnecessary copy logic for primitive-only struct updates":
+        # Only the Prim struct itself is constructed (no nested struct copies or rt_is_none probes).
+        expect(struct_aggregates_in(AOT_MIR, "update_prim_only")).to_equal(1)
+        expect(calls_symbol_in(AOT_MIR, "update_prim_only", "rt_is_none")).to_equal(false)
+        expect(calls_symbol_in(AOT_MIR, "update_prim_only", "rt_enum_id")).to_equal(false)
+
+    it "keeps erased generic bump<A, B> free of bogus struct copies while copying concrete S in bump_concrete_s<A>":
+        # bump_erased: 1 param entry copy of Two + 1 Two(..n, a: a2) = 2 (zero nested struct copy).
+        expect(struct_aggregates_in(AOT_MIR, "bump_erased")).to_equal(2)
+        # bump_concrete_s: param entry copy of Two<A, S> (2) + Two(..n, a: a2) with copied S (2) = 4.
+        expect(struct_aggregates_in(AOT_MIR, "bump_concrete_s")).to_equal(4)
+
+    it "emits zero heap copy calls in no-alloc functions, strict nogc modules, os.kernel modules, and baremetal targets":
+        # No-alloc function on hosted AOT (S + Two + Pl = 3 aggregates; zero nested copy or rt_is_none/rt_enum_id):
+        expect(struct_aggregates_in(AOT_MIR, "update_noalloc_pl")).to_equal(3)
+        expect(calls_symbol_in(AOT_MIR, "update_noalloc_pl", "rt_is_none")).to_equal(false)
+        expect(calls_symbol_in(AOT_MIR, "update_noalloc_pl", "rt_enum_id")).to_equal(false)
+        expect(struct_aggregates_in(AOT_MIR, "update_noalloc_override")).to_equal(1)
+        expect(calls_symbol_in(AOT_MIR, "update_noalloc_override", "rt_is_none")).to_equal(false)
+
+        # Strict nogc module:
+        expect(struct_aggregates_in(NOGC_MIR, "update_noalloc_pl")).to_equal(3)
+        expect(calls_symbol_in(NOGC_MIR, "update_noalloc_pl", "rt_is_none")).to_equal(false)
+        expect(calls_symbol_in(NOGC_MIR, "update_noalloc_pl", "rt_enum_id")).to_equal(false)
+        expect(struct_aggregates_in(NOGC_MIR, "update_override_struct")).to_equal(1)
+
+        # os.kernel.* module:
+        expect(struct_aggregates_in(KERNEL_MIR, "update_noalloc_pl")).to_equal(3)
+        expect(calls_symbol_in(KERNEL_MIR, "update_noalloc_pl", "rt_is_none")).to_equal(false)
+        expect(calls_symbol_in(KERNEL_MIR, "update_noalloc_pl", "rt_enum_id")).to_equal(false)
+        expect(struct_aggregates_in(KERNEL_MIR, "update_override_struct")).to_equal(1)
+
+        # Baremetal target (x86_64-unknown-none):
+        expect(struct_aggregates_in(BM_MIR, "update_noalloc_pl")).to_equal(3)
+        expect(calls_symbol_in(BM_MIR, "update_noalloc_pl", "rt_is_none")).to_equal(false)
+        expect(calls_symbol_in(BM_MIR, "update_noalloc_pl", "rt_enum_id")).to_equal(false)
+        expect(struct_aggregates_in(BM_MIR, "update_override_struct")).to_equal(1)
+        expect(module_calls_symbol(BM_MIR, "rt_dict_free_deep")).to_equal(false)
+        expect(module_calls_symbol(BM_MIR, "rt_rc_release_value")).to_equal(false)
+
+    it "bounds polymorphic-recursion specialization depth in generic_spec_plan_v1":
+        var spec_count = 0
+        for function in AOT_MIR.functions.values():
+            if function.name.contains("poly_rec$__spec_"):
+                spec_count = spec_count + 1
+        expect(spec_count).to_be_greater_than(0)
+        expect(spec_count).to_be_less_than(10)
+
+    it "copies nested value structs on hosted Cranelift JIT without M6 drop externs":
+        expect(LANE_INSTALLED).to_equal(true)
+        # S + Two + copied S in Pl(..n, a: 8) + outer Pl = 4 aggregates.
+        expect(struct_aggregates_in(JIT_MIR, "update_noalloc_pl")).to_equal(4)
+        expect(module_calls_symbol(JIT_MIR, "rt_dict_free_deep")).to_equal(false)
+        expect(module_calls_symbol(JIT_MIR, "rt_rc_release_value")).to_equal(false)
+
+    it "preserves class sharing, overridden struct copying, and generic bump semantics natively":
+        val base_defs = r"""struct S:
+    q: f64
+class BoxClass:
+    var q: f64
+struct WithClass:
+    a: i64
+    c: BoxClass
+struct Pl:
+    a: i64
+    b: S
+struct Two<A, B>:
+    a: A
+    b: B
+
+fn bump_erased<A, B>(n: Two<A, B>, a2: A) -> Two<A, B>:
+    Two(..n, a: a2)
+
+fn bump_twice<A, B>(n: Two<A, B>, a1: A, a2: A) -> (Two<A, B>, Two<A, B>):
+    val x = Two(..n, a: a1)
+    val y = Two(..x, a: a2)
+    (x, y)
+
+fn bump_concrete_s<A>(n: Two<A, S>, a2: A) -> Two<A, S>:
+    Two(..n, a: a2)
+
+fn read_two_class_q(t: Two<i64, BoxClass>) -> f64:
+    t.b.q
+"""
+        val case_core = r"""fn main() -> i64:
+    val c = BoxClass(q: 1.5)
+    val wc = WithClass(a: 7, c: c)
+    var wc2 = WithClass(..wc, a: 8)
+    wc2.c.q = 9.5
+    print "class_shared {wc.c.q} {wc2.c.q}"
+
+    val s = S(q: 1.5)
+    val base_pl = Pl(a: 7, b: S(q: 0.5))
+    var pl2 = Pl(..base_pl, b: s)
+    pl2.b.q = 9.5
+    print "override_copied {s.q} {pl2.b.q}"
+
+    val t_i = Two(a: 7, b: 42)
+    val t_i2 = bump_erased(t_i, 8)
+    val t_f = Two(a: 7, b: 3.5)
+    val t_f2 = bump_erased(t_f, 8)
+    print "bump_erased {t_i2.a} {t_i2.b} {t_f2.a} {t_f2.b}"
+
+    val te_c = Two(a: 7, b: BoxClass(q: 1.5))
+    val te_c2 = bump_erased(te_c, 8)
+    te_c.b.q = 9.5
+    print "bump_erased_class {te_c.b.q} {read_two_class_q(te_c2)}"
+
+    val ts = Two(a: 7, b: S(q: 1.5))
+    var ts2 = bump_concrete_s(ts, 8)
+    ts2.b.q = 9.5
+    print "bump_concrete_s {ts.b.q} {ts2.b.q}"
+    0
+"""
+        val case_bump_s = r"""fn main() -> i64:
+    val te_s = Two(a: 7, b: S(q: 1.5))
+    var te_s2 = bump_erased(te_s, 8)
+    te_s2.b.q = 9.5
+    print "bump_erased_s {te_s.b.q} {te_s2.b.q}"
+    0
+"""
+        val case_bump_twice = r"""fn main() -> i64:
+    val pair_xy = bump_twice(Two(a: 7, b: S(q: 1.5)), 8, 9)
+    val bx = pair_xy.0
+    var by = pair_xy.1
+    by.b.q = 9.5
+    print "bump_twice_s {bx.b.q} {by.b.q}"
+    0
+"""
+        val expected_core = "class_shared 9.5 9.5\n" +
+            "override_copied 1.5 9.5\n" +
+            "bump_erased 8 42 8 3.5\n" +
+            "bump_erased_class 9.5 9.5\n" +
+            "bump_concrete_s 1.5 9.5\n"
+        expect(native_program_output(base_defs + case_core, "native_struct_update_copy_prev_core")).to_equal(expected_core)
+        expect(native_program_output(base_defs + case_bump_s, "native_struct_update_copy_prev_bump_s")).to_equal("bump_erased_s 1.5 9.5\n")
+        expect(native_program_output(base_defs + case_bump_twice, "native_struct_update_copy_prev_bump_twice")).to_equal("bump_twice_s 1.5 9.5\n")

@@ -49,6 +49,10 @@ impl HirExpr {
     }
 }
 
+/// Name prefix of the locals that carry the receiver and the arguments of a
+/// spawned call. MIR lowering copies lists of structs in them element by element.
+pub(crate) const SPAWN_LOCAL_PREFIX: &str = "$spawn_";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirExprKind {
     // Literals

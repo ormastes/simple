@@ -58,6 +58,11 @@ fn main() {
         build.define("MI_DEFAULT_ALLOW_LARGE_OS_PAGES", "0");
     }
 
+    // Local change: no `mi_heap_collect` when the process exits. The memory goes
+    // back to the OS anyway, and the collect races with a thread that is ending
+    // at that moment (`_mi_thread_done`): both work on the same pages.
+    build.define("MI_SKIP_COLLECT_ON_EXIT", None);
+
     if env::var_os("CARGO_FEATURE_DEBUG").is_some()
         || (env::var_os("CARGO_FEATURE_DEBUG_IN_DEBUG").is_some() && cfg!(debug_assertions))
     {

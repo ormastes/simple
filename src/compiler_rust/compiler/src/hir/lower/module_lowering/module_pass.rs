@@ -1132,6 +1132,8 @@ impl Lowerer {
                 self.local_globals.insert(s.name.clone());
                 if matches!(s.mutability, ast::Mutability::Immutable) {
                     self.immutable_globals.insert(s.name.clone());
+                } else {
+                    self.immutable_globals.remove(&s.name);
                 }
                 // Extract compile-time constant value from initializer.
                 // Float-typed globals first: `val x: f64 = 3` must store f64
@@ -1326,6 +1328,8 @@ impl Lowerer {
                     self.local_globals.insert(n.clone());
                     if matches!(l.mutability, ast::Mutability::Immutable) {
                         self.immutable_globals.insert(n.clone());
+                    } else {
+                        self.immutable_globals.remove(&n);
                     }
                     // Extract compile-time constant value from initializer.
                     // Float-typed globals first (see Static branch): store raw
@@ -3690,6 +3694,11 @@ impl Lowerer {
             return Err(first_type_error);
         }
 
+        // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
+        // Runs before copying `self.globals` so any glob-imported private global
+        // promoted during top-level dynamic init is included in `self.module.globals`.
+        self.lower_dynamic_module_init(ast_module)?;
+
         // Copy global variables from HashMap to module's globals Vec.
         // Sort by name for deterministic output regardless of HashMap iteration order.
         let mut sorted_globals: Vec<_> = self.globals.iter().collect();
@@ -3718,9 +3727,6 @@ impl Lowerer {
             .filter(|(_, row)| row.iter().any(|&b| b))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-
-        // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
-        self.lower_dynamic_module_init(ast_module)?;
 
         // Third pass: lower AOP constructs (#1000-1050)
         self.lower_aop_constructs(ast_module)?;

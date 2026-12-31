@@ -3603,6 +3603,11 @@ impl Lowerer {
                     });
                 }
 
+                if let_stmt.mutability == Mutability::Immutable
+                    && value.as_ref().is_some_and(|value| self.is_thread_safe_function(value, ctx))
+                {
+                    ctx.thread_safe_functions.insert(local_index);
+                }
                 Ok(vec![HirStmt::Let { local_index, ty, value }])
             }
 
@@ -3665,6 +3670,7 @@ impl Lowerer {
                         && self.resolve_import_alias(name).is_none()
                         && self.named_callable_value_type(name).is_none()
                         && !self.globals.contains_key(name.as_str())
+                        && self.promote_glob_private_global(name)?.is_none()
                     {
                         let value = self.lower_expr(&assign.value, ctx)?;
                         let ty = value.ty;
@@ -3756,6 +3762,25 @@ impl Lowerer {
                             crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                             ctx.locals[local_index].name
                         ))))?;
+                    }
+                } else if let HirExprKind::Global(ref global_name) = target.kind {
+                    if self.immutable_globals.contains(global_name) {
+                        if self
+                            .current_function_name
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with("__module_init_"))
+                        {
+                            // Freestanding / SimpleOS module-global init synthesizes
+                            // `__module_init_*` functions that assign runtime initializers
+                            // into module `val`/`const`/immutable `static` slots.
+                            self.module.dynamic_init_globals.insert(global_name.clone());
+                        } else {
+                            self.locate_in_function(Err(LowerError::Unsupported(format!(
+                                "{}: cannot assign to const '{}'",
+                                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                                global_name
+                            ))))?;
+                        }
                     }
                 }
                 // A lambda (or a `>>` composition) written into a
@@ -4068,7 +4093,7 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         let expr = expr?;
                         let expr = match lambda_expected {
-                            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+                            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, true, ctx)?,
                             None => expr,
                         };
                         if let Some(expected_ret) = lambda_expected {

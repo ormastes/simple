@@ -52,3 +52,11 @@ Maintain process knowledge for the `type` layer: owned source, architecture link
 When project work changes this layer's public contract, source ownership, tests, architecture, or verification requirements, update this skill with current links and handoff notes.
 
 Template: [layer_skill.md](../../template/layer_skill.md)
+
+## 2026-12-31 — seed: a lambda with a declared result converts its value
+
+- `lambda_result_value` (`hir/lower/expr/control.rs`) is the only place that brings the value of a lambda, last value or
+  `return`, to the declared result. Do not compare the two types for equality anywhere else: that refused
+  `fn(x: i64) -> u8: 7` and `-> i64?: x` at E1003, and the default JIT does not fall back at E1003.
+- Trap: a spec file is interpreted, so it says nothing about this. Run a child with `SIMPLE_EXECUTION_MODE=jit`.
+- Spec: `test/01_unit/compiler/seed/seed_lambda_declared_result_conversion_spec.spl`.

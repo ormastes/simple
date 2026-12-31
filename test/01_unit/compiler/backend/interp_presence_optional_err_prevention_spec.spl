@@ -1,0 +1,94 @@
+# Prevention spec for interp_presence_of_optional_err_reads_absent_2026-12-31.
+#
+# Verifies that `.?` distinguishes:
+# - `Result<T, E>?` / `Option<Result<T, E>>` holding `Some(Err(..))` or bare `Err(..)` -> present (`true`)
+# - `Result<T, E>?` holding `None` / `nil` -> absent (`false`)
+# - plain `Result<T, E>` holding `Err(..)` -> absent (`false`), `Ok(v)` -> present (`true`)
+# - plain `Result<text, text>` holding `Ok("")` -> absent (`false`), vs `Result<text, text>?` holding `Some(Ok(""))` -> present (`true`)
+# - `val v = r.?` and `if val v = r:` bindings on optional `Err`
+# across BOTH the self-hosted HIR interpreter and native LLVM execution.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "interp_presence_prev.spl", "interp_presence_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("interp_presence_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+val PREVENTION_BODY = """
+fn opt_res_param(r: Result<i64, text>?) -> bool:
+    r.?
+
+fn long_opt_res_param(r: Option<Result<i64, text>>) -> bool:
+    r.?
+
+fn plain_res_param(r: Result<i64, text>) -> bool:
+    r.?
+
+fn plain_text_res(r: Result<text, text>) -> bool:
+    r.?
+
+fn opt_text_res(r: Result<text, text>?) -> bool:
+    r.?
+
+fn local_typed_opt_err() -> text:
+    val a: Result<i64, text>? = Err("local_bare")
+    val b: Result<i64, text>? = Some(Err("local_some"))
+    val c: Result<i64, text>? = None
+    val d: Result<i64, text>? = nil
+    val pa: bool = a.?
+    val pb: bool = b.?
+    val pc: bool = c.?
+    val pd: bool = d.?
+    "{pa}|{pb}|{pc}|{pd}"
+
+fn if_val_opt_err(r: Result<i64, text>?) -> text:
+    if val inner = r:
+        return match inner:
+            case Ok(v): "ok {v}"
+            case Err(e): "err {e}"
+    "none"
+
+fn exists_bind_opt_err(r: Result<i64, text>?) -> text:
+    val v = r.?
+    if v == nil:
+        return "nil"
+    match v:
+        case Ok(n): "ok {n}"
+        case Err(e): "err {e}"
+        case _: "other"
+
+fn run_all() -> text:
+    var out = ""
+    out = out + "opt_param:{opt_res_param(Some(Ok(1)))}|{opt_res_param(Some(Err(\"e\")))}|{opt_res_param(Err(\"e\"))}|{opt_res_param(None)}|{opt_res_param(nil)}\n"
+    out = out + "long_opt:{long_opt_res_param(Some(Err(\"e\")))}|{long_opt_res_param(Err(\"e\"))}|{long_opt_res_param(None)}\n"
+    out = out + "plain_res:{plain_res_param(Ok(1))}|{plain_res_param(Err(\"e\"))}\n"
+    out = out + "text_res:{plain_text_res(Ok(\"\"))}|{plain_text_res(Ok(\"a\"))}|{opt_text_res(Some(Ok(\"\")))}|{opt_text_res(None)}\n"
+    out = out + "local:{local_typed_opt_err()}\n"
+    out = out + "ifval:{if_val_opt_err(Some(Err(\"x\")))}|{if_val_opt_err(Err(\"y\"))}|{if_val_opt_err(None)}\n"
+    out = out + "ebind:{exists_bind_opt_err(Some(Err(\"x\")))}|{exists_bind_opt_err(Err(\"y\"))}|{exists_bind_opt_err(None)}"
+    out
+"""
+
+val EXPECTED = "opt_param:true|true|true|false|false\nlong_opt:true|true|false\nplain_res:true|false\ntext_res:false|true|true|false\nlocal:true|true|false|false\nifval:err x|err y|none\nebind:err x|err y|nil"
+
+describe "interp_presence_of_optional_err_reads_absent_2026-12-31 prevention":
+    it "distinguishes optional Err presence from plain Result Err absence in the self-hosted HIR interpreter":
+        expect(run_interp_output(PREVENTION_BODY + "\nfn main() -> text: run_all()\n")).to_equal(EXPECTED)
+
+    it "agrees with native LLVM execution on every case":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(PREVENTION_BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n", "interp_presence_optional_err_prevention")
+        expect(out).to_equal(EXPECTED + "\n")

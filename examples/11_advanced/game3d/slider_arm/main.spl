@@ -2,6 +2,7 @@
 #
 # A cart runs along a rail (slider joint with motor and limits). It carries an arm
 # that a motor turns (hinge joint), and a second arm hangs freely from its end.
+# The graphics card draws the frames, or the CPU where there is none.
 #
 #   simple compile examples/11_advanced/game3d/slider_arm/main.spl --format=native -o slider_arm
 #   ./slider_arm
@@ -23,6 +24,7 @@ use std.nogc_async_mut.engine.core.game_loop3d.{GameCallbacks3D, GameLoop3D, syn
 use std.nogc_async_mut.engine.core.time.{FrameTime}
 use std.nogc_async_mut.engine.render.material3d.{phong_material}
 use std.nogc_async_mut.game2d.render.evidence.{dump_ppm}
+use std.gc_async_mut.engine.core.gpu_painter3d.{GpuPainter3D}
 use std.io_runtime.{get_args}
 
 val STEP: f64 = 0.016666666666666666
@@ -82,8 +84,13 @@ fn drive(mut engine: Engine3D, rig: Rig):
     if x < 0.05 - REACH:
         val _ = engine.physics.set_slider_motor(rig.rail, 1.5, 200.0)
 
-fn show(mut engine: Engine3D, rig: Rig):
-    val _ = engine.render_scene(rig.camera)
+fn show(mut painter: GpuPainter3D, mut engine: Engine3D, rig: Rig):
+    val _ = painter.render_scene(engine, rig.camera)
+
+fn painter_for(engine: Engine3D) -> GpuPainter3D:
+    val painter = GpuPainter3D.create(engine)
+    if painter.problem != "": print "Drawing on the CPU: {painter.problem}"
+    painter
 
 # The renderer packs a pixel as RGBA, dump_ppm reads ARGB.
 fn argb(pixels: [i64]) -> [u32]:
@@ -94,30 +101,34 @@ fn argb(pixels: [i64]) -> [u32]:
 fn write_frames(dir: text) -> bool:
     var engine = Engine3D.create_headless(320, 240)
     val rig = build(engine)
+    val painter = painter_for(engine)
     var ok = true
     for frame in 0..4:
-        show(engine, rig)
+        show(painter, engine, rig)
         ok = dump_ppm("{dir}/slider_arm_{frame}.ppm", argb(engine.renderer.get_pixels()), 320, 240) and ok
         print "frame {frame}: cart {engine.physics.slider_offset(rig.rail)} m, arm {engine.physics.hinge_angle(rig.elbow)} rad, hanger {engine.physics.hinge_angle(rig.pivot)} rad"
         for _k in 0..40:
             drive(engine, rig)
             engine.physics.step(STEP)
         sync_physics_to_scene_3d(engine)
+    painter.destroy()
     ok
 
 fn open_window() -> bool:
     var engine = Engine3D.create("Slider arm", 640, 480)
     if engine.window_handle == 0: return false
     val rig = build(engine)
+    val painter = painter_for(engine)
     var game = GameLoop3D.create(Seconds(value: STEP))
     val shown = game.run(engine, GameCallbacks3D(
         on_init: \e: pass_dn,
         on_update: \e, t: pass_dn,
         on_physics_update: \e, t: drive(e, rig),
         on_late_update: \e, t: pass_dn,
-        on_render: \e, t: show(e, rig),
+        on_render: \e, t: show(painter, e, rig),
         on_destroy: \e: pass_dn
     ))
+    painter.destroy()
     engine.destroy()
     shown
 

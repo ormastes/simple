@@ -3902,11 +3902,11 @@ impl<'a> MirLowerer<'a> {
         param_tys: &[TypeId],
         local_tys: &[TypeId],
         has_contract_or_suspension: bool,
+        hoisted_by_stmt: &std::collections::HashMap<usize, Vec<usize>>,
     ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
             return Default::default();
         };
-        let hoisted_by_stmt = self.collect_hoisted_exit_windows(body);
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
         let is_plain_array = |ty: TypeId| {
             registry
@@ -4246,7 +4246,7 @@ impl<'a> MirLowerer<'a> {
             owner_pending: Default::default(),
             depth: Default::default(),
             rebind: None,
-            hoisted_by_stmt: &hoisted_by_stmt,
+            hoisted_by_stmt,
             cur_stmt_addr: 0,
             captured_locals: HashSet::new(),
             unaliased_class_roots: HashSet::new(),
