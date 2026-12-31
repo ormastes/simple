@@ -8908,12 +8908,14 @@ impl<'a> MirLowerer<'a> {
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
         self.zero_int_locals.clear();
+        let hoisted_by_stmt = self.collect_hoisted_exit_windows(&func.body);
         (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
             &func.body,
             &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
             &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
             &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
             func.contract.is_some() || func.has_suspension,
+            &hoisted_by_stmt,
         );
         if self.block_array_release {
             self.augment_direct_return_param_copies(&func.body);
@@ -8928,6 +8930,14 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        super::array_move::populate_hoisted_array_roundtrip_moves(
+            func,
+            self.type_registry,
+            &self.stored_array_copies,
+            &hoisted_by_stmt,
+            &self.borrow_summary,
+            &mut self.array_move_sites,
+        );
         if self.block_array_release {
             super::array_move::populate_snapshot_transfer_sites(
                 func,

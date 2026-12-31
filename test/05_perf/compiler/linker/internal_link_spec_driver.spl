@@ -2,7 +2,8 @@
 # Mirrors internal_link_native_with_operations' input assembly (native_linking
 # cannot be JIT-compiled by the seed), with inputs pre-resolved in LINKSPEC:
 #   obj <path> | archive <path> | shared <path> | keep <sym> | out <path>
-#   interp <path> | pie 0/1 | gc 0/1 | asneeded 0/1 | strip 0/1
+#   interp <path> | pie 0/1 | gc 0/1 | asneeded 0/1 | strip 0/1 | muldefs 0/1
+#   arch aarch64 (default) | arch x86_64
 use compiler.backend.linker.elf.elf_static_link.{elf_link_with_operations, ElfLinkRequest, ELF_LINK_DYNAMIC_EXEC, ELF_LINK_DYNAMIC_PIE}
 use compiler.backend.linker.elf.elf_operation_bindings.{elf_builtin_file_operations_v1}
 use compiler.backend.linker.elf.link_trace.{elf_link_trace}
@@ -33,6 +34,8 @@ fn main():
     var gc = true
     var as_needed = false
     var strip = false
+    var muldefs = false
+    var arch = "aarch64"
     val t0 = time_now_unix_micros()
     elf_link_trace("inputs: read start")
     for line in lines:
@@ -50,8 +53,8 @@ fn main():
             if k == "obj": objects.push(b.unwrap())
             elif k == "archive": archives.push(b.unwrap())
             else:
-                shared.push(b.unwrap())
                 shared_names.push(leaf(v))
+                shared.push(b.unwrap())
         elif k == "keep": keep.push(v)
         elif k == "out": out = v
         elif k == "interp": interp = v
@@ -59,12 +62,19 @@ fn main():
         elif k == "gc": gc = v == "1"
         elif k == "asneeded": as_needed = v == "1"
         elif k == "strip": strip = v == "1"
+        elif k == "muldefs": muldefs = v == "1"
+        elif k == "arch": arch = v
     elf_link_trace("inputs: read done")
+    if arch != "aarch64" and arch != "x86_64":
+        print "LINK-ERR: unsupported arch '{arch}' (aarch64 or x86_64)"
+        return
+    val target = if arch == "x86_64": RelocArch.X86_64 else: RelocArch.AArch64
     val mode = if pie: ELF_LINK_DYNAMIC_PIE else: ELF_LINK_DYNAMIC_EXEC
     val request = ElfLinkRequest(objects: objects, archives: archives, shared: shared,
-        entry: "_start", target: RelocArch.AArch64, mode: mode, interp: interp,
+        entry: "_start", target: target, mode: mode, interp: interp,
         shared_names: shared_names, runpath: "", bind_now: false,
-        hash_style: "both", as_needed: as_needed, gc_sections: gc)
+        hash_style: "both", as_needed: as_needed, gc_sections: gc,
+        allow_multiple_definitions: muldefs)
     val linked = elf_link_with_operations(request, strip, keep, ops)
     if linked.is_err():
         print "LINK-ERR: {linked.unwrap_err()}"

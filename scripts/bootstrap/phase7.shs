@@ -1,7 +1,9 @@
 #!/bin/sh
 # Phase 7 (optional): relink `simple` with the pure-Simple internal linker
 # (`SIMPLE_LINKER=internal`, `--go-to-end`) and run a second-generation
-# pure-Simple link smoke test.
+# pure-Simple link smoke test. On Linux it first builds one program twice, linked
+# once by the internal linker and once by lld, and compares the two runs, so a
+# wrong link fails before the long relink (TODO 804).
 # Exit 0 = PASS; exit 75 = SKIP with the reason as the LAST stdout line
 # (bootstrap.shs reports it as PHASE_RESULT|status=SKIP); other = FAIL.
 # Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
@@ -11,6 +13,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
 . "$repo_root/scripts/lib/host.shs"
 . "$script_dir/lib/phase-host.shs"
+. "$script_dir/lib/run-timeout.shs"
 
 arg_error() { echo "error: $*" >&2; exit 2; }
 skip() { echo "SKIP: $*"; exit 75; }
@@ -188,6 +191,12 @@ p7_dbg_bin="$p7_root/bin/simple-debug$ph_exe"
 if [ "$dry_run" -eq 1 ]; then
   printf 'PHASE7_PLAN|target=%s|backend=%s|build_mode=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal|library_units=%s\n' \
     "$ph_target" "$backend" "$build_mode" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root" "$p7_library_units"
+  if [ "$ph_plat" = "linux" ]; then
+    for _engine in internal lld; do
+      printf 'PHASE7_CMD|SIMPLE_LINKER=%s %s native-build --target %s --backend %s %s --runtime-bundle core-c-bootstrap --profile=prod --release --strip --go-to-end --mode one-binary test/fixtures/linker/phase7_sections/main.spl -o %s\n' \
+        "$_engine" "$p4_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_root/link-cmp/sections-$_engine"
+    done
+  fi
   printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s %s --profile=prod --release --strip --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
     "$p4_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_rel_bin"
   if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
@@ -215,6 +224,9 @@ if [ "$dry_run" -eq 1 ]; then
     "$p7_rel_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_root/hello/hello$ph_exe"
   exit 0
 fi
+
+# A skipped run must not leave the verdict of an older one.
+rm -f "$p7_root/STATUS"
 
 case "$ph_plat" in
   darwin|linux|freebsd|windows) ;;
@@ -279,6 +291,7 @@ verify_darwin_signature() {
   }
 }
 
+p7_link_engine="internal"
 run_internal_native_build() {
   _compiler=$1
   _cache=$2
@@ -299,7 +312,7 @@ run_internal_native_build() {
       if unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_STAGE2 SIMPLE_STAGE3 SIMPLE_STAGE4 SIMPLE_STAGE4_STREAMING_SURFACES 2>/dev/null; then :; fi
     fi
     export SIMPLE_NATIVE_GO_TO_END="1"
-    export SIMPLE_LINKER="internal"
+    export SIMPLE_LINKER="$p7_link_engine"
     export SIMPLE_CACHE_SCOPE="$_scope"
     export SIMPLE_FRONTEND_CACHE="1"
     export SIMPLE_FRONTEND_CACHE_DIR="$_cache/frontend"
@@ -335,9 +348,73 @@ run_internal_native_build() {
   )
 }
 
+# The pure-Simple linker prints "[linker] engine=internal:<elf|macho|coff>" for
+# every image it writes. Without that line the binary may be an external link.
+require_internal_link() {
+  grep -Fq "[linker] engine=internal:" "$1" || {
+    echo "ERROR: [$2] no pure-Simple linker marker in $1; the binary may have been linked externally" >&2
+    return 1
+  }
+}
+
+# Build one program (strings, .data, .bss, runtime archive members, libc)
+# once per linker (each build compiles its own object). Each image must name the
+# linker that wrote it, and each run must give the exact expected output and
+# exit status.
+compare_internal_with_lld() {
+  _cmp_dir="$p7_root/link-cmp"
+  _cmp_src="$source_root/test/fixtures/linker/phase7_sections/main.spl"
+  _cmp_expected="$source_root/test/fixtures/linker/phase7_sections/expected.txt"
+  rm -rf "$_cmp_dir"
+  mkdir -p "$_cmp_dir"
+  for _engine in internal lld; do
+    _cmp_out="$_cmp_dir/sections-$_engine"
+    _cmp_log="$p7_root/logs/p7-link-cmp-$_engine.log"
+    p7_link_engine="$_engine"
+    run_internal_native_build "$p4_bin" "$_cmp_dir/cache" "$_cmp_dir/tmp" "p7-link-cmp" 0 \
+      --target "$ph_target" --backend "$backend" \
+      --runtime-bundle core-c-bootstrap --runtime-path "$runtime_path" \
+      --mode one-binary --profile=prod --release --strip --go-to-end \
+      --threads 1 --cache-dir "$_cmp_dir/cache" \
+      "$_cmp_src" -o "$_cmp_out" > "$_cmp_log" 2>&1
+    _cmp_rc=$?
+    p7_link_engine="internal"
+    if [ "$_cmp_rc" -ne 0 ] || [ ! -x "$_cmp_out" ]; then
+      echo "ERROR: [P7:link-cmp] $_engine link failed (rc=$_cmp_rc, see $_cmp_log)" >&2
+      tail -n 25 "$_cmp_log" >&2 || true
+      return 1
+    fi
+    case "$_engine" in
+      internal)
+        require_internal_link "$_cmp_log" "P7:link-cmp" || return 1
+        _cmp_ident="Linker: Simple ELF linker" ;;
+      lld) _cmp_ident="Linker: [ -~]*LLD" ;;
+    esac
+    LC_ALL=C grep -aq "$_cmp_ident" "$_cmp_out" || {
+      echo "ERROR: [P7:link-cmp] $_cmp_out does not carry the $_engine linker identity ('$_cmp_ident')" >&2
+      return 1
+    }
+    run_timeout 30 "$_cmp_out" > "$_cmp_dir/$_engine.stdout" 2> "$_cmp_dir/$_engine.stderr"
+    _cmp_rc=$?
+    if [ "$_cmp_rc" -ne 3 ] || ! cmp -s "$_cmp_expected" "$_cmp_dir/$_engine.stdout"; then
+      echo "ERROR: [P7:link-cmp] program linked by $_engine gave rc=$_cmp_rc (expected 3); expected stdout $_cmp_expected, got $_cmp_dir/$_engine.stdout" >&2
+      return 1
+    fi
+  done
+  rm -rf "$_cmp_dir/tmp"
+  echo "PHASE7_LINK_CMP|scope=sections-program|engines=internal,lld|result=match|dir=$_cmp_dir"
+}
+
 mkdir -p "$p7_root/bin" "$p7_root/hello" "$p7_root/logs"
 rm -f "$p7_rel_bin" "$p7_dbg_bin"
 rm -rf "$p7_root/cli-release/tmp" "$p7_root/cli-debug/tmp" "$p7_root/hello/tmp"
+
+if [ "$ph_plat" = "linux" ]; then
+  echo "=== [P7:link-cmp] One program linked by the pure-Simple linker and by lld ==="
+  compare_internal_with_lld || exit 1
+else
+  echo "PHASE7_LINK_CMP|scope=sections-program|result=not-run|reason=no internal-vs-lld comparison on $ph_plat"
+fi
 
 seed_cache_cow "$p4_dir/cli-release/cache" "$p7_root/cli-release/cache"
 
@@ -381,15 +458,21 @@ run_internal_native_build "$p4_bin" "$p7_root/cli-release/cache" "$p7_root/cli-r
   }
 
 [ -x "$p7_rel_bin" ] || { echo "ERROR: [P7:release] missing binary $p7_rel_bin" >&2; exit 1; }
+require_internal_link "$p7_root/logs/p7-cli-release.log" "P7:release" || exit 1
 verify_darwin_signature "$p7_rel_bin" "P7:release" || exit 1
-"$p7_rel_bin" --version >/dev/null || { echo "ERROR: [P7:release] --version failed on $p7_rel_bin" >&2; exit 1; }
+_p7_ver=$("$p7_rel_bin" --version) || { echo "ERROR: [P7:release] --version failed on $p7_rel_bin" >&2; exit 1; }
+_p4_ver=$("$p4_bin" --version) || { echo "ERROR: [P7:release] --version failed on $p4_bin" >&2; exit 1; }
+[ -n "$_p7_ver" ] && [ "$_p7_ver" = "$_p4_ver" ] || {
+  echo "ERROR: [P7:release] --version differs from the lld-linked reference: '$_p7_ver' vs '$_p4_ver'" >&2
+  exit 1
+}
 
 # lld-vs-internal comparison report (TODO 804): compare the internal-linked
 # release binary against the lld-linked reference (the P4b stage-4 release
-# compiler, built with the external lld link). Informational only -- the
-# binaries are produced by different linkers and are not expected to be
-# byte-identical; the report records sizes, sha256 hashes, and the internal
-# link wall time so drift can be audited across runs.
+# compiler, built with the external lld link). The version check above can fail;
+# this report cannot. The binaries come from different linkers and are not
+# expected to be byte-identical, so it only records sizes, sha256 hashes and
+# the internal build wall time.
 _p7_rel_link_seconds="unavailable"
 _p7_rel_link_end=$(date +%s 2>/dev/null || printf '')
 case "$_p7_rel_link_start$_p7_rel_link_end" in
@@ -474,6 +557,7 @@ if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linu
       exit 1
     }
   [ -x "$p7_dbg_bin" ] || { echo "ERROR: [P7:debug] missing binary $p7_dbg_bin" >&2; exit 1; }
+  require_internal_link "$p7_root/logs/p7-cli-debug-xray.log" "P7:debug" || exit 1
   verify_darwin_signature "$p7_dbg_bin" "P7:debug" || exit 1
   if [ "$ph_plat" = "darwin" ] && command -v otool >/dev/null 2>&1; then
     otool -l "$p7_dbg_bin" | grep -q "__xray_fn_slots" || {
@@ -536,6 +620,7 @@ if [ "$p4_stage5_tools" = "all" ]; then
         exit 1
       }
     [ -x "$t_out" ] || { echo "ERROR: [P7:$t_name] missing binary $t_out" >&2; exit 1; }
+    require_internal_link "$p7_root/logs/p7-${t_name}.log" "P7:$t_name" || exit 1
     verify_darwin_signature "$t_out" "P7:$t_name" || exit 1
     case "$t_name" in
       simple_test_runner)
@@ -636,6 +721,7 @@ run_internal_native_build "$p7_rel_bin" "$p7_root/hello/cache" "$p7_root/hello/t
   }
 
 [ -x "$hello_out" ] || { echo "ERROR: [P7:relink-smoke] missing $hello_out" >&2; exit 1; }
+require_internal_link "$p7_root/logs/p7-hello-link.log" "P7:relink-smoke" || exit 1
 hello_stdout=$("$hello_out") || { echo "ERROR: [P7:relink-smoke] $hello_out failed to execute" >&2; exit 1; }
 [ "$hello_stdout" = "hello" ] || { echo "ERROR: [P7:relink-smoke] expected 'hello', got '$hello_stdout'" >&2; exit 1; }
 

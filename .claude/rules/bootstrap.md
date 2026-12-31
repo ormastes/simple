@@ -497,7 +497,7 @@ See `doc/07_guide/tooling/bootstrap_options.md` and `doc/07_guide/tooling/phase3
 4. **Optional Phases 6 & 7 (`phase6.shs`, `phase7.shs`):**
    - Advisory phases exiting `75` with `SKIP: <reason>` (recorded in `summary.sdn`) when prerequisites are absent.
    - `phase6.shs` (`--with-p6`): Cranelift check via `scripts/check/check-cranelift-aot-aggregates.shs` (`SKIP` on unsupported arch, missing script, or absent P4 compiler).
-   - `phase7.shs` (`--with-p7`): pure-Simple linker relink comparison — currently always exits `75` with `SKIP: pure-Simple linker not implemented (todo 804)`.
+   - `phase7.shs` (`--with-p7`): pure-Simple linker relink comparison — on Linux it first builds one program with each linker and compares them. Exits `75` with `SKIP: <reason>` without a phase-4 compiler; the full relink needs over 15 GB of memory and has no live receipt yet (todo 804).
 5. **Protected Scripts & `bootstrap-from-scratch.sh` Compatibility Status:**
    - `phase3.shs`, `phase4.shs`, and `phase5.shs` carry top-12 `PROTECTED BOOTSTRAP SCRIPT` banners and are guarded by `scripts/check/check-protected-bootstrap-user-permission.shs` (`allow-protected-bootstrap-change`).
    - `scripts/bootstrap/bootstrap-from-scratch.sh` remains **hash-sealed** in `config/check/bootstrap_protected_scripts.sdn` (`fast-verify-bootstrap-scripts.shs --hashes-only`) and is actively delegated to by `phase1.shs`, `phase2.shs`, and legacy callers until end-to-end 7-phase verification (PR-G) and zero-caller retirement (PR-H). Prefer `scripts/bootstrap/bootstrap.shs` (or `.sh`/`.ps1`/`.cmd`) for new invocations.

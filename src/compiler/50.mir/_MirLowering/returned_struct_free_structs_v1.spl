@@ -201,12 +201,20 @@ impl MirLowering:
         alone."""
         if callee_symbol.id < 0 or arg_index < 0:
             return arg_local
-        # Cheap gate before scanning the module: the declared slot is a type parameter.
+        # Cheap gate before scanning the module: the declared slot is a type parameter
+        # or a generic struct mentioning a type parameter (defense-in-depth for
+        # unspecialized / cross-module generic struct calls).
         val slots: [HirType] = self.resolved_call_hir_param_types(callee_symbol)
         if arg_index >= slots.len():
             return arg_local
+        var slot_is_generic_struct = false
         match slots[arg_index].kind:
             case HirTypeKind.TypeParam(_, _): ()
+            case HirTypeKind.Named(_, slot_targs):
+                if slot_targs.len() > 0 and self.hir_type_mentions_type_param(slots[arg_index], self.symbols):
+                    slot_is_generic_struct = true
+                else:
+                    return arg_local
             case _: return arg_local
         var callee: HirFunction? = None
         var same_name_count = 0
@@ -218,6 +226,35 @@ impl MirLowering:
             if candidate.symbol.id == callee_symbol.id:
                 callee = Some(candidate)
         if not callee.?:
+            if slot_is_generic_struct and self.copies_stored_structs_v1() and not self.m6_in_pointer_identity_context_v1():
+                val arg_is_place = self.local_is_symbol_bound(arg_local) or (match arg_value.kind:
+                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): true
+                    case _: false)
+                if arg_is_place:
+                    if val arg_hir = self.find_local_hir_type(arg_local.id):
+                        match arg_hir.kind:
+                            case HirTypeKind.Named(_, aargs):
+                                var has_owned_arg = false
+                                for aa in aargs:
+                                    if self.rsf_value_struct_layout_key_v1(aa) != "":
+                                        has_owned_arg = true
+                                    else:
+                                        match aa.kind:
+                                            case HirTypeKind.Named(asym, atargs):
+                                                if atargs.len() > 0:
+                                                    if val ainfo = self.symbols.get_symbol_raw(asym.id):
+                                                        if ainfo.kind == SymbolKind.Struct and not self.class_type_names.contains(self.struct_value_layout_key(ainfo)):
+                                                            has_owned_arg = true
+                                            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Tuple(_):
+                                                if self.m6_value_ownership_enabled_v1():
+                                                    has_owned_arg = true
+                                            case _: ()
+                                if has_owned_arg:
+                                    val layout_key = self.struct_value_syms.get(arg_local.id) ?? ""
+                                    if layout_key != "" and not self.class_type_names.has(layout_key):
+                                        val copied = self.maybe_copy_struct_value(arg_local, Some(layout_key), true, true)
+                                        return copied ?? arg_local
+                            case _: ()
             return arg_local
         val fn_: HirFunction = callee.unwrap()
         if fn_.is_method or fn_.is_extern or arg_index >= fn_.params.len():
@@ -231,6 +268,9 @@ impl MirLowering:
         val param = fn_.params[arg_index]
         match param.type_.kind:
             case HirTypeKind.TypeParam(_, _): ()
+            case HirTypeKind.Named(_, param_targs):
+                if not (slot_is_generic_struct and param_targs.len() > 0 and self.hir_type_mentions_type_param(param.type_, self.symbols)):
+                    return arg_local
             case _: return arg_local
         if param.is_mutable:
             return arg_local
@@ -240,6 +280,35 @@ impl MirLowering:
                 any_mut_param = true
         if not any_mut_param and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
             return arg_local
+        if slot_is_generic_struct:
+            if not self.copies_stored_structs_v1() or self.m6_in_pointer_identity_context_v1():
+                return arg_local
+            val arg_is_place = self.local_is_symbol_bound(arg_local) or (match arg_value.kind:
+                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): true
+                case _: false)
+            if not arg_is_place:
+                return arg_local
+            var has_owned_arg = false
+            if val arg_hir = self.find_local_hir_type(arg_local.id):
+                match arg_hir.kind:
+                    case HirTypeKind.Named(_, aargs):
+                        for aa in aargs:
+                            if self.rsf_value_struct_layout_key_v1(aa) != "":
+                                has_owned_arg = true
+                            else:
+                                match aa.kind:
+                                    case HirTypeKind.Named(asym, atargs):
+                                        if atargs.len() > 0:
+                                            if val ainfo = self.symbols.get_symbol_raw(asym.id):
+                                                if ainfo.kind == SymbolKind.Struct and not self.class_type_names.contains(self.struct_value_layout_key(ainfo)):
+                                                    has_owned_arg = true
+                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Tuple(_):
+                                        if self.m6_value_ownership_enabled_v1():
+                                            has_owned_arg = true
+                                    case _: ()
+                    case _: ()
+            if not has_owned_arg:
+                return arg_local
         # A fresh constructor result has no other name yet: nothing to alias.
         if self.rsf_fresh_ctor_layout_key_v1(arg_value) != "":
             return arg_local
@@ -250,7 +319,7 @@ impl MirLowering:
             layout_key = self.rsf_value_struct_layout_key_v1(arg_value.type_)
         if layout_key == "" or self.class_type_names.has(layout_key):
             return arg_local
-        val copied = self.maybe_copy_struct_value(arg_local, Some(layout_key), true)
+        val copied = self.maybe_copy_struct_value(arg_local, Some(layout_key), true, slot_is_generic_struct)
         copied ?? arg_local
 
     fn rsf_param_keeps_entry_copy_v1(fn_: HirFunction, param_idx: i64, expected_layout: text) -> bool:
