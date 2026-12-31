@@ -120,12 +120,12 @@ static inline uint32_t spl_struct_layout_field_kind(uint64_t layout_desc, size_t
 #error "define STRUCT_TYPE_REGISTRY_HASH(ptr) before including struct_type_registry_impl.h"
 #endif
 
-typedef struct RtStructTypeEntry {
-    uintptr_t ptr;
+/* What a registered block is.  Blocks of one type share one descriptor. */
+typedef struct RtStructTypeDesc {
     uint64_t type_id;
     size_t bytes;
     uint64_t layout;
-} RtStructTypeEntry;
+} RtStructTypeDesc;
 
 typedef struct RtStructNominalLayoutEntry {
     uint64_t nominal_id;
@@ -135,7 +135,21 @@ typedef struct RtStructNominalLayoutEntry {
 #define RT_STRUCT_TYPE_TOMBSTONE ((uintptr_t)1)
 #define RT_STRUCT_TYPE_MIN_SHRINK_CAP ((size_t)4096)
 
-static RtStructTypeEntry* rt_struct_types = NULL;
+/* The pointer table has one slot per live typed block (tens of millions while
+ * the compiler builds itself), so a slot holds only the pointer and a 32-bit
+ * descriptor number: 12 bytes on 64-bit hosts, not the 32 of an inline
+ * descriptor.  Both arrays live in one allocation, owned by rt_struct_types. */
+#define RT_STRUCT_TYPE_SLOT_BYTES (sizeof(uintptr_t) + sizeof(uint32_t))
+
+static uintptr_t* rt_struct_types = NULL;
+static uint32_t* rt_struct_type_desc_ids = NULL;
+/* Interned descriptors: append-only, one per distinct (type_id, bytes, layout).
+ * rt_struct_type_desc_index is an open-addressing table of number + 1 with
+ * twice as many slots as rt_struct_type_descs. */
+static RtStructTypeDesc* rt_struct_type_descs = NULL;
+static uint32_t* rt_struct_type_desc_index = NULL;
+static size_t rt_struct_type_desc_cap = 0;
+static size_t rt_struct_type_desc_len = 0;
 static size_t rt_struct_type_cap = 0;
 static size_t rt_struct_type_len = 0;
 static size_t rt_struct_type_tombs = 0;
@@ -268,66 +282,111 @@ static uint64_t rt_struct_nominal_layout_get_locked(uint64_t nominal_id) {
     return 0;
 }
 
-static int rt_struct_type_insert_raw(uintptr_t ptr, uint64_t type_id, size_t bytes, uint64_t layout) {
+static size_t rt_struct_type_desc_slot(uint64_t type_id, size_t bytes, uint64_t layout) {
+    size_t mask = rt_struct_type_desc_cap * 2 - 1;
+    uint64_t hash = (type_id ^ ((uint64_t)bytes << 40) ^ (layout << 7)) * 0x9E3779B97F4A7C15ULL;
+    size_t index = (size_t)(hash >> 32) & mask;
+    for (;;) { /* ends: at most half of the slots are used */
+        uint32_t entry = rt_struct_type_desc_index[index];
+        if (entry == 0) return index;
+        const RtStructTypeDesc* desc = &rt_struct_type_descs[entry - 1];
+        if (desc->type_id == type_id && desc->bytes == bytes && desc->layout == layout) return index;
+        index = (index + 1) & mask;
+    }
+}
+
+/* Number of the descriptor, added when new; 0 = out of memory. */
+static int rt_struct_type_desc_intern(
+    uint64_t type_id, size_t bytes, uint64_t layout, uint32_t* id_out) {
+    if (rt_struct_type_desc_len == rt_struct_type_desc_cap) {
+        size_t next_cap = rt_struct_type_desc_cap == 0 ? 128 : rt_struct_type_desc_cap * 2;
+        if (next_cap >= UINT32_MAX || next_cap > SIZE_MAX / sizeof(RtStructTypeDesc)) return 0;
+        uint32_t* index = (uint32_t*)calloc(next_cap * 2, sizeof(uint32_t));
+        if (!index) return 0;
+        RtStructTypeDesc* descs = (RtStructTypeDesc*)realloc(
+            rt_struct_type_descs, next_cap * sizeof(RtStructTypeDesc));
+        if (!descs) {
+            free(index);
+            return 0;
+        }
+        free(rt_struct_type_desc_index);
+        rt_struct_type_descs = descs;
+        rt_struct_type_desc_index = index;
+        rt_struct_type_desc_cap = next_cap;
+        for (size_t i = 0; i < rt_struct_type_desc_len; i++) {
+            index[rt_struct_type_desc_slot(descs[i].type_id, descs[i].bytes, descs[i].layout)] =
+                (uint32_t)(i + 1);
+        }
+    }
+    size_t slot = rt_struct_type_desc_slot(type_id, bytes, layout);
+    if (rt_struct_type_desc_index[slot] == 0) {
+        rt_struct_type_descs[rt_struct_type_desc_len++] = (RtStructTypeDesc){type_id, bytes, layout};
+        rt_struct_type_desc_index[slot] = (uint32_t)rt_struct_type_desc_len;
+    }
+    *id_out = rt_struct_type_desc_index[slot] - 1;
+    return 1;
+}
+
+/* Slot of a registered pointer, or SIZE_MAX. */
+static size_t rt_struct_type_find_locked(uintptr_t ptr) {
+    if (rt_struct_type_cap == 0 || rt_struct_type_len == 0) return SIZE_MAX;
     size_t mask = rt_struct_type_cap - 1;
     size_t index = STRUCT_TYPE_REGISTRY_HASH(ptr) & mask;
-    size_t first_tomb = SIZE_MAX;
     for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
-        uintptr_t entry = rt_struct_types[index].ptr;
-        if (entry == 0) {
-            size_t target = first_tomb == SIZE_MAX ? index : first_tomb;
-            rt_struct_types[target] = (RtStructTypeEntry){ptr, type_id, bytes, layout};
-            if (first_tomb != SIZE_MAX) rt_struct_type_tombs--;
-            rt_struct_type_len++;
+        uintptr_t entry = rt_struct_types[index];
+        if (entry == 0) break;
+        if (entry == ptr) return index;
+        index = (index + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+
+static int rt_struct_type_insert_raw(uintptr_t ptr, uint32_t desc_id) {
+    size_t mask = rt_struct_type_cap - 1;
+    size_t index = STRUCT_TYPE_REGISTRY_HASH(ptr) & mask;
+    size_t target = SIZE_MAX;
+    for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
+        uintptr_t entry = rt_struct_types[index];
+        if (entry == ptr) {
+            rt_struct_type_desc_ids[index] = desc_id;
             return 1;
         }
         if (entry == RT_STRUCT_TYPE_TOMBSTONE) {
-            if (first_tomb == SIZE_MAX) first_tomb = index;
-        } else if (entry == ptr) {
-            rt_struct_types[index].type_id = type_id;
-            rt_struct_types[index].bytes = bytes;
-            rt_struct_types[index].layout = layout;
-            return 1;
+            if (target == SIZE_MAX) target = index;
+        } else if (entry == 0) {
+            if (target == SIZE_MAX) target = index;
+            break;
         }
         index = (index + 1) & mask;
     }
-    if (first_tomb != SIZE_MAX) {
-        rt_struct_types[first_tomb] = (RtStructTypeEntry){ptr, type_id, bytes, layout};
-        rt_struct_type_tombs--;
-        rt_struct_type_len++;
-        return 1;
-    }
-    return 0;
+    if (target == SIZE_MAX) return 0;
+    if (rt_struct_types[target] == RT_STRUCT_TYPE_TOMBSTONE) rt_struct_type_tombs--;
+    rt_struct_types[target] = ptr;
+    rt_struct_type_desc_ids[target] = desc_id;
+    rt_struct_type_len++;
+    return 1;
 }
 
+/* next_cap is a power of two larger than the live entry count. */
 static int rt_struct_type_resize(size_t next_cap) {
-    const size_t max_entries = SIZE_MAX / sizeof(RtStructTypeEntry);
-    if (next_cap == 0 || (next_cap & (next_cap - 1)) != 0 ||
-        next_cap > max_entries || next_cap <= rt_struct_type_len) {
+    if ((next_cap & (next_cap - 1)) != 0 || next_cap <= rt_struct_type_len ||
+        next_cap > SIZE_MAX / RT_STRUCT_TYPE_SLOT_BYTES) {
         return 0;
     }
-    RtStructTypeEntry* fresh = (RtStructTypeEntry*)calloc(next_cap, sizeof(RtStructTypeEntry));
+    uintptr_t* fresh = (uintptr_t*)calloc(next_cap, RT_STRUCT_TYPE_SLOT_BYTES);
     if (!fresh) return 0;
-    rt_huge_pages(fresh, next_cap * sizeof(RtStructTypeEntry));
-    RtStructTypeEntry* old = rt_struct_types;
+    rt_huge_pages(fresh, next_cap * RT_STRUCT_TYPE_SLOT_BYTES);
+    uintptr_t* old = rt_struct_types;
+    uint32_t* old_ids = rt_struct_type_desc_ids;
     size_t old_cap = rt_struct_type_cap;
-    size_t old_len = rt_struct_type_len;
-    size_t old_tombs = rt_struct_type_tombs;
     rt_struct_types = fresh;
+    rt_struct_type_desc_ids = (uint32_t*)(fresh + next_cap);
     rt_struct_type_cap = next_cap;
     rt_struct_type_len = 0;
     rt_struct_type_tombs = 0;
     for (size_t i = 0; i < old_cap; i++) {
-        uintptr_t ptr = old[i].ptr;
-        if (ptr != 0 && ptr != RT_STRUCT_TYPE_TOMBSTONE) {
-            if (!rt_struct_type_insert_raw(ptr, old[i].type_id, old[i].bytes, old[i].layout)) {
-                free(fresh);
-                rt_struct_types = old;
-                rt_struct_type_cap = old_cap;
-                rt_struct_type_len = old_len;
-                rt_struct_type_tombs = old_tombs;
-                return 0;
-            }
+        if (old[i] != 0 && old[i] != RT_STRUCT_TYPE_TOMBSTONE) {
+            (void)rt_struct_type_insert_raw(old[i], old_ids[i]); /* cannot fail: it has room */
         }
     }
     free(old);
@@ -335,7 +394,7 @@ static int rt_struct_type_resize(size_t next_cap) {
 }
 
 static size_t rt_struct_type_shrink_target(size_t live_count, size_t cur_cap) {
-    const size_t max_entries = SIZE_MAX / sizeof(RtStructTypeEntry);
+    const size_t max_entries = SIZE_MAX / RT_STRUCT_TYPE_SLOT_BYTES;
     size_t target_cap = RT_STRUCT_TYPE_MIN_SHRINK_CAP;
     /* Target 25%-50% load after shrink: max(MIN_SHRINK_CAP, next_pow2(live * 4)). */
     size_t desired = live_count <= (max_entries / 4) ? live_count * 4 : max_entries;
@@ -353,6 +412,7 @@ static void rt_struct_type_maybe_shrink_or_compact_locked(void) {
         if (rt_struct_type_len == 0) {
             free(rt_struct_types);
             rt_struct_types = NULL;
+            rt_struct_type_desc_ids = NULL;
             rt_struct_type_cap = 0;
             rt_struct_type_tombs = 0;
             return;
@@ -370,7 +430,7 @@ static void rt_struct_type_maybe_shrink_or_compact_locked(void) {
      * Amortized O(1) because at least cap/2 unregisters occur between compactions. */
     if (rt_struct_type_tombs >= rt_struct_type_cap / 2) {
         if (rt_struct_type_len == 0) {
-            memset(rt_struct_types, 0, rt_struct_type_cap * sizeof(RtStructTypeEntry));
+            memset(rt_struct_types, 0, rt_struct_type_cap * RT_STRUCT_TYPE_SLOT_BYTES);
             rt_struct_type_tombs = 0;
         } else {
             (void)rt_struct_type_resize(rt_struct_type_cap);
@@ -402,7 +462,7 @@ static int rt_struct_type_register_ptr_full(void* ptr, uint64_t type_id, size_t 
             }
             ok = rt_struct_type_resize(target_cap);
         } else {
-            size_t grown = rt_struct_type_cap <= (SIZE_MAX / sizeof(RtStructTypeEntry)) / 2
+            size_t grown = rt_struct_type_cap <= (SIZE_MAX / RT_STRUCT_TYPE_SLOT_BYTES) / 2
                 ? rt_struct_type_cap * 2
                 : 0;
             if (grown != 0) {
@@ -422,7 +482,9 @@ static int rt_struct_type_register_ptr_full(void* ptr, uint64_t type_id, size_t 
             layout = rt_struct_nominal_layout_get_locked(nominal_id);
         }
     }
-    if (ok) ok = rt_struct_type_insert_raw((uintptr_t)ptr, type_id, bytes, layout);
+    uint32_t desc_id = 0;
+    ok = ok && rt_struct_type_desc_intern(type_id, bytes, layout, &desc_id) &&
+        rt_struct_type_insert_raw((uintptr_t)ptr, desc_id);
     if (ok) {
         rt_struct_type_mark_used();
         if (RT_BASIC_IS_STRUCT(type_id) && bytes > 0) {
@@ -442,24 +504,13 @@ static int rt_struct_type_register_ptr(void* ptr, uint64_t type_id) {
 }
 
 static int rt_struct_type_unregister_locked(void* ptr) {
-    if (!ptr || (uintptr_t)ptr == RT_STRUCT_TYPE_TOMBSTONE ||
-        rt_struct_type_cap == 0 || rt_struct_type_len == 0) {
-        return 0;
-    }
-    size_t mask = rt_struct_type_cap - 1;
-    size_t index = STRUCT_TYPE_REGISTRY_HASH((uintptr_t)ptr) & mask;
-    for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
-        uintptr_t entry = rt_struct_types[index].ptr;
-        if (entry == 0) break;
-        if (entry == (uintptr_t)ptr) {
-            rt_struct_types[index] = (RtStructTypeEntry){RT_STRUCT_TYPE_TOMBSTONE, 0, 0, 0};
-            rt_struct_type_len--;
-            rt_struct_type_tombs++;
-            return 1;
-        }
-        index = (index + 1) & mask;
-    }
-    return 0;
+    if (!ptr || (uintptr_t)ptr == RT_STRUCT_TYPE_TOMBSTONE) return 0;
+    size_t index = rt_struct_type_find_locked((uintptr_t)ptr);
+    if (index == SIZE_MAX) return 0;
+    rt_struct_types[index] = RT_STRUCT_TYPE_TOMBSTONE;
+    rt_struct_type_len--;
+    rt_struct_type_tombs++;
+    return 1;
 }
 
 static void rt_struct_type_unregister_ptr(void* ptr) {
@@ -483,52 +534,28 @@ static void rt_struct_type_unregister_batch(uint8_t** ptrs, size_t count) {
     rt_struct_type_wrunlock();
 }
 
-static int rt_struct_type_lookup_ptr(void* ptr, uint64_t* type_id_out) {
-    if (!ptr || !rt_struct_type_is_used()) return 0;
-    int found = 0;
+static int rt_struct_type_lookup_desc(void* ptr, RtStructTypeDesc* desc_out) {
     rt_struct_type_rdlock();
-    if (rt_struct_type_cap != 0 && rt_struct_type_len != 0) {
-        size_t mask = rt_struct_type_cap - 1;
-        size_t index = STRUCT_TYPE_REGISTRY_HASH((uintptr_t)ptr) & mask;
-        for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
-            uintptr_t entry = rt_struct_types[index].ptr;
-            if (entry == 0) break;
-            if (entry == (uintptr_t)ptr) {
-                if (type_id_out) *type_id_out = rt_struct_types[index].type_id;
-                found = 1;
-                break;
-            }
-            index = (index + 1) & mask;
-        }
-    }
+    size_t index = rt_struct_type_find_locked((uintptr_t)ptr);
+    if (index != SIZE_MAX) *desc_out = rt_struct_type_descs[rt_struct_type_desc_ids[index]];
     rt_struct_type_rdunlock();
-    return found;
+    return index != SIZE_MAX;
+}
+
+static int rt_struct_type_lookup_ptr(void* ptr, uint64_t* type_id_out) {
+    RtStructTypeDesc desc;
+    if (!ptr || !rt_struct_type_is_used() || !rt_struct_type_lookup_desc(ptr, &desc)) return 0;
+    if (type_id_out) *type_id_out = desc.type_id;
+    return 1;
 }
 
 static int rt_struct_value_lookup_info(void* ptr, size_t* bytes_out, uint64_t* layout_out) {
-    if (!ptr || !rt_struct_value_is_used()) return 0;
-    int found = 0;
-    rt_struct_type_rdlock();
-    if (rt_struct_type_cap != 0 && rt_struct_type_len != 0) {
-        size_t mask = rt_struct_type_cap - 1;
-        size_t index = STRUCT_TYPE_REGISTRY_HASH((uintptr_t)ptr) & mask;
-        for (size_t probes = 0; probes < rt_struct_type_cap; probes++) {
-            uintptr_t entry = rt_struct_types[index].ptr;
-            if (entry == 0) break;
-            if (entry == (uintptr_t)ptr) {
-                uint64_t flags = rt_struct_types[index].type_id;
-                if (RT_BASIC_IS_STRUCT(flags) && rt_struct_types[index].bytes > 0) {
-                    if (bytes_out) *bytes_out = rt_struct_types[index].bytes;
-                    if (layout_out) *layout_out = rt_struct_types[index].layout;
-                    found = 1;
-                }
-                break;
-            }
-            index = (index + 1) & mask;
-        }
-    }
-    rt_struct_type_rdunlock();
-    return found;
+    RtStructTypeDesc desc;
+    if (!ptr || !rt_struct_value_is_used() || !rt_struct_type_lookup_desc(ptr, &desc)) return 0;
+    if (!RT_BASIC_IS_STRUCT(desc.type_id) || desc.bytes == 0) return 0;
+    if (bytes_out) *bytes_out = desc.bytes;
+    if (layout_out) *layout_out = desc.layout;
+    return 1;
 }
 
 static int rt_struct_value_lookup_bytes(void* ptr, size_t* bytes_out) {

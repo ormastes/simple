@@ -90,8 +90,8 @@ jobs:
     # The repository's ARM64 self-hosted runners also advertise ubuntu-latest,
     # but cannot sudo-install this job's LLVM 23 probe toolchain.
     runs-on: ubuntu-24.04
-    # Preserve the original three hours plus both memory checks.
-    timeout-minutes: 240
+    # Stage 2 (100) and its fences (90) must always fit; Stage 3 gets the rest.
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -179,9 +179,14 @@ jobs:
             [ -d "$d" ] && chmod -R u+w "$d"
           done
           du -sh build/bootstrap/stage3/*/stage2-native-cache build/bootstrap/stage2-compiler-tests/*/cache 2>/dev/null || true
-      - name: Build self-hosted stage3 compiler (native-build capable)
-        id: pure_simple_bootstrap
-        timeout-minutes: 200
+      # Stage 2 is the seed-built pure-Simple compiler. Its compiler-test matrix
+      # compiles the whole CLI and does not fit two hours on this runner, so with
+      # the matrix first no fence ever ran
+      # (aot_lane_fences_nightly_never_reaches_the_fences_2026-12-26). The matrix
+      # is deferred, not dropped: the Stage 3 step below runs it before Stage 3.
+      - name: Build pure-Simple Stage 2 compiler
+        id: stage2_bootstrap
+        timeout-minutes: 100
         env:
           # This job owns its checkout. Phase verification requires the
           # compiler source and SIMPLE_PROJECT_ROOT to be the same directory.
@@ -191,17 +196,55 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code --quiet HEAD -- src scripts/bootstrap tools/counterpart/sdk
-          # Admission is deliberately two-phase. First produce the narrowly
-          # scoped Stage 2 trust root, then let the canonical producer measure
-          # that exact parent, runtime snapshot, planner closure, and planner.
           SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
             --output="$PWD/build/bootstrap" \
             --backend=llvm \
             --mode=dynload \
             --full-bootstrap \
             --stop-after-stage2 \
+            --defer-stage2-compiler-tests \
             --no-mcp \
             --jobs=2
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -n "$stage2"
+          chmod +x "$stage2"
+
+      - name: Check roster exit codes
+        run: sh test/fixtures/check/aot_roster_status.shs
+
+      - name: Run AOT-lane fence aggregator on Stage 2
+        id: aot_fences_stage2
+        if: ${{ !cancelled() && steps.stage2_bootstrap.outcome == 'success' }}
+        timeout-minutes: 90
+        run: |
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -n "$stage2"
+          rc=0
+          SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            SIMPLE_BINARY="$(readlink -f "$stage2")" \
+            AOT_FENCE_LOG_DIR="build/check/aot-lane-fences/stage2" \
+            sh scripts/check/check-aot-lane-fences.shs || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::AOT lane fence aggregator returned ERROR (exit 2) on Stage 2 -- at least one fence measured nothing. This is not a pass." >&2
+          elif [ "$rc" -eq 1 ]; then
+            echo "::error::AOT lane fence aggregator returned FAIL (exit 1) on Stage 2 -- at least one fence found a real AOT-lane regression." >&2
+          fi
+          exit "$rc"
+
+      # Runs also after a red fence: the job is red already, and a fence that
+      # fails on Stage 2 must not hide what Stage 3 does.
+      - name: Build self-hosted stage3 compiler (native-build capable)
+        id: pure_simple_bootstrap
+        if: ${{ !cancelled() && steps.stage2_bootstrap.outcome == 'success' }}
+        timeout-minutes: 200
+        env:
+          SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_NO_STUB_FALLBACK: "1"
+        run: |
+          # Admission is deliberately two-phase. The Stage 2 step produced the
+          # narrowly scoped trust root; the canonical producer now measures
+          # that exact parent, runtime snapshot, planner closure, and planner.
           stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage2"
           set -o pipefail
@@ -239,7 +282,7 @@ jobs:
             --resume-stage3-from-admitted="$PWD/build/bootstrap"
 
       - name: Save bootstrap native caches
-        if: always() && steps.pure_simple_bootstrap.outcome != 'skipped'
+        if: always() && steps.stage2_bootstrap.outcome != 'skipped'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -247,7 +290,7 @@ jobs:
             build/bootstrap/stage2-compiler-tests/*/cache
           key: ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload bootstrap failure logs
-        if: failure() && steps.pure_simple_bootstrap.outcome == 'failure'
+        if: failure() && (steps.stage2_bootstrap.outcome == 'failure' || steps.pure_simple_bootstrap.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: aot-fences-bootstrap-failure-logs-${{ github.sha }}
@@ -279,6 +322,7 @@ jobs:
       # The exact-artifact test needs a source-compatible pure-Simple CLI and
       # its Linux runtime. The seed cannot establish this admission result.
       - name: Run empty aggregate and sealed dynlib checks on pure-Simple Stage 3
+        if: ${{ !cancelled() && steps.pure_simple_bootstrap.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
@@ -317,6 +361,7 @@ jobs:
           retention-days: 14
 
       - name: Verify SSpec trace evidence across Stage 3 processes
+        if: ${{ !cancelled() && steps.pure_simple_bootstrap.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
@@ -326,6 +371,7 @@ jobs:
 
       # The packer executes Simple source. A fresh checkout has no bin/simple.
       - name: Context-pack reduction gate on the self-hosted compiler
+        if: ${{ !cancelled() && steps.pure_simple_bootstrap.outcome == 'success' }}
         run: |
           stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -x "$stage3"
@@ -333,11 +379,9 @@ jobs:
             SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
             sh scripts/check/check-context-pack-reduces.shs
 
-      - name: Check roster exit codes
-        run: sh test/fixtures/check/aot_roster_status.shs
-
       - name: Run AOT-lane fence aggregator
         id: aot_fences
+        if: ${{ !cancelled() && steps.pure_simple_bootstrap.outcome == 'success' }}
         run: |
           stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage3"
@@ -345,7 +389,7 @@ jobs:
           rc=0
           SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
             SIMPLE_BINARY="$(readlink -f "$stage3")" \
-            AOT_FENCE_LOG_DIR="build/check/aot-lane-fences" \
+            AOT_FENCE_LOG_DIR="build/check/aot-lane-fences/stage3" \
             sh scripts/check/check-aot-lane-fences.shs || rc=$?
           if [ "$rc" -eq 2 ]; then
             echo "::error::AOT lane fence aggregator returned ERROR (exit 2) on a controlled CI runner with llvm-as/opt/llc/strace installed -- nothing was measured. This is a CI-environment defect, not a third-party missing-tool case; treat as a failed run, not a pass." >&2
@@ -355,7 +399,7 @@ jobs:
           exit "$rc"
 
       - name: Upload AOT-lane fence logs
-        if: always() && steps.aot_fences.outcome != 'skipped'
+        if: always() && (steps.aot_fences_stage2.outcome != 'skipped' || steps.aot_fences.outcome != 'skipped')
         uses: actions/upload-artifact@v4
         with:
           name: aot-lane-fences-logs-${{ github.sha }}
@@ -370,6 +414,7 @@ jobs:
       # because specs never reach this lane. This gate is the non-vacuous
       # replacement: verified RED on a pre-fix seed and GREEN on the fixed one.
       - name: JIT index + SFFI alias regression gate
+        if: ${{ !cancelled() }}
         run: sh scripts/check/check-jit-index-and-sffi-alias.shs
 
       - name: Measure native text search RSS using Stage 3
