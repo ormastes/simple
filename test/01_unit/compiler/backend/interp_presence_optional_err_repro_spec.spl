@@ -1,0 +1,60 @@
+# Reproducer spec for interp_presence_of_optional_err_reads_absent_2026-12-31.
+#
+# Self-hosted HIR interpreter: `r.?` on a `Result<i64, text>?` holding `Err(...)`
+# previously returned `false` (both when wrapped in `Some(Err(...))` and when
+# held unboxed in a `Result<i64, text>?` parameter/slot), causing `if r.?:` to
+# skip every `Err`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "interp_presence_repro.spl", "interp_presence_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("interp_presence_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+val PARAM_REPRO = """
+fn check_param(r: Result<i64, text>?) -> text:
+    if r.?:
+        return match r:
+            case Ok(v): "ok {v}"
+            case Err(e): "err {e}"
+            case _: "other"
+    "none"
+
+fn run_param() -> text:
+    val a = check_param(Some(Ok(11)))
+    val b = check_param(Some(Err("bad")))
+    val c = check_param(None)
+    val d = check_param(Ok(12))
+    val e = check_param(Err("bare"))
+    val f = check_param(nil)
+    "{a} | {b} | {c} | {d} | {e} | {f}"
+"""
+
+describe "interp_presence_of_optional_err_reads_absent_2026-12-31 reproducer":
+    it "reports true for .? on a present Err in test/fixtures/native/optional_enum_join/presence.spl in the self-hosted interpreter":
+        val fixture = file_read("test/fixtures/native/optional_enum_join/presence.spl")
+        val expected = file_read("test/fixtures/native/optional_enum_join/presence_expected.txt")
+        expect(run_interp_output(fixture + "\nfn main() -> text: forms()\n")).to_equal(expected)
+
+    it "reports true for .? on declared Result<i64, text>? parameters holding boxed or unboxed Err in the self-hosted interpreter":
+        expect(run_interp_output(PARAM_REPRO + "\nfn main() -> text: run_param()\n")).to_equal(
+            "ok 11 | err bad | none | ok 12 | err bare | none"
+        )
+
+    it "matches native output on the same declared Result<i64, text>? parameter cases":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(PARAM_REPRO + "\nfn main() -> i64:\n    print run_param()\n    0\n", "interp_presence_optional_err_repro")
+        expect(out).to_equal("ok 11 | err bad | none | ok 12 | err bare | none\n")
