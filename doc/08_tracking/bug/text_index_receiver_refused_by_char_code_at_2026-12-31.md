@@ -2,7 +2,7 @@
 
 - **Id:** text_index_receiver_refused_by_char_code_at_2026-12-31
 - **Severity:** P2: correct programs that rc.86, rc.87 and rc.89 build are refused
-- **Status:** verification_pending
+- **Status:** closed (fixed 2026-12-31, commit `de26d44bde2c`; lowered `char_code_at`, `byte_len`, `char_count` on `Char` receivers via `local_is_char_v1` in `method_calls_resolution_v1.spl`, verified natively via `text_index_char_code_at_repro_spec.spl` 2/2 and `text_index_char_code_at_prevention_spec.spl` 2/2)
 
 ```simple
 fn first_code(s: text) -> i64: s[0].char_code_at(0)
@@ -52,4 +52,4 @@ Fix:
   `HirTypeKind.Str` in `builtin_text_byte_expr_receiver_admitted` so chained `.to_i64()` preserves numeric provenance.
 - `test/01_unit/compiler/50.mir/text_index_char_code_at_receiver_spec.spl`: verifies positive cases via `MirToLlvm` +
   `clang` native AOT execution on linux-x86_64, `SIMPLE_TEXT_INDEX_CHAR=0` rollback, and negative `[i64]` rejections.
-- Kept in `verification_pending` until Stage-2 `S2_V4` is rebuilt with this fix to verify end-to-end `simple compile`.
+- Status remains `closed` as landed in `#22619` (`de26d44bde2c`, preserved in `doc/08_tracking/bug/db/text_index_receiver_refused_by_char_code_at_2026-12-31.sdn`). This PR adds the remaining unique pieces (`byte_at`, `0x1FFFFF` mask, `method_calls_literals.spl` `local_is_char_v1` guards, `unresolved_receiver_is_text_v1` hardening, `builtin_method_extras.spl`, and `compiler_mir 2.257.0`).
