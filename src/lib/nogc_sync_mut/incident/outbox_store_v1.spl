@@ -272,6 +272,18 @@ fn _load_entry_for_transition(outbox_dir: text, id: OutboxEntryIdV1, rec_cap: i6
                 case Ok(entry):
                     Ok(entry)
 
+pub val OUTBOX_ENTRY_CHANGED_V1: text = "outbox entry changed since it was read"
+
+# A caller that decided from an earlier read passes that entry as `expected`.
+# Anything another process did to the entry since then refuses the transition.
+fn _unchanged_since(expected: OutboxEntryV1?, current: OutboxEntryV1) -> bool:
+    match expected:
+        case None: true
+        case Some(seen):
+            seen.status == current.status and
+                seen.attempts.value == current.attempts.value and
+                seen.updated_at_us.value == current.updated_at_us.value
+
 pub class OutboxStoreV1:
     config: OutboxStoreConfigV1
     dropped_count: OutboxAttemptCountV1
@@ -444,7 +456,7 @@ pub class OutboxStoreV1:
                             pass
         OutboxAttemptCountV1(value: moved)
 
-    me mark_in_flight(id: OutboxEntryIdV1, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+    me mark_in_flight(id: OutboxEntryIdV1, now_us: OutboxTimestampUsV1, expected: OutboxEntryV1? = None) -> Result<OutboxEntryV1, text>:
         if not is_dir(self.config.outbox_dir):
             return Err("outbox store absent at '{self.config.outbox_dir}'")
         val lock_handle = _acquire_store_lock(self.config.outbox_dir)
@@ -456,6 +468,9 @@ pub class OutboxStoreV1:
             case Err(reason):
                 _release_store_lock(lock_handle)
                 return Err(reason)
+        if not _unchanged_since(expected, current):
+            _release_store_lock(lock_handle)
+            return Err(OUTBOX_ENTRY_CHANGED_V1)
         val updated = match outbox_mark_in_flight_v1(current, now_us):
             case Ok(e): e
             case Err(reason):
@@ -486,7 +501,7 @@ pub class OutboxStoreV1:
         _release_store_lock(lock_handle)
         res
 
-    me mark_uncertain(id: OutboxEntryIdV1, reason: text, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+    me mark_uncertain(id: OutboxEntryIdV1, reason: text, now_us: OutboxTimestampUsV1, expected: OutboxEntryV1? = None) -> Result<OutboxEntryV1, text>:
         if not is_dir(self.config.outbox_dir):
             return Err("outbox store absent at '{self.config.outbox_dir}'")
         val lock_handle = _acquire_store_lock(self.config.outbox_dir)
@@ -498,6 +513,9 @@ pub class OutboxStoreV1:
             case Err(reason_load):
                 _release_store_lock(lock_handle)
                 return Err(reason_load)
+        if not _unchanged_since(expected, current):
+            _release_store_lock(lock_handle)
+            return Err(OUTBOX_ENTRY_CHANGED_V1)
         val updated = match outbox_mark_uncertain_v1(current, reason, now_us):
             case Ok(e): e
             case Err(reason_tr):
@@ -511,7 +529,8 @@ pub class OutboxStoreV1:
         id: OutboxEntryIdV1,
         policy: OutboxBackoffPolicyV1,
         reason: text,
-        now_us: OutboxTimestampUsV1
+        now_us: OutboxTimestampUsV1,
+        expected: OutboxEntryV1? = None
     ) -> Result<OutboxEntryV1, text>:
         if not is_dir(self.config.outbox_dir):
             return Err("outbox store absent at '{self.config.outbox_dir}'")
@@ -524,6 +543,9 @@ pub class OutboxStoreV1:
             case Err(reason_load):
                 _release_store_lock(lock_handle)
                 return Err(reason_load)
+        if not _unchanged_since(expected, current):
+            _release_store_lock(lock_handle)
+            return Err(OUTBOX_ENTRY_CHANGED_V1)
         val updated = match outbox_mark_retryable_failure_v1(current, policy, reason, now_us):
             case Ok(e): e
             case Err(reason_tr):
@@ -634,4 +656,4 @@ pub class OutboxStoreV1:
 export OUTBOX_DEFAULT_MAX_ENTRY_BYTES, OUTBOX_DEFAULT_MAX_ENTRIES, OUTBOX_DEFAULT_MAX_STORE_BYTES
 export OutboxPresenceV1, OutboxEnqueueOutcomeV1, OutboxStoreConfigV1
 export OutboxStoreStatsV1, OutboxReadListV1, OutboxReadOneStatusV1, OutboxStoreV1
-export default_outbox_store_config_v1
+export default_outbox_store_config_v1, OUTBOX_ENTRY_CHANGED_V1

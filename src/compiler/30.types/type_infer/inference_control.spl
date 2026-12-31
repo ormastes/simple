@@ -26,7 +26,7 @@ use compiler.types.type_infer.traits.*
 use compiler.types.type_infer.trait_collection.*
 use compiler.types.type_infer.generic_calls.*
 use compiler.types.type_infer_types.{HmInferContext}
-use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
+use compiler.hir.hir_types.{HirModule, SymbolTable}  # explicit: a glob is not an import-origin for surface projection
 use std.nogc_async_mut.io.env_ops.{env_get}
 use compiler.semantics.narrowing.{definitely_terminates, local_symbol_id_v1}
 use compiler.hir.exhaustiveness.match_literal_kind.{hir_match_literal_kind_error_v1, hir_match_literal_type_label_v1}
@@ -71,15 +71,15 @@ fn hm_symbol_explicit_owner(sym: HirSymbol) -> text:
             return hm_canonical_owner_text(dm)
     ""
 
-fn hm_module_symbol_owner(module: HirModule, sym_id: i64, fallback_owner: text) -> text:
-    if val sym = module.symbols.get_symbol_raw(sym_id):
+fn hm_module_symbol_owner(symbols: SymbolTable, sym_id: i64, fallback_owner: text) -> text:
+    if val sym = symbols.get_symbol_raw(sym_id):
         val explicit_owner = hm_symbol_explicit_owner(sym)
         if explicit_owner != "":
             return explicit_owner
     fallback_owner
 
-fn hm_module_symbol_name(module: HirModule, sym_id: i64) -> text:
-    if val sym = module.symbols.get_symbol_raw(sym_id):
+fn hm_module_symbol_name(symbols: SymbolTable, sym_id: i64) -> text:
+    if val sym = symbols.get_symbol_raw(sym_id):
         return sym.name
     ""
 
@@ -120,7 +120,7 @@ fn hm_project_trait_entries_v1(pm: HirModule) -> [HmProjectTraitEntryV1]:
     val pm_path_owner = hm_canonical_owner_text(pm.path)
     for hir_trait in pm.traits.values():
         val t_names = hm_trait_method_names(hir_trait)
-        val t_owner = hm_module_symbol_owner(pm, hir_trait.symbol.id, pm_owner)
+        val t_owner = hm_module_symbol_owner(pm.symbols, hir_trait.symbol.id, pm_owner)
         out.push(HmProjectTraitEntryV1(key: "{t_owner}::{hir_trait.name}", names: t_names))
         if pm_path_owner != "" and pm_path_owner != t_owner:
             var explicit_owner = ""
@@ -2061,7 +2061,7 @@ impl HmInferContext:
                     # ANY-transport hazard sweep round 3: annotated rebind.
                     val p: HirParam = raw_p
                     param_types = param_types.push(p.type_)
-                val body_return = rti_bootstrap_optional_body_return_v1(module, fn_)
+                val body_return = rti_bootstrap_optional_body_return_v1(module.name, module.symbols, fn_)
                 val declared_ret = if body_return.kind != HirTypeKind.Infer(0, 0):
                     body_return
                 else:
@@ -2090,7 +2090,7 @@ impl HmInferContext:
         self.erased_result_spans = {}
         for key in fn_keys:
             val fn_: HirFunction = module.functions[key]
-            val written = rti_declared_return_v1(module, fn_)
+            val written = rti_declared_return_v1(module.name, module.symbols, fn_)
             written_returns.push(written)
             if written.kind != fn_.return_type.kind or written.kind == HirTypeKind.Error:
                 self.erased_result_spans[fn_.span.start * 0x40000000 + fn_.span.end] = true
@@ -2101,7 +2101,7 @@ impl HmInferContext:
             val symbol = module.symbols.get_symbol(fn_.symbol)
             if symbol.?:
                 self.written_return_type = Some(written_returns[infer_idx])
-                self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module, fn_))
+                self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module.name, module.symbols, fn_))
                 self.written_return_type = None
                 # Top-level function schemes rebound by `generalize_all` add no
                 # new free variables beyond `module_env_vars`; keep the trail
@@ -2279,7 +2279,7 @@ impl HmInferContext:
 
     me _register_owner_method_aliases(module: HirModule, sym_id: i64, type_name: text, method_name: text, method_sym_id: i64, include_local_sym_ids: bool = true):
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, sym_id, mod_owner)
         self.register_type_method_owner(owner, type_name, method_name)
         if include_local_sym_ids and method_sym_id >= 0:
             self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
@@ -2327,7 +2327,7 @@ impl HmInferContext:
 
     me _register_owner_enum_variants(module: HirModule, hir_enum: HirEnum, include_local_sym_ids: bool = true):
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, hir_enum.symbol.id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, hir_enum.symbol.id, mod_owner)
         val enum_name = hir_enum.name
         var variant_names: [text] = []
         if include_local_sym_ids:
@@ -2385,7 +2385,7 @@ impl HmInferContext:
                 self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, base)
             case HirTypeKind.DynTrait(trait_sym):
                 if val sym = module.symbols.get_symbol_raw(trait_sym.id):
-                    val sym_owner = hm_module_symbol_owner(module, trait_sym.id, mod_owner)
+                    val sym_owner = hm_module_symbol_owner(module.symbols, trait_sym.id, mod_owner)
                     self.declared_type_field_sym_names["{owner}::{trait_sym.id}"] = sym.name
                     self.declared_type_field_sym_owners["{owner}::{trait_sym.id}"] = sym_owner
                     if by_path != "" and by_path != owner:
@@ -2393,7 +2393,7 @@ impl HmInferContext:
                         self.declared_type_field_sym_owners["{by_path}::{trait_sym.id}"] = sym_owner
             case HirTypeKind.Named(ref_sym, args):
                 if val sym = module.symbols.get_symbol_raw(ref_sym.id):
-                    val sym_owner = hm_module_symbol_owner(module, ref_sym.id, mod_owner)
+                    val sym_owner = hm_module_symbol_owner(module.symbols, ref_sym.id, mod_owner)
                     self.declared_type_field_sym_names["{owner}::{ref_sym.id}"] = sym.name
                     self.declared_type_field_sym_owners["{owner}::{ref_sym.id}"] = sym_owner
                     if by_path != "" and by_path != owner:
@@ -2412,7 +2412,7 @@ impl HmInferContext:
         if include_local_sym_ids:
             self.declared_type_fields["{sym_id}::{field_name}"] = field_ty
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, sym_id, mod_owner)
         val owner_key = "{owner}::{type_name}::{field_name}"
         self.declared_type_fields[owner_key] = field_ty
         self.declared_type_field_foreign[owner_key] = not include_local_sym_ids
@@ -2451,7 +2451,7 @@ impl HmInferContext:
         var local_trait_methods: Dict<text, [text]> = {}
         for hir_trait in module.traits.values():
             val t_names = hm_trait_method_names(hir_trait)
-            val t_owner = hm_module_symbol_owner(module, hir_trait.symbol.id, mod_owner)
+            val t_owner = hm_module_symbol_owner(module.symbols, hir_trait.symbol.id, mod_owner)
             local_trait_methods["{t_owner}::{hir_trait.name}"] = t_names
             if by_path != "" and by_path != t_owner:
                 var t_explicit = ""
@@ -2477,7 +2477,7 @@ impl HmInferContext:
         for hir_impl in module.impls:
             match hir_impl.type_.kind:
                 case Named(sym_id, impl_type_args):
-                    var target_name = hm_module_symbol_name(module, sym_id.id)
+                    var target_name = hm_module_symbol_name(module.symbols, sym_id.id)
                     if target_name == "" and include_local_sym_ids and self.symbol_names.contains_key(sym_id.id):
                         target_name = self.symbol_names[sym_id.id]
                     if target_name != "":
@@ -2487,8 +2487,8 @@ impl HmInferContext:
                         if hir_impl.has_trait_:
                             match hir_impl.trait_.kind:
                                 case Named(trait_sym_id, _):
-                                    val trait_name = hm_module_symbol_name(module, trait_sym_id.id)
-                                    val trait_owner = hm_module_symbol_owner(module, trait_sym_id.id, mod_owner)
+                                    val trait_name = hm_module_symbol_name(module.symbols, trait_sym_id.id)
+                                    val trait_owner = hm_module_symbol_owner(module.symbols, trait_sym_id.id, mod_owner)
                                     val trait_key = "{trait_owner}::{trait_name}"
                                     if local_trait_methods.contains_key(trait_key):
                                         for tm_name in local_trait_methods[trait_key]:
@@ -2497,7 +2497,7 @@ impl HmInferContext:
                                         for tm_name in project_trait_methods[trait_key]:
                                             self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name, -1, include_local_sym_ids)
                                     else:
-                                        val impl_owner = hm_module_symbol_owner(module, sym_id.id, mod_owner)
+                                        val impl_owner = hm_module_symbol_owner(module.symbols, sym_id.id, mod_owner)
                                         pending.push(HmPendingTraitImplV1(trait_key: trait_key, owner: impl_owner,
                                             alias: hm_owner_method_alias_path_v1(module, sym_id.id, impl_owner),
                                             type_name: target_name))

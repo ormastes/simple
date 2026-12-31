@@ -439,7 +439,7 @@ impl MirLowering:
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
-                elif self.m6_value_ownership_enabled_v1():
+                elif self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(assigned_value):
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, Some(g_type))
                     else:
@@ -486,6 +486,14 @@ impl MirLowering:
                             # `declared` stays false: the runtime operator has
                             # refused nil, a bool and a list; a float sum stops here.
                             result = self.decode_erased_word_v1(result, compound_slot_type)
+                if not local_was_runtime_value and self.local_is_float(result):
+                    if val compound_int_slot = self.local_mir_type_of(local):
+                        match compound_int_slot.kind:
+                            case MirTypeKind.I8 | MirTypeKind.U8 | MirTypeKind.I16 | MirTypeKind.U16 | MirTypeKind.I32 | MirTypeKind.U32 | MirTypeKind.I64 | MirTypeKind.U64:
+                                var b_cf = self.builder
+                                result = b_cf.emit_cast(mir_operand_copy(result), compound_int_slot)
+                                self.builder = b_cf
+                            case _: ()
                 var b = self.builder
                 b.emit_copy(local, result)
                 self.builder = b
@@ -549,7 +557,7 @@ impl MirLowering:
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
-                elif assigned_value.id != local.id and self.m6_value_ownership_enabled_v1():
+                elif assigned_value.id != local.id and self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(assigned_value):
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, self.local_mir_type_of(local))
                     else:
@@ -579,6 +587,7 @@ impl MirLowering:
                             assigned_value = self.coerce_native_trait_assignment_statement(assigned_value, value_kind, declared_type, span)
                             if hir_type_is_plain_scalar(declared_type):
                                 assigned_value = self.option_payload_for_int_sink(assigned_value, declared_type)
+                                assigned_value = self.float_to_int_slot_local_v1(assigned_value, declared_type)
                             match declared_type.kind:
                                 case HirTypeKind.Optional(opt_inner):
                                     if assigned_value.id != local.id and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
@@ -620,8 +629,11 @@ impl MirLowering:
                                     assigned_value = self.option_record_receiver_payload_v1(
                                         HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
                                 case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+                                    val declared_integers = if val slot = self.symbols.get_symbol_type_raw(symbol_id):
+                                        self.is_integer_list_type_v1(slot)
+                                    else: false
                                     assigned_value = self.option_non_scalar_payload_argument_v1(
-                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type)
+                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type, declared_integers)
                                 case _:
                                     ()
                     case None:
@@ -1078,6 +1090,7 @@ impl MirLowering:
                             if not op.?:
                                 self.check_integer_literal_range(value_kind, declared_field_type, target.span)
                                 self.check_result_slot_payload_records(rhs_value, declared_field_type, "Result field", target.span)
+                                self.check_list_at_integer_list_v1(rhs_value, declared_field_type)
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
                                 case HirTypeKind.Optional(opt_inner):
@@ -1115,7 +1128,7 @@ impl MirLowering:
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
-                            assigned_field_value = self.f32_slot_local_v1(assigned_field_value, declared_field_type)
+                            assigned_field_value = self.float_to_int_slot_local_v1(self.f32_slot_local_v1(assigned_field_value, declared_field_type), declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -1141,7 +1154,7 @@ impl MirLowering:
                     b_fmove.emit_move(fmove_local, assigned_field_value)
                     self.builder = b_fmove
                     store_value = fmove_local
-                elif not op.? and self.m6_value_ownership_enabled_v1():
+                elif not op.? and self.copies_stored_structs_v1():
                     val field_rhs_expr = assigned_expression_v1(value_kind, target.span)
                     if self.local_is_runtime_array(store_value):
                         store_value = self.m6_materialize_stored_array_v1(field_rhs_expr, store_value, None)
@@ -1236,7 +1249,7 @@ impl MirLowering:
                         b_dmove.emit_move(dmove_local, dict_value)
                         self.builder = b_dmove
                         dict_value = dmove_local
-                    elif not op.? and self.m6_value_ownership_enabled_v1():
+                    elif not op.? and self.copies_stored_structs_v1():
                         val dict_rhs_expr = assigned_expression_v1(value_kind, target.span)
                         if self.local_is_runtime_array(dict_value):
                             dict_value = self.m6_materialize_stored_array_v1(dict_rhs_expr, dict_value, None)
@@ -1350,7 +1363,7 @@ impl MirLowering:
                     b_amove.emit_move(amove_local, elem_value)
                     self.builder = b_amove
                     elem_value = amove_local
-                elif not op.? and self.m6_value_ownership_enabled_v1():
+                elif not op.? and self.copies_stored_structs_v1():
                     val arr_rhs_expr = assigned_expression_v1(value_kind, target.span)
                     if self.local_is_runtime_array(elem_value):
                         elem_value = self.m6_materialize_stored_array_v1(arr_rhs_expr, elem_value, None)

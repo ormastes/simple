@@ -1129,7 +1129,7 @@ impl MirLowering:
             if val contextual_inner = expected_option_inner:
                 val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, arg0_value)
                 payload_local = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
-                if self.m6_value_ownership_enabled_v1():
+                if self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(payload_local):
                         payload_local = self.m6_materialize_stored_array_v1(arg0_value, payload_local, None)
                     else:
@@ -1443,7 +1443,8 @@ impl MirLowering:
             # `x: f64` initialised from an int literal is a float constant.
             if val float_literal = self.lower_literal_for_typed_slot(expression, expected):
                 return Some(float_literal)
-            return Some(self.f32_slot_local_v1(self.lower_expr(self.int_slot_value_v1(expression, expected)), expected))
+            val lowered_field_local = self.lower_expr(self.int_slot_value_v1(expression, expected))
+            return Some(self.float_to_int_slot_local_v1(self.f32_slot_local_v1(lowered_field_local, expected), expected))
         self.lower_expr(expression)
 
     me struct_field_requires_move(source: HirExpr, declared_type: HirType?) -> bool:
@@ -1621,6 +1622,9 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        # What a stored `T` value of a generic body binds (`T` itself). Kept
+        # apart: `construct_bindings` holds instantiated types only.
+        var open_bindings: Dict<text, HirType> = {}
         if construct_type_param_names.len() > 0 and explicit_type_args.len() > 0:
             # Explicit constructor type arguments (`Cell<text>(item: nil)`):
             # seed type-parameter bindings before inspecting field values so an
@@ -1703,9 +1707,10 @@ impl MirLowering:
                         self.error_fatal("missing declared ownership type at struct spread transfer", None)
                     val spread_operand = if spread_field_moves: mir_operand_move(spread_field_val) else: mir_operand_copy(spread_field_val)
                     ops = ops.push(spread_operand)
-                    val spread_nested_name = self.struct_value_syms.get(spread_field_val.id)
-                    field_type_names.push(spread_nested_name ?? "")
-                    instance_field_types.push(spread_field_type)
+                    val (spread_inst_type, spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
+                        spread_field_type, self.struct_value_syms.get(spread_field_val.id) ?? "")
+                    field_type_names.push(spread_inst_name)
+                    instance_field_types.push(spread_inst_type)
                     fi = fi + 1
                     continue
                 # Declared field omitted at the call site (no named arg, no
@@ -1886,6 +1891,7 @@ impl MirLowering:
                         # Bind before coercion/boxing replaces the value local.
                         val chosen_source_hir = self.construct_field_source_hir_type(chosen, v, chosen.span)
                         construct_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, construct_bindings)
+                        open_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, open_bindings, true)
                     v = self.coerce_native_trait_assignment(v, chosen.kind, field_hir_types[fi], chosen.span)
                     self.check_result_slot_payload_records(v, field_hir_types[fi], "Result field", chosen.span)
                     if val ctor_optional_refusal = self.ctor_arg_optional_into_non_optional_message(struct_name, want, fi, field_hir_types[fi], chosen, v):
@@ -1913,7 +1919,7 @@ impl MirLowering:
                                     if self.rsf_fresh_ctor_layout_key_v1(chosen) != opt_struct_layout:
                                         val opt_from_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
                                         if opt_from_place or not self.m6_value_ownership_enabled_v1():
-                                            if val opt_struct_copy = self.maybe_copy_struct_value(v, Some(opt_struct_layout), true):
+                                            if val opt_struct_copy = self.maybe_copy_struct_value(v, Some(opt_struct_layout), true, true):
                                                 v = opt_struct_copy
                                 elif self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
                                     val opt_is_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
@@ -1974,6 +1980,9 @@ impl MirLowering:
                         if field_word.id != v.id:
                             unboxed_field_type = self.local_mir_type_of(v)
                             v = field_word
+                        elif val stored_type = self.local_mir_type_of(v):
+                            if stored_type.kind == MirTypeKind.I64:
+                                unboxed_field_type = Some(self.param_word_field_type_v1())
                     if field_hir_types[fi].kind == HirTypeKind.Any:
                         v = self.tag_any_field_value_v1(v)
                     v = self.list_of_typed_array_v1(chosen.kind, v, Some(field_hir_types[fi])) ?? v
@@ -2019,7 +2028,7 @@ impl MirLowering:
                             site_f_hir = construct_bindings[sf_tp_name]
                     val site_f_layout = self.rsf_value_struct_layout_key_v1(site_f_hir)
                     if site_f_layout != "" and not chosen_moves and self.rsf_fresh_ctor_layout_key_v1(chosen) != site_f_layout:
-                        if val site_f_copy = self.maybe_copy_struct_value(v, Some(site_f_layout), true):
+                        if val site_f_copy = self.maybe_copy_struct_value(v, Some(site_f_layout), true, true):
                             v = site_f_copy
                             site_f_copied = true
                 if not site_f_copied and not chosen_moves and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(v):
@@ -2135,6 +2144,11 @@ impl MirLowering:
                         if construct_bindings.has(tp_name):
                             val bound_arg: HirType = construct_bindings[tp_name]
                             constructed_args.push(bound_arg)
+                        elif open_bindings.has(tp_name):
+                            val open_arg: HirType = open_bindings[tp_name]
+                            constructed_args.push(open_arg)
+                        elif val spread_arg = self.spread_type_arg_v1(has_spread, spread_local, constructed_args.len()):
+                            constructed_args.push(spread_arg)
                         else:
                             constructed_complete = false
                     if not constructed_complete:

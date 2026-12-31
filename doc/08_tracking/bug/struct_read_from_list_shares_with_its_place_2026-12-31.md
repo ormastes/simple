@@ -103,3 +103,16 @@ fn f(roots: [Node]) -> [Node]:
 The table shows `roots[0].num` and `roots[0].kids[0].num` of the caller; there `roots` is a field of a struct parameter.
 Read in the source: a copy does not go into a type that it is already copying (`copy_chain` in `value_copy_resources_v1.spl`),
 so the list `kids` is new but its members are the old ones.
+
+## Measured on release/1.0.0 at 65f04abb21f7d, 2026-12-31
+
+linux_aarch64, native, lowering run by the seed, default mode.
+
+- **(a) is still wrong, and a whole list too.** With `struct P: qs: [Q], q: Q`, `fn element(p: P) -> Q: p.qs[0]` and
+  `fn list_part(p: P) -> [Q]: p.qs`: after `a.num = 9` on the result, or `b[0].num = 9`, the caller's `p.qs[0].num` is 9,
+  right is 1. A struct field, `fn field(p: P) -> Q: p.q`, is right.
+- **(d) is right now.** Eight programs in which a called function changes the module variable (number, text, whole entry,
+  push, pop, replaced list, replaced struct, replaced list of numbers) all give the value before the call. Five are in
+  `test/01_unit/compiler/mir/struct_param_advice_copy_native_spec.spl`.
+- No memory fault was found in these programs, with `SIMPLE_MEM_HARDEN` 0 and 1 and with AddressSanitizer.
+- (b), (c) and (e) were not run here.

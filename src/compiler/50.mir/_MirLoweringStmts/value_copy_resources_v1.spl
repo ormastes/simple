@@ -36,6 +36,7 @@ use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_bound_or_key_v1}
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
 use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -65,6 +66,49 @@ use compiler.mir._MirLoweringStmts.call_args_v1.*
 use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+
+@allow(primitive_api)  # reason: the ids that MIR lowering keys its symbols by
+fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
+    """The variables that `body` assigns (without those that start as a number literal) when it holds nothing that could change a list or
+    keep one: only values, reads, `len`, arithmetic, loops and conditions. None for any
+    other body; a kind that is not named here counts as other."""
+    var assigned: [i64] = []
+    var numbers: [i64] = []
+    var open: [HirNode] = hir_children_of_block(body)
+    var at = 0
+    while at < open.len():
+        val node = open[at]
+        at = at + 1
+        match node:
+            case HirNode.Type_(_): continue
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Assign(target, _, _): assigned.push(am_var_symbol(target))
+                    case HirStmtKind.Let(symbol, _, init):
+                        match init.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): numbers.push(symbol.id)
+                            case _: ()
+                    case HirStmtKind.Expr(_) | HirStmtKind.Block(_): ()
+                    case _: return None
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.UnitLit: ()
+                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Index(_, _) | HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _): ()
+                    case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.For(_, _, _, _) | HirExprKind.Range(_, _, _, _): ()
+                    case HirExprKind.Block(_) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _): ()
+                    case HirExprKind.MethodCall(_, method, args, _):
+                        if method != "len" or args.len() > 0: return None
+                    case _: return None
+            case _: return None
+        for child in hir_children_of(node): open.push(child)
+    Some(assigned.filter(\id: not numbers.contains(id)))
+
+struct ListWalkV1:
+    """An open loop over a list: the index, the stored word, and the blocks to close it."""
+    counter: LocalId
+    word: LocalId
+    cond_block: BlockId
+    exit_block: BlockId
 
 impl MirLowering:
     me mir_hir_type_is_resource_direct(t: HirType) -> bool:
@@ -1162,7 +1206,7 @@ impl MirLowering:
             if val copied_word = stored_word:
                 b_get.emit_copy(elem_tagged, copied_word)
         self.builder = b_get
-        if self.m6_value_ownership_enabled_v1() and not as_list and not copy_is_u8_array and self.m6_array_copy_depth < 2:
+        if self.m6_value_ownership_enabled_v1() and (not as_list or self.local_is_untyped_list_v1(init_local.id)) and not copy_is_u8_array and self.m6_array_copy_depth < 2:
             self.m6_array_copy_depth = self.m6_array_copy_depth + 1
             elem_tagged = self.m6_deep_clone_array_element_word_v1(init_local, elem_tagged, copy_chain)
             self.m6_array_copy_depth = self.m6_array_copy_depth - 1
@@ -1362,6 +1406,17 @@ impl MirLowering:
             return false
         true
 
+    fn copies_stored_structs_v1() -> bool:
+        """A value struct is copied when a place is stored, bound, pushed or inserted. The copy outlives the
+        function, so it needs a backend that builds an aggregate in a heap block (`heap_struct_aggregates`,
+        from the release passes of the build). CodegenPipeline (HIR-JIT) builds it in a stack slot: there the
+        stored copy would dangle, and the store keeps sharing the source."""
+        if self.m6_value_ownership_enabled_v1():
+            return true
+        if not self.heap_struct_aggregates or self.nogc_strict or self.current_fn_is_no_alloc:
+            return false
+        self.current_gpu_kernel_target == "" and not self.m6_module_or_target_is_noalloc_v1()
+
     fn m6_in_pointer_identity_context_v1() -> bool:
         self.m6_pointer_identity_depth > 0
 
@@ -1385,6 +1440,155 @@ impl MirLowering:
             self.object_release_revoked_syms[sym_id] = true
         true
 
+    @allow(primitive_api)  # reason: a yes-or-no question about the function being lowered
+    fn function_only_reads_lists_v1() -> bool:
+        """The function being lowered returns a number or nothing, assigns only numbers and
+        changes no list: a list that it reads out of a `list` needs no copy of its own."""
+        match self.accessor_tests_result.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Unit: ()
+            case _: return false
+        if val body = self.any_list_body:
+            if val assigned = assigned_symbols_of_reader_v1(body):
+                for symbol_id in assigned:
+                    if self.global_symbol_ids.contains(symbol_id): return false
+                    val declared = self.symbols.get_symbol_type_raw(symbol_id)
+                    if declared.is_none(): return false
+                    match declared.unwrap().kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+                        case _: return false
+                return true
+        false
+
+    me own_list_behind_any_v1(word: LocalId) -> LocalId:
+        """The word of an element of a `list`, with a copy of its own when it holds
+        a list: the static type `Any` does not tell, so the program asks. A list in
+        that list is copied too, two levels as for a typed list. The storage
+        kind stays. An option of such an element (`v.get(0)`) gets a new option around
+        the copy. A freestanding runtime has no `rt_value_is_array`.
+        Bug: list_read_without_type_gives_wrong_values_2026-12-31"""
+        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1() or not self.packed_f64_lane_target_v1():
+            return word
+        if self.m6_array_copy_depth >= 2:
+            return word
+        val option_type = self.option_of_any_type_v1(word)
+        if option_type.is_none() and not self.local_is_list_element_word_v1(word):
+            return word
+        val held = if option_type.is_some(): self.option_payload_or_self(word) else: word
+        val word_type = MirType.i64()
+        var b = self.builder
+        val slot = b.emit_entry_alloc(word_type)
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(word))
+        self.builder = b
+        val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", held)
+        b = self.builder
+        val copy_block = b.new_block(Some("any_list_copy"))
+        val done_block = b.new_block(Some("any_list_done"))
+        b.terminate_if(mir_operand_copy(is_list), copy_block, done_block)
+        b.switch_to_block(copy_block)
+        val copy_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_copy"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word_type], return_type: word_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val copied = b.emit_call_value(copy_fn, [mir_operand_copy(held)], word_type)
+        self.builder = b
+        if self.m6_array_copy_depth == 0:
+            self.m6_array_copy_depth = 1
+            self.own_inner_lists_v1(copied)
+            self.m6_array_copy_depth = 0
+        var kept = copied
+        if val wrapped_type = option_type:
+            self.mark_any_word_v1(copied)
+            kept = self.emit_option_handle_with_disc(copied, wrapped_type, 0)
+        b = self.builder
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(kept))
+        b.terminate_goto(done_block)
+        b.switch_to_block(done_block)
+        val out = b.emit_load(mir_operand_copy(slot), word_type)
+        self.builder = b
+        if val result_type = option_type:
+            self.option_value_locals[out.id] = true
+            self.mark_runtime_value_local(out.id)
+            self.remember_local_hir_type(out.id, result_type, 2, 0)
+        else:
+            self.mark_any_word_v1(out)
+        out
+
+    fn any_word_is_fresh_v1(value: HirExprKind) -> bool:
+        """No other place holds the list that `value` gives. Every other form counts
+        as shared: an untyped receiver of `.get` does not show that it is a list."""
+        match value:
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Call(_, _, _): true
+            case HirExprKind.MethodCall(_, method, _, _): method == "pop" or method == "remove"
+            case _: false
+
+    fn option_of_any_type_v1(local: LocalId) -> HirType?:
+        """The type of `local` when it is an option of an element of a `list`."""
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Optional(inner):
+                    if inner.kind == HirTypeKind.Any: return Some(known)
+                case _: ()
+        None
+
+    me returned_any_word_v1(value: HirExpr, result: LocalId) -> LocalId:
+        """The result of a function `-> Any`: a list that another place holds is copied."""
+        val symbol_id = am_var_symbol(value)
+        val owned = symbol_id >= 0 and self.m6_owned_local_array_syms.contains(symbol_id)
+        if owned or self.any_word_is_fresh_v1(value.kind): result else: self.own_list_behind_any_v1(result)
+
+    me begin_list_walk_v1(list: LocalId) -> ListWalkV1:
+        """Open a loop over the stored words of `list`; `end_list_walk_v1` closes it."""
+        val word_type = MirType.i64()
+        var b = self.builder
+        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(list)], word_type)
+        val counter = b.new_local(None, word_type, LocalKind.Var)
+        b.emit_copy(counter, b.emit_const_int(0))
+        val cond_block = b.new_block(Some("list_walk_cond"))
+        val body_block = b.new_block(Some("list_walk_body"))
+        val exit_block = b.new_block(Some("list_walk_exit"))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(length), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        val word = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(list), mir_operand_copy(counter)], word_type)
+        self.builder = b
+        ListWalkV1(counter: counter, word: word, cond_block: cond_block, exit_block: exit_block)
+
+    me end_list_walk_v1(walk: ListWalkV1):
+        var b = self.builder
+        val advanced = b.emit_binop(MirBinOp.Add, mir_operand_copy(walk.counter), mir_operand_const_int(1), MirType.i64())
+        b.emit_copy(walk.counter, advanced)
+        b.terminate_goto(walk.cond_block)
+        b.switch_to_block(walk.exit_block)
+        self.builder = b
+
+    me own_inner_lists_v1(outer: LocalId):
+        """Give the fresh copy `outer` its own copy of each list it holds."""
+        val loop_ty = MirType.i64()
+        val walk = self.begin_list_walk_v1(outer)
+        val held = walk.word
+        val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", held)
+        var b = self.builder
+        val copy_block = b.new_block(Some("any_inner_copy"))
+        val next_block = b.new_block(Some("any_inner_next"))
+        b.terminate_if(mir_operand_copy(is_list), copy_block, next_block)
+        b.switch_to_block(copy_block)
+        val copy_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_copy"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [loop_ty], return_type: loop_ty, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val copied = b.emit_call_value(copy_fn, [mir_operand_copy(held)], loop_ty)
+        val set_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_set"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [loop_ty, loop_ty, loop_ty], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.emit_call_value(set_fn, [mir_operand_copy(outer), mir_operand_copy(walk.counter), mir_operand_copy(copied)], MirType(kind: MirTypeKind.I8))
+        b.terminate_goto(next_block)
+        b.switch_to_block(next_block)
+        self.builder = b
+        self.end_list_walk_v1(walk)
+
     me m6_materialize_stored_array_v1(expr: HirExpr, value_local: LocalId, slot_mir_type: MirType?) -> LocalId:
         if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
             return value_local
@@ -1406,12 +1610,14 @@ impl MirLowering:
         value_local
 
     me m6_materialize_stored_record_v1(expr: HirExpr, value_local: LocalId) -> LocalId:
-        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+        if not self.copies_stored_structs_v1() or self.m6_in_pointer_identity_context_v1():
             return value_local
         if self.local_hir_type_isolation_state(value_local.id) == 1:
             return value_local
         if self.runtime_array_locals.contains(value_local.id) or self.runtime_dict_locals.contains(value_local.id) or self.option_value_locals.contains(value_local.id):
             return value_local
+        if self.local_is_list_element_word_v1(value_local):
+            return if self.any_word_is_fresh_v1(expr.kind): value_local else: self.own_list_behind_any_v1(value_local)
         if val val_hir_trait = self.find_local_hir_type(value_local.id):
             if self.native_trait_value_type(val_hir_trait):
                 return value_local
@@ -1510,6 +1716,7 @@ impl MirLowering:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 returns_array = true
             case _: ()
+        self.check_list_at_integer_list_v1(ret_local, ret_hir_type)
         if not returns_array and not self.local_is_runtime_array(ret_local):
             return ret_local
         if self.local_hir_type_isolation_state(ret_local.id) == 1 or self.ownership_assignment_is_short(ret_local):
@@ -1542,6 +1749,9 @@ impl MirLowering:
                     return self.m6_guarded_clone_array_word_v1(elem_word, eh, copy_chain)
                 case HirTypeKind.Dict(_, _):
                     return self.m6_guarded_clone_dict_word_v1(elem_word, eh, copy_chain)
+                case HirTypeKind.Any:
+                    self.mark_any_word_v1(elem_word)
+                    return self.own_list_behind_any_v1(elem_word)
                 case _: ()
         var elem_struct = self.array_element_struct_syms.get(source_arr.id) ?? ""
         if elem_struct == "" and elem_hir_opt.is_some():

@@ -7,6 +7,12 @@
 # snapshot shows the same identity the bytes are unchanged, and the later
 # boundary needs no second read.
 #
+# The first verification uses ONE descriptor: hold (lease, stat), read, hash by
+# the caller, release (stat again). Two opens of the path could reach two files
+# when a parent directory is renamed away and back, which leaves the inode and
+# ctime of the file as they were. A later boundary reads nothing: its caller
+# uses the copy it decoded from the verified bytes, or needs no bytes at all.
+#
 # Rules, the same as for the stat memo of spl_tree_fp_memo_v1.spl:
 #   - per process only: every process still verifies all bytes once;
 #   - a file written less than two seconds before its first snapshot is never
@@ -14,7 +20,7 @@
 #   - ctime cannot be set from userspace, so a rewrite that restores size and
 #     mtime is still seen;
 #   - a file is remembered only when every later write must change its ctime
-#     (held_file_changes_show_v1: ext4, and no writer or writable mapping when
+#     (held_file_changes_show_v1: ext2/3/4, and no writer or writable mapping when
 #     the read starts);
 #   - anything else (interpreter, other file systems and platforms, a file of
 #     another user): nothing is remembered and every boundary reads all bytes.
@@ -24,18 +30,21 @@ use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1}
 use std.nogc_sync_mut.io.held_file_digest_v1.{held_file_changes_show_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
-use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{time_now_unix_micros, file_exists, file_read_nullable}
 use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
 
 val SCV_BLOB_WITNESS_CAPACITY_V1: i64 = 4
 val SCV_BLOB_WITNESS_RACY_MARGIN_NS_V1: u64 = 2000000000u64
 
+# A file held open from before its first stat until after its hash.
 # No `pri` on these fields: the Rust seed counts it as an extra field and a
 # positional constructor then fills the wrong slots
 # (seed_pri_field_is_an_extra_struct_slot_2026-12-31.md).
-@allow(primitive_api)  # reason: nanoseconds beside a DescriptorFileStatV1, which uses u64 for its times
-pub struct ScvBlobStatV1:
+@allow(primitive_api)  # reason: a raw descriptor and nanoseconds beside a DescriptorFileStatV1, which uses u64 for its times
+pub struct ScvBlobHoldV1:
+    fd: i64
+    path: text
     taken_ns: u64
     stat: DescriptorFileStatV1
 
@@ -46,24 +55,19 @@ struct ScvBlobWitnessV1:
 
 var _scv_blob_witnesses_v1: [ScvBlobWitnessV1] = []
 
-fn _scv_blob_stat_v1(path: text, changes_show: bool = false) -> DescriptorFileStatV1?:
-    # The seed interpreter has no descriptor snapshot; do not call it there.
-    if not process_runtime_is_aot_native_v1(): return None
-    if not file_is_regular_no_follow(path): return None
-    val fd = file_open(path, 0)
-    if fd < 0: return None
-    # The order matters: first this question, then the times a later write changes.
-    if changes_show and not held_file_changes_show_v1(fd as i32):
-        file_close(fd)
-        return None
-    val taken = descriptor_stat_snapshot_v1(fd as i64)
-    file_close(fd)
+fn _scv_blob_fd_stat_v1(fd: i64) -> DescriptorFileStatV1?:
+    val taken = descriptor_stat_snapshot_v1(fd)
     if taken.is_err(): return None
     val stat = taken.unwrap()
     if (stat.kind != DescriptorNodeKindV1.Regular or not descriptor_file_identity_valid_v1(stat.identity) or
             stat.modified_time_ns == 0u64 or stat.change_time_ns == 0u64):
         return None
     Some(stat)
+
+fn _scv_blob_open_v1(path: text) -> i64:
+    # The seed interpreter has no descriptor snapshot; do not call it there.
+    if not process_runtime_is_aot_native_v1() or not file_is_regular_no_follow(path): return -1
+    file_open(path, 0) as i64
 
 fn _scv_blob_stat_equal_v1(left: DescriptorFileStatV1, right: DescriptorFileStatV1) -> bool:
     (descriptor_file_identity_equal_v1(left.identity, right.identity) and left.size == right.size and
@@ -76,42 +80,62 @@ pub fn scv_blob_witness_current_v1(path: text, digest: text) -> bool:
     for witness in _scv_blob_witnesses_v1:
         if witness.path == path:
             if witness.digest != digest: return false
-            if val now = _scv_blob_stat_v1(path):
-                return _scv_blob_stat_equal_v1(witness.stat, now)
+            val fd = _scv_blob_open_v1(path)
+            if fd < 0: return false
+            val now = _scv_blob_fd_stat_v1(fd)
+            file_close(fd as i32)
+            if val stat = now: return _scv_blob_stat_equal_v1(witness.stat, stat)
             return false
     false
 
-# Take this BEFORE the bytes are read.
-pub fn scv_blob_stat_before_read_v1(path: text) -> ScvBlobStatV1?:
+# Open `path` before its bytes are read. None: read by path and remember
+# nothing. Every held file must reach scv_blob_release_v1, which closes it.
+pub fn scv_blob_hold_v1(path: text) -> ScvBlobHoldV1?:
     val now_us = time_now_unix_micros()
     if now_us <= 0: return None
-    if val stat = _scv_blob_stat_v1(path, true):
-        return Some(ScvBlobStatV1((now_us as u64) * 1000u64, stat))
+    val fd = _scv_blob_open_v1(path)
+    if fd < 0: return None
+    # The order matters: first this question, then the times a later write changes.
+    if held_file_changes_show_v1(fd as i32) and file_exists("/proc/self/fd/{fd}"):
+        if val stat = _scv_blob_fd_stat_v1(fd):
+            return Some(ScvBlobHoldV1(fd, path, (now_us as u64) * 1000u64, stat))
+    file_close(fd as i32)
     None
 
-# Call this AFTER the bytes matched `digest`. Global state may only hold
-# allocations made outside every transient scope and build session.
-pub fn scv_blob_witness_remember_v1(path: text, digest: text, before: ScvBlobStatV1?):
-    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1(): return
-    if val first = before: _scv_blob_witness_store_v1(path, digest, first)
+# The bytes of the held file itself, whatever its path names now.
+@allow(primitive_api)  # reason: file bytes as text and a byte limit, as the readers it stands in for
+pub fn scv_blob_held_text_v1(held: ScvBlobHoldV1, max_bytes: i64) -> text?:
+    if held.stat.size == 0u64 or held.stat.size > (max_bytes as u64): return None
+    file_read_nullable("/proc/self/fd/{held.fd}")
 
-fn _scv_blob_witness_store_v1(path: text, digest: text, first: ScvBlobStatV1):
-    val seen: DescriptorFileStatV1 = first.stat
+# Close the held file. With `verified`, the bytes that scv_blob_held_text_v1
+# returned had `digest`; remember the file if it did not change meanwhile.
+# Global state may only hold allocations made outside every transient scope
+# and build session.
+@allow(primitive_api)  # reason: a digest text and a yes/no answer, as scv_blob_witness_current_v1
+pub fn scv_blob_release_v1(held: ScvBlobHoldV1?, digest: text, verified: bool):
+    if val file = held:
+        if verified and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+            _scv_blob_witness_store_v1(digest, file)
+        file_close(file.fd as i32)
+
+fn _scv_blob_witness_store_v1(digest: text, held: ScvBlobHoldV1):
+    val seen: DescriptorFileStatV1 = held.stat
     val newest = if seen.modified_time_ns > seen.change_time_ns: seen.modified_time_ns else: seen.change_time_ns
-    if newest + SCV_BLOB_WITNESS_RACY_MARGIN_NS_V1 >= first.taken_ns: return
-    if val last = _scv_blob_stat_v1(path):
+    if newest + SCV_BLOB_WITNESS_RACY_MARGIN_NS_V1 >= held.taken_ns: return
+    if val last = _scv_blob_fd_stat_v1(held.fd):
         if not _scv_blob_stat_equal_v1(seen, last): return
         var kept: [ScvBlobWitnessV1] = []
         for witness in _scv_blob_witnesses_v1:
-            if witness.path != path: kept.push(witness)
+            if witness.path != held.path: kept.push(witness)
         if kept.len() >= SCV_BLOB_WITNESS_CAPACITY_V1:
             kept = kept.slice(1, kept.len())
-        kept.push(ScvBlobWitnessV1(path, digest, last))
+        kept.push(ScvBlobWitnessV1(held.path, digest, last))
         _scv_blob_witnesses_v1 = kept
 
 pub fn scv_blob_witness_reset_v1():
     if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
         _scv_blob_witnesses_v1 = []
 
-export ScvBlobStatV1, scv_blob_witness_current_v1, scv_blob_stat_before_read_v1
-export scv_blob_witness_remember_v1, scv_blob_witness_reset_v1
+export ScvBlobHoldV1, scv_blob_witness_current_v1, scv_blob_hold_v1, scv_blob_held_text_v1
+export scv_blob_release_v1, scv_blob_witness_reset_v1

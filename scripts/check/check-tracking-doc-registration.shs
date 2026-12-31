@@ -25,16 +25,29 @@ done
 # Sharded bug DB: read the merged view (legacy + $bug/db/*.sdn shards).
 bugdb_view="$bug/bug_db.sdn"
 tmp_view=""
+tmp_shards=""
 if [ -d "$bug/db" ]; then
     bugdb_view=$(mktemp) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }
     tmp_view=$bugdb_view
-    sh "$(dirname "$0")/bug-db-shard.shs" merged "$bug/bug_db.sdn" > "$bugdb_view" || { echo "ERROR — nothing was checked (bug-db-shard merge failed)"; exit 2; }
+    sh "$(dirname "$0")/bug-db-shard.shs" merged "$bug/bug_db.sdn" > "$bugdb_view" || { rm -f "$tmp_view"; echo "ERROR — nothing was checked (bug-db-shard merge failed)"; exit 2; }
+    tmp_shards=$(mktemp) || { rm -f "$tmp_view"; echo "ERROR — nothing was checked (mktemp)"; exit 2; }
+    find "$bug/db" -maxdepth 1 -type f -name '*.sdn' -print > "$tmp_shards" || { rm -f "$tmp_view" "$tmp_shards"; echo "ERROR — nothing was checked (find shards failed)"; exit 2; }
+    LC_ALL=C sort -o "$tmp_shards" "$tmp_shards" || { rm -f "$tmp_view" "$tmp_shards"; echo "ERROR — nothing was checked (sort shards failed)"; exit 2; }
 fi
-files=$(mktemp) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }
-trap 'rm -f "$files" $tmp_view' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+baseline=""
+if [ -e "$root/config/check/unregistered_bug_docs_baseline.sdn" ] || [ -L "$root/config/check/unregistered_bug_docs_baseline.sdn" ]; then
+    [ -f "$root/config/check/unregistered_bug_docs_baseline.sdn" ] && [ ! -L "$root/config/check/unregistered_bug_docs_baseline.sdn" ] || {
+        rm -f ${tmp_view:+"$tmp_view"} ${tmp_shards:+"$tmp_shards"}
+        echo "ERROR — nothing was checked (invalid baseline $root/config/check/unregistered_bug_docs_baseline.sdn)"
+        exit 2
+    }
+    baseline="$root/config/check/unregistered_bug_docs_baseline.sdn"
+fi
+files=$(mktemp) || { rm -f ${tmp_view:+"$tmp_view"} ${tmp_shards:+"$tmp_shards"}; echo "ERROR — nothing was checked (mktemp)"; exit 2; }
+trap 'rm -f "$files" ${tmp_view:+"$tmp_view"} ${tmp_shards:+"$tmp_shards"}' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 find "$bug" "$todo" -type f -name '*.md' -print > "$files" || { echo "ERROR — nothing was checked (find failed)"; exit 2; }
 LC_ALL=C sort -o "$files" "$files" || { echo "ERROR — nothing was checked (sort failed)"; exit 2; }
-LC_ALL=C awk -v root="$root" -v bugdb="$bugdb_view" -v tododb="$todo/todo_db.sdn" '
+LC_ALL=C awk -v root="$root" -v bugdb="$bugdb_view" -v tododb="$todo/todo_db.sdn" -v shards="$tmp_shards" -v baseline="$baseline" '
 BEGIN {
     # Explicit document aliases only. Date punctuation is not a general alias:
     # these three documents were reviewed against the older authoritative row.
@@ -170,6 +183,8 @@ BEGIN {
     bug_alias["eprint_noparen_stage2_2026-10-31"]="eprint-noparen-stage2-20261031"
     bug_alias["shard_mem_clamp_ignores_enclosing_cgroup_memory_max_2026_10_19"]="shard_mem_clamp_ignores_enclosing_cgroup_memory_max_2026-10-19"
     bug_alias["text_split_limit_ignored_2026-07-20"]="text-split-limit-ignored"
+    load_shards()
+    load_baseline()
 }
 function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
 function finding(kind, path, detail) {
@@ -208,6 +223,79 @@ function date_key(s) {
     # Candidate diagnostic only: a near-match never grants registration.
     gsub(/_/, "-", s)
     return s
+}
+function load_shards(    shrc, sp, stem, src, sline, st, svalid, sforeign, rid, srel) {
+    if (shards == "") return
+    while ((shrc = (getline sp < shards)) > 0) {
+        sub(/\r$/, "", sp)
+        if (sp == "") continue
+        stem = sp; sub(/^.*\//, "", stem); sub(/\.sdn$/, "", stem)
+        st = ""; svalid = 0; sforeign = 0
+        while ((src = (getline sline < sp)) > 0) {
+            sub(/\r$/, "", sline)
+            if (sline ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]+\|/) {
+                st = sline; sub(/[ \t]+\|.*/, "", st); continue
+            }
+            if (sline ~ /^[ \t]*$/) { st = ""; continue }
+            if ((st == "bugs" || st == "bugs_active") && sline ~ /^[ \t]+[^ \t#]/) {
+                rid = sline; sub(/^[ \t]+/, "", rid); sub(/[ \t]*,.*/, "", rid)
+                if (rid == stem && index(sline, ",") > 0) svalid = 1
+                else sforeign = 1
+            }
+        }
+        close(sp)
+        if (src < 0) {
+            srel = substr(sp, length(root) + 2)
+            finding("unreadable-document", srel, "")
+            incomplete = 1
+            continue
+        }
+        if (svalid && !sforeign) documents[stem] = 1
+    }
+    close(shards)
+    if (shrc < 0) incomplete = 1
+}
+function load_baseline(    brc, bline, blno, btable, bn, bf, brel) {
+    if (baseline == "") return
+    brel = substr(baseline, length(root) + 2)
+    btable = ""; blno = 0
+    while ((brc = (getline bline < baseline)) > 0) {
+        blno++
+        sub(/\r$/, "", bline)
+        if (bline ~ /^[ \t]*$/) { btable = ""; continue }
+        if (bline ~ /^[ \t]*#/) continue
+        if (bline ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]+\|/) {
+            btable = bline; sub(/[ \t]+\|.*/, "", btable)
+            if (btable != "legacy_bug_db_exempt" && btable != "unregistered_bug_docs_baseline") {
+                finding("malformed-row", brel ":" blno, "unknown-table=" btable)
+                btable = ""
+            }
+            continue
+        }
+        if (btable == "") {
+            finding("malformed-row", brel ":" blno, "row-outside-table")
+            continue
+        }
+        bn = cells(bline, bf)
+        if (bn != 2 || bf[1] == "" || bf[2] == "") {
+            finding("malformed-row", brel ":" blno, "cells=" bn ";expected=2;id=" bf[1])
+            continue
+        }
+        if (btable == "legacy_bug_db_exempt") {
+            if (bf[1] in legacy_bug_db_exempt)
+                finding("malformed-row", brel ":" blno, "duplicate-exempt-id=" bf[1])
+            legacy_bug_db_exempt[bf[1]] = 1
+        } else {
+            if (bf[1] in unreg_bug_baseline)
+                finding("malformed-row", brel ":" blno, "duplicate-baseline-path=" bf[1])
+            unreg_bug_baseline[bf[1]] = 1
+        }
+    }
+    close(baseline)
+    if (brc < 0) {
+        finding("unreadable-document", brel, "")
+        incomplete = 1
+    }
 }
 FILENAME==bugdb || FILENAME==tododb {
     if (FNR==1) table=""
@@ -273,7 +361,7 @@ FILENAME==bugdb || FILENAME==tododb {
         finding("todo-marker-without-row",rel,"no explicit Status; owner triage required")
     if (!found || !unresolved(value)) next
     explicit++
-    if (isbug && !(canonical in bugs)) {
+    if (isbug && !(canonical in bugs) && !(rel in unreg_bug_baseline)) {
         near=candidates[date_key(id)]
         detail="Status: " value
         if (near!="") detail=detail ";candidate-id=" near
@@ -291,7 +379,7 @@ FILENAME==bugdb || FILENAME==tododb {
     }
 }
 END {
-    for (id in bugs) if (!(id in documents))
+    for (id in bugs) if (!(id in documents) && !(id in legacy_bug_db_exempt))
         finding("bug-row-without-exact-document",id,"review source-only record or author an explicit document mapping; do not infer closure")
     if (!rows || !docs || incomplete) {
         print "ERROR — nothing was checked (incomplete scan rows=" rows+0 " documents=" docs+0 ")"
