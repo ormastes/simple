@@ -1,6 +1,6 @@
 # Temporary, only on branch work/r5-workbench-trial-20261231, never merged.
-# Times the simple-engineering workbench built with rc.87 and with release 3bc027ac5fe on one machine.
-name: tmp r5 workbench trial
+# Counts instructions (callgrind) of the simple-engineering workbench (mut scope) built with rc.87 and with release 3bc027ac5fe.
+name: tmp r5 workbench profile
 
 on:
   push:
@@ -11,13 +11,17 @@ permissions:
   actions: read
 
 concurrency:
-  group: tmp-r5-workbench-trial
+  group: tmp-r5-workbench-profile
   cancel-in-progress: false
 
 jobs:
   workbench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        c: [rc87, new]
     defaults:
       run:
         shell: bash
@@ -55,7 +59,7 @@ jobs:
           github-token: ${{ github.token }}
           path: new
 
-      - name: Verify both compilers, prepare four trees
+      - name: Verify both compilers, prepare the tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -71,7 +75,7 @@ jobs:
           { "$old" --version; sdk-new/simple --version; } 2>&1 | head -n 6 || true
           { echo "BIN_new=$PWD/sdk-new/simple"; echo "BIN_rc87=$old"; } >> "$GITHUB_ENV"
           git clone -q https://github.com/ormastes/simple-engineering.git engineering
-          for c in rc87 new; do for v in plain mut; do
+          for c in ${{ matrix.c }}; do for v in mut; do
             t=tree-$c-$v; git clone -q engineering $t; git -C $t checkout -q --detach "$ENGINEERING_SHA"
             if [ $v = mut ]; then
               f=src/engineering/partdown/expression.spl
@@ -99,84 +103,34 @@ jobs:
           echo "BUILD $1 $2 $(basename "$4"): $(cat "$r" 2>/dev/null || echo "exit=$code, no result file")" | tee -a "$root/out/table.txt"
           [ -x "$4" ] || { grep -aE 'rror' "$r.log" | tail -n 15; exit 1; }
           E
-          cat > times.sh <<'E'
-          # times.sh <binaries by name>...: 15 rounds, every round runs each binary once per size, the first one changes each round
-          set -euo pipefail
-          root=$PWD; raw=$root/out/raw-$(echo "$*" | tr ' ' '_').txt; : > "$raw"; n=$#; a=("$@")
-          for s in 250 500 1000 2000; do
-            [ -f part$s.partdown.sdn ] || sh tree-rc87-plain/scripts/check_times.shs "$root/tree-rc87-plain/build/workbench" $s 1 "$root/part$s.partdown.sdn" > /dev/null
-            for c in "$@"; do
-              /usr/bin/time -o peak -f %M "tree-$c/build/workbench" partdown check part$s.partdown.sdn > out/check-$c-$s.txt
-              echo "PEAK $c $s $(($(cat peak) / 1024)) MB" >> out/peaks.txt
-              cmp out/check-$1-$s.txt out/check-$c-$s.txt || echo "OUTPUT DIFFERS: $c from $1 at $s steps" | tee -a out/table.txt
-            done
-          done
-          for round in $(seq 0 14); do for s in 250 500 1000 2000; do for i in $(seq 0 $((n - 1))); do
-            c=${a[$(((i + round) % n))]}; b=$(date +%s%N); "tree-$c/build/workbench" partdown check part$s.partdown.sdn > /dev/null; e=$(date +%s%N)
-            echo "$c $s $(((e - b) / 10000))" >> "$raw"
-          done; done; done
-          { echo; echo "ms, 15 rounds, $(nproc) CPUs, load $(cut -d' ' -f1-3 /proc/loadavg)"; printf '%-12s %6s %9s %9s %9s %9s %9s %8s\n' compiler steps median q1 q3 min max peak_MB
-          for s in 250 500 1000 2000; do for c in "$@"; do
-            awk -v c="$c" -v s=$s '$1 == c && $2 == s { print $3 / 100 }' "$raw" | sort -n | awk -v c="$c" -v s=$s -v m="$(awk -v c="$c" -v s=$s '$2 == c && $3 == s { print $4 }' out/peaks.txt | tail -n 1)" '{ t[NR] = $1 } END { printf "%-12s %6d %9.1f %9.1f %9.1f %9.1f %9.1f %8s\n", c, s, t[8], t[4], t[12], t[1], t[NR], m }'
-          done; done; } | tee -a out/table.txt
-          E
           command -v /usr/bin/time; grep -m 1 'model name' /proc/cpuinfo | tee out/table.txt; free -m; df -h . | tail -n 1
 
-      - name: A small program builds, links and runs with both
-        run: |
-          set -euo pipefail
-          root=$PWD
-          for c in rc87 new; do
-            t=tree-$c-smoke; mkdir -p $t/src $t/build; cp -RL lib-$c/src/lib $t/src/lib
-            printf 'struct Item:\n    num: i64\n\nfn main():\n    var l: [Item] = []\n    for i in 0..5: l.push(Item(num: i))\n    print "items {l.len()} last {l[4].num}"\n' > $t/src/main.spl
-            git init -q $t; git -C $t add src/main.spl; git -C $t -c user.name=trial -c user.email=trial@example.invalid commit -qm smoke
-            bash build.sh $c smoke src/main.spl build/smoke || { tail -n 30 out/build-$c-smoke-smoke.log; exit 1; }
-            [ "$($t/build/smoke)" = "items 5 last 4" ]; rm -rf $t
-          done
+      - name: Build the workbench with mut scope
+        run: bash build.sh ${{ matrix.c }} mut src/main.spl build/workbench
 
-      - name: Build the workbench as it is, with both
-        run: |
-          code=0; for c in rc87 new; do bash build.sh $c plain src/main.spl build/workbench || code=1; done; exit $code
+      - name: Install valgrind
+        run: sudo apt-get update -q > /dev/null; sudo apt-get install -y -q valgrind > /dev/null; valgrind --version
 
-      - name: Table, first part
-        run: bash times.sh rc87-plain new-plain
-
-      - name: Upload the first table
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: workbench-trial-table-1
-          path: out/
-
-      - name: Build the workbench with mut scope, with both
-        run: |
-          code=0; for c in rc87 new; do bash build.sh $c mut src/main.spl build/workbench || code=1; done; exit $code
-
-      - name: Full table
-        run: bash times.sh rc87-plain rc87-mut new-plain new-mut
-
-      - name: Upload the full table
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: workbench-trial-table-2
-          path: out/
-
-      - name: The spec examples with the new compiler
-        if: always()
+      - name: Count
         run: |
           set -uo pipefail
-          root=$PWD; cd tree-new-plain || exit 1
-          sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort) > "$root/out/specs-convert.log" 2>&1 || { tail "$root/out/specs-convert.log"; exit 1; }
-          cd "$root"; bash build.sh new plain src/native_specs/main.spl build/specs || exit 1
-          cd tree-new-plain; code=0
-          sudo systemd-run --scope -q -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" bash "$root/capped.sh" "$root/out/run-specs" timeout 1200 ./build/specs > "$root/out/specs.txt" 2>&1 < /dev/null || code=$?
-          { cat "$root/out/run-specs"; grep -E '^FAILED|^NATIVE SPECS' "$root/out/specs.txt" | tail -n 30; } | tee -a "$root/out/table.txt"
-          [ $code = 0 ] && grep -qE '^NATIVE SPECS: .* failed=0$' "$root/out/specs.txt"
+          c=${{ matrix.c }}; w=$PWD/tree-$c-mut/build/workbench; cp "$w" out/workbench-$c
+          for s in 1000 2000; do
+            f=part$s.partdown.sdn; sh tree-$c-mut/scripts/check_times.shs "$w" $s 1 "$PWD/$f" > /dev/null; cp $f out/
+            for i in 1 2 3 4 5; do /usr/bin/time -a -o out/time-$c-$s.txt -f 'wall %e user %U sys %S minor_faults %R peak_kb %M' "$w" partdown check $f > out/check-$c-$s.txt; done
+            extra=; [ $s = 1000 ] || extra=--cache-sim=yes
+            valgrind --tool=callgrind $extra --callgrind-out-file=out/cg-$c-$s.out "$w" partdown check $f > out/check-vg-$c-$s.txt 2> out/vg-$c-$s.log || echo "valgrind exit $?"
+            cmp out/check-$c-$s.txt out/check-vg-$c-$s.txt
+            callgrind_annotate --show=Ir --threshold=99.5 out/cg-$c-$s.out > out/self-$c-$s.txt
+            callgrind_annotate --show=Ir --threshold=99.9 --inclusive=yes out/cg-$c-$s.out > out/incl-$c-$s.txt
+            callgrind_annotate --show=Ir --threshold=98 --tree=caller out/cg-$c-$s.out > out/callers-$c-$s.txt
+            cat out/time-$c-$s.txt; tail -n 12 out/vg-$c-$s.log; head -n 45 out/self-$c-$s.txt | cut -c1-200
+          done
 
-      - name: Upload table and logs
+      - name: Upload the profile and the binary
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: workbench-trial-all
+          name: workbench-profile-${{ matrix.c }}
           path: out/
+          retention-days: 5
