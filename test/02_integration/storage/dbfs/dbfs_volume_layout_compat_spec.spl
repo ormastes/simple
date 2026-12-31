@@ -1,0 +1,100 @@
+# @cover src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# DBFS volumes keep their newest checkpoint across versions
+
+A volume is opened again by later versions of the driver. The images here are
+built byte by byte, not by the driver under test, so a change of the on-disk
+layout cannot change the fixture together with the code.
+
+Bug `dbfs_v4_layout_loses_newest_v3_checkpoint_2026-12-31`: a layout that took
+sectors from the end of the data area rejected the newest DBFSNS3 checkpoint
+when a file reached into them, mounted the older one without an error, and
+overwrote the newer one with the next commit.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.common.hash.adler32.{adler32}
+use std.common.string_core.{text_to_bytes}
+
+val SECTOR: i64 = 512
+
+fn put_bytes(dev: MemBlockDevice, lba: i64, data: [u8]):
+    var target = dev
+    var at = 0
+    var sector_lba = lba
+    while at < data.len():
+        var sector: [u8] = []
+        for i in 0..SECTOR:
+            sector.push(if at + i < data.len(): data[at + i] else: 0u8)
+        target.write_sector(sector_lba as u64, sector).unwrap()
+        at = at + SECTOR
+        sector_lba = sector_lba + 1
+
+fn sector_text(dev: MemBlockDevice, lba: i64) -> text:
+    var source = dev
+    val bytes = source.read_sector(lba as u64).unwrap()
+    var chars: [text] = []
+    for byte in bytes:
+        if byte != 0u8: chars.push(byte.chr())
+    chars.join("")
+
+fn payload(length: i64) -> text:
+    var out = ""
+    while out.len() < length: out = out + "newest-"
+    out.substring(0, length)
+
+fn v3_root(generation: i64, content_generation: i64, offset: i64, content: text) -> [u8]:
+    val size = content.len()
+    val body = "F|2|{content_generation}|{size}|{offset}|{size}|{adler32(text_to_bytes(content))}|/state\n"
+    text_to_bytes("DBFSNS3|{generation}|{adler32(text_to_bytes(body))}\n{body}DBFSEND\n")
+
+fn v3_volume(blocks: i64) -> MemBlockDevice:
+    """Generation 1 holds "older"; generation 2 fills the data area to its last byte."""
+    val dev = MemBlockDevice.new(blocks as u64, SECTOR as u32)
+    val newest = payload((blocks - 3) * SECTOR - SECTOR)
+    put_bytes(dev, 1, text_to_bytes("older"))
+    put_bytes(dev, 2, text_to_bytes(newest))
+    put_bytes(dev, blocks - 2, v3_root(1, 2, 0, "older"))
+    put_bytes(dev, blocks - 1, v3_root(2, 3, SECTOR, newest))
+    dev
+
+fn read_state(driver: DbFsDriver) -> text:
+    val size = driver.stat_path(Path(raw: "/state")).unwrap().size
+    val handle = driver.open_path(Path(raw: "/state"), OpenFlags.read_only()).unwrap()
+    val content = driver.read_handle(handle, size).unwrap()
+    driver.close_handle(handle).unwrap()
+    content
+
+describe "DBFS volume layout compatibility":
+    it "reopens a full DBFSNS3 volume with its newest content":
+        for blocks in [32, 160]:
+            step("Open a {blocks}-sector volume whose newest file ends at the end of the data area")
+            val driver = DbFsDriver.open_on_device(v3_volume(blocks), 0, blocks).unwrap()
+            expect(read_state(driver) == payload((blocks - 4) * SECTOR)).to_equal(true)
+
+    it "keeps the newest content through a further commit":
+        val dev = v3_volume(32)
+        val driver = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        driver.mkdir_path("/later", 0o755).unwrap()
+        val handle = driver.open_path(Path(raw: "/state"), OpenFlags.read_only()).unwrap()
+        driver.fsync(handle).unwrap()
+
+        val reopened = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(read_state(reopened) == payload(28 * SECTOR)).to_equal(true)
+        expect(reopened.stat_path(Path(raw: "/later")).is_ok()).to_equal(true)
+
+    it "refuses a volume with a DBFSNS4 root instead of mounting an older checkpoint":
+        for lba in [30, 31]:
+            step("Put a DBFSNS4 root in sector {lba}; the other one keeps a valid DBFSNS3 checkpoint")
+            val dev = v3_volume(32)
+            put_bytes(dev, lba, text_to_bytes("DBFSNS4|3|0|1|48|1234|5678\n"))
+            val kept = sector_text(dev, 61 - lba)
+            expect(DbFsDriver.open_on_device(dev, 0, 32).unwrap_err()).to_equal(FsError.Unsupported)
+            expect(sector_text(dev, lba)).to_equal("DBFSNS4|3|0|1|48|1234|5678\n")
+            expect(sector_text(dev, 61 - lba)).to_equal(kept)
