@@ -1,0 +1,84 @@
+# A build that meets the sweep of the file-worker cache keeps its files.
+# Bug: file_worker_sweep_deletes_folder_claimed_after_recheck_2026-12-31
+# @cover src/compiler/80.driver/driver_build/native_file_worker_incremental_io_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, file_exists, file_read, getpid,
+    process_run, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{_sweep_stale_inc_dirs_at_v1,
+    _inc_remove_output_dir_v1, _inc_give_back_v1}
+
+val DAYS_3: i64 = 259200
+
+fn cache_root(label: text) -> text:
+    val root = "build/test-artifacts/file-worker-sweep-{getpid()}-{label}/file-worker-incremental"
+    dir_remove_all(root)
+    expect(dir_create_all(root)).to_equal(true)
+    root
+
+fn folder(root: text, producer: text) -> text:
+    root + "/" + sha256_text(producer) + "/" + sha256_text("out")
+
+# Sweeps as if six days had passed.
+fn sweep(root: text) -> i64:
+    _sweep_stale_inc_dirs_at_v1(folder(root, "own"), time_now_unix_micros() / 1000000 + 2 * DAYS_3, DAYS_3, 0)
+
+fn run(script: text):
+    val (_, _, code) = process_run("sh", ["-c", script])
+    expect(code).to_equal(0)
+
+describe "file-worker cache sweep and a build that starts meanwhile":
+    # The other process sees one object missing and another one present: then a
+    # build that claims the folder now has lost files.
+    it "never shows a build a partly deleted folder":
+        val root = cache_root("partial")
+        val old = folder(root, "old")
+        run("mkdir -p {old}/obj && cd {old}/obj && seq 4000 | sed 's/$/.o/' | xargs touch")
+        val build = process_spawn_async("sh", ["-c",
+            "touch {root}/ready; gone=; while [ -d {old} ]; do for i in 1 700 1400 2100 2800 3500 4000; do " +
+            "if [ ! -e {old}/obj/$i.o ]; then gone=1; elif [ -n \"$gone\" ]; then " +
+            "echo build > {old}/build.$$; echo partial > {root}/seen; exit; fi; done; done; echo whole > {root}/seen"])
+        run("until [ -e {root}/ready ]; do sleep 0.05; done")
+        expect(sweep(root)).to_equal(1)
+        val _ended = process_wait(build, 60000)
+        expect(file_read(root + "/seen")).to_equal("whole\n")
+        dir_remove_all(root)
+
+    # The claim came between the last check and the rename.
+    it "gives a claimed folder back":
+        val root = cache_root("claimed")
+        val old = folder(root, "old")
+        run("mkdir -p {old}/obj; echo m > {old}/obj/m.o; echo build > {old}/build.{getpid()}")
+        expect(_inc_remove_output_dir_v1(old, root + "/.evict.1.x")).to_equal(false)
+        expect(file_read(old + "/obj/m.o")).to_equal("m\n")
+        expect(file_exists(old + "/build.{getpid()}")).to_equal(true)
+        expect(dir_exists(root + "/.evict.1.x")).to_equal(false)
+        dir_remove_all(root)
+
+    # The same, and the build has made the folder anew with its reuse file.
+    it "gives the missing files back to a folder that was made anew":
+        val root = cache_root("anew")
+        val moved = root + "/.evict.1.x"
+        val dir = folder(root, "anew")
+        run("mkdir -p {moved}/obj {dir}/obj; cd {moved}; echo old > manifest; echo b > build.7; echo m > obj/m.o; " +
+            "echo n > obj/n.o")
+        run("cd {dir}; echo r > reuse.7; echo newer > obj/n.o")
+        expect(_inc_give_back_v1(moved, dir)).to_equal(true)
+        expect(file_read(dir + "/obj/m.o")).to_equal("m\n")
+        expect(file_read(dir + "/obj/n.o")).to_equal("newer\n")
+        expect(file_read(dir + "/manifest")).to_equal("old\n")
+        expect(file_exists(dir + "/build.7")).to_equal(true)
+        expect(file_exists(dir + "/reuse.7")).to_equal(true)
+        dir_remove_all(root)
+
+    it "removes what a killed sweep left, but not through a link":
+        val root = cache_root("killed")
+        run("cd {root}; mkdir -p .evict.99999999.a/obj .evict.{getpid()}.b ../kept; touch ../kept/f; " +
+            "ln -s ../kept .evict.99999999.c")
+        expect(sweep(root)).to_equal(0)
+        expect(dir_exists(root + "/.evict.99999999.a")).to_equal(false)
+        expect(dir_exists(root + "/.evict.{getpid()}.b")).to_equal(true)
+        expect(file_exists(root + "/../kept/f")).to_equal(true)
+        dir_remove_all(root)

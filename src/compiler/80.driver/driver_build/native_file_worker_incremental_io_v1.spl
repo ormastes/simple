@@ -6,7 +6,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
 use std.common.source_change.reconcile_v1.{source_reconcile_v1}
 use std.io_runtime.{file_exists, file_read, file_delete,
-    dir_create_all, dir_list_optional, dir_list_or_empty, dir_remove_all, dir_remove, dir_exists, getpid, file_size_raw, file_move_cross_device, process_is_running, time_now_unix_micros, host_os}
+    dir_create_all, dir_list_optional, dir_list_or_empty, dir_remove_all, dir_remove, dir_exists, file_rename, getpid, file_size_raw, file_move_cross_device, process_is_running, time_now_unix_micros, host_os}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
@@ -346,6 +346,39 @@ fn _inc_inspect_output_dir_v1(o_dir: text) -> (bool, i64):
             newest = child_mtime
     (false, newest)
 
+# Puts a renamed folder back. A build that was using it may have made `o_dir`
+# anew: then every file that is missing there goes back, the claims first. A
+# file that is there stays: objects are named by content, and a record is
+# checked against the objects by its reader. True when nothing was left behind.
+fn _inc_give_back_v1(moved: text, o_dir: text) -> bool:
+    if file_rename(moved, o_dir):
+        return true
+    for folder in ["", "/obj"]:
+        # `obj` went back as a whole, or it is a link.
+        if not dir_is_real_no_follow(moved + folder):
+            continue
+        val names = dir_list_optional(moved + folder)
+        if names.is_none():
+            return false
+        for name in names.unwrap():
+            val target = "{o_dir}{folder}/{name}"
+            if not file_exists(target) and not dir_exists(target) and
+                    not file_rename("{moved}{folder}/{name}", target):
+                return false
+    true
+
+# Renames the folder before deleting it, so that a build finds all of it or
+# nothing, and reads the claims again after that. What cannot go back to a
+# claimed folder stays under `moved` until this process has ended.
+fn _inc_remove_output_dir_v1(o_dir: text, moved: text) -> bool:
+    if not file_rename(o_dir, moved):
+        return false
+    if _inc_inspect_output_dir_v1(moved).0:
+        if _inc_give_back_v1(moved, o_dir):
+            val _rest = dir_remove_all(moved)
+        return false
+    dir_remove_all(moved) or not dir_exists(moved)
+
 # Sweep unclaimed sibling `<producer>/<output>` folders under `file-worker-incremental/`
 # that have not been touched for `max_age_secs`, then prune now-empty `<producer>`
 # parent directories with non-recursive `dir_remove(..., false)`. Never touches
@@ -368,6 +401,12 @@ fn _sweep_stale_inc_dirs_at_v1(own_dir: text, now_secs: i64, max_age_secs: i64,
         val _stamped = _publish_v1(stamp_path, "{now_secs}\n")
     var removed: i64 = 0
     for p_entry in dir_list_or_empty(inc_root) ?? []:
+        if p_entry.starts_with(".evict."):
+            # Left by a sweep that was killed.
+            if dir_is_real_no_follow("{inc_root}/{p_entry}") and
+                    not process_is_running(_inc_parse_positive_pid_v1(p_entry.split(".")[2])):
+                val _left = dir_remove_all("{inc_root}/{p_entry}")
+            continue
         if not _inc_is_hex64_v1(p_entry):
             continue
         val p_dir = "{inc_root}/{p_entry}"
@@ -401,7 +440,7 @@ fn _sweep_stale_inc_dirs_at_v1(own_dir: text, now_secs: i64, max_age_secs: i64,
             if not _inc_dir_is_stale_v1(recheck.1, now_secs, max_age_secs, recheck.0):
                 saw_kept_child = true
                 continue
-            if dir_remove_all(o_dir) or not dir_exists(o_dir):
+            if _inc_remove_output_dir_v1(o_dir, "{inc_root}/.evict.{getpid()}.{o_entry}"):
                 removed = removed + 1
                 removed_in_p = removed_in_p + 1
             else:
