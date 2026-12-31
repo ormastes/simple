@@ -1,0 +1,42 @@
+# What compile_blob_witness_v1 may remember. Compiled only (see
+# admission_once.shs): the seed interpreter has no descriptor snapshot.
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_blob_witness_v1.{scv_blob_hold_v1, scv_blob_held_text_v1,
+    scv_blob_release_v1, scv_blob_witness_current_v1}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove, file_delete, file_rename, file_write, thread_sleep, getpid}
+
+# Verify `path` against `digest` as the admission code does.
+fn verify(path: text, digest: text):
+    val held = scv_blob_hold_v1(path)
+    if val file = held:
+        val bytes = scv_blob_held_text_v1(file, 100) ?? ""
+        scv_blob_release_v1(held, digest, sha256_text(bytes) == digest)
+
+fn main() -> i64:
+    val root = "build/test-artifacts/scv-blob-witness-{getpid()}"
+    val _made = dir_create_all(root + "/used") and dir_create_all(root + "/good")
+    val path = root + "/used/blob"
+    val good = sha256_text("bytes")
+    val _w1 = file_write(path, "bytes")
+    verify(path, good)
+    print "just written remembered={scv_blob_witness_current_v1(path, good)}"
+    thread_sleep(2200)
+    verify(path, good)
+    print "settled remembered={scv_blob_witness_current_v1(path, good)} other digest={scv_blob_witness_current_v1(path, sha256_text("other"))} other path={scv_blob_witness_current_v1(path + "x", good)}"
+    val _gone = file_delete(path)
+    val _w2 = file_write(path, "bytes")
+    print "replaced by an equal file remembered={scv_blob_witness_current_v1(path, good)}"
+
+    # Two renames of a parent directory leave inode and ctime of the damaged
+    # file as they were. The good file is at its path only while it is read.
+    val _w3 = file_write(path, "bytez")
+    val _w4 = file_write(root + "/good/blob", "bytes")
+    thread_sleep(2200)
+    val held = scv_blob_hold_v1(path)
+    val _away = file_rename(root + "/used", root + "/aside") and file_rename(root + "/good", root + "/used")
+    val read = if val file = held: scv_blob_held_text_v1(file, 100) ?? "none" else: "not held"
+    val swapped = file_rename(root + "/used", root + "/good") and file_rename(root + "/aside", root + "/used")
+    scv_blob_release_v1(held, good, sha256_text(read) == good)
+    print "directory swapped={_away and swapped} read={read} damaged file remembered={scv_blob_witness_current_v1(path, good)}"
+    val _removed = dir_remove(root, true)
+    0

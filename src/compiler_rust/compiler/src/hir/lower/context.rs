@@ -29,8 +29,8 @@ pub(super) struct FunctionContext {
     /// Defaults of the lambda or nested `fn` an immutable local holds, by slot.
     /// `lower_call` fills the arguments a direct call leaves out.
     pub closure_param_defaults: HashMap<usize, Vec<Option<simple_parser::ast::Expr>>>,
-    /// Slots of `closure_param_defaults` that hold a lambda, and whether the
-    /// lambda lowered next is the value of a `val`. Native code cannot fill a
+    /// Slots of `closure_param_defaults` that need them, and whether the lambda
+    /// lowered next is the value of a `val` or a nested `fn`. Native code cannot fill a
     /// default through a function value, so any other use of one is refused.
     pub default_lambda_slots: std::collections::HashSet<usize>,
     pub lowering_val_lambda: bool,

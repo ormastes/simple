@@ -5005,9 +5005,6 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
-                if let Some(slot) = ctx.lookup(&f.name) {
-                    ctx.default_lambda_slots.remove(&slot);
-                }
                 if !f.generic_params.is_empty() {
                     if let Some(slot) = ctx.lookup(&f.name) {
                         ctx.generic_function_slots.insert(slot);
