@@ -1513,8 +1513,12 @@ pub fn handle_tuple_methods(
         "len" | "length" => Value::Int(tup.len() as i64),
         "is_empty" => Value::Bool(tup.is_empty()),
         "get" => {
-            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
-            tup.get(idx).cloned().unwrap_or(Value::Nil)
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| tup.get(i))
+                .cloned()
+                .unwrap_or(Value::Nil)
         }
         "first" => tup.first().cloned().unwrap_or(Value::Nil),
         "last" => tup.last().cloned().unwrap_or(Value::Nil),
@@ -1583,18 +1587,21 @@ pub fn handle_tuple_methods(
                 enums,
                 impl_methods,
             )?;
-            if let Value::Tuple(other_tup) = other {
-                let result: Vec<Value> = tup
-                    .iter()
-                    .zip(other_tup.iter())
-                    .map(|(a, b)| Value::Tuple(vec![a.clone(), b.clone()]))
-                    .collect();
-                Value::Tuple(result)
-            } else {
-                let ctx = ErrorContext::new()
-                    .with_code(codes::TYPE_MISMATCH)
-                    .with_help("zip expects a tuple argument");
-                return Err(CompileError::semantic_with_context("zip expects tuple argument", ctx));
+            match other {
+                Value::Tuple(other_tup) | Value::LabeledTuple { values: other_tup, .. } => {
+                    let result: Vec<Value> = tup
+                        .iter()
+                        .zip(other_tup.iter())
+                        .map(|(a, b)| Value::Tuple(vec![a.clone(), b.clone()]))
+                        .collect();
+                    Value::Tuple(result)
+                }
+                _ => {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::TYPE_MISMATCH)
+                        .with_help("zip expects a tuple argument");
+                    return Err(CompileError::semantic_with_context("zip expects tuple argument", ctx));
+                }
             }
         }
         "enumerate" => {
