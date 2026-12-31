@@ -196,27 +196,38 @@ describe "DBFS fsync after a failed device write":
             expect(sync(driver, "/a").is_ok()).to_equal(true)
             expect(after_power_cut(["/a"])).to_equal("first")
 
-    it "refuses fsync for as long as the sector cannot be written":
-        for damage in ["garbage", "complete", "torn"]:
-            step("Every write to the checkpoint sector fails and leaves it {damage}")
+    it "refuses fsync for as long as the sector does not hold the old content":
+        val driver = fresh(512)
+        expect(put(driver, "/a", "first")).to_equal(true)
+        expect(sync(driver, "/a").is_ok()).to_equal(true)
+        expect(put(driver, "/b", "second")).to_equal(true)
+        fail_writes(SLOT1, -1, "garbage")
+        expect(put(driver, "/a", "refused")).to_equal(false)
+        expect(sync(driver, "/a").is_err()).to_equal(true)
+        expect(put(driver, "/c", "refused")).to_equal(false)
+        expect(sync(driver, "/a").is_err()).to_equal(true)
+        expect(after_power_cut(["/a", "/b"])).to_equal("first,-")
+
+        step("The device recovers: the same fsync now holds what the driver shows")
+        _fail_left = 0
+        expect(sync(driver, "/a").is_ok()).to_equal(true)
+        expect(after_power_cut(["/a", "/b"])).to_equal("first,second")
+        expect(put(driver, "/a", "third")).to_equal(true)
+        expect(sync(driver, "/a").is_ok()).to_equal(true)
+        expect(after_power_cut(["/a", "/b"])).to_equal("third,second")
+
+    it "accepts a restored sector although the restoring write reported an error":
+        for damage in ["complete", "torn"]:
+            step("Every write fails, but the restoring one still arrives: {damage}")
             val driver = fresh(512)
             expect(put(driver, "/a", "first")).to_equal(true)
             expect(sync(driver, "/a").is_ok()).to_equal(true)
             expect(put(driver, "/b", "second")).to_equal(true)
             fail_writes(SLOT1, -1, damage)
             expect(put(driver, "/a", "refused")).to_equal(false)
-            expect(sync(driver, "/a").is_err()).to_equal(true)
-            expect(put(driver, "/c", "refused")).to_equal(false)
-            expect(sync(driver, "/a").is_err()).to_equal(true)
-            expect(after_power_cut(["/a", "/b"])).to_equal("first,-")
-
-            step("The device recovers: the same fsync now holds what the driver shows")
-            _fail_left = 0
+            expect(_failed).to_equal(2)
             expect(sync(driver, "/a").is_ok()).to_equal(true)
             expect(after_power_cut(["/a", "/b"])).to_equal("first,second")
-            expect(put(driver, "/a", "third")).to_equal(true)
-            expect(sync(driver, "/a").is_ok()).to_equal(true)
-            expect(after_power_cut(["/a", "/b"])).to_equal("third,second")
 
     it "writes a checkpoint to a slot that cannot be read":
         for failures in [0, 1]:

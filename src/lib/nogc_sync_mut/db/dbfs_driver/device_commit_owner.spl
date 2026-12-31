@@ -391,18 +391,25 @@ fn _write_sector_or_restore(idx: i32, lba: u64, before: [u8], sector: [u8]) -> R
     Err(FsError.IoError(code: 0u32))
 
 fn _settle_suspect_sector(idx: i32) -> Result<bool, FsError>:
-    """Rewrite the suspect sector and read it back; Err while that fails."""
+    """Make the suspect sector hold its old content; Err while that fails.
+
+    Reads first: a sector the failed write left alone is not written again,
+    since that could damage the only good copy.
+    """
     if _owner_suspect_lbas[idx] < 0:
         return Ok(true)
     val lba = _owner_suspect_lbas[idx] as u64
     val expected = _owner_suspect_bytes[idx]
-    val written = _owner_devices[idx].write_sector(lba, expected)
-    if written.is_err() or not written.unwrap():
-        return Err(FsError.IoError(code: 0u32))
+    # Even an unchanged sector may be so only in the device cache.
     _owner_device_dirty[idx] = true
-    val read_back = _owner_devices[idx].read_sector(lba)
-    if read_back.is_err() or not _same_bytes(read_back.unwrap(), expected):
-        return Err(FsError.IoError(code: 0u32))
+    val present = _owner_devices[idx].read_sector(lba)
+    if present.is_err() or not _same_bytes(present.unwrap(), expected):
+        val written = _owner_devices[idx].write_sector(lba, expected)
+        if written.is_err() or not written.unwrap():
+            return Err(FsError.IoError(code: 0u32))
+        val read_back = _owner_devices[idx].read_sector(lba)
+        if read_back.is_err() or not _same_bytes(read_back.unwrap(), expected):
+            return Err(FsError.IoError(code: 0u32))
     _owner_suspect_lbas[idx] = -1
     _owner_suspect_bytes[idx] = []
     Ok(true)
