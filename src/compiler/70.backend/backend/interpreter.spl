@@ -5,7 +5,7 @@
 # For compiled mode with JIT, prefer JitInterpreterBackend from jit_interpreter.spl.
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
-use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement, module_initializers_by_need}
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement, module_initializers_by_need, module_initializers_by_need_in_module}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
 use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits, hir_narrow_int_code, hir_type_is_u64}
@@ -577,17 +577,23 @@ impl InterpreterBackendImpl:
         # initialization order: without a binding a NamedVar read fell back to
         # a Function value, so `_aggregate_ledger_paths.len()` in std.spec
         # failed with "unresolved method call: len (receiver kind function)".
-        # Within a module they run in the order of `module_initializers_by_need`,
-        # as in native code: `val A = B + 1; val B = 41` runs `B` first.
-        # That order does not see a need through a method or through another
-        # module, so a `val` that fails is retried after the others bind, until
-        # no pass makes progress. A statement waits for every earlier
+        # Within a module they run in the order of `module_initializers_by_need_in_module`,
+        # as in native code: `val A = B + 1; val B = 41` runs `B` first, including
+        # dependencies through functions, methods, and cross-module provider
+        # callbacks. Only missing-binding errors (`undefined variable`) are
+        # deferred for a later pass; any non-missing-binding error fails
+        # immediately without re-running side effects, and stuck missing-binding
+        # errors are reported from the captured first failure without re-evaluating
+        # the initializer a second time. A statement waits for every earlier
         # initializer and is never retried: its effects happen once. The rest
         # of its module waits with it; when nothing else makes progress, one
         # `val` behind a waiting statement is bound early, but only one whose
         # value no statement can change; any other stays an error. The main
         # module comes last, evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
+        var all_mods: [HirModule] = [module]
+        for imp_m in imported:
+            all_mods.push(imp_m)
         ctx.env.note_shared_globals(module, imported)
         var pending: [HirModule] = []
         var pending_left: [[HirConst]] = []
@@ -601,13 +607,14 @@ impl InterpreterBackendImpl:
                 left0 = interp_entry_initializers(left0, script_replayed)
             if left0.len() > 0:
                 var by_need: [HirConst] = []
-                for position in module_initializers_by_need(left0, pm2.functions.values()).positions:
+                for position in module_initializers_by_need_in_module(left0, pm2, all_mods).positions:
                     val needed: HirConst = left0[position]
                     by_need.push(needed)
                 pending.push(pm2)
                 pending_left.push(by_need)
         var progress = true
         var bind_early = false
+        var last_errors: Dict<text, BackendError> = {}
         while pending.len() > 0 and (progress or not bind_early):
             bind_early = not progress
             progress = false
@@ -621,7 +628,7 @@ impl InterpreterBackendImpl:
                 # its structs and functions.
                 val ectx = if pm3.name == module.name: ctx else: self.module_context(pm3, ctx)
                 ctx.env.enter_module(pm3.name)
-                val ran = self.run_module_initializers(left, ectx, ctx, next.len() > 0, bind_early and not progress)
+                val ran = self.run_module_initializers_with_errors(left, ectx, ctx, next.len() > 0, bind_early and not progress, pm3.name, last_errors)
                 ctx.env.leave_module()
                 val still: [HirConst] = ran?
                 if still.len() < left.len():
@@ -635,40 +642,36 @@ impl InterpreterBackendImpl:
         if pending.len() > 0:
             # No progress: report the first remaining failure that is not a
             # missing binding (a waiting `val` whose dependency never bound),
-            # falling back to the first remaining failure. Prefix with module
-            # and initializer name so the root failure is visible.
+            # falling back to the first remaining failure. Use the error
+            # already captured during evaluation so failing initializers never
+            # execute their side effects a second time.
             var first_err: BackendError? = None
             var root_err: BackendError? = None
             var ei = 0
             while ei < pending.len() and root_err.is_none():
                 val stuck: HirModule = pending[ei]
                 val sleft: [HirConst] = pending_left[ei]
-                val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
                 var ci = 0
                 while ci < sleft.len() and root_err.is_none():
                     val sc: HirConst = sleft[ci]
                     if initializer_is_statement(sc.name):
                         break
-                    ctx.env.enter_module(stuck.name)
-                    val again = self.run_module_initializer(sc, sctx, ctx)
-                    ctx.env.leave_module()
-                    match again:
-                        case Ok(_): ()
-                        case Err(e):
-                            # An exit ends the program; a label would hide it.
-                            if interpreter_program_exit_status(e).is_some():
-                                return Err(e)
-                            val labelled = BackendError(
-                                message: "{stuck.name}.{sc.name}: {e.message}",
-                                span: e.span,
-                                kind: e.kind,
-                                ctl_value: e.ctl_value,
-                                panic_message: e.panic_message
-                            )
-                            if first_err.is_none():
-                                first_err = Some(labelled)
-                            if e.message != "undefined variable" and not e.message.starts_with("undefined variable"):
-                                root_err = Some(labelled)
+                    val err_key = "{stuck.name}.{sc.name}"
+                    if last_errors.has(err_key):
+                        val e: BackendError = last_errors[err_key]
+                        if interpreter_program_exit_status(e).is_some():
+                            return Err(e)
+                        val labelled = BackendError(
+                            message: "{stuck.name}.{sc.name}: {e.message}",
+                            span: e.span,
+                            kind: e.kind,
+                            ctl_value: e.ctl_value,
+                            panic_message: e.panic_message
+                        )
+                        if first_err.is_none():
+                            first_err = Some(labelled)
+                        if not interp_is_missing_binding_error(e):
+                            root_err = Some(labelled)
                     ci = ci + 1
                 ei = ei + 1
             if root_err.is_some():
@@ -682,6 +685,12 @@ impl InterpreterBackendImpl:
         """Run the initializers in `left`; returns those to try again. With
         `bind_early` the first `val` behind a waiting statement whose value no
         statement can change is bound too."""
+        var ignored_errors: Dict<text, BackendError> = {}
+        self.run_module_initializers_with_errors(left, eval_ctx, ctx, earlier_pending, bind_early, eval_ctx.module.name, ignored_errors)
+
+    fn run_module_initializers_with_errors(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool, mod_name: text, last_errors: Dict<text, BackendError>) -> Result<[HirConst], BackendError>:
+        """Run the initializers in `left`, recording any deferred missing-binding
+        error in `last_errors` so stuck initializers never re-run on report."""
         var still: [HirConst] = []
         var statement_waits = false
         var early = bind_early
@@ -704,9 +713,20 @@ impl InterpreterBackendImpl:
                 match self.run_module_initializer(c, eval_ctx, ctx):
                     case Ok(_): ()
                     case Err(e):
-                        # An exit is not a missing binding: no second try.
+                        # An exit or any non-missing-binding failure must not
+                        # be retried (retrying would replay side effects).
                         if interpreter_program_exit_status(e).is_some():
                             return Err(e)
+                        if not interp_is_missing_binding_error(e):
+                            val labelled = BackendError(
+                                message: "{mod_name}.{c.name}: {e.message}",
+                                span: e.span,
+                                kind: e.kind,
+                                ctl_value: e.ctl_value,
+                                panic_message: e.panic_message
+                            )
+                            return Err(labelled)
+                        last_errors["{mod_name}.{c.name}"] = e
                         still.push(c)
         Ok(still)
 
@@ -1543,6 +1563,10 @@ fn interp_entry_initializers(all: [HirConst], replayed: Dict<text, i64>) -> [Hir
         if (replayed.get(c.name) ?? -1) != c.span.start:
             out.push(c)
     out
+
+fn interp_is_missing_binding_error(e: BackendError) -> bool:
+    """True when `e` is an undefined-variable error from a not-yet-bound module val."""
+    e.message == "undefined variable" or e.message.starts_with("undefined variable")
 
 # ============================================================================
 # Exports
