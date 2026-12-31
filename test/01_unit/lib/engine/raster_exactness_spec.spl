@@ -1,0 +1,148 @@
+# Exactness of the fast 3D raster and display paths
+
+"""
+## Purpose and audience
+The renderers find the pixels of a triangle row by row and encode sRGB from a
+table. This spec compares both with the plain definition, on input where
+rounding decides. Audience: engineers changing the renderers.
+
+## Compatibility and limitations
+Covers the CPU renderers. Colours and scenes are covered by their own specs.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.math3d.{Mat4, Transform3D, Vec3}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{unlit_material}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb}
+use std.nogc_async_mut.engine.render.post_process.{HdrImage3D, aces_fitted_narkowicz, linear_channel_to_srgb, resolve_to_display}
+use std.nogc_async_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
+use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D, ScreenVertex}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D}
+
+val SIZE: i64 = 24
+val EMPTY: i64 = 255
+val NONE_WRONG: i64 = 0
+
+var _seed: i64 = 4711
+
+fn next_below(n: i64) -> i64:
+    _seed = (_seed * 48271) % 2147483647
+    (_seed / 7) % n
+
+fn next_between(low: f64, high: f64) -> f64:
+    _seed = (_seed * 48271) % 2147483647
+    low + (high - low) * (_seed.to_f64() / 2147483647.0)
+
+fn pixel_centre() -> f64:
+    next_below(SIZE).to_f64() + 0.5
+
+fn edge(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64:
+    (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+
+fn corner(x: f64, y: f64) -> ScreenVertex:
+    ScreenVertex(sx: x, sy: y, depth: 0.5, color: EngineColor.white())
+
+fn touches(pixel: i64, a: f64, b: f64, c: f64) -> bool:
+    """True if the range of the three values reaches into the pixel."""
+    val low = pixel.to_f64()
+    val high = low + 1.0
+    not (a < low and b < low and c < low) and not (a >= high and b >= high and c >= high)
+
+# Row `row` of the matrix times the point (x, y, z, 1)
+fn row_dot(m: Mat4, row: i64, p: Vec3) -> f64:
+    m.get(row, 0) * p.x + m.get(row, 1) * p.y + m.get(row, 2) * p.z + m.get(row, 3)
+
+describe "3D raster exactness":
+    it "draws every pixel centre on a triangle so thin that rounding decides its side":
+        step("Draw 400 triangles whose corners almost lie on one line through pixel centres")
+        var wrong = 0
+        var covered = 0
+        var renderer = ForwardRenderer3D.create(SIZE, SIZE)
+        for i in 0..400:
+            val ax = pixel_centre()
+            val ay = pixel_centre()
+            val bx = pixel_centre()
+            val by = pixel_centre()
+            val along = next_between(-0.5, 1.5)
+            val off = [0.0, 0.0000000000000001, 0.000000000000001, 0.00000000000001][next_below(4)]
+            val cx = ax + (bx - ax) * along + next_between(0.0 - off, off)
+            val cy = ay + (by - ay) * along + next_between(0.0 - off, off)
+            renderer.clear()
+            renderer._rasterize_triangle_3d(corner(ax, ay), corner(bx, by), corner(cx, cy))
+            val area = edge(ax, ay, bx, by, cx, cy)
+            for at in 0..(SIZE * SIZE):
+                val x = (at % SIZE).to_f64() + 0.5
+                val y = (at / SIZE).to_f64() + 0.5
+                val e0 = edge(bx, by, cx, cy, x, y)
+                val e1 = edge(cx, cy, ax, ay, x, y)
+                val e2 = edge(ax, ay, bx, by, x, y)
+                val inside = (e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0) or (e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0)
+                # The renderer tests only pixels that the box of the triangle touches
+                val in_box = touches(at % SIZE, ax, bx, cx) and touches(at / SIZE, ay, by, cy)
+                val wanted = area != 0.0 and inside and in_box
+                if wanted: covered = covered + 1
+                # Its depth 0.5 is always nearer than the cleared 1.0
+                if wanted != (renderer.pixels[at] != EMPTY): wrong = wrong + 1
+        step("Compare with a test of every pixel centre")
+        expect(covered).to_be_greater_than(100)
+        expect(wrong).to_equal(NONE_WRONG)
+
+    it "keeps the reference pixels whose last weight is zero only by rounding":
+        step("Draw 300 triangles with corners on a grid through the same camera")
+        val camera = Camera3DData.orthographic(3.0, 1.0, 0.1, 50.0)
+        val view_proj = camera.projection_matrix().mul(camera.view_matrix(Transform3D.identity()))
+        var nodes = NodeStore3D.create()
+        val camera_node = nodes.create_node("camera")
+        val mesh_node = nodes.create_node("mesh")
+        val normal = Vec3(x: 0.0, y: 0.0, z: -1.0)
+        var renderer = ReferenceRenderer3D.create(SIZE, SIZE)
+        var wrong = 0
+        var covered = 0
+        for i in 0..300:
+            var points: [Vec3] = []
+            var xs: [f64] = []
+            var ys: [f64] = []
+            for k in 0..3:
+                val p = Vec3(x: next_below(48).to_f64() * 0.125 - 2.9375, y: next_below(48).to_f64() * 0.125 - 2.9375, z: 4.0)
+                points.push(p)
+                xs.push((row_dot(view_proj, 0, p) * 0.5 + 0.5) * SIZE.to_f64())
+                ys.push((0.5 - row_dot(view_proj, 1, p) * 0.5) * SIZE.to_f64())
+            var components = ComponentRegistry3D.create()
+            components.attach(camera_node, Component3D.Camera(data: camera))
+            val mesh = MeshData(
+                vertices: [Vertex3D.create(points[0], normal, 0.0, 0.0), Vertex3D.create(points[1], normal, 0.0, 0.0), Vertex3D.create(points[2], normal, 0.0, 0.0)],
+                indices: [0, 1, 2], aabb_min: Vec3.zero(), aabb_max: Vec3.zero()
+            )
+            components.attach(mesh_node, Component3D.Mesh(mesh: mesh, material: unlit_material(EngineColor.white())))
+            renderer.render_scene(nodes, components, camera_node)
+            val area = edge(xs[0], ys[0], xs[1], ys[1], xs[2], ys[2])
+            for at in 0..(SIZE * SIZE):
+                val x = (at % SIZE).to_f64() + 0.5
+                val y = (at / SIZE).to_f64() + 0.5
+                val wa = edge(xs[1], ys[1], xs[2], ys[2], x, y) / area
+                val wb = edge(xs[2], ys[2], xs[0], ys[0], x, y) / area
+                val wanted = area != 0.0 and wa >= 0.0 and wb >= 0.0 and 1.0 - wa - wb >= 0.0
+                if wanted: covered = covered + 1
+                if wanted != (renderer.object_slots[at] >= 0): wrong = wrong + 1
+        step("Compare with the three weights of every pixel centre")
+        expect(covered).to_be_greater_than(1000)
+        expect(wrong).to_equal(NONE_WRONG)
+
+describe "Display encoding exactness":
+    it "gives a large image the codes of the sRGB formula":
+        step("Resolve a dark, dense ramp of 6000 values, enough to use the table")
+        var texels: [LinearRgb] = []
+        for i in 0..6000:
+            texels.push(LinearRgb.gray(i.to_f64() * 0.00005))
+        val shown = resolve_to_display(HdrImage3D(width: 6000, height: 1, texels: texels), 1.0, None)
+        step("Compare each pixel with the formula")
+        var wrong = 0
+        for i in 0..6000:
+            val code = linear_channel_to_srgb(aces_fitted_narkowicz(texels[i]).r)
+            if shown[i] != code * 16777216 + code * 65536 + code * 256 + 255: wrong = wrong + 1
+        expect(shown.len()).to_equal(6000)
+        expect(wrong).to_equal(NONE_WRONG)

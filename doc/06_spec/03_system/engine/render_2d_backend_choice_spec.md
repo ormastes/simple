@@ -152,7 +152,7 @@ for name in ["cpu", "cpu_simd"]:
     match Engine2D.create_requested_backend(160, 120, name):
         Ok(engine):
             engine.clear(BACKGROUND)
-            engine.draw_rect_blend(5, 4, 150, 110, 0x80FFFFFFu32)
+            engine.draw_rect_filled(5, 4, 150, 110, 0x80FFFFFFu32)
             engine.present()
             images.push(engine.read_pixels_with_source().pixels)
             engine.shutdown()

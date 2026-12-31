@@ -56,7 +56,7 @@ Timings from an interpreted run say nothing about a compiled program.
 | You see | Reason | What to do |
 |---|---|---|
 | `vertices_shaded` near three times the triangle count | Triangles do not share vertices | Index the mesh so that neighbours use the same vertex |
-| `pixels_tested` far above the size of the image | Forward meshes cover each other | Draw near meshes first, or use ReferenceRenderer3D |
+| `pixels_tested` far above the size of the image | Forward meshes cover each other | Use ReferenceRenderer3D, which shades only what is visible, or leave hidden meshes out |
 | `pixels_shaded` is 0 | Nothing is in front of the camera | The camera looks along +Z; check positions and the near plane |
 | An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
 
