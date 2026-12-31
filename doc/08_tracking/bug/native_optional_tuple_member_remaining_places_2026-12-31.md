@@ -20,6 +20,8 @@ of 3 is the word of nil:
 | result of a lambda | `val f: fn(i64) -> (i64?, text?) = \n: (n, "a")`, `f(3)` | 3 | nil |
 | `val` of a module | `val M: (i64?, text?) = (3, "v")` at module level | 3 | nil |
 
+A function that ends in a `match` on a text or a bool still gives nil for a plain 3 in such a member; this change does not repair it.
+
 Workaround, checked for `push`, the option and the result: write `Some(3)`, or put the tuple
 in a declared variable first. For the dictionary literal `Some(3)` is checked.
 
