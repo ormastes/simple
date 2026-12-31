@@ -1950,15 +1950,23 @@ impl Lowerer {
             let callbacks = user_params
                 .iter()
                 .map(|p| match &p.ty {
-                    Some(Type::Function { params, .. }) => Some(
-                        params
+                    Some(Type::Function { params, ret }) => {
+                        let param_tys = params
                             .iter()
                             .map(|ty| match ty {
                                 Type::Simple(name) if erased(name) => None,
                                 other => Some(other.clone()),
                             })
-                            .collect(),
-                    ),
+                            .collect();
+                        let ret_ty = ret.as_ref().and_then(|r| match r.as_ref() {
+                            Type::Simple(name) if erased(name) => None,
+                            Type::Optional(inner) if matches!(inner.as_ref(), Type::Simple(name) if erased(name)) => {
+                                Some(Type::Optional(Box::new(Type::Simple("any".to_string()))))
+                            }
+                            other => Some(other.clone()),
+                        });
+                        Some((param_tys, ret_ty))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -2091,6 +2099,28 @@ impl Lowerer {
             _ => array_row,
         };
         self.method_param_array_elems.insert(key.clone(), array_row);
+        let opt_array_row: Vec<Option<simple_parser::ast::Type>> = if is_variadic {
+            Vec::new()
+        } else {
+            user_params
+                .iter()
+                .map(|p| match p.ty.as_ref() {
+                    Some(ty @ simple_parser::ast::Type::Array { element, .. })
+                        if Self::is_optional_param_type(Some(element.as_ref())) =>
+                    {
+                        Some(ty.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if opt_array_row.iter().any(Option::is_some) || self.method_param_optional_array_types.contains_key(&key) {
+            let merged = match self.method_param_optional_array_types.get(&key) {
+                Some(existing) if *existing != opt_array_row => Vec::new(),
+                _ => opt_array_row,
+            };
+            self.method_param_optional_array_types.insert(key.clone(), merged);
+        }
         let type_seen = self.method_param_type_names.contains_key(&key);
         let opt_seen = self.method_param_optional_slots.contains_key(&key);
         let collision = matches!(self.method_param_type_names.get(&key), Some(existing) if *existing != row)

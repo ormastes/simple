@@ -1,60 +1,17 @@
 use std.spec.*
-use std.spec.{step, skip}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.scv.compile_source_inventory.*
-use compiler.driver.scv.compile_blob_witness_v1.{scv_blob_witness_current_v1, scv_blob_witness_reset_v1,
-    scv_blob_stat_before_read_v1, scv_blob_witness_remember_v1}
-use compiler.driver.scv.compile_cost_v1.{scv_admission_telemetry_snapshot_v1}
-use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove, file_write, file_read, thread_sleep, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{dir_remove, file_write, file_read, thread_sleep, time_now_unix_micros, getpid}
 
-extern fn rt_getpid() -> i64
-
-# One native-build process admits the same immutable SCV files several times.
-# It must hash unchanged bytes once, and still refuse any later change
+# One native-build process admits the same immutable SCV files several times
 # (bug native_build_file_workers_cost_double_cpu_small_program_2026-12-30).
-
-fn witness_root(name: text) -> text:
-    "build/test-artifacts/scv-witness-{name}-{rt_getpid()}-{time_now_unix_micros()}/build/scv"
-
-fn witness_inventory(generation: i64) -> CompileSourceInventoryV1:
-    val a = CompileSourceInventoryEntryV1(
-        "src/a/one.spl", sha256_text("a"), sha256_text("s"), sha256_text("e"),
-        sha256_text("i"), sha256_text("p"), 1)
-    CompileSourceInventoryV1(1, generation, [a])
-
-fn witness_hashes() -> i64:
-    scv_admission_telemetry_snapshot_v1().hash_calls
-
-# True when this engine gives a full descriptor snapshot.
-fn witness_supported(path: text) -> bool:
-    scv_blob_stat_before_read_v1(path).is_some()
-
+# What is remembered between them needs compiled code: native/admission_once.shs.
 describe "SCV blob witness":
-    it "hashes an unchanged generation once for all fresh admissions of a process":
-        val root = witness_root("once")
-        val digest = compile_source_inventory_publish_v1(root, witness_inventory(3))
-        val blob = "{root}/source-inventory/generations/{digest}.inventory"
-        if not witness_supported(blob):
-            dir_remove(root, true)
-            skip("blob witness", "this engine has no descriptor snapshot")
-            return
-        step("let the blob leave the two second window in which it is never trusted")
-        thread_sleep(2200)
-        scv_blob_witness_reset_v1()
-        val first = compile_source_inventory_read_admitted_digest_v1(root, digest)
-        val before = witness_hashes()
-        val again = compile_source_inventory_read_admitted_digest_v1(root, digest, true)
-        val pointer = compile_source_inventory_read_at_pointer_v1(root, digest)
-        val hashes = witness_hashes() - before
-        dir_remove(root, true)
-        expect(first.valid).to_equal(true)
-        expect(again.valid).to_equal(true)
-        expect(pointer.valid).to_equal(true)
-        expect(hashes).to_equal(0)
-
-    it "refuses a same-size change of a witnessed generation":
-        val root = witness_root("tamper")
-        val digest = compile_source_inventory_publish_v1(root, witness_inventory(4))
+    it "refuses a same-size change of an admitted generation":
+        val root = "build/test-artifacts/scv-witness-{getpid()}-{time_now_unix_micros()}/build/scv"
+        val entry = CompileSourceInventoryEntryV1("src/a/one.spl", sha256_text("a"), sha256_text("s"),
+            sha256_text("e"), sha256_text("i"), sha256_text("p"), 1)
+        val digest = compile_source_inventory_publish_v1(root, CompileSourceInventoryV1(1, 4, [entry]))
         val blob = "{root}/source-inventory/generations/{digest}.inventory"
         thread_sleep(2200)
         val first = compile_source_inventory_read_admitted_digest_v1(root, digest)
@@ -67,40 +24,3 @@ describe "SCV blob witness":
         expect(first.valid).to_equal(true)
         expect(again.valid).to_equal(false)
         expect(again.reason).to_equal("inventory-generation-invalid")
-
-    it "remembers nothing about a file that was just written":
-        val root = witness_root("racy")
-        val _made = dir_create_all(root)
-        val path = root + "/blob"
-        val _written = file_write(path, "bytes")
-        val before = scv_blob_stat_before_read_v1(path)
-        scv_blob_witness_remember_v1(path, sha256_text("bytes"), before)
-        val trusted = scv_blob_witness_current_v1(path, sha256_text("bytes"))
-        dir_remove(root, true)
-        expect(trusted).to_equal(false)
-
-    it "answers only for the digest and the file it saw":
-        val root = witness_root("exact")
-        val _made = dir_create_all(root)
-        val path = root + "/blob"
-        val _written = file_write(path, "bytes")
-        if not witness_supported(path):
-            dir_remove(root, true)
-            skip("blob witness", "this engine has no descriptor snapshot")
-            return
-        thread_sleep(2200)
-        val digest = sha256_text("bytes")
-        scv_blob_witness_remember_v1(path, digest, scv_blob_stat_before_read_v1(path))
-        val same = scv_blob_witness_current_v1(path, digest)
-        val other_digest = scv_blob_witness_current_v1(path, sha256_text("other"))
-        val other_path = scv_blob_witness_current_v1(path + "x", digest)
-        step("replace the file by an equal one: another inode")
-        val _removed = dir_remove(root, true)
-        val _made_again = dir_create_all(root)
-        val _again = file_write(path, "bytes")
-        val replaced = scv_blob_witness_current_v1(path, digest)
-        dir_remove(root, true)
-        expect(same).to_equal(true)
-        expect(other_digest).to_equal(false)
-        expect(other_path).to_equal(false)
-        expect(replaced).to_equal(false)

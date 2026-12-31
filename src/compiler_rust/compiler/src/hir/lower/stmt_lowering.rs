@@ -2433,7 +2433,7 @@ impl Lowerer {
             }
             let is_last = index + 1 == block.statements.len();
             ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
-            let tail_float_return = block_is_tail
+            let tail_has_target_type = block_is_tail
                 && is_last
                 && matches!(node, Node::Expression(_))
                 && (matches!(ctx.return_type, TypeId::F32 | TypeId::F64)
@@ -2441,8 +2441,12 @@ impl Lowerer {
                         self.option_payload(ctx.return_type)
                             .or_else(|| self.optional_enum_payload_inner(ctx.return_type)),
                         Some(TypeId::F32 | TypeId::F64)
+                    )
+                    || matches!(
+                        self.module.types.get(ctx.return_type),
+                        Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
                     ));
-            let prev_tail_expected = if tail_float_return {
+            let prev_tail_expected = if tail_has_target_type {
                 Some(std::mem::replace(&mut self.expected_target_type, Some(ctx.return_type)))
             } else {
                 None
@@ -3776,7 +3780,12 @@ impl Lowerer {
                 };
                 let array_literal = matches!(assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. })
                     && matches!(self.module.types.get(target.ty), Some(HirType::Array { .. }));
-                let expected = ((fn_target && takes_slot_type) || array_literal).then_some(target.ty);
+                let optional_array_target = compound_assign_binop(assign.op).is_none()
+                    && matches!(
+                        self.module.types.get(target.ty),
+                        Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
+                    );
+                let expected = ((fn_target && takes_slot_type) || array_literal || optional_array_target).then_some(target.ty);
                 let value = match expected {
                     Some(fn_ty) => {
                         let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
@@ -4058,6 +4067,10 @@ impl Lowerer {
                         };
                         self.expected_target_type = prev_expected;
                         let expr = expr?;
+                        let expr = match lambda_expected {
+                            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+                            None => expr,
+                        };
                         if let Some(expected_ret) = lambda_expected {
                             self.reject_lambda_early_return_mismatch(expected_ret, expr.ty, Some(ret.span.line))?;
                         }
@@ -4958,6 +4971,7 @@ impl Lowerer {
                     body: Box::new(Expr::DoBlock(f.body.statements.clone())),
                     move_mode: ast::MoveMode::Copy,
                     capture_all: false,
+                    return_type: None,
                 };
                 // Bind the closure at its DECLARED signature when the fn is
                 // fully annotated, so the closure's parameter types are the
@@ -4991,9 +5005,6 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
-                if let Some(slot) = ctx.lookup(&f.name) {
-                    ctx.default_lambda_slots.remove(&slot);
-                }
                 if !f.generic_params.is_empty() {
                     if let Some(slot) = ctx.lookup(&f.name) {
                         ctx.generic_function_slots.insert(slot);
