@@ -2263,13 +2263,19 @@ impl MirLowering:
         # its first words only. It is shared, as in an `xs[i]` read
         # (native_for_loop_copies_option_handle_as_record_2026-12-25).
         var elem_is_option = false
+        # Declared as this very record: a trait, an option or `any` may hold another kind of value (or the list's own).
+        var element_is_record = false
         if val copied_element_type = declared_element_type:
+            element_is_record = self.rsf_value_struct_layout_key_v1(copied_element_type) == fesn
             match copied_element_type.kind:
                 case HirTypeKind.Optional(_): elem_is_option = true
                 case _: ()
+        val element_word_local = loop_var
+        var element_copy_tree: [i64] = []
         if for_has_real_struct_name and not elem_is_option and not self.rsf_for_loop_struct_copy_elidable_v1(body, loop_var_id, collection_sym_id, fesn):
             if val elem_copy = self.maybe_copy_struct_value(loop_var, fesn, true):
                 loop_var = elem_copy
+                element_copy_tree = self.rsf_last_copied_struct_inner_tree_v1()
         if loop_var_id < 0:
             self.error_fatal("for loop variable has no resolved symbol", Some(body.span))
         else:
@@ -2314,12 +2320,15 @@ impl MirLowering:
         val pre_loop_tagged = self.snapshot_tagged_text_locals()
         val pre_loop_rv = self.snapshot_runtime_value_local_ids()
         val pre_loop_decoded_text_opt = self.snapshot_decoded_text_option_locals()
+        val frees_loop_copy = element_is_record and loop_var_id >= 0 and loop_var.id != element_word_local.id and self.open_loop_copy_release_v1(body, loop_var_id, fesn, element_word_local, loop_var, element_copy_tree)
         val for_arr_body_val = self.lower_block(body)
         var dsi = 0
         while dsi < elided_destr_syms.len():
             self.for_destructure_elided_syms[elided_destr_syms[dsi]] = saved_destr_elided[dsi]
             dsi = dsi + 1
         self.maybe_free_discarded_block_value_v1(body, for_arr_body_val)
+        if frees_loop_copy:
+            self.pop_struct_release_frame_v1(true)
         self.intersect_pre_branch_representation_marks(pre_loop_local_limit, pre_loop_tagged, pre_loop_rv, pre_loop_decoded_text_opt)
 
         # Fall through into the increment block. If the body's last statement

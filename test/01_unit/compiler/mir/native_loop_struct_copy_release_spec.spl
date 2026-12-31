@@ -1,0 +1,43 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `for` loop over records frees its copy of each element
+
+`for p in ps:` copies each record before the body runs. The copy was never freed, so a program that walks a list
+grew with every round. The body now frees it on every way out, when nothing in the body can keep it.
+Every program runs with the memory check on (`SIMPLE_MEM_HARDEN=1`), except the ones that measure memory.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_set}
+use test.helpers.native_program_run.{native_program_build, native_program_output, native_program_run_case}
+
+val FIXTURES = "test/fixtures/native/loop_struct_copy"
+
+fn printed(name: text) -> text:
+    val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+    native_program_output(file_read("{FIXTURES}/{name}.spl"), "loop_struct_copy_{name}").trim()
+
+fn cases(name: text, count: i64, harden: text) -> [text]:
+    val _ = env_set("SIMPLE_MEM_HARDEN", harden)
+    val failed = native_program_build(file_read("{FIXTURES}/{name}.spl"), "loop_struct_copy_{name}")
+    if failed != "": return [failed]
+    [for c in 0..count: native_program_run_case("loop_struct_copy_{name}", c).trim()]
+
+describe "the copy a for loop makes of a record":
+    it "is kept wherever the body keeps, returns or changes it":
+        expect(printed("main")).to_equal(file_read("{FIXTURES}/main.expected").trim())
+
+    it "is freed once on break, continue, return and an error":
+        expect(printed("exits")).to_equal("160 71 23 true 49 231 50 20 55 50 60 7\n353 55 1000")
+
+    it "is left alone when the list is declared with a trait, an option, any or a type parameter":
+        expect(printed("types")).to_equal("9 13 9 14 9 14 2 10\n13 1027 35 22")
+
+    it "is freed once when a memory scope opens or closes around it":
+        expect(cases("scopes", 3, "1")).to_equal(["0 50 50", "1 50 50", "2 391 391"])
+
+    it "does not make the program grow":
+        val grown = cases("memory", 7, "0").filter(\line: not line.contains(" flat "))
+        expect(grown).to_equal([])
