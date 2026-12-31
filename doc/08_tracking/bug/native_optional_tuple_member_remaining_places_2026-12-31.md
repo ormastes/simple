@@ -67,6 +67,12 @@ Found with 70 small native programs against release/1.0.0 and repaired with the 
 - `val a: any = t.0` with a member `f64?` printed `(false, 0.0)`;
 - `{"x": t.0}` as `Dict<text, any>` printed the option.
 
+An untyped dictionary literal follows the list literal (decision 37): `{"a": t.0, "b": 1}` and
+`{"a": t.0, "b": nil}` are dictionaries of `T?`, right through `values()`, pairs and a typed
+parameter. Beside a value of another kind (`{"n": t.0, "s": "x"}`) the member is stored as its
+tagged word, as a plain value was before. A plain value in a dictionary literal that has a written
+`T?` type is still stored as its raw word, so 1 reads 8 through pairs, on the release as well.
+
 One program that built before is refused now: `val t: (f64?, i64?) = (1.5, 4)`, then
 `t.0.to_text()`, stops with "unresolved method call: to_text". The release refuses the same
 call on a variable `f64?`, on a member of a returned tuple and on a member written `Some(1.5)`;

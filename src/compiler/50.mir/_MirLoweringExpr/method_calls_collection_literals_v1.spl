@@ -1161,6 +1161,17 @@ impl MirLowering:
         if val dict_local = new_res:
             var collection_operands: [(LocalId, LocalId)] = []
             val retain_collection_operands = collection_literal_keys(entries)
+            var joined_option: HirType? = None
+            var options_as_words = false
+            if not value_context.? and not slot_value.?:
+                if val payload = self.dict_option_payload_v1(entries):
+                    options_as_words = self.dict_values_differ_from_v1(entries, payload)
+                    if options_as_words:
+                        value_type = self.lower_type(payload)
+                        complete_value_hir = false
+                        first_entry = false
+                    elif self.dict_values_join_option_v1(entries, payload):
+                        joined_option = Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
             for entry in entries:
                 val (key_expr, value_expr) = entry
                 # Bug (native_dict_keys_iter_index): capture the key's type
@@ -1263,6 +1274,8 @@ impl MirLowering:
                             case HirTypeKind.Result(_, _): true
                             case _: false
                         value_local = if sv_is_result: self.lower_expr_for_slot(value_expr, sv) else: self.lower_expr(value_expr)
+                elif joined_option.?:
+                    value_local = self.ensure_option_handle(self.lower_expr(value_expr), joined_option.unwrap())
                 else:
                     value_local = self.lower_expr(value_expr)
                 if self.fatal_errors_since_v1(errors_before):
@@ -1321,10 +1334,9 @@ impl MirLowering:
                                 observed_value_hir = true
                             elif not hir_types_equal(inferred_value_hir, current_val_hir):
                                 complete_value_hir = false
-                # `{"x": t.0}` with a member `f64?`: only a declared `Dict<K, T?>` keeps
-                # the option; an `any` or untyped value is the tagged number or nil.
-                val keeps_option = if val option_slot = slot_value: self.is_scalar_optional_type(option_slot) else: false
-                if not keeps_option and not value_context.? and self.scalar_option_handle_type_v1(value_local).is_some():
+                # The word of an option in a `Dict<text, any>`, or beside a value of another kind.
+                val fills_any = if val any_slot = slot_value: any_slot.kind == HirTypeKind.Any else: options_as_words
+                if fills_any and self.scalar_option_handle_type_v1(value_local).is_some():
                     value_local = self.scalar_option_word_v1(value_local, false)
                 # Capture BEFORE box_runtime_value, mirroring how value_type is
                 # read off the raw local just above: struct construction
@@ -1399,6 +1411,37 @@ impl MirLowering:
         b_fb.emit_const(fb, MirConstValue.Int(0), MirType.i64())
         self.builder = b_fb
         fb
+
+    me dict_value_option_payload_v1(value: HirExpr) -> HirType?:
+        """The `T` of a dictionary value known to be a `T?` of a scalar `T`, also a tuple member."""
+        if val payload = self.scalar_option_payload_v1(value): return Some(payload)
+        if val declared = self.receiver_declared_type(value):
+            match declared.kind:
+                case HirTypeKind.Optional(inner): return if hir_type_is_plain_scalar(inner): Some(inner) else: None
+                case _: ()
+        None
+
+    me dict_option_payload_v1(entries: [(HirExpr, HirExpr)]) -> HirType?:
+        for entry in entries:
+            if val payload = self.dict_value_option_payload_v1(entry.1): return Some(payload)
+        None
+
+    me dict_values_differ_from_v1(entries: [(HirExpr, HirExpr)], payload: HirType) -> bool:
+        """`{"n": t.0, "s": "x"}`: a value is known to be neither a `T` nor a `T?`."""
+        for entry in entries:
+            if val given = self.dict_value_option_payload_v1(entry.1) ?? self.list_element_payload_v1(entry.1):
+                if not hir_types_equal(payload, given): return true
+        false
+
+    me dict_values_join_option_v1(entries: [(HirExpr, HirExpr)], payload: HirType) -> bool:
+        """`{"a": t.0, "b": 1}` is a dictionary of `T?`, as `[t.0, 1]` is a list of them: every value
+        is a `T`, a `T?` or nil, and not all are `T?` already."""
+        var has_plain = false
+        for entry in entries:
+            if self.dict_value_option_payload_v1(entry.1).is_some(): continue
+            if not self.expr_is_nil_or_none_v1(entry.1) and self.list_element_payload_v1(entry.1).is_none(): return false
+            has_plain = true
+        has_plain
 
     fn repeat_literal_is_plain_v1(value: HirExpr) -> bool:
         """Evaluating `value` again gives an equal new value and has no other effect."""
