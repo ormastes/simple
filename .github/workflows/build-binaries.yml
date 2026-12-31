@@ -55,8 +55,9 @@ jobs:
   # ci-host-attest-verify.yml for this PR head, base and merge tree. Anything
   # else, this job failing included, answers `remote`: the lane is built here.
   # Only the Linux Stage 2 lane and its smoke test have a signed check
-  # (stage2-linux-x86_64); the seeds and MinGW are always built here. Push and
-  # dispatch runs always build everything. An excused lane uploads no binary.
+  # (stage2-linux-x86-64); the seeds and MinGW are always built here. Push and
+  # dispatch runs always build everything. A re-run ignores a signed answer: after
+  # one, use "Re-run all jobs", because the Linux lane was never built. An excused lane uploads no binary.
   # Limit: like every pull_request workflow this YAML is the PR's own. A PR that
   # edits it can drop its own jobs, but it can never obtain a signed decision.
   build-decision:
@@ -103,7 +104,7 @@ jobs:
                 --head "$HEAD_SHA" --pr "$PR_NUMBER" --base-ref "$BASE_REF" \
                 --slug "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/import.txt"
               if [ "$?" -eq 0 ] && grep -qx 'mode=signed' "$RUNNER_TEMP/import.txt" &&
-                 grep -q '^skip_checks=.*|stage2-linux-x86_64|' "$RUNNER_TEMP/import.txt"; then
+                 grep -q '^skip_checks=.*|stage2-linux-x86-64|' "$RUNNER_TEMP/import.txt"; then
                 lane=signed
               fi
               reason=$(sed -n 's/^reason=//p' "$RUNNER_TEMP/import.txt" | head -n 1)
@@ -407,7 +408,7 @@ jobs:
       matrix:
         # Both lanes, unless a signed decision covers the Linux one.
         include: >-
-          ${{ fromJSON(needs.build-decision.outputs.linux_stage2 == 'signed'
+          ${{ fromJSON(github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 == 'signed'
           && '[{"target":"mingw","name":"Windows MinGW x86_64"}]'
           || '[{"target":"linux","name":"Linux x86_64"},{"target":"mingw","name":"Windows MinGW x86_64"}]') }}
     # Stage 2 must inherit the same deterministic package-install contract as
@@ -732,7 +733,7 @@ jobs:
   # ── Job 3: Smoke tests ───────────────────────────────────────────────
   smoke-test:
     needs: [build-decision, build-native]
-    if: ${{ !cancelled() && needs.build-native.result == 'success' && needs.build-decision.outputs.linux_stage2 != 'signed' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    if: ${{ !cancelled() && needs.build-native.result == 'success' && !(github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 == 'signed') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ubuntu-24.04
     name: Smoke Test — Linux Stage 2
 
@@ -820,7 +821,7 @@ jobs:
           SEED: ${{ needs.build-seed.result }}
           NATIVE: ${{ needs.build-native.result }}
           SMOKE: ${{ needs.smoke-test.result }}
-          LINUX_STAGE2: ${{ needs.build-decision.outputs.linux_stage2 || 'remote' }}
+          LINUX_STAGE2: ${{ github.run_attempt == '1' && needs.build-decision.outputs.linux_stage2 || 'remote' }}
           REASON: ${{ needs.build-decision.outputs.reason }}
         run: |
           printf 'seed=%s native=%s smoke=%s linux_stage2=%s (%s)\n' \

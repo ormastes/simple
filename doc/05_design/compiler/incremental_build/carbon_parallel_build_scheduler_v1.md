@@ -218,14 +218,17 @@ Local hosts can attest specific CI check items (`compile`, `test`, `lint`,
 - **Consumer (`.github/workflows/build-binaries.yml`):** the base-run workflow
   publishes its answer with `scripts/check/signed-build-decision.shs decide`;
   the build workflow accepts it with `import`, using the copy at the merge's
-  base parent. A valid `stage2-linux-x86_64` check excuses the Linux Stage 2
+  base parent. A valid `stage2-linux-x86-64` check excuses the Linux Stage 2
   lane and its smoke test. Seeds and MinGW are always built. A missing, expired,
   revoked, wrongly signed or wrong-commit receipt, a head that does not contain
   the live base, a PR that edits `.github/`, `scripts/` or `config/`, a re-run,
-  or an API error all mean the full remote build. `Build report` fails on any
+  an API error, or a newest
+  decision run that is not a success of the same label event, all mean the full
+  remote build. `Build report` fails on any
   skipped, cancelled or failed job that no decision covers. An excused lane
   uploads no binary, so it is not a distribution PASS.
-- **Using it:** on a host whose trust row allows `stage2-linux-x86_64`, run
-  `sh scripts/check/ci-host-attest.shs --checks stage2-linux-x86_64 --note --push-note`
+- **Using it:** on a host whose trust row allows `stage2-linux-x86-64`, run
+  `sh scripts/check/ci-host-attest.shs --checks stage2-linux-x86-64 --note --push-note`
   on the PR head, then add the `ci:full` label. The note must be there before
-  the label: the decision is made once, on the label event.
+  the label: the decision is made once, on the label event. GitHub takes the
+  verify workflow from the default branch, so it must be on `main` too.

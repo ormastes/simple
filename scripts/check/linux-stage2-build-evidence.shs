@@ -1,11 +1,11 @@
 #!/bin/sh
 # The build a trusted host runs before it may sign the check
-# `stage2-linux-x86_64` (config/check/ci_attest_checks.sdn, signer
+# `stage2-linux-x86-64` (config/check/ci_attest_checks.sdn, signer
 # scripts/check/ci-host-attest.shs). It runs the commands of the Linux Stage 2
 # job and its smoke test in .github/workflows/build-binaries.yml on the
 # committed tree, from an empty target directory in a private worktree, with a
-# clean environment. signed-build-decision.shs --selftest compares the Stage 2
-# arguments of the two files.
+# clean environment. signed-build-decision.shs --selftest compares the
+# cargo, Stage 2, Hello and smoke commands of the two files.
 #
 # Needs: Linux x86_64, rustup nightly, clang, lld, llvm, libunwind headers,
 # xxhsum, and room for one Rust target directory under ${TMPDIR:-/tmp}.
@@ -31,8 +31,8 @@ for tool in git cargo clang ld.lld llc llvm-nm xxhsum timeout; do
     command -v "$tool" >/dev/null 2>&1 || error "$tool is missing"
 done
 root=$(git rev-parse --show-toplevel) || error "not in a repository"
-commit=$(git -C "$root" rev-parse HEAD) || error "no commit"
-tree=$(git -C "$root" rev-parse 'HEAD^{tree}') || error "no tree"
+source_commit=$(git -C "$root" rev-parse HEAD) || error "no commit"
+source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}') || error "no tree"
 
 work=$(mktemp -d) || error "no temporary directory"
 cleanup() {
@@ -41,7 +41,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
-git -C "$root" worktree add --quiet --detach "$work/src" "$commit" || error "cannot check out $commit"
+git -C "$root" worktree add --quiet --detach "$work/src" "$source_commit" || error "cannot check out $source_commit"
 cd "$work/src" || error "no worktree"
 
 sh scripts/check/fast-verify-bootstrap-scripts.shs || fail "protected bootstrap scripts"
@@ -71,7 +71,7 @@ evidence=$work/hello
 mkdir "$evidence" || error "no evidence directory"
 sh scripts/check/write-item5-phase2-producer-identity.shs \
     "$candidate" "$runtime/libsimple_native_all.a" \
-    "$evidence/producer-identity.json" "$commit" "$tree" || fail "producer identity"
+    "$evidence/producer-identity.json" "$source_commit" "$source_tree" || fail "producer identity"
 SIMPLE_RUNTIME_PATH="$runtime" SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
     HW_BACKEND=llvm HW_TARGET=x86_64-unknown-linux-gnu HW_THREADS=1 HW_BUILD_TIMEOUT_SECONDS=300 \
     HW_PRODUCER_SOURCE_ROOT="$PWD" HW_RUNTIME_ARCHIVE="$runtime/libsimple_native_all.a" \
@@ -82,6 +82,10 @@ SIMPLE_RUNTIME_PATH="$runtime" SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
 
 "$candidate" --version || fail "smoke test --version"
 "$candidate" --help >/dev/null 2>&1 || fail "smoke test --help"
+# Reported, not required, as in the workflow.
+"$candidate" -c "print 42" 2>/dev/null | grep -q 42 || echo "SKIP — print expression"
+echo 'print "hello from CI"' > "$work/smoke_test.spl"
+"$candidate" "$work/smoke_test.spl" 2>/dev/null | grep -q "hello from CI" || echo "SKIP — interpret .spl file"
 
 echo "stage2_sha256=$(host_sha256_file "$candidate")"
-echo "PASS — Linux x86_64 Stage 2 of $commit built, Hello compiled and ran, 2 smoke tests passed"
+echo "PASS — Linux x86_64 Stage 2 of $source_commit built, Hello compiled and ran, 2 smoke tests passed"

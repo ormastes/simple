@@ -31,9 +31,10 @@ jobs:
       - name: Decide with the base verifier, trust table and catalog
         shell: sh
         env:
-          # The live base commit this workflow file comes from. The event's
-          # pull_request.base.sha can be older than a key revocation.
-          BASE_SHA: ${{ github.sha }}
+          # Policy comes from the live tip of the PR's base branch. Not from
+          # github.sha: under pull_request_target that is the default branch, as
+          # is this file. Not from pull_request.base.sha: it can be older than a
+          # key revocation. Both branches of `branches:` above are protected.
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -42,22 +43,29 @@ jobs:
           # A host whose row says require_ci_salt=true also needs its secret
           # here, as CI_HOST_SALT_<HOST_ID_UPPER>. No row does today.
         run: |
-          set -e
           repo="$RUNNER_TEMP/attest-repo"
           script="$RUNNER_TEMP/signed-build-decision.shs"
+          out="$RUNNER_TEMP/attest-decision/decision.txt"
           mkdir -p "$RUNNER_TEMP/attest-decision"
-          git init -q "$repo"
-          git -C "$repo" remote add origin "https://github.com/$GITHUB_REPOSITORY"
           # Objects only; nothing of the head is checked out or run.
-          git -C "$repo" fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
-            --depth="$(( PR_COMMITS + 1 ))" origin "$BASE_SHA" "$HEAD_SHA"
-          git -C "$repo" fetch --no-tags --quiet origin \
-            'refs/notes/ci-host-attest:refs/notes/ci-host-attest' || echo "no attestation notes"
-          git -C "$repo" show "$BASE_SHA:scripts/check/signed-build-decision.shs" > "$script"
-          sh "$script" decide --repo "$repo" --base "$BASE_SHA" --head "$HEAD_SHA" \
-            --pr "$PR_NUMBER" --base-ref "$BASE_REF" --out "$RUNNER_TEMP/attest-decision/decision.txt"
+          prepare() {
+            git init -q "$repo" &&
+            git -C "$repo" remote add origin "https://github.com/$GITHUB_REPOSITORY" &&
+            git -C "$repo" fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
+              --depth="$(( PR_COMMITS + 1 ))" origin \
+              "+refs/heads/$BASE_REF:refs/remotes/origin/base" "$HEAD_SHA" &&
+            BASE_SHA=$(git -C "$repo" rev-parse --verify refs/remotes/origin/base) &&
+            git -C "$repo" show "$BASE_SHA:scripts/check/signed-build-decision.shs" > "$script"
+          }
+          if prepare; then
+            git -C "$repo" fetch --no-tags --quiet origin \
+              'refs/notes/ci-host-attest:refs/notes/ci-host-attest' || echo "no attestation notes"
+            sh "$script" decide --repo "$repo" --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --pr "$PR_NUMBER" --base-ref "$BASE_REF" --out "$out" || rm -f "$out"
+          fi
+          # Without an answer publish `full`: the build runs remotely.
+          [ -s "$out" ] || printf 'mode=full\nreason=the base or the head could not be read\n' | tee "$out"
 
-      # A failed step above publishes nothing, which the build reads as `full`.
       - name: Upload attestation decision
         uses: actions/upload-artifact@v4
         with:
