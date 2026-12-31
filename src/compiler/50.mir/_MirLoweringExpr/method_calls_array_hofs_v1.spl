@@ -121,6 +121,10 @@ impl MirLowering:
                 case _: ()
         false
 
+    me array_elem_is_tagged_word_v1(arr: LocalId) -> bool:
+        """`arr` is `[T]` or `[any]`: an integer decode of a slot loses the value."""
+        self.array_elem_is_bare_type_param_v1(arr) or self.local_list_holds_any_v1(arr)
+
     me array_slot_getter_v1(arr: LocalId, declared_elem: HirType?) -> text:
         """Runtime getter whose answer for a slot of `arr` can be decoded.
 
@@ -357,12 +361,18 @@ impl MirLowering:
         its raw word: a box would be passed on as a pointer, and never freed."""
         if self.array_receiver_is_u64_v1(arr):
             return self.emit_u64_word_at_v1(arr, index)
-        self.hof_element_value_v1(arr, self.emit_array_slot_word_v1(arr, index, None), MirType.i64(), elem_type)
+        val word = self.emit_array_slot_word_v1(arr, index, None)
+        if self.local_list_holds_any_v1(arr):
+            return word
+        self.hof_element_value_v1(arr, word, MirType.i64(), elem_type)
 
     me hof_element_param_v1(arr: LocalId) -> text:
         """What an untyped lambda parameter gets from `arr`: "u64" for the raw
-        word of a `[u64]`, else the record owner of the element, or ""."""
-        if self.array_receiver_is_u64_v1(arr): "u64" else: self.array_hof_element_record_owner(arr)
+        word of a `[u64]`, "any" for the tagged word of an `[any]`, else the
+        record owner of the element, or ""."""
+        if self.array_receiver_is_u64_v1(arr): "u64"
+        elif self.local_list_holds_any_v1(arr): "any"
+        else: self.array_hof_element_record_owner(arr)
 
     me hof_elem_type_v1(receiver: HirExpr, arr: LocalId) -> MirType:
         """Element type an inlined callback sees. A slice result is an `I64` or
@@ -455,14 +465,36 @@ impl MirLowering:
     me hof_return_refused_v1(method: text, callback: HirExpr) -> LocalId:
         self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() with a `return` in the callback over values that are no plain integers; give the value as the last expression or write the loop", Some(callback.span))
 
-    me hof_value_takes_f32_v1(callback: HirExpr, value: LocalId) -> bool:
-        """The function value is declared fn(f32) -> bool."""
+    me hof_value_type_v1(callback: HirExpr, value: LocalId) -> HirType?:
+        match callback.kind:
+            case HirExprKind.Var(name) | HirExprKind.NamedVar(name, _):
+                if val info = self.symbols.get_symbol_raw(name.id):
+                    if info.kind == SymbolKind.Function:
+                        if val result = self.resolved_call_hir_return_type(name):
+                            return Some(HirType(kind: HirTypeKind.Function(self.resolved_call_hir_param_types(name), result, []), span: callback.span))
+            case _: ()
         var declared: HirType? = self.receiver_declared_type(callback)
         if declared.is_none():
             declared = self.enum_match_expr_type(callback)
         if declared.is_none():
             declared = self.find_local_hir_type(value.id)
-        if val signature = declared:
+        declared
+
+    fn hof_value_abi_v1(signature: HirType?) -> (bool, bool):
+        """Of a one-parameter function value: the parameter is `any`, which
+        arrives as a tagged word; the result is `bool`, whose word has no
+        defined upper bits."""
+        if val known = signature:
+            match known.kind:
+                case HirTypeKind.Function(params, result, _):
+                    if params.len() == 1:
+                        return (params[0].kind == HirTypeKind.Any, result.kind == HirTypeKind.Bool)
+                case _: ()
+        (false, false)
+
+    me hof_value_takes_f32_v1(callback: HirExpr, value: LocalId) -> bool:
+        """The function value is declared fn(f32) -> bool."""
+        if val signature = self.hof_value_type_v1(callback, value):
             match signature.kind:
                 case HirTypeKind.Function(params, result, _):
                     if params.len() == 1:
@@ -758,7 +790,7 @@ impl MirLowering:
     me lower_array_filter(arr: LocalId, lam_op: MirOperand, elem_type: MirType) -> LocalId:
         self.lower_array_filter_core(arr, Some(lam_op), LocalId(id: 0), false, false, elem_type)
 
-    me lower_array_filter_core(arr: LocalId, lam_op_opt: MirOperand?, pred_value: LocalId, has_pred_value: bool, typed_f64: bool, elem_type: MirType, in_place: HirExpr? = None) -> LocalId:
+    me lower_array_filter_core(arr: LocalId, lam_op_opt: MirOperand?, pred_value: LocalId, has_pred_value: bool, typed_f64: bool, elem_type: MirType, in_place: HirExpr? = None, pred_type: HirType? = None) -> LocalId:
         """Lower `arr.filter(\\x: predicate)` for a runtime array.
 
         With `has_pred_value` the predicate is a function VALUE local (a
@@ -778,7 +810,10 @@ impl MirLowering:
         val typed_f32 = has_pred_value and elem_type.kind == MirTypeKind.F32
         val typed_pred = typed_f64 or typed_f32
         val predicate_input = if typed_f64: MirType.f64() elif typed_f32: elem_type else: MirType.i64()
-        val predicate_output = if typed_pred: MirType.bool() else: MirType.i64()
+        val (value_takes_any, value_gives_bool) = self.hof_value_abi_v1(pred_type)
+        val takes_word = if has_pred_value: value_takes_any and self.scalar_optional_element_type(arr).is_none() else: self.local_list_holds_any_v1(arr)
+        val bool_pred = typed_pred or value_gives_bool
+        val predicate_output = if bool_pred: MirType.bool() else: MirType.i64()
 
         # lower_lambda_value has already constructed the capture environment at
         # the original callback-evaluation point. Never inline that environment
@@ -844,11 +879,14 @@ impl MirLowering:
         self.builder = b_cond
 
         val elem_word = if u64_elements: self.emit_u64_word_at_v1(arr, counter) else: self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = if u64_elements or in_place.is_some(): elem_word else: self.hof_element_value_v1(arr, elem_word, predicate_input, elem_type)
+        val elem_raw = if u64_elements or in_place.is_some() or takes_word: elem_word else: self.hof_element_value_v1(arr, elem_word, predicate_input, elem_type)
 
         var pred_raw: LocalId = LocalId(id: 0)
         if val inline_predicate = in_place:
-            val inline_elem = if val optional_element = self.scalar_optional_element_type(arr):
+            val inline_elem = if self.local_list_holds_any_v1(arr):
+                self.mark_any_word_v1(elem_word)
+                elem_word
+            elif val optional_element = self.scalar_optional_element_type(arr):
                 self.optional_slot_value_v1(elem_word, optional_element)
             else:
                 val inline_owner = self.array_hof_element_record_owner(arr)
@@ -874,7 +912,7 @@ impl MirLowering:
             self.builder = b_lam_call
         var b_call = self.builder
         var keep = pred_raw
-        if not typed_pred:
+        if not bool_pred:
             val zero_pred = b_call.emit_const_int(0)
             keep = b_call.emit_binop(MirBinOp.Ne, mir_operand_copy(pred_raw), mir_operand_copy(zero_pred), MirType.bool())
         b_call.terminate_if(mir_operand_copy(keep), push_block, inc_block)
@@ -1025,7 +1063,7 @@ impl MirLowering:
             case Lambda(_, _, _): pred_is_lambda = true
             case _: ()
         if pred_is_lambda:
-            if (self.hof_elem_needs_type_v1(count_elem_type) or self.array_elem_is_bare_type_param_v1(arr)) and self.hof_callback_in_place_v1(pred_expr, 1):
+            if (self.hof_elem_needs_type_v1(count_elem_type) or self.array_elem_is_tagged_word_v1(arr)) and self.hof_callback_in_place_v1(pred_expr, 1):
                 return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, LocalId(id: 0), false)
             if self.hof_float_lambda_returns_v1(pred_expr, count_elem_type):
                 return self.hof_return_refused_v1("count", pred_expr)
@@ -1082,9 +1120,17 @@ impl MirLowering:
 
         var pred_raw: LocalId = LocalId(id: 0)
         if has_pred_value:
-            val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
+            val (takes_any, gives_bool) = self.hof_value_abi_v1(self.hof_value_type_v1(predicate, pred_value))
+            val u64_elements = self.array_receiver_is_u64_v1(arr)
+            val elem_word = if u64_elements: self.emit_u64_word_at_v1(arr, counter) else: self.emit_array_slot_word_v1(arr, counter, None)
+            val elem_raw = if u64_elements or (takes_any and self.scalar_optional_element_type(arr).is_none()): elem_word else: self.hof_element_value_v1(arr, elem_word, MirType.i64(), elem_type)
+            val pred_out = if gives_bool: MirType.bool() else: MirType.i64()
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
-                MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: false), MirType.i64())
+                MirSignature(params: [MirType.i64()], return_type: pred_out, is_variadic: false, params_known: false), pred_out)
+            if gives_bool:
+                var b_word = self.builder
+                pred_raw = b_word.emit_cast(mir_operand_copy(pred_raw), MirType.i64())
+                self.builder = b_word
         elif val target = pred_target:
             val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
             pred_raw = self.hof_callback_call_v1(lifted.unwrap(), target, [mir_operand_copy(elem_raw)])
@@ -1314,6 +1360,9 @@ impl MirLowering:
                 var next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
                 val acc_type = self.local_mir_type_of(acc) ?? MirType.i64()
                 if self.local_is_str(acc):
+                    if not self.local_is_str(next_acc) and self.is_runtime_value_local(next_acc.id):
+                        # `s + q.1` over `[any]`: the sum is a tagged word.
+                        next_acc = self.decode_runtime_value(next_acc, self.bootstrap_text_type())
                     if not self.local_is_str(next_acc):
                         self.builtin_extra_fail_closed("array.fold(): the callback gives another type than the start value; start with a text or write the loop", Some(callback.span))
                         return

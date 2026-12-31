@@ -1103,6 +1103,10 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {},
     # sole use is an unbox call in the same block with no intervening releasing
     # instruction needs neither retain nor release.
     var peephole_unboxed: Dict<i64, bool> = {}
+    # A new box that goes only into a runtime tuple gets no count: nothing frees
+    # the tuple, and one counted box ends the lock-free exit of every retain and
+    # release of the program (rt_num_box_rc_retain, empty table).
+    var tuple_members: Dict<i64, bool> = {}
     for id in word_locals.keys():
         if arg_locals.contains(id):
             continue
@@ -1114,6 +1118,11 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {},
         val dii = def_index.get(id) ?? -1
         val ubi = use_block.get(id) ?? -1
         val uii = use_index.get(id) ?? -1
+        if dbi >= 0 and ubi >= 0 and bnr_is_birth_call(func.blocks[dbi].instructions[dii]):
+            match func.blocks[ubi].instructions[uii].kind:
+                case Call(_, set_op, _):
+                    if bnr_callee_name(set_op) == "rt_tuple_set": tuple_members[id] = true
+                case _: ()
         if dbi < 0 or dbi != ubi or uii <= dii:
             continue
         val blk = func.blocks[dbi]
@@ -1143,7 +1152,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {},
     # Exclude peephole-unboxed temps from may_box so they never trigger retain/release.
     var clean_may_box: Dict<i64, bool> = {}
     for id in may_box.keys():
-        if not peephole_unboxed.contains(id):
+        if not peephole_unboxed.contains(id) and not tuple_members.contains(id):
             clean_may_box[id] = true
     may_box = clean_may_box
 
