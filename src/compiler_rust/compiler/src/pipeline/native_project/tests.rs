@@ -7436,6 +7436,141 @@ fn test_duplicate_struct_sidecar_resolves_unique_compiler_context_handle() {
     assert_eq!(expr.ty, crate::hir::TypeId::I64);
 }
 
+/// Defined names of a linked binary or an archive, from its symbol table.
+#[cfg(target_os = "linux")]
+fn defined_names(path: &Path) -> std::collections::HashSet<String> {
+    NativeProjectBuilder::read_global_symbol_types(path)
+        .unwrap()
+        .into_iter()
+        .filter(|(kind, _)| !matches!(kind.as_str(), "U" | "w" | "v"))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn link_core_c_program(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let src = dir.join(name);
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("main.spl"), source).unwrap();
+    let output = dir.join(format!("{name}.bin"));
+    let built = NativeProjectBuilder::new(dir.to_path_buf(), output.clone())
+        .config(NativeBuildConfig {
+            entry_closure: true,
+            runtime_bundle: "core-c-bootstrap".to_string(),
+            cache_dir: Some(dir.join("cache")),
+            ..NativeBuildConfig::default()
+        })
+        .source_dir(src.clone())
+        .entry_file(src.join("main.spl"))
+        .build()
+        .expect("core-c program should link");
+    assert_eq!(built.failed, 0, "{:?}", built.failures);
+    output
+}
+
+/// A binary with the SMF loader must hold every name of the host symbol table
+/// that its runtime archive defines; one without it must not grow.
+#[cfg(target_os = "linux")]
+#[test]
+fn smf_loader_link_gives_every_archived_table_name_an_address() {
+    let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let table = std::fs::read_to_string(repo_root.join("src/runtime/runtime_alloc_observer.c")).unwrap();
+    let listed: Vec<&str> = table
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("SPL_HOST_SYMBOL_ROW("))
+        .filter_map(|row| row.split_once(", ")?.1.split(')').next())
+        .collect();
+    assert!(listed.len() > 1000, "only {} table rows read", listed.len());
+
+    let temp = tempfile::tempdir().unwrap();
+    let archive = build_core_c_runtime_library(&temp.path().join("runtime")).expect("core-c runtime archive");
+    let archived = defined_names(&archive);
+    let loader = link_core_c_program(
+        temp.path(),
+        "loader",
+        r#"@unsafe(reason: "table lookup by name", capabilities: [ffi])
+extern fn spl_host_symbol_address_v1(name: text) -> i64
+
+fn main():
+    var address = 0
+    unsafe(capabilities: [ffi]):
+        address = spl_host_symbol_address_v1("rt_file_view_close_v1")
+    print(address != 0)
+"#,
+    );
+    let present = defined_names(&loader);
+    let lacking: Vec<&str> = listed
+        .iter()
+        .copied()
+        .filter(|name| archived.contains(*name) && !present.contains(*name))
+        .collect();
+    assert!(
+        lacking.is_empty(),
+        "{} archived table name(s) without an address: {lacking:?}",
+        lacking.len()
+    );
+    let run = std::process::Command::new(&loader).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "true", "{run:?}");
+
+    let plain = link_core_c_program(temp.path(), "plain", "fn main():\n    print(1)\n");
+    let plain = defined_names(&plain);
+    assert!(!plain.contains("spl_host_symbol_address_v1"));
+    assert!(!plain.contains("rt_file_view_close_v1"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn smf_host_table_detection_and_exact_roots_read_symbol_tables() {
+    let cc = find_c_compiler();
+    let temp = tempfile::tempdir().unwrap();
+    let object = |name: &str, source: &str| {
+        let c = temp.path().join(format!("{name}.c"));
+        let o = temp.path().join(format!("{name}.o"));
+        std::fs::write(&c, source).unwrap();
+        assert!(std::process::Command::new(&cc)
+            .arg("-c")
+            .arg(&c)
+            .arg("-o")
+            .arg(&o)
+            .status()
+            .unwrap()
+            .success());
+        o
+    };
+    let caller = object(
+        "caller",
+        "long spl_host_symbol_address_v1(long); long f(void) { return spl_host_symbol_address_v1(1); }",
+    );
+    let literal = object(
+        "literal",
+        "const char *f(void) { return \"spl_host_symbol_address_v1\"; }",
+    );
+    let owner = object("owner", "long spl_host_symbol_address_v1(long n) { return n; }");
+    let references = |objects: &[PathBuf]| NativeProjectBuilder::objects_reference_smf_host_table(objects).unwrap();
+    assert!(!references(&[literal.clone(), owner.clone()]));
+    assert!(references(&[literal, owner, caller]));
+
+    let table = object(
+        "table",
+        "extern const char rt_here __attribute__((weak)), rt_gone __attribute__((weak)); const char *t[] = {&rt_here, &rt_gone};",
+    );
+    let here = object("here", "void rt_here(void) {} void rt_unlisted(void) {}");
+    let archive = temp.path().join("libtable.a");
+    let ar = super::tools::find_archive_tool().unwrap();
+    assert!(std::process::Command::new(ar)
+        .arg("rcs")
+        .arg(&archive)
+        .args([&table, &here])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        NativeProjectBuilder::weakly_referenced_archive_definitions(&archive).unwrap(),
+        vec!["rt_here".to_string()]
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn test_runtime_retention_symbols_leave_strong_references_to_section_gc() {
