@@ -148,27 +148,84 @@ fn _is_safe_id_token(value: text) -> bool:
             return false
     true
 
-fn _mask(text_val: text) -> text:
-    secret_mask_v1(RedactRawText(body: text_val)).body
+# Characters a reviewer cannot see in a preview: controls other than newline,
+# zero-width and bidi marks, blank fillers, variation selectors and tag characters.
+fn _is_hidden(code: i64) -> bool:
+    ((code < 32 and code != 10) or (code >= 127 and code <= 159) or code == 0xAD or code == 0x34F or
+        code == 0x61C or code == 0x115F or code == 0x1160 or (code >= 0x17B4 and code <= 0x17B5) or
+        (code >= 0x180B and code <= 0x180F) or (code >= 0x200B and code <= 0x200F) or
+        (code >= 0x2028 and code <= 0x202E) or (code >= 0x2060 and code <= 0x206F) or code == 0x2800 or code == 0x3164 or
+        (code >= 0xFE00 and code <= 0xFE0F) or code == 0xFEFF or code == 0xFFA0 or
+        (code >= 0xFFF0 and code <= 0xFFFB) or (code >= 0x1D173 and code <= 0x1D17A) or
+        (code >= 0xE0000 and code <= 0xE0FFF))
 
-fn _strip_controls(value: text) -> text:
-    var parts: [text] = []
-    var i = 0
-    while i < value.byte_len():
-        val b = value.byte_at(i) as i64
-        if b >= 32 and b != 127:
-            parts.push(value.substring(i, i + 1))
-        i = i + 1
-    parts.join("")
+const _WITHHELD: text = "[REDACTED LINE]"
+const _MAX_PIECES: i64 = 16
+
+# The text between removed characters, without empty pieces.
+fn _visible_pieces(line: text) -> [text]:
+    var pieces: [text] = []
+    var piece: [text] = []
+    for ch in line.replace("\t", " ").chars():
+        if ch != "\n" and not _is_hidden(ch.char_code_at(0)):
+            piece.push(ch)
+        elif piece.len() > 0:
+            pieces.push(piece.join(""))
+            piece = []
+    if piece.len() > 0:
+        pieces.push(piece.join(""))
+    pieces
+
+# Removing a character can complete a secret, and can also glue a word to one so
+# that the mask no longer sees where it starts. So every run of pieces is checked.
+fn _joins_secret(pieces: [text]) -> bool:
+    if pieces.len() < 2:
+        return false
+    if pieces.len() > _MAX_PIECES or pieces.join("").contains("[REDACTED"):
+        return true
+    var first = 0
+    while first < pieces.len():
+        var run = ""
+        var next = first
+        while next < pieces.len():
+            run = run + pieces[next]
+            if secret_mask_v1(RedactRawText(body: run)).masked.count > 0:
+                return true
+            next = next + 1
+        first = first + 1
+    false
+
+# Every published field passes through _mask or _mask_inline. Characters are
+# removed before masking and none afterwards; a field in which a removal touches
+# a secret is withheld as a whole.
+fn _mask(text_val: text) -> text:
+    var lines: [text] = []
+    for line in text_val.split("\n"):
+        val pieces = _visible_pieces(line)
+        if _joins_secret(pieces):
+            return _WITHHELD
+        lines.push(pieces.join(""))
+    secret_mask_v1(RedactRawText(body: lines.join("\n"))).body
+
+# For a field published on one line: newlines are removed too.
+fn _mask_inline(text_val: text) -> text:
+    val pieces = _visible_pieces(text_val)
+    if _joins_secret(pieces):
+        return _WITHHELD
+    secret_mask_v1(RedactRawText(body: pieces.join(""))).body
 
 fn _sanitize_inline_code(value: text) -> text:
-    _strip_controls(value).replace("`", "'").replace("-->", "-- >")
+    value.replace("`", "'").replace("-->", "-- >")
 
 fn _sanitize_comment(value: text) -> text:
-    _strip_controls(value).replace("-->", "-- >").replace("<!--", "< !--")
+    value.replace("-->", "-- >").replace("<!--", "< !--")
 
+# This text is rendered as markdown. "&amp;" keeps an entity from becoming "@" or
+# "#", a zero-width space after those two stops mentions and issue references,
+# "! [" turns an image into a plain link, and "&lt;" stops HTML.
 fn _sanitize_summary(value: text) -> text:
-    value.replace("\0", "").replace("-->", "-- >").replace("<!--", "< !--")
+    val quiet = value.replace("-->", "-- >").replace("<!--", "< !--").replace("&", "&amp;")
+    quiet.replace("<", "&lt;").replace("![", "! [").replace("@", "@\u{200B}").replace("#", "#\u{200B}")
 
 fn _bound_utf8(value: text, max_bytes: i64) -> text:
     if value.byte_len() <= max_bytes:
@@ -179,16 +236,16 @@ fn _bound_utf8(value: text, max_bytes: i64) -> text:
     value.substring(0, end)
 
 fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempotency_key: text) -> GitHubIssueDraftV1:
-    val safe_bug_id = _sanitize_inline_code(_mask(input.bug_id))
-    val safe_fp = _sanitize_inline_code(_mask(input.fingerprint.value))
-    val safe_comp = _bound_utf8(_sanitize_inline_code(_mask(input.component.value)), 256)
-    val safe_idem = _sanitize_comment(_mask(idempotency_key))
-    val clean_title = _bound_utf8(_sanitize_inline_code(_mask(input.title.trim())), 256)
+    val safe_bug_id = _sanitize_inline_code(_mask_inline(input.bug_id))
+    val safe_fp = _sanitize_inline_code(_mask_inline(input.fingerprint.value))
+    val safe_comp = _bound_utf8(_sanitize_inline_code(_mask_inline(input.component.value)), 256)
+    val safe_idem = _sanitize_comment(_mask_inline(idempotency_key))
+    val clean_title = _bound_utf8(_sanitize_inline_code(_mask_inline(input.title.trim())), 256)
     val title_final = if clean_title != "": clean_title else: "[{incident_severity_to_text(input.severity)}] {safe_bug_id}: {safe_comp}"
     val clean_summary = _bound_utf8(_sanitize_summary(_mask(input.summary.trim())), 4096)
     val state_label = github_target_state_to_text(input.target_state)
     val sev_label = incident_severity_to_text(input.severity)
-    val raw_prefix = _bound_utf8(_sanitize_inline_code(_mask(policy.label_prefix.trim())), 64)
+    val raw_prefix = _bound_utf8(_sanitize_inline_code(_mask_inline(policy.label_prefix.trim())), 64)
     val prefix = if raw_prefix != "": raw_prefix else: "simple-incident"
 
     var lines: [text] = [
@@ -204,7 +261,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         "- State: `{state_label}`"
     ]
     if input.regression_test_id.trim() != "":
-        lines.push("- Regression Test: `{_bound_utf8(_sanitize_inline_code(_mask(input.regression_test_id.trim())), 256)}`")
+        lines.push("- Regression Test: `{_bound_utf8(_sanitize_inline_code(_mask_inline(input.regression_test_id.trim())), 256)}`")
     if clean_summary != "":
         lines.push("")
         lines.push(clean_summary)
@@ -216,7 +273,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         for frame in input.normalized_frames:
             if idx >= _MAX_DRAFT_LIST_ITEMS:
                 break
-            val masked_frame = _bound_utf8(_sanitize_inline_code(_mask(frame.trim())), 512)
+            val masked_frame = _bound_utf8(_sanitize_inline_code(_mask_inline(frame.trim())), 512)
             if masked_frame != "":
                 lines.push("- `{masked_frame}`")
                 idx = idx + 1
@@ -228,7 +285,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         for ev in input.evidence_lines:
             if idx >= _MAX_DRAFT_LIST_ITEMS:
                 break
-            val masked_ev = _bound_utf8(_sanitize_summary(_mask(ev.trim())), 512)
+            val masked_ev = _bound_utf8(_sanitize_summary(_mask_inline(ev.trim())), 512)
             if masked_ev != "":
                 lines.push("- {masked_ev}")
                 idx = idx + 1
@@ -255,7 +312,7 @@ pub fn github_plan_publication_v1(
     if policy.mode == GitHubPublishModeV1.Disabled:
         return GitHubReconcileActionV1.BlockedPolicy(reason: "github publication is disabled by default policy")
     if not _is_valid_repo_slug(policy.repo.value):
-        val safe_repo = _bound_utf8(_sanitize_inline_code(_mask(policy.repo.value)), 128)
+        val safe_repo = _bound_utf8(_sanitize_inline_code(_mask_inline(policy.repo.value)), 128)
         return GitHubReconcileActionV1.BlockedPolicy(reason: "invalid github repo slug '{safe_repo}'")
     if not _is_safe_id_token(input.bug_id):
         return GitHubReconcileActionV1.BlockedPolicy(reason: "missing or invalid bug_id for github publication")
@@ -299,7 +356,7 @@ pub fn github_plan_publication_v1(
         case Some(issue):
             if input.target_state == GitHubTargetStateV1.Open:
                 val clean_note = _mask(input.reconcile_note.trim())
-                val note = if clean_note != "": clean_note else: "Linked occurrence to {_mask(input.bug_id)} ({_mask(input.fingerprint.value)})"
+                val note = if clean_note != "": clean_note else: "Linked occurrence to {_mask_inline(input.bug_id)} ({_mask_inline(input.fingerprint.value)})"
                 return GitHubReconcileActionV1.LinkExisting(issue: issue, note: note)
             GitHubReconcileActionV1.UpdateTransition(issue: issue, draft: draft)
         case None:

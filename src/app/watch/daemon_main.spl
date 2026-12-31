@@ -1,0 +1,61 @@
+# Entry of the watch daemon: `[start|stop|status]`.
+#
+# The lifecycle owner of WatcherDaemon. It runs in the foreground: every .spl
+# file under src/ that changes gets its interface header and its SMF, and the
+# SMF's row goes to build/smf/manifest.sdn, where `simple run` looks for a
+# cached image (driver_api_interpret.smf_cached_admit_path). A plain
+# `simple run` never compiles on its own; only this program writes rows.
+#
+# `simple watch-daemon` and `simple watch --daemon` start an installed
+# `watch_daemon` tool (optional_tool_dispatch_v1), and no build makes one yet.
+# They must not fall back to interpreting this file: it loads the compiler, and
+# a self-hosted CLI of 2026-12-24 passed 6 GB before it reached main.
+
+use app.watch.watcher_daemon.{watcher_daemon_start, watcher_daemon_stop}
+use app.io._CliCommands.daemon_commands.{cli_watch_daemon}
+use compiler.driver.watcher.watcher_types.{watcher_config_default}
+use std.daemon_sdk.lock.{is_daemon_running}
+use std.cli.cli_util (get_cli_args)
+use std.io_runtime.{thread_sleep}
+
+# A daemon answers between two files, so this is longer than one compile.
+val STOP_WAIT_MS: i64 = 30000
+
+# reason: CLI process exit code
+@allow(primitive_api)
+pub fn watch_daemon_cli(args: [text]) -> i64:
+    if args.len() > 1:
+        print "Error: watch --daemon takes one of: start, stop, status"
+        return 1
+    val command = if args.len() == 0: "start" else: args[0]
+    # Only the default build options: the interpret cache admits no other row.
+    val config = watcher_config_default()
+    if command == "stop":
+        if not is_daemon_running(config.lock_path):
+            print "[watch-daemon] not running"
+            return 1
+        if not watcher_daemon_stop(config, STOP_WAIT_MS):
+            print "[watch-daemon] no answer in {STOP_WAIT_MS / 1000} s, request withdrawn; if it is compiling, try again"
+            return 1
+        print "[watch-daemon] stopped"
+        return 0
+    if command != "start":
+        return cli_watch_daemon([command])
+
+    var daemon = watcher_daemon_start(config)
+    if not daemon.is_running():
+        print "[watch-daemon] already running (lock: {config.lock_path})"
+        return 1
+    print "[watch-daemon] watching src/, writing {config.smf_dir}/manifest.sdn"
+    while daemon.is_running():
+        daemon.run_poll_cycle()
+        thread_sleep(config.poll_interval_ms)
+    if daemon.stop_requested:
+        print "[watch-daemon] stopped on request"
+        return 0
+    # The runner stops itself when it cannot publish or acknowledge.
+    print "[watch-daemon] stopped: a request could not be answered"
+    1
+
+fn main() -> i64:
+    watch_daemon_cli(get_cli_args())
