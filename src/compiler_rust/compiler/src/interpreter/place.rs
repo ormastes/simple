@@ -166,10 +166,13 @@ const CALL_ROOT_BINDING: &str = "\u{0}place_call_root";
 /// byte arrays and structs are copy-on-write `Arc` values; pure-Simple and the
 /// seed JIT treat them as shared handles and write through. If any container
 /// on the path from the bound root to the written slot is still held elsewhere
-/// (refcount > 1; the bound root itself counts only its own binding), the
-/// write cannot reach that storage here, so it is refused rather than dropped.
-/// A path through a `ClassInstance` stops the walk: the instance is shared and
-/// the write lands in it. Places not rooted at a call result pass untouched.
+/// (refcount > 1; the bound root itself counts only its own binding) and no
+/// later hop reaches a shared `ClassInstance` where the write actually lands,
+/// the write cannot reach that storage here, so it is refused rather than
+/// dropped. A path that reaches a `ClassInstance` with remaining projections
+/// stops the walk: the instance is shared and the write lands in it (including
+/// `boxes()[0].n = 5` through a shared `[Box]`). Places not rooted at a call
+/// result pass untouched.
 /// Bug: doc/08_tracking/bug/seed_interp_call_root_shared_write_dropped_2026-11-07.md
 pub(crate) fn refuse_shared_call_root(env: &Env, place: &Place) -> Result<(), CompileError> {
     if place.root != CALL_ROOT_BINDING {
@@ -178,31 +181,32 @@ pub(crate) fn refuse_shared_call_root(env: &Env, place: &Place) -> Result<(), Co
     let Some(mut slot) = env.get(&place.root) else {
         return Ok(());
     };
+    let mut saw_shared = false;
     for projection in &place.projections {
-        let shared = match slot {
-            Value::Array(a) => Arc::strong_count(a) > 1,
-            Value::Dict(d) => Arc::strong_count(d) > 1,
-            Value::ByteArray(b) => Arc::strong_count(b) > 1,
-            Value::Object { fields, .. } => Arc::strong_count(fields) > 1,
+        match slot {
             Value::ClassInstance(_) => return Ok(()),
-            _ => false,
-        };
-        if shared {
-            let ctx = ErrorContext::new().with_code(codes::INVALID_ASSIGNMENT).with_help(
-                "assign through the place that owns the storage instead (pure-Simple and the seed JIT \
-                 write through; this interpreter's containers are copy-on-write values); see \
-                 doc/08_tracking/bug/seed_interp_call_root_shared_write_dropped_2026-11-07.md",
-            );
-            return Err(CompileError::semantic_with_context(
-                "invalid assignment: call-result place root reaches storage that is still shared; \
-                 the seed interpreter cannot write through it and refuses rather than drop the write",
-                ctx,
-            ));
+            Value::Array(a) if Arc::strong_count(a) > 1 => saw_shared = true,
+            Value::Dict(d) if Arc::strong_count(d) > 1 => saw_shared = true,
+            Value::ByteArray(b) if Arc::strong_count(b) > 1 => saw_shared = true,
+            Value::Object { fields, .. } if Arc::strong_count(fields) > 1 => saw_shared = true,
+            _ => {}
         }
         match step_ref(slot, projection) {
             Some(next) => slot = next,
-            None => return Ok(()),
+            None => break,
         }
+    }
+    if saw_shared {
+        let ctx = ErrorContext::new().with_code(codes::INVALID_ASSIGNMENT).with_help(
+            "assign through the place that owns the storage instead (pure-Simple and the seed JIT \
+             write through; this interpreter's containers are copy-on-write values); see \
+             doc/08_tracking/bug/seed_interp_call_root_shared_write_dropped_2026-11-07.md",
+        );
+        return Err(CompileError::semantic_with_context(
+            "invalid assignment: call-result place root reaches storage that is still shared; \
+             the seed interpreter cannot write through it and refuses rather than drop the write",
+            ctx,
+        ));
     }
     Ok(())
 }
@@ -214,10 +218,27 @@ pub(crate) struct CallRootBinding {
     saved: Option<Value>,
 }
 
+fn place_root_of(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::FieldAccess { receiver, .. }
+        | Expr::Index { receiver, .. }
+        | Expr::TupleIndex { receiver, .. } => place_root_of(receiver),
+        Expr::ForceUnwrap(inner) => place_root_of(inner),
+        other => other,
+    }
+}
+
+/// True when `expr` is a projection place whose root is a call expression
+/// (`box().n`, `outer().row.n`, `boxes()[0].n`, `get()[i()]`).
+pub(crate) fn has_call_root(expr: &Expr) -> bool {
+    matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. })
+        && matches!(place_root_of(expr), Expr::Call { .. } | Expr::MethodCall { .. })
+}
+
 /// For a projection place rooted at a call result (`get()[i()]`,
-/// `make().items[k]`), evaluate the call once, bind the value to a hidden
-/// local and return the place rewritten onto that local. `resolve_place` then
-/// evaluates the index subexpressions after the root, which is the owner
+/// `make().items[k]`, `box().n`), evaluate the call once, bind the value to a
+/// hidden local and return the place rewritten onto that local. `resolve_place`
+/// then evaluates the index subexpressions after the root, which is the owner
 /// contract of 2026-11-06: RHS first, then the root, then indices outer to
 /// inner, each once. Returns `None` when the root is not a call; such places
 /// keep their existing handling. Writers call [`refuse_shared_call_root`] on
@@ -231,15 +252,6 @@ pub(crate) fn bind_call_root(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<(Expr, CallRootBinding)>, CompileError> {
-    fn root_of(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::FieldAccess { receiver, .. }
-            | Expr::Index { receiver, .. }
-            | Expr::TupleIndex { receiver, .. } => root_of(receiver),
-            Expr::ForceUnwrap(inner) => root_of(inner),
-            other => other,
-        }
-    }
     fn replace_root(expr: &Expr, name: &str) -> Expr {
         match expr {
             Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
@@ -258,13 +270,10 @@ pub(crate) fn bind_call_root(
             _ => Expr::Identifier(name.to_string()),
         }
     }
-    if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. }) {
+    if !has_call_root(expr) {
         return Ok(None);
     }
-    let root = root_of(expr);
-    if !matches!(root, Expr::Call { .. } | Expr::MethodCall { .. }) {
-        return Ok(None);
-    }
+    let root = place_root_of(expr);
     let root_value = evaluate_expr(root, env, functions, classes, enums, impl_methods)?;
     // NUL-prefixed: no Simple program can spell (and so clobber) this binding.
     let name = CALL_ROOT_BINDING.to_string();
@@ -1397,5 +1406,120 @@ mod tests {
         };
         assert!(write_place(&mut env, &second, Value::text("not a byte")));
         assert!(matches!(env.get("bytes"), Some(Value::Array(_))));
+    }
+
+    #[test]
+    fn refuse_shared_call_root_allows_class_instance_behind_shared_container() {
+        // `boxes()[0].n = 5` where `boxes()` returns a shared `[Box]`:
+        // the write lands in the shared `ClassInstance`, so it must be allowed.
+        let (inst, box_val) = class_instance("Box", vec![("n", Value::Int(1))]);
+        let shared_arr = Value::array(vec![box_val]);
+        let mut env = Env::new();
+        env.insert("GS".into(), shared_arr.clone());
+        env.insert(CALL_ROOT_BINDING.into(), shared_arr);
+
+        let field_place = Place {
+            root: CALL_ROOT_BINDING.into(),
+            root_instance: None,
+            projections: vec![Projection::Index(Value::Int(0)), Projection::Field("n".into())],
+        };
+        assert!(refuse_shared_call_root(&env, &field_place).is_ok());
+
+        // Replacing the array slot itself (`boxes()[0] = other`) mutates the
+        // shared COW array without entering the ClassInstance and must still fail.
+        let slot_place = Place {
+            root: CALL_ROOT_BINDING.into(),
+            root_instance: None,
+            projections: vec![Projection::Index(Value::Int(0))],
+        };
+        let err = refuse_shared_call_root(&env, &slot_place).unwrap_err();
+        assert!(err.to_string().contains("call-result place root reaches storage that is still shared"));
+
+        // Writing through the ClassInstance lands in the shared instance.
+        assert!(write_place(&mut env, &field_place, Value::Int(5)));
+        assert_eq!(inst.field("n"), Some(Value::Int(5)));
+    }
+
+    #[test]
+    fn refuse_shared_call_root_distinguishes_fresh_vs_shared_struct_and_array_of_structs() {
+        // Fresh struct: allowed.
+        let mut env = Env::new();
+        env.insert(CALL_ROOT_BINDING.into(), object("Row", vec![("n", Value::Int(1))]));
+        let field_place = Place {
+            root: CALL_ROOT_BINDING.into(),
+            root_instance: None,
+            projections: vec![Projection::Field("n".into())],
+        };
+        assert!(refuse_shared_call_root(&env, &field_place).is_ok());
+
+        // Shared struct (`var GR = Row(n: 1); fn srow() -> Row: GR; srow().n = 5`): refused.
+        let shared_row = object("Row", vec![("n", Value::Int(1))]);
+        env.insert("GR".into(), shared_row.clone());
+        env.insert(CALL_ROOT_BINDING.into(), shared_row);
+        let err = refuse_shared_call_root(&env, &field_place).unwrap_err();
+        assert!(err.to_string().contains("call-result place root reaches storage that is still shared"));
+
+        // Shared array of structs (`crates()[0].n = 5`): refused.
+        let shared_rows = Value::array(vec![object("Row", vec![("n", Value::Int(1))])]);
+        env.insert("GRS".into(), shared_rows.clone());
+        env.insert(CALL_ROOT_BINDING.into(), shared_rows);
+        let arr_field_place = Place {
+            root: CALL_ROOT_BINDING.into(),
+            root_instance: None,
+            projections: vec![Projection::Index(Value::Int(0)), Projection::Field("n".into())],
+        };
+        let err = refuse_shared_call_root(&env, &arr_field_place).unwrap_err();
+        assert!(err.to_string().contains("call-result place root reaches storage that is still shared"));
+    }
+
+    #[test]
+    fn has_call_root_matches_projection_chains_rooted_at_calls() {
+        let call = Expr::Call {
+            callee: Box::new(Expr::Identifier("box".into())),
+            args: vec![],
+        };
+        let method_call = Expr::MethodCall {
+            receiver: Box::new(Expr::Identifier("k".into())),
+            method: "held".into(),
+            args: vec![],
+            generic_args: vec![],
+        };
+        let box_n = Expr::FieldAccess {
+            receiver: Box::new(call.clone()),
+            field: "n".into(),
+        };
+        let outer_row_n = Expr::FieldAccess {
+            receiver: Box::new(Expr::FieldAccess {
+                receiver: Box::new(call.clone()),
+                field: "row".into(),
+            }),
+            field: "n".into(),
+        };
+        let boxes_0_n = Expr::FieldAccess {
+            receiver: Box::new(Expr::Index {
+                receiver: Box::new(call.clone()),
+                index: Box::new(Expr::Integer(0)),
+            }),
+            field: "n".into(),
+        };
+        let held_n = Expr::FieldAccess {
+            receiver: Box::new(method_call),
+            field: "n".into(),
+        };
+        let unwrap_n = Expr::FieldAccess {
+            receiver: Box::new(Expr::ForceUnwrap(Box::new(call.clone()))),
+            field: "n".into(),
+        };
+        let var_n = Expr::FieldAccess {
+            receiver: Box::new(Expr::Identifier("b".into())),
+            field: "n".into(),
+        };
+        assert!(has_call_root(&box_n));
+        assert!(has_call_root(&outer_row_n));
+        assert!(has_call_root(&boxes_0_n));
+        assert!(has_call_root(&held_n));
+        assert!(has_call_root(&unwrap_n));
+        assert!(!has_call_root(&var_n));
+        assert!(!has_call_root(&call));
     }
 }

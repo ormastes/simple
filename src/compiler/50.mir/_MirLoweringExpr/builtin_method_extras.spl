@@ -62,6 +62,43 @@ fn builtin_extra_rt_operand(name: text, params: [MirType], return_type: MirType)
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: return_type, is_variadic: false)))
     ), call_origin: MirCallOrigin.Runtime)
 
+fn builtin_float_method_symbol_v1(method: text, arg_count: i64) -> text:
+    """The runtime function behind a math method of a decimal number, or ""."""
+    # Whole names, never "rt_math_" + method: check-smf-host-symbol-table.shs collects string literals.
+    if arg_count == 0:
+        return match method:
+            case "abs": "rt_math_abs"
+            case "floor": "rt_math_floor"
+            case "ceil": "rt_math_ceil"
+            case "round": "rt_math_round"
+            case "sqrt": "rt_math_sqrt"
+            case "cbrt": "rt_math_cbrt"
+            case "exp": "rt_math_exp"
+            case "log": "rt_math_log"
+            case "log2": "rt_math_log2"
+            case "log10": "rt_math_log10"
+            case "sin": "rt_math_sin"
+            case "cos": "rt_math_cos"
+            case "tan": "rt_math_tan"
+            case "asin": "rt_math_asin"
+            case "acos": "rt_math_acos"
+            case "atan": "rt_math_atan"
+            case "sinh": "rt_math_sinh"
+            case "cosh": "rt_math_cosh"
+            case "tanh": "rt_math_tanh"
+            case "ln": "rt_math_log"
+            case _: ""
+    if arg_count == 1:
+        return match method:
+            case "min": "rt_math_min"
+            case "max": "rt_math_max"
+            case "pow": "rt_math_pow"
+            case "atan2": "rt_math_atan2"
+            case "hypot": "rt_math_hypot"
+            case "powf" | "powi": "rt_math_pow"
+            case _: ""
+    ""
+
 fn comp_normalize_tuple_mir_v1(ty: MirType, text_ty: MirType) -> MirType:
     match ty.kind:
         case MirTypeKind.Tuple(fields):
@@ -1923,8 +1960,8 @@ impl MirLowering:
                                 numeric_kind = 2
                             if inner_method == "abs":
                                 numeric_kind = inner_kind
-                            if inner_kind == 3 and (inner_method == "floor" or inner_method == "ceil" or inner_method == "round" or inner_method == "sqrt"):
-                                numeric_kind = 3
+                        if inner_kind == 3 and builtin_float_method_symbol_v1(inner_method, inner_args.len()) != "":
+                            numeric_kind = 3
                         if inner_args.len() == 1 and (inner_method == "min" or inner_method == "max"):
                             numeric_kind = inner_kind
             case _: ()
@@ -2078,7 +2115,8 @@ impl MirLowering:
         self.builtin_numeric_expr_kind(receiver)
 
     me try_lower_numeric_builtin(receiver: HirExpr, recv: LocalId, method: text, args: [HirCallArg]) -> LocalId?:
-        """abs / min / max on signed integers and f64/f32; floor / ceil /
+        """abs / min / max on signed integers and f64/f32; the methods of
+        builtin_float_method_symbol_v1 (pow, exp, sin ..) and floor / ceil /
         round on floats. Seed oracle: `(-5).abs()==5`, `(-5).min(3)==-5`,
         `(-2.5).abs()==2.5`, `(-2.5).floor()==-3.0`, `(-2.5).round()==-3.0`
         and `(2.5).round()==3.0` (half AWAY from zero), all float results f64.
@@ -2089,8 +2127,9 @@ impl MirLowering:
         own `max` / `abs`, an unknown type -- returns nil and keeps the
         existing method-resolution path, so a user method is never replaced
         by an integer compare on object handles."""
-        val unary_shape = args.len() == 0 and (method == "abs" or method == "floor" or method == "ceil" or method == "round" or method == "sqrt")
-        val binary_shape = (args.len() == 1 and (method == "min" or method == "max")) or (args.len() == 2 and method == "clamp")
+        val float_symbol = builtin_float_method_symbol_v1(method, args.len())
+        val unary_shape = args.len() == 0 and float_symbol != ""
+        val binary_shape = (args.len() == 1 and float_symbol != "") or (args.len() == 2 and method == "clamp")
         if not unary_shape and not binary_shape:
             return None
         val recv_kind = self.builtin_numeric_receiver_kind(receiver, recv)
@@ -2121,10 +2160,9 @@ impl MirLowering:
                 self.builder = b_widen
             var float_result = recv_f64
             if unary_shape:
-                val unary_symbol = if method == "abs": "rt_math_abs" elif method == "floor": "rt_math_floor" elif method == "ceil": "rt_math_ceil" elif method == "sqrt": "rt_math_sqrt" else: "rt_math_round"
                 var b_unary = self.builder
                 float_result = b_unary.emit_call_value(
-                    builtin_extra_rt_operand(unary_symbol, [MirType.f64()], MirType.f64()),
+                    builtin_extra_rt_operand(float_symbol, [MirType.f64()], MirType.f64()),
                     [mir_operand_copy(recv_f64)], MirType.f64())
                 self.builder = b_unary
             else:
@@ -2139,12 +2177,21 @@ impl MirLowering:
                             self.builder = b_other
                             other_ok = true
                         case _: ()
+                # A whole-number exponent, as in `v.pow(2)`, is converted as the interpreter does.
+                if not other_ok and float_symbol == "rt_math_pow" and not self.local_hir_type_is_any(other) and not self.builtin_local_has_custom_owner(other):
+                    if val other_hir = self.option_map_value_hir_type(other, args[0].span):
+                        match other_hir.kind:
+                            case HirTypeKind.Int(_, true):
+                                var b_whole = self.builder
+                                other = b_whole.emit_cast(mir_operand_copy(other), MirType.f64())
+                                self.builder = b_whole
+                                other_ok = true
+                            case _: ()
                 if not other_ok:
                     return Some(self.builtin_extra_fail_closed("unsupported in stage2: float.{method}(x) with a non-float argument; convert it with to_f64() first", Some(args[0].span)))
-                val binary_symbol = if method == "min": "rt_math_min" else: "rt_math_max"
                 var b_binary = self.builder
                 float_result = b_binary.emit_call_value(
-                    builtin_extra_rt_operand(binary_symbol, [MirType.f64(), MirType.f64()], MirType.f64()),
+                    builtin_extra_rt_operand(float_symbol, [MirType.f64(), MirType.f64()], MirType.f64()),
                     [mir_operand_copy(recv_f64), mir_operand_copy(other)], MirType.f64())
                 self.builder = b_binary
             var float_bits = 64
@@ -2156,8 +2203,8 @@ impl MirLowering:
             self.remember_local_hir_type(float_result.id, HirType(kind: HirTypeKind.Float(float_bits), span: receiver.span), 0, 0)
             return Some(float_result)
 
-        # Integer receivers: floor/ceil/round are float-only.
-        if method == "floor" or method == "ceil" or method == "round" or method == "sqrt":
+        # The other math methods are float-only.
+        if method != "abs" and method != "min" and method != "max" and method != "clamp":
             return None
         val recv_unsigned = recv_kind == 2
         if recv_unsigned and method == "abs":

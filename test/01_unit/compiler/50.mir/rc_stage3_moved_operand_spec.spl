@@ -1,0 +1,188 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 native RC and values moved into a store
+
+`rc_text_release_v1` at `SIMPLE_NATIVE_TEXT_RC=3` releases a counted local at
+its overwrite or exit. When the program had moved that local into a call, a
+struct or a list, the borrow check refused the added release as a use of a
+moved value and the program did not build
+(`rc3_moved_operand_rejected_2026-12-30`). Each case runs the borrow check on
+the result of the pass and checks that the store kept its own count.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+use compiler.borrow.borrow_check.mod.{check_mir_function_unscoped_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn const_i64(n: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(n), MirType.i64()))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: None)
+
+fn make_blocks_fn(name: text, params: [MirType], locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 961),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_of(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, callee, _):
+            match callee.kind:
+                case Const(value, _):
+                    match value:
+                        case Str(n): n
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn count_rc_calls(func: MirFunction, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            if callee_of(inst) == fn_name:
+                match inst.kind:
+                    case Call(_, _, args):
+                        if target_local < 0:
+                            count = count + 1
+                        elif args.len() > 0 and op_local(args[0]) == target_local:
+                            count = count + 1
+                    case _: ()
+    count
+
+fn move_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Move(LocalId(id: id)))
+
+fn plain(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: None)
+
+fn fresh_text(dest: i64) -> MirInst:
+    call_inst(dest, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)])
+
+fn local_of(id: i64, name: text, type_: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some(name), type_: type_, kind: LocalKind.Var, is_ghost: false)
+
+fn block_of(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId(id: id), label: Some("b{id}"), instructions: insts, terminator: term)
+
+fn func_of(blocks: [MirBlock]) -> MirFunction:
+    make_blocks_fn("moved_operand", [MirType.i64()], [
+        MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+        local_of(1, "value", str_type()),
+        local_of(2, "holder", MirType.i64()),
+        local_of(3, "other", str_type())
+    ], blocks)
+
+fn after_move(store: MirInst) -> MirFunction:
+    val end = MirTerminator.Ret(Some(const_i64(0)))
+    rc_text_release_v1(func_of([block_of(0, [fresh_text(1), store], end)]), 3, {}, true)
+
+fn borrow_errors(func: MirFunction) -> text:
+    var out = ""
+    for e in check_mir_function_unscoped_v1(func):
+        out = out + e.message + "; "
+    out
+
+fn summary(func: MirFunction, id: i64) -> text:
+    val shared = count_rc_calls(func, "rt_rc_share_fresh_value", id)
+    val kept = count_rc_calls(func, "rt_rc_retain_value", id)
+    val released = count_rc_calls(func, "rt_rc_release_value", id)
+    "share={shared} retain={kept} release={released} errors={borrow_errors(func)}"
+
+describe "rc_text_release_v1 stage 3 with a moved operand":
+    it "releases its own count after a call":
+        # No retain here: a source callee retains its parameters at entry.
+        val out = after_move(call_inst(-1, "keep_text", MirCallOrigin.Source, [move_op(1)]))
+        expect(summary(out, 1)).to_equal("share=1 retain=0 release=1 errors=")
+
+    it "keeps one count for a list or tuple literal":
+        val out = after_move(plain(MirInstKind.Aggregate(LocalId(id: 2), AggregateKind.Tuple, [move_op(1), const_i64(1)])))
+        expect(summary(out, 1)).to_equal("share=1 retain=1 release=1 errors=")
+
+    it "keeps one count for a struct field":
+        val out = after_move(plain(MirInstKind.SetField(copy_op(2), 0, move_op(1))))
+        expect(summary(out, 1)).to_equal("share=1 retain=1 release=1 errors=")
+
+    it "keeps one count for a stored pointer":
+        val out = after_move(plain(MirInstKind.Store(copy_op(2), move_op(1))))
+        expect(summary(out, 1)).to_equal("share=1 retain=1 release=1 errors=")
+
+    it "still reports a value the program itself reads after the move":
+        val end = MirTerminator.Ret(Some(const_i64(0)))
+        val move = call_inst(-1, "keep_text", MirCallOrigin.Source, [move_op(1)])
+        val read = call_inst(-1, "keep_text", MirCallOrigin.Source, [copy_op(1)])
+        val out = rc_text_release_v1(func_of([block_of(0, [fresh_text(1), move, read], end)]), 3, {}, true)
+        expect(borrow_errors(out)).to_contain("Use of moved value")
+
+    it "does not clear a moved local that the next round of a loop reads first":
+        # b1: read `value`, make a new one, move it to `other`, go round again.
+        val read = call_inst(-1, "keep_text", MirCallOrigin.Source, [copy_op(1)])
+        val move = plain(MirInstKind.Move(LocalId(id: 3), LocalId(id: 1)))
+        val out = rc_text_release_v1(func_of([
+            block_of(0, [fresh_text(1)], MirTerminator.Goto(BlockId(id: 1))),
+            block_of(1, [read, fresh_text(1), move], MirTerminator.If(copy_op(0), BlockId(id: 1), BlockId(id: 2))),
+            block_of(2, [], MirTerminator.Ret(Some(const_i64(0))))
+        ]), 3, {}, true)
+        var cleared_after_move = 0
+        for block in out.blocks:
+            var moved = false
+            for inst in block.instructions:
+                match inst.kind:
+                    case Move(_, src):
+                        if src.id == 1: moved = true
+                    case Const(dest, _, _):
+                        if moved and dest.id == 1: cleared_after_move = cleared_after_move + 1
+                    case _: ()
+        expect(cleared_after_move).to_equal(0)

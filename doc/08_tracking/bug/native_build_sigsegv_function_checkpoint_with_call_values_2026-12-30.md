@@ -64,6 +64,15 @@ Managed Stage-2 binary `e00513b80dd8029ad12a272fbe13a6461ab1ba6f5c636662993a9759
 | 41 functions, calls used as values | `S2_V2` (post-#22462) | `SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=1` | passes (`SUM=40`, 0 SIGSEGV) |
 | `unit_function_value_use_spec.spl` (with 20-function single-module case) | `SEED` / rebuilt seed | default | passes (19/19) |
 
+## The workbench of simple-engineering with rc.91, 2026-12-31
+
+`src/main.spl` of `ormastes/simple-engineering`, `simple compile src/main.spl --format=native`, default checkpoint,
+linux-x86_64 in CI: rc.91 builds it in 4 of 4 runs (52830952797, 52841108943, 52846354510, 52840582922), its drawing window
+in 2 of 2, and all specs pass (52840582922). rc.90 stops with exit code 139 again (1 run, 52841108943). windows-x86_64, rc.91: builds, and
+all specs pass (52840582922). So the workbench has no fault of its own. The source has one line changed that rc.91 refuses for
+another reason (`text_index_receiver_refused_by_char_code_at_2026-12-31`). Its pins stay at rc.87 and rc.86, because rc.91
+makes it slower (`struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`).
+
 ## Open
 
 1. Build the `ormastes/simple-os` smoke (on `linux-aarch64` and CI `linux-x86_64`) and the `ormastes/simple-engineering` workbench with the first published RC that contains PR #22462. If only the workbench still crashes, it has its own fault. Close this row when all pass, and move the compiler pins (`rc.87`) in the workflows `ci.yml` and `release.yml` of `ormastes/simple-os`.
