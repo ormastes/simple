@@ -67,5 +67,10 @@ Found with 70 small native programs against release/1.0.0 and repaired with the 
 - `val a: any = t.0` with a member `f64?` printed `(false, 0.0)`;
 - `{"x": t.0}` as `Dict<text, any>` printed the option.
 
+One program that built before is refused now: `val t: (f64?, i64?) = (1.5, 4)`, then
+`t.0.to_text()`, stops with "unresolved method call: to_text". The release refuses the same
+call on a variable `f64?`, on a member of a returned tuple and on a member written `Some(1.5)`;
+only the plain member of a local literal got through. Write `"{t.0}"` or unwrap first.
+
 Not repaired, wrong before as well: `same<T>(t)` with a member `f64?` gives a number with the
 raw bits (`4609434218613702656` for 1.5). With a written `Some(1.5)` the release gives the same.
