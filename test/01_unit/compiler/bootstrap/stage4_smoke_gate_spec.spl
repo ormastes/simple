@@ -35,9 +35,10 @@ describe "bootstrap stage4 smoke gate":
         expect(smoke).to_contain("run_probe lint_clean 0")
         expect(smoke).to_contain("run_probe lint_deny 1")
         expect(smoke).to_contain("run_jsonl_probe lint_json_deny 1")
-        expect(smoke).to_contain("error=lint_json_aggregate_summary_wrong")
-        expect(smoke).to_contain("error=lint_json_non_json_line")
-        expect(smoke).to_contain("error=lint_json_human_output")
+        expect(smoke).to_contain("echo \"error=$1\"")
+        expect(smoke).to_contain("fail_smoke lint_json_aggregate_summary_wrong")
+        expect(smoke).to_contain("fail_smoke lint_json_non_json_line")
+        expect(smoke).to_contain("fail_smoke lint_json_human_output")
         expect(smoke).to_contain("run_json_probe duplicate_clean 0")
         expect(smoke).to_contain("run_json_probe duplicate_token_uncached 1")
         expect(smoke).to_contain("assert_duplicate_found_json duplicate_token_uncached token")
@@ -46,11 +47,11 @@ describe "bootstrap stage4 smoke gate":
         expect(smoke).to_contain("\"total_groups\": 1")
         expect(smoke).to_contain("bootstrap_essential_tools_smoke=true")
         expect(smoke).to_contain("usage: $0 [stage4-binary]")
-        expect(smoke).to_contain("error=conflicting_simple_binary_argument")
+        expect(smoke).to_contain("error_smoke \"conflicting_simple_binary_argument\"")
         expect(smoke).to_contain("SIMPLE_BINARY=$1")
         expect(smoke).to_not_contain("src/compiler_rust")
         expect(smoke).to_not_contain("bin/simple duplicate-check")
-        expect(cli).to_contain("return run_duplicate_check(filtered_args)")
+        expect(cli).to_contain("return optional_tool_dispatch_v1(\"duplicate-check\", _cli_args_from(filtered_args, 1))")
         expect(cli).to_not_contain("cli_run_file(\"src/compiler/90.tools/duplicate_check/main.spl\"")
 
     it "runs every maintained test surface for release bootstrap":
@@ -228,20 +229,20 @@ describe "bootstrap stage4 smoke gate":
         val async_tcp = rt_file_read_text("src/lib/nogc_async_mut/io/tcp.spl") ?? ""
 
         expect(parser).to_contain("while par_kind_get() == 160:")
-        # Retargeted 2026-11-12: ef70a79d5ad keeps each mixin name (with_names) for
-        # trait-impl recording instead of discarding it.
-        expect(parser).to_contain("parser_advance()\n                with_names.push(par_text_get())\n                parser_expect(6)")
+        # Retargeted: captures each comma-separated mixin name and optional ref tail
+        # into with_names and applied_mixins instead of discarding it.
+        expect(parser).to_contain("parser_advance()\n                val wn_name = par_text_get()\n                parser_expect(6)\n                val wn_ref = _parse_mixin_ref_tail(wn_name)\n                with_names.push(wn_name)")
         expect(async_tcp).to_contain("class AsyncTcpStream with AsyncRead, AsyncWrite, AsyncClose:")
 
     it "consumes optional suffixes after generic types":
         val parser = rt_file_read_text("src/compiler/10.frontend/core/parser.spl") ?? ""
         val sdn_value = rt_file_read_text("src/lib/common/sdn/value.spl") ?? ""
 
-        expect(parser).to_contain("return parser_absorb_optional_suffix(dict_tag)")
-        expect(parser).to_contain("return parser_absorb_optional_suffix(result_tag)")
-        # Retargeted 2026-11-12: 1f20215b28d registers a generic instance record
-        # for local and forward-declared generic heads instead of the bare base tag.
-        expect(parser).to_contain("return parser_absorb_optional_suffix(named_generic_instance_register(type_name, generic_arg_tags))")
+        expect(parser).to_contain("return parser_absorb_optional_suffix_for(dict_tag, allow_spaced_generics)")
+        expect(parser).to_contain("return parser_absorb_optional_suffix_for(result_tag, allow_spaced_generics)")
+        # Retargeted: registers a generic instance record for local and
+        # forward-declared generic heads and absorbs optional suffix via _for.
+        expect(parser).to_contain("return parser_absorb_optional_suffix_for(named_generic_instance_register(type_name, generic_arg_tags), allow_spaced_generics)")
         expect(sdn_value).to_contain("fn as_dict(self) -> Dict<text, SdnValue>?:")
 
     it "parses fat-arrow match arms with indented statement blocks":
@@ -264,13 +265,13 @@ describe "bootstrap stage4 smoke gate":
         val draw_ir = rt_file_read_text("src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl") ?? ""
 
         val init_pos: i64 = draw_ir.find("    var offscreen = eng\n    var offscreen_created = false\n") ?? -1
-        val select_pos: i64 = draw_ir.find("if eng.backend_name() != \"vulkan\" and eng.backend_name() != \"metal\" and depth == 0:") ?? -1
+        val select_pos: i64 = draw_ir.find("if (eng.backend_name() != \"vulkan\" and eng.backend_name() != \"metal\" and\n        eng.backend_name() != \"directx\" and eng.backend_name() != \"cuda_vulkan\" and\n        depth == 0):") ?? -1
         val guard_pos: i64 = draw_ir.find("    if not offscreen_created:\n") ?? -1
         expect(init_pos).to_be_greater_than(-1)
         expect(select_pos).to_be_greater_than(init_pos)
         expect(guard_pos).to_be_greater_than(select_pos)
-        # 470bf236ff9 added a pooled-Vulkan branch: three branches, each sets it.
-        expect(draw_ir.split("                offscreen_created = true\n").len()).to_equal(4)
+        # Four offscreen branches (software pooled, vulkan pooled, directx pooled, unpooled), each sets it.
+        expect(draw_ir.split("                offscreen_created = true\n").len()).to_equal(5)
         expect(draw_ir).to_not_contain("var pending_offscreen: Engine2D? = nil")
         expect(draw_ir).to_not_contain("var offscreen: Engine2D\n")
 

@@ -183,3 +183,24 @@ starts after it. That run then stopped by design (`per-file worker pool refused`
 asked for one worker; no full build was made. One run per boundary on a busy host: a baseline,
 not a regression limit. No optimization was made, so steps 2 to 4 of "Required next experiment"
 did not run.
+
+## 2026-12-31: step 2 exists; the thousand-import benchmark measures the walk again
+
+Kept open. The resolver itself was not changed. It now lives in
+`src/app/io/_CliCompile/native_build_closure.spl`; the line numbers above are old.
+
+- **Step 2** is `test/05_perf/compiler/driver/entry_closure_ordered_walk_contract_spec.spl`.
+  It starts the walk in a child process and compares exit status, the ordered path list
+  and the diagnostics with values derived by hand. Covered: repeated imports, a cached
+  miss, a numbered compiler directory, a library tier, one relative spelling from two
+  importers, a missing dotted import and two competing numbered directories. With the
+  import loop reversed it fails.
+- **`driver_entry_closure_actual_perf_spec.spl` did not measure the walk.** Its fixture
+  was inside the checkout, so the walk first took a source inventory of 68,369 files, and
+  the spec timed out before the first import. The fixture is outside the checkout now.
+- **Measurement** (seed interpreter, sha256 `680f5c658177...`, linux_x86_64, load about 17):
+  1000 files in 120.5 s, 100 to 163 ms per file in each block of 100. The cost per file
+  does not grow with the number of files. This describes the interpreted walk only and is
+  no Stage 4 timing.
+- **Still missing:** steps 3 and 4. They need a full CLI. The manifests of the published
+  linux-x86_64 prereleases rc.78 to rc.89 that have one list Phase 1 or nothing.

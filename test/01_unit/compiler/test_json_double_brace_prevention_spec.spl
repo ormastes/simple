@@ -1,0 +1,128 @@
+# Prevention spec for test_json_texts_lose_a_closing_brace_2026-12-23:
+# Repaired nested JSON test fixtures split adjacent closing braces (`}" + "}"`)
+# so double-quoted string literals never silently drop a `}` via the `}}`
+# brace-escape rule, while preserving intentional `{{`/`}}` escapes and
+# explicitly exempted files.
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.common.json.value.{json_parse_value_strict}
+
+fn _line_has_unpaired_double_close_in_string(line: text) -> bool:
+    val n = line.len()
+    var i = 0
+    while i < n:
+        val ch = line.slice(i, i + 1)
+        if ch == "#":
+            return false
+        if ch == "\"":
+            # Skip triple-quoted raw strings on single line
+            if i + 2 < n and line.slice(i, i + 3) == "\"\"\"":
+                return false
+            # Skip raw strings r"..."
+            if i > 0 and line.slice(i - 1, i) == "r":
+                val prev_ok = i == 1 or line.slice(i - 2, i - 1) == " " or line.slice(i - 2, i - 1) == "(" or line.slice(i - 2, i - 1) == "+" or line.slice(i - 2, i - 1) == ","
+                if prev_ok:
+                    var j = i + 1
+                    while j < n and line.slice(j, j + 1) != "\"":
+                        j = j + 1
+                    i = j + 1
+                    continue
+            var j = i + 1
+            var has_double_open = false
+            var has_collapsed_close = false
+            while j < n:
+                val c = line.slice(j, j + 1)
+                if c == "\\" and j + 1 < n:
+                    j = j + 2
+                    continue
+                if c == "\"":
+                    break
+                if c == "{":
+                    if j + 1 < n and line.slice(j + 1, j + 2) == "{":
+                        has_double_open = true
+                        j = j + 2
+                        continue
+                    if j + 1 < n and line.slice(j + 1, j + 2) == "}":
+                        j = j + 2
+                        continue
+                    # Skip {expr} interpolation if followed by identifier char
+                    if j + 1 < n:
+                        val nc = line.slice(j + 1, j + 2)
+                        val is_ident = (nc >= "a" and nc <= "z") or (nc >= "A" and nc <= "Z") or nc == "_"
+                        if is_ident:
+                            var depth = 1
+                            var k = j + 1
+                            while k < n and depth > 0:
+                                val kc = line.slice(k, k + 1)
+                                if kc == "\\" and k + 1 < n:
+                                    k = k + 2
+                                    continue
+                                if kc == "{":
+                                    depth = depth + 1
+                                elif kc == "}":
+                                    depth = depth - 1
+                                k = k + 1
+                            j = k
+                            continue
+                    j = j + 1
+                    continue
+                if c == "}":
+                    if j + 1 < n and line.slice(j + 1, j + 2) == "}":
+                        has_collapsed_close = true
+                        j = j + 2
+                        continue
+                j = j + 1
+            if has_collapsed_close and not has_double_open:
+                return true
+            i = j + 1
+            continue
+        i = i + 1
+    false
+
+fn _count_collapsed_lines(path: text) -> i64:
+    val src = file_read(path)
+    var count: i64 = 0
+    var in_triple = false
+    for line in src.split("\n"):
+        if in_triple:
+            if line.contains("\"\"\""):
+                in_triple = false
+            continue
+        val trimmed = line.trim()
+        if trimmed.starts_with("\"\"\""):
+            val rest = trimmed.slice(3, trimmed.len())
+            if not rest.contains("\"\"\""):
+                in_triple = true
+            continue
+        if _line_has_unpaired_double_close_in_string(line):
+            count = count + 1
+    count
+
+describe "repaired JSON test fixtures do not lose closing braces":
+    it "parses repaired nested JSON strings strictly across 2-, 3-, and 4-level objects":
+        step("Verify repaired closer concatenation yields valid strict JSON")
+        val two = "{\"params\":{\"name\":\"demo\"}" + "}"
+        val three = "{\"params\":{\"arguments\":{\"path\":\"src/main.spl\"}" + "}" + "}"
+        val four = "{\"a\":{\"b\":{\"c\":{\"d\":true}" + "}" + "}" + "}"
+        expect(json_parse_value_strict(two).is_ok()).to_equal(true)
+        expect(json_parse_value_strict(three).is_ok()).to_equal(true)
+        expect(json_parse_value_strict(four).is_ok()).to_equal(true)
+
+    it "has zero remaining collapsing }} JSON literals in repaired high-count and edge-case specs":
+        step("Scan representative repaired test files and the 3 formerly unrepaired files")
+        val checked_files = [
+            "test/01_unit/app/mcp/ctx_hooks_spec.spl",
+            "test/01_unit/app/mcp/health_tools_spec.spl",
+            "test/01_unit/app/mcp/mcp_tools_call_pretty_json_spec.spl",
+            "test/01_unit/app/mcp/mcp_windows_path_and_crlf_spec.spl",
+            "test/01_unit/app/simple_lsp_mcp/json_helpers_spec.spl",
+            "test/01_unit/app/lsp/definition_spec.spl",
+            "test/01_unit/lib/nogc_async_mut/container/providers/linux/engine_exec_codec_v3_spec.spl",
+            "test/01_unit/lib/text/text_unit_parity_scanner_spec.spl",
+            "test/03_system/gui/editor_controller_spec.spl",
+            "test/03_system/check/gui_renderdoc_feature_coverage_status_spec.spl",
+            "test/03_system/check/gui_web_2d_vulkan_setup_simple_bin_spec.spl",
+            "examples/05_stdlib/spipe/test/support/simple_provider_wave4_parity_probe.spl"
+        ]
+        for fp in checked_files:
+            expect(_count_collapsed_lines(fp)).to_equal(0)

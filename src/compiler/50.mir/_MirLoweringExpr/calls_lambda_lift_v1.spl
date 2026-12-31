@@ -854,17 +854,12 @@ impl MirLowering:
                 # repository lanes. Never admit a runtime-panic placeholder
                 # merely because this parent has no compact repository.
                 # Only a FATAL child error aborts the lift; non-fatal warnings
-                # (e.g. the staged no-default enum match diagnostic) are
-                # carried to the parent and the lift proceeds.
-                var lifted_child_fatal = false
-                for raw_error in lw.errors:
-                    val error: MirError = raw_error
-                    self.errors.push(error)
-                    if mir_error_is_fatal(error):
-                        lifted_child_fatal = true
-                if lifted_child_fatal:
+                # (e.g. the staged no-default enum match diagnostic) and
+                # advisories are carried to the parent and the lift proceeds.
+                if not self.absorb_lifted_diagnostics(lw.errors, lw.mir_advisories):
                     return None
                 val lifted_child_seen = lw.errors.len()
+                val lifted_advisories_seen = lw.mir_advisories.len()
                 if lw.builder.current_block_has_explicit_terminator():
                     # The body ended with `return`, which has already given its
                     # value: the branches of an Option would replace that exit.
@@ -910,18 +905,21 @@ impl MirLowering:
                     # reads the plain word.
                     result = lw.decode_runtime_value(result, MirType.i64())
                 # Only a FATAL child error aborts the lift; non-fatal warnings
-                # (e.g. the staged no-default enum match diagnostic) are
-                # carried to the parent and the lift proceeds.
-                var lifted_tail_fatal = false
+                # (e.g. the staged no-default enum match diagnostic) and
+                # advisories are carried to the parent and the lift proceeds.
+                var lifted_tail_errors: [MirError] = []
                 var lifted_child_idx = 0
                 for raw_error in lw.errors:
                     if lifted_child_idx >= lifted_child_seen:
-                        val error: MirError = raw_error
-                        self.errors.push(error)
-                        if mir_error_is_fatal(error):
-                            lifted_tail_fatal = true
+                        lifted_tail_errors = lifted_tail_errors.push(raw_error)
                     lifted_child_idx = lifted_child_idx + 1
-                if lifted_tail_fatal:
+                var lifted_tail_advisories: [MirError] = []
+                var lifted_adv_idx = 0
+                for raw_adv in lw.mir_advisories:
+                    if lifted_adv_idx >= lifted_advisories_seen:
+                        lifted_tail_advisories = lifted_tail_advisories.push(raw_adv)
+                    lifted_adv_idx = lifted_adv_idx + 1
+                if not self.absorb_lifted_diagnostics(lifted_tail_errors, lifted_tail_advisories):
                     return None
                 self.adopt_canonical_type_symbols_v1(lw.canonical_type_symbols, lw.canonical_type_symbol_names, lw.canonical_type_symbols_epoch)
                 self.symbol_write_ledger = mir_symbol_write_ledger_adopt(self.symbol_write_ledger, lw.symbol_write_ledger)

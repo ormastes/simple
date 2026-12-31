@@ -13,7 +13,7 @@ use compiler.driver.scv.compile_source_inventory.{
 use app.io.mod.{dir_create}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
-use std.io_runtime.{env_set, process_run}
+use std.io_runtime.{env_set, host_os, process_run}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait}
 use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, dir_exists, dir_list, dir_remove, file_exists}
 
@@ -236,6 +236,27 @@ describe "SCV chunk store":
         expect(dir_exists(snapshots + "/" + legacy)).to_equal(true)
         expect(dir_exists(snapshots + "/" + kept)).to_equal(true)
         dir_remove(root, true)
+
+    if host_os() == "windows":
+        skip("evicts no v2 snapshot through a linked snapshots folder", "makes links with /bin/sh and ln")
+    else:
+        it "evicts no v2 snapshot through a linked snapshots folder":
+            env_set("SIMPLE_SCV_SNAPSHOT_MAX", "4")
+            env_set("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S", "600")
+            val root = sweep_root("v2-link")
+            val snapshots = root + "/build/scv/snapshots"
+            val first = publish(root, "fn main() -> i64:\n    1\n")
+            val second = publish(root, "fn main() -> i64:\n    2\n")
+            val kept = second[second.rfind("/") + 1:]
+            val (_, _, code) = process_run("/bin/sh", ["-c", "mv '{snapshots}' '{root}/elsewhere' && ln -s '{root}/elsewhere' '{snapshots}'"])
+            expect(code).to_equal(0)
+            expect(scv_compile_snapshot_retain_newest_v2(root + "/build/scv", kept, 1, 0)).to_equal(0)
+            expect(file_exists(first + "/src/main.spl")).to_equal(true)
+            val (_, _, back) = process_run("/bin/sh", ["-c", "rm '{snapshots}' && mv '{root}/elsewhere' '{snapshots}'"])
+            expect(back).to_equal(0)
+            expect(scv_compile_snapshot_retain_newest_v2(root + "/build/scv", kept, 1, 0)).to_equal(1)
+            expect(dir_exists(first)).to_equal(false)
+            dir_remove(root, true)
 
     it "leaves a managed store and a store without snapshots alone":
         val (root, orphan) = store_with_orphan("managed")
