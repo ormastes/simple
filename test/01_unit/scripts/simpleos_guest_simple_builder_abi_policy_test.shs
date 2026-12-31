@@ -1,0 +1,64 @@
+#!/bin/sh
+# --validate-builder must select the canonical ABI policy itself. The receipt
+# verifier refuses an unset policy on purpose, so without a selection every
+# genuine Stage 2 admission was refused. The verifier here is a stub: this test
+# proves the selection and its refusals, not a real admission.
+set -eu
+unset SIMPLE_ABI_POLICY
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-builder-abi.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+fail() { echo "FAIL simpleos builder ABI policy: $*" >&2; exit 1; }
+
+root=$work/root
+manifest=$root/doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn
+mkdir -p "$root/scripts/os" "$root/scripts/lib" "$root/scripts/check/lib" \
+    "$(dirname -- "$manifest")" "$work/admitted"
+cp "$repo/scripts/os/provision_simpleos_guest_simple_fs.shs" "$root/scripts/os/"
+cp "$repo"/scripts/lib/host*.shs "$root/scripts/lib/"
+cp "$repo/doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn" "$manifest"
+cat > "$root/scripts/check/lib/bootstrap-stage3-provenance.shs" <<'FACADE'
+bootstrap_stage3_canonical_file() { [ -f "$1" ] && printf '%s\n' "$1"; }
+bootstrap_stage3_manifest_value() { sed -n "s/^$1=//p" "$2"; }
+bootstrap_stage3_verify_stage2_admission_receipt() {
+    printf '%s\n' "${SIMPLE_ABI_POLICY-unset}" >>"$BUILDER_ABI_SEEN"
+    [ "${SIMPLE_ABI_POLICY:-}" = v1 ] && [ "${BUILDER_ABI_RECEIPT_OK:-1}" = 1 ]
+}
+FACADE
+BUILDER_ABI_SEEN=$work/seen
+export BUILDER_ABI_SEEN
+: >"$work/admitted/simple"
+printf 'candidate_path=%s\n' "$work/admitted/simple" >"$work/admitted/admission.env"
+
+# usage: run [NAME=value ...]; sets rc, output in $work/out
+run() {
+    : >"$BUILDER_ABI_SEEN"
+    rc=0
+    env "$@" sh "$root/scripts/os/provision_simpleos_guest_simple_fs.shs" \
+        --validate-builder "$work/admitted/simple" "$work/admitted/admission.env" \
+        >"$work/out" 2>&1 || rc=$?
+}
+
+run
+[ "$rc" -eq 0 ] || { cat "$work/out" >&2; fail "unset policy: a good receipt was refused"; }
+[ "$(cat "$BUILDER_ABI_SEEN")" = v1 ] || fail "unset policy: verifier did not see v1"
+
+run SIMPLE_ABI_POLICY=v1
+[ "$rc" -eq 0 ] || fail "canonical policy was refused"
+
+run SIMPLE_ABI_POLICY=deferred
+[ "$rc" -ne 0 ] || fail "a policy that differs from canonical was accepted"
+grep -Fq 'SIMPLE_ABI_POLICY differs from canonical' "$work/out" || fail "refusal does not name the policy"
+[ ! -s "$BUILDER_ABI_SEEN" ] || fail "the verifier ran under a conflicting policy"
+
+run BUILDER_ABI_RECEIPT_OK=0
+[ "$rc" -ne 0 ] || fail "a receipt that the verifier refuses was accepted"
+grep -Fq 'builder admission authority chain invalid' "$work/out" || fail "receipt refusal lost its message"
+
+printf 'kernel_closure:\n' >"$manifest"
+run
+[ "$rc" -ne 0 ] || fail "a missing canonical policy was accepted"
+grep -Fq 'canonical ABI policy unavailable' "$work/out" || fail "missing policy is not named"
+
+echo 'simpleos_guest_simple_builder_abi_policy=pass cases=5'
