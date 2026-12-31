@@ -35,6 +35,17 @@ fn hir_stmt_kind_disc(k: StmtKind) -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(k)
 
+fn _hir_nil_literal_for_optional_join_v1(symbols: SymbolTable, expr: HirExpr) -> bool:
+    """True only for `nil`/`None` that is not a settled non-`Optional` value (e.g. user enum `Own.None`)."""
+    if not hir_value_is_nil_v1(expr): return false
+    if not expr.has_type_: return true
+    match expr.type_.kind:
+        case HirTypeKind.Optional(_) | HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: true
+        case HirTypeKind.Named(sym_id, _):
+            if val decl = symbols.get_symbol_raw(sym_id.id): decl.name == "Option"
+            else: false
+        case _: false
+
 # Statement Lowering
 # ============================================================================
 
@@ -693,6 +704,22 @@ impl HirLowering:
                         return sized_payload
                     if not binding_type_is_unknown(sized_payload) and hir_const_type_settled(sized_payload) and hir_types_equal(fallback_type, sized_payload):
                         return sized_payload
+                    # `a ?? b` over two optionals stays an optional.
+                    match fallback_type.kind:
+                        case HirTypeKind.Optional(present):
+                            if hir_types_equal(present, sized_payload) and self.binding_optional_enum_v1(fallback_type):
+                                return fallback_type
+                        case _: ()
+                    # `a ?? None` / `[mk(n)].first() ?? None` over an optional Result or enum
+                    # keeps its optional type so downstream match/unwrap knows the payload type
+                    # (native_untyped_err_payload_takes_module_mark_2026-12-31).
+                    if _hir_nil_literal_for_optional_join_v1(self.symbols, fallback):
+                        if self.binding_optional_enum_v1(sized_payload):
+                            return sized_payload
+                        if not binding_type_is_unknown(sized_payload):
+                            val opt_sized = HirType(kind: HirTypeKind.Optional(sized_payload), span: span)
+                            if self.binding_optional_enum_v1(opt_sized):
+                                return opt_sized
                     return unknown
                 val carrier: HirType = if left.has_type_ and hir_const_type_settled(left.type_):
                     left.type_
@@ -743,7 +770,7 @@ impl HirLowering:
                 val joined: HirType = self.binding_branch_join(source_kind, span)
                 if self.binding_joined_result(joined) and hir_const_type_settled(joined):
                     return joined
-                if binding_int_is_sized(joined):
+                if binding_int_is_sized(joined) or self.binding_optional_enum_v1(joined):
                     return joined
                 return unknown
             case HirExprKind.TupleLit(slots):
@@ -787,6 +814,8 @@ impl HirLowering:
             return unknown
         if val declared_return = hir_binding_direct_call_return_kind(source_kind, self.symbols):
             return declared_return
+        if val closure_return = self.binding_closure_optional_v1(source_kind):
+            return closure_return
         if val instantiated_direct = self.instantiated_direct_call_return_kind(source_kind):
             return instantiated_direct
         if val constructed_type = self.instantiated_constructor_type(source_kind, span):
@@ -795,6 +824,9 @@ impl HirLowering:
             return instantiated_return
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
             return method_return
+        val optional_read_elem = self.binding_optional_read_element(source_kind, span)
+        if self.binding_optional_enum_v1(optional_read_elem):
+            return optional_read_elem
         self.builtin_call_int_type_v1(source_kind, span)
 
     # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
@@ -889,10 +921,15 @@ impl HirLowering:
                     break
         if all_narrow_cast and code != 0:
             return HirType(kind: HirTypeKind.Array(element_type, None), span: span)
-        # Fallback: homogeneous settled nominal instances (e.g. `[Maker(n: 1)]`).
+        # Fallback: homogeneous settled nominal instances (e.g. `[Maker(n: 1)]`),
+        # or `Result<..>?` / `E?` values with `nil` between them.
         var named_elem = unknown
+        var has_nil = false
         for raw_element in elements:
             val element: HirExpr = raw_element
+            if _hir_nil_literal_for_optional_join_v1(self.symbols, element):
+                has_nil = true
+                continue
             val candidate: HirType = if element.has_type_:
                 element.type_
             else:
@@ -929,8 +966,18 @@ impl HirLowering:
                         named_elem = candidate
                     elif not hir_types_equal(named_elem, candidate):
                         return unknown
+                case HirTypeKind.Result(_, _):
+                    if not hir_const_type_settled(candidate):
+                        return unknown
+                    if binding_type_is_unknown(named_elem):
+                        named_elem = candidate
+                    elif not hir_types_equal(named_elem, candidate):
+                        return unknown
                 case _:
-                    return unknown
+                    if not self.binding_optional_enum_v1(candidate): return unknown
+                    if not binding_type_is_unknown(named_elem) and not hir_types_equal(named_elem, candidate): return unknown
+                    named_elem = candidate
+        if has_nil and not self.binding_optional_enum_v1(named_elem): return unknown
         if binding_type_is_unknown(named_elem): unknown else: HirType(kind: HirTypeKind.Array(named_elem, None), span: span)
 
     # Branch-tail / payload type for the `if` join (`type_` is read only when
@@ -2062,7 +2109,7 @@ impl HirLowering:
                 if match_ok and has_value_arm:
                     return joined_match
                 if match_types.len() > 0:
-                    return _binding_narrow_int_literal_join(match_kinds, match_types, span)
+                    return self.binding_literal_join_v1(match_kinds, match_types, span)
                 return unknown
             case HirExprKind.If(_, then_, else_):
                 val else_opt: HirBlock? = else_
@@ -2080,7 +2127,7 @@ impl HirLowering:
                     val joined_if: HirType = self.binding_join_type(then_type, else_type, span)
                     if not binding_type_is_unknown(joined_if):
                         return joined_if
-                    return _binding_narrow_int_literal_join([then_.value.kind, else_block.value.kind], [then_type, else_type], span)
+                    return self.binding_literal_join_v1([then_.value.kind, else_block.value.kind], [then_type, else_type], span)
             case HirExprKind.IfChain(arms, chain_else):
                 val chain_else_opt: HirBlock? = chain_else
                 if val chain_else_block = chain_else_opt:
@@ -2106,9 +2153,52 @@ impl HirLowering:
                         joined = self.binding_join_type(arm_type, joined, span)
                     if not binding_type_is_unknown(joined):
                         return joined
-                    return _binding_narrow_int_literal_join(chain_kinds, chain_types, span)
+                    return self.binding_literal_join_v1(chain_kinds, chain_types, span)
             case _: ()
         unknown
+
+    fn binding_optional_enum_v1(type_: HirType) -> bool:
+        """`Result<..>?` or `E?` with an enum `E`. A match, `if val` or unwrap opens such a value by its type;
+        untyped, it read the box of the optional as the enum, and an `Err` took the `Ok` arm
+        (match_on_undeclared_optional_result_reads_box_2026-12-31)."""
+        match type_.kind:
+            case HirTypeKind.Optional(present):
+                if not hir_const_type_settled(present): return false
+                match present.kind:
+                    case HirTypeKind.Result(_, _): true
+                    case HirTypeKind.Named(owner, _):
+                        if val declared = self.symbols.get_symbol_raw(owner.id): declared.kind == SymbolKind.Enum
+                        else: false
+                    case _: false
+            case _: false
+
+    fn binding_closure_optional_v1(call_kind: HirExprKind) -> HirType?:
+        """The `Result<..>?` or `E?` that a call of a closure variable returns by its declared `fn` type."""
+        match call_kind:
+            case HirExprKind.Call(callee, _, _):
+                val called = _hir_expr_symbol_or_invalid(callee.kind)
+                if not called.is_valid(): return None
+                if val variable = self.symbols.get_symbol_raw(called.id):
+                    if val signature = variable.type_:
+                        match signature.kind:
+                            case HirTypeKind.Function(_, result, _):
+                                if variable.generic_param_count == 0 and self.binding_optional_enum_v1(result): return result
+                            case _: ()
+            case _: ()
+        None
+
+    fn binding_literal_join_v1(kinds: [HirExprKind], types: [HirType], span: Span) -> HirType:
+        """Branches that differ by a literal: `None` beside a `Result<..>?` or an `E?`, else plain integers."""
+        var optional: HirType? = None
+        for index in 0..kinds.len():
+            val type_: HirType = types[index]
+            if self.binding_optional_enum_v1(type_):
+                if val other = optional:
+                    if not hir_types_equal(other, type_): return _binding_narrow_int_literal_join(kinds, types, span)
+                optional = type_
+            elif not _hir_nil_literal_for_optional_join_v1(self.symbols, HirExpr(kind: kinds[index], has_type_: not binding_type_is_unknown(type_), type_: type_, span: span)):
+                return _binding_narrow_int_literal_join(kinds, types, span)
+        optional ?? _binding_narrow_int_literal_join(kinds, types, span)
 
     fn binding_joined_result(joined: HirType) -> bool:
         match joined.kind:

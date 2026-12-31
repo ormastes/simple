@@ -495,7 +495,7 @@ impl MirLowering:
                 # describes the general fat-pointer text ABI instead, so it is not
                 # the static slot representation used by literal lowering.
                 case HirTypeKind.Str: Some(self.bootstrap_text_type())
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                     Some(self.lower_type(concrete_type))
                 case _: None
         else:
@@ -737,7 +737,12 @@ fn runtime_module_initializer_supported(const_: HirConst) -> bool:
         # admitted here, so lower_static emitted no static and every later
         # `G = x` died with "assignment target has no local binding".
         case NilLit: true
-        case StringLit(_, interps):
+        case StringLit(text_val, interps):
+            # A char-typed single-scalar literal folds to an i32 code point
+            # static constant (native_module_char_variable_does_not_build_2026-12-31)
+            # and needs no runtime string boxing.
+            if const_.type_.kind == HirTypeKind.Char and not string_literal_has_runtime_interpolations(interps):
+                return mir_single_scalar_code_point(text_val).is_none()
             # Any stored text slot needs a boxed runtime string, including
             # immutable exported values read through imported global storage.
             # Private immutable literals remain inlinable constants.
@@ -5566,7 +5571,11 @@ impl MirLowering:
                     case _: self.lower_type(const_.type_)
             case _:
                 match const_.value.kind:
-                    case StringLit(_, _): self.bootstrap_text_type()
+                    case StringLit(_, _):
+                        if const_.type_.kind == HirTypeKind.Char:
+                            MirType(kind: MirTypeKind.Char)
+                        else:
+                            self.bootstrap_text_type()
                     case Binary(_, _, _):
                         # A runtime module initializer overwrites this static
                         # later on the ordinary path, but bootstrap functions

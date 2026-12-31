@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_registration.spl
+"""
+Reproducer spec for `native_bounded_generic_function_value_crash_2026-12-31`:
+calling a trait-bounded generic function `fn k<T: Area>(x: T) -> f64` through a
+concrete function value `val f: fn(Sq) -> f64 = k` (both same-module and
+imported, with no direct call) must adapt `Sq` to the `Area` trait object
+instead of crashing at run time.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SAME_MODULE_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn main() -> i64:
+    val f: fn(Sq) -> f64 = k
+    print "{f(Sq(w: 3.5))}"
+    0
+"""
+
+val IMPORTED_OWN = r"""
+pub trait Area:
+    fn area() -> f64
+
+pub fn k<T: Area>(x: T) -> f64:
+    x.area()
+"""
+
+val IMPORTED_APP = r"""
+use bounded_fn_val_own.{Area, k}
+
+struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+fn main() -> i64:
+    val f: fn(Sq) -> f64 = k
+    print "{f(Sq(w: 3.5))}"
+    0
+"""
+
+describe "trait-bounded generic function called through a concrete function value":
+    it "runs without crashing in a single module with no direct call":
+        val out = native_program_output(SAME_MODULE_PROG, "bounded_generic_fn_val_same_mod")
+        expect(out.trim()).to_equal("12.25")
+
+    it "runs without crashing when imported with no direct call":
+        val out = native_modules_output(
+            ["bounded_fn_val_own", "bounded_fn_val_app"],
+            [IMPORTED_OWN, IMPORTED_APP],
+            "bounded_generic_fn_val_imported"
+        )
+        expect(out.trim()).to_equal("12.25")
