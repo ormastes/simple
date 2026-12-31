@@ -1162,28 +1162,30 @@ impl Lowerer {
             return false;
         }
         let differ = |x: &TypeId, y: &TypeId| self.type_arguments_conflict(*x, *y, depth + 1);
+        if let (Some(x), Some(y)) = (self.option_payload(a), self.option_payload(b)) {
+            return differ(&x, &y);
+        }
         match (ta, tb) {
             (HirType::Array { size: Some(0), .. }, _) | (_, HirType::Array { size: Some(0), .. }) => false,
             (HirType::Array { element: x, .. }, HirType::Array { element: y, .. }) => differ(x, y),
             (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
                 differ(ka, kb) || differ(va, vb)
             }
-            (HirType::Tuple(xs), HirType::Tuple(ys)) => xs.iter().zip(ys).any(|(x, y)| differ(x, y)),
+            (HirType::Tuple(xs), HirType::Tuple(ys)) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y))
+            }
             (HirType::Function { params: xs, ret: x }, HirType::Function { params: ys, ret: y }) => {
-                xs.iter().zip(ys).any(|(x, y)| differ(x, y)) || differ(x, y)
+                xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| differ(x, y)) || differ(x, y)
             }
             (HirType::Pointer { inner: x, .. }, HirType::Pointer { inner: y, .. }) => differ(x, y),
-            (HirType::Struct { type_bindings: xs, .. }, HirType::Struct { type_bindings: ys, .. })
-            | (HirType::Enum { type_bindings: xs, .. }, HirType::Enum { type_bindings: ys, .. }) => {
+            (HirType::Struct { name: n, type_bindings: xs, .. }, HirType::Struct { name: m, type_bindings: ys, .. })
+            | (HirType::Enum { name: n, type_bindings: xs, .. }, HirType::Enum { name: m, type_bindings: ys, .. })
+                if n == m =>
+            {
                 xs.iter().any(|(name, x)| ys.get(name).is_some_and(|y| differ(x, y)))
             }
-            // A scalar in a container is not converted.
-            (HirType::Int { .. } | HirType::Float { .. } | HirType::Bool | HirType::Char | HirType::String, _)
-                if depth > 0 =>
-            {
-                !self.fn_positions_unify(a, b)
-            }
-            _ => false,
+            // The contents of a container are not converted.
+            _ => depth > 0 && !self.fn_positions_unify(a, b),
         }
     }
 
