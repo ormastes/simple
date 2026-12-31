@@ -1,0 +1,96 @@
+"""Optional central incident reporting; everything is off unless started by hand.
+
+  serve  --spool DIR --port N
+  queue  --spool DIR --outbox DIR --repo OWNER/NAME --occurrence ID --bug ID --state STATE [--regression-test ID]
+  work   --outbox DIR --repo OWNER/NAME [--publish disabled|dry-run|private|human-approved]
+
+`serve` reads SIMPLE_INCIDENT_INGEST_TOKEN and refuses to start when a GitHub
+credential is in its environment. Only `work` in an authorized mode reads
+SIMPLE_INCIDENT_GITHUB_TOKEN. Run them as separate accounts.
+"""
+
+use app.incident_report.github_exchange.{HttpsGitHubExchangeV1}
+use app.incident_report.github_worker.{
+    GITHUB_WORKER_SETTLE_US, GitHubWorkerConfigV1, github_worker_pass_v1, github_worker_preview_v1
+}
+use app.incident_report.publication.{incident_queue_publication_v1}
+use app.incident_report.server.{incident_server_config_from_env_v1, incident_server_serve_v1}
+use std.cli.cli_util.{get_cli_args}
+use std.common.incident.github_adapter_v1.{
+    GitHubPolicyV1, GitHubPublishModeV1, github_default_policy_v1, github_target_state_parse
+}
+use std.common.incident.model_v1.{OccurrenceIdV1}
+use std.common.incident.outbox_v1.{OutboxTimestampUsV1}
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.incident.outbox_store_v1.{OutboxEnqueueOutcomeV1}
+
+fn _flag(argv: [text], name: text, fallback: text) -> text:
+    var i = 0
+    while i + 1 < argv.len():
+        if argv[i] == name:
+            return argv[i + 1]
+        i = i + 1
+    fallback
+
+pub fn incident_publish_mode_parse_v1(raw: text) -> GitHubPublishModeV1?:
+    match raw:
+        case "disabled": Some(GitHubPublishModeV1.Disabled)
+        case "dry-run": Some(GitHubPublishModeV1.DryRun)
+        case "private": Some(GitHubPublishModeV1.AuthorizedPrivate)
+        case "human-approved": Some(GitHubPublishModeV1.AuthorizedHumanApproved)
+        case _: None
+
+fn _serve(argv: [text]) -> Result<(), text>:
+    val port = _flag(argv, "--port", "").parse_i64() ?? 0
+    val config = incident_server_config_from_env_v1(_flag(argv, "--spool", ""), port as i32)?
+    print "incident server: 127.0.0.1:{port}"
+    incident_server_serve_v1(config, "incident ingest on loopback behind a TLS proxy")
+
+fn _queue(argv: [text]) -> Result<(), text>:
+    val outbox_dir = _flag(argv, "--outbox", "")
+    if outbox_dir == "":
+        return Err("--outbox is required")
+    val state = match github_target_state_parse(_flag(argv, "--state", "")):
+        case Some(value): value
+        case None: return Err("--state must be open, investigating, confirmed, fixed, closed or wontfix")
+    val outcome = incident_queue_publication_v1(_flag(argv, "--spool", ""), outbox_dir,
+        github_default_policy_v1(_flag(argv, "--repo", "")),
+        OccurrenceIdV1(value: _flag(argv, "--occurrence", "")), _flag(argv, "--bug", ""), state,
+        _flag(argv, "--regression-test", ""), OutboxTimestampUsV1(value: time_now_unix_micros()))?
+    print(if outcome == OutboxEnqueueOutcomeV1.Queued: "queued" else: "already queued")
+    Ok(())
+
+fn _work(argv: [text]) -> Result<(), text>:
+    val mode = match incident_publish_mode_parse_v1(_flag(argv, "--publish", "disabled")):
+        case Some(value): value
+        case None: return Err("--publish must be disabled, dry-run, private or human-approved")
+    val base = github_default_policy_v1(_flag(argv, "--repo", ""))
+    val config = GitHubWorkerConfigV1(outbox_dir: _flag(argv, "--outbox", ""),
+        policy: GitHubPolicyV1(mode: mode, repo: base.repo, label_prefix: base.label_prefix),
+        settle_us: GITHUB_WORKER_SETTLE_US)
+    if config.outbox_dir == "":
+        return Err("--outbox is required")
+    if mode == GitHubPublishModeV1.DryRun:
+        for draft in github_worker_preview_v1(config):
+            print "--- {draft.title}\n{draft.body}"
+        return Ok(())
+    val exchange = HttpsGitHubExchangeV1.from_env(mode)?
+    val report = github_worker_pass_v1(config, exchange, time_now_unix_micros)
+    print "created={report.created} updated={report.updated} linked={report.linked} held={report.held} failed={report.failed} blocked={report.blocked}"
+    if report.stopped != "":
+        return Err("pass stopped: {report.stopped}")
+    Ok(())
+
+fn main() -> i64:
+    val argv = get_cli_args()
+    val command = if argv.len() > 0: argv[0] else: ""
+    val result: Result<(), text> = match command:
+        case "serve": _serve(argv)
+        case "queue": _queue(argv)
+        case "work": _work(argv)
+        case _: Err("usage: incident_report serve|queue|work (see src/app/incident_report/main.spl)")
+    match result:
+        case Ok(_): 0
+        case Err(reason):
+            eprint "incident_report: {reason}"
+            1

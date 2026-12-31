@@ -1,0 +1,121 @@
+"""Curated GitHub publication requests: payload codec and operator-side queue.
+
+An operator queues one stored occurrence under a curated bug id; nothing here is
+reachable from the ingest server, sees a credential or uses the network.
+"""
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.incident.github_adapter_v1.{
+    GitHubIssueRefV1, GitHubOutboxUncertaintyV1, GitHubPolicyV1, GitHubPublicationInputV1,
+    GitHubPublishModeV1, GitHubReconcileActionV1, GitHubTargetStateV1,
+    github_idempotency_key_v1, github_plan_publication_v1,
+    github_target_state_parse, github_target_state_to_text
+}
+use std.common.incident.model_v1.{IncidentRecordV1, OccurrenceIdV1, incident_evidence_quality_to_text}
+use std.common.incident.outbox_v1.{
+    IdempotencyKeyV1, OutboxEntryIdV1, OutboxStatusV1, OutboxTimestampUsV1,
+    default_outbox_backoff_policy_v1, outbox_new_pending_v1
+}
+use std.common.incident.sdn_codec_v1.{incident_decode_sdn_v1, incident_encode_sdn_v1}
+use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceReadOneStatusV1, OccurrenceStoreV1}
+use std.nogc_sync_mut.incident.outbox_store_v1.{OutboxEnqueueOutcomeV1, OutboxStoreV1}
+
+const _HEADER: text = "github_publication_v1 |target_state, regression_test_id|"
+
+pub struct IncidentPublicationV1:
+    target_state: GitHubTargetStateV1
+    regression_test_id: text
+    record: IncidentRecordV1
+
+pub fn incident_publication_encode_v1(publication: IncidentPublicationV1) -> Result<text, text>:
+    val test_id = publication.regression_test_id
+    if test_id.contains(",") or test_id.contains("\n") or test_id.contains("\r") or test_id.trim() != test_id:
+        return Err("invalid regression_test_id")
+    val record_sdn = incident_encode_sdn_v1(publication.record)?
+    Ok(_HEADER + "\n    " + github_target_state_to_text(publication.target_state) + ", " + test_id + "\n" + record_sdn)
+
+pub fn incident_publication_decode_v1(payload: text) -> Result<IncidentPublicationV1, text>:
+    val lines = payload.split("\n")
+    if lines.len() < 3 or lines[0] != _HEADER:
+        return Err("missing github_publication_v1 header")
+    val cells = lines[1].split(",")
+    if cells.len() != 2:
+        return Err("github_publication_v1 row expected 2 columns")
+    val state = match github_target_state_parse(cells[0]):
+        case Some(value): value
+        case None: return Err("unknown github target_state")
+    val record = incident_decode_sdn_v1(lines[2:].join("\n"))?
+    Ok(IncidentPublicationV1(target_state: state, regression_test_id: cells[1].trim(), record: record))
+
+pub fn incident_publication_input_v1(
+    publication: IncidentPublicationV1,
+    existing_issue: GitHubIssueRefV1?,
+    outbox_status: OutboxStatusV1?
+) -> GitHubPublicationInputV1:
+    val record = publication.record
+    GitHubPublicationInputV1(
+        bug_id: record.bug_id,
+        fingerprint: record.fingerprint,
+        title: "",
+        summary: record.summary,
+        component: record.component,
+        severity: record.severity,
+        target_state: publication.target_state,
+        regression_test_id: publication.regression_test_id,
+        normalized_frames: record.normalized_frames,
+        evidence_lines: [
+            "Build: {record.build_id}",
+            "Target: {record.target_triple}",
+            "Engine: {record.actual_engine}",
+            "Evidence quality: {incident_evidence_quality_to_text(record.evidence_quality)}"
+        ],
+        existing_issue: existing_issue,
+        outbox_uncertainty: GitHubOutboxUncertaintyV1.Clear,
+        outbox_status: outbox_status,
+        reconcile_note: ""
+    )
+
+pub fn incident_queue_publication_v1(
+    spool_dir: text,
+    outbox_dir: text,
+    policy: GitHubPolicyV1,
+    occurrence_id: OccurrenceIdV1,
+    bug_id: text,
+    target_state: GitHubTargetStateV1,
+    regression_test_id: text,
+    now_us: OutboxTimestampUsV1
+) -> Result<OutboxEnqueueOutcomeV1, text>:
+    """Queue one publication. The worker decides about delivery under its own policy."""
+    var record = match OccurrenceStoreV1.default_at(spool_dir).get_occurrence_readonly(occurrence_id):
+        case OccurrenceReadOneStatusV1.Found(found): found
+        case _: return Err("occurrence not found or unreadable")
+    record.bug_id = bug_id
+    # The raw event tail stays local; an issue carries only curated fields.
+    record.event_tail = []
+    val publication = IncidentPublicationV1(
+        target_state: target_state, regression_test_id: regression_test_id, record: record)
+    val preview_policy = GitHubPolicyV1(
+        mode: GitHubPublishModeV1.DryRun, repo: policy.repo, label_prefix: policy.label_prefix)
+    match github_plan_publication_v1(preview_policy, incident_publication_input_v1(publication, None, None)):
+        case GitHubReconcileActionV1.DryRunPreview(_): pass
+        case GitHubReconcileActionV1.BlockedPolicy(reason): return Err(reason)
+        case _: return Err("publication was not planned")
+    val issue_key = github_idempotency_key_v1(policy.repo, bug_id)
+    # Issue bodies carry the MASKED key. A key the mask rewrites would make
+    # different bugs share one marker, so it is refused here.
+    if secret_mask_text_v1(issue_key) != issue_key:
+        return Err("repo and bug_id form a secret-shaped idempotency key")
+    # One creation request per bug, whatever the occurrence. A later transition
+    # is one request per state and occurrence, so a recurrence can be published.
+    val state_name = github_target_state_to_text(target_state)
+    val key = if target_state == GitHubTargetStateV1.Open: issue_key else: "{issue_key}:{state_name}:{occurrence_id.value}"
+    val payload = secret_mask_text_v1(incident_publication_encode_v1(publication)?)
+    # The store masks the payload again; prove the masked form still decodes.
+    incident_publication_decode_v1(payload)?
+    val entry = outbox_new_pending_v1(
+        OutboxEntryIdV1(value: "gh-" + sha256_u8_hex(key.bytes())),
+        IdempotencyKeyV1(value: key), occurrence_id, "github:" + policy.repo.value,
+        payload, now_us, default_outbox_backoff_policy_v1().max_retries)?
+    var store = OutboxStoreV1.default_at(outbox_dir)
+    store.enqueue(entry)
