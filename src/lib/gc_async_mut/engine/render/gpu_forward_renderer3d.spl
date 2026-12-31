@@ -1,0 +1,326 @@
+# GPU forward 3D renderer — ForwardRenderer3D's picture from the graphics card
+#
+# Draws the same scene graph with the same lighting as ForwardRenderer3D, but
+# lights the vertices and fills the triangles on the GPU through Vulkan. It runs
+# without a window and keeps the image for reading. There is no CPU fallback:
+# without a usable GPU, create returns the reason.
+#
+# The picture differs from the CPU renderer's in three ways:
+#   - Pixels on the edge of a triangle follow the GPU's fill rule.
+#   - Colours can be off by one step of 255, from 32-bit floats.
+#   - Triangles reaching behind the camera are cut at the near plane. The CPU
+#     renderer does not cut them.
+#
+# Meshes stay on the GPU between frames. They are sent again only when a mesh
+# was added, removed or changed. Moving nodes, lights or the camera is cheap.
+#
+# Usage:
+#   val renderer = GpuForwardRenderer3D.create(640, 480)?
+#   renderer.render_scene(nodes, components, camera_id)?
+#   val pixels = renderer.get_pixels()
+#   renderer.destroy()
+
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Mat4, Vec3}
+use std.nogc_async_mut.engine.component.mesh.{MeshData}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
+use std.nogc_async_mut.engine.render.renderer3d.{collect_light_instances}
+use std.nogc_async_mut.engine.render.types.{DrawStats}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
+use std.gc_async_mut.engine.render.forward_shaders3d.{
+    FORWARD_VERTEX_FLOATS, forward_vertex_shader, forward_fragment_shader
+}
+use std.gc_async_mut.gpu.vulkan.vk_compute.{
+    VkDevice, VkBuffer, vk_open, vk_close, vk_buffer_alloc, vk_buffer_alloc_for, vk_buffer_free, vk_buffer_upload_bytes,
+    vk_f32_bytes, vk_u32, VK_USAGE_INDEX, VK_MEMORY_DEVICE_MAPPED
+}
+use std.gc_async_mut.gpu.vulkan.vk_graphics.{
+    VkTarget, VkMeshPipeline, VkDrawCall, vk_target_create, vk_target_destroy, vk_target_read,
+    vk_mesh_pipeline, vk_mesh_pipeline_destroy, vk_draw
+}
+
+class _SceneMesh:
+    mesh: MeshData
+    material: Material3D
+    model: Mat4
+
+class _GpuGeometry:
+    """Every mesh of the scene in one vertex and one index buffer."""
+    # What the buffers were filled from, to notice changes
+    values: [f64]
+    sources: [i64]
+    # Per mesh: first index, number of indices, first vertex
+    ranges: [i64]
+    vertices: VkBuffer
+    indices: VkBuffer
+
+class GpuForwardRenderer3D:
+    width: i64
+    height: i64
+    clear_color: EngineColor
+    stats: DrawStats
+    # How often meshes were sent to the GPU
+    uploads: i64
+    dev: VkDevice
+    target: VkTarget
+    pipeline: VkMeshPipeline
+    geometry: _GpuGeometry
+    frame: VkBuffer
+
+impl GpuForwardRenderer3D:
+    static fn create(width: i64, height: i64) -> Result<GpuForwardRenderer3D, text>:
+        """Open the GPU and make an image of 1 to 8192 pixels a side."""
+        val dev = vk_open()?
+        match _create_on(dev, width, height):
+            case Ok(renderer): Ok(renderer)
+            case Err(e):
+                # ponytail: buffers made before the error stay allocated until
+                # the process ends. Free them if callers retry in a loop.
+                vk_close(dev)
+                Err(e)
+
+    fn device_name() -> text:
+        self.dev.name
+
+    me render_scene(nodes: NodeStore3D, components: ComponentRegistry3D, camera_node_id: NodeId) -> Result<DrawStats, text>:
+        """Clear the image, draw every mesh and wait until the GPU is done."""
+        self.stats = DrawStats.zero()
+        var values: [f64] = [0.0, 0.0, 0.0, 0.0]
+        var draws: [VkDrawCall] = []
+        if val Some(camera) = components.get_camera(camera_node_id):
+            val pose = get_world_transform_3d(nodes, camera_node_id)
+            val view_proj = camera.projection_matrix().mul(camera.view_matrix(pose))
+            values = [pose.position.x, pose.position.y, pose.position.z]
+            _push_lights(values, nodes, components)
+            val meshes = _collect_meshes(nodes, components)
+            self._keep_geometry(meshes)?
+            var i = 0
+            while i < meshes.len():
+                val count = self.geometry.ranges[i * 3 + 1]
+                _push_draw(values, view_proj.mul(meshes[i].model), meshes[i])
+                draws.push(VkDrawCall(
+                    index_count: count, first_index: self.geometry.ranges[i * 3],
+                    vertex_offset: self.geometry.ranges[i * 3 + 2], instance: i
+                ))
+                self.stats = DrawStats(
+                    draw_calls: self.stats.draw_calls + 1,
+                    triangles: self.stats.triangles + count / 3,
+                    vertices: self.stats.vertices + meshes[i].mesh.vertices.len()
+                )
+                i = i + 1
+        val bytes = vk_f32_bytes(values)
+        if self.frame.n < values.len():
+            val larger = vk_buffer_alloc(self.dev, values.len() * 2)?
+            vk_buffer_free(self.dev, self.frame)
+            self.frame = larger
+        vk_buffer_upload_bytes(self.dev, self.frame, 0, bytes, 0, bytes.len())?
+        val c = self.clear_color.to_rgba8()
+        val clear = [c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0, c.a.to_f64() / 255.0]
+        vk_draw(self.dev, self.target, self.pipeline, [self.geometry.vertices, self.frame], self.geometry.indices, draws, clear)?
+        Ok(self.stats)
+
+    fn get_rgba() -> Result<[u8], text>:
+        """The last image: red, green, blue, alpha bytes, top row first."""
+        vk_target_read(self.dev, self.target)
+
+    fn get_pixels() -> Result<[i64], text>:
+        """The last image, packed like ForwardRenderer3D.get_pixels."""
+        val rgba = self.get_rgba()?
+        var out: [i64] = [0; self.width * self.height]
+        var i = 0
+        while i < out.len():
+            val at = i * 4
+            out[i] = (rgba[at] as i64) * 16777216 + (rgba[at + 1] as i64) * 65536 + (rgba[at + 2] as i64) * 256 + (rgba[at + 3] as i64)
+            i = i + 1
+        Ok(out)
+
+    me resize(width: i64, height: i64) -> Result<i64, text>:
+        """Replace the image. After an error the renderer still has the old one."""
+        val target = vk_target_create(self.dev, width, height)?
+        match vk_mesh_pipeline(self.dev, target, forward_vertex_shader(), forward_fragment_shader(), 2):
+            case Err(e):
+                vk_target_destroy(self.dev, target)
+                Err(e)
+            case Ok(pipeline):
+                vk_mesh_pipeline_destroy(self.dev, self.pipeline)
+                vk_target_destroy(self.dev, self.target)
+                self.target = target
+                self.pipeline = pipeline
+                self.width = width
+                self.height = height
+                Ok(0)
+
+    me destroy():
+        """Release the GPU. The renderer must not be used afterwards."""
+        vk_mesh_pipeline_destroy(self.dev, self.pipeline)
+        vk_target_destroy(self.dev, self.target)
+        vk_buffer_free(self.dev, self.geometry.vertices)
+        vk_buffer_free(self.dev, self.geometry.indices)
+        vk_buffer_free(self.dev, self.frame)
+        vk_close(self.dev)
+
+    me _keep_geometry(meshes: [_SceneMesh]) -> Result<i64, text>:
+        """Send all meshes to the GPU unless it already has exactly these."""
+        # ponytail: one changed mesh sends all of them again. Give each mesh its
+        # own range when scenes deform meshes every frame.
+        if _is_same_geometry(self.geometry, meshes):
+            return Ok(0)
+        var values: [f64] = []
+        var sources: [i64] = []
+        var ranges: [i64] = []
+        var kept: [i64] = []
+        for item in meshes:
+            val count = item.mesh.vertices.len()
+            ranges.push(kept.len())
+            val first_vertex = values.len() / FORWARD_VERTEX_FLOATS
+            for v in item.mesh.vertices:
+                values.push(v.position.x)
+                values.push(v.position.y)
+                values.push(v.position.z)
+                values.push(v.normal.x)
+                values.push(v.normal.y)
+                values.push(v.normal.z)
+            val ix = item.mesh.indices
+            sources.push(count)
+            sources.push(ix.len())
+            for i in ix:
+                sources.push(i)
+            val before = kept.len()
+            var t = 0
+            while t + 2 < ix.len():
+                # Leave out triangles that refer to missing vertices
+                if _is_index(ix[t], count) and _is_index(ix[t + 1], count) and _is_index(ix[t + 2], count):
+                    kept.push(ix[t])
+                    kept.push(ix[t + 1])
+                    kept.push(ix[t + 2])
+                t = t + 3
+            ranges.push(kept.len() - before)
+            ranges.push(first_vertex)
+        val vertices = vk_buffer_alloc(self.dev, values.len())?
+        match _fill_buffers(self.dev, vertices, values, kept):
+            case Err(e):
+                vk_buffer_free(self.dev, vertices)
+                Err(e)
+            case Ok(indices):
+                vk_buffer_free(self.dev, self.geometry.vertices)
+                vk_buffer_free(self.dev, self.geometry.indices)
+                self.geometry = _GpuGeometry(values: values, sources: sources, ranges: ranges, vertices: vertices, indices: indices)
+                self.uploads = self.uploads + 1
+                Ok(0)
+
+fn _fill_buffers(dev: VkDevice, vertices: VkBuffer, values: [f64], indices: [i64]) -> Result<VkBuffer, text>:
+    """Send the vertices, then make and fill the index buffer."""
+    val bytes = vk_f32_bytes(values)
+    vk_buffer_upload_bytes(dev, vertices, 0, bytes, 0, bytes.len())?
+    _index_buffer(dev, indices)
+
+fn _create_on(dev: VkDevice, width: i64, height: i64) -> Result<GpuForwardRenderer3D, text>:
+    val target = vk_target_create(dev, width, height)?
+    val pipeline = vk_mesh_pipeline(dev, target, forward_vertex_shader(), forward_fragment_shader(), 2)?
+    val vertices = vk_buffer_alloc(dev, 0)?
+    val indices = _index_buffer(dev, [])?
+    val frame = vk_buffer_alloc(dev, 256)?
+    Ok(GpuForwardRenderer3D(
+        width: width, height: height,
+        clear_color: EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0),
+        stats: DrawStats.zero(), uploads: 0, dev: dev, target: target, pipeline: pipeline,
+        geometry: _GpuGeometry(values: [], sources: [], ranges: [], vertices: vertices, indices: indices),
+        frame: frame
+    ))
+
+fn _index_buffer(dev: VkDevice, indices: [i64]) -> Result<VkBuffer, text>:
+    val buffer = vk_buffer_alloc_for(dev, indices.len(), VK_USAGE_INDEX, VK_MEMORY_DEVICE_MAPPED)?
+    var bytes: [u8] = []
+    for i in indices:
+        bytes.push((i & 255) as u8)
+        bytes.push(((i >> 8) & 255) as u8)
+        bytes.push(((i >> 16) & 255) as u8)
+        bytes.push(((i >> 24) & 255) as u8)
+    vk_buffer_upload_bytes(dev, buffer, 0, bytes, 0, bytes.len())?
+    Ok(buffer)
+
+fn _is_index(i: i64, count: i64) -> bool:
+    i >= 0 and i < count
+
+fn _is_same_geometry(have: _GpuGeometry, meshes: [_SceneMesh]) -> bool:
+    if have.ranges.len() != meshes.len() * 3:
+        return false
+    var at = 0
+    var from = 0
+    for item in meshes:
+        val verts = item.mesh.vertices
+        val ix = item.mesh.indices
+        if from + 2 > have.sources.len() or have.sources[from] != verts.len() or have.sources[from + 1] != ix.len():
+            return false
+        from = from + 2
+        for i in ix:
+            if have.sources[from] != i:
+                return false
+            from = from + 1
+        for v in verts:
+            val p = v.position
+            val n = v.normal
+            if have.values[at] != p.x or have.values[at + 1] != p.y or have.values[at + 2] != p.z
+                or have.values[at + 3] != n.x or have.values[at + 4] != n.y or have.values[at + 5] != n.z:
+                return false
+            at = at + FORWARD_VERTEX_FLOATS
+    true
+
+fn _collect_meshes(nodes: NodeStore3D, components: ComponentRegistry3D) -> [_SceneMesh]:
+    """Every mesh in the order ForwardRenderer3D draws them."""
+    var out: [_SceneMesh] = []
+    for key in components.entries.keys():
+        for comp in components.entries[key]:
+            match comp:
+                Component3D.Mesh(mesh, material):
+                    var model = Mat4.identity()
+                    if key >= 0 and key < nodes.nodes.len():
+                        if val Some(node) = nodes.nodes[key]:
+                            model = get_world_transform_3d(nodes, node.id).to_mat4()
+                    out.push(_SceneMesh(mesh: mesh, material: material, model: model))
+                _:
+                    pass_dn
+    out
+
+fn _push_lights(mut values: [f64], nodes: NodeStore3D, components: ComponentRegistry3D):
+    """Append the number of lights and their values, see forward_shaders3d."""
+    val lights = collect_light_instances(nodes, components)
+    values.push(lights.len().to_f64())
+    for light in lights:
+        val data = light.data
+        val axis = light.world_direction.normalized()
+        values.push(data.light_type.to_f64())
+        values.push(data.intensity)
+        values.push(data.range)
+        values.push(data.inner_cone)
+        values.push(data.outer_cone)
+        values.push(data.color.r)
+        values.push(data.color.g)
+        values.push(data.color.b)
+        values.push(light.world_position.x)
+        values.push(light.world_position.y)
+        values.push(light.world_position.z)
+        values.push(axis.x)
+        values.push(axis.y)
+        values.push(axis.z)
+
+fn _push_draw(mut values: [f64], mvp: Mat4, item: _SceneMesh):
+    for v in mvp.data:
+        values.push(v)
+    for i in 0..12:
+        values.push(item.model.data[i])
+    val material = item.material
+    values.push(material.albedo.r)
+    values.push(material.albedo.g)
+    values.push(material.albedo.b)
+    values.push(material.albedo.a)
+    values.push(match material.material_type:
+        MaterialType3D.Unlit: 1.0
+        _: 0.0)
+    val roughness = material.roughness
+    val safe = if roughness < 0.0 or roughness != roughness: 0.0 else: roughness
+    values.push(32.0 / (safe + 0.001))
+
+export GpuForwardRenderer3D
