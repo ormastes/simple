@@ -52,6 +52,12 @@ Own process knowledge for the two renderers behind `Engine3D` windows:
 - Changes to meshes are found by reading all of them each frame. In native code
   `val a = object.array` copies the array, an argument does not: that made one frame
   of 524,288 triangles take 300 ms instead of a few.
+- `GpuPainter3D` (`gc_async_mut/engine/core/gpu_painter3d.spl`) puts GPU frames into
+  `engine.renderer`, so windows and PBR work unchanged. It is opt-in and lives on the
+  gc side because the engine core must not import it. Repacking the picture into
+  `[i64]` takes most of its time (25 ms at 1080p); showing the GPU image directly in the
+  window is the way to remove that.
+- `GameLoop3D` needs a native build even without a window: it polls SDL.
 - Run the benchmark compiled after every change, not only the spec. The spec is
   interpreted and missed a crash: two modules had a private function of the same name,
   and compiled code called the wrong one. Hence the `_emit_` names in the shaders.
