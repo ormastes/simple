@@ -1,6 +1,6 @@
 # The text of an element is lost when a script changes its children
 
-Status: open (the main case is repaired, two related ones are left)
+Status: closed (2026-12-31; all three cases repaired and verified)
 Found: 2026-12-31, while `insertAdjacentHTML` was added.
 
 An element that comes from the page has only its child elements in `childNodes`. Its own text is
@@ -11,21 +11,19 @@ new content of the element from `childNodes`, so the text disappeared from the d
 
 ## Repaired
 
-Before the first change, `__simple_own_nodes` in `src/lib/gc_async_mut/web/browser_session.spl`
-builds the missing text nodes from the markup of the element. Child elements keep their identity.
-It costs one step for each direct child. Specs:
-`test/01_unit/lib/common/web/dom_child_change_keeps_text_{repro,prevention}_spec.spl`.
+1. Before a child mutation, `__simple_own_nodes` in `src/lib/gc_async_mut/web/browser_session.spl`
+   reconciles direct `innerHTML`, `textContent`, and `innerText` writes against per-element
+   snapshots (`__simple_last_ih`, `__simple_last_tc`, `__simple_last_it`) and rebuilds `childNodes`
+   / `children` cleanly, detaching replaced children and syncing newly parsed ones.
+2. `_bind_dom_node_rec` binds `#text` child nodes directly using shared `__simple_text_proto`
+   (6 own properties per text node) and populates `childNodes`, `firstChild`, `lastChild`,
+   `previousSibling`, and `nextSibling` on initial bind without waiting for a mutation.
+3. `__simple_link_tree` refreshes text nodes into `childNodes` across script boundaries while
+   preserving element object identity.
 
-## Left
+Specs:
+- Reproducer: `test/01_unit/lib/common/web/dom_child_change_keeps_text_repro_spec.spl` (4/4 PASS)
+- Prevention: `test/01_unit/lib/common/web/dom_child_change_keeps_text_prevention_spec.spl` (12/12 PASS)
 
-1. Reading: `childNodes.length`, `firstChild`, `lastChild`, `nextSibling` of an element that no script
-   has changed still skip its text. `insertBefore(x, h1.firstChild)` therefore appends when the
-   element holds text only, because `firstChild` is null.
-2. `el.innerHTML = 'x<b>y</b>'` (or `el.textContent = 'x'` on an element that has children) and then
-   `el.appendChild(...)` in the same script: `children` still holds the old elements at that point.
-   With `innerHTML` the new content is lost, with `textContent` the old text comes back.
-
-Both need text nodes that are bound when the document is bound, in `_bind_dom_node_rec`,
-`_adopt_js_element_node` and `__simple_link_tree`. That adds objects for each text of a page, so the
-time to open a large page has to be measured with it
-(`browser_session_open_html_showcase_slow_2026-12-23`).
+Note: general showcase page-load latency remains tracked separately under
+`browser_session_open_html_showcase_slow_2026-12-23`.
