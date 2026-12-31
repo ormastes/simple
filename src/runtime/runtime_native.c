@@ -3779,8 +3779,53 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
     return 1;
 }
 
+/* SIMPLE_MEM_HARDEN=1: lists that the end of a memory scope freed, by address,
+ * so that a later use of one can name the cause. Two addresses with the same
+ * index keep the newer one. An entry goes when its address is in use again. */
+#define CORE_SCOPE_FREED_LISTS 4096
+static uintptr_t core_scope_freed_lists[CORE_SCOPE_FREED_LISTS];
+
+static int core_mem_harden_enabled(void) {
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        enabled = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+
+static uintptr_t* core_scope_freed_list_slot(uintptr_t list) {
+    return &core_scope_freed_lists[(list >> 4) % CORE_SCOPE_FREED_LISTS];
+}
+
+/* Before the memory is given back. */
+static void core_scope_freed_list_note(const void* list) {
+    if (!core_mem_harden_enabled()) return;
+    __atomic_store_n(core_scope_freed_list_slot((uintptr_t)list), (uintptr_t)list, __ATOMIC_RELAXED);
+}
+
+/* `ptr` is a new object. */
+static void core_scope_freed_list_forget(const void* ptr) {
+    if (!core_mem_harden_enabled()) return;
+    uintptr_t held = (uintptr_t)ptr;
+    __atomic_compare_exchange_n(core_scope_freed_list_slot(held), &held, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+/* `value` names no registered list. Ends the program if a scope end freed it. */
+static void core_scope_freed_list_check(int64_t value) {
+    if (!core_mem_harden_enabled()) return;
+    const uintptr_t list = (uintptr_t)value & ~RT_VALUE_TAG_MASK;
+    if (list == 0 || __atomic_load_n(core_scope_freed_list_slot(list), __ATOMIC_RELAXED) != list) return;
+    fprintf(stderr, "SIMPLE_MEM_HARDEN: list %p was freed by the end of a memory scope; "
+            "promote it before the end\n", (void*)list);
+    fflush(stderr);
+    _Exit(86); /* RT_MEM_HARDEN_DOUBLE_FREE_EXIT */
+}
+
 static int rt_core_register_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
+    core_scope_freed_list_forget(ptr);
     rt_core_note_immortal_min_addr((uintptr_t)ptr);
     RtCoreImmortalShard* s = core_immortal_shard((uintptr_t)ptr);
     core_immortal_shard_acquire(s);
@@ -3992,43 +4037,6 @@ int spl_object_entry_forget_v1(void* ptr, int moves) {
     const int removed = kind == RT_VALUE_HEAP_CLOSURE ?
         rt_core_unregister_unpinned_closure_ptr(ptr) : rt_core_unregister_immortal_ptr(ptr);
     return removed ? SPL_OBJECT_ENTRY_REMOVED : 0;
-}
-
-/* SIMPLE_MEM_HARDEN=1: the last lists that the end of a memory scope freed, so
- * that a later use of one can name the cause. Addresses only. */
-#define CORE_SCOPE_FREED_LISTS 4096
-static uintptr_t core_scope_freed_lists[CORE_SCOPE_FREED_LISTS];
-static size_t core_scope_freed_lists_write = 0;
-
-static int core_mem_harden_enabled(void) {
-    static int cached = -1;
-    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (enabled < 0) {
-        enabled = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
-        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
-    }
-    return enabled;
-}
-
-/* Caller holds the heap lifecycle lock. */
-static void core_scope_freed_list_note(const void* list) {
-    if (!core_mem_harden_enabled()) return;
-    __atomic_store_n(&core_scope_freed_lists[core_scope_freed_lists_write++ % CORE_SCOPE_FREED_LISTS],
-                     (uintptr_t)list, __ATOMIC_RELAXED);
-}
-
-/* `value` names no registered list. Ends the program if a scope end freed it. */
-static void core_scope_freed_list_check(int64_t value) {
-    if (!core_mem_harden_enabled()) return;
-    const uintptr_t list = (uintptr_t)value & ~RT_VALUE_TAG_MASK;
-    if (list == 0) return;
-    for (size_t i = 0; i < CORE_SCOPE_FREED_LISTS; i++) {
-        if (__atomic_load_n(&core_scope_freed_lists[i], __ATOMIC_RELAXED) != list) continue;
-        fprintf(stderr, "SIMPLE_MEM_HARDEN: list %p was freed by the end of a memory scope; "
-                "promote it before the end\n", (void*)list);
-        fflush(stderr);
-        _Exit(86); /* RT_MEM_HARDEN_DOUBLE_FREE_EXIT */
-    }
 }
 
 /* Free one tracked object if it is still registered and still owned by
