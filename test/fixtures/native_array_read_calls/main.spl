@@ -1,0 +1,146 @@
+# Local lists that are only read by a runtime call, 200000 times. The functions
+# named `keep_...` return an element of the list, which must outlive the list.
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+extern fn rt_process_rss_kib() -> i64
+extern fn rt_io_tcp_write(fd: i64, data: [u8]) -> i64
+extern fn rt_io_tcp_write_bytes(fd: i64, data: [u8]) -> i64
+
+fn char_text(n: i64) -> text:
+    var bytes: [u8] = []
+    bytes.push((97 + n % 26) as u8)
+    bytes.push((48 + n % 10) as u8)
+    rt_bytes_to_text(bytes) ?? ""
+
+fn number_place(n: i64) -> i64:
+    var a: [i64] = []
+    a.push(n)
+    a.push(n + 1)
+    a.push(n)
+    val found = if a.contains(n + 1): 1 else: 0
+    a.index_of(n + 1) + a.last_index_of(n) * 10 + found * 100
+
+fn joined(n: i64) -> text:
+    var a: [text] = []
+    a.push("left {n % 7}")
+    a.push("right {n % 5}")
+    a.join("-")
+
+fn keep_first(n: i64) -> text:
+    var a: [text] = []
+    a.push("first {n % 7}")
+    a.push("second {n % 5}")
+    val all = a.join("+")
+    if a.contains("second 9") or a.index_of(all) >= 0:
+        return all
+    a[0]
+
+fn keep_joined_single(n: i64) -> text:
+    var a: [text] = []
+    a.push("only {n % 9}")
+    a.join(",")
+
+fn split_join(n: i64) -> text:
+    "a{n},b{n}".split(",").join("-")
+
+fn split_named(n: i64) -> text:
+    val parts = "a{n},b{n}".split(",")
+    parts.join("-")
+
+fn split_find() -> i64:
+    val parts = "a,b,c".split(",")
+    if parts.contains("b"): parts.index_of("c") else: 0
+
+fn byte_find(n: i64) -> i64:
+    var bytes: [u8] = []
+    bytes.push(7u8)
+    bytes.push((n % 5) as u8)
+    if bytes.contains(7u8): bytes.index_of(7u8) else: 9
+
+fn byte_find_slice(s: text) -> i64:
+    val b = s.bytes()
+    if b.contains(97u8): b.last_index_of(98u8) else: 9
+
+fn send_closed(n: i64) -> i64:
+    var bytes: [u8] = []
+    bytes.push((n % 5) as u8)
+    rt_io_tcp_write(-1, bytes)
+
+fn send_closed_bytes(n: i64) -> i64:
+    var bytes: [u8] = []
+    bytes.push((n % 5) as u8)
+    rt_io_tcp_write_bytes(-1, bytes)
+
+struct Pair:
+    bytes: [u8]
+    word: text
+
+fn keep_bytes(n: i64) -> [u8]:
+    var bytes: [u8] = []
+    bytes.push((97 + n % 26) as u8)
+    val word = rt_bytes_to_text(bytes) ?? ""
+    if word.len() != 1:
+        return []
+    bytes
+
+fn keep_pair(n: i64) -> Pair:
+    var bytes: [u8] = []
+    bytes.push((65 + n % 26) as u8)
+    Pair(bytes: bytes, word: rt_bytes_to_text(bytes) ?? "")
+
+fn grown(n: i64) -> text:
+    var bytes: [u8] = []
+    var last = ""
+    var i = 0
+    while i < 3:
+        bytes.push((97 + (n + i) % 26) as u8)
+        last = rt_bytes_to_text(bytes) ?? ""
+        i = i + 1
+    last
+
+fn main() -> i64:
+    var wrong = 0
+    var held: [text] = []
+    var i = 0
+    while i < 200000:
+        val c = char_text(i)
+        val j = joined(i)
+        val f = keep_first(i)
+        val s = keep_joined_single(i)
+        val b = keep_bytes(i)
+        val p = keep_pair(i)
+        val g = grown(i)
+        val churn = "fill {i}"
+        if b.len() != 1 or b[0] as i64 != 97 + i % 26 or p.bytes[0] as i64 != 65 + i % 26 or p.word.byte_at(0) as i64 != 65 + i % 26:
+            wrong = wrong + 1
+        if g.len() != 3 or g.byte_at(2) as i64 != 97 + (i + 2) % 26:
+            wrong = wrong + 1
+        if c.len() != 2 or c.byte_at(0) as i64 != 97 + i % 26 or c.byte_at(1) as i64 != 48 + i % 10:
+            wrong = wrong + 1
+        if number_place(i) != 121:
+            wrong = wrong + 1
+        if j != "left {i % 7}-right {i % 5}" or f != "first {i % 7}" or s != "only {i % 9}" or churn.len() < 6:
+            wrong = wrong + 1
+        if i % 20000 == 0:
+            held.push(f)
+            held.push(c)
+        i = i + 1
+    var k = 0
+    while k < 10:
+        val n = k * 20000
+        if held[k * 2] != "first {n % 7}" or held[k * 2 + 1].byte_at(0) as i64 != 97 + n % 26:
+            wrong = wrong + 1
+        k = k + 1
+    # Only functions whose lists are all freed, so the growth stays small.
+    val start = rt_process_rss_kib()
+    i = 0
+    while i < 200000:
+        if split_join(i) != "a{i}-b{i}" or split_named(i) != "a{i}-b{i}":
+            wrong = wrong + 1
+        if split_find() != 2 or byte_find(i) != 0 or byte_find_slice("ab") != 1:
+            wrong = wrong + 1
+        if char_text(i).len() != 2 or grown(i).len() != 3 or send_closed(i) != -1 or send_closed_bytes(i) != -1:
+            wrong = wrong + 1
+        i = i + 1
+    val grew = rt_process_rss_kib() - start
+    print "wrong={wrong} held={held.len()} grew {grew} KiB"
+    0

@@ -909,6 +909,16 @@ fn imports_and_memories_are_checked_then_refused() {
     assert_eq!(code_of(&with(SECTION_MEMORIES, memory(2, &[(1, 2), (1, 2)]))), E_MEMORY);
     assert_eq!(code_of(&with(SECTION_MEMORIES, memory(1, &[(3, 2)]))), E_MEMORY);
     assert_eq!(code_of(&with(SECTION_MEMORIES, memory(1, &[(1, 2)]))), E_NOT_LOWERED);
+    // A sandbox handle accepts the same module, up to the page cap.
+    let sandboxed = |pages: &[(u32, u32)]| {
+        let bytes = with(SECTION_MEMORIES, memory(1, pages));
+        decode_and_validate_with_imports(&bytes, &JirLimits::HARD, true)
+            .map(|module| module.memory_pages)
+            .map_err(|error| error.code)
+    };
+    assert_eq!(sandboxed(&[(1, 2)]), Ok(Some(1)));
+    assert_eq!(sandboxed(&[(MAX_MEMORY_PAGES, MAX_MEMORY_PAGES)]), Ok(Some(MAX_MEMORY_PAGES)));
+    assert_eq!(sandboxed(&[(MAX_MEMORY_PAGES + 1, u32::MAX)]), Err(E_LIMIT));
     assert!(decode_and_validate(&with(SECTION_MEMORIES, memory(0, &[])), &JirLimits::HARD).is_ok());
 }
 
@@ -2651,4 +2661,338 @@ fn bitwise_rotates_and_bit_counts_match_oracle_for_i64_and_i32() {
     let raw = new_handle();
     check_handle(raw);
     jit_native::cleanup_handle(raw);
+}
+
+// --- linear memory ----------------------------------------------------------
+
+/// The hex literal `jir_v1_spec.spl` pins for the same module.
+const MEMORY_GOLDEN_HEX: &str = "534a49520100000004000000010000000500000000000000060000000000000003000000c5000000010000001600000003000000020000000101090100000001020000000001030000000c0000000100000001000000020000000400000063000000030000000000000000000000010000000100000094000000000100000007000000010001000000010000000201000000010000008a0100000000000000ffffffff0101010000000200000001000000010100000001000000a000000000010100000000";
+
+const MEMORY_LOADS: &[u8] = &[
+    OP_I32_LOAD, OP_I64_LOAD, OP_F64_LOAD, OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
+    OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U, OP_I64_LOAD32_S, OP_I64_LOAD32_U,
+];
+const MEMORY_STORES: &[u8] = &[
+    OP_I32_STORE, OP_I64_STORE, OP_F64_STORE, OP_I32_STORE8, OP_I32_STORE16, OP_I64_STORE8, OP_I64_STORE16,
+    OP_I64_STORE32,
+];
+
+/// A container whose memory section declares `pages` (minimum, maximum).
+fn module_with_memory(signatures: &[(&[u8], u8)], functions: &[Func], pages: (u32, u32)) -> Vec<u8> {
+    let mut memories = Vec::new();
+    put_u32(&mut memories, 1);
+    put_u32(&mut memories, pages.0);
+    put_u32(&mut memories, pages.1);
+    container(&[
+        (SECTION_TYPES, types_section(signatures)),
+        (SECTION_MEMORIES, memories),
+        (SECTION_FUNCTIONS, functions_section(functions)),
+    ])
+}
+
+/// `load(address)` reads register 1; `store(address, value)` returns unit.
+fn access_module(op: u8, offset: u32, pages: u32) -> (Vec<u8>, Vec<u8>) {
+    let (_, value_type) = memory_access_shape(op).expect("memory opcode");
+    if op < OP_I32_STORE {
+        let function = Func {
+            signature: 0,
+            locals: vec![value_type],
+            blocks: vec![block(vec![op3(op, 1, 0, offset)], ret(1))],
+        };
+        let params = [TYPE_I32];
+        return (
+            module_with_memory(&[(&params, value_type)], &[function], (pages, pages)),
+            vec![TYPE_I32, value_type],
+        );
+    }
+    let function = Func {
+        signature: 0,
+        locals: vec![],
+        blocks: vec![block(vec![op3(op, 0, 1, offset)], ret_unit())],
+    };
+    let params = [TYPE_I32, value_type];
+    (
+        module_with_memory(&[(&params, TYPE_UNIT)], &[function], (pages, pages)),
+        vec![TYPE_I32, value_type, TYPE_UNIT],
+    )
+}
+
+/// Independent bounds oracle: exact arithmetic in 128 bits.
+fn oracle_in_bounds(len: usize, address: i32, offset: u32, width: u64) -> bool {
+    u128::from(address as u32) + u128::from(offset) + u128::from(width) <= len as u128
+}
+
+#[test]
+fn memory_container_matches_the_producer_golden_bytes() {
+    let functions = [
+        Func {
+            signature: 0,
+            locals: vec![],
+            blocks: vec![block(vec![op3(OP_I32_STORE8, 0, 1, 7)], ret_unit())],
+        },
+        Func {
+            signature: 1,
+            locals: vec![TYPE_I64],
+            blocks: vec![block(vec![op3(OP_I64_LOAD16_S, 1, 0, u32::MAX)], ret(1))],
+        },
+        Func {
+            signature: 2,
+            locals: vec![TYPE_I32],
+            blocks: vec![block(vec![[vec![OP_MEMORY_SIZE], vec![0; 4]].concat()], ret(0))],
+        },
+    ];
+    let signatures: [(&[u8], u8); 3] = [
+        (&[TYPE_I32, TYPE_I32], TYPE_UNIT),
+        (&[TYPE_I32], TYPE_I64),
+        (&[], TYPE_I32),
+    ];
+    assert_eq!(hex(&module_with_memory(&signatures, &functions, (1, 2))), MEMORY_GOLDEN_HEX);
+}
+
+#[test]
+fn memory_range_rejects_overflow_and_every_end_past_the_length() {
+    use jit_sandbox_native::jir_memory_range as range;
+    assert_eq!(range(8, 0, 0, 8), Some(0..8));
+    assert_eq!(range(8, 1, 0, 8), None);
+    assert_eq!(range(8, 0, 1, 8), None);
+    assert_eq!(range(8, 7, 0, 1), Some(7..8));
+    assert_eq!(range(8, 8, 0, 1), None);
+    assert_eq!(range(0, 0, 0, 1), None);
+    assert_eq!(range(65536, 0xFFFF_FFFF, 0xFFFF_FFFF, 8), None);
+    assert_eq!(range(usize::MAX, u64::MAX, 1, 1), None);
+    assert_eq!(range(usize::MAX, u64::MAX - 1, 1, 1), None);
+    assert_eq!(range(usize::MAX, 1 << 63, 1 << 63, 1), None);
+}
+
+#[test]
+fn memory_accesses_match_the_byte_oracle_at_every_boundary() {
+    const LEN: usize = JIR_PAGE_BYTES;
+    let addresses = [0, 1, 7, 65527, 65528, 65529, 65532, 65534, 65535, 65536, i32::MAX, i32::MIN, -8, -1];
+    let offsets = [0u32, 1, 8, 65528, 65535, 65536, 0x8000_0000, u32::MAX];
+    let value = 0x8182_F3F4_85F6_87F8u64 as i64;
+    for &op in MEMORY_STORES {
+        let (width, value_type) = memory_access_shape(op).unwrap();
+        for offset in offsets {
+            let handle = new_sandbox_handle("");
+            let (bytes, desc) = access_module(op, offset, 1);
+            assert_eq!(compile(handle, 1, &bytes), Ok(()));
+            let mut oracle = vec![0u8; LEN];
+            for address in addresses {
+                let argument = if value_type == TYPE_I32 { i64::from(value as i32) } else { value };
+                let got = call(handle, 1, 0, &desc, &[i64::from(address), argument]);
+                if oracle_in_bounds(LEN, address, offset, width) {
+                    let start = address as u32 as usize + offset as usize;
+                    oracle[start..start + width as usize].copy_from_slice(&value.to_le_bytes()[..width as usize]);
+                    assert_eq!(got, (0, 0), "op {op:#x} address {address} offset {offset}");
+                } else {
+                    assert_eq!(got.0, TRAP_MEMORY_OUT_OF_BOUNDS, "op {op:#x} address {address} offset {offset}");
+                }
+                assert!(
+                    jit_sandbox_native::jir_memory_snapshot(handle) == vec![oracle.clone()],
+                    "op {op:#x} address {address} offset {offset}"
+                );
+            }
+            close_sandbox(handle);
+        }
+    }
+    for &op in MEMORY_LOADS {
+        let (width, _) = memory_access_shape(op).unwrap();
+        for offset in offsets {
+            let handle = new_sandbox_handle("");
+            let (bytes, desc) = access_module(op, offset, 1);
+            assert_eq!(compile(handle, 1, &bytes), Ok(()));
+            let data: Vec<u8> = (0..LEN).map(|index| (index * 167 + 91) as u8).collect();
+            jit_sandbox_native::jir_memory_fill(handle, &data);
+            for address in addresses {
+                let (status, got) = call(handle, 1, 0, &desc, &[i64::from(address)]);
+                if !oracle_in_bounds(LEN, address, offset, width) {
+                    assert_eq!(status, TRAP_MEMORY_OUT_OF_BOUNDS, "op {op:#x} address {address} offset {offset}");
+                    continue;
+                }
+                let start = address as u32 as usize + offset as usize;
+                let raw = data[start..start + width as usize]
+                    .iter()
+                    .rev()
+                    .fold(0u64, |word, byte| word << 8 | u64::from(*byte));
+                let shift = 64 - 8 * width as u32;
+                let signed = matches!(
+                    op,
+                    OP_I32_LOAD | OP_I32_LOAD8_S | OP_I32_LOAD16_S | OP_I64_LOAD8_S | OP_I64_LOAD16_S | OP_I64_LOAD32_S
+                );
+                let want = if signed { ((raw << shift) as i64) >> shift } else { raw as i64 };
+                assert_eq!((status, got), (0, want), "op {op:#x} address {address} offset {offset}");
+            }
+            close_sandbox(handle);
+        }
+    }
+}
+
+#[test]
+fn an_empty_memory_traps_every_access_and_reports_zero_pages() {
+    for &op in MEMORY_LOADS.iter().chain(MEMORY_STORES) {
+        let handle = new_sandbox_handle("");
+        let (bytes, desc) = access_module(op, 0, 0);
+        assert_eq!(compile(handle, 1, &bytes), Ok(()));
+        let args = vec![0; desc.len() - 1];
+        assert_eq!(call(handle, 1, 0, &desc, &args).0, TRAP_MEMORY_OUT_OF_BOUNDS, "op {op:#x}");
+        close_sandbox(handle);
+    }
+    let size = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![[vec![OP_MEMORY_SIZE], vec![0; 4]].concat()], ret(0))],
+    };
+    let handle = new_sandbox_handle("");
+    for pages in [0u32, 3] {
+        let bytes = module_with_memory(&[(&[], TYPE_I32)], std::slice::from_ref(&size), (pages, 9));
+        assert_eq!(compile(handle, i64::from(pages) + 1, &bytes), Ok(()));
+    }
+    // Each module reads its own memory.
+    assert_eq!(call(handle, 1, 0, &[TYPE_I32], &[]), (0, 0));
+    assert_eq!(call(handle, 4, 0, &[TYPE_I32], &[]), (0, 3));
+    close_sandbox(handle);
+}
+
+#[test]
+fn a_memory_trap_unwinds_through_callers_and_stops_later_stores() {
+    // f0(a) stores 7 at a + 65535, then 7 at 0. f1(a) calls f0, then stores 9 at 1.
+    let f0 = Func {
+        signature: 0,
+        locals: vec![TYPE_I32, TYPE_I32],
+        blocks: vec![block(
+            vec![
+                const_i32(1, 7),
+                const_i32(2, 0),
+                op3(OP_I32_STORE8, 0, 1, 65535),
+                op3(OP_I32_STORE8, 2, 1, 0),
+            ],
+            ret_unit(),
+        )],
+    };
+    let f1 = Func {
+        signature: 0,
+        locals: vec![TYPE_I32, TYPE_I32],
+        blocks: vec![block(
+            vec![
+                call_inst(OP_CALL, None, 0, &[0]),
+                const_i32(1, 9),
+                const_i32(2, 1),
+                op3(OP_I32_STORE8, 2, 1, 0),
+            ],
+            ret_unit(),
+        )],
+    };
+    let bytes = module_with_memory(&[(&[TYPE_I32], TYPE_UNIT)], &[f0, f1], (1, 1));
+    let decoded = decode_and_validate_with_imports(&bytes, &JirLimits::HARD, true).expect("valid module");
+    let (mir, _) = lower_module_with_imports(&decoded, 0, &[], false);
+    for (index, function) in decoded.functions.iter().enumerate() {
+        assert_eq!(lowered_block_count(function) as usize, mir.functions[index].blocks.len(), "function {index}");
+    }
+    let handle = new_sandbox_handle("");
+    assert_eq!(compile(handle, 1, &bytes), Ok(()));
+    let desc = [TYPE_I32, TYPE_UNIT];
+    assert_eq!(call(handle, 1, 1, &desc, &[1]).0, TRAP_MEMORY_OUT_OF_BOUNDS);
+    assert!(jit_sandbox_native::jir_memory_snapshot(handle)[0].iter().all(|byte| *byte == 0));
+    assert_eq!(call(handle, 1, 1, &desc, &[0]), (0, 0));
+    let memory = &jit_sandbox_native::jir_memory_snapshot(handle)[0];
+    assert_eq!((memory[0], memory[1], memory[65535]), (7, 9, 7));
+    close_sandbox(handle);
+}
+
+/// `f(n)`: `n` iterations of `accesses` memory instructions.
+fn memory_loop(accesses: usize, inst: Vec<u8>) -> Vec<u8> {
+    let mut body = vec![inst; accesses];
+    body.push(op3(OP_SUB, 0, 0, 3));
+    body.push(op3(OP_NE, 4, 0, 5));
+    let function = Func {
+        signature: 0,
+        locals: vec![TYPE_I64, TYPE_I32, TYPE_I64, TYPE_BOOL, TYPE_I64, TYPE_I32],
+        blocks: vec![
+            block(
+                vec![const_i64(1, 0), const_i32(2, 0), const_i64(3, 1), const_i64(5, 0)],
+                jump(1),
+            ),
+            block(body, branch(4, 1, 2)),
+            block(vec![], ret(1)),
+        ],
+    };
+    module_with_memory(&[I64_TO_I64], &[function], (1, 1))
+}
+
+#[test]
+fn memory_instructions_pay_fuel_and_honour_the_deadline() {
+    let size = [vec![OP_MEMORY_SIZE], 6u32.to_le_bytes().to_vec()].concat();
+    let desc = [TYPE_I64, TYPE_I64];
+    for (name, inst) in [
+        ("load", op3(OP_I64_LOAD, 1, 2, 0)),
+        ("store", op3(OP_I64_STORE, 2, 1, 0)),
+        ("size", size),
+    ] {
+        let used = |accesses: usize| {
+            let handle = new_sandbox_handle("");
+            sandbox_set_budget(handle, 1_000_000, 0);
+            assert_eq!(compile(handle, 1, &memory_loop(accesses, inst.clone())), Ok(()));
+            assert_eq!(call(handle, 1, 0, &desc, &[10]), (0, 0), "{name}");
+            let Value::Int(steps) = jit_sandbox_native::rt_jit_sandbox_steps_used(&[Value::Int(handle)]).unwrap()
+            else {
+                panic!("expected steps");
+            };
+            close_sandbox(handle);
+            steps
+        };
+        assert_eq!(used(101) - used(1), 1000, "{name}: one tick per instruction");
+
+        let handle = new_sandbox_handle("");
+        sandbox_set_budget(handle, 500, 0);
+        assert_eq!(compile(handle, 1, &memory_loop(1000, inst.clone())), Ok(()));
+        assert_eq!(call(handle, 1, 0, &desc, &[1]).0, 1, "{name}: step limit");
+        close_sandbox(handle);
+
+        // One iteration holds 2500 accesses, so ticks at the back edge alone
+        // read the deadline once per 41 million accesses.
+        let handle = new_sandbox_handle("");
+        sandbox_set_budget(handle, 1 << 40, 100_000);
+        assert_eq!(compile(handle, 1, &memory_loop(2500, inst)), Ok(()));
+        let start = std::time::Instant::now();
+        assert_eq!(call(handle, 1, 0, &desc, &[1_000_000]).0, 2, "{name}: deadline");
+        assert!(start.elapsed().as_millis() < 2000, "{name}: {:?}", start.elapsed());
+        close_sandbox(handle);
+    }
+}
+
+#[test]
+fn a_memory_is_not_charged_to_a_handle_cleaned_up_since_the_lookup() {
+    assert_eq!(jit_sandbox_native::charge_after_cleanup(1), (true, 0));
+}
+
+#[test]
+fn a_memory_is_charged_to_the_sandbox_budget_and_f32_accesses_are_refused() {
+    let (bytes, _) = access_module(OP_I32_LOAD, 0, 2);
+    let budget = |handle: i64, memory_bytes: i64| {
+        let args = [Value::Int(handle), Value::Int(0), Value::Int(0), Value::Int(memory_bytes)];
+        jit_sandbox_native::rt_jit_sandbox_set_budget(&args).expect("budget");
+    };
+    let handle = new_sandbox_handle("");
+    budget(handle, 2 * JIR_PAGE_BYTES as i64 - 1);
+    assert_eq!(compile(handle, 1, &bytes).expect_err("over budget").code, E_LIMIT);
+    assert!(jit_sandbox_native::jir_memory_snapshot(handle).is_empty());
+    // Exactly the budget would leave every call "memory limit reached".
+    budget(handle, 2 * JIR_PAGE_BYTES as i64);
+    assert_eq!(compile(handle, 1, &bytes).expect_err("whole budget").code, E_LIMIT);
+    budget(handle, 64 << 20);
+    assert_eq!(compile(handle, 1, &bytes), Ok(()));
+    assert_eq!(jit_sandbox_native::jir_memory_snapshot(handle).len(), 1);
+    close_sandbox(handle);
+
+    // An f32 value never leaves the function, so only the access is refused.
+    let f32_load = Func {
+        signature: 0,
+        locals: vec![TYPE_F32],
+        blocks: vec![block(vec![op3(OP_F32_LOAD, 1, 0, 0)], ret_unit())],
+    };
+    let bytes = module_with_memory(&[(&[TYPE_I32], TYPE_UNIT)], &[f32_load], (1, 1));
+    let error = decode_and_validate_with_imports(&bytes, &JirLimits::HARD, true);
+    assert_eq!(error.expect_err("f32 load").code, E_NOT_LOWERED);
+    // Without a memory section every memory instruction is refused.
+    assert_eq!(code_of(&one_block((&[TYPE_I32], TYPE_I32), vec![], vec![op3(OP_I32_LOAD, 0, 0, 0)], ret(0))), E_MEMORY);
 }

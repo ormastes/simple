@@ -1,0 +1,162 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+"""
+# Prevention: no double-free or UAF when copied list slots are replaced, pushed, popped, escaped, or hold classes
+
+Prevention spec for `struct_param_copy_list_entries_never_freed_2026-12-31`:
+verifies under glibc `mallopt(M_PERTURB, 165)` that exit-time element freeing
+stands down whenever a function:
+  - overwrites a struct slot (`p.qs[0] = other_q`)
+  - pushes onto or pops from a struct list (`p.qs.push(...)`, `p.qs.pop()`)
+  - passes a copied element to an escaping callee (`stash_q(p.qs[0])`)
+  - returns an element or list (`return p.qs[0]`, `return p.qs`)
+and that freeing a struct element with a `Class` field NEVER frees the shared
+class instance.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirModule}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val ENTRY_FREE_PREVENTION_PROGRAM = """
+class SharedBox:
+    tag: i64
+
+struct Q:
+    num: i64
+    name: text
+
+struct QWithClass:
+    num: i64
+    box: SharedBox
+
+struct P:
+    ints: [i64]
+    qs: [Q]
+
+struct PWithClass:
+    ints: [i64]
+    qcs: [QWithClass]
+
+var g_stashed: [Q] = []
+
+fn stash_q(q: Q) -> i64:
+    g_stashed.push(q)
+    q.num
+
+fn overwrite_slot(p: P, k: i64) -> i64:
+    val replacement = Q(num: k, name: "rep")
+    p.qs[0] = replacement
+    p.qs[0].num
+
+fn push_slot(p: P, k: i64) -> i64:
+    p.qs.push(Q(num: k, name: "pushed"))
+    p.qs.len()
+
+fn pop_slot(p: P) -> i64:
+    val popped = p.qs.pop().unwrap()
+    popped.num
+
+fn escape_to_callee(p: P, k: i64) -> i64:
+    p.qs[0].num = k
+    stash_q(p.qs[0])
+
+fn return_elem(p: P, k: i64) -> Q:
+    p.qs[0].num = k
+    p.qs[0]
+
+fn return_list(p: P, k: i64) -> [Q]:
+    p.qs[0].num = k
+    p.qs
+
+fn mutate_with_class_field(pc: PWithClass, k: i64) -> i64:
+    pc.ints[0] = k
+    pc.qcs[0].num = k + 1
+    pc.ints[0] + pc.qcs[0].num + pc.qcs[0].box.tag
+
+fn main() -> i64:
+    val p = P(ints: [1, 2], qs: [Q(num: 10, name: "a"), Q(num: 20, name: "b")])
+    print "overwrite {overwrite_slot(p, 99)} caller={p.qs[0].num}"
+    print "push {push_slot(p, 77)} caller_len={p.qs.len()}"
+    print "pop {pop_slot(p)} caller_len={p.qs.len()}"
+    print "escape {escape_to_callee(p, 42)} stashed={g_stashed[0].num},{g_stashed[0].name} caller={p.qs[0].num}"
+    val got = return_elem(p, 55)
+    print "ret_elem {got.num},{got.name} caller={p.qs[0].num}"
+    val got_list = return_list(p, 66)
+    print "ret_list {got_list[0].num},{got_list[1].num} caller={p.qs[0].num}"
+
+    val box = SharedBox(tag: 123)
+    val pc = PWithClass(ints: [1], qcs: [QWithClass(num: 5, box: box)])
+    var ct = 0
+    for i in 0..100: ct = ct + mutate_with_class_field(pc, i)
+    print "class_alive {ct} tag={box.tag} caller={pc.qcs[0].num}"
+    0
+"""
+
+var _FREE_PREV_MIR: MirModule? = None
+
+fn prev_mir() -> MirModule:
+    if val cached = _FREE_PREV_MIR:
+        return cached
+    val ast = parse_full_frontend(ENTRY_FREE_PREVENTION_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ENTRY_FREE_PREVENTION_PROGRAM, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = lowering.lower_module(hir)
+    _FREE_PREV_MIR = Some(mir)
+    mir
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+    count
+
+describe "entry-copied struct parameter list element free prevention":
+    it "stands down on slot overwrite, push, pop, escaping callee, and returned element/list":
+        step("Verify zero param_arrel_body loops in unsafe/escaping functions")
+        val mir = prev_mir()
+        for unsafe_fn in ["overwrite_slot", "push_slot", "pop_slot", "escape_to_callee", "return_elem", "return_list"]:
+            expect("{unsafe_fn} loops={count_mir_block_prefix(mir, unsafe_fn, "param_arrel_body")}").to_equal("{unsafe_fn} loops=0")
+        step("Verify safe class-field struct frees the QWithClass wrapper without touching SharedBox")
+        expect(count_mir_block_prefix(mir, "mutate_with_class_field", "param_arrel_body")).to_equal(1)
+
+    it "runs natively under M_PERTURB without UAF or double-free":
+        step("Compile and execute native prevention program")
+        val out = native_program_output(ENTRY_FREE_PREVENTION_PROGRAM, "struct_param_copy_list_entries_prevention")
+        expect(out).to_equal([
+            "overwrite 99 caller=10",
+            "push 3 caller_len=2",
+            "pop 20 caller_len=2",
+            "escape 42 stashed=42,a caller=10",
+            "ret_elem 55,a caller=10",
+            "ret_list 66,20 caller=10",
+            "class_alive 22300 tag=123 caller=5",
+            ""
+        ].join("\n"))

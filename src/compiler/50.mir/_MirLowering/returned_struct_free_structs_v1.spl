@@ -18,6 +18,7 @@ use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 use compiler.mir._MirLowering.returned_struct_loop_copy_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
 fn rsf_xmod_ret_key_v1(link_name: text) -> text:
@@ -861,6 +862,8 @@ impl MirLowering:
         self.literal_struct_releases = false
         self.literal_lend_params = {}
         self.rsf_body_flags_cache = {}
+        self.rsf_harmless_fns = {}
+        self.rsf_module_fn_index = {}
         # Aspect rules no longer block release: advice takes zero arguments,
         # `around` is rejected by checked placement, denying Result advices
         # renew stored Err via AdviceDenial.ReturnNewErr, non-Result denials
@@ -1621,19 +1624,22 @@ impl MirLowering:
             return
         var lends: i64 = 0
         var store_copies: i64 = 0
+        var refill_stores: i64 = 0
         if bare > 0:
             lends = self.rsf_ix_lend_count_in_v1(ix, sid, layout, self.literal_lend_params)
             if rc3_here:
                 store_copies = self.rsf_ix_copy_or_move_store_count_rc3_v1(ix, fn_, sid, layout)
-        if bare != lends + store_copies:
+            else:
+                refill_stores = self.rsf_refill_store_source_count_v2(fn_, Some(ix), sid, layout, true)
+        if bare != lends + store_copies + refill_stores:
             return
         val total = rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid)
         val later = rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid)
         if total != 1 + later:
             return
         self.literal_struct_release_syms[sid] = layout
-        if lends > 0:
-            self.literal_struct_lend_count[sid] = lends
+        if lends + refill_stores > 0:
+            self.literal_struct_lend_count[sid] = lends + refill_stores
         val chains_ok = if rc3_here: self.rsf_field_chains_private_rc3_v1(fn_.body, sid, layout, true) else: self.rsf_ix_field_chains_all_scalar_v1(ix, sid, layout)
         if chains_ok:
             if bind_param >= 0 or is_rc3_place_copy:
@@ -1930,12 +1936,14 @@ impl MirLowering:
         # `val x = m` (seed #14205 `binds`): the binding deep-copies, so the bare mention hands nothing
         # out. Only in a plain frame without a closure; lowering confirms each binding emitted a copy.
         var binds: [i64] = []
+        var refill_stores: i64 = 0
         if plain_frame and layout != "" and (bflags & RSF_BODY_FLAG_LAMBDA) == 0:
             binds = self.rsf_bind_lets_v1(fn_.body, sid, layout)
-        if bare != lends + binds.len():
+            refill_stores = self.rsf_refill_store_source_count_v2(fn_, None, sid, layout, false)
+        if bare != lends + binds.len() + refill_stores:
             return (false, [])
-        if lends + binds.len() > 0:
-            self.param_copy_lend_planned[sid] = lends + binds.len()
+        if lends + binds.len() + refill_stores > 0:
+            self.param_copy_lend_planned[sid] = lends + binds.len() + refill_stores
             self.param_copy_lend_layout[sid] = layout
         for bind_sym in binds:
             self.param_copy_bind_lets[bind_sym] = sid

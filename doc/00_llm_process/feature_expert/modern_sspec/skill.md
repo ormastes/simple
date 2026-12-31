@@ -113,9 +113,12 @@ violating this file's own Update Rule. Corrected, verified status:
   Each carries a green/red/green sabotage proof and a hand-reasoned oracle —
   expected values are NEVER read from the evidence under test; that tautology was
   caught in review and rewritten twice, so check for it when reviewing a new lane.
-  STILL FIXTURE-ONLY: `ml_profile` (blocked — `rt_torch_*` externs do not resolve
-  under the interpreter runtime `bin/simple test` uses; see
-  `doc/08_tracking/todo/live_ml_capture_blocked_2026-08-09.md`), 3D scene readback,
+  `live_ml_capture_spec` (real training process via
+  `nogc_sync_mut/spec/evidence/format/ml_run_capture.spl`; a missing source is
+  `Unavailable(reason)`, whose evidence fails every oracle; seed only, 2026-12-31;
+  the scale of a metric is its own node, `ml.metric_scale.<name>`).
+  Capturing a libtorch run is still blocked: libtorch is not installed.
+  STILL FIXTURE-ONLY: 3D scene readback,
   and the three E8 reference manuals (which carry explicit honesty notes).
 - **Open work:** (a) untyped-evidence migration backlog — 37 migrated + 159
   rejected of 1119 rows as of batch 10 plus the T4 NVMe cluster; sequential

@@ -649,6 +649,9 @@ pub(crate) struct ModuleImports {
     /// misrouted through the function-import fast path (which would return
     /// the symbol's address as the "value").
     pub data_exports: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Mangled symbols of module-level data globals (`ItemSummary::Data` only,
+    /// excluding class/struct/enum type metadata).
+    pub global_data_symbols: std::sync::Arc<std::collections::HashSet<String>>,
     /// Mangled symbols of free functions (`fn` and `extern fn`).
     pub free_fn_symbols: std::sync::Arc<std::collections::HashSet<String>>,
     /// Mangled symbols of `pub` free functions (`pub fn` / `pub extern fn`).
@@ -1288,6 +1291,7 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(result.duplicate_enum_names),
                 enum_runtime_names: std::sync::Arc::new(result.enum_runtime_names),
                 data_exports: std::sync::Arc::new(result.data_exports),
+                global_data_symbols: std::sync::Arc::new(result.global_data_symbols),
                 free_fn_symbols: std::sync::Arc::new(result.free_fn_symbols),
                 public_fn_symbols: std::sync::Arc::new(result.public_fn_symbols),
                 fn_arities: std::sync::Arc::new(result.fn_arities),
@@ -1320,6 +1324,7 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
                 enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+                global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),

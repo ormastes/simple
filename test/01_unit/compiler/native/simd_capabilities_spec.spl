@@ -6,7 +6,7 @@ use std.spec.step
 
 use std.spec
 use std.spec.step
-use compiler.types.simd_capabilities.{SimdFeatureSet, detect_capabilities, detect_x86_capabilities, _simd_features_none}
+use compiler.types.simd_capabilities.{SimdFeatureSet, detect_capabilities, detect_x86_capabilities, detect_riscv_capabilities, riscv_vector_half_floats_from_hwprobe, _simd_features_none}
 
 
 describe "SimdFeatureSet baseline":
@@ -102,3 +102,27 @@ describe "detect_x86_capabilities CPUID invariants":
         expect(f.has_neon).to_be_false()
         expect(f.has_sve).to_be_false()
         expect(f.has_v).to_be_false()
+
+describe "riscv_hwprobe decoding":
+    # Values follow Linux arch/riscv/include/uapi/asm/hwprobe.h: BASE_BEHAVIOR
+    # (key 3) bit 0 is IMA; IMA_EXT_0 (key 4) bit 30 is ZVFH, bit 53 ZVFBFMIN.
+    it "reads Zvfh and Zvfbfmin from their own bits":
+        # FD | C | V
+        expect(riscv_vector_half_floats_from_hwprobe(1, 0x7)).to_equal((false, false))
+        expect(riscv_vector_half_floats_from_hwprobe(1, 0x40000007)).to_equal((true, false))
+        expect(riscv_vector_half_floats_from_hwprobe(1, 0x20000000000007)).to_equal((false, true))
+        expect(riscv_vector_half_floats_from_hwprobe(1, 0x20000040000007)).to_equal((true, true))
+
+    it "does not take a neighbour bit for either extension":
+        # ZIHINTNTL (29), ZVFHMIN (31), ZFBFMIN (52), ZVFBFWMA (54)
+        expect(riscv_vector_half_floats_from_hwprobe(1, 0x500000A0000007)).to_equal((false, false))
+
+    it "reports neither when the probe is unavailable or IMA is not reported":
+        expect(riscv_vector_half_floats_from_hwprobe(0, 0)).to_equal((false, false))
+        expect(riscv_vector_half_floats_from_hwprobe(0, 0x20000040000007)).to_equal((false, false))
+
+    it "reports neither without the vector extension":
+        val f = detect_riscv_capabilities()
+        if not f.has_v:
+            expect(f.has_zvfh).to_equal(false)
+            expect(f.has_zvfbfmin).to_equal(false)

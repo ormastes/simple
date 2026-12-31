@@ -111,9 +111,26 @@ pub(crate) struct BorrowedParams {
     pub value_kinds: HashMap<String, bool>,
 }
 
+/// A `_`-prefixed module global (`var`/`val`/`const`/`static`) seen through a
+/// direct glob import (`use m.*` or an `export use` chain under it). Kept out
+/// of `Lowerer::globals` until an expression or assignment actually references
+/// it so unreferenced private globals never leak into `HirModule::globals`.
+#[derive(Debug, Clone)]
+pub(super) struct GlobPrivateGlobal {
+    pub ty: TypeId,
+    pub is_immutable: bool,
+    pub source_file: PathBuf,
+    pub ambiguous: bool,
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
+    /// Demand-promoted `_`-prefixed module globals from direct glob imports.
+    pub(super) glob_private_globals: HashMap<String, GlobPrivateGlobal>,
+    /// Nesting depth where private glob-global recording is suppressed (e.g.,
+    /// non-exported `use` statements inside an imported module).
+    pub(super) glob_private_suppress_depth: usize,
     /// Compile-time constant initial values for module-level `val` declarations.
     pub(super) global_init_values: HashMap<String, i64>,
     /// String constant initial values for module-level `val`/`var` declarations.
@@ -328,12 +345,13 @@ pub struct Lowerer {
     /// Captured from the AST during module lowering so omitted trailing
     /// arguments can be filled at call sites (`lower_call`).
     pub(super) fn_param_defaults: HashMap<String, Vec<Option<Expr>>>,
-    /// `Owner.method` -> per user parameter, the declared parameter types of
-    /// a `fn(...)`-typed parameter (`None` for any other parameter). An inner
+    /// `Owner.method` -> per user parameter, the declared `(param_types, ret_type)`
+    /// of a `fn(...)`-typed parameter (`None` for any other parameter). An inner
     /// `None` is an erased generic parameter (`T` -> `ANY`). Lets a lambda
-    /// passed to a method take its declared callback parameter types, as a
-    /// lambda passed to a free function already does (`expr/calls.rs`).
-    pub(super) method_callback_param_types: HashMap<String, Vec<Option<Vec<Option<simple_parser::ast::Type>>>>>,
+    /// passed to a method take its declared callback parameter and return types,
+    /// as a lambda passed to a free function already does (`expr/calls.rs`).
+    pub(super) method_callback_param_types:
+        HashMap<String, Vec<Option<(Vec<Option<simple_parser::ast::Type>>, Option<simple_parser::ast::Type>)>>>,
     /// Importing module identity -> visible name -> parameter defaults.
     /// Separate from local declarations so cached facades and aliases retain
     /// the selected import's contract without a process-wide bare-name lookup.
@@ -407,6 +425,10 @@ pub struct Lowerer {
     /// known only by its AST spelling.
     pub(super) fn_param_array_elems: HashMap<String, Vec<Option<WordArraySlot>>>,
     pub(super) method_param_array_elems: HashMap<String, Vec<Option<WordArraySlot>>>,
+    /// `Owner.method` -> per user parameter, declared optional-element array AST
+    /// type (`[T?]` / `[Option<T>]`), so method call arguments like
+    /// `obj.consume(rows.map(\r: r.first()))` inherit `[T?]` target typing.
+    pub(super) method_param_optional_array_types: HashMap<String, Vec<Option<simple_parser::ast::Type>>>,
     /// `Owner.method` keys of `method_param_type_names` declared `static`:
     /// only these rows are checked at a `Type.method(args)` call, so an
     /// instance method called with an explicit receiver never shifts slots.
@@ -755,6 +777,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),
@@ -868,6 +892,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
@@ -927,6 +952,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),
@@ -1040,6 +1067,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
@@ -1122,6 +1150,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),
@@ -1235,6 +1265,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,

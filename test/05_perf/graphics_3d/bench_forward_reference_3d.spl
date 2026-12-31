@@ -1,0 +1,158 @@
+# Offscreen 1080p benchmark of the CPU 3D renderers used by Engine3D windows.
+#
+# Prints one line per scene: median and best frame time over FRAMES frames,
+# draw statistics, and an FNV-style hash of the final frame. Two builds draw
+# the same image when their hashes match.
+#
+# Compile natively for speed figures. Arguments select scenes, none runs all:
+#   simple compile <this> --format=native --release -o build/bench_3d
+#   build/bench_3d forward_balls_large
+
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.units.{Angle}
+use std.io_runtime.{time_now_unix_micros, get_args}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{create_sphere, create_cube, create_plane, directional_light, point_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.nogc_async_mut.engine.render.post_process.{resolve_to_display}
+use std.nogc_async_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
+use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D}
+
+val WIDTH: i64 = 1920
+val HEIGHT: i64 = 1080
+val FRAMES: i64 = 5
+
+class Scene:
+    nodes: NodeStore3D
+    components: ComponentRegistry3D
+    camera: NodeId
+
+fn new_scene() -> Scene:
+    var nodes = NodeStore3D.create()
+    var components = ComponentRegistry3D.create()
+    val camera = nodes.create_node("camera")
+    components.attach(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 1.0472), 1.7777777777777777, 0.1, 100.0)))
+    val sun = nodes.create_node("sun")
+    components.attach(sun, Component3D.Light(data: directional_light(Vec3(x: 0.3, y: -0.6, z: 1.0), EngineColor.white(), 0.8)))
+    val lamp = nodes.create_node("lamp")
+    nodes.set_position(lamp, Vec3(x: 2.0, y: 3.0, z: 4.0))
+    components.attach(lamp, Component3D.Light(data: point_light(EngineColor(r: 1.0, g: 0.7, b: 0.4, a: 1.0), 1.0, 12.0)))
+    Scene(nodes: nodes, components: components, camera: camera)
+
+fn tint(i: i64) -> EngineColor:
+    EngineColor(r: ((i * 37) % 100).to_f64() / 100.0, g: ((i * 61) % 100).to_f64() / 100.0, b: ((i * 89) % 100).to_f64() / 100.0, a: 1.0)
+
+fn grid_of_spheres(cols: i64, rows: i64, rings: i64, radius: f64, pbr: bool) -> Scene:
+    var scene = new_scene()
+    val mesh = create_sphere(radius, rings * 2, rings)
+    var i = 0
+    while i < cols * rows:
+        val x = ((i % cols).to_f64() - (cols - 1).to_f64() * 0.5) * 12.0 / cols.to_f64()
+        val y = ((i / cols).to_f64() - (rows - 1).to_f64() * 0.5) * 7.0 / rows.to_f64()
+        val node = scene.nodes.create_node("ball{i}")
+        scene.nodes.set_position(node, Vec3(x: x, y: y, z: 7.0 + (i % 3).to_f64()))
+        val material = if pbr: pbr_material(tint(i), (i % 2).to_f64(), 0.4) else: phong_material(tint(i), 32.0)
+        scene.components.attach(node, Component3D.Mesh(mesh: mesh, material: material))
+        i = i + 1
+    scene
+
+# Full-screen cube faces, drawn far to near: every layer passes the depth test.
+fn overdraw(layers: i64, pbr: bool) -> Scene:
+    var scene = new_scene()
+    val mesh = create_cube(9.0)
+    var i = 0
+    while i < layers:
+        val node = scene.nodes.create_node("layer{i}")
+        scene.nodes.set_position(node, Vec3(x: 0.0, y: 0.0, z: 14.0 + (layers - i).to_f64()))
+        val material = if pbr: pbr_material(tint(i), 0.0, 0.5) else: phong_material(tint(i), 32.0)
+        scene.components.attach(node, Component3D.Mesh(mesh: mesh, material: material))
+        i = i + 1
+    scene
+
+fn image_hash(pixels: [i64]) -> i64:
+    var h = 17
+    var i = 0
+    while i < pixels.len():
+        h = (h * 31 + pixels[i]) % 1000000007
+        i = i + 1
+    h
+
+fn median(times: [i64]) -> i64:
+    var sorted = times
+    sorted.sort()
+    sorted[sorted.len() / 2]
+
+fn smallest(times: [i64]) -> i64:
+    var best = times[0]
+    for t in times:
+        if t < best: best = t
+    best
+
+fn report(name: text, times: [i64], draws: i64, triangles: i64, hash: i64):
+    print "scene={name} median_us={median(times)} best_us={smallest(times)} frames={times.len()} draws={draws} triangles={triangles} hash={hash}"
+
+fn bench_forward(name: text, scene: Scene):
+    var renderer = ForwardRenderer3D.create(WIDTH, HEIGHT)
+    var times: [i64] = []
+    var f = 0
+    while f < FRAMES:
+        val t0 = time_now_unix_micros()
+        renderer.clear()
+        renderer.render_scene(scene.nodes, scene.components, scene.camera)
+        times.push(time_now_unix_micros() - t0)
+        f = f + 1
+    val stats = renderer.get_stats()
+    report(name, times, stats.draw_calls, stats.triangles, image_hash(renderer.get_pixels()))
+
+fn bench_reference(name: text, scene: Scene):
+    var renderer = ReferenceRenderer3D.create(WIDTH, HEIGHT)
+    var times: [i64] = []
+    var resolve_times: [i64] = []
+    var pixels: [i64] = []
+    var draws = 0
+    var triangles = 0
+    var f = 0
+    while f < FRAMES:
+        val t0 = time_now_unix_micros()
+        val stats = renderer.render_scene(scene.nodes, scene.components, scene.camera)
+        val t1 = time_now_unix_micros()
+        pixels = resolve_to_display(renderer.color, 1.0, None)
+        val t2 = time_now_unix_micros()
+        times.push(t1 - t0)
+        resolve_times.push(t2 - t1)
+        draws = stats.draw_calls
+        triangles = stats.triangles
+        f = f + 1
+    report(name, times, draws, triangles, image_hash(pixels))
+    report("{name}+resolve", resolve_times, 0, 0, 0)
+
+fn bench_clear(name: text):
+    var renderer = ForwardRenderer3D.create(WIDTH, HEIGHT)
+    var times: [i64] = []
+    var f = 0
+    while f < FRAMES:
+        val t0 = time_now_unix_micros()
+        renderer.clear()
+        times.push(time_now_unix_micros() - t0)
+        f = f + 1
+    report(name, times, 0, 0, image_hash(renderer.get_pixels()))
+
+fn main():
+    val scenes = ["forward_clear", "forward_balls_small_tris", "forward_balls_large", "forward_overdraw8", "reference_balls_large", "reference_overdraw8"]
+    var chosen: [text] = []
+    for arg in get_args():
+        if scenes.contains(arg):
+            chosen.push(arg)
+    if chosen.len() == 0:
+        chosen = scenes
+    for name in chosen:
+        if name == "forward_clear": bench_clear(name)
+        elif name == "forward_balls_small_tris": bench_forward(name, grid_of_spheres(20, 12, 16, 0.28, false))
+        elif name == "forward_balls_large": bench_forward(name, grid_of_spheres(4, 2, 16, 1.4, false))
+        elif name == "forward_overdraw8": bench_forward(name, overdraw(8, false))
+        elif name == "reference_balls_large": bench_reference(name, grid_of_spheres(4, 2, 16, 1.4, true))
+        else: bench_reference(name, overdraw(8, true))

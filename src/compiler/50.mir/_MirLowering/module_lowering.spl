@@ -1,5 +1,4 @@
 use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
-use compiler.semantics.const_eval.{check_constant_div_zero_module_v1}
 use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS, collection_site_selected_count_v1}
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
@@ -55,6 +54,7 @@ use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLowering.short_call_contracts.*
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -382,7 +382,7 @@ use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, 
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 
 # Import struct definitions from types module
-use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirReleasePasses, text_map_without}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirReleasePasses, MirBuildSettings, text_map_without}
 use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
 use compiler.mir.mir_target_hir_layout.{mir_target_aware_struct_layout, mir_target_hir_live_struct_layout}
 use compiler.mir.mir_target_hir_select.{mir_target_hir_mode_from_env}
@@ -1257,7 +1257,9 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         m6_array_copy_depth: 0,
         m6_fresh_struct_prim_fields: {},
         m6_struct_ctor_copy_params: {},
-        rsf_body_flags_cache: {}
+        rsf_body_flags_cache: {},
+        rsf_harmless_fns: {},
+        rsf_module_fn_index: {}
     )
 
 impl MirLowering:
@@ -1272,8 +1274,18 @@ impl MirLowering:
         self.free_param_struct_copies = passes.param_struct_copies
         self.free_returned_structs = passes.returned_structs
         self.free_literal_object_locals = passes.literal_object_locals
+        # That pass is on exactly where nothing but rt_alloc builds a struct Aggregate.
+        self.heap_struct_aggregates = passes.literal_object_locals
         self.free_boxed_numbers = passes.boxed_number_rc or passes.returned_structs
         self.m6_release_drops_enabled = passes.returned_structs or passes.value_ownership
+
+    me use_build_settings(settings: MirBuildSettings):
+        self.use_release_passes(settings.release_passes)
+        self.mark_field_access = settings.mark_field_access
+        self.advice_follows = settings.advice_follows
+        self.trait_impl_closure_complete = settings.trait_impl_closure_complete
+        if settings.explicit_semantic_policy:
+            self.use_explicit_semantic_policy()
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
@@ -3878,8 +3890,6 @@ impl MirLowering:
         # Assign both true and false so policy never leaks between consumers.
         self.nogc_strict = module.nogc_strict
         self.short_call_contracts = {}
-        for const_div_err in check_constant_div_zero_module_v1(module):
-            self.error_fatal(const_div_err, None)
         mir_section_profile_mark("p0_start", module.name)
         self.unsafe_depth = 0
         # Demand rows never cross a module boundary: no provider list is
@@ -3908,6 +3918,7 @@ impl MirLowering:
         # per-module lowering session, not a process-lifetime trace cache.
         self.begin_expr_trace_session()
         self.symbols = module.symbols
+        self.local_annotation_provenance = module.local_annotation_provenance
         # Capture the consumer's own symbol watermark BEFORE p1_native_traits
         # relocates provider trait-signature types into self.symbols. Seeding
         # provider layout demand from this initial range prevents unrelated
@@ -5079,8 +5090,7 @@ impl MirLowering:
         self.accessor_tests_result = HirType(kind: HirTypeKind.Infer(0, 0), span: Span.empty())
         self.accessor_tests_known = false
         self.accessor_tested_syms = {}
-        self.checked_sites_body = None
-        self.checked_sites = {}
+        self.any_list_body = None
         self.accessor_plain_sites = {}
         self.array_literal_move_syms = {}
         self.array_release_syms = {}
@@ -5705,15 +5715,10 @@ impl MirLowering:
         self.register_local_dict_const_symbol_type_v1(const_)
         # The size of the literal is only the first size of the array: any
         # function of the module may shorten it, through a `val` name as well,
-        # so a read must not take that size for a proof — EXCEPT when declared
-        # `[T; n]`, where HIR keeps `n` and refuses length-changing methods.
-        var declared_fixed_len: i64 = 0
-        match const_.type_.kind:
-            case HirTypeKind.Array(_, Some(n)):
-                if n > 0: declared_fixed_len = n
-            case _: pass_do_nothing
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
         match value_type.kind:
-            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, declared_fixed_len))
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
             case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call

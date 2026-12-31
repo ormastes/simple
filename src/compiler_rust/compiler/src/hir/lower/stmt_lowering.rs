@@ -1366,6 +1366,9 @@ fn optional_place_uses(
                 }
                 Expr::DoBlock(nodes) => self.visit_scoped_nodes(nodes, false),
                 Expr::Lambda { params, body, .. } => {
+                    for default in params.iter().filter_map(|p| p.default.as_ref()) {
+                        self.visit_expr(default);
+                    }
                     if !params.iter().any(|p| p.name == self.name) {
                         let prev_in_lambda = self.in_lambda;
                         let saved_locals = self.local_types.clone();
@@ -2430,7 +2433,7 @@ impl Lowerer {
             }
             let is_last = index + 1 == block.statements.len();
             ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
-            let tail_float_return = block_is_tail
+            let tail_has_target_type = block_is_tail
                 && is_last
                 && matches!(node, Node::Expression(_))
                 && (matches!(ctx.return_type, TypeId::F32 | TypeId::F64)
@@ -2438,8 +2441,12 @@ impl Lowerer {
                         self.option_payload(ctx.return_type)
                             .or_else(|| self.optional_enum_payload_inner(ctx.return_type)),
                         Some(TypeId::F32 | TypeId::F64)
+                    )
+                    || matches!(
+                        self.module.types.get(ctx.return_type),
+                        Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
                     ));
-            let prev_tail_expected = if tail_float_return {
+            let prev_tail_expected = if tail_has_target_type {
                 Some(std::mem::replace(&mut self.expected_target_type, Some(ctx.return_type)))
             } else {
                 None
@@ -3147,6 +3154,30 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        let defaults: Option<(&String, Vec<Option<Expr>>)> = match node {
+            Node::Let(ast::LetStmt {
+                pattern: Pattern::Identifier(name),
+                value: Some(Expr::Lambda { params, .. }),
+                mutability: Mutability::Immutable,
+                ..
+            }) if params.iter().any(|p| p.default.is_some()) => {
+                Some((name, params.iter().map(|p| p.default.clone()).collect()))
+            }
+            _ => None,
+        };
+        ctx.lowering_val_lambda = defaults.is_some();
+        let statements = self.lower_node_inner(node, ctx)?;
+        ctx.lowering_val_lambda = false;
+        if let Some((name, defaults)) = defaults {
+            if let Some(slot) = ctx.lookup(name) {
+                ctx.closure_param_defaults.insert(slot, defaults);
+                ctx.default_lambda_slots.insert(slot);
+            }
+        }
+        Ok(statements)
+    }
+
+    fn lower_node_inner(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
         if let Some(span) = node.span() {
             self.current_stmt_line = Some(span.line);
         }
@@ -3634,6 +3665,7 @@ impl Lowerer {
                         && self.resolve_import_alias(name).is_none()
                         && self.named_callable_value_type(name).is_none()
                         && !self.globals.contains_key(name.as_str())
+                        && self.promote_glob_private_global(name)?.is_none()
                     {
                         let value = self.lower_expr(&assign.value, ctx)?;
                         let ty = value.ty;
@@ -3726,6 +3758,25 @@ impl Lowerer {
                             ctx.locals[local_index].name
                         ))))?;
                     }
+                } else if let HirExprKind::Global(ref global_name) = target.kind {
+                    if self.immutable_globals.contains(global_name) {
+                        if self
+                            .current_function_name
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with("__module_init_"))
+                        {
+                            // Freestanding / SimpleOS module-global init synthesizes
+                            // `__module_init_*` functions that assign runtime initializers
+                            // into module `val`/`const`/immutable `static` slots.
+                            self.module.dynamic_init_globals.insert(global_name.clone());
+                        } else {
+                            self.locate_in_function(Err(LowerError::Unsupported(format!(
+                                "{}: cannot assign to const '{}'",
+                                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                                global_name
+                            ))))?;
+                        }
+                    }
                 }
                 // A lambda (or a `>>` composition) written into a
                 // function-typed local takes its parameter and result types
@@ -3749,7 +3800,12 @@ impl Lowerer {
                 };
                 let array_literal = matches!(assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. })
                     && matches!(self.module.types.get(target.ty), Some(HirType::Array { .. }));
-                let expected = ((fn_target && takes_slot_type) || array_literal).then_some(target.ty);
+                let optional_array_target = compound_assign_binop(assign.op).is_none()
+                    && matches!(
+                        self.module.types.get(target.ty),
+                        Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
+                    );
+                let expected = ((fn_target && takes_slot_type) || array_literal || optional_array_target).then_some(target.ty);
                 let value = match expected {
                     Some(fn_ty) => {
                         let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
@@ -4031,6 +4087,10 @@ impl Lowerer {
                         };
                         self.expected_target_type = prev_expected;
                         let expr = expr?;
+                        let expr = match lambda_expected {
+                            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+                            None => expr,
+                        };
                         if let Some(expected_ret) = lambda_expected {
                             self.reject_lambda_early_return_mismatch(expected_ret, expr.ty, Some(ret.span.line))?;
                         }
@@ -4925,11 +4985,13 @@ impl Lowerer {
                         .map(|p| ast::LambdaParam {
                             name: p.name.clone(),
                             ty: p.ty.clone(),
+                            default: p.default.clone(),
                         })
                         .collect(),
                     body: Box::new(Expr::DoBlock(f.body.statements.clone())),
                     move_mode: ast::MoveMode::Copy,
                     capture_all: false,
+                    return_type: None,
                 };
                 // Bind the closure at its DECLARED signature when the fn is
                 // fully annotated, so the closure's parameter types are the

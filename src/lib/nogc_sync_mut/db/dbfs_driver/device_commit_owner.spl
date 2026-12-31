@@ -542,6 +542,17 @@ fn _sector_nonzero(bytes: [u8]) -> bool:
             return true
     false
 
+fn _sector_has_v4_root(bytes: [u8]) -> bool:
+    """A checkpoint sector written by the short-lived DBFSNS4 layout, which
+    keeps its namespace in other sectors than this one."""
+    val marker = dbfs_text_to_bytes("DBFSNS4|")
+    if bytes.len() < marker.len():
+        return false
+    for i in 0..marker.len():
+        if bytes[i] != marker[i]:
+            return false
+    true
+
 fn _decode_snapshot(inst_id: i64, base_block: i64, block_count: i64, bytes: [u8]) -> Option<DbfsNamespaceSnapshot>:
     val text_data = dbfs_bytes_to_text(bytes, bytes.len() as i64)
     val lines: [text] = text_data.split("\n")
@@ -626,6 +637,11 @@ fn _device_recover_locked(inst_id: i64, base_block: i64, block_count: i64) -> Re
         return Err(FsError.IoError(code: 0u32))
     val slot0_bytes = slot0_result.unwrap()
     val slot1_bytes = slot1_result.unwrap()
+    # Refuse, never fall back: the other slot can still hold a valid but older
+    # DBFSNS3 checkpoint, and mounting it would hide acknowledged data.
+    # Bug: dbfs_v4_layout_loses_newest_v3_checkpoint_2026-12-31
+    if _sector_has_v4_root(slot0_bytes) or _sector_has_v4_root(slot1_bytes):
+        return Err(FsError.Unsupported)
     val slot0 = _decode_snapshot(inst_id, base_block, block_count, slot0_bytes)
     val slot1 = _decode_snapshot(inst_id, base_block, block_count, slot1_bytes)
     var chosen_slot: i32 = -1

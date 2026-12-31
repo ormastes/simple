@@ -27,6 +27,7 @@ use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_
 use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled, hir_binding_receiver_method_return_kind}
 use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.kernel_launch.*
 use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond, cfg_when_chain_is_marker}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_lowering._Expressions.call_arity.*
@@ -1578,7 +1579,7 @@ impl HirLowering:
                             if val inferred = self.infer_generic_callable_return_from_args(fn_sig, tp_names, args, callee_symbol, ret_override):
                                 match inferred.kind:
                                     case HirTypeKind.Optional(inner):
-                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner):
+                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner) or self.binding_optional_enum_v1(inferred):
                                             return Some(inferred)
                                     case _: ()
             case _: ()
@@ -2103,6 +2104,7 @@ impl HirLowering:
                         self.error("type argument `" + value_arg + "` names a value, not a type; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses", e.span)
                         return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
                 self.check_aggregate_constructor_visible(call_callee_t, lowered_call_callee, e.span)
+                hir_args = self.fill_closure_defaults_v1(lowered_call_callee, hir_args, e.span)
                 hir_args = self.check_call_arity(lowered_call_callee, hir_args, e.span, hir_type_args)
                 if self.immutable_receiver_symbol_id >= 0:
                     self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
@@ -2888,7 +2890,7 @@ impl HirLowering:
                 # A narrow or u64 result carries its type: MIR sizes the merge
                 # slot by it, and the interpreter wraps and shifts by it.
                 val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
-                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type):
+                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type) or self.binding_optional_enum_v1(coalesce_type):
                     return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_type, span: e.span)
                 coalesce_kind
 
@@ -3360,6 +3362,10 @@ impl HirLowering:
                 # codec-pool class); outcomes unchanged.
                 var lam_param_i = 0
                 while lam_param_i < lam_params_t.len():
+                    if lam_params_t[lam_param_i].has_default:
+                        # Calls lower their own copy; this one reports a bad
+                        # default, and may read the parameters before it.
+                        self.lower_hir_expr(lam_params_t[lam_param_i].default)
                     val lam_p_name: text = lam_params_t[lam_param_i].name
                     val lam_p_type_raw: Type = lam_params_t[lam_param_i].type_
                     val lam_p_annotated: bool = lam_params_t[lam_param_i].has_type_
@@ -3867,6 +3873,9 @@ impl HirLowering:
             case ExprKind.AsmMatch(arms):
                 val hir_arms = self.lower_asm_match_arms(arms)
                 HirExprKind.InlineAsmMatch(hir_arms)
+
+            case ExprKind.KernelLaunch(kernel, grid, block, launch_args):
+                self.lower_kernel_launch(kernel, grid, block, launch_args, e.span)
 
             # Keep this seed-irrefutable no-payload pattern after every real arm.
             case ExprKind.NilLit:

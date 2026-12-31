@@ -4,7 +4,7 @@
 
 use std.common.env_access.tool_identity.{EnvToolIdentity}
 use std.common.rt_hal.model.{
-    RtHalComparison, rt_hal_default_comparison, rt_hal_comparison_error
+    RtHalComparison, RtHalOperationKind, rt_hal_default_comparison, rt_hal_comparison_error
 }
 use std.nogc_sync_mut.rt_hal.parallel_executor.{
     RtHalTaskArenaCapabilities, RtHalDelegatedProvider, RtHalProviderRegistry
@@ -15,14 +15,22 @@ use std.nogc_sync_mut.rt_hal.exact_boundary.{
 }
 use std.nogc_sync_mut.rt_hal.boundary.{
     rt_hal_boundary_install_exact, rt_hal_boundary_drain_owner,
+    rt_hal_boundary_seal_exact, rt_hal_boundary_release_exact,
     rt_hal_boundary_current_owner_id, rt_hal_boundary_status,
     rt_hal_boundary_register_owner, rt_hal_boundary_registered_owner_ids,
-    rt_hal_boundary_global_failure_status
+    rt_hal_boundary_global_failure_status, rt_hal_boundary_operation_digest
 }
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
 
 const RT_HAL_ARENA_MAX_ADAPTERS = 16
 const RT_HAL_ARENA_MAX_TASKS = 256
 const RT_HAL_TASK_HANDLE_STRIDE = 512
+const RT_HAL_ARENA_MAX_OPERATIONS = 256
+# Operation-map phases. Only a compiler-staged install leaves ABSENT; the two
+# later edges are single compare-exchanges by the installer.
+const RT_HAL_MAP_ABSENT = 0
+const RT_HAL_MAP_OPEN = 1
+const RT_HAL_MAP_SEALED = 2
 const RT_HAL_SCALAR_ARGV_SCHEMA = "rthal-scalar-v1"
 
 pub enum RtHalProcessAdapterKind:
@@ -65,7 +73,15 @@ struct RtHalIsolatedTask:
     generation: i64
     host_handle: i64
 
+struct RtHalMappedOperation:
+    digest: RtHalDigest256
+    effect_capable: bool
+
 var rt_hal_host: RtHalIsolatedHostPort? = None
+var rt_hal_map_phase: AtomicI64 = atomic_i64_new(0)
+# Written by the installer while OPEN, read by the controller once SEALED.
+var rt_hal_mapped_operations: [RtHalMappedOperation] = []
+var rt_hal_unmapped_seen = false
 var rt_hal_installer_owner_id = -1
 var rt_hal_controller_owner_id = -1
 var rt_hal_adapters: [RtHalProcessAdapter] = []
@@ -158,6 +174,8 @@ fn controller_ok() -> bool:
 pub fn rt_hal_process_controller_claim() -> text:
     if rt_hal_host.is_none():
         return "RTHAL-W-PARALLEL-UNSUPPORTED"
+    if rt_hal_map_phase.load(MemoryOrdering.Acquire) == RT_HAL_MAP_OPEN:
+        return "RTHAL-E-OPERATION-MAP-UNSEALED"
     val host: RtHalIsolatedHostPort = rt_hal_host ?? rt_hal_unavailable_isolated_host()
     val owner = (host.current_owner_fn)()
     if owner <= 0:
@@ -175,7 +193,10 @@ pub fn rt_hal_process_drain_owner(owner_id: i64) -> text:
     val controller_problem = rt_hal_process_controller_claim()
     if controller_problem != "":
         return controller_problem
-    rt_hal_boundary_drain_owner(owner_id)
+    rt_hal_unmapped_seen = false
+    val drained = rt_hal_boundary_drain_owner(owner_id)
+    if rt_hal_unmapped_seen: return "RTHAL-E-OPERATION-UNMAPPED"
+    drained
 
 # Cold worker/task startup hook. Registration is explicit so the RT dispatch
 # path never allocates or mutates the controller's owner table.
@@ -224,6 +245,59 @@ fn task_slot(handle: i64) -> i64:
         return -1
     slot
 
+# Installer only, once per install, before any controller exists: from here on
+# the arena refuses to run until the map is sealed.
+pub fn rt_hal_process_operation_map_open() -> text:
+    if not installer_ok():
+        return "RTHAL-E-OWNER"
+    if rt_hal_controller_owner_id >= 0:
+        return "RTHAL-E-ARENA-BUSY"
+    if not rt_hal_map_phase.compare_exchange(RT_HAL_MAP_ABSENT, RT_HAL_MAP_OPEN, MemoryOrdering.AcqRel, MemoryOrdering.Acquire):
+        return "RTHAL-E-OPERATION-MAP-SEALED"
+    ""
+
+# @allow(primitive_api) Mirrors the plan row: operation ID and effect flag.
+pub fn rt_hal_process_operation_register(operation_id: text, effect_capable: bool) -> text:
+    if not installer_ok():
+        return "RTHAL-E-OWNER"
+    if rt_hal_map_phase.load(MemoryOrdering.Acquire) != RT_HAL_MAP_OPEN:
+        return "RTHAL-E-OPERATION-MAP-SEALED"
+    if rt_hal_mapped_operations.len() >= RT_HAL_ARENA_MAX_OPERATIONS:
+        return "RTHAL-E-OPERATION-BOUND"
+    val digest = rt_hal_boundary_operation_digest(operation_id)
+    if mapped_operation_index(digest) >= 0:
+        return "RTHAL-E-OPERATION-DUPLICATE"
+    rt_hal_mapped_operations.push(RtHalMappedOperation(digest: digest, effect_capable: effect_capable))
+    ""
+
+# Fixes the operation map and adapters for this install. This is not the typed
+# exit-schema seal of doc/05_design/rt_hal_typed_exit_protocol.md.
+pub fn rt_hal_process_operation_map_seal() -> text:
+    if not installer_ok():
+        return "RTHAL-E-OWNER"
+    if not rt_hal_map_phase.compare_exchange(RT_HAL_MAP_OPEN, RT_HAL_MAP_SEALED, MemoryOrdering.AcqRel, MemoryOrdering.Acquire):
+        return "RTHAL-E-OPERATION-MAP-SEALED"
+    ""
+
+# ponytail: rows match on the 4-word djb2 request digest, the only operation
+# identity a request carries; use the operation ID once requests carry it.
+fn mapped_operation_index(digest: RtHalDigest256) -> i64:
+    var index = 0
+    while index < rt_hal_mapped_operations.len():
+        val row = rt_hal_mapped_operations[index].digest
+        if row.word0 == digest.word0 and row.word1 == digest.word1 and row.word2 == digest.word2 and row.word3 == digest.word3:
+            return index
+        index = index + 1
+    -1
+
+fn operation_admitted(request: RtHalExactRequest) -> bool:
+    val phase = rt_hal_map_phase.load(MemoryOrdering.Acquire)
+    if phase == RT_HAL_MAP_ABSENT: return true
+    if phase == RT_HAL_MAP_OPEN: return false
+    val index = mapped_operation_index(request.operation_digest)
+    if index < 0: return false
+    request.operation != RtHalOperationKind.Effectful or rt_hal_mapped_operations[index].effect_capable
+
 fn release_slot(slot: i64):
     val task = rt_hal_tasks[slot]
     rt_hal_tasks[slot] = RtHalIsolatedTask(active: false, generation: task.generation, host_handle: -1)
@@ -247,6 +321,9 @@ fn spawn_exact(adapter_handle: i64, request: RtHalExactRequest, receipt: RtHalCa
     if index < 0:
         return -1
     val adapter = rt_hal_adapters[index]
+    if not operation_admitted(request):
+        rt_hal_unmapped_seen = true
+        return -1
     if replay and not adapter.replay_capable:
         return -1
     if not replay and not adapter.query_capable:
@@ -322,6 +399,9 @@ pub fn rt_hal_process_host_install(port: RtHalIsolatedHostPort, queue_capacity: 
     rt_hal_host = port
     rt_hal_installer_owner_id = owner
     rt_hal_controller_owner_id = -1
+    rt_hal_mapped_operations = []
+    rt_hal_unmapped_seen = false
+    rt_hal_map_phase.store(RT_HAL_MAP_ABSENT, MemoryOrdering.Release)
     rt_hal_tasks = []
     var slot = 0
     while slot < queue_capacity:
@@ -332,6 +412,8 @@ pub fn rt_hal_process_host_install(port: RtHalIsolatedHostPort, queue_capacity: 
 pub fn rt_hal_process_adapter_register(adapter: RtHalProcessAdapter) -> text:
     if not installer_ok():
         return "RTHAL-E-OWNER"
+    if rt_hal_map_phase.load(MemoryOrdering.Acquire) == RT_HAL_MAP_SEALED:
+        return "RTHAL-E-OPERATION-MAP-SEALED"
     val problem = rt_hal_process_adapter_error(adapter)
     if problem != "":
         return problem
@@ -366,11 +448,15 @@ pub fn rt_hal_process_arena_shutdown() -> text:
             release_slot(slot)
         slot = slot + 1
     if not (host.shutdown_fn)(): error = "RTHAL-E-CANCEL"
+    if rt_hal_map_phase.load(MemoryOrdering.Acquire) == RT_HAL_MAP_SEALED: rt_hal_boundary_release_exact()
     rt_hal_adapters = []
     rt_hal_tasks = []
     rt_hal_host = nil
     rt_hal_installer_owner_id = -1
     rt_hal_controller_owner_id = -1
+    rt_hal_mapped_operations = []
+    rt_hal_unmapped_seen = false
+    rt_hal_map_phase.store(RT_HAL_MAP_ABSENT, MemoryOrdering.Release)
     error
 
 pub fn rt_hal_process_arena_reset() -> text: rt_hal_process_arena_shutdown()
@@ -425,6 +511,9 @@ pub fn rt_hal_process_compare_observed_exact(comparison: RtHalComparison, reques
     val controller_problem = rt_hal_process_controller_claim()
     if controller_problem != "":
         return RtHalExactReport(results: [], error: controller_problem, submitted_tasks: 0, completed_tasks: 0, cancelled_tasks: 0, actual_parallel: false)
+    for request in requests:
+        if not operation_admitted(request):
+            return RtHalExactReport(results: [], error: "RTHAL-E-OPERATION-UNMAPPED", submitted_tasks: 0, completed_tasks: 0, cancelled_tasks: 0, actual_parallel: false)
     rt_hal_compare_observed_pure_exact(comparison, requests, receipts, exact_registry(comparison), rt_hal_process_exact_arena())
 
 # Installs the foreign-only exact arena into the compiler boundary. Pure is a
@@ -432,6 +521,8 @@ pub fn rt_hal_process_compare_observed_exact(comparison: RtHalComparison, reques
 pub fn rt_hal_process_install_boundary_exact(compare_c: bool, compare_rust: bool, worker_count: i64, queue_capacity: i64, timeout_ticks: i64, max_output_bytes: i64) -> text:
     if not compare_c and not compare_rust:
         return "RTHAL-W-PARALLEL-UNSUPPORTED"
+    if rt_hal_map_phase.load(MemoryOrdering.Acquire) == RT_HAL_MAP_OPEN:
+        return "RTHAL-E-OPERATION-MAP-UNSEALED"
     val comparison = rt_hal_default_comparison(
         compare_c, compare_rust, worker_count, queue_capacity,
         timeout_ticks, max_output_bytes, true
@@ -441,7 +532,9 @@ pub fn rt_hal_process_install_boundary_exact(compare_c: bool, compare_rust: bool
         return comparison_problem
     if not rt_hal_process_exact_ready(comparison):
         return "RTHAL-W-PARALLEL-UNSUPPORTED"
-    rt_hal_boundary_install_exact(exact_registry(comparison), rt_hal_process_exact_arena())
+    val installed = rt_hal_boundary_install_exact(exact_registry(comparison), rt_hal_process_exact_arena())
+    if installed != "" or rt_hal_map_phase.load(MemoryOrdering.Acquire) != RT_HAL_MAP_SEALED: return installed
+    rt_hal_boundary_seal_exact()
 
 pub fn rt_hal_c_process_adapter(handle: i64, executable: EnvToolIdentity) -> RtHalProcessAdapter:
     RtHalProcessAdapter(handle: handle, provider_id: "c-comparator", kind: RtHalProcessAdapterKind.C, executable: executable, query_capable: true, replay_capable: true)
@@ -454,6 +547,8 @@ export RtHalIsolatedHostCapabilities, RtHalIsolatedHostPort
 export rt_hal_unavailable_isolated_host, rt_hal_process_host_install
 export rt_hal_process_adapter_error, rt_hal_process_adapter_register
 export rt_hal_process_arena_reset, rt_hal_process_arena_shutdown
+export rt_hal_process_operation_map_open, rt_hal_process_operation_register
+export rt_hal_process_operation_map_seal
 export rt_hal_process_controller_claim, rt_hal_process_drain_owner
 export rt_hal_process_register_current_owner
 export rt_hal_process_finalize_current_owner

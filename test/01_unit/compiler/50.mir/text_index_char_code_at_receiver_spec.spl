@@ -2,7 +2,6 @@
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
-# @cover src/compiler/50.mir/_MirLoweringExpr/checked_optional_sites_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
 # @tag: unit, compiler, mir, llvm
@@ -25,8 +24,8 @@ Verifies:
 3. Negative cases (`nums[0].char_code_at(0)`, `nums[0].ord()`, `nums[0].byte_at(0)`,
    `nums[0].byte_len()`, `nums[0].char_count()`, and `n.char_code_at(0)` on `i64`)
    are STILL rejected with the exact fatal MIR lowering error.
-4. A `char?` that was compared with None before the call is read as its `char`;
-   without a check that covers the call it stays rejected.
+4. A `char?` receiver is read as its `char`, with or without a check before the
+   call; a missing one stops the program and never gives a number.
 5. `fn is_empty(c: char)`, `len` and `length` of the program win over the builtin.
 """
 
@@ -136,6 +135,33 @@ fn main() -> i64:
     print "{inside(o)} {inside(None)} {early(o)} {early(None)} {from_get(cs, 1)} {from_get(cs, 9)}"
     0
 """.replace("METHOD", "{method}({args})")
+
+fn receiver_program(ret: text, body: text, present: text, missing: text) -> text:
+    """`use_it` with `body`, called with each argument list after a "start" line."""
+    """
+struct Scan:
+    c: char?
+
+fn die() -> i64:
+    panic("no char")
+
+fn pick(o: char?) -> char?:
+    o
+
+fn use_it(o: char?, p: char?, xs: [char?], i: i64, s: text) -> RET:
+BODY
+
+fn main() -> i64:
+    val xs: [char?] = ['x', 'y']
+    val s = "é7"
+    print "start {use_it(PRESENT, xs, 0, s)}"
+    print "value={use_it(MISSING, xs, 0, s)}"
+    0
+""".replace("RET", ret).replace("BODY", body).replace("PRESENT", present).replace("MISSING", missing)
+
+fn stops_after(out: text, first: text) -> bool:
+    """The present char gave `first`; the missing one ended in the unwrap panic."""
+    out.starts_with(first + "\nPANIC: unwrap called on None") and out.contains("exit=1") and not out.contains("value=")
 
 describe "indexed text and char receivers for char_code_at/ord/byte_at/byte_len/char_count":
     context "positive cases under default-ON SIMPLE_TEXT_INDEX_CHAR":
@@ -386,118 +412,6 @@ fn main() -> i64:
             expect(rep.mir_error_count > 0).to_equal(true)
             expect(rep.first_mir_error).to_contain("char_code_at receiver is not text")
 
-        it "rejects optional char? receivers for char_code_at, ord, byte_at, byte_len, and char_count":
-            val src_param = """
-fn bad(o: char?) -> i64:
-    o.char_code_at(0)
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_param = lower_text_index_probe(src_param, "", false)
-            expect(rep_param.mir_error_count > 0).to_equal(true)
-            expect(rep_param.first_mir_error).to_contain("char_code_at receiver is not text")
-
-            val src_some = """
-fn bad(s: text) -> i64:
-    val o: char? = Some(s[0])
-    o.char_code_at(0)
-
-fn main() -> i64:
-    bad("A")
-"""
-            val rep_some = lower_text_index_probe(src_some, "", false)
-            expect(rep_some.mir_error_count > 0).to_equal(true)
-            expect(rep_some.first_mir_error).to_contain("char_code_at receiver is not text")
-
-            val src_lift = """
-fn bad(s: text) -> i64:
-    val o: char? = s[0]
-    o.char_code_at(0)
-
-fn main() -> i64:
-    bad("A")
-"""
-            val rep_lift = lower_text_index_probe(src_lift, "", false)
-            expect(rep_lift.mir_error_count > 0).to_equal(true)
-            expect(rep_lift.first_mir_error).to_contain("char_code_at receiver is not text")
-
-            val src_ord = """
-fn bad(o: char?) -> i64:
-    o.ord()
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_ord = lower_text_index_probe(src_ord, "", false)
-            expect(rep_ord.mir_error_count > 0).to_equal(true)
-            expect(rep_ord.first_mir_error).to_contain("ord receiver is not text")
-
-            val src_ba = """
-fn bad(o: char?) -> i64:
-    o.byte_at(0)
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_ba = lower_text_index_probe(src_ba, "", false)
-            expect(rep_ba.mir_error_count > 0).to_equal(true)
-            expect(rep_ba.first_mir_error).to_contain("byte_at receiver is not text")
-
-            val src_bl = """
-fn bad(o: char?) -> i64:
-    o.byte_len()
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_bl = lower_text_index_probe(src_bl, "", false)
-            expect(rep_bl.mir_error_count > 0).to_equal(true)
-            expect(rep_bl.first_mir_error).to_contain("byte_len receiver is not text")
-
-            val src_cc = """
-fn bad(o: char?) -> i64:
-    o.char_count()
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_cc = lower_text_index_probe(src_cc, "", false)
-            expect(rep_cc.mir_error_count > 0).to_equal(true)
-            expect(rep_cc.first_mir_error).to_contain("char_count receiver is not text")
-
-            val src_first = """
-fn bad(cs: [char]) -> i64:
-    val o: char? = cs.first()
-    o.char_code_at(0)
-
-fn main() -> i64:
-    bad(['A'])
-"""
-            val rep_first = lower_text_index_probe(src_first, "", false)
-            expect(rep_first.mir_error_count > 0).to_equal(true)
-            expect(rep_first.first_mir_error).to_contain("char_code_at receiver is not text")
-
-            val src_opt_len = """
-fn bad(o: char?) -> i64:
-    o.len()
-
-fn main() -> i64:
-    bad(None)
-"""
-            val rep_opt_len = lower_text_index_probe(src_opt_len, "", false)
-            expect(rep_opt_len.mir_error_count > 0).to_equal(true)
-
-            val src_opt_emp = """
-fn bad(o: char?) -> bool:
-    o.is_empty()
-
-fn main() -> i64:
-    if bad(None): 1 else: 0
-"""
-            val rep_opt_emp = lower_text_index_probe(src_opt_emp, "", false)
-            expect(rep_opt_emp.mir_error_count > 0).to_equal(true)
-
     context "a char? that was checked against None":
         it "reads the char for every char method and never for an absent one":
             expect(native_output(checked_methods_src("ord", ""))).to_equal("233 -1 233 -1 55 -1\nexit=0")
@@ -613,18 +527,60 @@ fn main() -> i64:
 """
             expect(native_output(src)).to_equal("and=65122 -1 or=65122 -1\nis=1 -1 chain=65 66 -1 match=65 -1\nfield=65 -1 index=65 -1 122\nloop=187 cont=187 panic=65 lambda=66 -1 re=122 -2\nexit=0")
 
-        it "refuses a call that the check does not cover":
-            val bodies: [text] = [
-                "    if o != None:\n        return 1\n    o.ord()",
-                "    val r = o.ord()\n    if o == None:\n        return 0\n    r",
-                "    if p != None:\n        return o.ord()\n    0",
-                "    if o != None or p != None:\n        return o.ord()\n    0",
-                "    var q = o\n    if q == None:\n        return 0\n    q = p\n    q.ord()",
-                "    var q = o\n    var n = 0\n    if q != None:\n        for i in 0..2:\n            n = n + q.ord()\n            q = p\n    n"
+        it "accepts checks that are not a comparison of the receiver itself":
+            val cases: [(text, text)] = [
+                ("    val ok = o != None\n    if ok:\n        return o.ord()\n    -1", "start 65\nvalue=-1\nexit=0"),
+                ("    var q = o\n    while true:\n        if q != None:\n            break\n        q = p\n    q.ord()", "start 65\nvalue=66\nexit=0"),
+                ("    if xs[i + 1] != None:\n        return xs[i + 1].ord()\n    -1", "start 121\nvalue=121\nexit=0"),
+                ("    if pick(o) != None:\n        return pick(o).ord()\n    -1", "start 65\nvalue=-1\nexit=0"),
+                ("    if (o != None) == true:\n        return o.ord()\n    -1", "start 65\nvalue=-1\nexit=0"),
+                ("    val q = o\n    if o != None:\n        return q.ord()\n    -1", "start 65\nvalue=-1\nexit=0")
             ]
-            for body in bodies:
-                val rep = lower_text_index_probe("fn bad(o: char?, p: char?) -> i64:\n" + body + "\n\nfn main() -> i64:\n    bad(None, None)\n", "", false)
-                expect(rep.first_mir_error).to_contain("ord receiver is not text")
+            for (body, wanted) in cases:
+                expect(native_output(receiver_program("i64", body, "'A', 'B'", "None, 'B'"))).to_equal(wanted)
+            val died = native_output(receiver_program("i64", "    if o == None:\n        die()\n    o.ord()", "'A', 'B'", "None, 'B'"))
+            expect(died).to_start_with("start 65\nPANIC: no char")
+            expect(died).to_contain("exit=1")
+
+    context "a char? without a check":
+        it "reads a present char and stops on a missing one, for every char method":
+            val calls: [(text, text, text)] = [
+                ("i64", "ord()", "233"), ("i64", "char_code_at(0)", "233"), ("i64", "byte_at(0)", "195"),
+                ("i64", "byte_len()", "2"), ("i64", "char_count()", "1"), ("i64", "len()", "1"),
+                ("i64", "length()", "1"), ("bool", "is_empty()", "false")
+            ]
+            for (ret, call, wanted) in calls:
+                val out = native_output(receiver_program(ret, "    o." + call, "'é', None", "None, None"))
+                expect(call + " " + (if stops_after(out, "start " + wanted): "stops" else: out)).to_equal(call + " stops")
+
+        it "reads a char? made by Some, by a lift and by first()":
+            for made in ["Some(s[0])", "s[0]"]:
+                val out = native_output(receiver_program("i64", "    val q: char? = " + made + "\n    q.char_code_at(0)", "None, None", "None, None"))
+                expect(out).to_equal("start 233\nvalue=233\nexit=0")
+            expect(native_output("""
+fn code(cs: [char]) -> i64:
+    val o: char? = cs.first()
+    o.char_code_at(0)
+
+fn main() -> i64:
+    val none: [char] = []
+    print "start {code(['A'])}"
+    print "value={code(none)}"
+    0
+""")).to_start_with("start 65\nPANIC: unwrap called on None")
+
+        it "stops where the check does not cover the call":
+            val cases: [(text, text, text)] = [
+                ("    if o != None:\n        return 1\n    o.ord()", "'A', 'B'", "start 1"),
+                ("    val r = o.ord()\n    if o == None:\n        return 0\n    r", "'A', 'B'", "start 65"),
+                ("    if p != None:\n        return o.ord()\n    0", "'A', 'B'", "start 65"),
+                ("    if o != None or p != None:\n        return o.ord()\n    0", "'A', 'B'", "start 65"),
+                ("    var q = p\n    if q == None:\n        return 0\n    q = o\n    q.ord()", "'A', 'B'", "start 65"),
+                ("    var q = p\n    var n = 0\n    if q != None:\n        for k in 0..2:\n            n = n + q.ord()\n            q = o\n    n", "'A', 'B'", "start 131")
+            ]
+            for (body, present, first) in cases:
+                val out = native_output(receiver_program("i64", body, present, "None, 'B'"))
+                expect(if stops_after(out, first): "stops" else: body + out).to_equal("stops")
 
     context "a function of the program with the name of a char method":
         it "calls is_empty, len and length with a char parameter":

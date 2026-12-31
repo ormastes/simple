@@ -1,0 +1,114 @@
+# @cover src/app/simple_lsp_mcp/lsp_diagnostics_structured_v1.spl
+# @cover src/app/mcp/pipe_codebase_index.spl
+# @req REQ-SSPEC-UNIT
+"""
+# What a tool server keeps between two requests
+
+The memory of a request goes at its end. The task list of the diagnostics must survive it, the index of the pipe
+tools must be empty after it, and neither may grow with the number of requests. The code under test is taken from
+the server sources and runs as a native program, because only native code frees at the end of a request.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn between(source: text, first: text, after: text) -> text:
+    """The part of `source` from `first` up to `after`; stops when one of them is gone."""
+    val halves = source.split(first)
+    expect(halves.len()).to_equal(2)
+    val tail = halves[1].split(after)
+    expect(tail.len() > 1).to_equal(true)
+    first + tail[0]
+
+fn scope_externs() -> text:
+    r"""extern fn native_program_case() -> i64
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_heap_promote(value: any) -> bool
+extern fn rt_bytes_to_text(bytes: [u8]) -> text
+fn bytes_to_text(bytes: [u8]) -> text: rt_bytes_to_text(bytes)
+"""
+
+fn run_in(kilobytes: i64, name: text, case_: i64) -> text:
+    val exe = cwd_process() + "/build/test/native_program_run/{name}/main.exe"
+    val (out, err, rc) = process_run_timeout("sh", ["-c", "ulimit -v {kilobytes}; MALLOC_PERTURB_=165 exec {exe} {case_}"], 60000)
+    if rc != 0:
+        return "exit {rc}: {out}{err}"
+    out.trim()
+
+describe "what a tool server keeps between two requests":
+    it "keeps the last 64 diagnostics tasks and writes over the oldest":
+        val server = file_read("src/app/simple_lsp_mcp/lsp_diagnostics_structured_v1.spl")
+        val program = scope_externs() +
+            between(server, "pub struct LspDiagTaskEntryV1:", "pub struct ") +
+            between(server, "var _LSP_DIAG_TASK_SEQ: i64 = 0", "fn _lsp_diag_timeout_ms(") +
+            between(server, "fn _lsp_diag_task_row(", "pub fn lsp_diag_task_reset_v1(").replace("transient_promote(", "rt_transient_heap_promote(") +
+            r"""
+fn request(n: i64) -> text:
+    rt_transient_array_scope_begin()
+    val handle = lsp_diag_task_register_v1("src/file{n}.spl", "snap{n}", "unavailable", "none", "reason {n}")
+    rt_transient_array_scope_pause()
+    lsp_diag_tasks_promote()
+    rt_transient_array_scope_end()
+    ""
+fn show(n: i64) -> text:
+    match lsp_diag_task_lookup_v1("lsp-diag-task-{n}"):
+        case Some(entry): "{entry.task_handle} {entry.file} {entry.snapshot_hash} {entry.status} {entry.completeness} {entry.reason}"
+        case None: "gone"
+fn main() -> i64:
+    val last = native_program_case()
+    for n in 1..last + 1:
+        request(n)
+    print show(last)
+    print show(last - 63)
+    print show(last - 64)
+    0
+"""
+        expect(native_program_build(program, "lsp_request_tasks")).to_equal("")
+        expect(run_in(8192, "lsp_request_tasks", 70)).to_equal("lsp-diag-task-70 src/file70.spl snap70 unavailable none reason 70\nlsp-diag-task-7 src/file7.spl snap7 unavailable none reason 7\ngone")
+        # 80,000 requests in 8 MB: one kept text for each needs 10 MB.
+        expect(run_in(8192, "lsp_request_tasks", 80000)).to_start_with("lsp-diag-task-80000 src/file80000.spl")
+        val main_ = file_read("src/app/simple_lsp_mcp/main.spl")
+        expect(between(main_, "fn _lsp_promote_view_state():", "\nfn ")).to_contain("    lsp_diag_tasks_promote()\n")
+
+    it "empties the pipe index at the end of a request":
+        val server = file_read("src/app/mcp/pipe_codebase_index.spl")
+        val program = scope_externs() + r"""
+struct PipeDeclRecord:
+    name: text
+struct PipeManifestFacts:
+    sha256: text
+fn file_modified_time(path: text) -> i64: 1
+fn file_size_raw(path: text) -> i64: 1
+fn file_hash_sha256(path: text) -> text?: Some("sha")
+""" +
+            between(server, "struct PipeIndexedFile:", "\n\n") + "\n\n" +
+            between(server, "var _PIPE_INDEX_ACTIVE_ROOT: text", "pub fn pipe_codebase_reset_index(") +
+            between(server, "pub fn pipe_codebase_end_request():", "# reason:") +
+            between(server, "fn _pipe_same_path_list(", "fn _pipe_resolve_bounded_scope_prefix(") +
+            r"""
+fn _pipe_index_load_file(path: text, mtime: i64, size: i64, sha: text) -> PipeIndexedFile:
+    _PIPE_MANIFEST_CACHE[path] = PipeManifestFacts(sha256: "{sha}{path}")
+    PipeIndexedFile(path: path, mtime: mtime, size: size, sha256: sha, lines: ["first of {path}", "second"], declarations: [])
+fn main() -> i64:
+    var good = 0
+    for n in 0..native_program_case():
+        rt_transient_array_scope_begin()
+        val empty = _PIPE_INDEX_FILES.len() + _PIPE_INDEX_ORDERED_PATHS.len() + _PIPE_MANIFEST_CACHE.len() == 0
+        _pipe_refresh_bounded_index("src", ["src/a{n}.spl", "src/b{n}.spl"])
+        _pipe_refresh_bounded_index("src", ["src/a{n}.spl", "src/b{n}.spl"])
+        if empty and _PIPE_INDEX_FILES["src/b{n}.spl"].lines[0] == "first of src/b{n}.spl" and _PIPE_MANIFEST_CACHE.len() == 2:
+            good = good + 1
+        rt_transient_array_scope_pause()
+        pipe_codebase_end_request()
+        rt_transient_array_scope_end()
+    print good
+    0
+"""
+        expect(native_program_build(program, "pipe_request_index")).to_equal("")
+        expect(run_in(8192, "pipe_request_index", 3)).to_equal("3")
+        expect(run_in(8192, "pipe_request_index", 200000)).to_equal("200000")
+        val dispatch = file_read("src/app/mcp/main_lazy_dispatch.spl")
+        expect(between(dispatch, "if tool_name == \"simple_search\" or ", "\n    if ")).to_contain("        pipe_codebase_end_request()")

@@ -1,0 +1,261 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+"""
+Reproducer spec for `native_call_result_dict_never_freed_2026-12-31`.
+
+Verifies:
+1. MIR/LLVM lowers `d = step(d, i)`, `d = same(d)`, `val u = step(t, i)`,
+   `u = step(t, i)`, and `u = make(i)` with `rt_dict_clear` + `rt_dict_free_deep`
+   on overwrite and scope/exit, and lowers `a = same_arr(a)` (with an empty
+   `return []` arm) with `rt_array_free`.
+2. Native LLVM execution preserves exact value semantics (`1 2 2`, never `3 3 3`)
+   and keeps peak RSS flat/bounded across loops instead of O(N^2) blowup.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_build, native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val IR_SHAPES_SRC = """
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k
+    out
+
+fn same(d: Dict<i64, i64>) -> Dict<i64, i64>:
+    d
+
+fn make(seed: i64) -> Dict<i64, i64>:
+    var out: Dict<i64, i64> = {}
+    for k in 0..8:
+        out[k] = k + seed
+    out
+
+fn same_arr_or_empty(a: [i64], flag: bool) -> [i64]:
+    if flag:
+        return []
+    a
+
+fn loop_step_overwrite(n: i64) -> i64:
+    var d: Dict<i64, i64> = {}
+    for i in 0..n:
+        d = step(d, i)
+    d.len()
+
+fn loop_same_overwrite(n: i64) -> i64:
+    var d: Dict<i64, i64> = make(1)
+    for i in 0..n:
+        d = same(d)
+    d.len()
+
+fn loop_val_step(n: i64) -> i64:
+    val t: Dict<i64, i64> = make(2)
+    var tot = 0
+    for i in 0..n:
+        val u = step(t, i)
+        tot = tot + u.len()
+    tot
+
+fn loop_var_step_overwrite(n: i64) -> i64:
+    val t: Dict<i64, i64> = make(3)
+    var u: Dict<i64, i64> = {}
+    var tot = 0
+    for i in 0..n:
+        u = step(t, i)
+        tot = tot + u.len()
+    tot
+
+fn loop_make_overwrite(n: i64) -> i64:
+    var u: Dict<i64, i64> = {}
+    var tot = 0
+    for i in 0..n:
+        u = make(i)
+        tot = tot + u.len()
+    tot
+
+fn loop_same_arr(n: i64) -> i64:
+    var a: [i64] = [1, 2, 3, 4]
+    for i in 0..n:
+        a = same_arr_or_empty(a, false)
+    a.len()
+
+fn main() -> i64:
+    print "{loop_step_overwrite(5)} {loop_same_overwrite(5)} {loop_val_step(4)} {loop_var_step_overwrite(4)} {loop_make_overwrite(4)} {loop_same_arr(4)}"
+    0
+"""
+
+val VALUE_SEMANTICS_SRC = """
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k
+    out
+
+fn same(d: Dict<i64, i64>) -> Dict<i64, i64>:
+    d
+
+fn main() -> i64:
+    var a: Dict<i64, i64> = {1: 10}
+    var b = step(a, 2)
+    var c = same(b)
+    c[3] = 30
+    print "{a.len()} {b.len()} {same(b).len()}"
+    0
+"""
+
+val EMPTY_BASELINE_SRC = """
+fn main() -> i64:
+    var tot = 0
+    for i in 0..1000:
+        tot = tot + i
+    print "{tot}"
+    0
+"""
+
+val BOUNDED_STEP_RSS_SRC = """
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k
+    out
+
+fn main() -> i64:
+    var t: Dict<i64, i64> = {}
+    for i in 0..1000:
+        t = step(t, i)
+    print "{t.len()}"
+    0
+"""
+
+val BOUNDED_SAME_AND_VAL_RSS_SRC = """
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k
+    out
+
+fn same(d: Dict<i64, i64>) -> Dict<i64, i64>:
+    d
+
+fn make(seed: i64) -> Dict<i64, i64>:
+    var out: Dict<i64, i64> = {}
+    for k in 0..500:
+        out[k] = k + seed
+    out
+
+fn main() -> i64:
+    var d: Dict<i64, i64> = {}
+    for k in 0..1000:
+        d[k] = k
+    for i in 0..1200:
+        d = same(d)
+    var tot = 0
+    for i in 0..1200:
+        val u = step(d, 2000 + i)
+        tot = tot + u.len()
+    var m: Dict<i64, i64> = {}
+    for i in 0..1200:
+        m = make(i)
+    print "{d.len()} {tot} {m.len()}"
+    0
+"""
+
+describe "native call-result dict freed (repro)":
+    it "emits rt_dict_clear + rt_dict_free_deep on overwrite and scope exit for step/same/make and rt_array_free for same_arr with empty return":
+        val mir = lower_mir(IR_SHAPES_SRC)
+        # Overwrite + exit drops (2 sites each)
+        expect(count_calls(mir, "loop_step_overwrite", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_step_overwrite", "rt_dict_clear")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_same_overwrite", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_same_overwrite", "rt_dict_clear")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_var_step_overwrite", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_make_overwrite", "rt_dict_free_deep")).to_be_greater_than(1)
+        # Loop-local val u = step(t, i) (u dropped in loop + t dropped at exit)
+        expect(count_calls(mir, "loop_val_step", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "loop_val_step", "rt_dict_clear")).to_be_greater_than(1)
+        # Empty-list return arm in same_arr_or_empty still frees overwritten array
+        expect(count_calls(mir, "loop_same_arr", "rt_array_free")).to_be_greater_than(0)
+
+    if host_os() == "linux":
+        it "preserves exact value semantics (1 2 2, never 3 3 3) and exact outputs natively":
+            expect(native_program_output(VALUE_SEMANTICS_SRC, "wA_dict_val_sem")).to_equal("1 2 2\n")
+            expect(native_program_output(IR_SHAPES_SRC, "wA_dict_shapes_out")).to_equal("5 8 32 32 32 4\n")
+
+        it "keeps peak RSS bounded across d=step(d,i), d=same(d), val u=step(t,i), and u=make(i) loops":
+            val (erc, erss, eout) = run_rss_case("wA_dict_rss_empty", EMPTY_BASELINE_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("499500")
+            expect(erss).to_be_greater_than(0)
+
+            val (src, srss, sout) = run_rss_case("wA_dict_rss_step", BOUNDED_STEP_RSS_SRC)
+            expect(src).to_equal(0)
+            expect(sout).to_equal("1000")
+            # Previously 42 MiB (~31 MiB over baseline) for 1000 rounds; now flat (< 12 MiB delta)
+            expect(srss - erss).to_be_less_than(12288)
+
+            val (crc, crss, cout) = run_rss_case("wA_dict_rss_same_val_make", BOUNDED_SAME_AND_VAL_RSS_SRC)
+            expect(crc).to_equal(0)
+            expect(cout).to_equal("1000 1201200 500")
+            # Previously > 250 MiB across 1200 rounds of same + val step + make; now flat (< 12 MiB delta)
+            expect(crss - erss).to_be_less_than(12288)
+    else:
+        it "skips Linux native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

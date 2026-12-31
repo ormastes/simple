@@ -195,7 +195,11 @@ pub(crate) fn apply_lambda_to_vec(
                     captured,
                     params,
                     std::slice::from_ref(item),
-                );
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
                 let result = super::lambda_body::eval_lambda_body(
                     body,
                     &mut local_env,
