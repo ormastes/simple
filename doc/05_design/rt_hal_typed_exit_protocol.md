@@ -14,6 +14,26 @@ the plan. Same-rank plans with different identities cannot reuse a Ready
 catalog. This prevents a reduced plan from being substituted after compiler
 semantic admission.
 
+### What the current tree enforces
+
+The exit arena, schema registration and controller seal described here are not
+in the tree. What is enforced today:
+
+- `rt_hal_compilation_plan_identity` takes the rank from the `@rt` declarations,
+  refuses a plan of another rank and yields the canonical identity;
+  `inject_rt_hal_controller_finalize` bakes rank and identity into the staged
+  host call as literals. No driver pass calls `validate_rt_hal_tags` or the
+  injectors yet.
+- `rt_hal_compiler_stage_isolated_exact_host_from_plan_path` refuses another
+  rank, another identity (including a same-rank replacement) and an adapter the
+  scalar protocol cannot select, before the arena or a tool is touched.
+- The process arena takes the exact operation map from the staged install and
+  seals it once; it runs nothing before the seal, accepts no operation or
+  adapter after it, and refuses an unmapped operation or effect. This operation
+  map seal is not the exit-schema seal, so direct V3 installs keep returning
+  `RTHAL-E-EXIT-SEAL-REQUIRED`.
+- The direct installers without a rank or identity still exist and have no map.
+
 ## Envelope
 
 `MirInstKind.RtHalExitCapture` carries the operation ID, selected foreign
