@@ -470,6 +470,10 @@ impl MirLowering:
                 val decoded_opt = self.decode_erased_option_handle_for_target_v1(local, option_type)
                 if decoded_opt.id != local.id:
                     return decoded_opt
+            if self.option_payload_kind_is_v1(option_type, HirTypeKind.Char):
+                if val held = self.find_local_hir_type(local.id):
+                    if self.option_payload_kind_is_v1(held, HirTypeKind.Str):
+                        return self.text_option_as_char_option_v1(local, option_type)
             self.mark_runtime_value_local(local.id)
             self.remember_local_hir_type(local.id, option_type, 2, 0)
             return local
@@ -528,6 +532,13 @@ impl MirLowering:
                         return self.optional_slot_value_v1(local, option_type)
                 case _: ()
         val disc = if self.nil_locals.has(local.id): 1 else: 0
+        if disc == 0:
+            match option_type.kind:
+                case HirTypeKind.Optional(char_inner):
+                    val as_char = self.text_in_char_slot_v1(local, char_inner)
+                    if as_char.id != local.id:
+                        return self.ensure_option_handle(as_char, option_type)
+                case _: ()
         # Representation rule (native_scalar_nil_compare_payload_bits_2026-10-10):
         # an Optional value is ALWAYS the enum-id-1 handle or the bare nil
         # sentinel, never a raw payload word. The discriminant may be fixed
@@ -558,6 +569,48 @@ impl MirLowering:
         if disc == 0 and not static_scalar_some:
             return self.normalize_option_handle(local, option_type)
         self.emit_option_handle_with_disc(local, option_type, disc)
+
+    fn option_payload_kind_is_v1(option_type: HirType, kind: HirTypeKind) -> bool:
+        match option_type.kind:
+            case HirTypeKind.Optional(payload): payload.kind == kind
+            case _: false
+
+    me text_option_as_char_option_v1(local: LocalId, option_type: HirType) -> LocalId:
+        """`Some(s[i])` on its way into a `char?`: the option of the code point
+        instead of the option of the one-letter text; None stays None."""
+        var b = self.builder
+        val slot = b.emit_entry_alloc(MirType.i64())
+        val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_none = b.emit_call_value(is_none_fn, [mir_operand_copy(local)], MirType.bool())
+        val some_block = b.new_block(Some("opt_text2char_some"))
+        val merge_block = b.new_block(Some("opt_text2char_merge"))
+        val handle_word = b.emit_bitcast(mir_operand_copy(local), MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(handle_word))
+        b.terminate_if(mir_operand_copy(is_none), merge_block, some_block)
+        b.switch_to_block(some_block)
+        val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val letter = b.emit_call_value(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        self.mark_tagged_text_local(letter.id)
+        val as_char = self.coerce_local_to_char_v1(letter, option_type.span)
+        val wrapped = self.emit_option_handle_with_disc(as_char, option_type, 0)
+        var b_end = self.builder
+        val some_word = b_end.emit_bitcast(mir_operand_copy(wrapped), MirType.i64())
+        b_end.emit_store(mir_operand_copy(slot), mir_operand_copy(some_word))
+        b_end.terminate_goto(merge_block)
+        b_end.switch_to_block(merge_block)
+        val out = b_end.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = b_end
+        self.option_value_locals[out.id] = true
+        self.mark_runtime_value_local(out.id)
+        self.remember_local_hir_type(out.id, option_type, 2, 0)
+        out
 
     me option_payload_is_boxed_v1(option_type: HirType) -> bool:
         """`option_payload_is_boxed` aware of #[repr(transparent)] unit/newtype payloads."""
