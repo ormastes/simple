@@ -18,6 +18,8 @@ const JOIN_FLOAT: u8 = 2;
 /// it shares a slot only with a function of the same signature (todo 1110).
 const JOIN_FN: u8 = 6;
 
+/// Control never falls out of the end: every path returns, or stops the
+/// program with `panic(..)` / `exit(..)`.
 fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
     match stmts.last() {
         Some(HirStmt::Return(_)) => true,
@@ -42,6 +44,7 @@ fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
             ..
         } => hir_expr_definitely_returns(then_branch) && hir_expr_definitely_returns(else_branch),
         HirExprKind::LetIn { body, .. } => hir_expr_definitely_returns(body),
+        HirExprKind::BuiltinCall { name, .. } => name == "rt_panic" || name == "rt_exit",
         _ => false,
     }
 }
@@ -2167,7 +2170,9 @@ impl Lowerer {
         }
 
         if let Some(expected_ret) = explicit_ret {
-            if body_ty == TypeId::NIL && self.is_optional_source_type(expected_ret) {
+            if body_ty == TypeId::NIL
+                && (self.is_optional_source_type(expected_ret) || hir_expr_definitely_returns(&body_hir))
+            {
                 body_ty = expected_ret;
             } else if !self.fn_position_is_open(body_ty) && !self.fn_positions_unify(expected_ret, body_ty) {
                 ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);

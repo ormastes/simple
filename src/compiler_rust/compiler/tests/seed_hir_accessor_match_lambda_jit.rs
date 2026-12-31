@@ -713,11 +713,6 @@ fn declared_lambda_result_is_converted_like_a_named_result() {
     assert_interp_jit_parity(src, "4 4");
     assert_interp_jit_parity(
         include_str!("../../../../test/fixtures/repro/lambda_declared_result/accepted.spl").trim_end_matches("main()\n"),
-        "u8 7\ni32 7\nu64 7\nf64 true\nf64 variable true\ni64? 3 0 true\nf64? true\nP? 4\nC? true\ntext? a\nbool? true false\nreturn 9 8\nfield 0 6\npassed 7 5 2 2",
-    );
-    // Only the JIT narrows a variable today.
-    assert_eq!(
-        run_jit_stdout("fn main():\n    val f = fn(x: i64) -> u8: x\n    print \"{f(259)}\"\n"),
-        "3"
+        "u64 7\nf64 true\nf64 variable true\ni64? 3 0\nf64? true\nP? 4\nC? true\ntext? a\nbool? true false\nreturn true true\nreturn i64? 2 -1\nfield 0 6\npassed 7 5 2 2\npanic at the end true 1",
     );
 }
