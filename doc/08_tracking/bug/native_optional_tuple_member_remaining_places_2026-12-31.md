@@ -16,9 +16,16 @@ of 3 is the word of nil:
 | assigned list element | `xs[0] = (3, "d")` | 3 | nil |
 | payload of an option | a function `-> (i64?, text?)?` gives `Some((3, "o"))` | 3 | nil |
 | payload of a result | a function `-> Result<(i64?, text?), text>` gives `Ok((3, "k"))` | 3 | nil |
+| result of a function that ends in a `match` on a text or a bool | `match s:` with `case "a": (3, "m")` as the last expression of a function `-> (i64?, text?)` | 3 | nil |
+| result of a lambda | `val f: fn(i64) -> (i64?, text?) = \n: (n, "a")`, `f(3)` | 3 | nil |
+| `val` of a module | `val M: (i64?, text?) = (3, "v")` at module level | 3 | nil |
 
 Workaround, checked for `push`, the option and the result: write `Some(3)`, or put the tuple
 in a declared variable first. For the dictionary literal `Some(3)` is checked.
+
+Two conversions of a variable `n: i64? = 3` in a tuple literal are wrong as well, with and without
+the option: into a member `u64?` it reads 0, into `i64??` it reads as an inner nil. A
+variable that is nil reads as an outer nil in `i64??`.
 
 ## Cost of the option
 
