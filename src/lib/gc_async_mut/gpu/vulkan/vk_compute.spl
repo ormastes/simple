@@ -40,6 +40,13 @@ val VK_TIMEOUT_FOREVER = -1
 val VK_API_VERSION_1_1 = 4198400
 # Workgroup size every kernel of the slang provider uses.
 val VK_MAX_LOCAL_SIZE = 256
+# VkBufferUsageFlags
+pub val VK_USAGE_TRANSFER_DST = 2
+pub val VK_USAGE_STORAGE = 32
+pub val VK_USAGE_INDEX = 64
+# VkMemoryPropertyFlags: DEVICE_LOCAL 1, HOST_VISIBLE 2, HOST_COHERENT 4, HOST_CACHED 8
+pub val VK_MEMORY_DEVICE_MAPPED = 7
+pub val VK_MEMORY_READBACK = 14
 # Scratch layout (bytes): out slots 0..255, struct area 256.., push values at 6144.
 val SCRATCH_SIZE = 8192
 val OFF_PUSH = 6144
@@ -103,13 +110,13 @@ pub fn vk_loader_name(os: text) -> text:
         return VK_LOADER_ANDROID
     VK_LOADER_LINUX
 
-fn _vk_u32(v: i64) -> [u8]:
+pub fn vk_u32(v: i64) -> [u8]:
     [(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8, ((v >> 24) & 255) as u8]
 
-fn _vk_u64(v: i64) -> [u8]:
-    _vk_u32(v) + _vk_u32((v >> 32) & 4294967295)
+pub fn vk_u64(v: i64) -> [u8]:
+    vk_u32(v) + vk_u32((v >> 32) & 4294967295)
 
-fn _vk_zeros(n: i64) -> [u8]:
+pub fn vk_zeros(n: i64) -> [u8]:
     var out: [u8] = []
     var i: i64 = 0
     while i < n:
@@ -118,7 +125,7 @@ fn _vk_zeros(n: i64) -> [u8]:
     out
 
 # Little-endian unsigned integer of `width` (4 or 8) bytes at host address `addr`.
-fn _vk_read_uint(addr: i64, width: i64) -> i64:
+pub fn vk_read_uint(addr: i64, width: i64) -> i64:
     val b = bytes_from_raw(addr, width)
     var v: i64 = 0
     var i: i64 = width - 1
@@ -149,22 +156,22 @@ fn _vk_host_write(dev: VkDevice, dst: i64, bytes: [u8], offset: i64, length: i64
     spl_wffi_call_i64_with_bytes(dev.c_memcpy, [dst], bytes, offset, length, [length])
 
 # Write `bytes` at scratch+off.
-fn _vk_put(dev: VkDevice, off: i64, bytes: [u8]):
+pub fn vk_put(dev: VkDevice, off: i64, bytes: [u8]):
     _vk_host_write(dev, dev.scratch + off, bytes, 0, bytes.len())
 
-fn _vk_fn(dev: VkDevice, name: text) -> i64:
+pub fn vk_fn(dev: VkDevice, name: text) -> i64:
     dev.fns[name]
 
 # Call a Vulkan entry point; Err on a non-zero VkResult.
-fn _vk_call(dev: VkDevice, name: text, args: [i64]) -> Result<i64, text>:
-    val rc = spl_wffi_call_i64(_vk_fn(dev, name), args, args.len()) & 4294967295
+pub fn vk_call(dev: VkDevice, name: text, args: [i64]) -> Result<i64, text>:
+    val rc = spl_wffi_call_i64(vk_fn(dev, name), args, args.len()) & 4294967295
     if rc != VK_SUCCESS:
         return Err(_vk_err(name, rc))
     Ok(0)
 
 # Call a void Vulkan entry point.
-fn _vk_call_void(dev: VkDevice, name: text, args: [i64]):
-    spl_wffi_call_i64(_vk_fn(dev, name), args, args.len())
+pub fn vk_call_void(dev: VkDevice, name: text, args: [i64]):
+    spl_wffi_call_i64(vk_fn(dev, name), args, args.len())
 
 val VK_DEVICE_FNS = ["vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceProperties", "vkEnumeratePhysicalDevices", "vkCreateDevice", "vkDestroyDevice", "vkDestroyInstance", "vkGetDeviceQueue", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory", "vkBindBufferMemory", "vkMapMemory", "vkCreateShaderModule", "vkDestroyShaderModule", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateComputePipelines", "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets", "vkCreateCommandPool", "vkAllocateCommandBuffers", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkResetCommandBuffer", "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdPushConstants", "vkCmdDispatch", "vkCreateFence", "vkQueueSubmit", "vkWaitForFences", "vkResetFences", "vkDeviceWaitIdle", "vkDestroyPipeline", "vkDestroyPipelineLayout", "vkDestroyDescriptorSetLayout", "vkDestroyDescriptorPool", "vkDestroyCommandPool", "vkDestroyFence"]
 
@@ -173,13 +180,13 @@ fn _vk_open_instance(dev: VkDevice, loader: i64) -> Result<i64, text>:
     # (+24) -> VkApplicationInfo (48 bytes, sType=0) at 384 whose apiVersion
     # (+44) is 1.1: the shaders are SPIR-V 1.3 with the StorageBuffer storage
     # class, which Vulkan 1.0 (the default without app info) does not accept.
-    _vk_put(dev, 256, _vk_zeros(176))
-    _vk_put(dev, 384 + 44, _vk_u32(VK_API_VERSION_1_1))
-    _vk_put(dev, 256, _vk_u32(1) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u64(dev.scratch + 384))
+    vk_put(dev, 256, vk_zeros(176))
+    vk_put(dev, 384 + 44, vk_u32(VK_API_VERSION_1_1))
+    vk_put(dev, 256, vk_u32(1) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(0) + vk_u64(dev.scratch + 384))
     val rc = spl_wffi_call_i64(spl_dlsym(loader, "vkCreateInstance"), [dev.scratch + 256, 0, dev.scratch], 3) & 4294967295
     if rc != VK_SUCCESS:
         return Err(_vk_err("vkCreateInstance", rc))
-    Ok(_vk_read_uint(dev.scratch, 8))
+    Ok(vk_read_uint(dev.scratch, 8))
 
 # True when queue family `i` of `props` (24 bytes each) supports compute.
 fn _vk_family_has_compute(props: [u8], i: i64) -> bool:
@@ -226,29 +233,40 @@ pub fn vk_open() -> Result<VkDevice, text>:
             vk_close(dev)
             Err(e)
 
-# Release the device, instance, scratch block and both libraries. Safe on a
-# partially opened device; the device must not be used afterwards.
+# The first instance closed stays, and with it the GPU driver in memory. Without
+# any instance the driver is unloaded and the next vk_open loads it again. The
+# NVIDIA driver takes thread storage on each load that it never returns, so the
+# 19th vk_open of a process failed.
+var _driver_kept: bool = false
+
+# Release the device, instance, scratch block and both libraries, except for the
+# instance named above. Safe on a partially opened device; the device must not
+# be used afterwards.
 pub fn vk_close(dev: VkDevice):
     if dev.device != 0:
         # Every child object must be destroyed before the device.
-        _vk_call_void(dev, "vkDeviceWaitIdle", [dev.device])
+        vk_call_void(dev, "vkDeviceWaitIdle", [dev.device])
         for name in dev.kernels.keys():
             val k = dev.kernels[name]
-            _vk_call_void(dev, "vkDestroyPipeline", [dev.device, k.pipeline, 0])
-            _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, k.layout, 0])
-            _vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, k.desc_pool, 0])
-            _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, k.set_layout, 0])
+            vk_call_void(dev, "vkDestroyPipeline", [dev.device, k.pipeline, 0])
+            vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, k.layout, 0])
+            vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, k.desc_pool, 0])
+            vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, k.set_layout, 0])
         dev.kernels = {}
         if dev.fence != 0:
-            _vk_call_void(dev, "vkDestroyFence", [dev.device, dev.fence, 0])
+            vk_call_void(dev, "vkDestroyFence", [dev.device, dev.fence, 0])
             dev.fence = 0
         if dev.cmd_pool != 0:
-            _vk_call_void(dev, "vkDestroyCommandPool", [dev.device, dev.cmd_pool, 0])
+            vk_call_void(dev, "vkDestroyCommandPool", [dev.device, dev.cmd_pool, 0])
             dev.cmd_pool = 0
-        _vk_call_void(dev, "vkDestroyDevice", [dev.device, 0])
+        vk_call_void(dev, "vkDestroyDevice", [dev.device, 0])
         dev.device = 0
+    if dev.instance != 0 and not _driver_kept:
+        _driver_kept = true
+        dev.instance = 0
+        dev.loader = 0
     if dev.instance != 0:
-        _vk_call_void(dev, "vkDestroyInstance", [dev.instance, 0])
+        vk_call_void(dev, "vkDestroyInstance", [dev.instance, 0])
         dev.instance = 0
     if dev.scratch != 0:
         if dev.c_free != 0:
@@ -270,9 +288,9 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
         dev.fns[fname] = f
     dev.instance = _vk_open_instance(dev, loader)?
     # Physical devices: count at scratch+0, handles at scratch+256.
-    _vk_put(dev, 0, _vk_u32(16))
-    _vk_call(dev, "vkEnumeratePhysicalDevices", [dev.instance, dev.scratch, dev.scratch + 256])?
-    var count = _vk_read_uint(dev.scratch, 4)
+    vk_put(dev, 0, vk_u32(16))
+    vk_call(dev, "vkEnumeratePhysicalDevices", [dev.instance, dev.scratch, dev.scratch + 256])?
+    var count = vk_read_uint(dev.scratch, 4)
     if count <= 0:
         return Err("Vulkan: no physical devices")
     if count > 16:
@@ -284,21 +302,21 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
     var chosen_rank: i64 = -1
     var di: i64 = 0
     while di < count:
-        val pd = _vk_read_uint(dev.scratch + 256 + di * 8, 8)
+        val pd = vk_read_uint(dev.scratch + 256 + di * 8, 8)
         # VkPhysicalDeviceProperties: deviceType at 16, deviceName[256] at 20.
-        _vk_call_void(dev, "vkGetPhysicalDeviceProperties", [pd, dev.scratch + 1024])
-        val dtype = _vk_read_uint(dev.scratch + 1024 + 16, 4)
+        vk_call_void(dev, "vkGetPhysicalDeviceProperties", [pd, dev.scratch + 1024])
+        val dtype = vk_read_uint(dev.scratch + 1024 + 16, 4)
         # apiVersion at 0; VkPhysicalDeviceLimits at 296: maxStorageBufferRange
         # +28, maxComputeWorkGroupCount[0] +220, maxComputeWorkGroupInvocations +232.
-        val api = _vk_read_uint(dev.scratch + 1024, 4)
-        val lim_storage = _vk_read_uint(dev.scratch + 1024 + 296 + 28, 4)
-        val lim_groups_x = _vk_read_uint(dev.scratch + 1024 + 296 + 220, 4)
-        val lim_invocations = _vk_read_uint(dev.scratch + 1024 + 296 + 232, 4)
+        val api = vk_read_uint(dev.scratch + 1024, 4)
+        val lim_storage = vk_read_uint(dev.scratch + 1024 + 296 + 28, 4)
+        val lim_groups_x = vk_read_uint(dev.scratch + 1024 + 296 + 220, 4)
+        val lim_invocations = vk_read_uint(dev.scratch + 1024 + 296 + 232, 4)
         val usable = api >= VK_API_VERSION_1_1 and lim_invocations >= VK_MAX_LOCAL_SIZE
         val dname = _vk_text_at(dev.scratch + 1024 + 20, 256)
-        _vk_put(dev, 0, _vk_u32(16))
-        _vk_call_void(dev, "vkGetPhysicalDeviceQueueFamilyProperties", [pd, dev.scratch, dev.scratch + 2304])
-        var nfam = _vk_read_uint(dev.scratch, 4)
+        vk_put(dev, 0, vk_u32(16))
+        vk_call_void(dev, "vkGetPhysicalDeviceQueueFamilyProperties", [pd, dev.scratch, dev.scratch + 2304])
+        var nfam = vk_read_uint(dev.scratch, 4)
         if nfam > 16:
             nfam = 16
         val fam_bytes = bytes_from_raw(dev.scratch + 2304, nfam * 24)
@@ -331,17 +349,17 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
     dev.name = chosen_name
     # VkDeviceQueueCreateInfo at 256 (40 bytes), priority float 1.0 at 320,
     # VkDeviceCreateInfo at 384 (72 bytes).
-    _vk_put(dev, 256, _vk_zeros(256))
-    _vk_put(dev, 256, _vk_u32(2) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(chosen_family) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 320))
-    _vk_put(dev, 320, _vk_u32(1065353216))
-    _vk_put(dev, 384, _vk_u32(3) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(1) + _vk_u64(dev.scratch + 256))
-    _vk_call(dev, "vkCreateDevice", [chosen, dev.scratch + 384, 0, dev.scratch])?
-    dev.device = _vk_read_uint(dev.scratch, 8)
-    _vk_call_void(dev, "vkGetDeviceQueue", [dev.device, chosen_family, 0, dev.scratch])
-    dev.queue = _vk_read_uint(dev.scratch, 8)
+    vk_put(dev, 256, vk_zeros(256))
+    vk_put(dev, 256, vk_u32(2) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(chosen_family) + vk_u32(1) + vk_u32(0) + vk_u64(dev.scratch + 320))
+    vk_put(dev, 320, vk_u32(1065353216))
+    vk_put(dev, 384, vk_u32(3) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(1) + vk_u64(dev.scratch + 256))
+    vk_call(dev, "vkCreateDevice", [chosen, dev.scratch + 384, 0, dev.scratch])?
+    dev.device = vk_read_uint(dev.scratch, 8)
+    vk_call_void(dev, "vkGetDeviceQueue", [dev.device, chosen_family, 0, dev.scratch])
+    dev.queue = vk_read_uint(dev.scratch, 8)
     # Memory types: VkPhysicalDeviceMemoryProperties, types at 4 (8 bytes each).
-    _vk_call_void(dev, "vkGetPhysicalDeviceMemoryProperties", [chosen, dev.scratch + 1024])
-    var ntypes = _vk_read_uint(dev.scratch + 1024, 4)
+    vk_call_void(dev, "vkGetPhysicalDeviceMemoryProperties", [chosen, dev.scratch + 1024])
+    var ntypes = vk_read_uint(dev.scratch + 1024, 4)
     if ntypes > 32:
         ntypes = 32
     val tb = bytes_from_raw(dev.scratch + 1028, ntypes * 8)
@@ -350,19 +368,19 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
         dev.mem_types.push((tb[ti * 8] as i64) + (tb[ti * 8 + 1] as i64) * 256)
         ti = ti + 1
     # Command pool (RESET_COMMAND_BUFFER) + one primary command buffer + fence.
-    _vk_put(dev, 256, _vk_u32(39) + _vk_u32(0) + _vk_u64(0) + _vk_u32(2) + _vk_u32(chosen_family))
-    _vk_call(dev, "vkCreateCommandPool", [dev.device, dev.scratch + 256, 0, dev.scratch])?
-    dev.cmd_pool = _vk_read_uint(dev.scratch, 8)
-    _vk_put(dev, 256, _vk_u32(40) + _vk_u32(0) + _vk_u64(0) + _vk_u64(dev.cmd_pool) + _vk_u32(0) + _vk_u32(1))
-    _vk_call(dev, "vkAllocateCommandBuffers", [dev.device, dev.scratch + 256, dev.scratch])?
-    dev.cmd_buf = _vk_read_uint(dev.scratch, 8)
-    _vk_put(dev, 256, _vk_u32(8) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0))
-    _vk_call(dev, "vkCreateFence", [dev.device, dev.scratch + 256, 0, dev.scratch])?
-    dev.fence = _vk_read_uint(dev.scratch, 8)
+    vk_put(dev, 256, vk_u32(39) + vk_u32(0) + vk_u64(0) + vk_u32(2) + vk_u32(chosen_family))
+    vk_call(dev, "vkCreateCommandPool", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    dev.cmd_pool = vk_read_uint(dev.scratch, 8)
+    vk_put(dev, 256, vk_u32(40) + vk_u32(0) + vk_u64(0) + vk_u64(dev.cmd_pool) + vk_u32(0) + vk_u32(1))
+    vk_call(dev, "vkAllocateCommandBuffers", [dev.device, dev.scratch + 256, dev.scratch])?
+    dev.cmd_buf = vk_read_uint(dev.scratch, 8)
+    vk_put(dev, 256, vk_u32(8) + vk_u32(0) + vk_u64(0) + vk_u32(0))
+    vk_call(dev, "vkCreateFence", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    dev.fence = vk_read_uint(dev.scratch, 8)
     Ok(0)
 
 # Memory type index with all of `want` flags among the bits allowed by `type_bits`, or -1.
-fn _vk_find_mem_type(dev: VkDevice, type_bits: i64, want: i64) -> i64:
+pub fn vk_find_mem_type(dev: VkDevice, type_bits: i64, want: i64) -> i64:
     var i: i64 = 0
     while i < dev.mem_types.len():
         val allowed = (type_bits >> i) & 1
@@ -373,6 +391,11 @@ fn _vk_find_mem_type(dev: VkDevice, type_bits: i64, want: i64) -> i64:
 
 # Storage buffer of `n_floats` f32 values, persistently mapped.
 pub fn vk_buffer_alloc(dev: VkDevice, n_floats: i64) -> Result<VkBuffer, text>:
+    vk_buffer_alloc_for(dev, n_floats, VK_USAGE_STORAGE, VK_MEMORY_DEVICE_MAPPED)
+
+# Persistently mapped buffer of `n_floats` 32-bit values for `usage`, in memory
+# with the flags `prefer` when the device has it.
+pub fn vk_buffer_alloc_for(dev: VkDevice, n_floats: i64, usage: i64, prefer: i64) -> Result<VkBuffer, text>:
     if dev.device == 0 or dev.scratch == 0:
         return Err("Vulkan: device is closed")
     if n_floats < 0:
@@ -383,50 +406,53 @@ pub fn vk_buffer_alloc(dev: VkDevice, n_floats: i64) -> Result<VkBuffer, text>:
     if size < 4:
         size = 4
     # Each op binds the whole buffer as one storage descriptor (VK_WHOLE_SIZE).
-    if size > dev.max_storage_range:
+    if usage == VK_USAGE_STORAGE and size > dev.max_storage_range:
         return Err("Vulkan: buffer of {size} bytes exceeds maxStorageBufferRange {dev.max_storage_range}")
-    # VkBufferCreateInfo: usage STORAGE_BUFFER (0x20), exclusive sharing.
-    _vk_put(dev, 256, _vk_zeros(64))
-    _vk_put(dev, 256, _vk_u32(12) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u64(size) + _vk_u32(32) + _vk_u32(0) + _vk_u32(0))
-    _vk_call(dev, "vkCreateBuffer", [dev.device, dev.scratch + 256, 0, dev.scratch])?
-    val buf = _vk_read_uint(dev.scratch, 8)
+    # VkBufferCreateInfo: exclusive sharing.
+    vk_put(dev, 256, vk_zeros(64))
+    vk_put(dev, 256, vk_u32(12) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(0) + vk_u64(size) + vk_u32(usage) + vk_u32(0) + vk_u32(0))
+    vk_call(dev, "vkCreateBuffer", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    val buf = vk_read_uint(dev.scratch, 8)
     # VkMemoryRequirements: size@0 alignment@8 memoryTypeBits@16.
-    _vk_call_void(dev, "vkGetBufferMemoryRequirements", [dev.device, buf, dev.scratch + 512])
-    val alloc_size = _vk_read_uint(dev.scratch + 512, 8)
-    val bits = _vk_read_uint(dev.scratch + 512 + 16, 4)
-    var mt = _vk_find_mem_type(dev, bits, 7)
+    vk_call_void(dev, "vkGetBufferMemoryRequirements", [dev.device, buf, dev.scratch + 512])
+    val alloc_size = vk_read_uint(dev.scratch + 512, 8)
+    val bits = vk_read_uint(dev.scratch + 512 + 16, 4)
+    var mt = vk_find_mem_type(dev, bits, prefer)
     var mem: i64 = 0
     var rc: i64 = 1
     if mt >= 0:
-        _vk_put(dev, 256, _vk_u32(5) + _vk_u32(0) + _vk_u64(0) + _vk_u64(alloc_size) + _vk_u32(mt) + _vk_u32(0))
-        rc = spl_wffi_call_i64(_vk_fn(dev, "vkAllocateMemory"), [dev.device, dev.scratch + 256, 0, dev.scratch], 4) & 4294967295
+        vk_put(dev, 256, vk_u32(5) + vk_u32(0) + vk_u64(0) + vk_u64(alloc_size) + vk_u32(mt) + vk_u32(0))
+        rc = spl_wffi_call_i64(vk_fn(dev, "vkAllocateMemory"), [dev.device, dev.scratch + 256, 0, dev.scratch], 4) & 4294967295
     if rc != VK_SUCCESS:
-        mt = _vk_find_mem_type(dev, bits, 6)
+        mt = vk_find_mem_type(dev, bits, 6)
         if mt < 0:
-            _vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
+            vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
             return Err("Vulkan: no HOST_VISIBLE | HOST_COHERENT memory type for the buffer")
-        _vk_put(dev, 256, _vk_u32(5) + _vk_u32(0) + _vk_u64(0) + _vk_u64(alloc_size) + _vk_u32(mt) + _vk_u32(0))
-        val fallback = _vk_call(dev, "vkAllocateMemory", [dev.device, dev.scratch + 256, 0, dev.scratch])
+        vk_put(dev, 256, vk_u32(5) + vk_u32(0) + vk_u64(0) + vk_u64(alloc_size) + vk_u32(mt) + vk_u32(0))
+        val fallback = vk_call(dev, "vkAllocateMemory", [dev.device, dev.scratch + 256, 0, dev.scratch])
         if fallback.is_err():
-            _vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
+            vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
             return Err(fallback.unwrap_err())
-    mem = _vk_read_uint(dev.scratch, 8)
-    var bound = _vk_call(dev, "vkBindBufferMemory", [dev.device, buf, mem, 0])
+    mem = vk_read_uint(dev.scratch, 8)
+    var bound = vk_call(dev, "vkBindBufferMemory", [dev.device, buf, mem, 0])
     if bound.is_ok():
-        bound = _vk_call(dev, "vkMapMemory", [dev.device, mem, 0, VK_WHOLE_SIZE, 0, dev.scratch])
+        bound = vk_call(dev, "vkMapMemory", [dev.device, mem, 0, VK_WHOLE_SIZE, 0, dev.scratch])
     if bound.is_err():
-        _vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
-        _vk_call_void(dev, "vkFreeMemory", [dev.device, mem, 0])
+        vk_call_void(dev, "vkDestroyBuffer", [dev.device, buf, 0])
+        vk_call_void(dev, "vkFreeMemory", [dev.device, mem, 0])
         return Err(bound.unwrap_err())
-    Ok(VkBuffer(buf: buf, mem: mem, mapped: _vk_read_uint(dev.scratch, 8), n: n_floats))
+    Ok(VkBuffer(buf: buf, mem: mem, mapped: vk_read_uint(dev.scratch, 8), n: n_floats))
+
+pub fn vk_no_buffer() -> VkBuffer:
+    VkBuffer(buf: 0, mem: 0, mapped: 0, n: 0)
 
 pub fn vk_buffer_free(dev: VkDevice, t: VkBuffer):
     if dev.device == 0:
         return
     if t.buf != 0:
-        _vk_call_void(dev, "vkDestroyBuffer", [dev.device, t.buf, 0])
+        vk_call_void(dev, "vkDestroyBuffer", [dev.device, t.buf, 0])
     if t.mem != 0:
-        _vk_call_void(dev, "vkFreeMemory", [dev.device, t.mem, 0])
+        vk_call_void(dev, "vkFreeMemory", [dev.device, t.mem, 0])
 
 # Bulk upload: `byte_len` bytes of `bytes` from `offset` go to byte `dst_off` of the buffer.
 pub fn vk_buffer_upload_bytes(dev: VkDevice, t: VkBuffer, dst_off: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
@@ -475,6 +501,22 @@ pub fn vk_f32_bytes(values: [f64]) -> [u8]:
 pub fn vk_f32_word(v: f64) -> i64:
     (f32_to_bits(v as f32) as i64) & 4294967295
 
+# Shader module of `spirv`; `name` is for messages. The caller destroys it.
+pub fn vk_shader_module(dev: VkDevice, name: text, spirv: [u8]) -> Result<i64, text>:
+    if spirv.len() == 0 or spirv.len() % 4 != 0 or spirv.len() > 67108864:
+        return Err("Vulkan: invalid SPIR-V byte length {spirv.len()}")
+    # The SPIR-V code lives in its own malloc block.
+    val code = spl_wffi_call_i64(dev.c_malloc, [spirv.len() + 8], 1)
+    if code == 0:
+        return Err("Vulkan: failed to allocate SPIR-V staging buffer")
+    _vk_host_write(dev, code, spirv, 0, spirv.len())
+    vk_put(dev, 256, vk_u32(16) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(0) + vk_u64(spirv.len()) + vk_u64(code))
+    val rc_mod = spl_wffi_call_i64(vk_fn(dev, "vkCreateShaderModule"), [dev.device, dev.scratch + 256, 0, dev.scratch], 4) & 4294967295
+    spl_wffi_call_i64(dev.c_free, [code], 1)
+    if rc_mod != VK_SUCCESS:
+        return Err(_vk_err("vkCreateShaderModule({name})", rc_mod))
+    Ok(vk_read_uint(dev.scratch, 8))
+
 # Pipeline for SPIR-V `spirv` with `n_bufs` storage buffers (set 0, bindings
 # 0..n-1) and `push_size` bytes of push constants; cached by `name`.
 pub fn vk_kernel(dev: VkDevice, name: text, spirv: [u8], n_bufs: i64, push_size: i64) -> Result<VkKernel, text>:
@@ -483,76 +525,64 @@ pub fn vk_kernel(dev: VkDevice, name: text, spirv: [u8], n_bufs: i64, push_size:
     val cached = dev.kernels.get(name)
     if cached.is_some():
         return Ok(cached.unwrap())
-    if spirv.len() == 0 or spirv.len() % 4 != 0 or spirv.len() > 67108864:
-        return Err("Vulkan: invalid SPIR-V byte length {spirv.len()}")
     if n_bufs < 0 or n_bufs > 16:
         return Err("Vulkan: storage buffer count {n_bufs} outside 0..16")
     if push_size < 0 or push_size > SCRATCH_SIZE - OFF_PUSH:
         return Err("Vulkan: push constant size {push_size} outside 0..{SCRATCH_SIZE - OFF_PUSH}")
-    # Shader module: the SPIR-V code lives in its own malloc block.
-    val code = spl_wffi_call_i64(dev.c_malloc, [spirv.len() + 8], 1)
-    if code == 0:
-        return Err("Vulkan: failed to allocate SPIR-V staging buffer")
-    _vk_host_write(dev, code, spirv, 0, spirv.len())
-    _vk_put(dev, 256, _vk_u32(16) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u64(spirv.len()) + _vk_u64(code))
-    val rc_mod = spl_wffi_call_i64(_vk_fn(dev, "vkCreateShaderModule"), [dev.device, dev.scratch + 256, 0, dev.scratch], 4) & 4294967295
-    spl_wffi_call_i64(dev.c_free, [code], 1)
-    if rc_mod != VK_SUCCESS:
-        return Err(_vk_err("vkCreateShaderModule({name})", rc_mod))
-    val shader = _vk_read_uint(dev.scratch, 8)
+    val shader = vk_shader_module(dev, name, spirv)?
     # Descriptor set layout: n storage-buffer bindings (24 bytes each at 512).
     var bind_bytes: [u8] = []
     var b: i64 = 0
     while b < n_bufs:
-        bind_bytes = bind_bytes + _vk_u32(b) + _vk_u32(7) + _vk_u32(1) + _vk_u32(32) + _vk_u64(0)
+        bind_bytes = bind_bytes + vk_u32(b) + vk_u32(7) + vk_u32(1) + vk_u32(32) + vk_u64(0)
         b = b + 1
-    _vk_put(dev, 512, bind_bytes)
-    _vk_put(dev, 256, _vk_u32(32) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(n_bufs) + _vk_u64(dev.scratch + 512))
-    val sl_res = _vk_call(dev, "vkCreateDescriptorSetLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    vk_put(dev, 512, bind_bytes)
+    vk_put(dev, 256, vk_u32(32) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(n_bufs) + vk_u64(dev.scratch + 512))
+    val sl_res = vk_call(dev, "vkCreateDescriptorSetLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
     if sl_res.is_err():
-        _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+        vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
         return Err(sl_res.unwrap_err())
-    val set_layout = _vk_read_uint(dev.scratch, 8)
+    val set_layout = vk_read_uint(dev.scratch, 8)
     # Pipeline layout: set layout handle at 1024, push range at 1040.
-    _vk_put(dev, 1024, _vk_u64(set_layout))
-    _vk_put(dev, 1040, _vk_u32(32) + _vk_u32(0) + _vk_u32(push_size))
-    _vk_put(dev, 256, _vk_u32(30) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(1) + _vk_u64(dev.scratch + 1024) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 1040))
-    val pl_res = _vk_call(dev, "vkCreatePipelineLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    vk_put(dev, 1024, vk_u64(set_layout))
+    vk_put(dev, 1040, vk_u32(32) + vk_u32(0) + vk_u32(push_size))
+    vk_put(dev, 256, vk_u32(30) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(1) + vk_u64(dev.scratch + 1024) + vk_u32(1) + vk_u32(0) + vk_u64(dev.scratch + 1040))
+    val pl_res = vk_call(dev, "vkCreatePipelineLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
     if pl_res.is_err():
-        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
-        _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+        vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
         return Err(pl_res.unwrap_err())
-    val layout = _vk_read_uint(dev.scratch, 8)
+    val layout = vk_read_uint(dev.scratch, 8)
     # "main" at 1100; VkComputePipelineCreateInfo (96 bytes) at 256.
-    _vk_put(dev, 1100, [109, 97, 105, 110, 0])
-    _vk_put(dev, 256, _vk_zeros(96))
-    _vk_put(dev, 256, _vk_u32(29) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u32(18) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(32) + _vk_u64(shader) + _vk_u64(dev.scratch + 1100) + _vk_u64(0) + _vk_u64(layout) + _vk_u64(0) + _vk_u32(-1 & 4294967295) + _vk_u32(0))
-    val cp_res = _vk_call(dev, "vkCreateComputePipelines", [dev.device, 0, 1, dev.scratch + 256, 0, dev.scratch + 1200])
-    _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+    vk_put(dev, 1100, [109, 97, 105, 110, 0])
+    vk_put(dev, 256, vk_zeros(96))
+    vk_put(dev, 256, vk_u32(29) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(0) + vk_u32(18) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(32) + vk_u64(shader) + vk_u64(dev.scratch + 1100) + vk_u64(0) + vk_u64(layout) + vk_u64(0) + vk_u32(-1 & 4294967295) + vk_u32(0))
+    val cp_res = vk_call(dev, "vkCreateComputePipelines", [dev.device, 0, 1, dev.scratch + 256, 0, dev.scratch + 1200])
+    vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
     if cp_res.is_err():
-        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
-        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
         return Err(cp_res.unwrap_err())
-    val pipeline = _vk_read_uint(dev.scratch + 1200, 8)
+    val pipeline = vk_read_uint(dev.scratch + 1200, 8)
     # One reusable descriptor set per pipeline (dispatches are serialized).
-    _vk_put(dev, 512, _vk_u32(7) + _vk_u32(n_bufs))
-    _vk_put(dev, 256, _vk_u32(33) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(1) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 512))
-    val dp_res = _vk_call(dev, "vkCreateDescriptorPool", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    vk_put(dev, 512, vk_u32(7) + vk_u32(n_bufs))
+    vk_put(dev, 256, vk_u32(33) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(1) + vk_u32(1) + vk_u32(0) + vk_u64(dev.scratch + 512))
+    val dp_res = vk_call(dev, "vkCreateDescriptorPool", [dev.device, dev.scratch + 256, 0, dev.scratch])
     if dp_res.is_err():
-        _vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
-        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
-        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
+        vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
         return Err(dp_res.unwrap_err())
-    val pool = _vk_read_uint(dev.scratch, 8)
-    _vk_put(dev, 256, _vk_u32(34) + _vk_u32(0) + _vk_u64(0) + _vk_u64(pool) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 1024))
-    val ds_res = _vk_call(dev, "vkAllocateDescriptorSets", [dev.device, dev.scratch + 256, dev.scratch])
+    val pool = vk_read_uint(dev.scratch, 8)
+    vk_put(dev, 256, vk_u32(34) + vk_u32(0) + vk_u64(0) + vk_u64(pool) + vk_u32(1) + vk_u32(0) + vk_u64(dev.scratch + 1024))
+    val ds_res = vk_call(dev, "vkAllocateDescriptorSets", [dev.device, dev.scratch + 256, dev.scratch])
     if ds_res.is_err():
-        _vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, pool, 0])
-        _vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
-        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
-        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, pool, 0])
+        vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
+        vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
         return Err(ds_res.unwrap_err())
-    val dset = _vk_read_uint(dev.scratch, 8)
+    val dset = vk_read_uint(dev.scratch, 8)
     val k = VkKernel(pipeline: pipeline, layout: layout, set_layout: set_layout, dset: dset, desc_pool: pool, n_bufs: n_bufs, push_size: push_size)
     dev.kernels[name] = k
     Ok(k)
@@ -575,33 +605,37 @@ pub fn vk_dispatch(dev: VkDevice, k: VkKernel, bufs: [VkBuffer], push_words: [i6
     var writes: [u8] = []
     var i: i64 = 0
     while i < bufs.len():
-        infos = infos + _vk_u64(bufs[i].buf) + _vk_u64(0) + _vk_u64(VK_WHOLE_SIZE)
-        writes = writes + _vk_u32(35) + _vk_u32(0) + _vk_u64(0) + _vk_u64(k.dset) + _vk_u32(i) + _vk_u32(0) + _vk_u32(1) + _vk_u32(7) + _vk_u64(0) + _vk_u64(dev.scratch + 512 + i * 24) + _vk_u64(0)
+        infos = infos + vk_u64(bufs[i].buf) + vk_u64(0) + vk_u64(VK_WHOLE_SIZE)
+        writes = writes + vk_u32(35) + vk_u32(0) + vk_u64(0) + vk_u64(k.dset) + vk_u32(i) + vk_u32(0) + vk_u32(1) + vk_u32(7) + vk_u64(0) + vk_u64(dev.scratch + 512 + i * 24) + vk_u64(0)
         i = i + 1
-    _vk_put(dev, 512, infos)
-    _vk_put(dev, 1024, writes)
-    _vk_call_void(dev, "vkUpdateDescriptorSets", [dev.device, bufs.len(), dev.scratch + 1024, 0, 0])
+    vk_put(dev, 512, infos)
+    vk_put(dev, 1024, writes)
+    vk_call_void(dev, "vkUpdateDescriptorSets", [dev.device, bufs.len(), dev.scratch + 1024, 0, 0])
     var push: [u8] = []
     for w in push_words:
-        push = push + _vk_u32(w)
+        push = push + vk_u32(w)
     if push.len() > 0:
-        _vk_put(dev, OFF_PUSH, push)
-    _vk_call(dev, "vkResetCommandBuffer", [dev.cmd_buf, 0])?
-    _vk_put(dev, 256, _vk_u32(42) + _vk_u32(0) + _vk_u64(0) + _vk_u32(1) + _vk_u32(0) + _vk_u64(0))
-    _vk_call(dev, "vkBeginCommandBuffer", [dev.cmd_buf, dev.scratch + 256])?
-    _vk_call_void(dev, "vkCmdBindPipeline", [dev.cmd_buf, 1, k.pipeline])
-    _vk_put(dev, 2048, _vk_u64(k.dset))
-    _vk_call_void(dev, "vkCmdBindDescriptorSets", [dev.cmd_buf, 1, k.layout, 0, 1, dev.scratch + 2048, 0, 0])
+        vk_put(dev, OFF_PUSH, push)
+    vk_call(dev, "vkResetCommandBuffer", [dev.cmd_buf, 0])?
+    vk_put(dev, 256, vk_u32(42) + vk_u32(0) + vk_u64(0) + vk_u32(1) + vk_u32(0) + vk_u64(0))
+    vk_call(dev, "vkBeginCommandBuffer", [dev.cmd_buf, dev.scratch + 256])?
+    vk_call_void(dev, "vkCmdBindPipeline", [dev.cmd_buf, 1, k.pipeline])
+    vk_put(dev, 2048, vk_u64(k.dset))
+    vk_call_void(dev, "vkCmdBindDescriptorSets", [dev.cmd_buf, 1, k.layout, 0, 1, dev.scratch + 2048, 0, 0])
     if push.len() > 0:
-        _vk_call_void(dev, "vkCmdPushConstants", [dev.cmd_buf, k.layout, 32, 0, push.len(), dev.scratch + OFF_PUSH])
-    _vk_call_void(dev, "vkCmdDispatch", [dev.cmd_buf, groups_x, 1, 1])
-    _vk_call(dev, "vkEndCommandBuffer", [dev.cmd_buf])?
+        vk_call_void(dev, "vkCmdPushConstants", [dev.cmd_buf, k.layout, 32, 0, push.len(), dev.scratch + OFF_PUSH])
+    vk_call_void(dev, "vkCmdDispatch", [dev.cmd_buf, groups_x, 1, 1])
+    vk_call(dev, "vkEndCommandBuffer", [dev.cmd_buf])?
+    vk_submit_and_wait(dev)
+
+# Submit the ended command buffer of `dev` and wait until the device is done.
+pub fn vk_submit_and_wait(dev: VkDevice) -> Result<i64, text>:
     # VkSubmitInfo (72 bytes) at 256; command buffer handle at 2048.
-    _vk_put(dev, 256, _vk_zeros(72))
-    _vk_put(dev, 2048, _vk_u64(dev.cmd_buf))
-    _vk_put(dev, 256, _vk_u32(4) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u64(0) + _vk_u64(0) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 2048))
-    _vk_call(dev, "vkQueueSubmit", [dev.queue, 1, dev.scratch + 256, dev.fence])?
-    _vk_put(dev, 2064, _vk_u64(dev.fence))
-    _vk_call(dev, "vkWaitForFences", [dev.device, 1, dev.scratch + 2064, 1, VK_TIMEOUT_FOREVER])?
-    _vk_call(dev, "vkResetFences", [dev.device, 1, dev.scratch + 2064])?
+    vk_put(dev, 256, vk_zeros(72))
+    vk_put(dev, 2048, vk_u64(dev.cmd_buf))
+    vk_put(dev, 256, vk_u32(4) + vk_u32(0) + vk_u64(0) + vk_u32(0) + vk_u32(0) + vk_u64(0) + vk_u64(0) + vk_u32(1) + vk_u32(0) + vk_u64(dev.scratch + 2048))
+    vk_call(dev, "vkQueueSubmit", [dev.queue, 1, dev.scratch + 256, dev.fence])?
+    vk_put(dev, 2064, vk_u64(dev.fence))
+    vk_call(dev, "vkWaitForFences", [dev.device, 1, dev.scratch + 2064, 1, VK_TIMEOUT_FOREVER])?
+    vk_call(dev, "vkResetFences", [dev.device, 1, dev.scratch + 2064])?
     Ok(0)
