@@ -7,6 +7,11 @@ use std.nogc_sync_mut.io.file_ops.file_hash_sha256
 @when(os="linux"):
 use std.nogc_sync_mut.io.retained_file_abi.{openat, close, malloc, free}
 use std.nogc_sync_mut.io.volatile_ops.volatile_write_u8
+use std.nogc_sync_mut.io.linux_process_replace_abi_v1.{fcntl}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u32}
+
+@unsafe(reason: "libc fills a caller-owned struct statfs", capabilities: [ffi, raw_ptr])
+extern fn fstatfs(fd: i32, out_addr: i64) -> i32
 @end
 
 # reason: running_image is a boolean fact established by two matching descriptor snapshots
@@ -114,6 +119,37 @@ pub fn held_running_file_matches_v1(path: text, measured: HeldFileDigestV1) -> b
             held_file_stable_v1(measured.metadata, last.unwrap())
     val closed = close(fd)
     closed == 0 and matches
+    @else:
+    false
+    @end
+
+# True when every later change of this read-only descriptor's file must give it
+# a new ctime. Two facts are needed:
+#   - ext4: the first write through a new mapping changes the ctime. tmpfs does
+#     not do that, and other file systems are not measured, so they answer false;
+#   - no process has the file open for writing or mapped writable now. Such a
+#     mapping can have a dirty page, and writing to it again keeps the ctime.
+#     The kernel grants a read lease only without such writers.
+# False also for a file of another user and on other platforms.
+# reason: predicate about two kernel answers
+# @allow(primitive_api)
+@unsafe(reason: "Queries a caller-owned descriptor; takes and drops a read lease on it", capabilities: [ffi, raw_ptr])
+pub fn held_file_changes_show_v1(fd: i32) -> bool:
+    @when(os="linux"):
+    if held_file_flags_v1() == 0: return false
+    # struct statfs has 120 bytes here; f_type is its first word.
+    val buffer = malloc(256u64)
+    if buffer == 0: return false
+    val measured = fstatfs(fd, buffer) == 0 and volatile_read_u32(buffer) == 0xEF53
+    free(buffer)
+    if not measured: return false
+    # F_SETSIG(10) SIGURG(23), for this descriptor only: a writer that opens the
+    # file while the lease is held makes the kernel send this signal, which is
+    # ignored by default. The normal SIGIO would end the process.
+    if fcntl(fd, 10 as i32, 23) != 0: return false
+    # F_SETLEASE(1024): F_RDLCK(0), and F_UNLCK(2) at once.
+    if fcntl(fd, 1024 as i32, 0) != 0: return false
+    fcntl(fd, 1024 as i32, 2) == 0
     @else:
     false
     @end

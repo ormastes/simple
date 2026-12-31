@@ -1,0 +1,52 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/10.frontend/parser_types_expr.spl
+# Prevention spec for hir_drops_declared_array_length_2026-12-23:
+# ensures MIR module static lowering keeps the declared length on `[T; n]`
+# while still clearing the size on dynamic `[T]` arrays initialized from literals.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, parser_type_kind_array_size_int}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_types.{MirTypeKind}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.config.{Logger}
+
+describe "MIR fixed-size array static length preservation":
+    it "extracts constant non-negative size via parser_type_kind_array_size_int":
+        val sp = Span(0, 0, 0, 0, "", 0)
+        val elem = Type(kind: TypeKind.Named("i64", []), span: sp)
+        val sz8 = Expr(kind: ExprKind.IntLit(8), span: sp)
+        expect(parser_type_kind_array_size_int(TypeKind.Array(elem, Some(sz8)))).to_equal(Some(8))
+        expect(parser_type_kind_array_size_int(TypeKind.Array(elem, None))).to_be_nil()
+
+    it "keeps fixed array length 8 on MirStatic for [i64; 8] and 0 for dynamic [i64]":
+        val src = """
+var fixed_tbl: [i64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+var dyn_tbl: [i64] = [0, 1, 2, 3]
+
+fn main() -> i64:
+    fixed_tbl[1] + dyn_tbl[0]
+"""
+        val module = parse_full_frontend(src, "fixed_static_main.spl", "fixed_static_main", Logger(level: 0))
+        var hlow = HirLowering.with_filename("fixed_static_main.spl")
+        val hir = hlow.lower_module(module)
+        expect(hlow.errors.len()).to_equal(0)
+        var mlow = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val mir = mlow.lower_module(hir, [], true)
+        var fixed_len: i64 = -1
+        var dyn_len: i64 = -1
+        for st in mir.statics.values():
+            if st.name.ends_with("__fixed_tbl") or st.name == "fixed_tbl":
+                match st.type_.kind:
+                    case MirTypeKind.Array(_, n): fixed_len = n
+                    case _: fixed_len = -2
+            elif st.name.ends_with("__dyn_tbl") or st.name == "dyn_tbl":
+                match st.type_.kind:
+                    case MirTypeKind.Array(_, n): dyn_len = n
+                    case _: dyn_len = -2
+        expect(fixed_len).to_equal(8)
+        expect(dyn_len).to_equal(0)
