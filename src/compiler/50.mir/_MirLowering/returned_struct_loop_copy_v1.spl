@@ -55,6 +55,16 @@ fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
                 case _: -1
         case _: -1
 
+fn rsf_call_passes_v1(expr: HirExpr, sid: i64) -> bool:
+    """`expr` is a call with the bare variable `sid` as an argument."""
+    val args = match expr.kind:
+        case HirExprKind.Call(_, call_args, _): call_args
+        case HirExprKind.MethodCall(_, _, call_args, _): call_args
+        case _: []
+    for arg in args:
+        if rsf_bare_symbol_v1(arg.value) == sid: return true
+    false
+
 impl MirLowering:
     me rsf_for_loop_struct_copy_elidable_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
         """True when a plain `for v in arr` loop over value structs can borrow
@@ -247,10 +257,13 @@ impl MirLowering:
         if val fn_ = self.active_return_hir_fn:
             val flags = self.rsf_cached_body_flags_v1(fn_)
             plain_frame = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and (flags & (RSF_BODY_FLAG_ERROR | RSF_BODY_FLAG_TRANSIENT_SCOPE)) == 0
-        if not plain_frame or rsf_body_has_lambda_v1(body):
+        if not plain_frame:
             return false
         val bare = rsf_escape_scan_v1(body, sid, -1)
-        if bare < 0 or bare != self.rsf_lend_count_in_v1(body, sid, layout, self.literal_lend_params):
+        if bare < 0:
+            return false
+        val starts = self.rsf_lend_starts_in_v1(body, sid, layout, bare)
+        if starts.len() != bare or starts.contains(-1):
             return false
         val inner = if self.rsf_field_chains_all_scalar_v1(body, sid, layout):
             self.rsf_intersect_inner_trees_v1(self.rsf_entry_copy_inner_tree_v1(layout), copied_tree)
@@ -286,7 +299,7 @@ impl MirLowering:
             self.param_copy_lend_planned[sid] = bare
             self.param_copy_lend_layout[sid] = layout
         var lends: [i64] = [self.loop_stack.len()]
-        for start in self.rsf_lend_starts_in_v1(body, sid, layout):
+        for start in starts:
             lends.push(start)
         self.loop_copy_lends[sid] = lends
         self.push_struct_release_frame_v1()
@@ -309,8 +322,9 @@ impl MirLowering:
         _ = b.emit_call(rsf_rt_operand_v1("rt_free", [free_pointer_type], MirType.unit()), [mir_operand_copy(block)], MirType.unit())
         self.builder = b
 
-    fn rsf_lend_starts_in_v1(body: HirBlock, sid: i64, layout: text) -> [i64]:
-        """Source start of each call in `body` that lends `sid`, once per lent argument."""
+    fn rsf_lend_starts_in_v1(body: HirBlock, sid: i64, layout: text, bare: i64) -> [i64]:
+        """Source start of each call in `body` that lends `sid`, once per lent argument. `bare` mentions of `sid`
+        are there to be lent. [-1] when `body` has a closure."""
         var starts: [i64] = []
         var work: [HirNode] = hir_children_of_block(body)
         var index = 0
@@ -319,8 +333,12 @@ impl MirLowering:
             index = index + 1
             match node:
                 case HirNode.Expr(expr):
-                    for lend in 0..self.rsf_call_lend_count_in_v1(expr, sid, layout, self.literal_lend_params):
-                        starts.push(expr.span.start)
+                    match expr.kind:
+                        case HirExprKind.Lambda(_, _, _): return [-1]
+                        case _: ()
+                    if starts.len() < bare and rsf_call_passes_v1(expr, sid):
+                        for lend in 0..self.rsf_call_lend_count_in_v1(expr, sid, layout, self.literal_lend_params):
+                            starts.push(expr.span.start)
                 case _: ()
             for child in hir_children_of(node):
                 work.push(child)
