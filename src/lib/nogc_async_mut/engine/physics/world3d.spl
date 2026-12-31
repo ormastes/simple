@@ -585,8 +585,9 @@ impl PhysicsWorld3D:
         self.apply_warm_start()
         self.joints.begin_velocity(self.bodies, dt)
         for _i in 0..self.config.velocity_iterations:
-            self.solve_velocity_inline_3d(1)
+            # Contacts last, so that they win against a motor.
             self.joints.solve_velocity(self.bodies, dt)
+            self.solve_velocity_inline_3d(1)
         self.joints.end_velocity(self.bodies)
         self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
         for _i in 0..self.config.position_iterations: self.joints.solve_position(self.bodies)
@@ -632,6 +633,28 @@ impl PhysicsWorld3D:
         self.joints.joints[joint].damping = damping
         self.joints.joints[joint].rest = rest_angle
         true
+
+    # Keeps hinge_angle between two stops, which may lie more than a turn apart. An
+    # infinite value means no stop on that side. A hinge outside its stops is turned back
+    # at once, through whatever is in the way. False when it is no hinge, no angle lies
+    # between the stops or a value is not a number.
+    me set_hinge_limits(joint: i64, low: f64, high: f64) -> bool:
+        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE: return false
+        self.joints.set_stops(joint, low, high)
+
+    # Drives hinge_angle at `speed` rad/s with a torque of at most `max_torque` N m; a
+    # speed of zero holds the angle, a torque of zero switches the motor off. False when
+    # it is no hinge, the torque is negative or a value is not finite.
+    me set_hinge_motor(joint: i64, speed: f64, max_torque: f64) -> bool:
+        val sum = speed + max_torque
+        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE or sum - sum != 0.0 or max_torque < 0.0: return false
+        self.joints.joints[joint].speed = speed
+        self.joints.joints[joint].max_torque = max_torque
+        true
+
+    # Torque the motor gave in the last substep, in N m.
+    fn hinge_motor_torque(joint: i64) -> f64:
+        if self.joints.is_active(joint) and self.joints.last_dt > 0.0: self.joints.joints[joint].drive / self.joints.last_dt else: 0.0
 
     # Turn of node_b against node_a in radians since the hinge was made, as of the last
     # substep. It counts whole turns. Zero for other joints.

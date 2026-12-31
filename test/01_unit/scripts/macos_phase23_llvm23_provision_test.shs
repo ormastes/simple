@@ -4,12 +4,16 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 installer=$root/scripts/setup/install-phase23-llvm23.shs
 sh -n "$installer"
+command -v ruby >/dev/null 2>&1 || {
+  echo 'ERROR: nothing was checked (the installer reads Homebrew metadata with ruby)' >&2
+  exit 2
+}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-llvm-provision-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/bin"
-mkdir "$tmp/core"
-: >"$tmp/llvm.tar.gz"
-: >"$tmp/lld.tar.gz"
+echo 'llvm bottle' >"$tmp/llvm.tar.gz"
+echo 'lld bottle' >"$tmp/lld.tar.gz"
+echo 'z3 bottle' >"$tmp/z3.tar.gz"
 unset SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE
 export PROVISION_TEST_ROOT=$tmp
 cat >"$tmp/bin/uname" <<'SH'
@@ -26,22 +30,29 @@ echo "disk 20000000 1000000 ${TEST_FREE_KIB:-19000000} 5% /opt/homebrew"
 SH
 cat >"$tmp/bin/shasum" <<'SH'
 #!/bin/sh
-case ${TEST_DOWNLOAD_HASH:-}:$3 in
-  corrupt:*) echo 'incorrect fixture.tar.gz' ;;
-  *llvm.tar.gz) echo '4ca75cd24ea8f06f85ad16113dc274bbd2496e3330cb0765e69b142a39749876 fixture.tar.gz' ;;
-  *lld.tar.gz) echo '0a3b3975ef21e47f18f7c20823f3e927bf006d92483733bea8434cf8c981efe2 fixture.tar.gz' ;;
+# Know a bottle by its bytes: host_sha256_file hands them over on stdin.
+[ "$1:$2" = -a:256 ] || exit 1
+shift 2
+content=$(cat "$@") || exit 1
+case ${TEST_DOWNLOAD_HASH:-}:$content in
+  corrupt:*' bottle') printf '%064d fixture.tar.gz\n' 0 ;;
+  :'llvm bottle') echo '4ca75cd24ea8f06f85ad16113dc274bbd2496e3330cb0765e69b142a39749876 fixture.tar.gz' ;;
+  :'lld bottle') echo '0a3b3975ef21e47f18f7c20823f3e927bf006d92483733bea8434cf8c981efe2 fixture.tar.gz' ;;
   *) exit 1 ;;
 esac
 SH
 cat >"$tmp/bin/sha256sum" <<'SH'
 #!/bin/sh
-exec shasum -a 256 "$1"
+exec shasum -a 256 "$@"
 SH
 cat >"$tmp/bin/git" <<'SH'
 #!/bin/sh
 set -eu
-[ "$1" = -C ] && [ "$2" = "$PROVISION_TEST_ROOT/core" ] || exit 71
-case "$3:$4:$5:${6:-}" in
+[ "$1" = -C ] && [ "$2" = "$PROVISION_TEST_ROOT/core" ] && [ -d "$2" ] || exit 71
+case "$3:$4:${5:-}:${6:-}" in
+  init:-q::) : >"$2/.git"; echo init-core >>"$PROVISION_TEST_ROOT/calls" ;;
+  remote:add:origin:https://github.com/Homebrew/homebrew-core)
+    echo remote-core >>"$PROVISION_TEST_ROOT/calls" ;;
   fetch:--depth=1:origin:7383a810b541351e197e114b3de06490b5357dbc)
     echo fetch-core >>"$PROVISION_TEST_ROOT/calls" ;;
   checkout:--detach:FETCH_HEAD:)
@@ -62,25 +73,40 @@ case "$*" in
     ;;
   '--repo homebrew/core') echo "$PROVISION_TEST_ROOT/core" ;;
   'info --json=v2 llvm lld')
-    [ "$(cat "$PROVISION_TEST_ROOT/calls" | tr '\n' ' ')" = 'update fetch-core checkout-core ' ]
+    case "$(tr '\n' ' ' <"$PROVISION_TEST_ROOT/calls")" in
+      'update fetch-core checkout-core '|'update init-core remote-core fetch-core checkout-core ') ;;
+      *) exit 73 ;;
+    esac
     [ "${HOMEBREW_NO_INSTALL_FROM_API:-}" = 1 ]
     [ -f "$PROVISION_TEST_ROOT/core-pinned" ]
     echo info >>"$PROVISION_TEST_ROOT/calls"
     cat "$PROVISION_TEST_ROOT/metadata.json"
     ;;
-  'fetch --bottle-tag=arm64_sequoia llvm lld')
+  'deps --union llvm lld') echo z3 ;;
+  'fetch --bottle-tag=arm64_sequoia llvm lld z3')
     echo fetch >>"$PROVISION_TEST_ROOT/calls"
     ;;
   '--cache --bottle-tag=arm64_sequoia llvm') echo "$PROVISION_TEST_ROOT/llvm.tar.gz" ;;
   '--cache --bottle-tag=arm64_sequoia lld') echo "$PROVISION_TEST_ROOT/lld.tar.gz" ;;
+  '--cache --bottle-tag=arm64_sequoia z3') echo "$PROVISION_TEST_ROOT/z3.tar.gz" ;;
   'reinstall --force-bottle llvm lld')
     [ "${HOMEBREW_NO_AUTO_UPDATE:-}" = 1 ]
     [ -z "${HOMEBREW_NO_INSTALL_UPGRADE:-}" ]
     [ -z "${HOMEBREW_FORCE_API_AUTO_UPDATE:-}" ]
+    # Homebrew's lookup is off only after every bottle was verified.
+    [ "${HOMEBREW_NO_VERIFY_ATTESTATIONS:-}" = 1 ]
+    [ "$(cat "$PROVISION_TEST_ROOT/verified")" = 'llvm lld z3 ' ]
     echo reinstall >>"$PROVISION_TEST_ROOT/calls"
     ;;
   *) exit 70 ;;
 esac
+SH
+cat >"$tmp/bin/gh" <<'SH'
+#!/bin/sh
+[ "$1 $2 $4 $5" = 'attestation verify --repo Homebrew/homebrew-core' ] && [ -f "$3" ] || exit 74
+name=${3##*/}; name=${name%.tar.gz}
+[ "${TEST_UNSIGNED:-}" != "$name" ] || exit 1
+printf '%s ' "$name" >>"$PROVISION_TEST_ROOT/verified"
 SH
 chmod +x "$tmp/bin/"*
 fixture() {
@@ -108,6 +134,11 @@ RUBY
 }
 fixture accepted
 PATH="$tmp/bin:$PATH" HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_FORCE_API_AUTO_UPDATE=1 sh "$installer" >"$tmp/out"
+[ "$(tr '\n' ' ' <"$tmp/calls")" = 'update init-core remote-core fetch-core checkout-core info fetch reinstall ' ]
+# With a homebrew/core checkout in place, only the reviewed commit is fetched.
+: >"$tmp/calls"
+: >"$tmp/verified"
+PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out"
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch reinstall ' ]
 grep -F 'admitted_bottle=llvm version=23.1.1 revision=1 sha256=4ca75cd' "$tmp/out" >/dev/null
 for mode in stale digest url missing-bottle revision tap; do
@@ -123,7 +154,17 @@ fixture accepted
 if TEST_DOWNLOAD_HASH=corrupt PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 2>&1; then
   echo 'FAIL: installed unadmitted bottle bytes' >&2; exit 1
 fi
+grep -Fqx 'LLVM provisioning: downloaded llvm bottle hash differs from admission' "$tmp/out"
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch ' ]
+for unsigned in llvm lld z3; do
+  : >"$tmp/calls"
+  : >"$tmp/verified"
+  if TEST_UNSIGNED=$unsigned PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 2>&1; then
+    echo "FAIL: installed $unsigned without provenance" >&2; exit 1
+  fi
+  grep -Fqx "LLVM provisioning: $unsigned bottle has no valid homebrew-core provenance" "$tmp/out"
+  [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch ' ]
+done
 for assignment in TEST_ARCH=x86_64 TEST_OS_VERSION=26.0 TEST_FREE_KIB=1024 TEST_UPDATE_FAIL=1; do
   : >"$tmp/calls"
   if env "$assignment" PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 2>&1; then
@@ -131,4 +172,4 @@ for assignment in TEST_ARCH=x86_64 TEST_OS_VERSION=26.0 TEST_FREE_KIB=1024 TEST_
   fi
   [ ! -s "$tmp/calls" ]
 done
-echo 'PASS: reviewed bottles installed after refresh; stale, changed, absent, wrong-host and low-disk inputs rejected'
+echo 'PASS: reviewed bottles installed after refresh; stale, changed, absent, unsigned, wrong-host and low-disk inputs rejected'
