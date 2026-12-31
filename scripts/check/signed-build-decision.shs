@@ -1,0 +1,512 @@
+#!/bin/sh
+# Decide whether a host-signed build attestation may stand in for a remote build
+# job, and carry that decision to the reporting workflow. Every path that is not
+# a complete proof answers mode=full, i.e. the remote build runs.
+#
+#   decide   run by .github/workflows/ci-host-attest-verify.yml
+#            (pull_request_target: base YAML, no head code). Reads the verifier,
+#            the trust table and the check catalog from the live base commit.
+#   import   run by .github/workflows/build-binaries.yml (pull_request). Judges
+#            only the newest run of that workflow, which must belong to the same
+#            label event, for this PR, head, base and the exact tree this job
+#            would build. The receipt must still be valid at that moment.
+#
+# Both workflows run the copy of this script committed at the live BASE branch.
+# A base without it means the full build.
+#
+# A PR that edits .github/, scripts/ or config/ is never excused: the signature
+# proves that a trusted host ran the check's command, not that the PR left the
+# scripts behind that command alone.
+#
+# The build of an excused lane produces no GitHub artifact. A decision is
+# evidence that the lane passed on a trusted host, not a distribution PASS.
+#
+#   decide --repo DIR --base SHA --head SHA --pr N --base-ref REF --out FILE
+#   import --repo DIR --merge REV --head SHA --pr N --base-ref REF
+#          --slug OWNER/NAME
+#          (needs gh; prints mode=, skip_checks= and reason= lines)
+#   --selftest
+# decide and import always exit 0 once they have answered; usage errors exit 2.
+# `gh` waits are bounded by DECISION_WAIT_S and DECISION_NO_RUN_S.
+set -u
+export LC_ALL=C
+
+SCHEMA="simple.ci-host-attest-decision/v4"
+DECISION_WORKFLOW=".github/workflows/ci-host-attest-verify.yml"
+NOTE_REF="refs/notes/ci-host-attest"
+TAB=$(printf '\t')
+
+usage() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+is_sha() { case "$1" in *[!0-9a-f]*) return 1 ;; esac; [ "${#1}" -eq 40 ]; }
+
+off() { case "$1" in ''|false) return 1 ;; *) return 0 ;; esac; }
+
+# Sets MODE/SKIP/REASON. MODE stays full unless the last line is reached.
+decide() {
+    MODE=full SKIP="" TREE="" EXPIRES=""
+    if off "${SIMPLE_CI_ATTEST_DISABLED:-}"; then
+        REASON="kill switch SIMPLE_CI_ATTEST_DISABLED is set"; return
+    fi
+    is_sha "$BASE" && is_sha "$HEAD" || { REASON="base or head is not a commit id"; return; }
+    TREE=$(git -C "$REPO" rev-parse --verify --quiet "$HEAD^{tree}") || TREE=""
+    is_sha "$TREE" || { TREE=""; REASON="cannot resolve the head tree"; return; }
+    # The remote job builds the merge. It equals the attested head tree only
+    # when the head already contains the whole base.
+    git -C "$REPO" merge-base --is-ancestor "$BASE" "$HEAD" 2>/dev/null ||
+        { REASON="base $BASE is not contained in the head; the merge is another tree"; return; }
+    git -C "$REPO" diff --no-renames --name-only "$BASE" "$HEAD" -- > "$WORK/changed" 2>/dev/null ||
+        { REASON="cannot list the changed paths"; return; }
+    [ -s "$WORK/changed" ] || { REASON="no changed path"; return; }
+    touched=$(awk '/^"?(\.github|scripts|config)\// { print; exit }' "$WORK/changed")
+    [ -z "$touched" ] || { REASON="PR edits CI, script or policy input ($touched)"; return; }
+
+    trusted=$WORK/base
+    mkdir -p "$trusted/scripts/check" "$trusted/scripts/lib" "$trusted/config/check"
+    for f in scripts/lib/host.shs scripts/check/verify-ci-host-attest.shs \
+        config/check/ci_trusted_hosts.sdn config/check/ci_attest_checks.sdn; do
+        git -C "$REPO" show "$BASE:$f" > "$trusted/$f" 2>/dev/null ||
+            { REASON="base has no $f"; return; }
+    done
+    git -C "$REPO" notes --ref="$NOTE_REF" show "$HEAD" > "$WORK/note" 2>/dev/null ||
+        { REASON="no attestation note on $HEAD"; return; }
+    awk '/^-----BEGIN SSH SIGNATURE-----/ { exit } { print }' "$WORK/note" > "$WORK/attest"
+    sed -n '/^-----BEGIN SSH SIGNATURE-----/,$p' "$WORK/note" > "$WORK/attest.sig"
+
+    # NOW_ARGS is set by the selftest only; the workflows pass no clock.
+    # shellcheck disable=SC2086
+    sh "$trusted/scripts/check/verify-ci-host-attest.shs" --root "$REPO" \
+        --rev "$HEAD" --base "$BASE" --attest "$WORK/attest" --signature "$WORK/attest.sig" \
+        --trusted-hosts "$trusted/config/check/ci_trusted_hosts.sdn" \
+        --checks-catalog "$trusted/config/check/ci_attest_checks.sdn" ${NOW_ARGS:-} \
+        > "$WORK/verdict" 2>&1
+    vrc=$?
+    REASON=$(tail -n 1 "$WORK/verdict")
+    [ "$vrc" -eq 0 ] || return
+    case "$REASON" in "PASS — "*) ;; *) REASON="verifier gave no PASS verdict"; return ;; esac
+    SKIP=$(awk -F= '$1 == "SKIP_CHECKS" { print $2; exit }' "$WORK/verdict")
+    printf '%s\n' "$SKIP" | grep -Eq '^(\|[a-z0-9][a-z0-9-]*)+\|$' ||
+        { SKIP=""; REASON="verifier named no check"; return; }
+    EXPIRES=$(awk -F= '$1 == "EXPIRES_EPOCH" { print $2; exit }' "$WORK/verdict")
+    case "$EXPIRES" in ''|*[!0-9]*) SKIP="" EXPIRES="" REASON="verifier named no expiry"; return ;; esac
+    MODE=signed
+}
+
+run_decide() {
+    [ -n "$OUT" ] || usage "--out is required"
+    decide
+    {
+        printf 'schema=%s\npr=%s\nhead_sha=%s\nbase_sha=%s\nbase_ref=%s\n' \
+            "$SCHEMA" "$PR" "$HEAD" "$BASE" "$BASE_REF"
+        printf 'tree=%s\nmode=%s\nskip_checks=%s\nexpires_epoch=%s\nreason=%s\n' \
+            "$TREE" "$MODE" "$SKIP" "$EXPIRES" "$REASON"
+    } > "$OUT" || usage "cannot write $OUT"
+    cat "$OUT"
+}
+
+# validate FILE: 0 only for a signed decision that names this exact job input.
+validate() {
+    awk -F= -v schema="$SCHEMA" -v pr="$PR" -v head="$HEAD" -v base="$BASE" \
+        -v ref="$BASE_REF" -v tree="$TREE" -v now="${NOW_EPOCH:-$(date +%s)}" '
+        { k = $1; seen[k]++; val[k] = substr($0, length(k) + 2) }
+        END {
+            ok = NR == 10
+            n = split("schema pr head_sha base_sha base_ref tree mode skip_checks expires_epoch reason", want, " ")
+            for (i = 1; i <= n; i++) if (seen[want[i]] != 1) ok = 0
+            ok = ok && val["schema"] == schema && val["pr"] == pr && val["base_ref"] == ref
+            ok = ok && val["head_sha"] == head && val["base_sha"] == base && val["tree"] == tree
+            ok = ok && val["mode"] == "signed"
+            ok = ok && val["skip_checks"] ~ /^(\|[a-z0-9][a-z0-9-]*)+\|$/
+            ok = ok && now ~ /^[0-9]+$/ && val["expires_epoch"] ~ /^[0-9]+$/
+            ok = ok && now + 0 <= val["expires_epoch"] + 0
+            if (!ok) exit 1
+            print val["skip_checks"]
+        }' "$1"
+}
+
+# newest_run: id, event, path, status, conclusion, created, attempt of the last
+# decision run for this head. The facts are the API's, not the artifact's.
+newest_run() {
+    gh api "repos/$SLUG/actions/workflows/${DECISION_WORKFLOW##*/}/runs?event=pull_request_target&head_sha=$HEAD&per_page=30" \
+        --jq '.workflow_runs | select(length > 0) | max_by(.id) | [.id, .event, .path, .status, (.conclusion // "-"), (.created_at | fromdateiso8601), .run_attempt] | @tsv' 2>/dev/null
+}
+
+import_decision() {
+    MODE=full SKIP=""
+    if off "${SIMPLE_CI_ATTEST_DISABLED:-}"; then
+        REASON="kill switch SIMPLE_CI_ATTEST_DISABLED is set"; return
+    fi
+    # A later attempt could outlive a key revocation or the age limit.
+    [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] || { REASON="re-run: always the remote build"; return; }
+    TREE=$(git -C "$REPO" rev-parse --verify --quiet "$MERGE^{tree}") || TREE=""
+    # The parents of the merge under test, read from the commit itself: a
+    # shallow clone hides them from rev-parse.
+    parents=$(git -C "$REPO" cat-file commit "$MERGE" 2>/dev/null |
+        awk '/^$/ { exit } $1 == "parent" { printf "%s ", $2 }')
+    BASE=${parents%% *}
+    is_sha "$TREE" && is_sha "$BASE" && [ "$parents" = "$BASE $HEAD " ] ||
+        { REASON="the commit under test is not the merge of this head"; return; }
+    # One label event starts both workflows. An older decision run is an earlier
+    # answer; the one for this event may not be listed yet.
+    self=$(gh api "repos/$SLUG/actions/runs/${GITHUB_RUN_ID:-none}" \
+        --jq '.created_at | fromdateiso8601' 2>/dev/null) || self=""
+    case "$self" in ''|*[!0-9]*) REASON="cannot read the start of this run"; return ;; esac
+    t0=$(date +%s) nap=10
+    while :; do
+        row=$(newest_run) || row=""
+        IFS=$TAB read -r run event path status conclusion created attempt <<ROW
+$row
+ROW
+        case "$run$created" in ''|*[!0-9]*) run="" created=0 ;; esac
+        [ "${created:-0}" -ge $((self - 120)) ] || run=""
+        [ -z "$run" ] || [ "$status" != completed ] || break
+        waited=$(( $(date +%s) - t0 ))
+        if [ -z "$run" ] && [ "$waited" -ge "${DECISION_NO_RUN_S:-90}" ]; then
+            REASON="no decision run for this event"; return
+        fi
+        [ "$waited" -lt "${DECISION_WAIT_S:-300}" ] ||
+            { REASON="decision run $run is still $status"; return; }
+        sleep "$nap"
+        [ "$nap" -ge 30 ] || nap=$((nap + 10))
+    done
+    [ "$event $path $conclusion $attempt" = "pull_request_target $DECISION_WORKFLOW success 1" ] ||
+        { REASON="newest decision run $run is $event/$conclusion, attempt $attempt"; return; }
+    gh run download "$run" --repo "$SLUG" -n "ci-host-attest-decision-$HEAD" -D "$WORK/dl" >/dev/null 2>&1 &&
+        [ -f "$WORK/dl/decision.txt" ] && [ ! -L "$WORK/dl/decision.txt" ] ||
+        { REASON="cannot download the decision of run $run"; return; }
+    SKIP=$(validate "$WORK/dl/decision.txt") ||
+        { SKIP=""; REASON="decision of run $run does not excuse this build"; return; }
+    MODE=signed
+    REASON="decision of run $run for tree $TREE"
+}
+
+run_import() {
+    [ -n "$SLUG" ] || usage "--slug is required"
+    import_decision
+    printf 'mode=%s\nskip_checks=%s\nreason=%s\n' "$MODE" "$SKIP" "$REASON"
+}
+
+# --------------------------------------------------------------------------
+run_selftest() {
+    here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    root=$(CDPATH= cd -- "$here/../.." && pwd)
+    self=$here/signed-build-decision.shs
+    . "$root/scripts/lib/host.shs"
+    T=$(mktemp -d) || usage "no temporary directory"
+    trap 'rm -rf "$T"' EXIT
+    trap 'exit 2' HUP INT TERM
+    unset SIMPLE_CI_ATTEST_DISABLED GITHUB_RUN_ATTEMPT
+    n=0
+    bad() { echo "FAIL — selftest: $1"; [ ! -f "$T/out" ] || sed 's/^/    /' "$T/out"; exit 1; }
+    # expect NAME MODE SKIP REASON-PART: compares the literal answer in $T/out.
+    expect() {
+        n=$((n + 1))
+        grep -qx "mode=$2" "$T/out" || bad "$1: expected mode=$2"
+        grep -qxF "skip_checks=$3" "$T/out" || bad "$1: expected skip_checks=$3"
+        grep '^reason=' "$T/out" | grep -qF -- "$4" || bad "$1: expected reason '$4'"
+    }
+
+    R=$T/repo S=$T/keys now=2026-12-05T12:00:00Z
+    mkdir -p "$R/scripts/check" "$R/scripts/lib" "$R/config/check" "$R/src" "$S"
+    chmod 700 "$S"
+    git init -q "$R"
+    g() { git -C "$R" -c user.name=t -c user.email=t@invalid -c commit.gpgsign=false "$@"; }
+    sha() { printf '%s' "$1" > "$T/sha"; host_sha256_file "$T/sha"; }
+    for f in lib/host.shs check/verify-ci-host-attest.shs check/ci-host-attest.shs check/signed-build-decision.shs; do
+        cp "$root/scripts/$f" "$R/scripts/$f" || usage "missing scripts/$f"
+    done
+    printf 'exit 0\n' > "$R/scripts/check/lane.shs"
+    cmd="sh scripts/check/lane.shs"
+    # The real catalog, with two more rows. The build itself is a stub.
+    cp "$root/config/check/ci_attest_checks.sdn" "$R/config/check/" || usage "missing check catalog"
+    printf '\n    lane, build, %s, %s\n    other, build, %s, %s\n' \
+        "$(sha "$cmd")" "$cmd" "$(sha true)" true >> "$R/config/check/ci_attest_checks.sdn"
+    printf 'exit 0\n' > "$R/scripts/check/linux-stage2-build-evidence.shs"
+    printf 'schema: "simple.ci-trusted-hosts/v1"\n\ntrusted_hosts |host_id, principal, os, arch, key_type, pubkey_sha256, ssh_pubkey, salt_commit_sha256, require_ci_salt, allowed_checks, max_age_hours, status|\n' \
+        > "$R/config/check/ci_trusted_hosts.sdn"
+    for h in good gone stranger; do
+        ssh-keygen -q -t ed25519 -N '' -C "$h" -f "$S/$h" || usage "ssh-keygen failed"
+        printf '%s\n' "$(sha "salt-$h")" > "$S/$h.salt"
+        chmod 600 "$S/$h" "$S/$h.salt"
+        pub=$(awk '{ print $1 " " $2 }' "$S/$h.pub")
+        case $h in good) st=active ;; gone) st=revoked ;; *) continue ;; esac
+        printf '    %s, t@%s, linux, x86_64, ssh-ed25519, %s, %s, none, false, lane+stage2-linux-x86-64, 24, %s\n' \
+            "$h" "$h" "$(sha "$pub")" "$pub" "$st" >> "$R/config/check/ci_trusted_hosts.sdn"
+    done
+    echo base > "$R/src/a"
+    g add -A; g commit -qm base; base=$(g rev-parse HEAD)
+    main=$(g symbolic-ref --short HEAD)
+
+    # sign HOST PRINCIPAL CHECKS [TIME]: attests the checked-out commit.
+    sign() {
+        sh "$R/scripts/check/ci-host-attest.shs" --root "$R" --host-id "$1" --principal "$2" \
+            --key "$S/${5:-$1}" --salt-file "$S/$1.salt" --checks "$3" --signed-at "${4:-$now}" \
+            --note --out "$T/att" > "$T/sign" 2>&1 || { cp "$T/sign" "$T/out"; bad "signer refused $1"; }
+    }
+    # topic NAME PATH: new commit on base that changes PATH.
+    topic() { g checkout -q -B "$1" "$base"; echo "$1" >> "$R/$2"; g add -A; g commit -qm "$1"; head=$(g rev-parse HEAD); }
+    dec() { # BASE HEAD [NOW]
+        sh "$self" decide --repo "$R" --base "$1" --head "$2" --pr 7 --base-ref main \
+            --now "${3:-$now}" --out "$T/decision.txt" > "$T/out" 2>&1 || bad "decide exited non-zero"
+    }
+
+    topic ok src/a; ok=$head
+    dec "$base" "$ok";                       expect missing full "" "no attestation note"
+    sign good t@good lane
+    dec "$base" "$ok";                       expect valid signed "|lane|" "PASS — 1 check(s) verified"
+    cp "$T/decision.txt" "$T/valid.txt"
+    dec "$base" "$ok" 2026-12-06T12:00:01Z;  expect expired full "" "attestation expired"
+    SIMPLE_CI_ATTEST_DISABLED=true; export SIMPLE_CI_ATTEST_DISABLED
+    dec "$base" "$ok";                       expect kill-switch full "" "kill switch"
+    unset SIMPLE_CI_ATTEST_DISABLED
+    dec "$(printf '%040d' 0)" "$ok";         expect unknown-base full "" "not contained in the head"
+
+    topic wrong src/a
+    g notes --ref=ci-host-attest copy "$ok" "$head"
+    dec "$base" "$head";                     expect wrong-commit full "" "commit mismatch"
+    topic revoked src/a; sign gone t@gone lane
+    dec "$base" "$head";                     expect revoked-signer full "" "not active"
+    topic unknown src/a; sign stranger t@stranger lane
+    dec "$base" "$head";                     expect unknown-signer full "" "unknown signer_host"
+    topic forged src/a; sign good t@good lane "$now" stranger
+    dec "$base" "$head";                     expect wrong-key full "" "pubkey_sha256 mismatch"
+    topic scope src/a; sign good t@good other
+    dec "$base" "$head";                     expect check-not-allowed full "" "not in host good allowed_checks"
+    topic tamper src/a; sign good t@good lane
+    g notes --ref=ci-host-attest show "$head" | sed 's/^signed_at_utc: .*/signed_at_utc: 2026-12-05T12:00:01Z/' > "$T/note"
+    g notes --ref=ci-host-attest add -f -F "$T/note" "$head" 2>/dev/null
+    dec "$base" "$head";                     expect altered-note full "" "sshsig does not cover"
+
+    # An honest signature over a tree whose checker, trust root, verifier or
+    # workflow the PR changed.
+    mkdir -p "$R/.github/workflows"
+    for p in scripts/check/lane.shs scripts/check/verify-ci-host-attest.shs \
+        config/check/ci_trusted_hosts.sdn .github/workflows/build-binaries.yml; do
+        mkdir -p "$R/$(dirname "$p")"
+        topic edits "$p"; sign good t@good lane
+        dec "$base" "$head";                 expect "edits $p" full "" "PR edits CI, script or policy input ($p)"
+    done
+    # A PR that enrols its own key: the base table does not know it.
+    g checkout -q -B enrol "$base"
+    pub=$(awk '{ print $1 " " $2 }' "$S/stranger.pub")
+    printf '    stranger, t@stranger, linux, x86_64, ssh-ed25519, %s, %s, none, false, lane, 24, active\n' \
+        "$(sha "$pub")" "$pub" >> "$R/config/check/ci_trusted_hosts.sdn"
+    g commit -qam enrol; head=$(g rev-parse HEAD); sign stranger t@stranger lane
+    dec "$base" "$head";                     expect own-trust-root full "" "PR edits CI, script or policy input"
+
+    # The base moved: the merge is no longer the attested tree.
+    g checkout -q "$main"; echo moved > "$R/src/b"; g add -A; g commit -qm moved; moved=$(g rev-parse HEAD)
+    dec "$moved" "$ok";                      expect moved-base full "" "is not contained in the head"
+
+    # ---- import, with a gh that serves files ----
+    merge() { git -C "$R" -c user.name=t -c user.email=t@invalid commit-tree "$1^{tree}" -p "$2" -p "$3" -m merge; }
+    mkdir -p "$T/bin" "$T/gh"
+    cat > "$T/bin/gh" <<'GH'
+#!/bin/sh
+case "$*" in
+    "api repos/o/r/actions/workflows/"*) cat "$GH_DIR/newest" ;;
+    "api repos/o/r/actions/runs/77 "*) cat "$GH_DIR/self" ;;
+    "run download "*)
+        id=$3
+        while [ "$1" != -D ]; do shift; done
+        mkdir -p "$2" && cp "$GH_DIR/$id.txt" "$2/decision.txt" ;;
+    *) exit 1 ;;
+esac
+GH
+    chmod +x "$T/bin/gh"
+    signed_at=1796472000   # 2026-12-05T12:00:00Z
+    # serve ID STATUS CONCLUSION DECISION [CREATED] [ATTEMPT] [EVENT] [PATH]
+    serve() {
+        rm -f "$T/gh"/*; echo 5000 > "$T/gh/self"; cp "$T/valid.txt" "$T/gh/40.txt"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "${7:-pull_request_target}" \
+            "${8:-$DECISION_WORKFLOW}" "$2" "$3" "${5:-5001}" "${6:-1}" > "$T/gh/newest"
+        [ -z "$4" ] || cp "$4" "$T/gh/$1.txt"
+    }
+    imp() { # MERGE HEAD [PR] [BASE-REF] [NOW]
+        GH_DIR=$T/gh PATH=$T/bin:$PATH DECISION_WAIT_S=0 DECISION_NO_RUN_S=0 GITHUB_RUN_ID=77 \
+            sh "$self" import --repo "$R" --merge "$1" --head "$2" --pr "${3:-7}" --base-ref "${4:-main}" \
+            --now-epoch "${5:-$signed_at}" --slug o/r > "$T/out" 2>&1 || bad "import exited non-zero"
+    }
+    no="does not excuse this build"
+    m=$(merge "$ok" "$base" "$ok")
+    serve 41 completed success "$T/valid.txt"
+    imp "$m" "$ok";                          expect import-valid signed "|lane|" "decision of run 41"
+    imp "$m" "$ok" 7 main $((signed_at + 86400)); expect import-last-second signed "|lane|" "decision of run 41"
+    imp "$m" "$ok" 7 main $((signed_at + 86401)); expect import-expired full "" "$no"
+    imp "$m" "$ok" 8;                        expect import-other-pr full "" "$no"
+    imp "$m" "$ok" 7 release/1.0.0;          expect import-other-base-ref full "" "$no"
+    SIMPLE_CI_ATTEST_DISABLED=1; export SIMPLE_CI_ATTEST_DISABLED
+    imp "$m" "$ok";                          expect import-kill-switch full "" "kill switch"
+    unset SIMPLE_CI_ATTEST_DISABLED
+    GITHUB_RUN_ATTEMPT=2; export GITHUB_RUN_ATTEMPT
+    imp "$m" "$ok";                          expect import-rerun full "" "re-run"
+    unset GITHUB_RUN_ATTEMPT
+    imp "$ok" "$ok";                         expect import-not-a-merge full "" "not the merge of this head"
+    imp "$(merge "$ok" "$moved" "$ok")" "$ok"; expect import-moved-base full "" "$no"
+    imp "$(merge "$moved" "$base" "$ok")" "$ok"; expect import-other-tree full "" "$no"
+    other=$(g rev-parse wrong)
+    imp "$(merge "$other" "$base" "$other")" "$other"; expect import-other-head full "" "$no"
+    # The newest run alone answers. Run 40, an older signed decision, stays
+    # downloadable in every case below and must never be used.
+    serve 42 in_progress - "$T/valid.txt"
+    imp "$m" "$ok";                          expect import-running full "" "run 42 is still in_progress"
+    for c in failure cancelled skipped startup_failure; do
+        serve 42 completed "$c" "$T/valid.txt"
+        imp "$m" "$ok";                      expect "import-$c" full "" "newest decision run 42 is pull_request_target/$c"
+    done
+    serve 42 completed success ""
+    imp "$m" "$ok";                          expect import-no-artifact full "" "cannot download the decision of run 42"
+    serve 40 completed success "$T/valid.txt" 4879
+    imp "$m" "$ok";                          expect import-earlier-event full "" "no decision run for this event"
+    serve 41 completed success "$T/valid.txt" 5001 2
+    imp "$m" "$ok";                          expect import-decision-rerun full "" "attempt 2"
+    # Right name and content, uploaded by a run of the PR's own code.
+    serve 41 completed success "$T/valid.txt" 5001 1 pull_request
+    imp "$m" "$ok";                          expect import-pr-event full "" "is pull_request/success"
+    serve 41 completed success "$T/valid.txt" 5001 1 pull_request_target .github/workflows/x.yml
+    imp "$m" "$ok";                          expect import-other-workflow full "" "newest decision run 41"
+    for e in 's/^mode=signed/mode=full/' 's/^schema=.*/schema=simple.ci-host-attest-decision\/v3/' \
+        's/^expires_epoch=.*/expires_epoch=/' '/^expires_epoch=/d' '$p'; do
+        sed "$e" "$T/valid.txt" > "$T/changed.txt"
+        serve 41 completed success "$T/changed.txt"
+        imp "$m" "$ok";                      expect "import edited by $e" full "" "$no"
+    done
+    serve 41 completed success "$T/valid.txt"; rm "$T/gh/self"
+    imp "$m" "$ok";                          expect import-no-start full "" "cannot read the start"
+    serve 41 completed success "$T/valid.txt"; : > "$T/gh/newest"
+    imp "$m" "$ok";                          expect import-no-run full "" "no decision run for this event"
+    rm "$T/gh/newest"
+    imp "$m" "$ok";                          expect import-api-error full "" "no decision run for this event"
+
+    check_chain "$root"
+    check_workflow "$root"
+    echo "PASS — $n selftest case(s) checked"
+}
+
+# step FILE NAME: the script of a workflow step.
+step() {
+    awk -v name="      - name: $2" '$0 == name { f = 1; next }
+        f && /^        run: \|$/ { r = 1; next }
+        r && /^          / { sub(/^          /, ""); print; next }
+        r && NF { exit }' "$1"
+}
+
+# Sign the real check id, then run the steps of both workflows as committed, on
+# the real clock: decide in the verify workflow, import in the build workflow.
+check_chain() {
+    step "$1/.github/workflows/ci-host-attest-verify.yml" "Decide with the base verifier, trust table and catalog" > "$T/decide.step"
+    step "$1/.github/workflows/build-binaries.yml" "Import the base decision" > "$T/import.step"
+    [ -s "$T/decide.step" ] && [ -s "$T/import.step" ] || bad "a decision step is missing"
+    g checkout -q -B main-line "$base"
+    topic chain src/a; sign good t@good stage2-linux-x86-64 "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    m=$(merge "$head" "$base" "$head")
+    # chain EXPECTED-DECISION EXPECTED-LANE BASE-REF
+    chain() {
+        n=$((n + 1))
+        rm -rf "$T/runner"; mkdir "$T/runner"; : > "$T/runner/output"
+        env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$R.insteadOf" \
+            GIT_CONFIG_VALUE_0=https://github.com/o/r RUNNER_TEMP="$T/runner" \
+            GITHUB_REPOSITORY=o/r GITHUB_SHA="$moved" BASE_REF="$3" HEAD_SHA="$head" \
+            PR_NUMBER=7 PR_COMMITS=1 sh -e "$T/decide.step" > "$T/out" 2>&1 || bad "chain $1: the decide step failed"
+        d=$T/runner/attest-decision/decision.txt
+        grep -qx "mode=$1" "$d" || bad "chain: expected decision mode=$1"
+        serve 41 completed success "$d"
+        (cd "$R" && env GH_DIR="$T/gh" PATH="$T/bin:$PATH" DECISION_WAIT_S=0 DECISION_NO_RUN_S=0 \
+            GITHUB_RUN_ID=77 GITHUB_WORKSPACE="$R" RUNNER_TEMP="$T/runner" GITHUB_REPOSITORY=o/r \
+            GITHUB_OUTPUT="$T/runner/output" GITHUB_SHA="$m" EVENT_NAME=pull_request BASE_REF="$3" \
+            HEAD_SHA="$head" PR_NUMBER=7 sh -e "$T/import.step") > "$T/out" 2>&1 || bad "chain: the import step failed"
+        grep -qx "linux_stage2=$2" "$T/runner/output" || bad "chain $1: expected linux_stage2=$2"
+    }
+    # GITHUB_SHA of pull_request_target is the default branch, here another
+    # commit than the base branch of the PR.
+    chain signed signed main-line
+    chain full remote no-such-branch
+    g branch -f main-line "$moved"
+    chain full remote main-line
+}
+
+# The commands of the Linux lane that the signed check must repeat, one per line.
+lane_commands() { # FILE LINUX-TOOLCHAIN
+    awk '/^ *#/ { next } { sub(/^ +/, ""); if (sub(/ *\\$/, " ")) { line = line $0; next } print line $0; line = "" }' "$1" |
+        grep -E '^cargo |"\$SEED" native-build |sh scripts/check/(write-item5-phase2-producer-identity|check-stage2-hello-world-native-build|fast-verify-bootstrap-scripts)[.]shs' |
+        grep -Ev 'matrix[.]rust-target|--target x86_64-pc-windows-gnu' |
+        sed -e "s/[$]{{ matrix[.]toolchain }}/$2/g" -e 's/ *2>&1$//' -e 's/ *||.*$//' -e 's/  */ /g' -e 's/ $//' | sort -u
+    grep -E '^[^#]*("[$]candidate"|[$]BINARY) (-|[^ ]*smoke_test[.]spl)' "$1" |
+        grep -v native-build | sed -e 's/.*"$candidate" //' -e 's/.*[$]BINARY //' \
+            -e 's/ *2*>.*//' -e 's/;.*//' -e 's/ *||.*//' -e 's/[^ ]*smoke_test[.]spl.*/smoke_test.spl/' | sort -u
+}
+
+# The workflows are part of the contract: run the report step of
+# build-binaries.yml on every combination of job results, and compare the
+# commands of the signed check with the ones of the job it can excuse.
+check_workflow() {
+    wf=$1/.github/workflows/build-binaries.yml
+    # Under run-trusted-base-gate.shs the workflow is the candidate's and the
+    # scripts beside this one are the base's, so take the candidate's script.
+    ev=${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-$1}/scripts/check/linux-stage2-build-evidence.shs
+    [ -f "$wf" ] && [ -f "$ev" ] || usage "missing $wf or $ev"
+    step "$wf" "Require every build result" > "$T/report"
+    grep -q SEED "$T/report" || bad "no report step in build-binaries.yml"
+    rep() { # EXPECTED-RC SEED NATIVE SMOKE LINUX_STAGE2
+        n=$((n + 1))
+        SEED=$2 NATIVE=$3 SMOKE=$4 LINUX_STAGE2=$5 REASON=x sh -e "$T/report" > "$T/out" 2>&1
+        [ "$?" -eq "$1" ] || bad "report $2 $3 $4 '$5': expected exit $1"
+    }
+    rep 0 success success success remote
+    rep 0 success success skipped signed
+    rep 1 success success skipped remote
+    rep 1 success success skipped ""
+    rep 1 success success success ""
+    rep 1 success success failure signed
+    for r in failure cancelled skipped ""; do
+        rep 1 "$r" success success remote
+        rep 1 success "$r" success remote
+        rep 1 success "$r" skipped signed
+        rep 1 success success "$r" remote
+    done
+    toolchain=$(awk '$2 == "target:" && $3 == "linux" { f = 1 } f && $1 == "toolchain:" { print $2; exit }' "$wf")
+    lane_commands "$wf" "$toolchain" > "$T/a"; lane_commands "$ev" "$toolchain" > "$T/b"
+    n=$((n + 1))
+    [ "$(wc -l < "$T/a")" -eq 11 ] && cmp -s "$T/a" "$T/b" ||
+        { diff "$T/a" "$T/b" > "$T/out"; bad "signed check and Linux Stage 2 lane run different commands"; }
+    # "Re-run failed jobs" keeps the outputs of the decision job, so every use of
+    # a signed answer is limited to the first attempt.
+    n=$((n + 1))
+    grep "needs.build-decision.outputs.linux_stage2" "$wf" > "$T/out"
+    [ "$(wc -l < "$T/out")" -eq 3 ] && ! grep -v "github.run_attempt == '1' && needs.build-decision" "$T/out" >/dev/null ||
+        bad "a signed answer is used without the first-attempt limit"
+}
+
+MODE="" SKIP="" REASON="" TREE=""
+REPO="" BASE="" HEAD="" PR="" BASE_REF="" OUT="" MERGE="" SLUG="" NOW_ARGS="" NOW_EPOCH=""
+[ $# -ge 1 ] || usage "decide, import or --selftest is required"
+ACTION=$1; shift
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || usage "$1 needs a value"
+    case "$1" in
+        --repo) REPO=$2 ;;
+        --base) BASE=$2 ;;
+        --head) HEAD=$2 ;;
+        --pr) PR=$2 ;;
+        --base-ref) BASE_REF=$2 ;;
+        --out) OUT=$2 ;;
+        --merge) MERGE=$2 ;;
+        --slug) SLUG=$2 ;;
+        --now) NOW_ARGS="--now $2" ;;
+        --now-epoch) NOW_EPOCH=$2 ;;
+        *) usage "unknown option $1" ;;
+    esac
+    shift 2
+done
+case "$ACTION" in
+    --selftest) run_selftest; exit 0 ;;
+    decide|import) ;;
+    *) usage "unknown action $ACTION" ;;
+esac
+case "$PR" in ''|*[!0-9]*) usage "--pr must be a number" ;; esac
+is_sha "$HEAD" && [ -n "$HEAD" ] || usage "--head must be a commit id"
+[ -n "$REPO" ] && [ -n "$BASE_REF" ] || usage "--repo and --base-ref are required"
+WORK=$(mktemp -d) || usage "no temporary directory"
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 2' HUP INT TERM
+"run_$ACTION"

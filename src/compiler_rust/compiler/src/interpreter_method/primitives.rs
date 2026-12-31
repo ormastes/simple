@@ -94,7 +94,11 @@ pub(crate) fn int_times(
                 &captured,
                 &params,
                 &[Value::Int(i)],
-            );
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?;
             let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                 &body,
                 &mut local_env,
@@ -632,7 +636,15 @@ pub fn handle_bool_methods(
                 } = func
                 {
                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        &[],
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
                         &mut local_env,
@@ -658,7 +670,15 @@ pub fn handle_bool_methods(
             } = func
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                    &captured,
+                    &params,
+                    &[],
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
                 return Ok(Some(crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,
                     &mut local_env,

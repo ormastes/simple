@@ -157,6 +157,39 @@ snapshot() {
     fi
 }
 
+# fetch_blobs <work dir> <rev>...: in a clone without blobs, one batched fetch of
+# every tracker blob of these revisions that is not local yet. Without it each
+# blob is one request (thousands of shards). Other clones have them all.
+fetch_blobs() {
+    _fb=$1; shift
+    _fb_remote=$(git config --get-regexp '^remote\..*\.promisor$' true) || return 0
+    _fb_remote=$(printf '%s\n' "$_fb_remote" | sed -n '1s/^remote\.\(.*\)\.promisor .*$/\1/p')
+    [ -n "$_fb_remote" ] || return 1
+    : > "$_fb/blobs.tree" || return 1
+    for _fb_rev in "$@"; do
+        git ls-tree -r "$_fb_rev" -- "$DB" "$SHARDS" >> "$_fb/blobs.tree" || return 1
+    done
+    "$AWK_BIN" '$2 == "blob" { print $3 }' "$_fb/blobs.tree" > "$_fb/blobs.ids" || return 1
+    LC_ALL=C sort -u "$_fb/blobs.ids" > "$_fb/blobs.want" || return 1
+    # Not --batch-check of the wanted ids: git 2.43 stops at the first missing one.
+    git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$_fb/blobs.all" || return 1
+    LC_ALL=C sort -u "$_fb/blobs.all" > "$_fb/blobs.have" || return 1
+    LC_ALL=C comm -23 "$_fb/blobs.want" "$_fb/blobs.have" > "$_fb/blobs.missing" || return 1
+    [ -s "$_fb/blobs.missing" ] || return 0
+    set --
+    ! command -v timeout >/dev/null 2>&1 || set -- timeout 120
+    "$@" git -c maintenance.auto=false -c fetch.negotiationAlgorithm=noop fetch "$_fb_remote" --no-tags \
+        --no-write-fetch-head --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_fb/blobs.missing"
+}
+
+# grep_failed <stderr of git grep>: git could not read something. An unreadable
+# object is only a message there, with the exit status of "no match". Notes and
+# warnings (a lazy fetch, maintenance) do not count. Run git with LC_ALL=C.
+grep_failed() {
+    LC_ALL=C grep -qE '^(error|fatal|BUG):|unable to read' "$1" || return 1
+    cat "$1" >&2
+}
+
 # Fast committed-shard reader when bug_db.sdn is unchanged and no shard was
 # deleted/type-changed. Verifies the exact same full ls-tree safety invariants
 # (modes, decoy db/.sdn, nested dirs named *.sdn) and committed export-ignore
@@ -178,9 +211,10 @@ snapshot_subset() {
     ! LC_ALL=C grep -q "$_TAB\"" "$_dir/entries" || return 3
     # Check committed .gitattributes that could affect $DB or $SHARDS with export-ignore.
     _attr_rc=0
-    git grep 'export-ignore' "$_rev" -- \
+    LC_ALL=C git grep 'export-ignore' "$_rev" -- \
         .gitattributes doc/.gitattributes doc/08_tracking/.gitattributes \
-        doc/08_tracking/bug/.gitattributes "$SHARDS/.gitattributes" > "$_dir/attr_hits" 2>/dev/null || _attr_rc=$?
+        doc/08_tracking/bug/.gitattributes "$SHARDS/.gitattributes" > "$_dir/attr_hits" 2> "$_dir/grep_err" || _attr_rc=$?
+    ! grep_failed "$_dir/grep_err" || return 1
     if [ "$_attr_rc" -gt 1 ]; then
         return 3
     fi
@@ -210,6 +244,7 @@ snapshot_subset() {
             return 3
         fi
     fi
+    _own_rc=0
     LC_ALL=C SNAP_DB="$DB" SNAP_PREFIX="$SHARDS/" SNAP_WANT_LIST="$_want_list" SNAP_REQ="$_dir/req" "$AWK_BIN" -F '\t' '
         BEGIN {
             db = ENVIRON["SNAP_DB"]
@@ -233,6 +268,7 @@ snapshot_subset() {
             if (rel ~ /(^|\/)[^\/]*\.sdn$/ && m[1] != "100644" && m[1] != "100755") { bad = 1; next }
             if (rel ~ /^[^\/]*\.sdn$/) {
                 if (rel == ".sdn") { bad = 1; next }
+                if (rel !~ /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.sdn$/ || rel ~ /\.sdn.*\.sdn$/) odd = 1
                 if (p in want) {
                     print m[3] > reqf
                     print p "\t" m[3] > (reqf ".meta")
@@ -244,8 +280,36 @@ snapshot_subset() {
             if (bad) exit 1
             close(reqf)
             close(reqf ".meta")
+            if (odd) exit 3
         }
-    ' "$_dir/entries" || return 1
+    ' "$_dir/entries" || _own_rc=$?
+    [ "$_own_rc" -ne 3 ] || return 3
+    [ "$_own_rc" -eq 0 ] || return 1
+    # The changed shards decide alone only while every shard holds rows of its
+    # own bug: a row of another bug (a close, a blocker) needs the whole tree.
+    # An oddly named shard took the full way above, so the path splits cleanly.
+    _own_rc=0
+    LC_ALL=C git -c core.quotePath=false -c grep.lineNumber=false -c grep.column=false -c color.ui=false \
+        grep -a --full-name -E "^([A-Za-z_]+ \\||[ $_TAB]+[^ $_TAB#])" "$_rev" -- ":(top,glob)$SHARDS/*.sdn" > "$_dir/rows" 2> "$_dir/grep_err" || _own_rc=$?
+    ! grep_failed "$_dir/grep_err" || return 1
+    [ "$_own_rc" -le 1 ] || return 3
+    _own_rc=0
+    LC_ALL=C SNAP_PREFIX="$_rev:$SHARDS/" "$AWK_BIN" '
+        BEGIN { prefix = ENVIRON["SNAP_PREFIX"]; plen = length(prefix) }
+        {
+            e = index($0, ".sdn:")
+            if (substr($0, 1, plen) != prefix || !e) { foreign = 1; exit }
+            id = substr($0, plen + 1, e - plen - 1)
+            line = substr($0, e + 5)
+            if (id != last) { last = id; t = "" }
+            if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); next }
+            if (t == "" || t == "strings") next
+            sub(/^[ \t]+/, "", line); sub(/,.*/, "", line); sub(/[ \t\r]+$/, "", line)
+            if (line != id) { foreign = 1; exit }
+        }
+        END { exit (foreign ? 3 : 0) }
+    ' "$_dir/rows" || _own_rc=$?
+    [ "$_own_rc" -eq 0 ] || return 3
     if [ -s "$_dir/req" ]; then
         git cat-file --batch='%(objectname) %(objecttype) %(objectsize)' < "$_dir/req" > "$_dir/stream" 2>/dev/null || return 1
         LC_ALL=C SNAP_META="$_dir/req.meta" "$AWK_BIN" -v BINMODE=3 '
@@ -864,6 +928,7 @@ set_path_problem() { # <label> <path> -> sets _why
 }
 
 run_scan() {
+    _scans=$((${_scans:-0} + 1)) # the selftest reports how many it ran
     _range=$1
     _orig_pwd=$PWD
     _tmp=""
@@ -881,14 +946,18 @@ run_scan() {
     _base=${_range%%..*}; _new=${_range##*..}
     _mb=$(git merge-base "$_base" "$_new" 2>/dev/null) ||
         { echo "ERROR — nothing was checked (cannot resolve merge base for $_range)"; _scan_end 2; return $?; }
-    if git diff --quiet "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn"; then
+    # By object id: `git diff --quiet` of newer git reads the blobs and would
+    # fetch them one by one in a clone without blobs.
+    _diff_rc=0
+    _touched=$(git diff-tree -r --no-renames --name-only "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn") || _diff_rc=$?
+    if [ "$_diff_rc" -eq 0 ] && [ -z "$_touched" ]; then
         echo "PASS — 0 transition(s) checked in $_range, tracker rows unchanged"
         _scan_end 0; return $?
-    else
-        _diff_rc=$?
     fi
-    [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
+    [ "$_diff_rc" -eq 0 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
     _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; _scan_end 2; return $?; }
+    fetch_blobs "$_tmp" "$_mb" "$_new" >&2 ||
+        { echo "ERROR — nothing was checked (cannot fetch the tracker blobs for $_range)"; _scan_end 2; return $?; }
     _used_subset=0
     if git diff --quiet "$_mb" "$_new" -- "$DB" 2>/dev/null &&
        git -c core.quotePath=false diff --no-renames --name-status "$_mb" "$_new" -- ":(glob)$SHARDS/*.sdn" > "$_tmp/chg_ns" 2>/dev/null; then
@@ -1467,11 +1536,85 @@ selftest() (
     git update-index --add --cacheinfo "100644,$_qo,$SHARDS/q\"q.sdn" && git commit -qm subset-quoted-name
     _expect "subset fast path: shard with a quoted name errors" 2
     git reset -q --hard "$_sb"
+    # (13) a row in another changed shard closes a bug whose blocker is in its own shard: FAIL (1)
+    _shard_v2 pad_02 open common "infrastructure.ci" "" "" "" \
+        "    pad_02, blk_1, stage_dependency, f.spl, wait for stage3, 2026-12-29"
+    _commit_tracked subset-foreign-base; _head_sha || return 2
+    { echo; echo "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+      _row pad_02 closed; echo; echo "bug_investigation_logs |bug_id, line_num, content|"
+      echo '    pad_02, 1, "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"'; } >> "$SHARDS/pad_01.sdn"
+    _commit_tracked subset-foreign-row
+    _expect "a row in another shard cannot close a blocked bug" 1
+    git reset -q --hard "$_sb"
+    # (14) a blocker recorded in an unchanged shard of another bug still counts: FAIL (1)
+    { echo; echo "bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|"
+      echo "    pad_01, blk_1, stage_dependency, f.spl, wait for stage3, 2026-12-29"; } >> "$SHARDS/pad_03.sdn"
+    _commit_tracked subset-foreign-blocker; _head_sha || return 2
+    _shard_v2 pad_01 closed common "infrastructure.ci" "" \
+        "    pad_01, crit_1, t/a_spec.spl, , one_eligible, doc.md" \
+        "    pad_01, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked subset-blocker-elsewhere
+    _expect "a blocker in an unchanged shard of another bug still blocks" 1
+    # (15) the same closing row in an added shard with ".sdn:" inside its name: FAIL (1).
+    #      Windows has no such file name.
+    if [ "${OS:-}" != Windows_NT ]; then
+        git reset -q --hard "$_sb"
+        _shard_v2 pad_02 open common "infrastructure.ci" "" "" "" \
+            "    pad_02, blk_1, stage_dependency, f.spl, wait for stage3, 2026-12-29"
+        _commit_tracked subset-odd-base; _head_sha || return 2
+        { echo "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row pad_02 closed; echo; echo "bug_investigation_logs |bug_id, line_num, content|"
+          echo '    pad_02, 1, "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"'; } > "$SHARDS/odd.sdn:z.sdn"
+        git add "$SHARDS/odd.sdn:z.sdn" && git commit -qm subset-odd-name
+        _expect "a closing row in an oddly named shard cannot close a blocked bug" 1
+    fi
+    git reset -q --hard "$_sb"; _b=$_sb
+    # (16) a clone without blobs gets every tracker blob in ONE fetch, and (17) a
+    #      fetch that fails is an ERROR (2). Windows shells mangle the file:// URL.
+    if [ "${OS:-}" != Windows_NT ]; then
+        _shard pad_01 closed "no close evidence"
+        _commit_tracked subset-partial
+        git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+        git clone -q --no-checkout --filter=blob:none "file://$_fixture_repo" "$_d/partial" &&
+            git clone -q --no-checkout --filter=blob:none "file://$_fixture_repo" "$_d/cut-off" || return 2
+        cd "$_d/partial" || return 2
+        GIT_TRACE="$_d/trace"; export GIT_TRACE
+        _expect "a close without evidence fails in a clone without blobs" 1
+        unset GIT_TRACE
+        _fetches=$(grep -c 'built-in: git fetch' "$_d/trace")
+        [ "$_fetches" = 1 ] || { echo "selftest FAIL: a clone without blobs needed $_fetches fetches, want 1"; _fail=1; }
+        cd "$_d/cut-off" && git config remote.origin.url "file://$_d/gone" || return 2
+        _expect "a failed blob fetch is an error" 2
+        grep -q 'cannot fetch the tracker blobs' "$_d/scan.out" || { echo "selftest FAIL: failed blob fetch not named"; _fail=1; }
+        cd "$_fixture_repo" || return 2
+    fi
+    git reset -q --hard "$_sb"
+    # (18) a complete clone that lost the blob of an unchanged shard: `git grep`
+    #      only complains on stderr and exits as for "no match". ERROR (2).
+    _shard_v2 pad_02 open common "infrastructure.ci" "" "" "" \
+        "    pad_01, blk_1, stage_dependency, f.spl, wait for stage3, 2026-12-29"
+    _commit_tracked subset-lost-base; _head_sha || return 2
+    _shard pad_01 closed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
+    _commit_tracked subset-lost-close
+    _expect "a blocker in an unchanged shard is seen" 1
+    _lost=$(git rev-parse "HEAD:$SHARDS/pad_02.sdn") && _lost=.git/objects/${_lost%"${_lost#??}"}/${_lost#??} &&
+        mv "$_lost" "$_d/lost" || return 2
+    _expect "an unchanged shard that cannot be read is an error" 2
+    mv "$_d/lost" "$_lost" || return 2
+    # (19) a note of git on stderr that is no read error changes nothing.
+    mkdir -p "$_d/noisy" || return 2
+    printf '%s\n' '#!/bin/sh' 'for _a in "$@"; do' \
+        '    [ "$_a" != grep ] || { echo "Auto packing the repository in background for optimum performance." >&2; echo "warning: a note" >&2; break; }' \
+        'done' 'PATH=$REAL_PATH exec git "$@"' > "$_d/noisy/git" && chmod +x "$_d/noisy/git" || return 2
+    REAL_PATH=$PATH; export REAL_PATH; PATH=$_d/noisy:$PATH
+    _expect "a harmless note of git grep is no error" 1
+    PATH=$REAL_PATH
+    git reset -q --hard "$_sb"; _b=$_sb
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (66 fixtures)"; return 0
+    echo "selftest ok ($_scans fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 66 fixtures.
+# Cache only a successful implicit run of the hermetic fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -1525,7 +1668,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (66 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"

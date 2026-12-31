@@ -26,6 +26,16 @@ pub(super) struct FunctionContext {
     pub local_map: HashMap<String, usize>,
     /// Local slots introduced by named generic function declarations.
     pub generic_function_slots: std::collections::HashSet<usize>,
+    /// Defaults of the lambda or nested `fn` an immutable local holds, by slot.
+    /// `lower_call` fills the arguments a direct call leaves out.
+    pub closure_param_defaults: HashMap<usize, Vec<Option<simple_parser::ast::Expr>>>,
+    /// Slots of `closure_param_defaults` that hold a lambda, and whether the
+    /// lambda lowered next is the value of a `val`. Native code cannot fill a
+    /// default through a function value, so any other use of one is refused.
+    pub default_lambda_slots: std::collections::HashSet<usize>,
+    pub lowering_val_lambda: bool,
+    /// The identifier lowered next is the callee of a direct call.
+    pub lowering_direct_callee: bool,
     pub return_type: TypeId,
     /// Contract context for binding names (None when not in contract lowering)
     pub contract_ctx: Option<ContractLoweringContext>,
@@ -178,6 +188,10 @@ impl FunctionContext {
             locals: Vec::new(),
             local_map: HashMap::new(),
             generic_function_slots: Default::default(),
+            closure_param_defaults: Default::default(),
+            default_lambda_slots: Default::default(),
+            lowering_val_lambda: false,
+            lowering_direct_callee: false,
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -223,6 +237,10 @@ impl FunctionContext {
             locals: Vec::new(),
             local_map: HashMap::new(),
             generic_function_slots: Default::default(),
+            closure_param_defaults: Default::default(),
+            default_lambda_slots: Default::default(),
+            lowering_val_lambda: false,
+            lowering_direct_callee: false,
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),

@@ -1,0 +1,37 @@
+"""Reproducer: `not b.pop()` reads the element, as `val v = b.pop()`, `not v` does.
+
+Bug not_of_untested_bool_accessor_differs_per_lane_2026-12-24. PR #22647 made
+the HIR interpreter ask for presence here, so a popped `false` gave `false`
+without a report. The operand of `not` is a place of type T (decision 21).
+
+@cover src/compiler/70.backend/backend/interpreter_expr.spl
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn nr_run(body: text) -> text:
+    val src = "fn main() -> text:\n    " + body.replace("|", "\n    ") + "\n"
+    val module = parse_full_frontend(src, "nr_run.spl", "nr_run", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nr_run.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "not of an accessor call in the interpreter":
+    it "answers for a false element as a binding of the same call does":
+        expect(nr_run("var b: [bool] = [true, false]|val x = not b.pop()|x.to_text()")).to_equal("true")
+        expect(nr_run("var b: [bool] = [true, false]|val v = b.pop()|val x = not v|x.to_text()")).to_equal("true")
+
+    it "answers true for a last element of 0":
+        expect(nr_run("val n: [i64] = [7, 0]|val x = not n.last()|x.to_text()")).to_equal("true")
+
+    it "stops on an empty list":
+        expect(nr_run("val e: [bool] = []|val x = not e.last()|x.to_text()")).to_contain("last on empty array")

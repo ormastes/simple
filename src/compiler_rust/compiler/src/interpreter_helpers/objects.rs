@@ -112,15 +112,25 @@ pub(crate) fn spawn_actor_with_expr(
                             env: lambda_env,
                         } => {
                             let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
-                            let mut local_env = super::lambda_body::bind_lambda_params(&lambda_env, &params, &[]);
-                            let _ = super::lambda_body::eval_lambda_body(
-                                &body,
-                                &mut local_env,
+                            let bound = super::lambda_body::bind_lambda_params(
+                                &lambda_env,
+                                &params,
+                                &[],
                                 &mut funcs,
                                 &mut classes_clone,
                                 &enums_clone,
                                 &impls_clone,
                             );
+                            if let Ok(mut local_env) = bound {
+                                let _ = super::lambda_body::eval_lambda_body(
+                                    &body,
+                                    &mut local_env,
+                                    &mut funcs,
+                                    &mut classes_clone,
+                                    &enums_clone,
+                                    &impls_clone,
+                                );
+                            }
                         }
                         _ => {
                             // Not a callable - just ignore
