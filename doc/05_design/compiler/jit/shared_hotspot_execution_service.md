@@ -380,6 +380,13 @@ kind; `select`; direct call by function index; host call by import index.
 Terminators: `ret`, `jump`, `branch`, `switch`, `trap(code)`.
 Phase B (linear memory): typed `load`/`store` with offset, bounds-checked
 against the context's memory length, trapping with a fixed code; `memory.size`.
+As implemented (item 665), on sandbox handles only: opcodes `0x80..=0x8D`
+(loads), `0x90..=0x98` (stores) in WebAssembly order and `0xA0`
+(`memory.size`); trap code 256. Each costs one fuel tick. The instance owns the bytes, zero-filled at
+`min_pages` and charged to its memory budget. Generated code never holds the
+base address: each access is a call to a bounds-checked helper in
+`jit_sandbox_native.rs`. `f32` accesses answer `E-JIR-900`, and there is no
+`memory.grow` opcode, so a memory keeps its initial length.
 
 Seed validation, all mandatory: section bounds and lengths; every index in
 range; every register defined before use on every path; operand and result
@@ -425,7 +432,7 @@ rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
 | Status | Meaning |
 |---|---|
 | 0 | returned; `value` is the result (0 for a unit result) |
-| > 0 | trap code; `value` is 0. 1 = integer divide by zero, 2 = integer overflow, otherwise the producer's `trap(code)`. Provisional until the seed sandbox lane defines the shared table (§8.5) |
+| > 0 | trap; `value` is 0. JIR codes: 1 = integer divide by zero, 2 = integer overflow, 256 = out-of-bounds memory access, otherwise the producer's `trap(code)`. A sandbox handle also reports its own stops here: 1 step limit, 2 deadline, 3 memory limit, 4 divide by zero in a runtime call, 5 stack, 6 code fault, 7 denied import, 8 host error. Where the numbers meet (1, 2, or a producer code up to 8), `rt_jit_sandbox_error` decides: it reads `jir trap <code>` for a JIR code only |
 | -1 | unknown module or function; no code entered |
 | -2 | descriptor differs from the compiled signature; no code entered |
 | -3 | more than two arguments: not supported by the interim call path (item 664) |
@@ -452,11 +459,12 @@ are masked with `& 63`; a `switch` with a negative case lowers to a compare
 chain. A malformed or hostile container is refused by validation
 (`E-JIR-0xx`) and never reaches codegen; `E-JIR-050` means a seed defect.
 
-**Unfuelled gate.** Compiled JIR has no fuel, so a module that never returns
-holds the process-wide JIT lock. Until JIR compiles on a fuelled sandbox handle
-(§8.5), `rt_jit_compile_ir` refuses with `E-JIR-060` unless the process sets
-`SIMPLE_JIT_IR_UNFUELLED=1`. No guest path (item 661, §8.6) may set it; the
-change that adds fuel deletes the gate.
+**Unfuelled gate.** JIR on a raw `rt_jit_create` handle has no fuel, so a module
+that never returns holds the process-wide JIT lock. `rt_jit_compile_ir` refuses
+such a handle with `E-JIR-060` unless the process sets
+`SIMPLE_JIT_IR_UNFUELLED=1`; no guest path (item 661, §8.6) may set it. On a
+sandbox handle (`rt_jit_sandbox_create`) JIR runs under the instance's step,
+time, memory and stack budgets and needs no variable.
 
 Differences from the first draft of this section: `module_id` is passed to
 compile, call and evidence (the draft's compile call returned no id), and
@@ -507,8 +515,9 @@ hand-built JIR module in a spec; (2) WASM numeric functions through it;
 (3) phase B memory; (4) imports via `HostOperation`; (5) SS-web through the
 normal Simple frontend's IR; (6) JS baseline.
 
-Step (2) and every later step is blocked on fuel for JIR code (TODO 583,
-§8.5): the unfuelled gate of §8.4 stays closed for guest input.
+Fuel for JIR code exists on sandbox handles, so guest input goes there; the
+unfuelled gate of §8.4 stays closed for it on raw handles. Step (3) is
+implemented (item 665); step (2) still needs the WASM producer.
 
 ## 9. Entered-code evidence (D14)
 
@@ -624,7 +633,7 @@ closing the row-663 phase-A slice together with the 2026-12-09 bitops PR #15775:
   f32 in function registers. Observability of an f32 register through the call
   boundary needs an f32 result or an f32->f64 conversion op, neither of which
   exists in phase A; that is a follow-up, not part of this row.
-- Phase-B linear memory stays frozen (row 665). The producer twin
+- Phase-B linear memory landed with row 665 (§8.3). The producer twin
   `src/lib/common/exec_contract/jir_v1.spl` still lists `JIR_OP_CONST_F32` as
   reserved and has no encoder arm for it; teaching the producer the 4-byte
   immediate is a follow-up for the contract lane.

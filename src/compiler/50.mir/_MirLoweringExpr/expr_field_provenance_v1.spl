@@ -556,11 +556,12 @@ impl MirLowering:
                 fn_type = t
             match fn_type.kind:
                 case HirTypeKind.Function(params, ret, _):
+                    val effective_params = if sym.kind == SymbolKind.Function: self.native_bounded_param_types(params, ret) else: params
                     if hir_type_has_unresolved_type_param(ret):
                         is_concrete_function_type = false
                     else:
                         var all_params_concrete = true
-                        for param in params:
+                        for param in effective_params:
                             if hir_type_has_unresolved_type_param(param):
                                 all_params_concrete = false
                             mir_params = mir_params.push(self.lower_type(param))
@@ -839,7 +840,7 @@ impl MirLowering:
             return (false, MirType.i64(), "")
         if self.generic_instance_field_types.has(base_local.id):
             val inst_types = self.generic_instance_field_types[base_local.id]
-            if field_idx < inst_types.len():
+            if field_idx < inst_types.len() and not self.is_param_word_field_type_v1(inst_types[field_idx]):
                 var nested = ""
                 if self.generic_instance_field_struct_names.has(base_local.id):
                     val inst_names = self.generic_instance_field_struct_names[base_local.id]
@@ -990,19 +991,54 @@ impl MirLowering:
                     return None
         None
 
-    fn bind_struct_type_params(declared: HirType, actual: HirType, names: [text], bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+    me adopt_declared_instance_args_v1(value: LocalId, declared: HirType):
+        """`var m: Many<f64> = Many(xs: [])`: no stored value names the
+        parameter, so the constructed local says `Many`; the annotation says
+        of what."""
+        if self.generic_instance_field_types.has(value.id):
+            if val value_hir = self.find_local_hir_type(value.id):
+                match value_hir.kind:
+                    case HirTypeKind.Named(_, value_args):
+                        match declared.kind:
+                            case HirTypeKind.Named(_, declared_args):
+                                if value_args.len() == 0 and declared_args.len() > 0:
+                                    self.remember_local_hir_type(value.id, declared,
+                                        self.local_hir_type_isolation_state(value.id), self.local_hir_type_resource_state(value.id))
+                            case _: ()
+                    case _: ()
+
+    fn generic_instance_field_is_open_v1(owner: text, base_local: LocalId, field_idx: i64) -> bool:
+        """True when the arguments of the base (`Many<T>` in a generic body)
+        leave a type parameter in the type of field `field_idx`."""
+        if not self.struct_type_param_names.has(owner) or not self.struct_field_hir_type.contains(owner):
+            return false
+        val field_types: [HirType] = self.struct_field_hir_type[owner]
+        if field_idx < 0 or field_idx >= field_types.len():
+            return false
+        if val base_t = self.find_local_hir_type(base_local.id):
+            match base_t.kind:
+                case HirTypeKind.Named(_, args):
+                    if args.len() == 0:
+                        return false
+                    val substituted = self.substitute_struct_type_params(field_types[field_idx], self.struct_type_param_names[owner], args)
+                    return self.hir_type_mentions_type_param(substituted, self.symbols)
+                case _: ()
+        false
+
+    fn bind_struct_type_params(declared: HirType, actual: HirType, names: [text], bindings: Dict<text, HirType>, open_parts: bool = false) -> Dict<text, HirType>:
         """Bind the type parameters of `names` that `declared` (a field's
         declared type) mentions to the matching parts of `actual` (the type
         of the value a construct site stores in that field): `v: T` against
         `text` binds T=text, `items: [T]` against `[text]` binds T=text, a
         present `T?` slot binds from the bare payload. Only a fully
-        instantiated part binds; the first binding of a name wins."""
+        instantiated part binds (`open_parts`: also one that mentions a type
+        parameter of the enclosing function); the first binding of a name wins."""
         match actual.kind:
             case HirTypeKind.Error | HirTypeKind.Infer(_, _): return bindings
             case _: ()
         match declared.kind:
             case HirTypeKind.TypeParam(name, _):
-                if self.struct_type_param_position(name, names) >= 0 and not bindings.has(name) and not self.hir_type_mentions_type_param(actual, self.symbols):
+                if self.struct_type_param_position(name, names) >= 0 and not bindings.has(name) and (open_parts or not self.hir_type_mentions_type_param(actual, self.symbols)):
                     bindings[name] = actual
                 bindings
             case HirTypeKind.Named(sym, d_args):
@@ -1010,61 +1046,61 @@ impl MirLowering:
                 if val present_info = optional_info:
                     val info: HirSymbol = present_info
                     if info.kind == SymbolKind.TypeParam:
-                        if self.struct_type_param_position(info.name, names) >= 0 and not bindings.has(info.name) and not self.hir_type_mentions_type_param(actual, self.symbols):
+                        if self.struct_type_param_position(info.name, names) >= 0 and not bindings.has(info.name) and (open_parts or not self.hir_type_mentions_type_param(actual, self.symbols)):
                             bindings[info.name] = actual
                         return bindings
                 match actual.kind:
                     case HirTypeKind.Named(_, a_args):
-                        return self.bind_struct_type_params_all(d_args, a_args, names, bindings)
+                        return self.bind_struct_type_params_all(d_args, a_args, names, bindings, open_parts)
                     case _: ()
                 bindings
             case HirTypeKind.Array(d_elem, _):
                 match actual.kind:
                     case HirTypeKind.Array(a_elem, _) | HirTypeKind.Slice(a_elem):
-                        return self.bind_struct_type_params(d_elem, a_elem, names, bindings)
+                        return self.bind_struct_type_params(d_elem, a_elem, names, bindings, open_parts)
                     case _: ()
                 bindings
             case HirTypeKind.Slice(d_elem):
                 match actual.kind:
                     case HirTypeKind.Array(a_elem, _) | HirTypeKind.Slice(a_elem):
-                        return self.bind_struct_type_params(d_elem, a_elem, names, bindings)
+                        return self.bind_struct_type_params(d_elem, a_elem, names, bindings, open_parts)
                     case _: ()
                 bindings
             case HirTypeKind.Optional(d_inner):
                 match actual.kind:
                     case HirTypeKind.Optional(a_inner):
-                        return self.bind_struct_type_params(d_inner, a_inner, names, bindings)
+                        return self.bind_struct_type_params(d_inner, a_inner, names, bindings, open_parts)
                     case _:
-                        return self.bind_struct_type_params(d_inner, actual, names, bindings)
+                        return self.bind_struct_type_params(d_inner, actual, names, bindings, open_parts)
             case HirTypeKind.Result(d_ok, d_err):
                 match actual.kind:
                     case HirTypeKind.Result(a_ok, a_err):
-                        val with_ok = self.bind_struct_type_params(d_ok, a_ok, names, bindings)
-                        return self.bind_struct_type_params(d_err, a_err, names, with_ok)
+                        val with_ok = self.bind_struct_type_params(d_ok, a_ok, names, bindings, open_parts)
+                        return self.bind_struct_type_params(d_err, a_err, names, with_ok, open_parts)
                     case _: ()
                 bindings
             case HirTypeKind.Dict(d_key, d_value):
                 match actual.kind:
                     case HirTypeKind.Dict(a_key, a_value):
-                        val with_key = self.bind_struct_type_params(d_key, a_key, names, bindings)
-                        return self.bind_struct_type_params(d_value, a_value, names, with_key)
+                        val with_key = self.bind_struct_type_params(d_key, a_key, names, bindings, open_parts)
+                        return self.bind_struct_type_params(d_value, a_value, names, with_key, open_parts)
                     case _: ()
                 bindings
             case HirTypeKind.Tuple(d_elems):
                 match actual.kind:
                     case HirTypeKind.Tuple(a_elems):
-                        return self.bind_struct_type_params_all(d_elems, a_elems, names, bindings)
+                        return self.bind_struct_type_params_all(d_elems, a_elems, names, bindings, open_parts)
                     case _: ()
                 bindings
             case _: bindings
 
-    fn bind_struct_type_params_all(declared: [HirType], actual: [HirType], names: [text], bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+    fn bind_struct_type_params_all(declared: [HirType], actual: [HirType], names: [text], bindings: Dict<text, HirType>, open_parts: bool = false) -> Dict<text, HirType>:
         var out = bindings
         var i = 0
         while i < declared.len() and i < actual.len():
             val d: HirType = declared[i]
             val a: HirType = actual[i]
-            out = self.bind_struct_type_params(d, a, names, out)
+            out = self.bind_struct_type_params(d, a, names, out, open_parts)
             i = i + 1
         out
 

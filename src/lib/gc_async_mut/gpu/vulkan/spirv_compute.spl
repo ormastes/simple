@@ -45,7 +45,9 @@ val OP_STORE = 62
 val OP_ACCESS_CHAIN = 65
 val OP_DECORATE = 71
 val OP_MEMBER_DECORATE = 72
+val OP_COMPOSITE_CONSTRUCT = 80
 val OP_COMPOSITE_EXTRACT = 81
+val OP_CONVERT_F_TO_U = 109
 val OP_CONVERT_U_TO_F = 112
 val OP_F_NEGATE = 127
 val OP_I_ADD = 128
@@ -60,6 +62,7 @@ val OP_U_MOD = 137
 val OP_BITCAST = 124
 val OP_LOGICAL_OR = 166
 val OP_LOGICAL_AND = 167
+val OP_SELECT = 169
 val OP_F_ORD_EQUAL = 180
 val OP_I_EQUAL = 170
 val OP_U_LESS_THAN = 176
@@ -74,18 +77,26 @@ val OP_RETURN = 253
 
 # Storage classes.
 val SC_INPUT = 1
+val SC_OUTPUT = 3
 val SC_WORKGROUP = 4
 val SC_FUNCTION = 7
 val SC_PUSH_CONSTANT = 9
 val SC_STORAGE_BUFFER = 12
 
 # GLSL.std.450 instructions.
+val GLSL_FLOOR = 8
+val GLSL_POW = 26
 val GLSL_EXP = 27
 val GLSL_SQRT = 31
+val GLSL_FMIN = 37
+val GLSL_FMAX = 40
 
 pub val SPV_BUILTIN_WORKGROUP_ID = 26
 pub val SPV_BUILTIN_LOCAL_INVOCATION_ID = 27
 pub val SPV_BUILTIN_GLOBAL_INVOCATION_ID = 28
+# Scalar inputs of the vertex stage. Both include the base of the draw call.
+pub val SPV_BUILTIN_VERTEX_INDEX = 42
+pub val SPV_BUILTIN_INSTANCE_INDEX = 43
 
 pub struct SpvLoop:
     header: i64
@@ -263,6 +274,77 @@ impl SpvModule:
         self.iface.push(v)
         v
 
+    # ---- vertex and fragment stages ----------------------------------------------
+    me ty_vec4() -> i64:
+        self._type("vec4", OP_TYPE_VECTOR, [self.ty_f32(), 4])
+
+    # Input builtin of type uint, such as SPV_BUILTIN_VERTEX_INDEX. Read with load_u.
+    me builtin_u32(builtin: i64) -> i64:
+        val v = self._global(self.ty_ptr(SC_INPUT, self.ty_u32()), SC_INPUT)
+        self._decorate(v, 11, [builtin])
+        self.iface.push(v)
+        v
+
+    # The clip-space position a vertex shader writes. Store a vec4.
+    me position_output() -> i64:
+        val v = self._global(self.ty_ptr(SC_OUTPUT, self.ty_vec4()), SC_OUTPUT)
+        self._decorate(v, 11, [0])
+        self.iface.push(v)
+        v
+
+    me vec4_output(location: i64) -> i64:
+        self._stage_vec4(SC_OUTPUT, location)
+
+    me vec4_input(location: i64) -> i64:
+        self._stage_vec4(SC_INPUT, location)
+
+    me _stage_vec4(sc: i64, location: i64) -> i64:
+        val v = self._global(self.ty_ptr(sc, self.ty_vec4()), sc)
+        self._decorate(v, 30, [location])
+        self.iface.push(v)
+        v
+
+    # Interpolate linearly on the screen, without perspective.
+    me no_perspective(v: i64):
+        self._decorate(v, 13, [])
+
+    # Promise that no shader writes the storage buffers. The vertex stage needs
+    # it on devices without vertexPipelineStoresAndAtomics.
+    me ssbo_read_only():
+        self._member_decorate(self.type_cache["ssbo_struct"], 0, 24, [])
+
+    me vec4(x: i64, y: i64, z: i64, w: i64) -> i64:
+        self._r(OP_COMPOSITE_CONSTRUCT, self.ty_vec4(), [x, y, z, w])
+
+    me load_vec4(ptr: i64) -> i64:
+        self._r(OP_LOAD, self.ty_vec4(), [ptr])
+
+    me component(v: i64, i: i64) -> i64:
+        self._r(OP_COMPOSITE_EXTRACT, self.ty_f32(), [v, i])
+
+    me ext_f2(inst: i64, x: i64, y: i64) -> i64:
+        self._r(OP_EXT_INST, self.ty_f32(), [self.glsl, inst, x, y])
+
+    # Undefined for x < 0, and for x = 0 with y <= 0.
+    me fpow(x: i64, y: i64) -> i64:
+        self.ext_f2(GLSL_POW, x, y)
+
+    me fmin(x: i64, y: i64) -> i64:
+        self.ext_f2(GLSL_FMIN, x, y)
+
+    me fmax(x: i64, y: i64) -> i64:
+        self.ext_f2(GLSL_FMAX, x, y)
+
+    # `a` where the bool `c` holds, otherwise `b`. Both are floats.
+    me select_f(c: i64, a: i64, b: i64) -> i64:
+        self._r(OP_SELECT, self.ty_f32(), [c, a, b])
+
+    me f_to_u(a: i64) -> i64:
+        self._r(OP_CONVERT_F_TO_U, self.ty_u32(), [a])
+
+    me ffloor(x: i64) -> i64:
+        self.ext_f(GLSL_FLOOR, x)
+
     # Workgroup float array of `n` elements.
     me shared_f32(n: i64) -> i64:
         val f = self.ty_f32()
@@ -299,13 +381,24 @@ impl SpvModule:
 
     # Finish `main` with local size (lx, 1, 1) and return the SPIR-V binary as bytes.
     me finish(lx: i64) -> [u8]:
+        self._assemble(5, spv_inst(OP_EXECUTION_MODE, [self.fid, 17, lx, 1, 1]))
+
+    # Finish `main` as a vertex shader.
+    me finish_vertex() -> [u8]:
+        self._assemble(0, [])
+
+    # Finish `main` as a fragment shader with the origin in the upper left.
+    me finish_fragment() -> [u8]:
+        self._assemble(4, spv_inst(OP_EXECUTION_MODE, [self.fid, 7]))
+
+    me _assemble(stage: i64, modes: [i64]) -> [u8]:
         self._b(OP_RETURN, [])
         self.code = self.code + self.fvars + self.fbody + spv_inst(OP_FUNCTION_END, [])
         self.caps = spv_inst(OP_CAPABILITY, [1])
         self.imports = spv_inst(OP_EXT_INST_IMPORT, [self.glsl] + spv_string_words("GLSL.std.450"))
         self.memmodel = spv_inst(OP_MEMORY_MODEL, [0, 1])
-        self.entry = spv_inst(OP_ENTRY_POINT, [5, self.fid] + spv_string_words("main") + self.iface)
-        self.modes = spv_inst(OP_EXECUTION_MODE, [self.fid, 17, lx, 1, 1])
+        self.entry = spv_inst(OP_ENTRY_POINT, [stage, self.fid] + spv_string_words("main") + self.iface)
+        self.modes = modes
         val body = self.caps + self.imports + self.memmodel + self.entry + self.modes + self.annot + self.types + self.code
         val words = [SPV_MAGIC, SPV_VERSION_1_3, 0, self.next_id, 0] + body
         var out: [u8] = []

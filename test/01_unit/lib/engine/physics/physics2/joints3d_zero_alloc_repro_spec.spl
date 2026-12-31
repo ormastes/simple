@@ -1,0 +1,326 @@
+# @cover src/lib/nogc_async_mut/engine/physics/joints3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Physics Joints Zero-Allocation Reproducer
+
+Reproduces `physics_joints3d_allocates_per_row_2026_12_31`:
+1. Exercises a multi-body mixed chain (ball, hinge with motor/stops/spring, weld, slider)
+   over multiple steps verifying constraint stability and constant pre-allocated storage.
+2. Lowers the live `src/lib/nogc_async_mut/engine/physics/joints3d.spl` through
+   `parse_full_frontend -> HirLowering -> MirLowering -> MirToLlvm` and asserts that EVERY
+   hot solver function (`begin_move`, `solve_motion`, `begin_velocity`, `solve_velocity`,
+   `end_velocity`, `solve_position`, and their inner helpers) emits ZERO `@rt_array_new`
+   or `@rt_array_new_with_cap` heap allocations in LLVM IR.
+3. Links and runs a native executable stepping a 40-body ball-joint chain (the bug's
+   reproducer scenario) and verifies closed, finite positions.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs, math_sqrt}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_program_output}
+
+val DT: f64 = 0.008333333333333333
+
+fn node(idx: i64) -> NodeId: NodeId(raw: RawHandle.new(idx, 1))
+
+fn is_finite(x: f64) -> bool:
+    x == x and (x - x) == 0.0
+
+fn add_unit_body(mut world: PhysicsWorld3D, id: i64, x: f64, y: f64, z: f64, mass: f64) -> i64:
+    val b = world.add_dynamic_body(node(id), x, y, z, mass)
+    world.bodies.set_inverse_inertia(b, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    world.bodies.linear_damping[b] = 0.0
+    world.bodies.angular_damping[b] = 0.0
+    b
+
+val HARNESS_PRELUDE = r"""extern fn sqrt(x: f64) -> f64
+extern fn fabs(x: f64) -> f64
+extern fn atan2(y: f64, x: f64) -> f64
+
+fn math_sqrt(x: f64) -> f64: sqrt(x)
+fn math_abs(x: f64) -> f64: fabs(x)
+fn atan2_f64(y: f64, x: f64) -> f64: atan2(y, x)
+
+fn float_array() -> [f64]:
+    var numbers: [f64] = []
+    numbers
+
+class SolverBodyStore3D:
+    pos_x: [f64]
+    pos_y: [f64]
+    pos_z: [f64]
+    vel_x: [f64]
+    vel_y: [f64]
+    vel_z: [f64]
+    ang_vel_x: [f64]
+    ang_vel_y: [f64]
+    ang_vel_z: [f64]
+    rot_w: [f64]
+    rot_x: [f64]
+    rot_y: [f64]
+    rot_z: [f64]
+    inv_mass: [f64]
+    inv_inertia_x: [f64]
+    inv_inertia_y: [f64]
+    inv_inertia_z: [f64]
+    inv_inertia_xy: [f64]
+    inv_inertia_xz: [f64]
+    inv_inertia_yz: [f64]
+    body_type: [i64]
+    body_count: i64
+
+impl SolverBodyStore3D:
+    static fn create() -> SolverBodyStore3D:
+        SolverBodyStore3D(
+            pos_x: float_array(), pos_y: float_array(), pos_z: float_array(),
+            vel_x: float_array(), vel_y: float_array(), vel_z: float_array(),
+            ang_vel_x: float_array(), ang_vel_y: float_array(), ang_vel_z: float_array(),
+            rot_w: float_array(), rot_x: float_array(), rot_y: float_array(), rot_z: float_array(),
+            inv_mass: float_array(),
+            inv_inertia_x: float_array(), inv_inertia_y: float_array(), inv_inertia_z: float_array(),
+            inv_inertia_xy: float_array(), inv_inertia_xz: float_array(), inv_inertia_yz: float_array(),
+            body_type: [], body_count: 0
+        )
+
+    me add_body(x: f64, y: f64, z: f64, im: f64, ii: f64, btype: i64) -> i64:
+        val idx = self.body_count
+        self.pos_x.push(x)
+        self.pos_y.push(y)
+        self.pos_z.push(z)
+        self.vel_x.push(0.0)
+        self.vel_y.push(0.0)
+        self.vel_z.push(0.0)
+        self.ang_vel_x.push(0.0)
+        self.ang_vel_y.push(0.0)
+        self.ang_vel_z.push(0.0)
+        self.rot_w.push(1.0)
+        self.rot_x.push(0.0)
+        self.rot_y.push(0.0)
+        self.rot_z.push(0.0)
+        self.inv_mass.push(im)
+        self.inv_inertia_x.push(ii)
+        self.inv_inertia_y.push(ii)
+        self.inv_inertia_z.push(ii)
+        self.inv_inertia_xy.push(0.0)
+        self.inv_inertia_xz.push(0.0)
+        self.inv_inertia_yz.push(0.0)
+        self.body_type.push(btype)
+        self.body_count = idx + 1
+        idx
+
+    me is_dynamic(idx: i64) -> bool:
+        self.body_type[idx] == 2
+
+    me integrate_gravity(dt: f64, gy: f64):
+        var i: i64 = 0
+        while i < self.body_count:
+            if self.body_type[i] == 2:
+                self.vel_y[i] = self.vel_y[i] + gy * dt
+                self.pos_x[i] = self.pos_x[i] + self.vel_x[i] * dt
+                self.pos_y[i] = self.pos_y[i] + self.vel_y[i] * dt
+                self.pos_z[i] = self.pos_z[i] + self.vel_z[i] * dt
+                val half_dt = 0.5 * dt
+                val wx = self.ang_vel_x[i]
+                val wy = self.ang_vel_y[i]
+                val wz = self.ang_vel_z[i]
+                val qw = self.rot_w[i]
+                val qx = self.rot_x[i]
+                val qy = self.rot_y[i]
+                val qz = self.rot_z[i]
+                val nw = qw + half_dt * (0.0 - wx * qx - wy * qy - wz * qz)
+                val nx = qx + half_dt * (wx * qw + wy * qz - wz * qy)
+                val ny = qy + half_dt * (0.0 - wx * qz + wy * qw + wz * qx)
+                val nz = qz + half_dt * (wx * qy - wy * qx + wz * qw)
+                val inv = 1.0 / sqrt(nw * nw + nx * nx + ny * ny + nz * nz)
+                self.rot_w[i] = nw * inv
+                self.rot_x[i] = nx * inv
+                self.rot_y[i] = ny * inv
+                self.rot_z[i] = nz * inv
+            i = i + 1
+"""
+
+val HARNESS_MAIN = r"""
+fn main() -> i64:
+    var bodies = SolverBodyStore3D.create()
+    var joints = JointSet3D.create()
+    val _root = bodies.add_body(0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    var k: i64 = 1
+    while k <= 40:
+        val _b = bodies.add_body((k as f64) * 0.5, 0.0, 0.0, 1.0, 1.0, 2)
+        val _j = joints.add(bodies, JOINT_BALL, k - 1, k, [((k - 1) as f64) * 0.5, 0.0, 0.0], [0.0, 0.0, 1.0])
+        k = k + 1
+    val dt: f64 = 0.008333333333333333
+    var s: i64 = 0
+    while s < 30:
+        joints.begin_move(bodies, dt)
+        bodies.integrate_gravity(dt, -9.81)
+        var it1: i64 = 0
+        while it1 < 2:
+            joints.solve_motion(bodies, dt)
+            it1 = it1 + 1
+        joints.begin_velocity(bodies, dt)
+        var it2: i64 = 0
+        while it2 < 2:
+            joints.solve_velocity(bodies, dt)
+            it2 = it2 + 1
+        joints.end_velocity(bodies)
+        var it3: i64 = 0
+        while it3 < 2:
+            joints.solve_position(bodies)
+            it3 = it3 + 1
+        s = s + 1
+    val end_x = bodies.pos_x[40]
+    val end_y = bodies.pos_y[40]
+    val ok = (end_x == end_x) and (end_y == end_y) and (end_y < 0.0) and (end_x > 0.0) and (end_x < 21.0)
+    val first_dist = sqrt(bodies.pos_x[1] * bodies.pos_x[1] + bodies.pos_y[1] * bodies.pos_y[1] + bodies.pos_z[1] * bodies.pos_z[1])
+    val closed = fabs(first_dist - 0.5) < 0.01
+    print "chain40:ok={ok} closed={closed} count={joints.active_count}"
+    0
+"""
+
+fn build_joints3d_standalone_source() -> text:
+    val raw = file_read("src/lib/nogc_async_mut/engine/physics/joints3d.spl")
+    var kept: [text] = []
+    for line in raw.split("\n"):
+        if line.starts_with("use ") or line.starts_with("export "):
+            continue
+        kept.push(line)
+    HARNESS_PRELUDE + "\n" + kept.join("\n") + "\n" + HARNESS_MAIN
+
+fn lower_to_llvm_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    for err in hl.errors:
+        if err.message.starts_with("[W-"): continue
+        return "hir:" + err.message
+    var ml = MirLowering.new(hir.symbols)
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    ml.prescan_module_struct_names(closure, name)
+    val mir = ml.lower_module(hir)
+    for err in ml.errors:
+        if err.message.contains("(warning under profile"): continue
+        return "mir:" + err.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm:" + llvm.codegen_errors[0]
+    ir
+
+fn extract_ir_function(ir: text, name_fragment: text) -> text:
+    val lines = ir.split("\n")
+    var collecting = false
+    var body: [text] = []
+    for line in lines:
+        if not collecting:
+            if line.starts_with("define ") and line.contains(name_fragment):
+                collecting = true
+                body.push(line)
+        else:
+            body.push(line)
+            if line == "}":
+                break
+    body.join("\n")
+
+describe "3D physics joints zero-allocation reproducer":
+    it "steps a mixed ball/hinge/weld/slider chain stably with constant storage":
+        step("Build a 6-body chain exercising ball, hinge (motor+stops+spring), weld, and slider")
+        var config = default_physics_config_3d()
+        config.gravity = Vec3(x: 0.0, y: -9.81, z: 0.0)
+        config.velocity_iterations = 4
+        config.sub_steps = 1
+        var world = PhysicsWorld3D.create(config)
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val _ = add_unit_body(world, 2, 0.5, 0.0, 0.0, 1.0)
+        val _ = add_unit_body(world, 3, 1.0, 0.0, 0.0, 1.0)
+        val _ = add_unit_body(world, 4, 1.5, 0.0, 0.0, 1.0)
+        val _ = add_unit_body(world, 5, 2.0, 0.0, 0.0, 1.0)
+        val _ = add_unit_body(world, 6, 2.5, 0.0, 0.0, 1.0)
+        val j_ball1 = world.add_ball_joint(node(1), node(2), 0.0, 0.0, 0.0)
+        val j_hinge = world.add_hinge_joint(node(2), node(3), 0.75, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val j_weld = world.add_weld_joint(node(3), node(4))
+        val j_slider = world.add_slider_joint(node(4), node(5), 1.0, 0.0, 0.0)
+        val j_ball2 = world.add_ball_joint(node(5), node(6), 2.25, 0.0, 0.0)
+        expect(j_ball1 >= 0 and j_hinge >= 0 and j_weld >= 0 and j_slider >= 0 and j_ball2 >= 0).to_equal(true)
+        expect(world.set_hinge_spring(j_hinge, 20.0, 4.0, 0.0)).to_equal(true)
+        expect(world.set_hinge_limits(j_hinge, -0.5, 0.5)).to_equal(true)
+        expect(world.set_hinge_motor(j_hinge, 0.5, 5.0)).to_equal(true)
+        expect(world.set_slider_spring(j_slider, 30.0, 5.0, 0.0)).to_equal(true)
+        expect(world.set_slider_limits(j_slider, -0.25, 0.25)).to_equal(true)
+        val joints_before = world.joints.joints.len()
+        val states_before = world.joints.states.len()
+
+        step("Step 60 fixed ticks and assert stability and zero container growth")
+        for _k in 0..60:
+            world.step(DT)
+        expect(world.joints.joints.len()).to_equal(joints_before)
+        expect(world.joints.states.len()).to_equal(states_before)
+        for id in [2, 3, 4, 5, 6]:
+            val p = world.get_position(node(id))
+            val v = world.get_velocity(node(id))
+            val w = world.get_angular_velocity(node(id))
+            expect(is_finite(p.x) and is_finite(p.y) and is_finite(p.z)).to_equal(true)
+            expect(is_finite(v.x) and is_finite(v.y) and is_finite(v.z)).to_equal(true)
+            expect(is_finite(w.x) and is_finite(w.y) and is_finite(w.z)).to_equal(true)
+        val p2 = world.get_position(node(2))
+        val d12 = math_sqrt(p2.x * p2.x + p2.y * p2.y + p2.z * p2.z)
+        expect(math_abs(d12 - 0.5) < 0.02).to_equal(true)
+        val h_ang = world.hinge_angle(j_hinge)
+        expect(h_ang > -0.6 and h_ang < 0.6).to_equal(true)
+        val s_off = world.slider_offset(j_slider)
+        expect(s_off > -0.35 and s_off < 0.35).to_equal(true)
+
+    it "emits zero array allocations in LLVM IR for all hot joint solver passes and runs a 40-joint chain natively":
+        step("Lower live src/lib/nogc_async_mut/engine/physics/joints3d.spl to LLVM IR")
+        val src = build_joints3d_standalone_source()
+        val ir = lower_to_llvm_ir(src, "joints3d_zero_alloc_repro")
+        expect(ir.starts_with("parse:")).to_equal(false)
+        expect(ir.starts_with("hir:")).to_equal(false)
+        expect(ir.starts_with("mir:")).to_equal(false)
+        expect(ir.starts_with("llvm:")).to_equal(false)
+
+        step("Verify zero @rt_array_new / @rt_array_new_with_cap in all hot solver functions")
+        val hot_fns = [
+            "begin_move(",
+            "solve_motion(",
+            "begin_velocity(",
+            "solve_velocity(",
+            "end_velocity(",
+            "solve_position(",
+            "anchor_resp(",
+            "solve3_into(",
+            "slider_impulse_into(",
+            "anchor_impulse_into(",
+            "spin_impulse_into(",
+            "push_joint_body_s(",
+            "push_joint_s(",
+            "read_drive_s(",
+            "hold_drive_s("
+        ]
+        for fn_sig in hot_fns:
+            val body = extract_ir_function(ir, fn_sig)
+            expect(body.len() > 0).to_equal(true)
+            expect(body.contains("@rt_array_new")).to_equal(false)
+
+        step("Compile and execute the 40-body ball-joint chain natively")
+        val out = native_program_output(src, "joints3d_zero_alloc_chain40")
+        expect(out.contains("chain40:ok=true closed=true count=40")).to_equal(true)

@@ -144,7 +144,8 @@
 #    size-blind; it is VOLUME-weighted, and a small critical block inside a
 #    large otherwise-preserved file is below the noise floor. This is the
 #    honest boundary of the signal, not a bug to tune away.
-#  * A file git shows as binary (it holds a NUL) has no added lines to count.
+#  * A BINARY_RE file that holds a NUL has no added lines to count, and a
+#    picture is not judged.
 #  * Renames are followed via `git diff -M` for the parent..commit edge only.
 #  * Below --threshold, only concentrated loss from the direct parent is caught:
 #    at least two files each lose at least half of that parent's live additions.
@@ -163,6 +164,7 @@
 set -u
 
 SELF=$(basename "$0")
+SELF_PATH=$(cd "$(dirname "$0")" && pwd)/$SELF
 EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 
 # ---------------------------------------------------------------------------
@@ -187,6 +189,12 @@ MAX_FLAGGED=400      # per-commit early stop. When it is hit the per-commit line
                      # says "(early stop)" and the count is a LOWER BOUND.
 SCOPE_RE='^(src|scripts|config|test|\.github|\.spipe)/'
 EXCLUDE_RE='(^|/)vendor/|^src/runtime/(miniaudio|stb_image|stb_truetype)\.h$'
+# Types that hold bytes: git decides by content. Every other name is read as text,
+# NUL byte or not, so a new ending is judged from its first day. Compared without
+# case; a name git had to quote ends in a quote.
+BINARY_RE='\.(o|obj|object|a|lib|so(\.[0-9]+)*|dylib|dll|exe|elf|bin|dat|wasm|smf|olean|spv|metallib|dtb|rdc|pdb|ico|icns|rgba|yuv|raw|frame|mov|mp4|m4s|webm|mp3|wav|ogg|gz|xz|zst|bz2|zip|tar|spk|compressed|lzma2|sqlite|sqlite-wal|sqlcipher4|vc3|db|ttf|otf|woff2?|pdf)"?$'
+# Never judged by lines: a replaced reference picture is no rewind.
+IMAGE_RE='\.(png|jpe?g|webp|gif|bmp|ppm)"?$'
 
 RANGE=
 EXPECT=
@@ -229,7 +237,9 @@ done
 LC_ALL=C
 # Judge the recorded objects, not a local `git replace`.
 GIT_NO_REPLACE_OBJECTS=1
-export LC_ALL GIT_NO_REPLACE_OBJECTS
+# Attributes of the candidate are not read (needs git 2.41, checked below).
+GIT_ATTR_SOURCE=$EMPTY_TREE
+export LC_ALL GIT_NO_REPLACE_OBJECTS GIT_ATTR_SOURCE
 # Git prints a name with special bytes as "src/\303\251.spl". That form is one
 # line without a raw tab and unique, so it is the key everywhere here.
 case $SCOPE_RE in ^*) SCOPE_RE='^"?('"${SCOPE_RE#^}"')' ;; esac
@@ -242,6 +252,14 @@ die_error() {
     printf 'ERROR — nothing was checked (%s)\n' "$1"
     exit 2
 }
+
+command -v git >/dev/null 2>&1 || die_error "git is not on PATH"
+# An older git ignores GIT_ATTR_SOURCE without a word. The required job has a
+# new one; a push from an older host is scanned with what its git can do.
+if ! git --attr-source="$EMPTY_TREE" version >/dev/null 2>&1; then
+    [ "${GITHUB_ACTIONS:-}" != true ] || die_error "git 2.41 or newer is needed, this is $(git --version 2>/dev/null)"
+    echo "NOTE — $(git --version 2>/dev/null) is older than 2.41: for files of the binary types this scan follows the .gitattributes of the checkout; the required job scans again without them"
+fi
 
 # Count lines in a file, 0 when it does not exist.
 # NOT `grep -c . f || echo 0`: `grep -c` PRINTS 0 and EXITS 1 on no match, so
@@ -527,7 +545,7 @@ blob_lines() {
             : > "$BLOB_LINES"
             return 0
         fi
-        sed 's/[ 	]*$//' "$_work/blob/$_sha.raw" | grep -v '^$' | sort -u > "$_work/blob/$_sha" 2>/dev/null
+        sed 's/[ 	]*$//; /^$/d' "$_work/blob/$_sha.raw" | sort -u > "$_work/blob/$_sha" 2>/dev/null
         rm -f "$_work/blob/$_sha.raw"
     fi
     BLOB_LINES=$_work/blob/$_sha
@@ -613,16 +631,26 @@ nul_names() {
     [ -s "$1" ] && [ "$(tr -dc '\0' < "$2" | wc -c)" -eq "$(nlines "$1")" ]
 }
 
-# added_lines REPO LIST OUT [-M] < NUL-separated paths: append to OUT the
-# zero-context diffs of the `ancestor parent` rows in LIST, for those paths
-# only: an ancestor that also churns thousands of out-of-scope files can never
-# produce a giant diff here. (xargs, because diff-tree has no
-# --pathspec-from-file; it may split the paths over several runs.)
+# added_lines REPO LIST NAMES OUT [-M]: append to OUT the zero-context diffs of
+# the `ancestor parent` rows in LIST, for the paths in NAMES only: an ancestor
+# that also churns thousands of out-of-scope files can never produce a giant
+# diff here. (xargs, because diff-tree has no --pathspec-from-file; it may
+# split the paths over several runs.) Pictures are not diffed, git decides
+# by content for BINARY_RE files, and the rest is diffed as text whatever it holds.
 added_lines() {
-    ( cd "$1" && GIT_LITERAL_PATHSPECS=1 xargs -0 sh -c '
-        list=$0; ren=$1; shift
-        git diff-tree --stdin --root -r -p -U0 --no-color "$ren" --format=//%H -- "$@" < "$list"' \
-        "$2" "${4:---no-renames}" 2>/dev/null ) >> "$3"
+    for _al_as in --text --no-ext-diff; do
+        if [ "$_al_as" = --text ]; then
+            grep -ivE "$BINARY_RE" "$3" | grep -ivE "$IMAGE_RE"
+        else
+            grep -iE "$BINARY_RE" "$3"
+        fi > "$3.part"
+        [ -s "$3.part" ] || continue
+        nul_names "$3.part" "$3.part0" || return 1
+        ( cd "$1" && GIT_LITERAL_PATHSPECS=1 xargs -0 sh -c '
+            list=$0; ren=$1; as=$2; shift 2
+            git diff-tree --stdin --root -r -p -U0 --no-color "$as" "$ren" --format=//%H -- "$@" < "$list"' \
+            "$2" "${5:---no-renames}" "$_al_as" < "$3.part0" 2>/dev/null ) >> "$4" || return 1
+    done
 }
 
 # scan_commit REPO C WORK PARENT [TREE]: judge C against PARENT, C's first
@@ -726,13 +754,12 @@ scan_commit() {
     : > "$_c/detail"
     : > "$_c/xdiff"
     if [ -f "$_c/batch" ]; then
-        sort -u "$_c/paths" > "$_c/names" && nul_names "$_c/names" "$_c/paths0" || return 1
-        added_lines "$_repo" "$_c/batch" "$_c/xdiff" < "$_c/paths0" || : > "$_work/readfail"
+        sort -u "$_c/paths" > "$_c/names" || return 1
+        added_lines "$_repo" "$_c/batch" "$_c/names" "$_c/xdiff" || : > "$_work/readfail"
     fi
     for _own in "$_c"/own.*; do
         [ -f "$_own" ] || continue
-        nul_names "$_c/ownpaths.${_own##*.}" "$_c/paths0" || return 1
-        added_lines "$_repo" "$_own" "$_c/xdiff" -M < "$_c/paths0" || : > "$_work/readfail"
+        added_lines "$_repo" "$_own" "$_c/ownpaths.${_own##*.}" "$_c/xdiff" -M || : > "$_work/readfail"
     done
     # Lines each ancestor added, per candidate file: `n<TAB>path<TAB>line`,
     # the line cut at its first tab. A `+++` line is a file header only before
@@ -1473,6 +1500,7 @@ This reverts commit $_parent_sha."
 
     run_history_cut_selftest
     run_path_name_selftest
+    run_content_kind_selftest
     run_merge_ancestry_selftest || return 1
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
@@ -1555,6 +1583,52 @@ run_path_name_selftest() {
     fi
     _pn_case move-to-non-ascii src/a move 0 "$_pn_u"
     _pn_case move-from-space 'src/a b' move 0 src/c
+}
+
+# Every file but the known binary types is judged, whatever it holds, and
+# attributes of the candidate are not read. Pictures and other binary files may be replaced.
+run_content_kind_selftest() {
+    _ck_case() { # <label> <ending> <head: text|nul> <attributes of the last commit> <NUL in the last commit> <expected rewinds>
+        _ck=$_st/kind-$1; mkfixture "$_ck"; mkdir -p "$_ck/src"
+        _ck_write() { for n in 1 2 3 4 5 6; do case $_ck_end in /*) mkdir -p "$_ck/src/f$n" ;; esac; { [ "$2" != nul ] || printf 'x\000y\n'; gen_lines 50 base; [ -z "$1" ] || gen_lines 40 "$1"; } > "$_ck/src/f$n$_ck_end"; done; }
+        _ck_end=$2
+        _ck_write "" "$3"; fx_commit "$_ck" base
+        _ck_write feature "$3"; fx_commit "$_ck" "land a feature"
+        [ -z "$4" ] || printf '%s\n' "$4" > "$_ck/.gitattributes"
+        _ck_write "" "$5"; fx_commit "$_ck" "replace"
+        scan "$_ck" "HEAD~1..HEAD" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -qx "EV_REWINDS=$6" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] file kind ($1): wanted $6 rewinds ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _ck_case attr-no-diff .spl text '* -diff' text 6
+    _ck_case attr-binary .spl text '*.spl binary' text 6
+    _ck_case nul-before .spl nul '' nul 6
+    _ck_case nul-before-and-attr .RS nul '* -diff' text 6
+    _ck_case nul-added .shs text '' nul 6
+    _ck_case nul-no-ending /CODEOWNERS nul '' nul 6
+    _ck_case nul-unlisted-ending .newtype nul '' nul 6
+    _ck_case nul-hook-name /pre-push nul '* -diff' nul 6
+    _ck_case png .png nul '' nul 0
+    _ck_case png-attr .png nul '*.png diff' nul 0
+    _ck_case ppm-without-nul .ppm text '' text 0
+    _ck_case other-binary .bin nul '' nul 0
+    if git --attr-source="$EMPTY_TREE" version > /dev/null 2>&1; then
+        _ck_case other-attr-no-diff .dat text '* -diff' text 6
+        _ck_case other-binary-attr .bin nul '*.bin diff' nul 0
+    fi
+    # A git without --attr-source: an error in the required job, else a note.
+    mkdir -p "$_st/old-git"
+    printf '#!/bin/sh\ncase "$1" in --attr-source*) exit 129 ;; esac\nexec "%s" "$@"\n' "$(command -v git)" > "$_st/old-git/git"
+    chmod +x "$_st/old-git/git"
+    for _ck_job in true ''; do
+        _ck_says=$(cd "$_ck" && PATH="$_st/old-git:$PATH" GITHUB_ACTIONS=$_ck_job sh "$SELF_PATH" --range HEAD~1..HEAD 2>&1); _ck_rc=$?
+        _ran=$((_ran + 1))
+        case "$_ck_job $_ck_rc $_ck_says" in
+            "true 2 ERROR — nothing was checked (git 2.41 or newer is needed"*) ;;
+            " 0 NOTE — "*"is older than 2.41"*"PASS — 1 commit(s) checked, 0 rewind(s)") ;;
+            *) echo "  [selftest FAIL] an old git, GITHUB_ACTIONS=$_ck_job: exit $_ck_rc: $_ck_says"; _fail=$((_fail + 1)) ;;
+        esac
+    done
 }
 
 run_merge_ancestry_selftest() {
@@ -1677,14 +1751,17 @@ fi
 
 if [ "$SELFTEST" -eq 1 ]; then
     echo "--- selftest ---"
+    # The fixtures fetch their own blobs, whatever the caller exports.
+    selftest_lazy=${GIT_NO_LAZY_FETCH-}
+    unset GIT_NO_LAZY_FETCH
     if ! run_selftest; then
         printf 'ERROR — nothing was checked (selftest failed; the guard is not trustworthy)\n'
         exit 2
     fi
+    [ -z "$selftest_lazy" ] || export GIT_NO_LAZY_FETCH="$selftest_lazy"
     echo "--- selftest passed ---"
 fi
 
-command -v git >/dev/null 2>&1 || die_error "git is not on PATH"
 REPO=$(git rev-parse --show-toplevel 2>/dev/null) \
     || die_error "not inside a git repository (cwd=$(pwd)); run this from a real clone"
 [ -n "$REPO" ] || die_error "not inside a git repository (cwd=$(pwd))"

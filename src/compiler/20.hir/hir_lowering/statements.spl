@@ -35,6 +35,17 @@ fn hir_stmt_kind_disc(k: StmtKind) -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(k)
 
+fn _hir_nil_literal_for_optional_join_v1(symbols: SymbolTable, expr: HirExpr) -> bool:
+    """True only for `nil`/`None` that is not a settled non-`Optional` value (e.g. user enum `Own.None`)."""
+    if not hir_value_is_nil_v1(expr): return false
+    if not expr.has_type_: return true
+    match expr.type_.kind:
+        case HirTypeKind.Optional(_) | HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: true
+        case HirTypeKind.Named(sym_id, _):
+            if val decl = symbols.get_symbol_raw(sym_id.id): decl.name == "Option"
+            else: false
+        case _: false
+
 # Statement Lowering
 # ============================================================================
 
@@ -903,7 +914,7 @@ impl HirLowering:
         var has_nil = false
         for raw_element in elements:
             val element: HirExpr = raw_element
-            if hir_value_is_nil_v1(element):
+            if _hir_nil_literal_for_optional_join_v1(self.symbols, element):
                 has_nil = true
                 continue
             val candidate: HirType = if element.has_type_:
@@ -2165,7 +2176,7 @@ impl HirLowering:
                 if val other = optional:
                     if not hir_types_equal(other, type_): return _binding_narrow_int_literal_join(kinds, types, span)
                 optional = type_
-            elif not hir_value_is_nil_v1(HirExpr(kind: kinds[index], has_type_: false, type_: type_, span: span)):
+            elif not _hir_nil_literal_for_optional_join_v1(self.symbols, HirExpr(kind: kinds[index], has_type_: not binding_type_is_unknown(type_), type_: type_, span: span)):
                 return _binding_narrow_int_literal_join(kinds, types, span)
         optional ?? _binding_narrow_int_literal_join(kinds, types, span)
 
@@ -2596,6 +2607,7 @@ impl HirLowering:
             val held: HirType = self.written_value_type(init)
             if not binding_type_is_unknown(held):
                 self.written_value_types[symbol.id] = held
+            self.note_computed_local_type(symbol, init)
 
     # The type of a place or an initialiser as far as a write through it
     # needs: which container or which struct, elements possibly unknown.

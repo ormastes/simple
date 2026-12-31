@@ -84,6 +84,11 @@ pub(crate) struct ImportMapResult {
     /// get incorrectly routed through the function-import fast path and
     /// `GlobalLoad` returns the symbol's address instead of its value.
     pub data_exports: std::collections::HashSet<String>,
+    /// Mangled symbols of module-level data declarations (`var`/`val`/`const`/`static`,
+    /// `ItemSummary::Data` ONLY -- never `Class`/`Struct`/`Enum` type metadata or functions).
+    /// Used for single-provider wildcard private global binding so private types
+    /// (`struct _Hidden`) cannot hijack `use_map` or re-exports.
+    pub global_data_symbols: std::collections::HashSet<String>,
     /// Mangled module global -> the scalar literal a call site inlines for it
     /// when a default names it (`const_literal_census`). Hashed into the
     /// global's interface-slice row, so a literal-only edit reaches every
@@ -921,6 +926,7 @@ pub(crate) fn build_import_map(
     let mut enum_runtime_collision = None;
     let mut duplicate_enum_defs: HashSet<String> = HashSet::new();
     let mut data_exports: HashSet<String> = HashSet::new();
+    let mut global_data_symbols: HashSet<String> = HashSet::new();
     let mut data_literals: HashMap<String, simple_parser::ast::Expr> = HashMap::new();
     let mut free_fn_symbols: HashSet<String> = HashSet::new();
     let mut public_fn_symbols: HashSet<String> = HashSet::new();
@@ -1712,7 +1718,8 @@ pub(crate) fn build_import_map(
                         data_literals.insert(mangled.clone(), literal);
                     }
                     raw_to_mangled.entry(name).or_default().push(mangled.clone());
-                    data_exports.insert(mangled);
+                    data_exports.insert(mangled.clone());
+                    global_data_symbols.insert(mangled);
                 }
                 ItemSummary::Struct {
                     name,
@@ -2003,9 +2010,16 @@ pub(crate) fn build_import_map(
                     item.bare_exports.clone()
                 } else {
                     raw_to_mangled
-                        .keys()
-                        .filter(|name| !name.starts_with('_'))
-                        .cloned()
+                        .iter()
+                        .filter(|(name, candidates)| {
+                            !name.starts_with('_')
+                                || (name.len() > 1
+                                    && !name.contains('.')
+                                    && candidates
+                                        .iter()
+                                        .any(|c| global_data_symbols.contains(c) && !free_fn_symbols.contains(c)))
+                        })
+                        .map(|(name, _)| name.clone())
                         .collect()
                 };
                 bindings.extend(names.into_iter().map(|name| (name.clone(), name)));
@@ -2014,7 +2028,10 @@ pub(crate) fn build_import_map(
                 .into_iter()
                 .filter(|(public_name, _)| !*bare_only || item.bare_exports.contains(public_name))
                 .map(|(public_name, source_name)| {
-                    let owners = mangled_import_owner_candidates(&source_name, &norm_segments, &raw_to_mangled);
+                    let mut owners = mangled_import_owner_candidates(&source_name, &norm_segments, &raw_to_mangled);
+                    if matches!(target, simple_parser::ast::ImportTarget::Glob) && source_name.starts_with('_') {
+                        owners.retain(|owner| global_data_symbols.contains(owner) && !free_fn_symbols.contains(owner));
+                    }
                     (public_name, source_name, owners)
                 })
                 .collect();
@@ -2367,6 +2384,7 @@ pub(crate) fn build_import_map(
         enum_runtime_names,
         enum_runtime_collision,
         data_exports,
+        global_data_symbols,
         data_literals,
         free_fn_symbols,
         public_fn_symbols,
@@ -2686,7 +2704,7 @@ pub(crate) fn build_use_map_from_ast(
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 ) -> std::collections::HashMap<String, String> {
     let empty = std::collections::HashSet::new();
-    build_use_map_with_glob_ambiguities(ast, all_mangled, re_exports, &empty, &empty).0
+    build_use_map_with_glob_ambiguities(ast, all_mangled, re_exports, &empty, &empty, &empty).0
 }
 
 /// Build a per-module use map and report bare free functions brought in by two
@@ -2704,12 +2722,17 @@ pub(crate) fn build_use_map_from_ast(
 /// 4. Remaining multi-provider free functions are excluded from `use_map` and
 ///    recorded in the returned ambiguity map so any actual reference fails
 ///    compilation instead of silently taking the last import.
+/// 5. Private (`_`-prefixed) data globals from glob imports are bound ONLY when
+///    a single distinct provider matches across all glob imports and no
+///    explicit import claims the name; multi-provider private globals stay out
+///    of `use_map` so ambiguity guards remain fail-closed.
 pub(crate) fn build_use_map_with_glob_ambiguities(
     ast: &simple_parser::ast::Module,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     free_fn_symbols: &std::collections::HashSet<String>,
     public_fn_symbols: &std::collections::HashSet<String>,
+    global_data_symbols: &std::collections::HashSet<String>,
 ) -> (
     std::collections::HashMap<String, String>,
     std::collections::HashMap<String, Vec<String>>,
@@ -2717,6 +2740,8 @@ pub(crate) fn build_use_map_with_glob_ambiguities(
     let mut use_map = std::collections::HashMap::new();
     let mut explicit_names = std::collections::HashSet::new();
     let mut glob_fn_providers: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut glob_private_data_providers: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let mut scan = UseMapScan::default();
 
     super::discovery::visit_ast_nodes(&ast.items, &mut |item| match item {
@@ -2727,9 +2752,11 @@ pub(crate) fn build_use_map_with_glob_ambiguities(
                 all_mangled,
                 re_exports,
                 free_fn_symbols,
+                global_data_symbols,
                 &mut use_map,
                 &mut explicit_names,
                 &mut glob_fn_providers,
+                &mut glob_private_data_providers,
                 &mut scan,
             );
         }
@@ -2740,9 +2767,11 @@ pub(crate) fn build_use_map_with_glob_ambiguities(
                 all_mangled,
                 re_exports,
                 free_fn_symbols,
+                global_data_symbols,
                 &mut use_map,
                 &mut explicit_names,
                 &mut glob_fn_providers,
+                &mut glob_private_data_providers,
                 &mut scan,
             );
         }
@@ -2754,9 +2783,11 @@ pub(crate) fn build_use_map_with_glob_ambiguities(
                     all_mangled,
                     re_exports,
                     free_fn_symbols,
+                    global_data_symbols,
                     &mut use_map,
                     &mut explicit_names,
                     &mut glob_fn_providers,
+                    &mut glob_private_data_providers,
                     &mut scan,
                 );
             }
@@ -2788,18 +2819,32 @@ pub(crate) fn build_use_map_with_glob_ambiguities(
         }
     }
 
+    for (raw_name, providers) in glob_private_data_providers {
+        if explicit_names.contains(&raw_name) {
+            continue;
+        }
+        if providers.len() == 1 {
+            use_map.insert(raw_name, providers.into_iter().next().unwrap());
+        } else if providers.len() > 1 {
+            use_map.remove(&raw_name);
+        }
+    }
+
     (use_map, glob_ambiguous)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_use_imports(
     path_segments: &[String],
     target: &simple_parser::ast::ImportTarget,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     free_fn_symbols: &std::collections::HashSet<String>,
+    global_data_symbols: &std::collections::HashSet<String>,
     use_map: &mut std::collections::HashMap<String, String>,
     explicit_names: &mut std::collections::HashSet<String>,
     glob_fn_providers: &mut std::collections::HashMap<String, Vec<String>>,
+    glob_private_data_providers: &mut std::collections::HashMap<String, Vec<String>>,
     scan: &mut UseMapScan,
 ) {
     let segments: Vec<&str> = path_segments
@@ -2908,16 +2953,31 @@ fn collect_use_imports(
                     all_mangled,
                     re_exports,
                     free_fn_symbols,
+                    global_data_symbols,
                     use_map,
                     explicit_names,
                     glob_fn_providers,
+                    glob_private_data_providers,
                     scan,
                 );
             }
         }
         simple_parser::ast::ImportTarget::Glob => {
             let glob_scope = StrictImportScope::new(&segments, re_exports);
-            for raw_name in all_mangled.keys().filter(|name| !name.starts_with('_')) {
+            for raw_name in all_mangled.keys() {
+                if raw_name.starts_with('_') {
+                    if !global_data_symbols.is_empty() && raw_name.len() > 1 && !raw_name.contains('.') {
+                        if let Some(mangled) = glob_scope.resolve(raw_name, all_mangled) {
+                            if global_data_symbols.contains(&mangled) && !free_fn_symbols.contains(&mangled) {
+                                let providers = glob_private_data_providers.entry(raw_name.clone()).or_default();
+                                if !providers.contains(&mangled) {
+                                    providers.push(mangled);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(mangled) = glob_scope.resolve(raw_name, all_mangled) {
                     if !raw_name.contains('.') && free_fn_symbols.contains(&mangled) {
                         let providers = glob_fn_providers.entry(raw_name.clone()).or_default();

@@ -4,6 +4,9 @@
 use compiler.common.attributes.{FunctionAttr}
 use compiler.hir.hir_definitions.{HirFunction}
 use compiler.hir.hir_types.{HirModule, HirType}
+use compiler.frontend.rt_criticality_registry.{rt_criticality_claim_keys, rt_criticality_claim_fn, rt_criticality_profile}
+use compiler.semantics.rt_criticality.{rt_profile_assurance_rank}
+use std.common.env_access.plan_sdn.{env_access_plan_parse_sdn_v1, env_access_plan_canonical_identity_v1}
 
 pub struct RtHalTagMetadata:
     enabled: bool
@@ -13,6 +16,8 @@ pub struct RtHalTagMetadata:
 
 var rt_hal_compilation_finalize_required = false
 var rt_hal_compilation_plan_path = ""
+# Highest assurance rank of the foreign-compared @rt(hal) functions.
+var rt_hal_compilation_rank: i64 = 0
 
 # A selective worker has no transport for this compilation-owned state yet.
 # A configured plan alone is significant even without a comparator function.
@@ -24,6 +29,29 @@ pub fn rt_hal_compilation_requires_finalize() -> bool:
 
 pub fn rt_hal_compilation_configured_plan_path() -> text:
     rt_hal_compilation_plan_path
+
+# @allow(primitive_api) The 0..4 rank the plan codec and host entry carry.
+pub fn rt_hal_compilation_required_assurance_rank() -> i64:
+    rt_hal_compilation_rank
+
+# Canonical identity of the plan this compilation binds, after validate_rt_hal_tags.
+# `source` is the text of the configured plan file. The rank comes from the
+# @rt declarations, never from the plan: a plan claiming another rank is refused.
+pub fn rt_hal_compilation_plan_identity(source: text) -> Result<text, text>:
+    val loaded = env_access_plan_parse_sdn_v1(source)?
+    if loaded.required_assurance_rank != rt_hal_compilation_rank:
+        return Err("E-RT-HAL-CONFIG: EnvAccessPlan assurance rank {loaded.required_assurance_rank} does not match the declared @rt(hal) rank {rt_hal_compilation_rank}")
+    env_access_plan_canonical_identity_v1(loaded)
+
+# A function without a registered claim counts as critical (3), never weaker.
+# Claims are keyed by path and name; one name in two files takes the higher rank.
+fn rt_hal_declared_assurance_rank(function_name: text) -> i64:
+    var rank = -1
+    for key in rt_criticality_claim_keys():
+        if rt_criticality_claim_fn(key) == function_name:
+            val claimed = rt_profile_assurance_rank(rt_criticality_profile(key))
+            if claimed > rank: rank = claimed
+    if rank < 0: 3 else: rank
 
 pub fn rt_hal_tag_metadata(attr: FunctionAttr) -> RtHalTagMetadata:
     RtHalTagMetadata(
@@ -68,6 +96,7 @@ pub fn validate_rt_hal_tags(modules: Dict<text, HirModule>, plan_path: text = ""
     var errors: [text] = []
     rt_hal_compilation_finalize_required = false
     rt_hal_compilation_plan_path = plan_path
+    rt_hal_compilation_rank = 0
     for module_name in modules.keys():
         val module: HirModule = modules[module_name]
         for dk_27 in module.functions.keys():
@@ -80,6 +109,8 @@ pub fn validate_rt_hal_tags(modules: Dict<text, HirModule>, plan_path: text = ""
             # requested; a Pure-only @rt(hal) ABI dual-runs nothing.
             if function.func_attr.is_rt_hal and (function.func_attr.rt_hal_compare_c or function.func_attr.rt_hal_compare_rust):
                 rt_hal_compilation_finalize_required = true
+                val rank = rt_hal_declared_assurance_rank(function.name)
+                if rank > rt_hal_compilation_rank: rt_hal_compilation_rank = rank
                 if plan_path == "" or plan_path.len() > 4096 or not plan_path.starts_with("/") or plan_path.contains("/../") or plan_path.ends_with("/.."):
                     errors.push("{module_name}.{function.name}: E-RT-HAL-CONFIG: foreign comparison requires --rt-hal-plan with a bounded canonical absolute EnvAccessPlan path; implicit PATH discovery is forbidden")
                 # Typed in-process argument transport (design B.4, runtime
@@ -104,4 +135,5 @@ export RtHalTagMetadata, rt_hal_tag_metadata, rt_hal_function_metadata
 export rt_hal_tag_error, validate_rt_hal_tags, rt_hal_compilation_requires_finalize
 export rt_hal_untransportable_param_reason
 export rt_hal_compilation_configured_plan_path
+export rt_hal_compilation_required_assurance_rank, rt_hal_compilation_plan_identity
 export rt_hal_selective_mir_safe_v1

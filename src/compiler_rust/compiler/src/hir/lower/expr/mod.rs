@@ -1669,6 +1669,12 @@ impl Lowerer {
                 kind: HirExprKind::Global(symbol),
                 ty,
             })
+        } else if let Some(ty) = self.promote_glob_private_global(name)? {
+            self.gate_private_fn_ref(name);
+            Ok(HirExpr {
+                kind: HirExprKind::Global(name.to_string()),
+                ty,
+            })
         } else if let Some((dotted, ty)) = self.static_method_by_bare_name(name) {
             // `Class__m` is the name the interpreter registers a static method
             // under; it is the same function as `Class.m`, so the call takes

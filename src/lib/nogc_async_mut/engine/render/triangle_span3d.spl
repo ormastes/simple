@@ -1,0 +1,97 @@
+# Triangle spans — which pixels of a row lie inside a screen triangle
+#
+# A pixel centre (x, y) is inside when the three edge functions
+#     e(x, y) = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+# all have the sign of the area, zero included. Along a row each of them is
+# monotonic in x, in floating point too: subtracting, scaling by a constant and
+# rounding never reverse an order. So every edge keeps one side of the row, and
+# the inside is a single span. edge_crossing estimates where an edge cuts the
+# row by a division and then moves until the edge function itself agrees. The
+# span is therefore exactly the set that a test of every pixel would find.
+#
+# All functions take and return plain numbers: they run once per row, and an
+# object costs far more than the arithmetic.
+#
+# Usage, for the edge a to b of a triangle with this `area`:
+#   val at = edge_crossing(first, end, (bx - ax) * (y - ay), by - ay, ax, area, 0.0)
+#   if edge_opens_span(by - ay, area): first = at else: end = at
+
+fn least_of_3(a: f64, b: f64, c: f64) -> f64:
+    val ab = if b < a: b else: a
+    if c < ab: c else: ab
+
+fn greatest_of_3(a: f64, b: f64, c: f64) -> f64:
+    val ab = if b > a: b else: a
+    if c > ab: c else: ab
+
+fn first_pixel(low: f64, size: i64) -> i64:
+    """First of `size` pixels that something starting at `low` can touch."""
+    if not (low > 0.0):
+        return 0
+    if low >= size.to_f64(): size else: low.to_i64()
+
+fn end_pixel(high: f64, size: i64) -> i64:
+    """One past the last of `size` pixels that something ending at `high` can touch."""
+    # False for NaN too
+    if not (high > -1.0):
+        return 0
+    if high >= size.to_f64(): size else: high.to_i64() + 1
+
+fn triangle_rounding_slack(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, width: i64, height: i64) -> f64:
+    """More than rounding can change any edge function on the target.
+
+    With every coordinate at most L in size, an edge function or an area is
+    built from products below (2 L)^2 in a few operations, each off by at most
+    2^-53 of its result. 1e-13 L^2 exceeds the sum more than ten times. A
+    triangle with a smaller area has no reliable orientation.
+    """
+    var largest = greatest_of_3(_size(ax), _size(bx), _size(cx))
+    largest = greatest_of_3(largest, _size(ay), _size(by))
+    largest = greatest_of_3(largest, _size(cy), greatest_of_3(width.to_f64(), height.to_f64(), 1.0))
+    largest * largest * 0.0000000000001
+
+fn edge_opens_span(dy: f64, area: f64) -> bool:
+    """True if the inside is on the right of the edge, false on the left."""
+    (dy < 0.0) == (area > 0.0)
+
+fn edge_crossing(first: i64, end: i64, row: f64, dy: f64, ax: f64, area: f64, slack: f64) -> i64:
+    """The pixel of first to end where the row crosses the edge.
+
+    For an edge that opens the span this is the first pixel inside, otherwise
+    the first pixel outside. `row` is (bx - ax) * (y - ay). Pixels up to `slack`
+    outside count as inside.
+    """
+    if end <= first:
+        return first
+    val opens = edge_opens_span(dy, area)
+    if dy == 0.0:
+        # The whole row is on one side
+        return if opens == _edge_inside(row, dy, ax, area, first, slack): first else: end
+    # Not yet certain by rounding
+    var at = _pixel_between(row / dy + ax + 0.5, first, end)
+    if opens:
+        while at > first and _edge_inside(row, dy, ax, area, at - 1, slack):
+            at = at - 1
+        while at < end and not _edge_inside(row, dy, ax, area, at, slack):
+            at = at + 1
+        return at
+    while at < end and _edge_inside(row, dy, ax, area, at, slack):
+        at = at + 1
+    while at > first and not _edge_inside(row, dy, ax, area, at - 1, slack):
+        at = at - 1
+    at
+
+fn _edge_inside(row: f64, dy: f64, ax: f64, area: f64, px: i64, slack: f64) -> bool:
+    val e = row - dy * (px.to_f64() + 0.5 - ax)
+    if area > 0.0: e >= 0.0 - slack else: e <= slack
+
+fn _pixel_between(x: f64, first: i64, end: i64) -> i64:
+    if not (x > first.to_f64()):
+        return first
+    if x >= end.to_f64(): end else: x.to_i64()
+
+fn _size(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+export least_of_3, greatest_of_3, first_pixel, end_pixel
+export triangle_rounding_slack, edge_opens_span, edge_crossing

@@ -1,0 +1,98 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+"""
+Reproducer spec for `struct_read_from_list_shares_with_its_place_2026-12-31`:
+verifies that the native value-struct list-read sharing forms a, b, c and d
+plus `list_part` preserve independent value semantics on hosted LLVM native
+execution. Form e (a struct with a list of its own type) is in
+`struct_recursive_copy_shares_inner_nodes_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_FORMS_ABCD = """
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+struct Hold:
+    it: Item
+struct Q:
+    num: i64
+struct P:
+    qs: [Q]
+    q: Q
+
+fn names() -> Names:
+    var items: [Item] = []
+    for i in 0..5: items.push(Item(num: i))
+    Names(values: items)
+
+fn nums(l: [Item]) -> text:
+    var s = ""
+    for x in l: s = s + "{x.num},"
+    s
+
+fn entry(p: Names) -> Item: p.values[2]
+fn entry_ret(p: Names) -> Item:
+    return p.values[2]
+fn element_p(p: P) -> Q: p.qs[0]
+fn list_part(p: P) -> [Q]: p.qs
+fn literal(p: Names) -> [Item]:
+    var s = [p.values[1], p.values[1], p.values[2]]
+    s[0].num = 21
+    s
+
+var G: Names = names()
+fn change_global() -> i64:
+    G.values[1].num = 900
+    1
+fn reads_param(p: Names) -> i64:
+    val z = change_global()
+    p.values[1].num + z - 1
+
+fn main() -> i64:
+    val a = names()
+    var got = entry(a)
+    got.num = 40
+    print "a={nums(a.values)}"
+
+    val a_ret = names()
+    var got_ret = entry_ret(a_ret)
+    got_ret.num = 41
+    print "a_ret={nums(a_ret.values)}"
+
+    val p = P(qs: [Q(num: 1), Q(num: 2)], q: Q(num: 3))
+    var el = element_p(p)
+    el.num = 9
+    var lp = list_part(p)
+    lp[0].num = 9
+    print "a_p={p.qs[0].num},{p.qs[1].num},{p.q.num}"
+
+    val b = names()
+    var h = Hold(it: b.values[1])
+    h.it.num = 70
+    print "b={nums(b.values)}"
+
+    val c_src = names()
+    val c_res = literal(c_src)
+    print "c={nums(c_res)}|src={nums(c_src.values)}"
+
+    print "d={reads_param(G)}"
+
+    0
+"""
+
+describe "struct read from list value semantics (repro)":
+    it "keeps caller storage independent across forms a, b, c and d natively":
+        val out = native_program_output(REPRO_FORMS_ABCD, "struct_read_list_repro_abcd")
+        expect(out).to_contain("a=0,1,2,3,4,")
+        expect(out).to_contain("a_ret=0,1,2,3,4,")
+        expect(out).to_contain("a_p=1,2,3")
+        expect(out).to_contain("b=0,1,2,3,4,")
+        expect(out).to_contain("c=21,1,2,|src=0,1,2,3,4,")
+        expect(out).to_contain("d=1")

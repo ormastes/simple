@@ -12,7 +12,9 @@
 # doc/08_tracking/bug/selective_use_leaks_same_named_fn_2026-09-13.md).
 # This module defines no http_* builder names, so there is nothing to shadow.
 
-use std.nogc_sync_mut.io.http_client_core.{http_request_raw}
+use std.common.types.{Millis}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.io.http_client_core.{http_request_raw, http_request_v2_raw}
 
 fn _transport_header_name_valid(name: text) -> bool:
     if name.byte_len() == 0:
@@ -30,24 +32,50 @@ fn _transport_has_crlf_or_nul(value: text) -> bool:
             return true
     false
 
-pub fn send_request(request: (text, text, list, text)) -> (i64, text, list, text):
-    """Send a built request over the runtime transport.
-    Returns (status, status_text, headers, body). A transport failure is
-    status -1 with the runtime error in status_text — never a fake success
-    (e.g. the Windows core runtime has no native HTTP and reports that)."""
-    var header_parts: [text] = []
-    val headers = request.2
+fn _transport_header_lines(headers: list) -> Result<[text], text>:
+    var lines: [text] = []
     var i = 0
     while i < headers.length():
         val header = headers[i]
         val hname: text = "{header.0}"
         val hval: text = "{header.1}"
         if not _transport_header_name_valid(hname) or _transport_has_crlf_or_nul(hval):
-            return (-1, "invalid header", [], "")
-        header_parts.push("{hname}: {hval}")
+            return Err("invalid header")
+        lines.push("{hname}: {hval}")
         i = i + 1
-    val header_lines = header_parts.join("\n")
-    val raw = http_request_raw(request.0, request.1, header_lines, request.3)
+    Ok(lines)
+
+pub fn send_request_with_timeout(request: (text, text, list, text), timeout: Millis) -> (i64, text, list, text):
+    """send_request with a deadline and with the response headers filled in.
+    A redirect is not followed: its 3xx status and Location come back as they
+    are. A body that is not UTF-8 keeps its status and headers and reads as ""."""
+    if timeout.value <= 0:
+        return (-1, "timeout must be positive", [], "")
+    val lines = match _transport_header_lines(request.2):
+        case Ok(value): value
+        case Err(reason): return (-1, reason, [], "")
+    val raw = http_request_v2_raw(request.0, request.1, lines, request.3.bytes(), timeout.value)
+    if raw.4 != "":
+        return (-1, raw.4, [], "")
+    var headers = []
+    for line in raw.2.split("\n"):
+        val colon = line.index_of(":") ?? -1
+        if colon > 0:
+            headers.append((line.substring(0, colon).trim(), line.substring(colon + 1).trim()))
+    val body = match io_legacy_utf8(raw.3):
+        case Ok(value): value
+        case Err(_): ""
+    (raw.0, raw.1, headers, body)
+
+pub fn send_request(request: (text, text, list, text)) -> (i64, text, list, text):
+    """Send a built request over the runtime transport.
+    Returns (status, status_text, headers, body). A transport failure is
+    status -1 with the runtime error in status_text — never a fake success
+    (e.g. the Windows core runtime has no native HTTP and reports that)."""
+    val lines = match _transport_header_lines(request.2):
+        case Ok(value): value
+        case Err(reason): return (-1, reason, [], "")
+    val raw = http_request_raw(request.0, request.1, lines.join("\n"), request.3)
     if raw.0 < 0:
         return (-1, raw.2, [], "")
     (raw.0, raw.2, [], raw.1)
