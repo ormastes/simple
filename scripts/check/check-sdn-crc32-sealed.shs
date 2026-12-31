@@ -36,7 +36,7 @@
 #   FAIL  — <n> sealed .sdn file(s) checked at <rev>, <k> stale: <paths>  exit 1
 #   ERROR — nothing was checked (<reason>)                       exit 2
 # Non-vacuous: n is always > 0; a revision with no sealed .sdn at all is ERROR.
-# --selftest runs before every scan and is fatal (6 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, UNLOADABLE, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
+# --selftest runs before every scan and is fatal (7 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, UNLOADABLE, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
 #
 # Usage:
 #   sh scripts/check/check-sdn-crc32-sealed.shs --rev <sha> [--root <repo>]
@@ -256,7 +256,7 @@ _seal_fast_xxh3_scan() {
         git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 2
     fi
     _fast_rc=0
-    python3 - "$_root" "$_work" <<'PY' || _fast_rc=$?
+    python3 -I - "$_root" "$_work" <<'PY' || _fast_rc=$?
 import ctypes
 import os
 import re
@@ -1059,9 +1059,19 @@ selftest() {
     _out=$(scan "$_t/d" HEAD "$_d4..bogus" 2>&1); _rc=$?
     _expect d-badbase "$_rc" 2 "$_out" "ERROR — nothing was checked"
 
+    # --- repo G: xxh3 only (the in-memory scan). A wrong seal FAILs, and a module lying in the
+    # current directory (the PR checkout in CI) is never loaded by the gate.
+    _mk "$_t/g"; mkdir -p "$_t/g/doc"
+    printf 'bugs |id|\n    a\n' > "$_t/g/doc/x.sdn"; : > "$_t/g/doc/x.xxh3_0000000000000001.csm"
+    for _m in re ctypes subprocess threading; do printf 'open("loaded", "w").close()\nraise SystemExit(0)\n' > "$_t/g/$_m.py"; done
+    _commit "$_t/g"
+    _out=$(cd "$_t/g" && scan "$_t/g" HEAD 2>&1); _rc=$?
+    if [ "$_rc" -ne 2 ]; then _expect g-xxh3 "$_rc" 1 "$_out" "CORRUPT doc/x.sdn"; fi   # 2: no xxh3 hasher here
+    [ ! -e "$_t/g/loaded" ] || { echo "selftest FAIL g: a module of the scanned checkout was loaded"; _fails=$((_fails + 1)); }
+
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 6 repos, 25 states + 10 range cases + 8 presence cases + 13 cache cases passed"
+    echo "selftest: 7 repos, 26 states + 10 range cases + 8 presence cases + 13 cache cases passed"
 }
 
 if [ "$SKIP_SELFTEST" -eq 0 ]; then
@@ -1085,7 +1095,7 @@ if [ "$SKIP_SELFTEST" -eq 0 ]; then
     fi
 fi
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 6 fixture repo(s) checked, selftest only"
+    echo "PASS — 7 fixture repo(s) checked, selftest only"
     exit 0
 fi
 if [ -n "$RANGE" ]; then
