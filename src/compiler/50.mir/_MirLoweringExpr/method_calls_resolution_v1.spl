@@ -1549,7 +1549,7 @@ impl MirLowering:
                         self.builder = b_unit_conv
                         if val unit_conv_local = unit_conv:
                             return unit_conv_local
-                    var conversion_supported = self.local_is_str(unresolved_receiver_local) or self.runtime_array_locals.contains(unresolved_receiver_local.id) or self.runtime_dict_locals.contains(unresolved_receiver_local.id)
+                    var conversion_supported = self.local_is_str(unresolved_receiver_local) or self.runtime_array_locals.contains(unresolved_receiver_local.id) or self.runtime_dict_locals.contains(unresolved_receiver_local.id) or self.option_value_locals.contains(unresolved_receiver_local.id) or self.local_declared_hir_type_is_optional(unresolved_receiver_local.id)
                     if not conversion_supported:
                         if val conversion_type = self.local_mir_type_of(unresolved_receiver_local):
                             match conversion_type.kind:
@@ -2195,7 +2195,8 @@ impl MirLowering:
                     # diagnostic below. The helper performs signed bounds
                     # checks before reading and constructs a real Option<T>.
                     if (method == "get" or method == "at") and args.len() == 1:
-                        val access_index_local = self.lower_expr(args[0].value)
+                        val access_index_local = self.option_payload_for_int_sink(
+                            self.lower_expr(args[0].value), HirType(kind: HirTypeKind.Int(64, true), span: args[0].value.span))
                         if val access_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, Some(access_index_local), method):
                             return access_result
 
@@ -2566,7 +2567,61 @@ impl MirLowering:
                         val found = b_found.emit_binop(MirBinOp.Ge, mir_operand_copy(found_index), mir_operand_copy(no_index), MirType.bool())
                         self.builder = b_found
                         return found
-                    val poly_arg_ready = if self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(unresolved_receiver_local.id): self.box_value_for_any_v1(poly_arg_local, args[0].value) else: poly_arg_local
+                    var poly_arg_ready = if self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(unresolved_receiver_local.id): self.box_value_for_any_v1(poly_arg_local, args[0].value) else: poly_arg_local
+                    var poly_elem_is_str = false
+                    if val poly_elem_hir = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local):
+                        if poly_elem_hir.kind == HirTypeKind.Str:
+                            poly_elem_is_str = true
+                    var poly_needle_char_kind = 0
+                    if poly_elem_is_str:
+                        if self.local_is_char_v1(poly_arg_ready):
+                            poly_needle_char_kind = 1
+                        elif val poly_opt_hir = self.find_local_hir_type(poly_arg_ready.id):
+                            match poly_opt_hir.kind:
+                                case HirTypeKind.Optional(poly_opt_inner):
+                                    if poly_opt_inner.kind == HirTypeKind.Char:
+                                        poly_needle_char_kind = 2
+                                case _: ()
+                    if poly_needle_char_kind == 1:
+                        val char_to_str_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_char_from_code"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        var b_c2s = self.builder
+                        val cp_i64 = b_c2s.emit_cast(mir_operand_copy(poly_arg_ready), MirType.i64())
+                        poly_arg_ready = b_c2s.emit_call_value(char_to_str_op, [mir_operand_copy(cp_i64)], MirType.i64())
+                        self.builder = b_c2s
+                        self.mark_runtime_value_local(poly_arg_ready.id)
+                    elif poly_needle_char_kind == 2:
+                        val absent = self.scalar_optional_is_none_v1(poly_arg_ready)
+                        var b_copt = self.builder
+                        val some_blk = b_copt.new_block(Some("contains_char_opt_some"))
+                        val none_blk = b_copt.new_block(Some("contains_char_opt_none"))
+                        val merge_blk = b_copt.new_block(Some("contains_char_opt_merge"))
+                        val word_out = b_copt.new_temp(MirType.i64())
+                        b_copt.terminate_if(mir_operand_copy(absent), none_blk, some_blk)
+                        b_copt.switch_to_block(some_blk)
+                        self.builder = b_copt
+                        val cp_local = self.option_scalar_payload_of(poly_arg_ready)
+                        val char_to_str_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_char_from_code"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        b_copt = self.builder
+                        val cp_i64 = b_copt.emit_cast(mir_operand_copy(cp_local), MirType.i64())
+                        val str_word = b_copt.emit_call_value(char_to_str_op, [mir_operand_copy(cp_i64)], MirType.i64())
+                        b_copt.emit_copy(word_out, str_word)
+                        b_copt.terminate_goto(merge_blk)
+                        b_copt.switch_to_block(none_blk)
+                        val nil_word = b_copt.emit_const_int(3)
+                        b_copt.emit_copy(word_out, nil_word)
+                        b_copt.terminate_goto(merge_blk)
+                        b_copt.switch_to_block(merge_blk)
+                        self.builder = b_copt
+                        self.mark_runtime_value_local(word_out.id)
+                        poly_arg_ready = word_out
+                    else:
+                        poly_arg_ready = self.scalar_option_word_v1(poly_arg_ready, false)
                     val poly_arg_boxed = self.box_runtime_value(poly_arg_ready)
                     val poly_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(poly_symbol),
