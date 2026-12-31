@@ -2346,28 +2346,32 @@ impl CowEnv {
             return;
         };
         // Candidate-driven (see CowEnv::publish_candidate_entries): same set
-        // the superset walk produced after these filters, without the
-        // O(module globals) sweep for calls out of a module body.
-        let names: Vec<String> = self
-            .publish_candidate_names()
-            .filter(|name| self.overlay.contains_key(name.as_str()))
-            .filter(|name| !self.is_local(name) && !self.tombstones.contains(name.as_str()))
-            .filter(|name| scope.binding(name).is_some())
-            .cloned()
-            .collect();
-        for name in names {
-            self.overlay.remove(&name);
-            if let Some(set) = &mut self.nonlocal_overlay {
-                set.remove(&name);
+        // the superset walk produced after these filters, without scanning
+        // frame-local writes or module-wide overlays.
+        if self.publish_candidate_len() != 0 {
+            let names: Vec<String> = self
+                .publish_candidate_names()
+                .filter(|name| self.overlay.contains_key(name.as_str()))
+                .filter(|name| !self.is_local(name) && !self.tombstones.contains(name.as_str()))
+                .filter(|name| scope.binding(name).is_some())
+                .cloned()
+                .collect();
+            for name in names {
+                self.overlay.remove(&name);
+                if let Some(set) = &mut self.nonlocal_overlay {
+                    set.remove(&name);
+                }
+                self.dirty_names.remove(&name);
+                self.refreshed_globals.remove(&name);
             }
-            self.dirty_names.remove(&name);
-            self.refreshed_globals.remove(&name);
         }
         // Values a callee forwarded for OTHER owners are a fallback for sync's
         // `owned_global(..).unwrap_or(fallback)`; once the store holds the
         // global they are redundant and only pin the collection.
-        self.forwarded_globals
-            .retain(|(owner, name), _| !crate::interpreter::owned_global_present(owner, name));
+        if !self.forwarded_globals.is_empty() {
+            self.forwarded_globals
+                .retain(|(owner, name), _| !crate::interpreter::owned_global_present(owner, name));
+        }
     }
 
     /// After a publish, a bound global still in the overlay (no scope binding to
@@ -2375,8 +2379,11 @@ impl CowEnv {
     /// is no longer this frame's own write. Mark it refreshed: reads go to the
     /// store and no later publish can replay it over a newer value.
     pub fn mark_published_globals_refreshed(&mut self) {
+        if !self.has_bound_publish_candidates() {
+            return;
+        }
         let names: Vec<String> = self
-            .publish_candidate_entries()
+            .bound_publish_candidate_entries()
             .filter(|(name, _)| self.global_binding(name).is_some())
             .map(|(name, _)| name.clone())
             .collect();
@@ -2623,41 +2630,147 @@ impl CowEnv {
             .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
-    /// Overlay entries a call-entry global publish/drop/refresh can act on:
-    /// the names this frame WROTE (`dirty_names`, recorded by `insert`,
-    /// `entry` and `get_mut`) or REFRESHED from the global store
-    /// (`refreshed_globals`), filtered through `is_local` and `overlay`
-    /// exactly the way [`CowEnv::nonlocal_overlay_entries`] filters the
-    /// superset. Callers that also exclude refreshed globals apply
-    /// `is_refreshed_global` themselves, exactly as before.
+    /// True when [`CowEnv::bound_publish_candidate_entries`] can yield any
+    /// entry. O(1) with zero hash probes.
+    #[inline]
+    pub fn has_bound_publish_candidates(&self) -> bool {
+        self.bound_publish_candidate_len() != 0
+    }
+
+    /// Upper bound (and exact iteration width of the driver set) for
+    /// [`CowEnv::bound_publish_candidate_entries`], used by
+    /// `PUBLISH_GLOBALS_SCANNED`.
     ///
-    /// Provably the same set the superset yields after those consumers'
-    /// filters: every overlay insertion records dirty or refreshed, and the
-    /// sole insertion that records neither (`restore_frame_owned`) only ever
-    /// holds frame-OWNED names — its `take_frame_owned` half refuses
-    /// shared-bound keys, and every consumer requires a global binding. A
-    /// name written and later refreshed appears in both sets, so the iterator
-    /// may yield it twice; every consumer is insert/remove-idempotent there.
+    /// When `self.scope` is `None` (module top-level frames, ownerless frames,
+    /// spec `it` bodies), [`CowEnv::global_binding`] can only match keys in
+    /// `self.global_bindings`. Initialized top-level `var`/`val` declarations
+    /// already sync into `MODULE_GLOBALS` / `MODULE_GLOBALS_BY_OWNER` directly
+    /// and carry no `global_bindings` entry, so they contribute 0 candidates
+    /// here instead of being rescanned O(module globals) on every call.
     ///
-    /// Why not walk the superset: module-level frames note EVERY declared
-    /// global in it, so each call out of a module body scanned
-    /// O(module globals) for zero publishes (measured: `PUBLISH_GLOBALS_SCANNED`
-    /// = caller width per call, `PUBLISH_GLOBALS_PUBLISHED` = 0). The sets
-    /// walked here stay O(names written or synced).
-    pub fn publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
-        self.publish_candidate_names()
+    /// When `self.scope` is `Some` (function frames), intersecting with
+    /// `nonlocal_overlay` ensures local writes in `dirty_names` contribute 0
+    /// candidates when no non-local global is in the overlay.
+    #[inline]
+    pub fn bound_publish_candidate_len(&self) -> usize {
+        let nonlocal_len = self.nonlocal_overlay_len();
+        if nonlocal_len == 0 {
+            return 0;
+        }
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        if dr_len == 0 {
+            return 0;
+        }
+        if self.scope.is_none() {
+            let gb_len = self.global_bindings.len();
+            if gb_len == 0 {
+                return 0;
+            }
+            gb_len.min(nonlocal_len).min(dr_len)
+        } else {
+            nonlocal_len.min(dr_len)
+        }
+    }
+
+    /// Overlay entries a call-entry publish/refresh/sync that requires
+    /// [`CowEnv::global_binding`] can act on: the intersection of
+    /// `nonlocal_overlay`, (`dirty_names` ∪ `refreshed_globals`), and (when
+    /// `self.scope` is `None`) `global_bindings`, driven from the smallest set
+    /// and filtered through `is_local` and `overlay`.
+    ///
+    /// Provably identical to walking `dirty_names ∪ refreshed_globals` and
+    /// filtering by `global_binding(name).is_some()`:
+    /// - every overlay entry with `!is_local(name)` is covered by
+    ///   `nonlocal_overlay` (enforced by `SIMPLE_ENV_AUDIT=1`);
+    /// - when `self.scope` is `None`, `global_binding(name)` only consults
+    ///   `self.global_bindings`.
+    pub fn bound_publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        self.candidate_name_iter(true)
             .filter(move |name| !self.is_local(name))
             .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
-    /// Entry count of [`CowEnv::publish_candidate_entries`], for counters.
+    /// Overlay entries a frame publish/drop/sync can act on: the intersection
+    /// of `nonlocal_overlay` and (`dirty_names` ∪ `refreshed_globals`),
+    /// driven from the smaller set and filtered through `is_local` and
+    /// `overlay`.
+    ///
+    /// Used by `drop_published_globals` (which already requires
+    /// `self.scope.is_some()`) and `sync_globals_of_module` (which falls back
+    /// to `(owner, local_name)` for callee frames without explicit bindings).
+    pub fn publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        self.candidate_name_iter(false)
+            .filter(move |name| !self.is_local(name))
+            .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
+    }
+
+    /// Entry count of [`CowEnv::publish_candidate_entries`].
+    #[inline]
     pub fn publish_candidate_len(&self) -> usize {
-        self.dirty_names.len() + self.refreshed_globals.len()
+        let nonlocal_len = self.nonlocal_overlay_len();
+        if nonlocal_len == 0 {
+            return 0;
+        }
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        nonlocal_len.min(dr_len)
     }
 
     /// Name-level source of [`CowEnv::publish_candidate_entries`] — see there.
-    fn publish_candidate_names(&self) -> impl Iterator<Item = &String> + '_ {
-        self.dirty_names.iter().chain(self.refreshed_globals.iter())
+    fn publish_candidate_names(&self) -> PublishCandidateIter<'_> {
+        self.candidate_name_iter(false)
+    }
+
+    fn candidate_name_iter(&self, require_global_binding: bool) -> PublishCandidateIter<'_> {
+        let Some(nonlocal) = self.nonlocal_overlay.as_ref().filter(|s| !s.is_empty()) else {
+            return PublishCandidateIter::Empty;
+        };
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        if dr_len == 0 {
+            return PublishCandidateIter::Empty;
+        }
+        let nonlocal_len = nonlocal.len();
+        if require_global_binding && self.scope.is_none() {
+            let gb_len = self.global_bindings.len();
+            if gb_len == 0 {
+                return PublishCandidateIter::Empty;
+            }
+            if gb_len <= nonlocal_len && gb_len <= dr_len {
+                return PublishCandidateIter::GlobalBindings {
+                    iter: self.global_bindings.keys(),
+                    nonlocal,
+                    dirty: &self.dirty_names,
+                    refreshed: &self.refreshed_globals,
+                };
+            }
+            let gb = Some(self.global_bindings.as_ref());
+            if nonlocal_len <= dr_len {
+                return PublishCandidateIter::Nonlocal {
+                    iter: nonlocal.iter(),
+                    dirty: &self.dirty_names,
+                    refreshed: &self.refreshed_globals,
+                    global_bindings: gb,
+                };
+            }
+            return PublishCandidateIter::DirtyAndRefreshed {
+                iter: self.dirty_names.iter().chain(self.refreshed_globals.iter()),
+                nonlocal,
+                global_bindings: gb,
+            };
+        }
+        if nonlocal_len <= dr_len {
+            PublishCandidateIter::Nonlocal {
+                iter: nonlocal.iter(),
+                dirty: &self.dirty_names,
+                refreshed: &self.refreshed_globals,
+                global_bindings: None,
+            }
+        } else {
+            PublishCandidateIter::DirtyAndRefreshed {
+                iter: self.dirty_names.iter().chain(self.refreshed_globals.iter()),
+                nonlocal,
+                global_bindings: None,
+            }
+        }
     }
 
     /// Entries in the superset, for counters. Not the publishable count.
@@ -2708,9 +2821,9 @@ impl CowEnv {
     /// Overlay entries that were refreshed from the global store (callee
     /// sync), as opposed to written by this frame.
     pub fn refreshed_global_entries(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.overlay
+        self.refreshed_globals
             .iter()
-            .filter(|(name, _)| self.refreshed_globals.contains(name.as_str()))
+            .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
     pub fn forward_globals<I: IntoIterator<Item = (String, Value)>>(&mut self, owner: Arc<str>, iter: I) {
@@ -3073,6 +3186,83 @@ impl CowEnv {
         // record the key unconditionally — over-approximating is safe.
         self.note_overlay_key(&key);
         self.overlay.entry(key)
+    }
+}
+
+/// Zero-allocation iterator over the smallest candidate set for
+/// `publish_candidate_entries` / `bound_publish_candidate_entries`.
+enum PublishCandidateIter<'a> {
+    Empty,
+    Nonlocal {
+        iter: std::collections::hash_set::Iter<'a, String>,
+        dirty: &'a FrameSet<String>,
+        refreshed: &'a FrameSet<String>,
+        global_bindings: Option<&'a HashMap<String, (Arc<str>, String)>>,
+    },
+    DirtyAndRefreshed {
+        iter: std::iter::Chain<
+            std::collections::hash_set::Iter<'a, String>,
+            std::collections::hash_set::Iter<'a, String>,
+        >,
+        nonlocal: &'a FrameSet<String>,
+        global_bindings: Option<&'a HashMap<String, (Arc<str>, String)>>,
+    },
+    GlobalBindings {
+        iter: std::collections::hash_map::Keys<'a, String, (Arc<str>, String)>,
+        nonlocal: &'a FrameSet<String>,
+        dirty: &'a FrameSet<String>,
+        refreshed: &'a FrameSet<String>,
+    },
+}
+
+impl<'a> Iterator for PublishCandidateIter<'a> {
+    type Item = &'a String;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            PublishCandidateIter::Empty => None,
+            PublishCandidateIter::Nonlocal {
+                iter,
+                dirty,
+                refreshed,
+                global_bindings,
+            } => {
+                for name in iter.by_ref() {
+                    if (dirty.contains(name) || refreshed.contains(name))
+                        && global_bindings.map_or(true, |gb| gb.contains_key(name))
+                    {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+            PublishCandidateIter::DirtyAndRefreshed {
+                iter,
+                nonlocal,
+                global_bindings,
+            } => {
+                for name in iter.by_ref() {
+                    if nonlocal.contains(name) && global_bindings.map_or(true, |gb| gb.contains_key(name)) {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+            PublishCandidateIter::GlobalBindings {
+                iter,
+                nonlocal,
+                dirty,
+                refreshed,
+            } => {
+                for name in iter.by_ref() {
+                    if nonlocal.contains(name) && (dirty.contains(name) || refreshed.contains(name)) {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
