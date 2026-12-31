@@ -1,6 +1,6 @@
 # Checked-in bootstrap seed is stale vs release/1.0.0 and silently miscompiles
 
-**Status:** OPEN, reopened 2026-12-25: no compiler binary is in git any more, but 37 scripts that call native-build do not check their seed.
+**Status:** VERIFICATION_PENDING (2026-12-31, lane6-tooling-wave2, commit 699c2e6b6505): all 37 previously unchecked AOT scripts now enforce `seed_freshness_require_compiled_bin` (via `simpleos-kernel-native-build.shs` or directly), `NOT_CHECKED_YET` is empty (`aot_scripts_require_fresh_seed_spec.spl` 3/3 PASS), and `seed-freshness.shs` supports shallow clones (13/13 selftest PASS). Remaining blocker: Windows fresh-seed verification (`blk_windows_seed_run_20261225`).
 
 - **Filed:** 2026-11-06
 - **Severity:** high — every AOT emission produced by the checked-in seed is

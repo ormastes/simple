@@ -1,0 +1,100 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: array.find() flat T? parity across optional, primitive, and record arrays
+
+Prevention spec for `array_find_over_optional_elements_refused_2026-12-24` (Decision 38):
+Verifies exact interpreter/native parity for `array.find(pred)` across:
+- `[i64?]`: matching `None` vs matching `Some(3)` (nil sentinel payload) vs miss vs empty
+- `[text?]`: matching `None` vs matching `Some("hi")` vs miss
+- `[bool?]`: matching `None` vs matching `Some(false)` vs `Some(true)`
+- `[Box?]`: optional struct elements with field access after unwrapping
+- `[i64]` and `[text]` non-regression (short-circuit order, miss -> None)
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_eval_text(src: text, mod_name: text) -> text:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = parse_full_frontend(src, vpath, mod_name, log)
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(vpath, surfaces)
+    val hir = lowering.lower_parser_module_unstub(modules[mod_name], true)
+    for err in lowering.errors:
+        match err.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir:" + err.message
+    val none: Dict<text, HirModule> = {}
+    var lowered: Dict<text, HirModule> = {}
+    lowered[mod_name] = hir
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): v
+        case Ok(BackendResult.Value(v)): v.to_text()
+        case Ok(_): "unit"
+        case Err(e): "err:" + e.message
+
+val PREV_BODY = """
+struct BoxItem:
+    id: i64
+
+fn run_all() -> text:
+    val ints: [i64?] = [None, Some(3), Some(9)]
+    val i_none_flag = if ints.find(\e: true).is_some(): 1 else: 0
+    val i_miss_flag = if ints.find(\e: false).is_some(): 1 else: 0
+    val i_some_val = ints.find(\e: e.is_some()) ?? -1
+    val i_coalesce_none = ints.find(\e: e.is_none()) ?? 99
+    val empty_ints: [i64?] = []
+    val i_empty = empty_ints.find(\e: true) ?? 88
+
+    val strs: [text?] = [None, Some("ok"), Some("later")]
+    val s_none = strs.find(\e: true) ?? "absent"
+    val s_hit = strs.find(\e: e.is_some()) ?? "absent"
+
+    val bools: [bool?] = [None, Some(false), Some(true)]
+    val b_none = if bools.find(\e: true).is_none(): "none" else: "some"
+    val b_hit = if (bools.find(\e: e.is_some()) ?? true): "T" else: "F"
+
+    val boxes: [BoxItem?] = [None, Some(BoxItem(id: 42))]
+    var bx_none = "none"
+    if val b0 = boxes.find(\e: true):
+        bx_none = "id:{b0.id}"
+    var bx_hit = "none"
+    if val b1 = boxes.find(\e: e.is_some()):
+        bx_hit = "id:{b1.id}"
+
+    val plain: [i64] = [10, 20, 30]
+    val p_hit = plain.find(\x: x > 15) ?? -1
+    val p_miss = plain.find(\x: x > 99) ?? -1
+
+    "{i_none_flag},{i_miss_flag},{i_some_val},{i_coalesce_none},{i_empty}|{s_none},{s_hit}|{b_none},{b_hit}|{bx_none},{bx_hit}|{p_hit},{p_miss}"
+"""
+
+val PREV_EXPECTED = "0,0,3,99,88|absent,ok|none,F|none,id:42|20,-1"
+
+describe "array.find() over optional elements prevention parity":
+    it "matches Decision 38 flat T? contract in the HIR interpreter":
+        val src = PREV_BODY + "\nfn main() -> text:\n    run_all()\n"
+        expect(interp_eval_text(src, "find_opt_prev_interp")).to_equal(PREV_EXPECTED)
+
+    if host_os() == "linux":
+        it "matches Decision 38 flat T? contract in native LLVM execution":
+            val src = PREV_BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n"
+            expect(native_program_output(src, "find_opt_prev_native")).to_equal(PREV_EXPECTED + "\n")
