@@ -1,0 +1,86 @@
+#!/bin/sh
+# Runs the lane selector of .github/workflows/phase-ladder-rung.yml as the
+# workflow holds it. The selector is Python, so the test needs python3; without
+# it nothing is checked and the test says so.
+#
+# Verdict, always the last line:
+#   PASS — <n> check(s) ...   exit 0
+#   FAIL — ...                exit 1
+#   ERROR — ...               exit 2
+set -u
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+workflow=${PHASE_LADDER_WORKFLOW:-$repo/.github/workflows/phase-ladder-rung.yml}
+[ -r "$workflow" ] || { echo "ERROR — nothing was checked ($workflow is missing)"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo 'ERROR — nothing was checked (python3 is missing)'; exit 2; }
+work=$(mktemp -d) || { echo 'ERROR — nothing was checked (no temporary directory)'; exit 2; }
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+checked=0
+failed=0
+
+check() {
+    # check NAME EXPECTED ACTUAL
+    checked=$((checked + 1))
+    [ "$2" = "$3" ] && return 0
+    failed=$((failed + 1))
+    printf 'not ok: %s\n  expected: %s\n  actual:   %s\n' "$1" "$2" "$3"
+}
+
+# The part before the job `native` holds the selector, the part after it the
+# builds that use the selection.
+tr -d '\r' <"$workflow" | awk -v head="$work/select.yml" -v tail="$work/native.yml" \
+    '/^  native:$/ { native = 1 } { print > (native ? tail : head) }'
+awk 'body && /^      - / { exit }
+     body { sub(/^          /, ""); print }
+     shell && /^        run: \|$/ { body = 1 }
+     { shell = /^        shell: python$/ }' "$work/select.yml" >"$work/selector.py"
+[ -s "$work/selector.py" ] && [ -s "$work/native.yml" ] || {
+    echo 'ERROR — nothing was checked (the workflow holds no Python selector before the job native)'
+    exit 2
+}
+
+count() { grep -Fc -- "$1" "$work/native.yml" || :; }
+at_least_one() { [ "$(count "$1")" -gt 0 ] && echo yes || echo no; }
+check 'the builds need the selection' yes "$(at_least_one 'needs: select')"
+check 'an empty selection starts no build' yes "$(at_least_one "needs.select.outputs.lanes != '[]'")"
+check 'the matrix comes from the selection' yes \
+    "$(at_least_one 'include: ${{ fromJSON(needs.select.outputs.lanes) }}')"
+check 'FreeBSD has a job of its own' yes \
+    "$(at_least_one "contains(format(',{0},', inputs.lanes), ',freebsd-x86_64,')")"
+# Both build jobs share the hosted slots of the heavy workflows.
+check 'hosted slot groups' 2 "$(count 'group: hosted-heavy-')"
+check 'hosted slot queues' 2 "$(count 'queue: max')"
+
+# select LANES: the chosen platforms, or a word that names what went wrong.
+select_lanes() {
+    : >"$work/output"
+    LANES=$1 GITHUB_OUTPUT="$work/output" python3 -I "$work/selector.py" >"$work/log" 2>&1 || {
+        echo "selector-failed: $(tail -n 1 "$work/log")"
+        return
+    }
+    python3 -I -c '
+import json, sys
+key, data = open(sys.argv[1]).read().split("=", 1)
+print(" ".join(row["platform"] for row in json.loads(data)) if key == "lanes" else "wrong-key: " + key)
+' "$work/output" 2>&1 | tail -n 1
+}
+
+all='linux-x86_64 linux-aarch64 linux-riscv64 darwin-arm64 windows-x86_64 windows-x86_64-msvc'
+check 'all lanes' "$all" "$(select_lanes all)"
+for name in $all; do
+    check "one lane: $name" "$name" "$(select_lanes "$name")"
+done
+check 'a list keeps the order and drops repeats' 'linux-x86_64 windows-x86_64-msvc' \
+    "$(select_lanes 'linux-x86_64,freebsd-x86_64,linux-x86_64,windows-x86_64-msvc')"
+for lanes in '' freebsd-x86_64 unknown all,linux ' linux-x86_64'; do
+    check "no lane for '$lanes'" '' "$(select_lanes "$lanes")"
+done
+
+if [ "$failed" -gt 0 ]; then
+    echo "FAIL — $failed of $checked check(s) failed"
+    exit 1
+fi
+echo "PASS — $checked check(s) of the phase ladder lane selection"

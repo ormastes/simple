@@ -1,206 +1,505 @@
-#![allow(unnamed_duplicate_typed_args)]
-@allow(primitive_api)
-# Physics System — 3D Joint Constraints
+# Joints of PhysicsWorld3D: ball, hinge and weld. The world owns one JointSet3D and
+# solves it together with its contacts; use the add_*_joint methods there.
 #
-# Pure Simple joint constraints for 3D. Joints connect two physics bodies
-# with position correction solved iteratively each physics step.
+# A joint keeps its anchor and a frame (hinge axis and two directions across it) in
+# the axes of both bodies. A substep solves them three times, one joint after another:
+#   solve_motion    the impulse that keeps the joint closed while the bodies move,
+#                   along the levers they had before the move (RATTLE). Without it a
+#                   pendulum loses energy in proportion to the length of the substep.
+#   solve_velocity  the impulse that leaves no speed across the joint
+#   solve_position  removes what is left of the gap without adding speed
 #
-# Supported joint types:
-#   0 = ball_socket — bodies rotate freely around anchor point
-#   1 = fixed (weld) — bodies locked relative to each other
-#   2 = spring (distance) — spring force between bodies
-#
-# Usage:
-#   val jid = physics_add_ball_socket_3d(world, body_a, body_b, Vec3(x: 0.0, y: 0.0, z: 0.0))
-#   physics_remove_joint_3d(world, jid)
+# The impulses of the first two carry over to the next substep, as those of contacts
+# do, so that chains under load converge over time.
 
-use std.common.engine.ids.{NodeId}
-use std.common.engine.math3d.{Vec3, _sqrt}
-use std.nogc_async_mut.engine.physics.simple.body3d.{InternalBody3D}
-use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D, Joint3D}
+use std.common.math.{math_sqrt, math_abs}
+use std.common.math.special.{atan2_f64}
+use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
 
-# ============================================================================
-# JointId3D — Opaque handle to a physics joint
-# ============================================================================
+val JOINT_BALL = 0
+val JOINT_HINGE = 1
+val JOINT_WELD = 2
+val PI: f64 = 3.141592653589793
+# Part of the trace added to spin blocks, for bodies that cannot turn about some axis
+val SOFT: f64 = 0.000000001
+# How far, in rad, a motor's goal may lie from where the solved rate leads. A body put
+# further away goes on from about there, one put nearer is turned back at once. With a
+# small value a loaded chain sinks.
+val LEAD: f64 = 0.2
+# Angle that no hinge reaches
+val FAR: f64 = 1000000000000000000.0
+# Square of a gap (m, rad) or speed that is as good as zero
+val CLOSED: f64 = 0.000000000000000000000001
 
-struct JointId3D:
-    handle: i64
+class SolverJoint3D:
+    kind: i64
+    body_a: i64
+    body_b: i64
+    # In body axes: anchor from the centre of mass, then axis, u and axis x u
+    anchor_a: [f64]
+    anchor_b: [f64]
+    frame_a: [[f64]]
+    frame_b: [[f64]]
+    # Hinge spring: torque = -stiffness * (angle - rest) - damping * rate
+    stiffness: f64
+    damping: f64
+    rest: f64
+    # Hinge: turn of b against a since the joint was made, as `within` one turn and
+    # the whole turns on top
+    angle: f64
+    within: f64
+    turns: f64
+    # Hinge stops, FAR when there are none, and the impulse of the one that is touched
+    low: f64
+    high: f64
+    stop: f64
+    # Hinge motor: aims at `speed` with at most `max_torque`. While that is enough it
+    # also takes back what the move strayed from `goal`, or a load would make it creep.
+    speed: f64
+    max_torque: f64
+    drive: f64
+    goal: f64
+    keeps_up: bool
+    # Hinge in this substep: axis, the push that holds the anchor against a unit twist
+    # about it, and the answer to both. Always apply the two together: a twist alone
+    # turns the bodies further, and motors on neighbouring hinges then blow up.
+    axis: [f64]
+    grip: [f64]
+    response: f64
+    active: bool
+    # Where the joint stood before the bodies moved, in world axes
+    old_ra: [f64]
+    old_rb: [f64]
+    old_gap: [f64]
+    old_turn: [f64]
+    old_axes: [[f64]]
+    # Impulses of the last substep from solve_motion and solve_velocity, in the axes of
+    # `carrier`, the body that turns more easily: on a fast spin they turn with it.
+    carrier: i64
+    move_push: [f64]
+    move_twist: [f64]
+    hold_push: [f64]
+    hold_twist: [f64]
 
-impl JointId3D:
-    fn is_valid() -> bool:
-        self.handle >= 0
+fn dot3(a: [f64], b: [f64]) -> f64: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
-    static fn invalid() -> JointId3D:
-        JointId3D(handle: -1)
+fn cross3(a: [f64], b: [f64]) -> [f64]:
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
-# ============================================================================
-# Joint Creation Functions
-# ============================================================================
+fn is_closed(v: [f64]) -> bool: dot3(v, v) < CLOSED
 
-fn physics_add_ball_socket_3d(world: PhysicsWorld3D, node_a: NodeId, node_b: NodeId, anchor: Vec3) -> JointId3D:
-    """Add a ball-socket joint between two bodies at the given anchor point."""
-    val idx_a = world._find_body_index(node_a)
-    val idx_b = world._find_body_index(node_b)
-    if idx_a < 0 or idx_b < 0:
-        return JointId3D.invalid()
+fn sub3(a: [f64], b: [f64]) -> [f64]: [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 
-    val joint = Joint3D(
-        joint_type: 0,
-        node_a: node_a,
-        node_b: node_b,
-        anchor: anchor,
-        rest_length: 0.0,
-        stiffness: 1.0,
-        damping: 0.0,
-        offset: Vec3.zero()
-    )
-    val id = world.joint_storage.add(joint)
-    JointId3D(handle: id)
+fn scale3(a: [f64], s: f64) -> [f64]: [a[0] * s, a[1] * s, a[2] * s]
 
-fn physics_add_fixed_3d(world: PhysicsWorld3D, node_a: NodeId, node_b: NodeId) -> JointId3D:
-    """Add a fixed (weld) joint between two bodies — locks relative position."""
-    val idx_a = world._find_body_index(node_a)
-    val idx_b = world._find_body_index(node_b)
-    if idx_a < 0 or idx_b < 0:
-        return JointId3D.invalid()
+fn add3(a: [f64], b: [f64]) -> [f64]: [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 
-    val pb_a = world.bodies[idx_a]
-    val pb_b = world.bodies[idx_b]
-    val ib_a = world.internal_bodies[pb_a.body_index]
-    val ib_b = world.internal_bodies[pb_b.body_index]
-    val offset = ib_b.position.sub(ib_a.position)
+fn axis3(i: i64) -> [f64]: [if i == 0: 1.0 else: 0.0, if i == 1: 1.0 else: 0.0, if i == 2: 1.0 else: 0.0]
 
-    val joint = Joint3D(
-        joint_type: 1,
-        node_a: node_a,
-        node_b: node_b,
-        anchor: Vec3.zero(),
-        rest_length: 0.0,
-        stiffness: 1.0,
-        damping: 0.0,
-        offset: offset
-    )
-    val id = world.joint_storage.add(joint)
-    JointId3D(handle: id)
+fn body_rotation(bodies: SolverBodyStore3D, idx: i64) -> [f64]:
+    rotation_matrix_3d(bodies.rot_w[idx], bodies.rot_x[idx], bodies.rot_y[idx], bodies.rot_z[idx])
 
-fn physics_add_spring_3d(world: PhysicsWorld3D, node_a: NodeId, node_b: NodeId, rest_length: f64, stiffness: f64, damping: f64) -> JointId3D:
-    """Add a spring (distance) joint between two bodies."""
-    val idx_a = world._find_body_index(node_a)
-    val idx_b = world._find_body_index(node_b)
-    if idx_a < 0 or idx_b < 0:
-        return JointId3D.invalid()
+fn body_center(bodies: SolverBodyStore3D, idx: i64) -> [f64]:
+    [bodies.pos_x[idx], bodies.pos_y[idx], bodies.pos_z[idx]]
 
-    val joint = Joint3D(
-        joint_type: 2,
-        node_a: node_a,
-        node_b: node_b,
-        anchor: Vec3.zero(),
-        rest_length: rest_length,
-        stiffness: stiffness,
-        damping: damping,
-        offset: Vec3.zero()
-    )
-    val id = world.joint_storage.add(joint)
-    JointId3D(handle: id)
+fn to_world(bodies: SolverBodyStore3D, idx: i64, v: [f64]) -> [f64]:
+    val r = body_rotation(bodies, idx)
+    [r[0] * v[0] + r[1] * v[1] + r[2] * v[2], r[3] * v[0] + r[4] * v[1] + r[5] * v[2], r[6] * v[0] + r[7] * v[1] + r[8] * v[2]]
 
-# ============================================================================
-# Joint Removal
-# ============================================================================
+fn to_body(bodies: SolverBodyStore3D, idx: i64, v: [f64]) -> [f64]:
+    val r = body_rotation(bodies, idx)
+    [r[0] * v[0] + r[3] * v[1] + r[6] * v[2], r[1] * v[0] + r[4] * v[1] + r[7] * v[2], r[2] * v[0] + r[5] * v[1] + r[8] * v[2]]
 
-fn physics_remove_joint_3d(world: PhysicsWorld3D, joint_id: JointId3D) -> bool:
-    """Remove a joint from the physics world."""
-    if not joint_id.is_valid():
-        return false
-    world.joint_storage.remove(joint_id.handle)
+# Solves m * x = v for an m given by its columns; zero if m is singular.
+fn solve3(m: [[f64]], v: [f64]) -> [f64]:
+    val yz = cross3(m[1], m[2])
+    val det = dot3(m[0], yz)
+    if det == 0.0: return [0.0, 0.0, 0.0]
+    [dot3(v, yz) / det, dot3(v, cross3(m[2], m[0])) / det, dot3(v, cross3(m[0], m[1])) / det]
 
-# ============================================================================
-# Joint Solver — called each physics step by the user
-# ============================================================================
+# Change of the spin of b against a for an angular impulse d on b and -d on a.
+fn spin_response(bodies: SolverBodyStore3D, j: SolverJoint3D, d: [f64]) -> [f64]:
+    add3(bodies.world_inv_inertia_mul(j.body_a, d[0], d[1], d[2]), bodies.world_inv_inertia_mul(j.body_b, d[0], d[1], d[2]))
 
-fn solve_joints_3d(world: PhysicsWorld3D, dt: f64):
-    """Iteratively solve all joints. Call after world.step() for joint constraints.
-    Uses 4 solver iterations for stability."""
-    var iteration = 0
-    while iteration < 4:
-        var i = 0
-        while i < world.joint_storage.joints.len():
-            val joint = world.joint_storage.joints[i]
-            _solve_single_joint_3d(world, joint, dt)
-            i = i + 1
-        iteration = iteration + 1
+# Change of the speed of the anchor on b against a for an impulse d on b and -d on a
+# that acts at the levers pa and pb.
+fn anchor_response(bodies: SolverBodyStore3D, j: SolverJoint3D, pa: [f64], pb: [f64], ra: [f64], rb: [f64], d: [f64]) -> [f64]:
+    val la = cross3(pa, d)
+    val lb = cross3(pb, d)
+    val turn_a = cross3(bodies.world_inv_inertia_mul(j.body_a, la[0], la[1], la[2]), ra)
+    val turn_b = cross3(bodies.world_inv_inertia_mul(j.body_b, lb[0], lb[1], lb[2]), rb)
+    add3(scale3(d, bodies.inv_mass[j.body_a] + bodies.inv_mass[j.body_b]), add3(turn_a, turn_b))
 
-fn _solve_single_joint_3d(world: PhysicsWorld3D, joint: Joint3D, dt: f64):
-    val idx_a = world._find_body_index(joint.node_a)
-    val idx_b = world._find_body_index(joint.node_b)
-    if idx_a < 0 or idx_b < 0:
+# The impulse that changes the speed of the anchor on b against a by `change`.
+fn anchor_impulse(bodies: SolverBodyStore3D, j: SolverJoint3D, pa: [f64], pb: [f64], ra: [f64], rb: [f64], change: [f64]) -> [f64]:
+    var columns: [[f64]] = []
+    for i in 0..3: columns.push(anchor_response(bodies, j, pa, pb, ra, rb, axis3(i)))
+    solve3(columns, change)
+
+# The angular impulse that changes the spin of b against a by `change`. A hinge only
+# acts across its axis and leaves the turn about it alone.
+fn spin_impulse(bodies: SolverBodyStore3D, j: SolverJoint3D, change: [f64]) -> [f64]:
+    if j.kind == JOINT_WELD:
+        var columns: [[f64]] = []
+        for i in 0..3: columns.push(spin_response(bodies, j, axis3(i)))
+        val soft = SOFT * (columns[0][0] + columns[1][1] + columns[2][2])
+        for i in 0..3: columns[i] = add3(columns[i], scale3(axis3(i), soft))
+        return solve3(columns, change)
+    val u = to_world(bodies, j.body_a, j.frame_a[1])
+    val w = to_world(bodies, j.body_a, j.frame_a[2])
+    val ru = spin_response(bodies, j, u)
+    val rw = spin_response(bodies, j, w)
+    val soft = SOFT * (dot3(u, ru) + dot3(w, rw))
+    val uu = dot3(u, ru) + soft
+    val uw = dot3(u, rw)
+    val ww = dot3(w, rw) + soft
+    val det = uu * ww - uw * uw
+    if det == 0.0: return [0.0, 0.0, 0.0]
+    val cu = dot3(u, change)
+    val cw = dot3(w, change)
+    add3(scale3(u, (cu * ww - cw * uw) / det), scale3(w, (cw * uu - cu * uw) / det))
+
+fn body_axis(bodies: SolverBodyStore3D, idx: i64, i: i64) -> [f64]: to_world(bodies, idx, axis3(i))
+
+fn along(axes: [[f64]], v: [f64]) -> [f64]: [dot3(axes[0], v), dot3(axes[1], v), dot3(axes[2], v)]
+
+fn ease_of_turning(bodies: SolverBodyStore3D, idx: i64) -> f64:
+    var sum = 0.0
+    for i in 0..3:
+        val e = axis3(i)
+        sum = sum + dot3(e, bodies.world_inv_inertia_mul(idx, e[0], e[1], e[2]))
+    sum
+
+# Angle of b against a within one turn.
+fn hinge_within(bodies: SolverBodyStore3D, j: SolverJoint3D) -> f64:
+    val axis = to_world(bodies, j.body_a, j.frame_a[0])
+    val ua = to_world(bodies, j.body_a, j.frame_a[1])
+    val ub = to_world(bodies, j.body_b, j.frame_b[1])
+    atan2_f64(dot3(cross3(ua, ub), axis), dot3(ua, ub))
+
+fn clamp(x: f64, low: f64, high: f64) -> f64:
+    if x < low: low elif x > high: high else: x
+
+fn has_stops(j: SolverJoint3D) -> bool: j.low > 0.0 - FAR or j.high < FAR
+
+fn hinge_rate(bodies: SolverBodyStore3D, j: SolverJoint3D, axis: [f64]) -> f64:
+    dot3(axis, sub3(body_spin(bodies, j.body_b), body_spin(bodies, j.body_a)))
+
+# Hinge angle with the whole turns, for bodies that moved since it was last read.
+fn hinge_angle_now(bodies: SolverBodyStore3D, j: SolverJoint3D) -> f64:
+    val moved = hinge_within(bodies, j) - j.within
+    j.angle + (if moved > PI: moved - 2.0 * PI elif moved < 0.0 - PI: moved + 2.0 * PI else: moved)
+
+# The push at the anchor that keeps it closed under a unit twist about `axis`.
+fn axis_grip(bodies: SolverBodyStore3D, j: SolverJoint3D, axis: [f64], ra: [f64], rb: [f64]) -> [f64]:
+    val spin_a = bodies.world_inv_inertia_mul(j.body_a, axis[0], axis[1], axis[2])
+    val spin_b = bodies.world_inv_inertia_mul(j.body_b, axis[0], axis[1], axis[2])
+    anchor_impulse(bodies, j, ra, rb, ra, rb, scale3(add3(cross3(spin_a, ra), cross3(spin_b, rb)), -1.0))
+
+# Change of the turning rate of b against a about `axis` for a unit twist about it
+# together with the push `hold`.
+fn axis_response(bodies: SolverBodyStore3D, j: SolverJoint3D, axis: [f64], hold: [f64], ra: [f64], rb: [f64]) -> f64:
+    val spin_a = bodies.world_inv_inertia_mul(j.body_a, axis[0], axis[1], axis[2])
+    val spin_b = bodies.world_inv_inertia_mul(j.body_b, axis[0], axis[1], axis[2])
+    val la = cross3(ra, hold)
+    val lb = cross3(rb, hold)
+    val held_a = bodies.world_inv_inertia_mul(j.body_a, la[0], la[1], la[2])
+    val held_b = bodies.world_inv_inertia_mul(j.body_b, lb[0], lb[1], lb[2])
+    dot3(axis, add3(add3(spin_a, spin_b), add3(held_a, held_b)))
+
+# Applies an impulse and an angular impulse to one body, to its velocity or, with
+# `place`, to where it is.
+fn push_joint_body(mut bodies: SolverBodyStore3D, idx: i64, impulse: [f64], angular: [f64], place: bool):
+    if not bodies.is_dynamic(idx): return
+    val spin = bodies.world_inv_inertia_mul(idx, angular[0], angular[1], angular[2])
+    if not place:
+        bodies.apply_impulse_at(idx, impulse[0], impulse[1], impulse[2])
+        bodies.ang_vel_x[idx] = bodies.ang_vel_x[idx] + spin[0]
+        bodies.ang_vel_y[idx] = bodies.ang_vel_y[idx] + spin[1]
+        bodies.ang_vel_z[idx] = bodies.ang_vel_z[idx] + spin[2]
         return
+    val im = bodies.inv_mass[idx]
+    bodies.pos_x[idx] = bodies.pos_x[idx] + impulse[0] * im
+    bodies.pos_y[idx] = bodies.pos_y[idx] + impulse[1] * im
+    bodies.pos_z[idx] = bodies.pos_z[idx] + impulse[2] * im
+    val hx = 0.5 * spin[0]
+    val hy = 0.5 * spin[1]
+    val hz = 0.5 * spin[2]
+    val qw = bodies.rot_w[idx]
+    val qx = bodies.rot_x[idx]
+    val qy = bodies.rot_y[idx]
+    val qz = bodies.rot_z[idx]
+    val nw = qw - hx * qx - hy * qy - hz * qz
+    val nx = qx + hx * qw + hy * qz - hz * qy
+    val ny = qy - hx * qz + hy * qw + hz * qx
+    val nz = qz + hx * qy - hy * qx + hz * qw
+    val size: f64 = math_sqrt(nw * nw + nx * nx + ny * ny + nz * nz)
+    bodies.rot_w[idx] = nw / size
+    bodies.rot_x[idx] = nx / size
+    bodies.rot_y[idx] = ny / size
+    bodies.rot_z[idx] = nz / size
 
-    val pb_a = world.bodies[idx_a]
-    val pb_b = world.bodies[idx_b]
-    val ib_a = world.internal_bodies[pb_a.body_index]
-    val ib_b = world.internal_bodies[pb_b.body_index]
+fn push_joint(mut bodies: SolverBodyStore3D, j: SolverJoint3D, impulse: [f64], ra: [f64], rb: [f64], angular: [f64], place: bool):
+    push_joint_body(bodies, j.body_a, scale3(impulse, -1.0), scale3(add3(cross3(ra, impulse), angular), -1.0), place)
+    push_joint_body(bodies, j.body_b, impulse, add3(cross3(rb, impulse), angular), place)
 
-    if joint.joint_type == 0:
-        _solve_ball_socket(ib_a, ib_b, joint.anchor)
-    elif joint.joint_type == 1:
-        _solve_fixed_3d(ib_a, ib_b, joint.offset)
-    elif joint.joint_type == 2:
-        _solve_spring_3d(ib_a, ib_b, joint.rest_length, joint.stiffness, joint.damping, dt)
+fn body_spin(bodies: SolverBodyStore3D, idx: i64) -> [f64]:
+    [bodies.ang_vel_x[idx], bodies.ang_vel_y[idx], bodies.ang_vel_z[idx]]
 
-fn _solve_ball_socket(mut body_a: InternalBody3D, mut body_b: InternalBody3D, anchor: Vec3):
-    """Keep both bodies connected at the anchor point."""
-    val total_inv = body_a.inv_mass + body_b.inv_mass
-    if total_inv == 0.0:
-        return
+fn point_speed(bodies: SolverBodyStore3D, idx: i64, r: [f64]) -> [f64]:
+    add3([bodies.vel_x[idx], bodies.vel_y[idx], bodies.vel_z[idx]], cross3(body_spin(bodies, idx), r))
 
-    # Weighted midpoint based on inverse masses
-    val mid = Vec3(
-        x: (body_a.position.x * body_b.inv_mass + body_b.position.x * body_a.inv_mass) / total_inv,
-        y: (body_a.position.y * body_b.inv_mass + body_b.position.y * body_a.inv_mass) / total_inv,
-        z: (body_a.position.z * body_b.inv_mass + body_b.position.z * body_a.inv_mass) / total_inv
-    )
+# From the anchor on b to the anchor on a.
+fn joint_gap(bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [f64]) -> [f64]:
+    sub3(add3(body_center(bodies, j.body_a), ra), add3(body_center(bodies, j.body_b), rb))
 
-    if body_a.inv_mass > 0.0:
-        body_a.position = mid
-    if body_b.inv_mass > 0.0:
-        body_b.position = mid
+# The small turn that brings the frame of b back onto the frame of a. For a hinge
+# only the axes have to agree.
+fn joint_turn(bodies: SolverBodyStore3D, j: SolverJoint3D) -> [f64]:
+    val turn = cross3(to_world(bodies, j.body_b, j.frame_b[0]), to_world(bodies, j.body_a, j.frame_a[0]))
+    if j.kind != JOINT_WELD: return turn
+    var sum = turn
+    for i in 1..3:
+        sum = add3(sum, cross3(to_world(bodies, j.body_b, j.frame_b[i]), to_world(bodies, j.body_a, j.frame_a[i])))
+    scale3(sum, 0.5)
 
-fn _solve_fixed_3d(mut body_a: InternalBody3D, mut body_b: InternalBody3D, offset: Vec3):
-    """Maintain initial relative offset between bodies."""
-    val target_pos = body_a.position.add(offset)
-    val error = body_b.position.sub(target_pos)
+# The turning rate a hinge has once its anchor is closed again, which turns it too.
+# Motors that aim at the rate of now instead make the passes diverge.
+fn closed_rate(bodies: SolverBodyStore3D, j: SolverJoint3D, ra: [f64], rb: [f64]) -> f64:
+    val apart = sub3(point_speed(bodies, j.body_b, rb), point_speed(bodies, j.body_a, ra))
+    hinge_rate(bodies, j, j.axis) + dot3(j.grip, apart)
 
-    if body_a.inv_mass == 0.0:
-        # A is static, move B to target
-        body_b.position = target_pos
-    else:
-        val correction = error.mul_scalar(0.5)
-        if body_a.inv_mass > 0.0:
-            body_a.position = body_a.position.add(correction)
-        if body_b.inv_mass > 0.0:
-            body_b.position = body_b.position.sub(correction)
+class JointSet3D:
+    joints: [SolverJoint3D]
+    active_count: i64
+    last_dt: f64
 
-fn _solve_spring_3d(body_a: InternalBody3D, body_b: InternalBody3D, rest_length: f64, stiffness: f64, damping: f64, dt: f64):
-    """Apply spring force: F = -k * (x - rest) - d * v_along."""
-    val delta = body_b.position.sub(body_a.position)
-    val current_length = delta.length()
+impl JointSet3D:
+    static fn create() -> JointSet3D:
+        JointSet3D(joints: [], active_count: 0, last_dt: 0.0)
 
-    if current_length < 0.0000001:
-        return
+    # `anchor` and the unit `axis` are in world axes. Handles are never reused.
+    me add(bodies: SolverBodyStore3D, kind: i64, a: i64, b: i64, anchor: [f64], axis: [f64]) -> i64:
+        val side = if math_abs(axis[0]) < 0.6: [1.0, 0.0, 0.0] else: [0.0, 1.0, 0.0]
+        val across = cross3(axis, side)
+        val u = scale3(across, 1.0 / math_sqrt(dot3(across, across)))
+        var frame_a: [[f64]] = []
+        var frame_b: [[f64]] = []
+        for v in [axis, u, cross3(axis, u)]:
+            frame_a.push(to_body(bodies, a, v))
+            frame_b.push(to_body(bodies, b, v))
+        self.joints.push(SolverJoint3D(
+            kind: kind, body_a: a, body_b: b,
+            anchor_a: to_body(bodies, a, sub3(anchor, body_center(bodies, a))),
+            anchor_b: to_body(bodies, b, sub3(anchor, body_center(bodies, b))),
+            frame_a: frame_a, frame_b: frame_b,
+            stiffness: 0.0, damping: 0.0, rest: 0.0, angle: 0.0, within: 0.0, turns: 0.0,
+            low: 0.0 - FAR, high: FAR, stop: 0.0, speed: 0.0, max_torque: 0.0, drive: 0.0, goal: 0.0, keeps_up: false,
+            axis: [0.0, 0.0, 0.0], grip: [0.0, 0.0, 0.0], response: 0.0, active: true,
+            old_ra: [0.0, 0.0, 0.0], old_rb: [0.0, 0.0, 0.0], old_gap: [0.0, 0.0, 0.0], old_turn: [0.0, 0.0, 0.0], old_axes: [],
+            carrier: if ease_of_turning(bodies, a) > ease_of_turning(bodies, b): a else: b,
+            move_push: [0.0, 0.0, 0.0], move_twist: [0.0, 0.0, 0.0], hold_push: [0.0, 0.0, 0.0], hold_twist: [0.0, 0.0, 0.0]
+        ))
+        self.active_count = self.active_count + 1
+        self.joints.len() - 1
 
-    val dir = Vec3(x: delta.x / current_length, y: delta.y / current_length, z: delta.z / current_length)
+    fn is_active(handle: i64) -> bool:
+        handle >= 0 and handle < self.joints.len() and self.joints[handle].active
 
-    # Spring force: F = k * (current - rest)
-    val spring_force = (current_length - rest_length) * stiffness
+    # False when no angle lies between the stops.
+    me set_stops(handle: i64, low: f64, high: f64) -> bool:
+        if not (low <= high and low < FAR and high > 0.0 - FAR): return false
+        self.joints[handle].low = clamp(low, 0.0 - FAR, FAR)
+        self.joints[handle].high = clamp(high, 0.0 - FAR, FAR)
+        true
 
-    # Damping force: F = d * relative_velocity_along_spring
-    val rel_vel = body_b.velocity.sub(body_a.velocity)
-    val vel_along = rel_vel.dot(dir)
-    val damping_force = vel_along * damping
+    me remove(handle: i64) -> bool:
+        if not self.is_active(handle): return false
+        self.joints[handle].active = false
+        self.active_count = self.active_count - 1
+        true
 
-    val total_force = spring_force + damping_force
-    val force = dir.mul_scalar(total_force)
-    val neg_force = dir.mul_scalar(-total_force)
+    # ponytail: a scan for every close pair of colliders; index joints by body when a
+    # world holds hundreds of them.
+    fn joins(a: i64, b: i64) -> bool:
+        if self.active_count == 0: return false
+        for j in self.joints:
+            if j.active and ((j.body_a == a and j.body_b == b) or (j.body_a == b and j.body_b == a)): return true
+        false
 
-    body_a.apply_force(force)
-    body_b.apply_force(neg_force)
+    # Call before the bodies move.
+    me begin_move(mut bodies: SolverBodyStore3D, dt: f64):
+        val ratio = if self.last_dt > 0.0: dt / self.last_dt else: 0.0
+        self.last_dt = dt
+        for j in self.joints:
+            if not j.active: continue
+            j.old_ra = to_world(bodies, j.body_a, j.anchor_a)
+            j.old_rb = to_world(bodies, j.body_b, j.anchor_b)
+            j.old_gap = joint_gap(bodies, j, j.old_ra, j.old_rb)
+            if j.kind != JOINT_BALL: j.old_turn = joint_turn(bodies, j)
+            # What a body with a broken place or speed left behind must not outlive it.
+            val kept = dot3(j.move_push, j.move_push) + dot3(j.move_twist, j.move_twist) + dot3(j.hold_push, j.hold_push) + dot3(j.hold_twist, j.hold_twist) + j.stop + j.drive
+            if kept - kept != 0.0:
+                j.move_push = [0.0, 0.0, 0.0]
+                j.move_twist = [0.0, 0.0, 0.0]
+                j.hold_push = [0.0, 0.0, 0.0]
+                j.hold_twist = [0.0, 0.0, 0.0]
+                j.stop = 0.0
+                j.drive = 0.0
+            j.old_axes = [body_axis(bodies, j.carrier, 0), body_axis(bodies, j.carrier, 1), body_axis(bodies, j.carrier, 2)]
+            j.move_push = scale3(to_world(bodies, j.carrier, j.move_push), ratio)
+            j.move_twist = scale3(to_world(bodies, j.carrier, j.move_twist), ratio)
+            j.hold_push = scale3(j.hold_push, ratio)
+            j.hold_twist = scale3(j.hold_twist, ratio)
+            j.stop = j.stop * ratio
+            j.drive = j.drive * ratio
+            if j.keeps_up:
+                val next = hinge_angle_now(bodies, j) + hinge_rate(bodies, j, to_world(bodies, j.body_a, j.frame_a[0])) * dt
+                j.goal = clamp(j.goal + j.speed * dt, next - LEAD, next + LEAD)
+            push_joint(bodies, j, j.move_push, j.old_ra, j.old_rb, j.move_twist, false)
+
+    # Takes back what the move of the last dt opened, from place and velocity alike. A
+    # gap from before, as when a body was put elsewhere, is left to solve_position.
+    me solve_motion(mut bodies: SolverBodyStore3D, dt: f64):
+        val none = [0.0, 0.0, 0.0]
+        for j in self.joints:
+            if not j.active: continue
+            if j.kind != JOINT_BALL:
+                val turned = sub3(joint_turn(bodies, j), j.old_turn)
+                if not is_closed(turned):
+                    val twist = spin_impulse(bodies, j, turned)
+                    push_joint(bodies, j, none, none, none, twist, true)
+                    push_joint(bodies, j, none, none, none, scale3(twist, 1.0 / dt), false)
+                    j.move_twist = add3(j.move_twist, scale3(twist, 1.0 / dt))
+            val ra = to_world(bodies, j.body_a, j.anchor_a)
+            val rb = to_world(bodies, j.body_b, j.anchor_b)
+            # Past 60 degrees in one substep the old levers say nothing about the new
+            # ones. The other two passes then close the joint, at the cost of speed.
+            if dot3(ra, j.old_ra) < 0.5 * dot3(ra, ra) or dot3(rb, j.old_rb) < 0.5 * dot3(rb, rb):
+                j.move_push = none
+                continue
+            val opened = sub3(joint_gap(bodies, j, ra, rb), j.old_gap)
+            if is_closed(opened): continue
+            val push = anchor_impulse(bodies, j, j.old_ra, j.old_rb, ra, rb, opened)
+            push_joint(bodies, j, push, j.old_ra, j.old_rb, none, true)
+            push_joint(bodies, j, scale3(push, 1.0 / dt), j.old_ra, j.old_rb, none, false)
+            j.move_push = add3(j.move_push, scale3(push, 1.0 / dt))
+
+    # Call before solve_velocity: brings back the impulses of the last substep, reads
+    # the hinge angles and applies the hinge springs.
+    me begin_velocity(mut bodies: SolverBodyStore3D, dt: f64):
+        val none = [0.0, 0.0, 0.0]
+        for j in self.joints:
+            if not j.active: continue
+            val ra = to_world(bodies, j.body_a, j.anchor_a)
+            val rb = to_world(bodies, j.body_b, j.anchor_b)
+            val rate = if j.kind == JOINT_HINGE: hinge_rate(bodies, j, to_world(bodies, j.body_a, j.frame_a[0])) else: 0.0
+            j.hold_push = to_world(bodies, j.carrier, j.hold_push)
+            j.hold_twist = to_world(bodies, j.carrier, j.hold_twist)
+            push_joint(bodies, j, j.hold_push, ra, rb, j.hold_twist, false)
+            if j.kind != JOINT_HINGE: continue
+            val axis = to_world(bodies, j.body_a, j.frame_a[0])
+            # A jump of more than half a turn is the angle passing from one end to the other.
+            val now = hinge_within(bodies, j)
+            if now - j.within > PI: j.turns = j.turns - 1.0
+            elif now - j.within < 0.0 - PI: j.turns = j.turns + 1.0
+            j.within = now
+            val before = j.angle
+            j.angle = now + 2.0 * PI * j.turns
+            j.response = 0.0
+            if not has_stops(j): j.stop = 0.0
+            if j.max_torque == 0.0:
+                j.drive = 0.0
+                j.keeps_up = false
+            if j.stiffness == 0.0 and j.damping == 0.0 and j.max_torque == 0.0 and not has_stops(j): continue
+            val grip = axis_grip(bodies, j, axis, ra, rb)
+            val response = axis_response(bodies, j, axis, grip, ra, rb)
+            j.axis = axis
+            j.grip = grip
+            j.response = response
+            if response <= 0.0: continue
+            # The damper answers the smaller of the rate and what the hinge really turned,
+            # so that it carries almost no load at rest and never drives the hinge. Bodies
+            # that turn past each other by over half a turn in one substep escape it.
+            val turned = (j.angle - before) / dt
+            val slow = if rate * turned <= 0.0: 0.0 elif math_abs(rate) < math_abs(turned): rate else: turned
+            val brake = 0.0 - j.damping * dt * slow / (1.0 + j.damping * dt * response)
+            # One substep must not carry a stiff spring past its rest angle.
+            val limit = 1.0 / (dt * dt * response)
+            val k = if j.stiffness < limit: j.stiffness else: limit
+            push_joint(bodies, j, none, none, none, scale3(axis, brake - k * (j.angle - j.rest) * dt + j.stop + j.drive), false)
+            if not j.keeps_up: j.goal = j.angle
+
+    me solve_velocity(mut bodies: SolverBodyStore3D, dt: f64):
+        val none = [0.0, 0.0, 0.0]
+        for j in self.joints:
+            if not j.active: continue
+            if j.kind == JOINT_HINGE and j.response > 0.0 and (j.max_torque > 0.0 or has_stops(j)):
+                val was = j.stop + j.drive
+                val ra = to_world(bodies, j.body_a, j.anchor_a)
+                val rb = to_world(bodies, j.body_b, j.anchor_b)
+                var rate = closed_rate(bodies, j, ra, rb)
+                val most = j.max_torque * dt
+                val drive = clamp(j.drive + (j.speed - rate) / j.response, 0.0 - most, most)
+                rate = rate + (drive - j.drive) * j.response
+                j.drive = drive
+                if has_stops(j):
+                    # The next move may reach a stop but not pass it.
+                    val free = rate - j.stop * j.response
+                    val down = if j.angle > j.low: (j.low - j.angle) / dt else: 0.0
+                    val up = if j.angle < j.high: (j.high - j.angle) / dt else: 0.0
+                    j.stop = (clamp(free, down, up) - free) / j.response
+                val more = j.stop + j.drive - was
+                val hold = scale3(j.grip, more)
+                push_joint(bodies, j, hold, ra, rb, scale3(j.axis, more), false)
+                j.hold_push = add3(j.hold_push, hold)
+            if j.kind != JOINT_BALL:
+                val spin = sub3(body_spin(bodies, j.body_a), body_spin(bodies, j.body_b))
+                if not is_closed(spin):
+                    val twist = spin_impulse(bodies, j, spin)
+                    push_joint(bodies, j, none, none, none, twist, false)
+                    j.hold_twist = add3(j.hold_twist, twist)
+            val ra = to_world(bodies, j.body_a, j.anchor_a)
+            val rb = to_world(bodies, j.body_b, j.anchor_b)
+            val change = sub3(point_speed(bodies, j.body_a, ra), point_speed(bodies, j.body_b, rb))
+            if not is_closed(change):
+                val push = anchor_impulse(bodies, j, ra, rb, ra, rb, change)
+                push_joint(bodies, j, push, ra, rb, none, false)
+                j.hold_push = add3(j.hold_push, push)
+
+    # Call when the velocities are solved, before solve_position turns the bodies.
+    me end_velocity(bodies: SolverBodyStore3D):
+        for j in self.joints:
+            if not j.active: continue
+            # Not at its limit, and not blocked by a contact, which has the last word.
+            j.keeps_up = j.max_torque > 0.0 and math_abs(j.drive) < 0.999999 * j.max_torque * self.last_dt
+            if j.keeps_up and j.speed != 0.0: j.keeps_up = closed_rate(bodies, j, to_world(bodies, j.body_a, j.anchor_a), to_world(bodies, j.body_b, j.anchor_b)) / j.speed > 0.5
+            # These two acted before the move, along the axes of then.
+            j.move_push = along(j.old_axes, j.move_push)
+            j.move_twist = along(j.old_axes, j.move_twist)
+            j.hold_push = to_body(bodies, j.carrier, j.hold_push)
+            j.hold_twist = to_body(bodies, j.carrier, j.hold_twist)
+
+    me solve_position(mut bodies: SolverBodyStore3D):
+        val none = [0.0, 0.0, 0.0]
+        for j in self.joints:
+            if not j.active: continue
+            if j.kind == JOINT_HINGE and j.response > 0.0 and (j.keeps_up or has_stops(j)):
+                val ra = to_world(bodies, j.body_a, j.anchor_a)
+                val rb = to_world(bodies, j.body_b, j.anchor_b)
+                val angle = hinge_angle_now(bodies, j) - dot3(j.grip, joint_gap(bodies, j, ra, rb))
+                val aim = clamp(if j.keeps_up: j.goal else: angle, j.low, j.high)
+                val back = clamp(aim - angle, -0.1, 0.1)
+                if not is_closed([back, 0.0, 0.0]):
+                    val twist = back / j.response
+                    push_joint(bodies, j, scale3(j.grip, twist), ra, rb, scale3(j.axis, twist), true)
+            if j.kind != JOINT_BALL:
+                val turn = joint_turn(bodies, j)
+                if not is_closed(turn): push_joint(bodies, j, none, none, none, spin_impulse(bodies, j, turn), true)
+            val ra = to_world(bodies, j.body_a, j.anchor_a)
+            val rb = to_world(bodies, j.body_b, j.anchor_b)
+            val gap = joint_gap(bodies, j, ra, rb)
+            if not is_closed(gap): push_joint(bodies, j, anchor_impulse(bodies, j, ra, rb, ra, rb, gap), ra, rb, none, true)
+
+export JointSet3D, SolverJoint3D, JOINT_BALL, JOINT_HINGE, JOINT_WELD

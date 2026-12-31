@@ -331,13 +331,11 @@ rank_compiler_producers() {
   printf '%s\n' "$_ordered" | cut -d ' ' -f3
 }
 
+# Releases whose title says WITHDRAWN are skipped; --tag can still name one.
 list_matching_tags() {
   _lmt_bundle=$1
-  if [ -n "${REPO:-}" ]; then
-    _lmt_raw=$(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName')
-  else
-    _lmt_raw=$(gh release list --limit 100 --json tagName --jq '.[].tagName')
-  fi
+  _lmt_raw=$(gh release list ${REPO:+--repo "$REPO"} --limit 100 --json tagName,name \
+    --jq '.[]|select((.name // "")|contains("WITHDRAWN")|not)|.tagName')
   case "$_lmt_bundle" in
     backends|simple)
       _lmt_re='^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$'
@@ -536,6 +534,56 @@ run_selftest() {
     exit 1
   fi
 
+  # 6. Withdrawn releases are never picked; a null title is fine; a named tag warns.
+  # A fake gh that applies the real --jq to a release list.
+  mkdir -p "$_st_tmp/fakebin"
+  cat > "$_st_tmp/fakebin/gh" <<'EOF'
+#!/bin/sh
+[ "$1" = release ] || exit 1
+_verb=$2; _tag=$3; _json=""; _jq=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --json) _json=$2; shift ;; --jq) _jq=$2; shift ;; esac
+  shift
+done
+case "$_verb:$_json" in
+  list:*) jq -r "$_jq" "$FAKE_RELEASES" ;;
+  view:name) jq -r --arg t "$_tag" '.[]|select(.tagName == $t)|.name' "$FAKE_RELEASES" ;;
+  view:assets) printf 'simple-tools-%s-linux-x86_64.tar.gz\n' "${_tag#tools-}" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$_st_tmp/fakebin/gh"
+  cat > "$_st_tmp/mixed.json" <<'EOF'
+[{"tagName":"rc-1.0.0-rc.91","name":"rc-1.0.0-rc.91 (WITHDRAWN: slow programs)"},
+ {"tagName":"rc-1.0.0-rc.90","name":null},
+ {"tagName":"tools-1.0.0-rc.91","name":"tools-1.0.0-rc.91 (WITHDRAWN: test)"},
+ {"tagName":"tools-1.0.0-rc.90","name":"tools-1.0.0-rc.90"}]
+EOF
+  jq '[.[] | select(.tagName | endswith(".91"))]' "$_st_tmp/mixed.json" > "$_st_tmp/withdrawn.json"
+  for _st_pick in tools:tools-1.0.0-rc.90 simple:rc-1.0.0-rc.90; do
+    _st_out=$(PATH="$_st_tmp/fakebin:$PATH" FAKE_RELEASES="$_st_tmp/mixed.json" \
+      sh "$0" --platform linux-x86_64 --bundle "${_st_pick%%:*}" --list | cut -f1)
+    [ "$_st_out" = "${_st_pick#*:}" ] || {
+      echo "SELFTEST FAIL: expected only ${_st_pick#*:}, got '$_st_out'" >&2
+      exit 1
+    }
+  done
+  if _st_out=$(PATH="$_st_tmp/fakebin:$PATH" FAKE_RELEASES="$_st_tmp/withdrawn.json" \
+    sh "$0" --platform linux-x86_64 --dry-run 2>&1); then
+    echo "SELFTEST FAIL: picked a withdrawn release: $_st_out" >&2
+    exit 1
+  fi
+  case "$_st_out" in
+    *"WITHDRAWN ones are skipped"*) ;;
+    *) echo "SELFTEST FAIL: no withdrawn error: $_st_out" >&2; exit 1 ;;
+  esac
+  _st_out=$(PATH="$_st_tmp/fakebin:$PATH" FAKE_RELEASES="$_st_tmp/mixed.json" \
+    sh "$0" --platform linux-x86_64 --tag tools-1.0.0-rc.91 --dest "$_st_tmp/wd" 2>&1 || true)
+  [ "$(printf '%s\n' "$_st_out" | grep -c 'warning: release .* is WITHDRAWN')" -eq 1 ] || {
+    echo "SELFTEST FAIL: expected one warning for the named withdrawn tag: $_st_out" >&2
+    exit 1
+  }
+
   echo "PASS — fetch-gh-tools-rc selftest (host=$_st_plat, valid SHA-256 extract + tampered SHA-256/archive fail-closed)"
   exit 0
 }
@@ -606,7 +654,7 @@ command -v gh >/dev/null 2>&1 || {
 
 if [ "$DO_LIST" -eq 1 ]; then
   _tags=$(list_matching_tags "$BUNDLE")
-  [ -n "$_tags" ] || { echo "fetch-gh-tools-rc: no matching releases found for bundle '$BUNDLE'" >&2; exit 1; }
+  [ -n "$_tags" ] || { echo "fetch-gh-tools-rc: no matching releases found for bundle '$BUNDLE' (WITHDRAWN ones are skipped)" >&2; exit 1; }
   for _t in $_tags; do
     _a=$(find_release_asset "$_t" "simple-${BUNDLE}" "$PLATFORM" || true)
     printf '%s\t%s\n' "$_t" "${_a:-none}"
@@ -617,9 +665,13 @@ fi
 if [ -z "$TAG" ]; then
   TAG=$(list_matching_tags "$BUNDLE" | head -n 1 || true)
   [ -n "$TAG" ] || {
-    echo "fetch-gh-tools-rc: no published release found for bundle '$BUNDLE'" >&2
+    echo "fetch-gh-tools-rc: no published release found for bundle '$BUNDLE' (WITHDRAWN ones are skipped)" >&2
     exit 1
   }
+else
+  case "$(gh release view "$TAG" ${REPO:+--repo "$REPO"} --json name --jq .name 2>/dev/null || true)" in
+    *WITHDRAWN*) echo "fetch-gh-tools-rc: warning: release $TAG is WITHDRAWN; using it because it was named" >&2 ;;
+  esac
 fi
 
 PRIMARY_ASSET=$(find_release_asset "$TAG" "simple-${BUNDLE}" "$PLATFORM")

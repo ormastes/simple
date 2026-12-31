@@ -112,9 +112,13 @@ extern fn rt_dir_create_all(path: text) -> bool
 extern fn rt_getpid() -> i64
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 extern fn rt_file_delete(path: text) -> bool
+@unsafe(reason: "opens a runtime SHA-256 state; contract: 0 or less means no state", capabilities: [ffi])
 extern fn rt_sha256_new() -> i64
+@unsafe(reason: "feeds a runtime SHA-256 state; contract: len is the length of data", capabilities: [ffi])
 extern fn rt_sha256_write(hasher: i64, data: [u8], len: i64)
+@unsafe(reason: "ends and frees a runtime SHA-256 state; contract: the handle is dead afterwards, nil on failure", capabilities: [ffi])
 extern fn rt_sha256_finish(hasher: i64) -> text
+@unsafe(reason: "raw runtime text bytes for the cache checksum; callers check for nil and the length", capabilities: [ffi])
 extern fn rt_text_to_bytes(s: text) -> [u8]
 @unsafe(reason: "raw nullable HIR cache entry read; nil is an absent or unreadable entry", capabilities: [ffi])
 extern fn rt_file_read_text(path: text) -> text?
@@ -1092,13 +1096,24 @@ fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     [old_root, new_root]
 
 # Body reload of a module first loaded interface-only (MIR shard residency
+var _hir_cache_reload_body_vanished: bool = false
+
+# True when the last hir_cache_reload_body_v1 missed because the cache entry
+# vanished on disk (e.g. concurrent sweep), rather than corrupt/foreign data.
+# reason: yes/no predicate matching hir_unit_import_entry_vanished_v1
+@allow(primitive_api)
+pub fn hir_cache_reload_body_vanished_v1() -> bool:
+    _hir_cache_reload_body_vanished
+
 # claim, driver_pipeline_lowering.spl). That first load already replayed the
 # entry's warnings, so the retained root is drained instead of re-armed: lease
 # consumers (hir_body_*_lease_v1, collection_archive_analysis_v1) refuse on a
 # non-empty root. Same guard as the HIR stage drain: only outside a transient
 # scope, where the root is persistent.
 fn hir_cache_reload_body_v1(key: text, parser_binding: text, source_path: text, library_mode: text) -> HirModule?:
+    val absent_before = hir_cache_rejected("absent")
     val loaded = hir_cache_load_parsed_v1(key, parser_binding, source_path, library_mode, false)
+    _hir_cache_reload_body_vanished = loaded.is_none() and hir_cache_rejected("absent") > absent_before
     if transient_array_scope_state_v1() == 0:
         hir_cache_clear_last_warnings()
     loaded
@@ -1352,36 +1367,42 @@ fn _hir_cache_sha256_write_whole_v1(handle: i64, chunk: text) -> i64:
     if expected == 0:
         return 0
     if transient_array_scope_state_v1() == 0 and transient_scope_begin():
-        val chunk_bytes = rt_text_to_bytes(chunk)
+        val chunk_bytes = unsafe(capabilities: [ffi]):
+            rt_text_to_bytes(chunk)
         val has_bytes = unsafe(capabilities: [ffi]):
             chunk_bytes != nil
         var written: i64 = -1
         if has_bytes and chunk_bytes.len() == expected:
-            rt_sha256_write(handle, chunk_bytes, expected)
+            unsafe(capabilities: [ffi]):
+                rt_sha256_write(handle, chunk_bytes, expected)
             written = expected
         val ended = transient_scope_end()
         if not ended:
             return -1
         return written
-    val chunk_bytes = rt_text_to_bytes(chunk)
+    val chunk_bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(chunk)
     val has_bytes = unsafe(capabilities: [ffi]):
         chunk_bytes != nil
     if not has_bytes or chunk_bytes.len() != expected:
         return -1
-    rt_sha256_write(handle, chunk_bytes, expected)
+    unsafe(capabilities: [ffi]):
+        rt_sha256_write(handle, chunk_bytes, expected)
     expected
 
 fn _hir_cache_sha256_write_slice_v1(handle: i64, content: text, pos: i64, end: i64) -> i64:
     if transient_array_scope_state_v1() == 0 and transient_scope_begin():
         val chunk = content.substring(pos, end)
         val expected = chunk.byte_len()
-        val chunk_bytes = rt_text_to_bytes(chunk)
+        val chunk_bytes = unsafe(capabilities: [ffi]):
+            rt_text_to_bytes(chunk)
         val has_bytes = unsafe(capabilities: [ffi]):
             chunk_bytes != nil
         var written: i64 = -1
         if has_bytes and chunk_bytes.len() == expected:
             if expected > 0:
-                rt_sha256_write(handle, chunk_bytes, expected)
+                unsafe(capabilities: [ffi]):
+                    rt_sha256_write(handle, chunk_bytes, expected)
             written = expected
         val ended = transient_scope_end()
         if not ended:
@@ -1389,13 +1410,15 @@ fn _hir_cache_sha256_write_slice_v1(handle: i64, content: text, pos: i64, end: i
         return written
     val chunk = content.substring(pos, end)
     val expected = chunk.byte_len()
-    val chunk_bytes = rt_text_to_bytes(chunk)
+    val chunk_bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(chunk)
     val has_bytes = unsafe(capabilities: [ffi]):
         chunk_bytes != nil
     if not has_bytes or chunk_bytes.len() != expected:
         return -1
     if expected > 0:
-        rt_sha256_write(handle, chunk_bytes, expected)
+        unsafe(capabilities: [ffi]):
+            rt_sha256_write(handle, chunk_bytes, expected)
     expected
 
 fn _hir_cache_sha256_write_text_v1(handle: i64, content: text) -> bool:
@@ -1424,11 +1447,13 @@ fn _hir_cache_sha256_write_text_v1(handle: i64, content: text) -> bool:
     total_bytes == expected_bytes
 
 fn _hir_cache_checksum_parts_v1(prefix: text, blob: text) -> text:
-    val handle = rt_sha256_new()
+    val handle = unsafe(capabilities: [ffi]):
+        rt_sha256_new()
     if handle > 0:
         val ok_prefix = _hir_cache_sha256_write_text_v1(handle, prefix)
         val ok_blob = ok_prefix and _hir_cache_sha256_write_text_v1(handle, blob)
-        val digest = rt_sha256_finish(handle)
+        val digest = unsafe(capabilities: [ffi]):
+            rt_sha256_finish(handle)
         val has_digest = unsafe(capabilities: [ffi]):
             digest != nil
         if ok_blob and has_digest and digest.len() == 64:

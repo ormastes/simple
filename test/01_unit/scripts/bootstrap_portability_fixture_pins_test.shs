@@ -1,0 +1,62 @@
+#!/bin/sh
+# The portability gate pins lines of the cross-module Result fixture. The gate
+# itself is not run on a pull request, so a rewrite of the fixture could leave
+# stale pins behind. Run only those pins: first on the current sources, then on
+# copies without one pinned line each.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+gate=$root/scripts/check/check-bootstrap-portability.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Keep the fixture paths and each complete `for required` loop that reads one.
+{
+  echo 'set -eu'
+  echo 'fail() { echo "FAIL: $*" >&2; exit 1; }'
+  grep -E '^result_try_(fixture|provider)=' "$gate"
+  awk '
+    /^for required in/ { body = ""; inside = 1 }
+    inside { body = body $0 "\n" }
+    inside && /^done$/ {
+      if (body ~ /"\$\{result_try_(fixture|provider)\}"/) printf "%s", body
+      inside = 0
+    }
+  ' "$gate"
+} >"$tmp/pins.sh"
+loops=$(grep -c '^done$' "$tmp/pins.sh" || :)
+pins=$(grep -cE "^  '" "$tmp/pins.sh" || :)
+if [ "$loops" -lt 3 ] || [ "$pins" -lt 100 ]; then
+  echo "ERROR: nothing was checked ($loops loop(s), $pins pin(s) found in the gate)" >&2
+  exit 2
+fi
+
+cd "$root"
+sh "$tmp/pins.sh" || {
+  echo "FAIL: the portability gate pins text that its fixture no longer has" >&2
+  exit 1
+}
+
+dir=test/fixtures/native_crossmodule_result_u8
+mkdir -p "$tmp/tree/$dir"
+refused=0
+refuse() {
+  cp "$dir/main.spl" "$dir/provider.spl" "$tmp/tree/$dir/"
+  grep -vF -- "$2" "$dir/$1" >"$tmp/tree/$dir/$1" || :
+  if cmp -s "$dir/$1" "$tmp/tree/$dir/$1"; then
+    echo "FAIL: control line is absent from $1: $2" >&2
+    exit 1
+  fi
+  if (cd "$tmp/tree" && sh "$tmp/pins.sh") >/dev/null 2>&1; then
+    echo "FAIL: the gate accepts $1 without: $2" >&2
+    exit 1
+  fi
+  refused=$((refused + 1))
+}
+refuse main.spl 'val container_alias = container'
+refuse main.spl 'val snapshot = container.items'
+refuse main.spl 'snapshot.len() != 1:'
+refuse main.spl 'snapshot[0] != 11:'
+refuse main.spl 'container.zero_arg_local_receiver_ok(receiver)'
+refuse main.spl 'return value[index:index + 1]'
+refuse provider.spl 'fn read(self) -> i64:'
+echo "PASS: $pins fixture pins hold; $refused removed lines refused"

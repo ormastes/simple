@@ -1,0 +1,82 @@
+# Regression reproducer spec for damaged_flat_pool_index_crashes_rebuild_2026-12-31:
+# A complete flat-pool blob whose statement body offset redirects a STMT_MATCH
+# to an out-of-range arm index must be refused (returning None / false) rather
+# than crashing with "array index out of bounds", and must leave process-global
+# pools clean for subsequent rebuilds and parses.
+use std.spec.*
+use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
+use compiler.frontend.flat_ast_bridge.{
+    parse_and_build_module_scoped, flat_pool_capture_arm, flat_pool_capture_take,
+    build_module_from_flat_pool_blob, flat_pools_restore_all}
+use compiler.frontend.parser_types.{ParserModule}
+
+val REPRO_SOURCE_A = "@lock_level(3)\nfn locked() -> i64:\n    1\n\nstruct P:\n    x: i64\n    y: text\n\nenum Colour:\n    Red\n    Blue(i64)\n\nimpl P:\n    fn sum(k: i64) -> i64:\n        self.x + k\n\nfn alpha(a: i64, b: text) -> i64:\n    var s = 0\n    for i in 0..a:\n        s = s + i\n    match a:\n        case 1: return 2\n        case _: return s\n"
+val REPRO_PATH_A = "src/a.spl"
+
+val REPRO_SOURCE_B = "struct Q:\n    z: f64\n\nfn beta(n: i64) -> i64:\n    if n > 2:\n        return n * 3\n    n\n"
+val REPRO_PATH_B = "src/b.spl"
+
+fn capture_blob(src: text, path: text) -> text:
+    flat_pool_capture_arm()
+    val _m = parse_and_build_module_scoped(src, path, false)
+    flat_pool_capture_take()
+
+fn replace_line(blob: text, target_line: i64, replacement: text) -> text:
+    val lines = blob.split("\n")
+    var out: [text] = []
+    var j = 0
+    for line in lines:
+        if j == target_line:
+            out.push(replacement)
+        else:
+            out.push(line)
+        j = j + 1
+    out.join("\n")
+
+fn expect_module_a_intact(module: ParserModule):
+    expect(module.functions.len()).to_equal(2)
+    expect(module.functions.contains("locked")).to_be(true)
+    expect(module.functions.contains("alpha")).to_be(true)
+    expect(module.structs.len()).to_equal(1)
+    expect(module.structs.contains("P")).to_be(true)
+    expect(module.enums.len()).to_equal(1)
+    expect(module.enums.contains("Colour")).to_be(true)
+    expect(module.impls.len()).to_equal(1)
+
+describe "damaged flat pool index reproducer":
+    it "refuses the exact line-696 damaged blob without crashing and recovers cleanly":
+        val valid_blob = capture_blob(REPRO_SOURCE_A, REPRO_PATH_A)
+        val lines = valid_blob.split("\n")
+        expect(lines.len()).to_be_greater_than(700)
+        expect(lines[0]).to_equal(FLAT_POOL_CODEC_VERSION)
+        expect(lines[696]).to_equal("2")
+
+        val damaged_blob = replace_line(valid_blob, 696, "0")
+        expect(flat_pools_restore_all(damaged_blob)).to_be(false)
+
+        val rebuilt_damaged = build_module_from_flat_pool_blob(damaged_blob, REPRO_SOURCE_A, REPRO_PATH_A)
+        expect(rebuilt_damaged.is_none()).to_be(true)
+
+        # A subsequent valid blob restore must still succeed cleanly with no leaked state.
+        val rebuilt_valid = build_module_from_flat_pool_blob(valid_blob, REPRO_SOURCE_A, REPRO_PATH_A)
+        expect(rebuilt_valid.is_some()).to_be(true)
+        expect_module_a_intact(rebuilt_valid.unwrap())
+
+        # A subsequent fresh parse of another module must also succeed cleanly.
+        val parsed_b = parse_and_build_module_scoped(REPRO_SOURCE_B, REPRO_PATH_B, false)
+        expect(parsed_b.structs.contains("Q")).to_be(true)
+        expect(parsed_b.functions.contains("beta")).to_be(true)
+
+    it "also refuses a second valid blob after refusing a damaged blob":
+        val blob_a = capture_blob(REPRO_SOURCE_A, REPRO_PATH_A)
+        val blob_b = capture_blob(REPRO_SOURCE_B, REPRO_PATH_B)
+        val damaged_a = replace_line(blob_a, 696, "0")
+
+        expect(build_module_from_flat_pool_blob(damaged_a, REPRO_SOURCE_A, REPRO_PATH_A).is_none()).to_be(true)
+
+        val rebuilt_b = build_module_from_flat_pool_blob(blob_b, REPRO_SOURCE_B, REPRO_PATH_B)
+        expect(rebuilt_b.is_some()).to_be(true)
+        val mod_b = rebuilt_b.unwrap()
+        expect(mod_b.structs.contains("Q")).to_be(true)
+        expect(mod_b.functions.contains("beta")).to_be(true)
+        expect(mod_b.functions.contains("alpha")).to_be(false)

@@ -20,9 +20,7 @@ the same work as the real ones.
 
 ## Two more names of this kind
 
-`rt_byte_char` and `rt_random_i64` are strong in `runtime.c` and in `runtime_tls_hosted.c`. With `-z muldefs` the first on
-the line wins, that is `runtime.c`. Without it the link stops with "duplicate symbol". Both random
-functions end the process when the system gives no random bytes, so neither order is unsafe.
+- **Fixed on ELF/Mach-O (2026-12-31, Lane 7):** `rt_byte_char` and `rt_random_i64` in `src/runtime/runtime.c` are now marked `SPL_RUNTIME_OWNER_TWIN` (`__attribute__((weak))` on ELF and Mach-O), matching `rt_rsa_decrypt` and `rt_rsa_decrypt_with_len`. `scripts/check/check-web-tls-hosted-abi-provider.shs` now verifies weak binding for all six symbols and links + runs `runtime_tls_hosted_selfcheck.c` **both without `-Wl,-z,muldefs` and with `-Wl,-z,muldefs`** under both `lld` and `mold` (PASS on linux_x86_64 clang-23; `scripts/check/check-runtime-bundle-duplicate-symbols.shs` PASS).
 
 ## Other object formats
 
@@ -31,11 +29,10 @@ mark is set; no link was made.
 
 ## Check
 
-`scripts/check/check-web-tls-hosted-abi-provider.shs` links the RSA self check in the form of the web server build with lld,
-and with mold when it is there, and runs it. With strong copies it fails with both (exit 13 of the self check).
+`scripts/check/check-web-tls-hosted-abi-provider.shs` links the RSA self check in the form of the web server build (both with and without `-z muldefs`) with lld,
+and with mold when it is there, and runs it. With strong copies it fails with both (exit 13 of the self check or duplicate-symbol error without muldefs).
 
 ## Open
 
-- One owner for each of the six names. The default runtime could leave the TLS names out when the provider is linked;
-  then no copy is needed.
-- A link on Windows and on macOS.
+- One owner for each of the six names (resolves single-archive lld ordering where an earlier weak member satisfies the symbol before a later archive provider). The default runtime could leave the TLS names out when the provider is linked; then no copy is needed.
+- A link on Windows (COFF) and on macOS (Mach-O).

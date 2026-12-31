@@ -1,6 +1,6 @@
 # Nine native specs skip when no self-hosted compiler is named
 
-**Status:** OPEN (P3), found 2026-12-23.
+**Status:** FIXED (P3), closed 2026-12-31 (lane6-tooling-wave2, commit 699c2e6b6505). All nine specs now resolve SIMPLE_NATIVE_COMPILER -> SIMPLE_TEST_BINARY -> self_exe_path() and fail loudly with "no self-hosted compiler:" instead of silently skipping.
 
 These specs build a native program and look at it. Without `SIMPLE_NATIVE_COMPILER` they skip, and the run is green although nothing was
 built:

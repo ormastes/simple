@@ -1,0 +1,40 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory, native
+"""
+Native repro and prevention for rc3_moved_operand_rejected_2026-12-30: with
+SIMPLE_NATIVE_TEXT_RC=3 the compiler refused correct programs with "Use of moved
+value". A value with two or more fields that is stored into an optional, a
+Result, a struct or a list is a move, and the reference counting read the local
+again to release it. The program keeps such values in all of these places and
+compares them after other text used the freed blocks.
+MALLOC_PERTURB_ (glibc) overwrites freed memory, so an early free shows as a
+wrong value or a crash.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+fn build_and_run(level: text) -> text:
+    val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+    if compiler == "":
+        return "SIMPLE_NATIVE_COMPILER is not set"
+    val directory = "build/test/native_rc_level3_moved_operand_{getpid()}_{time_now_unix_micros()}"
+    val output = directory + "/probe"
+    if not dir_create_all(directory):
+        return "cannot create {directory}"
+    val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC={level}",
+        compiler, "native-build", "--backend", "llvm", "--threads", "1", "-o", output,
+        "test/fixtures/native_rc_level3_moved_operand/main.spl"
+    ], 1200000)
+    if build_code != 0:
+        return "build exit {build_code}"
+    val (out, err, code) = process_run_timeout("env", ["MALLOC_PERTURB_=165", "MallocScribble=1", "./" + output], 60000)
+    "exit={code} {out}"
+
+describe "native text RC stage 3 moved operands":
+    it "builds a program that moves counted values and keeps them alive":
+        expect(build_and_run("3")).to_equal("exit=0 wrong=0\n")
+
+    it "gives the same answer without counting":
+        expect(build_and_run("0")).to_equal("exit=0 wrong=0\n")

@@ -203,6 +203,10 @@ var _capture_white_count: i64 = 0
 var _capture_engine_title_count: i64 = 0
 var _capture_engine_content_count: i64 = 0
 var _capture_blit_count: i64 = 0
+var _capture_chrome_blit_count: i64 = 0
+var _capture_content_pixel_count: i64 = 0
+var _capture_content_ink_count: i64 = 0
+var _capture_fallback_magenta_count: i64 = 0
 var _capture_clear_color: u32 = 0u32
 var _capture_taskbar_pass_count: i64 = 0
 var _capture_texts: [text] = []
@@ -267,25 +271,30 @@ impl CompositorBackend for CaptureCompositorBackend:
         _capture_clear_color = color
 
     me fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        val theme = wm_chrome_theme()
         if x == 0 and y == self.h - 56 and w == self.w and h == 56:
             _capture_taskbar_pass_count = _capture_taskbar_pass_count + 1
-        if color == 0xFF2563EBu32:
+        if color == theme.accent or color == 0xFF2563EBu32:
             _capture_blue_count = _capture_blue_count + 1
-        if color == 0xFFFFFFFFu32:
+        if color == theme.text_primary or color == 0xFFFFFFFFu32:
             _capture_white_count = _capture_white_count + 1
         if color == 0xFF2050A0u32:
             _capture_engine_title_count = _capture_engine_title_count + 1
         if color == 0xFF182230u32:
             _capture_engine_content_count = _capture_engine_content_count + 1
+        if color == 0xFFFF00FFu32:
+            _capture_fallback_magenta_count = _capture_fallback_magenta_count + 1
         _capture_present_count = _capture_present_count
 
     me draw_text(x: i32, y: i32, text_str: text, fg: u32, bg: u32):
+        val theme = wm_chrome_theme()
         _capture_texts.push(text_str)
-        if text_str.len() > 0 and fg == 0xFFFFFFFFu32:
+        if text_str.len() > 0 and (fg == theme.text_primary or fg == 0xFFFFFFFFu32):
             _capture_white_count = _capture_white_count + 1
 
     me draw_char_8x16(x: i32, y: i32, ch: u8, fg: u32, bg: u32):
-        if fg == 0xFFFFFFFFu32:
+        val theme = wm_chrome_theme()
+        if fg == theme.text_primary or fg == 0xFFFFFFFFu32:
             _capture_white_count = _capture_white_count + 1
 
     me put_pixel(x: i32, y: i32, color: u32):
@@ -293,6 +302,9 @@ impl CompositorBackend for CaptureCompositorBackend:
 
     me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         _capture_blit_count = _capture_blit_count + 1
+        if x == 0 and y == 0 and w == self.w and h == self.h:
+            _capture_chrome_blit_count = _capture_chrome_blit_count + 1
+        val first_color = if pixels.len() > 0: pixels[0] else: 0u32
         var row: i32 = 0
         while row < h:
             var col: i32 = 0
@@ -300,6 +312,12 @@ impl CompositorBackend for CaptureCompositorBackend:
                 val src_idx = row * w + col
                 if src_idx >= 0 and src_idx < pixels.len():
                     val color = pixels[src_idx]
+                    if color == 0xFFFF00FFu32:
+                        _capture_fallback_magenta_count = _capture_fallback_magenta_count + 1
+                    elif color != 0u32:
+                        _capture_content_pixel_count = _capture_content_pixel_count + 1
+                        if color != first_color:
+                            _capture_content_ink_count = _capture_content_ink_count + 1
                     if color == 0xFF2050A0u32:
                         _capture_engine_title_count = _capture_engine_title_count + 1
                     if color == 0xFF182230u32:
@@ -565,6 +583,7 @@ describe "HostWmHandle loop behavior":
         # Pin the direct-draw chrome contract: this test validates the
         # byte-identical fallback path (clear + fill_rect + draw_text), which
         # must stay unchanged regardless of Metal availability.
+        reset_wm_chrome_theme()
         host_wm_force_direct_chrome(true)
         _capture_present_count = 0
         _capture_blue_count = 0
@@ -572,6 +591,10 @@ describe "HostWmHandle loop behavior":
         _capture_engine_title_count = 0
         _capture_engine_content_count = 0
         _capture_blit_count = 0
+        _capture_chrome_blit_count = 0
+        _capture_content_pixel_count = 0
+        _capture_content_ink_count = 0
+        _capture_fallback_magenta_count = 0
         _capture_clear_color = 0u32
         val backend = CaptureCompositorBackend.with_color(80, 70, 0xFF000000u32)
         val comp = HostCompositor.new(backend, Size.wh(80, 70))
@@ -581,8 +604,11 @@ describe "HostWmHandle loop behavior":
         expect(_capture_present_count).to_equal(1)  # oracle: 1 — named expected value from the requirement
         expect(_capture_blue_count).to_be_greater_than(0)
         expect(_capture_white_count).to_be_greater_than(0)
-        # Direct-draw fallback rasterizes chrome via fill_rect, not blit.
-        expect(_capture_blit_count).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        # Direct-draw fallback rasterizes desktop chrome via fill_rect (not a full-screen chrome blit),
+        # while the single hosted window's Simple Web content frame is blitted once without magenta fallback.
+        expect(_capture_chrome_blit_count).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(_capture_blit_count).to_equal(1)  # oracle: 1 — one Simple Web app content frame blit
+        expect(_capture_fallback_magenta_count).to_equal(0)
         expect(_capture_clear_color).to_equal(0xff5a7fb5u32)
 
     it "records compositor resize dimensions":
@@ -645,11 +671,16 @@ describe "HostWmHandle loop behavior":
     it "feeds WM app content through Simple Web into the Engine2D pixel path":
         # @req: REQ-TEST-COMPOSITOR_HOST_COMPOSITOR_ENT-001
         step("Verify: feeds WM app content through Simple Web into the Engine2D pixel path")
+        reset_wm_chrome_theme()
         _capture_present_count = 0
         _capture_blue_count = 0
         _capture_white_count = 0
         _capture_engine_title_count = 0
         _capture_engine_content_count = 0
+        _capture_blit_count = 0
+        _capture_content_pixel_count = 0
+        _capture_content_ink_count = 0
+        _capture_fallback_magenta_count = 0
         _capture_clear_color = 0u32
         val backend = CaptureCompositorBackend.with_color(180, 140, 0xFF000000u32)
         val comp = HostCompositor.new(backend, Size.wh(180, 140))
@@ -658,8 +689,10 @@ describe "HostWmHandle loop behavior":
 
         expect(_capture_present_count).to_equal(1)  # oracle: expected value pinned by spec
         expect(_capture_blue_count).to_be_greater_than(0)
-        expect(_capture_engine_title_count).to_be_greater_than(0)
-        expect(_capture_engine_content_count).to_be_greater_than(0)
+        expect(_capture_blit_count).to_equal(1)
+        expect(_capture_fallback_magenta_count).to_equal(0)
+        expect(_capture_content_pixel_count).to_be_greater_than(0)
+        expect(_capture_content_ink_count).to_be_greater_than(0)
 
 describe "host compositor native-lowering regression contracts":
 
@@ -782,10 +815,10 @@ describe "host compositor native-lowering regression contracts":
         val method_tail = core.substring(method_start)
         val method_end = method_tail.index_of("    me render_frame():")
         val method = method_tail.substring(0, method_end)
-        val requested = method.index_of("val composition = shared_wm_scene_draw_ir_composition_with_content_font(scene, taskbar_input.taskbar, frames, selected_backend")
+        val requested = method.index_of("val composition = shared_wm_scene_draw_ir_composition_with_content_font(scene, taskbar_input.taskbar, taskbar_input.render.content_frames, selected_backend")
         val requested_attempt = method.index_of("var accepted_result = executor.render_draw_ir_composition_from_retained_damage(composition, images)")
         val local_gate = method.index_of("host_wm_draw_ir_local_recompose_required(selected_backend)")
-        val local_composition = method.index_of("scene, taskbar_input.taskbar, frames, DRAW_IR_BACKEND_CPU,")
+        val local_composition = method.index_of("scene, taskbar_input.taskbar, taskbar_input.render.content_frames, DRAW_IR_BACKEND_CPU,")
         val local_attempt = method.index_of("accepted_composition, images")
         expect(requested).to_be_greater_than(0)
         expect(requested_attempt).to_be_greater_than(requested)
@@ -876,16 +909,16 @@ describe "HostCompositor hosted window state":
         val comp = HostCompositor.new(backend, Size.wh(400, 240))
         comp.app_processes.push(HostWmAppProcess(title: "Pinned Editor", app_id: "/sys/apps/editor", source_path: "editor.spl", pid: 41, failed: false))
         comp.app_processes.push(HostWmAppProcess(title: "Broken Tool", app_id: "/sys/apps/broken", source_path: "broken.spl", pid: 42, failed: true))
-        comp.apply_bridge_request(1, 0, COMP_CREATE_WINDOW.to_i64(), 0, "Live Terminal", 20, 60, 160, 100, "ready", 41, "/sys/apps/terminal")
-        comp.apply_bridge_request(2, 0, COMP_CREATE_WINDOW.to_i64(), 0, "Live Browser", 190, 60, 160, 100, "ready", 43, "/sys/apps/browser")
+        comp.apply_bridge_request(1, 0, COMP_CREATE_WINDOW.to_i64(), 0, "Term", 20, 60, 160, 100, "ready", 41, "/sys/apps/terminal")
+        comp.apply_bridge_request(2, 0, COMP_CREATE_WINDOW.to_i64(), 0, "Web", 190, 60, 160, 100, "ready", 43, "/sys/apps/browser")
         val first_id = comp.windows[0].id
-        comp.apply_bridge_request(3, 11, COMP_MINIMIZE.to_i64(), first_id, "", 0, 0, 0, 0, "", 0, "")
+        comp.apply_bridge_request(3, 0, COMP_MINIMIZE.to_i64(), first_id, "", 0, 0, 0, 0, "", 0, "")
 
         val taskbar = host_compositor_taskbar_model(comp)
         expect(taskbar.pinned.len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        expect(taskbar.running[0].title).to_equal("Live Terminal")
+        expect(taskbar.running[0].title).to_equal("Term")
         expect(taskbar.running[0].minimized).to_be(true)
-        expect(taskbar.running[taskbar.running.len() - 1].title).to_equal("Live Browser")
+        expect(taskbar.running[taskbar.running.len() - 1].title).to_equal("Web")
         expect(taskbar.tray[0].label).to_equal("1/2 active")
         expect(host_taskbar_clock_label(45240000000)).to_equal("12:34")
 
@@ -893,13 +926,14 @@ describe "HostCompositor hosted window state":
         host_wm_force_direct_chrome(false)
         expect(_count_captured_text("Pinned Editor")).to_equal(0)
         expect(_count_captured_text("Broken Tool")).to_equal(0)
-        expect(_capture_texts).to_contain("Live Terminal")
-        expect(_capture_texts).to_contain("Live Browser")
-        expect(_capture_texts).to_contain("1/2 active")
+        expect(_capture_texts).to_contain("Term")
+        expect(_capture_texts).to_contain("Web")
+        # Tray slot is 56px wide (max_chars = (56 - 12) / 8 = 5), so "1/2 active" fits as "1/2 a".
+        expect(_capture_texts).to_contain("1/2 a")
         expect(_capture_taskbar_pass_count).to_equal(1)  # oracle: 1 — named expected value from the requirement
         # The minimized window has no titlebar draw. One captured title is the
         # authoritative taskbar object; a legacy second taskbar pass yields 2.
-        expect(_count_captured_text("Live Terminal")).to_equal(1)
+        expect(_count_captured_text("Term")).to_equal(1)
 
     it "creates, updates, minimizes, restores, and destroys hosted windows":
         step("Verify: creates, updates, minimizes, restores, and destroys hosted windows")
@@ -1176,7 +1210,7 @@ describe "host chrome CSS/GUI-web lane":
         # (close = #ff5f56) over theme.host_window_body and theme.compositor_bg.
         expect(html.contains("rgba(220, 234, 251,")).to_equal(true)
         expect(html.contains(_spec_argb_hex(theme.host_window_body))).to_equal(true)
-        expect(html.contains("#ff5f56")).to_equal(true)
+        expect(html.contains("#FF5F56")).to_equal(true)
         expect(html.contains(_spec_argb_hex(theme.compositor_bg))).to_equal(true)
         expect(html.contains("Terminal")).to_equal(true)
 

@@ -54,7 +54,12 @@ impl Lowerer {
     fn explicit_type_args_on_value(&self, name: &str, ctx: &FunctionContext) -> bool {
         match ctx.lookup(name) {
             Some(slot) => !ctx.generic_function_slots.contains(&slot),
-            None => self.declared_function_value_types.contains_key(name),
+            // `ExternDef` keeps no type parameters, so `extern fn f<T>` cannot be
+            // told from `extern fn f` here: never refuse an extern.
+            None => {
+                self.declared_function_value_types.contains_key(name)
+                    && !self.module.extern_param_types.contains_key(name)
+            }
         }
     }
 

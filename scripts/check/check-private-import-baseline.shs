@@ -59,31 +59,33 @@ stale_scan() (
     printf '' > "$scan_tmp/expected" || return 2
     printf '' > "$scan_tmp/materialized-paths" || return 2
     mkdir "$scan_tmp/tree" || return 2
+    exec 3>"$scan_tmp/sources" 4>"$scan_tmp/requests" 5>"$scan_tmp/expected" 6>"$scan_tmp/materialized-paths" 7>"$scan_tmp/realpath-req" || return 2
     while IFS='|' read -r source_path source_tag source_mode source_oid source_stage || [ -n "$source_path" ]; do
-        case $source_path in ''|/*|*\\*|?:*|..|../*|*/../*|*/..) echo 'private-import source path escapes root' >&2; return 2 ;; esac
+        case $source_path in ''|/*|*\\*|?:*|..|../*|*/../*|*/..) exec 3>&- 4>&- 5>&- 6>&- 7>&-; echo 'private-import source path escapes root' >&2; return 2 ;; esac
         if [ -e "$scan_root/$source_path" ] || [ -L "$scan_root/$source_path" ]; then
-            [ -f "$scan_root/$source_path" ] && [ -r "$scan_root/$source_path" ] || return 2
+            [ -f "$scan_root/$source_path" ] && [ -r "$scan_root/$source_path" ] || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
             # Containment is checked in ONE batched realpath after the loop:
             # a realpath spawn per file (~3.6k) took 20+ min of near-0-CPU
             # process-creation wait on Windows and read as a hang.
-            printf '%s\000' "$scan_root/$source_path" >> "$scan_tmp/realpath-req" || return 2
-            printf '%s|%s\n' "$source_path" "$scan_root/$source_path" >> "$scan_tmp/sources" || return 2
+            printf '%s\000' "$scan_root/$source_path" >&7 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+            printf '%s|%s\n' "$source_path" "$scan_root/$source_path" >&3 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
             continue
         fi
         case $source_tag in
             S)
                 # Only stage0 regular blobs can be extracted into the private
                 # prefix. Never materialize a symlink or an unmerged entry.
-                [ -n "$source_oid" ] && [ "$source_stage" = 0 ] || return 2
-                case $source_mode in 100644|100755) ;; *) echo 'private-import sparse source is not a regular blob' >&2; return 2 ;; esac
-                printf '%s\000' "$source_path" >> "$scan_tmp/requests" || return 2
-                printf '%s|%s\n' "$source_path" "$source_oid" >> "$scan_tmp/expected" || return 2
-                printf '%s\n' "$source_path" >> "$scan_tmp/materialized-paths" || return 2
-                printf '%s|%s\n' "$source_path" "$scan_tmp/tree/$source_path" >> "$scan_tmp/sources" || return 2
+                [ -n "$source_oid" ] && [ "$source_stage" = 0 ] || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+                case $source_mode in 100644|100755) ;; *) exec 3>&- 4>&- 5>&- 6>&- 7>&-; echo 'private-import sparse source is not a regular blob' >&2; return 2 ;; esac
+                printf '%s\000' "$source_path" >&4 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+                printf '%s|%s\n' "$source_path" "$source_oid" >&5 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+                printf '%s\n' "$source_path" >&6 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+                printf '%s|%s\n' "$source_path" "$scan_tmp/tree/$source_path" >&3 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
                 ;;
-            *) printf '%s|\n' "$source_path" >> "$scan_tmp/sources" || return 2 ;;
+            *) printf '%s|\n' "$source_path" >&3 || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; } ;;
         esac
-    done < "$scan_tmp/plan" || return 2
+    done < "$scan_tmp/plan" || { exec 3>&- 4>&- 5>&- 6>&- 7>&-; return 2; }
+    exec 3>&- 4>&- 5>&- 6>&- 7>&-
     if [ -s "$scan_tmp/realpath-req" ]; then
         xargs -0 realpath -- < "$scan_tmp/realpath-req" > "$scan_tmp/realpath-out" || return 2
         awk -v root="$scan_root/" 'index($0, root) != 1 { bad=1 } END { if (bad) exit 1 }' "$scan_tmp/realpath-out" || {
@@ -205,7 +207,7 @@ selftest() {
     trap 'rm -rf "$d"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     mkdir -p "$d/scripts/check" "$d/lib"
     printf 'fn live() -> i64:\n    1\npub fn promoted() -> i64:\n    2\nfn exported() -> i64:\n    3\nexport exported\nfn other() -> i64:\n    4\n' > "$d/lib/m.spl"
-    (cd "$d" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t \
+    (cd "$d" && git init -q && git config core.fsync none && git config core.hooksPath /dev/null && git config commit.gpgsign false && git config core.autocrlf false && git config user.email t@t && git config user.name t \
         && printf 'lib/m.spl|live\nlib/m.spl|other\n' > "$BASELINE_REL" && git add -A && git commit -qm base) \
         || { echo "ERROR - selftest: git fixture failed"; return 2; }
     b=$(git -C "$d" rev-parse HEAD)
@@ -645,7 +647,7 @@ range_fixture_selftest() (
     printf 'a\n' > "$rd/doc/x.md"
     g() { git -C "$rd" "$@"; }
     commit() { g add -A && g commit -qm "$1" && g rev-parse HEAD; }
-    (g init -q && g config core.autocrlf false && g config user.email t@t && g config user.name t) || exit 2
+    (g init -q && g config core.fsync none && g config core.hooksPath /dev/null && g config commit.gpgsign false && g config core.autocrlf false && g config user.email t@t && g config user.name t) || exit 2
     b0=$(commit base) || exit 2
     expect() { o=$(range_scan "$rd" "$1"); c=$?; [ "$c" -eq "$2" ] || { echo "ERROR - range selftest $3: exit $c ($o)"; exit 2; }
         case $o in *"$4"*) ;; *) echo "ERROR - range selftest $3: missing '$4' ($o)"; exit 2 ;; esac; }
@@ -746,7 +748,7 @@ timeout_guard_selftest() (
     trap 'rm -rf "$td"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     mkdir -p "$td/scripts/check" "$td/lib" || exit 2
     awk -v d="$td" 'BEGIN { for (i = 0; i < 400; i++) { f = "lib/f" i ".spl"; print "fn p" i "() -> i64:\n    1" > (d "/" f); close(d "/" f); print f "|p" i > (d "/scripts/check/private_import_baseline.txt") } }' || exit 2
-    (cd "$td" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) >/dev/null 2>&1 || exit 2
+    (cd "$td" && git init -q && git config core.fsync none && git config core.hooksPath /dev/null && git config commit.gpgsign false && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) >/dev/null 2>&1 || exit 2
     printf 'fn p0() -> i64:\n    2\n' > "$td/lib/f0.spl"
     (cd "$td" && git commit -qam edit) >/dev/null 2>&1 || exit 2
     o=$(PRIVATE_IMPORT_NESTED=1 timeout 300 sh "$self" --root "$td" --base HEAD~1 < /dev/null 2>&1); c=$?
@@ -1134,11 +1136,51 @@ if [ "$mode" = range ]; then
     exit $?
 fi
 if [ "${PRIVATE_IMPORT_NESTED:-}" != 1 ]; then
-    ( selftest ) || exit 2
-    pst=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }; range_parser_selftest "$pst" full; prc=$?; rm -rf "$pst"; [ "$prc" -eq 0 ] || exit 2
-    range_fixture_selftest || exit 2
-    timeout_guard_selftest || exit 2
-    na_selftest || exit 2
+    _pi_par=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }
+    trap 'rm -rf "$_pi_par"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    (
+        ( selftest ) || exit 2
+        pst=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }
+        range_parser_selftest "$pst" full; prc=$?; rm -rf "$pst"; [ "$prc" -eq 0 ] || exit 2
+    ) >"$_pi_par/s1.out" 2>"$_pi_par/s1.err" &
+    _pi_p1=$!
+    ( range_fixture_selftest ) >"$_pi_par/s2.out" 2>"$_pi_par/s2.err" &
+    _pi_p2=$!
+    ( timeout_guard_selftest ) >"$_pi_par/s3.out" 2>"$_pi_par/s3.err" &
+    _pi_p3=$!
+    ( na_selftest ) >"$_pi_par/s4.out" 2>"$_pi_par/s4.err" &
+    _pi_p4=$!
+    _pi_scan_rc=0
+    if [ "$mode" != selftest ]; then
+        ( scan "$main_root" "$main_base" ) >"$_pi_par/scan.out" 2>"$_pi_par/scan.err" &
+        _pi_ps=$!
+    else
+        _pi_ps=""
+    fi
+    wait "$_pi_p1"; _pi_r1=$?
+    wait "$_pi_p2"; _pi_r2=$?
+    wait "$_pi_p3"; _pi_r3=$?
+    wait "$_pi_p4"; _pi_r4=$?
+    if [ -n "$_pi_ps" ]; then
+        wait "$_pi_ps"; _pi_scan_rc=$?
+    fi
+    for _pi_i in 1 2 3 4; do
+        cat "$_pi_par/s${_pi_i}.out"
+        cat "$_pi_par/s${_pi_i}.err" >&2
+    done
+    if [ "$_pi_r1" -ne 0 ] || [ "$_pi_r2" -ne 0 ] || [ "$_pi_r3" -ne 0 ] || [ "$_pi_r4" -ne 0 ]; then
+        rm -rf "$_pi_par"
+        exit 2
+    fi
+    if [ "$mode" = selftest ]; then
+        rm -rf "$_pi_par"
+        echo "PASS — 4 private-import selftest suite(s) checked, 0 failures"
+        exit 0
+    fi
+    cat "$_pi_par/scan.out"
+    cat "$_pi_par/scan.err" >&2
+    rm -rf "$_pi_par"
+    exit "$_pi_scan_rc"
 fi
 [ "$mode" = selftest ] && { echo "PASS — 4 private-import selftest suite(s) checked, 0 failures"; exit 0; }
 scan "$main_root" "$main_base"

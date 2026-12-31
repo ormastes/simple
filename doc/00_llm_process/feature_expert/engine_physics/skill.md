@@ -51,6 +51,66 @@ hardening — physics items in the phased plan below.
 - Spec: `test/01_unit/lib/engine/physics/physics2/world3d_contact3d_spec.spl`
   (4/4) + probe `probe_world3d_contact3d.spl` (13/13).
 
+## Forces and torques
+
+- `apply_force`, `apply_force_at_point` and `apply_torque` hold for every fixed
+  step and substep of the next `step(dt)` and are cleared when it ends. A
+  `step` too short to run a fixed step keeps them for the next one.
+  `fixed_step(dt)` clears them after its own step. For a longer force, apply it
+  again before each `step(fixed_timestep)`. Calls made on frames shorter than
+  the fixed step add up, so one call per frame is too strong there.
+- A cluster body that breaks apart loses them at once; no piece inherits them.
+- Before 2026-12-31 the first substep cleared them, so a force had
+  `1 / (n * sub_steps)` of its effect when one `step` ran `n` fixed steps: a
+  quarter for 1/60 s frames with the defaults. Code that raised its forces to
+  make up for that must lower them again.
+- `SolverBodyStore3D.integrate` and `SolverBodyStore2D.integrate` no longer clear; a caller that
+  drives them directly calls `clear_forces()`.
+- Spec: `test/01_unit/lib/engine/physics/physics2/world_force_duration_spec.spl`.
+
+## Joints (3D)
+
+- `PhysicsWorld3D.add_ball_joint`, `add_hinge_joint`, `add_weld_joint`,
+  `set_hinge_spring`, `set_hinge_limits`, `set_hinge_motor`,
+  `hinge_motor_torque`, `hinge_angle`, `remove_joint`; the solver is
+  `joints3d.spl`. A joint to the world uses a static body.
+- Jointed bodies do not collide with each other. Cluster bodies are refused.
+- `solve_motion` gives the impulse that keeps a joint closed during the move to
+  the velocity too, along the levers from before the move. Do not fold it into
+  `solve_position`: without it a pendulum lost 22 % of its energy in 8 s at the
+  default substeps.
+- Impulses carry over between substeps in the axes of the body that turns more
+  easily. Kept in world axes they slow a fast light body down.
+- A hinge damper gives one impulse per substep, on the smaller of the rate and
+  the angle really turned. Solving it inside the iterations blew chains up, and
+  the rate alone takes load off contacts. In a chain a very stiff damper acts
+  too weakly: the links still fall.
+- A lever that turns more than about 60 degrees in a substep loses speed, and
+  the joint opens for a moment: up to 0.45 m on a 1 m arm at 3 rad a substep.
+- A weld turned by exactly 180 degrees from outside stays turned.
+- Hard impacts can add a little energy: a dropped five-box chain with a 20 kg
+  link gained up to 13.6 J in one step out of 840 J, then settled.
+- A static body with a floor collider makes a poor anchor: its jointed body
+  falls through the floor. Use a separate static body without colliders.
+- Both hinge stops share one impulse (`stop`): the rate the hinge would have
+  without it is clamped to what the next move may turn. A speed set from
+  outside gets one move before the stop sees it, so 100 rad/s can jump past.
+- A motor that is not at its torque limit also takes back what the move strayed
+  from `goal`, which adds up over substeps. Without that, or with a small `LEAD`,
+  a loaded chain sinks. It stops when a contact blocks the hinge (`keeps_up`), or
+  it would push the body through. A long loaded chain sags a little before it
+  settles: 0.034 rad with 10 kg on four links.
+- Motors and stops apply their twist together with the anchor push that goes
+  with it (`grip`), and aim at the rate the hinge has once its anchor is closed
+  (`closed_rate`). Aiming at the rate of now made two motors in series blow up.
+- Contacts are solved after joints in each pass, so a motor cannot drive its arm
+  through a floor. Give motors a real torque all the same: with 1e9 N m an arm
+  that crushes a free box against a wall gets through after 3 to 4 s.
+- Balls and welds have no limits, and there is no slider joint. 1000 kg on four 1 kg links stretches the chain by 7 % at
+  the default iterations. `joins` scans all joints for each close pair.
+- `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
+- Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
+
 ## Gotchas
 
 - **STALE Gen-1 code exists in parallel — do not edit it by mistake.**
