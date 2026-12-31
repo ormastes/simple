@@ -8375,7 +8375,11 @@ impl Lowerer {
     /// Returns Some(stmts) if the expression is a BDD call, None otherwise.
     ///
     /// Handles: describe, context, it, test, expect, before_each, after_each
-    fn try_lower_bdd_statement(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<Option<Vec<HirStmt>>> {
+    pub(super) fn try_lower_bdd_statement(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<Vec<HirStmt>>> {
         // `expect(<subject>).<matcher>(<expected>)` — the method/matcher form,
         // which the parser also folds `expect <subject> to_equal <expected>`
         // into (parser/src/expressions/no_paren.rs). Without this arm the whole
@@ -8584,34 +8588,55 @@ impl Lowerer {
                 })]))
             }
 
-            "before_each" => {
-                // The block is lowered in place and so runs once, where it is
-                // written, and a failed expectation in it is cleared by the next
-                // example. Record it: the JIT run lane hands the spec to the
-                // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
+            "before_each" | "after_each" => {
+                // Lower the hook block as a zero-arg RuntimeClosure and register
+                // it on the current describe group's hook stack so `rt_bdd_it_start*`
+                // runs `before_each` outer->inner and `rt_bdd_it_end` runs `after_each`
+                // inner->outer before finalizing the example pass/fail verdict.
                 // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
-                // Only the spec library's own env-gated `_dir_prevention_init`
-                // hooks are exempt; any other hook (even inside
-                // `src/lib/**/spec.spl`) is recorded.
-                if !self.in_spec_library_dir_prevention_init() {
-                    crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
-                }
-                if !args.is_empty() {
-                    let mut stmts = Vec::new();
-                    self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
-                    if !stmts.is_empty() {
-                        return Ok(Some(stmts));
+                let Some(hook_arg) = args.iter().rev().find(|a| a.name.is_none() && a.label.is_none()) else {
+                    return Ok(Some(vec![]));
+                };
+                let hook_hir = match &hook_arg.value {
+                    Expr::Lambda {
+                        params,
+                        body,
+                        capture_all,
+                        ..
+                    } if params.is_empty() => self.lower_bdd_hook_lambda(body, *capture_all, ctx)?,
+                    other => self.lower_expr(other, ctx)?,
+                };
+                // Closures in compiled mode capture locals by value rather than
+                // mutable cell. Module globals (`HirExprKind::Global`) and
+                // immutable `val` locals match interpreter semantics; a hook
+                // capturing a mutable function/describe-local `var` fails closed
+                // so the JIT never diverges from the interpreter.
+                if let HirExprKind::Lambda { captures, .. } = &hook_hir.kind {
+                    let captures_mut_local = captures.iter().any(|&idx| {
+                        ctx.locals
+                            .get(idx)
+                            .is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Mutable)
+                    });
+                    if captures_mut_local {
+                        crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                            "before_each hook capturing mutable local"
+                        } else {
+                            "after_each hook capturing mutable local"
+                        });
                     }
                 }
-                Ok(None)
-            }
-
-            "after_each" => {
-                // Not lowered at all; see before_each.
-                if !self.in_spec_library_dir_prevention_init() {
-                    crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
-                }
-                Ok(Some(vec![]))
+                let runtime_fn = if name == "before_each" {
+                    "rt_bdd_before_each"
+                } else {
+                    "rt_bdd_after_each"
+                };
+                Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: runtime_fn.to_string(),
+                        args: vec![hook_hir],
+                    },
+                    ty: TypeId::NIL,
+                })]))
             }
 
             "before_all" => {
@@ -8641,19 +8666,6 @@ impl Lowerer {
 
             _ => Ok(None),
         }
-    }
-
-    /// Only the spec library's own env-gated `_dir_prevention_init` hook
-    /// registration is exempt; any other hook in `src/lib/**/spec.spl` is
-    /// recorded so a failing hook cannot produce a false green verdict.
-    fn in_spec_library_dir_prevention_init(&self) -> bool {
-        let file = self.body_diagnostic_file().replace('\\', "/");
-        if !(file.contains("src/lib/") && file.ends_with("/spec.spl")) {
-            return false;
-        }
-        self.current_function_name.as_deref().is_some_and(|name| {
-            name == "_dir_prevention_init" || name.ends_with("__dir_prevention_init")
-        })
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).

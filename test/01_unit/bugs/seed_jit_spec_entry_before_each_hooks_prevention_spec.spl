@@ -1,0 +1,88 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/runtime/src/value/bdd_sffi.rs
+# Prevention spec for seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.
+use std.spec.{describe, context, it, expect, before_each, after_each}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+var per_ex_before = 0
+var per_ex_after = 0
+var order_trace = ""
+var named_hook_runs = 0
+
+fn bump_named_hook():
+    named_hook_runs = named_hook_runs + 1
+
+describe "before_each and after_each run once per example":
+    before_each:
+        per_ex_before = per_ex_before + 1
+    after_each:
+        per_ex_after = per_ex_after + 1
+
+    it "runs before_each before the first example":
+        expect(per_ex_before).to_equal(1)
+        expect(per_ex_after).to_equal(0)
+
+    it "runs after_each after first and before_each before second example":
+        expect(per_ex_before).to_equal(2)
+        expect(per_ex_after).to_equal(1)
+
+describe "nested describe hooks order and sibling isolation":
+    before_each:
+        order_trace = order_trace + "B_out;"
+    after_each:
+        order_trace = order_trace + "A_out;"
+
+    context "inner group":
+        before_each:
+            order_trace = order_trace + "B_in;"
+        after_each:
+            order_trace = order_trace + "A_in;"
+
+        it "runs outer-to-inner before_each":
+            order_trace = order_trace + "IT_in;"
+            expect(order_trace).to_equal("B_out;B_in;IT_in;")
+
+    it "pops inner hooks on describe_end and runs inner-to-outer after_each":
+        order_trace = order_trace + "IT_out;"
+        expect(order_trace).to_equal("B_out;B_in;IT_in;A_in;A_out;B_out;IT_out;")
+
+describe "sibling group isolation and lambda/capturing hooks":
+    val captured_expected = 42
+    before_each(fn(): bump_named_hook())
+    before_each:
+        expect(captured_expected).to_equal(42)
+
+    it "does not leak hooks from earlier describe groups":
+        order_trace = order_trace + "IT_sib;"
+        expect(per_ex_before).to_equal(2)
+        expect(per_ex_after).to_equal(2)
+        expect(order_trace).to_equal("B_out;B_in;IT_in;A_in;A_out;B_out;IT_out;A_out;IT_sib;")
+        expect(named_hook_runs).to_equal(1)
+
+    it "runs after_each on failing example and fails example when after_each fails on JIT":
+        expect(named_hook_runs).to_equal(2)
+        val bin = simple_binary()
+        val root = "build/tmp/jit_before_after_prev_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val probe = root + "/after_each_probe_spec.spl"
+        val src = "use std.spec.*\nvar cleaned = 0\ndescribe \"cleanup\":\n    after_each:\n        cleaned = cleaned + 1\n    it \"fails body\":\n        expect(1).to_equal(2)\n    it \"sees cleanup\":\n        expect(cleaned).to_equal(1)\ndescribe \"failing after\":\n    after_each:\n        expect(3).to_equal(4)\n    it \"body passes\":\n        expect(1).to_equal(1)\n"
+        expect(file_write(probe, src)).to_equal(true)
+        val (out, err, code) = process_run(
+            "env",
+            [
+                "SIMPLE_LIB=src",
+                "SIMPLE_EXECUTION_MODE=jit",
+                "SIMPLE_JIT_SPEC_ENTRY=1",
+                "SIMPLE_JIT_STRICT_ALL=1",
+                bin,
+                "run",
+                probe
+            ]
+        )
+        val combined = out + "\n" + err
+        expect(code).to_equal(1)
+        expect(combined.contains("executed on cranelift-jit: 1 passed, 2 failed, 0 skipped")).to_equal(true)

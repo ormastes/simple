@@ -2566,6 +2566,87 @@ impl Lowerer {
         })
     }
 
+    /// Lower a zero-argument BDD `before_each` / `after_each` hook lambda so its
+    /// body runs through statement-level BDD lowering (`expect`, `fail`, etc.)
+    /// rather than expression-only `lower_do_block`, while keeping full closure
+    /// capture analysis and lexical isolation identical to `lower_lambda`.
+    pub(in crate::hir::lower) fn lower_bdd_hook_lambda(
+        &mut self,
+        body: &Expr,
+        capture_all: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let captures: Vec<usize> = if capture_all {
+            ctx.locals.iter().enumerate().map(|(i, _)| i).collect()
+        } else {
+            let used_vars = collect_used_identifiers(body);
+            ctx.locals
+                .iter()
+                .enumerate()
+                .filter(|(_, local)| used_vars.contains(&local.name))
+                .map(|(i, _)| i)
+                .collect()
+        };
+
+        let saved_locals_len = ctx.locals.len();
+        let saved_local_map = ctx.local_map.clone();
+        let prev_expected = self.expected_target_type.take();
+        let prev_value_tail = self.value_tail_match.take();
+        let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(None));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, false);
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
+        let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
+        let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
+        let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+
+        let body_result = (|| -> LowerResult<Vec<HirStmt>> {
+            let mut stmts = Vec::new();
+            if let Expr::DoBlock(body_stmts) = body {
+                for stmt in body_stmts {
+                    stmts.extend(self.lower_node(stmt, ctx)?);
+                }
+            } else if let Some(bdd_stmts) = self.try_lower_bdd_statement(body, ctx)? {
+                stmts.extend(bdd_stmts);
+            } else {
+                let expr_hir = self.lower_expr(body, ctx)?;
+                stmts.push(HirStmt::Expr(expr_hir));
+            }
+            Ok(stmts)
+        })();
+
+        self.local_fn_import_bindings = saved_local_fn_import_bindings;
+        self.local_fn_glob_sources = saved_local_fn_glob_sources;
+        self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
+        ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
+        self.value_tail_match = prev_value_tail;
+        self.expected_target_type = prev_expected;
+        ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
+        ctx.local_map = saved_local_map;
+
+        let stmts = body_result?;
+        let body_hir = Box::new(HirExpr {
+            kind: HirExprKind::Block(stmts),
+            ty: TypeId::NIL,
+        });
+        let ty = self.module.types.register(HirType::Function {
+            params: vec![],
+            ret: TypeId::NIL,
+        });
+        Ok(HirExpr {
+            kind: HirExprKind::Lambda {
+                params: vec![],
+                param_local_indices: vec![],
+                body: body_hir,
+                captures,
+            },
+            ty,
+        })
+    }
+
     /// Lower a yield expression to HIR
     ///
     /// Used in generator functions.
