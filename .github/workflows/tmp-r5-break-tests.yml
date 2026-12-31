@@ -1,0 +1,67 @@
+# Temporary, only on this branch, never merged: programs that try to break the read-only struct parameter proof of #22760.
+name: tmp r5 break tests
+
+on:
+  push:
+    branches: [work/r5-workbench-trial-20261231]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tmp-r5-break-tests-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  set:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - { name: brk-f-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "run.sh plain 'brk/f_*'" }
+          - { name: brk-se-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "run.sh plain 'brk/s_*' 'brk/e_*'" }
+          - { name: brk-opt-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "run.sh opt 'brk/*'" }
+          - { name: brk-f-base, sha: df79143a61cd4c0d2a4ed7687567e4573c72d671, run: "run.sh plain 'brk/f_*'" }
+          - { name: brk-se-base, sha: df79143a61cd4c0d2a4ed7687567e4573c72d671, run: "run.sh plain 'brk/s_*' 'brk/e_*'" }
+          - { name: old-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "run.sh plain 'old/*'" }
+          - { name: old-base, sha: df79143a61cd4c0d2a4ed7687567e4573c72d671, run: "run.sh plain 'old/*'" }
+          - { name: brk-advice-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "run.sh advice 'brk/*'" }
+          - { name: time-tip, sha: 5a2ab749f3928761bf39a15363cc311c675225b0, run: "timing.sh" }
+          - { name: time-base, sha: df79143a61cd4c0d2a4ed7687567e4573c72d671, run: "timing.sh" }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: mine
+          sparse-checkout: tmp_r5
+          persist-credentials: false
+      - name: Seed and clang of run 52939694917
+        uses: actions/download-artifact@v7
+        with:
+          name: r5-seed
+          run-id: 52939694917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}
+      - name: Build and run
+        run: |
+          set -eu
+          mv mine/tmp_r5 "$RUNNER_TEMP/tmp_r5"; rm -rf mine
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          sudo apt-get update -qq; sudo apt-get install -y -qq libfreetype6-dev libunwind-dev valgrind > /dev/null
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/r5-seed.tar.gz"; r5="$RUNNER_TEMP/r5"; sha256sum "$r5/simple"
+          export PATH="$r5/llvm/bin:$PATH" SIMPLE_BIN="$r5/simple" SIMPLE_TEST_BINARY="$r5/simple" SIMPLE_BINARY="$r5/simple"
+          bash "$RUNNER_TEMP"/tmp_r5/${{ matrix.run }}
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: brk-${{ matrix.name }}
+          path: ${{ runner.temp }}/out
+          retention-days: 7

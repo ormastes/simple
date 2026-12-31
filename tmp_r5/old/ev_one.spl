@@ -1,0 +1,174 @@
+enum LengthUnit:
+    Millimetre
+    Metre
+val MICRODEG = 1000000
+pub fn unit_nm(u: LengthUnit) -> i64:
+    match u:
+        case LengthUnit.Millimetre: 1000000
+        case LengthUnit.Metre: 1000000000
+struct Quantity:
+    num: i64
+    den: i64
+    length: i64
+    angle: i64
+    bare: bool
+
+val PRODUCT_LIMIT = 9000000000000000000
+
+fn magnitude(n: i64) -> i64: if n < 0: 0 - n else: n
+
+fn quantity_divisor(a: i64, b: i64) -> i64:
+    var x = magnitude(a)
+    var y = magnitude(b)
+    while y != 0:
+        val rest = x % y
+        x = y
+        y = rest
+    if x == 0: 1 else: x
+
+fn times(a: i64, b: i64) -> Result<i64, text>:
+    if a != 0 and b != 0 and magnitude(a) > PRODUCT_LIMIT / magnitude(b): return Err("the value is out of range")
+    Ok(a * b)
+
+fn plus(a: i64, b: i64) -> Result<i64, text>:
+    if magnitude(a) > PRODUCT_LIMIT / 2 or magnitude(b) > PRODUCT_LIMIT / 2: return Err("the value is out of range")
+    Ok(a + b)
+
+fn reduced(num: i64, den: i64, length: i64, angle: i64, bare: bool) -> Quantity:
+    val d = quantity_divisor(num, den)
+    val sign = if den < 0: -1 else: 1
+    Quantity(num: sign * num / d, den: sign * den / d, length: length, angle: angle, bare: bare)
+
+pub fn dimension_name(q: Quantity) -> text:
+    if q.length == 0 and q.angle == 0: return if q.bare: "a number" else: "a ratio"
+    if q.length == 1 and q.angle == 0: return "a length"
+    if q.length == 0 and q.angle == 1: return "an angle"
+    "a value of dimension length^{q.length} angle^{q.angle}"
+
+fn adopt(q: Quantity, like: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    if not q.bare or (like.length == 0 and like.angle == 0): return Ok(q)
+    if like.length == 1 and like.angle == 0: return Ok(reduced(times(q.num, unit_nm(unit))?, q.den, 1, 0, false))
+    if like.length == 0 and like.angle == 1: return Ok(reduced(times(q.num, MICRODEG)?, q.den, 0, 1, false))
+    Ok(q)
+
+struct Pair:
+    a: Quantity
+    b: Quantity
+
+fn alike(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Pair, text>:
+    val left = adopt(a, b, unit)?
+    val right = adopt(b, a, unit)?
+    if left.length != right.length or left.angle != right.angle: return Err("{dimension_name(left)} and {dimension_name(right)} do not combine")
+    Ok(Pair(a: left, b: right))
+
+pub fn negated(q: Quantity) -> Quantity:
+    Quantity(num: 0 - q.num, den: q.den, length: q.length, angle: q.angle, bare: q.bare)
+
+pub fn sum(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    val p = alike(a, b, unit)?
+    val d = quantity_divisor(p.a.den, p.b.den)
+    val left = times(p.a.num, p.b.den / d)?
+    val right = times(p.b.num, p.a.den / d)?
+    Ok(reduced(plus(left, right)?, times(p.a.den / d, p.b.den)?, p.a.length, p.a.angle, p.a.bare and p.b.bare))
+
+pub fn product(a: Quantity, b: Quantity) -> Result<Quantity, text>:
+    val c = quantity_divisor(a.num, b.den)
+    val d = quantity_divisor(b.num, a.den)
+    val num = times(a.num / c, b.num / d)?
+    val den = times(a.den / d, b.den / c)?
+    Ok(reduced(num, den, a.length + b.length, a.angle + b.angle, a.bare and b.bare))
+
+pub fn quotient(a: Quantity, b: Quantity) -> Result<Quantity, text>:
+    if b.num == 0: return Err("division by zero")
+    product(a, reduced(b.den, b.num, 0 - b.length, 0 - b.angle, b.bare))
+
+# -1, 0 or 1.
+pub fn compare(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<i64, text>:
+    val d = sum(a, negated(b), unit)?
+    Ok(if d.num < 0: -1 elif d.num > 0: 1 else: 0)
+
+pub fn floored(q: Quantity) -> Result<Quantity, text>:
+    if q.length != 0 or q.angle != 0: return Err("floor needs a plain number, not {dimension_name(q)}")
+    val down = q.num / q.den
+    val n = if q.num < 0 and down * q.den != q.num: down - 1 else: down
+    Ok(Quantity(num: n, den: 1, length: 0, angle: 0, bare: q.bare))
+
+struct ExprOp:
+    kind: text
+    value: text
+    unit: text
+    number: Quantity
+
+struct Expr:
+    ops: [ExprOp]
+
+val NONE = Quantity(num: 0, den: 1, length: 0, angle: 0, bare: true)
+fn plain_op(kind: text, value: text) -> ExprOp:
+    ExprOp(kind: kind, value: value, unit: "", number: NONE)
+
+struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+pub fn evaluate(e: Expr, scope: Scope, unit: LengthUnit) -> Result<Quantity, text>:
+    var stack: [Quantity] = []
+    for op in e.ops:
+        if op.kind == "num":
+            stack.push(op.number)
+            continue
+        if op.kind == "name":
+            if not scope.at.contains_key(op.value): return Err("no value named {op.value} before this step")
+            stack.push(scope.values[scope.at[op.value]])
+            continue
+        val last = stack.pop().unwrap()
+        if op.kind == "neg": stack.push(negated(last))
+        elif op.kind == "call" and op.value == "abs": stack.push(if last.num < 0: negated(last) else: last)
+        elif op.kind == "call" and op.value == "floor": stack.push(floored(last)?)
+        else:
+            val first = stack.pop().unwrap()
+            stack.push(combined(op, first, last, unit)?)
+    Ok(stack[0])
+
+fn combined(op: ExprOp, a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    if op.kind == "+": return sum(a, b, unit)
+    if op.kind == "-": return sum(a, negated(b), unit)
+    if op.kind == "*": return product(a, b)
+    if op.kind == "/": return quotient(a, b)
+    val order = compare(a, b, unit)?
+    # Adding nothing of the other's kind gives a bare number its dimension.
+    val zero = Quantity(num: 0, den: 1, length: b.length, angle: b.angle, bare: b.bare)
+    val zero_a = Quantity(num: 0, den: 1, length: a.length, angle: a.angle, bare: a.bare)
+    val first = (op.value == "min") == (order <= 0)
+    if first: sum(a, zero, unit) else: sum(b, zero_a, unit)
+
+# One text for all spellings of the same program.
+extern fn rt_time_now_unix_micros() -> i64
+struct GridUnit:
+    unit: LengthUnit
+class Binder:
+    scope: Scope
+    grid: GridUnit
+    me bind(name: text, e: Expr) -> i64:
+        val q = evaluate(e, self.scope, self.grid.unit)
+        if q.is_err(): return -1
+        val got = q.unwrap()
+        self.scope.at[name] = self.scope.values.len()
+        self.scope.values.push(got)
+        got.num
+fn length(n: i64) -> Quantity: Quantity(num: n, den: 1, length: 1, angle: 0, bare: false)
+fn steps(n: i64) -> i64:
+    val b = Binder(scope: Scope(at: {}, values: []), grid: GridUnit(unit: LengthUnit.Millimetre))
+    b.scope.at["w"] = 0
+    b.scope.values.push(length(7))
+    var two = plain_op("num", "2")
+    two.number = Quantity(num: 2, den: 1, length: 0, angle: 0, bare: true)
+    val e = Expr(ops: [plain_op("name", "w"), two, plain_op("*", ""), plain_op("name", "w"), plain_op("+", ""), plain_op("neg", "")])
+    var total = 0
+    for i in 0..n: total = total + b.bind("v{i}", e)
+    total
+fn main():
+    for n in [250, 500, 1000, 2000]:
+        val start = rt_time_now_unix_micros()
+        val total = steps(n)
+        print "total{n} want {0 - 21 * n} got {total}"
+        print "{n} steps: {(rt_time_now_unix_micros() - start) / 1000} ms"
