@@ -33,8 +33,7 @@ use std.io_runtime.{getpid}
 use std.io_runtime.{file_write, file_delete, file_size}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.log.{error, warn, info, debug}
-use compiler.driver.driver.{aot_c_file}
-use compiler.driver.driver_public_compile_backends.{aot_llvm_native_file, aot_native_file_with_backend}
+use compiler.driver.driver_public_compile_backends.{aot_c_file, aot_llvm_native_file, aot_native_file_with_backend}
 use compiler.driver.driver_types.{CompileResult}
 use compiler.backend.runtime_compiler.{_get_temp_dir, find_runtime_source_dir, runtime_resolve_native_cpp_sources_v1}
 use app.compile.native_hardening.{
@@ -52,6 +51,7 @@ export native_c_object_compile_flags, native_c_source_compile_flags
 export should_strip_llvm_constructors_for_platform
 export native_hardening_preset_for_target, native_link_hardening_flags_for_preset
 export compile_native_source_with_preset, compile_native_linked_with_preset, compile_c_to_object_for_preset, native_cli_arg_start
+export native_mold_link_argv, native_is_smf_artifact_text
 
 # ============================================================================
 # Platform Detection
@@ -68,14 +68,27 @@ fn _native_split_ws_flags(raw: text) -> [text]:
             out.push(trimmed)
     out
 
-fn _native_mold_argv(mold_path: text) -> [text]:
+fn native_mold_link_argv(mold_path: text) -> [text]:
     if mold_path == "":
         return []
-    var mold_dir = "."
-    val last_slash = mold_path.last_index_of("/")
-    if last_slash >= 0:
-        mold_dir = mold_path.substring(0, last_slash)
-    ["-fuse-ld=mold", "-B", mold_dir + "/"]
+    # Pass the resolved mold binary path directly to clang so installations
+    # without an adjacent `ld.mold` symlink work cleanly.
+    ["-fuse-ld=" + mold_path]
+
+fn _native_mold_argv(mold_path: text) -> [text]:
+    native_mold_link_argv(mold_path)
+
+fn native_is_smf_artifact_text(content: text) -> bool:
+    content.starts_with("SMF\0") or content.starts_with("SMF")
+
+fn _native_validate_generated_c_file(path: text) -> bool:
+    val content = read_file_text(path)
+    if content == "" and file_size(path) > 0:
+        # Non-UTF-8 binary payload (e.g. SMF\0 emitted by a seed without a C backend).
+        return false
+    if native_is_smf_artifact_text(content):
+        return false
+    true
 
 fn detect_platform() -> text:
     val (uname_out, _uname_err, uname_code) = process_run("uname", ["-s"])
@@ -479,6 +492,11 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
                     error("compile", err)
             return 1
 
+    if not _native_validate_generated_c_file(temp_cpp):
+        error("compile", "C generation produced a binary/SMF artifact instead of C/C++ source; set SIMPLE_BINARY to a pure-Simple Stage-2/release compiler or use --backend=llvm")
+        file_delete(temp_cpp)
+        return 1
+
     if verbose:
         val cpp_size = file_size(temp_cpp)
         debug("compile", "Generated C++ ({cpp_size} bytes)")
@@ -709,6 +727,11 @@ fn compile_gen_c_only(source_file: text, output_file: text, verbose: bool) -> i6
             if use_stdout:
                 file_delete(actual_output)
             return 1
+
+    if not _native_validate_generated_c_file(actual_output):
+        error("compile", "C generation produced a binary/SMF artifact instead of C/C++ source; set SIMPLE_BINARY to a pure-Simple Stage-2/release compiler or use --backend=llvm")
+        file_delete(actual_output)
+        return 1
 
     if use_stdout:
         val content = read_file_text(actual_output)
