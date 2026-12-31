@@ -30392,7 +30392,7 @@ bool rt_riscv_has_v_ext(void) {
 /* One key of the Linux riscv_hwprobe syscall, over all online CPUs. 0 when the
  * kernel has no such syscall (before 6.4) or does not know the key. */
 int64_t rt_riscv_hwprobe(int64_t key) {
-#if defined(__linux__) && defined(__riscv)
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
     struct { int64_t key; uint64_t value; } pair = { key, 0 };
     /* 258 is __NR_riscv_hwprobe; older kernel headers do not name it. */
     if (syscall(258, &pair, (size_t)1, (size_t)0, NULL, 0U) != 0) return 0;
