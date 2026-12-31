@@ -378,7 +378,21 @@ impl MirLowering:
                     case _: ()
         result
 
-    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None, tuple_slot0: [MirType] = [], declared_slot0: HirType? = None) -> LocalId:
+    me tuple_slot_struct_copy_v1(slot_word: LocalId, field_type: MirType) -> LocalId:
+        """A value struct read from a list or dict goes into a new tuple as a copy, as in
+        a tuple literal `(xs[i], y)`; without it a later write through the source shows in
+        the tuple. Classes and every other element keep their word."""
+        if self.tuple_slot_copy_elided or not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+            return slot_word
+        val owner = match field_type.kind:
+            case MirTypeKind.Opaque(name): name
+            case MirTypeKind.Struct(symbol): self.mir_struct_symbol_name(symbol)
+            case _: ""
+        if owner == "":
+            return slot_word
+        self.maybe_copy_struct_value(slot_word, Some(owner), true, true) ?? slot_word
+
+    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None, tuple_slot0: [MirType] = [], declared_slot0: HirType? = None, slots_from_place: bool = false) -> LocalId:
         """Convert an array of RUNTIME tuples into an array of NATIVE tuples.
 
         The runtime builds a pair with rt_tuple_new: a heap object with a
@@ -444,6 +458,8 @@ impl MirLowering:
                             field_value = self.optional_slot_value_v1(slot_word, element)
             elif self.builtin_elem_mir_is_primitive(field_type):
                 field_value = self.decode_runtime_value(slot_word, field_type)
+            elif slots_from_place:
+                field_value = self.tuple_slot_struct_copy_v1(slot_word, field_type)
             field_operands = field_operands.push(mir_operand_copy(field_value))
             field_index = field_index + 1
 
@@ -476,7 +492,7 @@ impl MirLowering:
                     struct_key = self.dict_key_struct_is_word_v1(self.mir_struct_symbol_name(key_symbol))
                 case _: ()
         val tuple_key = if field_types.len() > 0: self.tuple_dict_key_fields_v1(declared_key, Some(field_types[0])) else: []
-        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, None, tuple_key, declared_key)
+        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, None, tuple_key, declared_key, true)
 
     me extern_runtime_tuple_array_to_native(result: LocalId, symbol: SymbolId) -> LocalId:
         """An extern declared `-> [(A, B, ..)]` or `-> [(A, B, ..)]?` returns
@@ -980,7 +996,7 @@ impl MirLowering:
                 Some(HirType(kind: HirTypeKind.Any, span: receiver.span))
             else:
                 self.scalar_optional_element_type(arr)
-            val pairs = self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, slot1_hint)
+            val pairs = self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, slot1_hint, [], None, true)
             if is_any_list:
                 val index_hir = HirType(kind: HirTypeKind.Int(64, true), span: receiver.span)
                 val any_hir = HirType(kind: HirTypeKind.Any, span: receiver.span)
@@ -1354,8 +1370,8 @@ impl MirLowering:
         self.runtime_array_locals[result_arr.id] = true
         self.mark_runtime_value_local(result_arr.id)
 
-        val lhs_val = self.emit_array_tuple_slot_value_v1(arr, counter, elem_type, elem_hir, is_any_list)
-        val rhs_val = self.emit_array_tuple_slot_value_v1(other, counter, other_elem_type, other_elem_hir, other_is_any_list)
+        val lhs_val = self.tuple_slot_struct_copy_v1(self.emit_array_tuple_slot_value_v1(arr, counter, elem_type, elem_hir, is_any_list), lhs_pair.0)
+        val rhs_val = self.tuple_slot_struct_copy_v1(self.emit_array_tuple_slot_value_v1(other, counter, other_elem_type, other_elem_hir, other_is_any_list), rhs_pair.0)
         var b_build = self.builder
         val native_tuple = b_build.emit_aggregate(AggregateKind.Tuple, [mir_operand_copy(lhs_val), mir_operand_copy(rhs_val)], tuple_type)
         self.builder = b_build
