@@ -90,6 +90,9 @@ class H:
     fn give() -> [R]:
         self.rs
 
+fn inc(x: i64) -> i64:
+    x + 1
+
 fn poke_free(h: H):
     h.poke(0, 9)
 
@@ -144,6 +147,13 @@ fn cheap_free(h: H, xs: [R]) -> i64:
     var t = 0
     for m in xs:
         t = t + count_free(h) + m.n
+    t
+
+fn cheap_map(h: H, ns: [i64]) -> i64:
+    var t = 0
+    for m in h.rs:
+        val y = ns.map(inc)
+        t = t + y[0] + m.n
     t
 
 fn copy_later(h: H) -> i64:
@@ -240,6 +250,7 @@ fn main() -> i64:
     if cheap_recursion(mk()) != 6: return 5
     if cheap_reader(mk()) != 42: return 6
     if cheap_free(mk(), mk().rs) != 12: return 7
+    if cheap_map(mk(), [1]) != 12: return 9
     val v = mk()
     v.all()
     if v.n != 6: return 8
@@ -269,6 +280,7 @@ const CHEAP: &[&str] = &[
     "cheap_recursion",
     "cheap_reader",
     "cheap_free",
+    "cheap_map",
     "H.all",
 ];
 

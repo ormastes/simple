@@ -149,9 +149,6 @@ impl<'a> MirLowerer<'a> {
     /// `watched`: it writes no block of these types and fills no slot that can
     /// hold one. With `true` a type also stands for all types inside it.
     pub(super) fn call_leaves_alone(&self, e: &HirExpr, watched: &[(TypeId, bool)]) -> bool {
-        let Some(func) = self.known_call_body(e, None) else {
-            return false;
-        };
         let spans = watched.iter().map(|(ty, inside)| Some((self.type_span(*ty)?, *inside)));
         let Some(watched) = spans.collect::<Option<Vec<_>>>() else {
             return false;
@@ -159,6 +156,19 @@ impl<'a> MirLowerer<'a> {
         let holds_none = |ty: TypeId| {
             self.type_span(ty)
                 .is_some_and(|span| watched.iter().all(|(w, _)| !span.holds.contains(&w.key)))
+        };
+        // `ns.map(inc)`, with nothing watched in `ns` or in the result.
+        if let HirExprKind::MethodCall { receiver, args, .. } = &e.kind {
+            if self.is_builtin_container(receiver.ty) {
+                return holds_none(receiver.ty)
+                    && holds_none(e.ty)
+                    && args
+                        .iter()
+                        .all(|a| Self::is_scalar_or_text(a.ty) || self.function_value_writes_nothing(a));
+            }
+        }
+        let Some(func) = self.known_call_body(e, None) else {
+            return false;
         };
         holds_none(func.return_type)
             && self.function_writes(&func.name).is_some_and(|writes| {
@@ -171,6 +181,21 @@ impl<'a> MirLowerer<'a> {
                         })
                 })
             })
+    }
+
+    /// True when `e` names a function that gets only numbers and text and
+    /// stores into nothing at all: a builtin may call it (`ns.map(inc)`).
+    pub(super) fn function_value_writes_nothing(&self, e: &HirExpr) -> bool {
+        let HirExprKind::Global(name) = &e.kind else {
+            return false;
+        };
+        if !self.call_writes.borrow().single_body.contains(name) {
+            return false;
+        }
+        self.hir_functions_by_name
+            .get(name)
+            .is_some_and(|func| func.params.iter().all(|p| Self::is_scalar_or_text(p.ty)))
+            && self.function_writes(name).is_some_and(|writes| writes.is_empty())
     }
 
     /// All stores a call of `name` can make, `None` when unknown.
@@ -206,6 +231,8 @@ impl<'a> MirLowerer<'a> {
         if let Some(known) = self.call_writes.borrow().direct.get(name) {
             return known.clone();
         }
+        // A function that is met again while it is scanned (`ns.map(itself)`) is unknown.
+        self.call_writes.borrow_mut().direct.insert(name.to_string(), None);
         let mut effects = DirectEffects::default();
         let result = self
             .hir_functions_by_name

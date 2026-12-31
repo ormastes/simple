@@ -5984,7 +5984,10 @@ impl<'a> MirLowerer<'a> {
                 let compares = matches!(method.as_str(), "contains" | "contains_key" | "index_of" | "get");
                 let compared = |ty: TypeId| self.holds_only_plain_data(ty) || self.equality_runs_no_code(ty);
                 let data = |e: &HirExpr| {
-                    plain(e) || (moves && self.is_struct_value(e.ty)) || (compares && compared(e.ty))
+                    plain(e)
+                        || (moves && self.is_struct_value(e.ty))
+                        || (compares && compared(e.ty))
+                        || self.function_value_writes_nothing(e)
                 };
                 let elements = || match self.type_registry.and_then(|r| r.get(receiver.ty)) {
                     Some(crate::hir::HirType::Array { element, .. }) => compared(*element),
