@@ -35,6 +35,10 @@ or an error. It rejects truncation, duplicates, forbidden HTTP/2 setting IDs,
 and more than 64 settings. The compatibility decoder returns an empty list on
 any strict error and never exposes a partial configuration.
 
+QPACK uses the static table of RFC 9204 only. `QpackCodec` (`H3Server`) also reads
+Huffman strings; it refuses a header block with a dynamic table reference, an
+unknown index, or more than 64 KiB of fields (32 bytes are added per field).
+
 ## QUIC authority boundary
 
 Public header parsing is structural only. Short headers are rejected without a

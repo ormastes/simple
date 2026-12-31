@@ -1,0 +1,118 @@
+# The QPACK bytes that `H3Server` reads and writes must be those of RFC 9204.
+#
+# A loopback test cannot show this: both ends share `QpackCodec`. The expected
+# bytes are from the RFCs, and the second codec of the repository
+# (`std.nogc_sync_mut.http.h3`) reads what this one writes.
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec, H3Stream, H3_FRAME_HEADERS, h3_encode_frame}
+use std.nogc_sync_mut.http.h3.qpack_encoder.{QpackHeader, qpack_encode_header_block}
+use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackDecodeBlockResult, qpack_decode_header_block}
+use std.nogc_sync_mut.http.h3.qpack_static.{qpack_static_table}
+
+fn wire(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values:
+        out.push(value.to_u8())
+    out
+
+fn numbers(data: [u8]) -> text:
+    var parts: [text] = []
+    for b in data:
+        parts.push("{b.to_i64()}")
+    parts.join(" ")
+
+fn encoded(name: text, value: text) -> text:
+    numbers(QpackCodec.create().encode_headers([(name, value)]))
+
+fn decoded(values: [i64]) -> text:
+    match QpackCodec.create().decode_headers(wire(values)):
+        case Ok(headers):
+            var parts: [text] = []
+            for header in headers:
+                parts.push("{header.0}={header.1}")
+            parts.join("|")
+        case Err(_): "refused"
+
+fn sibling_decoded(data: [u8]) -> text:
+    match qpack_decode_header_block(data):
+        case QpackDecodeBlockResult.Ok(block):
+            var parts: [text] = []
+            for header in block.headers:
+                parts.push("{header.name}={header.value}")
+            parts.join("|")
+        case QpackDecodeBlockResult.Err(msg): "refused: {msg}"
+
+describe "QPACK wire format of the HTTP/3 stream codec":
+    it "writes static indices of RFC 9204 Appendix A":
+        expect(encoded(":method", "GET")).to_equal("0 0 209")
+        expect(encoded(":scheme", "https")).to_equal("0 0 215")
+        expect(encoded(":status", "200")).to_equal("0 0 217")
+        # Index 63 fills the 6-bit prefix: one more byte follows.
+        expect(encoded(":status", "100")).to_equal("0 0 255 0")
+        expect(encoded("x-frame-options", "sameorigin")).to_equal("0 0 255 35")
+
+    it "writes the example of RFC 9204 Appendix B.1":
+        expect(encoded(":path", "/index.html")).to_equal("0 0 81 11 47 105 110 100 101 120 46 104 116 109 108")
+
+    it "writes name references above 14 and literal names with their prefixes":
+        # :method is 15 and fills the 4-bit prefix.
+        expect(encoded(":method", "X")).to_equal("0 0 95 0 1 88")
+        # A name length has 3 bits in the first byte.
+        expect(encoded("a", "bc")).to_equal("0 0 33 97 2 98 99")
+        expect(encoded("x-custom", "1")).to_equal("0 0 39 1 120 45 99 117 115 116 111 109 1 49")
+
+    it "reads the example of RFC 9204 Appendix B.1 and all 99 static entries":
+        expect(decoded([0, 0, 81, 11, 47, 105, 110, 100, 101, 120, 46, 104, 116, 109, 108])).to_equal(":path=/index.html")
+        val table = qpack_static_table()
+        expect(table.len()).to_equal(99)
+        var wrong: [i64] = []
+        var i = 0
+        while i < 99:
+            val line = if i < 63: [0, 0, 192 + i] else: [0, 0, 255, i - 63]
+            if decoded(line) != "{table[i].name}={table[i].value}":
+                wrong.push(i)
+            i = i + 1
+        expect(wrong.len()).to_equal(0)
+
+    it "reads Huffman strings":
+        # RFC 7541 C.4.1 and C.4.3.
+        expect(decoded([0, 0, 80, 140, 241, 227, 194, 229, 242, 58, 107, 160, 171, 144, 244, 255])).to_equal(":authority=www.example.com")
+        expect(decoded([0, 0, 47, 1, 37, 168, 73, 233, 91, 169, 125, 127, 137, 37, 168, 73, 233, 91, 184, 232, 180, 191])).to_equal("custom-key=custom-value")
+
+    it "refuses what it cannot resolve instead of dropping it":
+        # Dynamic index, dynamic name, post-base index, post-base name, index 99,
+        # required insert count 1, delta base 1, no prefix, bad Huffman padding, empty name.
+        for block in [[0, 0, 128], [0, 0, 64, 1, 97], [0, 0, 16], [0, 0, 0, 1, 97], [0, 0, 255, 36],
+            [1, 0, 209], [0, 1, 209], [], [0], [0, 0, 80, 129, 0], [0, 0, 32, 1, 97]]:
+            expect("{block}: {decoded(block)}").to_equal("{block}: refused")
+
+    it "agrees with the other codec of the repository in both directions":
+        val pairs = [(":method", "PATCH"), (":scheme", "https"), (":path", "/a?b=c"), (":authority", "localhost:8443"),
+            ("content-type", "text/csv"), ("user-agent", "simple"), ("x-request-identifier", "42"), ("x-frame-options", "deny")]
+        var expected: [text] = []
+        var other: [QpackHeader] = []
+        for pair in pairs:
+            expected.push("{pair.0}={pair.1}")
+            other.push(QpackHeader(name: pair.0, value: pair.1))
+        val joined = expected.join("|")
+        expect(sibling_decoded(QpackCodec.create().encode_headers(pairs))).to_equal(joined)
+        var from_other: [i64] = []
+        for b in qpack_encode_header_block(other):
+            from_other.push(b.to_i64())
+        expect(decoded(from_other)).to_equal(joined)
+
+    it "rejects a request whose header block it cannot resolve":
+        var stream = H3Stream.create(0, "h3")
+        stream.on_data(h3_encode_frame(H3_FRAME_HEADERS, wire([0, 0, 209, 128])))
+        expect(stream.try_decode_request().is_none()).to_equal(true)
+        expect(stream.rejected).to_equal(true)
+
+    it "decodes a request that another implementation wrote":
+        var stream = H3Stream.create(0, "h3")
+        # GET https / with a Huffman :authority of www.example.com.
+        stream.on_data(h3_encode_frame(H3_FRAME_HEADERS, wire([0, 0, 209, 215, 193, 80, 140, 241, 227, 194, 229, 242, 58, 107, 160, 171, 144, 244, 255])))
+        val request = stream.try_decode_request()
+        expect(request.is_some()).to_equal(true)
+        val r = request.unwrap()
+        expect("{r.method} {r.scheme} {r.authority} {r.path}").to_equal("GET https www.example.com /")
