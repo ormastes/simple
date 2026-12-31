@@ -1559,13 +1559,49 @@ class JsCodeBuilder:
                 self.ok = false
                 return 0
 
+    me _is_typed_array_proto_call_recv(expr: JsExpression) -> bool:
+        var proto_obj = JsExpression.Literal(value: JsValue.Undefined)
+        var valid_shape = false
+        match expr:
+            JsExpression.Member(obj_expr, _):
+                proto_obj = obj_expr
+                valid_shape = true
+            JsExpression.ComputedMember(obj_expr, prop_expr):
+                match prop_expr:
+                    JsExpression.Literal(_):
+                        proto_obj = obj_expr
+                        valid_shape = true
+                    JsExpression.Member(sym_expr, sym_prop):
+                        match sym_expr:
+                            JsExpression.Identifier(sym_name):
+                                if sym_name == "Symbol" and sym_prop == "iterator":
+                                    proto_obj = obj_expr
+                                    valid_shape = true
+                            _: pass_dn
+                    _: pass_dn
+            _: pass_dn
+        if not valid_shape:
+            return false
+        match proto_obj:
+            JsExpression.Member(root_expr, proto_name):
+                if proto_name == "prototype":
+                    match root_expr:
+                        JsExpression.Identifier(rname):
+                            if (rname == "Uint8Array" or rname == "DataView" or rname == "ArrayBuffer") and self.resolve_decl(rname) < 0 and self.ensure_upvalue(rname) < 0:
+                                return true
+                        _: pass_dn
+            _: pass_dn
+        false
+
     me compile_call(callee: JsExpression, args: [JsExpression], dst: i64) -> i64:
         val pure_args = _bc_exprs_pure_from(args, 0)
         match callee:
             JsExpression.Member(object, property):
                 var obj = 0
                 var is_global_recv = false
-                if pure_args:
+                if (property == "call" or property == "apply") and self._is_typed_array_proto_call_recv(object):
+                    is_global_recv = true
+                elif pure_args:
                     match object:
                         JsExpression.Identifier(rname):
                             if rname != "this" and rname != "arguments":

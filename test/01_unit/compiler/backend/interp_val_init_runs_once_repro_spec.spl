@@ -1,0 +1,79 @@
+# @covers src/compiler/70.backend/backend/interpreter.spl
+"""
+Reproducer for interp_failing_val_initializer_runs_twice_2026-12-23.
+A module val whose initializer has a side effect and depends on a later val
+(directly, via a helper function, or via a cross-module provider callback)
+must execute its side effect at most once; a failing module val initializer
+must also run at most once and never replay its side effects on error reporting.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_single_module(src: text, name: text) -> text:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(ast)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter module val initializer runs once (repro)":
+    it "orders a helper-called later val before its caller so side effects run once":
+        val src = """var CALLS: i64 = 0
+fn shout() -> i64:
+    CALLS = CALLS + 1
+    part
+val loud = shout()
+val part = 41
+fn main() -> i64:
+    CALLS * 100 + loud
+"""
+        expect(run_single_module(src, "val_init_once_repro")).to_equal("int:141")
+
+    it "orders cross-module provider callback dependencies so side effects run once":
+        val prov_src = """use entryonce.{read_part}
+pub fn call_back() -> i64:
+    read_part()
+"""
+        val entry_src = """use provonce.{call_back}
+var CALLS: i64 = 0
+pub fn read_part() -> i64:
+    CALLS = CALLS + 1
+    part
+val loud = call_back()
+val part = 41
+fn main() -> i64:
+    CALLS * 100 + loud
+"""
+        val sources = [
+            SourceFile(path: "provonce.spl", content: prov_src, module_name: "provonce"),
+            SourceFile(path: "entryonce.spl", content: entry_src, module_name: "entryonce")
+        ]
+        var mods: Dict<text, ParserModule> = {}
+        for s in sources:
+            mods[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, Logger(level: 0))
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        var hl_p = hirlowering_for_module("provonce.spl", surfaces)
+        val prov_hir = hl_p.lower_parser_module_unstub(mods["provonce"], false)
+        var hl_e = hirlowering_for_module("entryonce.spl", surfaces)
+        val entry_hir = hl_e.lower_parser_module_unstub(mods["entryonce"], true)
+        var backend = InterpreterBackendImpl.new()
+        var providers: Dict<text, HirModule> = {}
+        providers["provonce"] = prov_hir
+        val res = match backend.interpret_hir_module_with_live_providers(entry_hir, providers, providers):
+            case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+            case Ok(_): "other"
+            case Err(e): "err:" + e.message
+        expect(res).to_equal("int:141")
