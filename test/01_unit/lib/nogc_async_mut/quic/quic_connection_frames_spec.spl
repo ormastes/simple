@@ -11,7 +11,7 @@ use std.io.quic.quic_packet.{quic_long_packet_len}
 use std.io.quic.quic_stream.{QUIC_MAX_GAPS, QuicStream}
 use std.io.quic.quic_tls13.{QuicTls13Config}
 use nogc_async_mut.quic.quic_connection.{
-    _QuicLiveSess, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_stream_frame
+    _QuicLiveSess, _qfac_end, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_stream_frame
 }
 
 val NOW = QuicUnixTime(seconds: 1735689600)
@@ -69,6 +69,13 @@ fn events(s: _QuicLiveSess) -> text:
     s.pending_events = []
     out
 
+fn listed(data: [u8]) -> text:
+    data.map(\b: "{b.to_i64()}").join(" ")
+
+# What a session says after its end.
+fn last_words(s: _QuicLiveSess) -> text:
+    listed(_qfac_payload(s, s.app).0)
+
 fn part(offset: i64, numbers: [i64], fin: bool) -> [u8]:
     _qfac_stream_frame(0, offset, packed(numbers), fin)
 
@@ -107,23 +114,95 @@ describe "a QUIC connection that gets frames":
         receive(s, 0, packed([26, 1, 2, 3, 4, 5, 6, 7, 8]))
         expect(sent(s)).to_equal("ack 0-0 27/8")
 
-    it "ends the connection on frames that a client must not send":
+    it "ends the connection on frames that a client must not send, and says why":
+        # The frame, and the error code of the CONNECTION_CLOSE that answers it.
         for bad in [
-            # An ACK for a packet that was not sent, no frame at all is below.
-            [2, 0, 0, 0, 0], [2, 9, 0, 0, 0],
+            # An ACK for a packet that was not sent.
+            ([2, 0, 0, 0, 0], 10), ([2, 9, 0, 0, 0], 10),
             # HANDSHAKE_DONE, NEW_TOKEN, CRYPTO, RETIRE_CONNECTION_ID, an unknown type, a malformed frame.
-            [30], [7, 1, 1], [6, 0, 1, 1], [25, 0], [31], [10, 0, 9],
+            ([30], 10), ([7, 1, 1], 10), ([6, 0, 1, 1], 10), ([25, 0], 10), ([31], 7), ([10, 0, 9], 7),
+            # MAX_STREAMS of 2^60 + 1.
+            ([18, 208, 0, 0, 0, 0, 0, 0, 1], 7),
             # Data on streams of the server: one that it has not opened, one that only it can use.
-            [10, 1, 1, 1], [10, 3, 1, 1],
-            # CONNECTION_CLOSE.
-            [29, 0, 0]
+            ([10, 1, 1, 1], 5), ([10, 3, 1, 1], 5),
+            # RESET_STREAM on those, STOP_SENDING on a stream that only the client sends on.
+            ([4, 1, 0, 0], 5), ([4, 3, 0, 0], 5), ([5, 2, 0], 5), ([5, 3, 0], 5)
         ]:
             var s = open_session()
-            receive(s, 0, packed(bad + [0, 0]))
-            expect("{bad}: {s.closed} {sent(s)}").to_equal("{bad}: true ")
+            receive(s, 0, packed(bad.0 + [0, 0]))
+            expect("{bad.0}: {s.closed} {last_words(s)}").to_equal("{bad.0}: true 28 {bad.1} 0 0")
         var empty = open_session()
         receive(empty, 0, [])
-        expect(empty.closed).to_equal(true)
+        expect("{empty.closed} {last_words(empty)}").to_equal("true 28 10 0 0")
+
+    it "does not answer CONNECTION_CLOSE":
+        for one in [[28, 0, 0, 0], [29, 0, 0]]:
+            var s = open_session()
+            receive(s, 0, packed(one))
+            expect("{s.closed} {last_words(s)}").to_equal("true ")
+
+    it "tells the error of an application only in 1-RTT packets, and nothing to a stranger":
+        var s = open_session()
+        _qfac_end(s, 258, true)
+        # 258 takes two bytes.
+        expect(last_words(s)).to_equal("29 65 2 0")
+        for one in [(0, "28 12 0 0"), (-1, "")]:
+            var early = open_session()
+            early.established = false
+            early.peer_validated = false
+            early.bytes_received = 1200
+            early.crypto.initial_largest_pn = one.0
+            _qfac_end(early, 258, true)
+            expect(listed(_qfac_payload(early, early.initial).0)).to_equal(one.1)
+            expect(last_words(early)).to_equal("")
+
+    it "counts a stream that ends before its data comes once":
+        # Nine streams of 60000 bytes, each with its end first.
+        var s = open_session()
+        for i in 0..9:
+            receive(s, 2 * i, _qfac_stream_frame(4 * i, 60000, [], true))
+            receive(s, 2 * i + 1, _qfac_stream_frame(4 * i, 0, filled(1, 60000), false))
+        expect("{s.closed} {s.stream_bytes}").to_equal("false 540000")
+        var again = open_session()
+        for i in 0..18: receive(again, i, part(60000, [], true))
+        expect("{again.closed} {again.stream_bytes}").to_equal("false 60000")
+
+    it "takes RESET_STREAM as the end of a stream, with its size":
+        var s = open_session()
+        receive(s, 0, part(0, [1, 2], false) + part(5, [6], false))
+        expect(events(s)).to_equal("0:1,2")
+        # Stream 0, error 9, 100 bytes in all.
+        receive(s, 1, packed([4, 0, 9, 64, 100]))
+        expect("{s.closed} {s.stream_bytes} {s.pending_events[0].closed} {events(s)}").to_equal("false 100 true 0:")
+        # What comes late, and the frame again, change nothing.
+        receive(s, 2, part(2, [3], false) + packed([4, 0, 9, 64, 100]))
+        expect("{s.closed} {s.stream_bytes} {events(s)}").to_equal("false 100 ")
+        # The server can still answer.
+        expect(_qfac_stream_out(s, 0, packed([1]), true)).to_equal(1)
+        # Below what came: FINAL_SIZE_ERROR; beyond the window: FLOW_CONTROL_ERROR.
+        for bad in [([4, 0, 0, 5], 6), ([4, 0, 0, 128, 1, 0, 1], 3)]:
+            var other = open_session()
+            receive(other, 0, part(5, [6], false))
+            receive(other, 1, packed(bad.0))
+            expect("{other.closed} {last_words(other)}").to_equal("true 28 {bad.1} 0 0")
+
+    it "answers STOP_SENDING with RESET_STREAM and drops what waits for that stream":
+        var s = open_session()
+        receive(s, 0, part(0, [1], true) + _qfac_stream_frame(4, 0, packed([1]), true))
+        expect(_qfac_stream_out(s, 0, filled(5, 1500), false)).to_equal(1500)
+        expect(_qfac_stream_out(s, 4, packed([7]), true)).to_equal(1)
+        receive(s, 1, packed([5, 0, 9]))
+        receive(s, 2, packed([5, 0, 9]))
+        # ACK of 0 to 2, the answer on stream 4, RESET_STREAM of stream 0 with error 9 and 1500 bytes.
+        expect(listed(_qfac_payload(s, s.app).0)).to_equal("2 2 0 0 2 11 4 1 7 4 0 9 69 220")
+        expect(_qfac_stream_out(s, 0, packed([1]), false)).to_equal(-1)
+
+    it "sends nothing after the end of a stream, or on one that is not there to answer":
+        var s = open_session()
+        receive(s, 0, part(0, [1], false) + _qfac_stream_frame(2, 0, packed([1]), false))
+        expect(_qfac_stream_out(s, 0, packed([1]), true)).to_equal(1)
+        for id in [0, 2, 4]:
+            expect("{id}: {_qfac_stream_out(s, id, packed([1]), true)}").to_equal("{id}: -1")
 
 describe "stream data out of order":
     it "waits for a gap, keeps each byte once and reports the end after all of it":
@@ -239,3 +318,18 @@ describe "the first packets of a client":
             "6: \n" +
             "7: 1200 bytes: ack 7-7,5-5 6 0 + handshake packet\n" +
             "8: 50 bytes: ack 7-8,5-5")
+
+    it "reads only packets for this connection, of the first sender, and three bad ones for each datagram":
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=jit", compiler, "run", "test/fixtures/http3/bad_packets.spl"], 120000)
+        expect("{code} {out.trim()}").to_equal(
+            "0 another connection id: read none, 0 bytes counted\n" +
+            "1501 bytes: read none, 0 bytes counted\n" +
+            "1500 bytes: read 0, 1500 bytes counted\n" +
+            "behind 2 bad packets: read 1, 2700 bytes counted\n" +
+            "behind 3 bad packets: read 1, 3900 bytes counted\n" +
+            "another source id: read 1, 5100 bytes counted\n" +
+            "the first source id: read 4, 6300 bytes counted\n" +
+            # Reserved bits: CONNECTION_CLOSE with PROTOCOL_VIOLATION.
+            "reserved bits: closed true, answer 28 10 0 0\n" +
+            "idle time: -1, then true, closed false, later true")

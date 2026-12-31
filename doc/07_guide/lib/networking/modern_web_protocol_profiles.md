@@ -48,11 +48,12 @@ body when a response header is not a valid field.
 Public header parsing is structural only. `quic/quic_connection.spl` owns a
 connection: it opens, reads and makes protected packets. All frames of RFC 9000
 are parsed; a malformed or forbidden one, and an ACK for a packet that was not
-sent, end the connection. A packet that asks for it is acknowledged at once, with
+sent, end the connection with CONNECTION_CLOSE, once. A packet that asks for it is acknowledged at once, with
 the ranges of the last 62 packet numbers.
 
 What an unknown sender can cause is bounded. A datagram below 1200 bytes, another
 version than 1 or a packet that fails authentication gets no answer and no state.
+A datagram above 1500 bytes is dropped, and the rest of one after three bad packets.
 Before a Handshake packet arrives, the server sends at most three times the bytes
 it got. A connection keeps at most 16 KiB of ClientHello, 128 gaps for each
 stream, 64 KiB for each stream, 100 streams of each direction and 1 MiB in all;
@@ -60,6 +61,12 @@ these limits are the announced ones, and more ends the connection.
 
 The interpreter needs seconds for the cipher of a packet. Specs of whole exchanges
 run a program of `test/fixtures/http3` as compiled code.
+
+`H3Server` listens again when its connection ends, for whatever reason: call
+`h3_server_process` until you close the server. A client that has not finished its
+handshake is left after 10 seconds, and gives way to a new one after one second if
+its address is not proven. `h3_server_respond` returns an error when the client gets
+no answer, for example for more than 65536 bytes.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise
 H3. Missing are repeated packets, more than 100 streams on a connection

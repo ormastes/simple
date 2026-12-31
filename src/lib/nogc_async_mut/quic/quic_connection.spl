@@ -22,12 +22,13 @@ use std.io.quic.quic_crypto.{
 }
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
 use std.io.quic.quic_tls13.{
-    QuicTls13Config, QuicTls13Machine, QuicTls13FlightChunk,
+    QUIC_MAX_DATAGRAM, QuicTls13Config, QuicTls13Machine, QuicTls13FlightChunk,
     quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
 }
 use std.common.binary_inspect.{hex_to_bytes}
 use std.common.string_core.{text_to_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
 
 # ============================================================================
@@ -119,6 +120,8 @@ class _QuicSpace:
 class _QuicLiveSess:
     local_cid: [u8]
     remote_cid: [u8]
+    # The first Initial packet of the peer fixes its connection id.
+    remote_cid_known: bool
     is_server: bool
     established: bool
     closed: bool
@@ -159,6 +162,20 @@ val QUIC_MAX_STREAMS: i64 = 100
 # A ClientHello comes from an unknown sender, a certificate chain does not.
 val QUIC_MAX_SERVER_CRYPTO: i64 = 16384
 val QUIC_MAX_CLIENT_CRYPTO: i64 = 65536
+# Packets of one datagram that can fail authentication; the rest is dropped.
+val QUIC_MAX_BAD_PACKETS: i64 = 3
+# Error codes of CONNECTION_CLOSE (RFC 9000 §20.1).
+val QUIC_INTERNAL_ERROR: i64 = 0x01
+val QUIC_FLOW_CONTROL_ERROR: i64 = 0x03
+val QUIC_STREAM_LIMIT_ERROR: i64 = 0x04
+val QUIC_STREAM_STATE_ERROR: i64 = 0x05
+val QUIC_FINAL_SIZE_ERROR: i64 = 0x06
+val QUIC_FRAME_ENCODING_ERROR: i64 = 0x07
+val QUIC_PROTOCOL_VIOLATION: i64 = 0x0a
+val QUIC_APPLICATION_ERROR: i64 = 0x0c
+val QUIC_CRYPTO_BUFFER_EXCEEDED: i64 = 0x0d
+# TLS alert 40, handshake_failure.
+val QUIC_HANDSHAKE_FAILURE: i64 = 0x0128
 
 var _QSESS: Dict<i64, _QuicLiveSess> = {}
 var _QNEXT: i64 = 1
@@ -215,7 +232,7 @@ fn _qfac_space(level: QuicEncryptionLevel) -> _QuicSpace:
 
 fn _qfac_session(cfg: QuicTls13Config, remote_cid: [u8], crypto: QuicCryptoState, tls: QuicTls13Machine?) -> _QuicLiveSess:
     _QuicLiveSess(
-        local_cid: cfg.local_cid, remote_cid: remote_cid, is_server: cfg.is_server, established: false,
+        local_cid: cfg.local_cid, remote_cid: remote_cid, remote_cid_known: false, is_server: cfg.is_server, established: false,
         closed: false, handshake_done_sent: false, max_idle_ms: cfg.max_idle_timeout_ms,
         idle_deadline_ms: 0, crypto: crypto, tls: tls, streams: {}, outgoing: [], pending_events: [],
         initial: _qfac_space(QuicEncryptionLevel.Initial),
@@ -243,8 +260,37 @@ fn _qfac_decode_cid(scid: text) -> [u8]:
         i = i + 1
     out
 
-fn _qfac_cancel(mut s: _QuicLiveSess):
+fn _qfac_fail(mut s: _QuicLiveSess, code: i64):
+    """End the connection and tell the peer this error."""
+    _qfac_end(s, code, false)
+
+fn _qfac_end(mut s: _QuicLiveSess, code: i64, by_application: bool):
+    """End the connection. The next packets that are made tell the peer why, unless
+    a server has not authenticated any packet of it."""
+    if s.closed:
+        return
+    val was_established = s.established
     s.closed = true
+    s.established = false
+    s.streams = {}
+    s.outgoing = []
+    s.tls = None
+    for space in [s.initial, s.handshake, s.app]:
+        space.ack_due = false
+        space.unsent = []
+        if _qfac_is_app(space.level) == was_established and (not s.is_server or s.peer_validated or s.crypto.initial_largest_pn >= 0):
+            # What the application says stays private until 1-RTT packets (§10.2.3).
+            var frame: [u8] = [if by_application and was_established: 0x1du8 else: 0x1cu8]
+            _qfac_append(frame, quic_varint_encode(if by_application and not was_established: QUIC_APPLICATION_ERROR else: code))
+            _qfac_append(frame, if by_application and was_established: [0u8] else: [0u8, 0u8])
+            space.unsent.push(frame)
+
+fn _qfac_cancel(mut s: _QuicLiveSess):
+    """End the connection without a word: the peer has closed it, or is silent."""
+    s.closed = true
+    for space in [s.initial, s.handshake, s.app]:
+        space.ack_due = false
+        space.unsent = []
     s.established = false
     s.streams = {}
     s.outgoing = []
@@ -343,12 +389,16 @@ fn _qfac_send(mut s: _QuicLiveSess):
             if payload.len() == 0:
                 break
             s.outgoing.push(_qfac_seal(s, space.level, payload, keys, size))
+    if s.closed:
+        val last = s.outgoing
+        _qfac_cancel(s)
+        s.outgoing = last
 
 fn _qfac_proc_crypto(mut s: _QuicLiveSess, space: _QuicSpace, data: [u8], off: i64):
     val level = space.level
     val is_init = _qfac_is_init(level)
     if off + data.len() > (if s.is_server: QUIC_MAX_SERVER_CRYPTO else: QUIC_MAX_CLIENT_CRYPTO) or space.crypto_in.ahead.len() >= QUIC_MAX_GAPS:
-        _qfac_cancel(s)
+        _qfac_fail(s, QUIC_CRYPTO_BUFFER_EXCEEDED)
         return
     val fresh = space.crypto_in.receive_data(data, off)
     space.crypto_in.recv_buffer = []
@@ -366,7 +416,7 @@ fn _qfac_proc_crypto(mut s: _QuicLiveSess, space: _QuicSpace, data: [u8], off: i
         consumed = s.crypto.handshake_crypto_consumed
     val ext = extract_raw_handshake_messages(stream, consumed)
     if ext.error.len() > 0:
-        _qfac_cancel(s)
+        _qfac_fail(s, QUIC_HANDSHAKE_FAILURE)
         return
     if is_init:
         s.crypto.initial_crypto_consumed = ext.new_pos
@@ -380,7 +430,7 @@ fn _qfac_proc_crypto(mut s: _QuicLiveSess, space: _QuicSpace, data: [u8], off: i
             s.tls = nm
             s.crypto.tls_state = nm.tls_state
             if step.error.len() > 0:
-                _qfac_cancel(s)
+                _qfac_fail(s, QUIC_HANDSHAKE_FAILURE)
                 return
             if step.install_handshake_keys:
                 s.crypto.client_handshake_keys = step.client_hs_keys
@@ -405,37 +455,95 @@ fn _qfac_proc_crypto(mut s: _QuicLiveSess, space: _QuicSpace, data: [u8], off: i
                         s.app.unsent.push([0x1eu8])
         i = i + 1
 
-fn _qfac_stream_in(mut s: _QuicLiveSess, f: QuicWireFrame):
-    val end = f.offset + f.data.len()
-    val from_peer = (f.id & 0x01) == (if s.is_server: 0 else: 1)
-    # On a stream of this side the peer can only answer, if it has two directions.
-    if not from_peer and ((f.id & 0x02) != 0 or not s.streams.contains(f.id)):
-        _qfac_cancel(s)
-        return
-    if f.id / 4 >= QUIC_MAX_STREAMS or end > QUIC_STREAM_WINDOW:
-        _qfac_cancel(s)
-        return
-    if not s.streams.contains(f.id):
-        s.streams[f.id] = QuicStream.create(f.id, QUIC_STREAM_WINDOW)
-    val st = s.streams[f.id]
+fn _qfac_is_of_peer(s: _QuicLiveSess, id: i64) -> bool:
+    (id & 0x01) == (if s.is_server: 0 else: 1)
+
+fn _qfac_may_use(mut s: _QuicLiveSess, id: i64, peer_sends: bool) -> bool:
+    """Whether the peer may name this stream in a frame about the data that it sends,
+    or gets. Opens the stream; a wrong one ends the connection."""
+    val is_of_peer = _qfac_is_of_peer(s, id)
+    if ((id & 0x02) != 0 and is_of_peer != peer_sends) or (not is_of_peer and not s.streams.contains(id)):
+        _qfac_fail(s, QUIC_STREAM_STATE_ERROR)
+        return false
+    if id / 4 >= QUIC_MAX_STREAMS:
+        _qfac_fail(s, QUIC_STREAM_LIMIT_ERROR)
+        return false
+    if not s.streams.contains(id):
+        s.streams[id] = QuicStream.create(id, QUIC_STREAM_WINDOW)
+    true
+
+fn _qfac_count(mut s: _QuicLiveSess, st: QuicStream, end: i64, is_final: bool) -> bool:
+    """Count what a stream has up to this offset, each byte once. False when that is
+    too much, or when the end of the stream moves (RFC 9000 §4.5)."""
+    if (st.final_size >= 0 and (end > st.final_size or (is_final and end != st.final_size))) or (is_final and end < st.recv_end):
+        _qfac_fail(s, QUIC_FINAL_SIZE_ERROR)
+        return false
     if end > st.recv_end:
         s.stream_bytes = s.stream_bytes + end - st.recv_end
-    # The end of a stream does not move, and no data comes after it (§4.5).
-    val moves_end = (st.final_size >= 0 and (end > st.final_size or (f.fin and end != st.final_size))) or (f.fin and end < st.recv_end)
-    if moves_end or s.stream_bytes > QUIC_CONNECTION_WINDOW or st.ahead.len() >= QUIC_MAX_GAPS:
-        _qfac_cancel(s)
+        st.recv_end = end
+    if end > QUIC_STREAM_WINDOW or s.stream_bytes > QUIC_CONNECTION_WINDOW:
+        _qfac_fail(s, QUIC_FLOW_CONTROL_ERROR)
+        return false
+    true
+
+fn _qfac_event(mut s: _QuicLiveSess, id: i64, data: [u8], fin: bool, closed: bool):
+    for event in s.pending_events:
+        if event.stream_id == id:
+            _qfac_append(event.data, data)
+            event.fin = event.fin or fin
+            event.closed = event.closed or closed
+            return
+    s.pending_events.push(QuicStreamEventItem(stream_id: id, data: data, fin: fin, closed: closed))
+
+fn _qfac_stream_in(mut s: _QuicLiveSess, f: QuicWireFrame):
+    if not _qfac_may_use(s, f.id, true):
+        return
+    val st = s.streams[f.id]
+    val end = f.offset + f.data.len()
+    if not _qfac_count(s, st, end, f.fin):
+        return
+    if st.ahead.len() >= QUIC_MAX_GAPS:
+        _qfac_fail(s, QUIC_INTERNAL_ERROR)
         return
     val fresh = st.receive_data(f.data, f.offset)
     val fin = st.receive_fin(if f.fin: end else: st.final_size)
-    if fresh.len() == 0 and not fin:
+    if fresh.len() > 0 or fin:
+        _qfac_event(s, f.id, fresh, fin, fin and st.is_closed())
+
+fn _qfac_reset_in(mut s: _QuicLiveSess, f: QuicWireFrame):
+    """RESET_STREAM: the peer gives up what it was sending."""
+    if not _qfac_may_use(s, f.id, true):
         return
-    for event in s.pending_events:
-        if event.stream_id == f.id:
-            _qfac_append(event.data, fresh)
-            event.fin = event.fin or fin
-            event.closed = event.fin and st.is_closed()
-            return
-    s.pending_events.push(QuicStreamEventItem(stream_id: f.id, data: fresh, fin: fin, closed: fin and st.is_closed()))
+    val st = s.streams[f.id]
+    if not _qfac_count(s, st, f.offset, true) or st.remote_finished():
+        return
+    st.final_size = f.offset
+    st.ahead = []
+    st.recv_buffer = []
+    st.apply_event(StreamEvent.RemoteFinished)
+    _qfac_event(s, f.id, [], false, true)
+
+fn _qfac_stop_in(mut s: _QuicLiveSess, f: QuicWireFrame):
+    """STOP_SENDING: the peer does not read what this side sends; answer with
+    RESET_STREAM, once (§3.5)."""
+    if not _qfac_may_use(s, f.id, false):
+        return
+    val st = s.streams[f.id]
+    if st.send_reset:
+        return
+    st.send_reset = true
+    var rest: [[u8]] = []
+    for frame in s.app.unsent:
+        val one = quic_wire_frame(frame, 0)
+        if one.kind < 0x08 or one.kind > 0x0f or one.id != f.id:
+            rest.push(frame)
+    var reset: [u8] = [0x04u8]
+    for number in [f.id, f.code, st.send_offset]:
+        _qfac_append(reset, quic_varint_encode(number))
+    rest.push(reset)
+    s.app.unsent = rest
+    if not st.local_finished():
+        st.apply_event(StreamEvent.LocalFinished)
 
 fn _qfac_frames_in(mut s: _QuicLiveSess, space: _QuicSpace, payload: [u8]):
     """Every frame of an authenticated packet. A frame that is malformed or not
@@ -444,47 +552,67 @@ fn _qfac_frames_in(mut s: _QuicLiveSess, space: _QuicSpace, payload: [u8]):
     var asks_for_ack = false
     var pos: i64 = 0
     if payload.len() == 0:
-        _qfac_cancel(s)
+        _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
     while pos < payload.len() and not s.closed:
         val f = quic_wire_frame(payload, pos)
-        if f.next < 0 or (not is_app and not quic_frame_is_for_handshake(f.kind)):
-            _qfac_cancel(s)
+        if f.next < 0:
+            _qfac_fail(s, QUIC_FRAME_ENCODING_ERROR)
+            return
+        if not is_app and not quic_frame_is_for_handshake(f.kind):
+            _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
             return
         pos = f.next
         asks_for_ack = asks_for_ack or quic_frame_asks_for_ack(f.kind)
         if f.kind == 0x02 or f.kind == 0x03:
             # Only what was sent can be acknowledged (§13.1).
             if f.acked[0].1 >= _qfac_next_number(s, space.level):
-                _qfac_cancel(s)
+                _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
         elif f.kind == 0x06 and not is_app:
             _qfac_proc_crypto(s, space, f.data, f.offset)
         elif f.kind >= 0x08 and f.kind <= 0x0f:
             _qfac_stream_in(s, f)
+        elif f.kind == 0x04:
+            _qfac_reset_in(s, f)
+        elif f.kind == 0x05:
+            _qfac_stop_in(s, f)
         elif f.kind == 0x1a:
             if space.unsent.len() < QUIC_MAX_OUTGOING_PACKETS:
                 space.unsent.push([0x1bu8] + f.data)
-        elif f.kind == 0x1c or f.kind == 0x1d or f.kind == 0x19:
-            # The peer closes, or gives up a connection id: there is only the one in use.
+        elif f.kind == 0x1c or f.kind == 0x1d:
             _qfac_cancel(s)
+        elif f.kind == 0x19:
+            # The peer gives up a connection id: there is only the one in use.
+            _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
         elif f.kind == 0x1e or f.kind == 0x07 or f.kind == 0x06:
             # Only a server sends these: HANDSHAKE_DONE, NEW_TOKEN and session tickets.
             if s.is_server:
-                _qfac_cancel(s)
+                _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
             elif f.kind == 0x1e:
                 s.crypto.client_handshake_keys = None
                 s.crypto.server_handshake_keys = None
     if asks_for_ack and not s.closed:
         space.ack_due = true
 
+fn _qfac_is_for(s: _QuicLiveSess, data: [u8], offset: i64, is_long: bool) -> bool:
+    """Whether the packet at this offset names the connection id of this side."""
+    val at = offset + (if is_long: 6 else: 1)
+    if at + s.local_cid.len() > data.len() or (is_long and data[offset + 5].to_i64() != s.local_cid.len()):
+        return false
+    for i in 0..s.local_cid.len():
+        if data[at + i] != s.local_cid[i]:
+            return false
+    true
+
 fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
-    if s.closed or data.len() == 0:
+    if s.closed or data.len() == 0 or data.len() > QUIC_MAX_DATAGRAM:
         return
     if now_ms > 0 and s.idle_deadline_ms > 0 and now_ms >= s.idle_deadline_ms:
         _qfac_cancel(s)
         return
-    s.bytes_received = s.bytes_received + data.len()
+    var is_counted = false
+    var bad: i64 = 0
     var next: i64 = 0
-    while next < data.len() and not s.closed:
+    while next < data.len() and not s.closed and bad < QUIC_MAX_BAD_PACKETS:
         val offset = next
         val first = data[offset].to_i64()
         val is_long = (first & 0x80) != 0
@@ -492,6 +620,11 @@ fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
         if length <= 0:
             break
         next = offset + length
+        if not _qfac_is_for(s, data, offset, is_long):
+            continue
+        if not is_counted:
+            is_counted = true
+            s.bytes_received = s.bytes_received + data.len()
         val kind = (first >> 4) & 0x03
         # 0-RTT packets are not accepted.
         if is_long and kind != 0x00 and kind != 0x02:
@@ -504,19 +637,26 @@ fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
             continue
         val seen = _qfac_seen(s, space.level)
         match unprotect_quic_packet(data, offset, s.local_cid.len(), keys, seen.0):
-            case Err(_): continue
+            case Err(_): bad = bad + 1
             case Ok(pkt):
+                if is_long and s.remote_cid_known and pkt.src_conn_id != s.remote_cid:
+                    bad = bad + 1
+                    continue
                 val (is_new, largest, mask) = quic_pn_replay_check(seen.0, seen.1, pkt.packet_number)
                 if not is_new:
+                    bad = bad + 1
                     continue
+                if pkt.reserved != 0:
+                    _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
+                    return
                 if not is_long:
                     s.crypto.app_largest_pn = largest
                     s.crypto.app_pn_mask = mask
                 elif kind == 0x00:
                     s.crypto.initial_largest_pn = largest
                     s.crypto.initial_pn_mask = mask
-                    if s.remote_cid.len() == 0:
-                        s.remote_cid = pkt.src_conn_id
+                    s.remote_cid = pkt.src_conn_id
+                    s.remote_cid_known = true
                     if s.tls.is_some():
                         var tm = s.tls
                         if tm.cfg.expected_peer_cid.len() == 0:
@@ -539,6 +679,11 @@ fn _qfac_stream_out(mut s: _QuicLiveSess, stream_id: i64, data: [u8], fin: bool)
         return -1
     if s.app.unsent.len() >= QUIC_MAX_OUTGOING_PACKETS or _qfac_keys(s, s.app.level, s.is_server).is_none():
         return -1
+    # A stream of the peer can be answered when it exists and has two directions.
+    if _qfac_is_of_peer(s, stream_id) and ((stream_id & 0x02) != 0 or not s.streams.contains(stream_id)):
+        return -1
+    if s.streams.contains(stream_id) and s.streams[stream_id].local_finished():
+        return -1
     if not s.streams.contains(stream_id):
         s.streams[stream_id] = QuicStream.create(stream_id, QUIC_STREAM_WINDOW)
     val st = s.streams[stream_id]
@@ -554,15 +699,26 @@ fn _qfac_stream_out(mut s: _QuicLiveSess, stream_id: i64, data: [u8], fin: bool)
         st.apply_event(StreamEvent.LocalFinished)
     data.len()
 
-fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
-    _qfac_feed_sess_at(s, data, 0)
+fn _qfac_now() -> i64:
+    """Milliseconds of a clock that does not jump, never 0."""
+    time_now_monotonic_ms() + 1
+
+fn _qfac_is_full() -> bool:
+    """Whether no session can be added, without those whose last words nobody took."""
+    if _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS:
+        for h in _QSESS.keys():
+            if _QSESS[h].closed:
+                _QSESS.remove(h)
+    _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS
+
+fn _qfac_release(h: i64, s: _QuicLiveSess):
+    """Forget a closed session once its events and its last packets are taken."""
+    val waits = s.initial.unsent.len() + s.handshake.unsent.len() + s.app.unsent.len()
+    if s.closed and s.pending_events.len() + s.outgoing.len() + waits == 0:
+        _QSESS.remove(h)
 
 fn _qfac_sync(h: i64, s: _QuicLiveSess) -> QuicConnection:
-    if s.closed:
-        if _QSESS.contains(h):
-            _QSESS.remove(h)
-    else:
-        _QSESS[h] = s
+    _qfac_release(h, s)
     QuicConnection { handle: h, is_server: s.is_server, established: s.established, closed: s.closed }
 
 # ============================================================================
@@ -577,7 +733,7 @@ pub fn quic_connection_is_usable(conn: QuicConnection) -> bool:
 pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
     if not quic_provider_is_usable(quic_provider_check()):
         return _qfac_closed(true)
-    if _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS:
+    if _qfac_is_full():
         return _qfac_closed(true)
     val cid = _qfac_decode_cid(scid)
     if cid.len() == 0 or config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
@@ -607,7 +763,7 @@ pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
 pub fn quic_connect(server_name: text, scid: text, config: QuicConfig) -> QuicConnection:
     if not quic_provider_is_usable(quic_provider_check()):
         return _qfac_closed(false)
-    if _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS:
+    if _qfac_is_full():
         return _qfac_closed(false)
     val cid = _qfac_decode_cid(scid)
     val host = if server_name.len() > 0: server_name else: config.server_name
@@ -640,7 +796,7 @@ pub fn quic_feed_udp_bytes(conn: QuicConnection, data: [u8]) -> QuicConnection:
     if not quic_connection_is_usable(conn):
         return _qfac_closed(conn.is_server)
     var s = _QSESS[conn.handle]
-    _qfac_feed_sess(s, data)
+    _qfac_feed_sess_at(s, data, _qfac_now())
     _qfac_sync(conn.handle, s)
 
 @allow(primitive_api)
@@ -650,7 +806,8 @@ pub fn quic_feed_udp(conn: QuicConnection, data: text, len: i64) -> QuicConnecti
     quic_feed_udp_bytes(conn, text_to_bytes(data))
 
 pub fn quic_get_outgoing_bytes(conn: QuicConnection) -> QuicOutgoingBytes:
-    if not quic_connection_is_usable(conn):
+    # A closed connection still has its last packets to send.
+    if not _QSESS.contains(conn.handle):
         return QuicOutgoingBytes { conn: _qfac_closed(conn.is_server), packets: [] }
     var s = _QSESS[conn.handle]
     _qfac_send(s)
@@ -669,7 +826,8 @@ pub fn quic_get_outgoing(conn: QuicConnection) -> QuicOutgoing:
     QuicOutgoing { conn: res.conn, data: txt, data_len: first.len() }
 
 pub fn quic_take_stream_events(conn: QuicConnection) -> (QuicConnection, [QuicStreamEventItem]):
-    if not quic_connection_is_usable(conn):
+    # What came before the end of the connection is still there.
+    if not _QSESS.contains(conn.handle):
         return (_qfac_closed(conn.is_server), [])
     var s = _QSESS[conn.handle]
     val evs = s.pending_events
@@ -719,11 +877,13 @@ pub fn quic_stream_send(conn: QuicConnection, stream_id: i64, data: text, fin: b
     quic_stream_send_bytes(conn, stream_id, text_to_bytes(data), fin)
 
 pub fn quic_close(conn: QuicConnection, _reason: text) -> QuicConnection:
-    if conn.handle > 0 and _QSESS.contains(conn.handle):
-        var s = _QSESS[conn.handle]
-        _qfac_cancel(s)
-        _QSESS.remove(conn.handle)
-    _qfac_closed(conn.is_server)
+    """End the connection. Send what quic_get_outgoing_bytes still returns for it."""
+    if conn.handle <= 0 or not _QSESS.contains(conn.handle):
+        return _qfac_closed(conn.is_server)
+    var s = _QSESS[conn.handle]
+    _qfac_end(s, 0, true)
+    s.pending_events = []
+    _qfac_sync(conn.handle, s)
 
 @allow(primitive_api)
 pub fn quic_check_timeout_at(conn: QuicConnection, now_ms: i64) -> QuicConnection:
@@ -737,7 +897,7 @@ pub fn quic_check_timeout_at(conn: QuicConnection, now_ms: i64) -> QuicConnectio
 pub fn quic_check_timeout(conn: QuicConnection) -> QuicConnection:
     if not quic_connection_is_usable(conn):
         return _qfac_closed(conn.is_server)
-    conn
+    quic_check_timeout_at(conn, _qfac_now())
 
 @allow(primitive_api)
 pub fn quic_timeout_millis_at(conn: QuicConnection, now_ms: i64) -> i64:
@@ -750,26 +910,37 @@ pub fn quic_timeout_millis_at(conn: QuicConnection, now_ms: i64) -> i64:
     if rem < 0: 0 else: rem
 
 pub fn quic_timeout_millis(conn: QuicConnection) -> i64:
-    quic_timeout_millis_at(conn, 0)
+    quic_timeout_millis_at(conn, _qfac_now())
 
 # Internal handle-typed helpers for H3Server so co-importing io.quic.quic_udp_transport
 # does not trip the seed interpreter's cross-module QuicConnection rename mismatch.
-fn quic_handle_feed(handle: i64, data: [u8]) -> (bool, bool):
+fn quic_handle_feed(handle: i64, data: [u8]) -> bool:
+    """Read a datagram. False, and the session is gone, when a server has not
+    authenticated any packet yet: the sender did not know the keys that it names."""
     if handle <= 0 or not _QSESS.contains(handle):
-        return (false, true)
+        return false
     var s = _QSESS[handle]
-    if s.closed:
+    _qfac_feed_sess_at(s, data, _qfac_now())
+    if s.is_server and s.crypto.initial_largest_pn < 0:
         _QSESS.remove(handle)
-        return (false, true)
-    _qfac_feed_sess(s, data)
-    val est = s.established
-    # Whoever sent the first packet did not know the keys that it names.
-    val closed = s.closed or (s.is_server and s.crypto.initial_largest_pn < 0)
-    if closed:
-        _QSESS.remove(handle)
-    else:
-        _QSESS[handle] = s
-    (est, closed)
+        return false
+    true
+
+fn quic_handle_is_established(handle: i64) -> bool:
+    _QSESS.contains(handle) and _QSESS[handle].established
+
+fn quic_handle_is_validated(handle: i64) -> bool:
+    """Whether the address of the peer is proven."""
+    _QSESS.contains(handle) and _QSESS[handle].peer_validated
+
+fn quic_handle_expire(handle: i64) -> bool:
+    """End the session when its idle time is over. Whether it is closed."""
+    if not _QSESS.contains(handle):
+        return true
+    var s = _QSESS[handle]
+    if s.idle_deadline_ms > 0 and _qfac_now() >= s.idle_deadline_ms:
+        _qfac_cancel(s)
+    s.closed
 
 fn quic_handle_take_outgoing(handle: i64) -> [[u8]]:
     if handle <= 0 or not _QSESS.contains(handle):
@@ -778,7 +949,6 @@ fn quic_handle_take_outgoing(handle: i64) -> [[u8]]:
     _qfac_send(s)
     val pkts = s.outgoing
     s.outgoing = []
-    _QSESS[handle] = s
     pkts
 
 fn quic_handle_take_events(handle: i64) -> [QuicStreamEventItem]:
@@ -787,7 +957,6 @@ fn quic_handle_take_events(handle: i64) -> [QuicStreamEventItem]:
     var s = _QSESS[handle]
     val evs = s.pending_events
     s.pending_events = []
-    _QSESS[handle] = s
     evs
 
 fn quic_handle_send_bytes(handle: i64, stream_id: i64, data: [u8], fin: bool) -> i64:
@@ -795,11 +964,15 @@ fn quic_handle_send_bytes(handle: i64, stream_id: i64, data: [u8], fin: bool) ->
         return -1
     _qfac_stream_out(_QSESS[handle], stream_id, data, fin)
 
-fn quic_handle_close(handle: i64):
+fn quic_handle_close(handle: i64, code: i64):
+    """End the session with this error code of the application."""
     if handle > 0 and _QSESS.contains(handle):
-        var s = _QSESS[handle]
-        _qfac_cancel(s)
+        _qfac_end(_QSESS[handle], code, true)
+
+fn quic_handle_drop(handle: i64):
+    if _QSESS.contains(handle):
         _QSESS.remove(handle)
 
-export quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events
-export quic_handle_send_bytes, quic_handle_close
+export quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events, quic_handle_send_bytes
+export quic_handle_is_established, quic_handle_is_validated, quic_handle_expire, quic_handle_close, quic_handle_drop
+export QUIC_MAX_STREAM_FRAME_BYTES
