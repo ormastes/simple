@@ -1,0 +1,64 @@
+#!/bin/sh
+# Git Bash without `winsymlinks:nativestrict` copies the target of `ln -s`. The
+# authority contract test then examined a plain directory and reported that a
+# symbolic link had been admitted. Replay that `ln` on any host.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+contract=$root/test/01_unit/scripts/bootstrap_from_scratch_rust_authority_contract_test.shs
+tmp=$(mktemp -d)
+trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin" "$tmp/work"
+REAL_LN=$(command -v ln)
+export REAL_LN
+cat >"$tmp/bin/ln" <<'SH'
+#!/bin/sh
+[ "$1" = -s ] || exec "$REAL_LN" "$@"
+case "$LN_MODE:${MSYS:-}" in
+  strict:*winsymlinks:nativestrict*) exec "$REAL_LN" "$@" ;;
+  never:*winsymlinks:nativestrict*) exit 1 ;;
+esac
+case "$2" in /*) source=$2 ;; *) source=$(dirname -- "$3")/$2 ;; esac
+exec cp -R "$source" "$3"
+SH
+chmod +x "$tmp/bin/ln"
+
+run() {
+  rc=0
+  LN_MODE=$1 TMPDIR="$tmp/work" PATH="$tmp/bin:$PATH" MSYS= \
+    SIMPLE_HOST_FIXTURE=1 SIMPLE_HOST_FIXTURE_UNAME_S=MINGW64_NT-10.0 \
+    SIMPLE_HOST_FIXTURE_UNAME_M=x86_64 SIMPLE_HOST_FIXTURE_HAVE= \
+    sh "$2" >"$tmp/out" 2>&1 || rc=$?
+}
+
+# The replay itself must show the defect: put the bare `ln -s` back.
+bare=$tmp/contract.shs
+sed -e 's/^make_link \([^(]\)/ln -s \1/' -e "s|^root=.*|root='$root'|" \
+  "$contract" >"$bare"
+if ! grep -q '^ln -s ' "$bare"; then
+  echo 'ERROR: nothing was checked (the contract test has no make_link call)' >&2
+  exit 2
+fi
+run strict "$bare"
+if [ "$rc" -eq 0 ] ||
+  ! grep -Fqx 'FAIL: symlink authority target admitted' "$tmp/out"; then
+  echo "FAIL: a copying ln did not reproduce the defect (rc=$rc)" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+
+run strict "$contract"
+if [ "$rc" -ne 0 ]; then
+  echo "FAIL: the contract test does not ask for a real link (rc=$rc)" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+
+# A host that cannot make links has checked nothing: exit 2, never a pass.
+run never "$contract"
+if [ "$rc" -ne 2 ] ||
+  ! grep -Fq 'ERROR: this host cannot create a symbolic link' "$tmp/out"; then
+  echo "FAIL: a host without links did not end as not checked (rc=$rc)" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+echo 'PASS: copying ln refused, real link used, missing link support reported'
