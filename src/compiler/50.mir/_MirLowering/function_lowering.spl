@@ -638,6 +638,7 @@ impl MirLowering:
         self.fresh_text_temps = {}
         self.decoded_text_option_locals = {}
         self.erased_scalar_result_types = {}
+        self.any_tuple_views = {}
         self.exists_collection_locals = {}
         self.option_none_locals = {}
         self.empty_array_lit_locals = {}
@@ -1616,6 +1617,10 @@ impl MirLowering:
                         fn_tail_into_trait = true
                     else:
                         tail_plain_expected = declared_tail_return
+                        match declared_tail_return.kind:
+                            # Erased to i64 under SIMPLE_BOOTSTRAP=1 like an optional.
+                            case HirTypeKind.Any | HirTypeKind.Tuple(_): tail_return_type = declared_tail_return
+                            case _: ()
         match tail_return_type.kind:
             case HirTypeKind.Optional(tail_optional_inner):
                 if hir_type_is_plain_scalar(tail_optional_inner) and fn_.body.has and fn_.body.value != None:
@@ -1790,7 +1795,9 @@ impl MirLowering:
                             returned_tail_local = narrowed_tail
                 match tail_return_type.kind:
                     case HirTypeKind.Any:
-                        returned_tail_local = self.box_runtime_value(self.box_unit_for_any_v1(if fn_.body.has: self.returned_any_word_v1(fn_.body.value, tail_local) else: tail_local))
+                        returned_tail_local = self.box_runtime_value(if fn_.body.has: self.box_value_for_any_v1(self.returned_any_word_v1(fn_.body.value, tail_local), fn_.body.value) else: self.box_unit_for_any_v1(tail_local))
+                    case HirTypeKind.Tuple(_):
+                        returned_tail_local = self.tuple_of_any_v1(returned_tail_local, tail_return_type)
                     case HirTypeKind.TypeParam(_, _):
                         # `-> Any` and free/Dict-erased `-> T` share the tagged
                         # ABI boundary; non-Dict class-erased containers return
@@ -1973,7 +1980,7 @@ impl MirLowering:
                     case _: ()
         val text_rc_fn = if frees_structs: native_text_rc_v1(elem_released_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: elem_released_fn
         val frees_boxed_nums = (self.free_returned_structs or self.free_boxed_numbers) and not fn_is_noalloc
-        val num_rc_fn = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
+        val num_rc_fn = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names, self.locals_typed_v1(false), self.locals_typed_v1(true)) else: text_rc_fn
         var fn_result = if frees_boxed_nums: text_literal_box_v1(num_rc_fn) else: num_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
@@ -2956,6 +2963,7 @@ impl MirLowering:
             var tail_bool_position = false
             var tail_optional_position = false
             var tail_result_position = false
+            var tail_any_position = false
             if val tail_expected = expected_type:
                 match tail_expected.kind:
                     case HirTypeKind.Bool:
@@ -2964,6 +2972,8 @@ impl MirLowering:
                         tail_optional_position = true
                     case HirTypeKind.Result(_, _):
                         tail_result_position = true
+                    case HirTypeKind.Any:
+                        tail_any_position = true
                     case _:
                         ()
             var tail_coerced_to_bool = false
@@ -3003,7 +3013,7 @@ impl MirLowering:
                         # into a `-> Trait`, `bool`, `T?`, or `Result<T, E>` tail: keep the
                         # expected type so every arm converts; lower_expr's Block arm would drop it.
                         # The same for a scalar `T?`, which each arm has to make itself.
-                        if tail_trait_expected or tail_bool_position or tail_optional_position or tail_result_position or hir_type_is_scalar_option_v1(arms_type):
+                        if tail_trait_expected or tail_bool_position or tail_optional_position or tail_result_position or tail_any_position or hir_type_is_scalar_option_v1(arms_type):
                             self.vm_check_desugared_match_block(value, inner_block)
                             val inner_local = self.lower_block_expected(inner_block, arms_type)
                             local = inner_local ?? LocalId(id: 0)
@@ -3137,6 +3147,12 @@ impl MirLowering:
                                 case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _):
                                     tail_tuple_narrowed = true
                                 case _: ()
+                    case HirTypeKind.Any:
+                        # The join of a conditional already is a tagged word.
+                        match value.kind:
+                            case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _) | HirExprKind.Block(_):
+                                tail_tuple_narrowed = true
+                            case _: ()
                     case _:
                         # A `-> Trait` tail (threaded by lower_function) converts
                         # each concrete arm here; a conditional's arms already

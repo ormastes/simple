@@ -392,7 +392,7 @@ impl MirLowering:
                         result = self.ensure_option_handle(result, found_return)
                         result = self.encode_lambda_erased_opt_return_if_needed_v1(result, rv, pre_ret_det)
                     case HirTypeKind.Any:
-                        result = self.box_runtime_value(self.box_unit_for_any_v1(self.returned_any_word_v1(rv, result)))
+                        result = self.box_runtime_value(self.box_value_for_any_v1(self.returned_any_word_v1(rv, result), rv))
                     case HirTypeKind.TypeParam(_, _):
                         # Explicit and implicit returns share the tagged ABI for
                         # `-> T` EXCEPT non-Dict class-erased containers whose bare
@@ -416,6 +416,7 @@ impl MirLowering:
                             if val result_hir = self.find_local_hir_type(result.id):
                                 if val narrowed_result = self.option_payload_for_plain_sink(result, result_hir):
                                     result = narrowed_result
+                        result = self.tuple_of_any_v1(result, found_return)
                 match found_return.kind:
                     case HirTypeKind.Named(ret_type_sym, ret_type_args):
                         # Mirror function_lowering.spl's implicit tail-return
@@ -986,14 +987,12 @@ impl MirLowering:
         # (or rt_array_get under SIMPLE_BOOTSTRAP) misreads them, so go through
         # the flag-aware, tagged-in/tagged-out rt_index_get. The result stays a
         # tagged runtime value; unsafe code owns decoding it. Typed arrays,
-        # tuples, raw pointers and GPU paths are untouched.
-        # A positional `t.N` read is a native tuple word read even when the
-        # receiver is erased to `Any` (json values are `(tag, payload)`
-        # tuples passed as `value: any`): rt_index_get only knows registered
-        # arrays/strings/dicts and answered nil for the raw tuple block.
-        val tuple_positional_read = self.index_is_tuple_positional(base, index)
-        if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
+        # tuples, raw pointers and GPU paths are untouched. A tuple in an
+        # `any` is a runtime tuple (box_tuple_for_any_v1), so `t.N` is the
+        # same read.
+        if self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
+        val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and not runtime_array and not is_tuple_base and not raw_pointer_base and self.is_unknown_index_base_v1(base_local, has_base_mir_type, base_mir_type):
             return self.lower_unknown_index_get_v1(base_local, index_local)
         val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
@@ -1207,9 +1206,10 @@ impl MirLowering:
             # tuple-index-desugared read through the same helper instead of
             # the raw GEP+load pair, rather than reinventing the
             # reconciliation here.
-            var bf = self.builder
-            val field_local = bf.emit_get_field(mir_operand_copy(base_local), self.tuple_index_literal(index), result_type)
-            self.builder = bf
+            val field_local = if self.any_tuple_views.contains(base_local.id):
+                self.tuple_view_member_v1(base_local, self.tuple_index_literal(index), result_type)
+            else:
+                self.builder.emit_get_field(mir_operand_copy(base_local), self.tuple_index_literal(index), result_type)
             # Native tuple storage already contains decoded scalars or intact
             # runtime handles. Do not decode the field a second time. Restore
             # the semantic owner/container markers on this fresh projection
@@ -1303,7 +1303,6 @@ impl MirLowering:
             b_read.switch_to_block(read_block)
             self.builder = b_read
         self.lower_any_runtime_index_get(base_local, index_local)
-
     me lower_any_runtime_index_get(base_local: LocalId, index_local: LocalId) -> LocalId:
         val tagged_index = self.box_runtime_value(index_local)
         val getter = MirOperand(kind: MirOperandKind.Const(
@@ -1381,7 +1380,7 @@ impl MirLowering:
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
-            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+            return self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
         var guarded_arms = 0
         var guard_scan = 0
         while guard_scan < arms.len():
@@ -1390,12 +1389,12 @@ impl MirLowering:
                 guarded_arms = guarded_arms + 1
             guard_scan = guard_scan + 1
         if guarded_arms == 0:
-            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+            return self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
         val outer_expected = self.match_guards_expected
         val outer_lowered = self.match_guards_lowered
         self.match_guards_expected = guarded_arms
         self.match_guards_lowered = 0
-        val lowered_local = self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+        val lowered_local = self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
         val want_guards = self.match_guards_expected
         val got_guards = self.match_guards_lowered
         self.match_guards_expected = outer_expected

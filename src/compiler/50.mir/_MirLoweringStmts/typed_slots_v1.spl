@@ -65,6 +65,11 @@ use compiler.mir._MirLoweringStmts.call_args_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
+fn hir_type_is_tuple_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Tuple(_): true
+        case _: false
+
 fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
     """An array literal in a slot declared `[T]` stores its elements as `T`,
     and a dict literal in a `Dict<K, Result<T, E>>` slot forwards its Result value slot."""
@@ -201,10 +206,11 @@ impl MirLowering:
         self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared) or self.slot_holds_function_v1(declared) or self.slot_holds_wrapper_v1(declared) or self.slot_holds_any_key_dict_v1(declared) or self.slot_holds_float_v1(declared) or self.slot_holds_u64_array_v1(declared) or self.slot_holds_trait_array_v1(declared)
 
     fn slot_holds_any_key_dict_v1(declared: HirType) -> bool:
-        """Whether a Dict<any, V> literal can stand in a slot of this type."""
+        """Whether a Dict<any, V>, Dict<K, any>, Dict<K, (A, B)> or [(A, B)] literal can stand in a slot of this type."""
         match declared.kind:
-            case HirTypeKind.Dict(dk, dv): dk.kind == HirTypeKind.Any or self.slot_holds_any_key_dict_v1(dv)
-            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.slot_holds_any_key_dict_v1(inner)
+            case HirTypeKind.Dict(dk, dv): dk.kind == HirTypeKind.Any or dv.kind == HirTypeKind.Any or hir_type_is_tuple_v1(dv) or self.slot_holds_any_key_dict_v1(dv)
+            case HirTypeKind.Optional(inner): self.slot_holds_any_key_dict_v1(inner)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): hir_type_is_tuple_v1(inner) or self.slot_holds_any_key_dict_v1(inner)
             case HirTypeKind.Result(ok_t, err_t): self.slot_holds_any_key_dict_v1(ok_t) or self.slot_holds_any_key_dict_v1(err_t)
             case HirTypeKind.Tuple(slots):
                 for slot in slots:
@@ -346,7 +352,7 @@ impl MirLowering:
                         var wrapped: [HirExpr] = []
                         for item in elements:
                             wrapped.push(self.int_elem_value_v1(item, element))
-                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.takes_slot_type_v1(element) or element.kind == HirTypeKind.Any or self.has_narrow_integer_elements(element) or is_u64_element: Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.takes_slot_type_v1(element) or element.kind == HirTypeKind.Any or hir_type_is_tuple_v1(element) or self.has_narrow_integer_elements(element) or is_u64_element: Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case HirExprKind.ArrayRepeat(item, count, literal_type):
                         var fill = self.int_elem_value_v1(item, element)
                         match (fill.kind, element.kind):
@@ -378,7 +384,7 @@ impl MirLowering:
                         val dict_value_is_float = match dict_value.kind:
                             case HirTypeKind.Float(_): true
                             case _: false
-                        return HirExpr(kind: HirExprKind.DictLit(wrapped, next_key_type, if self.native_trait_value_type(dict_value) or self.is_scalar_optional_type(dict_value) or dict_value_is_float: Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.DictLit(wrapped, next_key_type, if dict_value.kind == HirTypeKind.Any or hir_type_is_tuple_v1(dict_value) or self.native_trait_value_type(dict_value) or self.is_scalar_optional_type(dict_value) or dict_value_is_float: Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case _: ()
             case HirTypeKind.Float(bits):
                 if bits == 32:
@@ -1082,14 +1088,16 @@ impl MirLowering:
             self.lower_expr_for_char_slot_v1(typed)
         else:
             self.lower_expr(typed)
-        val lowered = self.module_slot_value_v1(plain, declared)
+        val held = if declared.kind == HirTypeKind.Any: self.box_tuple_for_any_expr_v1(plain, typed) else: plain
+        val lowered = self.module_slot_value_v1(held, declared)
         self.outside_function_body = caller
         lowered
 
     me module_slot_value_v1(value: LocalId, declared: HirType) -> LocalId:
         """`value` as a module binding of type `declared` stores it: a plain 3
         in an `i64?` becomes the option, the tagged word of a generic result in
-        an `f64` becomes the number, in a `text` it is typed as one.
+        an `f64` becomes the number, in a `text` it is typed as one, the
+        runtime tuple of an `any` becomes the native one of `(A, B)`.
         Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25"""
         if hir_type_is_scalar_option_v1(declared): return self.ensure_option_handle(value, declared)
         if hir_type_is_plain_scalar(declared):
@@ -1112,6 +1120,9 @@ impl MirLowering:
                         self.builder = b
                         self.mark_runtime_value_local(typed.id)
                         return typed
+            case HirTypeKind.Tuple(_): return self.tuple_of_any_v1(value, declared)
+            case HirTypeKind.Optional(inner):
+                if hir_type_is_tuple_v1(inner) and self.local_is_list_element_word_v1(value): return self.ensure_option_handle(value, declared)
             case _: ()
         value
 
@@ -1938,7 +1949,7 @@ impl MirLowering:
                     thread_match_slot = true
                 case HirTypeKind.Str:
                     thread_cond_slot = true
-                case HirTypeKind.Bool:
+                case HirTypeKind.Bool | HirTypeKind.Any:
                     thread_cond_slot = true
                     thread_match_slot = true
                 case HirTypeKind.Tuple(_):
@@ -1967,7 +1978,7 @@ impl MirLowering:
                     val is_result_slot = match declared.kind:
                         case HirTypeKind.Result(_, _): true
                         case _: false
-                    if hir_type_is_scalar_option_v1(declared) or is_result_slot:
+                    if hir_type_is_scalar_option_v1(declared) or is_result_slot or declared.kind == HirTypeKind.Any:
                         self.vm_check_desugared_match_block(value, block)
                         return self.lower_block_expected(block, Some(declared)) ?? LocalId(id: 0)
                 case _: ()
