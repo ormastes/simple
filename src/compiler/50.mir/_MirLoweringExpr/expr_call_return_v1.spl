@@ -1401,9 +1401,29 @@ impl MirLowering:
             # Generic classes with bare `T` fields use the tagged-word ABI
             # (matching generic structs), so any `T` inside `T?`,
             # `Result<T, E>`, `Poll<T>`, etc. is a tagged RuntimeValue word
-            # that the concrete caller must decode.
+            # that the concrete caller must decode. Likewise a non-class-erased
+            # generic class/struct returning `T?` (e.g. `Stack<T>.peek() -> T?`
+            # over `top: T?` and `items: [T]`) stores tagged RuntimeValue
+            # payloads in `top: T?` and decodes once here.
+            # Bug: native_generic_optional_field_from_param_word_2026-12-31
+            var non_erased_opt_owner = false
             if not self.method_owner_has_bare_type_param_field_v1(method_id):
-                return local
+                match raw_return.kind:
+                    case HirTypeKind.Optional(opt_ret_inner):
+                        if self.hir_type_is_bare_type_param(opt_ret_inner) and not self.is_class_erased_container_fn_v1(true, method_id):
+                            var recv_class_erased = false
+                            if val rt_opt = receiver_type:
+                                match rt_opt.kind:
+                                    case HirTypeKind.Named(recv_sym, _):
+                                        val (rq, rn) = self.owner_names_for_symbol_v1(recv_sym)
+                                        if (rq != "" and self.is_class_erased_container_owner_v1(rq)) or (rn != "" and self.is_class_erased_container_owner_v1(rn)):
+                                            recv_class_erased = true
+                                    case _: ()
+                            if not recv_class_erased:
+                                non_erased_opt_owner = true
+                    case _: ()
+                if not non_erased_opt_owner:
+                    return local
         match raw_return.kind:
             case HirTypeKind.Optional(raw_inner):
                 if self.hir_type_is_bare_type_param(raw_inner):
@@ -1617,7 +1637,13 @@ impl MirLowering:
             case _: ()
         self.remember_local_hir_type(result.id, concrete_ret, 0, 0)
         match sem_ret.kind:
-            case HirTypeKind.Optional(_):
+            case HirTypeKind.Optional(sem_opt_inner):
+                if self.hir_type_is_bare_type_param(sem_opt_inner) and not self.is_class_erased_container_owner_v1(owner_qual) and not self.is_class_erased_container_owner_v1(owner_name):
+                    val decoded_fb = self.decode_erased_tagged_opt_result_v1(result, concrete_ret)
+                    self.remember_local_hir_type(decoded_fb.id, concrete_ret, 0, 0)
+                    self.option_value_locals[decoded_fb.id] = true
+                    self.native_trait_concrete_option_locals[decoded_fb.id] = true
+                    return decoded_fb
                 self.option_value_locals[result.id] = true
                 self.native_trait_concrete_option_locals[result.id] = true
                 return result
