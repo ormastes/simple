@@ -190,12 +190,15 @@ snapshot_subset() {
                 if (!c) { bad = 1; exit }
                 f = substr(rest, 1, c - 1)
                 line = substr(rest, c + 1)
+                sub(/\r$/, "", line)
+                if (line ~ /[\001-\010\013-\037\177]/) { bad = 1; exit }
                 sub(/^[ \t]+/, "", line)
                 if (line ~ /^#/ || line == "") next
                 pat = line; sub(/[ \t].*/, "", pat)
+                lpat = tolower(pat)
                 safe = (f == ".gitattributes" && pat !~ /["\\]/ &&
-                        ((pat ~ /^\/[A-Za-z0-9_.-]+(\/|$)/ && pat !~ /^\/doc(\/|$)/) ||
-                         (pat ~ /^[A-Za-z0-9_.-]+\/./ && pat !~ /^doc\//)))
+                        ((pat ~ /^\/[A-Za-z0-9_.-]+(\/|$)/ && lpat !~ /^\/doc(\/|$)/) ||
+                         (pat ~ /^[A-Za-z0-9_.-]+\/./ && lpat !~ /^doc\//)))
                 if (!safe) { bad = 1; exit }
             }
             END { exit (bad ? 0 : 1) }
@@ -245,6 +248,7 @@ snapshot_subset() {
             BEGIN {
                 mf = ENVIRON["SNAP_META"]
                 while ((rc = (getline line < mf)) > 0) {
+                    sub(/\r$/, "", line)
                     tab = index(line, "\t")
                     if (!tab) { err = 1; exit 1 }
                     nm++; paths[nm] = substr(line, 1, tab - 1); oids[nm] = substr(line, tab + 1)
@@ -1438,11 +1442,25 @@ selftest() (
     git add "$SHARDS/.sdn" && git commit -qm subset-decoy
     _expect "subset fast path: decoy db/.sdn errors" 2
     git reset -q --hard "$_sb"
+    # (10) embedded CR in root .gitattributes must fall back and ERROR (2)
+    printf 'db/\rexport-ignore\n' > .gitattributes
+    _utf8_shard pad_01 open "ok"
+    git add .gitattributes "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-cr
+    _expect "subset fast path: embedded CR in .gitattributes falls back and errors" 2
+    git reset -q --hard "$_sb"
+    # (11) case-insensitive DOC/ export-ignore with core.ignoreCase=true must fall back and ERROR (2)
+    git config core.ignoreCase true
+    printf 'DOC/08_tracking/bug/db/*.sdn export-ignore\n' > .gitattributes
+    _utf8_shard pad_01 open "ok"
+    git add .gitattributes "$SHARDS/pad_01.sdn" && git commit -qm subset-attr-case
+    _expect "subset fast path: case-insensitive DOC/ export-ignore falls back and errors" 2
+    git config core.ignoreCase false
+    git reset -q --hard "$_sb"
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (63 fixtures)"; return 0
+    echo "selftest ok (65 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 63 fixtures.
+# Cache only a successful implicit run of the hermetic 65 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -1496,7 +1514,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (63 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (65 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"

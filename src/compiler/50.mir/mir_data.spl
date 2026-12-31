@@ -158,6 +158,7 @@ class MirBuilder:
     # body works on a loaded copy, stored back before every Ret.
     mut_ref_param_ptrs: [LocalId] = []
     mut_ref_param_values: [LocalId] = []
+    block_incoming_count_v1: Dict<i64, i64> = {}
 
 val _MIR_REFUSED_SENTINEL_FN_V1: MirFunction = MirFunction(
     symbol: SymbolId.new(-1),
@@ -222,7 +223,8 @@ impl MirBuilder:
             enum_semantic_site_overflow: false,
             loop_view_capture_v1: None,
             mut_ref_param_ptrs: [],
-            mut_ref_param_values: []
+            mut_ref_param_values: [],
+            block_incoming_count_v1: {}
         )
 
     # ========================================================================
@@ -283,6 +285,7 @@ impl MirBuilder:
         self.next_block_id = 1
         self.locals = []
         self.blocks = []
+        self.block_incoming_count_v1 = {}
         self.instructions = []
         self.current_block = BlockId.entry()
         self.enum_semantic_recording = false
@@ -755,14 +758,11 @@ impl MirBuilder:
             eprint("MIRB finalize FELL-THROUGH pending_len={fb_pending_len}\n")
 
         # Find and update current block
-        var found = false
-        for i in 0..self.blocks.len():
-            if self.blocks[i].id.id == self.current_block.id:
-                var block = self.blocks[i]
-                block.instructions = self.instructions
-                self.blocks[i] = block
-                found = true
-                break
+        val idx = self.block_index_v1(self.current_block.id)
+        if idx >= 0:
+            var block = self.blocks[idx]
+            block.instructions = self.instructions
+            self.blocks[idx] = block
 
         self.instructions = []
 
@@ -2306,6 +2306,39 @@ impl MirBuilder:
             if not capture.is_active(): return
         self.set_terminator(MirTerminator.Abort(message))
 
+    fn block_index_v1(block_id: i64) -> i64:
+        if block_id >= 0 and block_id < self.blocks.len() and self.blocks[block_id].id.id == block_id:
+            return block_id
+        for i in 0..self.blocks.len():
+            if self.blocks[i].id.id == block_id:
+                return i
+        -1
+
+    me adjust_target_count_v1(target_id: i64, delta: i64):
+        val prev = self.block_incoming_count_v1.get(target_id) ?? 0
+        val next = prev + delta
+        if next <= 0:
+            self.block_incoming_count_v1[target_id] = 0
+        else:
+            self.block_incoming_count_v1[target_id] = next
+
+    me adjust_terminator_target_counts_v1(term: MirTerminator, delta: i64):
+        match term:
+            case Goto(goto_target):
+                self.adjust_target_count_v1(goto_target.id, delta)
+            case If(_, then_target, else_target):
+                self.adjust_target_count_v1(then_target.id, delta)
+                self.adjust_target_count_v1(else_target.id, delta)
+            case Switch(_, cases, default_target):
+                self.adjust_target_count_v1(default_target.id, delta)
+                for case_entry in cases:
+                    self.adjust_target_count_v1(case_entry.target.id, delta)
+            case CallTerminator(_, _, _, normal_target, unwind_target, _, _):
+                self.adjust_target_count_v1(normal_target.id, delta)
+                if val unwind_block = unwind_target:
+                    self.adjust_target_count_v1(unwind_block.id, delta)
+            case _: ()
+
     me set_terminator(term: MirTerminator):
         """Set terminator for current block."""
         if val capture = self.loop_view_capture_v1:
@@ -2331,32 +2364,36 @@ impl MirBuilder:
 
         if val capture = self.loop_view_capture_v1:
             if not capture.is_active(): return
-        for i in 0..self.blocks.len():
-            if self.blocks[i].id.id == self.current_block.id:
-                var block = self.blocks[i]
-                block.terminator = term
-                self.blocks[i] = block
-                break
+        val idx = self.block_index_v1(self.current_block.id)
+        if idx >= 0:
+            var block = self.blocks[idx]
+            val old_term = block.terminator
+            block.terminator = term
+            self.blocks[idx] = block
+            self.adjust_terminator_target_counts_v1(old_term, -1)
+            self.adjust_terminator_target_counts_v1(term, 1)
 
     me set_block_terminator_v1(block_id: i64, term: MirTerminator):
         """Replace the terminator of an already-built block by id, with none of
         set_terminator's Ret side effects (mut-ref write-backs, enum-semantic
         recording). For post-body CFG rewrites that move an existing Ret."""
-        for i in 0..self.blocks.len():
-            if self.blocks[i].id.id == block_id:
-                var block = self.blocks[i]
-                block.terminator = term
-                self.blocks[i] = block
-                break
+        val idx = self.block_index_v1(block_id)
+        if idx >= 0:
+            var block = self.blocks[idx]
+            val old_term = block.terminator
+            block.terminator = term
+            self.blocks[idx] = block
+            self.adjust_terminator_target_counts_v1(old_term, -1)
+            self.adjust_terminator_target_counts_v1(term, 1)
 
     fn current_block_has_explicit_terminator() -> bool:
-        for block in self.blocks:
-            if block.id.id == self.current_block.id:
-                match block.terminator:
-                    case Unreachable:
-                        return false
-                    case _:
-                        return true
+        val idx = self.block_index_v1(self.current_block.id)
+        if idx >= 0:
+            match self.blocks[idx].terminator:
+                case Unreachable:
+                    return false
+                case _:
+                    return true
         false
 
     fn current_block_is_dead() -> bool:
@@ -2365,10 +2402,7 @@ impl MirBuilder:
         is a terminator target."""
         if self.blocks.len() == 0 or self.blocks[0].id.id == self.current_block.id:
             return false
-        val target = self.current_block.id
-        for block in self.blocks:
-            if self.block_targets_v1(block, target): return false
-        true
+        (self.block_incoming_count_v1.get(self.current_block.id) ?? 0) <= 0
 
     fn block_targets_v1(block: MirBlock, target: i64) -> bool:
         match block.terminator:
