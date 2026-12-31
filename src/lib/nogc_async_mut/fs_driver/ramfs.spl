@@ -814,26 +814,56 @@ impl FsDriver for RamFsDriver:
                 None
 
     fn stat_path(path: Path) -> Result<StatInfo, FsError>:
-        """Return StatInfo for path. Root is always a directory."""
-        Ok(StatInfo(is_dir: true, is_file: false, size: 0))
+        """Return StatInfo for path by resolving against the RamFS inode table."""
+        val ino_i64 = self.resolve_path(path.raw)
+        if ino_i64 < 0:
+            return Err(FsError.NotFound)
+        val inode_idx = self.find_inode_idx(ino_i64 as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        val inode = self.inodes[inode_idx].inode
+        match inode.kind:
+            case Dir(_):
+                Ok(StatInfo(is_dir: true, is_file: false, size: inode.size))
+            case File(_):
+                Ok(StatInfo(is_dir: false, is_file: true, size: inode.size))
+            case Symlink(_):
+                Ok(StatInfo(is_dir: false, is_file: false, size: inode.size))
 
     me fn open_path(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
-        """Open a file by path. Returns a stub handle."""
-        Ok(FileHandle(id: 1))
+        """Open a file by path."""
+        self.open(path, flags)
 
     me fn opendir_path(path: Path) -> Result<DirHandle, FsError>:
-        """Open a directory by path. Returns a stub handle."""
-        Ok(DirHandle(id: 1))
+        """Open a directory by path."""
+        self.opendir(path)
 
     fn readdir_handle(handle: DirHandle) -> Result<[DirEntry], FsError>:
-        """Return empty directory listing."""
-        val entries: [DirEntry] = []
-        Ok(entries)
+        """Return directory listing for an open directory handle."""
+        self.readdir(handle)
 
     fn read_handle(handle: FileHandle, length: i64) -> Result<text, FsError>:
         """Read up to length bytes from open handle."""
-        Ok("")
+        if length < 0:
+            return Err(FsError.InvalidArg)
+        val fd_idx = self.find_fd_idx(handle.id)
+        if fd_idx < 0:
+            return Err(FsError.InvalidArg)
+        val ino_id = self.fd_table[fd_idx].ino_id
+        val inode_idx = self.find_inode_idx(ino_id)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        match self.inodes[inode_idx].inode.kind:
+            case File(f):
+                val limit = if (f.data.len() as i64) < length: f.data.len() as i64 else: length
+                var parts: [text] = []
+                var i: i64 = 0
+                while i < limit:
+                    parts.push(f.data[i as i32].chr())
+                    i = i + 1
+                Ok(parts.join(""))
+            case _:
+                Err(FsError.InvalidArg)
 
     me fn mkdir_path(path: text, mode: u32) -> Result<(), FsError>:
-        self._check_change()?
-        Ok(())
+        self.mkdir(Path(raw: path), mode)
