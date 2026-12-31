@@ -337,6 +337,18 @@ jobs:
           done
           [ ! -e out/before ] || echo "SJ unexpected: built before the fix"
           for i in 1 2; do rc=0; NATIVE_SPEC=$i timeout 120 out/after || rc=$?; echo "SJ spec $i: exit=$rc"; done
+      - name: The SQLite writer of the library, before and after its fix
+        if: always()
+        run: |
+          t=$RUNNER_TEMP/trial/.github/trial; export SIMPLE_BINARY=$SIMPLE_BIN; d=test/01_unit/lib/database/sqlite_format
+          mkdir -p $d; cp "$t"/sqlw/*_spec.spl $d/
+          sh scripts/native_specs.shs test/helpers/ns_sqlw $d/writer_spec.spl $d/writer_reserved_spec.spl
+          for v in before after; do
+            [ $v = before ] || { git apply "$t/wimage-not-reviewed.patch"; (cd _simple_stdlib && git apply "$t/wimage-not-reviewed.patch"); }
+            rc=0; timeout 2400 "$SIMPLE_BIN" compile test/helpers/ns_sqlw/main.spl --format=native -o "$PWD/out/sqlw-$v" > out/sqlw-$v.log 2>&1 || rc=$?
+            echo "SQLW $v: build exit=$rc"; grep -aE '^error' out/sqlw-$v.log | sort -u | cut -c1-260 | head -n 6
+          done
+          for i in 1 2; do rc=0; NATIVE_SPEC=$i timeout 120 out/sqlw-after || rc=$?; echo "SQLW spec $i: exit=$rc"; done
 
   # The same program built by rc.87 and by 3bc027ac5fe on one machine, both sampled.
   growth:
@@ -375,7 +387,7 @@ jobs:
           gh release download rc-1.0.0-rc.87 -R "$GITHUB_REPOSITORY" -p simple-bootstrap-1.0.0-rc.87-linux-x86_64.spk -O "$T/r87.spk"
           echo "081498a4f4fd6daa4c945f5c933a6969653ec55eb86abc00de298ba019cb14e9  $T/r87.spk" | sha256sum -c
           tar -xzf "$T/r87.spk" -C "$T/r87" --strip-components=1
-          t=$T/trial/.github/trial; cp -r "$t/ns_memo" "$t/hf" test/helpers/; cp "$t/new.spl" "$t/old.spl" out/
+          t=$T/trial/.github/trial; cp -r "$t/ns_memo" test/helpers/; cp "$t/new.spl" "$t/old.spl" out/
           for v in "87 $T/r87/bin/simple-runtime" "3b $T/sdk/bin/simple"; do
             set -- $v; nm "$2" | awk 'NF==3 && $2 ~ /[tTwW]/' | sort > "$T/$1.srt"; wc -l < "$T/$1.srt"
           done
@@ -408,8 +420,10 @@ jobs:
       - name: Which step of the container fixture fails
         run: |
           T=$RUNNER_TEMP; export SIMPLE_BINARY=$T/sdk/bin/simple
-          timeout 3000 "$SIMPLE_BINARY" compile test/helpers/hf/main.spl --format=native -o "$PWD/out/hf" > out/hf.log 2>&1 && echo "HF built" || echo "HF build exit=$?"
-          grep -aE '^error|error in' out/hf.log | head -n 5 | cut -c1-300; timeout 120 out/hf && echo "HF run ok" || echo "HF run exit=$?"
+          mkdir -p test/01_unit/hf; cp "$T/trial/.github/trial/hf/hf_spec.spl" test/01_unit/hf/; cp "$T/trial/.github/trial/hf/hf_fixture.spl" test/fixtures/orchestration/
+          sh scripts/native_specs.shs test/helpers/ns_hf test/01_unit/hf/hf_spec.spl
+          timeout 3000 "$SIMPLE_BINARY" compile test/helpers/ns_hf/main.spl --format=native -o "$PWD/out/hf" > out/hf.log 2>&1 && echo "HF built" || echo "HF build exit=$?"
+          grep -aE '^error|error in' out/hf.log | head -n 5 | cut -c1-300; NATIVE_SPEC=1 timeout 120 out/hf && echo "HF run ok" || echo "HF run exit=$?"
       - name: Keep the samples
         if: always()
         uses: actions/upload-artifact@v6
@@ -456,3 +470,28 @@ jobs:
             set -- $v
             sh here/.github/trial/run.shs "$1" "$PWD/$1/src/runtime" "$2" || true
           done
+
+  # Which modules of the library does the compiler refuse? One job that says how fast it goes.
+  sweep:
+    needs: cost
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+      - *sdk
+      - *compiler
+      - *prepare
+      - *patches
+      - name: Type-check the library in batches
+        run: python3 -I _trial/.github/trial/sweep.py "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/sweep" 100
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sweep
+          path: |
+            ${{ runner.temp }}/sweep/*.log
+            ${{ runner.temp }}/sweep/*.json
+            ${{ runner.temp }}/sweep/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
