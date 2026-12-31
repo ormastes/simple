@@ -19,6 +19,9 @@ What may be sent:
 Limits:
 - A marker counts only on an issue made by the authenticated account and carrying
   our label. That needs GET /user, so a GitHub App installation token is refused.
+- Moving the token to another account can duplicate an uncertain entry: the new
+  account does not see the old one's issue as its own. Let every uncertain entry
+  settle before the change.
 - The lookup reads up to 10,000 issues of that account in the repository; beyond
   that nothing is created.
 - An update keeps the title, other labels and the rest of the body. An edit made
@@ -74,6 +77,8 @@ pub struct GitHubWorkerReportV1:
     held: i64
     # Failed for certain: back to pending with backoff, or exhausted.
     failed: i64
+    # One "entry id: reason" for each of those.
+    failures: [text]
     # Undeliverable as queued (undecodable payload or refused by policy).
     blocked: i64
     # Waiting for a person to approve the previewed draft.
@@ -182,6 +187,10 @@ fn _is_definite_failure(status: i64) -> bool:
 fn _stops_pass(status: i64) -> bool:
     status == 401 or status == 403 or status == 429
 
+# No answer, or one that says nothing about the issue that was asked for.
+fn _is_outage(status: i64) -> bool:
+    status < 200 or status == 408 or status >= 500
+
 class _PassV1:
     config: GitHubWorkerConfigV1
     exchange: GitHubExchangeV1
@@ -217,7 +226,9 @@ class _PassV1:
     # `entry` is the state this decision was made from.
     me _fail(entry: OutboxEntryV1, reason: text, retry_after_s: i64):
         match self.store.mark_retryable_failure(entry.entry_id, _backoff(retry_after_s), reason, self._now(), Some(entry)):
-            case Ok(_): self.report.failed = self.report.failed + 1
+            case Ok(_):
+                self.report.failed = self.report.failed + 1
+                self.report.failures.push("{entry.entry_id.value}: {reason}")
             case Err(refusal): self._refused(refusal)
 
     me _get(path: text, what: text) -> JsonValue?:
@@ -338,14 +349,15 @@ class _PassV1:
 
     me _update(entry: OutboxEntryV1, publication: IncidentPublicationV1, issue_path: text, number: i64, draft: GitHubIssueDraftV1) -> i64:
         val response = self.exchange.send("GET", issue_path, "")
-        if _is_definite_failure(response.status) and not _stops_pass(response.status):
-            self._fail(entry, "github http {response.status}", 0)
+        if _stops_pass(response.status) or _is_outage(response.status):
+            self.report.stopped = "issue unreadable, status {response.status}"
             return 0
         val issue = match json_parse_value(response.body):
             case Ok(parsed): parsed
             case Err(_): JsonValue.Null
         if response.status != 200 or (json_value_as_i64(json_value_field(issue, "number")) ?? 0) != number:
-            self.report.stopped = "issue unreadable, status {response.status}"
+            # Moved, deleted or not the issue we know: the other entries can still go.
+            self._fail(entry, "issue {number} unreadable, status {response.status}", 0)
             return 0
         self._send(entry, "PATCH", issue_path, _update_body(draft, publication.regression_test_id, issue), number)
 
@@ -436,7 +448,7 @@ pub fn github_worker_pass_v1(
     """Deliver what is due, once. The caller schedules the passes."""
     var pass_state = _PassV1(config: config, exchange: exchange, clock: clock,
         store: OutboxStoreV1.default_at(config.outbox_dir),
-        report: GitHubWorkerReportV1(created: 0, updated: 0, linked: 0, held: 0, failed: 0, blocked: 0,
+        report: GitHubWorkerReportV1(created: 0, updated: 0, linked: 0, held: 0, failed: 0, failures: [], blocked: 0,
             unapproved: 0, exhausted: 0, stopped: ""),
         listed: {}, listed_at_us: -1)
     if not _is_authorized(config.policy):

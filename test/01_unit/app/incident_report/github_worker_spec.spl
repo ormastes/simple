@@ -469,6 +469,60 @@ describe "incident GitHub outbox worker":
         expect(body.contains("<img")).to_equal(false)
         dir_remove_all(root)
 
+    it "publishes no hidden character, entity mention or issue reference":
+        # @req REPORT-04
+        val root = _setup("hidden")
+        var spool = OccurrenceStoreV1.default_at(root + "/spool")
+        var record = _record("occ_4")
+        record.summary = "a\u{202E}b\u{200B}c\x1b[8md\u{E0041}e\u{85}f\u{FEFF} é한\nR&D &#64;octocat &commat;octocat other/repo#12"
+        record.component = IncidentComponentV1(value: "comp\u{2066}iler\u{200D}.x")
+        record.normalized_frames = ["f\u{200F}0\x1b"]
+        spool.write_occurrence(record).unwrap()
+        _queue(root, "occ_4", GitHubTargetStateV1.Open, "").unwrap()
+        val preview = github_worker_preview_v1(_config(root, GitHubPublishModeV1.DryRun))[0]
+        expect(preview.draft.title).to_equal("[high] bug_42: compiler.x")
+        val body = preview.draft.body
+        val start = body.index_of("\nabc") ?? 0
+        val end = body.index_of("\n\n### Normalized Frames") ?? 0
+        expect(body.substring(start + 1, end)).to_equal("abc[8mdef é한\nR&amp;D &amp;#\u{200B}64;octocat &amp;commat;octocat other/repo#\u{200B}12")
+        expect(body).to_contain("- Component: `compiler.x`\n")
+        expect(body).to_contain("### Normalized Frames\n- `f0`\n")
+        step("The approved digest sends exactly the previewed text")
+        var hub = FakeGitHub.new()
+        var config = _config(root, GitHubPublishModeV1.AuthorizedHumanApproved)
+        config.approved = [preview.digest]
+        expect(github_worker_pass_v1(config, hub, _clock).created).to_equal(1)
+        val sent = json_parse_value(hub.last_create).unwrap()
+        expect(json_value_text_or(json_value_field(sent, "body"), "")).to_equal(body)
+        expect(json_value_text_or(json_value_field(sent, "title"), "")).to_equal("[high] bug_42: compiler.x")
+        dir_remove_all(root)
+
+    it "records a moved issue and continues, but stops on authentication and rate limits":
+        # @req REPORT-04
+        for status in [301, 410, 401, 403, 429, 503]:
+            val root = _setup("moved_{status}")
+            var hub = FakeGitHub.new()
+            hub.issues = [_issue(9, "reporter", ["simple-incident"], MARKER)]
+            _queue(root, "occ_1", GitHubTargetStateV1.Confirmed, "").unwrap()
+            _now_us = T0 + 5
+            incident_queue_publication_v1(root + "/spool", root + "/outbox", github_default_policy_v1("org/simple"),
+                OccurrenceIdV1(value: "occ_2"), "bug_99", GitHubTargetStateV1.Open, "", OutboxTimestampUsV1(value: _now_us)).unwrap()
+            hub.fault = "http_{status}"
+            hub.fault_on = "GET /repos/org/simple/issues/9"
+            val report = _deliver(root, hub)
+            if status == 301 or status == 410:
+                expect(report.stopped).to_equal("")
+                expect(report.created).to_equal(1)
+                expect(report.failed).to_equal(1)
+                expect(report.failures.len()).to_equal(1)
+                expect(report.failures[0]).to_end_with(": issue 9 unreadable, status {status}")
+                expect(_all_text(root + "/outbox")).to_contain("issue 9 unreadable, status {status}")
+            else:
+                expect(report.stopped).to_equal("issue unreadable, status {status}")
+                expect(report.created).to_equal(0)
+                expect(report.failures.len()).to_equal(0)
+            dir_remove_all(root)
+
     it "accepts a marker only on our own labelled issue":
         # @req REPORT-04
         val root = _setup("spoof")
