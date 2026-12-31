@@ -817,6 +817,14 @@ impl Lowerer {
         Some(unified)
     }
 
+    fn optional_position_payload(&self, ty: TypeId) -> Option<TypeId> {
+        self.module
+            .types
+            .optional_inner(ty)
+            .or_else(|| self.option_enum_payload(ty))
+            .or_else(|| self.option_payload(ty))
+    }
+
     fn unify_fn_position(&mut self, x: TypeId, y: TypeId) -> Option<TypeId> {
         if self.fn_position_is_open(x) {
             return Some(y);
@@ -827,6 +835,22 @@ impl Lowerer {
         let mut visited = std::collections::HashSet::new();
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return Some(x);
+        }
+        if let (Some(px), Some(py)) = (self.optional_position_payload(x), self.optional_position_payload(y)) {
+            let unified_payload = self.unify_fn_position(px, py)?;
+            if px == unified_payload && self.module.types.optional_inner(x).is_some() {
+                return Some(x);
+            }
+            if py == unified_payload && self.module.types.optional_inner(y).is_some() {
+                return Some(y);
+            }
+            if px == unified_payload {
+                return Some(x);
+            }
+            if py == unified_payload {
+                return Some(y);
+            }
+            return Some(self.module.types.register_optional(unified_payload));
         }
         if self.array_types_agree(x, y) {
             return Some(self.unsized_array(x, y));
@@ -930,6 +954,9 @@ impl Lowerer {
         let mut visited = std::collections::HashSet::new();
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return true;
+        }
+        if let (Some(px), Some(py)) = (self.optional_position_payload(x), self.optional_position_payload(y)) {
+            return self.fn_positions_unify(px, py);
         }
         // The same array rule as `unify_fn_position` (todo 1140).
         self.array_types_agree(x, y) || self.fn_types_unify(x, y)
@@ -1552,6 +1579,20 @@ impl Lowerer {
     /// Result type follows the then branch, except an empty array literal
     /// acquires its element type from the sibling array branch.
     /// Else branch is optional.
+    fn should_propagate_branch_target(&self, target: TypeId) -> bool {
+        target == TypeId::BOOL
+            || matches!(target, TypeId::F32 | TypeId::F64)
+            || matches!(
+                self.option_payload(target).or_else(|| self.optional_enum_payload_inner(target)),
+                Some(TypeId::F32 | TypeId::F64)
+            )
+            || matches!(self.module.types.get(target), Some(HirType::Function { .. }))
+            || matches!(
+                self.module.types.get(target),
+                Some(HirType::Array { element, .. }) if self.is_optional_source_type(*element)
+            )
+    }
+
     pub(super) fn lower_if(
         &mut self,
         let_pattern: Option<&Pattern>,
@@ -1586,8 +1627,8 @@ impl Lowerer {
                 return Err(e);
             }
         };
-        if saved_target == Some(TypeId::BOOL) {
-            self.expected_target_type = Some(TypeId::BOOL);
+        if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
+            self.expected_target_type = Some(target);
         }
         let base_places = ctx.presence_guarded_places.clone();
         let mut cleared_places = vec![false; base_places.len()];
@@ -1768,14 +1809,24 @@ impl Lowerer {
         // presence check). Combined with a `val` binding the intent is "bind v to
         // the unwrapped value", so unwrap one ExistsCheck layer to keep the
         // subject Option-typed. Same reasoning as the statement path.
+        let saved_target = self.expected_target_type.take();
         let was_exists_check = matches!(condition, Expr::ExistsCheck(_));
         let condition_expr = match condition {
             Expr::ExistsCheck(inner) => inner.as_ref(),
             other => other,
         };
-        let subject_hir = self.lower_subject_for_patterns(condition_expr, [pattern], true, ctx)?;
+        let subject_hir = match self.lower_subject_for_patterns(condition_expr, [pattern], true, ctx) {
+            Ok(hir) => hir,
+            Err(e) => {
+                self.expected_target_type = saved_target;
+                return Err(e);
+            }
+        };
         let subject_ty = subject_hir.ty;
-        self.validate_result_presence_binding(subject_ty, pattern, condition)?;
+        if let Err(e) = self.validate_result_presence_binding(subject_ty, pattern, condition) {
+            self.expected_target_type = saved_target;
+            return Err(e);
+        }
 
         // Temp local holding the subject value, so the pattern condition and the
         // payload extraction both read it without re-evaluating the expression.
@@ -1812,7 +1863,11 @@ impl Lowerer {
                 false,
             );
         }
-        let then_hir = self.lower_expr(then_branch, ctx)?;
+        let branch_target = saved_target.filter(|&t| self.should_propagate_branch_target(t));
+        self.expected_target_type = branch_target;
+        let then_res = self.lower_expr(then_branch, ctx);
+        self.expected_target_type = saved_target;
+        let then_hir = then_res?;
         super::super::stmt_lowering::record_cleared_places(
             &base_places,
             &ctx.presence_guarded_places,
@@ -1845,7 +1900,10 @@ impl Lowerer {
                     false,
                 );
             }
-            let expr = self.lower_expr(eb, ctx)?;
+            self.expected_target_type = branch_target;
+            let expr_res = self.lower_expr(eb, ctx);
+            self.expected_target_type = saved_target;
+            let expr = expr_res?;
             super::super::stmt_lowering::record_cleared_places(
                 &base_places,
                 &ctx.presence_guarded_places,
@@ -1891,6 +1949,7 @@ impl Lowerer {
         params: &[ast::LambdaParam],
         body: &Expr,
         capture_all: bool,
+        explicit_return_type: Option<&ast::Type>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         let inferred_param_types: Vec<TypeId> = self
@@ -1902,7 +1961,7 @@ impl Lowerer {
                 _ => None,
             })
             .unwrap_or_default();
-        self.lower_lambda_with_param_types(params, body, capture_all, ctx, &inferred_param_types)
+        self.lower_lambda_with_param_types(params, body, capture_all, explicit_return_type, ctx, &inferred_param_types)
     }
 
     /// Unannotated callback parameters receive the collection element types.
@@ -1912,6 +1971,7 @@ impl Lowerer {
         params: &[ast::LambdaParam],
         body: &Expr,
         capture_all: bool,
+        explicit_return_type: Option<&ast::Type>,
         ctx: &mut FunctionContext,
         inferred_param_types: &[TypeId],
     ) -> LowerResult<HirExpr> {
@@ -1982,11 +2042,21 @@ impl Lowerer {
 
         // Lower the lambda body with access to parameters. Typed params carry
         // their unit identity into the body (SPL-UNIT-002); untyped ones
-        // shadow any outer local of the same name.
-        let lambda_body_expected = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
+        // shadow any outer local of the same name. An explicit `-> RetType` on
+        // `fn(...) -> RetType:` takes precedence over the contextual fn slot.
+        let explicit_ret = explicit_return_type
+            .and_then(|t| self.resolve_type(t).ok())
+            .filter(|ty| {
+                *ty != TypeId::ANY
+                    && *ty != TypeId::VOID
+                    && *ty != TypeId::NIL
+                    && !matches!(self.module.types.get(*ty), Some(HirType::Tuple(v)) if v.is_empty())
+            });
+        let contextual_ret = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
             Some(crate::hir::HirType::Function { ret, .. }) if *ret != TypeId::ANY && *ret != TypeId::VOID => Some(*ret),
             _ => None,
         });
+        let lambda_body_expected = explicit_ret.or(contextual_ret);
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
         // Isolate presence guards across lambda boundaries: a lambda may run
@@ -2003,6 +2073,10 @@ impl Lowerer {
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        let body_result = body_result.map(|expr| match lambda_body_expected {
+            Some(expected_ret) => self.narrowed_value_for_slot(expr, expected_ret, ctx),
+            None => expr,
+        });
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
         self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
@@ -2027,9 +2101,30 @@ impl Lowerer {
                     self.hir_types_structurally_equal(first, t, &mut visited, 0)
                 }) {
                     body_ty = first;
+                } else if let Some(expected_ret) = lambda_body_expected {
+                    if early_returns.iter().all(|&t| self.lambda_early_return_fits(expected_ret, t)) {
+                        body_ty = expected_ret;
+                    } else {
+                        body_ty = TypeId::ANY;
+                    }
                 } else {
                     body_ty = TypeId::ANY;
                 }
+            }
+        }
+
+        if let Some(expected_ret) = explicit_ret {
+            if body_ty == TypeId::NIL && self.is_optional_source_type(expected_ret) {
+                body_ty = expected_ret;
+            } else if !self.fn_position_is_open(body_ty) && !self.fn_positions_unify(expected_ret, body_ty) {
+                ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
+                ctx.local_map = saved_local_map;
+                return Err(LowerError::Unsupported(format!(
+                    "{LOWERING_TYPE_ERROR_TAG} type mismatch: lambda return type is declared `{}` but body has type `{}` (result differs); \
+                     a function value keeps one signature",
+                    self.signature_type_name(expected_ret),
+                    self.signature_type_name(body_ty),
+                )));
             }
         }
 
@@ -2131,7 +2226,7 @@ impl Lowerer {
                 })
                 .collect();
 
-            let lambda_hir = self.lower_lambda(&lambda_params, body, false, ctx)?;
+            let lambda_hir = self.lower_lambda(&lambda_params, body, false, None, ctx)?;
 
             // Lower the arguments
             let mut arg_hirs = Vec::new();
@@ -2160,7 +2255,7 @@ impl Lowerer {
             // Empty args means capture all
             let capture_all = !has_args;
             let lambda_params: Vec<ast::LambdaParam> = Vec::new();
-            let lambda_hir = self.lower_lambda(&lambda_params, body, capture_all, ctx)?;
+            let lambda_hir = self.lower_lambda(&lambda_params, body, capture_all, None, ctx)?;
 
             // Spawn the lambda
             Ok(HirExpr {
@@ -2223,7 +2318,11 @@ impl Lowerer {
 
         // Build the chain of If-Else expressions from the arms
         let exhaust_msg = match_exhausted_message(form, arms.first().map(|a| ("first arm", a.span.line)));
-        if saved_target == Some(TypeId::BOOL) {
+        if form == "expression" {
+            if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
+                self.expected_target_type = Some(target);
+            }
+        } else if saved_target == Some(TypeId::BOOL) {
             self.expected_target_type = Some(TypeId::BOOL);
         }
         let if_chain = self.lower_match_arms(subject_idx, subject_ty, arms, &exhaust_msg, form == "expression", ctx);
@@ -5170,6 +5269,10 @@ impl Lowerer {
                     };
                     self.expected_target_type = prev_expected;
                     let lowered = res?;
+                    let lowered = match lambda_expected {
+                        Some(expected_ret) => self.narrowed_value_for_slot(lowered, expected_ret, ctx),
+                        None => lowered,
+                    };
                     let ty = lowered.ty;
                     (Some(lowered), ty)
                 }
@@ -7499,8 +7602,8 @@ impl Lowerer {
 /// Over-capturing is harmless (the filter is only an optimisation);
 /// under-capturing is a correctness bug. Shadowing is honoured *sequentially*,
 /// so `val x = x` still counts the outer `x` as used by its own initializer.
-pub(super) const DEFAULT_LAMBDA_AS_VALUE: &str = "a lambda with a parameter default is used as a value; \
-     native code fills the default only in a direct call of the `val` that holds it";
+pub(super) const DEFAULT_LAMBDA_AS_VALUE: &str = "a lambda or nested `fn` with a parameter default is used as a value; \
+     native code fills the default only in a direct call of its name";
 
 fn collect_used_identifiers(expr: &Expr) -> HashSet<String> {
     let mut identifiers = HashSet::new();

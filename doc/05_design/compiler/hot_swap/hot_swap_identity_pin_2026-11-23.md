@@ -36,11 +36,25 @@ admission: one authority, no second checker. Results:
 
 ## State migration
 
-Not supported in this slice; refusal is the policy. Identical iface + ABI
-digests mean every exported signature and data layout is unchanged, so live
-state carries across by construction. Any digest difference is refused before
-the commit point; nothing is half-applied. A migration hook (old-layout ->
-new-layout transform, admitted against both ABI digests) is future work.
+`hot_swap_try` never crosses an ABI change: identical iface + ABI digests mean
+every exported signature and data layout is unchanged, so live state carries
+across by construction, and any digest difference is refused before the commit.
+
+`hot_swap_try_migrate` crosses exactly one ABI change. Its `HotSwapMigration`
+names the pinned ABI digest, the new one and a pure old-layout -> new-layout
+`transform`. The replacement is admitted against the pin with only the ABI
+digest substituted, so an interface, triple, policy or capability change is
+still refused. The transform runs only after the stale-generation and full-table
+checks and before the commit CAS; image, admission row
+and migrated state are then published together, and any refusal leaves the
+generation, the pin and the published state unchanged. `hot_swap_rollback`
+restores the previous image, ABI and state.
+
+The state is the slot's own snapshot of the current generation, never a value
+from the caller, so it cannot belong to another generation or layout.
+`hot_swap_slot_load_state` records the first one. No loader path calls the hook
+yet, because the loader does not own module state: every slot the loader builds
+has an empty snapshot.
 
 ## Concurrency (lockless)
 

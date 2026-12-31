@@ -23,6 +23,11 @@ number, and `bool` for `not`.
 39 small native programs, before and after: 22 failed before, 21 of them print the
 right values now, and none of the 17 others changed.
 
+A list with such members takes its type as well (`[1i32]` at module level did not build).
+A tuple that also has an optional member, `var x = (opt(), 1u64)`, is still refused with "add an
+explicit annotation", also inside another tuple, a list or a dictionary, and with `val y = 1u64`
+in place of the literal: typed, `x = (3, 2u64)` would store the word of nil for the 3.
+
 Still open: `var x: char = 'c'` at module level does not build, see
 `native_module_char_variable_does_not_build_2026-12-31.md`.
 

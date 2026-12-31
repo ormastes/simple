@@ -522,9 +522,15 @@ impl MirLowering:
                 case _: ()
             for child in hir_children_of(node):
                 work.push(child)
+        var leaf_mentions: i64 = 0
+        if self.m6_release_drops_enabled and rsf_buffer_only_layout_v1(layout) and not fn_def.func_attr.is_no_alloc and not fn_def.func_attr.is_boot and not fn_def.func_attr.is_naked and not fn_def.func_attr.is_interrupt and not rsf_m6_fn_is_pointer_identity_helper_v1(fn_def.name):
+            val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+            for leaf in leaves:
+                if rsf_bare_symbol_v1(leaf) == psid:
+                    leaf_mentions = leaf_mentions + 1
         val bare = rsf_escape_scan_v1(fn_def.body, psid, -1)
         val reads = self.rsf_array_read_exempt_count_v1(fn_def.body, psid, layout)
-        bare >= 0 and bare == init_mentions + reads
+        bare >= 0 and bare == init_mentions + reads + leaf_mentions
 
     me rsf_pushed_leaf_local_ok_v1(fn_def: HirFunction, sid: i64, layout: text) -> bool:
         """A returned local `r` of a fresh-array callee: one `var r: [T] = []` (or `var r = param` for primitive
@@ -734,6 +740,8 @@ impl MirLowering:
             match leaf.kind:
                 case HirExprKind.ArrayLit(elems, _):
                     if elems.len() == 0:
+                        if rsf_buffer_only_layout_v1(layout):
+                            continue
                         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and layout != "" and not rsf_buffer_only_layout_v1(layout):
                             continue
                         return false
@@ -2895,9 +2903,10 @@ impl MirLowering:
         """A value struct place (local, global, field, index) in an array literal is snapshotted so
         `[q]` and `[x, x]` hold independent blocks instead of aliasing the source (ADR-009,
         syntax_quick_reference.md; seed `lower_array_expr` + `copy_if_value_type`, #14249).
-        Single-mention places (`is_dup` false) stay aliased when value ownership is disabled
-        (JIT/baremetal/wasm, `@no_alloc`, `@gpu_kernel`, `@no_gc(strict)`) or inside a
-        pointer-identity context (`m6_in_pointer_identity_context_v1()`, e.g.
+        Single-mention places (`is_dup` false) stay aliased when value-struct
+        copy is disabled (baremetal/wasm, `@no_alloc`, `@gpu_kernel`,
+        `@no_gc(strict)`) or inside a pointer-identity context
+        (`m6_in_pointer_identity_context_v1()`, e.g.
         `promote_and_release_transient_owner_roots([x])` / `rt_transient_heap_promote([x])`),
         avoiding the 2026-12-05 transient-promote SEGV
         (`stage2_segv_array_literal_snapshot_transient_promote_2026-12-05.md`; all sites in
@@ -2910,14 +2919,15 @@ impl MirLowering:
             case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
                 if moves_entry:
                     return local
-                if not is_dup and (not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1()):
+                val struct_copy_enabled = self.copies_stored_structs_v1()
+                if not is_dup and (not struct_copy_enabled or self.m6_in_pointer_identity_context_v1()):
                     return local
                 var struct_name = self.struct_value_syms.get(local.id) ?? ""
                 if struct_name == "" and elem.has_type_:
                     struct_name = self.rsf_value_struct_layout_key_v1(elem.type_)
                 if struct_name == "":
                     return local
-                val allow_container_copy = (not is_dup) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1()
+                val allow_container_copy = is_dup or (struct_copy_enabled and not self.m6_in_pointer_identity_context_v1())
                 if val copied = self.maybe_copy_struct_value(local, Some(struct_name), true, allow_container_copy):
                     return copied
                 local

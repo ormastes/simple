@@ -1,0 +1,168 @@
+# Forward 3D shaders — the lighting of ForwardRenderer3D as SPIR-V
+#
+# The vertex shader does what PhongShader3D.shade and the projection of
+# ForwardRenderer3D do, in 32-bit floats: light each vertex, then let colours
+# run linearly over the screen. Keep the two in step. The shaders are made by
+# the pure Simple emitter, so no shader compiler is needed.
+#
+# Storage buffer 0, per vertex: position x y z, normal x y z.
+# Storage buffer 1: FORWARD_HEADER floats, the lights, then the draws.
+#   header: number of lights
+#   light:  kind, intensity, range, inner cone, outer cone, colour r g b,
+#           position x y z, unit direction x y z
+#   draw:   the rows for clip x, y, depth and w, 3 rows of the model matrix,
+#           albedo r g b a, 1 for unlit, shininess
+# World positions are relative to the camera: far from the origin a 32-bit float
+# has no digits left for them. Depth runs from 1 at the near plane to 0 at the far
+# one, which keeps the digits of a float where a perspective needs them.
+# Kinds are 1 point, 2 spot, and directional for everything else.
+
+use std.gc_async_mut.gpu.vulkan.spirv_compute.{SpvModule, spv_module_new, SPV_BUILTIN_VERTEX_INDEX, SPV_BUILTIN_INSTANCE_INDEX}
+
+val FORWARD_VERTEX_FLOATS = 6
+val FORWARD_HEADER = 1
+val FORWARD_LIGHT_FLOATS = 14
+val FORWARD_DRAW_FLOATS = 34
+
+fn forward_vertex_shader() -> [u8]:
+    val m = spv_module_new()
+    val vertices = m.ssbo()
+    val frame = m.ssbo()
+    m.ssbo_read_only()
+    val vertex_index = m.builtin_u32(SPV_BUILTIN_VERTEX_INDEX)
+    val instance_index = m.builtin_u32(SPV_BUILTIN_INSTANCE_INDEX)
+    val position = m.position_output()
+    val color = m.vec4_output(0)
+    m.no_perspective(color)
+    m.begin_main()
+    val red = m.fvar_f32()
+    val green = m.fvar_f32()
+    val blue = m.fvar_f32()
+    val next_light = m.fvar_u32()
+
+    val v = m.imul(m.load_u(vertex_index), m.cu(FORWARD_VERTEX_FLOATS))
+    val p = _emit_floats(m, vertices, v, 0, 3)
+    val lights = m.f_to_u(_emit_float(m, frame, m.cu(0), 0))
+    val draw = m.iadd(m.cu(FORWARD_HEADER), m.iadd(m.imul(lights, m.cu(FORWARD_LIGHT_FLOATS)), m.imul(m.load_u(instance_index), m.cu(FORWARD_DRAW_FLOATS))))
+
+    var clip: [i64] = []
+    for row in 0..4:
+        clip.push(_emit_row_times_point(m, frame, draw, row * 4, p))
+    # Vulkan has y down
+    m.store(position, m.vec4(clip[0], m.fneg(clip[1]), clip[2], clip[3]))
+
+    var world: [i64] = []
+    var turned: [i64] = []
+    val local_normal = _emit_floats(m, vertices, v, 3, 3)
+    for row in 4..7:
+        world.push(_emit_row_times_point(m, frame, draw, row * 4, p))
+        turned.push(_emit_dot(m, _emit_floats(m, frame, draw, row * 4, 3), local_normal))
+    val n = _emit_unit(m, turned)
+    val to_view = _emit_unit(m, [m.fneg(world[0]), m.fneg(world[1]), m.fneg(world[2])])
+    val albedo = _emit_floats(m, frame, draw, 28, 4)
+    val unlit = m.fgt(_emit_float(m, frame, draw, 32), m.cf(0.5))
+    val shininess = _emit_float(m, frame, draw, 33)
+    val totals = [red, green, blue]
+    for c in 0..3:
+        m.store(totals[c], m.fmul(albedo[c], m.cf(0.1)))
+
+    m.store(next_light, m.cu(0))
+    val lp = m.loop_begin()
+    val at_light = m.load_u(next_light)
+    m.loop_cond(lp, m.ult(at_light, lights))
+    val light = m.iadd(m.cu(FORWARD_HEADER), m.imul(at_light, m.cu(FORWARD_LIGHT_FLOATS)))
+    val axis = _emit_floats(m, frame, light, 11, 3)
+    val offset = _emit_minus(m, _emit_floats(m, frame, light, 8, 3), world)
+    val kind = _emit_float(m, frame, light, 0)
+    val is_spot = m.feq(kind, m.cf(2.0))
+    val has_place = m.lor(m.feq(kind, m.cf(1.0)), is_spot)
+    val toward = _emit_unit(m, offset)
+    var l: [i64] = []
+    for c in 0..3:
+        l.push(m.select_f(has_place, toward[c], m.fneg(axis[c])))
+    # Distance falloff, relative to the range if there is one
+    val range = _emit_float(m, frame, light, 2)
+    val has_range = m.fgt(range, m.cf(0.0))
+    val square = m.select_f(has_range, m.fmul(range, range), m.cf(1.0))
+    val falloff = m.fdiv(m.cf(1.0), m.fadd(m.cf(1.0), m.fdiv(_emit_dot(m, offset, offset), square)))
+    # Cone falloff
+    val inner = _emit_float(m, frame, light, 3)
+    val outer = _emit_float(m, frame, light, 4)
+    val span = m.fsub(inner, outer)
+    val has_span = m.fgt(span, m.cf(0.0))
+    val spot_cos = m.fneg(_emit_dot(m, axis, toward))
+    val ramp = m.select_f(has_span, m.fdiv(m.fsub(spot_cos, outer), m.select_f(has_span, span, m.cf(1.0))), m.cf(1.0))
+    val inside = m.select_f(m.fgt(inner, spot_cos), ramp, m.cf(1.0))
+    val cone = m.select_f(m.fgt(outer, spot_cos), m.cf(0.0), inside)
+    val placed = m.fmul(falloff, m.select_f(is_spot, cone, m.cf(1.0)))
+    val strength = m.fmul(_emit_float(m, frame, light, 1), m.select_f(has_place, placed, m.cf(1.0)))
+    # Diffuse and specular
+    val facing = _emit_dot(m, n, l)
+    val diffuse = m.fmax(facing, m.cf(0.0))
+    var mirrored: [i64] = []
+    for c in 0..3:
+        mirrored.push(m.fsub(m.fmul(n[c], m.fmul(m.cf(2.0), facing)), l[c]))
+    val glint = _emit_dot(m, to_view, mirrored)
+    val shines = m.land(m.fgt(facing, m.cf(0.0)), m.fgt(glint, m.cf(0.0)))
+    val specular = m.select_f(shines, m.fpow(m.select_f(shines, glint, m.cf(1.0)), shininess), m.cf(0.0))
+    for c in 0..3:
+        val reflected = m.fmul(m.fmul(_emit_float(m, frame, light, 5 + c), strength), m.fadd(m.fmul(albedo[c], diffuse), specular))
+        m.store(totals[c], m.fadd(m.load_f(totals[c]), reflected))
+    m.loop_cont(lp)
+    m.store(next_light, m.iadd(m.load_u(next_light), m.cu(1)))
+    m.loop_end(lp)
+
+    var shown: [i64] = []
+    for c in 0..3:
+        shown.push(m.select_f(unlit, albedo[c], m.fmin(m.load_f(totals[c]), m.cf(1.0))))
+    m.store(color, m.vec4(shown[0], shown[1], shown[2], albedo[3]))
+    m.finish_vertex()
+
+fn forward_fragment_shader() -> [u8]:
+    """Write the interpolated colour, cut to whole steps of 1 / 255.
+
+    The CPU renderer cuts too, while the GPU would round to the nearest step.
+    The small addend stands for the digits a 32-bit float lacks.
+    """
+    val m = spv_module_new()
+    val color = m.vec4_input(0)
+    m.no_perspective(color)
+    val out = m.vec4_output(0)
+    m.begin_main()
+    val c = m.load_vec4(color)
+    var cut: [i64] = []
+    for i in 0..4:
+        cut.push(m.fdiv(m.ffloor(m.fadd(m.fmul(m.component(c, i), m.cf(255.0)), m.cf(0.002))), m.cf(255.0)))
+    m.store(out, m.vec4(cut[0], cut[1], cut[2], cut[3]))
+    m.finish_fragment()
+
+# The names start with _emit because the compiler mixes up private functions of
+# the same name in different modules.
+
+fn _emit_float(m: SpvModule, buffer: i64, base: i64, at: i64) -> i64:
+    m.load_f(m.buf_ptr(buffer, m.iadd(base, m.cu(at))))
+
+fn _emit_floats(m: SpvModule, buffer: i64, base: i64, at: i64, count: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..count:
+        out.push(_emit_float(m, buffer, base, at + i))
+    out
+
+fn _emit_row_times_point(m: SpvModule, buffer: i64, base: i64, at: i64, p: [i64]) -> i64:
+    m.fadd(_emit_dot(m, _emit_floats(m, buffer, base, at, 3), p), _emit_float(m, buffer, base, at + 3))
+
+fn _emit_dot(m: SpvModule, a: [i64], b: [i64]) -> i64:
+    m.fadd(m.fadd(m.fmul(a[0], b[0]), m.fmul(a[1], b[1])), m.fmul(a[2], b[2]))
+
+fn _emit_minus(m: SpvModule, a: [i64], b: [i64]) -> [i64]:
+    [m.fsub(a[0], b[0]), m.fsub(a[1], b[1]), m.fsub(a[2], b[2])]
+
+fn _emit_unit(m: SpvModule, a: [i64]) -> [i64]:
+    """`a` at length 1. A zero vector stays zero."""
+    val square = _emit_dot(m, a, a)
+    val exists = m.fgt(square, m.cf(0.0))
+    val scale = m.select_f(exists, m.fdiv(m.cf(1.0), m.fsqrt(m.select_f(exists, square, m.cf(1.0)))), m.cf(0.0))
+    [m.fmul(a[0], scale), m.fmul(a[1], scale), m.fmul(a[2], scale)]
+
+export FORWARD_VERTEX_FLOATS, FORWARD_HEADER, FORWARD_LIGHT_FLOATS, FORWARD_DRAW_FLOATS
+export forward_vertex_shader, forward_fragment_shader

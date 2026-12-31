@@ -863,7 +863,10 @@ impl MirLowering:
                                     field_type = sub_type
                                     generic_field_nested_name = sub_nested
                             if not generic_field_resolved:
-                                val stamped = self.instance_field_stamp(expr_value)
+                                # In the erased body of `fn f<T>` the field is `T` or
+                                # `[T]` still; a stamp that names a type there (`[i64]`)
+                                # is another construct site's.
+                                val stamped: HirType? = if self.generic_instance_field_is_open_v1(generic_owner, base_local, field_idx): None else: self.instance_field_stamp(expr_value)
                                 if stamped != None:
                                     val stamped_t: HirType = stamped
                                     val (st_type, st_nested) = self.instance_field_mir_type(stamped_t)
@@ -1195,12 +1198,13 @@ impl MirLowering:
             # (bug module_global_fn_pointer_lowered_as_direct_call_2026-08-21).
             if self.is_known_top_level_function(named_var_name, named_var_symbol):
                 val fn_value_name = self.provider_callable_symbol_name(named_var_symbol, named_var_name)
+                val declared_fn_type = self.function_value_type_v1(named_var_symbol, fn_value_name)
                 val fn_value_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
                     params: [], return_type: MirType.i64(), is_variadic: false
                 )))
                 var b_fn_value = self.builder
                 val fn_value_local = b_fn_value.new_temp(fn_value_type)
-                b_fn_value.emit_const(fn_value_local, MirConstValue.Str(fn_value_name), fn_value_type)
+                b_fn_value.emit_const(fn_value_local, MirConstValue.Str(fn_value_name), declared_fn_type)
                 self.builder = b_fn_value
                 return fn_value_local
             self.error_fatal("undefined variable " + named_var_name, Some(expr_value.span))
@@ -1497,10 +1501,30 @@ impl MirLowering:
                         unary_result = b.emit_ref(MirPlace.local_place(operand_local), MirBorrowKind.Shared, operand_type)
                     elif is_ref_mut:
                         unary_result = b.emit_ref(MirPlace.local_place(operand_local), MirBorrowKind.Mutable, operand_type)
+                    elif is_logical_not:
+                        # Logical `not x` always produces a `bool` (MirType.bool()), never the
+                        # operand's integer/float type, so `"{not n}"` formats `"true"`/`"false"`
+                        # instead of `"1"`/`"0"` and numeric operands compare `== 0` safely across
+                        # LLVM and Cranelift (truth_of_empty_and_absent_values_differs_per_lane_2026-12-31).
+                        match operand_type.kind:
+                            case MirTypeKind.Bool:
+                                unary_result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(operand_local), MirType.bool())
+                            case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64:
+                                val zero_int = b.new_temp(operand_type)
+                                b.emit_const(zero_int, MirConstValue.Int(0), operand_type)
+                                unary_result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(operand_local), mir_operand_copy(zero_int), MirType.bool())
+                            case MirTypeKind.F32 | MirTypeKind.F64:
+                                val zero_flt = b.new_temp(operand_type)
+                                b.emit_const(zero_flt, MirConstValue.Float(0.0), operand_type)
+                                unary_result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(operand_local), mir_operand_copy(zero_flt), MirType.bool())
+                            case _:
+                                unary_result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(operand_local), MirType.bool())
                     else:
                         val mir_op = self.lower_unaryop(op)
                         unary_result = b.emit_unary(mir_op, mir_operand_copy(operand_local), operand_type)
                     self.builder = b
+                    if is_logical_not:
+                        self.remember_local_hir_type(unary_result.id, HirType(kind: HirTypeKind.Bool, span: expr_value.span), 0, 0)
                     unary_result
 
             case If(cond, then_, else_):

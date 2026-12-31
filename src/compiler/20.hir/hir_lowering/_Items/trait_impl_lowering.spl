@@ -122,6 +122,19 @@ fn clone_trait_default_for_impl(default_fn: HirFunction, concrete_symbol: Symbol
         extern_link_name: default_fn.extern_link_name
     )
 
+fn hir_type_has_optional_tuple_member_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Tuple(members):
+            for member in members:
+                match member.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+                if hir_type_has_optional_tuple_member_v1(member): return true
+            false
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Optional(element): hir_type_has_optional_tuple_member_v1(element)
+        case HirTypeKind.Dict(key, element): hir_type_has_optional_tuple_member_v1(key) or hir_type_has_optional_tuple_member_v1(element)
+        case _: false
+
 impl HirLowering:
     me concrete_default_method_type(default_fn: HirFunction, impl_type: HirType) -> HirType?:
         if val default_symbol = self.symbols.get_symbol(default_fn.symbol):
@@ -830,6 +843,38 @@ impl HirLowering:
                     HirType(kind: HirTypeKind.Infer(0, 0), span: span)
             case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
 
+    fn value_uses_cast_typed_const_v1(value: HirExpr) -> bool:
+        """True when `value` reads a `cast_typed_consts` value in a place that gives it its type."""
+        match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.cast_typed_consts.has(symbol.id)
+            case HirExprKind.Unary(_, operand): self.value_uses_cast_typed_const_v1(operand)
+            case HirExprKind.Binary(_, left, right): self.value_uses_cast_typed_const_v1(left) or self.value_uses_cast_typed_const_v1(right)
+            case HirExprKind.Index(base, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.Field(base, _, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.TupleIndex(base, _): self.value_uses_cast_typed_const_v1(base)
+            case HirExprKind.ArrayRepeat(element, _, _): self.value_uses_cast_typed_const_v1(element)
+            case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements):
+                for element in elements:
+                    if self.value_uses_cast_typed_const_v1(element): return true
+                false
+            case HirExprKind.DictLit(entries, _, _):
+                for entry in entries:
+                    if self.value_uses_cast_typed_const_v1(entry.0) or self.value_uses_cast_typed_const_v1(entry.1): return true
+                false
+            case _: false
+
+    me settled_const_type_v1(symbol: SymbolId, value: HirExpr, span: Span) -> HirType:
+        """The type of an untyped module value. One that a cast, a suffix or `not` settles is
+        left out when a tuple in it, at any depth, has an optional member, as in
+        `(opt(), 1u64)`: a later `x = (3, 2u64)` would store the word of nil for the 3."""
+        val uses_cast_typed = self.value_uses_cast_typed_const_v1(value)
+        val without_casts = self.lowered_const_value_type(value, span, false)
+        if hir_const_type_settled(without_casts) and not uses_cast_typed: return without_casts
+        val settled = self.lowered_const_value_type(value, span, true)
+        if hir_type_has_optional_tuple_member_v1(settled): return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+        if hir_const_type_settled(settled): self.cast_typed_consts[symbol.id] = true
+        settled
+
     me lowered_const_value_type(value: HirExpr, span: Span, with_casts: bool) -> HirType:
         """Type of an unannotated module global, settled from its LOWERED
         initializer when the shape alone (`unannotated_const_type`) cannot.
@@ -853,9 +898,9 @@ impl HirLowering:
         `Infer`, and MIR fails closed with the declaration span rather
         than guessing an i64 storage slot.
 
-        `with_casts` is false for the default of an untyped parameter: there
-        an importer reads only plain literals (`_surface_param_default_type_name_v1`),
-        so `n = 10u8` stays untyped on both sides."""
+        `with_casts` is false for the default of an untyped parameter: an
+        importer does not know the type of `n = 10u8`, so it stays untyped on
+        both sides."""
         val infer = HirType(kind: HirTypeKind.Infer(0, 0), span: span)
         if value.has_type_ and hir_const_type_settled(value.type_):
             return value.type_
@@ -1058,7 +1103,7 @@ impl HirLowering:
             while i < out.len():
                 var current = out[i]
                 if not hir_const_type_settled(current.type_):
-                    val settled = self.lowered_const_value_type(current.value, current.span, true)
+                    val settled = self.settled_const_type_v1(current.symbol, current.value, current.span)
                     if hir_const_type_settled(settled):
                         current.type_ = settled
                         out[i] = current
@@ -1091,7 +1136,7 @@ impl HirLowering:
             self.lower_hir_expr(const_.value)
         val type_ = match shape_type.kind:
             case HirTypeKind.Infer(_, _):
-                if const_.has_type_: shape_type else: self.lowered_const_value_type(value, const_.span, true)
+                if const_.has_type_: shape_type else: self.settled_const_type_v1(symbol, value, const_.span)
             case _: shape_type
 
         self.update_const_symbol_type_if_settled(symbol, type_)

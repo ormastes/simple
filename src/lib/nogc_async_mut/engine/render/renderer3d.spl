@@ -13,12 +13,21 @@ use std.common.engine.color.{EngineColor}
 use std.common.engine.math3d.{Vec3, Vec4, Mat4, Transform3D}
 use std.common.engine.units.{Angle}
 use std.common.engine.ids.{NodeId}
+use std.common.math.math.{math_sqrt}
+use std.nogc_async_mut.engine.render.triangle_span3d.{
+    least_of_3, greatest_of_3, first_pixel, end_pixel, triangle_rounding_slack, edge_opens_span, edge_crossing
+}
 use std.nogc_async_mut.engine.render.types.{DrawStats}
+use std.nogc_async_mut.engine.render.unit_vector3d.{UnitVector3D}
 use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, LightData}
 use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
 use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
 use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
 use std.nogc_async_mut.engine.scene.node3d.{Node3D, NodeStore3D, get_world_transform_3d}
+
+# Marks in the vertex slots of _render_mesh, below every index
+val _UNUSED = -2
+val _USED = -1
 
 # Light with resolved world-space transform
 class LightInstance:
@@ -40,24 +49,21 @@ class ForwardRenderer3D:
     depth: [f64]
     clear_color: EngineColor
     stats: DrawStats
+    # Work done by the last render_scene: vertices lit and projected, and pixels
+    # whose depth was compared.
+    vertices_shaded: i64 = 0
+    pixels_tested: i64 = 0
 
 impl ForwardRenderer3D:
     static fn create(width: i64, height: i64) -> ForwardRenderer3D:
         val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
         val safe_h = if safe_w == 0: 0 else: height
         val size = safe_w * safe_h
-        var px: [i64] = []
-        var dp: [f64] = []
-        var i = 0
-        while i < size:
-            px.push(0)
-            dp.push(1.0)
-            i = i + 1
         ForwardRenderer3D(
             width: safe_w,
             height: safe_h,
-            pixels: px,
-            depth: dp,
+            pixels: [0; size],
+            depth: empty_depth(size),
             clear_color: EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0),
             stats: DrawStats.zero()
         )
@@ -66,11 +72,19 @@ impl ForwardRenderer3D:
         val size = self.width * self.height
         val rgba = self.clear_color.to_rgba8()
         val packed = rgba.r * 16777216 + rgba.g * 65536 + rgba.b * 256 + rgba.a
+        # In place, since callers may hold the arrays: one row by hand, then copies
+        # of all that is done, so few calls are needed. The interpreter copies the
+        # whole array for each of them (interpreter_field_array_write_span_copies_whole_array_2026-11-23).
         var i = 0
-        while i < size:
+        while i < self.width and i < size:
             self.pixels[i] = packed
             self.depth[i] = 1.0
             i = i + 1
+        while i > 0 and i < size:
+            val count = if i < size - i: i else: size - i
+            self.pixels.write_span(self.pixels, i, 0, count)
+            self.depth.write_span(self.depth, i, 0, count)
+            i = i + count
 
     me resize(width: i64, height: i64):
         val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
@@ -78,15 +92,8 @@ impl ForwardRenderer3D:
         self.width = safe_w
         self.height = safe_h
         val size = safe_w * safe_h
-        var px: [i64] = []
-        var dp: [f64] = []
-        var i = 0
-        while i < size:
-            px.push(0)
-            dp.push(1.0)
-            i = i + 1
-        self.pixels = px
-        self.depth = dp
+        self.pixels = [0; size]
+        self.depth = empty_depth(size)
 
     fn get_pixels() -> [i64]:
         self.pixels
@@ -100,6 +107,8 @@ impl ForwardRenderer3D:
         camera_node_id: NodeId
     ) -> DrawStats:
         self.stats = DrawStats.zero()
+        self.vertices_shaded = 0
+        self.pixels_tested = 0
 
         # Get camera
         val maybe_cam = components.get_camera(camera_node_id)
@@ -132,7 +141,7 @@ impl ForwardRenderer3D:
                                     model_mat = world_tf.to_mat4()
                             val mvp = view_proj.mul(model_mat)
                             # B4: Frustum culling — skip mesh if outside view frustum
-                            if _is_in_frustum(mvp, mesh.aabb_min, mesh.aabb_max):
+                            if is_in_frustum(mvp, mesh.aabb_min, mesh.aabb_max):
                                 self._render_mesh(mesh, material, mvp, model_mat, lights, camera_pos)
                         _:
                             pass_dn
@@ -143,124 +152,140 @@ impl ForwardRenderer3D:
 
     me _render_mesh(mesh: MeshData, material: Material3D, mvp: Mat4, model_mat: Mat4, lights: [LightInstance], camera_pos: Vec3):
         val vlen = mesh.vertices.len()
-        val tri_count = mesh.indices.len() / 3
-        var drawn_tris = 0
+        val index_count = mesh.indices.len() / 3 * 3
+        # Every vertex in use is lit and projected once, however many triangles
+        # share it. `slots` maps a vertex to its place in `ready`.
+        var slots: [i64] = [_UNUSED; vlen]
         var t = 0
-        while t < tri_count:
-            val i0 = mesh.indices[t * 3]
-            val i1 = mesh.indices[t * 3 + 1]
-            val i2 = mesh.indices[t * 3 + 2]
-            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vlen or i1 >= vlen or i2 >= vlen:
-                t = t + 1
-                continue
-            val v0 = mesh.vertices[i0]
-            val v1 = mesh.vertices[i1]
-            val v2 = mesh.vertices[i2]
+        while t < index_count:
+            if _has_vertices(mesh.indices, t, vlen):
+                slots[mesh.indices[t]] = _USED
+                slots[mesh.indices[t + 1]] = _USED
+                slots[mesh.indices[t + 2]] = _USED
+            t = t + 3
+        var shader = PhongShader3D.create(material, lights, camera_pos)
+        var ready: [ScreenVertex] = []
+        var v = 0
+        while v < vlen:
+            if slots[v] == _USED:
+                slots[v] = ready.len()
+                ready.push(self._shade_and_project(mesh.vertices[v], mvp, model_mat, shader))
+            v = v + 1
 
-            # Transform vertex positions to world space for shading
-            val wp0 = model_mat.transform_point(v0.position)
-            val wp1 = model_mat.transform_point(v1.position)
-            val wp2 = model_mat.transform_point(v2.position)
+        var drawn_tris = 0
+        t = 0
+        while t < index_count:
+            if _has_vertices(mesh.indices, t, vlen):
+                self._rasterize_triangle_3d(
+                    ready[slots[mesh.indices[t]]],
+                    ready[slots[mesh.indices[t + 1]]],
+                    ready[slots[mesh.indices[t + 2]]]
+                )
+                drawn_tris = drawn_tris + 1
+            t = t + 3
 
-            # Transform normals to world space (use direction transform, no translation)
-            val wn0 = model_mat.transform_direction(v0.normal).normalize()
-            val wn1 = model_mat.transform_direction(v1.normal).normalize()
-            val wn2 = model_mat.transform_direction(v2.normal).normalize()
-
-            # Shade vertices (B2: now includes specular via camera_pos)
-            val c0 = shade_phong_world(wp0, wn0, material, lights, camera_pos)
-            val c1 = shade_phong_world(wp1, wn1, material, lights, camera_pos)
-            val c2 = shade_phong_world(wp2, wn2, material, lights, camera_pos)
-
-            # Project to screen space
-            val s0 = self._project_vertex(v0.position, mvp, c0)
-            val s1 = self._project_vertex(v1.position, mvp, c1)
-            val s2 = self._project_vertex(v2.position, mvp, c2)
-
-            # Rasterize with depth test
-            self._rasterize_triangle_3d(s0, s1, s2)
-            drawn_tris = drawn_tris + 1
-            t = t + 1
-
+        self.vertices_shaded = self.vertices_shaded + ready.len()
         self.stats = DrawStats(
             draw_calls: self.stats.draw_calls + 1,
             triangles: self.stats.triangles + drawn_tris,
             vertices: self.stats.vertices + vlen
         )
 
-    fn _project_vertex(pos: Vec3, mvp: Mat4, color: EngineColor) -> ScreenVertex:
-        # Transform to clip space
-        val clip = mvp.transform_point(pos)
+    fn _shade_and_project(vertex: Vertex3D, mvp: Mat4, model_mat: Mat4, shader: PhongShader3D) -> ScreenVertex:
+        val p = vertex.position
+        val n = vertex.normal
+        # As Mat4.transform_point and transform_direction, without their objects
+        var w = _row_times_point(model_mat, 3, p)
+        if w == 0.0:
+            w = 1.0
+        shader.normal.point_along(
+            _row_times_direction(model_mat, 0, n),
+            _row_times_direction(model_mat, 1, n),
+            _row_times_direction(model_mat, 2, n)
+        )
+        shader.shade(
+            _row_times_point(model_mat, 0, p) / w, _row_times_point(model_mat, 1, p) / w, _row_times_point(model_mat, 2, p) / w,
+            shader.normal.x, shader.normal.y, shader.normal.z
+        )
+        var clip_w = _row_times_point(mvp, 3, p)
+        if clip_w == 0.0:
+            clip_w = 1.0
+        val clip_x = _row_times_point(mvp, 0, p) / clip_w
+        val clip_y = _row_times_point(mvp, 1, p) / clip_w
+        val clip_z = _row_times_point(mvp, 2, p) / clip_w
         # NDC to screen
-        val sx = (clip.x * 0.5 + 0.5) * self.width * 1.0
-        val sy = (1.0 - (clip.y * 0.5 + 0.5)) * self.height * 1.0
-        val depth = clip.z * 0.5 + 0.5
-        ScreenVertex(sx: sx, sy: sy, depth: depth, color: color)
+        ScreenVertex(
+            sx: (clip_x * 0.5 + 0.5) * self.width * 1.0,
+            sy: (1.0 - (clip_y * 0.5 + 0.5)) * self.height * 1.0,
+            depth: clip_z * 0.5 + 0.5,
+            color: EngineColor(r: shader.r, g: shader.g, b: shader.b, a: shader.material.albedo.a)
+        )
 
     me _rasterize_triangle_3d(v0: ScreenVertex, v1: ScreenVertex, v2: ScreenVertex):
-        # Bounding box
-        var min_x = v0.sx
-        if v1.sx < min_x: min_x = v1.sx
-        if v2.sx < min_x: min_x = v2.sx
-        var max_x = v0.sx
-        if v1.sx > max_x: max_x = v1.sx
-        if v2.sx > max_x: max_x = v2.sx
-        var min_y = v0.sy
-        if v1.sy < min_y: min_y = v1.sy
-        if v2.sy < min_y: min_y = v2.sy
-        var max_y = v0.sy
-        if v1.sy > max_y: max_y = v1.sy
-        if v2.sy > max_y: max_y = v2.sy
-
-        # Clip to screen
-        if min_x != min_x or max_x != max_x or min_y != min_y or max_y != max_y:
-            return
-        var ix0: i64 = min_x
-        var iy0: i64 = min_y
-        var ix1: i64 = max_x
-        ix1 = ix1 + 1
-        var iy1: i64 = max_y
-        iy1 = iy1 + 1
-        if ix0 < 0: ix0 = 0
-        if iy0 < 0: iy0 = 0
-        if ix1 > self.width: ix1 = self.width
-        if iy1 > self.height: iy1 = self.height
-
-        # Edge function area for barycentric
-        val area = _edge_fn_3d(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy)
-        if area == 0.0 or area != area:
+        val x0 = v0.sx
+        val y0 = v0.sy
+        val x1 = v1.sx
+        val y1 = v1.sy
+        val x2 = v2.sx
+        val y2 = v2.sy
+        val area = _edge_fn_3d(x0, y0, x1, y1, x2, y2)
+        val left = first_pixel(least_of_3(x0, x1, x2), self.width)
+        val right = end_pixel(greatest_of_3(x0, x1, x2), self.width)
+        val bottom = end_pixel(greatest_of_3(y0, y1, y2), self.height)
+        var py = first_pixel(least_of_3(y0, y1, y2), self.height)
+        if area == 0.0 or area != area or left >= right or py >= bottom:
             return
 
-        var py = iy0
-        while py < iy1:
+        val slack = triangle_rounding_slack(x0, y0, x1, y1, x2, y2, self.width, self.height)
+        # Rounding may turn such a sliver either way around. Every pixel of its
+        # box is tested for both.
+        val sliver = area <= slack and area >= 0.0 - slack
+        # Edge i lies opposite vertex i.
+        val dy0 = y2 - y1
+        val dy1 = y0 - y2
+        val dy2 = y1 - y0
+        val opens0 = edge_opens_span(dy0, area)
+        val opens1 = edge_opens_span(dy1, area)
+        val opens2 = edge_opens_span(dy2, area)
+        val c0 = v0.color
+        val c1 = v1.color
+        val c2 = v2.color
+        val z0 = v0.depth
+        val z1 = v1.depth
+        val z2 = v2.depth
+        while py < bottom:
             val pyf = py * 1.0 + 0.5
-            var px = ix0
-            while px < ix1:
+            val row0 = (x2 - x1) * (pyf - y1)
+            val row1 = (x0 - x2) * (pyf - y2)
+            var px = left
+            var end = right
+            if not sliver:
+                val at0 = edge_crossing(px, end, row0, dy0, x1, area, 0.0)
+                if opens0: px = at0 else: end = at0
+                val at1 = edge_crossing(px, end, row1, dy1, x2, area, 0.0)
+                if opens1: px = at1 else: end = at1
+                val at2 = edge_crossing(px, end, (x1 - x0) * (pyf - y0), dy2, x0, area, 0.0)
+                if opens2: px = at2 else: end = at2
+            if px < end:
+                self.pixels_tested = self.pixels_tested + (end - px)
+            val row_at = py * self.width
+            while px < end:
                 val pxf = px * 1.0 + 0.5
-                val e0 = _edge_fn_3d(v1.sx, v1.sy, v2.sx, v2.sy, pxf, pyf)
-                val e1 = _edge_fn_3d(v2.sx, v2.sy, v0.sx, v0.sy, pxf, pyf)
-                val e2 = _edge_fn_3d(v0.sx, v0.sy, v1.sx, v1.sy, pxf, pyf)
-                val all_pos = e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0
-                val all_neg = e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0
-                if all_pos or all_neg:
+                if not sliver or _covers(v0, v1, v2, pxf, pyf):
                     # Barycentric interpolation for depth
-                    val w0 = e0 / area
-                    val w1 = e1 / area
+                    val w0 = (row0 - dy0 * (pxf - x1)) / area
+                    val w1 = (row1 - dy1 * (pxf - x2)) / area
                     val w2 = 1.0 - w0 - w1
-                    val z = v0.depth * w0 + v1.depth * w1 + v2.depth * w2
-                    val idx = py * self.width + px
+                    val z = z0 * w0 + z1 * w1 + z2 * w2
+                    val idx = row_at + px
                     # Depth test
                     if z < self.depth[idx]:
                         self.depth[idx] = z
                         # Interpolate color
-                        val r = v0.color.r * w0 + v1.color.r * w1 + v2.color.r * w2
-                        val g_val = v0.color.g * w0 + v1.color.g * w1 + v2.color.g * w2
-                        val b = v0.color.b * w0 + v1.color.b * w1 + v2.color.b * w2
-                        val a = v0.color.a * w0 + v1.color.a * w1 + v2.color.a * w2
-                        val ri: i64 = r * 255.0
-                        val gi: i64 = g_val * 255.0
-                        val bi: i64 = b * 255.0
-                        val ai: i64 = a * 255.0
+                        val ri = ((c0.r * w0 + c1.r * w1 + c2.r * w2) * 255.0).to_i64()
+                        val gi = ((c0.g * w0 + c1.g * w1 + c2.g * w2) * 255.0).to_i64()
+                        val bi = ((c0.b * w0 + c1.b * w1 + c2.b * w2) * 255.0).to_i64()
+                        val ai = ((c0.a * w0 + c1.a * w1 + c2.a * w2) * 255.0).to_i64()
                         self.pixels[idx] = ri * 16777216 + gi * 65536 + bi * 256 + ai
                 px = px + 1
             py = py + 1
@@ -309,121 +334,134 @@ fn collect_light_instances(nodes: NodeStore3D, components: ComponentRegistry3D) 
     lights
 
 class LightIncidence:
-    """How one light reaches one point."""
+    """How one light reaches one point. Overwritten by every call of reach."""
     # Unit vector from the point toward the light
-    to_light: Vec3
+    to_light: UnitVector3D
     # Intensity after distance and cone falloff
     strength: f64
+    cone_axis: UnitVector3D
 
-fn light_incidence(light: LightInstance, world_pos: Vec3) -> LightIncidence:
-    var light_dir = Vec3.zero()
-    var attenuation = 1.0
-    var spot_factor = 1.0
+impl LightIncidence:
+    static fn create() -> LightIncidence:
+        LightIncidence(to_light: UnitVector3D.create(), strength: 0.0, cone_axis: UnitVector3D.create())
 
-    if light.data.light_type == 0:
-        # Directional light — use negated world direction
-        light_dir = light.world_direction.negate().normalize()
-    else if light.data.light_type == 1:
-        # Point light — compute direction from vertex to light
-        val to_light = light.world_position.sub(world_pos)
-        val dist = to_light.length()
-        light_dir = to_light.normalize()
-        # Distance attenuation
-        val range = light.data.range
-        if range > 0.0:
-            attenuation = 1.0 / (1.0 + dist * dist / (range * range))
-        else:
-            attenuation = 1.0 / (1.0 + dist * dist)
-    else if light.data.light_type == 2:
-        # Spot light — point light + cone falloff
-        val to_light = light.world_position.sub(world_pos)
-        val dist = to_light.length()
-        light_dir = to_light.normalize()
-        # Distance attenuation
-        val range = light.data.range
-        if range > 0.0:
-            attenuation = 1.0 / (1.0 + dist * dist / (range * range))
-        else:
-            attenuation = 1.0 / (1.0 + dist * dist)
-        # Cone falloff: compare light-to-vertex direction with spot direction
-        val spot_dir = light.world_direction.normalize()
-        val neg_light_dir = light_dir.negate()
-        val spot_cos = neg_light_dir.dot(spot_dir)
-        val cos_outer = light.data.outer_cone
-        val cos_inner = light.data.inner_cone
-        if spot_cos < cos_outer:
-            # Outside cone — no contribution
-            spot_factor = 0.0
-        else if spot_cos < cos_inner:
-            # Between inner and outer — smooth falloff
-            val cone_span = cos_inner - cos_outer
-            spot_factor = if cone_span <= 0.0: 1.0 else: (spot_cos - cos_outer) / cone_span
-        else:
-            spot_factor = 1.0
-    else:
-        # Unknown light type — treat as directional fallback
-        light_dir = light.world_direction.negate().normalize()
-    LightIncidence(to_light: light_dir, strength: attenuation * spot_factor * light.data.intensity)
+    me reach(light: LightInstance, x: f64, y: f64, z: f64):
+        """Find how `light` reaches the world position (x, y, z)."""
+        val data = light.data
+        val axis = light.world_direction
+        val is_spot = data.light_type == 2
+        if data.light_type != 1 and not is_spot:
+            # Directional light, also the fallback for unknown types
+            self.to_light.point_along(0.0 - axis.x, 0.0 - axis.y, 0.0 - axis.z)
+            self.strength = data.intensity
+            return
+        # Point light: direction and distance from the position to the light
+        val dx = light.world_position.x - x
+        val dy = light.world_position.y - y
+        val dz = light.world_position.z - z
+        val dist = math_sqrt(dx * dx + dy * dy + dz * dz)
+        self.to_light.point_along(dx, dy, dz)
+        val range = data.range
+        val attenuation = if range > 0.0: 1.0 / (1.0 + dist * dist / (range * range)) else: 1.0 / (1.0 + dist * dist)
+        var spot_factor = 1.0
+        if is_spot:
+            # Cone falloff: compare light-to-point direction with spot direction
+            self.cone_axis.point_along(axis.x, axis.y, axis.z)
+            val spot_cos = self.cone_axis.dot(0.0 - self.to_light.x, 0.0 - self.to_light.y, 0.0 - self.to_light.z)
+            if spot_cos < data.outer_cone:
+                # Outside cone — no contribution
+                spot_factor = 0.0
+            else if spot_cos < data.inner_cone:
+                # Between inner and outer — smooth falloff
+                val cone_span = data.inner_cone - data.outer_cone
+                spot_factor = if cone_span <= 0.0: 1.0 else: (spot_cos - data.outer_cone) / cone_span
+        self.strength = attenuation * spot_factor * data.intensity
+
+class PhongShader3D:
+    """Phong lighting of one material from one viewpoint, diffuse and specular.
+
+    Create one per mesh: shading a point allocates nothing. Unlit materials
+    give their albedo.
+    """
+    material: Material3D
+    lights: [LightInstance]
+    camera_pos: Vec3
+    unlit: bool
+    # Result of the last shade call. Alpha is that of the albedo.
+    r: f64
+    g: f64
+    b: f64
+    normal: UnitVector3D
+    to_view: UnitVector3D
+    incidence: LightIncidence
+
+impl PhongShader3D:
+    static fn create(material: Material3D, lights: [LightInstance], camera_pos: Vec3) -> PhongShader3D:
+        val unlit = match material.material_type:
+            MaterialType3D.Unlit: true
+            _: false
+        PhongShader3D(
+            material: material, lights: lights, camera_pos: camera_pos, unlit: unlit,
+            r: 0.0, g: 0.0, b: 0.0,
+            normal: UnitVector3D.create(), to_view: UnitVector3D.create(), incidence: LightIncidence.create()
+        )
+
+    me shade(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64):
+        """Light the world position (x, y, z) with the normal (nx, ny, nz)."""
+        val albedo = self.material.albedo
+        if self.unlit:
+            self.r = albedo.r
+            self.g = albedo.g
+            self.b = albedo.b
+            return
+        val ambient_strength = 0.1
+        var total_r = albedo.r * ambient_strength
+        var total_g = albedo.g * ambient_strength
+        var total_b = albedo.b * ambient_strength
+
+        self.normal.point_along(nx, ny, nz)
+        val n = self.normal
+        self.to_view.point_along(self.camera_pos.x - x, self.camera_pos.y - y, self.camera_pos.z - z)
+        val roughness = self.material.roughness
+        val safe_roughness = if roughness < 0.0 or roughness != roughness: 0.0 else: roughness
+        val shininess = 32.0 / (safe_roughness + 0.001)
+
+        var li = 0
+        while li < self.lights.len():
+            val light = self.lights[li]
+            self.incidence.reach(light, x, y, z)
+            val to_light = self.incidence.to_light
+            val strength = self.incidence.strength
+            val color = light.data.color
+
+            # Diffuse: N dot L
+            val ndotl = n.dot(to_light.x, to_light.y, to_light.z)
+            val diff = if ndotl < 0.0: 0.0 else: ndotl
+            total_r = total_r + albedo.r * color.r * strength * diff
+            total_g = total_g + albedo.g * color.g * strength * diff
+            total_b = total_b + albedo.b * color.b * strength * diff
+
+            # B2: Specular component (Phong reflection)
+            if diff > 0.0:
+                # Reflect: R = 2(N.L)N - L. L and R both point away from the surface.
+                val twice = 2.0 * ndotl
+                val spec_dot = self.to_view.dot(n.x * twice - to_light.x, n.y * twice - to_light.y, n.z * twice - to_light.z)
+                if spec_dot > 0.0:
+                    val spec = _pow_approx(spec_dot, shininess)
+                    total_r = total_r + color.r * strength * spec
+                    total_g = total_g + color.g * strength * spec
+                    total_b = total_b + color.b * strength * spec
+            li = li + 1
+
+        self.r = if total_r > 1.0: 1.0 else: total_r
+        self.g = if total_g > 1.0: 1.0 else: total_g
+        self.b = if total_b > 1.0: 1.0 else: total_b
 
 fn shade_phong_world(world_pos: Vec3, world_normal: Vec3, material: Material3D, lights: [LightInstance], camera_pos: Vec3) -> EngineColor:
-    """Shade a vertex in world space with Phong model including specular."""
-    # Unlit materials return albedo directly
-    match material.material_type:
-        MaterialType3D.Unlit:
-            return material.albedo
-        _:
-            pass_dn
-
-    # Phong shading
-    val ambient_strength = 0.1
-    var total_r = material.albedo.r * ambient_strength
-    var total_g = material.albedo.g * ambient_strength
-    var total_b = material.albedo.b * ambient_strength
-
-    val n = world_normal.normalize()
-    val view_dir = camera_pos.sub(world_pos).normalize()
-    val safe_roughness = if material.roughness < 0.0 or material.roughness != material.roughness: 0.0 else: material.roughness
-    val shininess = 32.0 / (safe_roughness + 0.001)
-
-    var li = 0
-    while li < lights.len():
-        val light = lights[li]
-        val incidence = light_incidence(light, world_pos)
-        val light_dir = incidence.to_light
-
-        # Diffuse: N dot L
-        val ndotl = n.dot(light_dir)
-        var diff = ndotl
-        if diff < 0.0:
-            diff = 0.0
-
-        val combined_atten = incidence.strength
-
-        total_r = total_r + material.albedo.r * light.data.color.r * combined_atten * diff
-        total_g = total_g + material.albedo.g * light.data.color.g * combined_atten * diff
-        total_b = total_b + material.albedo.b * light.data.color.b * combined_atten * diff
-
-        # B2: Specular component (Phong reflection)
-        if diff > 0.0:
-            # Reflect: R = 2(N.L)N - L. L and R both point away from the surface.
-            val reflect_dir = n.mul_scalar(2.0 * ndotl).sub(light_dir)
-            val spec_dot = view_dir.dot(reflect_dir)
-            if spec_dot > 0.0:
-                val spec = _pow_approx(spec_dot, shininess)
-                total_r = total_r + light.data.color.r * combined_atten * spec
-                total_g = total_g + light.data.color.g * combined_atten * spec
-                total_b = total_b + light.data.color.b * combined_atten * spec
-
-        li = li + 1
-
-    # Clamp
-    if total_r > 1.0:
-        total_r = 1.0
-    if total_g > 1.0:
-        total_g = 1.0
-    if total_b > 1.0:
-        total_b = 1.0
-    EngineColor(r: total_r, g: total_g, b: total_b, a: material.albedo.a)
+    """Shade one point in world space. For many points keep a PhongShader3D."""
+    var shader = PhongShader3D.create(material, lights, camera_pos)
+    shader.shade(world_pos.x, world_pos.y, world_pos.z, world_normal.x, world_normal.y, world_normal.z)
+    EngineColor(r: shader.r, g: shader.g, b: shader.b, a: material.albedo.a)
 
 # ============================================================================
 # B2: Power approximation for specular exponent
@@ -508,7 +546,7 @@ fn _exp_approx(x: f64) -> f64:
 # B4: Frustum culling
 # ============================================================================
 
-fn _is_in_frustum(mvp: Mat4, aabb_min: Vec3, aabb_max: Vec3) -> bool:
+fn is_in_frustum(mvp: Mat4, aabb_min: Vec3, aabb_max: Vec3) -> bool:
     """Test if an AABB is at least partially inside the view frustum.
 
     Extracts 6 frustum planes from the MVP matrix and tests all 8 AABB corners.
@@ -591,7 +629,38 @@ fn _all_outside_plane(corners: [Vec3], a: f64, b: f64, c: f64, d: f64) -> bool:
         i = i + 1
     true
 
+fn empty_depth(count: i64) -> [f64]:
+    """A depth buffer with every pixel at the far plane."""
+    # Not [1.0; count]: the seed's JIT boxes the elements of such an array and
+    # then allocates at every depth write.
+    # bug=seed_jit_repeated_float_literal_makes_boxed_array_2026-12-31
+    var depth: [f64] = []
+    var i = 0
+    while i < count:
+        depth.push(1.0)
+        i = i + 1
+    depth
+
+fn _has_vertices(indices: [i64], at: i64, count: i64) -> bool:
+    """Whether the triangle at indices[at] refers to existing vertices only."""
+    val i0 = indices[at]
+    val i1 = indices[at + 1]
+    val i2 = indices[at + 2]
+    i0 >= 0 and i1 >= 0 and i2 >= 0 and i0 < count and i1 < count and i2 < count
+
+fn _row_times_point(m: Mat4, row: i64, p: Vec3) -> f64:
+    m.get(row, 0) * p.x + m.get(row, 1) * p.y + m.get(row, 2) * p.z + m.get(row, 3)
+
+fn _row_times_direction(m: Mat4, row: i64, v: Vec3) -> f64:
+    m.get(row, 0) * v.x + m.get(row, 1) * v.y + m.get(row, 2) * v.z
+
+fn _covers(v0: ScreenVertex, v1: ScreenVertex, v2: ScreenVertex, x: f64, y: f64) -> bool:
+    val e0 = _edge_fn_3d(v1.sx, v1.sy, v2.sx, v2.sy, x, y)
+    val e1 = _edge_fn_3d(v2.sx, v2.sy, v0.sx, v0.sy, x, y)
+    val e2 = _edge_fn_3d(v0.sx, v0.sy, v1.sx, v1.sy, x, y)
+    (e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0) or (e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0)
+
 fn _edge_fn_3d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64:
     (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 
-export LightInstance, ScreenVertex, ForwardRenderer3D, LightIncidence, collect_light_instances, light_incidence, shade_phong_world
+export LightInstance, ScreenVertex, ForwardRenderer3D, LightIncidence, PhongShader3D, collect_light_instances, empty_depth, is_in_frustum, shade_phong_world

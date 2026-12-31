@@ -649,6 +649,8 @@ pub enum Expr {
         move_mode: MoveMode,
         /// Capture all immutables (from \*: syntax)
         capture_all: bool,
+        /// Optional explicit return type annotation (`fn(...) -> RetType: ...`)
+        return_type: Option<Box<Type>>,
     },
     If {
         let_pattern: Option<Pattern>,

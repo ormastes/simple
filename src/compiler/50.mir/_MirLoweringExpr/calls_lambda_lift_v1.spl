@@ -385,6 +385,7 @@ impl MirLowering:
                 val lift_noalloc_carry = self.current_fn_is_no_alloc or self.m6_module_or_target_is_noalloc_v1()
                 lw.native_rc_lifts = (self.free_returned_structs or self.native_rc_lifts) and not lift_noalloc_carry
                 lw.native_bnr_lifts = (self.free_returned_structs or self.free_boxed_numbers or self.native_rc_lifts or self.native_bnr_lifts) and not lift_noalloc_carry
+                lw.heap_struct_aggregates = self.heap_struct_aggregates and not lift_noalloc_carry
                 lw.noalloc_callee_names = self.noalloc_callee_names
                 # nested_lowerer (P6): the lift is a child task with its own overlay.
                 lw.symbol_write_ledger = mir_symbol_write_ledger_child(self.symbol_write_ledger, "lambda{lift_n}")
@@ -401,8 +402,7 @@ impl MirLowering:
                 lw.accessor_tests_result = self.accessor_tests_result
                 lw.accessor_tests_known = self.accessor_tests_known
                 lw.accessor_tested_syms = self.accessor_tested_syms
-                lw.checked_sites_body = self.checked_sites_body
-                lw.checked_sites = self.checked_sites
+                lw.any_list_body = self.any_list_body
                 # A generic call in the body asks for the same record clones.
                 lw.lower_emit_fn_values = self.lower_emit_fn_values
                 lw.generic_spec_active = self.generic_spec_active
@@ -1388,12 +1388,15 @@ impl MirLowering:
             if not tp_trailing_ok:
                 return None
             needs_adapt = true
+        val bounded_actual_params = self.native_bounded_param_types(actual_params, actual_ret)
         var pi = 0
         while pi < expected_params.len():
             if self.erased_type_param_name_v1(expected_params[pi]) != "" and self.erased_type_param_name_v1(actual_params[pi]) == "":
                 if hir_type_is_plain_scalar(actual_params[pi]):
                     needs_adapt = true
             elif self.erased_type_param_name_v1(expected_params[pi]) == "" and actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
+                needs_adapt = true
+            elif self.native_trait_value_type(bounded_actual_params[pi]) and not self.native_trait_value_type(expected_params[pi]):
                 needs_adapt = true
             pi = pi + 1
         var decode_any_ret = false
@@ -1531,6 +1534,13 @@ impl MirLowering:
         var pi = 0
         while pi < expected_params.len():
             if actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
+                needs_adapt = true
+            elif self.native_trait_value_type(actual_params[pi]) and not self.native_trait_value_type(expected_params[pi]):
+                # A trait-bounded generic (`fn k<T: Area>(x: T)`) or trait-parameter
+                # function takes a native trait object `{data, vtable}` at its ABI;
+                # storing it in a concrete function slot (`fn(Sq) -> f64`) needs a
+                # direct-call adapter that coerces `Sq` into `Area`.
+                # Bug: native_bounded_generic_function_value_crash_2026-12-31
                 needs_adapt = true
             pi = pi + 1
         if not needs_adapt:
