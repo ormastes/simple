@@ -1,0 +1,304 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+
+val P1 = r"""== app
+fn g(t: text) -> char?:
+    if t == "": return nil
+    Some(t[1])
+
+fn main():
+    if val c = g("x5y"):
+        print("{c == '5'} {c} {c.ord()}")
+    else:
+        print("none")
+    print("{g("").?}")
+"""
+
+val P2 = r"""== app
+fn g(t: text) -> char?:
+    Some(t[1])
+
+fn main():
+    val c = g("x5y") ?? '7'
+    print("{c} {c.ord()}")
+"""
+
+val P3 = r"""== app
+fn g(t: text) -> char?:
+    t[1]
+
+fn main():
+    val c = g("x5y") ?? '7'
+    print("{c} {c.ord()}")
+"""
+
+val P4 = r"""== app
+fn g(t: text) -> char?:
+    if t != "": return t[1]
+    nil
+
+fn main():
+    print("{g("x5y") ?? '7'} {g("") ?? '7'}")
+"""
+
+val P5 = r"""== app
+fn main():
+    val t = "x5y"
+    val a: char? = Some(t[1])
+    print("{a ?? '7'}")
+"""
+
+val P6 = r"""== app
+struct R:
+    c: char?
+
+fn main():
+    val t = "x5y"
+    val r = R(c: Some(t[1]))
+    print("{r.c ?? '7'}")
+"""
+
+val P7 = r"""== app
+fn f(c: char?) -> text:
+    if val d = c: "{d == '5'} {d}" else: "none"
+
+fn main():
+    val t = "x5y"
+    print("{f(Some(t[1]))} {f(t[1])} {f(nil)}")
+"""
+
+val P8 = r"""== app
+fn g(t: text) -> char?:
+    val u = t[1]
+    Some(u)
+
+fn main():
+    val c = g("x5y") ?? '7'
+    print("{c} {c.ord()}")
+"""
+
+val P9 = r"""== app
+fn main():
+    val t = "x5y"
+    var a: char? = nil
+    a = Some(t[1])
+    val b = a ?? '7'
+    a = t[2]
+    print("{b} {a ?? '7'}")
+"""
+
+val P10 = r"""== app
+struct R:
+    c: char?
+
+fn main():
+    val t = "x5y"
+    var r = R(c: nil)
+    r.c = t[1]
+    print("{r.c ?? '7'}")
+"""
+
+val P11 = r"""== app
+fn g(t: text, b: bool) -> char?:
+    if b: Some(t[1]) else: nil
+
+fn main():
+    print("{g("x5y", true) ?? '7'} {g("x5y", false) ?? '7'}")
+"""
+
+val P12 = r"""== app
+fn g(t: text) -> char?:
+    Some(t[1])
+
+fn main():
+    match g("x5y"):
+        case Some(c): print("{c == '5'} {c}")
+        case None: print("none")
+"""
+
+val P13 = r"""== app
+fn g(t: text) -> text?:
+    Some(t[1])
+
+fn main():
+    val c = g("x5y") ?? "7"
+    print("{c == "5"} {c} {c.len()}")
+"""
+
+val P14 = r"""== app
+fn g(t: text) -> Result<char, text>:
+    if t == "": return Err("empty")
+    Ok(t[1])
+
+fn main():
+    match g("x5y"):
+        case Ok(c): print("{c == '5'} {c}")
+        case Err(e): print(e)
+"""
+
+val P15 = r"""== app
+fn main():
+    val t = "x5y"
+    val a = t[1].to_digit() ?? -1
+    val c = t[0]
+    val b = c.to_digit() ?? -1
+    print("{a} {b}")
+"""
+
+val P16 = r"""== app
+fn g(t: text) -> char?:
+    Some(t[1])
+
+fn main():
+    val c = g("aéb") ?? '7'
+    print("{c} {c.ord()}")
+"""
+
+val P17 = r"""== app
+fn g(t: text, i: i64) -> char?:
+    if i < 3: Some(t[i]) else: nil
+
+fn main():
+    var n = 0
+    for i in 0..30000:
+        if val c = g("x5y", i % 4):
+            if c == '5': n = n + 1
+    print("{n}")
+"""
+
+val P18 = r"""== app
+fn g(t: text) -> char?:
+    Some(t[1])
+
+fn main():
+    val c = g("x5y")
+    if val ch = c:
+        val r = "0123456789".index_of(ch) ?? -1
+        print("{r}")
+"""
+
+val ROWS = [
+    ("option result bound", P1, "true 5 53 false"),
+    ("option default", P2, "5 53"),
+    ("plain tail", P3, "5 53"),
+    ("plain return", P4, "5 7"),
+    ("option variable", P5, "5"),
+    ("option field", P6, "5"),
+    ("option argument", P7, "true 5 true 5 none"),
+    ("option of a bound letter", P8, "5 53"),
+    ("option assigned", P9, "5 y"),
+    ("option field assigned", P10, "5"),
+    ("option of a branch", P11, "5 7"),
+    ("option match", P12, "true 5"),
+    ("option of text stays text", P13, "true 5 1"),
+    ("result ok char", P14, "true 5"),
+    ("to_digit", P15, "5 -1"),
+    ("accent option", P16, "é 233"),
+    ("option loop", P17, "7500"),
+    ("index_of of an option", P18, "5")]
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                val body = piece.substring(cut + 1, piece.byte_len())
+                parts.push(if body.starts_with("@"): file_read(body.substring(1, body.byte_len()).trim()) else: body)
+                names.push(if stem.starts_with("std."): stem else: stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zz_plc_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zz_plc/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zz_plc.txt", out)
+        expect(out.contains("want")).to_equal(true)
