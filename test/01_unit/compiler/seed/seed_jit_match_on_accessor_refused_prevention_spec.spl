@@ -1,0 +1,113 @@
+# Prevention spec for seed_jit_match_on_accessor_refused_2026-12-24
+#
+# Prevents regressions across statement-form match, None vs nil arms, [f32]
+# min/max/remove, [bool]/[i64] sentinel values (false/0/3), mutating pop/remove
+# on heap-bearing structs, and ensures plain non-optional subjects stay refused.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+struct OwnedRec:
+    label: text
+    nums: [i64]
+
+describe "Seed JIT match on array accessor prevention":
+    it "handles statement-form match, None arms, and scalar sentinels (false, 0, 3)":
+        val bs: [bool] = [false]
+        val be: [bool] = []
+        var got_b = "unset"
+        match bs.last():
+            Some(v): got_b = "some:{v}"
+            nil: got_b = "nil"
+        var got_be = "unset"
+        match be.last():
+            Some(v): got_be = "some:{v}"
+            None: got_be = "none"
+        expect(got_b).to_equal("some:false")
+        expect(got_be).to_equal("none")
+
+        val xs: [i64] = [0, 3]
+        val xe: [i64] = []
+        var got_x0 = -1
+        match xs.first():
+            Some(v): got_x0 = v
+            nil: got_x0 = 99
+        var got_x1 = -1
+        match xs.last():
+            Some(v): got_x1 = v
+            nil: got_x1 = 99
+        var got_xe = -1
+        match xe.min():
+            Some(v): got_xe = v
+            nil: got_xe = 99
+        expect(got_x0).to_equal(0)
+        expect(got_x1).to_equal(3)
+        expect(got_xe).to_equal(99)
+
+    it "handles [f32] min/max/remove and mutating pop/remove on heap structs":
+        var f32s: [f32] = [3.5, 1.5]
+        val f32e: [f32] = []
+        val m_min = match f32s.min():
+            Some(v): v
+            nil: 9.0
+        val m_max = match f32s.max():
+            Some(v): v
+            nil: 9.0
+        val m_rem = match f32s.remove(0):
+            Some(v): v
+            nil: 9.0
+        val m_emp = match f32e.min():
+            Some(v): v
+            nil: 9.0
+        expect(m_min == 1.5).to_equal(true)
+        expect(m_max == 3.5).to_equal(true)
+        expect(m_rem == 3.5).to_equal(true)
+        expect(m_emp == 9.0).to_equal(true)
+
+        var recs: [OwnedRec] = [OwnedRec(label: "first", nums: [1, 2]), OwnedRec(label: "second", nums: [3, 4, 5])]
+        val popped = match recs.pop():
+            Some(r): "{r.label}:{r.nums.len()}"
+            nil: "none"
+        val removed = match recs.remove(0):
+            Some(r): "{r.label}:{r.nums.len()}"
+            nil: "none"
+        val empty_pop = match recs.pop():
+            Some(r): r.label
+            nil: "empty"
+        expect(popped).to_equal("second:3")
+        expect(removed).to_equal("first:2")
+        expect(empty_pop).to_equal("empty")
+
+    it "preserves [Result<i64, text>] first/get coalesce parity and Result/non-optional refusals":
+        val present: [Result<i64, text>] = [Ok(7), Err("boom")]
+        val empty: [Result<i64, text>] = []
+        val r_ok = present.first() ?? Ok(99)
+        val r_def = empty.first() ?? Ok(99)
+        val g_ok = present.get(0) ?? Ok(99)
+        val g_err = present.get(1) ?? Ok(99)
+        val g_oob = empty.get(0) ?? Err("oob")
+        val v_ok = match r_ok:
+            case Ok(n): "ok:{n}"
+            case Err(e): "err:{e}"
+        val v_def = match r_def:
+            case Ok(n): "ok:{n}"
+            case Err(e): "err:{e}"
+        val v_g0 = match g_ok:
+            case Ok(n): "ok:{n}"
+            case Err(e): "err:{e}"
+        val v_g1 = match g_err:
+            case Ok(n): "ok:{n}"
+            case Err(e): "err:{e}"
+        val v_g2 = match g_oob:
+            case Ok(n): "ok:{n}"
+            case Err(e): "err:{e}"
+        expect(v_ok).to_equal("ok:7")
+        expect(v_def).to_equal("ok:99")
+        expect(v_g0).to_equal("ok:7")
+        expect(v_g1).to_equal("err:boom")
+        expect(v_g2).to_equal("err:oob")
+
+        val test_rs = file_read("src/compiler_rust/compiler/tests/seed_hir_accessor_match_lambda_jit.rs")
+        expect(test_rs).to_contain("fn bug1_non_optional_plain_subjects_still_refused_with_spl_pat_001()")
+        expect(test_rs).to_contain("fn bug1_result_array_accessor_keeps_result_guards_and_coalesce_parity()")
+        expect(test_rs).to_contain("SPL-PAT-001")
