@@ -1461,6 +1461,7 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
     if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
     if (history.__simple_departing_state === undefined) { history.__simple_departing_state = current(); }
     queuePending();
+    history.__simple_op_seq = (typeof history.__simple_op_seq === 'number' ? history.__simple_op_seq : 0) + 1;
     history.state = copy;
     var idx = typeof history.__simple_index === 'number' ? history.__simple_index : history.length - 1;
     idx = Math.min(idx + 1, 63);
@@ -1472,6 +1473,7 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
     var copy = cloneState(state, []);
     if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
     queuePending();
+    history.__simple_op_seq = (typeof history.__simple_op_seq === 'number' ? history.__simple_op_seq : 0) + 1;
     history.state = copy;
     hostReplace.call(history, copy, title, url);
   };
@@ -2560,10 +2562,11 @@ class BrowserRuntimeState:
         interpreter.host_document_id = document_id
         interpreter.host_body_id = body_id
         interpreter.host_location_id = location_id
+        interpreter.host_history_id = history_id
         interpreter.host_navigator_id = navigator_id
         interpreter.host_chrome_id = chrome_id
-        interpreter.host_session_storage_id = session_storage_id
-        interpreter.host_local_storage_id = local_storage_id
+        interpreter.host_session_storage_id = if origin_storage_allowed: session_storage_id else: -1
+        interpreter.host_local_storage_id = if origin_storage_allowed: local_storage_id else: -1
         interpreter.host_document_title_value = JsValue.String(v: title)
         interpreter.host_document_cookie_value = if origin_storage_allowed:
             JsValue.String(v: cookie_text)
@@ -2824,6 +2827,7 @@ fn _build_browser_runtime_template(origin_storage_allowed: bool, full_bootstrap:
     interpreter.host_document_id = document_id
     interpreter.host_body_id = body_id
     interpreter.host_location_id = location_id
+    interpreter.host_history_id = history_id
     interpreter.host_navigator_id = navigator_id
     interpreter.host_chrome_id = chrome_id
     interpreter.host_body_mutation_hook = _browser_host_body_mutation_plan
@@ -3022,8 +3026,9 @@ fn _create_browser_runtime_state_from_template(
     runtime.set_host_property(window_id, "isSecureContext", JsValue.Boolean(v: is_secure_context))
 
     var interpreter = runtime.interpreter
-    interpreter.host_session_storage_id = session_storage_id
-    interpreter.host_local_storage_id = local_storage_id
+    interpreter.host_history_id = tmpl.history_id
+    interpreter.host_session_storage_id = if origin_storage_allowed: session_storage_id else: -1
+    interpreter.host_local_storage_id = if origin_storage_allowed: local_storage_id else: -1
     interpreter.host_document_title_value = JsValue.String(v: title)
     interpreter.host_document_cookie_value = if origin_storage_allowed:
         JsValue.String(v: cookie_text)
@@ -6943,6 +6948,7 @@ impl BrowserSession:
             if interpreter.host_document_cookie_write_overflow:
                 self.script_cookie_write_overflow = true
                 interpreter.host_document_cookie_write_overflow = false
+            val history_urls = self._preview_history_op_urls(state, self.document_url)
             var seen_request_ids: [text] = []
             while true:
                 match interpreter.take_pending_async_request():
@@ -6950,11 +6956,31 @@ impl BrowserSession:
                         val request_cookie_writes = (
                             interpreter.last_taken_async_cookie_writes
                         )
+                        val request_cookie_write_seqs = (
+                            interpreter.last_taken_async_cookie_write_seqs
+                        )
+                        val request_history_seq = (
+                            interpreter.last_taken_async_history_op_seq
+                        )
                         interpreter.last_taken_async_cookie_writes = []
-                        for cookie_write in request_cookie_writes:
-                            self._store_cookie_text(
-                                cookie_write, self.document_url, false
+                        interpreter.last_taken_async_cookie_write_seqs = []
+                        interpreter.last_taken_async_history_op_seq = 0
+                        var cw_i = 0
+                        while cw_i < request_cookie_writes.len():
+                            val cw_seq = if cw_i < request_cookie_write_seqs.len():
+                                request_cookie_write_seqs[cw_i]
+                            else:
+                                request_history_seq
+                            val cw_url = self._history_op_url_for_seq(
+                                history_urls, cw_seq
                             )
+                            self._store_cookie_text(
+                                request_cookie_writes[cw_i], cw_url, false
+                            )
+                            cw_i = cw_i + 1
+                        val call_document_url = self._history_op_url_for_seq(
+                            history_urls, request_history_seq
+                        )
                         runtime.interpreter = interpreter
                         var request_id = ""
                         var kind = "fetch"
@@ -6972,7 +6998,7 @@ impl BrowserSession:
                         match runtime.get_host_property(req_obj_id, "url"):
                             JsValue.String(v): url = v
                             _: pass_dn("async request keeps empty url when absent")
-                        url = normalize_runtime_request_url(self.document_url, url)
+                        url = normalize_runtime_request_url(call_document_url, url)
                         url = self._hsts_upgrade_url(url)
                         match runtime.get_host_property(req_obj_id, "method"):
                             JsValue.String(v): method = v
@@ -6996,19 +7022,19 @@ impl BrowserSession:
                         ):
                             "null"
                         else:
-                            url_origin(self.document_url)
+                            url_origin(call_document_url)
                         val is_mixed_content = (kind == "fetch" and
-                            browser_session_is_secure_context(self.document_url) and
+                            browser_session_is_secure_context(call_document_url) and
                             url.starts_with("http://") and
                             not browser_session_is_loopback_http(url))
                         val is_cross_origin_fetch = (
                             kind == "fetch" and
-                            url_origin(url) != url_origin(self.document_url)
+                            url_origin(url) != url_origin(call_document_url)
                         )
                         val is_csp_blocked = (
                             kind == "fetch" and not browser_csp_allows(
                                 self.content_security_policy, "connect-src",
-                                self.document_url, url, false
+                                call_document_url, url, false
                             )
                         )
                         val request_capacity_reached = (
@@ -7074,7 +7100,7 @@ impl BrowserSession:
                             # only the sanitized session cookie for this request URL.
                             val drained_req = self._build_request(
                                 kind, url, method, headers, body,
-                                content_type, credentials
+                                content_type, credentials, call_document_url
                             )
                             drained_req.id = request_id
                             drained_req.is_top_level_navigation = false
@@ -7086,7 +7112,9 @@ impl BrowserSession:
                         self.runtime_state = Some(state)
                         return drained
 
-    me _flush_runtime_side_effects() -> Result<bool, text>:
+    me _flush_runtime_side_effects(
+        drain_zero_timers: bool = true
+    ) -> Result<bool, text>:
         if val Some(state) = self.runtime_state:
             var progress = true
             var drain_rounds = 0
@@ -7113,12 +7141,17 @@ impl BrowserSession:
                         self.runtime_state = Some(loop_state)
                         val _ = self._sync_media_mse_from_js()
                         progress = true
-                if val Some(timer_state) = self.runtime_state:
-                    var runtime = timer_state.runtime
-                    if runtime.drain_due_timers(0) > 0:
-                        timer_state.runtime = runtime
-                        self.runtime_state = Some(timer_state)
-                        progress = true
+                if drain_zero_timers:
+                    if val Some(timer_state) = self.runtime_state:
+                        var runtime = timer_state.runtime
+                        val microtasks_empty = (
+                            runtime.interpreter.pending_promise_task_head >=
+                            runtime.interpreter.pending_promise_tasks.len()
+                        )
+                        if microtasks_empty and runtime.drain_due_timers(0) > 0:
+                            timer_state.runtime = runtime
+                            self.runtime_state = Some(timer_state)
+                            progress = true
             if val Some(final_state) = self.runtime_state:
                 val history_traversal_delta = self._decode_history_traversal_delta(
                     final_state.runtime.get_host_property(
@@ -7249,7 +7282,8 @@ impl BrowserSession:
             self.history[self.current_index] = entry
 
     me _flush_runtime_side_effects_and_pump_history(
-        preserve_runtime_backup: bool = true
+        preserve_runtime_backup: bool = true,
+        drain_zero_timers: bool = true
     ) -> Result<bool, text>:
         # Preserve state changed while draining before _sync_from_runtime owns
         # the metadata/DOM transaction. eval_script rolls back one step farther.
@@ -7265,7 +7299,7 @@ impl BrowserSession:
         val previous_cookies = self.cookies
         val previous_cookie_overflow = self.script_cookie_write_overflow
         val previous_pending_cookie_writes = self.pending_script_cookie_writes
-        if val Err(error) = self._flush_runtime_side_effects():
+        if val Err(error) = self._flush_runtime_side_effects(drain_zero_timers):
             self.runtime_state = previous_runtime_state
             self.pending_requests = previous_pending_requests
             self.pending_request_head = previous_pending_request_head
