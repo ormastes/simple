@@ -1,0 +1,78 @@
+# Prevention spec for host_compositor_entry_spec_eleven_failures_2026-12-24:
+# Proves that an inactive-Metal Engine2D (created with cpu backend and
+# selected_backend_name="metal") stays fail-closed for concrete "metal" Draw IR
+# compositions while succeeding cleanly when the host compositor recomposes an
+# explicit "cpu" Draw IR composition.
+use std.spec.{describe, it, expect, step}
+use common.ui.draw_ir.{
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_batch,
+    draw_ir_box_with_style,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_no_rect,
+    draw_ir_style_prop
+}
+use common.window_protocol.geometry.{Size}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.wm_theme_bootstrap.{wm_theme_install_default}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition}
+
+fn _metal_glass_comp() -> DrawIrComposition:
+    val cmd = draw_ir_box_with_style(
+        "glass-body", 0, 0, 4, 4, 0xFF1F1F21u32,
+        draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+        draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("wm-material-request", "window-surface-glass"),
+            draw_ir_style_prop("wm-material-surface-alpha-milli", "500"),
+            draw_ir_style_prop("background-color", "4294967295"),
+            draw_ir_style_prop("background-image", "none"),
+            draw_ir_style_prop("border-radius", "1"),
+            draw_ir_style_prop("backdrop-filter", "blur(0px) saturate(100%)"),
+            draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "0"),
+            draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "1000"),
+            draw_ir_style_prop("backdrop-filter-capability", "engine2d-composited-glass-material-v1")
+        ]
+    )
+    val batch = draw_ir_batch(
+        "metal-win", "metal",
+        draw_ir_embedding_config("win-surf", "window", 2, 2, 4, 4, 1, 930, true),
+        [cmd]
+    )
+    draw_ir_composition("metal-frame", "scene", "metal", [batch])
+
+describe "inactive-Metal CPU Draw IR recompose prevention":
+    it "keeps concrete metal compositions fail-closed when metal_backend is absent":
+        step("Execute metal composition on CPU engine with selected_backend_name=metal")
+        var engine = Engine2D.create_with_backend(12, 12, "cpu")
+        engine.selected_backend_name = "metal"
+        val res = engine2d_draw_ir_adv_composition(engine, _metal_glass_comp(), true)
+        expect(res.fallback_required).to_equal(true)
+        expect(res.metal_device_glass_unfulfilled_count).to_equal(1)
+        engine.shutdown()
+
+    it "recomposes rejected metal host frame with canonical CPU semantics and preserves selected_backend_name":
+        step("Render host frame through Engine2dCompositorBackend with inactive metal")
+        val _theme = wm_theme_install_default()
+        val comp = HostCompositor.new_headless(Size.wh(80, 70))
+        comp.apply_bridge_request(
+            1, 0, COMP_CREATE_WINDOW.to_i64(), 0, "Terminal", 8, 8,
+            64, 60, "ready", 900, "/sys/apps/terminal"
+        )
+        var engine = Engine2D.create_with_backend(80, 70, "cpu")
+        engine.selected_backend_name = "metal"
+        val executor = Engine2dCompositorBackend.create(engine)
+        expect(comp.render_frame_engine2d(executor)).to_equal(true)
+        expect(comp.render_revision).to_equal(1)
+        expect(comp.pure_simple_pixel_buffer().len()).to_equal(80 * 70)
+        expect(executor.last_backend).to_equal("cpu")
+        expect(executor.revision_render_count).to_equal(2)
+        expect(executor.selected_backend()).to_equal("metal")
+        reset_wm_chrome_theme()
+        executor.shutdown()
