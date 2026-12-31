@@ -1,0 +1,350 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+val P1 = r"""== own
+val K = not true
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(true)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(true) + " " + o())
+"""
+
+val P2 = r"""== own
+val K = 300 as u8
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(7u8)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(7u8) + " " + o())
+"""
+
+val P3 = r"""== own
+val K = 3.7 as i32
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(-4i32)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(-4i32) + " " + o())
+"""
+
+val P4 = r"""== own
+val K = 1.5f32
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(2.5f32)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(2.5f32) + " " + o())
+"""
+
+val P5 = r"""== own
+val K = -5i8
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(6i8)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(6i8) + " " + o())
+"""
+
+val P6 = r"""== own
+val K = 18446744073709551615u64
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(3u64)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(3u64) + " " + o())
+"""
+
+val P7 = r"""== own
+val K = [1u8, 200u8]
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k([3u8])
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k([3u8]) + " " + o())
+"""
+
+val P8 = r"""== own
+val K = [1.5f32; 2]
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k([2.5f32])
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k([2.5f32]) + " " + o())
+"""
+
+val P9 = r"""== own
+val K = {"a": 200u8}
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k({"b": 3u8})
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k({"b": 3u8}) + " " + o())
+"""
+
+val P10 = r"""== own
+val K = (10u64, 1.5)
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k((3u64, 2.5))
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k((3u64, 2.5)) + " " + o())
+"""
+
+val P11 = r"""== own
+val B = 10u8
+val K = B
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(7u8)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(7u8) + " " + o())
+"""
+
+val P12 = r"""== own
+val K = 10
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(7)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(7) + " " + o())
+"""
+
+val P13 = r"""== own
+val B = 10u64
+val K = B + 1u64
+
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(7u64)
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(7u64) + " " + o())
+"""
+
+val P14 = r"""== own
+pub fn k(n = K) -> text:
+    "<{n}>"
+
+pub fn o() -> text:
+    k() + k(7u8)
+
+val K = 200u8
+== app
+use own.{k, o}
+
+fn main():
+    print(k() + k(7u8) + " " + o())
+"""
+
+val P15 = r"""== own
+val K = 200u8
+
+pub fn k(n = K) -> i64:
+    n as i64 + 1
+
+pub fn o() -> i64:
+    k()
+== app
+use own.{k, o}
+
+fn main():
+    print("{k()} {k(7u8)} {o()}")
+"""
+
+val ROWS = [
+    ("names not", P1, "<false><true> <false><true>"),
+    ("names cast u8", P2, "<44><7> <44><7>"),
+    ("names cast i32", P3, "<3><-4> <3><-4>"),
+    ("names f32", P4, "<1.5><2.5> <1.5><2.5>"),
+    ("names i8", P5, "<-5><6> <-5><6>"),
+    ("names big u64", P6, "<18446744073709551615><3> <18446744073709551615><3>"),
+    ("names list u8", P7, "<[1, 200]><[3]> <[1, 200]><[3]>"),
+    ("names repeat f32", P8, "<[1.5, 1.5]><[2.5]> <[1.5, 1.5]><[2.5]>"),
+    ("names dict u8", P9, "<{a: 200}><{b: 3}> <{a: 200}><{b: 3}>"),
+    ("names tuple", P10, "<(10, 1.5)><(3, 2.5)> <(10, 1.5)><(3, 2.5)>"),
+    ("names value of value", P11, "<10><7> <10><7>"),
+    ("names plain", P12, "<10><7> <10><7>"),
+    ("names sum of typed", P13, "<11><7> <11><7>"),
+    ("declared after", P14, "<200><7> <200><7>"),
+    ("arithmetic on it", P15, "201 8 201")]
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                parts.push(piece.substring(cut + 1, piece.len()))
+                names.push(stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zz_kn_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zz_kn/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zz_kn.txt", out)
+        expect(out.contains("want")).to_equal(true)
