@@ -48,7 +48,36 @@ fn rsf_type_is_scalar_char_or_str_v2(t: HirType) -> bool:
         case _: false
 
 fn rsf_safe_list_method_v2(method: text) -> bool:
-    method == "push" or method == "pop" or method == "clear" or method == "len" or method == "is_empty" or method == "get" or method == "set" or method == "first" or method == "last" or method == "contains" or method == "index_of" or method == "reverse" or method == "sort"
+    """Methods whose result is a number, a bool or one scalar/text element, never the list."""
+    method == "pop" or method == "len" or method == "is_empty" or method == "get" or method == "first" or method == "last" or method == "contains" or method == "index_of"
+
+fn rsf_list_method_returns_receiver_v2(method: text) -> bool:
+    """In-place methods whose lowering answers the receiver list itself: `val a = f.xs.reverse()` names `f.xs`."""
+    method == "push" or method == "clear" or method == "set" or method == "reverse" or method == "sort"
+
+fn rsf_ix_value_dropped_v2(ix: RsfBodyIndexV1, parents: [i64], node: i64) -> bool:
+    """True when no expression reads the value of `node`: it is a statement, or the last expression of a
+    loop body, also through `if` arms and blocks. Anything else, the function's own value included, is a use."""
+    var at = node
+    while at >= 0:
+        val p = parents[at]
+        if p < 0:
+            return false
+        match ix.nodes[p]:
+            case HirNode.Stmt(stmt):
+                return match stmt.kind:
+                    case HirStmtKind.Expr(_): true
+                    case _: false
+            case HirNode.Expr(outer):
+                match outer.kind:
+                    case HirExprKind.For(_, _, _, _) | HirExprKind.While(_, _, _):
+                        # The first child is the iterable or the condition.
+                        return at != p + 1
+                    case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_): ()
+                    case _: return false
+            case _: return false
+        at = p
+    false
 
 pub fn rsf_refill_entry_slot_v2(entry: text) -> text:
     val colon = entry.find(":")
@@ -157,8 +186,9 @@ impl MirLowering:
     me rsf_deep_refill_uses_safe_v2(ix: RsfBodyIndexV1, sid: i64, layout: text) -> bool:
         """Prove no nested value-struct or list field of `sid` is ever replaced as a whole
         or handed out/aliased: every outermost field chain on `sid` ends at a scalar/text
-        leaf, OR ends at a list field whose immediate parent is `Index(this, _)` or a safe
-        builtin array method call with `this` as receiver."""
+        leaf, OR ends at a list field whose immediate parent is `Index(this, _)` or a
+        builtin array method call with `this` as receiver whose result is not the list,
+        or is the list and is dropped."""
         val parents = rsf_ix_parent_table_v2(ix)
         val n = ix.kind.len()
         # Pass 1: reject any Assign targeting a non-scalar/text field chain of `sid`.
@@ -208,7 +238,8 @@ impl MirLowering:
                                         case HirExprKind.Index(ibase, _):
                                             list_use_ok = rsf_same_place_v1(ibase, chain) and i == first_expr
                                         case HirExprKind.MethodCall(irecv, imethod, _, _):
-                                            list_use_ok = rsf_safe_list_method_v2(imethod) and rsf_same_place_v1(irecv, chain) and i == first_expr
+                                            val method_ok = rsf_safe_list_method_v2(imethod) or (rsf_list_method_returns_receiver_v2(imethod) and rsf_ix_value_dropped_v2(ix, parents, p))
+                                            list_use_ok = method_ok and rsf_same_place_v1(irecv, chain) and i == first_expr
                                         case _: ()
                                 case _: ()
                             if not list_use_ok:

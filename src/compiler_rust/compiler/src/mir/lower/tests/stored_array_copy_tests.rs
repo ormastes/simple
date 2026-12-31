@@ -1870,7 +1870,7 @@ fn exit_before_overwrite_keeps_base_cost() {
     }
     for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
         let array = lp("var a = buf", "a.push(j)", exit, "buf = a");
-        assert!(copies_in(&array, "f") >= 1, "{array}");
+        assert_eq!(copies_in(&array, "f"), 0, "{array}");
         // The same as `pack`, written as a literal.
         let slot = lp("var nx = Acc(items: acc.items, n: j)", "nx.items.push(j)", exit, "acc = nx");
         assert_eq!(copies_in(&slot, "f"), 0, "{slot}");
