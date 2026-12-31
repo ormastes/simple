@@ -718,6 +718,41 @@ fn is_condition_present(condition_expr: &Expr, val: &Value) -> bool {
     }
 }
 
+/// `default` of parameter `i` of `inner` as a function that runs where `inner`
+/// runs it, and how many of the arguments before it the default may read: a
+/// lambda's reads them all, a `fn`'s none.
+fn inner_default_alone(inner: &Value, i: usize, default: &Expr) -> (Value, usize) {
+    match inner {
+        Value::Function { name, def, captured_env } => {
+            let mut alone = FunctionDef::clone(def);
+            alone.params.clear();
+            alone.return_type = None;
+            alone.return_constraint = None;
+            alone.contract = None;
+            alone.is_generator = false;
+            alone.body.statements = vec![simple_parser::ast::Node::Expression(default.clone())];
+            if let Some(owner) = crate::interpreter::interpreter_call::function_module_owner(def) {
+                crate::interpreter::tag_function_module_owner(&mut alone, &owner);
+            }
+            let alone = Value::Function {
+                name: name.clone(),
+                def: Arc::new(alone),
+                captured_env: Arc::clone(captured_env),
+            };
+            (alone, 0)
+        }
+        Value::Lambda { params, env, .. } => {
+            let alone = Value::Lambda {
+                params: Arc::new(params[..i].to_vec().into()),
+                body: Box::new(default.clone()),
+                env: Arc::clone(env),
+            };
+            (alone, i)
+        }
+        _ => unreachable!("only a function or a lambda has a default"),
+    }
+}
+
 pub(super) fn eval_op_expr(
     expr: &Expr,
     env: &mut Env,
@@ -827,16 +862,33 @@ pub(super) fn eval_op_expr(
                         };
                         let params: Vec<String> = (0..inner_arity.max(1)).map(|i| format!("__c{i}")).collect();
                         // An omitted argument of the composition takes the inner
-                        // default; one that reads other names cannot move here.
+                        // default. One that reads other names runs where the inner
+                        // function runs it: `__compose_d<i>` is that default as a
+                        // function of the arguments before it.
+                        let mut captured_env: Env = Env::new();
                         let inner_value = if backward { &right_val } else { &left_val };
-                        let defaults: Vec<Option<Expr>> = (0..params.len())
-                            .map(|i| match inner_value {
-                                Value::Lambda { params, .. } => params.default_of(i).cloned(),
-                                Value::Function { def, .. } => def.params.get(i).and_then(|p| p.default.clone()),
+                        let mut defaults: Vec<Option<Expr>> = Vec::with_capacity(params.len());
+                        for i in 0..params.len() {
+                            let default = match inner_value {
+                                Value::Lambda { params, .. } => params.default_of(i),
+                                Value::Function { def, .. } => def.params.get(i).and_then(|p| p.default.as_ref()),
                                 _ => None,
-                            })
-                            .map(|d| d.filter(|d| super::control::collect_free_vars(d).is_empty()))
-                            .collect();
+                            };
+                            let Some(default) = default.filter(|d| !super::control::collect_free_vars(d).is_empty()) else {
+                                defaults.push(default.cloned());
+                                continue;
+                            };
+                            let (alone, given) = inner_default_alone(inner_value, i, default);
+                            let name = format!("__compose_d{i}");
+                            defaults.push(Some(Expr::Call {
+                                callee: Box::new(Expr::Identifier(name.clone())),
+                                args: params[..given]
+                                    .iter()
+                                    .map(|p| simple_parser::ast::Argument::new(None, Expr::Identifier(p.clone())))
+                                    .collect(),
+                            }));
+                            captured_env.insert(name, alone);
+                        }
                         let inner_call = Expr::Call {
                             callee: Box::new(Expr::Identifier(inner.to_string())),
                             args: params
@@ -848,7 +900,6 @@ pub(super) fn eval_op_expr(
                             callee: Box::new(Expr::Identifier(outer.to_string())),
                             args: vec![simple_parser::ast::Argument::new(None, inner_call)],
                         };
-                        let mut captured_env: Env = Env::new();
                         captured_env.insert("__compose_f".to_string(), left_val);
                         captured_env.insert("__compose_g".to_string(), right_val);
                         return Ok(Some(Value::Lambda {
