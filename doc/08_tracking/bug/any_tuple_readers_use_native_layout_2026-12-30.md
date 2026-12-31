@@ -78,11 +78,11 @@ Still open: an `any?` passed to an `any` parameter arrives as the Option object.
 ## Regression test
 
 `sh test/01_unit/compiler/50.mir/native/check_any_tuple.shs <simple>` builds and
-runs twelve programs: every join, every `any` place, a tuple beside a text, an int,
+runs thirteen programs: every join, every `any` place, a tuple beside a text, an int,
 a float, a nil and a tuple in each container, callbacks, generic functions, places
-declared as a tuple, lambdas and results. `any_tuple_callback_spec.spl`,
-`any_tuple_generic_spec.spl`, `any_tuple_typed_places_spec.spl` and
-`any_tuple_lambdas_results_spec.spl` run the last five through this tree's compiler.
+declared as a tuple, lambdas and dict pairs, and results. `any_tuple_callback_spec.spl`,
+`any_tuple_generic_spec.spl`, `any_tuple_typed_places_spec.spl`,
+`any_tuple_lambdas_pairs_spec.spl` and `any_tuple_result_payload_spec.spl` run the last six through this tree's compiler.
 
 `any_tuple_read_spec.spl` and `any_tuple_store_spec.spl` in
 `test/01_unit/compiler/50.mir/` compile and run four
@@ -136,11 +136,15 @@ wrong: `[v]` returned, assigned to a module variable or inside a dict literal, a
 `GO = v` for `var GO: (A, B)?`. The literal now gets the type of its place and
 `module_slot_value_v1` converts the word.
 
-### Lambda parameters and results
+### Lambda parameters, results and dict pairs
 
 From the same session's programs: `apply(\v: v.0, ("k", 5))` for `f: fn(any) -> text`
 crashed, because the lifted lambda did not mark its parameter as an `any` word, and
 `Ok(("k", n))` in a `Result<any, E>` stored the native tuple.
+
+The pairs of a `Dict<text, any>` (`for (k, v) in d`, `d.items()`, a comprehension) lost
+the type of `v`: a text or a float in it was wrong on the release too, and a tuple became
+wrong with this change until the pairs kept their declared type.
 
 ### Refcount calls on words that are no number
 
@@ -174,8 +178,6 @@ the gate can block.
 
 ## Open
 
-- `for (k, v) in d` and `d.items()` of a `Dict<text, any>`: a text, a float or a
-  tuple in `v` is wrong. Not specific to tuples; this change does not touch it.
 - `val r = if c: [v] else: [("x", 1)]` with `v` an `any`: no declared type, so the
   list holds both forms and a typed reader gets the first one wrong.
 - `SIMPLE_BOOTSTRAP=1`: a tuple in a `T` whose body hands it to an `any` reads as

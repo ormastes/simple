@@ -121,6 +121,15 @@ fn comp_normalize_tuple_mir_v1(ty: MirType, text_ty: MirType) -> MirType:
             MirType(kind: MirTypeKind.Tuple(norm_fields))
         case _: ty
 
+pub fn dict_any_pair_type_v1(key: HirType?, value: HirType?) -> HirType?:
+    """The type `(K, any)` of the pairs of a dict whose values are `any`, else None."""
+    if val k = key:
+        if val v = value:
+            match v.kind:
+                case HirTypeKind.Any: return Some(HirType(kind: HirTypeKind.Tuple([k, v]), span: v.span))
+                case _: ()
+    None
+
 impl MirLowering:
     me try_lower_saturating_float_to_i64_v1(receiver: LocalId) -> LocalId?:
         # Float.to_int/to_i64 truncate toward zero, saturate overflow and map
@@ -460,8 +469,9 @@ impl MirLowering:
         self.builder = b_push
         self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
 
-    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType], declared_key: HirType? = None) -> LocalId:
-        """Snapshot paired slots, then use the same native tuple layout as a dict loop."""
+    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType], declared_key: HirType? = None, declared_value: HirType? = None) -> LocalId:
+        """Snapshot paired slots, then use the same native tuple layout as a dict loop.
+        An `any` value stays the tagged word it is, and the pairs say so."""
         var b_entries = self.builder
         val entries = b_entries.emit_call_value(
             builtin_extra_rt_operand("rt_dict_entries", [MirType.i64()], MirType.i64()),
@@ -476,7 +486,12 @@ impl MirLowering:
                     struct_key = self.dict_key_struct_is_word_v1(self.mir_struct_symbol_name(key_symbol))
                 case _: ()
         val tuple_key = if field_types.len() > 0: self.tuple_dict_key_fields_v1(declared_key, Some(field_types[0])) else: []
-        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, None, tuple_key, declared_key)
+        val any_pair = dict_any_pair_type_v1(declared_key, declared_value)
+        val any_value: HirType? = if any_pair.is_some(): declared_value else: None
+        val pairs = self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, any_value, tuple_key, declared_key)
+        if val pair_hir = any_pair:
+            self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: pair_hir.span), 0, 0)
+        pairs
 
     me extern_runtime_tuple_array_to_native(result: LocalId, symbol: SymbolId) -> LocalId:
         """An extern declared `-> [(A, B, ..)]` or `-> [(A, B, ..)]?` returns
@@ -545,6 +560,7 @@ impl MirLowering:
                     value_mir = if self.mir_type_is_str(v): self.bootstrap_text_type() else: v
                 case _: ()
         var declared_key: HirType? = None
+        var declared_value: HirType? = None
         var declared: HirType? = self.find_local_hir_type(dict_local.id)
         if declared == None:
             declared = self.receiver_declared_type(receiver)
@@ -558,6 +574,7 @@ impl MirLowering:
             match dict_hir.kind:
                 case HirTypeKind.Dict(k, v):
                     declared_key = Some(k)
+                    declared_value = Some(v)
                     key_mir = self.builtin_dict_entry_field_type(Some(k), key_mir)
                     if val struct_key_mir = self.word_struct_key_mir_type_v1(k):
                         key_mir = struct_key_mir
@@ -571,7 +588,7 @@ impl MirLowering:
             case MirTypeKind.Never:
                 return self.builtin_extra_fail_closed("Dict.items requires a known value type", Some(receiver.span))
             case _: ()
-        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key)
+        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key, declared_value)
 
     me builtin_dict_entry_field_type(declared: HirType?, mir_fallback: MirType) -> MirType:
         """Field type of one side of a dict entry: the declared key/value type
@@ -3042,7 +3059,7 @@ impl MirLowering:
                     if val dk_h = dict_key_hir:
                         if val dv_h = dict_value_hir:
                             dict_entry_hir = Some(HirType(kind: HirTypeKind.Tuple([dk_h, dv_h]), span: span))
-                    val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
+                    val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir, dict_value_hir)
                     collection_local = native_entries
                     temp_collection_to_free = Some(native_entries)
             if not self.builtin_array_receiver_proven(iter_expr, collection_local):
@@ -3258,7 +3275,7 @@ impl MirLowering:
             var val_local_raw = self.lower_expr(dc_val_expr)
             if val vm = self.local_mir_type_of(val_local_raw):
                 dict_val_mir = vm
-            var v_hir_cand = self.option_map_value_hir_type(val_local_raw, dc_val_expr.span)
+            var v_hir_cand = if self.option_payload_is_any_v1(self.find_local_hir_type(val_local_raw.id)): self.find_local_hir_type(val_local_raw.id) else: self.option_map_value_hir_type(val_local_raw, dc_val_expr.span)
             if v_hir_cand == None:
                 val agg_v = self.aggregate_literal_source_type(dc_val_expr, val_local_raw)
                 match agg_v.kind:
@@ -3357,7 +3374,7 @@ impl MirLowering:
             return typed_dict
 
         var value_array_hir: HirType? = None
-        var comp_elem_hir = self.option_map_value_hir_type(list_value_local, span)
+        var comp_elem_hir = if self.option_payload_is_any_v1(self.find_local_hir_type(list_value_local.id)): self.find_local_hir_type(list_value_local.id) else: self.option_map_value_hir_type(list_value_local, span)
         if comp_elem_hir == None:
             comp_elem_hir = self.receiver_declared_or_result_type(body_value_expr, list_value_local)
         if comp_elem_hir == None:
@@ -3365,7 +3382,7 @@ impl MirLowering:
         if val value_hir = comp_elem_hir:
             val declared_value: HirType = value_hir
             match declared_value.kind:
-                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Unit | HirTypeKind.TypeParam(_, _):
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Unit | HirTypeKind.TypeParam(_, _):
                     ()
                 case HirTypeKind.Optional(_):
                     value_type = MirType.i64()
