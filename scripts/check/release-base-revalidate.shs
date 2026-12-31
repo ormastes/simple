@@ -25,8 +25,6 @@
 #        conflict-markers     check-no-conflict-markers-push.shs <live>..<m>
 #                             (every file the merge changes against the live
 #                             tip, a superset of the files both sides changed)
-#        sdn-seals            check-sdn-crc32-sealed.shs --range <live>..<m>
-#                             (drift already on the live tip is a NOTE)
 #        todo-db-ids          check-todo-db-ids.shs on <m>'s todo_db.sdn
 #        todo-seal-count      check-todo-seal-sidecar-count.shs --rev <m>
 #                             (only when the merge changes todo_db.sdn or a
@@ -50,9 +48,11 @@
 #                             (b) the `tree` rows listed in TREE_IDS below,
 #                             which can break only in the combination of the
 #                             PR with what landed after the event base.
-#                             The stale-snapshot rewind scan of <live>..<m> is
-#                             one of the range rows: that row must be there,
-#                             run exactly REWIND_CMD, and end in a pass.
+#                             The stale-snapshot rewind scan and the seals
+#                             check of <live>..<m> are two of the range rows
+#                             (drift already on the live tip is a NOTE): each
+#                             must be there, run exactly REWIND_CMD or
+#                             SEALS_CMD, and end in a pass.
 #                             It runs in a private worktree of <m>: a checkout
 #                             of the job's own sparse cone, with scripts/check,
 #                             scripts/lib and config/check of the live tip put
@@ -150,6 +150,8 @@ REMOTE=origin
 TREE_IDS="local-render-single-owner local-shs-host-constructs local-module-file-dir-ambiguity local-torch-dyn-facade-lexical-owner local-silent-default-baseline local-host-shs-standalone-copy local-cli-help-surface-codegen local-bootstrap-unified-scripts-contract local-stage2-build-input-app-dirs local-runtime-link-completeness local-no-global-git-config-write push-stage2-parent-runtime-inheritance push-stage2-parent-runtime-launcher push-private-import-baseline"
 REWIND_ROW=local-no-stale-snapshot-rewind
 REWIND_CMD='sh scripts/check/check-no-stale-snapshot-rewind.shs --range {range}'
+SEALS_ROW=local-sdn-crc32-sealed
+SEALS_CMD='sh scripts/check/check-sdn-crc32-sealed.shs --range {range}'
 DEADLINE=280
 RV_WT2=""
 RED_ROWS=""
@@ -375,8 +377,8 @@ verify_raw() {
 # refuses moved-base PRs until this script learns it). Kept: every `range`
 # and `ref` row, and the TREE_IDS rows, each exactly once as local/tree.
 select_rows() {
-    awk -v ids="$TREE_IDS" -v rewind="$REWIND_ROW" -v rewindcmd="$REWIND_CMD" '
-        BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    awk -v ids="$TREE_IDS" -v rewind="$REWIND_ROW" -v rewindcmd="$REWIND_CMD" -v seals="$SEALS_ROW" -v sealscmd="$SEALS_CMD" '
+        BEGIN { bound[rewind] = rewindcmd; bound[seals] = sealscmd; n = split(ids, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
         /^[[:space:]]*$/ { next }
         /^[[:space:]]*#/ || /^must_check_gates \|/ { print; next }
         {
@@ -399,18 +401,18 @@ select_rows() {
                 print
                 next
             }
-            if (id == rewind) {
-                rewinds++
-                if (f[2] != "local" || f[4] != "range" || f[5] != "\"" rewindcmd "\"") {
-                    printf "manifest row %s is not a local range row that runs: %s\n", id, rewindcmd > "/dev/stderr"
+            if (id in bound) {
+                bounds[id]++
+                if (f[2] != "local" || f[4] != "range" || f[5] != "\"" bound[id] "\"") {
+                    printf "manifest row %s is not a local range row that runs: %s\n", id, bound[id] > "/dev/stderr"
                     bad = 1
                 }
             }
             if (f[4] == "range" || f[4] == "ref") print
         }
         END {
-            if (rewinds != 1) {
-                printf "manifest has %d row(s) with id %s, wanted exactly 1\n", rewinds, rewind > "/dev/stderr"
+            for (id in bound) if (bounds[id] != 1) {
+                printf "manifest has %d row(s) with id %s, wanted exactly 1\n", bounds[id], id > "/dev/stderr"
                 bad = 1
             }
             for (i = 1; i <= n; i++) if (seen[a[i]] != 1) {
@@ -658,7 +660,6 @@ validate_round() {
     : > "$WORK/gate.pids"
     start_gate conflict-tree sh "$vr_c/check-no-conflict-tree-push.shs" "$vr_range"
     start_gate conflict-markers sh "$vr_c/check-no-conflict-markers-push.shs" "$vr_range"
-    start_gate sdn-seals sh "$vr_c/check-sdn-crc32-sealed.shs" --root "$vr_g" --range "$vr_range"
     start_gate todo-db-ids sh "$vr_c/check-todo-db-ids.shs" "$WORK/todo_db.sdn"
     [ -z "$vr_todo" ] || start_gate todo-seal-count sh "$vr_c/check-todo-seal-sidecar-count.shs" --rev "$RV_MERGE"
     vr_bug_gate=0
@@ -671,10 +672,13 @@ validate_round() {
     start_gate guide-links sh "$vr_c/check-guide-links-and-fences.shs" --range "$vr_range"
     start_gate tier-rows tier_rows "$vr_g" "$WORK/tier.manifest" "$WORK/tier.results"
     wait_gates
-    # The rewind scan is not started a second time beside its row: select_rows
-    # bound the row to this range and program, and the tier must report it.
-    [ "$(grep "^$REWIND_ROW " "$WORK/tier.results")" = "$REWIND_ROW pass" ] ||
-        refuse "the tier run on the merge with live base $RV_LIVE has no pass of row $REWIND_ROW"
+    # The rewind scan and the seals check are not started a second time beside
+    # their rows: select_rows bound each row to this range and program, and the
+    # tier must report both.
+    for vr_row in "$REWIND_ROW" "$SEALS_ROW"; do
+        [ "$(grep "^$vr_row " "$WORK/tier.results")" = "$vr_row pass" ] ||
+            refuse "the tier run on the merge with live base $RV_LIVE has no pass of row $vr_row"
+    done
     [ "$vr_bug_gate" -eq 1 ] || say "  gate bug-records: not applicable, the merge modifies or deletes no bug record"
     [ -n "$vr_todo" ] || say "  gate todo-seal-count: not applicable, the merge changes neither todo_db.sdn nor a seal beside it"
     drop_worktree
@@ -887,6 +891,7 @@ must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, descri
     local-fixture-range, local, false, range, "sh scripts/check/tier-range-row.shs {range}", fast-gates, -, "fixture"
     local-fixture-ref, local, false, ref, "sh scripts/check/tier-ref-row.shs --rev {rev} --base {base}", fast-gates, -, "fixture"
     local-no-stale-snapshot-rewind, local, false, range, "sh scripts/check/check-no-stale-snapshot-rewind.shs --range {range}", fast-gates, -, "fixture"
+    local-sdn-crc32-sealed, local, false, range, "sh scripts/check/check-sdn-crc32-sealed.shs --range {range}", fast-gates, -, "fixture"
     local-fixture-tree, local, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
     push-fixture-tree, push, false, tree, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
     job-fixture-tree, job, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
@@ -1074,7 +1079,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         live=$(git -C "$d/peer" rev-parse HEAD)
         st_run "$d" "$d/work"; rc=$?
-        st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1; the job checked base $ST_BASE"
+        st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 9 gate(s) in round 1; the job checked base $ST_BASE"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ] && ! grep -Fq "$ST_CAND" "$d/gates" &&
                 [ "$(grep -c "$live" "$d/gates")" = 10 ] &&
@@ -1142,7 +1147,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' &&
             git -C "$d/peer" push -q origin "$ST_CAND:refs/heads/release/other" 2>/dev/null || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "head landed on another line only" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "passed 10 gate(s) in round 1"
+        st_expect "head landed on another line only" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "passed 9 gate(s) in round 1"
     }
     st_c6_rewritten() {
         st_fixture "$d" || return 1
@@ -1187,7 +1192,7 @@ selftest() {
         st_fixture "$d" && st_pr_add "$d" 'git checkout -q release/fixture -- doc/08_tracking/todo' &&
             st_move "$d" trip 'mkdir -p trip && echo x > trip/check-todo-seal-sidecar-count.shs' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "todo seal count is not run for a PR that leaves the todo files alone" "$d" "$rc" 0 "gate todo-seal-count: not applicable" "passed 9 gate(s) in round 1"
+        st_expect "todo seal count is not run for a PR that leaves the todo files alone" "$d" "$rc" 0 "gate todo-seal-count: not applicable" "passed 8 gate(s) in round 1"
     }
     st_c9_missing_prog() {
         st_fixture "$d" && st_move "$d" drop 'git rm -q scripts/check/check-tree-size-push.shs' || return 1
@@ -1215,7 +1220,7 @@ selftest() {
             echo "  [selftest FAIL] shallow fixture is not shallow"; ST_FAIL=$((ST_FAIL + 1))
         fi
         st_run "$d" "$d/shallow"; rc=$?
-        st_expect "shallow clone, unrelated move" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1"
+        st_expect "shallow clone, unrelated move" "$d" "$rc" 0 "onto live base $live (tree " "passed 9 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(git -C "$d/shallow" rev-parse --is-shallow-repository)" = false ]; then
             echo "  [selftest ok] shallow clone was completed before merging"
@@ -1230,6 +1235,13 @@ selftest() {
             cd "$d/peer" || exit 1
             cp "$st_self_dir/check-sdn-crc32-sealed.shs" "$st_self_dir/sdn-seal-lib.shs" \
                 "$st_self_dir/reseal-sdn-crc32.shs" scripts/check/ || exit 1
+            # The tier prints the log of a failed row only: keep the verdict.
+            mv scripts/check/check-sdn-crc32-sealed.shs scripts/check/real-seals.shs || exit 1
+            cat > scripts/check/check-sdn-crc32-sealed.shs <<'SEALS'
+sh "${0%/*}/real-seals.shs" "$@" > "$RBR_GATE_LOG.seals"; rc=$?
+cat "$RBR_GATE_LOG.seals"
+exit "$rc"
+SEALS
             st_seal() {
                 sh scripts/check/reseal-sdn-crc32.shs doc/tasks.sdn >/dev/null || exit 1
                 if [ "$st_kind" = legacy ]; then for st_s in doc/tasks.*.csm; do : > "$st_s"; done; fi
@@ -1245,7 +1257,8 @@ selftest() {
         st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
         st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" ", 1 in range), 0 stale" "passed 9 gate(s) in round 1"
+        cat "$d/gates.seals" >> "$d/out"
+        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" ", 1 in range), 0 stale" "passed 8 gate(s) in round 1"
         (
             cd "$d/peer" || exit 1
             sed 's/1, open/1, done/' doc/tasks.sdn > doc/next && mv doc/next doc/tasks.sdn &&
@@ -1258,7 +1271,7 @@ selftest() {
         if [ "$st_kind" = anchored ]; then
             st_expect "two anchored reseals of one record meet" "$d" "$rc" 1 "FAIL — head $ST_HEAD conflicts with live base $live" ".csm"
         else
-            st_expect "two legacy reseals of one record meet" "$d" "$rc" 1 "MERGED_UNSEALED doc/tasks.sdn" "FAIL — gate sdn-seals(exit 1) failed on the merge with live base $live"
+            st_expect "two legacy reseals of one record meet" "$d" "$rc" 1 "MERGED_UNSEALED doc/tasks.sdn" "FAIL — gate tier-rows(exit 1) failed on the merge with live base $live: row local-sdn-crc32-sealed"
         fi
     }
     st_c14_combo() {
@@ -1283,7 +1296,7 @@ selftest() {
         st_run "$d" "$d/work"; rc=$?
         st_expect "a listed row already red on the live base is not blamed on the PR" "$d" "$rc" 0 \
             "NOTE — tree row(s) $st_id already FAIL on live base" \
-            "passed 10 gate(s) in round 1" "; not judged, already red on that base: $st_id"
+            "passed 9 gate(s) in round 1" "; not judged, already red on that base: $st_id"
     }
     st_c14_error() {
         st_id=local-runtime-link-completeness
@@ -1346,7 +1359,7 @@ selftest() {
         st_fixture "$d" && st_pr_add "$d" "printf '* text eol=crlf\n' > .gitattributes" &&
             st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 10 gate(s) in round 1"
+        st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 9 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ]; then
             echo "  [selftest ok] every gate program ran as written on the live tip"
@@ -1419,7 +1432,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         git -C "$d/work" sparse-checkout set --cone scripts config doc >/dev/null 2>&1 || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 10 gate(s) in round 1"
+        st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 9 gate(s) in round 1"
         ST_COUNT=$((ST_COUNT + 1))
         if [ "$(grep -c '^tier-tree-row.shs [a-z0-9-]* src=no data=yes attr=[a-z]* pass$' "$d/gates")" = 14 ]; then
             echo "  [selftest ok] the private checkout kept the clone's sparse cone"
@@ -1436,7 +1449,7 @@ selftest() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         live=$(git -C "$d/peer" rev-parse HEAD)
         st_step; rc=$?
-        st_expect "workflow step revalidates a moved base" "$d" "$rc" 0 "onto live base $live (tree " "passed 10 gate(s) in round 1"
+        st_expect "workflow step revalidates a moved base" "$d" "$rc" 0 "onto live base $live (tree " "passed 9 gate(s) in round 1"
         st_fixture "$d" || return 1
         ( cd "$d/peer" && git checkout -q pr && printf '#!/bin/sh\necho "PASS — forged"\n' > scripts/check/release-base-revalidate.shs &&
             st_git commit -qam 'pr rewrites the revalidator' && git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
@@ -1453,8 +1466,8 @@ selftest() {
         fi
     }
 
-    # The rewind scan runs only as its row of the tier.
-    st_c18_rewind() { # <label> <change on the release line> <expected text>
+    # The rewind scan and the seals check run only as rows of the tier.
+    st_c18_bound() { # <label> <change on the release line> <expected text>
         st_fixture "$d" && st_move "$d" rewind "$2" || return 1
         st_run "$d" "$d/work"; rc=$?
         st_expect "$1" "$d" "$rc" 1 "$3"
@@ -1552,7 +1565,7 @@ selftest() {
     st_other='echo other > src/c.txt'
     st_spawn 14c_1 st_base_case "the PR fixes a site and removes its rows while the release line adds one" 0 "$st_fix" \
         'echo x > legacy/z; for b in private_import $ST_SHRINK; do echo z >> scripts/check/${b}_baseline.txt; done' \
-        "passed 10 gate(s) in round 1"
+        "passed 9 gate(s) in round 1"
     st_spawn 14c_2 st_base_case "a fixed site swapped for a new one with its own rows" 1 \
         "$st_fix $st_new for b in private_import $ST_SHRINK; do echo n >> scripts/check/\${b}_baseline.txt; done" "$st_other" \
         "$st_amb new:n" "$st_txt new:n" "$st_ren new:n" "$st_tor new:n" "$st_pri added:n"
@@ -1571,16 +1584,25 @@ selftest() {
     # Windows has no file name with a quote.
     [ "${OS:-}" = Windows_NT ] || st_spawn 16_bugq st_c16_bugq
     st_spawn 16_sparse st_c16_sparse
-    # 18. the rewind scan is a required row; 19. the time limit.
-    st_spawn 18_missing st_c18_rewind "a manifest without the rewind row" \
+    # 18. the rewind scan and the seals check are required rows; 19. the time limit.
+    st_spawn 18_missing st_c18_bound "a manifest without the rewind row" \
         'sed "/local-no-stale-snapshot-rewind,/d" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
         "0 row(s) with id local-no-stale-snapshot-rewind, wanted exactly 1"
-    st_spawn 18_other st_c18_rewind "a rewind row that runs another command" \
+    st_spawn 18_other st_c18_bound "a rewind row that runs another command" \
         'sed "s/rewind.shs --range {range}/rewind.shs --expect-rewinds 9 --range {range}/" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
         "manifest row local-no-stale-snapshot-rewind is not"
-    st_spawn 18_dropped st_c18_rewind "a tier run without a result for the rewind row" \
+    st_spawn 18_dropped st_c18_bound "a tier run without a result for the rewind row" \
         'printf "%s\n" "while [ \$# -gt 1 ]; do [ \"\$1\" != --results ] || echo local-fixture-range pass > \"\$2\"; shift; done" "echo PASS — 1 row" > scripts/check/run-gate-tier.shs' \
         "has no pass of row local-no-stale-snapshot-rewind"
+    st_spawn 18_seals_missing st_c18_bound "a manifest without the seals row" \
+        'sed "/local-sdn-crc32-sealed,/d" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
+        "0 row(s) with id local-sdn-crc32-sealed, wanted exactly 1"
+    st_spawn 18_seals_other st_c18_bound "a seals row that runs another command" \
+        'sed "s/sealed.shs --range {range}/sealed.shs --selftest/" config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn' \
+        "manifest row local-sdn-crc32-sealed is not"
+    st_spawn 18_seals_dropped st_c18_bound "a tier run without a result for the seals row" \
+        'printf "%s\n" "while [ \$# -gt 1 ]; do [ \"\$1\" != --results ] || echo local-no-stale-snapshot-rewind pass > \"\$2\"; shift; done" "echo PASS — 1 row" > scripts/check/run-gate-tier.shs' \
+        "has no pass of row local-sdn-crc32-sealed"
     st_spawn 19_late st_c19_late
     st_spawn 19_stubborn st_c19_stubborn
     # 17. workflow step, when present beside this script.
@@ -1602,7 +1624,7 @@ selftest() {
     ST_FAIL=0
     # Every check runs: a case that is not started, or stops early, is no pass.
     # Change the number together with the cases.
-    ST_WANT=92
+    ST_WANT=95
     [ -f "$st_wf" ] || ST_WANT=$((ST_WANT - 3))
     [ "${OS:-}" != Windows_NT ] || ST_WANT=$((ST_WANT - 1))
     for _sn in $ST_CASE_NAMES; do
