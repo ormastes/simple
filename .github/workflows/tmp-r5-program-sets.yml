@@ -1,4 +1,4 @@
-# Temporary: measurements for a compiler decision. Lives only on this branch.
+# Temporary: native program sets for a compiler change. Lives only on this branch.
 name: tmp-r5-program-sets
 
 on:
@@ -13,88 +13,158 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  measure:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1283aab117c098e11e61314ed92b683eca176871
+          persist-credentials: false
+      - name: Program sets of this branch
+        run: git fetch --depth 1 origin "$GITHUB_SHA" && git checkout FETCH_HEAD -- tmp_r5
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Pinned LLVM 23.1.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y libfreetype6-dev libunwind-dev
+          archive="$RUNNER_TEMP/LLVM-23.1.1-Linux-X64.tar.xz"
+          gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
+            --pattern 'LLVM-23.1.1-Linux-X64.tar.xz' --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' 832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c "$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/llvm"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm "$archive"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+      - name: Build the seed
+        working-directory: src/compiler_rust
+        run: cargo build --profile bootstrap -p simple-driver
+      - name: Pack seed, clang and specs
+        run: |
+          set -eu
+          p="$RUNNER_TEMP/r5"
+          mkdir -p "$p/llvm/bin" "$p/llvm/lib"
+          cp src/compiler_rust/target/bootstrap/simple "$p/simple"
+          cp -a "$RUNNER_TEMP"/llvm/bin/clang* "$RUNNER_TEMP"/llvm/bin/ld.lld "$RUNNER_TEMP"/llvm/bin/lld "$p/llvm/bin/"
+          cp -a "$RUNNER_TEMP/llvm/lib/clang" "$p/llvm/lib/"
+          cp -a tmp_r5/specs "$p/specs"
+          "$p/llvm/bin/clang" --version | head -1
+          sha256sum "$p/simple"
+          tar -C "$RUNNER_TEMP" -czf r5-seed.tar.gz r5
+          ls -l r5-seed.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r5-seed
+          path: r5-seed.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  sets:
+    needs: seed
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Leave runners for the other sessions.
+      max-parallel: 12
       matrix:
         include:
-          - { name: m-perf, kind: perf }
-          - { name: m-progs, kind: progs }
+          - { name: pb-zz_all-vg, set: zz_all, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zz_all-hard, set: zz_all, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zc_all, set: zc_all, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: rl-zc_all, set: zc_all, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: pb-zz_chk-vg, set: zz_chk, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zz_chk-hard, set: zz_chk, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zc_chk, set: zc_chk, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: rl-zc_chk, set: zc_chk, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: pb-zz_chl-vg, set: zz_chl, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zz_chl-hard, set: zz_chl, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zc_chl, set: zc_chl, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: rl-zc_chl, set: zc_chl, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: pb-zz_plb-vg, set: zz_plb, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zz_plb-hard, set: zz_plb, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: pb-zc_plb, set: zc_plb, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: rl-zc_plb, set: zc_plb, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: rl-zz_plb, set: zz_plb, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: rl-zz_chk, set: zz_chk, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
+          - { name: pb-specs, set: specs, sha: 1283aab117c098e11e61314ed92b683eca176871 }
+          - { name: ck-specs, set: keyspecs, sha: afdbe40db70f94e4d43b8e31b637d6d5b1b6e123 }
+          - { name: rl-specs, set: keyspecs, sha: 84bf54f0546af4d0399e82f38f09920eec9db33f }
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.sha }}
           persist-credentials: false
-      - name: Released compilers and LLVM 23.1.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: r5-seed
+          path: ${{ runner.temp }}
+      - name: Run one spec under a 13 GB cap
         env:
-          GH_TOKEN: ${{ github.token }}
+          SET: ${{ matrix.set }}
+          SHA: ${{ matrix.sha }}
+          NAME: ${{ matrix.name }}
         run: |
           set -eu
+          test "$(git rev-parse HEAD)" = "$SHA"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libfreetype6-dev libunwind-dev time >/dev/null
-          cd "$RUNNER_TEMP"
-          gh release download llvmorg-23.1.1 --repo llvm/llvm-project --pattern 'LLVM-23.1.1-Linux-X64.tar.xz'
-          printf '%s  %s\n' 832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c LLVM-23.1.1-Linux-X64.tar.xz | sha256sum --check
-          mkdir -p llvm && tar -xJf LLVM-23.1.1-Linux-X64.tar.xz -C llvm --strip-components=1 && rm LLVM-23.1.1-Linux-X64.tar.xz
-          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
-          for r in 87 91; do
-            gh release download rc-1.0.0-rc.$r --repo "$GITHUB_REPOSITORY" --pattern "simple-bootstrap-1.0.0-rc.$r-linux-x86_64.spk*"
-            sha256sum --check simple-bootstrap-1.0.0-rc.$r-linux-x86_64.spk.sha256
-            mkdir -p rc$r && tar -xzf simple-bootstrap-1.0.0-rc.$r-linux-x86_64.spk -C rc$r --strip-components=1 --exclude='*/vendor/*'
-            rm simple-bootstrap-1.0.0-rc.$r-linux-x86_64.spk
-            ls -l rc$r/bin | head -8
-          done
-      - name: Measure
-        env:
-          KIND: ${{ matrix.kind }}
-          DIR: ${{ matrix.dir }}
-        run: |
-          set -u +e
-          echo "exit 0"
-          mkdir -p "$RUNNER_TEMP/logs"
-          run() { sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" "$@"; }
-          b87="$RUNNER_TEMP/rc87/bin/simple"; b91="$RUNNER_TEMP/rc91/bin/simple"
-          case "$KIND" in
-          perf)
-            for v in 87: 91:1 91:0; do
-              r=${v%%:*}; sw=${v#*:}; root="$RUNNER_TEMP/rc$r"; tag="rc$r-switch${sw:-none}"
-              [ -n "$sw" ] && export SIMPLE_TEXT_INDEX_CHAR=$sw || unset SIMPLE_TEXT_INDEX_CHAR
-              export SIMPLE_NATIVE_BUILD_CACHE_DIR="$RUNNER_TEMP/cache-$tag"
-              run timeout 900 "$root/bin/simple" native-build --source src --source tmp_r5/bench --entry-closure --entry tmp_r5/bench/bench.spl -o "$RUNNER_TEMP/bench-$tag" > "$RUNNER_TEMP/logs/bench-$tag.log" 2>&1
-              echo "$tag bench build rc=$?"
-              for i in 1 2 3; do /usr/bin/time -f "$tag run %es %MKB" "$RUNNER_TEMP/bench-$tag" 2>&1; done
-              run /usr/bin/time -f "$tag compile sj %es %MKB" timeout 1500 "$root/bin/simple" native-build --source src --entry-closure --entry src/app/sj/main.spl -o "$RUNNER_TEMP/sj-$tag" > "$RUNNER_TEMP/logs/sj-$tag.log" 2>&1
-              echo "$tag sj rc=$?"; grep -a "compile sj" "$RUNNER_TEMP/logs/sj-$tag.log"
-              ls -l "$RUNNER_TEMP/sj-$tag" "$RUNNER_TEMP/bench-$tag" | awk '{print $5,$9}'
-              tail -n 4 "$RUNNER_TEMP/logs/bench-$tag.log" | cut -c1-240
-              tail -n 4 "$RUNNER_TEMP/logs/sj-$tag.log" | cut -c1-240
+          sudo apt-get install -y -qq libfreetype6-dev libunwind-dev >/dev/null
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/r5-seed.tar.gz"
+          r5="$RUNNER_TEMP/r5"
+          export PATH="$r5/llvm/bin:$PATH"
+          export SIMPLE_BIN="$r5/simple" SIMPLE_TEST_BINARY="$r5/simple" SIMPLE_BINARY="$r5/simple"
+          clang --version | head -1
+          mkdir -p build
+          u=test/01_unit/compiler
+          key="$u/driver/hir_cache_staged_diagnostic_mode_key_spec.spl $u/driver/native_module_environment_projection_spec.spl"
+          case "$SET" in *specs)
+            if [ "$NAME" = rl-specs ]; then cp "$r5/specs/keep/"*.spl "$u/driver/"; fi
+            [ "$SET" = specs ] && key="$key $u/held_verify/text_index_char_env_switch_spec.spl $u/held_verify/text_index_char_default_on_lexer_spec.spl $u/held_verify/text_index_char_switch_readiness_spec.spl $u/50.mir/text_index_char_code_at_receiver_spec.spl $u/mir/text_index_char_code_at_repro_spec.spl $u/mir/text_index_char_code_at_prevention_spec.spl $u/hir/char_int_context_spec.spl"
+            bad=0
+            for spec in $key; do
+              rc=0
+              sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
+                timeout 900 "$r5/simple" test --timeout 850 "$spec" > "$RUNNER_TEMP/run.log" 2>&1 || rc=$?
+              echo "=== $spec exit $rc"
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/run.log" | grep -aE '✗|expected|semantic:|VERDICT|Killed|^error' | awk '!s[$0]++' | cut -c1-300 | tail -25 || true
+              grep -qaE 'SPEC FILE VERDICT: .*outcome=OK .*executed=[1-9]' "$RUNNER_TEMP/run.log" || bad=1
             done
-            echo "=== one cache for both settings"
-            export SIMPLE_NATIVE_BUILD_CACHE_DIR="$RUNNER_TEMP/cache-mix"
-            for sw in 1 0 1; do
-              export SIMPLE_TEXT_INDEX_CHAR=$sw
-              run timeout 900 "$b91" native-build --source src --source tmp_r5/mix --entry-closure --entry tmp_r5/mix/mix.spl -o "$RUNNER_TEMP/mix" > "$RUNNER_TEMP/logs/mix.log" 2>&1
-              echo "switch $sw rc=$? prints $("$RUNNER_TEMP/mix" 2>&1 | head -2 | tr '\n' ' ') $(grep -aioE '(hits|misses|reused|cached)[=: ]+[0-9]+' "$RUNNER_TEMP/logs/mix.log" | tr '\n' ' ')"
-            done ;;
-          progs)
-            export S="$b91" HOMESRC=src
-            head -3 tmp_r5/progs/index.txt
-            for d in tmp_r5/progs/zz_*; do echo "$d"; done | xargs -P 2 -n 1 sh tmp_r5/one.sh
-            echo "=== samples"; grep -ah '\[typecheck\]' "$RUNNER_TEMP"/logs/*.log | grep -ai char | cut -c1-300 | sort | uniq -c | sort -rn | head -30
-            echo "=== one log"; tail -n 12 "$RUNNER_TEMP/logs/zz_all_1.log" | cut -c1-300 ;;
-          count)
-            export SIMPLE_TYPECHECK_WARN=1 SIMPLE_TYPECHECK_PROFILE=robust
-            run timeout 4200 "$b91" check --source-root src "$DIR" > "$RUNNER_TEMP/logs/check.log" 2>&1
-            echo "rc=$? files=$(grep -ac '^Checking' "$RUNNER_TEMP/logs/check.log") typecheck=$(grep -ac 'typecheck' "$RUNNER_TEMP/logs/check.log")"
-            grep -aiE 'mismatch|typecheck' "$RUNNER_TEMP/logs/check.log" | grep -ai 'char' | cut -c1-300 | head -40
-            echo "=== head"; head -20 "$RUNNER_TEMP/logs/check.log" | cut -c1-300
-            echo "=== tail"; tail -5 "$RUNNER_TEMP/logs/check.log" | cut -c1-300 ;;
+            exit $bad ;;
           esac
+          spec="test/01_unit/compiler/driver/zz_tmp_${SET}_spec.spl"
+          cp "$r5/specs/$SET.spl" "$spec"
+          case "$NAME" in *-hard) export SIMPLE_MEM_HARDEN=1 ;; esac
+          rc=0
+          sudo -E systemd-run --quiet --scope -p MemoryMax=13G -p MemorySwapMax=0 \
+            --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
+            timeout 4800 "$r5/simple" test --timeout 4700 "$spec" > "$RUNNER_TEMP/run.log" 2>&1 || rc=$?
+          echo "exit $rc"
+          echo "=== cells"
+          if [ -f "build/$SET.txt" ]; then cat "build/$SET.txt"; fi
+          case "$NAME" in *-vg)
+            echo "=== valgrind"
+            sudo apt-get install -y -qq valgrind >/dev/null
+            for exe in build/test/native_program_run/${SET}_*/main.exe; do
+              vrc=0
+              timeout 120 valgrind --error-exitcode=99 --errors-for-leak-kinds=none -q "$exe" > "$RUNNER_TEMP/vg.out" 2> "$RUNNER_TEMP/vg.err" || vrc=$?
+              echo "vg $(basename "$(dirname "$exe")") rc=$vrc $(grep -aoE 'Invalid [a-z ]*[0-9]*|uninitialised' "$RUNNER_TEMP/vg.err" | sort | uniq -c | head -3 | tr '\n' ';' || true)"
+            done ;;
+          esac
+          echo "=== spec"
+          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/run.log" | grep -aE '✗|✓|expected|semantic:|VERDICT|Killed|^error' | awk '!s[$0]++' | cut -c1-400 | tail -60 || true
+          echo "=== tail"
+          tail -n 15 "$RUNNER_TEMP/run.log" | cut -c1-400
+          grep -aE 'SPEC FILE VERDICT: .*outcome=OK .*executed=[1-9]' "$RUNNER_TEMP/run.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: r5-${{ matrix.name }}
-          path: ${{ runner.temp }}/logs
-          retention-days: 3
+          path: |
+            ${{ runner.temp }}/run.log
+            build/z*_*.txt
+          retention-days: 7

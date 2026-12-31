@@ -1,0 +1,612 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+
+val Q1 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(c: t[1])
+    out_ = out_ + "{r.c == '5'} {r.c} {r.c.ord()}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q2 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val r = R(c: '5')
+    out_ = out_ + "{r.c == '5'} {r.c} {r.c.ord()}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q3 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    var r = R(c: 'a')
+    r.c = t[1]
+    out_ = out_ + "{r.c == '5'} {r.c}" + " "
+    if out_.trim() == "true 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q4 = r"""== app
+struct R:
+    c: char
+    n: i64
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val q = R(c: 'a', n: 2)
+    val r = R(c: t[1], ..q)
+    out_ = out_ + "{r.c == '5'} {r.c} {r.n}" + " "
+    if out_.trim() == "true 5 2": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q5 = r"""== app
+class R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(c: t[1])
+    out_ = out_ + "{r.c == '5'} {r.c}" + " "
+    if out_.trim() == "true 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q6 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    var rs: [R] = []
+    rs.push(R(c: t[1]))
+    out_ = out_ + "{rs[0].c == '5'} {rs[0].c}" + " "
+    if out_.trim() == "true 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q7 = r"""== app
+struct R:
+    c: char
+    e: char = 'z'
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(c: t[1])
+    out_ = out_ + "{r.c == '5'} {r.c} {r.e}" + " "
+    if out_.trim() == "true 5 z": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q8 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(c: t[1])
+    out_ = out_ + "{r.c == "5"} {r.c == "6"}" + " "
+    if out_.trim() == "true false": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q9 = r"""== app
+fn f(c: char) -> text: "{c == '5'} {c} {c.ord()}"
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    out_ = out_ + "{f(t[1])}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q10 = r"""== app
+fn g(t: text) -> char:
+    t[1]
+
+fn main() -> i64:
+    var out_ = ""
+    val c = g("x5y")
+    out_ = out_ + "{c == '5'} {c} {c.ord()}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q11 = r"""== app
+fn g(t: text) -> char:
+    if t == "": return 'n'
+    return t[1]
+
+fn main() -> i64:
+    var out_ = ""
+    val c = g("x5y")
+    out_ = out_ + "{c == '5'} {c} {c.ord()}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q12 = r"""== app
+fn g(t: text, b: bool) -> char:
+    if b: t[1] else: t[2]
+
+fn main() -> i64:
+    var out_ = ""
+    out_ = out_ + "{g("x5y", true)} {g("x5y", false)}" + " "
+    if out_.trim() == "5 y": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q13 = r"""== app
+fn g(t: text, n: i64) -> char:
+    match n:
+        case 1: t[1]
+        case _: t[2]
+
+fn main() -> i64:
+    var out_ = ""
+    out_ = out_ + "{g("x5y", 1)} {g("x5y", 7)}" + " "
+    if out_.trim() == "5 y": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q14 = r"""== own.one
+pub struct R:
+    c: char
+
+pub fn g(t: text) -> char:
+    t[1]
+
+pub fn f(c: char) -> text: "{c == '5'} {c}"
+
+== app
+use own.one.{R, f, g}
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(c: t[1])
+    out_ = out_ + "{f(r.c)} {f(g(t))}" + " "
+    if out_.trim() == "true 5 true 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q15 = r"""== app
+fn g(t: text) -> char?:
+    if t == "": return nil
+    Some(t[1])
+
+fn main() -> i64:
+    var out_ = ""
+    if val c = g("x5y"):
+        out_ = out_ + "{c == '5'} {c} {c.ord()}" + " "
+    else:
+        out_ = out_ + "none" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q16 = r"""== app
+fn g(t: text) -> char?:
+    if t == "": return nil
+    Some(t[1])
+
+fn main() -> i64:
+    var out_ = ""
+    val a = if g("").?: "some" else: "none"
+    out_ = out_ + "{a} {g("") ?? '7'}" + " "
+    if out_.trim() == "none 7": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q17 = r"""== app
+fn g(t: text) -> char?:
+    Some(t[1])
+
+fn main() -> i64:
+    var out_ = ""
+    val c = g("x5y") ?? '7'
+    out_ = out_ + "{c}" + " "
+    if out_.trim() == "5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q18 = r"""== app
+fn g(t: text) -> char?:
+    t[1]
+
+fn main() -> i64:
+    var out_ = ""
+    val c = g("x5y") ?? '7'
+    out_ = out_ + "{c}" + " "
+    if out_.trim() == "5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q19 = r"""== app
+fn g(t: text) -> char?:
+    if t != "": return t[1]
+    nil
+
+fn main() -> i64:
+    var out_ = ""
+    out_ = out_ + "{g("x5y") ?? '7'} {g("") ?? '7'}" + " "
+    if out_.trim() == "5 7": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q20 = r"""== app
+struct R:
+    c: char?
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val a: char? = Some(t[1])
+    val r = R(c: Some(t[1]))
+    out_ = out_ + "{a ?? '7'} {r.c ?? '7'}" + " "
+    if out_.trim() == "5 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q21 = r"""== app
+fn f(c: char) -> text:
+    val d = "0123456789"
+    val a = d.index_of(c) ?? -1
+    val b = d.find(c) ?? -1
+    "{a} {b} {d.contains(c)} {d.contains(c)}"
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    out_ = out_ + "{f(t[1])}" + " "
+    if out_.trim() == "5 5 true true": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q22 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val d = "0123456789"
+    val r = R(c: t[1])
+    val a = d.index_of(r.c) ?? -1
+    out_ = out_ + "{a} {d.contains(r.c)}" + " "
+    if out_.trim() == "5 true": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q23 = r"""== app
+fn g(t: text) -> char:
+    t[1]
+
+fn main() -> i64:
+    var out_ = ""
+    val d = "0123456789"
+    val a = d.index_of(g("x5y")) ?? -1
+    val b = d.index_of('5') ?? -1
+    out_ = out_ + "{a} {b}" + " "
+    if out_.trim() == "5 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q24 = r"""== app
+fn f(c: char) -> text:
+    val s = "a5b"
+    val u = "5a5"
+    "{u.starts_with(c)} {u.ends_with(c)} {s.split(c)} {s.replace(c, "-")}"
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    out_ = out_ + "{f(t[1])}" + " "
+    if out_.trim() == "true true [a, b] a-b": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q25 = r"""== app
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val c: char = t[1]
+    var e: char = 'a'
+    e = t[1]
+    out_ = out_ + "{c == e} {e} {c.ord()}" + " "
+    if out_.trim() == "true 5 53": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q26 = r"""== app
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val c = t[1]
+    out_ = out_ + "{c == '5'} {c == "5"} {c.ord()} {c.to_text()}" + " "
+    if out_.trim() == "true true 53 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q27 = r"""== app
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    var cs: [char] = []
+    cs.push(t[1])
+    cs.push(t[2])
+    out_ = out_ + "{cs.len()} {cs[0]} {cs[1] == 'y'}" + " "
+    if out_.trim() == "2 5 true": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q28 = r"""== app
+fn f(t: text) -> text:
+    match t[1]:
+        case '5': "five"
+        case _: "other"
+
+fn main() -> i64:
+    var out_ = ""
+    out_ = out_ + "{f("x5y")} {f("xyz")}" + " "
+    if out_.trim() == "five other": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q29 = r"""== app
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val a = t[1].to_digit() ?? -1
+    val b = t[0].to_digit() ?? -1
+    out_ = out_ + "{a} {b}" + " "
+    if out_.trim() == "5 -1": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q30 = r"""== app
+struct R:
+    c: char
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "aéz"
+    val r = R(c: t[1])
+    out_ = out_ + "{r.c == 'é'} {r.c.ord()} {r.c}" + " "
+    if out_.trim() == "true 233 é": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q31 = r"""== app
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val a = t[1] >= '0' and t[1] <= '9'
+    val b = t[0] >= '0' and t[0] <= '9'
+    val c = t[1] >= "0" and t[1] <= "9"
+    out_ = out_ + "{a} {b} {c}" + " "
+    if out_.trim() == "true false true": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q32 = r"""== app
+fn f(v: any) -> text:
+    if v is text: "true {v}" else: "false"
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    out_ = out_ + "{f(t[1])}" + " "
+    if out_.trim() == "true 5": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val Q33 = r"""== app
+struct R:
+    s: text
+
+fn f(s: text) -> text: s
+
+fn main() -> i64:
+    var out_ = ""
+    val t = "x5y"
+    val r = R(s: t[1])
+    out_ = out_ + "{f(t[1])} {r.s} {r.s == "5"}" + " "
+    if out_.trim() == "5 5 true": return 1
+    print("GOT " + out_)
+    return 0
+"""
+
+val ROWS = [
+    ("cranelift 1 field ctor", Q1, "1"),
+    ("cranelift 2 field from a literal", Q2, "1"),
+    ("cranelift 3 field assigned", Q3, "1"),
+    ("cranelift 4 struct update", Q4, "1"),
+    ("cranelift 5 class field", Q5, "1"),
+    ("cranelift 6 record in a list", Q6, "1"),
+    ("cranelift 7 field default beside", Q7, "1"),
+    ("cranelift 8 field text compare", Q8, "1"),
+    ("cranelift 9 parameter", Q9, "1"),
+    ("cranelift 10 result tail", Q10, "1"),
+    ("cranelift 11 result return", Q11, "1"),
+    ("cranelift 12 result of an if", Q12, "1"),
+    ("cranelift 13 result of a match", Q13, "1"),
+    ("cranelift 14 imported", Q14, "1"),
+    ("cranelift 15 optional result bound", Q15, "1"),
+    ("cranelift 16 optional result absent", Q16, "1"),
+    ("cranelift 17 optional result with default", Q17, "1"),
+    ("cranelift 18 optional plain tail", Q18, "1"),
+    ("cranelift 19 optional plain return", Q19, "1"),
+    ("cranelift 20 optional variable and field", Q20, "1"),
+    ("cranelift 21 needle parameter", Q21, "1"),
+    ("cranelift 22 needle field", Q22, "1"),
+    ("cranelift 23 needle result and literal", Q23, "1"),
+    ("cranelift 24 other text methods", Q24, "1"),
+    ("cranelift 25 typed variable", Q25, "1"),
+    ("cranelift 26 untyped variable", Q26, "1"),
+    ("cranelift 27 char list", Q27, "1"),
+    ("cranelift 28 match with char cases", Q28, "1"),
+    ("cranelift 29 to_digit", Q29, "1"),
+    ("cranelift 30 accent", Q30, "1"),
+    ("cranelift 31 order", Q31, "1"),
+    ("cranelift 32 any", Q32, "1"),
+    ("cranelift 33 text places", Q33, "1")]
+
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                val body = piece.substring(cut + 1, piece.byte_len())
+                parts.push(if body.starts_with("@"): file_read(body.substring(1, body.byte_len()).trim()) else: body)
+                names.push(if stem.starts_with("std."): stem else: stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zc_plb_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zc_plb/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zc_plb.txt", out)
+        expect(out.contains("want")).to_equal(true)
