@@ -194,10 +194,13 @@ Kept open. The resolver itself was not changed. It now lives in
   and the diagnostics with values derived by hand. Covered: repeated imports, a cached
   miss, a numbered compiler directory, a library tier, one relative spelling from two
   importers, a missing dotted import and two competing numbered directories. With the
-  import loop reversed it fails.
+  import loop reversed it fails. Not covered: the walk of a frozen SCV snapshot, which is
+  what a build inside the checkout uses (the fixture lies outside), and `SCV-` diagnostics.
 - **`driver_entry_closure_actual_perf_spec.spl` did not measure the walk.** Its fixture
   was inside the checkout, so the walk first took a source inventory of 68,369 files, and
   the spec timed out before the first import. The fixture is outside the checkout now.
+  The spec passes 1/1 under `simple test`, but takes about 130 s in the seed interpreter:
+  give it `--timeout 850`. A run limited to 80 s was stopped.
 - **Measurement** (seed interpreter, sha256 `680f5c658177...`, linux_x86_64, load about 17):
   1000 files in 120.5 s, 100 to 163 ms per file in each block of 100. The cost per file
   does not grow with the number of files. This describes the interpreted walk only and is
