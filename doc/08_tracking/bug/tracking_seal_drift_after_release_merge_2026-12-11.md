@@ -18,3 +18,5 @@ Empty `.csm` sidecars were never rename-detected by `git merge-ort`, allowing co
 - `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/scripts/sdn_seal_merge_replay_spec.spl --mode=interpreter`: `2 total, 2 passed, 0 failed` (`rc=0`).
 - `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/lib/nogc_sync_mut/database/csm_seal_spec.spl --mode=interpreter`: `13 total, 13 passed, 0 failed` (`rc=0`).
 - Live `.github/workflows/release-seals.yml` push audits verified green on `release/1.0.0`. Server-side GitHub ruleset merge-queue serialization / raw owner-bypass policy remains tracked separately under TODO `#1288`.
+
+- 2026-12-31 01:31 UTC: two seals again on release/1.0.0 at `a6a88bf53ae4` (Merge pull request #22631 from ormastes/work/reseal-carbon-l); outdated one removed, data unchanged.
