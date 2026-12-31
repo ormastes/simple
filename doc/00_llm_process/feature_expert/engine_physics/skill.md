@@ -152,6 +152,13 @@ hardening — physics items in the phased plan below.
 
 ## Gotchas
 
+- `sync_physics_to_scene_3d` (`core/game_loop3d.spl`) copies body poses to scene nodes. Demo:
+  `examples/11_advanced/game3d/slider_arm/main.spl` (a directory argument writes frames
+  without a display; no argument opens a window and needs a native build with SDL2).
+- Write `as i64` when a float becomes an integer. A native build keeps the fraction in
+  `val x: i64 = f`, see `native_float_into_declared_integer_keeps_fraction_2026_12_31`;
+  interpreted specs do not show it.
+
 - **STALE Gen-1 code exists in parallel — do not edit it by mistake.**
   [src/lib/nogc_sync_mut/engine/physics/simple/](../../../../src/lib/nogc_sync_mut/engine/physics/simple/)
   (`world.spl`, `world3d.spl`, `body2d.spl`, `body3d.spl`, `collision2d.spl`,
