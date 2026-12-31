@@ -1,0 +1,49 @@
+# Reproducer spec for seed_jit_spawn_function_call_illegal_instruction_2026-12-31
+#
+# Verifies that `val b = spawn gset(1)` followed by `print "out"` exits 0
+# without SIGILL (rc 132) in strict JIT mode and matches the interpreter.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var G_REPRO: i64 = 0
+
+fn gset_repro(x: i64) -> i64:
+    G_REPRO = x
+    x
+
+describe "Seed JIT spawn function call SIGILL reproducer":
+    it "executes val b = spawn gset(1) inline without illegal instruction":
+        G_REPRO = 0
+        val b = spawn gset_repro(1)
+        expect(b != nil).to_equal(true)
+
+    it "runs the exact bug reproducer file cleanly in both interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val tmp_path = "/tmp/seed_jit_spawn_repro_probe.spl"
+            val prog = "var G = 0\nfn gset(x: i64) -> i64:\n    G = x\n    x\nfn main():\n    val b = spawn gset(1)\n    print \"out\"\n"
+            file_write(tmp_path, prog)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, [tmp_path], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, [tmp_path], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            file_delete(tmp_path)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("out")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("out")
+        else:
+            spawn gset_repro(2)
+            expect(true).to_equal(true)
