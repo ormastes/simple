@@ -61,6 +61,16 @@ pub struct OccurrenceReadListV1:
     corrupt_count: IncidentCountV1
     stats: SpoolStatsV1
 
+pub struct OccurrenceReadPageV1:
+    presence: SpoolPresenceV1
+    records: [IncidentRecordV1]
+    # Names examined on this page that hold no readable record.
+    corrupt_count: IncidentCountV1
+    # Files of the whole spool whose name has the shape of a secret.
+    unlisted_count: IncidentCountV1
+    # The `after` of the next page; empty on the last one.
+    next: text
+
 pub enum OccurrenceReadOneStatusV1:
     Found(record: IncidentRecordV1)
     MissingStore
@@ -87,7 +97,7 @@ fn _basename(entry: text) -> text:
 fn _is_safe_id_stem(id: text) -> bool:
     if id == "" or id.byte_len() > 128:
         return false
-    if id == "." or id == ".." or id == _SPOOL_META_FILE:
+    if id == "." or id == ".." or (id + ".sdn").lower() == _SPOOL_META_FILE:
         return false
     val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
     for ch in id.chars():
@@ -410,6 +420,52 @@ pub class OccurrenceStoreV1:
             total_valid: IncidentCountV1(value: total_valid),
             corrupt_count: IncidentCountV1(value: corrupt),
             stats: stats
+        )
+
+    fn list_page_readonly(after: text, limit: IncidentCountV1, max_bytes: IncidentBytesV1) -> OccurrenceReadPageV1:
+        """Read at most `limit` occurrences and about `max_bytes`, in the order of
+        their file names, starting behind the occurrence id `after`."""
+        val names = _spool_sdn_names(self.config.spool_dir)
+        var ids: [text] = []
+        for base in names:
+            ids.push(base.substring(0, base.byte_len() - 4))
+        val shown = secret_mask_v1(RedactRawText(body: ids.join("\n"))).body.split("\n")
+        val rec_cap = _effective_record_cap(self.config)
+        var records: [IncidentRecordV1] = []
+        var corrupt = 0
+        var unlisted = 0
+        var examined = 0
+        var bytes = 0
+        var last = ""
+        var next = ""
+        var i = 0
+        while i < names.len():
+            val base = names[i]
+            if shown.len() != ids.len() or shown[i] != ids[i]:
+                unlisted = unlisted + 1
+            elif base > after + ".sdn" and next == "":
+                val path = self.config.spool_dir + "/" + base
+                val size = file_size(path)
+                if examined >= limit.value or (examined > 0 and size > 0 and bytes + size > max_bytes.value):
+                    next = last
+                else:
+                    examined = examined + 1
+                    last = ids[i]
+                    val raw = if size <= 0 or size > rec_cap: Err("size") else: file_read_regular_no_follow_bounded(path, rec_cap)
+                    match raw:
+                        case Err(_): corrupt = corrupt + 1
+                        case Ok(content):
+                            bytes = bytes + size
+                            match incident_decode_sdn_v1(content):
+                                case Err(_): corrupt = corrupt + 1
+                                case Ok(record): records.push(record)
+            i = i + 1
+        OccurrenceReadPageV1(
+            presence: if is_dir(self.config.spool_dir): SpoolPresenceV1.Present else: SpoolPresenceV1.Missing,
+            records: records,
+            corrupt_count: IncidentCountV1(value: corrupt),
+            unlisted_count: IncidentCountV1(value: unlisted),
+            next: next
         )
 
     fn get_occurrence_readonly(id: OccurrenceIdV1) -> OccurrenceReadOneStatusV1:

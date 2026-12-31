@@ -51,7 +51,7 @@ fn _call(config: IncidentServerConfigV1, method: HttpMethod, bearer: text, targe
     incident_server_handle_v1(config, http)
 
 fn _group(fingerprint: text, count: text, latest: text) -> text:
-    "\{\"fingerprint\":\"" + fingerprint + "\",\"count\":" + count + ",\"category\":\"crash\",\"severity\":\"high\",\"component\":\"compiler\",\"rule\":\"r1\"," +
+    "\{\"count\":" + count + ",\"category\":\"crash\",\"severity\":\"high\",\"fingerprint\":\"" + fingerprint + "\",\"component\":\"compiler\",\"rule\":\"r1\"," +
         "\"first_seen\":\"2026-12-31T00:00:00Z\",\"last_seen\":\"2026-12-31T00:00:00Z\",\"latest_occurrence_id\":\"" + latest + "\",\"bug_id\":\"\",\"latest_summary\":\"two\\nlines\"\}"
 
 fn _page(groups: [text], next: text, tail: text) -> text:
@@ -85,6 +85,9 @@ describe "incident read endpoints":
         expect(incident_server_config_check_v1(config).is_ok()).to_equal(true)
         config.read_token = INGEST
         expect(incident_server_serve_v1(config, "spec", \: true).unwrap_err()).to_equal("SIMPLE_INCIDENT_READ_TOKEN must differ from SIMPLE_INCIDENT_INGEST_TOKEN")
+        for spaced in [" ".repeat(32), READ + " ", READ + "\t" + READ]:
+            config.read_token = spaced
+            expect(incident_server_config_check_v1(config).unwrap_err()).to_equal("SIMPLE_INCIDENT_READ_TOKEN must not hold white space")
         config.read_token = "short"
         expect(incident_server_config_check_v1(config).unwrap_err()).to_equal("SIMPLE_INCIDENT_READ_TOKEN must hold 32..256 bytes")
         for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
@@ -97,23 +100,24 @@ describe "incident read endpoints":
         env_set("SIMPLE_INCIDENT_READ_TOKEN", "")
         env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "")
 
-    it "pages through the groups in fingerprint order":
+    it "pages through the occurrences and groups each page":
         # @req REPORT-03
         val config = _config("groups")
         expect(_call(config, HttpMethod.Get, READ, "groups").body).to_equal(_page([], "", "\"unlisted\":0,\"corrupt\":0,\"spool\":\"missing\""))
-        _put(config, _record("occ_1", "fp-v1:03"))
+        _put(config, _record("occ_1", "fp-v1:02"))
         _put(config, _record("occ_2", "fp-v1:01"))
         _put(config, _record("occ_3", "fp-v1:02"))
         _put(config, _record("occ_4", "fp-v1:01"))
-        _put(config, _record("occ_5", "no cursor"))
+        _put(config, _record(PAT, "fp-v1:03"))
         file_write(config.spool_dir + "/bad.sdn", "broken")
-        val tail = "\"unlisted\":1,\"corrupt\":1,\"spool\":\"present\""
-        val first = _group("fp-v1:01", "2", "occ_4")
-        val rest = [_group("fp-v1:02", "1", "occ_3"), _group("fp-v1:03", "1", "occ_1")]
-        expect(_call(config, HttpMethod.Get, READ, "groups?limit=1").body).to_equal(_page([first], "fp-v1:01", tail))
-        expect(_call(config, HttpMethod.Get, READ, "groups?after=fp-v1%3A01&limit=2").body).to_equal(_page(rest, "", tail))
-        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_equal(_page([first, rest[0], rest[1]], "", tail))
-        for query in ["limit=0", "limit=51", "limit=x", "limit=1&limit=2", "after=", "after=a%20b", "after=a&after=b", "x=1", "&"]:
+        val all = [_group("fp-v1:02", "2", "occ_3"), _group("fp-v1:01", "2", "occ_4")]
+        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_equal(_page(all, "", "\"unlisted\":1,\"corrupt\":1,\"spool\":\"present\""))
+        # bad, occ_1, occ_2 | occ_3, occ_4: a group can come back, its counts add up.
+        expect(_call(config, HttpMethod.Get, READ, "groups?limit=3").body).to_equal(
+            _page([_group("fp-v1:02", "1", "occ_1"), _group("fp-v1:01", "1", "occ_2")], "occ_2", "\"unlisted\":1,\"corrupt\":1,\"spool\":\"present\""))
+        expect(_call(config, HttpMethod.Get, READ, "groups?limit=2&after=occ_2").body).to_equal(
+            _page([_group("fp-v1:02", "1", "occ_3"), _group("fp-v1:01", "1", "occ_4")], "", "\"unlisted\":1,\"corrupt\":0,\"spool\":\"present\""))
+        for query in ["limit=0", "limit=51", "limit=x", "limit=1&limit=2", "after=", "after=a%20b", "after=a/b", "after=a&after=b", "x=1", "&"]:
             val refused = _call(config, HttpMethod.Get, READ, "groups?" + query)
             expect(refused.status).to_equal(HttpStatus.BadRequest)
             expect(refused.body).to_equal("query_rejected\n")
@@ -122,23 +126,26 @@ describe "incident read endpoints":
         expect(is_dir(config.spool_dir + "/quarantine")).to_equal(false)
         dir_remove_all(config.spool_dir)
 
-    it "ends a page at the size cap and goes on from there":
+    it "examines a bounded number of bytes per page and shows every record once":
         # @req REPORT-03
         val config = _config("size")
-        for i in 0..50:
+        for i in 0..20:
             var record = _record("occ_{100 + i}", "fp-v1:{100 + i}")
-            record.component = IncidentComponentV1(value: "\"".repeat(1000))
-            record.rule = IncidentRuleV1(value: "\"".repeat(1000))
-            record.bug_id = "\"".repeat(1000)
+            for _part in 0..8:
+                record.normalized_frames.push("\"".repeat(500))
             _put(config, record)
-        val page = _call(config, HttpMethod.Get, READ, "groups?limit=50").body
-        expect(page.byte_len() <= INCIDENT_READ_MAX_BYTES_V1 + 200).to_equal(true)
-        val shown = page.split("\"fingerprint\":").len() - 1
-        expect(shown > 0 and shown < 50).to_equal(true)
-        expect(page).to_contain("\"next\":\"fp-v1:{99 + shown}\"")
-        val rest = _call(config, HttpMethod.Get, READ, "groups?limit=50&after=fp-v1:{99 + shown}").body
-        expect(rest.split("\"fingerprint\":").len() - 1).to_equal(50 - shown)
-        expect(rest).to_contain("\"next\":\"\"")
+        var after = ""
+        var pages = 0
+        var shown = 0
+        while pages < 20 and (pages == 0 or after != ""):
+            val target = if after == "": "groups?limit=50" else: "groups?limit=50&after=" + after
+            val body = _call(config, HttpMethod.Get, READ, target).body
+            shown = shown + body.split("\"fingerprint\":").len() - 1
+            after = body.split("\"next\":\"")[1].split("\"")[0]
+            pages = pages + 1
+        expect(shown).to_equal(20)
+        # 20 records of about 8.7 KB; 3 of them fit in 32 KiB.
+        expect(pages).to_equal(7)
         dir_remove_all(config.spool_dir)
 
     it "returns one occurrence without its event tail":
@@ -182,6 +189,19 @@ describe "incident read endpoints":
             expect(body).to_contain("REDACTED")
             for secret in ["ghp_", "qrstuvwxyz", "hunter2", "\u{202E}", "tail-sentinel", config.spool_dir]:
                 expect(body.contains(secret)).to_equal(false)
-        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_2").body).to_contain("\"summary\":\"[REDACTED LINE]\",\"normalized_frames\":[\"main\",\"lower\"]")
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_2").body).to_contain("\"summary\":\"ab [REDACTED]\",\"normalized_frames\":[\"main\",\"lower\"]")
         expect(_call(config, HttpMethod.Get, READ, "groups").body).to_contain("\"component\":\"x password=[REDACTED]\"")
+        dir_remove_all(config.spool_dir)
+
+    it "withholds both parts of a secret spread over neighbouring members":
+        # @req REPORT-04
+        val config = _config("spread")
+        var record = _record("occ_1", "fp-v1:01")
+        record.bug_id = "ghp_abcdefghijklmnop"
+        record.summary = "qrstuvwxyz0123456789"
+        _put(config, record)
+        val tail = "\"bug_id\":\"[REDACTED LINE]\",\"summary\":\"[REDACTED LINE]\",\"normalized_frames\":[\"main\",\"lower\"]\}\n"
+        expect(_call(config, HttpMethod.Get, READ, "occurrence/occ_1").body).to_end_with("\"last_stage\":\"link\"," + tail)
+        expect(_call(config, HttpMethod.Get, READ, "groups").body).to_contain(
+            "\"latest_occurrence_id\":\"occ_1\",\"bug_id\":\"[REDACTED LINE]\",\"latest_summary\":\"[REDACTED LINE]\"\}")
         dir_remove_all(config.spool_dir)

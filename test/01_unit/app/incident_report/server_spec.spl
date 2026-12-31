@@ -12,11 +12,12 @@ use std.spec.*
 use std.common.incident.model_v1.*
 use std.common.incident.sdn_codec_v1.{incident_encode_sdn_v1}
 use std.common.json.serializer.{json_escape_string}
+use std.common.string_core.{bytes_to_text}
 use std.common.types.{Millis, PortNumber}
-use std.io_runtime.{dir_create_all, dir_remove_all, env_set, file_exists, file_read, file_write, is_dir, time_now_unix_micros}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_set, file_exists, file_read, file_write, is_dir, time_now_monotonic_ms, time_now_unix_micros}
 use std.nogc_async_mut.concurrent.thread.{thread_sleep, thread_spawn_with_args}
 use std.nogc_sync_mut.http_client.{create_request, request_add_header, request_set_body, send_request_with_timeout}
-use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse, HttpStatus}
 use app.incident_report.server.*
 
@@ -117,6 +118,28 @@ describe "incident ingest server":
         val leaky = _post(config, TOKEN, _record("occ_1", pat, "x"))
         expect(leaky.body).to_equal("record_contains_secret\n")
         expect(is_dir(config.spool_dir)).to_equal(false)
+
+    it "refuses the name of the counter file as an occurrence id":
+        # @req REPORT-03
+        val config = _config("meta")
+        for id in ["spool_meta", "Spool_Meta"]:
+            expect(_post(config, TOKEN, _record(id, "local", "x")).body).to_equal("occurrence_id_invalid\n")
+        expect(file_exists(config.spool_dir + "/spool_meta.sdn") and file_read(config.spool_dir + "/spool_meta.sdn").contains("incident_v1")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "stores no token that invisible characters or a line break split":
+        # @req REPORT-03
+        val config = _config("split")
+        val split = "ghp_abcdefghijklmnop\u{200B}qrstuvwxyz0123456789"
+        expect(_post(config, TOKEN, _record("occ_1", split, "x")).body).to_equal("record_contains_secret\n")
+        expect(_post(config, TOKEN, _record("occ_2", "local", "saw " + split)).body).to_equal("recorded\n")
+        expect(_post(config, TOKEN, _record("occ_2", "local", "saw " + split)).body).to_equal("already_recorded\n")
+        expect(_post(config, TOKEN, _record("occ_3", "local", "a\u{200B}b\nghp_abcdefghijklmnop\nqrstuvwxyz0123456789")).body).to_equal("recorded\n")
+        for id in ["occ_2", "occ_3"]:
+            val stored = file_read(config.spool_dir + "/" + id + ".sdn")
+            expect(stored).to_contain("\"[REDACTED LINE]\"")
+            expect(stored.contains("ghp_") or stored.contains("qrstuvwxyz")).to_equal(false)
+        dir_remove_all(config.spool_dir)
 
     it "refuses to start beside a GitHub credential or with a weak ingest token":
         # @req REPORT-03
@@ -232,6 +255,34 @@ describe "incident ingest server":
                 elif status == 200:
                     replies.push(response.3)
             replies.push("{status}")
+        # Refusals before the authentication say nothing about the input.
+        for line in ["GET /x SENTINEL<b> HTTP/9", "GET /x SENTINEL/9"]:
+            var raw = TcpStream.connect(address).unwrap()
+            raw.write_all((line + "\r\nHost: x\r\n\r\n").bytes()).unwrap()
+            var seen = ""
+            var open = true
+            while open:
+                val chunk = raw.read(4096).unwrap_or([])
+                seen = seen + bytes_to_text(chunk)
+                open = chunk.len() > 0
+            raw.close()
+            expect(seen).to_start_with("HTTP/1.1 400 ")
+            expect(seen.contains("SENTINEL")).to_equal(false)
+        # Three silent clients held a health request for 15 s when each had 5 s.
+        var silent: [TcpStream] = []
+        for i in 0..3:
+            var client = TcpStream.connect(address).unwrap()
+            client.write_all("POST /incident/v1/occurrences HTTP/1.1\r\n".bytes()).unwrap()
+            silent.push(client)
+        val before = time_now_monotonic_ms()
+        val health = send_request_with_timeout(
+            request_add_header(create_request("GET", "http://" + address + "/incident/v1/health"), "Authorization", "Bearer " + TOKEN), Millis(value: 20000))
+        val waited = time_now_monotonic_ms() - before
+        print "health behind three silent clients: {waited} ms"
+        expect(health.3).to_equal("ok\n")
+        expect(waited < 8000).to_equal(true)
+        for client in silent:
+            client.close()
         file_write(stop_file, "stop")
         expect(server.join() ?? "none").to_equal("")
         expect(replies).to_equal(["\{\"results\":[\"recorded\"]\}\n", "200", "413"])
