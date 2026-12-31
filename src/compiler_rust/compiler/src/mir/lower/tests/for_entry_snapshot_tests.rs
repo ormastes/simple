@@ -226,26 +226,28 @@ fn return_out_of_a_copied_walk_in_a_lambda_body_releases_the_copy() {
     assert_eq!(jit_copy_free(source), (2, 4));
 }
 
-/// The reader shortcut is for a local only: a callee can change a global, or
-/// a field of an object it is also given, by another route.
+/// A callee that writes nothing leaves a global or a field alone too; one that
+/// changes the array by another route does not.
 #[test]
-fn body_that_hands_a_global_or_a_field_to_a_reader_walks_a_released_copy() {
-    let reader = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\n";
-    let with = |it: &str, body: &str| format!("{reader}{}", loop_over(it, body));
-    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (1, 1));
-    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (1, 1));
+fn body_that_hands_a_global_or_a_field_to_a_reader_walks_it_in_place() {
+    let callees = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn grow_global(b: [i64]) -> i64:\n    g_arr.push(1)\n    b.len()\n\nfn grow_field(b: [i64], o: Holder) -> i64:\n    o.xs.push(1)\n    b.len()\n\n";
+    let with = |it: &str, body: &str| format!("{callees}{}", loop_over(it, body));
+    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + grow_global(g_arr)\n")), (1, 1));
+    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + grow_field(h.xs, h)\n")), (1, 1));
 }
 
-/// The reader shortcut needs every other argument to be a scalar: an object
-/// or a closure handed along can carry a second route to the same array.
+/// An object handed along can carry a second route to the same array, and a
+/// closure can run anything: only a callee that uses neither is harmless.
 #[test]
-fn body_that_hands_its_array_and_a_heap_value_to_a_reader_walks_a_released_copy() {
-    let readers = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn peek_with(b: [i64], o: Holder) -> i64:\n    b.len() + o.n\n\nfn peek_fn(b: [i64], g: fn(i64) -> i64) -> i64:\n    b.len()\n\n";
-    let with = |body: &str| format!("{readers}{}", loop_over("p", body));
-    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek(p, 0)\n")), (0, 0));
-    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek_with(p, h)\n")), (1, 1));
+fn body_that_hands_its_array_and_a_heap_value_to_a_callee_copies_when_it_may_write() {
+    let callees = "fn peek_with(b: [i64], o: Holder) -> i64:\n    b.len() + o.n\n\nfn grow_with(b: [i64], o: Holder) -> i64:\n    o.xs.push(1)\n    b.len()\n\nfn call_fn(b: [i64], g: fn(i64) -> i64) -> i64:\n    b.len() + g(1)\n\n";
+    let with = |body: &str| format!("{callees}{}", loop_over("p", body));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek_with(p, h)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + grow_with(p, h)\n")), (1, 1));
     assert_eq!(
-        jit_copy_free(&with("        val g = \\k: k + 1\n        acc = acc + x + peek_fn(p, g)\n")),
+        jit_copy_free(&with("        val g = \\k: k + 1\n        acc = acc + x + call_fn(p, g)\n")),
         (1, 1)
     );
 }
