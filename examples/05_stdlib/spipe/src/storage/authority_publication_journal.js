@@ -298,7 +298,13 @@ function readNoSymlinkFile(path, label) {
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new Error(`SPK803 ${label} is not a regular file`);
   }
-  const bytes = readFileSync(path);
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
   return { bytes, stat };
 }
 
