@@ -81,8 +81,10 @@ hardening — physics items in the phased plan below.
   for angle, force for torque, and `grip` is the axis itself. Its lever on `a`
   is where the anchor of `b` is now (`lever_a`), so spin and momentum stay right
   while it is far out. A held load sits lower by up to 2 g h^2.
-  What its motor or stop holds is part of `solve_motion` too (`hold_slider`):
-  left to `solve_position`, spinning bodies lost 4 % of their spin in 4 s.
+- What a motor or stop holds is part of `solve_motion` too (`hold_drive`): left
+  to `solve_position`, spinning bodies lost up to 30 % of their spin in 4 s. Its
+  impulse carries over to the next substep; without that, motors in series need
+  far more passes.
 - Jointed bodies do not collide with each other. Cluster bodies are refused.
 - `solve_motion` gives the impulse that keeps a joint closed during the move to
   the velocity too, along the levers from before the move. Do not fold it into
@@ -115,10 +117,7 @@ hardening — physics items in the phased plan below.
 - Contacts are solved after joints in each pass, so a motor cannot drive its arm
   through a floor. Give motors a real torque all the same: with 1e9 N m an arm
   that crushes a free box against a wall gets through after 3 to 4 s.
-- Open: a hinge that lies off the line between the centres loses spin while its
-  motor or stop holds (1.1 % in 4 s at 5 rad/s, 14 % at 20): it has no
-  `hold_slider` of its own. Three held sliders in series at 15 rad/s lose 11 %
-  in 2 s. A free slider gains 1 % energy in 2 s at 100 rad/s.
+- A free slider gains 1 % energy in 2 s at 100 rad/s.
 - Balls and welds have no limits. 1000 kg on four 1 kg links stretches the chain by 7 % at
   the default iterations. `joins` scans all joints for each close pair.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
