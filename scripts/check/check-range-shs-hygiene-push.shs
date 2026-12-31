@@ -44,7 +44,10 @@
 #   FAIL  — ... naming each unparsable file / unwired guard                           exit 1
 #   ERROR — nothing was checked (<reason>)                                            exit 2
 # No file scan is claimed for verified distinct, nonempty tree-equivalent history.
-# Deletion-only ranges (all changes are D) PASS naming the deleted file count.
+# Deletion-only ranges (all changes are D) PASS naming the deleted file count,
+# but FAIL when they delete a root, or a script whose name a root or a script
+# under scripts/check, scripts/lib or scripts/bootstrap still holds outside a
+# comment line. Callers elsewhere are not looked for.
 # Empty history, invalid endpoints and non-deletion empty-AMRC unequal trees are ERROR.
 # --selftest runs before every scan and is fatal.
 #
@@ -102,6 +105,54 @@ parse_script() {
     "$_shell" -n "$1" || return 1
 }
 
+# with_roots <command...>: run it with the roots appended as pathspecs.
+with_roots() {
+    "$@" \
+        config/check/must_check_gates.sdn \
+        scripts/check/check-push-must-pass.shs \
+        scripts/check/check-bootstrap-must-pass.shs \
+        scripts/check/pre-push-conflict-tree-guard.shs \
+        scripts/check/guard_wiring_optout.txt \
+        '.github/workflows/*.yml'
+}
+
+# still_wired <root> <base> <tip>: print the roots a deletion-only range deletes
+# and the names of deleted scripts that are still held (or that git quotes);
+# prints nothing when there are none. Held: the whole file name stands in a line
+# that is not a comment. Status 2: git could not tell; `git grep` reports an
+# object it cannot read on stderr only and exits as for "no match".
+still_wired() {
+    with_roots git -C "$1" diff --name-only --no-renames --diff-filter=D "$2" "$3" -- 2>/dev/null || return 2
+    _sw=$(git -C "$1" -c core.quotePath=false diff --name-only --no-renames --diff-filter=D "$2" "$3" -- \
+        ':(top,icase)*.shs' ':(top,icase)*.sh' 2>/dev/null) || return 2
+    [ -n "$_sw" ] || return 0
+    printf '%s\n' "$_sw" | grep '^"'
+    _sw_d=$(mktemp -d) || return 2
+    printf '%s\n' "$_sw" | sed 's|.*/||' > "$_sw_d/names" &&
+        with_roots git -C "$1" -c color.ui=false -c grep.lineNumber=false -c grep.column=false \
+            grep -h -a -F -f "$_sw_d/names" "$3" -- \
+            ':(glob)scripts/check/**/*.shs' ':(glob)scripts/check/**/*.sh' \
+            ':(glob)scripts/lib/**/*.shs' ':(glob)scripts/lib/**/*.sh' \
+            ':(glob)scripts/bootstrap/**/*.shs' ':(glob)scripts/bootstrap/**/*.sh' > "$_sw_d/lines" 2> "$_sw_d/err"
+    _sw_rc=$?
+    if [ "$_sw_rc" -gt 1 ] || [ -s "$_sw_d/err" ]; then
+        cat "$_sw_d/err" >&2
+        rm -rf "$_sw_d"
+        return 2
+    fi
+    LC_ALL=C awk '
+        FILENAME == ARGV[1] { name[$0] = 1; if ($0 ~ /[^A-Za-z0-9_.-]/) odd[$0] = 1; next }
+        /^[ \t]*#/ { next }
+        {
+            for (o in odd) if (index($0, o)) print o
+            n = split($0, word, /[^A-Za-z0-9_.-]+/)
+            for (i = 1; i <= n; i++) { sub(/\.+$/, "", word[i]); if (word[i] in name) print word[i] }
+        }' "$_sw_d/names" "$_sw_d/lines"
+    _sw_rc=$?
+    rm -rf "$_sw_d"
+    [ "$_sw_rc" -eq 0 ] || return 2
+}
+
 # advisory_hygiene <root> <base-oid> <tip-oid> <status.txt> <workdir>
 # stderr NOTE only. Always returns 0; never touches stdout.
 advisory_hygiene() {
@@ -147,6 +198,7 @@ advisory_hygiene() {
 
 # scan <root> <base>..<tip> -> verdict on stdout, returns 0/1/2
 scan() {
+    [ -z "$HYG_RAN" ] || echo >> "$HYG_RAN"
     _root=$1; _range=$2
     case "$_range" in *..*) ;; *) echo "ERROR — nothing was checked (need <base>..<tip>, got '$_range')"; return 2 ;; esac
     _base=${_range%%..*}; _tip=${_range#*..}
@@ -169,6 +221,12 @@ scan() {
         _del=$(awk -F '\t' '$1 == "D" { d++ } END { print d + 0 }' "$_work/all_status.txt")
         rm -rf "$_work"
         if [ "$_all_n" -gt 0 ] && [ "$_del" -eq "$_all_n" ]; then
+            _held=$(still_wired "$_root" "$_mb" "$_tip_oid") ||
+                { echo "ERROR — nothing was checked (cannot tell whether $_range deletes a wired script)"; return 2; }
+            if [ -n "$_held" ]; then
+                echo "FAIL — $_del deleted file(s) in $_range (deletion-only range); a root, or a script still named by a root or another script, is deleted: $(printf '%s\n' "$_held" | LC_ALL=C sort -u | tr '\n' ' ')"
+                return 1
+            fi
             echo "PASS — $_del deleted file(s) in $_range (deletion-only range), 0 .shs parsed, 0 new guard(s) wired"
             return 0
         fi
@@ -220,13 +278,7 @@ scan() {
             A:scripts/check/check-*.shs|C*:scripts/check/check-*.shs)
                 _new=$((_new + 1))
                 _name=$(basename "$_path")
-                git -C "$_root" grep -q -F "$_name" "$_tip" -- \
-                    config/check/must_check_gates.sdn \
-                    scripts/check/check-push-must-pass.shs \
-                    scripts/check/check-bootstrap-must-pass.shs \
-                    scripts/check/pre-push-conflict-tree-guard.shs \
-                    scripts/check/guard_wiring_optout.txt \
-                    '.github/workflows/*.yml' 2>/dev/null ||
+                with_roots git -C "$_root" grep -q -F "$_name" "$_tip" -- 2>/dev/null ||
                     _unwired="$_unwired $_path"
                 ;;
         esac
@@ -250,9 +302,11 @@ scan() {
     return 0
 }
 
+HYG_RAN="" # while the selftest runs: one line per scan
 selftest() {
     _t=$(mktemp -d) || return 1
     _fails=0
+    HYG_RAN="$_t/ran"
     _mk() { mkdir -p "$1/scripts/check/x" "$1/config/check" "$1/.github/workflows" && git -C "$1" init -q && git -C "$1" config user.email s@t && git -C "$1" config user.name selftest; }
     _commit() { git -C "$1" add -A && git -C "$1" commit -q -m "$2"; }
 
@@ -429,9 +483,53 @@ echo ok
         *) echo "selftest FAIL deletion-only-multi: rc=$_rc $_out"; _fails=$((_fails + 1)) ;;
     esac
 
+    # A deletion-only range is refused when it deletes a root, or a script that
+    # a root or another script still names.
+    _mk "$_t/deleted"
+    printf 'row "sh scripts/check/check-wired.shs"\n' > "$_t/deleted/config/check/must_check_gates.sdn"
+    printf '#!/bin/sh\n. scripts/check/called.shs\n' > "$_t/deleted/scripts/check/check-wired.shs"
+    printf '#!/bin/sh\n  # replaces old.shs\nsh scripts/check/check-foo.shs\nsh scripts/check/tool.shs\n' > "$_t/deleted/scripts/check/names.shs"
+    printf '#!/bin/sh\necho ok\n' > "$_t/deleted/scripts/check/tool.sh"
+    for _s in check-unwired called foo old; do printf '#!/bin/sh\necho ok\n' > "$_t/deleted/scripts/check/$_s.shs"; done
+    # Windows has no file name with a quote.
+    [ "${OS:-}" = Windows_NT ] || printf '#!/bin/sh\necho ok\n' > "$_t/deleted/scripts/check/check-odd\"name.shs"
+    _commit "$_t/deleted" deleted-base
+    _deleted() { # <want rc> <verdict pattern> <label> <path>...
+        _dw=$1; _dv=$2; _dl=$3; shift 3
+        git -C "$_t/deleted" rm -q --cached -- "$@" && git -C "$_t/deleted" commit -q -m "$_dl"
+        _out=$(scan "$_t/deleted" HEAD~1..HEAD); _rc=$?
+        case "$_rc:$_out" in
+            "$_dw:$_dv"*) ;;
+            *) echo "selftest FAIL $_dl: rc=$_rc $_out"; _fails=$((_fails + 1)) ;;
+        esac
+        git -C "$_t/deleted" reset -q --hard HEAD~1
+    }
+    _deleted 0 "PASS — 1 deleted file(s) in " "unwired script deleted" scripts/check/check-unwired.shs
+    _deleted 1 "FAIL — " "wired script deleted" scripts/check/check-wired.shs scripts/check/check-unwired.shs
+    _deleted 1 "FAIL — " "script sourced by another script deleted" scripts/check/called.shs
+    # The same deletion after the calling script's blob was lost: `git grep` only
+    # complains on stderr and exits as for "no match".
+    git -C "$_t/deleted" rm -q --cached -- scripts/check/called.shs && git -C "$_t/deleted" commit -q -m lost
+    _lost=$(git -C "$_t/deleted" rev-parse HEAD:scripts/check/check-wired.shs)
+    _lost="$_t/deleted/.git/objects/${_lost%"${_lost#??}"}/${_lost#??}"
+    mv "$_lost" "$_t/lost"
+    _out=$(scan "$_t/deleted" HEAD~1..HEAD 2>/dev/null); _rc=$?
+    case "$_rc:$_out" in
+        2:"ERROR — nothing was checked (cannot tell"*) ;;
+        *) echo "selftest FAIL calling script cannot be read: rc=$_rc $_out"; _fails=$((_fails + 1)) ;;
+    esac
+    mv "$_t/lost" "$_lost" && git -C "$_t/deleted" reset -q --hard HEAD~1
+    _deleted 0 "PASS — 3 deleted file(s) in " "only a comment or a longer name holds the deleted name" \
+        scripts/check/foo.shs scripts/check/tool.sh scripts/check/old.shs
+    _deleted 1 "FAIL — " "gate manifest deleted" config/check/must_check_gates.sdn
+    [ "${OS:-}" = Windows_NT ] ||
+        _deleted 1 "FAIL — " "script with a quoted name deleted" 'scripts/check/check-odd"name.shs'
+
+    HYG_N=$(wc -l < "$HYG_RAN" | tr -d ' ')
+    HYG_RAN=""
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 18 fixtures passed"
+    echo "selftest: $HYG_N fixtures passed"
 }
 
 # The advisory scan is off while the fixtures run: they assert the range
@@ -440,7 +538,7 @@ HYG_ADVISORY=0
 selftest || { echo "ERROR — nothing was checked (selftest failed; the guard itself is not trustworthy)"; exit 2; }
 HYG_ADVISORY=$HYG_LOADED
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 18 fixture(s) checked, selftest only"
+    echo "PASS — $HYG_N fixture(s) checked, selftest only"
     exit 0
 fi
 if [ "$TREE" -eq 0 ]; then
