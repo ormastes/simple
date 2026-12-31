@@ -1,0 +1,111 @@
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: JIT interpreter keys cache state by module-qualified function key
+
+Prevention spec for `jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22`:
+Verifies that `call_counts`, `jit_compiled`, `jit_failed`, and `jit_ret_kinds`
+are keyed by `"{module.name}::{fn_.name}"` (falling back to bare `fn_.name`
+only when `module.name == ""`), preventing cross-module collisions between
+same-named free functions as well as method/free-function collisions.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.backend.backend_types.{Value, backend_value_int_v1}
+use compiler.backend.jit_interpreter.{
+    JitInterpreterConfig,
+    JitInterpreterBackend
+}
+
+fn _mqk_lower(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn _mqk_find_free(hir: HirModule, name: text) -> HirFunction:
+    var found: HirFunction? = None
+    for fn_item in hir.functions.values():
+        val f: HirFunction = fn_item
+        if f.name == name and not f.is_method and not f.is_static:
+            found = Some(f)
+    found.unwrap()
+
+fn _mqk_int(v: Value) -> i64:
+    match v:
+        case Value.Int(n): n
+        case _: -999999
+
+describe "JitInterpreterBackend module-qualified function keys":
+    it "isolates call_counts and jit_failed across two modules defining the same function name":
+        val mod_a = _mqk_lower("fn compute(x: i64) -> i64:\n    x + 10\n", "mod_alpha")
+        val mod_b = _mqk_lower("fn compute(x: i64) -> i64:\n    x + 200\n", "mod_beta")
+        val fn_a = _mqk_find_free(mod_a, "compute")
+        val fn_b = _mqk_find_free(mod_b, "compute")
+
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        val ctx_a = backend.make_eval_context(mod_a)
+        val ctx_b = backend.make_eval_context(mod_b)
+
+        val ra1 = backend.call_hir_function(fn_a, [backend_value_int_v1(5)], ctx_a, mod_a)
+        val ra2 = backend.call_hir_function(fn_a, [backend_value_int_v1(6)], ctx_a, mod_a)
+        val rb1 = backend.call_hir_function(fn_b, [backend_value_int_v1(5)], ctx_b, mod_b)
+
+        expect(ra1.is_ok()).to_equal(true)
+        expect(ra2.is_ok()).to_equal(true)
+        expect(rb1.is_ok()).to_equal(true)
+        expect(_mqk_int(ra1.unwrap())).to_equal(15)
+        expect(_mqk_int(ra2.unwrap())).to_equal(16)
+        expect(_mqk_int(rb1.unwrap())).to_equal(205)
+
+        expect(backend.call_counts["mod_alpha::compute"] ?? 0).to_equal(2)
+        expect(backend.call_counts["mod_beta::compute"] ?? 0).to_equal(1)
+        expect(backend.call_counts["compute"] ?? 0).to_equal(0)
+        expect(backend.jit_failed.has("mod_alpha::compute")).to_equal(true)
+        expect(backend.jit_failed.has("mod_beta::compute")).to_equal(true)
+        expect(backend.jit_failed.has("compute")).to_equal(false)
+        # Both modules got their own compile attempt (mod_alpha failure did not block mod_beta).
+        expect(backend.compile_attempts).to_equal(2)
+
+    it "prevents a compiled entry for mod_alpha::work from intercepting mod_beta::work":
+        val mod_a = _mqk_lower("fn work(x: i64) -> i64:\n    x + 1\n", "mod_alpha_iso")
+        val mod_b = _mqk_lower("fn work(x: i64) -> i64:\n    x + 99\n", "mod_beta_iso")
+        val fn_b = _mqk_find_free(mod_b, "work")
+
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        backend.jit_compiled = backend.jit_compiled.insert("mod_alpha_iso::work")
+        backend.jit_ret_kinds["mod_alpha_iso::work"] = 1
+        val ctx_b = backend.make_eval_context(mod_b)
+
+        val rb = backend.call_hir_function(fn_b, [backend_value_int_v1(1)], ctx_b, mod_b)
+        expect(rb.is_ok()).to_equal(true)
+        expect(_mqk_int(rb.unwrap())).to_equal(100)
+        expect(backend.jit_compiled.contains("mod_beta_iso::work")).to_equal(false)
+        expect(backend.call_counts["mod_beta_iso::work"] ?? 0).to_equal(1)
+        expect(backend.call_counts["mod_alpha_iso::work"] ?? 0).to_equal(0)
+
+    it "falls back to bare fn_.name when module.name is empty":
+        var anon_mod = _mqk_lower("fn solo(x: i64) -> i64:\n    x * 3\n", "temp_anon")
+        anon_mod.name = ""
+        val fn_solo = _mqk_find_free(anon_mod, "solo")
+
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        val ctx = backend.make_eval_context(anon_mod)
+        val res = backend.call_hir_function(fn_solo, [backend_value_int_v1(4)], ctx, anon_mod)
+        expect(res.is_ok()).to_equal(true)
+        expect(_mqk_int(res.unwrap())).to_equal(12)
+        expect(backend.call_counts["solo"] ?? 0).to_equal(1)
