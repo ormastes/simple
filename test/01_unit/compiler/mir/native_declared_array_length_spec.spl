@@ -1,0 +1,90 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+"""
+Native programs with arrays declared `[T; n]`
+(hir_drops_declared_array_length_2026-12-23). A declared array length is not
+used until values entering the slot are length-checked: `[T; n]` and `[T]` mix
+in a generic call, a copy grows, and an index is checked against the array.
+The first case is the reproducer; the index cases are regression tests.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_build, native_program_output, native_program_run_case}
+
+describe "native arrays declared [T; n]":
+    it "mix with [T] in a generic call and grow through a copy":
+        val source = """fn pick<T>(a: T, b: T, c: bool) -> T:
+    if c:
+        return a
+    b
+
+fn main() -> i64:
+    var m: [f64; 3] = [1.5, 2.5, 3.5]
+    print "{pick(m, [9.5], false)[0]} {pick(m, [9.5], true)[0]} {pick([9.5], m, true)[0]}"
+    var a: [i64; 3] = [1, 2, 3]
+    var b = a
+    b.push(4)
+    print "{b.len()} {b[3]} {a.len()}"
+    0
+"""
+        expect(native_program_output(source, "declared_array_mix")).to_equal("9.5 1.5 9.5\n4 4 3\n")
+
+    it "check an index against the array in the slot":
+        val source = """extern fn native_program_case() -> i64
+
+var table: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+
+fn cut():
+    table = [1, 2]
+
+fn at_table() -> i64:
+    table[6]
+
+fn read_i64(a: [i64; 8]) -> i64:
+    a[6]
+
+fn read_u8(a: [u8; 8]) -> u8:
+    a[6]
+
+fn read_f64(a: [f64; 8]) -> f64:
+    a[6]
+
+fn read_text(a: [text; 8]) -> text:
+    a[6]
+
+fn write_i64(mut a: [i64; 8]):
+    a[6] = 9
+
+fn main() -> i64:
+    val case_ = native_program_case()
+    if case_ == 0:
+        print "{at_table()}"
+    if case_ == 1:
+        cut()
+        print "{at_table()}"
+    if case_ == 2:
+        val xs: [i64] = [1, 2]
+        print "{read_i64(xs)}"
+    if case_ == 3:
+        val xs: [u8] = [1, 2]
+        print "{read_u8(xs)}"
+    if case_ == 4:
+        val xs: [f64] = [1.5, 2.5]
+        print "{read_f64(xs)}"
+    if case_ == 5:
+        val xs: [text] = ["a", "b"]
+        print read_text(xs)
+    if case_ == 6:
+        var xs: [i64] = [1, 2]
+        write_i64(xs)
+        print "written"
+    0
+"""
+        for optimized in [false, true]:
+            val name = "declared_array_index_{optimized}"
+            expect(native_program_build(source, name, optimized: optimized)).to_equal("")
+            expect(native_program_run_case(name, 0)).to_equal("7\n")
+            for case_ in 1..7:
+                # 97: the helper's index-out-of-bounds stop.
+                expect("{name} {case_}: " + native_program_run_case(name, case_)).to_equal("{name} {case_}: exit 97 after: ")

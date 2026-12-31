@@ -46,7 +46,8 @@ impl<'a> Parser<'a> {
                         } else {
                             None
                         };
-                        params.push(crate::ast::LambdaParam { name, ty });
+                        let default = self.parse_lambda_param_default(false)?;
+                        params.push(crate::ast::LambdaParam { name, ty, default });
                         if !self.check(&TokenKind::Comma) {
                             break;
                         }

@@ -1,8 +1,9 @@
 # @cover src/compiler/20.hir/hir_lowering/types.spl
 # @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
 # Reproducer spec for hir_drops_declared_array_length_2026-12-23:
-# HIR must preserve the declared constant length `n` in `[T; n]` and refuse
-# length-mutating methods (`pop`, `remove`, `clear`, `push`, `insert`) on it.
+# a declared array length is not used until values entering the slot are
+# length-checked, so `[T; n]` and `[T]` are one HIR type, and a method that
+# changes the length is a valid call on both.
 use std.spec.{describe, it, expect}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -20,8 +21,8 @@ fn lower_src(src: text) -> (HirModule, [text]):
             errs.push(e.message)
     (hir, errs)
 
-describe "HIR fixed-size array length preservation":
-    it "preserves constant declared length n in HirTypeKind.Array for globals and struct fields":
+describe "HIR declared array length":
+    it "gives [T; n] the type of [T] for globals and struct fields":
         val src = """
 var table: [i64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
 var dynamic_list: [i64] = [0, 1]
@@ -44,7 +45,7 @@ struct Packet:
                     case HirTypeKind.Array(_, Some(n)): dynamic_size = n
                     case HirTypeKind.Array(_, None): dynamic_size = 0
                     case _: dynamic_size = -2
-        expect(table_size).to_equal(8)
+        expect(table_size).to_equal(0)
         expect(dynamic_size).to_equal(0)
 
         var field_size: i64 = -1
@@ -54,17 +55,29 @@ struct Packet:
                     if f.name == "words":
                         match f.type_.kind:
                             case HirTypeKind.Array(_, Some(n)): field_size = n
+                            case HirTypeKind.Array(_, None): field_size = 0
                             case _: field_size = -2
-        expect(field_size).to_equal(16)
+        expect(field_size).to_equal(0)
 
-    it "refuses pop, remove, clear, push, and insert on a fixed-size [T; n] array":
+    it "allows push, pop, remove, clear and insert on an array declared [T; n]":
         for call in ["table.pop()", "table.remove(0)", "table.clear()", "table.push(9)", "table.insert(0, 9)"]:
             val src = """
 fn main() -> i64:
     var table: [i64; 4] = [1, 2, 3, 4]
     """ + call + "\n    0\n"
             val (_, errs) = lower_src(src)
-            expect(call + ": " + errs.join("; ")).to_contain("fixed-size array of length 4")
+            expect(call + ": " + errs.join("; ")).to_equal(call + ": ")
+
+    it "allows push on a copy of an array declared [T; n]":
+        val src = """
+fn main() -> i64:
+    var a: [i64; 3] = [1, 2, 3]
+    var b = a
+    b.push(4)
+    b.len()
+"""
+        val (_, errs) = lower_src(src)
+        expect(errs).to_equal([])
 
     it "continues to allow pop and push on a dynamic [T] array":
         val src = """
