@@ -465,7 +465,7 @@ fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
         let whole = lp("var nx = acc", "nx.v.data.push(j)", "acc = nx");
         assert_eq!(mir_copies_in(&whole, "f"), 0, "{whole}");
         let array = lp("var a = buf", "a.push(j)", "buf = a");
-        assert!(mir_copies_in(&array, "f") >= 1, "{array}");
+        assert_eq!(mir_copies_in(&array, "f"), 0, "{array}");
     }
 }
 
