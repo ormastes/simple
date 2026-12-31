@@ -1,0 +1,120 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native bare [] in [f64] constructor and field assignment builds packed f64 array (repro)
+
+Reproducer for `native_float_array_literal_in_constructor_is_boxed_2026_12_31`:
+`Holder(m: [])` and `self.m = []` for a declared `m: [f64]` field lowered `[]`
+via generic boxed `rt_array_new` instead of packed `rt_array_new_with_cap_f64`,
+causing element writes to box every float (~20x slower).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_program_output}
+
+val FIELD_F64_REPRO_SRC = r"""class Holder:
+    m: [f64]
+
+    me reset():
+        self.m = []
+
+    me fill_and_update(v: f64):
+        self.m.push(0.0)
+        self.m.push(0.0)
+        self.m.push(0.0)
+        self.m[0] = v
+        self.m[1] = v + 1.0
+        self.m[2] = v + 2.0
+
+fn make_ctor() -> Holder:
+    Holder(m: [])
+
+fn main() -> i64:
+    val h = make_ctor()
+    h.fill_and_update(1.5)
+    val s1 = "{h.m[0]} {h.m[1]} {h.m[2]}"
+    h.reset()
+    h.fill_and_update(4.25)
+    val s2 = "{h.m[0]} {h.m[1]} {h.m[2]}"
+    print "ctor:{s1}|reset:{s2}"
+    0
+"""
+
+fn lower_field_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var ml = MirLowering.new(hir.symbols)
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    ml.prescan_module_struct_names(closure, name)
+    val mir = ml.lower_module(hir)
+    if ml.errors.len() > 0:
+        return "mir:" + ml.errors[0].message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm:" + llvm.codegen_errors[0]
+    ir
+
+fn extract_fn_ir(ir: text, fn_fragment: text) -> text:
+    val lines = ir.split("\n")
+    var out = ""
+    var inside = false
+    for line in lines:
+        if line.starts_with("define ") and line.contains(fn_fragment):
+            inside = true
+        if inside:
+            out = out + line + "\n"
+            if line == "}":
+                inside = false
+    out
+
+describe "Native bare [] in [f64] constructor and field assignment (repro)":
+    it "emits packed rt_array_new_with_cap_f64 for Holder(m: []) and self.m = []":
+        step("Lower Holder(m: []) and self.m = [] to LLVM IR")
+        val ir = lower_field_ir(FIELD_F64_REPRO_SRC, "f64_field_lit_repro_ir")
+        expect(ir.starts_with("hir:")).to_equal(false)
+        expect(ir.starts_with("mir:")).to_equal(false)
+        expect(ir.starts_with("llvm:")).to_equal(false)
+
+        step("Verify make_ctor allocates packed f64 array (not boxed rt_array_new)")
+        val ctor_ir = extract_fn_ir(ir, "make_ctor")
+        expect(ctor_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(ctor_ir.contains("@rt_array_new(")).to_equal(false)
+
+        step("Verify Holder.reset allocates packed f64 array for self.m = []")
+        val reset_ir = extract_fn_ir(ir, "reset")
+        expect(reset_ir).to_contain("@rt_array_new_with_cap_f64(")
+        expect(reset_ir.contains("@rt_array_new(")).to_equal(false)
+
+        step("Verify fill_and_update uses unboxed f64 push and dense/typed f64 set")
+        val fill_ir = extract_fn_ir(ir, "fill_and_update")
+        expect(fill_ir).to_contain("@rt_typed_f64_push(")
+        val has_unboxed_set = fill_ir.contains("@simple.dense.f64_set(") or fill_ir.contains("@rt_typed_f64_set(")
+        expect(has_unboxed_set).to_equal(true)
+        expect(fill_ir.contains("@rt_array_set(")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("executes Holder(m: []) and self.m = [] reads and writes natively", "native_program_output uses Linux linker flags")
+    else:
+        it "produces exact f64 values after constructor, writes, reset, and reads":
+            step("Build and execute natively")
+            val out = native_program_output(FIELD_F64_REPRO_SRC, "f64_field_lit_repro_run")
+            expect(out.trim()).to_equal("ctor:1.5 2.5 3.5|reset:4.25 5.25 6.25")

@@ -164,21 +164,34 @@ refuse() {
     exit 1
 }
 
+# pids_under <pid>...: those of the given processes that still run, and
+# everything they started.
+pids_under() {
+    ps -A -o pid= -o ppid= -o stat= | awk -v tops=" $* " '
+        $3 !~ /^Z/ { up[$1] = $2 }
+        END { for (p in up) for (q = p; q in up; q = up[q]) if (index(tops, " " q " ")) { print p; break } }'
+}
+
 # out_of_time: SIGTERM, from the watchdog or from outside. Gates that still
-# run are stopped.
+# run are stopped, with SIGKILL when they are still there after three seconds.
 out_of_time() {
     trap '' TERM
     ot_open=""
+    ot_pids=""
     if [ -f "$WORK/gate.pids" ]; then
         while read -r ot_name ot_pid; do
             [ ! -f "$WORK/gate.$ot_name.secs" ] || continue
             ot_open="$ot_open $ot_name"
-            # The gate and everything it started.
-            kill $(ps -A -o pid= -o ppid= | awk -v top="$ot_pid" '
-                { up[$1] = $2 }
-                END { for (p in up) for (q = p; q in up; q = up[q]) if (q == top) { print p; break } }') 2>/dev/null
+            ot_pids="$ot_pids $ot_pid"
         done < "$WORK/gate.pids"
     fi
+    # Each time from the survivors: a child of a dead parent stays listed.
+    for ot_sig in TERM TERM TERM KILL KILL; do
+        ot_pids=$(pids_under $ot_pids)
+        [ -n "$ot_pids" ] || break
+        kill "-$ot_sig" $ot_pids 2>/dev/null
+        sleep 1
+    done
     refuse "out of time: not finished after $(( $(date +%s) - RV_T0 )) s, in round $rv_round of $MAX_ROUNDS${ot_open:+; still running:$ot_open}"
 }
 
@@ -204,7 +217,7 @@ remote_git() {
     shift
     rg_err=$(mktemp "$WORK/remote.XXXXXX") || return 1
     # No maintenance after a fetch: it would prune the worktree made next.
-    timeout "$(seconds_left "$rg_secs")" git -c maintenance.auto=false "$@" 2>"$rg_err"
+    timeout -k 3 "$(seconds_left "$rg_secs")" git -c maintenance.auto=false "$@" 2>"$rg_err"
     rg_rc=$?
     cat "$rg_err" >&2
     return "$rg_rc"
@@ -424,7 +437,7 @@ row_plain_fail() {
     rp_cmd=$(sed -n "s/^[[:space:]]*$2, [a-z]*, [a-z]*, tree, \"\([^\"]*\)\", .*/\1/p" "$WORK/base.manifest")
     [ -n "$rp_cmd" ] || refuse "cannot read the command of row $2"
     rp_rc=0
-    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout "$(seconds_left 240)" sh -c "$rp_cmd" ) \
+    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout -k 3 "$(seconds_left 240)" sh -c "$rp_cmd" ) \
         > "$WORK/$3.$2.log" 2>&1 </dev/null || rp_rc=$?
     rp_last=$(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/$3.$2.log")
     ROW_SAYS="exit $rp_rc, $rp_last"
@@ -1463,6 +1476,23 @@ selftest() {
             echo "  [selftest FAIL] the refusal waited for the slow row or left a worktree"; ST_FAIL=$((ST_FAIL + 1))
         fi
     }
+    # Every process of the row ignores TERM, and it starts new ones.
+    st_c19_stubborn() {
+        st_mark=$d/row.pids
+        st_fixture "$d" && st_move "$d" stubborn 'printf "%s\n" "trap \"\" TERM" "echo \$\$ >> $st_mark" "n=0; while [ \$n -lt 60 ]; do sleep 1; n=\$((n + 1)); done" "echo PASS" > scripts/check/tier-ref-row.shs' || return 1
+        DEADLINE=6
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "a row that ignores SIGTERM is refused" "$d" "$rc" 1 "FAIL — out of time" "still running: tier-rows"
+        ST_COUNT=$((ST_COUNT + 1))
+        st_left=""
+        for st_p in $(cat "$st_mark"); do ! kill -0 "$st_p" 2>/dev/null || st_left="$st_left $st_p"; done
+        if [ -s "$st_mark" ] && [ -z "$st_left" ]; then
+            echo "  [selftest ok] and it does not outlive the refusal"
+        else
+            echo "  [selftest FAIL] the row still runs after the refusal, or never ran (pids:$st_left)"; ST_FAIL=$((ST_FAIL + 1))
+            kill -KILL $st_left 2>/dev/null
+        fi
+    }
 
     # 1..7
     st_spawn 01_unchanged st_c1_unchanged
@@ -1552,6 +1582,7 @@ selftest() {
         'printf "%s\n" "while [ \$# -gt 1 ]; do [ \"\$1\" != --results ] || echo local-fixture-range pass > \"\$2\"; shift; done" "echo PASS — 1 row" > scripts/check/run-gate-tier.shs' \
         "has no pass of row local-no-stale-snapshot-rewind"
     st_spawn 19_late st_c19_late
+    st_spawn 19_stubborn st_c19_stubborn
     # 17. workflow step, when present beside this script.
     st_wf="$st_self_dir/../../.github/workflows/required-gates.yml"
     if [ -f "$st_wf" ]; then
@@ -1571,7 +1602,7 @@ selftest() {
     ST_FAIL=0
     # Every check runs: a case that is not started, or stops early, is no pass.
     # Change the number together with the cases.
-    ST_WANT=90
+    ST_WANT=92
     [ -f "$st_wf" ] || ST_WANT=$((ST_WANT - 3))
     [ "${OS:-}" != Windows_NT ] || ST_WANT=$((ST_WANT - 1))
     for _sn in $ST_CASE_NAMES; do
