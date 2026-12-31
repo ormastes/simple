@@ -6,6 +6,7 @@ use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_udp_transport.{QuicUdpTransport}
 use std.io.quic.quic_transport.{TransportEvent}
 use std.io.quic.h3_stream.{H3Stream, H3_FRAME_HEADERS, H3_FRAME_DATA, h3_encode_frame, h3_decode_frame, QpackCodec}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
 use std.common.string_core.{text_to_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use nogc_async_mut.quic.quic_connection.{quic_config_default, quic_config_server_tls}
@@ -46,6 +47,13 @@ fn _is_connected_state(st: H3ServerState) -> bool:
         case Connected: true
         case _: false
 
+# A port that the system picked a moment ago: H3Server does not report its own.
+fn _free_port() -> i64:
+    val socket = UdpSocket.bind("127.0.0.1:0").unwrap()
+    val address = socket.local_addr().unwrap()
+    socket.close()
+    address.split(":")[1].to_i64()
+
 describe "H3Server fail-closed contract":
     it "returns terminal Closed when given default config without TLS credentials":
         val srv = h3_server_new("127.0.0.1", 19601, quic_config_default())
@@ -61,12 +69,13 @@ describe "H3Server fail-closed contract":
             QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000)
         )
         val s_cfg = quic_config_server_tls("h3", [fx[0]], _h3_leaf(), now)
-        var srv = h3_server_new("127.0.0.1", 19621, s_cfg)
+        val port = _free_port()
+        var srv = h3_server_new("127.0.0.1", port, s_cfg)
         expect(_is_listening_state(srv.state)).to_be(true)
-        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:19622")
+        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:0")
         # Structurally valid QUIC v1 Initial header with DCID len = 0
         val empty_dcid_pkt: [u8] = [0xc0u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8]
-        cli_t.send_raw(empty_dcid_pkt, "127.0.0.1:19621")
+        cli_t.send_raw(empty_dcid_pkt, "127.0.0.1:{port}")
         srv = h3_server_accept(srv)
         expect(_is_listening_state(srv.state)).to_be(true)
         expect(srv.udp_fd >= 0).to_be(true)
@@ -82,16 +91,17 @@ describe "H3Server authenticated loopback UDP exchange":
             QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000)
         )
         val s_cfg = quic_config_server_tls("h3", [fx[0]], _h3_leaf(), now)
-        var srv = h3_server_new("127.0.0.1", 19611, s_cfg)
+        val port = _free_port()
+        var srv = h3_server_new("127.0.0.1", port, s_cfg)
         expect(_is_listening_state(srv.state)).to_be(true)
         expect(srv.udp_fd >= 0).to_be(true)
 
-        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:19612")
+        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:0")
         cli_t.set_recv_timeout(200)
-        val ckey = cli_t.open_connection("127.0.0.1:19611")
+        val ckey = cli_t.open_connection("127.0.0.1:{port}")
         expect(ckey.len() > 0).to_be(true)
         expect(cli_t.configure_client_tls(ckey, "localhost", "h3", [fx[1]], now)).to_be(true)
-        val sent_init = cli_t.send_initial_packet(ckey, "127.0.0.1:19611")
+        val sent_init = cli_t.send_initial_packet(ckey, "127.0.0.1:{port}")
         expect(sent_init).to_be(1200)
 
         # Server receives Initial, sends SH + Handshake flight
@@ -185,12 +195,13 @@ describe "H3Server authenticated loopback UDP exchange":
             _h3_ca(), _h3_leaf(), "localhost",
             QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000)
         )
-        var srv = h3_server_new("127.0.0.1", 19631, quic_config_server_tls("h3", [fx[0]], _h3_leaf(), now))
-        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:19632")
+        val port = _free_port()
+        var srv = h3_server_new("127.0.0.1", port, quic_config_server_tls("h3", [fx[0]], _h3_leaf(), now))
+        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:0")
         cli_t.set_recv_timeout(200)
-        val ckey = cli_t.open_connection("127.0.0.1:19631")
+        val ckey = cli_t.open_connection("127.0.0.1:{port}")
         expect(cli_t.configure_client_tls(ckey, "localhost", "h3", [fx[1]], now)).to_be(true)
-        cli_t.send_initial_packet(ckey, "127.0.0.1:19631")
+        cli_t.send_initial_packet(ckey, "127.0.0.1:{port}")
         srv = h3_server_accept(srv)
         cli_t.poll_once()
         cli_t.poll_once()
