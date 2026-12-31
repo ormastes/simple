@@ -2,10 +2,16 @@
 #
 # Bounds are sorted by their lower x and swept once; a pair becomes a candidate
 # when its bounds overlap on all three axes and at least one side can move.
+# Across the sweep, along y or z, space is cut into lanes, and a collider is only
+# compared with those that the sweep has open in its own lanes. A sweep along one axis
+# alone compares every collider with a whole slab of the scene, which in a cube of n
+# bodies is about n^(5/3) comparisons.
 # The sorted order is kept between calls, so a scene that moves a little needs
 # only a few swaps. Candidates are returned in (lower index, higher index)
 # order, the order of a plain double loop, because the contact solver depends
 # on it.
+
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 
 # Added on every side of a bound to absorb rounding differences between the
 # bounds and the narrow phase.
@@ -13,7 +19,9 @@ val BOUNDS_MARGIN: f64 = 0.001
 val UNBOUNDED: f64 = 1.0e308
 
 class SweepBroadphase3D:
-    order: [i64]
+    # Bounds of colliders 0..count-1. The arrays only grow, so a settled scene takes no
+    # new memory.
+    count: i64
     min_x: [f64]
     max_x: [f64]
     min_y: [f64]
@@ -21,103 +29,238 @@ class SweepBroadphase3D:
     min_z: [f64]
     max_z: [f64]
     movable: [bool]
+    order: [i64]
+    # The first candidate_count entries are the result of find_pairs.
+    pair_low: [i64]
+    pair_high: [i64]
     candidate_count: i64
+    # Bounds compared by the last find_pairs, a measure of its work
+    compared_count: i64
+    # Lanes of find_pairs: `lane_base + lane_size * k` is the lower end of lane k along z,
+    # or y. Each lane has a linked list of the colliders that the sweep has open in it.
+    lanes_along_z: bool
+    lane_count: i64
+    lane_base: f64
+    lane_size: f64
+    lane_open: [i64]
+    open_collider: [i64]
+    open_next: [i64]
+    # Linked lists of find_pairs
+    by_high: [i64]
+    by_low: [i64]
+    found_low: [i64]
+    next_high: [i64]
+    next_low: [i64]
 
     static fn create() -> SweepBroadphase3D:
         SweepBroadphase3D(
-            order: [], min_x: [], max_x: [], min_y: [], max_y: [], min_z: [], max_z: [],
-            movable: [], candidate_count: 0
+            count: 0, min_x: float_array(), max_x: float_array(), min_y: float_array(),
+            max_y: float_array(), min_z: float_array(), max_z: float_array(),
+            movable: [], order: [], pair_low: [], pair_high: [], candidate_count: 0, compared_count: 0,
+            lanes_along_z: true, lane_count: 1, lane_base: 0.0, lane_size: 1.0,
+            lane_open: [], open_collider: [], open_next: [],
+            by_high: [], by_low: [], found_low: [], next_high: [], next_low: []
         )
 
+    # Starts a new set of bounds. The sorted order of the last set stays.
     me clear_bounds():
-        self.order = []
-        self.min_x = []
-        self.max_x = []
-        self.min_y = []
-        self.max_y = []
-        self.min_z = []
-        self.max_z = []
-        self.movable = []
+        self.count = 0
         self.candidate_count = 0
 
     # Adds the bounds of the next collider index: centre and half extents.
     me push_bounds(can_move: bool, x: f64, y: f64, z: f64, ex: f64, ey: f64, ez: f64):
-        val bx = _padded_range(x, ex)
-        val by = _padded_range(y, ey)
-        val bz = _padded_range(z, ez)
-        self.min_x.push(bx.0)
-        self.max_x.push(bx.1)
-        self.min_y.push(by.0)
-        self.max_y.push(by.1)
-        self.min_z.push(bz.0)
-        self.max_z.push(bz.1)
-        self.movable.push(can_move)
+        val i = self.count
+        if i >= self.movable.len():
+            self.min_x.push(0.0)
+            self.max_x.push(0.0)
+            self.min_y.push(0.0)
+            self.max_y.push(0.0)
+            self.min_z.push(0.0)
+            self.max_z.push(0.0)
+            self.movable.push(false)
+            self.by_high.push(-1)
+            self.by_low.push(-1)
+        self.min_x[i] = _low_end(x, ex)
+        self.max_x[i] = _high_end(x, ex)
+        self.min_y[i] = _low_end(y, ey)
+        self.max_y[i] = _high_end(y, ey)
+        self.min_z[i] = _low_end(z, ez)
+        self.max_z[i] = _high_end(z, ez)
+        self.movable[i] = can_move
+        self.count = i + 1
 
     me candidate_pairs() -> [(i64, i64)]:
+        self.find_pairs()
+        var pairs: [(i64, i64)] = []
+        var i = 0
+        while i < self.candidate_count:
+            pairs.push((self.pair_low[i], self.pair_high[i]))
+            i = i + 1
+        pairs
+
+    # Writes the candidates to pair_low and pair_high.
+    me find_pairs():
         self._sort_order()
-        val n = self.order.len()
+        self._lay_lanes()
+        val n = self.count
         # Two linked lists of candidate records: by higher index first, then by
         # lower index. Prepending in descending order leaves each list ascending.
-        var by_high: [i64] = []
-        var by_low: [i64] = []
         var i = 0
         while i < n:
-            by_high.push(-1)
-            by_low.push(-1)
+            self.by_high[i] = -1
+            self.by_low[i] = -1
             i = i + 1
-        var lows: [i64] = []
-        var next_high: [i64] = []
+        self.candidate_count = 0
+        self.compared_count = 0
+        var opened = 0
         var s = 0
         while s < n:
             val a = self.order[s]
-            val reach = self.max_x[a]
-            var t = s + 1
-            while t < n:
-                val b = self.order[t]
-                if self.min_x[b] > reach:
-                    break
-                if self._overlaps_yz(a, b) and (self.movable[a] or self.movable[b]):
-                    val high = if a < b: b else: a
-                    lows.push(if a < b: a else: b)
-                    next_high.push(by_high[high])
-                    by_high[high] = lows.len() - 1
-                t = t + 1
+            val first = self._lane_of(if self.lanes_along_z: self.min_z[a] else: self.min_y[a])
+            val last = self._lane_of(if self.lanes_along_z: self.max_z[a] else: self.max_y[a])
+            var lane = first
+            while lane <= last:
+                self._compare_with_lane(a, lane, lane == first)
+                if opened >= self.open_next.len():
+                    self.open_collider.push(0)
+                    self.open_next.push(0)
+                self.open_collider[opened] = a
+                self.open_next[opened] = self.lane_open[lane]
+                self.lane_open[lane] = opened
+                opened = opened + 1
+                lane = lane + 1
             s = s + 1
-        self.candidate_count = lows.len()
 
-        var highs: [i64] = []
-        var next_low: [i64] = []
+        val found = self.candidate_count
+        var slot = 0
         var high = n - 1
         while high >= 0:
-            var record = by_high[high]
+            var record = self.by_high[high]
             while record >= 0:
-                val low = lows[record]
-                highs.push(high)
-                next_low.push(by_low[low])
-                by_low[low] = highs.len() - 1
-                record = next_high[record]
+                val low = self.found_low[record]
+                self.pair_high[slot] = high
+                self.next_low[slot] = self.by_low[low]
+                self.by_low[low] = slot
+                slot = slot + 1
+                record = self.next_high[record]
             high = high - 1
 
-        var pairs: [(i64, i64)] = []
+        # pair_high still holds the records, so its sorted form is built in found_low.
+        var out = 0
         var low = 0
         while low < n:
-            var record = by_low[low]
+            var record = self.by_low[low]
             while record >= 0:
-                pairs.push((low, highs[record]))
-                record = next_low[record]
+                self.pair_low[out] = low
+                self.found_low[out] = self.pair_high[record]
+                out = out + 1
+                record = self.next_low[record]
             low = low + 1
-        pairs
+        i = 0
+        while i < found:
+            self.pair_high[i] = self.found_low[i]
+            i = i + 1
 
-    fn _overlaps_yz(a: i64, b: i64) -> bool:
-        self.min_y[a] <= self.max_y[b] and self.min_y[b] <= self.max_y[a] and
-            self.min_z[a] <= self.max_z[b] and self.min_z[b] <= self.max_z[a]
+    # Compares collider a with the open ones of a lane and drops those that the sweep has
+    # passed. Two colliders may share several lanes; the first shared one counts, which
+    # is the first lane of one of them.
+    me _compare_with_lane(a: i64, lane: i64, is_first: bool):
+        val from = self.min_x[a]
+        val low_y = self.min_y[a]
+        val high_y = self.max_y[a]
+        val low_z = self.min_z[a]
+        val high_z = self.max_z[a]
+        val moves = self.movable[a]
+        var compared = 0
+        var before = -1
+        var entry = self.lane_open[lane]
+        while entry >= 0:
+            val next = self.open_next[entry]
+            val b = self.open_collider[entry]
+            compared = compared + 1
+            if self.max_x[b] < from:
+                if before < 0: self.lane_open[lane] = next
+                else: self.open_next[before] = next
+            else:
+                before = entry
+                if low_y <= self.max_y[b] and self.min_y[b] <= high_y and low_z <= self.max_z[b] and self.min_z[b] <= high_z and (moves or self.movable[b]):
+                    if is_first or self._lane_of(if self.lanes_along_z: self.min_z[b] else: self.min_y[b]) == lane:
+                        self._record_pair(a, b)
+            entry = next
+        self.compared_count = self.compared_count + compared
+
+    me _record_pair(a: i64, b: i64):
+        val found = self.candidate_count
+        if found >= self.pair_low.len():
+            self.pair_low.push(0)
+            self.pair_high.push(0)
+            self.found_low.push(0)
+            self.next_high.push(0)
+            self.next_low.push(0)
+        val high = if a < b: b else: a
+        self.found_low[found] = if a < b: a else: b
+        self.next_high[found] = self.by_high[high]
+        self.by_high[high] = found
+        self.candidate_count = found + 1
+
+    fn _lane_of(at: f64) -> i64:
+        val lane = (at - self.lane_base) / self.lane_size
+        if not (lane > 0.0): return 0
+        if lane >= self.lane_count.to_f64(): return self.lane_count - 1
+        lane.to_i64()
+
+    # Cuts the axis on which the movable colliders spread wider, y or z, into lanes twice
+    # as wide as the average one, at most one lane per collider. Whatever lies outside
+    # belongs to the first or last lane.
+    me _lay_lanes():
+        var low_y = UNBOUNDED
+        var high_y = 0.0 - UNBOUNDED
+        var low_z = UNBOUNDED
+        var high_z = 0.0 - UNBOUNDED
+        var size_y = 0.0
+        var size_z = 0.0
+        var movers = 0
+        var i = 0
+        while i < self.count:
+            val y0 = self.min_y[i]
+            val y1 = self.max_y[i]
+            val z0 = self.min_z[i]
+            val z1 = self.max_z[i]
+            if self.movable[i] and y1 - y0 < UNBOUNDED and z1 - z0 < UNBOUNDED:
+                if y0 < low_y: low_y = y0
+                if y1 > high_y: high_y = y1
+                if z0 < low_z: low_z = z0
+                if z1 > high_z: high_z = z1
+                size_y = size_y + (y1 - y0)
+                size_z = size_z + (z1 - z0)
+                movers = movers + 1
+            i = i + 1
+        self.lane_count = 1
+        self.lane_base = 0.0
+        self.lane_size = 1.0
+        if movers > 1:
+            self.lanes_along_z = high_z - low_z >= high_y - low_y
+            val spread = if self.lanes_along_z: high_z - low_z else: high_y - low_y
+            val average = (if self.lanes_along_z: size_z else: size_y) / movers.to_f64()
+            val wanted = spread / (2.0 * average)
+            if wanted >= 2.0:
+                self.lane_count = if wanted < movers.to_f64(): wanted.to_i64() else: movers
+                self.lane_base = if self.lanes_along_z: low_z else: low_y
+                self.lane_size = spread / self.lane_count.to_f64()
+        while self.lane_open.len() < self.lane_count:
+            self.lane_open.push(-1)
+        i = 0
+        while i < self.lane_count:
+            self.lane_open[i] = -1
+            i = i + 1
 
     # Insertion sort of the kept order by lower x.
     me _sort_order():
-        while self.order.len() < self.min_x.len():
+        if self.order.len() > self.count: self.order = []
+        while self.order.len() < self.count:
             self.order.push(self.order.len())
         var i = 1
-        while i < self.order.len():
+        while i < self.count:
             val moving = self.order[i]
             val key = self.min_x[moving]
             var j = i - 1
@@ -127,13 +270,14 @@ class SweepBroadphase3D:
             self.order[j + 1] = moving
             i = i + 1
 
-# A range that is not ordered (NaN, negative extent) overlaps everything, so the
-# narrow phase still decides about it.
-fn _padded_range(center: f64, extent: f64) -> (f64, f64):
+# Ends of a range with its margin. A range that is not ordered (NaN, negative extent)
+# overlaps everything, so the narrow phase still decides about it.
+fn _low_end(center: f64, extent: f64) -> f64:
     val lo = center - extent - BOUNDS_MARGIN
+    if lo <= center + extent + BOUNDS_MARGIN: lo else: 0.0 - UNBOUNDED
+
+fn _high_end(center: f64, extent: f64) -> f64:
     val hi = center + extent + BOUNDS_MARGIN
-    if lo <= hi:
-        return (lo, hi)
-    (-UNBOUNDED, UNBOUNDED)
+    if center - extent - BOUNDS_MARGIN <= hi: hi else: UNBOUNDED
 
 export SweepBroadphase3D
