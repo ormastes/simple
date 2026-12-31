@@ -1,0 +1,104 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+"""
+Prevention spec for `struct_read_from_list_shares_with_its_place_2026-12-31`:
+covers multi-level recursive trees, optional self-referential struct fields,
+mutual recursion (TreeA <-> TreeB), optional struct constructor from list
+entry, empty recursive lists, and class reference sharing preservation.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_PROGRAM = """
+struct Item:
+    num: i64
+struct OptHold:
+    it: Item?
+struct Node:
+    num: i64
+    kids: [Node]
+    next: Node?
+struct TreeA:
+    val_a: i64
+    bs: [TreeB]
+struct TreeB:
+    val_b: i64
+    as_: [TreeA]
+class CBox:
+    num: i64
+class CHold:
+    it: CBox
+
+fn copy_node(n: Node) -> Node:
+    var out = n
+    out.num = 90
+    if out.kids.len() > 0:
+        out.kids[0].num = 91
+        if out.kids[0].kids.len() > 0:
+            out.kids[0].kids[0].num = 92
+    if val nxt = out.next:
+        var m = nxt
+        m.num = 93
+        out.next = Some(m)
+    out
+
+fn mutate_tree_a(roots: [TreeA]) -> [TreeA]:
+    var s: [TreeA] = []
+    s.push(roots[0])
+    s[0].val_a = 80
+    s[0].bs[0].val_b = 81
+    s[0].bs[0].as_[0].val_a = 82
+    s
+
+fn main() -> i64:
+    # 3-level recursive Node tree + Some/None next link
+    val grand = Node(num: 3, kids: [], next: None)
+    val child = Node(num: 2, kids: [grand], next: None)
+    val sibling = Node(num: 4, kids: [], next: None)
+    val root = Node(num: 1, kids: [child], next: Some(sibling))
+    val copied = copy_node(root)
+    val orig_nxt = if val x = root.next: x.num else: -1
+    val copy_nxt = if val x = copied.next: x.num else: -1
+    print "tree3={root.num},{root.kids[0].num},{root.kids[0].kids[0].num},{orig_nxt}|copy={copied.num},{copied.kids[0].num},{copied.kids[0].kids[0].num},{copy_nxt}"
+
+    # Empty recursive kids + None next terminates cleanly
+    val empty_n = Node(num: 7, kids: [], next: None)
+    val empty_c = copy_node(empty_n)
+    print "empty={empty_n.num}|copy={empty_c.num}"
+
+    # Mutual recursion TreeA <-> TreeB
+    val leaf_a = TreeA(val_a: 12, bs: [])
+    val mid_b = TreeB(val_b: 11, as_: [leaf_a])
+    val top_a = TreeA(val_a: 10, bs: [mid_b])
+    val a_list = [top_a]
+    val a_res = mutate_tree_a(a_list)
+    print "mutual={a_list[0].val_a},{a_list[0].bs[0].val_b},{a_list[0].bs[0].as_[0].val_a}|res={a_res[0].val_a},{a_res[0].bs[0].val_b},{a_res[0].bs[0].as_[0].val_a}"
+
+    # Optional struct field constructor from list entry
+    val items = [Item(num: 5), Item(num: 6)]
+    var oh = OptHold(it: items[1])
+    if val inner = oh.it:
+        var m = inner
+        m.num = 77
+        oh.it = Some(m)
+    val oh_num = if val inner2 = oh.it: inner2.num else: -1
+    print "opt_ctor={items[1].num}|hold={oh_num}"
+
+    # Class reference semantics preserved (must still share)
+    val cs = [CBox(num: 10)]
+    val ch = CHold(it: cs[0])
+    ch.it.num = 55
+    print "class_ref={cs[0].num}"
+    0
+"""
+
+describe "struct read from list value semantics (prevention)":
+    it "deep-copies recursive/mutual/optional struct graphs while preserving class sharing":
+        val out = native_program_output(PREVENTION_PROGRAM, "struct_read_list_prevention")
+        expect(out).to_contain("tree3=1,2,3,4|copy=90,91,92,93")
+        expect(out).to_contain("empty=7|copy=90")
+        expect(out).to_contain("mutual=10,11,12|res=80,81,82")
+        expect(out).to_contain("opt_ctor=6|hold=77")
+        expect(out).to_contain("class_ref=55")

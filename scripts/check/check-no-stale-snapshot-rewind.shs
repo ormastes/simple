@@ -144,6 +144,7 @@
 #    size-blind; it is VOLUME-weighted, and a small critical block inside a
 #    large otherwise-preserved file is below the noise floor. This is the
 #    honest boundary of the signal, not a bug to tune away.
+#  * A file git shows as binary (it holds a NUL) has no added lines to count.
 #  * Renames are followed via `git diff -M` for the parent..commit edge only.
 #  * Below --threshold, only concentrated loss from the direct parent is caught:
 #    at least two files each lose at least half of that parent's live additions.
@@ -226,7 +227,12 @@ while [ $# -gt 0 ]; do
 done
 
 LC_ALL=C
-export LC_ALL
+# Judge the recorded objects, not a local `git replace`.
+GIT_NO_REPLACE_OBJECTS=1
+export LC_ALL GIT_NO_REPLACE_OBJECTS
+# Git prints a name with special bytes as "src/\303\251.spl". That form is one
+# line without a raw tab and unique, so it is the key everywhere here.
+case $SCOPE_RE in ^*) SCOPE_RE='^"?('"${SCOPE_RE#^}"')' ;; esac
 
 TMPROOT=
 cleanup() { [ -n "$TMPROOT" ] && [ -d "$TMPROOT" ] && rm -rf "$TMPROOT"; }
@@ -290,35 +296,48 @@ prefetch_blobs() {
     [ -n "$_pf_remote" ] || return 0
     mkdir -p "$_pf/x" || return 0
     : > "$_pf/oids"
-    # Every (commit, judged parent) pair the scan reads: the first parent, and
-    # the base-side parents of a merge ($2/extra, written by scan()).
-    { sed 's/$/ -/' "$2/commits"; tr '\t' ' ' < "$2/extra"; } > "$_pf/pairs" 2>/dev/null
+    # $2/pairs: every (commit, judged parent) pair the scan reads. Rows of the
+    # contributors come from one git process, like list_contributors below.
+    # moves: git compares the content of added and deleted files to see a moved
+    # one, whatever their path, once those with equal ids are paired.
+    cat "$2/contributor/stdin" "$2/pairs" > "$_pf/diffs" && : > "$_pf/moves" || return 0
+    git -C "$_pf_repo" diff-tree --stdin --root -r --raw --no-renames --no-abbrev --format=//%H \
+        < "$_pf/diffs" 2>/dev/null |
+        SCOPE_RE=$SCOPE_RE awk -v moves="$_pf/moves" -F'\t' -v max=$((BULK_MAX * 2)) '
+            # Mirror the bulk-ancestor skip (2x: --no-renames lists both ends
+            # of a rename, so this count can exceed the scan'"'"'s own).
+            function flush(  i) {
+                if (n <= max) for (i = 1; i <= n; i++) print row[i]
+                adds = dels = 0
+                for (i in added) if (!(i in gone)) adds++
+                for (i in gone) if (!(i in added)) dels++
+                if (adds && dels && adds * dels <= 1000000) {
+                    for (i in added) if (!(i in gone)) print i > moves
+                    for (i in gone) if (!(i in added)) print i > moves
+                }
+                n = 0; split("", added); split("", gone)
+            }
+            /^\/\// { flush(); x = substr($0, 3); next }
+            /^:/ {
+                split($1, a, " ")
+                old = (a[1] == ":160000" || a[1] == ":000000") ? "" : a[3]
+                new = (a[2] == "160000" || a[2] == "000000") ? "" : a[4]
+                if (a[5] == "A" && new != "") added[new] = 1
+                if (a[5] == "D" && old != "") gone[old] = 1
+                if (n <= max && $2 ~ ENVIRON["SCOPE_RE"] && (old != "" || new != "")) row[++n] = x "\t" $2 "\t" old "\t" new
+            }
+            END { flush() }' > "$_pf/xrows"
     while read -r _pf_c _pf_p; do
-        [ -n "$_pf_c" ] || continue
-        [ "$_pf_p" != - ] || _pf_p=$(git -C "$_pf_repo" rev-parse --quiet --verify "$_pf_c^1" 2>/dev/null)
-        [ -n "$_pf_p" ] || continue
         raw_rows "$_pf_repo" "$_pf_p" "$_pf_c" > "$_pf/c"
         [ -s "$_pf/c" ] || continue
         cut -f3,4 "$_pf/c" | tr '\t' '\n' >> "$_pf/oids"
-        cut -f1 "$_pf/c" | sort -u > "$_pf/changed"
-        git -C "$_pf_repo" rev-list --max-count="$WINDOW" --first-parent "$_pf_p" 2>/dev/null > "$_pf/window"
-        while IFS= read -r _pf_x; do
-            [ -n "$_pf_x" ] || continue
-            if [ ! -f "$_pf/x/$_pf_x" ]; then
-                _pf_xp=$(git -C "$_pf_repo" rev-parse --quiet --verify "$_pf_x^1" 2>/dev/null)
-                [ -n "$_pf_xp" ] || _pf_xp=$EMPTY_TREE
-                raw_rows "$_pf_repo" "$_pf_xp" "$_pf_x" > "$_pf/x/$_pf_x.tmp"
-                # Mirror the bulk-ancestor skip (2x: --no-renames lists both
-                # ends of a rename, so this count can exceed the scan's own).
-                [ "$(nlines "$_pf/x/$_pf_x.tmp")" -le $((BULK_MAX * 2)) ] || : > "$_pf/x/$_pf_x.tmp"
-                mv "$_pf/x/$_pf_x.tmp" "$_pf/x/$_pf_x"
-            fi
-            [ -s "$_pf/x/$_pf_x" ] || continue
-            awk -F'\t' 'NR == FNR { c[$0] = 1; next } ($1 in c) { print $3; print $4 }' \
-                "$_pf/changed" "$_pf/x/$_pf_x" >> "$_pf/oids"
-        done < "$_pf/window"
-    done < "$_pf/pairs"
-    sort -u "$_pf/oids" | grep -v '^0*$' > "$_pf/want"
+        awk -F'\t' '
+            FILENAME == ARGV[1] { c[$1] = 1; next }
+            FILENAME == ARGV[2] { w[$0] = 1; next }
+            ($1 in w) && ($2 in c) { print $3; print $4 }' \
+            "$_pf/c" "$2/window/$_pf_p" "$_pf/xrows" >> "$_pf/oids"
+    done < "$2/pairs"
+    sort -u "$_pf/oids" "$_pf/moves" | grep -v '^0*$' > "$_pf/want"
     # --batch-all-objects lists local objects only; it never lazy-fetches.
     git -C "$_pf_repo" cat-file --batch-all-objects --unordered \
         --batch-check='%(objectname)' 2>/dev/null | sort -u > "$_pf/have"
@@ -335,12 +354,74 @@ prefetch_blobs() {
     return 0
 }
 
+# recorded_parents <repo> <work> < commits: `commit parent...` as the commit
+# objects record them. A shallow boundary or a graft hides parents from git;
+# such a commit would read as a root commit with nothing to lose, or end the
+# window early. It is named in $2/cut and the scan is an ERROR.
+recorded_parents() {
+    git -C "$1" rev-list --no-walk=unsorted --parents --pretty=raw --stdin > "$2/raw-commits" 2>/dev/null || return 1
+    # Message lines are indented, so only the object header matches.
+    awk -v cut="$2/cut" '
+        function flush() { if (id != "") { print id recorded; if (recorded != shown) print id > cut } }
+        /^commit / { flush(); id = $2; recorded = shown = ""; for (i = 3; i <= NF; i++) shown = shown " " $i; next }
+        /^parent / { recorded = recorded " " $2 }
+        END { flush() }' "$2/raw-commits" && [ ! -e "$2/cut" ]
+}
+
+# list_contributors <repo> <work>: from $2/commits and $2/extra write
+#   short                `commit abbreviation` for the messages
+#   pairs                `commit parent` for every edge the scan judges
+#   window/<parent>      the ancestors consulted for that parent, newest first
+#   contributor/parents  `ancestor<TAB>its parent<TAB>in-scope file count`
+#   contributor/files    `ancestor<TAB>path<TAB>status`; ancestors over BULK_MAX
+#                        are not contributors and have no rows
+# One git process lists all ancestors: they recur in overlapping windows, and a
+# process per ancestor and commit was most of the scan's time. Any failure
+# returns 1 and the scan is an ERROR.
+list_contributors() {
+    _lc_repo=$1; _lc=$2/contributor
+    recorded_parents "$_lc_repo" "$2" < "$2/commits" > "$_lc/commits" &&
+        { awk 'NF > 1 { print $1 " " $2 }' "$_lc/commits" && tr '\t' ' ' < "$2/extra"; } > "$2/pairs" || return 1
+    while read -r _ _lc_p; do
+        [ ! -f "$2/window/$_lc_p" ] || continue
+        git -C "$_lc_repo" rev-list --max-count="$WINDOW" --first-parent "$_lc_p" > "$2/window/$_lc_p" 2>/dev/null || return 1
+        cat "$2/window/$_lc_p" >> "$_lc/all" || return 1
+    done < "$2/pairs"
+    { cat "$2/commits" && tr ' ' '\n' < "$2/pairs"; } |
+        git -C "$_lc_repo" log --no-walk=unsorted --stdin --abbrev=11 --format='%H %h' > "$2/short" 2>/dev/null || return 1
+    : > "$_lc/stdin"
+    [ -s "$_lc/all" ] || { prefetch_blobs "$_lc_repo" "$2"; : > "$_lc/parents"; : > "$_lc/files"; return 0; }
+    # The first parent only, given on stdin: a merge is one ordinary diff.
+    sort -u "$_lc/all" > "$_lc/ids" &&
+        recorded_parents "$_lc_repo" "$2" < "$_lc/ids" > "$_lc/edges" &&
+        awk '{ print (NF > 1) ? $1 " " $2 : $1 }' "$_lc/edges" > "$_lc/stdin" || return 1
+    # Before the first command that reads blobs, which is the next one.
+    prefetch_blobs "$_lc_repo" "$2"
+    # -M is the default of `git diff`: a moved file counts under its new name.
+    git -C "$_lc_repo" diff-tree --stdin --root -r -M --name-status --format=//%H \
+            < "$_lc/stdin" > "$_lc/raw" 2>/dev/null || return 1
+    awk '/^\/\// { x = substr($0, 3); next } NF { print x "\t" $NF "\t" substr($1, 1, 1) }' FS='\t' "$_lc/raw" > "$_lc/rows" &&
+        cut -f2 "$_lc/rows" > "$_lc/names" && sort -u "$_lc/names" > "$_lc/paths" || return 1
+    grep -E "$SCOPE_RE" "$_lc/paths" > "$_lc/included"
+    [ $? -le 1 ] || return 1
+    grep -Ev "$EXCLUDE_RE" "$_lc/included" > "$_lc/scoped"
+    [ $? -le 1 ] || return 1
+    awk -F'\t' 'FILENAME == ARGV[1] { ok[$0] = 1; next } $2 in ok' "$_lc/scoped" "$_lc/rows" > "$_lc/kept" &&
+        sort -u "$_lc/kept" > "$_lc/sorted" || return 1
+    awk -F'\t' -v empty="$EMPTY_TREE" '
+        FILENAME == ARGV[1] { n[$1]++; next }
+        { split($0, a, " "); print a[1] "\t" (a[2] != "" ? a[2] : empty) "\t" n[a[1]] + 0 }' \
+        "$_lc/sorted" "$_lc/edges" > "$_lc/parents" || return 1
+    awk -F'\t' -v max="$BULK_MAX" 'FILENAME == ARGV[1] { if ($3 > max) bulk[$1] = 1; next } !($1 in bulk)' \
+        "$_lc/parents" "$_lc/sorted" > "$_lc/files"
+}
+
 scan() {
     _repo=$1
     _range=$2
     _work=$TMPROOT/work
     rm -rf "$_work"
-    if ! mkdir -p "$_work/blob" "$_work/contributor"; then
+    if ! mkdir -p "$_work/blob" "$_work/contributor" "$_work/window"; then
         echo "SCANERROR" > "$TMPROOT/result"
         return 0
     fi
@@ -376,17 +457,23 @@ scan() {
 
     _ncommits=0
     _nrewinds=0
-    prefetch_blobs "$_repo" "$_work"
+    if ! list_contributors "$_repo" "$_work"; then
+        if [ -s "$_work/cut" ]; then
+            echo "HISTORYCUT $(head -n 1 "$_work/cut")" > "$TMPROOT/result"
+        else
+            echo "SCANERROR" > "$TMPROOT/result"
+        fi
+        return 0
+    fi
     : > "$_work/findings"
 
-    while IFS= read -r C; do
-        [ -n "$C" ] || continue
-        if ! scan_commit "$_repo" "$C" "$_work"; then
+    while read -r C _p1 _; do
+        if ! scan_commit "$_repo" "$C" "$_work" "$_p1"; then
             echo "SCANERROR" > "$TMPROOT/result"
             return 0
         fi
         _ncommits=$((_ncommits + 1))
-    done < "$_work/commits"
+    done < "$_work/contributor/commits"
     # The content a merge is compared with on its base side is the AUTO-MERGE
     # of that parent with the first parent (git merge-tree, conflict markers
     # included), so only what the merge itself dropped counts: what the
@@ -418,17 +505,16 @@ scan() {
     return 0
 }
 
-# Read one blob's lines, trimmed of trailing whitespace, sorted unique.
-# Cached by blob sha: the same parent blob is consulted once per contributor.
+# blob_lines OID WORK [MODE]: set BLOB_LINES to a file with the blob's lines,
+# trimmed of trailing whitespace, sorted unique. Cached by blob id. An absent
+# side (all zeros) or a gitlink is the empty file.
 blob_lines() {
-    _repo=$1; _rev=$2; _path=$3; _work=$4
-    _sha=
-    if [ "${5:-}" != 160000 ]; then
-        _sha=$( cd "$_repo" && git rev-parse --quiet --verify "$_rev:$_path" 2>/dev/null )
-    fi
+    _sha=$1; _work=$2
+    case "$_sha" in *[!0]*) ;; *) _sha= ;; esac
+    [ "${3:-}" != 160000 ] || _sha=
+    BLOB_LINES=$_work/blob/EMPTY
     if [ -z "$_sha" ]; then
-        : > "$_work/blob/EMPTY"
-        printf '%s\n' "$_work/blob/EMPTY"
+        : > "$BLOB_LINES"
         return 0
     fi
     if [ ! -f "$_work/blob/$_sha" ]; then
@@ -438,24 +524,24 @@ blob_lines() {
         if ! ( cd "$_repo" && git cat-file blob "$_sha" 2>/dev/null ) > "$_work/blob/$_sha.raw"; then
             rm -f "$_work/blob/$_sha.raw"
             : > "$_work/readfail"
-            : > "$_work/blob/EMPTY"
-            printf '%s\n' "$_work/blob/EMPTY"
+            : > "$BLOB_LINES"
             return 0
         fi
         sed 's/[ 	]*$//' "$_work/blob/$_sha.raw" | grep -v '^$' | sort -u > "$_work/blob/$_sha" 2>/dev/null
         rm -f "$_work/blob/$_sha.raw"
     fi
-    printf '%s\n' "$_work/blob/$_sha"
+    BLOB_LINES=$_work/blob/$_sha
 }
 
 # Only exact textual CRLF -> LF conversion is non-semantic. Never use a
 # whitespace-insensitive diff: removed code, bare CR, NUL and final-newline
 # changes must retain ordinary contributor scoring. Cache by both blob IDs.
-exact_crlf_to_lf_only() {
-    _crlf_repo=$1; _crlf_parent=$2; _crlf_before=$3
-    _crlf_commit=$4; _crlf_after=$5; _crlf_work=$6
-    _crlf_old=$(cd "$_crlf_repo" && git rev-parse --verify "$_crlf_parent:$_crlf_before" 2>/dev/null) || return 1
-    _crlf_new=$(cd "$_crlf_repo" && git rev-parse --verify "$_crlf_commit:$_crlf_after" 2>/dev/null) || return 1
+exact_crlf_to_lf_only() { # <repo> <old blob> <new blob> <work>
+    _crlf_repo=$1; _crlf_old=$2; _crlf_new=$3; _crlf_work=$4
+    case "$_crlf_old" in *[!0]*) ;; *) return 1 ;; esac
+    case "$_crlf_new" in *[!0]*) ;; *) return 1 ;; esac
+    # Without a carriage return only an identical blob is "converted".
+    [ ! -f "$_crlf_work/blob/$_crlf_old.nocr" ] || [ "$_crlf_old" = "$_crlf_new" ] || return 1
     _crlf_key="$_crlf_work/blob/crlf-$_crlf_old-$_crlf_new"
     [ ! -f "$_crlf_key.yes" ] || return 0
     [ ! -f "$_crlf_key.no" ] || return 1
@@ -474,25 +560,88 @@ exact_crlf_to_lf_only() {
     return 1
 }
 
-# scan_commit REPO C WORK [PARENT [TREE]]: judge C against PARENT (default: C's
-# first parent). PARENT supplies the contributor window; the content C is
-# compared with is TREE when given (scan() passes a base-side parent of a merge
-# together with the auto-merge of that parent and C's first parent), else
-# PARENT itself.
+# load_blobs REPO WORK < `blob` ids: fill the blob_lines cache with one
+# `git cat-file --batch`. Only a shortcut: a blob it does not deliver whole
+# (unreadable, or holding a NUL) is left to blob_lines, which reports it.
+# <id>.nocr marks a blob without any carriage return.
+load_blobs() {
+    _lb=$2/load
+    sort -u > "$_lb.ids" || return 1
+    : > "$_lb.want" || return 1
+    while IFS= read -r _sha; do
+        case "$_sha" in *[!0]*) [ -f "$2/blob/$_sha" ] || printf '%s\n' "$_sha" >> "$_lb.want" ;; esac
+    done < "$_lb.ids"
+    [ -s "$_lb.want" ] || return 0
+    git -C "$1" cat-file --batch='//%(objectname) %(objecttype) %(objectsize)' < "$_lb.want" 2>/dev/null |
+        awk -v ok="$_lb.ok" '
+            BEGIN { nul = sprintf("%c", 0); left = -1; printf "" > ok }
+            left < 0 {
+                if (split($0, h, " ") != 3 || h[1] !~ /^\/\/[0-9a-f]+$/ || h[2] != "blob") exit
+                id = substr(h[1], 3); left = h[3] + 0; bad = 0; cr = 0
+                next
+            }
+            {
+                # git ends the blob with one newline of its own.
+                left -= length($0) + 1
+                if (left < -1) exit
+                if (length(nul) != 1 || index($0, nul)) bad = 1
+                if (index($0, "\r")) cr = 1
+                line = $0; sub(/[ \t]*$/, "", line)
+                if (line != "") print id "\t" line
+                if (left == -1 && !bad) print id "\t" (cr ? "cr" : "nocr") > ok
+            }' > "$_lb.rows" || return 1
+    LC_ALL=C sort -u "$_lb.rows" > "$_lb.sorted" || return 1
+    awk -v dir="$2/blob/" '
+        FILENAME == ARGV[1] { split($0, a, "\t"); ok[a[1]] = 1; next }
+        { t = index($0, "\t"); id = substr($0, 1, t - 1); if (!(id in ok)) next }
+        id != last { if (last != "" && close(f)) exit 3; last = id; f = dir id }
+        { print substr($0, t + 1) > f }' "$_lb.ok" "$_lb.sorted" || { : > "$2/readfail"; return 1; }
+    while IFS="$(printf '\t')" read -r _sha _cr; do
+        [ -f "$2/blob/$_sha" ] || : > "$2/blob/$_sha"
+        [ "$_cr" != nocr ] || : > "$2/blob/$_sha.nocr"
+    done < "$_lb.ok"
+}
+
+# nul_names FILE OUT: the names git printed, one per line, as NUL-separated
+# real names. A quoted name is a printf format once % and \" are rewritten.
+nul_names() {
+    {
+        grep -v '^"' "$1" | tr '\n' '\0'
+        grep '^"' "$1" | sed 's/^"//; s/"$//; s/%/%%/g; s/\\"/\\042/g' |
+            while IFS= read -r _nn; do printf "$_nn\0"; done
+    } > "$2"
+    [ -s "$1" ] && [ "$(tr -dc '\0' < "$2" | wc -c)" -eq "$(nlines "$1")" ]
+}
+
+# added_lines REPO LIST OUT [-M] < NUL-separated paths: append to OUT the
+# zero-context diffs of the `ancestor parent` rows in LIST, for those paths
+# only: an ancestor that also churns thousands of out-of-scope files can never
+# produce a giant diff here. (xargs, because diff-tree has no
+# --pathspec-from-file; it may split the paths over several runs.)
+added_lines() {
+    ( cd "$1" && GIT_LITERAL_PATHSPECS=1 xargs -0 sh -c '
+        list=$0; ren=$1; shift
+        git diff-tree --stdin --root -r -p -U0 --no-color "$ren" --format=//%H -- "$@" < "$list"' \
+        "$2" "${4:---no-renames}" 2>/dev/null ) >> "$3"
+}
+
+# scan_commit REPO C WORK PARENT [TREE]: judge C against PARENT, C's first
+# parent (empty for a root commit) or, with TREE, a base-side parent of a merge.
+# PARENT supplies the contributor window; the content C is compared with is TREE
+# when given (scan() passes the auto-merge of the base-side parent and C's
+# first parent), else PARENT itself.
 scan_commit() {
     _repo=$1; C=$2; _work=$3
     _c=$_work/c
     rm -rf "$_c"; mkdir -p "$_c"
 
-    P=${4:-}
-    [ -n "$P" ] || P=$( cd "$_repo" && git rev-parse --quiet --verify "$C^1" 2>/dev/null )
+    P=$4
     if [ -z "$P" ]; then
         printf '  %s: root commit, nothing to rewind\n' "$(short "$_repo" "$C")"
         return 0
     fi
     T=${5:-$P}
-    _nparents=$( cd "$_repo" && git rev-list --parents -n1 "$C" 2>/dev/null | wc -w )
-    _nparents=$((_nparents - 1))
+    _nparents=
     _merge_checked=0
     _merge_paths_valid=0
 
@@ -500,7 +649,7 @@ scan_commit() {
     # `-M` so a moved file is compared against its destination content, not
     # against an absent path (which would score 100% lost for every file of a
     # legitimate 20-file move).
-    ( cd "$_repo" && git diff --raw -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || : > "$_work/readfail"
+    ( cd "$_repo" && git diff --raw --no-abbrev -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || : > "$_work/readfail"
     awk -F'\t' '
         {
             split($1, a, " ")
@@ -510,7 +659,7 @@ scan_commit() {
                 (new_mode == "160000" || new_mode == "000000")) next
             src = $2
             dst = ($3 != "") ? $3 : $2
-            print src "\t" dst "\t" old_mode "\t" new_mode
+            print src "\t" dst "\t" old_mode "\t" new_mode "\t" a[3] "\t" a[4]
         }' "$_c/raw" 2>/dev/null > "$_c/pairs"
     grep -E "$SCOPE_RE" "$_c/pairs" 2>/dev/null | grep -Ev "$EXCLUDE_RE" > "$_c/scoped" || true
     cut -f1 "$_c/scoped" 2>/dev/null | sort -u > "$_c/changed"
@@ -536,95 +685,124 @@ scan_commit() {
     [ -n "$_allowed" ] || _allowed=0
 
     # --- the window of recent contributors --------------------------------
-    ( cd "$_repo" && git rev-list --max-count="$WINDOW" --first-parent "$P" 2>/dev/null ) > "$_c/window" || true
+    : > "$_c/cand"
+    # window: `n<TAB>ancestor<TAB>its parent`, newest first, for every ancestor
+    # that touched a changed file; cand: `n<TAB>ancestor<TAB>path` for those.
+    # An ancestor that adds one of them and deletes another needs its own diff
+    # with rename detection (own); the others share one git process (batch).
+    awk -F'\t' -v dir="$_c" -v max="$BULK_MAX" -v empty="$EMPTY_TREE" '
+        FILENAME == ARGV[1] { changed[$0] = 1; next }
+        FILENAME == ARGV[2] { parent[$1] = $2; count[$1] = $3; next }
+        FILENAME == ARGV[3] {
+            if (!($2 in changed)) next
+            cand[$1] = cand[$1] SUBSEP $2
+            if ($3 == "A") add[$1] = 1
+            if ($3 == "D") del[$1] = 1
+            next
+        }
+        !($0 in parent) { exit 3 }
+        count[$0] > max { print $0 "\t" count[$0] > (dir "/bulk"); next }
+        $0 in cand {
+            n = sprintf("%06d", ++i)
+            print n "\t" $0 "\t" parent[$0]
+            row = $0 (parent[$0] == empty ? "" : " " parent[$0])
+            own = ($0 in add) && ($0 in del)
+            print row > (dir "/" (own ? "own." n : "batch"))
+            k = split(cand[$0], p, SUBSEP)
+            for (j = 2; j <= k; j++) {
+                print n "\t" $0 "\t" p[j] > (dir "/cand")
+                print p[j] > (dir "/" (own ? "ownpaths." n : "paths"))
+            }
+            if (own && (close(dir "/own." n) || close(dir "/ownpaths." n))) exit 3
+        }' "$_c/changed" "$_work/contributor/parents" "$_work/contributor/files" "$_work/window/$P" > "$_c/window" ||
+        return 1
+    if [ "$VERBOSE" -eq 1 ] && [ -f "$_c/bulk" ]; then
+        while IFS="$(printf '\t')" read -r X _xn; do
+            printf '      skipped bulk ancestor %s (%s in-scope files)\n' "$(short "$_repo" "$X")" "$_xn"
+        done < "$_c/bulk"
+    fi
 
     : > "$_c/flag"
     : > "$_c/detail"
+    : > "$_c/xdiff"
+    if [ -f "$_c/batch" ]; then
+        sort -u "$_c/paths" > "$_c/names" && nul_names "$_c/names" "$_c/paths0" || return 1
+        added_lines "$_repo" "$_c/batch" "$_c/xdiff" < "$_c/paths0" || : > "$_work/readfail"
+    fi
+    for _own in "$_c"/own.*; do
+        [ -f "$_own" ] || continue
+        nul_names "$_c/ownpaths.${_own##*.}" "$_c/paths0" || return 1
+        added_lines "$_repo" "$_own" "$_c/xdiff" -M < "$_c/paths0" || : > "$_work/readfail"
+    done
+    # Lines each ancestor added, per candidate file: `n<TAB>path<TAB>line`,
+    # the line cut at its first tab. A `+++` line is a file header only before
+    # the first hunk; git ends it in a tab when the name holds a space.
+    awk '
+        FILENAME == ARGV[1] { split($0, a, "\t"); no[a[2] "\t" a[3]] = a[1]; next }
+        FILENAME == ARGV[2] { excused[$0] = 1; next }
+        /^\/\// { x = substr($0, 3); f = ""; next }
+        /^diff --git / { f = ""; gitlink = 0; header = 1; next }
+        /^@@ / { header = 0; next }
+        /^new file mode 160000$/ || /^index .* 160000$/ { gitlink = 1; next }
+        header && /^\+\+\+ "?b\// {
+            f = substr($0, 5); sub(/\t$/, "", f); sub(/b\//, "", f)
+            if (!((x "\t" f) in no) || (f in excused)) f = ""
+            next
+        }
+        header { next }
+        /^\+/ && f != "" && !gitlink {
+            line = substr($0, 2); sub(/[ \t]*$/, "", line)
+            if (line != "") { sub(/\t.*/, "", line); print no[x "\t" f] "\t" f "\t" line }
+        }' "$_c/cand" "$_c/excused" "$_c/xdiff" > "$_c/added" &&
+        sort -u "$_c/added" > "$_c/xadd" || return 1
+    # The files to judge, with both blobs of the edge, then their line counts:
+    # how many added lines are live at the parent, and how many C keeps.
+    awk -F'\t' '
+        FILENAME == ARGV[1] { if (!($1 in row)) row[$1] = $0; next }
+        $1 != n || $2 != f { n = $1; f = $2; if (!(f in row)) exit 3; print n "\t" row[f] }' \
+        "$_c/scoped" "$_c/xadd" > "$_c/judge" || return 1
+    cut -f6,7 "$_c/judge" | tr '\t' '\n' | load_blobs "$_repo" "$_work" ||
+        echo "check-no-stale-snapshot-rewind: NOTE batched blob read failed; reading blob by blob" >&2
+    while IFS="$(printf '\t')" read -r _n F DST _parent_mode _commit_mode _old _new; do
+        blob_lines "$_old" "$_work" "$_parent_mode"; PL=$BLOB_LINES
+        blob_lines "$_new" "$_work" "$_commit_mode"
+        printf '%s\t%s\t%s\t%s\n' "$_n" "$F" "$PL" "$BLOB_LINES"
+    done < "$_c/judge" > "$_c/blobs"
+    awk '
+        function load(set, file,  l, r) {
+            if (file in seen) return
+            while ((r = (getline l < file)) > 0) set[file, l] = 1
+            if (r < 0) exit 3
+            close(file); seen[file] = 1
+        }
+        function flush() { if (n != "") print live "\t" kept }
+        FILENAME == ARGV[1] { split($0, a, "\t"); old[a[1], a[2]] = a[3]; new[a[1], a[2]] = a[4]; next }
+        {
+            split($0, a, "\t"); line = substr($0, length(a[1]) + length(a[2]) + 3)
+            if (a[1] != n || a[2] != f) {
+                flush(); n = a[1]; f = a[2]; live = kept = 0
+                o = old[n, f]; w = new[n, f]; load(lines, o); load(lines, w)
+            }
+            if ((o, line) in lines) { live++; if ((w, line) in lines) kept++ }
+        }
+        END { flush() }' "$_c/blobs" "$_c/xadd" > "$_c/counts" || return 1
+    [ "$(nlines "$_c/counts")" = "$(nlines "$_c/judge")" ] || return 1
+    awk -F'\t' 'FILENAME == ARGV[1] { x[$1] = $2; next } { print x[$1] "\t" $0 }' "$_c/window" "$_c/judge" |
+        paste - "$_c/counts" > "$_c/scores" || return 1
+
     _scored=0
-    while IFS= read -r X; do
-        [ -n "$X" ] || continue
-        _sofar=$(nlines "$_c/flag")
-        [ "$_sofar" -ge "$MAX_FLAGGED" ] && break
-
-        # Contributor commits are immutable and recur in overlapping parent
-        # windows. Cache only their parent and scoped file list within this
-        # scan; current-edge changes and surviving/lost lines stay per commit.
-        _contributor="$_work/contributor/$X"
-        if [ ! -f "$_contributor.parent" ]; then
-            XP=$( cd "$_repo" && git rev-parse --quiet --verify "$X^1" 2>/dev/null )
-            [ -n "$XP" ] || XP=$EMPTY_TREE
-            ( cd "$_repo" && git diff --name-only "$XP" "$X" 2>/dev/null ) \
-                > "$_contributor.raw" || return 1
-            grep -E "$SCOPE_RE" "$_contributor.raw" > "$_contributor.included"
-            _list_status=$?
-            [ "$_list_status" -le 1 ] || return 1
-            grep -Ev "$EXCLUDE_RE" "$_contributor.included" > "$_contributor.scoped"
-            _list_status=$?
-            [ "$_list_status" -le 1 ] || return 1
-            sort -u "$_contributor.scoped" > "$_contributor.files" || return 1
-            # Publish readiness last, after the complete file list exists.
-            printf '%s\n' "$XP" > "$_contributor.parent" || return 1
-        fi
-        [ -f "$_contributor.files" ] || return 1
-        XP=$(cat "$_contributor.parent") || return 1
-        [ -n "$XP" ] || return 1
-        cp "$_contributor.files" "$_c/xfiles" || return 1
-        _xn=$(nlines "$_c/xfiles")
-        if [ "$_xn" -gt "$BULK_MAX" ]; then
-            [ "$VERBOSE" -eq 1 ] && printf '      skipped bulk ancestor %s (%s in-scope files)\n' \
-                "$(short "$_repo" "$X")" "$_xn"
-            continue
-        fi
-        [ "$_xn" -eq 0 ] && continue
-
-        comm -12 "$_c/xfiles" "$_c/changed" > "$_c/cand" 2>/dev/null || true
-        [ -s "$_c/cand" ] || continue
-
-        # Lines X added, per candidate file. The content diff is restricted by
-        # an explicit pathspec so an ancestor that also churns thousands of
-        # out-of-scope files can never produce a giant diff here.
-        # NOT --pathspec-from-file: `git diff` does not accept it (verified on
-        # git 2.43.0, which answers with the usage block and exit 0 — a silent
-        # empty diff, i.e. a fail-open. `xargs -0` is the portable form.)
-        tr '\n' '\0' < "$_c/cand" > "$_c/cand0"
-        ( cd "$_repo" && xargs -0 git diff -U0 --no-color "$XP" "$X" -- \
-              < "$_c/cand0" 2>/dev/null ) > "$_c/xdiff" || : > "$_work/readfail"
-        awk '
-            /^diff --git / { f = ""; gitlink = 0; next }
-            /^new file mode 160000$/ || /^index .* 160000$/ { gitlink = 1; next }
-            /^\+\+\+ b\// { f = substr($0, 7); next }
-            /^\+\+\+ / { f = ""; next }
-            /^--- / { next }
-            /^\+/ && f != "" && !gitlink { line = substr($0, 2); sub(/[ \t]*$/, "", line); if (line != "") print f "\t" line }
-        ' "$_c/xdiff" 2>/dev/null | sort -u > "$_c/xadd"
-        [ -s "$_c/xadd" ] || continue
-
-        cut -f1 "$_c/xadd" | sort -u > "$_c/candf"
-        while IFS= read -r F; do
-            [ -n "$F" ] || continue
-            grep -qxF "$F" "$_c/flag" 2>/dev/null && continue
-            grep -qxF "$F" "$_c/excused" 2>/dev/null && continue
-
-            awk -F'\t' -v f="$F" '$1 == f { print $2 }' "$_c/xadd" | sort -u > "$_c/add" 2>/dev/null
-            [ -s "$_c/add" ] || continue
-
-            IFS="$(printf '\t')" read -r DST _parent_mode _commit_mode <<EOF
-$(awk -F'\t' -v f="$F" '$1 == f { print $2 "\t" $3 "\t" $4; exit }' "$_c/scoped")
-EOF
-            [ -n "$DST" ] || DST=$F
-
+    _sofar=0
+    _flagged="
+"
+    while IFS="$(printf '\t')" read -r X _n F DST _parent_mode _commit_mode _old _new _nlive _nkept; do
+            [ "$_sofar" -ge "$MAX_FLAGGED" ] && break
+            case "$_flagged" in *"
+$F
+"*) continue ;; esac
             if [ "$_parent_mode" != 160000 ] && [ "$_commit_mode" != 160000 ]; then
-                exact_crlf_to_lf_only "$_repo" "$T" "$F" "$C" "$DST" "$_work" && continue
+                exact_crlf_to_lf_only "$_repo" "$_old" "$_new" "$_work" && continue
             fi
-
-            PL=$(blob_lines "$_repo" "$T" "$F" "$_work" "$_parent_mode")
-            CL=$(blob_lines "$_repo" "$C" "$DST" "$_work" "$_commit_mode")
-
-            comm -12 "$_c/add" "$PL" > "$_c/live" 2>/dev/null || true
-            _nlive=$(nlines "$_c/live")
             [ "$_nlive" -eq 0 ] && continue
-
-            _nkept=$(comm -12 "$_c/live" "$CL" 2>/dev/null | wc -l | tr -d " ")
             _nlost=$((_nlive - _nkept))
             _scored=$((_scored + 1))
             [ "$_nlost" -lt "$MIN_LOST_LINES" ] && continue
@@ -636,7 +814,8 @@ EOF
             # when Git merged it without conflict and the result is unchanged
             # by the recorded merge. Leave the guard strict for other paths,
             # older Git, and the separate base-side comparison.
-            if [ "$_nparents" -eq 2 ] && [ -z "${4:-}" ]; then
+            [ -n "$_nparents" ] || _nparents=$(( $( cd "$_repo" && git rev-list --parents -n1 "$C" 2>/dev/null | wc -w ) - 1 ))
+            if [ "$_nparents" -eq 2 ] && [ -z "${5:-}" ]; then
                 if [ "$_merge_checked" -eq 0 ]; then
                     _merge_checked=1
                     git -C "$_repo" merge-tree --write-tree --name-only --no-messages \
@@ -662,9 +841,11 @@ EOF
                 fi
             fi
             printf '%s\n' "$F" >> "$_c/flag"
+            _sofar=$((_sofar + 1))
+            _flagged="$_flagged$F
+"
             printf '%s\t%s\t%s\t%s\t%s\n' "$C" "$F" "$_nlost" "$_nlive" "$X" >> "$_c/detail"
-        done < "$_c/candf"
-    done < "$_c/window"
+    done < "$_c/scores"
 
     _nflag=$(nlines "$_c/flag")
     [ -n "$_nflag" ] || _nflag=0
@@ -706,7 +887,8 @@ EOF
 }
 
 short() {
-    ( cd "$1" && git rev-parse --short=11 "$2" 2>/dev/null ) || printf '%s' "$2"
+    awk -v id="$2" '$1 == id { print $2; found = 1; exit } END { exit !found }' "${_work:-}/short" 2>/dev/null ||
+        ( cd "$1" && git rev-parse --short=11 "$2" 2>/dev/null ) || printf '%s' "$2"
 }
 
 # identical_merge_range_admission REPO RANGE: a TWO-dot range whose tip is a
@@ -914,20 +1096,20 @@ Rewind-Allowed: 6 reviewed rollback, see doc/08_tracking/bug/x.md" ) >/dev/null 
     fi
     # Real cache I/O failures must prevent a completed PASS census. Each
     # subshell overrides one utility; normal Git/blob/scoring paths stay real.
-    ( cp() { return 1; }; scan "$F1" "HEAD~2..HEAD" ) >/dev/null 2>&1
+    ( tr() { return 1; }; scan "$F1" "HEAD~2..HEAD" ) >/dev/null 2>&1
     _ran=$((_ran + 1))
     if ! grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
-        echo "  [selftest FAIL] contributor copy failure was admitted"; _fail=$((_fail + 1))
+        echo "  [selftest FAIL] contributor path list failure was admitted"; _fail=$((_fail + 1))
     fi
     ( cat() { return 1; }; scan "$F1" "HEAD~2..HEAD" ) >/dev/null 2>&1
     _ran=$((_ran + 1))
     if ! grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
-        echo "  [selftest FAIL] contributor parent read failure was admitted"; _fail=$((_fail + 1))
+        echo "  [selftest FAIL] contributor window read failure was admitted"; _fail=$((_fail + 1))
     fi
-    ( cp() { command rm -f "$1"; command cp "$@"; }; scan "$F1" "HEAD~2..HEAD" ) >/dev/null 2>&1
+    ( git() { case " $* " in *" diff-tree "*) return 1 ;; esac; command git "$@"; }; scan "$F1" "HEAD~2..HEAD" ) >/dev/null 2>&1
     _ran=$((_ran + 1))
     if ! grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
-        echo "  [selftest FAIL] incomplete contributor pair was admitted"; _fail=$((_fail + 1))
+        echo "  [selftest FAIL] failed contributor diff was admitted"; _fail=$((_fail + 1))
     fi
     # Concentrated parent loss: a two-file rewind is small but still destructive.
     # These criteria concern only the direct parent; avoid rescoring the older
@@ -997,13 +1179,28 @@ This reverts commit $_parent_sha."
     mkdir -p "$FR/src"
     git -C "$FR" config uploadpack.allowFilter true
     git -C "$FR" config uploadpack.allowAnySHA1InWant true
+    for n in 1 2 3 4 5; do gen_lines 30 "m$n" > "$FR/src/m$n.spl"; done
     gen_lines 60 base > "$FR/src/a.spl"; fx_commit "$FR" "base"
+    # Older commits that move and edit a file: git reads blobs to see the move.
+    for n in 1 2 3 4 5; do
+        ( cd "$FR" && git mv "src/m$n.spl" "src/moved$n.spl" ); gen_lines 2 more >> "$FR/src/moved$n.spl"
+        fx_commit "$FR" "move $n"
+    done
     for n in 1 2 3 4 5 6 7; do
         gen_lines 20 "p$n" >> "$FR/src/a.spl"; gen_lines 30 "q$n" > "$FR/src/b$n.spl"
         fx_commit "$FR" "feat: step $n"
     done
     gen_lines 60 base > "$FR/src/a.spl"; fx_commit "$FR" "stale rewrite of a.spl"
+    GIT_TRACE2_EVENT=$_st/full.trace; export GIT_TRACE2_EVENT
     scan "$FR" "HEAD~6..HEAD" > "$_st/partial_full.out"; _ran=$((_ran + 1))
+    unset GIT_TRACE2_EVENT
+    # A fixed number of git processes per commit, however many ancestors and
+    # files it is judged against: 51 here (measured), 225 with one process per
+    # ancestor and file.
+    _starts=$(grep -c '"event":"start"' "$_st/full.trace" 2>/dev/null)
+    if [ -s "$_st/full.trace" ] && [ "$_starts" -gt 80 ]; then
+        echo "  [selftest FAIL] a scan of 6 commits started $_starts git processes, want at most 80"; _fail=$((_fail + 1))
+    fi
     cp "$TMPROOT/result" "$_st/partial_full.result"
     FP=$_st/partial_clone
     git clone -q --no-checkout --filter=blob:none "file://$FR" "$FP" >/dev/null 2>&1
@@ -1274,6 +1471,8 @@ This reverts commit $_parent_sha."
         fi
     fi
 
+    run_history_cut_selftest
+    run_path_name_selftest
     run_merge_ancestry_selftest || return 1
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
@@ -1282,6 +1481,80 @@ This reverts commit $_parent_sha."
     run_line_ending_selftest || return 1
     printf '  selftest: %s fixture(s) run, %s failure(s)\n' "$_ran" "$_fail"
     [ "$_fail" -eq 0 ]
+}
+
+# A commit whose recorded parents this clone does not show is no root commit.
+# The same six-file rewind, seen through clones cut at different places.
+run_history_cut_selftest() {
+    _hc=$_st/history-cut; mkfixture "$_hc"; mkdir -p "$_hc/src"
+    _hc_write() { for n in 1 2 3 4 5 6; do { gen_lines 50 base; [ -z "$1" ] || gen_lines 40 "$1"; } > "$_hc/src/f$n.spl"; done; }
+    _hc_write ""; fx_commit "$_hc" base
+    _hc_write feature; fx_commit "$_hc" "land a feature"
+    git -C "$_hc" tag landed
+    _hc_write ""; fx_commit "$_hc" "stale snapshot"
+    echo z > "$_hc/src/z.spl"; fx_commit "$_hc" "later commit"
+    git -C "$_hc" config uploadpack.allowFilter true
+    git -C "$_hc" config uploadpack.allowAnySHA1InWant true
+    _hc_tip=$(git -C "$_hc" rev-parse HEAD); _hc_base=$(git -C "$_hc" rev-parse landed)
+    _hc_case() { # <label> <repo> <expected result line>
+        scan "$2" "$_hc_base..$_hc_tip" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -q "$3" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] $1: wanted $3 ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _hc_case "whole history" "$_hc" '^EV_REWINDS=6$'
+    # Depth 1 and 2 cut inside the range, 3 at the end of the window.
+    for _hc_d in 1 2 3; do
+        git clone -q --no-checkout --filter=blob:none --depth="$_hc_d" "file://$_hc" "$_st/cut$_hc_d" >/dev/null 2>&1
+        _hc_case "clone of depth $_hc_d" "$_st/cut$_hc_d" '^HISTORYCUT '
+    done
+    # The same cut made by hand in a full clone: a graft, a replaced commit.
+    git clone -q --no-checkout "file://$_hc" "$_st/graft" >/dev/null 2>&1
+    mkdir -p "$_st/graft/.git/info" && git -C "$_st/graft" rev-parse "$_hc_tip~1" > "$_st/graft/.git/info/grafts"
+    _hc_case "grafted commit" "$_st/graft" '^HISTORYCUT '
+    git clone -q --no-checkout "file://$_hc" "$_st/replace" >/dev/null 2>&1
+    git -C "$_st/replace" replace --graft "$_hc_tip~1" >/dev/null 2>&1
+    _hc_case "replaced commit" "$_st/replace" '^EV_REWINDS=6$'
+    # A commit object without a parent line is a root, in the range too.
+    _hc_root=$(git -C "$_hc" commit-tree "$_hc_base^{tree}" -m root)
+    _hc_base=$_hc_tip; _hc_tip=$_hc_root
+    _hc_case "real root commit" "$_hc" '^EV_REWINDS=0$'
+}
+
+# Every file name is judged: git prints some of them quoted, and ends the
+# `+++` line of a name with a space in a tab.
+run_path_name_selftest() {
+    _pn_tab=$(printf '\t'); _pn_nl='
+'
+    _pn_case() { # <label> <prefix of the six names> <change> <expected rewinds>
+        _pn=$_st/name-$1; mkfixture "$_pn"; mkdir -p "$_pn/src"
+        _pn_write() { for n in 1 2 3 4 5 6; do { gen_lines 50 base; [ -z "$1" ] || { printf '++ b/src/other\n'; gen_lines 40 "$1"; }; } > "$_pn/$_pn_p$n.spl"; done; }
+        _pn_p=$2; mkdir -p "$(dirname "$_pn/${2}1")"
+        _pn_write ""; fx_commit "$_pn" base
+        _pn_write feature; fx_commit "$_pn" "land a feature"
+        case $3 in
+            rewind) _pn_write "" ;;
+            move) for n in 1 2 3 4 5 6; do mv "$_pn/$2$n.spl" "$_pn/$5$n.spl"; done ;;
+            remove) for n in 1 2 3 4 5 6; do rm "$_pn/$2$n.spl"; done ;;
+        esac
+        fx_commit "$_pn" "$3"
+        scan "$_pn" "HEAD~1..HEAD" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -qx "EV_REWINDS=$4" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] file names ($1): wanted $4 rewinds ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _pn_u=$(printf 'src/\303\251')
+    _pn_case plain src/a rewind 6
+    _pn_case space 'src/a b' rewind 6
+    _pn_case space-dir 'src/a dir/b' remove 6
+    _pn_case non-ascii "$_pn_u" rewind 6
+    _pn_case non-ascii-space "$_pn_u " remove 6
+    _pn_case glob 'src/[a]*?' rewind 6
+    if [ "${OS:-}" != Windows_NT ]; then # these names cannot exist there
+        _pn_case quote 'src/q"%s\101' rewind 6
+        _pn_case newline "src/n${_pn_nl}l" rewind 6
+        _pn_case tab "src/t${_pn_tab}b" remove 6
+    fi
+    _pn_case move-to-non-ascii src/a move 0 "$_pn_u"
+    _pn_case move-from-space 'src/a b' move 0 src/c
 }
 
 run_merge_ancestry_selftest() {
@@ -1364,7 +1637,8 @@ run_line_ending_selftest() {
         fx_commit "$lf_test_repo" conversion || return 1
         if [ "$lf_test_kind" = binary ] || [ "$lf_test_kind" = lone-cr ]; then
             mkdir -p "$TMPROOT/binary-work/blob"
-            if exact_crlf_to_lf_only "$lf_test_repo" HEAD~1 src/f1.spl HEAD src/f1.spl "$TMPROOT/binary-work"; then
+            if exact_crlf_to_lf_only "$lf_test_repo" "$(git -C "$lf_test_repo" rev-parse HEAD~1:src/f1.spl)" \
+                "$(git -C "$lf_test_repo" rev-parse HEAD:src/f1.spl)" "$TMPROOT/binary-work"; then
                 echo "FAIL $lf_test_kind blob received text exemption"; return 1
             fi
         else
@@ -1462,6 +1736,9 @@ if grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
     die_error "contributor cache I/O failed; the range scan is incomplete"
 fi
 
+_cut=$(sed -n 's/^HISTORYCUT //p' "$TMPROOT/result" 2>/dev/null)
+[ -z "$_cut" ] ||
+    die_error "the history of '$RANGE' is cut in this clone: commit $_cut records a parent that git does not show here (shallow clone or graft); fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
 if grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "this shallow clone cannot show whether a merge parent in '$RANGE' carries history of the range base; fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
 fi

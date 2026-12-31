@@ -103,6 +103,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(Expr::Tuple(vec![])),
                     move_mode: MoveMode::ColonBlock,
                     capture_all: false,
+                    return_type: None,
                 }));
             }
             // Not a colon-block, but we already consumed the colon
@@ -124,6 +125,7 @@ impl<'a> Parser<'a> {
                 body: Box::new(Expr::Tuple(vec![])),
                 move_mode: MoveMode::ColonBlock,
                 capture_all: false,
+                return_type: None,
             }));
         }
 
@@ -161,6 +163,7 @@ impl<'a> Parser<'a> {
             body: Box::new(block_expr),
             move_mode: MoveMode::ColonBlock,
             capture_all: false, // Do-block wrapping doesn't auto-capture
+            return_type: None,
         }))
     }
 
@@ -1093,6 +1096,7 @@ impl<'a> Parser<'a> {
             body: Box::new(body),
             move_mode,
             capture_all,
+            return_type: None,
         })
     }
 }

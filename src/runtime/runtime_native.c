@@ -3779,8 +3779,53 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
     return 1;
 }
 
+/* SIMPLE_MEM_HARDEN=1: lists that the end of a memory scope freed, by address,
+ * so that a later use of one can name the cause. Two addresses with the same
+ * index keep the newer one. An entry goes when its address is in use again. */
+#define CORE_SCOPE_FREED_LISTS 4096
+static uintptr_t core_scope_freed_lists[CORE_SCOPE_FREED_LISTS];
+
+static int core_mem_harden_enabled(void) {
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        enabled = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+
+static uintptr_t* core_scope_freed_list_slot(uintptr_t list) {
+    return &core_scope_freed_lists[(list >> 4) % CORE_SCOPE_FREED_LISTS];
+}
+
+/* Before the memory is given back. */
+static void core_scope_freed_list_note(const void* list) {
+    if (!core_mem_harden_enabled()) return;
+    __atomic_store_n(core_scope_freed_list_slot((uintptr_t)list), (uintptr_t)list, __ATOMIC_RELAXED);
+}
+
+/* `ptr` is a new object. */
+static void core_scope_freed_list_forget(const void* ptr) {
+    if (!core_mem_harden_enabled()) return;
+    uintptr_t held = (uintptr_t)ptr;
+    __atomic_compare_exchange_n(core_scope_freed_list_slot(held), &held, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+/* `value` names no registered list. Ends the program if a scope end freed it. */
+static void core_scope_freed_list_check(int64_t value) {
+    if (!core_mem_harden_enabled()) return;
+    const uintptr_t list = (uintptr_t)value & ~RT_VALUE_TAG_MASK;
+    if (list == 0 || __atomic_load_n(core_scope_freed_list_slot(list), __ATOMIC_RELAXED) != list) return;
+    fprintf(stderr, "SIMPLE_MEM_HARDEN: list %p was freed by the end of a memory scope; "
+            "promote it before the end\n", (void*)list);
+    fflush(stderr);
+    _Exit(86); /* RT_MEM_HARDEN_DOUBLE_FREE_EXIT */
+}
+
 static int rt_core_register_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
+    core_scope_freed_list_forget(ptr);
     rt_core_note_immortal_min_addr((uintptr_t)ptr);
     RtCoreImmortalShard* s = core_immortal_shard((uintptr_t)ptr);
     core_immortal_shard_acquire(s);
@@ -4049,6 +4094,7 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     switch (rt_core_registered_object_kind(ptr)) {
         case RT_VALUE_HEAP_ARRAY:
+            core_scope_freed_list_note(ptr);
             core_aux_array_data_free((RtCoreArray*)ptr);
             break;
         case RT_VALUE_HEAP_DICT:
@@ -4429,6 +4475,7 @@ void rt_gui_end_session(void) {
 SPL_BSS_SECTION("spl_core_heap") static atomic_bool rt_core_invalid_array_reported = ATOMIC_VAR_INIT(false);
 
 static void rt_core_report_invalid_array_once(int64_t value) {
+    core_scope_freed_list_check(value);
     if (atomic_exchange_explicit(
             &rt_core_invalid_array_reported, true, memory_order_relaxed)) {
         return;
@@ -13124,6 +13171,7 @@ static int core_rc_explicit_free_admits(void* ptr);
 
 void rt_array_free(SplArray* value) {
     RtCoreArray* array = rt_core_as_registered_array((int64_t)(uintptr_t)value);
+    if (!array) core_scope_freed_list_check((int64_t)(uintptr_t)value);
     if (!array || !core_rc_explicit_free_admits(array)) return;
     if (!rt_core_unregister_array(array)) return;
     core_aux_array_data_free(array);
@@ -18203,6 +18251,9 @@ static inline int rt_core_value_truthy(int64_t value) {
     case RT_VALUE_TAG_SPECIAL:
         return rt_core_special_payload(value) == RT_VALUE_SPECIAL_TRUE;
     case RT_VALUE_TAG_HEAP:
+        /* Absent Option.None boxed into `any` is always false
+         * (truth_of_empty_and_absent_values_differs_per_lane_2026-12-31). */
+        if (rt_is_none(value)) return 0;
         return (((uint64_t)value) & ~RT_VALUE_TAG_MASK) != 0;
     default:
         return 0;

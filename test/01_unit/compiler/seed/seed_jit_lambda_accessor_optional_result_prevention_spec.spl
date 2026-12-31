@@ -1,0 +1,205 @@
+# Prevention spec for seed_jit_lambda_accessor_refused_for_optional_result_2026-12-24
+#
+# Prevents regressions across method callbacks, T? <-> Option<T> unification,
+# annotated lambda bindings, nullary lambdas, block-body early return lambdas,
+# [i64?] array.map, and E1003 refusal of mismatched lambda signatures.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+struct CbBox:
+    v: i64
+
+struct CbRunner:
+    tag: i64
+    fn run_opt(g: fn([f64]) -> Option<f64>, xs: [f64]) -> f64:
+        g(xs) ?? 7.0
+    fn run_text(g: fn([text]) -> text?, xs: [text]) -> text:
+        g(xs) ?? "empty"
+
+fn use_f64_q(g: fn([f64]) -> f64?, xs: [f64]) -> f64:
+    g(xs) ?? 7.0
+
+fn use_f64_opt(g: fn([f64]) -> Option<f64>, xs: [f64]) -> f64:
+    g(xs) ?? 7.0
+
+fn use_boxed(g: fn([CbBox]) -> CbBox?, xs: [CbBox]) -> i64:
+    match g(xs):
+        Some(b): b.v
+        nil: -1
+
+type OptFloatAlias = f64?
+
+struct MapConsumeSink:
+    tag: i64
+    fn consume_i64(xs: [i64?]) -> text:
+        val a = xs[0] ?? -1
+        val b = xs[1] ?? -1
+        val c = xs[2] ?? -1
+        "{a}|{b}|{c}"
+    fn consume_f64(xs: [f64?]) -> text:
+        val a = xs[0] ?? -1.0
+        val b = xs[1] ?? -1.0
+        val c = xs[2] ?? -1.0
+        "{a}|{b}|{c}"
+    fn m_map(a: i64, xs: [f64?]) -> f64:
+        (a as f64) + (xs[1] ?? 7.0)
+    fn m_cb(g: fn([f64]) -> f64?, xs: [f64]) -> f64:
+        g(xs) ?? 7.0
+    static fn sconsume_f64(xs: [f64?]) -> text:
+        val a = xs[0] ?? -1.0
+        val b = xs[1] ?? -1.0
+        val c = xs[2] ?? -1.0
+        "{a}|{b}|{c}"
+    static fn srun_f64(g: fn([f64]) -> f64?, xs: [f64]) -> f64:
+        g(xs) ?? 7.0
+
+fn tail_heads_i64(rows: [[i64]]) -> [i64?]:
+    rows.map(\r: r.first())
+
+fn tail_heads_f64(rows: [[f64]]) -> [f64?]:
+    rows.map(\r: r.first())
+
+fn fmt_opt_i64(xs: [i64?]) -> text:
+    val a = xs[0] ?? -1
+    val b = xs[1] ?? -1
+    val c = xs[2] ?? -1
+    "{a}|{b}|{c}"
+
+fn fmt_opt_f64(xs: [f64?]) -> text:
+    val a = xs[0] ?? -1.0
+    val b = xs[1] ?? -1.0
+    val c = xs[2] ?? -1.0
+    "{a}|{b}|{c}"
+
+fn use_nullary(g: fn() -> i64?) -> i64:
+    g() ?? 88
+
+describe "Seed JIT lambda accessor for optional result prevention":
+    it "supports method callbacks, annotated lambda bindings, and T? <-> Option<T> unification":
+        val a: [f64] = [1.5]
+        val e: [f64] = []
+        val ts: [text] = ["ok"]
+        val te: [text] = []
+        val fq: fn([f64]) -> f64? = \x: x.last()
+        val fo: fn([f64]) -> Option<f64> = \x: x.last()
+        val ft: fn([text]) -> text? = \x: x.first()
+        val r = CbRunner(tag: 1)
+
+        expect(use_f64_opt(fq, a) == 1.5).to_equal(true)
+        expect(use_f64_q(fo, a) == 1.5).to_equal(true)
+        expect(r.run_opt(\x: x.last(), a) == 1.5).to_equal(true)
+        expect(r.run_opt(\x: x.last(), e) == 7.0).to_equal(true)
+        expect(r.run_text(\x: x.last(), ts)).to_equal("ok")
+        expect(r.run_text(\x: x.last(), te)).to_equal("empty")
+        expect(ft(ts) ?? "empty").to_equal("ok")
+        expect(ft(te) ?? "empty").to_equal("empty")
+
+    it "supports early return lambda bodies, struct/nullary callbacks, and all typed [T?] map positions":
+        val a: [f64] = [2.5]
+        val e: [f64] = []
+        val er1 = use_f64_q(\x:
+            if x.len() > 0:
+                return x.last()
+            return nil
+        , a)
+        val er2 = use_f64_q(\x:
+            if x.len() > 0:
+                return x.last()
+            return nil
+        , e)
+        expect(er1 == 2.5).to_equal(true)
+        expect(er2 == 7.0).to_equal(true)
+
+        val bs: [CbBox] = [CbBox(v: 42)]
+        val be: [CbBox] = []
+        expect(use_boxed(\x: x.first(), bs)).to_equal(42)
+        expect(use_boxed(\x: x.first(), be)).to_equal(-1)
+
+        val xs: [i64] = [3]
+        val xe: [i64] = []
+        expect(use_nullary(\: xs.first())).to_equal(3)
+        expect(use_nullary(\: xe.first())).to_equal(88)
+
+        val irows: [[i64]] = [[3, 4], [], [0]]
+        val frows: [[f64]] = [[3.5, 4.5], [], [0.0]]
+        val sink = MapConsumeSink(tag: 1)
+
+        # Let binding
+        val heads_i: [i64?] = irows.map(\r: r.first())
+        val heads_f: [f64?] = frows.map(\r: r.first())
+        expect(fmt_opt_i64(heads_i)).to_equal("3|-1|0")
+        expect(fmt_opt_f64(heads_f)).to_equal("3.5|-1.0|0.0")
+
+        # Function tail-expression return
+        expect(fmt_opt_i64(tail_heads_i64(irows))).to_equal("3|-1|0")
+        expect(fmt_opt_f64(tail_heads_f64(frows))).to_equal("3.5|-1.0|0.0")
+
+        # Free-function and method call arguments
+        expect(fmt_opt_i64(irows.map(\r: r.first()))).to_equal("3|-1|0")
+        expect(fmt_opt_f64(frows.map(\r: r.first()))).to_equal("3.5|-1.0|0.0")
+        expect(sink.consume_i64(irows.map(\r: r.first()))).to_equal("3|-1|0")
+        expect(sink.consume_f64(frows.map(\r: r.first()))).to_equal("3.5|-1.0|0.0")
+
+        # Assignment
+        var assigned_i: [i64?] = []
+        assigned_i = irows.map(\r: r.first())
+        var assigned_f: [f64?] = []
+        assigned_f = frows.map(\r: r.first())
+        expect(fmt_opt_i64(assigned_i)).to_equal("3|-1|0")
+        expect(fmt_opt_f64(assigned_f)).to_equal("3.5|-1.0|0.0")
+
+        # Explicitly-typed fn parameter and explicit optional return type
+        val typed_i: [i64?] = irows.map(fn(r: [i64]): r.first())
+        val typed_f: [f64?] = frows.map(fn(r: [f64]): r.first())
+        expect(fmt_opt_i64(typed_i)).to_equal("3|-1|0")
+        expect(fmt_opt_f64(typed_f)).to_equal("3.5|-1.0|0.0")
+
+        val explicit_i = irows.map(fn(r: [i64]) -> i64?: r.first())
+        val explicit_f = frows.map(fn(r: [f64]) -> f64?: r.first())
+        expect(fmt_opt_i64(explicit_i)).to_equal("3|-1|0")
+        expect(fmt_opt_f64(explicit_f)).to_equal("3.5|-1.0|0.0")
+
+        # Block-bodied, early-return, and type-alias explicit return annotations
+        val block_i = irows.map(fn(r: [i64]) -> i64?:
+            r.first()
+        )
+        val er_fn = fn(x: [f64]) -> f64?:
+            if x.len() > 0:
+                return x.last()
+            return nil
+        val alias_fn = fn(x: [f64]) -> OptFloatAlias: x.last()
+        expect(fmt_opt_i64(block_i)).to_equal("3|-1|0")
+        expect((er_fn(a) ?? 7.0) == 2.5).to_equal(true)
+        expect((er_fn(e) ?? 7.0) == 7.0).to_equal(true)
+        expect((alias_fn(a) ?? 7.0) == 2.5).to_equal(true)
+        expect((alias_fn(e) ?? 7.0) == 7.0).to_equal(true)
+
+        # Static method calls, if/if-val/match value arms, and named callback args
+        expect(MapConsumeSink.sconsume_f64(frows.map(\r: r.first()))).to_equal("3.5|-1.0|0.0")
+        expect(MapConsumeSink.srun_f64(fn(x: [f64]): x.last(), e) == 7.0).to_equal(true)
+        expect(MapConsumeSink.srun_f64(xs: a, g: fn(x: [f64]): x.last()) == 2.5).to_equal(true)
+        val cond_f: [f64?] = if true: frows.map(\r: r.first()) else: []
+        val if_val_f: [f64?] = if val _ = Some(1): frows.map(\r: r.first()) else: []
+        val match_f: [f64?] = match 1:
+            case 1: frows.map(\r: r.first())
+            case _: []
+        expect(fmt_opt_f64(cond_f)).to_equal("3.5|-1.0|0.0")
+        expect(fmt_opt_f64(if_val_f)).to_equal("3.5|-1.0|0.0")
+        expect(fmt_opt_f64(match_f)).to_equal("3.5|-1.0|0.0")
+        val r_inst = CbRunner(tag: 1)
+        expect(use_f64_q(xs: e, g: fn(x: [f64]): x.last()) == 7.0).to_equal(true)
+        expect(r_inst.run_opt(xs: e, g: fn(x: [f64]): x.last()) == 7.0).to_equal(true)
+
+        # Mixed named + positional method calls (two-pass named_call_slots)
+        expect(sink.m_map(a: 10, frows.map(\row: row.first())) == 17.0).to_equal(true)
+        expect(sink.m_cb(xs: e, fn(x: [f64]): x.last()) == 7.0).to_equal(true)
+        expect(sink.m_cb(xs: a, fn(x: [f64]): x.last()) == 2.5).to_equal(true)
+
+    it "keeps E1003 refusal of mismatched lambda signatures guarded by Rust compiler tests":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/seed_hir_accessor_match_lambda_jit.rs")
+        expect(test_rs).to_contain("fn bug2_mismatched_lambda_return_and_early_return_still_refused_with_e1003()")
+        expect(test_rs).to_contain("fn bug2_map_optional_target_propagation_all_typed_positions_i64_and_f64()")
+        expect(test_rs).to_contain("fn bug2_explicit_lambda_return_block_alias_static_branches_and_named_args()")
+        expect(test_rs).to_contain("fn bug2_unbound_instance_method_and_mixed_named_positional_method_slots()")
+        expect(test_rs).to_contain("E1003")

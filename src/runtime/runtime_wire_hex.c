@@ -16,6 +16,7 @@
 #  define WIRE_HEX_TWIN
 #endif
 
+#ifndef SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER
 /* Convert wire text (may contain NUL) to hex string, given explicit length. */
 WIRE_HEX_TWIN const char* rt_wire_to_hex(const char* wire, int64_t wire_len) {
     if (!wire || wire_len <= 0) {
@@ -42,3 +43,4 @@ WIRE_HEX_TWIN const char* rt_hex_to_wire(const char* hex_str) {
     result[len] = 0;
     return (const char*)SIMPLE_RT_NONNULL("rt_hex_to_wire", result);
 }
+#endif

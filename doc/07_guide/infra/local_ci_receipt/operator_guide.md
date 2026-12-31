@@ -318,7 +318,7 @@ a mismatch.**
 |---|---|---|---|
 | `ci` | `config/check/must_check_gates.sdn`, 27 rows, `ci_job=code-idiom-gates` (still 27 as of 2026-09-24) | the extended, non-required `code-idiom-gates` job's gate steps | `code-idiom-gates.yml`'s importer, via a note on `refs/notes/ci-receipts` |
 | `local` | same file, 6 rows (`local-sdn-crc32-sealed`, `local-rust-duplicate-reexport`, `local-no-stale-snapshot-rewind`, `local-range-shs-hygiene`, `local-rt-dual-implementation`, `local-linux-phase2-test-runner-contract`), all `ci_job=fast-gates` (2026-09-24, WP3 — was `-`) | the gates the 10 s push hook demoted on 2026-09-24 for being too slow for that budget (22-53 s each on Windows) | `scripts/check/run-gate-tier.shs --tier local ...` runs them (plus the push tier's own 4 push_blocking=true rows, unioned in — see that script's header) both locally, fed to `sign-local-ci-receipt.shs --results`, and remotely as `.github/workflows/repo-hygiene.yml`'s required `fast-gates` job. `code-idiom-gates.yml` still re-runs the equivalent checks itself as its own "Push-tier core gates" step. **Do not `--note`/`--push-note` a `local`-tier receipt expecting it to skip anything in the `ci`-tier verifier** — that call is always `--tier ci`, and a `local`-tier note would simply FAIL the tier check |
-| `pr` | same file, 1 row (`pr-fast-changed`) — folded in from the former standalone `config/check/pr_fast_gates.sdn` on 2026-09-24, WP3 | the non-required `<1 min PR fast check` (changed-file compile + unit/feature specs) | `pr-fast-check.yml`, via a note on `refs/notes/pr-fast-receipts`; §12 |
+| `pr` | same file, 1 row (`pr-fast-changed`) — folded in from the former standalone `config/check/pr_fast_gates.sdn` on 2026-09-24, WP3 | the non-required `<1 min PR fast check` (changed-file compile + unit/feature specs) | `check-pr-fast.shs --verify-receipt`, by hand, via a note on `refs/notes/pr-fast-receipts`; §12 |
 
 This section covers the `ci` lane. The manifest columns are:
 
@@ -688,8 +688,8 @@ decide is a FAILURE, never a pass. Absence of evidence is never evidence.**
 ## 12. The `pr` tier — the PR fast check
 
 A second, independent receipt lane exists alongside the `ci`/`local` tiers
-above: `.github/workflows/pr-fast-check.yml` runs
-`scripts/check/check-pr-fast.shs`, which compiles changed `.spl` files
+above. No workflow uses it: `pr-fast-check.yml` had 539 runs, none green, and
+was removed on 2026-12-31. `scripts/check/check-pr-fast.shs` compiles changed `.spl` files
 (syntax-only by default) and runs their mapped unit and feature specs inside a
 60 s budget. It reads its `pr`-tier row (`pr-fast-changed`) out of the same
 `config/check/must_check_gates.sdn` as the `ci`/`local` tiers above — folded
@@ -706,11 +706,11 @@ sh scripts/check/check-pr-fast.shs \
 
 This signs a `pr`-tier receipt over the exact head tree and change set and
 publishes it on `refs/notes/pr-fast-receipts` (a **different** notes ref from
-the `ci` tier's `refs/notes/ci-receipts`). `pr-fast-check.yml` runs the same
-script in `--verify-receipt` mode, follows the same base-only trust model as
-`code-idiom-receipt.yml` (`pull_request_target`, the script/verifier/allowed-
-signers file read from BASE via `git show`, no head execution), and is
-**not** a required check today — not because of signer enrollment (the same
+the `ci` tier's `refs/notes/ci-receipts`). `--verify-receipt` checks it with
+the verifier, signers file and `host.shs` of the BASE commit; run a copy of the
+script from the base too. A workflow around it must not check out the PR head
+under `pull_request_target`: the head is read as git objects only. It is
+**not** a required check — not because of signer enrollment (the same
 `ormastes@simple-ci-receipt` key already verifies here) but because the
 underlying check itself has rough edges: a PR touching no `.spl` file ERRORs,
 a changed file with no mapped spec FAILs outright rather than as a ratchet,
