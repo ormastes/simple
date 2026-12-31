@@ -1,0 +1,76 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer: array.find() over optional elements returns flat T? on both lanes
+
+Reproducer for `array_find_over_optional_elements_refused_2026-12-24` (Decision 38):
+`val ys: [i64?] = [None, Some(1)]; if val w = ys.find(\e: true): ...`
+Previously refused in both interpreter (`unresolved method call: find`) and
+native MIR lowering (`unsupported in stage2: array.find() over a non-primitive
+element type`). Both lanes must now accept `[T?].find(pred)` and return flat
+`T?` (so a matching `None` element and no match are the same answer: `None`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_run_text(src: text, mod_name: text) -> text:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = parse_full_frontend(src, vpath, mod_name, log)
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(vpath, surfaces)
+    val hir = lowering.lower_parser_module_unstub(modules[mod_name], true)
+    for err in lowering.errors:
+        match err.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir:" + err.message
+    val none: Dict<text, HirModule> = {}
+    var lowered: Dict<text, HirModule> = {}
+    lowered[mod_name] = hir
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): v
+        case Ok(BackendResult.Value(v)): v.to_text()
+        case Ok(_): "unit"
+        case Err(e): "err:" + e.message
+
+val REPRO_BODY = """
+fn run_case() -> text:
+    val ys: [i64?] = [None, Some(1)]
+    var a = "miss"
+    if val w = ys.find(\e: true):
+        a = "hit:{w}"
+    var b = "miss"
+    if val w = ys.find(\e: e.is_some()):
+        b = "hit:{w + 10}"
+    var c = "miss"
+    if val w = ys.find(\e: false):
+        c = "hit:{w}"
+    "{a}|{b}|{c}"
+"""
+
+describe "array.find() over optional elements reproducer":
+    it "returns flat T? in the pure-Simple HIR interpreter":
+        val src = REPRO_BODY + "\nfn main() -> text:\n    run_case()\n"
+        expect(interp_run_text(src, "find_opt_repro_interp")).to_equal("miss|hit:11|miss")
+
+    if host_os() == "linux":
+        it "returns flat T? in native LLVM execution matching the interpreter":
+            val src = REPRO_BODY + "\nfn main() -> i64:\n    print run_case()\n    0\n"
+            expect(native_program_output(src, "find_opt_repro_native")).to_equal("miss|hit:11|miss\n")
