@@ -1,0 +1,221 @@
+# @cover src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# DBFS: a failed device write never hides behind a later fsync
+
+A device can report an error for a write and still have changed the sector.
+The driver then does not know what the sector holds. An `fsync` that returns ok
+must mean that the volume, reopened after a power cut, holds the state the
+driver shows. If the sector cannot be put right, `fsync` has to fail.
+
+Bug `dbfs_fsync_ok_after_failed_write_2026-12-31`.
+
+The device below keeps what was written and what was flushed apart; a power
+cut drops everything after the last flush. A failing write leaves the sector
+unchanged, filled with garbage, completely written, or torn in the middle.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.common.string_core.{text_to_bytes}
+
+val BLOCKS: i64 = 32
+val DAMAGE: [text] = ["unchanged", "garbage", "complete", "torn"]
+
+var _written: [[u8]] = []
+var _flushed: [[u8]] = []
+var _sector_size: i64 = 512
+var _fail_lba: i64 = -1
+var _fail_left: i64 = 0
+var _damage: text = ""
+var _failed: i64 = 0
+
+struct FaultDevice:
+    blocks: i64
+
+fn damaged(old: [u8], new: [u8], kind: text) -> [u8]:
+    if kind == "unchanged": return old
+    if kind == "complete": return new
+    var out: [u8] = []
+    for i in 0..new.len():
+        if kind == "torn":
+            out.push(if i < 40: new[i] else: old[i])
+        else:
+            out.push(0xA5u8)
+    out
+
+impl BlockDevice for FaultDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba as i64 >= self.blocks: return Err("range")
+        Ok(_written[lba as i64])
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val at = lba as i64
+        if at >= self.blocks: return Err("range")
+        if at == _fail_lba and _fail_left != 0:
+            _fail_left = _fail_left - 1
+            _failed = _failed + 1
+            _written[at] = damaged(_written[at], data, _damage)
+            return Err("injected")
+        _written[at] = data
+        Ok(true)
+    fn sector_size() -> u32:
+        _sector_size as u32
+    me fn flush() -> Result<bool, text>:
+        _flushed = _written
+        Ok(true)
+
+fn fresh(sector_size: i64) -> DbFsDriver:
+    var zero: [u8] = []
+    for i in 0..sector_size: zero.push(0u8)
+    _written = []
+    for i in 0..BLOCKS: _written.push(zero)
+    _flushed = _written
+    _sector_size = sector_size
+    _fail_lba = -1
+    _failed = 0
+    DbFsDriver.open_on_device(FaultDevice(blocks: BLOCKS), 0, BLOCKS).unwrap()
+
+fn fail_writes(lba: i64, count: i64, damage: text):
+    """The next `count` writes to `lba` fail; -1 means all of them."""
+    _fail_lba = lba
+    _fail_left = count
+    _damage = damage
+    _failed = 0
+
+fn put(driver: DbFsDriver, path: text, content: text) -> bool:
+    val opened = driver.open_path(Path(raw: path), OpenFlags.create_write())
+    if opened.is_err(): return false
+    val written = driver.write_handle(opened.unwrap(), content)
+    driver.close_handle(opened.unwrap()).unwrap()
+    written.is_ok()
+
+fn append(driver: DbFsDriver, path: text, content: text) -> bool:
+    val handle = driver.open_path(Path(raw: path), OpenFlags.create_write()).unwrap()
+    val size = driver.stat_path(Path(raw: path)).unwrap().size
+    val written = driver.pwrite_bytes_handle(handle, size, text_to_bytes(content))
+    driver.close_handle(handle).unwrap()
+    written.is_ok()
+
+fn sync(driver: DbFsDriver, path: text) -> Result<(), FsError>:
+    val handle = driver.open_path(Path(raw: path), OpenFlags.read_only()).unwrap()
+    val synced = driver.fsync(handle)
+    driver.close_handle(handle).unwrap()
+    synced
+
+fn state(driver: DbFsDriver, paths: [text]) -> text:
+    var out: [text] = []
+    for path in paths:
+        val stat = driver.stat_path(Path(raw: path))
+        if stat.is_err():
+            out.push("-")
+        else:
+            val handle = driver.open_path(Path(raw: path), OpenFlags.read_only()).unwrap()
+            val content = driver.read_handle(handle, stat.unwrap().size)
+            driver.close_handle(handle).unwrap()
+            out.push(if content.is_err(): "unreadable" else: content.unwrap())
+    out.join(",")
+
+fn after_power_cut(paths: [text]) -> text:
+    """What a new mount shows when only flushed sectors survived."""
+    val kept = _written
+    val kept_left = _fail_left
+    _written = _flushed
+    _fail_left = 0
+    val opened = DbFsDriver.open_on_device(FaultDevice(blocks: BLOCKS), 0, BLOCKS)
+    val shown = if opened.is_err(): "volume does not open" else: state(opened.unwrap(), paths)
+    _written = kept
+    _fail_left = kept_left
+    shown
+
+fn long_name(letter: text) -> text:
+    var name = "/" + letter
+    while name.len() < 200: name = name + "x"
+    name
+
+# After one acknowledged commit in slot 0 the next checkpoint goes to slot 1.
+val SLOT1: i64 = BLOCKS - 1
+
+describe "DBFS fsync after a failed device write":
+    it "keeps the pending checkpoint when its rewrite fails once":
+        for damage in DAMAGE:
+            step("The rewrite of the pending checkpoint fails and leaves the sector {damage}")
+            val driver = fresh(512)
+            expect(put(driver, "/a", "first")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(put(driver, "/b", "second")).to_equal(true)
+            fail_writes(SLOT1, 1, damage)
+            expect(put(driver, "/a", "refused")).to_equal(false)
+            expect(_failed).to_equal(1)
+            expect(state(driver, ["/a", "/b"])).to_equal("first,second")
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(after_power_cut(["/a", "/b"])).to_equal("first,second")
+
+    it "keeps a checkpoint of several hundred bytes in a 4096-byte sector":
+        val paths = [long_name("a"), long_name("b"), long_name("c"), long_name("d")]
+        for damage in DAMAGE:
+            step("Four 200-byte names; the failed rewrite leaves the sector {damage}")
+            val driver = fresh(4096)
+            expect(put(driver, paths[0], "1")).to_equal(true)
+            expect(sync(driver, paths[0]).is_ok()).to_equal(true)
+            for path in paths: expect(put(driver, path, "2")).to_equal(true)
+            fail_writes(SLOT1, 1, damage)
+            expect(put(driver, paths[3], "refused")).to_equal(false)
+            expect(sync(driver, paths[0]).is_ok()).to_equal(true)
+            expect(after_power_cut(paths)).to_equal("2,2,2,2")
+
+    it "does not acknowledge a write that was refused":
+        for damage in DAMAGE:
+            step("No checkpoint is pending; the failed write leaves the sector {damage}")
+            val driver = fresh(512)
+            expect(put(driver, "/a", "first")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            fail_writes(SLOT1, 1, damage)
+            expect(put(driver, "/a", "refused")).to_equal(false)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(after_power_cut(["/a"])).to_equal("first")
+
+    it "keeps acknowledged bytes when an append to their sector fails":
+        for damage in DAMAGE:
+            step("The append shares its sector with acknowledged bytes and leaves it {damage}")
+            val driver = fresh(512)
+            expect(put(driver, "/a", "first")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            val data_lba = _tail_sector("first")
+            fail_writes(data_lba, 1, damage)
+            expect(append(driver, "/a", "+more")).to_equal(false)
+            expect(_failed).to_equal(1)
+            expect(state(driver, ["/a"])).to_equal("first")
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(after_power_cut(["/a"])).to_equal("first")
+
+    it "refuses fsync for as long as the sector cannot be written":
+        for damage in ["garbage", "complete", "torn"]:
+            step("Every write to the checkpoint sector fails and leaves it {damage}")
+            val driver = fresh(512)
+            expect(put(driver, "/a", "first")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(put(driver, "/b", "second")).to_equal(true)
+            fail_writes(SLOT1, -1, damage)
+            expect(put(driver, "/a", "refused")).to_equal(false)
+            expect(sync(driver, "/a").is_err()).to_equal(true)
+            expect(put(driver, "/c", "refused")).to_equal(false)
+            expect(sync(driver, "/a").is_err()).to_equal(true)
+            expect(after_power_cut(["/a", "/b"])).to_equal("first,-")
+
+            step("The device recovers: the same fsync now holds what the driver shows")
+            _fail_left = 0
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(after_power_cut(["/a", "/b"])).to_equal("first,second")
+            expect(put(driver, "/a", "third")).to_equal(true)
+            expect(sync(driver, "/a").is_ok()).to_equal(true)
+            expect(after_power_cut(["/a", "/b"])).to_equal("third,second")
+
+fn _tail_sector(content: text) -> i64:
+    """The data sector that starts with `content`."""
+    val wanted = text_to_bytes(content)
+    for lba in 1..BLOCKS - 2:
+        if _written[lba].slice(0, wanted.len()) == wanted: return lba
+    -1
