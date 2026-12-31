@@ -181,6 +181,13 @@ pub mod gc_flags {
     pub const F64_PACKED: u8 = 0b1000_0000;
 }
 
+/// `HeapHeader::reserved`, every kind of object: some thread's transient scope
+/// or build session owns this object and frees it at its end. Which one is known
+/// only to that thread (`TransientHeapScope::objects`, `SessionHeap::owned`), so
+/// a thread that finds the bit on an object it does not own itself knows that it
+/// cannot keep the object alive. Bits 0-1 and 13-15 have per-kind meanings.
+pub(crate) const HEAP_FLAG_SCOPE_OWNED: u16 = 1 << 12;
+
 impl HeapHeader {
     pub fn new(object_type: HeapObjectType, size: u32) -> Self {
         Self {
