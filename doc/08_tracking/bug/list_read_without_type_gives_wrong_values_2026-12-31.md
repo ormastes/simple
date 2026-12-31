@@ -27,6 +27,11 @@ anywhere in the body: `var r = v[0]`, then `r = t.get(0) ?? []`, then `r` gave t
 A function that returns a number, assigns only numbers and does nothing but read (`len`, an index, arithmetic, loops,
 conditions) makes no copy. Any call, literal of a list, or store in the function brings the copy back.
 
+A `val` is copied too when its place can change later: after `val v = self.rows[0]` or `val v = ys[0]` with `var ys`,
+a store `self.rows[0][0] = 50` changed `v` (50 instead of 3). It still shares the list when nothing changes it:
+1,000,000 reads in a loop take 151 MB and 0.47 s, as before.
+Spec: `test/01_unit/compiler/mir/list_read_into_val_native_spec.spl`.
+
 ## 2. A `list` in an `[i64]` place is not checked (repaired)
 
 | Elements | release | repaired |
@@ -44,6 +49,19 @@ The place decides, not the use. `count(xs: [i64])` with `[1, 2, "x"]` gave 3 on 
 that enters a float place and is not used there. A `[u8]` in an `[i64]` place stops too: release read
 `[9, 200, 3]` as `9 25 0`; only its length, and by luck some elements, were right.
 A variable that was declared `list` counts by its declaration, not by the kind recorded last.
+
+## 3. A `list` in a place `[T]` of another type (a warning, or an error)
+
+`[1, 2]` through a `list` in a place `[f64]` prints numbers near 0, and in a place `[text]` nothing.
+A list with elements of the right kind is read right there, and library code does that. So:
+
+- The code shows another kind (a literal or pushes in the same function): `E-LIST-TO-TYPED-LIST`, an error, also for `[i64]`.
+- Nothing shows the kind: `W-LIST-TO-TYPED-LIST` names the type to declare. Not for `[i64]`, where each element is checked at run time.
+  `SIMPLE_MIR_VERIFY_LEVELS=W-LIST-TO-TYPED-LIST=error` makes it an error; it is to become one everywhere.
+
+Slots: argument, declared variable, field in a constructor, result, `return`, assignment to a declared variable,
+the payload of a `match`, and a trait method. `web_framework/auth_middleware.spl` and `web_framework/rbac.spl` declare their claims now.
+Spec: `test/01_unit/compiler/mir/list_into_typed_list_spec.spl`.
 
 ## Cost
 
@@ -64,8 +82,17 @@ Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
 
 - A dict out of a `list` is not copied (read in the source, not run).
 - An element store is not checked: `rows.push(v)` or `rows[0] = v` with `rows: [[i64]]` and a `list` of texts.
-- Places of other types, such as `[text]` and `[f64]`, are not checked.
+- Places of other types, such as `[text]` and `[f64]`, give a warning only where nothing shows the kind.
+- No warning yet: `Ok(..)`, `Some(..)`, a part of a tuple or an enum, a field `[T]?`, an element of a list or dict literal,
+  `d.push(..)`, `d[0] = ..`, `c.x = ..`, an arm of `if`, the right side of `??`, and a list read out of a list.
+- Before the warning can be an error: `src/os/crypto/pbkdf2.spl` 83 and 96, `src/os/tls13/hkdf.spl` 136 and 137, and
+  `src/os/crypto/rsa_pss.spl` 210 pass a `list` with the right elements. `src/os` belongs to `ormastes/simple-os`.
 - The copies are never freed, as for the typed form (see Cost). A repair of when lists are freed is prepared elsewhere.
+- A `val` read from a parameter changes when the caller passes the owner beside it: `fn f(xs: list, h: H)` with
+  `val v = xs[0]`, then `h.set(60)`, called as `f(h.rows, h)`. A wrong value, not a memory fault (14 programs under ASan).
+  - `rows: list` with inner lists, `set` does `self.rows[0][0] = n`: `v` is `[60]` instead of `[5]`. The interpreter gives 60 too.
+  - `rows: [R]` with a struct `R`, `set` does `self.rows[0].x = n`: `v.x` is 60 in native code, 5 in the interpreter.
+  - Right: `[[i64]]` and `[[text]]`, and every form where `set` replaces the whole element.
 - `var r = v.get(0) ?? []` shares the list with a typed `v: [[i64]]` too (50 on release). Not a fault of `list`.
 - `var r = [1, 2]`, then `r = t.get(0) ?? []`, then `r` returns the list of `t` itself (77 instead of 20 after a write, on release too).
 - Freestanding targets keep the old behaviour: their runtime has no `rt_value_is_array`.

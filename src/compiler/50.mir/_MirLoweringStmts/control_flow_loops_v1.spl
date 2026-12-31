@@ -4,6 +4,7 @@
 
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.mir._MirLoweringExpr.builtin_method_extras.{dict_any_pair_type_v1}
 use compiler.mir._MirLoweringExpr.optional_record_owner.*
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
@@ -533,7 +534,7 @@ impl MirLowering:
 
     me lower_if(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?) -> LocalId:
         """Lower if expression."""
-        self.lower_if_impl_v1(cond, then_, else_, expected_type, false)
+        self.joined_any_v1(self.lower_if_impl_v1(cond, then_, else_, expected_type, false), expected_type)
 
     me lower_if_impl_v1(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower if expression, omitting an unused Unit join temp only when discarded by lower_stmt."""
@@ -701,6 +702,8 @@ impl MirLowering:
                 val then_promoted = self.promote_presence_join_arm_v1(then_result ?? then_local_fb, effective_expected)
                 val then_plain = self.decode_scalar_call_arm_v1(then_promoted, [], effective_expected, beside.has_plain)
                 var then_local = self.option_beside_absent_arm_v1(then_plain, effective_expected, beside)
+                if val then_type = effective_expected:
+                    then_local = self.join_arm_of_type_v1(then_local, then_type)
                 if val exp_opt_then = effective_expected:
                     then_local = self.coerce_int_option_to_float_option_v1(then_result ?? then_local_fb, then_local, exp_opt_then, then_src_int_opt)
                 b3 = self.builder
@@ -860,7 +863,7 @@ impl MirLowering:
 
     me lower_if_chain(arms: [HirIfArm], else_: HirBlock?, expected_type: HirType?) -> LocalId:
         """Lower a flat ordered if/elif chain to one CFG merge."""
-        self.lower_if_chain_impl_v1(arms, else_, expected_type, false)
+        self.joined_any_v1(self.lower_if_chain_impl_v1(arms, else_, expected_type, false), expected_type)
 
     me lower_if_chain_impl_v1(arms: [HirIfArm], else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower a flat ordered if/elif chain to one CFG merge.
@@ -1980,17 +1983,17 @@ impl MirLowering:
             if val declared_entry_key = dict_key_hir:
                 if val struct_entry_key = self.word_struct_key_mir_type_v1(declared_entry_key):
                     entry_key_field = struct_entry_key
+            var entry_declared_hir: HirType? = dict_any_pair_type_v1(dict_key_hir, dict_value_hir)
             val entry_fields: [MirType] = [
                 entry_key_field,
-                self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
+                if entry_declared_hir.is_some(): MirType.i64() else: self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
             ]
-            var entry_declared_hir: HirType? = None
             if val entry_k = dict_key_hir:
                 if val entry_v = dict_value_hir:
                     if self.native_trait_value_type(entry_v):
                         entry_declared_hir = Some(HirType(kind: HirTypeKind.Tuple([entry_k, entry_v]), span: source_span))
             self.tuple_slot_copy_elided = slot_copy_elided
-            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
+            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir, dict_value_hir)
             self.tuple_slot_copy_elided = false
             return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, entry_declared_hir, None, collection_sym_id)
 
