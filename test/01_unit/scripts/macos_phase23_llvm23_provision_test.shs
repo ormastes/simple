@@ -11,7 +11,6 @@ command -v ruby >/dev/null 2>&1 || {
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-llvm-provision-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/bin"
-mkdir "$tmp/core"
 echo 'llvm bottle' >"$tmp/llvm.tar.gz"
 echo 'lld bottle' >"$tmp/lld.tar.gz"
 unset SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE
@@ -48,8 +47,11 @@ SH
 cat >"$tmp/bin/git" <<'SH'
 #!/bin/sh
 set -eu
-[ "$1" = -C ] && [ "$2" = "$PROVISION_TEST_ROOT/core" ] || exit 71
-case "$3:$4:$5:${6:-}" in
+[ "$1" = -C ] && [ "$2" = "$PROVISION_TEST_ROOT/core" ] && [ -d "$2" ] || exit 71
+case "$3:$4:${5:-}:${6:-}" in
+  init:-q::) : >"$2/.git"; echo init-core >>"$PROVISION_TEST_ROOT/calls" ;;
+  remote:add:origin:https://github.com/Homebrew/homebrew-core)
+    echo remote-core >>"$PROVISION_TEST_ROOT/calls" ;;
   fetch:--depth=1:origin:7383a810b541351e197e114b3de06490b5357dbc)
     echo fetch-core >>"$PROVISION_TEST_ROOT/calls" ;;
   checkout:--detach:FETCH_HEAD:)
@@ -70,7 +72,10 @@ case "$*" in
     ;;
   '--repo homebrew/core') echo "$PROVISION_TEST_ROOT/core" ;;
   'info --json=v2 llvm lld')
-    [ "$(cat "$PROVISION_TEST_ROOT/calls" | tr '\n' ' ')" = 'update fetch-core checkout-core ' ]
+    case "$(tr '\n' ' ' <"$PROVISION_TEST_ROOT/calls")" in
+      'update fetch-core checkout-core '|'update init-core remote-core fetch-core checkout-core ') ;;
+      *) exit 73 ;;
+    esac
     [ "${HOMEBREW_NO_INSTALL_FROM_API:-}" = 1 ]
     [ -f "$PROVISION_TEST_ROOT/core-pinned" ]
     echo info >>"$PROVISION_TEST_ROOT/calls"
@@ -116,6 +121,10 @@ RUBY
 }
 fixture accepted
 PATH="$tmp/bin:$PATH" HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_FORCE_API_AUTO_UPDATE=1 sh "$installer" >"$tmp/out"
+[ "$(tr '\n' ' ' <"$tmp/calls")" = 'update init-core remote-core fetch-core checkout-core info fetch reinstall ' ]
+# With a homebrew/core checkout in place, only the reviewed commit is fetched.
+: >"$tmp/calls"
+PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out"
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch reinstall ' ]
 grep -F 'admitted_bottle=llvm version=23.1.1 revision=1 sha256=4ca75cd' "$tmp/out" >/dev/null
 for mode in stale digest url missing-bottle revision tap; do
