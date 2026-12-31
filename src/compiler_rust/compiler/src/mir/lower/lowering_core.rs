@@ -5745,7 +5745,12 @@ impl<'a> MirLowerer<'a> {
         let rest = &rest[..live];
         let summary = &self.borrow_summary;
         let reads = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
-        let ro = super::array_move::CallFacts::reads_only(&reads);
+        // Every slot on the way to the payload holds its type.
+        let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(payload_ty, true)]);
+        let ro = super::array_move::CallFacts {
+            reads_param_only: &reads,
+            harmless: &harmless,
+        };
         let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
         let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
         let global_reaches = |target: TypeId| self.global_may_reach_type(target);

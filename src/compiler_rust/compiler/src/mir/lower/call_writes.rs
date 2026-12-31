@@ -169,11 +169,12 @@ impl<'a> MirLowerer<'a> {
         holds_none(func.return_type)
             && self.function_writes(&func.name).is_some_and(|writes| {
                 writes.iter().all(|(owner, slot)| {
+                    // The owner may hold a callback or an `any`: only the slot is replaced.
                     holds_none(*slot)
-                        && self.type_span(*owner).is_some_and(|span| {
+                        && self.type_key_and_parts(*owner).is_some_and(|(key, _)| {
                             watched
                                 .iter()
-                                .all(|(w, inside)| w.key != span.key && !(*inside && w.holds.contains(&span.key)))
+                                .all(|(w, inside)| w.key != key && !(*inside && w.holds.contains(&key)))
                         })
                 })
             })
