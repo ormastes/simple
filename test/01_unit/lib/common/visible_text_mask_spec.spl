@@ -55,5 +55,30 @@ describe "visible text mask":
         for ch in TOKEN.chars():
             spelled = spelled + ch + "\u{200B}"
         expect(visible_mask_inline_v1(many + spelled)).to_equal("[REDACTED LINE]")
-        # Beyond the check budget the answer is to withhold.
-        expect(visible_mask_inline_v1("a\u{200B}".repeat(400))).to_equal("[REDACTED LINE]")
+        expect(visible_mask_inline_v1("a\u{200B}".repeat(400))).to_equal("a".repeat(400))
+
+    it "keeps ordinary compiler text around the word token":
+        # @req REPORT-04
+        for plain in ["unexpected token: EOF\nparse_failed at line 3", "expected token: ident\nfound Newline", "unexpected token:\nidentifier",
+            "password:\nprompt shown", "token=eof\ncompiler::parse", "error: https://host:80\nuser@example.com wrote",
+            "Cookie: \nSegfault in main", "in fn check_token\n:: resolve_name"]:
+            expect(visible_mask_v1(plain)).to_equal(plain)
+        for frames in [["parse token: EOF", "parser::parse_expr", "main"], ["lexer::next_token", "::parser::parse_expr", "main"]]:
+            expect(visible_mask_fields_v1(frames)).to_equal(frames)
+
+    it "withholds only the members a split secret is spread over":
+        # @req REPORT-04
+        val block = visible_mask_block_v1(["compiler", HEAD, "", TAIL + "\nmore", "main"])
+        expect(block.members).to_equal(["compiler", "[REDACTED LINE]", "", "[REDACTED LINE]", "main"])
+        for pair in [["api_key=abcd", "1234efgh"], ["token: abc1", "23defghij"], ["authorization:", "Bearer abc123def"], ["https://bob:pa55", "w0rd@host/x"],
+            ["pass", "word=hunter2"], ["key AKIAABCDEFGH", "IJKLMNOP"], ["eyJhbGciOiJIUzI1.eyJzdWIiOi", "IxMjM0NTY3.abcdefgh"]]:
+            expect(visible_mask_block_v1(pair).members).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_block_v1(["a password=x1 b", "r1"]).members).to_equal(["a password=[REDACTED] b", "r1"])
+        # A private key block takes its lines away; the next member stays in place.
+        expect(visible_mask_block_v1(["k\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "main"]).members).to_equal(["k\n[REDACTED PRIVATE KEY]", "main"])
+
+    it "needs the same number of scans however often a text is cut":
+        # @req REPORT-04
+        expect(visible_mask_block_v1(["a"]).scans.count).to_equal(2)
+        expect(visible_mask_block_v1(["a\nb\n".repeat(256)]).scans.count).to_equal(2)
+        expect(visible_mask_block_v1(["a\x01".repeat(500), "token\x01".repeat(200)]).scans.count).to_equal(4)
