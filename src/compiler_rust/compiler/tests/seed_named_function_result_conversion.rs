@@ -14,9 +14,16 @@ use simple_compiler::{hir, mir};
 use simple_parser::Parser;
 use simple_runtime::value::{rt_capture_stdout_start, rt_capture_stdout_stop};
 
-fn run_jit_stdout(source: &str) -> String {
+fn lower_seed_hir(source: &str) -> hir::LowerResult<hir::HirModule> {
     let ast = Parser::new(source).parse().expect("parse");
-    let hir_module = hir::lower(&ast).expect("HIR lower");
+    let mut lowerer = hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    lowerer.lower_module(&ast)
+}
+
+fn run_jit_stdout(source: &str) -> String {
+    let hir_module = lower_seed_hir(source).expect("HIR lower");
     let mir_module = mir::lower_to_mir(&hir_module).expect("MIR lower");
     let mut jit = JitCompiler::new_static().expect("Cranelift JIT");
     jit.compile_module(&mir_module).expect("JIT compile");
@@ -44,7 +51,12 @@ fn assert_interp_jit_parity(source: &str, expected: &str) {
 
 fn assert_hir_e1003(label: &str, source: &str) {
     let ast = Parser::new(source).parse().unwrap_or_else(|e| panic!("{label}: parse failed: {e:?}"));
-    let err = hir::lower(&ast).expect_err(&format!("{label}: expected HIR E1003 refusal, got Ok"));
+    let mut lowerer = hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let err = lowerer
+        .lower_module(&ast)
+        .expect_err(&format!("{label}: expected HIR E1003 refusal, got Ok"));
     let msg = format!("{err}");
     assert!(
         msg.contains(hir::LOWERING_TYPE_ERROR_TAG),
@@ -329,3 +341,136 @@ main()
     .join("\n");
     assert_interp_jit_parity(src, &expected);
 }
+
+#[test]
+fn p1_1_option_dot_and_colon_none_refused_for_non_optional() {
+    let cases = [
+        ("tail_option_dot_none", "fn f() -> i64:\n    Option.None\n"),
+        ("ret_option_dot_none", "fn f() -> i64:\n    return Option.None\n"),
+        ("tail_option_colon_none", "fn f() -> i64:\n    Option::None\n"),
+        ("ret_option_colon_none", "fn f() -> i64:\n    return Option::None\n"),
+        (
+            "if_else_option_dot_none",
+            "fn f(c: bool) -> i64:\n    if c: 1 else: Option.None\n",
+        ),
+        (
+            "if_stmt_option_colon_none",
+            "fn f(c: bool) -> i64:\n    if c:\n        1\n    else:\n        Option::None\n",
+        ),
+    ];
+    for (label, src) in cases {
+        assert_hir_e1003(label, src);
+    }
+    // Valid control: Option.None / Option::None still accepted for i64?
+    let ok_src = r#"
+fn opt_dot() -> i64?:
+    Option.None
+
+fn opt_colon() -> i64?:
+    return Option::None
+
+fn main():
+    print "{opt_dot() ?? -1} {opt_colon() ?? -2}"
+
+main()
+"#;
+    assert_interp_jit_parity(ok_src, "-1 -2");
+}
+
+#[test]
+fn p1_2_nested_some_and_some_none_refused_for_single_optional() {
+    let cases = [
+        ("some_some_i64", "fn f() -> i64?:\n    Some(Some(1))\n"),
+        ("ret_some_some_i64", "fn f() -> i64?:\n    return Some(Some(1))\n"),
+        ("some_opt_var_i64", "fn f(x: i64?) -> i64?:\n    Some(x)\n"),
+        ("ret_some_opt_var_i64", "fn f(x: i64?) -> i64?:\n    return Some(x)\n"),
+        ("some_some_f64", "fn f() -> f64?:\n    Some(Some(3))\n"),
+        ("some_some_bad_text", "fn f() -> i64?:\n    Some(Some(\"bad\"))\n"),
+        ("some_none_i64", "fn f() -> i64?:\n    Some(None)\n"),
+        ("some_nil_i64", "fn f() -> i64?:\n    Some(nil)\n"),
+        ("some_option_dot_none_i64", "fn f() -> i64?:\n    Some(Option.None)\n"),
+        ("option_some_nested", "fn f() -> i64?:\n    Option.Some(Some(1))\n"),
+        ("nested_double_opt_bad_inner", "fn f() -> Option<i64?>:\n    Some(Some(\"bad\"))\n"),
+    ];
+    for (label, src) in cases {
+        assert_hir_e1003(label, src);
+    }
+    // Valid control: nested -> Option<i64?> accepts Some(Some(1)) and Some(None)
+    let ok_src = r#"
+fn nested_some() -> Option<i64?>:
+    Some(Some(1))
+
+fn nested_none() -> Option<i64?>:
+    Some(None)
+
+fn main():
+    val a = nested_some()
+    val b = nested_none()
+    print "{a.is_some()} {b.is_some()}"
+
+main()
+"#;
+    assert_interp_jit_parity(ok_src, "true true");
+}
+
+#[test]
+fn p1_3_block_and_unsafe_block_ending_in_if_stmt_covered_for_all_cases() {
+    // Case 1: integer -> f64 inside `return match` arm and `unsafe:` ending in `if/else` statement
+    let pos_src = r#"
+fn match_block_if_f64(k: i64, c: bool, x: i64) -> f64:
+    return match k:
+        1:
+            if c:
+                x
+            else:
+                2.5
+        _: 4.5
+
+fn unsafe_if_f64(c: bool, x: i64) -> f64:
+    unsafe:
+        if c:
+            x
+        else:
+            2.5
+
+fn match_tail_if_f64(k: i64, c: bool, x: i64) -> f64:
+    match k:
+        1:
+            if c:
+                x
+            else:
+                1
+        _: 4.5
+
+fn main():
+    print "{match_block_if_f64(1, true, 3) == 3.0} {match_block_if_f64(1, false, 3) == 2.5} {match_block_if_f64(0, true, 3) == 4.5}"
+    print "{unsafe_if_f64(true, 3) == 3.0} {unsafe_if_f64(false, 3) == 2.5} {match_tail_if_f64(1, true, 3) == 3.0} {match_tail_if_f64(1, false, 3) == 1.0}"
+
+main()
+"#;
+    assert_interp_jit_parity(pos_src, "true true true\ntrue true true true");
+
+    // Cases 3 & 4: numeric-for-bool and wrong-optional-payload inside `return match` arm / `unsafe:` ending in `if/else` stmt
+    let neg_cases = [
+        (
+            "match_block_if_bool",
+            "fn f(k: i64, c: bool, x: i64) -> bool:\n    return match k:\n        1:\n            if c:\n                x\n            else:\n                false\n        _: true\n",
+        ),
+        (
+            "unsafe_if_bool",
+            "fn f(c: bool, x: i64) -> bool:\n    unsafe:\n        if c:\n            x\n        else:\n            false\n",
+        ),
+        (
+            "match_block_if_opt",
+            "fn f(k: i64, c: bool) -> i64?:\n    return match k:\n        1:\n            if c:\n                \"bad\"\n            else:\n                None\n        _: None\n",
+        ),
+        (
+            "unsafe_if_opt",
+            "fn f(c: bool) -> i64?:\n    unsafe:\n        if c:\n            \"bad\"\n        else:\n            None\n",
+        ),
+    ];
+    for (label, src) in neg_cases {
+        assert_hir_e1003(label, src);
+    }
+}
+

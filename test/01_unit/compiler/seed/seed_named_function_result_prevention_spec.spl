@@ -144,3 +144,50 @@ describe "Seed named function result prevention":
         assert_refused_e1003("bool_opt_i64", "fn f() -> bool?:\n    2\n")
         assert_refused_e1003("some_wrong_payload", "fn f() -> i64?:\n    Some(\"bad\")\n")
         assert_refused_e1003("option_enum_wrong", "fn f() -> Option<i64>:\n    Some(\"bad\")\n")
+
+    it "refuses Option.None/Option::None for non-optional and nested Some/Some(None) for T?":
+        assert_refused_e1003("opt_dot_none_i64", "fn f() -> i64:\n    Option.None\n")
+        assert_refused_e1003("opt_colon_none_i64", "fn f() -> i64:\n    return Option::None\n")
+        assert_refused_e1003("if_opt_dot_none_i64", "fn f(c: bool) -> i64:\n    if c: 1 else: Option.None\n")
+        assert_refused_e1003("some_some_i64", "fn f() -> i64?:\n    Some(Some(1))\n")
+        assert_refused_e1003("some_opt_var_i64", "fn f(x: i64?) -> i64?:\n    Some(x)\n")
+        assert_refused_e1003("some_some_f64", "fn f() -> f64?:\n    Some(Some(3))\n")
+        assert_refused_e1003("some_some_bad", "fn f() -> i64?:\n    Some(Some(\"bad\"))\n")
+        assert_refused_e1003("some_none_i64", "fn f() -> i64?:\n    Some(None)\n")
+
+    it "handles Block and UnsafeBlock ending in statement if across Cases 1, 3, and 4":
+        val path = "build/seed_named_fn_result_prev_block_if.spl"
+        val src = [
+            "fn match_if_f64(k: i64, c: bool, x: i64) -> f64:",
+            "    return match k:",
+            "        1:",
+            "            if c:",
+            "                x",
+            "            else:",
+            "                2.5",
+            "        _: 4.5",
+            "fn unsafe_if_f64(c: bool, x: i64) -> f64:",
+            "    unsafe:",
+            "        if c:",
+            "            x",
+            "        else:",
+            "            2.5",
+            "fn main():",
+            "    print match_if_f64(1, true, 3) == 3.0",
+            "    print match_if_f64(1, false, 3) == 2.5",
+            "    print unsafe_if_f64(true, 3) == 3.0",
+            "    print unsafe_if_f64(false, 3) == 2.5",
+            "main()",
+        ].join("\n")
+        expect(file_write(path, src)).to_equal(true)
+        val expected = "true\ntrue\ntrue\ntrue"
+        val (i_out, _, i_code) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(i_code).to_equal(0)
+        expect(i_out).to_contain(expected)
+        val (j_out, _, j_code) = run_child(STRICT_JIT, path)
+        expect(j_code).to_equal(0)
+        expect(j_out).to_contain(expected)
+        assert_refused_e1003("match_if_bool", "fn f(k: i64, c: bool, x: i64) -> bool:\n    return match k:\n        1:\n            if c:\n                x\n            else:\n                false\n        _: true\n")
+        assert_refused_e1003("unsafe_if_bool", "fn f(c: bool, x: i64) -> bool:\n    unsafe:\n        if c:\n            x\n        else:\n            false\n")
+        assert_refused_e1003("match_if_opt", "fn f(k: i64, c: bool) -> i64?:\n    return match k:\n        1:\n            if c:\n                \"bad\"\n            else:\n                None\n        _: None\n")
+        assert_refused_e1003("unsafe_if_opt", "fn f(c: bool) -> i64?:\n    unsafe:\n        if c:\n            \"bad\"\n        else:\n            None\n")
