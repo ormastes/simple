@@ -628,15 +628,10 @@ impl MirLowering:
         var is_scalar = false
         var is_float = false
         var is_bool = false
-        var is_str = false
+        var keeps_word = false
         match dst_inner.kind:
             case HirTypeKind.Int(bits, signed):
-                if bits == 64 and not signed:
-                    # A `u64?` keeps the tagged word; its readers unbox it.
-                    self.option_value_locals[local.id] = true
-                    self.mark_runtime_value_local(local.id)
-                    self.remember_local_hir_type(local.id, option_type, 2, 0)
-                    return local
+                keeps_word = bits == 64 and not signed
                 decode_type = self.lower_type(dst_inner)
                 is_scalar = true
             case HirTypeKind.Float(_):
@@ -651,10 +646,14 @@ impl MirLowering:
                 decode_type = MirType(kind: MirTypeKind.Char)
                 is_scalar = true
             case HirTypeKind.Str:
-                decode_type = self.bootstrap_text_type()
-                is_str = true
-                is_scalar = true
+                keeps_word = true
             case _: ()
+        if keeps_word:
+            # A `u64?` and a `text?` hold the tagged word; their readers unbox it.
+            self.option_value_locals[local.id] = true
+            self.mark_runtime_value_local(local.id)
+            self.remember_local_hir_type(local.id, option_type, 2, 0)
+            return local
         if not is_scalar:
             return local
         val is_some_op = MirOperand(kind: MirOperandKind.Const(
@@ -699,8 +698,6 @@ impl MirLowering:
         var decoded = if from_any: self.decode_erased_word_v1(tagged_res.unwrap(), decode_type, true) elif is_bool: self.enum_payload_value(tagged_res.unwrap(), decode_type) else: self.decode_runtime_value(tagged_res.unwrap(), decode_type)
         var d = self.builder
         if is_float:
-            decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
-        elif is_str:
             decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
         elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
             decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
@@ -757,7 +754,6 @@ impl MirLowering:
         var needs_encode = false
         var is_float = false
         var is_u64 = false
-        var is_str = false
         match concrete_inner.kind:
             case HirTypeKind.Int(bits, signed):
                 payload_mir = self.lower_type(concrete_inner)
@@ -772,10 +768,6 @@ impl MirLowering:
                 needs_encode = true
             case HirTypeKind.Char:
                 payload_mir = MirType(kind: MirTypeKind.Char)
-                needs_encode = true
-            case HirTypeKind.Str:
-                payload_mir = self.bootstrap_text_type()
-                is_str = true
                 needs_encode = true
             case _: ()
         if not needs_encode:
@@ -821,11 +813,6 @@ impl MirLowering:
             val fval = bf.emit_bitcast(mir_operand_copy(raw_val), MirType.f64())
             self.builder = bf
             tagged_val = self.box_runtime_value(fval)
-        elif is_str:
-            var bs = self.builder
-            val sval = bs.emit_bitcast(mir_operand_copy(raw_val), payload_mir)
-            self.builder = bs
-            tagged_val = self.box_runtime_value(sval)
         else:
             if payload_mir.kind != MirTypeKind.I64:
                 var bi = self.builder
