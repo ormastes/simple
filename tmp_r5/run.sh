@@ -20,3 +20,7 @@ for d in build/test/native_program_run/b_*; do n=${d##*/b_}; [ -x $d/main.exe ] 
   [ $c = 0 ] || { echo "$n: VALGRIND exit $c" >> "$O/results.txt"; head -40 vg.txt | sed "s/^/$n|v /" >> "$O/results.txt"; }
 done
 awk '/\| .* want .* got /{g=index($0," got ");w=index($0," want ");if(substr($0,w+6,g-w-6)==substr($0,g+5))ok++;else{bad++;print "BAD " $0};next} /NO PROGRAM|DIFFERS|VALGRIND|exit [1-9]/{print} END{print "right " ok+0 ", wrong " bad+0}' "$O/results.txt" | tee "$O/summary.txt"
+# Which of the programs' own functions still copy the struct parameter: P holds a dictionary, so its copy calls rt_dict_new.
+for d in build/test/native_program_run/b_[fes]_*; do n=${d##*/b_}; cat $d/main*.ll | awk -v n="$n" '/^define/{f="";if(match($0,/@"?[^( ]+/)){f=substr($0,RSTART+1,RLENGTH-1);gsub(/"/,"",f)};c=0} /call .*rt_dict_new/{c=1} /^}/{if(f ~ /(^|\.|_)(by_push|by_var|by_keep|f)$/)print n, f, (c?"copies":"no-copy")}'; done > "$O/copies.txt"
+echo "=== parameter copies"; awk '{print substr($1,1,1), $2, $3}' "$O/copies.txt" | sort | uniq -c
+mkdir -p "$O/ll"; for n in f_let f_ctor_let f_opt_match_ctor f_global_ctor_let s_keep e_entry; do [ -d build/test/native_program_run/b_$n ] && cat build/test/native_program_run/b_$n/main*.ll > "$O/ll/$n.ll"; done; true
