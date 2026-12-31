@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 9 | 9 | 0 | 0 |
+| 10 | 10 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -58,7 +58,9 @@ output are missing.
 The image is close to the CPU's, not identical:
 - colours may differ by 1 of 255,
 - pixels on the edge of a triangle may go to the other side,
-- triangles that reach behind the camera are cut at the near plane.
+- triangles that reach behind the camera are cut at the near plane,
+- an orthographic camera with a far plane beyond 10000 cannot order meshes that
+  are less than about 0.01 apart. A perspective camera can.
 
 ## Verification guidance and troubleshooting
 | You see | Reason | What to do |
@@ -358,6 +360,41 @@ else:
 
 </details>
 
+#### skips meshes outside the view and draws the others in their own colours
+
+- Attach a box far to the left, then one across the left edge and one in the middle
+- Two boxes are drawn, as on the CPU
+   - Expected: renderer.stats.draw_calls equals `TWICE`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val missing = reason_without_gpu()
+if missing != "":
+    print "not run: {missing}"
+else:
+    step("Attach a box far to the left, then one across the left edge and one in the middle")
+    var scene = scene_with_camera()
+    put_mesh(scene, create_cube(1.0), unlit_material(EngineColor.white()), Vec3(x: -40.0, y: 0.0, z: 6.0))
+    put_mesh(scene, create_cube(2.0), unlit_material(EngineColor.red()), Vec3(x: -4.8, y: 0.0, z: 6.0))
+    put_mesh(scene, create_cube(1.0), unlit_material(EngineColor.green()), Vec3(x: 0.5, y: 0.0, z: 6.0))
+    step("Two boxes are drawn, as on the CPU")
+    expect_same_picture("two of three", scene)
+    match GpuForwardRenderer3D.create(WIDTH, HEIGHT):
+        Err(reason): expect(reason).to_equal("")
+        Ok(renderer):
+            image_from(renderer, scene)
+            expect(renderer.stats.draw_calls).to_equal(TWICE)
+            renderer.destroy()
+```
+
+</details>
+
 #### leaves out triangles that name missing vertices
 
 - Take a box whose last triangle names vertex 9999, and one names -1
@@ -474,8 +511,8 @@ else:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 9 |
-| Active scenarios | 9 |
+| Total scenarios | 10 |
+| Active scenarios | 10 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
