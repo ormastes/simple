@@ -1,0 +1,68 @@
+# Engine3D frame time: engine.render_scene (CPU) against GpuPainter3D (GPU)
+#
+# Times whole frames including the copy into engine.renderer, without a window.
+#   simple compile test/05_perf/graphics_3d/bench_engine3d_gpu_painter.spl --format=native -o bench && ./bench
+
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.units.{Angle}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, create_cube, create_sphere, directional_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D}
+use std.nogc_async_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_async_mut.engine.render.material3d.{phong_material}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.gc_async_mut.engine.core.gpu_painter3d.{GpuPainter3D}
+
+val FRAMES: i64 = 15
+
+fn median(times: [i64]) -> i64:
+    var sorted = times
+    for i in 1..sorted.len():
+        var at = i
+        while at > 0 and sorted[at - 1] > sorted[at]:
+            val swap = sorted[at]
+            sorted[at] = sorted[at - 1]
+            sorted[at - 1] = swap
+            at = at - 1
+    sorted[sorted.len() / 2]
+
+fn measure(name: text, width: i64, height: i64, mesh: MeshData, count: i64):
+    var engine = Engine3D.create_headless(width, height)
+    val camera = engine.create_node("camera")
+    engine.attach_component(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 1.0), width.to_f64() / height.to_f64(), 0.1, 100.0)))
+    val sun = engine.create_node("sun")
+    engine.attach_component(sun, Component3D.Light(data: directional_light(Vec3(x: 0.3, y: -0.4, z: 1.0), EngineColor.white(), 0.8)))
+    for i in 0..count:
+        val node = engine.create_mesh_node("mesh", mesh, phong_material(EngineColor(r: 0.9, g: 0.4, b: 0.2, a: 1.0), 32.0))
+        engine.nodes.set_position(node, Vec3(x: (i % 5 - 2).to_f64() * 1.8, y: (i / 5 % 4).to_f64() * 1.5 - 2.0, z: 8.0))
+    val painter = GpuPainter3D.create(engine)
+    if painter.problem != "":
+        print "{name}: no GPU: {painter.problem}"
+    var line = "{name} {width}x{height}:"
+    for mode in ["cpu", "gpu", "gpu_fixed"]:
+        if mode == "gpu_fixed":
+            if val Some(gpu) = painter.gpu:
+                gpu.fixed_meshes = true
+        var times: [i64] = []
+        var triangles = 0
+        for frame in 0..FRAMES:
+            engine.nodes.set_position(camera, Vec3(x: frame.to_f64() * 0.02, y: 0.0, z: 0.0))
+            val start = time_now_nanos()
+            val stats = if mode == "cpu": engine.render_scene(camera) else: painter.render_scene(engine, camera)
+            times.push((time_now_nanos() - start) / 1000)
+            triangles = stats.triangles
+        line = line + " {mode}_us={median(times)}"
+        if mode == "cpu": line = line + " triangles={triangles}"
+    print line
+    painter.destroy()
+    engine.destroy()
+
+fn main() -> i64:
+    measure("four_boxes", 640, 480, create_cube(1.0), 4)
+    measure("four_boxes", 1920, 1080, create_cube(1.0), 4)
+    measure("balls_20", 640, 480, create_sphere(0.8, 32, 24), 20)
+    measure("balls_20", 1920, 1080, create_sphere(0.8, 32, 24), 20)
+    measure("fine_balls_20", 1920, 1080, create_sphere(0.8, 128, 64), 20)
+    0
