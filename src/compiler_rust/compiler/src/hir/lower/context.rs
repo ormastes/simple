@@ -70,6 +70,9 @@ pub(super) struct FunctionContext {
     /// lowering needs this metadata to preserve Result<T, E>.ok / .err.
     /// Slots keep shadowed bindings distinct.
     pub result_projection_types: HashMap<usize, (TypeId, TypeId)>,
+    /// `val`s that hold a top-level function, or a lambda whose captures no two
+    /// threads can share a part of. Any other function value is refused by `spawn`.
+    pub thread_safe_functions: std::collections::HashSet<usize>,
     /// Declared trait identity of the PAYLOAD of an `Option<Trait>` local
     /// (`reducer: Ident?`), keyed by local slot. Never stored on the optional
     /// local itself (`reducer.is_some()` must not qualify as `Ident.is_some`);
@@ -205,6 +208,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -255,6 +259,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),

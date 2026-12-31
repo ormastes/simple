@@ -2,7 +2,7 @@
 
 - **Id:** native_struct_store_leaks_old_block_2026-12-30
 - **Severity:** P1: memory grows without bound in an ordinary loop
-- **Status:** open (steps one and two in source; step three forms below open)
+- **Status:** open (steps one, two, and three owned/field/deep forms in source; aliased/borrowed container soundness blockers below open)
 
 Native code copies a struct on every store (see native_struct_assignment_shares_value_2026-12-30.md). The copy is a new
 block, the slot is pointed at it, and nothing gives the old block back.
@@ -158,8 +158,54 @@ Reproducer & prevention specs:
 - `test/01_unit/compiler/mir/native_struct_store_step2_repro_spec.spl`
 - `test/01_unit/compiler/mir/native_struct_store_step2_prevention_spec.spl`
 
-## Open: step three
+## Step three: field `self.s = x`, owned container stores (`xs[i] = e`, `list.push(e)`, `[e]`, `d[k] = e`), and `[Struct]`/`Dict` `#deep` refill (2026-12-31)
 
-- `self.s = x` in a method, fields of a class local, fields of a holder from a call, and targets passed to a call;
-- container element/value stores: `xs[i] = e`, `list.push(e)`, `d[k] = e`, `[e]`, and return-value stores;
-- structs containing `Dict` fields or `[Struct]` list fields.
+Implemented in `src/compiler/50.mir/_MirLowering/struct_refill_v2.spl` (wired through
+`returned_struct_free_v1.spl`, `returned_struct_free_arrays_v1.spl`,
+`assignments_v1.spl`, `method_calls_array_ops_v1.spl`,
+`method_calls_collection_literals_v1.spl`, `method_calls_resolution_v1.spl`, and
+`method_calls_literals.spl`):
+
+1. **`self.s = x` (class/struct `me` receiver), `c.s = x` (class local), `holder.s = x` (holder from call/param), and `self.s = S(..)`:**
+   - `try_emit_field_inplace_refill_v3` refills the existing value-struct field block in place (`field_struct_refill`) for flat and `#deep` value structs (excluding structs containing `Dict<K, Struct>` because `mir_copy_dict_value_v1` is shallow), frees temporary literal/call RHS blocks in the refill arm, and credits place sources for `param_copy_free`.
+2. **`xs[i] = e` and `xs[i] = S(..)` on exclusively-owned `[Struct]` arrays:**
+   - `try_emit_array_index_struct_refill_v3` (`arr_struct_refill`) refills elements in place on exclusively-owned local `[Struct]` arrays (`#arr_clear`) and `#deep` struct `[Struct]` fields whose elements are never borrowed whole (`val b = xs[0]`). Stands down for untyped `list`, parameters (`mut xs: [S]`), and arrays with whole-element reads.
+3. **`list.push(e)` (with `.clear()`, overwrite, or scope exit) and `[e]` (loop-local, overwrite, per-call):**
+   - `rsf_ix_push_scan_v3`, `rsf_array_lit_struct_layout_v3`, `rsf_ix_struct_array_extra_events_v3`, and `maybe_free_struct_array_elems_before_clear_v3` reclaim elements and buffers across `.clear()`, `xs = [e]` overwrites, loop-local `[e]`, and per-call `step_lit`/`step_push` (with `param_copy_free` confirmation).
+4. **`d[k] = e`, `d.clear()`, and owned local `Dict<K, Struct>` exit-free:**
+   - `plan_dict_struct_v3` (`#dict:Layout[#deep]`), `try_emit_dict_index_struct_refill_v3` (`dict_struct_refill`), `maybe_free_dict_struct_values_before_clear_v3`, and `emit_free_owned_dict_v3` (`owned_dict_free_do` + `rt_dict_free_deep` guarded by `rt_object_release_ok` and exact-return checks) keep owned `Dict<K, Struct>` loops flat while standing down for shallow-copied, passed, aliased, or element-borrowed dicts.
+5. **`[Struct]` and `Dict<K, V>` (`V` scalar/text or `Struct`) fields inside `#deep` refill & exit-free:**
+   - `emit_deep_refill_struct_array_v3` (`deep_sarr_shrink_body`) and `emit_deep_refill_dict_v3` (`deep_dict_refill_body`) plus deep element/value freeing keep `SArr`, `SDict`, and `SDictS` `q = p` loops flat while standing down if any nested container or struct element is borrowed/replaced/escaped.
+
+### Measured after step three (native LLVM, OptLevel.Speed, C runtime, Linux `x86_64`, `MALLOC_PERTURB_=165`)
+
+| Form | Rounds | Before (3M growth) | After Max RSS (`HARDEN=1`) | Time (`HARDEN=1`) | After Max RSS (`HARDEN=0`) | Time (`HARDEN=0`) |
+|---|---:|---|---:|---:|---:|---:|
+| Control (no struct store) | 1,000,000 | 0.1 MB | 2,264 kB | 0.00 s | 2,216 kB | 0.00 s |
+| `self.s = x` (class `me` method) | 1,000,000 | 786 MB | 2,016 kB | 0.18 s | 1,976 kB | 0.10 s |
+| `self.s = x` (struct `me` method) | 1,000,000 | ~786 MB | 1,972 kB | 0.16 s | 1,912 kB | 0.11 s |
+| `c.s = x` (class local field) | 1,000,000 | 393 MB | 1,964 kB | 0.02 s | 1,964 kB | 0.02 s |
+| `self.s = S(..)` (fresh literal in class `me`) | 1,000,000 | ~393 MB | 1,988 kB | 0.15 s | 1,996 kB | 0.09 s |
+| `xs[i % 2] = e` on owned `[S]` | 1,000,000 | 393 MB | 2,000 kB | 0.03 s | 2,040 kB | 0.03 s |
+| `xs[i % 2] = S(..)` on owned `[S]` | 1,000,000 | ~393 MB | 1,976 kB | 0.16 s | 1,976 kB | 0.10 s |
+| Loop-local `val xs = [e]` | 500,000 | 733 MB | 2,260 kB | 0.11 s | 2,000 kB | 0.09 s |
+| `xs.push(e); ...; xs.clear()` on owned `[S]` | 500,000 | 393 MB | 1,952 kB | 0.08 s | 1,976 kB | 0.06 s |
+| `xs = [e]` overwrite on owned `[S]` | 500,000 | ~393 MB | 2,232 kB | 0.12 s | 2,008 kB | 0.09 s |
+| Per-call `step_lit(e)` (`val xs = [e]`) | 500,000 | ~733 MB | 2,024 kB | 0.20 s | 1,952 kB | 0.14 s |
+| Per-call `step_push(e)` (`xs.push(e)`) | 500,000 | ~393 MB | 2,220 kB | 0.20 s | 1,996 kB | 0.16 s |
+| `d["k"] = e` overwrite on owned `Dict<text, S>` | 500,000 | 393 MB | 1,944 kB | 0.03 s | 1,976 kB | 0.04 s |
+| `d["k"] = S(..); d.clear()` on owned `Dict<text, S>` | 300,000 | ~393 MB | 2,296 kB | 0.08 s | 1,952 kB | 0.06 s |
+| Loop-local `var d: Dict<text, S> = {}; d["k"] = e` | 300,000 | ~393 MB | 2,212 kB | 0.12 s | 1,960 kB | 0.10 s |
+| `#deep` `SArr(items: [S], n)`: `q = p; q.items.push(S(..))` | 300,000 | ~740 MB | 1,972 kB | 0.06 s | 1,996 kB | 0.04 s |
+| `#deep` `SDict(m: Dict<text, i64>, n)`: `q = p` | 300,000 | ~687 MB | 2,000 kB | 0.06 s | 1,952 kB | 0.06 s |
+| `#deep` `SDictS(m: Dict<text, S>, n)`: `q = p; q.m["b"] = S(..)` | 300,000 | ~740 MB | 2,228 kB | 0.19 s | 2,008 kB | 0.14 s |
+
+Reproducer & prevention specs (plus evidence doc `doc/08_tracking/evidence/wE_lane2_struct_store_step3_2026-12-31.md`):
+- `test/01_unit/compiler/mir/native_struct_store_step3_repro_spec.spl`
+- `test/01_unit/compiler/mir/native_struct_store_step3_prevention_spec.spl`
+
+## Open: remaining soundness-blocked sub-forms
+
+- `xs[i] = e` on passed `mut xs: [S]` parameters or `[Struct]` arrays with whole-element borrows (`val b = xs[0]`), blocked on `record_read_shares_v1` borrowing element pointers without copying;
+- `d[k] = e` on shallow-copied, passed, aliased, or element-borrowed `Dict<K, Struct>` containers (and `self.s = x` when `S` holds a `Dict<K, Struct>` field), blocked on `mir_copy_dict_value_v1` being shallow and `val b = d[k]` borrowing value pointers;
+- targets passed to a call and non-owned return-value stores.

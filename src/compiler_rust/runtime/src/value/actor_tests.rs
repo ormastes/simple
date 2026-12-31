@@ -255,14 +255,13 @@ fn test_actor_join() {
     assert!(ACTOR_RAN.load(Ordering::SeqCst));
 }
 
+// join of a value that is no actor ends the process: covered by
+// test/01_unit/compiler/seed/seed_jit_spawn_caller_values_spec.spl
 #[test]
-fn test_actor_join_invalid_actor() {
-    // Try to join non-actor value
-    let not_an_actor = RuntimeValue::from_int(42);
-    let result = rt_actor_join(not_an_actor);
-
-    // Should return 0 for failure
-    assert_eq!(result, 0);
+fn test_actor_join_twice_succeeds() {
+    let actor = rt_actor_spawn(flag_setting_actor as *const () as u64, RuntimeValue::NIL);
+    assert_eq!(rt_actor_join(actor), 1);
+    assert_eq!(rt_actor_join(actor), 1);
 }
 
 #[test]

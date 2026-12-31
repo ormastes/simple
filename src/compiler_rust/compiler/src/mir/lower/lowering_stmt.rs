@@ -5514,7 +5514,7 @@ impl<'a> MirLowerer<'a> {
     /// so loop exit / `break` / `return` / example exit can free every copied
     /// element cleanly once (and skip freeing if empty or already reclaimed by
     /// a transient scope).
-    fn emit_snapshot_struct_elements(
+    pub(super) fn emit_snapshot_struct_elements(
         &mut self,
         snapshot: VReg,
         element_ty: TypeId,
