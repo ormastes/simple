@@ -1,0 +1,394 @@
+# Values of the struct stores in test/01_unit/compiler/backend/k1_jit_struct_assign_refill_exec_spec.spl, built natively.
+struct S:
+    a: i64
+    b: i64
+struct F:
+    x: f64
+    k: i64
+    on: bool
+struct H:
+    s: S
+    n: i64
+struct T:
+    name: text
+    k: i64
+struct O:
+    s: S?
+struct G<T>:
+    v: T
+    k: i64
+struct L:
+    xs: [i64]
+    d: Dict<text, i64>
+class Keep:
+    var s: S
+
+trait Shape:
+    fn area() -> i64
+struct Dot:
+    x: i64
+struct Box:
+    x: i64
+    y: i64
+impl Shape for Dot:
+    fn area() -> i64: self.x
+impl Shape for Box:
+    fn area() -> i64: 100 + self.x * 10 + self.y
+
+# refills a local and leaves the source alone
+fn case_1() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        f = e
+        f.a = i
+        t = t + e.a + f.a + f.b
+        i = i + 1
+    t
+
+# refills a struct field and leaves the source alone
+fn case_2() -> i64:
+    var e = S(a: 1, b: 2)
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        h.s = e
+        h.s.a = i
+        t = t + e.a + h.s.a + h.s.b
+        i = i + 1
+    t
+
+# keeps the first source apart when the target was made from it
+fn case_3() -> i64:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 5, b: 6)
+    var h = H(s: e, n: 0)
+    h.s = g
+    h.s.a = 9
+    h.s = g
+    h.s.b = 8
+    e.a * 1000 + e.b * 100 + g.a * 10 + g.b + h.s.a * 10000 + h.s.b * 100000
+
+# copies floats and flags, and text by the rule of a field store
+fn case_4() -> i64:
+    var e = F(x: 2.5, k: 3, on: true)
+    var f = F(x: 0.0, k: 0, on: false)
+    var u = T(name: "one", k: 1)
+    var v = T(name: "two", k: 2)
+    var t = 0
+    var i = 0
+    while i < 10:
+        f = e
+        f.k = i
+        v = u
+        v.k = i
+        if f.on and f.x == 2.5 and v.name == "one" and u.k == 1: t = t + e.k + f.k
+        i = i + 1
+    t
+
+# refills from a source made anew in each round
+fn case_5() -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 10:
+        var e = S(a: i, b: 1)
+        f = e
+        f.b = 5
+        t = t + e.a + e.b * 10 + f.a + f.b
+        i = i + 1
+    t * 10 + f.a
+
+# refills in both arms, after a break and in a returned local
+fn pick(n: i64) -> S:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 3, b: 4)
+    var f = S(a: 0, b: 0)
+    var i = 0
+    while true:
+        if i % 2 == 0: f = e
+        else: f = g
+        f.b = f.b + i
+        if i == n: break
+        i = i + 1
+    f
+fn case_6() -> i64:
+    val x = pick(4)
+    val y = pick(5)
+    x.a * 1000 + x.b * 100 + y.a * 10 + y.b
+
+# refills from list elements, and keeps them
+fn case_7() -> i64:
+    var xs = [S(a: 1, b: 2), S(a: 3, b: 4)]
+    var best = xs[0]
+    var t = 0
+    var i = 0
+    while i < 10:
+        best = xs[i % 2]
+        t = t + best.a
+        best.a = 50
+        i = i + 1
+    t * 100 + xs[0].a * 10 + xs[1].a
+
+# takes a new block after a store it did not make
+fn mk(i: i64) -> S: S(a: i, b: i)
+fn case_8() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 4:
+        f = e
+        f.a = 10
+        t = t + f.a + f.b
+        f = mk(i)
+        f.b = 7
+        t = t + f.a + f.b
+        i = i + 1
+    t * 10 + e.a
+
+# refuses a struct with a struct inside, and both sides stay apart
+fn case_9() -> i64:
+    var p = H(s: S(a: 1, b: 2), n: 3)
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < 10:
+        q = p
+        q.s.a = i
+        t = t + p.s.a + q.s.a + q.n
+        i = i + 1
+    p.s.b = 7
+    t * 100 + p.s.b * 10 + q.s.b
+
+# refuses a struct with a list or dict inside, and both sides stay apart
+fn case_10() -> i64:
+    var p = L(xs: [1, 2], d: {"k": 1})
+    var q = L(xs: [0], d: {})
+    var i = 0
+    while i < 3:
+        q = p
+        q.xs.push(i)
+        q.d["k"] = 5
+        i = i + 1
+    p.xs.push(9)
+    p.xs.push(9)
+    p.xs.len() * 100 + q.xs.len() * 10 + (p.d["k"] ?? 0)
+
+# refuses a list element, also one read into another name
+fn case_11() -> i64:
+    var e = S(a: 1, b: 2)
+    var xs = [S(a: 3, b: 4)]
+    val b = xs[0]
+    xs[0] = e
+    xs[0].a = 9
+    b.a * 100 + e.a * 10 + xs[0].a
+
+# refuses a field that was read into another name
+fn case_12() -> i64:
+    var e = S(a: 1, b: 2)
+    var h = H(s: S(a: 3, b: 4), n: 0)
+    h.s = e
+    val b = h.s
+    e.a = 5
+    h.s = e
+    h.s.b = 9
+    b.a * 100 + b.b * 10 + h.s.a
+
+# refuses a target a closure captures
+fn case_13() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    val g = \: f.a
+    f = e
+    f.b = 9
+    e.b * 10 + g() * 0 + f.b
+
+# refuses a target stored in a list or a class instance
+fn case_14() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    var g = S(a: 5, b: 6)
+    var xs: [S] = []
+    xs.push(f)
+    var k = Keep(s: g)
+    f = e
+    f.b = 9
+    g = e
+    g.b = 8
+    xs[0].a * 1000 + xs[0].b * 100 + k.s.a * 10 + k.s.b
+
+# refuses a target passed to a call, also from its own new value
+fn next(p: S) -> S: S(a: p.a + 1, b: p.b)
+fn look(p: S) -> i64: p.a
+fn case_15() -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 3, b: 4)
+    var g = S(a: 7, b: 8)
+    f = next(f)
+    f.b = 5
+    g = e
+    g.b = look(g)
+    f.a * 1000 + f.b * 100 + g.a * 10 + g.b
+
+# refuses a store of the target into itself
+fn case_16() -> i64:
+    var f = S(a: 3, b: 4)
+    var h = H(s: S(a: 5, b: 6), n: 0)
+    f = f
+    f.a = 1
+    h.s = h.s
+    h.s.a = 2
+    f.a * 1000 + f.b * 100 + h.s.a * 10 + h.s.b
+
+# refuses an optional payload and a generic struct
+fn case_17() -> i64:
+    var e = S(a: 1, b: 2)
+    var o = O(s: Some(S(a: 3, b: 4)))
+    var p = G<i64>(v: 5, k: 6)
+    var q = G<i64>(v: 0, k: 0)
+    o.s = Some(e)
+    q = p
+    q.k = 7
+    e.a * 1000 + p.v * 100 + p.k * 10 + q.k
+
+# refuses a parameter and a module variable
+var shared: S = S(a: 0, b: 0)
+fn change(p: S, e: S) -> i64:
+    var q = p
+    shared = e
+    shared.b = 9
+    q.a + e.b * 10
+fn case_18() -> i64:
+    change(S(a: 3, b: 4), S(a: 1, b: 2)) + shared.b * 100
+
+# refuses a field of an object another road reaches
+val home: Keep = Keep(s: S(a: 0, b: 0))
+fn reach() -> Keep: home
+fn read() -> S: home.s
+fn boxed() -> T2: T2(s: home.s)
+struct T2:
+    s: S
+fn look_field(p: S, e: S, g: S) -> i64:
+    var m = reach()
+    m.s = e
+    m.s = g
+    p.a * 10 + p.b
+fn case_19() -> i64:
+    var e = S(a: 1, b: 2)
+    var g = S(a: 3, b: 4)
+    var h = reach()
+    var list: [S] = []
+    h.s = e
+    val kept = read()
+    list.push(home.s)
+    val inside = boxed()
+    h.s = g
+    val seen = kept.a * 10 + kept.b
+    val others = list[0].a + list[0].b + inside.s.a + inside.s.b
+    h.s = e
+    val argument = look_field(home.s, g, S(a: 5, b: 6))
+    others * 1000000 + seen * 10000 + argument * 100 + h.s.a * 10 + h.s.b
+
+# every reader of a struct field through one name of an object copies it: 3 stays 3
+fn back(k: Keep) -> S: k.s
+fn change_field(k: Keep):
+    k.s.a = 1
+fn replace_whole(k: Keep):
+    k.s = S(a: 1, b: 1)
+fn change_and_read(p: S, k: Keep) -> i64:
+    change_field(k)
+    p.a
+fn replace_and_read(p: S, k: Keep) -> i64:
+    replace_whole(k)
+    p.a
+fn readers(whole: bool) -> text:
+    val home = Keep(s: S(a: 3, b: 4))
+    val name = home.s
+    val returned = back(home)
+    val literal = H(s: home.s, n: 0)
+    val object = Keep(s: home.s)
+    var local = S(a: 0, b: 0)
+    local = home.s
+    var field = H(s: S(a: 0, b: 0), n: 0)
+    field.s = home.s
+    var list: [S] = []
+    list.push(home.s)
+    if whole: replace_whole(home)
+    else: change_field(home)
+    val other = Keep(s: S(a: 3, b: 4))
+    val argument = if whole: replace_and_read(other.s, other) else: change_and_read(other.s, other)
+    "home {home.s.a} name {name.a} returned {returned.a} literal {literal.s.a} object {object.s.a} local {local.a} field {field.s.a} list {list[0].a} argument {argument}"
+
+# refuses a local declared with a trait, an option or any
+fn case_20_trait(big: bool) -> Shape:
+    val e = Box(x: 2, y: 3)
+    var f: Shape = Dot(x: 1)
+    if big: f = e
+    f
+fn case_20_option(set: bool) -> S?:
+    val e = S(a: 4, b: 5)
+    var f: S? = S(a: 6, b: 7)
+    if set: f = e
+    f
+fn case_20_any(set: bool) -> any:
+    val e = S(a: 8, b: 9)
+    var f: any = S(a: 1, b: 2)
+    if set: f = e
+    f
+fn case_20() -> text:
+    var seen = ""
+    for flag in [false, true]:
+        val option = case_20_option(flag)
+        val whatever: S = case_20_any(flag) as S
+        seen = seen + "{case_20_trait(flag).area()} {if val o = option: o.a else: 0} {whatever.b};"
+    seen
+
+struct Wide:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+# a larger struct in between does not land in the block of the smaller one
+fn case_21() -> text:
+    val e = S(a: 1, b: 2)
+    val w = Wide(a: 3, b: 4, c: 5, d: 6)
+    var f = S(a: 0, b: 0)
+    var seen = ""
+    for i in 0..3:
+        f = e
+        val behind = S(a: 7, b: 8)
+        f = w
+        seen = seen + "{f.a} {f.b} {behind.a} {behind.b} {e.a} {w.d};"
+    f = e
+    seen + "{f.a} {f.b}"
+
+fn main() -> i64:
+    print "refills a local and leaves the source alone: {case_1()}"
+    print "refills a struct field and leaves the source alone: {case_2()}"
+    print "keeps the first source apart when the target was made from it: {case_3()}"
+    print "copies floats and flags, and text by the rule of a field store: {case_4()}"
+    print "refills from a source made anew in each round: {case_5()}"
+    print "refills in both arms, after a break and in a returned local: {case_6()}"
+    print "refills from list elements, and keeps them: {case_7()}"
+    print "takes a new block after a store it did not make: {case_8()}"
+    print "refuses a struct with a struct inside, and both sides stay apart: {case_9()}"
+    print "refuses a struct with a list or dict inside, and both sides stay apart: {case_10()}"
+    print "refuses a list element, also one read into another name: {case_11()}"
+    print "refuses a field that was read into another name: {case_12()}"
+    print "refuses a target a closure captures: {case_13()}"
+    print "refuses a target stored in a list or a class instance: {case_14()}"
+    print "refuses a target passed to a call, also from its own new value: {case_15()}"
+    print "refuses a store of the target into itself: {case_16()}"
+    print "refuses an optional payload and a generic struct: {case_17()}"
+    print "refuses a parameter and a module variable: {case_18()}"
+    print "refuses a field of an object another road reaches: {case_19()}"
+    print "refuses a local declared with a trait, an option or any: {case_20()}"
+    print "a larger struct in between keeps its own block: {case_21()}"
+    print "readers after a field change: {readers(false)}"
+    print "readers after a whole store: {readers(true)}"
+    0
