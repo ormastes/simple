@@ -1,0 +1,214 @@
+#![allow(primitive_api)] # Raw JIT handles, module ids and status codes of the seed IR-entry externs
+# Purpose and audience: parity of JIR linear memory in native code with the
+# WebAssembly interpreter tier, for engineers lowering a language to JIR.
+# @tag:in-development
+# Tracks: TODO 665 - needs a seed whose jit_jir.rs lowers memory opcodes; an
+# older seed refuses each module here with E-JIR-020.
+# @cover src/lib/common/exec_contract/jir_v1.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (section 8)
+
+"""
+JIR Linear Memory Parity Specification
+
+Each access runs twice: as a one-instruction WebAssembly function in the
+interpreter (`wasm_invoke`) and as a one-instruction JIR function compiled on a
+fuelled sandbox handle. Both start from the same zeroed memory and get the same
+call sequence, so status and value must agree on every call, traps included.
+
+| case | address, offset |
+|---|---|
+| last byte range in memory | address + offset + width = length |
+| one byte past the end | address + offset + width = length + 1 |
+| 32-bit wrap | address 0xFFFFFFFF or 0x80000000, offset up to 0xFFFFFFFF |
+| empty memory | every access |
+
+Run: `simple test test/01_unit/jit/jir_memory_parity_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.exec_contract.jir_v1.*
+use std.jit.sandboxed_jit.{SandboxedJitModule}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{
+    WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, WASM_STATUS_OK
+}
+
+struct Access:
+    jir_op: i64
+    wasm_op: i64
+    value_type: i64
+    is_store: bool
+
+fn load_op(jir_op: i64, wasm_op: i64, value_type: i64) -> Access:
+    Access(jir_op: jir_op, wasm_op: wasm_op, value_type: value_type, is_store: false)
+
+fn store_op(jir_op: i64, wasm_op: i64, value_type: i64) -> Access:
+    Access(jir_op: jir_op, wasm_op: wasm_op, value_type: value_type, is_store: true)
+
+# Function 0 writes 64 bits at any address, function 1 reads them back.
+fn accesses() -> [Access]:
+    [store_op(JIR_OP_I64_STORE, 0x37, JIR_TYPE_I64), load_op(JIR_OP_I64_LOAD, 0x29, JIR_TYPE_I64),
+        load_op(JIR_OP_I32_LOAD, 0x28, JIR_TYPE_I32), load_op(JIR_OP_F64_LOAD, 0x2B, JIR_TYPE_F64),
+        load_op(JIR_OP_I32_LOAD8_S, 0x2C, JIR_TYPE_I32), load_op(JIR_OP_I32_LOAD8_U, 0x2D, JIR_TYPE_I32),
+        load_op(JIR_OP_I32_LOAD16_S, 0x2E, JIR_TYPE_I32), load_op(JIR_OP_I32_LOAD16_U, 0x2F, JIR_TYPE_I32),
+        load_op(JIR_OP_I64_LOAD8_S, 0x30, JIR_TYPE_I64), load_op(JIR_OP_I64_LOAD8_U, 0x31, JIR_TYPE_I64),
+        load_op(JIR_OP_I64_LOAD16_S, 0x32, JIR_TYPE_I64), load_op(JIR_OP_I64_LOAD16_U, 0x33, JIR_TYPE_I64),
+        load_op(JIR_OP_I64_LOAD32_S, 0x34, JIR_TYPE_I64), load_op(JIR_OP_I64_LOAD32_U, 0x35, JIR_TYPE_I64),
+        store_op(JIR_OP_I32_STORE, 0x36, JIR_TYPE_I32), store_op(JIR_OP_F64_STORE, 0x39, JIR_TYPE_F64),
+        store_op(JIR_OP_I32_STORE8, 0x3A, JIR_TYPE_I32), store_op(JIR_OP_I32_STORE16, 0x3B, JIR_TYPE_I32),
+        store_op(JIR_OP_I64_STORE8, 0x3C, JIR_TYPE_I64), store_op(JIR_OP_I64_STORE16, 0x3D, JIR_TYPE_I64),
+        store_op(JIR_OP_I64_STORE32, 0x3E, JIR_TYPE_I64)]
+
+fn signature_of(access: Access) -> JirSignature:
+    if access.is_store:
+        return JirSignature(params: [JIR_TYPE_I32, access.value_type], result: JIR_TYPE_UNIT)
+    JirSignature(params: [JIR_TYPE_I32], result: access.value_type)
+
+fn jir_bytes(offset: i64, pages: i64) -> [u8]:
+    var signatures: [JirSignature] = []
+    var functions: [JirFunction] = []
+    for access in accesses():
+        val index = signatures.len()
+        signatures.push(signature_of(access))
+        if access.is_store:
+            functions.push(JirFunction(signature: index, locals: [],
+                blocks: [JirBlock(insts: [jir_store(access.jir_op, 0, 1, offset)], term: jir_ret_unit())], entry_counter: false))
+        else:
+            functions.push(JirFunction(signature: index, locals: [access.value_type],
+                blocks: [JirBlock(insts: [jir_load(access.jir_op, 1, 0, offset)], term: jir_ret(1))], entry_counter: false))
+    signatures.push(JirSignature(params: [], result: JIR_TYPE_I32))
+    functions.push(JirFunction(signature: accesses().len(), locals: [JIR_TYPE_I32],
+        blocks: [JirBlock(insts: [jir_memory_size(0)], term: jir_ret(0))], entry_counter: false))
+    val module = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+        signatures: signatures, functions: functions)
+    val memories = [JirMemory(min_pages: pages, max_pages: pages)]
+    expect(jir_validate_with_memory(module, [], memories, jir_limits_hard())).to_equal(0)
+    jir_encode_with_memory(module, [], memories)
+
+fn leb(value: i64) -> [i64]:
+    var out: [i64] = []
+    var rest = value
+    while rest > 127:
+        out.push(((rest & 127) | 128))
+        rest = rest >> 7
+    out.push(rest)
+    out
+
+fn joined(left: [i64], right: [i64]) -> [i64]:
+    var out = left
+    for byte in right:
+        out.push(byte)
+    out
+
+fn section(id: i64, payload: [i64]) -> [i64]:
+    joined(joined([id], leb(payload.len())), payload)
+
+fn wasm_type(code: i64) -> i64:
+    if code == JIR_TYPE_I32: return 0x7F
+    if code == JIR_TYPE_I64: return 0x7E
+    0x7C
+
+fn body(code: [i64]) -> [i64]:
+    joined(leb(code.len()), code)
+
+# The same functions, in the same order, as a WebAssembly module.
+fn wasm_bytes(offset: i64, pages: i64) -> [i64]:
+    val count = accesses().len() + 1
+    var types = leb(count)
+    var functions = leb(count)
+    var code = leb(count)
+    var index = 0
+    for access in accesses():
+        functions = joined(functions, leb(index))
+        index = index + 1
+        # no locals; local.get 0
+        var insts: [i64] = [0, 0x20, 0]
+        if access.is_store:
+            types = joined(types, [0x60, 2, 0x7F, wasm_type(access.value_type), 0])
+            insts = joined(insts, [0x20, 1])
+        else:
+            types = joined(types, [0x60, 1, 0x7F, 1, wasm_type(access.value_type)])
+        # opcode, alignment 2^0, offset, end
+        insts = joined(insts, [access.wasm_op, 0])
+        insts = joined(joined(insts, leb(offset)), [0x0B])
+        code = joined(code, body(insts))
+    types = joined(types, [0x60, 0, 1, 0x7F])
+    functions = joined(functions, leb(index))
+    code = joined(code, body([0, 0x3F, 0, 0x0B]))
+    var out: [i64] = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    out = joined(out, section(1, types))
+    out = joined(out, section(3, functions))
+    out = joined(out, section(5, joined([1, 0], leb(pages))))
+    joined(out, section(10, code))
+
+# [status, value] with status 3 for an out-of-bounds trap, as JIR reports it.
+fn interpret(mut inst: WasmInstance, function: i64, args: [i64]) -> [i64]:
+    if wasm_invoke(inst, function, args) == WASM_STATUS_OK:
+        if inst.results.len() == 0: return [0, 0]
+        return [0, inst.results[0]]
+    if inst.trap == "out of bounds memory access": return [JIR_TRAP_MEMORY_OUT_OF_BOUNDS, 0]
+    [-99, 0]
+
+# Runs one call sequence on both tiers. Returns how many calls agreed (negative
+# at the first difference) and how many of them trapped.
+fn compare(offset: i64, pages: i64, addresses: [i64]) -> [i64]:
+    var inst = wasm_instance_new(wasm_decode_module(wasm_bytes(offset, pages)))
+    expect(wasm_instance_initialize(inst)).to_equal("")
+    var native = SandboxedJitModule.compile_jir("", 1, jir_bytes(offset, pages), [], 100000000, 0, 0)
+    expect(native.error).to_equal("")
+    if not native.is_ready(): return [-1, 0]
+    var agreed = 0
+    var trapped = 0
+    val all = accesses()
+    # every store, then a read-back of all widths after each one
+    for address in addresses:
+        for writer in 0..all.len():
+            if all[writer].is_store:
+                val value = if all[writer].value_type == JIR_TYPE_I32: -2121141256 + writer else: -9114861777597660808 + writer
+                var calls: [[i64]] = [[writer, address, value]]
+                for reader in 0..all.len():
+                    if not all[reader].is_store:
+                        calls.push([reader, address])
+                for call in calls:
+                    var args: [i64] = []
+                    for position in 1..call.len():
+                        args.push(call[position])
+                    val want = interpret(inst, call[0], args)
+                    val got = native.call_desc(1, call[0], jir_call_descriptor(signature_of(all[call[0]])), args)
+                    if got != want:
+                        expect("function {call[0]} address {address} offset {offset}: {got}").to_equal("{want}")
+                        return [-2, trapped]
+                    agreed = agreed + 1
+                    if want[0] != 0:
+                        # status 3 alone could also be the sandbox memory budget
+                        expect(native.last_error()).to_equal("jir trap 3")
+                        trapped = trapped + 1
+    val size = jir_call_descriptor(JirSignature(params: [], result: JIR_TYPE_I32))
+    expect(native.call_desc(1, all.len(), size, [])).to_equal([0, pages])
+    expect(interpret(inst, all.len(), [])).to_equal([0, pages])
+    native.close()
+    [agreed, trapped]
+
+describe "JIR linear memory against the interpreter":
+    it "agrees on every width around the end of a one-page memory":
+        # @req REQ-SSPEC-LIB
+        # 8 stores with 13 reads each: 112 calls per address
+        val result = compare(0, 1, [0, 1, 65527, 65528, 65529, 65532, 65533, 65534, 65535, 65536])
+        expect(result[0]).to_equal(1120)
+        # oracle: calls whose last byte is past 65535, per address from 65529:
+        # 18 + 18 + 44 + 44 + 78 + 112
+        expect(result[1]).to_equal(314)
+
+    it "agrees when address plus offset passes the end or 32 bits":
+        # @req REQ-SSPEC-LIB
+        step("a constant offset that reaches the end")
+        expect(compare(65528, 1, [0, 1, 7, 8, -1])[0]).to_equal(560)
+        step("offsets that would wrap a 32-bit sum back into memory always trap")
+        expect(compare(4294967295, 1, [1, 8, -2147483648, -1])).to_equal([448, 448])
+        expect(compare(2147483648, 1, [-2147483648, -2147483647])).to_equal([224, 224])
+
+    it "traps every access of an empty memory":
+        # @req REQ-SSPEC-LIB
+        expect(compare(0, 0, [0, 1, -1])).to_equal([336, 336])

@@ -195,6 +195,9 @@ struct Inner {
     /// Per-instance interned string literals keyed by `(rodata_addr, byte_len)`,
     /// avoiding process-global `STRING_LITERAL_INTERN` pollution across `JITModule::free_memory`.
     literal_cache: HashMap<(usize, u64), RuntimeValue>,
+    /// Linear memory of each compiled JIR module that declares one, by the
+    /// module's serial. Its bytes are charged to `memory_charged`.
+    jir_memories: HashMap<i64, Vec<u8>>,
 }
 
 /// Target resolved for a JIR `SECTION_IMPORTS` `op_id` from the sandbox allow-list.
@@ -1498,6 +1501,169 @@ const SANDBOX_RUNTIME_OVERRIDES: &[(&str, *const u8)] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// JIR linear memory
+// ---------------------------------------------------------------------------
+
+pub(crate) const JIR_MEM_CHECK: &str = "__jir_mem_check";
+pub(crate) const JIR_MEM_LOAD: &str = "__jir_mem_load";
+pub(crate) const JIR_MEM_STORE: &str = "__jir_mem_store";
+pub(crate) const JIR_MEM_SIZE: &str = "__jir_mem_size";
+
+/// Helpers that lowered JIR memory instructions call (jit_jir.rs). Every
+/// parameter and result is one 64-bit word.
+pub(crate) const JIR_MEMORY_HELPERS: &[(&str, *const u8)] = &[
+    (JIR_MEM_CHECK, jir_mem_check as *const u8),
+    (JIR_MEM_LOAD, jir_mem_load as *const u8),
+    (JIR_MEM_STORE, jir_mem_store as *const u8),
+    (JIR_MEM_SIZE, jir_mem_size as *const u8),
+];
+
+/// Bytes `[address + offset, address + offset + width)` of a memory of `len`
+/// bytes, or `None` when the sum overflows or the range ends past `len`.
+pub(crate) fn jir_memory_range(len: usize, address: u64, offset: u64, width: u64) -> Option<std::ops::Range<usize>> {
+    let start = address.checked_add(offset)?;
+    let end = start.checked_add(width)?;
+    if end > len as u64 {
+        return None;
+    }
+    // `end <= len`, so both bounds fit in usize.
+    Some(start as usize..end as usize)
+}
+
+/// Run `f` on one memory of the sandbox whose code is running on this thread.
+/// `f` must not leave the sandbox: the instance lock is held.
+fn with_jir_memory<R>(memory: i64, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
+    CURRENT.with(|current| {
+        let current = current.borrow();
+        let mut inner = lock_unpoisoned(&current.last()?.inner);
+        inner.jir_memories.get_mut(&memory).map(f)
+    })
+}
+
+/// 0 when the access of opcode `op` is in bounds, else the JIR trap code.
+extern "C" fn jir_mem_check(memory: i64, address: i64, offset: i64, op: i64) -> i64 {
+    let in_bounds = with_jir_memory(memory, |bytes| {
+        let (width, _) = super::jit_jir::memory_access_shape(op as u8)?;
+        jir_memory_range(bytes.len(), address as u64, offset as u64, width)
+    });
+    match in_bounds.flatten() {
+        Some(_) => 0,
+        None => super::jit_jir::TRAP_MEMORY_OUT_OF_BOUNDS,
+    }
+}
+
+/// The loaded value: integers extended to 64 bits, an f64 as its bits. The
+/// lowering checks first; an access that is out of bounds all the same leaves
+/// the sandbox here.
+extern "C" fn jir_mem_load(memory: i64, address: i64, offset: i64, op: i64) -> i64 {
+    use super::jit_jir::*;
+    let value = with_jir_memory(memory, |bytes| {
+        let op = op as u8;
+        let (width, _) = memory_access_shape(op)?;
+        let range = jir_memory_range(bytes.len(), address as u64, offset as u64, width)?;
+        let mut word = [0u8; 8];
+        word[..width as usize].copy_from_slice(bytes.get(range)?);
+        let raw = u64::from_le_bytes(word);
+        Some(match op {
+            OP_I32_LOAD8_S | OP_I64_LOAD8_S => i64::from(raw as i8),
+            OP_I32_LOAD16_S | OP_I64_LOAD16_S => i64::from(raw as i16),
+            OP_I32_LOAD | OP_I64_LOAD32_S => i64::from(raw as i32),
+            _ => raw as i64,
+        })
+    });
+    match value.flatten() {
+        Some(value) => value,
+        None => sandbox_raise(TRAP_CODE),
+    }
+}
+
+/// Writes the low bytes of `value`. 0 on success; an access that is out of
+/// bounds writes nothing and answers the JIR trap code.
+extern "C" fn jir_mem_store(memory: i64, address: i64, offset: i64, op: i64, value: i64) -> i64 {
+    let stored = with_jir_memory(memory, |bytes| {
+        let (width, _) = super::jit_jir::memory_access_shape(op as u8)?;
+        let range = jir_memory_range(bytes.len(), address as u64, offset as u64, width)?;
+        bytes
+            .get_mut(range)?
+            .copy_from_slice(&value.to_le_bytes()[..width as usize]);
+        Some(())
+    });
+    match stored.flatten() {
+        Some(()) => 0,
+        None => super::jit_jir::TRAP_MEMORY_OUT_OF_BOUNDS,
+    }
+}
+
+/// Current length in pages.
+extern "C" fn jir_mem_size(memory: i64) -> i64 {
+    with_jir_memory(memory, |bytes| (bytes.len() / super::jit_jir::JIR_PAGE_BYTES) as i64).unwrap_or(0)
+}
+
+/// Give the module `memory` of an idle instance a zero-filled linear memory,
+/// charged to the memory budgets. `Ok(Err(_))` when it does not fit in them.
+pub(crate) fn sandbox_add_jir_memory(handle: i64, memory: i64, pages: u32) -> Result<Result<(), String>, String> {
+    let sandbox = lock_unpoisoned(&SANDBOXES)
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| format!("rt_jit_compile_ir: invalid JIT handle {handle}"))?;
+    let bytes = pages as usize * super::jit_jir::JIR_PAGE_BYTES;
+    let charge = bytes as i64;
+    let mut inner = lock_unpoisoned(&sandbox.inner);
+    if inner.memory_bytes > 0 && charge > inner.memory_bytes.saturating_sub(inner.memory_charged) {
+        return Ok(Err(format!("{pages} memory page(s) exceed the sandbox memory budget")));
+    }
+    let order = std::sync::atomic::Ordering::Relaxed;
+    let process_limit = PROCESS_MEMORY_LIMIT.load(order);
+    let process_charged = PROCESS_MEMORY_CHARGED.fetch_add(charge, order);
+    if process_limit > 0 && charge > process_limit.saturating_sub(process_charged) {
+        PROCESS_MEMORY_CHARGED.fetch_sub(charge, order);
+        return Ok(Err(format!("{pages} memory page(s) exceed the process memory budget")));
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(bytes).is_err() {
+        PROCESS_MEMORY_CHARGED.fetch_sub(charge, order);
+        return Ok(Err(format!("{pages} memory page(s) could not be allocated")));
+    }
+    data.resize(bytes, 0u8);
+    inner.memory_charged = inner.memory_charged.saturating_add(charge);
+    inner.jir_memories.insert(memory, data);
+    Ok(Ok(()))
+}
+
+/// The linear memories of an instance, in compile order.
+#[cfg(test)]
+pub(crate) fn jir_memory_snapshot(handle: i64) -> Vec<Vec<u8>> {
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&handle).cloned().expect("sandbox");
+    let inner = lock_unpoisoned(&sandbox.inner);
+    let mut memories: Vec<(&i64, &Vec<u8>)> = inner.jir_memories.iter().collect();
+    memories.sort();
+    memories.into_iter().map(|(_, bytes)| bytes.clone()).collect()
+}
+
+/// Overwrite the only linear memory of an instance.
+#[cfg(test)]
+pub(crate) fn jir_memory_fill(handle: i64, data: &[u8]) {
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&handle).cloned().expect("sandbox");
+    let mut inner = lock_unpoisoned(&sandbox.inner);
+    for bytes in inner.jir_memories.values_mut() {
+        bytes.copy_from_slice(data);
+    }
+}
+
+/// Undo `sandbox_add_jir_memory` for a module that did not compile.
+pub(crate) fn sandbox_drop_jir_memory(handle: i64, memory: i64) {
+    let Some(sandbox) = lock_unpoisoned(&SANDBOXES).get(&handle).cloned() else {
+        return;
+    };
+    let mut inner = lock_unpoisoned(&sandbox.inner);
+    if let Some(data) = inner.jir_memories.remove(&memory) {
+        let charge = data.len() as i64;
+        inner.memory_charged = inner.memory_charged.saturating_sub(charge);
+        PROCESS_MEMORY_CHARGED.fetch_sub(charge, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Host function thunks
 // ---------------------------------------------------------------------------
 
@@ -2159,6 +2325,7 @@ impl Sandbox {
             || self.host_names.iter().any(|h| h == name)
             || is_language_runtime(name)
             || FATAL_RUNTIME.contains(&name)
+            || JIR_MEMORY_HELPERS.iter().any(|(helper, _)| *helper == name)
     }
 }
 
@@ -2259,7 +2426,7 @@ fn build_sandbox_jit(
             host_symbols.push(((*name).to_string(), sandbox_fatal_runtime as *const u8));
         }
     }
-    for &(name, ptr) in SANDBOX_RUNTIME_OVERRIDES {
+    for &(name, ptr) in SANDBOX_RUNTIME_OVERRIDES.iter().chain(JIR_MEMORY_HELPERS) {
         if overridden.insert(name.to_string()) {
             host_symbols.push((name.to_string(), ptr));
         }
@@ -3662,7 +3829,7 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
             "rt_jit_sandbox_cleanup: invalid sandbox handle {handle}"
         )));
     };
-    let (heap, raw_allocs, raw_bytes, builders, literals, jit, charged) = {
+    let (heap, raw_allocs, raw_bytes, builders, literals, jir_memories, jit, charged) = {
         let mut inner = lock_unpoisoned(&sandbox.inner);
         if inner.depth != 0 {
             return Ok(Value::Int(-1));
@@ -3679,6 +3846,7 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
             std::mem::take(&mut inner.raw_bytes_live),
             std::mem::take(&mut inner.string_builders),
             std::mem::take(&mut inner.literal_cache),
+            std::mem::take(&mut inner.jir_memories),
             inner.jit.take(),
             std::mem::take(&mut inner.memory_charged),
         )
@@ -3686,6 +3854,12 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     sandboxes.remove(&handle);
     drop(sandboxes);
     super::jit_jir::forget_handle(handle);
+    // The linear memories were charged by their exact length, so they are
+    // released by it too, not through the allocator reading below.
+    let jir_bytes: i64 = jir_memories.values().map(|bytes| bytes.len() as i64).sum();
+    let charged = charged.saturating_sub(jir_bytes);
+    PROCESS_MEMORY_CHARGED.fetch_sub(jir_bytes, std::sync::atomic::Ordering::Relaxed);
+    drop(jir_memories);
     let before = crate::mem_trace::live();
     for (_, rv) in &literals {
         simple_runtime::value::sandbox_string_set_shared(*rv, false);

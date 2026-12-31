@@ -21,9 +21,21 @@
 //! `branch`, `switch`, `trap`. An `f32` register is a real MIR `F32` local and
 //! an `f32` constant is its exact `f64` widening narrowed back with one cast.
 //! `f32` signature parameters/results (the uniform-i64 call boundary does not
-//! carry f32 yet) and phase-B linear memory keep frozen numbers and are
-//! answered with `E-JIR-900` (valid, not lowered here), never an "invalid"
-//! code.
+//! carry f32 yet) and `f32` loads/stores (an f32 crosses that boundary as a
+//! promoted f64, which does not keep a signalling NaN) keep frozen numbers and
+//! are answered with `E-JIR-900` (valid, not lowered here), never an
+//! "invalid" code.
+//!
+//! Phase B, linear memory (`0x80..=0x98`, `memory.size` `0xA0`), is lowered on
+//! sandbox handles only. A module declares at most one memory; the instance
+//! owns its bytes, zero-filled at `min_pages` when the module compiles and
+//! charged to the instance's memory budget. Generated code never holds the
+//! base address: every access is a call to a bounds-checked helper of
+//! `jit_sandbox_native.rs` that reads the current length, so a wrong lowering
+//! can trap but cannot reach memory outside the instance. An access whose
+//! address + offset + width ends past the length traps with code 3 before it
+//! reads or writes a byte. There is no `memory.grow` opcode. The host fills
+//! and reads a memory through functions the module exports.
 //!
 //! Named seed gaps and how this file closes them (design §8.3):
 //! - MIR has no trap terminator. A trap is lowered to an explicit sequence:
@@ -140,6 +152,40 @@ pub const OP_SELECT: u8 = 0x70;
 pub const OP_CALL: u8 = 0x78;
 pub const OP_HOST_CALL: u8 = 0x79;
 
+// Loads (dst, address i32, offset u32) and stores (address i32, value,
+// offset u32), in the order of the WebAssembly opcodes 0x28..=0x3E.
+pub const OP_I32_LOAD: u8 = 0x80;
+pub const OP_I64_LOAD: u8 = 0x81;
+pub const OP_F32_LOAD: u8 = 0x82;
+pub const OP_F64_LOAD: u8 = 0x83;
+pub const OP_I32_LOAD8_S: u8 = 0x84;
+pub const OP_I32_LOAD8_U: u8 = 0x85;
+pub const OP_I32_LOAD16_S: u8 = 0x86;
+pub const OP_I32_LOAD16_U: u8 = 0x87;
+pub const OP_I64_LOAD8_S: u8 = 0x88;
+pub const OP_I64_LOAD8_U: u8 = 0x89;
+pub const OP_I64_LOAD16_S: u8 = 0x8A;
+pub const OP_I64_LOAD16_U: u8 = 0x8B;
+pub const OP_I64_LOAD32_S: u8 = 0x8C;
+pub const OP_I64_LOAD32_U: u8 = 0x8D;
+pub const OP_I32_STORE: u8 = 0x90;
+pub const OP_I64_STORE: u8 = 0x91;
+pub const OP_F32_STORE: u8 = 0x92;
+pub const OP_F64_STORE: u8 = 0x93;
+pub const OP_I32_STORE8: u8 = 0x94;
+pub const OP_I32_STORE16: u8 = 0x95;
+pub const OP_I64_STORE8: u8 = 0x96;
+pub const OP_I64_STORE16: u8 = 0x97;
+pub const OP_I64_STORE32: u8 = 0x98;
+/// dst (i32): the current length in pages.
+pub const OP_MEMORY_SIZE: u8 = 0xA0;
+
+/// Bytes of one linear-memory page.
+pub const JIR_PAGE_BYTES: usize = 65536;
+/// Largest `min_pages` a module may declare (1 GiB, the cap of the
+/// WebAssembly interpreter tier).
+pub const MAX_MEMORY_PAGES: u32 = 16384;
+
 pub const HOST_EFFECT_ALL: u32 = 0x3F;
 pub const MAX_JIR_CALL_ARGS: usize = 6;
 
@@ -156,6 +202,7 @@ pub const EVIDENCE_ENTRY_COUNTER: u8 = 0x01;
 /// defines the shared table (design §8.5).
 pub const TRAP_DIV_BY_ZERO: i64 = 1;
 pub const TRAP_INT_OVERFLOW: i64 = 2;
+pub const TRAP_MEMORY_OUT_OF_BOUNDS: i64 = 3;
 
 // Stable error codes. Tests and the Simple twin compare these numbers.
 pub const E_TRUNCATED: u16 = 1;
@@ -301,6 +348,9 @@ pub enum JirInst {
     Select { dst: u32, cond: u32, then_reg: u32, else_reg: u32 },
     Call { dst: Option<u32>, callee: u32, args: Vec<u32> },
     HostCall { dst: Option<u32>, import_index: u32, args: Vec<u32> },
+    MemLoad { op: u8, dst: u32, addr: u32, offset: u32 },
+    MemStore { op: u8, addr: u32, value: u32, offset: u32 },
+    MemSize { dst: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +394,8 @@ pub struct JirModule {
     pub host_abi_id: u64,
     pub signatures: Vec<JirSignature>,
     pub imports: Vec<JirImport>,
+    /// `min_pages` of the declared memory.
+    pub memory_pages: Option<u32>,
     pub functions: Vec<JirFunction>,
 }
 
@@ -438,6 +490,22 @@ fn is_float_compare_opcode(op: u8) -> bool {
     (OP_FEQ..=OP_FGE).contains(&op)
 }
 
+/// Width in bytes and value register type of a load or store opcode.
+pub(crate) fn memory_access_shape(op: u8) -> Option<(u64, u8)> {
+    Some(match op {
+        OP_I32_LOAD | OP_I32_STORE => (4, TYPE_I32),
+        OP_I64_LOAD | OP_I64_STORE => (8, TYPE_I64),
+        OP_F32_LOAD | OP_F32_STORE => (4, TYPE_F32),
+        OP_F64_LOAD | OP_F64_STORE => (8, TYPE_F64),
+        OP_I32_LOAD8_S | OP_I32_LOAD8_U | OP_I32_STORE8 => (1, TYPE_I32),
+        OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I32_STORE16 => (2, TYPE_I32),
+        OP_I64_LOAD8_S | OP_I64_LOAD8_U | OP_I64_STORE8 => (1, TYPE_I64),
+        OP_I64_LOAD16_S | OP_I64_LOAD16_U | OP_I64_STORE16 => (2, TYPE_I64),
+        OP_I64_LOAD32_S | OP_I64_LOAD32_U | OP_I64_STORE32 => (4, TYPE_I64),
+        _ => return None,
+    })
+}
+
 fn is_unary_conversion_opcode(op: u8) -> bool {
     matches!(
         op,
@@ -510,24 +578,26 @@ fn decode_imports(payload: &[u8], signature_count: usize) -> JirResult<Vec<JirIm
     Ok(imports)
 }
 
-/// Returns the number of memories after checking their shape.
-fn decode_memories(payload: &[u8]) -> JirResult<u32> {
+/// Returns `min_pages` of the declared memory after checking its shape.
+fn decode_memories(payload: &[u8]) -> JirResult<Option<u32>> {
     let mut r = Reader::new(payload);
     let count = r.u32()?;
     if count > 1 {
         return Err(JirError::new(E_MEMORY, "at most one memory"));
     }
+    let mut memory = None;
     for _ in 0..count {
         let min_pages = r.u32()?;
         let max_pages = r.u32()?;
         if min_pages > max_pages {
             return Err(JirError::new(E_MEMORY, "memory minimum exceeds its maximum"));
         }
+        memory = Some(min_pages);
     }
     if r.remaining() != 0 {
         return Err(JirError::new(E_SECTION_LENGTH, "memories section has trailing bytes"));
     }
-    Ok(count)
+    Ok(memory)
 }
 
 fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirInst> {
@@ -623,6 +693,29 @@ fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirIn
                 args,
             }
         });
+    }
+    if memory_access_shape(op).is_some() {
+        let first = r.u32()?;
+        let second = r.u32()?;
+        let offset = r.u32()?;
+        return Ok(if op < OP_I32_STORE {
+            JirInst::MemLoad {
+                op,
+                dst: first,
+                addr: second,
+                offset,
+            }
+        } else {
+            JirInst::MemStore {
+                op,
+                addr: first,
+                value: second,
+                offset,
+            }
+        });
+    }
+    if op == OP_MEMORY_SIZE {
+        return Ok(JirInst::MemSize { dst: r.u32()? });
     }
     Err(JirError::new(E_OPCODE, format!("unknown opcode 0x{op:02X}")))
 }
@@ -807,7 +900,10 @@ fn inst_def(inst: &JirInst) -> Option<u32> {
         | JirInst::Unary { dst, .. }
         | JirInst::Binary { dst, .. }
         | JirInst::Compare { dst, .. }
-        | JirInst::Select { dst, .. } => Some(*dst),
+        | JirInst::Select { dst, .. }
+        | JirInst::MemLoad { dst, .. }
+        | JirInst::MemSize { dst } => Some(*dst),
+        JirInst::MemStore { .. } => None,
         JirInst::Call { dst, .. } | JirInst::HostCall { dst, .. } => *dst,
     }
 }
@@ -818,7 +914,10 @@ fn inst_uses(inst: &JirInst) -> Vec<u32> {
         | JirInst::ConstI64 { .. }
         | JirInst::ConstF32 { .. }
         | JirInst::ConstF64 { .. }
-        | JirInst::ConstBool { .. } => Vec::new(),
+        | JirInst::ConstBool { .. }
+        | JirInst::MemSize { .. } => Vec::new(),
+        JirInst::MemLoad { addr, .. } => vec![*addr],
+        JirInst::MemStore { addr, value, .. } => vec![*addr, *value],
         JirInst::Copy { src, .. } | JirInst::Unary { src, .. } => vec![*src],
         JirInst::Binary { a, b, .. } | JirInst::Compare { a, b, .. } => vec![*a, *b],
         JirInst::Select {
@@ -891,10 +990,26 @@ fn validate_shape(
     signatures: &[JirSignature],
     functions: &[JirFunction],
     imports: &[JirImport],
+    has_memory: bool,
 ) -> JirResult<()> {
     for block in &function.blocks {
         for inst in &block.insts {
+            let touches_memory = matches!(
+                inst,
+                JirInst::MemLoad { .. } | JirInst::MemStore { .. } | JirInst::MemSize { .. }
+            );
+            if touches_memory && !has_memory {
+                return Err(JirError::new(E_MEMORY, "memory instruction in a module without a memory"));
+            }
             match inst {
+                JirInst::MemLoad { op, dst: value, addr, .. } | JirInst::MemStore { op, addr, value, .. } => {
+                    let Some((_, value_type)) = memory_access_shape(*op) else {
+                        return Err(JirError::new(E_OPCODE, format!("unknown memory opcode 0x{op:02X}")));
+                    };
+                    expect_type(function, *addr, TYPE_I32)?;
+                    expect_type(function, *value, value_type)?;
+                }
+                JirInst::MemSize { dst } => expect_type(function, *dst, TYPE_I32)?,
                 JirInst::ConstI32 { dst, .. } => expect_type(function, *dst, TYPE_I32)?,
                 JirInst::ConstI64 { dst, .. } => expect_type(function, *dst, TYPE_I64)?,
                 JirInst::ConstF32 { dst, .. } => expect_type(function, *dst, TYPE_F32)?,
@@ -1194,7 +1309,10 @@ pub fn lowered_block_count(function: &JirFunction) -> u64 {
                 JirInst::Select { .. } => {
                     count += 3;
                 }
-                JirInst::Call { .. } | JirInst::HostCall { .. } => {
+                JirInst::Call { .. }
+                | JirInst::HostCall { .. }
+                | JirInst::MemLoad { .. }
+                | JirInst::MemStore { .. } => {
                     count += 1;
                     has_call = true;
                 }
@@ -1247,14 +1365,17 @@ fn validate_lowerable(module: &JirModule) -> JirResult<()> {
                         ));
                     }
                 }
+                if let JirInst::MemLoad { op: OP_F32_LOAD, .. } | JirInst::MemStore { op: OP_F32_STORE, .. } = inst {
+                    return Err(JirError::new(E_NOT_LOWERED, "f32 loads and stores are not lowered"));
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Decode and validate a JIR v1 container, allowing imports only when
-/// `allow_imports` is true (used internally for fuelled sandbox handles).
+/// Decode and validate a JIR v1 container, allowing imports and a linear
+/// memory only when `allow_imports` is true (fuelled sandbox handles).
 pub(crate) fn decode_and_validate_with_imports(
     bytes: &[u8],
     limits: &JirLimits,
@@ -1313,9 +1434,9 @@ pub(crate) fn decode_and_validate_with_imports(
         Some(payload) => decode_imports(payload, signatures.len())?,
         None => Vec::new(),
     };
-    let memory_count = match sections.get(&SECTION_MEMORIES) {
+    let memory_pages = match sections.get(&SECTION_MEMORIES) {
         Some(payload) => decode_memories(payload)?,
-        None => 0,
+        None => None,
     };
     let mut functions = decode_functions(functions_payload, &signatures, limits)?;
     if let Some(payload) = sections.get(&SECTION_EVIDENCE) {
@@ -1324,7 +1445,7 @@ pub(crate) fn decode_and_validate_with_imports(
 
     for function in &functions {
         let result = signatures[function.signature as usize].result;
-        validate_shape(function, result, &signatures, &functions, &imports)?;
+        validate_shape(function, result, &signatures, &functions, &imports, memory_pages.is_some())?;
         validate_definite_assignment(function)?;
     }
     let lowered_blocks: u64 = functions.iter().map(lowered_block_count).sum();
@@ -1340,8 +1461,16 @@ pub(crate) fn decode_and_validate_with_imports(
             "the handle has no import allow-list; every import is refused",
         ));
     }
-    if memory_count != 0 {
-        return Err(JirError::new(E_NOT_LOWERED, "linear memory is JIR phase B"));
+    if let Some(pages) = memory_pages {
+        if !allow_imports {
+            return Err(JirError::new(E_NOT_LOWERED, "linear memory needs a sandbox handle"));
+        }
+        if pages > MAX_MEMORY_PAGES {
+            return Err(JirError::new(
+                E_LIMIT,
+                format!("{pages} memory page(s) exceed the cap of {MAX_MEMORY_PAGES}"),
+            ));
+        }
     }
     let module = JirModule {
         language,
@@ -1350,6 +1479,7 @@ pub(crate) fn decode_and_validate_with_imports(
         host_abi_id,
         signatures,
         imports,
+        memory_pages,
         functions,
     };
     validate_lowerable(&module)?;
@@ -1916,6 +2046,64 @@ impl FunctionLowering<'_> {
         self.check_post_call_trap();
     }
 
+    /// Call a memory helper. The first argument names this module's memory;
+    /// every argument and the result is one 64-bit word.
+    fn call_memory_helper(&mut self, helper: &str, args: Vec<VReg>) -> VReg {
+        let mut words = vec![self.const_int(self.serial as i64)];
+        words.extend(args);
+        let dest = self.func.new_vreg();
+        self.emit(MirInst::Call {
+            dest: Some(dest),
+            target: CallTarget::from_name(helper),
+            args: words,
+        });
+        dest
+    }
+
+    /// Leave through the unwind block when a helper answered a trap code. No
+    /// trap is pending here, so storing its 0 keeps the cell clear.
+    fn trap_on_code(&mut self, code: VReg) {
+        self.emit(MirInst::GlobalStore {
+            global_name: self.trap_global.to_string(),
+            value: code,
+            ty: TypeId::I64,
+        });
+        self.check_post_call_trap();
+    }
+
+    fn lower_mem_load(&mut self, op: u8, dst: u32, addr: u32, offset: u32) {
+        let check_args = vec![
+            self.load_unsigned_u64(addr),
+            self.const_int(i64::from(offset)),
+            self.const_int(i64::from(op)),
+        ];
+        let code = self.call_memory_helper(jit_sandbox_native::JIR_MEM_CHECK, check_args);
+        self.trap_on_code(code);
+        let load_args = vec![
+            self.load_unsigned_u64(addr),
+            self.const_int(i64::from(offset)),
+            self.const_int(i64::from(op)),
+        ];
+        let value = self.call_memory_helper(jit_sandbox_native::JIR_MEM_LOAD, load_args);
+        self.store(dst, value);
+    }
+
+    fn lower_mem_store(&mut self, op: u8, addr: u32, value: u32, offset: u32) {
+        let word = if self.reg_types[value as usize] == TYPE_F64 {
+            self.load(value)
+        } else {
+            self.load_unsigned_u64(value)
+        };
+        let args = vec![
+            self.load_unsigned_u64(addr),
+            self.const_int(i64::from(offset)),
+            self.const_int(i64::from(op)),
+            word,
+        ];
+        let code = self.call_memory_helper(jit_sandbox_native::JIR_MEM_STORE, args);
+        self.trap_on_code(code);
+    }
+
     fn lower_host_call(&mut self, dst: Option<u32>, import_index: u32, args: &[u32]) {
         let target_name = match &self.resolved_imports[import_index as usize] {
             JirImportTarget::Native(sym) => sym.clone(),
@@ -2063,6 +2251,17 @@ fn lower_function(
                     import_index,
                     args,
                 } => lowering.lower_host_call(*dst, *import_index, args),
+                JirInst::MemLoad { op, dst, addr, offset } => lowering.lower_mem_load(*op, *dst, *addr, *offset),
+                JirInst::MemStore {
+                    op,
+                    addr,
+                    value,
+                    offset,
+                } => lowering.lower_mem_store(*op, *addr, *value, *offset),
+                JirInst::MemSize { dst } => {
+                    let pages = lowering.call_memory_helper(jit_sandbox_native::JIR_MEM_SIZE, Vec::new());
+                    lowering.store(*dst, pages);
+                }
             }
         }
         match &block.term {
@@ -2157,6 +2356,11 @@ pub(crate) fn lower_module_with_imports(
             JirImportTarget::Host { name, .. } => name.clone(),
         };
         mir.extern_fn_names.insert(name);
+    }
+    if module.memory_pages.is_some() {
+        for (name, _) in jit_sandbox_native::JIR_MEMORY_HELPERS {
+            mir.extern_fn_names.insert((*name).to_string());
+        }
     }
 
     let max_raw_params = if emit_multiarg_adapters {
@@ -2490,7 +2694,12 @@ pub fn compile_ir(handle: i64, module_id: i64, bytes: &[u8], limits_blob: &[u8])
             .iter()
             .map(|f| f.entry_reader.clone())
             .collect();
-        match jit_sandbox_native::sandbox_compile_jir(
+        if let Some(pages) = module.memory_pages {
+            if let Err(message) = jit_sandbox_native::sandbox_add_jir_memory(handle, serial as i64, pages)? {
+                return Ok(Err(JirError::new(E_LIMIT, message)));
+            }
+        }
+        let outcome = jit_sandbox_native::sandbox_compile_jir(
             handle,
             module_id,
             &mir,
@@ -2498,7 +2707,11 @@ pub fn compile_ir(handle: i64, module_id: i64, bytes: &[u8], limits_blob: &[u8])
             &exports,
             &compiled.trap_take,
             &reader_syms,
-        )? {
+        );
+        if module.memory_pages.is_some() && !matches!(outcome, Ok(Ok(_))) {
+            jit_sandbox_native::sandbox_drop_jir_memory(handle, serial as i64);
+        }
+        match outcome? {
             Ok(sb_compiled) => {
                 compiled.sandbox_trap_take_ptr = Some(sb_compiled.trap_take_ptr);
                 for (i, func) in compiled.functions.iter_mut().enumerate() {

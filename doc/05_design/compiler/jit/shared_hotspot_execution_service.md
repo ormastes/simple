@@ -380,6 +380,13 @@ kind; `select`; direct call by function index; host call by import index.
 Terminators: `ret`, `jump`, `branch`, `switch`, `trap(code)`.
 Phase B (linear memory): typed `load`/`store` with offset, bounds-checked
 against the context's memory length, trapping with a fixed code; `memory.size`.
+As implemented (item 665), on sandbox handles only: opcodes `0x80..=0x8D`
+(loads), `0x90..=0x98` (stores) in WebAssembly order and `0xA0`
+(`memory.size`); trap code 3. The instance owns the bytes, zero-filled at
+`min_pages` and charged to its memory budget. Generated code never holds the
+base address: each access is a call to a bounds-checked helper in
+`jit_sandbox_native.rs`. `f32` accesses answer `E-JIR-900`, and there is no
+`memory.grow` opcode, so a memory keeps its initial length.
 
 Seed validation, all mandatory: section bounds and lengths; every index in
 range; every register defined before use on every path; operand and result
