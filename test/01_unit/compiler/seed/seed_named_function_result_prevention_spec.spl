@@ -1,0 +1,146 @@
+# Prevention spec for seed_named_function_result_not_converted_or_refused_2026-12-31.
+#
+# Guards explicit `return`, methods, static methods, optional float conversions,
+# `Some(...)` wrong payloads, `Option<T>` spellings, `if`/`match` branches, and
+# valid controls (`i64?: nil`/`None`, `Option<i64>: nil`, `Any: nil`, `(): nil`,
+# `panic(...)`, `x.? -> bool`, struct optional, generic optional).
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_SEED_BIN", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+val STRICT_JIT = "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1"
+
+fn assert_refused_e1003(name: text, body: text):
+    val path = "build/seed_named_fn_result_prev_{name}.spl"
+    expect(file_write(path, "{body}\nfn main():\n    print \"ran\"\n\nmain()\n")).to_equal(true)
+    val (out, err, code) = run_child(STRICT_JIT, path)
+    expect(code != 0).to_equal(true)
+    expect(out.contains("ran")).to_equal(false)
+    expect(out + err).to_contain("E1003")
+
+describe "Seed named function result prevention":
+    it "converts ints across explicit return, methods, branches, and f64? with parity":
+        val path = "build/seed_named_fn_result_prev_positive.spl"
+        val src = [
+            "struct Pt:",
+            "    x: i64",
+            "    fn as_f64() -> f64:",
+            "        self.x",
+            "    fn as_f64_ret() -> f64:",
+            "        return self.x",
+            "    static fn make_f64(n: i64) -> f64:",
+            "        n",
+            "fn ret_f64(x: i64) -> f64:",
+            "    return x",
+            "fn opt_f64(x: i64) -> f64?:",
+            "    x",
+            "fn opt_f64_ret(x: i64) -> f64?:",
+            "    return x",
+            "fn opt_f64_some(x: i64) -> f64?:",
+            "    Some(x)",
+            "fn if_f64(c: bool, x: i64) -> f64:",
+            "    if c:",
+            "        x",
+            "    else:",
+            "        2.5",
+            "fn opt_nil() -> i64?:",
+            "    nil",
+            "fn opt_none() -> i64?:",
+            "    None",
+            "fn opt_enum_nil() -> Option<i64>:",
+            "    nil",
+            "fn any_nil() -> Any:",
+            "    nil",
+            "fn unit_nil() -> ():",
+            "    nil",
+            "fn opt_pt(x: i64) -> Pt?:",
+            "    Pt(x: x)",
+            "fn dyn_opt(x: Any) -> i64?:",
+            "    x",
+            "fn bool_exists(x: i64?) -> bool:",
+            "    x.?",
+            "fn div_i64(c: bool) -> i64:",
+            "    if c:",
+            "        return 7",
+            "    panic(\"no\")",
+            "fn main():",
+            "    val p = Pt(x: 6)",
+            "    val op = opt_pt(9)",
+            "    val opx = if val v = op: v.x else: 0",
+            "    unit_nil()",
+            "    print ret_f64(3) == 3.0",
+            "    print p.as_f64() == 6.0",
+            "    print p.as_f64_ret() == 6.0",
+            "    print Pt.make_f64(8) == 8.0",
+            "    print (opt_f64(3) ?? 0.0) == 3.0",
+            "    print (opt_f64_ret(4) ?? 0.0) == 4.0",
+            "    print (opt_f64_some(5) ?? 0.0) == 5.0",
+            "    print if_f64(true, 3) == 3.0",
+            "    print if_f64(false, 3) == 2.5",
+            "    print opt_nil() ?? -1",
+            "    print opt_none() ?? -2",
+            "    print opt_enum_nil() ?? -3",
+            "    print opx",
+            "    print dyn_opt(4) ?? 0",
+            "    print bool_exists(Some(1))",
+            "    print bool_exists(nil)",
+            "    print div_i64(true)",
+            "main()",
+        ].join("\n")
+        expect(file_write(path, src)).to_equal(true)
+        val expected = [
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "-1",
+            "-2",
+            "-3",
+            "9",
+            "4",
+            "true",
+            "false",
+            "7",
+        ].join("\n")
+        val (i_out, _, i_code) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(i_code).to_equal(0)
+        expect(i_out).to_contain(expected)
+        val (j_out, _, j_code) = run_child(STRICT_JIT, path)
+        expect(j_code).to_equal(0)
+        expect(j_out).to_contain(expected)
+
+    it "refuses explicit return nil and nil for other non-optional types":
+        assert_refused_e1003("ret_nil_i64", "fn f() -> i64:\n    return nil\n")
+        assert_refused_e1003("tail_nil_f64", "fn f() -> f64:\n    nil\n")
+        assert_refused_e1003("tail_nil_bool", "fn f() -> bool:\n    nil\n")
+        assert_refused_e1003("tail_nil_text", "fn f() -> text:\n    nil\n")
+        assert_refused_e1003("tail_nil_struct", "struct Pt:\n    x: i64\nfn f() -> Pt:\n    nil\n")
+
+    it "refuses explicit return numbers and float literals for bool":
+        assert_refused_e1003("ret_num_bool", "fn f(x: i64) -> bool:\n    return x\n")
+        assert_refused_e1003("lit_num_bool", "fn f() -> bool:\n    2\n")
+        assert_refused_e1003("f64_bool", "fn f(x: f64) -> bool:\n    x\n")
+
+    it "refuses wrong payload across T?, Option<T>, Some(...), and explicit return":
+        assert_refused_e1003("ret_i64_opt_text", "fn f() -> i64?:\n    return \"bad\"\n")
+        assert_refused_e1003("f64_opt_text", "fn f() -> f64?:\n    \"bad\"\n")
+        assert_refused_e1003("text_opt_i64", "fn f() -> text?:\n    42\n")
+        assert_refused_e1003("bool_opt_i64", "fn f() -> bool?:\n    2\n")
+        assert_refused_e1003("some_wrong_payload", "fn f() -> i64?:\n    Some(\"bad\")\n")
+        assert_refused_e1003("option_enum_wrong", "fn f() -> Option<i64>:\n    Some(\"bad\")\n")
