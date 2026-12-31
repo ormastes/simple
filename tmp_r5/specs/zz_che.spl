@@ -1,0 +1,584 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+val P1 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    print(g(t[1]))
+    for ch in "5":
+        print(g(ch))
+    print(g(t.char_at(1)))
+    for ch in "5".chars():
+        print(g(ch))
+"""
+
+val P2 = r"""== own
+pub fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+== app
+use own.{g}
+
+fn main():
+    val t = "x5y"
+    print(g(t[1]))
+    for ch in "5":
+        print(g(ch))
+    print(g(t.char_at(1)))
+    for ch in "5".chars():
+        print(g(ch))
+"""
+
+val P3 = r"""== app
+struct S:
+    u: text
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    print(g(S(u: t[1]).u))
+    for ch in "5":
+        print(g(S(u: ch).u))
+    print(g(S(u: t.char_at(1)).u))
+    for ch in "5".chars():
+        print(g(S(u: ch).u))
+"""
+
+val P4 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    val a: text = t[1]
+    print(g(a))
+    for ch in "5":
+        val b: text = ch
+        print(g(b))
+    val c: text = t.char_at(1)
+    print(g(c))
+    for ch in "5".chars():
+        val d: text = ch
+        print(g(d))
+"""
+
+val P5 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    var a = ""
+    a = t[1]
+    print(g(a))
+    for ch in "5":
+        a = ch
+        print(g(a))
+    a = t.char_at(1)
+    print(g(a))
+    for ch in "5".chars():
+        a = ch
+        print(g(a))
+"""
+
+val P6 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn r1(t: text) -> text: t[1]
+fn r2(t: text) -> text:
+    for ch in t:
+        return ch
+    ""
+fn r3(t: text) -> text: t.char_at(1)
+fn r4(t: text) -> text:
+    for ch in t.chars():
+        return ch
+    ""
+
+fn main():
+    print(g(r1("x5y")))
+    print(g(r2("5")))
+    print(g(r3("x5y")))
+    print(g(r4("5")))
+"""
+
+val P7 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    var xs: [text] = []
+    xs.push(t[1])
+    for ch in "5":
+        xs.push(ch)
+    xs.push(t.char_at(1))
+    for ch in "5".chars():
+        xs.push(ch)
+    for x in xs:
+        print(g(x))
+    print("{xs}")
+"""
+
+val P8 = r"""== app
+fn g(b: bool) -> text: "{b}"
+
+fn main():
+    val t = "x5y"
+    print(g(["4", "5"].contains(t[1])))
+    for ch in "5":
+        print(g(["4", "5"].contains(ch)))
+    print(g(["4", "5"].contains(t.char_at(1))))
+    for ch in "5".chars():
+        print(g(["4", "5"].contains(ch)))
+"""
+
+val P9 = r"""== app
+val D = "0123456789"
+
+fn main():
+    val t = "x5y"
+    print(D.index_of(t[1]))
+    for ch in "5":
+        print(D.index_of(ch))
+    print(D.index_of(t.char_at(1)))
+    for ch in "5".chars():
+        print(D.index_of(ch))
+"""
+
+val P10 = r"""== app
+
+
+fn main():
+    val t = "x5y"
+    print(t[1] as i64)
+    for ch in "5":
+        print(ch as i64)
+    print(t.char_at(1) as i64)
+    for ch in "5".chars():
+        print(ch as i64)
+"""
+
+val P11 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+struct S:
+    n: i64
+impl S:
+    fn m(u: text) -> text: g(u)
+
+fn main():
+    val t = "x5y"
+    print(S(n: 1).m(t[1]))
+    for ch in "5":
+        print(S(n: 1).m(ch))
+"""
+
+val P12 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn h(u: text?) -> text: g(u ?? "none")
+
+fn main():
+    val t = "x5y"
+    print(h(t[1]))
+"""
+
+val P13 = r"""== app
+fn g(n: i64, u: text = "z") -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    print(g(1, u: t[1]))
+"""
+
+val P14 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    val q: (text, i64) = (t[1], 1)
+    print(g(q.0))
+    val d: Dict<text, text> = {"a": t[1]}
+    print(g(d["a"]))
+"""
+
+val P15 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"}{u}{"0123456789".index_of(u)}{u.len()}"
+
+fn main():
+    val t = "x5y"
+    val u: text = if t.len() == 3: t[1] else: "7"
+    print(g(u))
+"""
+
+val P16 = r"""== app
+fn g(u: text) -> text:
+    "{u == "é"}{"xéz".index_of(u)}"
+
+fn main():
+    val t = "aéb"
+    print(g(t[1]))
+    for ch in "é":
+        print(g(ch))
+"""
+
+val P17 = r"""== own
+pub fn digit_value(ch: text) -> i64:
+    """Get the numeric value of a digit character. Returns -1 for non-digits."""
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+pub fn is_int_text(s: text) -> bool:
+    """True when `s` is a complete, valid decimal integer literal.
+
+    Accepts surrounding whitespace and a single leading `+` or `-`.
+    Rejects empty text, embedded/trailing junk ("12abc"), hex ("0x1f"),
+    digit separators ("1_000") and a bare sign.
+    """
+    val trimmed = s.trim()
+    if trimmed.len() == 0:
+        return false
+    var start = 0
+    if trimmed[0] == "-" or trimmed[0] == "+":
+        start = 1
+    if start >= trimmed.len():
+        return false
+    var i = start
+    while i < trimmed.len():
+        if digit_value(trimmed[i]) < 0:
+            return false
+        i = i + 1
+    true
+
+pub fn try_parse_int(s: text) -> i64?:
+    """Fail-CLOSED parse of text to i64. Returns nil for ANY invalid input.
+
+    Contract (absolute):
+      ""                        -> nil
+      "abc" / "12abc" / "abc12" -> nil
+      "0x1f" / "1_000" / "+"    -> nil
+      "0"                       -> 0        <- distinct from failure
+      "12" / " 12 " / "+12"     -> 12
+      "-12"                     -> -12
+      magnitude > 2^60-1        -> nil    (portable ceiling, see below)
+    """
+    if not is_int_text(s):
+        return None
+    val trimmed = s.trim()
+    var start = 0
+    var negative = false
+    if trimmed[0] == "-":
+        negative = true
+        start = 1
+    elif trimmed[0] == "+":
+        start = 1
+    var result = 0
+    var i = start
+    while i < trimmed.len():
+        val d = digit_value(trimmed[i])
+        # Overflow guard.  The ceiling is 2^60-1, NOT i64 max: on the JIT
+        # backend an i64 is tag-boxed and loses its top 3 bits, so
+        # 9223372036854775807 round-trips as -1 (measured; the interpreter is
+        # exact).  Refusing above 2^60-1 keeps the result identical on both
+        # engines instead of silently returning a mangled number.
+        if result > 115292150460684697:
+            return None
+        result = result * 10
+        if result > 1152921504606846975 - d:
+            return None
+        result = result + d
+        i = i + 1
+    # Bare value, never `Some(...)` -- see CALLER NOTES above.
+    if negative:
+        return 0 - result
+    result
+
+pub fn try_parse_in_range(s: text, min_val: i64, max_val: i64) -> i64?:
+    """Fail-CLOSED parse constrained to [min_val, max_val]. nil if outside."""
+    val parsed = try_parse_int(s)
+    if parsed == nil:
+        return None
+    val n: i64 = parsed ?? 0
+    if n < min_val or n > max_val:
+        return None
+    n
+== app
+use own.{try_parse_int}
+
+fn main():
+    print("{try_parse_int("204")} {try_parse_int("-7")} {try_parse_int("2x4")}")
+"""
+
+val P18 = r"""== own
+pub fn digit_value(ch: text) -> i64:
+    """Get the numeric value of a digit character. Returns -1 for non-digits."""
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+pub fn is_int_text(s: text) -> bool:
+    """True when `s` is a complete, valid decimal integer literal.
+
+    Accepts surrounding whitespace and a single leading `+` or `-`.
+    Rejects empty text, embedded/trailing junk ("12abc"), hex ("0x1f"),
+    digit separators ("1_000") and a bare sign.
+    """
+    val trimmed = s.trim()
+    if trimmed.len() == 0:
+        return false
+    var start = 0
+    if trimmed[0] == "-" or trimmed[0] == "+":
+        start = 1
+    if start >= trimmed.len():
+        return false
+    var i = start
+    while i < trimmed.len():
+        if digit_value(trimmed[i]) < 0:
+            return false
+        i = i + 1
+    true
+
+pub fn try_parse_int(s: text) -> i64?:
+    """Fail-CLOSED parse of text to i64. Returns nil for ANY invalid input.
+
+    Contract (absolute):
+      ""                        -> nil
+      "abc" / "12abc" / "abc12" -> nil
+      "0x1f" / "1_000" / "+"    -> nil
+      "0"                       -> 0        <- distinct from failure
+      "12" / " 12 " / "+12"     -> 12
+      "-12"                     -> -12
+      magnitude > 2^60-1        -> nil    (portable ceiling, see below)
+    """
+    if not is_int_text(s):
+        return None
+    val trimmed = s.trim()
+    var start = 0
+    var negative = false
+    if trimmed[0] == "-":
+        negative = true
+        start = 1
+    elif trimmed[0] == "+":
+        start = 1
+    var result = 0
+    var i = start
+    while i < trimmed.len():
+        val d = digit_value(trimmed[i])
+        # Overflow guard.  The ceiling is 2^60-1, NOT i64 max: on the JIT
+        # backend an i64 is tag-boxed and loses its top 3 bits, so
+        # 9223372036854775807 round-trips as -1 (measured; the interpreter is
+        # exact).  Refusing above 2^60-1 keeps the result identical on both
+        # engines instead of silently returning a mangled number.
+        if result > 115292150460684697:
+            return None
+        result = result * 10
+        if result > 1152921504606846975 - d:
+            return None
+        result = result + d
+        i = i + 1
+    # Bare value, never `Some(...)` -- see CALLER NOTES above.
+    if negative:
+        return 0 - result
+    result
+
+pub fn try_parse_in_range(s: text, min_val: i64, max_val: i64) -> i64?:
+    """Fail-CLOSED parse constrained to [min_val, max_val]. nil if outside."""
+    val parsed = try_parse_int(s)
+    if parsed == nil:
+        return None
+    val n: i64 = parsed ?? 0
+    if n < min_val or n > max_val:
+        return None
+    n
+== app
+use own.{digit_value}
+
+fn main():
+    val t = "x5y"
+    print("{digit_value(t[1])} {digit_value(t[0])}")
+"""
+
+val P19 = r"""== app
+extern fn rt_process_rss_kib() -> i64
+
+fn main():
+    val t = "x7y"
+    val d = "0123456789"
+    val before = rt_process_rss_kib()
+    var sum = 0
+    var i = 0
+    while i < 1000000:
+        sum = sum + d.index_of(t[1])
+        i = i + 1
+    val grown = rt_process_rss_kib() - before
+    print("{sum} {if grown < 4096: "true" else: "grown {grown}"}")
+"""
+
+val P20 = r"""== app
+extern fn rt_process_rss_kib() -> i64
+
+fn main():
+    val t = "x7y"
+    val d = "0123456789"
+    val before = rt_process_rss_kib()
+    var sum = 0
+    var i = 0
+    while i < 1000000:
+        sum = sum + d.index_of(t[1].to_text())
+        i = i + 1
+    val grown = rt_process_rss_kib() - before
+    print("{sum} {if grown < 4096: "true" else: "grown {grown}"}")
+"""
+
+val ROWS = [
+    ("a parameter", P1, "true551 true551 true551 true551"),
+    ("a parameter imported", P2, "true551 true551 true551 true551"),
+    ("b field", P3, "true551 true551 true551 true551"),
+    ("c variable", P4, "true551 true551 true551 true551"),
+    ("c variable assigned", P5, "true551 true551 true551 true551"),
+    ("d result", P6, "true551 true551 true551 true551"),
+    ("e push", P7, "true551 true551 true551 true551 [5, 5, 5, 5]"),
+    ("f contains", P8, "true true true true"),
+    ("text methods", P9, "5 5 5 5"),
+    ("code point as i64", P10, "53 53 53 53"),
+    ("method parameter", P11, "true551 true551"),
+    ("optional text parameter", P12, "true551"),
+    ("named and default", P13, "true551"),
+    ("tuple and dict value", P14, "true551 true551"),
+    ("conditional", P15, "true551"),
+    ("accents", P16, "true1 true1"),
+    ("std try_parse_int", P17, "204 -7 nil"),
+    ("std digit_value", P18, "5 -1"),
+    ("loop memory char", P19, "7000000 true"),
+    ("loop memory to_text", P20, "7000000 true")]
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                parts.push(piece.substring(cut + 1, piece.len()))
+                names.push(stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zz_che_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zz_che/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zz_che.txt", out)
+        expect(out.contains("want")).to_equal(true)
