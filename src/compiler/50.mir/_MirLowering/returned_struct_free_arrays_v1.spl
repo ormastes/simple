@@ -146,6 +146,48 @@ fn rsf_elem_is_prim_v1(fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
                 case _: rsf_elem_is_prim_v1(fn_, operand, depth + 1)
         case _: false
 
+fn rsf_ix_elem_is_prim_v1(ix: RsfBodyIndexV1, fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
+    """`rsf_elem_is_prim_v1` that also knows the locals of the body `ix` indexes: a local whose one `Let`
+    declares a primitive type or starts from such a value (a local keeps the type of its first value), and
+    the variable of a `for` over a range."""
+    if depth > 16:
+        return false
+    if rsf_elem_is_prim_v1(fn_, el, depth):
+        return true
+    match el.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if ix.let_pos.has(symbol.id):
+                val p = ix.let_pos[symbol.id]
+                if p < 0:
+                    return false
+                match ix.nodes[p]:
+                    case HirNode.Stmt(let_stmt):
+                        if rsf_let_type_present_v1(let_stmt.kind):
+                            val let_type: HirType = rsf_let_type_v1(let_stmt.kind, rsf_dummy_type_v1())
+                            match let_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _: return rsf_type_is_primitive_scalar_v1(let_type)
+                        return rsf_ix_elem_is_prim_v1(ix, fn_, rsf_let_init_v1(let_stmt.kind, rsf_dummy_expr_v1()), depth + 1)
+                    case _: return false
+            var i = 0
+            while i < ix.kind.len():
+                if ix.kind[i] == RSF_IX_FOR_V1 and ix.sym[i] == symbol.id:
+                    match ix.nodes[i]:
+                        case HirNode.Expr(for_expr):
+                            match for_expr.kind:
+                                case HirExprKind.For(_, iterable, _, _): return rsf_is_range_expr_v1(iterable)
+                                case _: return false
+                        case _: return false
+                i = i + 1
+            false
+        case HirExprKind.Binary(bop, left, right):
+            val bin_op: HirBinOp = bop
+            val number_op = match bin_op:
+                case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: true
+                case _: false
+            number_op and rsf_ix_elem_is_prim_v1(ix, fn_, left, depth + 1) and rsf_ix_elem_is_prim_v1(ix, fn_, right, depth + 1)
+        case _: false
+
 fn rsf_is_range_expr_v1(expr: HirExpr) -> bool:
     match expr.kind:
         case HirExprKind.Range(_, _, _, _): true
@@ -1888,7 +1930,13 @@ impl MirLowering:
                     if mode < 0:
                         mode = self.rsf_array_lit_mode_v1(fn_, init_expr, elems)
                     if mode < 0:
-                        return
+                        # An element is a local (`[i, i + 1]`), which flat HIR leaves without a type.
+                        var ix_ref = ix
+                        ix_ref.ensure_v1(fn_.body)
+                        for el in elems:
+                            if not rsf_ix_elem_is_prim_v1(ix, fn_, el, 0):
+                                return
+                        mode = 3
                     if mode == 1:
                         elem_layout = self.rsf_array_lit_elem_layout_v1(fn_, init_expr, elems)
                         if elem_layout == "":
