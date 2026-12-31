@@ -229,6 +229,13 @@ fn _surface_const_nongeneric_record(name: text, module_local: ParserModule) -> b
         return cls.type_params.len() == 0
     false
 
+fn _surface_cast_number_name_v1(target: Type) -> text:
+    """The number type a cast names, or "" for an alias, a unit and every other type."""
+    val name = _surface_const_type_simple_name(target)
+    match name:
+        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64": name
+        case _: ""
+
 fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ParserModule, visiting: [text]) -> Type?:
     """Infer syntax type for an unannotated module constant without retaining AST expressions."""
     match expr.kind:
@@ -249,10 +256,16 @@ fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ParserModule,
             val inner_name = _surface_const_type_simple_name(operand_t.unwrap())
             match un_op:
                 case UnaryOp.Neg:
-                    if inner_name == "i64" or inner_name == "f64": operand_t else: None
+                    if _surface_cast_number_name_v1(operand_t.unwrap()) != "": operand_t else: None
                 case UnaryOp.BitNot:
-                    if inner_name == "i64": operand_t else: None
+                    if _surface_cast_number_name_v1(operand_t.unwrap()) != "" and not inner_name.starts_with("f"): operand_t else: None
+                case UnaryOp.Not:
+                    if inner_name == "bool": operand_t else: None
                 case _: None
+        # `10 as u64`, and `10u64`, which the parser gives as that cast.
+        case ExprKind.Cast(_, target):
+            val cast_target: Type = target
+            if _surface_cast_number_name_v1(cast_target) != "": Some(cast_target) else: None
         case ExprKind.Binary(op, left, right):
             val bin_op: BinOp = op
             val bin_left: Expr = left
@@ -435,11 +448,54 @@ fn _surface_field_is_optional(ty: Type) -> bool:
             val named = parser_type_kind_named_name(ty.kind)
             named == "Option" or (named.starts_with("has_") and named.len() > 4)
 
-fn _surface_param_default_type_name_v1(expr: Expr) -> text:
+fn _surface_default_is_any_v1(expr: Expr) -> bool:
+    """Whether `lower_param` leaves an untyped parameter with this default as
+    `any`: a cast to a number, `not x`, and a sign before such a cast."""
+    match expr.kind:
+        case ExprKind.Cast(_, target):
+            val cast_target: Type = target
+            _surface_cast_number_name_v1(cast_target) != ""
+        case ExprKind.Unary(op, operand):
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            match un_op:
+                case UnaryOp.Not: true
+                case UnaryOp.Neg | UnaryOp.BitNot: _surface_default_is_any_v1(un_operand)
+                case _: false
+        case _: false
+
+fn _surface_default_const_type_name_v1(constant: ParserConst) -> text:
+    """Type of an untyped parameter whose default names this constant of the same
+    module. `lower_param` puts the literal of a scalar constant in its place;
+    an untyped constant that is a cast or a `not` leaves the parameter `any`."""
+    val scalar = module_surface_extract_scalar_const_v1(constant)
+    if not scalar.has_scalar_literal:
+        return if not constant.is_mutable and not constant.has_type_ and _surface_default_is_any_v1(constant.value): "any" else: ""
+    match scalar.kind:
+        case "int": if scalar.suffix == "": "i64" else: scalar.suffix
+        case "float" | "float_lexeme": if scalar.suffix == "": "f64" else: scalar.suffix
+        case "text" | "bool": scalar.kind
+        case _: ""
+
+fn _surface_untyped_default_name_v1(param: Param, params: [Param], module_local_opt: ParserModule?) -> text:
+    """`_surface_param_default_type_name_v1`, where a default that names a parameter
+    of the same function is not the constant of that name."""
+    match param.default.kind:
+        case ExprKind.Ident(name):
+            for raw_other in params:
+                val other: Param = raw_other
+                if other.name == name: return ""
+        case _: ()
+    _surface_param_default_type_name_v1(param.default, module_local_opt)
+
+fn _surface_param_default_type_name_v1(expr: Expr, module_local_opt: ParserModule?) -> text:
     """Flat scalar type name for an unannotated parameter default that
     `lower_param` / `lowered_const_value_type` settles identically without
     retaining the expression body. Unsettled forms (`nil`, calls, identifiers,
-    composites, suffixed float lexemes) return "" so importers fail closed."""
+    composites, suffixed float lexemes) return "" so importers fail closed.
+    "any" says that the owner leaves the parameter untyped."""
+    if _surface_default_is_any_v1(expr):
+        return "any"
     match expr.kind:
         case ExprKind.IntLit(_): "i64"
         case ExprKind.FloatLit(_): "f64"
@@ -447,6 +503,11 @@ fn _surface_param_default_type_name_v1(expr: Expr) -> text:
             if lexeme.ends_with("f32") or lexeme.ends_with("f64"): "" else: "f64"
         case ExprKind.StringLit(_, _): "text"
         case ExprKind.BoolLit(_): "bool"
+        case ExprKind.Ident(name):
+            if val module_local = module_local_opt:
+                if module_local.constants.contains_key(name):
+                    return _surface_default_const_type_name_v1(module_local.constants[name])
+            ""
         case ExprKind.Unary(op, operand):
             val un_op: UnaryOp = op
             val un_operand: Expr = operand
@@ -1177,7 +1238,7 @@ fn module_surface_callable_from_function_with_context_v1(
         # ANY-transport hazard sweep round 3: annotated rebind.
         val param: Param = raw_param
         val default_tname = if param.has_default and not param.has_type_:
-            _surface_param_default_type_name_v1(param.default)
+            _surface_untyped_default_name_v1(param, function_.params, module_local_opt)
         else:
             ""
         params = params.push(ModuleSurfaceParam(
@@ -1648,7 +1709,7 @@ pub fn module_surface_from_owner(
                     val existing_p: ModuleSurfaceParam = callable.params[pi]
                     val src_p: Param = function_.params[pi]
                     val dtname = if src_p.has_default and not src_p.has_type_:
-                        _surface_param_default_type_name_v1(src_p.default)
+                        _surface_untyped_default_name_v1(src_p, function_.params, Some(module_local))
                     else:
                         existing_p.default_type_name
                     rebuilt_params = rebuilt_params.push(ModuleSurfaceParam(
