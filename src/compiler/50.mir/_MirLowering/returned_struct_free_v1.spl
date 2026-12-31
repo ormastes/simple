@@ -39,6 +39,7 @@ use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+use compiler.mir._MirLowering.struct_param_entry_store_v1.{SpeBodyV1, spe_is_store_method_v1, spe_store_copies_v1}
 
 # `fresh_array_returns` / scan layout of an array of bool / integer / float: the buffer is released,
 # there is no element block (seed #14411).
@@ -476,12 +477,16 @@ fn rsf_param_is_container_read_only_v1(
     symbols: SymbolTable,
     param_layout_key: text = "",
     struct_field_order: Dict<text, [text]> = {},
-    struct_field_hir_type: Dict<text, [HirType]> = {}
+    struct_field_hir_type: Dict<text, [HirType]> = {},
+    entry_stores: SpeBodyV1? = None
 ) -> bool:
     """True when by-value struct param `target_id` (and any non-immutable `Let`
     or `For` alias derived from it) only appears in strictly read-only,
     non-escaping accesses — so its site-J entry copy does not need to inline M6
-    deep-clone loops for every Dict/Array/Tuple field."""
+    deep-clone loops for every Dict/Array/Tuple field.
+
+    With `entry_stores` a value struct read out of the parameter may also be
+    pushed, inserted or assigned: those stores make their own copy of it."""
     if rsf_escape_scan_ex_v1(body, target_id, -1, false, false) != 0:
         return false
     # Flatten every HirNode in `body` once.
@@ -533,7 +538,7 @@ fn rsf_param_is_container_read_only_v1(
                     case HirStmtKind.Assign(target, _, value):
                         if rsf_node_mentions_any_v1(HirNode.Expr(target), alias_ids):
                             return false
-                        if rsf_expr_mentions_mutable_alias_v1(value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                        if rsf_expr_mentions_mutable_alias_v1(value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type) and not spe_store_copies_v1(entry_stores, value):
                             return false
                     case _: ()
             case HirNode.Expr(expr):
@@ -558,7 +563,7 @@ fn rsf_param_is_container_read_only_v1(
                             if not rsf_expr_type_is_immutable_or_class_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type) and not rsf_ro_container_method_v1(receiver, method, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
                                 return false
                         for arg in args:
-                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type) and not (spe_is_store_method_v1(method) and spe_store_copies_v1(entry_stores, arg.value)):
                                 return false
                     case HirExprKind.Call(callee, args, _):
                         if rsf_node_mentions_any_v1(HirNode.Expr(callee), alias_ids):

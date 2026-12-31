@@ -2375,6 +2375,15 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
   `render_enum_payload_array_elements_v1`; after this fix `[char?]` stores `RT_CHAR` and must keep `Char`.
 - Row: `native_char_value_is_text_handle_2026-12-23` (kept open pending Stage 2/3 rebuild and Cranelift native run).
 
+## The entry copy of a struct parameter, and when it goes away (2026-12-31)
+
+A by-value struct parameter is copied on entry with its lists and dictionaries. The copy is for the callee: the caller may pass
+a module variable or an object's field, and something that the callee calls may change it. "The parameter is not written" is not enough.
+- `rsf_param_is_container_read_only_v1`: only read. `spe_param_only_gives_entries_away_v1`: read, and entries stored by a store that
+  copies, and nothing the body runs changes an outside value. Unknown means "copy".
+- A worker holds imported functions without bodies, so no question about an imported callee can be answered here.
+- Row: `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`.
+
 ## A struct store refills the block its own slot made (2026-12-30)
 
 `f = e` and `h.s = e` in a loop: `plan_struct_refill_v1` picks, per body, the slots whose block nothing else can hold;

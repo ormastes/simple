@@ -1,0 +1,315 @@
+# A by-value struct parameter whose entries are stored elsewhere (`stack.push(names.values[i])`)
+# needs no private copy of its lists and dictionaries when
+#
+# - every such store copies the entry, with the lists and dictionaries in it: `push`, `append`,
+#   `insert` and assignment do (`m6_materialize_stored_record_v1`); a struct literal, `return` and
+#   `val e = names.values[i]` are not counted on; and
+# - nothing the function runs can change a value outside of it. The caller may have passed a module
+#   variable or the field of an object, and the callee must keep seeing the old value.
+#
+# Everything that is not recognized answers "no", and the parameter is copied as before.
+# See doc/08_tracking/bug/struct_param_deep_copied_per_call_when_entry_stored_2026-12-31.md.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+
+fn spe_is_store_method_v1(method: text) -> bool:
+    method == "push" or method == "append" or method == "insert"
+
+fn spe_text_method_reads_v1(method: text) -> bool:
+    match method:
+        case "len" | "byte_len" | "char_count" | "is_empty" | "starts_with" | "ends_with" | "contains" | "index_of" | "char_at" | "char_code_at" | "byte_at" | "trim" | "substring" | "to_text" | "to_i64" | "ord" | "abs": true
+        case _: false
+
+class SpeBodyV1:
+    """One function body and where its variables and `for` loops are, by index into `nodes`."""
+    ml: MirLowering
+    nodes: [HirNode]
+    lets: Dict<i64, i64>
+    loops: Dict<i64, i64>
+    # The functions it calls, by index into `lower_emit_fn_values`.
+    calls: [i64]
+
+    me read(body: HirBlock):
+        self.nodes = hir_children_of_block(body)
+        var i = 0
+        while i < self.nodes.len():
+            for child in hir_children_of(self.nodes[i]):
+                self.nodes.push(child)
+            match self.nodes[i]:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(sym, _, _): self.lets[sym.id] = i
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.For(sym, _, _, _): self.loops[sym.id] = i
+                        case _: ()
+                case _: ()
+            i = i + 1
+
+    fn is_struct(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Named(sym, _):
+                if val info = self.ml.symbols.get_symbol_raw(sym.id): info.kind == SymbolKind.Struct else: false
+            case _: false
+
+    fn variable_type(id: i64, depth: i64) -> HirType?:
+        if self.lets.has(id):
+            match self.nodes[self.lets[id]]:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, _, init): return self.type_of(init, depth + 1)
+                        case _: ()
+                case _: ()
+        if self.loops.has(id):
+            match self.nodes[self.loops[id]]:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.For(_, iterable, _, _): return self.element_of(iterable, depth + 1)
+                        case _: ()
+                case _: ()
+        if self.ml.global_const_exprs.has(id):
+            return self.type_of(self.ml.global_const_exprs[id], depth + 1)
+        None
+
+    fn element_of(container: HirExpr, depth: i64) -> HirType?:
+        match container.kind:
+            case HirExprKind.Range(_, _, _, _): return Some(HirType(kind: HirTypeKind.Int(64, true), span: container.span))
+            case _: ()
+        if val ty = self.type_of(container, depth + 1):
+            match ty.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): return Some(element)
+                case HirTypeKind.Dict(_, value): return Some(value)
+                case HirTypeKind.Str: return Some(HirType(kind: HirTypeKind.Char, span: container.span))
+                case _: ()
+        None
+
+    fn payload_of(wrapped: HirExpr, depth: i64) -> HirType?:
+        if val ty = self.type_of(wrapped, depth + 1):
+            match ty.kind:
+                case HirTypeKind.Optional(inner): return Some(inner)
+                case HirTypeKind.Result(ok, _): return Some(ok)
+                case _: ()
+        None
+
+    fn block_type(block: HirBlock, depth: i64) -> HirType?:
+        if block.has:
+            return self.type_of(block.value, depth + 1)
+        if block.stmts.len() > 0:
+            val last: HirStmt = block.stmts[block.stmts.len() - 1]
+            match last.kind:
+                case HirStmtKind.Expr(value): return self.type_of(value, depth + 1)
+                case _: ()
+        None
+
+    fn type_of(expr: HirExpr, depth: i64 = 0) -> HirType?:
+        if depth > 12:
+            return None
+        if val known = rsf_resolve_expr_hir_type_v1(expr, -1, "", self.ml.symbols, self.ml.struct_field_order, self.ml.struct_field_hir_type):
+            return Some(known)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): self.variable_type(sym.id, depth)
+            case HirExprKind.Field(base, name, _):
+                if val owner = self.type_of(base, depth + 1):
+                    match owner.kind:
+                        case HirTypeKind.Named(sym, _):
+                            if val info = self.ml.symbols.get_symbol_raw(sym.id):
+                                return rsf_lookup_struct_field_hir_type_v1(info.name, name, self.ml.struct_field_order, self.ml.struct_field_hir_type)
+                        case _: ()
+                None
+            case HirExprKind.Index(base, index):
+                match index.kind:
+                    case HirExprKind.Range(_, _, _, _): self.type_of(base, depth + 1)
+                    case _: self.element_of(base, depth)
+            case HirExprKind.Unwrap(inner) | HirExprKind.Try(inner): self.payload_of(inner, depth)
+            case HirExprKind.Unary(_, operand): self.type_of(operand, depth + 1)
+            case HirExprKind.StructLit(ty, _): Some(ty)
+            case HirExprKind.If(_, then_, else_):
+                if val other = else_:
+                    if val one = self.block_type(then_, depth):
+                        if val two = self.block_type(other, depth):
+                            if compiler_value_discriminant(one.kind) == compiler_value_discriminant(two.kind):
+                                return Some(one)
+                None
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                if method == "unwrap":
+                    return self.payload_of(receiver, depth)
+                if method == "pop" or method == "first" or method == "last" or method == "get":
+                    if val element = self.element_of(receiver, depth):
+                        return Some(HirType(kind: HirTypeKind.Optional(element), span: expr.span))
+                None
+            case HirExprKind.Call(callee, _, _):
+                val called = self.function_index(callee)
+                if called < 0: None else: Some(self.ml.lower_emit_fn_values[called].return_type)
+            case _: None
+
+    fn function_index(callee: HirExpr) -> i64:
+        """The function of this module that `callee` names and no other one shares its name with, or -1."""
+        val id = rsf_bare_symbol_v1(callee)
+        var found = -1
+        for i in 0..self.ml.lower_emit_fn_values.len():
+            if self.ml.lower_emit_fn_values[i].symbol.id == id:
+                found = i
+        if found < 0:
+            return -1
+        for i in 0..self.ml.lower_emit_fn_values.len():
+            if i != found and self.ml.lower_emit_fn_values[i].name == self.ml.lower_emit_fn_values[found].name:
+                return -1
+        found
+
+    fn is_plain(expr: HirExpr) -> bool:
+        """A number, a truth value, a character, a text or nil: an operator on it runs no user code."""
+        match expr.kind:
+            case HirExprKind.NilLit: return true
+            case _: ()
+        if val ty = self.type_of(expr):
+            match ty.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: return true
+                case _: ()
+        false
+
+    fn is_value(expr: HirExpr) -> bool:
+        """A list, a dictionary or a struct. An object is shared, so not that."""
+        if val ty = self.type_of(expr):
+            match ty.kind:
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): return true
+                case _: return self.is_struct(ty)
+        false
+
+    fn is_own_place(place: HirExpr) -> bool:
+        """A variable that this function declares, or a part of its value. Not a parameter: a `mut`
+        one is the caller's."""
+        match place.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): self.lets.has(sym.id)
+            case HirExprKind.Field(base, _, _) | HirExprKind.Index(base, _): self.is_value(base) and self.is_own_place(base)
+            case _: false
+
+    fn is_entry(expr: HirExpr) -> bool:
+        """A value struct read out of a place: `p.values[i]`, `p.inner`, `e.part`."""
+        match expr.kind:
+            case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+                if val ty = self.type_of(expr): self.is_struct(ty) else: false
+            case _: false
+
+    fn method_is_harmless(receiver: HirExpr, method: text) -> bool:
+        """A method of a builtin type that changes at most a variable of this function."""
+        if val ty = self.type_of(receiver):
+            match ty.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                    return spe_text_method_reads_v1(method)
+                case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                    return method == "unwrap" or method == "unwrap_err" or method == "is_some" or method == "is_none" or method == "is_ok" or method == "is_err"
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                    if method == "len" or method == "is_empty" or method == "first" or method == "last" or method == "get" or method == "keys" or method == "values" or method == "contains_key":
+                        return true
+                    return (spe_is_store_method_v1(method) or method == "pop" or method == "clear") and self.is_own_place(receiver)
+                case _: ()
+        false
+
+    me call_is_harmless(callee: HirExpr) -> bool:
+        """Takes the called function into `calls`; its body is the next question."""
+        val id = rsf_bare_symbol_v1(callee)
+        val at = self.function_index(callee)
+        if at < 0:
+            # No function with a body here: a struct is made, or a builtin wrapper.
+            if val info = self.ml.symbols.get_symbol_raw(id):
+                return info.kind == SymbolKind.Struct or info.kind == SymbolKind.EnumVariant or (info.kind == SymbolKind.Function and (info.name == "Ok" or info.name == "Err" or info.name == "Some"))
+            return false
+        if self.ml.lower_emit_fn_values[at].is_extern or self.ml.lower_emit_fn_values[at].is_async or self.ml.lower_emit_fn_values[at].is_generic_template:
+            return false
+        for p in self.ml.lower_emit_fn_values[at].params:
+            if p.has_default:
+                return false
+        self.calls.push(at)
+        true
+
+    me is_harmless() -> bool:
+        """Nothing in this body changes a value outside of it, if that is true of `calls` too."""
+        for node in self.nodes:
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _):
+                            if not self.is_own_place(target):
+                                return false
+                        case HirStmtKind.AsmAssert(_): return false
+                        case _: ()
+                case HirNode.Expr(expr):
+                    if not self.expression_is_harmless(expr):
+                        return false
+                case _: ()
+        true
+
+    me expression_is_harmless(expr: HirExpr) -> bool:
+        """`expr` itself; its parts are nodes of their own."""
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                true
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.TupleLit(_) | HirExprKind.StructLit(_, _) | HirExprKind.EnumLit(_, _, _) | HirExprKind.Range(_, _, _, _):
+                true
+            case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_) | HirExprKind.Loop(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Try(_) | HirExprKind.Unwrap(_) | HirExprKind.NullCoalesce(_, _) | HirExprKind.ExistsCheck(_) | HirExprKind.MatchCase(_, _):
+                true
+            case HirExprKind.DictLit(entries, _, _):
+                for pair in entries:
+                    if not self.is_plain(pair.0):
+                        return false
+                true
+            case HirExprKind.Field(base, _, _): self.type_of(base).is_some()
+            case HirExprKind.Index(base, _): self.is_plain(base) or self.element_of(base, 0).is_some()
+            case HirExprKind.For(_, iterable, _, _): self.element_of(iterable, 0).is_some()
+            case HirExprKind.StringLit(_, parts):
+                if val interpolations = parts:
+                    for part in interpolations:
+                        if not self.is_plain(part.expr):
+                            return false
+                true
+            case HirExprKind.Binary(op, left, right):
+                val kind: HirBinOp = op
+                match kind:
+                    case HirBinOp.And | HirBinOp.Or: true
+                    case _: self.is_plain(left) and self.is_plain(right)
+            case HirExprKind.Unary(op, operand):
+                val kind: HirUnaryOp = op
+                match kind:
+                    case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref: false
+                    case HirUnaryOp.Not: true
+                    case _: self.is_plain(operand)
+            case HirExprKind.MethodCall(receiver, method, _, resolution):
+                rsf_resolution_is_unresolved_v1(resolution) and self.method_is_harmless(receiver, method)
+            case HirExprKind.Call(callee, _, _): self.call_is_harmless(callee)
+            case _: false
+
+fn spe_body_v1(ml: MirLowering, body: HirBlock) -> SpeBodyV1:
+    val made = SpeBodyV1(ml: ml, nodes: [], lets: {}, loops: {}, calls: [])
+    made.read(body)
+    made
+
+fn spe_store_copies_v1(entry_stores: SpeBodyV1?, value: HirExpr) -> bool:
+    """`value` is an entry, and the question is about a function that stores entries."""
+    if val body = entry_stores: body.is_entry(value) else: false
+
+fn spe_param_only_gives_entries_away_v1(ml: MirLowering, fn_: HirFunction, param_id: i64, param_layout_key: text) -> bool:
+    """`fn_` reads the struct parameter, stores copies of its entries at most, and nothing that it
+    runs changes a value of its caller: the caller's lists and dictionaries serve as they are."""
+    if fn_.is_async or fn_.has_suspension:
+        return false
+    val body = spe_body_v1(ml, fn_.body)
+    if not rsf_param_is_container_read_only_v1(fn_.body, param_id, ml.symbols, param_layout_key, ml.struct_field_order, ml.struct_field_hir_type, Some(body)) or not body.is_harmless():
+        return false
+    var reached = body.calls
+    var asked: Dict<i64, bool> = {}
+    var i = 0
+    while i < reached.len():
+        if not asked.has(reached[i]):
+            asked[reached[i]] = true
+            val called = spe_body_v1(ml, ml.lower_emit_fn_values[reached[i]].body)
+            if not called.is_harmless():
+                return false
+            reached = reached + called.calls
+        i = i + 1
+    true

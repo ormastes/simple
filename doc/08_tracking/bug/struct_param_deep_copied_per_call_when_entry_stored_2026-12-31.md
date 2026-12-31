@@ -2,7 +2,7 @@
 
 - **Id:** struct_param_deep_copied_per_call_when_entry_stored_2026-12-31
 - **Severity:** P1: programs get slower with the size of their data; `ormastes/simple-engineering` runs about 6 times slower
-- **Status:** open
+- **Status:** open (repaired for a function that calls only functions of its own module; with an imported function it still copies)
 
 A function takes a struct by value, reads one entry of its list and pushes that entry on a list of its own. rc.91 clones
 every container of the struct at each call. rc.89 does not.
@@ -69,3 +69,63 @@ fn main():
         for i in 0..1000: total = total + plain(names, "v5")
         print "{n}: {(rt_time_now_unix_micros() - start) / 1000} ms, {total}"
 ```
+
+## Where the copy comes from, and what it is for
+
+f31da591256 (2026-12-27) made the copy of a struct parameter deep, so rc.90 has it and rc.89 does not. f6b87ccacc7 left the
+lists alone for a parameter that is only read; a stored entry never had that exemption. The copy protects the callee from
+a change that somebody else makes during the call: the caller may pass a module variable or a field of an object, and
+something the callee calls may change it. "Copy only the stored entry" is therefore wrong on its own.
+
+## Repair for one module
+
+`spe_param_only_gives_entries_away_v1` (`src/compiler/50.mir/_MirLowering/struct_param_entry_store_v1.spl`) leaves the lists
+and dictionaries of the parameter alone when
+
+- the parameter is read only, except that a struct read out of it may be pushed, appended, inserted or assigned: those
+  stores copy the entry with its own lists; and
+- nothing that the function runs, followed through the functions of the module, changes a value outside of it.
+
+Everything not recognized keeps the copy: a call through a function value, a trait or class method, an imported or extern
+function, an operator on a struct, `async`. `return p.values[i]`, `val e = p.values[i]` and a struct literal with the entry
+keep it too, because they do not all copy (`struct_read_from_list_shares_with_its_place_2026-12-31`).
+Spec: `test/01_unit/compiler/50.mir/struct_param_entry_store_no_clone_spec.spl`; it counts `rt_dict_new` in the IR.
+
+## Imported functions
+
+The evaluator of simple-engineering calls the functions of `quantity.spl`, another module. A cut-down copy of it, called
+with a field of an object as in `model.spl`, grows the same way in one module and in three (e44cbc7d45a, linux-x86_64,
+2026-12-31, one run each, results right):
+
+| Steps | One module | Three modules |
+|---|---|---|
+| 250 | 23 ms | 24 ms |
+| 500 | 89 ms | 97 ms |
+| 1000 | 262 ms | 303 ms |
+| 2000 | 1013 ms | 1149 ms |
+
+The repair above does not help the form with imports: the first call of an imported function means "keep the copy".
+
+**Until then: `mut scope: Scope`.** A `mut` parameter is the caller's value and is not copied. The three modules, native-build on
+linux-x86_64, 2026-12-31, median of three runs, results right:
+
+| Steps | rc.90 by value | rc.90 `mut` | e44 by value | e44 `mut` |
+|---|---|---|---|---|
+| 250 | 32 ms | 9 ms | 30 ms | 7 ms |
+| 500 | 114 ms | 18 ms | 108 ms | 18 ms |
+| 1000 | 412 ms | 52 ms | 322 ms | 46 ms |
+| 2000 | 1632 ms | 103 ms | 1444 ms | 89 ms |
+
+With e44 it stays linear up to 16000 steps (669 ms). A write to a `mut` parameter changes the caller's value, so this is for a
+function that only reads it. A class instead of the struct, or a method of the object that holds it, is as fast.
+
+Options for the form with imports, on paper only:
+
+- **B, look into the imported bodies before lowering.** Does nothing in a default build: a worker holds its imports
+  without bodies.
+- **B2, the module that owns a function publishes "changes nothing outside"** in its interface summary. Needs the summary
+  format, the interface digest, and an order, because the fact depends on the imports of that module.
+- **C, the caller decides:** a local variable that nobody else can reach needs no copy, whatever the callee calls. Does not
+  help here, because the argument is a field of an object.
+- **D, by type:** a callee that is given only values reaches the caller's object through a module variable or not at all.
+  Needs the types of all module variables of the import closure, private ones too, and a digest over that closure.

@@ -1,0 +1,98 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_param_entry_store_v1.spl
+"""
+# Storing one entry of a struct parameter does not copy the whole parameter
+
+`stack.push(names.values[i])` copied every list and dictionary of `names` on each
+call, so a call got slower with the size of its data. The push copies the entry
+it stores, so the parameter's own lists can stay the caller's, as long as nothing
+that the function runs can change them meanwhile.
+See doc/08_tracking/bug/struct_param_deep_copied_per_call_when_entry_stored_2026-12-31.md
+
+`Names` is the only type here with a dictionary, so `rt_dict_new` in a function
+that makes no dictionary is the copy of its parameter.
+"""
+
+# @tag: unit, compiler, mir, performance
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val PROGRAM = r"""
+struct Item:
+    num: i64
+    tags: [i64]
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+var held: Names = names(0)
+fn names(k: i64) -> Names:
+    Names(at: {"a": 0, "b": 1}, values: [Item(num: k + 1, tags: [k]), Item(num: k + 2, tags: [k])])
+fn twice(i: Item) -> Item: Item(num: i.num * 2, tags: [])
+fn change_held() -> i64:
+    held.values[0].num = 900
+    1
+
+fn pushes(p: Names, key: text) -> i64:
+    var s: [Item] = []
+    s.push(p.values[p.at[key]])
+    s[0].num = s[0].num + 100
+    s[0].tags.push(7)
+    s[0].num + s[0].tags.len()
+fn assigns(p: Names) -> i64:
+    var s = [Item(num: 0, tags: [])]
+    s[0] = p.values[1]
+    s[0].tags[0] = 50
+    s[0].num + s[0].tags[0]
+fn calls_a_helper(p: Names) -> i64:
+    var s: [Item] = []
+    s.push(p.values[0])
+    s.push(twice(s[0]))
+    s[1].num
+
+fn changes_its_parameter(p: Names) -> i64:
+    var q = p
+    q.values[0].num = 77
+    var s: [Item] = []
+    s.push(q.values[0])
+    s[0].num
+fn calls_a_change(p: Names) -> i64:
+    var s: [Item] = []
+    val z = change_held()
+    s.push(p.values[0])
+    s[0].num
+fn calls_back(p: Names, back: fn() -> i64) -> i64:
+    var s: [Item] = []
+    val z = back()
+    s.push(p.values[0])
+    s[0].num
+
+fn main() -> i64:
+    val n = names(0)
+    print "{pushes(n, "b")} {assigns(n)} {calls_a_helper(n)} {changes_its_parameter(n)}"
+    print "caller {n.values[0].num} {n.values[0].tags.len()} {n.values[1].num} {n.values[1].tags[0]} {n.values[1].tags.len()}"
+    print "{calls_a_change(held)}"
+    held = names(0)
+    print "{calls_back(held, change_held)}"
+    0
+"""
+
+fn dictionaries_made_in(ir: text, name: text) -> i64:
+    """Calls to rt_dict_new in the function's body, or -1 when it is missing."""
+    var count = -1
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and line.contains(".{name}("): count = 0
+        elif count >= 0 and line.starts_with("}"): return count
+        elif count >= 0 and line.contains("@rt_dict_new("): count = count + 1
+    count
+
+describe "a struct parameter whose entries are stored":
+    it "is not copied, unless something can change the caller's value during the call":
+        expect(native_program_build(PROGRAM, "param_entry_store")).to_equal("")
+        val ir = file_read("build/test/native_program_run/param_entry_store/main0.ll")
+        for name in ["pushes", "assigns", "calls_a_helper"]:
+            expect("{name} {dictionaries_made_in(ir, name)}").to_equal("{name} 0")
+        for name in ["changes_its_parameter", "calls_a_change", "calls_back"]:
+            expect("{name} copies: {dictionaries_made_in(ir, name) > 0}").to_equal("{name} copies: true")
+        expect(native_program_run_case("param_entry_store", 0)).to_equal("104 52 2 77\ncaller 1 1 2 0 1\n1\n1\n")
