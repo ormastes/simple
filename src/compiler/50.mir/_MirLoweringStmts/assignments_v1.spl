@@ -45,6 +45,7 @@ use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_rt_operand_v1}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.script_main_v1.*
@@ -249,23 +250,37 @@ impl MirLowering:
     me store_struct_into_own_block_v1(sid: i64, slot: text, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
         """`f = e` / `h.s = e` for a planned slot and a place `e`: fill the block again that the last such store
         made, if the slot still holds it, else store a copy and name its block. False: not such a store, the
-        caller stores as before and the slot has no block of its own."""
+        caller stores as before and the slot's previous owned block is freed."""
         val key = "{sid}.{slot}"
         if not self.struct_refill_own.contains(key):
             return false
+        var matched_entry = ""
+        for entry in self.struct_refill_plan.get(sid) ?? []:
+            if rsf_refill_entry_slot_v2(entry) == slot:
+                matched_entry = entry
+                break
+        if matched_entry == "":
+            return false
+        val layout = rsf_refill_entry_layout_v2(matched_entry)
+        val is_deep = rsf_refill_entry_is_deep_v2(matched_entry)
         val source = assigned_expression_v1(value_kind, span)
         if self.struct_store_refills_v1(source, value) and self.refill_fits_v1(sid, slot, value):
-            self.emit_store_into_own_block_v1(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value)
+            self.emit_store_into_own_block_v2(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value, value_kind, layout, is_deep)
             return true
-        self.forget_own_block_v1(key)
+        self.forget_own_block_v2(key, layout, is_deep, Some(value))
         false
 
     fn refill_fits_v1(sid: i64, slot: text, value: LocalId) -> bool:
         """The struct has the layout of the slot: a store of another struct passes the type check, and its
         fields may not fit into the block."""
         val record = self.struct_value_syms.get(value.id) ?? ""
-        val planned = self.struct_refill_plan.get(sid) ?? []
-        planned.contains("{slot}:{record}") or planned.contains("{slot}:{self.declared_struct_layout_key(record)}")
+        val decl = self.declared_struct_layout_key(record)
+        for entry in self.struct_refill_plan.get(sid) ?? []:
+            if rsf_refill_entry_slot_v2(entry) == slot:
+                val el = rsf_refill_entry_layout_v2(entry)
+                if el == record or el == decl:
+                    return true
+        false
 
     fn struct_store_refills_v1(source: HirExpr, value: LocalId) -> bool:
         """`value` is a struct read from the place `source` that stays in use there."""
@@ -629,8 +644,11 @@ impl MirLowering:
                                     assigned_value = self.option_record_receiver_payload_v1(
                                         HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
                                 case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+                                    val declared_integers = if val slot = self.symbols.get_symbol_type_raw(symbol_id):
+                                        self.is_integer_list_type_v1(slot)
+                                    else: false
                                     assigned_value = self.option_non_scalar_payload_argument_v1(
-                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type)
+                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type, declared_integers)
                                 case _:
                                     ()
                     case None:
@@ -1087,6 +1105,7 @@ impl MirLowering:
                             if not op.?:
                                 self.check_integer_literal_range(value_kind, declared_field_type, target.span)
                                 self.check_result_slot_payload_records(rhs_value, declared_field_type, "Result field", target.span)
+                                self.check_list_at_integer_list_v1(rhs_value, declared_field_type)
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
                                 case HirTypeKind.Optional(opt_inner):

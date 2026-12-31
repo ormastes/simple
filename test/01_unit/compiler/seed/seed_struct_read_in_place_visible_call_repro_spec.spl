@@ -1,0 +1,68 @@
+# Reproducer spec for seed_struct_read_in_place_across_visible_call_2026-12-31
+#
+# Verifies all three reported reproducer shapes across interpreter and strict JIT:
+# (1) local alias `val l = h.l; for m in l: wr(h); t = t + m.n` -> 3
+# (2) closure-holding class `W.run()` across `val m = h.s` -> 3
+# (3) closure helper `callit(f)` across `for m in h.l` -> 3
+
+use std.spec.{describe, it, expect}
+
+struct VisS:
+    n: i64
+
+class VisH:
+    s: VisS
+    l: [VisS]
+
+class VisW:
+    f: fn(i64) -> i64
+
+    fn run() -> i64:
+        val g = self.f
+        g(1)
+
+fn vis_wr(h: VisH) -> i64:
+    h.s.n = 9
+    h.l[0].n = 9
+    0
+
+fn vis_callit(f: fn(i64) -> i64) -> i64:
+    f(1)
+
+fn vis_repro1(h: VisH) -> i64:
+    val l = h.l
+    var t = 0
+    for m in l:
+        vis_wr(h)
+        t = t + m.n
+    t
+
+fn vis_repro2(h: VisH, w: VisW) -> i64:
+    val m = h.s
+    w.run()
+    m.n
+
+fn vis_repro3(h: VisH, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    for m in h.l:
+        vis_callit(f)
+        t = t + m.n
+    t
+
+describe "Seed struct read in place across visible call reproducer":
+    it "repro 1: for loop over local alias val l = h.l preserves pre-write element value":
+        val h = VisH(s: VisS(n: 3), l: [VisS(n: 3)])
+        expect(vis_repro1(h)).to_equal(3)
+        expect(h.l[0].n).to_equal(9)
+
+    it "repro 2: val m = h.s across closure-holding class method W.run() preserves pre-write value":
+        val h = VisH(s: VisS(n: 3), l: [VisS(n: 3)])
+        val w = VisW(f: \x: vis_wr(h))
+        expect(vis_repro2(h, w)).to_equal(3)
+        expect(h.s.n).to_equal(9)
+
+    it "repro 3: for m in h.l across callit(f) preserves pre-write element value":
+        val h = VisH(s: VisS(n: 3), l: [VisS(n: 3)])
+        val f = \x: vis_wr(h)
+        expect(vis_repro3(h, f)).to_equal(3)
+        expect(h.l[0].n).to_equal(9)

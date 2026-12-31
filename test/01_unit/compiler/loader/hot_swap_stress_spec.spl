@@ -1,0 +1,290 @@
+# @req: REQ-BUILD-SRC-001
+# RB-LOAD-02: pin/reclaim under real OS threads. Invariant: an image is never
+# reclaimed, emptied or overwritten while any reader holds a pin on it.
+#
+# Case 1 is a lock-step rendezvous on atomics: every reader holds its pin while
+# the writer swaps and reclaims, so a reclaim that ignores pins is caught in
+# every round, not only on an unlucky schedule. Case 2 lets readers and the
+# writer run freely. Case 3 is case 1 with an
+# ABI migration as every swap. Nothing sleeps. A wait that sees no progress for
+# STALL_MS is recorded as a failure instead of hanging the run.
+use std.spec.*
+use std.spec.step
+use std.concurrent.thread.{thread_spawn_with_args, thread_yield}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
+use std.nogc_sync_mut.io.thread.thread_native_current_id
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.hot_swap_pin.{HotSwapSlot, HotSwapRead, HotSwapMigration, hot_swap_slot_load_state, hot_swap_try, hot_swap_try_migrate, hot_swap_read_begin, hot_swap_read_end, hot_swap_reclaim, hot_swap_image_live}
+
+val READERS: i64 = 4
+val ROUNDS: i64 = 20
+val FREE_SWAPS: i64 = 100
+val MIN_READS: i64 = 50
+# More distinct images than table entries, so a reused entry is visible.
+val IMAGE_KINDS: i64 = 11
+val STALL_MS: i64 = 120000
+
+fn identity_of(abi: text) -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: "iface-v1-1111",
+        abi_digest: abi,
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"])
+
+fn image_with(abi: text, code: u8) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(identity_of(abi)).bytes()
+    generate_smf_with_options([code, 0xC3], opts)
+
+# Generation g of the migrating slot has ABI g % 2.
+fn abi_at(generation: i64) -> text:
+    "abi-v{generation % 2}"
+
+fn all_images(migrating: bool, count: i64) -> [[u8]]:
+    var out: [[u8]] = []
+    var k: i64 = 0
+    while k < count:
+        out.push(image_with(abi_at(if migrating: k else: 0), (0x40 + k) as u8))
+        k = k + 1
+    out
+
+fn pinned_row() -> SmfManifestEntry:
+    val id = identity_of(abi_at(0))
+    smf_manifest_entry_new_with_identity(
+        "hs_unit.spl", "build/hs_unit.smf", 1, "cranelift", 0, true, false, false,
+        id.policy, id.capabilities, id.iface_digest, id.abi_digest, [], [], id.target_triple)
+
+fn next_state(old: [u8]) -> Result<[u8], text>:
+    Ok([(old[0] + 1) as u8])
+
+# One slot with its images and the rendezvous counters of its lock-step run.
+# State at generation g is [g] when every swap migrates, else [0].
+class Lane:
+    slot: HotSwapSlot
+    images: [[u8]]
+    migrating: bool
+    # Writer -> readers: the last round each step is open for.
+    open_pin: AtomicI64
+    open_check: AtomicI64
+    open_release: AtomicI64
+    # Readers -> writer: total arrivals at each step.
+    did_pin: AtomicI64
+    did_check: AtomicI64
+    did_release: AtomicI64
+    violations: AtomicI64
+
+fn new_lane(migrating: bool, count: i64) -> Lane:
+    val images = all_images(migrating, count)
+    Lane(slot: hot_swap_slot_load_state(pinned_row(), images[0], [0u8]).unwrap(), images: images, migrating: migrating,
+        open_pin: atomic_i64_new(0), open_check: atomic_i64_new(0), open_release: atomic_i64_new(0),
+        did_pin: atomic_i64_new(0), did_check: atomic_i64_new(0), did_release: atomic_i64_new(0),
+        violations: atomic_i64_new(0))
+
+val swap_lane: Lane = new_lane(false, IMAGE_KINDS)
+val free_lane: Lane = new_lane(false, IMAGE_KINDS)
+# An even count, so a reused image keeps the ABI of its generation.
+val migrate_lane: Lane = new_lane(true, IMAGE_KINDS + 1)
+
+val stalls: AtomicI64 = atomic_i64_new(0)
+val free_started: AtomicI64 = atomic_i64_new(0)
+val free_reads: AtomicI64 = atomic_i64_new(0)
+val free_stop: AtomicI64 = atomic_i64_new(0)
+
+fn wait_for(counter: AtomicI64, target: i64) -> bool:
+    val deadline = time_now_monotonic_ms() + STALL_MS
+    while counter.load(MemoryOrdering.SeqCst) < target:
+        if stalls.load(MemoryOrdering.SeqCst) > 0 or time_now_monotonic_ms() > deadline:
+            stalls.fetch_add(1, MemoryOrdering.SeqCst)
+            return false
+        thread_yield()
+    true
+
+fn add(counter: AtomicI64):
+    counter.fetch_add(1, MemoryOrdering.SeqCst)
+
+# The pinned generation must still own its exact bytes and state.
+fn check_pinned(read: HotSwapRead, lane: Lane):
+    val g = read.generation()
+    val state = if lane.migrating: [g as u8] else: [0u8]
+    val intact = read.entry.reader_count() >= 1 and read.entry.holds_generation() == g and
+        hot_swap_image_live(lane.slot, g) and read.image() == lane.images[g % lane.images.len()] and
+        read.state() == state
+    if not intact:
+        add(lane.violations)
+
+# Readers READERS.. work on the migrating lane.
+fn lockstep_reader(main_thread: i64, index: i64) -> i64:
+    val own = thread_native_current_id()
+    if own <= 0 or own == main_thread:
+        return 0 - 1
+    val lane = if index >= READERS: migrate_lane else: swap_lane
+    var round: i64 = 1
+    while round <= ROUNDS:
+        if not wait_for(lane.open_pin, round):
+            return 0 - 2
+        match hot_swap_read_begin(lane.slot):
+            Ok(read):
+                if read.generation() != round - 1:
+                    add(lane.violations)
+                check_pinned(read, lane)
+                add(lane.did_pin)
+                if not wait_for(lane.open_check, round):
+                    return 0 - 3
+                # The writer has now swapped and reclaimed under this pin.
+                check_pinned(read, lane)
+                add(lane.did_check)
+                if not wait_for(lane.open_release, round):
+                    return 0 - 4
+                hot_swap_read_end(read)
+                add(lane.did_release)
+            Err(_):
+                add(lane.violations)
+                add(stalls)
+                return 0 - 5
+        round = round + 1
+    own
+
+# Publish generation `next` on the lane.
+fn advance(lane: Lane, next: i64) -> Result<i64, text>:
+    val image = lane.images[next % lane.images.len()]
+    if lane.migrating:
+        return hot_swap_try_migrate(lane.slot, next - 1, image, HotSwapMigration(
+            from_abi_digest: abi_at(next - 1), to_abi_digest: abi_at(next), transform: next_state))
+    hot_swap_try(lane.slot, next - 1, image)
+
+fn expect_lockstep(lane: Lane, first_reader: i64):
+    step("start reader threads")
+    val main_thread = thread_native_current_id()
+    var handles = []
+    var k: i64 = 0
+    while k < READERS:
+        handles.push(thread_spawn_with_args(main_thread, first_reader + k, lockstep_reader))
+        k = k + 1
+
+    step("each round: all readers pin, writer swaps and reclaims, readers re-check, then release")
+    var freed_while_pinned: i64 = 0
+    var freed_after_release: i64 = 0
+    var live_while_pinned: i64 = 0
+    var rounds_done: i64 = 0
+    var round: i64 = 1
+    while round <= ROUNDS:
+        lane.open_pin.store(round, MemoryOrdering.SeqCst)
+        if not wait_for(lane.did_pin, READERS * round):
+            break
+        if advance(lane, round).is_err():
+            add(stalls)
+            break
+        freed_while_pinned = freed_while_pinned + hot_swap_reclaim(lane.slot)
+        if hot_swap_image_live(lane.slot, round - 1):
+            live_while_pinned = live_while_pinned + 1
+        lane.open_check.store(round, MemoryOrdering.SeqCst)
+        if not wait_for(lane.did_check, READERS * round):
+            break
+        lane.open_release.store(round, MemoryOrdering.SeqCst)
+        if not wait_for(lane.did_release, READERS * round):
+            break
+        freed_after_release = freed_after_release + hot_swap_reclaim(lane.slot)
+        rounds_done = rounds_done + 1
+        round = round + 1
+
+    step("join the readers and check exact counts")
+    var ids: [i64] = [main_thread]
+    for h in handles:
+        ids.push(h.join() ?? (0 - 9))
+    expect(lane.violations.load(MemoryOrdering.SeqCst)).to_equal(0)
+    expect(freed_while_pinned).to_equal(0)
+    expect(live_while_pinned).to_equal(ROUNDS)
+    expect(freed_after_release).to_equal(ROUNDS)
+    expect(rounds_done).to_equal(ROUNDS)
+    expect(stalls.load(MemoryOrdering.SeqCst)).to_equal(0)
+    expect(ids.len()).to_equal(READERS + 1)
+    expect(distinct_positive(ids)).to_equal(true)
+
+fn free_reader(main_thread: i64, index: i64) -> i64:
+    val own = thread_native_current_id()
+    if own <= 0 or own == main_thread:
+        return 0 - 1
+    free_started.fetch_add(1, MemoryOrdering.SeqCst)
+    var reads: i64 = 0
+    while reads < MIN_READS or free_stop.load(MemoryOrdering.SeqCst) == 0:
+        # Running out of retries under contention is a refusal, not a bad read.
+        match hot_swap_read_begin(free_lane.slot):
+            Ok(read):
+                check_pinned(read, free_lane)
+                thread_yield()
+                check_pinned(read, free_lane)
+                hot_swap_read_end(read)
+                reads = reads + 1
+            Err(_): thread_yield()
+    free_reads.fetch_add(reads, MemoryOrdering.SeqCst)
+    own
+
+fn distinct_positive(ids: [i64]) -> bool:
+    var i = 0
+    while i < ids.len():
+        if ids[i] <= 0:
+            return false
+        var j = 0
+        while j < i:
+            if ids[j] == ids[i]:
+                return false
+            j = j + 1
+        i = i + 1
+    true
+
+describe "RB-LOAD-02: hot-swap pin/reclaim across OS threads":
+    it "never reclaims a generation while reader threads hold it":
+        # @req: REQ-BUILD-SRC-001
+        expect_lockstep(swap_lane, 0)
+
+    it "keeps pinned images and their state intact while every swap migrates the ABI":
+        # @req: REQ-BUILD-SRC-001
+        expect_lockstep(migrate_lane, READERS)
+        expect(migrate_lane.slot.pinned.abi_digest).to_equal(abi_at(ROUNDS))
+        val last = hot_swap_read_begin(migrate_lane.slot).unwrap()
+        expect(last.state()).to_equal([ROUNDS as u8])
+        hot_swap_read_end(last)
+
+    it "keeps every pinned image intact while swaps and reclaims run freely":
+        # @req: REQ-BUILD-SRC-001
+        step("start free-running readers")
+        val main_thread = thread_native_current_id()
+        var handles = []
+        var k: i64 = 0
+        while k < READERS:
+            handles.push(thread_spawn_with_args(main_thread, k, free_reader))
+            k = k + 1
+        val started = wait_for(free_started, READERS)
+
+        step("swap and reclaim without waiting for the readers")
+        val deadline = time_now_monotonic_ms() + STALL_MS
+        var gen: i64 = 0
+        while gen < FREE_SWAPS and time_now_monotonic_ms() < deadline:
+            # A full table (readers pin the target entry) is refused; retry.
+            if advance(free_lane, gen + 1).is_ok():
+                gen = gen + 1
+            hot_swap_reclaim(free_lane.slot)
+            thread_yield()
+        free_stop.store(1, MemoryOrdering.SeqCst)
+
+        step("join the readers; nothing is left pinned")
+        var ids: [i64] = [main_thread]
+        for h in handles:
+            ids.push(h.join() ?? (0 - 9))
+        expect(started).to_equal(true)
+        expect(free_lane.violations.load(MemoryOrdering.SeqCst)).to_equal(0)
+        expect(gen).to_equal(FREE_SWAPS)
+        expect(distinct_positive(ids)).to_equal(true)
+        expect(free_reads.load(MemoryOrdering.SeqCst) >= READERS * MIN_READS).to_equal(true)
+        hot_swap_reclaim(free_lane.slot)
+        var live: i64 = 0
+        for entry in free_lane.slot.images:
+            if not entry.is_reclaimed():
+                live = live + 1
+        expect(live).to_equal(1)
+        expect(hot_swap_image_live(free_lane.slot, FREE_SWAPS)).to_equal(true)

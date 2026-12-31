@@ -1,0 +1,395 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_registration.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native trait objects with `list` / `Result<list, text>` signatures
+
+Regression for `x25519mlkem768_neon_rvv_ntt_not_implemented_2026-08-08`: a bare
+`list` lowers to `Array(Any)` in HIR, and that had no signature key, so a trait
+whose methods take a `list` or return `Result<list, text>` (such as
+`MlKemNttBatchProvider`) was refused as a native trait object.
+
+Only the slots of a trait method take the key. An `Any` by itself stays refused,
+and so does every other type that contains one. A list declared without a type
+that starts with an integer still stops when it is given another kind of element
+or an absent one: nothing here changes what a list stores.
+"""
+
+# @tag: unit, compiler, mir, native-trait
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{SymbolTable, HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use test.helpers.native_program_run.{native_program_output, native_program_build, native_program_run_case}
+
+fn ntl_span() -> Span:
+    Span.new(1, 2, 1, 1)
+
+fn ntl_lowering():
+    MirLowering.new_for_target(SymbolTable.new(), driver_mir_target_context(driver_core_compile_options_default()))
+
+val BATCH_PROVIDER_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+    fn inverse(polynomials: list) -> Result<list, text>
+
+class CpuProvider:
+    bias: i64
+    static fn create(bias: i64) -> CpuProvider:
+        CpuProvider(bias: bias)
+
+impl BatchProvider for CpuProvider:
+    fn forward(polynomials: list) -> Result<list, text>:
+        if polynomials.len() == 0:
+            return Err("empty")
+        var out = []
+        var i: i64 = 0
+        while i < polynomials.len():
+            out.push(polynomials.get(i) + self.bias)
+            i = i + 1
+        Ok(out)
+    fn inverse(polynomials: list) -> Result<list, text>:
+        var out = []
+        var i: i64 = 0
+        while i < polynomials.len():
+            out.push(polynomials.get(i) - self.bias)
+            i = i + 1
+        Ok(out)
+
+fn apply(v: list, provider: BatchProvider) -> Result<list, text>:
+    val transformed = match provider.forward(v):
+        case Ok(values): values
+        case Err(reason): return Err(reason)
+    provider.inverse(transformed)
+
+fn fwd(v: list, provider: BatchProvider) -> Result<list, text>:
+    val transformed = match provider.forward(v):
+        case Ok(values): values
+        case Err(reason): return Err(reason)
+    Ok(transformed)
+
+fn show(name: text, r: Result<list, text>):
+    match r:
+        case Ok(v):
+            val a: i64 = v.get(0)
+            val b: i64 = v.get(2)
+            print "{name} ok len={v.len()} first={a} last={b}"
+        case Err(e): print "{name} err={e}"
+
+fn main() -> i64:
+    val p = CpuProvider.create(10)
+    show("fwd", fwd([1, 2, 3], p))
+    show("round", apply([1, 2, 3], p))
+    show("empty", fwd([], p))
+    0
+"""
+
+val MISMATCH_RETURN_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class BadProvider:
+    tag: i64
+
+impl BatchProvider for BadProvider:
+    fn forward(polynomials: list) -> Result<i64, text>:
+        Ok(self.tag)
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(BadProvider(tag: 7))}"
+    0
+"""
+
+val MISMATCH_ELEM_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class TypedProvider:
+    tag: i64
+
+impl BatchProvider for TypedProvider:
+    fn forward(polynomials: list) -> Result<[i64], text>:
+        Ok([self.tag])
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(TypedProvider(tag: 7))}"
+    0
+"""
+
+val MISMATCH_PARAM_SRC = """trait BatchProvider:
+    fn forward(polynomials: list) -> Result<list, text>
+
+class TypedParamProvider:
+    tag: i64
+
+impl BatchProvider for TypedParamProvider:
+    fn forward(polynomials: [i64]) -> Result<list, text>:
+        Ok([self.tag])
+
+fn run_it(p: BatchProvider) -> i64:
+    match p.forward([1]):
+        case Ok(_): 1
+        case Err(_): 0
+
+fn main() -> i64:
+    print "{run_it(TypedParamProvider(tag: 7))}"
+    0
+"""
+
+val LIST_KEPT_BY_IMPL_SRC = """trait Store:
+    fn all() -> list
+    fn checked() -> Result<list, text>
+
+class Kept:
+    items: list
+
+impl Store for Kept:
+    fn all() -> list: self.items
+    fn checked() -> Result<list, text>: Ok(self.items)
+
+fn run(s: Store) -> text:
+    var a = s.all()
+    a[0] = 50
+    a.push(9)
+    val b = s.all()
+    var c = match s.checked():
+        case Ok(v): v
+        case Err(_): []
+    c[0] = 60
+    val d = s.all()
+    "{a[0]} {a.len()} {b[0]} {b.len()} {c[0]} {d[0]}"
+
+fn main() -> i64:
+    print run(Kept(items: [3]))
+    0
+"""
+
+val LIST_KINDS_SRC = """trait Shown:
+    fn show(xs: list) -> text
+    fn back(xs: list) -> list
+
+class Plain:
+    k: i64
+
+impl Shown for Plain:
+    fn show(xs: list) -> text: "{xs[0]} {xs.len()}"
+    fn back(xs: list) -> list:
+        var ys = xs
+        ys[0] = 50
+        ys
+
+fn run(s: Shown, b: [u8], f: [f64], t: [text], q: [bool]) -> i64:
+    print "{s.show(b)} | {s.show(f)} | {s.show(t)} | {s.show(q)}"
+    val xs: list = [1, "two", true]
+    val ys = s.back(xs)
+    print "{xs[0]} {ys[0]} {ys[1]} {ys[2]}"
+    0
+
+fn main() -> i64:
+    run(Plain(k: 1), [1, 2], [1.5, 2.5], ["a"], [true, false])
+"""
+
+val HELD_PROGRAMS_SRC = """extern fn native_program_case() -> i64
+
+trait Work:
+    fn index(v: list) -> i64
+    fn got(v: list) -> i64
+    fn whole(v: list) -> i64
+    fn numbers(v: list) -> [i64]
+    fn total(v: list) -> i64
+    fn row(v: list) -> list
+
+class Plain:
+    k: i64
+
+fn sum(xs: [i64]) -> i64:
+    var s = 0
+    for x in xs: s = s + x
+    s
+
+impl Work for Plain:
+    fn index(v: list) -> i64:
+        var r = v[0]
+        r[0] = 50
+        r[0]
+    fn got(v: list) -> i64:
+        var r = v.get(0)
+        r[0] = 50
+        r[0]
+    fn whole(v: list) -> i64:
+        var w = v
+        w[0][0] = 50
+        w[0][0]
+    fn numbers(v: list) -> [i64]: v
+    fn total(v: list) -> i64: sum(v)
+    fn row(v: list) -> list: v
+
+fn run(w: Work, n: i64) -> text:
+    val s = [[1, 2]]
+    if n == 0: return "{w.index(s)} {s[0][0]}"
+    if n == 1: return "{w.got(s)} {s[0][0]}"
+    if n == 2: return "{w.whole(s)} {s[0][0]}"
+    if n == 3:
+        var back = w.row(s)
+        back[0][0] = 50
+        return "{back[0][0]} {s[0][0]}"
+    if n == 4: return "{sum(w.numbers([7, 8]))} {w.total([7, 8])}"
+    if n == 5: return "{w.numbers(["hi"])[0]}"
+    if n == 6: return "{w.total(["hi"])}"
+    "{sum(w.row(["hi"]))}"
+
+fn main() -> i64:
+    print run(Plain(k: 1), native_program_case())
+    0
+"""
+
+fn any_slot_program(signature: text, body: text) -> text:
+    """A trait with one method whose signature holds an `Any` that is not the element of a `list`."""
+    "trait Slot:\n    fn go" + signature + "\n\nclass One:\n    p: list\n\nimpl Slot for One:\n    fn go" + signature + ": " + body + "\n\nfn run(s: Slot) -> i64:\n    val r = s.go([3])\n    print \"done\"\n    0\n\nfn main() -> i64:\n    run(One(p: [3]))\n"
+
+fn integer_list_program(store: text, read: text) -> text:
+    """A list declared without a type that starts with 5, then takes what `store` gives it."""
+    "fn f(src: list) -> text:\n    var b = []\n    b.push(5)\n    " + store + "\n    " + read + "\n\nfn main() -> i64:\n    print f([[1, 2]])\n    0\n"
+
+describe "native trait slot key: bare list":
+    it "keys list and Result<list, text> in a slot, and Any nowhere":
+        val lowering = ntl_lowering()
+        val any_t = HirType(kind: HirTypeKind.Any, span: ntl_span())
+        val list_t = HirType(kind: HirTypeKind.Array(any_t, None), span: ntl_span())
+        val str_t = HirType(kind: HirTypeKind.Str, span: ntl_span())
+        val res_t = HirType(kind: HirTypeKind.Result(list_t, str_t), span: ntl_span())
+        val i64_t = HirType(kind: HirTypeKind.Int(64, true), span: ntl_span())
+        val i64_list_t = HirType(kind: HirTypeKind.Array(i64_t, None), span: ntl_span())
+        val err_t = HirType(kind: HirTypeKind.Error, span: ntl_span())
+        expect(lowering.native_trait_slot_type_key_v1(list_t)).to_equal("array[?][any]")
+        expect(lowering.native_trait_slot_type_key_v1(res_t)).to_equal("result[array[?][any]][text]")
+        expect(lowering.native_trait_slot_type_key_v1(i64_list_t)).to_equal("array[?][int:64:true]")
+        for refused in [any_t, HirType(kind: HirTypeKind.Array(err_t, None), span: ntl_span()), HirType(kind: HirTypeKind.Array(any_t, Some(3)), span: ntl_span()), HirType(kind: HirTypeKind.Array(list_t, None), span: ntl_span()), HirType(kind: HirTypeKind.Optional(any_t), span: ntl_span()), HirType(kind: HirTypeKind.Result(any_t, str_t), span: ntl_span())]:
+            expect(lowering.native_trait_slot_type_key_v1(refused)).to_equal("")
+        # Generic functions and enums name their instances by this key.
+        expect(lowering.native_trait_signature_type_key(list_t)).to_equal("")
+
+    it "lowers src/os/crypto/ml_kem_kpke.spl without a trait signature error":
+        val raw = file_read("src/os/crypto/ml_kem_kpke.spl")
+        val marker = "trait MlKemNttBatchProvider:"
+        val body_start = raw.find(marker)
+        expect(body_start >= 0).to_equal(true)
+        val stubs = """fn keccak_f1600(s: list) -> list: s
+fn sha3_256_bytes(b: [u8]) -> [u8]: b
+fn sha3_512_bytes(b: [u8]) -> [u8]: b
+fn ntt(p: list) -> list: p
+fn intt(p: list) -> list: p
+fn ntt_simd(p: list) -> list: p
+fn intt_simd(p: list) -> list: p
+fn ntt_multiply(a: list, b: list) -> list: a
+fn poly_add(a: list, b: list) -> list: a
+fn poly_sub(a: list, b: list) -> list: a
+fn compress_poly(p: list, d: i64) -> list: p
+fn decompress_poly(p: list, d: i64) -> list: p
+fn byte_encode(p: list, d: i64) -> list: p
+fn byte_decode(b: list, d: i64) -> list: b
+fn ml_kem_n() -> i64: 256
+fn ml_kem_q() -> i64: 3329
+fn ml_kem_k_512() -> i64: 2
+fn ml_kem_eta1_512() -> i64: 3
+fn ml_kem_eta2_512() -> i64: 2
+fn ml_kem_du_512() -> i64: 10
+fn ml_kem_dv_512() -> i64: 4
+fn ml_kem_k_768() -> i64: 3
+fn ml_kem_eta1_768() -> i64: 2
+fn ml_kem_eta2_768() -> i64: 2
+fn ml_kem_du_768() -> i64: 10
+fn ml_kem_dv_768() -> i64: 4
+fn ml_kem_k_1024() -> i64: 4
+fn ml_kem_eta1_1024() -> i64: 2
+fn ml_kem_eta2_1024() -> i64: 2
+fn ml_kem_du_1024() -> i64: 11
+fn ml_kem_dv_1024() -> i64: 5
+fn mlkem_ntt_simd_batch(xs: [i64], inv: bool) -> [i64]: xs
+fn mlkem_ntt_simd_backend() -> i64: 1
+"""
+        val src = stubs + raw.substring(body_start, raw.len())
+        val ast = parse_full_frontend(src, "src/os/crypto/ml_kem_kpke.spl", "os.crypto.ml_kem_kpke", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("src/os/crypto/ml_kem_kpke.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        var closure: Dict<text, HirModule> = {}
+        closure["os.crypto.ml_kem_kpke"] = hir
+        mir_lowering.prescan_module_struct_names(closure, "os.crypto.ml_kem_kpke")
+        val _mir = mir_lowering.lower_module(hir)
+        var fatal_msgs: [text] = []
+        for err in mir_lowering.errors:
+            if not err.message.contains("native trait"): continue
+            fatal_msgs.push(err.message)
+        expect(fatal_msgs.join("\n")).to_equal("")
+
+describe "native trait objects with list and Result<list, text>, native":
+    if host_os() != "linux":
+        skip("dispatches trait methods taking list and returning Result<list, text>", "the link line uses Linux linker flags")
+    else:
+        it "compiles and executes BatchProvider returning Result<list, text> natively":
+            step("Compile and run BatchProvider trait object with bare list and Result<list, text>")
+            expect(native_program_output(BATCH_PROVIDER_SRC, "native_trait_result_list")).to_equal("fwd ok len=3 first=11 last=13\nround ok len=3 first=1 last=3\nempty err=empty\n")
+
+        it "still rejects mismatched Result<list, text> vs Result<i64, text> return type":
+            step("Verify incompatible return type stays rejected")
+            val out = native_program_output(MISMATCH_RETURN_SRC, "native_trait_result_list_bad_ret")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "still rejects mismatched Result<list, text> vs Result<[i64], text> return type":
+            step("Verify list vs [i64] return mismatch stays rejected")
+            val out = native_program_output(MISMATCH_ELEM_SRC, "native_trait_result_list_bad_elem")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "still rejects mismatched list vs [i64] parameter type":
+            step("Verify list vs [i64] parameter mismatch stays rejected")
+            val out = native_program_output(MISMATCH_PARAM_SRC, "native_trait_result_list_bad_param")
+            expect(out).to_contain("incompatible native trait object signature")
+
+        it "keeps the implementation's own list unchanged when the caller changes the result":
+            expect(native_program_output(LIST_KEPT_BY_IMPL_SRC, "native_trait_list_kept")).to_equal("50 2 3 1 60 3\n")
+
+        it "passes typed and mixed lists through a list parameter":
+            expect(native_program_output(LIST_KINDS_SRC, "native_trait_list_kinds")).to_equal("1 2 | 1.5 2 | a 1 | true 2\n1 50 two true\n")
+
+        it "leaves the list of the caller alone, and stops when texts enter an [i64] place":
+            expect(native_program_build(HELD_PROGRAMS_SRC, "native_trait_list_held")).to_equal("")
+            val wanted = ["50 1", "50 1", "50 1", "50 1", "15 15"]
+            for n in 0..wanted.len():
+                expect("{n}: " + native_program_run_case("native_trait_list_held", n)).to_equal("{n}: " + wanted[n] + "\n")
+            for n in 5..8:
+                expect("{n}: " + native_program_run_case("native_trait_list_held", n)).to_contain("list element is not an integer")
+
+        it "still refuses an Any that is not the element of a list":
+            for slot in [("(v: list) -> Any", "self.p"), ("(v: Any) -> i64", "1"), ("(v: list) -> Any?", "v.get(0)"), ("(v: list) -> (Any, i64)", "(self.p, 1)"), ("(v: list) -> [list]", "[v]")]:
+                expect(native_program_output(any_slot_program(slot.0, slot.1), "native_trait_any_slot")).to_contain("incompatible native trait object signature")
+
+describe "a list that starts with an integer, native":
+    if host_os() != "linux":
+        skip("stops at another kind of element", "the link line uses Linux linker flags")
+    else:
+        it "stops when an element of a list goes into it":
+            val changed = "var r = b[1]\n    r[0] = 50\n    \"\{b[1][0]\} \{r[0]\} \{src[0][0]\}\""
+            val stores = ["b.push(src.get(0))", "b.push(src[0])", "val v = src.get(0)\n    b.push(v)", "for v in src: b.push(v)", "val t = (src.get(0), 1)\n    b.push(t.0)", "b.push(src.get(0))\n    val h = \\z: b.len() + z"]
+            for store in stores:
+                expect(native_program_output(integer_list_program(store, changed), "integer_list_other_kind")).to_contain("list element is not an integer")
+
+        it "stops when an absent element goes into it":
+            for store in ["b.push(src.get(9))", "b[0] = src.get(9)"]:
+                expect(native_program_output(integer_list_program(store, "\"\{b.len()\}\""), "integer_list_absent")).to_contain("get out of range")

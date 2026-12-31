@@ -47,6 +47,8 @@ var global_failure: AtomicI64 = atomic_i64_new(0)
 var close_epoch: AtomicI64 = atomic_i64_new(0)
 var active_pins: [AtomicI64] = []
 var active_workers: AtomicI64 = atomic_i64_new(0)
+# 1 while a compiler-staged install owns `registry` and `arena`.
+var exact_sealed: AtomicI64 = atomic_i64_new(0)
 
 fn current_owner() -> i64:
     val task = rt_current_task_id()
@@ -61,7 +63,8 @@ fn owner_slot(owner_id: i64) -> i64:
     val positive = if owner_id < 0: -owner_id else: owner_id
     positive % RT_HAL_OWNER_SLOTS
 
-# Cold controller initialization; all allocation happens here.
+# Cold controller initialization; all allocation happens here. It drops the
+# comparator but keeps the seal, so a reset cannot make room for another one.
 pub fn rt_hal_boundary_reset():
     owner_ids = []
     heads = []
@@ -170,13 +173,28 @@ pub fn rt_hal_boundary_worker_complete_hook():
         active_workers.store(0, MemoryOrdering.Release)
         global_failure.store(1, MemoryOrdering.Release)
 
+# Refused while a compiler-staged install holds the seal; a direct install may
+# still be replaced.
 pub fn rt_hal_boundary_install_exact(next_registry: RtHalProviderRegistry, next_arena: RtHalExactArenaPort) -> text:
+    if exact_sealed.load(MemoryOrdering.Acquire) != 0: return "RTHAL-E-OPERATION-MAP-SEALED"
     if not initialized: rt_hal_boundary_reset()
     val owner_error = rt_hal_boundary_register_owner(current_owner())
     if owner_error != "": return owner_error
     registry = Some(next_registry)
     arena = Some(next_arena)
     ""
+
+# Arena only: fix the installed comparator until the arena shuts down.
+pub(package) fn rt_hal_boundary_seal_exact() -> text:
+    if not exact_sealed.compare_exchange(0, 1, MemoryOrdering.AcqRel, MemoryOrdering.Acquire):
+        return "RTHAL-E-OPERATION-MAP-SEALED"
+    ""
+
+# Arena shutdown only: the sealed comparator goes away with its arena.
+pub(package) fn rt_hal_boundary_release_exact():
+    registry = None
+    arena = None
+    exact_sealed.store(0, MemoryOrdering.Release)
 
 pub fn rt_hal_boundary_observe_effect4(word0: i64, word1: i64, word2: i64, word3: i64) -> text:
     if not initialized: return "RTHAL-E-NOT-INITIALIZED"
@@ -242,7 +260,8 @@ pub fn rt_hal_boundary_dispatch(operation_id: text, compare_c: bool, compare_rus
     active_pins[owner].fetch_sub(1, MemoryOrdering.Release)
     0
 
-fn operation_digest(operation_id: text) -> RtHalDigest256:
+# The digest a comparator request carries for one operation ID.
+pub fn rt_hal_boundary_operation_digest(operation_id: text) -> RtHalDigest256:
     RtHalDigest256(word0: djb2_hash_text("0|" + operation_id), word1: djb2_hash_text("1|" + operation_id), word2: djb2_hash_text("2|" + operation_id), word3: djb2_hash_text("3|" + operation_id))
 
 # Cold controller phase. Run only after the RT producers are quiescent.
@@ -259,7 +278,7 @@ pub fn rt_hal_boundary_drain_owner(owner_id: i64) -> text:
         val compare_rust = (flags[index] & 2) != 0
         val traced = rhas_trace[index]
         val trace = RtHalDigest256(word0: rtrace0[index], word1: rtrace1[index], word2: rtrace2[index], word3: rtrace3[index])
-        val request = RtHalExactRequest(case_id: tail, operation: if traced: RtHalOperationKind.Effectful else: RtHalOperationKind.Query, operation_digest: operation_digest(operations[index]), input_digest: RtHalDigest256(word0: 0x756e6974, word1: 0, word2: 0, word3: 0))
+        val request = RtHalExactRequest(case_id: tail, operation: if traced: RtHalOperationKind.Effectful else: RtHalOperationKind.Query, operation_digest: rt_hal_boundary_operation_digest(operations[index]), input_digest: RtHalDigest256(word0: 0x756e6974, word1: 0, word2: 0, word3: 0))
         val observed = RtHalCanonicalReceipt(case_id: tail, outcome_digest: RtHalDigest256(word0: boundary_receipt_values[index], word1: 0, word2: 0, word3: 0x693634), error_digest: RtHalDigest256(word0: 0, word1: 0, word2: 0, word3: 0), trace_digest: trace, observed_once: true)
         val count = 1 + (if compare_c: 1 else: 0) + (if compare_rust: 1 else: 0)
         val policy = rt_hal_default_comparison(compare_c, compare_rust, count, count, 64, 1048576, true)
@@ -327,4 +346,4 @@ export rt_hal_boundary_global_failure_status
 export rt_hal_boundary_install_exact
 export rt_hal_boundary_observe_effect, rt_hal_boundary_observe_effect4
 export rt_hal_boundary_dispatch, rt_hal_boundary_drain_owner
-export rt_hal_boundary_status, rt_hal_boundary_error
+export rt_hal_boundary_status, rt_hal_boundary_error, rt_hal_boundary_operation_digest
