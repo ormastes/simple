@@ -1,0 +1,51 @@
+# @covers src/compiler/70.backend/backend/interpreter.spl
+"""
+Prevention for interp_failing_val_initializer_runs_twice_2026-12-23.
+Verifies that a module val initializer that fails with a runtime error (e.g.
+division by zero) or an unresolvable missing binding does not re-execute on
+retry or error reporting, and that interpreter.spl uses
+module_initializers_by_need_in_module + captured last_errors.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{file_read, file_write, file_delete, file_exists}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+describe "HIR interpreter failing val initializer prevention":
+    it "fails immediately without re-executing side effects on a runtime error":
+        val marker = "/tmp/simple_val_init_fail_once_marker.txt"
+        if file_exists(marker):
+            file_delete(marker)
+        val src = """extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+fn boom() -> i64:
+    val prev = rt_file_read_text("/tmp/simple_val_init_fail_once_marker.txt") ?? ""
+    rt_file_write_text("/tmp/simple_val_init_fail_once_marker.txt", prev + "X")
+    1 / 0
+val bad = boom()
+fn main() -> i64:
+    bad
+"""
+        val ast = parse_full_frontend(src, "val_init_boom.spl", "val_init_boom", Logger(level: 0))
+        var lowering = HirLowering.with_filename("val_init_boom.spl")
+        val hir = lowering.lower_module(ast)
+        var backend = InterpreterBackendImpl.new()
+        val is_err = match backend.interpret_hir_module(hir):
+            case Err(_): true
+            case Ok(_): false
+        expect(is_err).to_equal(true)
+        val logged = if file_exists(marker): file_read(marker) else: ""
+        if file_exists(marker):
+            file_delete(marker)
+        expect(logged).to_equal("X")
+
+    it "uses module_initializers_by_need_in_module and avoids re-running stuck initializers":
+        val src = file_read("src/compiler/70.backend/backend/interpreter.spl")
+        expect(src).to_contain("module_initializers_by_need_in_module(left0, pm2, all_mods)")
+        expect(src).to_contain("interp_is_missing_binding_error(e)")
+        expect(src).to_contain("last_errors.has(err_key)")
