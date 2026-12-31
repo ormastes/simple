@@ -481,6 +481,49 @@ describe "higher order hook fail":
     assert_eq!(code_fail, Some(1), "{text_fail}");
 }
 
+#[test]
+fn non_spec_lambdas_with_bdd_named_params_are_not_hijacked_on_cranelift_jit() {
+    let dir = tempfile::tempdir().unwrap();
+    let prog = dir.path().join("non_spec_bdd_param_names.spl");
+    std::fs::write(
+        &prog,
+        r#"var called = 0
+
+fn bump(v: i64):
+    called = v
+
+fn double_it(x: i64) -> i64:
+    x * 2
+
+fn inc(x: i64) -> i64:
+    x + 1
+
+fn main() -> i64:
+    val run = fn(test: fn(i64)): test(99)
+    run(bump)
+    val f_test = fn(test: fn(i64) -> i64) -> i64: test(21)
+    val f_skip = fn(skip): skip(9)
+    val f_expect = fn(expect: fn(i64) -> i64) -> i64: expect(41)
+    val r_test = f_test(double_it)
+    val r_skip = f_skip(inc)
+    val r_expect = f_expect(inc)
+    print "CALLED={called} R_TEST={r_test} R_SKIP={r_skip} R_EXPECT={r_expect}"
+    0
+"#,
+    )
+    .unwrap();
+    let (code, text) = run_on_the_jit(&prog);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("CALLED=99 R_TEST=42 R_SKIP=10 R_EXPECT=42"),
+        "non-spec lambdas with test/skip/expect params must not be hijacked:\n{text}"
+    );
+    assert!(
+        !text.contains("examples,") && !text.contains("executed on cranelift-jit"),
+        "ordinary non-spec program must not emit BDD harness output:\n{text}"
+    );
+}
+
 /// seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24:
 /// `after_all` and `before_all` must also be recorded as dropped so failing
 /// suite hooks never produce a false-green JIT verdict.

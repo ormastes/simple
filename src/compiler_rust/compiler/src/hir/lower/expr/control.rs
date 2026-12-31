@@ -2450,7 +2450,7 @@ impl Lowerer {
         let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = if !matches!(body, Expr::DoBlock(_)) {
-            if let Some(bdd_stmts) = self.try_lower_bdd_statement(body, ctx)? {
+            if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(body, ctx)? {
                 Ok(HirExpr {
                     kind: HirExprKind::Block(bdd_stmts),
                     ty: TypeId::NIL,
@@ -6006,7 +6006,7 @@ impl Lowerer {
                         false,
                     );
                 }
-                if let Some(bdd_stmts) = self.try_lower_bdd_statement(expr, ctx)? {
+                if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
                     return Ok(HirExpr {
                         kind: HirExprKind::Block(bdd_stmts),
                         ty: TypeId::NIL,
@@ -6061,7 +6061,7 @@ impl Lowerer {
                         block_stmts.extend(lowered);
                     }
                     simple_parser::ast::Node::Expression(expr) => {
-                        if let Some(bdd_stmts) = self.try_lower_bdd_statement(expr, ctx)? {
+                        if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
                             result_ty = TypeId::NIL;
                             block_stmts.extend(bdd_stmts);
                         } else {

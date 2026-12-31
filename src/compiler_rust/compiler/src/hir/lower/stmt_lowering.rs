@@ -8205,6 +8205,9 @@ impl Lowerer {
         let Some((subject, negated)) = Self::peel_expect_matcher_receiver(receiver) else {
             return Ok(None);
         };
+        if ctx.local_map.contains_key("expect") || self.bdd_name_declared_here("expect") {
+            return Ok(None);
+        }
         if args.len() > 1 || args.first().is_some_and(|a| a.name.is_some()) {
             return Ok(None);
         }
@@ -8371,6 +8374,92 @@ impl Lowerer {
         })]))
     }
 
+    /// True when the current non-framework module defines its own function
+    /// named `name`, so BDD DSL interception must not shadow it.
+    fn bdd_name_declared_here(&self, name: &str) -> bool {
+        let framework_owner = self
+            .current_function_owner
+            .as_deref()
+            .is_some_and(crate::interpreter::interpreter_call::bdd::is_spec_framework_owner);
+        if framework_owner {
+            return false;
+        }
+        if self.flatten_fn_owners.is_empty() {
+            self.own_declared_function_names.contains(name)
+        } else {
+            self.flatten_owner_defines(self.current_function_owner.as_deref(), name)
+        }
+    }
+
+    /// Narrow BDD assertion lowering for expression-position lambdas and
+    /// `do:` blocks (e.g. `val h = fn(): expect(1).to_equal(1); before_each(h)`).
+    ///
+    /// Never hijacks value-returning lambdas, shadowed local/parameter names
+    /// (such as `fn(test: fn(i64)): test(99)`, `fn(skip): skip(9)`, or
+    /// `fn(expect: fn(i64) -> i64) -> i64: expect(41)`), or non-assertion BDD
+    /// keywords (`test`, `it`, `describe`, `context`, `skip`, etc.).
+    pub(super) fn try_lower_bdd_assertion_in_lambda(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<Vec<HirStmt>>> {
+        if ctx.lambda_return_declared
+            || self
+                .expected_target_type
+                .is_some_and(|ty| !matches!(ty, TypeId::NIL | TypeId::VOID | TypeId::ANY))
+        {
+            return Ok(None);
+        }
+        if let Some(stmts) = self.try_lower_bdd_matcher_statement(expr, ctx)? {
+            return Ok(Some(stmts));
+        }
+        let (name, args) = match expr {
+            Expr::Call { callee, args } => match callee.as_ref() {
+                Expr::Identifier(name) => (name.as_str(), args),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if ctx.local_map.contains_key(name) || self.bdd_name_declared_here(name) {
+            return Ok(None);
+        }
+        match name {
+            "fail" | "fail_assertion" | "fail_test" if args.len() <= 1 && args.iter().all(|a| a.name.is_none()) => {
+                let msg = match args.first() {
+                    Some(a) => self.lower_expr(&a.value, ctx)?,
+                    None => HirExpr {
+                        kind: HirExprKind::String("assertion failed".to_string()),
+                        ty: TypeId::STRING,
+                    },
+                };
+                Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_bdd_fail_rv".to_string(),
+                        args: vec![msg],
+                    },
+                    ty: TypeId::NIL,
+                })]))
+            }
+            "expect" if args.len() == 1 && args[0].name.is_none() => {
+                if let Expr::Binary { op, left, right } = &args[0].value {
+                    if matches!(op, simple_parser::BinOp::Eq) {
+                        let left_hir = self.lower_expr(left, ctx)?;
+                        let right_hir = self.lower_expr(right, ctx)?;
+                        return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_bdd_expect_eq_rv".to_string(),
+                                args: vec![left_hir, right_hir],
+                            },
+                            ty: TypeId::NIL,
+                        })]));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Try to lower a BDD/SPipe call expression as a statement sequence.
     /// Returns Some(stmts) if the expression is a BDD call, None otherwise.
     ///
@@ -8400,22 +8489,11 @@ impl Lowerer {
             _ => return Ok(None),
         };
 
-        // A DSL name the module being lowered declares itself (`fn context(v)`
-        // in a spec) is that module's function: lower it as an ordinary call,
-        // the interpreter twin of `evaluate_call`'s caller-shadowing gate.
+        // A local variable or parameter (e.g. `fn(test: fn(i64)): test(99)`)
+        // or a DSL name declared by the module itself must never be hijacked
+        // as a BDD builtin.
         // Bug: seed_same_name_fn_binding_2026-11-27 (form 2).
-        // Flattened units know each definition's owner; the non-flattened
-        // (native/AOT) lane only knows this file's own declarations.
-        let framework_owner = self
-            .current_function_owner
-            .as_deref()
-            .is_some_and(crate::interpreter::interpreter_call::bdd::is_spec_framework_owner);
-        let declared_here = !framework_owner && if self.flatten_fn_owners.is_empty() {
-            self.own_declared_function_names.contains(name)
-        } else {
-            self.flatten_owner_defines(self.current_function_owner.as_deref(), name)
-        };
-        if declared_here {
+        if ctx.local_map.contains_key(name) || self.bdd_name_declared_here(name) {
             return Ok(None);
         }
 
