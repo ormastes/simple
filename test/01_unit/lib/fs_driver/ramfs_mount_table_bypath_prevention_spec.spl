@@ -1,0 +1,242 @@
+# Purpose and audience: executable prevention specification for RamFS storage hardening
+# (unlink empty-dir inode reclamation, rename cycle/rollback/reclamation, closedir type safety,
+# mkdir orphan-inode cleanup, and complete MountTable by-path dispatch).
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/ramfs.spl 60%
+
+use std.spec.{describe, it, expect, step}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{DirHandle, MountOptions, OpenFlags}
+
+fn _ramfs_table() -> MountTable:
+    var table = MountTable.new()
+    table.mount("/", DriverInstance.RamFs(driver: RamFsDriver.new()), MountOptions.default()).unwrap()
+    table
+
+fn _ramfs_inode_count(table: MountTable) -> i64:
+    match table.mounts[0].driver:
+        case DriverInstance.RamFs(d): d.inodes.len()
+        case _: -1
+
+fn _ramfs_fd_count(table: MountTable) -> i64:
+    match table.mounts[0].driver:
+        case DriverInstance.RamFs(d): d.fd_table.len()
+        case _: -1
+
+fn _ramfs_files_free(table: MountTable) -> u64:
+    match table.mounts[0].driver:
+        case DriverInstance.RamFs(d): d.statfs().unwrap().files_free
+        case _: 0u64
+
+describe "RamFS by-path MountTable hardening prevention":
+    it "handles nested mkdir, duplicates, missing parent, and non-dir parent without orphan inodes":
+        step("Create nested directories /a/b/c")
+        var table = _ramfs_table()
+        expect(table.mkdir("/a", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/a/b", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/a/b/c", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/a/b", 0o755u32).unwrap_err()).to_equal(FsError.AlreadyExists)
+        expect(table.mkdir("/missing/sub", 0o755u32).unwrap_err()).to_equal(FsError.NotFound)
+        step("Reject mkdir under a regular file without leaking an orphan inode")
+        val fh = table.open("/a/plain", OpenFlags.create_write()).unwrap()
+        expect(table.close(fh).is_ok()).to_equal(true)
+        val inodes_before = _ramfs_inode_count(table)
+        expect(table.mkdir("/a/plain/sub", 0o755u32).unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_before)
+
+    it "returns accurate stat metadata for root, dirs, files, and missing paths":
+        step("Verify root, missing, created dir, and sized file stat")
+        var table = _ramfs_table()
+        val root_info = table.stat("/").unwrap()
+        expect(root_info.is_dir).to_equal(true)
+        expect(root_info.is_file).to_equal(false)
+        expect(table.stat("/absent").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.mkdir("/dir", 0o755u32).is_ok()).to_equal(true)
+        val dir_info = table.stat("/dir").unwrap()
+        expect(dir_info.is_dir).to_equal(true)
+        expect(dir_info.is_file).to_equal(false)
+        expect(dir_info.size).to_equal(0)
+        val fh = table.open("/dir/data.txt", OpenFlags.create_write()).unwrap()
+        expect(table.write(fh, "hello world").is_ok()).to_equal(true)
+        expect(table.close(fh).is_ok()).to_equal(true)
+        val file_info = table.stat("/dir/data.txt").unwrap()
+        expect(file_info.is_dir).to_equal(false)
+        expect(file_info.is_file).to_equal(true)
+        expect(file_info.size).to_equal(11)
+
+    it "lists real entry sizes via readdir and rejects closedir on non-dir file handles":
+        step("Populate /box with a subdirectory and a file")
+        var table = _ramfs_table()
+        expect(table.mkdir("/box", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/box/sub", 0o755u32).is_ok()).to_equal(true)
+        val fh = table.open("/box/note.txt", OpenFlags.create_write()).unwrap()
+        expect(table.write(fh, "abc").is_ok()).to_equal(true)
+        step("closedir on a regular file fd must fail without closing the file")
+        expect(table.closedir(DirHandle(id: fh.id)).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(_ramfs_fd_count(table)).to_equal(1)
+        expect(table.read(fh, 8).unwrap()).to_equal("abc")
+        expect(table.close(fh).is_ok()).to_equal(true)
+        expect(table.opendir("/box/note.txt").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.opendir("/box/ghost").unwrap_err()).to_equal(FsError.NotFound)
+        val dh = table.opendir("/box").unwrap()
+        expect(_ramfs_fd_count(table)).to_equal(1)
+        val entries = table.readdir(dh).unwrap()
+        expect(entries.len()).to_equal(2)
+        var saw_sub = false
+        var saw_note = false
+        for ent in entries:
+            if ent.name == "sub" and ent.is_dir:
+                saw_sub = true
+            if ent.name == "note.txt" and not ent.is_dir and ent.size == 3:
+                saw_note = true
+        expect(saw_sub).to_equal(true)
+        expect(saw_note).to_equal(true)
+        step("closedir frees the RamFS fd entry so unmount succeeds")
+        expect(table.closedir(dh).is_ok()).to_equal(true)
+        expect(_ramfs_fd_count(table)).to_equal(0)
+        expect(table.unmount("/").is_ok()).to_equal(true)
+
+    it "supports rmdir on empty dirs and rejects root, non-empty, missing, and file targets":
+        step("Verify rmdir error cases and full cleanup")
+        var table = _ramfs_table()
+        expect(table.rmdir("/").unwrap_err()).to_equal(FsError.Busy)
+        expect(table.mkdir("/parent", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/parent/child", 0o755u32).is_ok()).to_equal(true)
+        val fh = table.open("/parent/f", OpenFlags.create_write()).unwrap()
+        expect(table.close(fh).is_ok()).to_equal(true)
+        expect(table.rmdir("/parent").unwrap_err()).to_equal(FsError.Busy)
+        expect(table.rmdir("/parent/f").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.rmdir("/parent/missing").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.rmdir("/parent/child").is_ok()).to_equal(true)
+        expect(table.stat("/parent/child").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.opendir("/parent/child").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.unlink("/parent/f").is_ok()).to_equal(true)
+        expect(table.rmdir("/parent").is_ok()).to_equal(true)
+        expect(table.stat("/parent").unwrap_err()).to_equal(FsError.NotFound)
+
+    it "supports open, write, read, pread, ftruncate, rename, and unlink through MountTable":
+        step("Round-trip file lifecycle under a created RamFS directory")
+        var table = _ramfs_table()
+        expect(table.mkdir("/work", 0o755u32).is_ok()).to_equal(true)
+        val w = table.open("/work/doc.txt", OpenFlags.create_write()).unwrap()
+        expect(table.write(w, "abcdef").is_ok()).to_equal(true)
+        expect(table.close(w).is_ok()).to_equal(true)
+        val r = table.open("/work/doc.txt", OpenFlags.read_only()).unwrap()
+        expect(table.read(r, 6).unwrap()).to_equal("abcdef")
+        expect(table.pread(r, 2, 3).unwrap()).to_equal("cde")
+        expect(table.close(r).is_ok()).to_equal(true)
+        val rw = table.open("/work/doc.txt", OpenFlags.read_write()).unwrap()
+        expect(table.ftruncate(rw, 4).is_ok()).to_equal(true)
+        expect(table.read(rw, 10).unwrap()).to_equal("abcd")
+        expect(table.close(rw).is_ok()).to_equal(true)
+        expect(table.rename("/work/doc.txt", "/work/renamed.txt").is_ok()).to_equal(true)
+        expect(table.stat("/work/doc.txt").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.stat("/work/renamed.txt").unwrap().size).to_equal(4)
+        expect(table.unlink("/work/renamed.txt").is_ok()).to_equal(true)
+        expect(table.stat("/work/renamed.txt").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.unlink("/work/renamed.txt").unwrap_err()).to_equal(FsError.NotFound)
+
+    it "works under a sub-mount prefix and enforces read-only mount semantics":
+        step("Populate a RamFS mounted at /ram, then mount it read-only at /ro")
+        var rw_table = MountTable.new()
+        rw_table.mount("/ram", DriverInstance.RamFs(driver: RamFsDriver.new()), MountOptions.default()).unwrap()
+        expect(rw_table.mkdir("/ram/dir", 0o755u32).is_ok()).to_equal(true)
+        val fh = rw_table.open("/ram/dir/item.txt", OpenFlags.create_write()).unwrap()
+        expect(rw_table.write(fh, "ok").is_ok()).to_equal(true)
+        expect(rw_table.close(fh).is_ok()).to_equal(true)
+        val populated = rw_table.mounts[0].driver
+
+        var ro_table = MountTable.new()
+        ro_table.mount("/ro", populated, MountOptions.read_only()).unwrap()
+        expect(ro_table.stat("/ro/dir").unwrap().is_dir).to_equal(true)
+        val dh = ro_table.opendir("/ro/dir").unwrap()
+        val entries = ro_table.readdir(dh).unwrap()
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].name).to_equal("item.txt")
+        expect(ro_table.closedir(dh).is_ok()).to_equal(true)
+        val rh = ro_table.open("/ro/dir/item.txt", OpenFlags.read_only()).unwrap()
+        expect(ro_table.read(rh, 4).unwrap()).to_equal("ok")
+        expect(ro_table.close(rh).is_ok()).to_equal(true)
+        expect(ro_table.mkdir("/ro/new", 0o755u32).unwrap_err()).to_equal(FsError.Permission)
+        expect(ro_table.rmdir("/ro/dir").unwrap_err()).to_equal(FsError.Permission)
+        expect(ro_table.unlink("/ro/dir/item.txt").unwrap_err()).to_equal(FsError.Permission)
+        expect(ro_table.open("/ro/newfile", OpenFlags.create_write()).unwrap_err()).to_equal(FsError.Permission)
+
+    it "reclaims directory inode on unlink of an empty directory without leaking inodes":
+        step("Reject unlinking root and verify empty directory unlink reclaims inode and statfs")
+        var table = _ramfs_table()
+        expect(table.unlink("/").unwrap_err()).to_equal(FsError.Busy)
+        val inodes_before = _ramfs_inode_count(table)
+        val free_before = _ramfs_files_free(table)
+        expect(table.mkdir("/temp_dir", 0o755u32).is_ok()).to_equal(true)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_before + 1)
+        expect(table.unlink("/temp_dir").is_ok()).to_equal(true)
+        expect(table.stat("/temp_dir").unwrap_err()).to_equal(FsError.NotFound)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_before)
+        expect(_ramfs_files_free(table)).to_equal(free_before)
+        step("Unlink on a non-empty directory fails with Busy without leaking")
+        expect(table.mkdir("/busy_dir", 0o755u32).is_ok()).to_equal(true)
+        val fh = table.open("/busy_dir/child", OpenFlags.create_write()).unwrap()
+        expect(table.close(fh).is_ok()).to_equal(true)
+        val inodes_busy = _ramfs_inode_count(table)
+        expect(table.unlink("/busy_dir").unwrap_err()).to_equal(FsError.Busy)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_busy)
+        expect(table.stat("/busy_dir/child").is_ok()).to_equal(true)
+
+    it "preserves source on failed rename, prevents root/descendant cycles, and reclaims overwritten inodes":
+        step("Set up files and directories for rename safety checks")
+        var table = _ramfs_table()
+        val fa = table.open("/a", OpenFlags.create_write()).unwrap()
+        expect(table.write(fa, "keep").is_ok()).to_equal(true)
+        expect(table.close(fa).is_ok()).to_equal(true)
+        val ff = table.open("/file", OpenFlags.create_write()).unwrap()
+        expect(table.write(ff, "old").is_ok()).to_equal(true)
+        expect(table.close(ff).is_ok()).to_equal(true)
+        expect(table.mkdir("/dir", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/dir/sub", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/nonempty", 0o755u32).is_ok()).to_equal(true)
+        val fn_item = table.open("/nonempty/item", OpenFlags.create_write()).unwrap()
+        expect(table.close(fn_item).is_ok()).to_equal(true)
+        expect(table.mkdir("/empty_dir", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/dir2", 0o755u32).is_ok()).to_equal(true)
+
+        step("Reject non-directory target parent without losing source /a")
+        val inodes_start = _ramfs_inode_count(table)
+        expect(table.rename("/a", "/file/sub").unwrap_err()).to_equal(FsError.InvalidArg)
+        val ra = table.open("/a", OpenFlags.read_only()).unwrap()
+        expect(table.read(ra, 8).unwrap()).to_equal("keep")
+        expect(table.close(ra).is_ok()).to_equal(true)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_start)
+
+        step("Reject renaming root and moving a directory into itself or a descendant")
+        expect(table.rename("/", "/x").unwrap_err()).to_equal(FsError.Busy)
+        expect(table.rename("/dir", "/dir/sub").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.rename("/dir", "/dir/sub/nested").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.stat("/dir").unwrap().is_dir).to_equal(true)
+        expect(table.stat("/dir/sub").unwrap().is_dir).to_equal(true)
+
+        step("Reject file-over-dir, dir-over-file, and dir-over-nonempty-dir")
+        expect(table.rename("/a", "/nonempty").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.rename("/a", "/empty_dir").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.rename("/dir2", "/nonempty").unwrap_err()).to_equal(FsError.Busy)
+        expect(table.rename("/dir2", "/file").unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.stat("/nonempty/item").unwrap().is_file).to_equal(true)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_start)
+
+        step("Overwrite existing file via rename and reclaim overwritten inode")
+        expect(table.rename("/a", "/file").is_ok()).to_equal(true)
+        expect(table.stat("/a").unwrap_err()).to_equal(FsError.NotFound)
+        val rf = table.open("/file", OpenFlags.read_only()).unwrap()
+        expect(table.read(rf, 8).unwrap()).to_equal("keep")
+        expect(table.close(rf).is_ok()).to_equal(true)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_start - 1)
+
+        step("Overwrite empty directory via rename and reclaim overwritten dir inode")
+        val inodes_before_dir_ov = _ramfs_inode_count(table)
+        expect(table.rename("/dir2", "/empty_dir").is_ok()).to_equal(true)
+        expect(table.stat("/dir2").unwrap_err()).to_equal(FsError.NotFound)
+        expect(table.stat("/empty_dir").unwrap().is_dir).to_equal(true)
+        expect(_ramfs_inode_count(table)).to_equal(inodes_before_dir_ov - 1)
