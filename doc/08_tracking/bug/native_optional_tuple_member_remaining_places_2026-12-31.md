@@ -49,3 +49,23 @@ costs what `Some(v)` already cost. Open costs:
 - Measured: the memory grows with the number of calls, before and after the change. Read in
   the LLVM text of this loop: the caller has no call that frees the tuple or its option,
   so nothing frees them at the end of its scope.
+- Linux aarch64, same loop, CPU time, 10 million calls: a plain `i64` 0.94 to 1.15 s and
+  564 MB before (sum wrong by 3), 5.1 to 5.9 s and 1147 MB after; a written `Some(v)` 5.6 s
+  before and 5.4 s after. The factor here is 5, not 2, against the wrong sum.
+
+There is no cheap way around it. A tuple member is one word, and an `i64` can have any bits.
+Storing the plain word and an option only for 3 is not safe: a number can equal the address
+of a live option, and `ensure_option_handle` relies on "an option or nil, never a plain word".
+Removing the cost needs a presence bit beside the member in the tuple layout, or the caller
+freeing the tuple and its options at the end of the scope.
+
+## Readers that needed the plain word
+
+Found with 70 small native programs against release/1.0.0 and repaired with the option:
+
+- a dictionary key `(i64?, text)`, once a literal and once a variable, did not match;
+- `val a: any = t.0` with a member `f64?` printed `(false, 0.0)`;
+- `{"x": t.0}` as `Dict<text, any>` printed the option.
+
+Not repaired, wrong before as well: `same<T>(t)` with a member `f64?` gives a number with the
+raw bits (`4609434218613702656` for 1.5). With a written `Some(1.5)` the release gives the same.
