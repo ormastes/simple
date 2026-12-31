@@ -828,6 +828,9 @@ pub struct MirLowerer<'a> {
     pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
+    /// Names with more than one definition: `hir_functions_by_name` holds only
+    /// the last one, so its body answers for no call.
+    pub(super) repeated_function_names: HashSet<String>,
     /// Generic HIR functions whose unspecialized bodies contain an unresolved
     /// `TypeParamStaticCall` (e.g., `C.from_iter(self)` in a trait default).
     /// They stay in `hir_functions_by_name` for `$__spec_*` specialization,
@@ -1060,6 +1063,7 @@ impl<'a> MirLowerer<'a> {
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
+            repeated_function_names: HashSet::new(),
             unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -1226,6 +1230,7 @@ impl<'a> MirLowerer<'a> {
             block_expr_tail: None,
             current_decision_span: None,
             hir_functions_by_name: HashMap::new(),
+            repeated_function_names: HashSet::new(),
             unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -7905,6 +7910,7 @@ impl<'a> MirLowerer<'a> {
         self.imported_readonly_params = hir.imported_readonly_params.clone();
         self.extern_link_names = hir.extern_link_names.keys().cloned().collect();
         self.hir_functions_by_name.clear();
+        self.repeated_function_names.clear();
         self.unspecialized_template_fns.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
@@ -7918,7 +7924,9 @@ impl<'a> MirLowerer<'a> {
         self.container_copy_module_prefix =
             Self::compute_container_copy_module_prefix(hir, self.current_file.as_deref());
         for func in &hir.functions {
-            self.hir_functions_by_name.insert(func.name.clone(), func.clone());
+            if self.hir_functions_by_name.insert(func.name.clone(), func.clone()).is_some() {
+                self.repeated_function_names.insert(func.name.clone());
+            }
         }
         self.global_types = hir.globals.iter().map(|(name, ty)| (name.clone(), *ty)).collect();
         self.const_primitive_globals = hir

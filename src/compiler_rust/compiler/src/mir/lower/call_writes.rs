@@ -58,10 +58,6 @@ impl<'a> MirLowerer<'a> {
         let (Some(registry), true) = (self.type_registry, hir.aop_advices.is_empty()) else {
             return HashSet::new();
         };
-        let mut definitions: HashMap<&str, usize> = HashMap::new();
-        for func in &hir.functions {
-            *definitions.entry(func.name.as_str()).or_default() += 1;
-        }
         let tails = super::object_borrow::QualifiedTails::new(&hir.functions);
         let bound_to_name = |func: &HirFunction| match func.name.split_once('.') {
             None => super::array_move::borrow_summary_name_ok(&func.name),
@@ -81,7 +77,7 @@ impl<'a> MirLowerer<'a> {
             .iter()
             .filter(|func| {
                 let name = func.name.as_str();
-                definitions[name] == 1
+                !self.repeated_function_names.contains(name)
                     && !self.extern_fn_name_set.contains(name)
                     && !self.imported_function_names.contains(name)
                     && !self.function_value_globals.contains(name)
