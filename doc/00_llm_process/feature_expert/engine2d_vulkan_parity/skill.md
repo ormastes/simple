@@ -380,3 +380,17 @@ of a comparison use the same font at the same size.
 - Take a picture out of a pool with `engine2d_draw_ir_image_shared`. A picture
   that a method returns, or that is bound to a name, is copied by compiled code:
   8 MB a frame for the glass of a 1280x800 screen.
+
+## CPU lane cost per pixel (2026-12-31)
+
+- Native `[u32]` surfaces take **8 bytes a pixel**. Opaque fills and copies are
+  row `memmove`s already, so they are bound by memory and stay several times
+  slower than Cairo until the runtime has packed `[u32]` arrays.
+- `_sw_blend_const_rect_rows` gathers `SW_BLEND_CHUNK_PIXELS` at a time into one
+  reused scratch. A scratch the size of the rectangle cost 1.6 times as much.
+  The kernel can also blend in the surface itself, faster still in native code,
+  but the seed's JIT repacks the whole array at every extern call.
+- Benchmark: `test/05_perf/graphics_2d/bench_2d_1080p_ops.spl`. Its image hashes
+  must not depend on the lane or the build. Use many alternating pairs: single
+  pairs vary by a factor of two on a shared machine.
+- Manual: `doc/06_spec/03_system/engine/render_2d_backend_choice_spec.md`
