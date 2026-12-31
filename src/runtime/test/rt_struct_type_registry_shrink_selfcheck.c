@@ -8,8 +8,8 @@
  * Scenarios:
  *   S1 High-water shrink via rt_struct_type_unregister_ptr:
  *      register 200,000 transient value structs alongside 100 live sentinels
- *      (grows table to 524,288 slots = 16 MiB), unregister all 200,000 one by
- *      one -> table shrinks to <= 4,096 slots (<= 128 KiB), all 100 live
+ *      (grows table to 524,288 slots = 6 MiB), unregister all 200,000 one by
+ *      one -> table shrinks to <= 4,096 slots (<= 48 KiB), all 100 live
  *      sentinels keep exact type_id, bytes, and layout.
  *   S2 Steady-state churn (10 rounds x 10,000 register + 10,000 unregister)
  *      with 500 persistent live entries and never-reused addresses -> peak cap
@@ -129,7 +129,7 @@ static void test_high_water_shrink(void) {
     }
 
     size_t peak_cap = rt_struct_type_cap;
-    size_t peak_bytes = peak_cap * sizeof(RtStructTypeEntry);
+    size_t peak_bytes = peak_cap * RT_STRUCT_TYPE_SLOT_BYTES;
     require(rt_struct_type_len == total, "S1 peak len matches 200,100");
     require(peak_cap >= 262144u, "S1 peak cap grew for 200,100 entries");
 
@@ -138,7 +138,7 @@ static void test_high_water_shrink(void) {
     }
 
     size_t after_cap = rt_struct_type_cap;
-    size_t after_bytes = after_cap * sizeof(RtStructTypeEntry);
+    size_t after_bytes = after_cap * RT_STRUCT_TYPE_SLOT_BYTES;
     printf("%s S1 high-water: peak_cap=%zu (%zu KiB) -> after_cap=%zu (%zu KiB) len=%zu tombs=%zu\n",
            PROVIDER, peak_cap, peak_bytes / 1024u, after_cap, after_bytes / 1024u,
            rt_struct_type_len, rt_struct_type_tombs);
@@ -380,8 +380,8 @@ static void test_public_rt_free_end_to_end(void) {
     }
     size_t after_cap = rt_struct_type_cap;
     printf("%s S6 public-rt-free: peak_cap=%zu (%zu KiB) -> after_cap=%zu (%zu KiB) len=%zu\n",
-           PROVIDER, peak_cap, (peak_cap * sizeof(RtStructTypeEntry)) / 1024u,
-           after_cap, (after_cap * sizeof(RtStructTypeEntry)) / 1024u, rt_struct_type_len);
+           PROVIDER, peak_cap, (peak_cap * RT_STRUCT_TYPE_SLOT_BYTES) / 1024u,
+           after_cap, (after_cap * RT_STRUCT_TYPE_SLOT_BYTES) / 1024u, rt_struct_type_len);
 
     require(rt_struct_type_len == 1u, "S6 only sentinel remains");
     require(after_cap <= RT_STRUCT_TYPE_MIN_SHRINK_CAP,

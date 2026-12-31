@@ -1,6 +1,6 @@
 # HIR drops the n of a declared `[T; n]`
 
-**Status:** OPEN (P3)
+**Status:** VERIFICATION PENDING (P3) — fixed in pure-Simple (`747c6256cf`), awaiting Stage-2 native proof.
 **Date:** 2026-12-23
 
 `src/compiler/20.hir/hir_lowering/types.spl` lowers an array type with `HirTypeKind.Array(lowered_elem, None)`, so `[i64; 8]` and

@@ -40,7 +40,9 @@ if [ "$worker_arg_count" -ge 34 ]; then
     per-file|per-file:*)
       bootstrap_flag= lane_rest=${14#per-file}
       while [ -n "$lane_rest" ]; do
-        lane_rest=${lane_rest#:} lane_item=${lane_rest%%:*}
+        # One assignment per command: FreeBSD sh expands all of them first.
+        lane_rest=${lane_rest#:}
+        lane_item=${lane_rest%%:*}
         lane_rest=${lane_rest#"$lane_item"}
         case "$lane_item" in
           fw=0)

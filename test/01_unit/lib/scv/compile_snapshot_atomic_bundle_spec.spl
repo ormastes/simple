@@ -11,6 +11,7 @@ use app.io.mod.{dir_create, dir_exists, file_exists}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes, secure_temp_dir_raw}
 use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_shell, dir_remove}
+use std.io_runtime.{host_os, process_run}
 
 extern fn rt_getpid() -> i64
 val ATOMIC_CONTENT = "fn sample(): 17\n"
@@ -187,3 +188,22 @@ describe "versioned snapshot bundle has one publication commit point":
         expect(dir_exists(snapshot.snapshot_root)).to_equal(false)
         atomic_cleanup(root)
         atomic_cleanup(other)
+
+    if host_os() == "windows":
+        skip("refuses explicit cleanup through a linked store, snapshots or snapshot folder", "makes links with /bin/sh and ln")
+    else:
+        it "refuses explicit cleanup through a linked store, snapshots or snapshot folder":
+            val root = atomic_root()
+            val cache = root + "/build/scv"
+            val snapshot = scv_compile_snapshot_acquire_v2(root, cache, [root + "/src"])
+            expect(snapshot.valid).to_equal(true)
+            for level in ["", "/snapshots", "/snapshots/" + snapshot.revision_id]:
+                val (_, _, code) = process_run("/bin/sh", ["-c", "mv '{cache}{level}' '{root}/elsewhere' && ln -s '{root}/elsewhere' '{cache}{level}'"])
+                expect(code).to_equal(0)
+                expect(scv_compile_snapshot_cleanup_v1(snapshot)).to_equal(false)
+                expect(file_exists(snapshot.provenance_path)).to_equal(true)
+                val (_, _, back) = process_run("/bin/sh", ["-c", "rm '{cache}{level}' && mv '{root}/elsewhere' '{cache}{level}'"])
+                expect(back).to_equal(0)
+            expect(scv_compile_snapshot_cleanup_v1(snapshot)).to_equal(true)
+            expect(dir_exists(snapshot.snapshot_root)).to_equal(false)
+            atomic_cleanup(root)

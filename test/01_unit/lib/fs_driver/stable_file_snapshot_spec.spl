@@ -70,7 +70,7 @@ describe "stable file snapshot leases":
         expect(table.close_stable_snapshot(snapshot.lease).unwrap_err()).to_equal(FsError.StaleHandle)
         expect(table.read_stable_snapshot(snapshot.lease, 0u64, 1u64).unwrap_err()).to_equal(FsError.StaleHandle)
 
-    it "invalidates reads on content or namespace changes but permits one close":
+    it "invalidates reads on a content change, not on a new directory, and permits one close":
         var table = dbfs_table_with_bytes("/mutable.bin", [10u8, 20u8, 30u8])
         val stale_content = table.open_stable_snapshot("/mutable.bin", 16u64).unwrap()
         val writer = table.open("/mutable.bin", OpenFlags.write_only()).unwrap()
@@ -79,10 +79,10 @@ describe "stable file snapshot leases":
         table.close_stable_snapshot(stale_content.lease).unwrap()
         table.close(writer).unwrap()
 
-        val stale_namespace = table.open_stable_snapshot("/mutable.bin", 16u64).unwrap()
+        val kept_snapshot = table.open_stable_snapshot("/mutable.bin", 16u64).unwrap()
         table.mkdir("/other", 0o755).unwrap()
-        expect(table.read_stable_snapshot(stale_namespace.lease, 0u64, 1u64).unwrap_err()).to_equal(FsError.StaleHandle)
-        table.close_stable_snapshot(stale_namespace.lease).unwrap()
+        expect(table.read_stable_snapshot(kept_snapshot.lease, 0u64, 1u64).unwrap()).to_equal([10u8])
+        table.close_stable_snapshot(kept_snapshot.lease).unwrap()
 
     it "blocks unmount while leased and prevents replay after slot reuse":
         var table = nvfs_table_with_bytes("/leased.bin", [4u8, 5u8])
@@ -160,16 +160,61 @@ describe "stable file snapshot leases":
             canonical_source_path: seal.canonical_source_path,
             mount_generation: seal.mount_generation,
             namespace_generation: seal.namespace_generation,
-            content_generation: seal.content_generation, size: seal.size,
+            content_generation: seal.content_generation,
+            file_generation: seal.file_generation, size: seal.size,
             content_sha256: seal.content_sha256)
         expect(table.promote_stable_snapshot_for_execute_v1(
             snapshot.lease, forged, ExecuteTrust.Trusted).unwrap_err()).to_equal(FsError.Permission)
         expect(table.promote_stable_snapshot_for_execute_v1(
             snapshot.lease, seal, ExecuteTrust.Untrusted).unwrap_err()).to_equal(FsError.Permission)
-        table.bump_content_generation(seal.mount_id).unwrap()
+        val writer = table.open("/policy.bin", OpenFlags.write_only()).unwrap()
+        table.positioned_write_bytes(writer.id, PositionedDriverKind.Dbfs, 1u64, [120u8]).unwrap()
+        table.close(writer).unwrap()
         expect(table.promote_stable_snapshot_for_execute_v1(
             snapshot.lease, seal, ExecuteTrust.Trusted).unwrap_err()).to_equal(FsError.StaleHandle)
         table.close_stable_snapshot(snapshot.lease).unwrap()
+
+    it "is kept by changes elsewhere and lost by a write to the file itself":
+        # Execution trusts the snapshot, so both refusals must hold for every
+        # backend that hands out snapshots. A sealed snapshot refuses all reads:
+        # the reads need a snapshot of their own.
+        for driver in [
+            DriverInstance.DbFs(DbFsDriver.new_hosted()),
+            DriverInstance.Nvfs(NvfsDriver.new("stable-snapshot-own-write")),
+            DriverInstance.Fat32(FsFat32Driver.new_ram_backed_with_file("SEALED.BIN", "abc"))]:
+            var table = MountTable.new()
+            table.mount("/", driver, MountOptions.default()).unwrap()
+            val file = table.open("/SEALED.BIN", OpenFlags.create_write()).unwrap()
+            table.positioned_write_bytes(
+                file.id, PositionedDriverKind.Auto, 0u64, [97u8, 98u8, 99u8]).unwrap()
+            table.close(file).unwrap()
+            val reader = table.open_stable_snapshot("/SEALED.BIN", 8u64).unwrap()
+            val before = table.open_stable_snapshot("/SEALED.BIN", 8u64).unwrap()
+            table.begin_stable_snapshot_promotion_hash_v1(before.lease).unwrap()
+            table.read_stable_snapshot(before.lease, 0u64, 3u64).unwrap()
+            val before_seal = table.finish_stable_snapshot_v1(before.lease, SNAPSHOT_SHA256_A).unwrap()
+            val after = table.open_stable_snapshot("/SEALED.BIN", 8u64).unwrap()
+            table.begin_stable_snapshot_promotion_hash_v1(after.lease).unwrap()
+            table.read_stable_snapshot(after.lease, 0u64, 3u64).unwrap()
+            val after_seal = table.finish_stable_snapshot_v1(after.lease, SNAPSHOT_SHA256_A).unwrap()
+
+            table.mkdir("/OTHER", 0o755).unwrap()
+            val other = table.open("/OTHER.BIN", OpenFlags.create_write()).unwrap()
+            table.positioned_write_bytes(other.id, PositionedDriverKind.Auto, 0u64, [1u8]).unwrap()
+            table.close(other).unwrap()
+            expect(table.read_stable_snapshot(reader.lease, 0u64, 3u64).unwrap()).to_equal([97u8, 98u8, 99u8])
+            val execute = table.promote_stable_snapshot_for_execute_v1(
+                before.lease, before_seal, ExecuteTrust.Trusted).unwrap()
+            table.close(execute.file_handle).unwrap()
+
+            val writer = table.open("/SEALED.BIN", OpenFlags.write_only()).unwrap()
+            table.positioned_write_bytes(writer.id, PositionedDriverKind.Auto, 1u64, [120u8]).unwrap()
+            table.close(writer).unwrap()
+            expect(table.read_stable_snapshot(reader.lease, 0u64, 3u64).unwrap_err()).to_equal(FsError.StaleHandle)
+            expect(table.promote_stable_snapshot_for_execute_v1(
+                after.lease, after_seal, ExecuteTrust.Trusted).unwrap_err()).to_equal(FsError.StaleHandle)
+            table.close_stable_snapshot(reader.lease).unwrap()
+            table.close_stable_snapshot(after.lease).unwrap()
 
     it "rejects incomplete unordered and digest-mismatched completion":
         var unordered = dbfs_table_with_bytes("/unordered.bin", [97u8, 98u8, 99u8])

@@ -2366,3 +2366,22 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - **Overlap:** `work/rel100-native-list-print-20261225` rewrites `HirTypeKind.Char` to `Str` in
   `render_enum_payload_array_elements_v1`; after this fix `[char?]` stores `RT_CHAR` and must keep `Char`.
 - Row: `native_char_value_is_text_handle_2026-12-23` (kept open pending Stage 2/3 rebuild and Cranelift native run).
+
+## A struct store refills the block its own slot made (2026-12-30)
+
+`f = e` and `h.s = e` in a loop: `plan_struct_refill_v1` picks, per body, the slots whose block nothing else can hold;
+`emit_store_into_own_block_v1` keeps a hidden word with the block that the last such store made, and writes only into that block.
+- One whole read of the slot (`g = f`, a call, a capture, `h.s = f`) takes the slot out of the plan; a field read or `return f` does not.
+- Cranelift marks a struct address with tag 1, LLVM does not. A test on tag 0 is always false in the JIT: values are right and memory
+  grows. Check memory on both backends, not values only. A boxed option also has tag 1: ask `rt_enum_id`.
+- Growth in steps of exactly 256 or 512 MB is the allocation table doubling. Compare allocation and release calls in the IR first.
+- A probe that writes `h.s = f` measures the unplanned path for `f`.
+- Row: `native_struct_store_leaks_old_block_2026-12-30` (nested structs, per-call blocks and dead-source writes are open).
+
+### Struct slots of builtin-made tuples (2026-12-31)
+
+- A builtin that builds a tuple from list or dict slots (`zip`, `enumerate`, `items`, `entries`) must pass each slot through
+  `tuple_slot_struct_copy_v1`; the raw word is the pointer of the source's struct. Fresh extern tuples need no copy.
+- `for_tuple_slot_copy_elidable_v1` skips the copy only when the loop takes the tuple apart first and changes no source.
+- Tuple lists are never freed, also not those of a literal, so each stored copy stays allocated.
+- Row: `native_zip_enumerate_struct_shared_2026-12-31` (a list as element is still shared).

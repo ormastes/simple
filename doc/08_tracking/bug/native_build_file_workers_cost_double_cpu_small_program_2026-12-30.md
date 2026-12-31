@@ -73,6 +73,14 @@ read, hash and last stat use one descriptor (`scv_blob_hold_v1` to
 `scv_blob_release_v1`). A later use reads no bytes: it answers from the copy
 decoded from the verified bytes.
 
+**`release/1.0.0` has this race since b0c85411cae** (PR #22599 was merged at
+61b0e8db, the version before this repair, 2026-12-31 01:00 UTC). A compiler built
+from there until the repair lands has it too. It needs another process that
+swaps a folder of the checkout during the read; no wrong program was shown. With
+the repair the same attack got 0 of 630 damaged files accepted for each of the
+three targets. `blob_witness_main.spl` makes the swap at a fixed point, without
+timing.
+
 Repeated projections of the same manifest
 rows were removed. The number of processes did not change.
 
@@ -110,6 +118,13 @@ result in every row.
 | D: snapshot manifest, second use | refused, `snapshot-open-inventory-mismatch` or `entry-closure-snapshot-inventory-changed` |
 | D: both through a writable mapping | refused, the same messages |
 | D: frozen source (and its chunk) | refused, `frozen-source-content-mismatch` |
+
+The table is from the first version. With the repair (compiler of 9e2a35bf0c4), A
+to C gave the same results again. In D for the frozen source the new compiler
+first finished with the unedited program while the old one refused. The test
+script may have edited the snapshot of another revision, which that build did not
+use. With the revision fixed before the build, every finished build refused: 4 of
+4 old, 2 of 2 new. A control that edits the other snapshot on purpose is still open.
 
 The compiler file (new code only): writing in place is refused by the kernel, and
 a changed copy moved over it is hashed again. Not tested: the runtime file, which

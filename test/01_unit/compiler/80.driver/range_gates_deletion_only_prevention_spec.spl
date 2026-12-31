@@ -1,0 +1,64 @@
+# @cover scripts/check/check-range-shs-hygiene-push.shs
+# @cover scripts/check/check-rust-duplicate-reexport.shs
+# @req REQ-SSPEC-UNIT
+"""
+# Range gates deletion-only and vacuity-guard prevention
+
+Prevention spec for `range_gates_refuse_deletion_only_pr_2026-12-31`:
+verifies both range gate selftests pass, multi-file deletion-only ranges report
+exact deleted file counts, and empty ranges (`HEAD..HEAD`) still fail closed
+with exit 2 (ERROR).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run}
+
+fn _run_sh(cmd: text) -> (text, text, i64):
+    process_run("sh", ["-c", cmd])
+
+describe "range gates deletion-only and empty-range prevention":
+    it "passes built-in selftests for both range gates":
+        val (out1, _err1, rc1) = _run_sh("sh scripts/check/check-range-shs-hygiene-push.shs --selftest")
+        expect(rc1).to_equal(0)
+        expect(out1).to_contain("PASS — 18 fixture(s) checked, selftest only")
+
+        val (out2, _err2, rc2) = _run_sh("sh scripts/check/check-rust-duplicate-reexport.shs --selftest")
+        expect(rc2).to_equal(0)
+        expect(out2).to_contain("PASS — 13 fixture(s) checked, selftest only")
+
+    it "counts multi-file deletions accurately and keeps empty ranges ERROR":
+        val script = """
+set -u
+tmp=$(mktemp -d) || exit 99
+trap 'rm -rf "$tmp"' EXIT
+git -C "$tmp" init -q
+git -C "$tmp" config user.email test@example.com
+git -C "$tmp" config user.name test
+printf 'a\n' > "$tmp/a.txt"
+printf 'b\n' > "$tmp/b.txt"
+printf 'c\n' > "$tmp/c.txt"
+git -C "$tmp" add -A
+git -C "$tmp" commit -q -m base
+git -C "$tmp" rm -q a.txt b.txt
+git -C "$tmp" commit -q -m delete-two
+
+o1=$(sh scripts/check/check-range-shs-hygiene-push.shs --root "$tmp" HEAD~1..HEAD)
+r1=$?
+o2=$(sh scripts/check/check-rust-duplicate-reexport.shs --root "$tmp" --range HEAD~1..HEAD)
+r2=$?
+e1=$(sh scripts/check/check-range-shs-hygiene-push.shs --root "$tmp" HEAD..HEAD)
+er1=$?
+e2=$(sh scripts/check/check-rust-duplicate-reexport.shs --root "$tmp" --range HEAD..HEAD)
+er2=$?
+printf 'R1=%s:%s\nR2=%s:%s\nE1=%s:%s\nE2=%s:%s\n' \
+  "$r1" "$(printf '%s' "$o1" | tail -1)" \
+  "$r2" "$(printf '%s' "$o2" | tail -1)" \
+  "$er1" "$(printf '%s' "$e1" | tail -1)" \
+  "$er2" "$(printf '%s' "$e2" | tail -1)"
+"""
+        val (stdout, _stderr, code) = _run_sh(script)
+        expect(code).to_equal(0)
+        expect(stdout).to_contain("R1=0:PASS — 2 deleted file(s) in HEAD~1..HEAD (deletion-only range), 0 .shs parsed, 0 new guard(s) wired")
+        expect(stdout).to_contain("R2=0:PASS — 0 file(s) scanned at HEAD, 0 duplicate re-export(s) (2 deleted file(s) in HEAD~1..HEAD, deletion-only range)")
+        expect(stdout).to_contain("E1=2:ERROR — nothing was checked")
+        expect(stdout).to_contain("E2=2:ERROR — nothing was checked")
