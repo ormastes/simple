@@ -47,7 +47,7 @@ Own process knowledge for the two renderers behind `Engine3D` windows:
   previous renderer in the same program.
 - Specs run in an interpreter, which hides native defects. Run the benchmark in
   both: the image hashes must agree. Native images were wrong until 2026-12-31,
-  see `doc/08_tracking/bug/native_typed_int_binding_of_float_expression_stores_heap_address_2026-12-31.md`.
+  see `doc/08_tracking/bug/db/native_float_into_declared_integer_keeps_fraction_2026_12_31.sdn`.
   Write `.to_i64()`, never `val i: i64 = some_float`.
 - `objdump -d --disassemble=<function>` and a count of `rt_alloc` calls show
   hidden allocations in a native program at once.
