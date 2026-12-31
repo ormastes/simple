@@ -6317,10 +6317,20 @@ int64_t rt_value_not_callable(int64_t callee) {
     exit(70);
 }
 
+/* Twin of the seed runtime's default_interp_call (sffi/interpreter_bridge.rs):
+ * a standalone native binary has no embedded interpreter, so an interpreter
+ * fallback call (e.g. forced via SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1) must fail
+ * loudly with exit 70 instead of returning nil and letting the program exit 0. */
 int64_t rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const uint64_t* argv) {
     (void)argc;
     (void)argv;
-    return rt_function_not_found(name, len);
+    fputs("Runtime error: interpreter call '", stderr);
+    if (name && len > 0) fwrite(name, 1, (size_t)len, stderr);
+    else fputs("<unknown>", stderr);
+    fputs("' is unavailable in a standalone native binary (no embedded interpreter)\n", stderr);
+    fflush(stderr);
+    fflush(stdout);
+    exit(70);
 }
 
 static int64_t rt_string_new_uncached_impl(
