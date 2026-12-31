@@ -2,7 +2,7 @@
 
 - **Id:** scv_chunk_store_never_shrinks_2026-12-30
 - **Severity:** P2: every checkout that builds grows without limit
-- **Status:** fixed in source 2026-12-30, open until a released compiler has run it
+- **Status:** VERIFICATION PENDING (P2) — fixed in source 2026-12-30 (`compile_snapshot_chunk_sweep_spec.spl` 11/11 PASS 2026-12-31), awaiting a released compiler sweep on real checkouts.
 
 ## Cause
 

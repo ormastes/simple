@@ -2,7 +2,7 @@
 
 - **Found:** 2026-12-24, while checking how the new liquid theme CSS looks in native windows.
 - **Severity:** P2.
-- **Status:** open. The renderer work that follows the theme landing is expected to repair it.
+- **Status:** FIXED (P2) — fixed in 38d1c84dee; closed 2026-12-31 (`css_opacity_group_rows_spec.spl` 4/4 PASS, `css_opacity_group_rows_prevention_spec.spl` 3/3 PASS).
 
 ## Fault
 
