@@ -1,0 +1,111 @@
+# @cover src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# DBFS: names outside ASCII survive a remount
+
+The checkpoint holds names as UTF-8. Reading it back one byte at a time as one
+character each changed every such name, so the checksum no longer matched and
+the whole volume was refused as `Corrupt`.
+
+Bug `dbfs_non_ascii_name_makes_volume_corrupt_2026-12-31`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.common.hash.adler32.{adler32}
+use std.common.string_core.{text_to_bytes}
+
+val NAMES: [text] = ["/caf\u{E9}", "/\u{D55C}\u{AE00}", "/\u{1F600}.txt", "/plain"]
+
+fn put(driver: DbFsDriver, path: text, content: text):
+    val handle = driver.open_path(Path(raw: path), OpenFlags.create_write()).unwrap()
+    driver.write_handle(handle, content).unwrap()
+    driver.fsync(handle).unwrap()
+    driver.close_handle(handle).unwrap()
+
+fn get(driver: DbFsDriver, path: text) -> text:
+    val opened = driver.open_path(Path(raw: path), OpenFlags.read_only())
+    if opened.is_err(): return "missing"
+    val content = driver.read_handle(opened.unwrap(), 64).unwrap()
+    driver.close_handle(opened.unwrap()).unwrap()
+    content
+
+fn listed(driver: DbFsDriver) -> [text]:
+    val handle = driver.opendir_path(Path(raw: "/")).unwrap()
+    var names: [text] = []
+    for entry in driver.readdir_handle(handle).unwrap(): names.push(entry.name)
+    names
+
+fn write_sector_at(dev: MemBlockDevice, lba: i64, data: [u8]):
+    var target = dev
+    var sector: [u8] = []
+    for i in 0..512: sector.push(if i < data.len(): data[i] else: 0u8)
+    target.write_sector(lba as u64, sector).unwrap()
+
+describe "DBFS names outside ASCII":
+    it "reopens a volume with accented, Korean and emoji names":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val first = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        for name in NAMES: put(first, name, "content")
+
+        val second = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        val names = listed(second)
+        expect(names.len()).to_equal(4)
+        for name in NAMES:
+            step("Find {name} under its own name")
+            expect(get(second, name)).to_equal("content")
+            expect(names).to_contain(name)
+
+    it "keeps such names through rename, a folder and further commits":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val first = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        first.mkdir_path("/\u{D55C}", 0o755).unwrap()
+        put(first, "/plain", "content")
+        first.rename_path("/plain", "/\u{D55C}/\u{E9}").unwrap()
+        put(first, "/other", "more")
+
+        val second = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(get(second, "/\u{D55C}/\u{E9}")).to_equal("content")
+        put(second, "/\u{D55C}/\u{E9}", "changed")
+        val third = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(get(third, "/\u{D55C}/\u{E9}")).to_equal("changed")
+        expect(get(third, "/plain")).to_equal("missing")
+
+    it "refuses a new name that is not UTF-8":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val driver = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        put(driver, "/good", "content")
+        val broken = "/caf\u{E9}".substring(0, 5)
+        expect(broken.byte_len()).to_equal(5)
+        expect(driver.open_path(Path(raw: broken), OpenFlags.create_write()).unwrap_err()).to_equal(FsError.InvalidArg)
+        put(driver, "/later", "more")
+        val reopened = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(get(reopened, "/good")).to_equal("content")
+        expect(get(reopened, "/later")).to_equal("more")
+
+    it "opens a volume that has one name that is not UTF-8":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val content = text_to_bytes("content")
+        write_sector_at(dev, 1, content)
+        val sum = adler32(content)
+        var body = text_to_bytes("F|2|1|7|0|7|{sum}|/good\nF|3|1|7|0|7|{sum}|/bad")
+        body.push(0xFFu8)
+        body.push(10u8)
+        var root = text_to_bytes("DBFSNS3|1|{adler32(body)}\n")
+        for byte in body: root.push(byte)
+        for byte in text_to_bytes("DBFSEND\n"): root.push(byte)
+        write_sector_at(dev, 30, root)
+
+        val driver = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(get(driver, "/good")).to_equal("content")
+        expect(get(driver, "/invalid-name-3")).to_equal("content")
+
+        step("The replacement name holds after the next commit")
+        put(driver, "/later", "more")
+        val reopened = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(get(reopened, "/good")).to_equal("content")
+        expect(get(reopened, "/invalid-name-3")).to_equal("content")

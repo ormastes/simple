@@ -704,6 +704,40 @@ impl MirLowering:
             return unit_boxed
         self.box_runtime_value(value)
 
+    fn param_word_field_type_v1() -> MirType:
+        """Recorded for a bare `T` field that took a word whose own type is not
+        known here (a `T` value inside a generic body, an undecoded generic
+        result). Its `i64` slot type says nothing about the instance: a read
+        that took it for the type decoded an f64, bool, text or list as an
+        integer. Bug: native_generic_struct_built_from_param_word_2026-12-31"""
+        MirType(kind: MirTypeKind.Opaque("__param_word__"))
+
+    fn is_param_word_field_type_v1(field_type: MirType) -> bool:
+        match field_type.kind:
+            case MirTypeKind.Opaque(name): name == "__param_word__"
+            case _: false
+
+    fn spread_type_arg_v1(has_base: bool, base: LocalId, position: i64) -> HirType?:
+        """Type argument `position` of the base of a struct update (`Two(..t, b: 2)`)."""
+        if not has_base:
+            return None
+        if val base_hir = self.find_local_hir_type(base.id):
+            match base_hir.kind:
+                case HirTypeKind.Named(_, args):
+                    if position < args.len():
+                        return Some(args[position])
+                case _: ()
+        None
+
+    me spread_instance_field_type_v1(owner: text, base: LocalId, field_index: i64, slot_type: MirType, slot_name: text) -> (MirType, text):
+        """Instance type and struct name of a field copied from the base of a
+        struct update: a bare `T` field copies the word, so both are the base's
+        own. Without the name `m.b.a` read the inner field undecoded."""
+        if self.is_class_erased_container_owner_v1(owner) or self.generic_field_param_name(owner, field_index) == "":
+            return (slot_type, slot_name)
+        val (known, known_type, known_name) = self.generic_instance_field_type(owner, base, field_index)
+        if known: (known_type, known_name) else: (self.param_word_field_type_v1(), slot_name)
+
     me tag_any_field_value_v1(value: LocalId) -> LocalId:
         """The word a field declared `any` holds: a number, a bool, a text or a
         unit/newtype is tagged, as a reader of the field expects; an object or a
@@ -1363,9 +1397,29 @@ impl MirLowering:
             # Generic classes with bare `T` fields use the tagged-word ABI
             # (matching generic structs), so any `T` inside `T?`,
             # `Result<T, E>`, `Poll<T>`, etc. is a tagged RuntimeValue word
-            # that the concrete caller must decode.
+            # that the concrete caller must decode. Likewise a non-class-erased
+            # generic class/struct returning `T?` (e.g. `Stack<T>.peek() -> T?`
+            # over `top: T?` and `items: [T]`) stores tagged RuntimeValue
+            # payloads in `top: T?` and decodes once here.
+            # Bug: native_generic_optional_field_from_param_word_2026-12-31
+            var non_erased_opt_owner = false
             if not self.method_owner_has_bare_type_param_field_v1(method_id):
-                return local
+                match raw_return.kind:
+                    case HirTypeKind.Optional(opt_ret_inner):
+                        if self.hir_type_is_bare_type_param(opt_ret_inner) and not self.is_class_erased_container_fn_v1(true, method_id):
+                            var recv_class_erased = false
+                            if val rt_opt = receiver_type:
+                                match rt_opt.kind:
+                                    case HirTypeKind.Named(recv_sym, _):
+                                        val (rq, rn) = self.owner_names_for_symbol_v1(recv_sym)
+                                        if (rq != "" and self.is_class_erased_container_owner_v1(rq)) or (rn != "" and self.is_class_erased_container_owner_v1(rn)):
+                                            recv_class_erased = true
+                                    case _: ()
+                            if not recv_class_erased:
+                                non_erased_opt_owner = true
+                    case _: ()
+                if not non_erased_opt_owner:
+                    return local
         match raw_return.kind:
             case HirTypeKind.Optional(raw_inner):
                 if self.hir_type_is_bare_type_param(raw_inner):
@@ -1579,7 +1633,13 @@ impl MirLowering:
             case _: ()
         self.remember_local_hir_type(result.id, concrete_ret, 0, 0)
         match sem_ret.kind:
-            case HirTypeKind.Optional(_):
+            case HirTypeKind.Optional(sem_opt_inner):
+                if self.hir_type_is_bare_type_param(sem_opt_inner) and not self.is_class_erased_container_owner_v1(owner_qual) and not self.is_class_erased_container_owner_v1(owner_name):
+                    val decoded_fb = self.decode_erased_tagged_opt_result_v1(result, concrete_ret)
+                    self.remember_local_hir_type(decoded_fb.id, concrete_ret, 0, 0)
+                    self.option_value_locals[decoded_fb.id] = true
+                    self.native_trait_concrete_option_locals[decoded_fb.id] = true
+                    return decoded_fb
                 self.option_value_locals[result.id] = true
                 self.native_trait_concrete_option_locals[result.id] = true
                 return result

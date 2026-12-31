@@ -1,0 +1,27 @@
+# Wave A Phase 2 — Admitted Stage-2 LLVM Live Verification & Closures (2026-12-31)
+
+## Admitted Compiler Artifact Under Test
+- **Stage-2 Binary:** `build/stage2_wA_out/stage2/x86_64-unknown-linux-gnu/simple` (`236,992 KB`, `2057 compiled, 0 cached, 0 failed`)
+- **Stage-2 SHA-256:** `1aed22cae2235f79d362abee32df26226efde3fcecbfc0f3353f085d2e264019`
+- **Provenance Receipt:** `stage2-provenance: pure-simple` (`authority=explicit-full-bootstrap-stage2-trust-root`, `admission_receipt_sha256=40c66582cf98d9c661052a71cf5cb3820e32cc172d34fefcba581aa05e1eecda`)
+- **Sanity Receipt:** `stage2-sanity: pass`
+- **Source Commit Built:** `e3324a8912efc840fcb595ccfafe6a167b93d619` (`origin/release/1.0.0`, containing PRs `#22720`, `#22727`, `#22736`, `#22738`, `#22739`, `#22740`, SCV chunk sweep `e8972f8b9d`)
+- **Target Checkout Verified:** `origin/release/1.0.0` (`2bbe5ed37d`, containing PR `#22745` `joints3d.spl` zero-alloc scalar solver)
+- **Host:** `linux_x86_64` (`amd-192gb`), LLVM 23 (`--backend llvm`)
+
+---
+
+## Closed Bugs (7 — 4 P1 + 3 P2, `allowed_common_global`)
+
+| # | Bug ID | Sev | Transition | Live Admitted Stage-2 LLVM Result | Reproducer & Prevention Specs |
+|---|---|---|---|---|---|
+| 1 | `native_float_into_declared_integer_keeps_fraction_2026_12_31` | P1 | `verification_pending -> closed` | Built `test/fixtures/repro/float_into_declared_integer/main.spl` in 989 ms (`BUILD_RC=0`), ran (`RUN_RC=0`): `direct 35 later 35 scaled 9146 cast 35 cast scaled 9146`. | `test/01_unit/compiler/mir/native_float_into_declared_integer_repro_spec.spl`, `test/01_unit/compiler/mir/native_float_into_declared_integer_prevention_spec.spl` |
+| 2 | `native_float_array_literal_in_constructor_is_boxed_2026_12_31` | P2 | `verification_pending -> closed` | Built `--release` in 895 ms (`BUILD_RC=0`): 300k repeats `ctor_empty: 4 ns for 3 writes (1365 us total) sum=4.5`, `typed_local: 4 ns for 3 writes (1324 us total) sum=4.5`, `reset_empty: 4 ns for 3 writes (1325 us total) sum=4.5` (exact packed parity vs 79-172 ns boxed before); plus `P3_FLOAT_ARR sum1=7.5 sum2=30.75`. | `test/01_unit/compiler/mir/native_float_array_literal_in_field_repro_spec.spl`, `test/01_unit/compiler/mir/native_float_array_literal_in_field_prevention_spec.spl` |
+| 3 | `native_imported_function_value_then_call_reads_f64_as_int_2026-12-31` | P1 | `verification_pending -> closed` | Built multi-module exact repro (`val f = k; print "{k(1.5)} {f(3.5)}"`) (`BUILD_RC=0`, `RUN_RC=0`): `P4_EXACT 1.5 3.5`; multi-arg indirect/direct probe (`BUILD_RC=0`, `RUN_RC=0`): `P4_IMP_FN r1=11.25 r2=16.25`. | `test/01_unit/compiler/50.mir/imported_function_value_spec.spl`, `test/01_unit/compiler/50.mir/imported_function_value_prevention_spec.spl` |
+| 4 | `native_call_result_dict_never_freed_2026-12-31` | P1 | `verification_pending -> closed` | Built 80,000-round returned-dict & overwrite loop (`BUILD_RC=0`); ran under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165` (`RUN_RC=0`): `P5_DICT_FREE acc=3199960000 vals=1 2 2`, `User time: 0.09 s`, `Max RSS: 1,368 kB` (flat vs 158-627 MiB leak before). | `test/01_unit/compiler/mir/native_call_result_dict_freed_repro_spec.spl`, `test/01_unit/compiler/mir/native_call_result_dict_freed_prevention_spec.spl` |
+| 5 | `physics_joints3d_allocates_per_row_2026_12_31` | P2 | `verification_pending -> closed` | Built 40-body 30-step ball-joint chain (`joints3d.spl` from `2bbe5ed37d`) with `--backend llvm --release` (`BUILD_RC=0`); ran under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165` (`RUN_RC=0`): `chain40:ok=true closed=true count=40`, `User time: 0.00 s`, `Elapsed: 0:00.00`, `Max RSS: 2,532 kB` (vs 37.6 ms/step and 104 MB growth before). | `test/01_unit/lib/engine/physics/physics2/joints3d_zero_alloc_repro_spec.spl`, `test/01_unit/lib/engine/physics/physics2/joints3d_zero_alloc_prevention_spec.spl` |
+| 6 | `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31` | P1 | `verification_pending -> closed` | Built 4,000-entry `Names` x 1,000 calls (`read_one`) (`BUILD_RC=0`); ran under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165` (`RUN_RC=0`): `P7_STRUCT_PARAM acc=1235000`, `User time: 0.00 s`, `Elapsed: 0:00.00`, `Max RSS: 2,920 kB` (vs 2,702 ms before). | `test/01_unit/compiler/50.mir/struct_param_entry_store_clone_elision_spec.spl`, `test/01_unit/compiler/mir/struct_param_advice_copy_native_spec.spl` |
+| 7 | `scv_chunk_store_never_shrinks_2026-12-30` | P2 | `verification_pending -> closed` | Executed 8 consecutive `$S2 native-build --backend llvm` builds editing a 4 KB source file with `SIMPLE_SCV_SNAPSHOT_MIN_AGE_S=0 SIMPLE_SCV_SNAPSHOT_MAX=4`: rounds 1..4 grew `snaps=1..4, chunks=1..4, bytes=4154..16616`; rounds 5..8 stayed flat at `snaps=4, chunks=4, bytes=16616` (`rc=0` every round), proving `scv_compile_snapshot_sweep_chunks_v1` actively shrinks `build/scv/objects/chunks` on snapshot eviction. | `test/01_unit/lib/scv/compile_snapshot_chunk_sweep_spec.spl`, `test/01_unit/lib/scv/compile_snapshot_retention_spec.spl` |
+
+## Honest Partial Stage-2 Verification (Kept `open`)
+- **`struct_read_from_list_shares_with_its_place_2026-12-31` (P1, kept `open`):** Admitted Stage-2 LLVM (`1aed22cae2235f79...`, built from `e3324a8912ef` prior to `#22756`) compiled and ran all 5 forms (`P1_LIST_SHARES a=true b=true c=true d=true e=true`, `BUILD_RC=0`, `RUN_RC=0`). Because PR `#22756` (`47c2c869a8`) subsequently reverted form (e) (`__struct_copy_` tree copy cost) while keeping forms (a)–(d) repaired, this bug remains honestly `open` awaiting a path-copying repair for form (e).

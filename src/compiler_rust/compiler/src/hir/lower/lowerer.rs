@@ -111,9 +111,26 @@ pub(crate) struct BorrowedParams {
     pub value_kinds: HashMap<String, bool>,
 }
 
+/// A `_`-prefixed module global (`var`/`val`/`const`/`static`) seen through a
+/// direct glob import (`use m.*` or an `export use` chain under it). Kept out
+/// of `Lowerer::globals` until an expression or assignment actually references
+/// it so unreferenced private globals never leak into `HirModule::globals`.
+#[derive(Debug, Clone)]
+pub(super) struct GlobPrivateGlobal {
+    pub ty: TypeId,
+    pub is_immutable: bool,
+    pub source_file: PathBuf,
+    pub ambiguous: bool,
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
+    /// Demand-promoted `_`-prefixed module globals from direct glob imports.
+    pub(super) glob_private_globals: HashMap<String, GlobPrivateGlobal>,
+    /// Nesting depth where private glob-global recording is suppressed (e.g.,
+    /// non-exported `use` statements inside an imported module).
+    pub(super) glob_private_suppress_depth: usize,
     /// Compile-time constant initial values for module-level `val` declarations.
     pub(super) global_init_values: HashMap<String, i64>,
     /// String constant initial values for module-level `val`/`var` declarations.
@@ -760,6 +777,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),
@@ -933,6 +952,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),
@@ -1129,6 +1150,8 @@ impl Lowerer {
         Self {
             module: HirModule::new(),
             globals: HashMap::new(),
+            glob_private_globals: HashMap::new(),
+            glob_private_suppress_depth: 0,
             global_init_values: HashMap::new(),
             global_init_strings: HashMap::new(),
             global_init_arrays: HashMap::new(),

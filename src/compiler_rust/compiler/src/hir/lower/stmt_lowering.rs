@@ -3665,6 +3665,7 @@ impl Lowerer {
                         && self.resolve_import_alias(name).is_none()
                         && self.named_callable_value_type(name).is_none()
                         && !self.globals.contains_key(name.as_str())
+                        && self.promote_glob_private_global(name)?.is_none()
                     {
                         let value = self.lower_expr(&assign.value, ctx)?;
                         let ty = value.ty;
@@ -3756,6 +3757,25 @@ impl Lowerer {
                             crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                             ctx.locals[local_index].name
                         ))))?;
+                    }
+                } else if let HirExprKind::Global(ref global_name) = target.kind {
+                    if self.immutable_globals.contains(global_name) {
+                        if self
+                            .current_function_name
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with("__module_init_"))
+                        {
+                            // Freestanding / SimpleOS module-global init synthesizes
+                            // `__module_init_*` functions that assign runtime initializers
+                            // into module `val`/`const`/immutable `static` slots.
+                            self.module.dynamic_init_globals.insert(global_name.clone());
+                        } else {
+                            self.locate_in_function(Err(LowerError::Unsupported(format!(
+                                "{}: cannot assign to const '{}'",
+                                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                                global_name
+                            ))))?;
+                        }
                     }
                 }
                 // A lambda (or a `>>` composition) written into a
@@ -5005,9 +5025,6 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
-                if let Some(slot) = ctx.lookup(&f.name) {
-                    ctx.default_lambda_slots.remove(&slot);
-                }
                 if !f.generic_params.is_empty() {
                     if let Some(slot) = ctx.lookup(&f.name) {
                         ctx.generic_function_slots.insert(slot);

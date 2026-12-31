@@ -1,0 +1,207 @@
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# Soundness prevention: mutating, escaping, `me`, global-writing, and trait calls keep entry copies
+
+Prevention spec for `struct_param_still_copied_in_common_readers_2026-12-31`:
+ensures that extending `rsf_param_is_container_read_only_v1` NEVER elides entry
+container cloning when a function:
+  - calls a mutating helper or global-mutating helper
+  - pushes a non-fresh call result that aliases its parameter (`pick_entry`, `id_item`)
+  - calls a `me` method (even on a local `stack[0]`)
+  - calls a non-`me` method that mutates a module global
+  - calls a recursive helper or self-recursion that performs a global or param write
+  - invokes dynamic/trait dispatch
+and verifies caller isolation natively under LLVM AOT execution.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val PREVENTION_PROGRAM = """
+struct Item:
+    num: i64
+    den: i64
+
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+
+trait Scorer:
+    fn score() -> i64
+
+var g_names: Names = Names(at: {}, values: [])
+var g_stash: [Item] = []
+
+impl Item:
+    me bump():
+        self.num = self.num + 50
+    fn read_and_clobber_global() -> i64:
+        g_names.values[0].num = 777
+        self.num
+    fn score() -> i64:
+        self.num
+
+fn pick_entry(ns: Names) -> Item:
+    ns.values[0]
+
+fn id_item(it: Item) -> Item:
+    it
+
+fn stash_entry(it: Item) -> i64:
+    g_stash.push(it)
+    it.num
+
+fn clobber_global_rec(k: i64) -> i64:
+    if k <= 0:
+        g_names.values[0].num = 555
+        return 0
+    clobber_global_rec(k - 1)
+
+fn pushes_non_fresh_call(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(pick_entry(names))
+    stack[0].num = 99
+    names.values[names.at[key]].num + stack[0].num
+
+fn pushes_id_call(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(id_item(names.values[names.at[key]]))
+    stack[0].num = 88
+    names.values[names.at[key]].num + stack[0].num
+
+fn calls_escaping_helper(names: Names, key: text) -> i64:
+    stash_entry(names.values[names.at[key]])
+
+fn calls_me_method_on_entry(names: Names, key: text) -> i64:
+    names.values[names.at[key]].bump()
+    names.values[names.at[key]].num
+
+fn calls_me_method_on_stack(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].bump()
+    stack[0].num
+
+fn calls_global_mut_method(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    val first = stack[0].read_and_clobber_global()
+    first + names.values[0].num
+
+fn calls_mutating_recursion(names: Names, key: text) -> i64:
+    val z = clobber_global_rec(2)
+    names.values[names.at[key]].num + z
+
+fn mutating_self_rec(names: Names, key: text, k: i64) -> i64:
+    if k <= 0:
+        g_names.values[0].num = 444
+        return names.values[names.at[key]].num
+    mutating_self_rec(names, key, k - 1)
+
+fn calls_trait_dispatch(names: Names, key: text, s: Scorer) -> i64:
+    names.values[names.at[key]].num + s.score()
+
+fn fresh() -> Names:
+    Names(at: {"a": 0}, values: [Item(num: 10, den: 1)])
+
+fn main() -> i64:
+    g_names = fresh()
+    print "non_fresh {pushes_non_fresh_call(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "id_call {pushes_id_call(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "me_entry {calls_me_method_on_entry(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "me_stack {calls_me_method_on_stack(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "global_method {calls_global_mut_method(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "mut_rec {calls_mutating_recursion(g_names, "a")} caller={g_names.values[0].num}"
+    g_names = fresh()
+    print "mut_self_rec {mutating_self_rec(g_names, "a", 2)} caller={g_names.values[0].num}"
+    0
+"""
+
+var _PREV_MIR: MirModule? = None
+
+fn prev_mir() -> MirModule:
+    if val cached = _PREV_MIR:
+        return cached
+    val ast = parse_full_frontend(PREVENTION_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: PREVENTION_PROGRAM, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = lowering.lower_module(hir)
+    _PREV_MIR = Some(mir)
+    mir
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "soundness prevention for struct parameter read-only elision":
+    it "keeps entry container deep-copies on every mutating, escaping, me, global, and trait form":
+        step("Verify rt_dict_new is emitted in every unsafe form")
+        val mir = prev_mir()
+        for unsafe_fn in [
+            "pushes_non_fresh_call",
+            "pushes_id_call",
+            "calls_escaping_helper",
+            "calls_me_method_on_entry",
+            "calls_me_method_on_stack",
+            "calls_global_mut_method",
+            "calls_mutating_recursion",
+            "mutating_self_rec",
+            "calls_trait_dispatch"
+        ]:
+            expect("{unsafe_fn} copied={count_mir_calls(mir, unsafe_fn, "rt_dict_new") > 0}").to_equal("{unsafe_fn} copied=true")
+
+    it "preserves caller isolation natively when callees or methods mutate shared globals or entries":
+        step("Build and execute native caller-isolation suite")
+        val out = native_program_output(PREVENTION_PROGRAM, "struct_param_common_readers_prevention")
+        expect(out).to_equal([
+            "non_fresh 109 caller=10",
+            "id_call 98 caller=10",
+            "me_entry 60 caller=10",
+            "me_stack 60 caller=10",
+            "global_method 20 caller=777",
+            "mut_rec 10 caller=555",
+            "mut_self_rec 10 caller=444",
+            ""
+        ].join("\n"))

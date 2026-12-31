@@ -377,7 +377,7 @@ impl<'a> MirLowerer<'a> {
                             if elements.is_empty() {
                                 // Empty [u8]/[u64] literal: allocate a packed buffer with default capacity.
                                 let local_idx = *local_index;
-                                self.with_func(|func, current_block| {
+                                let array_reg = self.with_func(|func, current_block| {
                                     let capacity = func.new_vreg();
                                     let array = func.new_vreg();
                                     let addr = func.new_vreg();
@@ -400,11 +400,18 @@ impl<'a> MirLowerer<'a> {
                                         value: array,
                                         ty: effective_declared_ty,
                                     });
+                                    array
                                 })?;
                                 if self.block_array_release
                                     && self.array_move_sites.block_release_locals.contains(&local_idx)
                                 {
                                     self.block_release_ready.insert(local_idx, effective_declared_ty);
+                                } else if self.block_array_release
+                                    && !self.struct_release_ready.contains(&local_idx)
+                                    && (self.array_move_sites.array_transfer_holders.contains_key(&local_idx)
+                                        || self.array_move_sites.array_transfer_sources.contains_key(&local_idx))
+                                {
+                                    self.record_object_unscoped(local_idx, array_reg)?;
                                 }
                                 self.record_len_local_source(*local_index, Some(val));
                                 self.record_array_capacity_local_source(*local_index, Some(val));
@@ -474,6 +481,12 @@ impl<'a> MirLowerer<'a> {
                                     && self.array_move_sites.block_release_locals.contains(&local_idx)
                                 {
                                     self.block_release_ready.insert(local_idx, effective_declared_ty);
+                                } else if self.block_array_release
+                                    && !self.struct_release_ready.contains(&local_idx)
+                                    && (self.array_move_sites.array_transfer_holders.contains_key(&local_idx)
+                                        || self.array_move_sites.array_transfer_sources.contains_key(&local_idx))
+                                {
+                                    self.record_object_unscoped(local_idx, array_reg)?;
                                 }
                                 self.record_len_local_source(*local_index, Some(val));
                                 self.record_array_capacity_local_source(*local_index, Some(val));
@@ -961,25 +974,43 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
+                    let confirm_transfer_init = |kind: &super::array_move::TransferInitKind| match kind {
+                        super::array_move::TransferInitKind::StructLit => vreg == raw_vreg,
+                        super::array_move::TransferInitKind::FreshCall(name) => {
+                            vreg == raw_vreg
+                                && self
+                                    .last_plain_call
+                                    .as_ref()
+                                    .is_some_and(|(called, reg)| called == name && *reg == raw_vreg)
+                        }
+                        super::array_move::TransferInitKind::WholeStructCopy => vreg != pre_copy_vreg,
+                    };
                     let is_transfer_holder = self.block_array_release
                         && !self.struct_release_ready.contains(&local_idx)
                         && !self.block_release_ready.contains_key(&local_idx)
-                        && self.array_move_sites.transfer_holders.contains_key(&local_idx)
-                        && vreg == raw_vreg;
+                        && self
+                            .array_move_sites
+                            .transfer_holders
+                            .get(&local_idx)
+                            .is_some_and(|(_, _, kind)| confirm_transfer_init(kind));
                     let is_transfer_source = self.block_array_release
                         && !self.struct_release_ready.contains(&local_idx)
                         && !self.block_release_ready.contains_key(&local_idx)
-                        && self.array_move_sites.transfer_sources.get(&local_idx).is_some_and(|(_, _, _, kind)| match kind {
-                            super::array_move::TransferInitKind::StructLit => vreg == raw_vreg,
-                            super::array_move::TransferInitKind::FreshCall(name) => {
-                                vreg == raw_vreg
-                                    && self
-                                        .last_plain_call
-                                        .as_ref()
-                                        .is_some_and(|(called, reg)| called == name && *reg == raw_vreg)
-                            }
-                            super::array_move::TransferInitKind::WholeStructCopy => vreg != pre_copy_vreg,
-                        });
+                        && self
+                            .array_move_sites
+                            .transfer_sources
+                            .get(&local_idx)
+                            .is_some_and(|(_, _, _, kind)| confirm_transfer_init(kind));
+                    let is_array_transfer_holder = self.block_array_release
+                        && !self.struct_release_ready.contains(&local_idx)
+                        && !self.block_release_ready.contains_key(&local_idx)
+                        && self.array_move_sites.array_transfer_holders.contains_key(&local_idx)
+                        && fresh_array_vreg == Some(vreg);
+                    let is_array_transfer_source = self.block_array_release
+                        && !self.struct_release_ready.contains(&local_idx)
+                        && !self.block_release_ready.contains_key(&local_idx)
+                        && self.array_move_sites.array_transfer_sources.contains_key(&local_idx)
+                        && fresh_array_vreg == Some(vreg);
                     if option_none_init {
                         let zero = self.lower_expr(&HirExpr {
                             kind: HirExprKind::Integer(0),
@@ -994,6 +1025,8 @@ impl<'a> MirLowerer<'a> {
                             .is_some_and(|&ty| self.is_struct_object_type(ty))
                         || is_transfer_holder
                         || is_transfer_source
+                        || is_array_transfer_holder
+                        || is_array_transfer_source
                     {
                         self.record_object_unscoped(local_idx, vreg)?;
                     }
@@ -2018,6 +2051,20 @@ impl<'a> MirLowerer<'a> {
                             }
                             _ => None,
                         };
+                        let array_transfer_source_local = match (&target.kind, &value.kind) {
+                            (HirExprKind::Local(dst), HirExprKind::Local(src))
+                                if self.block_array_release
+                                    && self
+                                        .array_move_sites
+                                        .array_transfer_sources
+                                        .get(src)
+                                        .is_some_and(|(holder, _)| holder == dst)
+                                    && self.object_token_addresses.contains_key(src) =>
+                            {
+                                Some(*src)
+                            }
+                            _ => None,
+                        };
                         let raw_val_reg = store_val;
                         let copy_ty = if target.ty == TypeId::ANY { ty } else { target.ty };
                         let store_val = if transfer_source_local.is_none()
@@ -2150,26 +2197,57 @@ impl<'a> MirLowerer<'a> {
                                     this.emit_owned_field_releases(target, &fields)
                                 })?;
                                 self.record_object_unscoped(*local, store_val)?;
-                            } else if let Some((fields, holder_ty)) =
+                            } else if let Some((fields, holder_ty, _)) =
                                 self.array_move_sites.transfer_holders.get(local).cloned()
                             {
-                                self.emit_if_object_unscoped(*local, |this| {
-                                    this.emit_replaced_value_struct_free(*local, holder_ty, store_val, &fields)
-                                })?;
-                                if let Some(src_local) = transfer_source_local {
-                                    self.transfer_object_owner_token(src_local, *local)?;
-                                } else if matches!(value.kind, HirExprKind::StructInit { .. }) && store_val == raw_val_reg {
-                                    self.record_object_unscoped(*local, store_val)?;
-                                } else {
-                                    let zero = self.with_func(|func, current_block| {
-                                        let z = func.new_vreg();
-                                        func.block_mut(current_block)
-                                            .unwrap()
-                                            .instructions
-                                            .push(MirInst::ConstInt { dest: z, value: 0 });
-                                        z
+                                let is_self_assign = matches!(value.kind, HirExprKind::Local(src) if src == *local);
+                                if !is_self_assign {
+                                    self.emit_if_object_unscoped(*local, |this| {
+                                        this.emit_replaced_value_struct_free(*local, holder_ty, store_val, &fields)
                                     })?;
-                                    self.store_object_owner_token(*local, zero)?;
+                                    if let Some(src_local) = transfer_source_local {
+                                        self.transfer_object_owner_token(src_local, *local)?;
+                                    } else if matches!(value.kind, HirExprKind::StructInit { .. }) && store_val == raw_val_reg {
+                                        self.record_object_unscoped(*local, store_val)?;
+                                    } else {
+                                        let zero = self.with_func(|func, current_block| {
+                                            let z = func.new_vreg();
+                                            func.block_mut(current_block)
+                                                .unwrap()
+                                                .instructions
+                                                .push(MirInst::ConstInt { dest: z, value: 0 });
+                                            z
+                                        })?;
+                                        self.store_object_owner_token(*local, zero)?;
+                                    }
+                                }
+                            } else if let Some(&holder_ty) = self.array_move_sites.array_transfer_holders.get(local) {
+                                let is_self_assign = matches!(value.kind, HirExprKind::Local(src) if src == *local);
+                                if !is_self_assign {
+                                    self.emit_if_object_unscoped(*local, |this| {
+                                        this.emit_replaced_array_free(*local, holder_ty, store_val)
+                                    })?;
+                                    if let Some(src_local) = array_transfer_source_local {
+                                        self.transfer_object_owner_token(src_local, *local)?;
+                                    } else if store_val == raw_val_reg
+                                        && (matches!(
+                                            value.kind,
+                                            HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } | HirExprKind::VecLiteral(_)
+                                        ) || super::array_move::fresh_array_call_name(value)
+                                            .is_some_and(|n| value_plain_call.as_ref().is_some_and(|(c, _)| c == n)))
+                                    {
+                                        self.record_object_unscoped(*local, store_val)?;
+                                    } else {
+                                        let zero = self.with_func(|func, current_block| {
+                                            let z = func.new_vreg();
+                                            func.block_mut(current_block)
+                                                .unwrap()
+                                                .instructions
+                                                .push(MirInst::ConstInt { dest: z, value: 0 });
+                                            z
+                                        })?;
+                                        self.store_object_owner_token(*local, zero)?;
+                                    }
                                 }
                             }
                         }
@@ -3392,19 +3470,29 @@ impl<'a> MirLowerer<'a> {
                 };
                 let can_snapshot_for_array =
                     (self.block_array_release || self.snapshot_captured_arrays) && self.struct_releases;
+                let iterable_origin = if self.lambda_frames.is_empty() {
+                    match &iterable.kind {
+                        HirExprKind::Local(l) => self.local_place_origins.get(l),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let effective_iterable = iterable_origin.unwrap_or(iterable);
+                let iterable_is_fresh_unshared = iterable_origin.is_none()
+                    && (super::lowering_core::MirLowerer::is_fresh_struct_array_literal(iterable)
+                        || (self.lambda_frames.is_empty()
+                            && matches!(iterable.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l))));
                 // Code that runs without a call in the text writes what it
-                // likes, but not a list that only a local of this function names.
-                let body_runs_hidden_code = matches!(
-                    iterable.kind,
-                    HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
-                ) && self.stmts_run_hidden_code(body);
+                // likes, except into a proven-fresh non-escaping local literal.
+                let body_runs_hidden_code = !iterable_is_fresh_unshared && self.stmts_run_hidden_code(body);
                 let struct_alias_write = self.copies_as_value_struct(element_ty) && {
                     let summary = &self.borrow_summary;
                     let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                     let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
                     super::array_move::stmts_may_write_struct_via_alias(
                         body,
-                        iterable,
+                        effective_iterable,
                         element_ty,
                         *pattern_local,
                         &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
@@ -3412,30 +3500,47 @@ impl<'a> MirLowerer<'a> {
                         &|ty| self.is_builtin_container(ty),
                         Some(&global_reaches),
                         Some(&is_shareable),
+                        iterable_is_fresh_unshared,
                     ) || body_runs_hidden_code
                 };
-                let body_may_change_iterable = can_snapshot_for_array && iterable_is_array_place && {
+                let body_may_change_iterable =
+                    can_snapshot_for_array && iterable_is_array_place && !iterable_is_fresh_unshared && {
                     struct_alias_write || body_runs_hidden_code || {
                         let summary = &self.borrow_summary;
-                        let root_captured = super::array_move::place_root_local_pub(iterable)
-                            .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
                         let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
                         let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
                         let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                         let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
-                        super::array_move::stmts_may_change_place_with_reaches(
-                            body,
-                            iterable,
-                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
-                            root_captured,
-                            Some(&reaches),
-                            Some(&is_builtin_container),
-                            Some(&global_reaches),
-                            Some(&is_shareable),
-                        )
+                        let check_place = |place: &HirExpr| {
+                            let root_captured = super::array_move::place_root_local_pub(place)
+                                .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                            super::array_move::stmts_may_change_place_with_reaches(
+                                body,
+                                place,
+                                &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                                root_captured,
+                                Some(&reaches),
+                                Some(&is_builtin_container),
+                                Some(&global_reaches),
+                                Some(&is_shareable),
+                            )
+                        };
+                        check_place(iterable) || iterable_origin.is_some_and(check_place)
                     }
                 };
-                let snapshot_struct_elements = body_may_change_iterable && struct_alias_write;
+                let self_iterable_elem_field_write = can_snapshot_for_array
+                    && iterable_is_array_place
+                    && !iterable_is_fresh_unshared
+                    && self.copies_as_value_struct(element_ty)
+                    && super::array_move::stmts_write_elem_of_place_index(
+                        body,
+                        iterable,
+                        element_ty,
+                        *pattern_local,
+                        &|ty, target| self.type_reaches(ty, target),
+                    );
+                let snapshot_struct_elements =
+                    body_may_change_iterable && (struct_alias_write || self_iterable_elem_field_write);
                 let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -4176,7 +4281,9 @@ impl<'a> MirLowerer<'a> {
         self.emit_capture_snapshot_frees(stmts)?;
         if self.block_array_release
             && (!self.array_move_sites.transfer_sources.is_empty()
-                || !self.array_move_sites.transfer_holder_final_drop.is_empty())
+                || !self.array_move_sites.transfer_holder_final_drop.is_empty()
+                || !self.array_move_sites.array_transfer_sources.is_empty()
+                || !self.array_move_sites.array_transfer_holder_final_drop.is_empty())
         {
             for stmt in stmts.iter().rev() {
                 let HirStmt::Let { local_index, .. } = stmt else {
@@ -4196,6 +4303,16 @@ impl<'a> MirLowerer<'a> {
                     self.emit_if_object_unscoped(local_index, |this| {
                         this.emit_value_struct_and_fields_free(local_index, ty, &fields)
                     })?;
+                }
+                if let Some((_, ty)) = self.array_move_sites.array_transfer_sources.get(&local_index).copied() {
+                    self.emit_if_object_unscoped(local_index, |this| this.emit_array_transfer_free(local_index, ty))?;
+                } else if let Some(ty) = self
+                    .array_move_sites
+                    .array_transfer_holder_final_drop
+                    .get(&local_index)
+                    .copied()
+                {
+                    self.emit_if_object_unscoped(local_index, |this| this.emit_array_transfer_free(local_index, ty))?;
                 }
             }
         }
@@ -4349,8 +4466,9 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// Free a replaced value-struct local's owned scalar-element array fields
-    /// (guarded by `old_arr != new_arr`) and, when `self.struct_releases` is
-    /// enabled, its old struct block (guarded by `old_obj != new_val`).
+    /// (direct or nested through inline value structs, guarded by `old != new`)
+    /// and, when `self.struct_releases` is enabled, its old struct blocks
+    /// (guarded by `old_obj != new_val`).
     fn emit_replaced_value_struct_free(
         &mut self,
         local_index: usize,
@@ -4358,10 +4476,6 @@ impl<'a> MirLowerer<'a> {
         new_val: VReg,
         fields: &[super::object_borrow::OwnedField],
     ) -> MirLowerResult<()> {
-        let owner_name = self
-            .type_registry
-            .and_then(|tr| tr.get_type_name(ty))
-            .map(str::to_owned);
         let (old_val, free_block, done_block) = self.with_func(|func, current_block| {
             let (addr, old_val, ne) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
             let free_block = func.new_block();
@@ -4390,122 +4504,303 @@ impl<'a> MirLowerer<'a> {
             (old_val, free_block, done_block)
         })?;
         self.set_current_block(free_block)?;
-        for field in fields {
-            let byte_offset = (field.index as u32) * 8;
-            let (old_arr, arr_free_blk, arr_join_blk) = self.with_func(|func, current_block| {
-                let (old_arr, new_arr, ne) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
-                let arr_free_blk = func.new_block();
-                let arr_join_blk = func.new_block();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::FieldGet {
-                    dest: old_arr,
-                    object: old_val,
-                    owner_name: owner_name.clone(),
-                    owner_has_vtable: None,
-                    byte_offset,
-                    field_type: field.ty,
-                });
-                block.instructions.push(MirInst::FieldGet {
-                    dest: new_arr,
-                    object: new_val,
-                    owner_name: owner_name.clone(),
-                    owner_has_vtable: None,
-                    byte_offset,
-                    field_type: field.ty,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: ne,
-                    op: BinOp::NotEq,
-                    left: old_arr,
-                    right: new_arr,
-                });
-                block.terminator = Terminator::Branch {
-                    cond: ne,
-                    then_block: arr_free_blk,
-                    else_block: arr_join_blk,
-                };
-                (old_arr, arr_free_blk, arr_join_blk)
-            })?;
-            self.set_current_block(arr_free_blk)?;
-            self.with_func(|func, current_block| {
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_array_free"),
-                    args: vec![old_arr],
-                });
-            })?;
-            self.finalize_block_jump(arr_join_blk)?;
-            self.set_current_block(arr_join_blk)?;
-        }
+        self.emit_replaced_value_struct_fields_free(old_val, new_val, ty, fields)?;
         if self.struct_releases {
-            self.with_func(|func, current_block| {
-                let (mask, base) = (func.new_vreg(), func.new_vreg());
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::ConstInt {
-                    dest: mask,
-                    value: !0x7i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: base,
-                    op: BinOp::BitAnd,
-                    left: old_val,
-                    right: mask,
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_free"),
-                    args: vec![base],
-                });
-            })?;
+            self.emit_untagged_struct_block_free(old_val)?;
         }
         self.finalize_block_jump(done_block)?;
         self.set_current_block(done_block)
     }
 
+    fn emit_replaced_value_struct_fields_free(
+        &mut self,
+        old_val: VReg,
+        new_val: VReg,
+        ty: TypeId,
+        fields: &[super::object_borrow::OwnedField],
+    ) -> MirLowerResult<()> {
+        let owner_name = self
+            .type_registry
+            .and_then(|tr| tr.get_type_name(ty))
+            .map(str::to_owned);
+        for field in fields {
+            let byte_offset = (field.index as u32) * 8;
+            match &field.kind {
+                super::object_borrow::OwnedKind::Array => {
+                    let (old_arr, arr_free_blk, arr_join_blk) = self.with_func(|func, current_block| {
+                        let (old_arr, new_arr, ne) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+                        let arr_free_blk = func.new_block();
+                        let arr_join_blk = func.new_block();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: old_arr,
+                            object: old_val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: new_arr,
+                            object: new_val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        block.instructions.push(MirInst::BinOp {
+                            dest: ne,
+                            op: BinOp::NotEq,
+                            left: old_arr,
+                            right: new_arr,
+                        });
+                        block.terminator = Terminator::Branch {
+                            cond: ne,
+                            then_block: arr_free_blk,
+                            else_block: arr_join_blk,
+                        };
+                        (old_arr, arr_free_blk, arr_join_blk)
+                    })?;
+                    self.set_current_block(arr_free_blk)?;
+                    self.with_func(|func, current_block| {
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_free"),
+                            args: vec![old_arr],
+                        });
+                    })?;
+                    self.finalize_block_jump(arr_join_blk)?;
+                    self.set_current_block(arr_join_blk)?;
+                }
+                super::object_borrow::OwnedKind::Inline(sub) => {
+                    let (old_sub, new_sub, sub_free_blk, sub_join_blk) = self.with_func(|func, current_block| {
+                        let (old_sub, new_sub, ne) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+                        let sub_free_blk = func.new_block();
+                        let sub_join_blk = func.new_block();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: old_sub,
+                            object: old_val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: new_sub,
+                            object: new_val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        block.instructions.push(MirInst::BinOp {
+                            dest: ne,
+                            op: BinOp::NotEq,
+                            left: old_sub,
+                            right: new_sub,
+                        });
+                        block.terminator = Terminator::Branch {
+                            cond: ne,
+                            then_block: sub_free_blk,
+                            else_block: sub_join_blk,
+                        };
+                        (old_sub, new_sub, sub_free_blk, sub_join_blk)
+                    })?;
+                    self.set_current_block(sub_free_blk)?;
+                    self.emit_replaced_value_struct_fields_free(old_sub, new_sub, field.ty, sub)?;
+                    if self.struct_releases {
+                        self.emit_untagged_struct_block_free(old_sub)?;
+                    }
+                    self.finalize_block_jump(sub_join_blk)?;
+                    self.set_current_block(sub_join_blk)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_untagged_struct_block_free(&mut self, val: VReg) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let (mask, base) = (func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !0x7i64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: base,
+                op: BinOp::BitAnd,
+                left: val,
+                right: mask,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![base],
+            });
+        })
+    }
+
+    fn emit_value_struct_tree_free(
+        &mut self,
+        val: VReg,
+        ty: TypeId,
+        fields: &[super::object_borrow::OwnedField],
+    ) -> MirLowerResult<()> {
+        let owner_name = self
+            .type_registry
+            .and_then(|tr| tr.get_type_name(ty))
+            .map(str::to_owned);
+        for field in fields {
+            let byte_offset = (field.index as u32) * 8;
+            match &field.kind {
+                super::object_borrow::OwnedKind::Array => {
+                    self.with_func(|func, current_block| {
+                        let arr = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: arr,
+                            object: val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        block.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_free"),
+                            args: vec![arr],
+                        });
+                    })?;
+                }
+                super::object_borrow::OwnedKind::Inline(sub) => {
+                    let sub_val = self.with_func(|func, current_block| {
+                        let sub_val = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::FieldGet {
+                            dest: sub_val,
+                            object: val,
+                            owner_name: owner_name.clone(),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type: field.ty,
+                        });
+                        sub_val
+                    })?;
+                    self.emit_value_struct_tree_free(sub_val, field.ty, sub)?;
+                }
+                _ => {}
+            }
+        }
+        if self.struct_releases {
+            self.emit_untagged_struct_block_free(val)?;
+        }
+        Ok(())
+    }
+
     /// Free a discarded value-struct local's owned scalar-element array fields
-    /// and, when `self.struct_releases` is enabled, its struct block.
+    /// (direct or nested) and, when `self.struct_releases` is enabled, its
+    /// struct blocks.
     fn emit_value_struct_and_fields_free(
         &mut self,
         local_index: usize,
         ty: TypeId,
         fields: &[super::object_borrow::OwnedField],
     ) -> MirLowerResult<()> {
-        let root = HirExpr {
-            kind: HirExprKind::Local(local_index),
-            ty,
-        };
-        self.emit_owned_field_releases(&root, fields)?;
-        if self.struct_releases {
-            self.with_func(|func, current_block| {
-                let (addr, value, mask, base) =
-                    (func.new_vreg(), func.new_vreg(), func.new_vreg(), func.new_vreg());
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index,
-                });
-                block.instructions.push(MirInst::Load {
-                    dest: value,
-                    addr,
-                    ty: TypeId::I64,
-                });
-                block.instructions.push(MirInst::ConstInt {
-                    dest: mask,
-                    value: !0x7i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: base,
-                    op: BinOp::BitAnd,
-                    left: value,
-                    right: mask,
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_free"),
-                    args: vec![base],
-                });
+        let val = self.with_func(|func, current_block| {
+            let (addr, value) = (func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: value,
+                addr,
+                ty: TypeId::I64,
+            });
+            value
+        })?;
+        self.emit_value_struct_tree_free(val, ty, fields)?;
+        if self.object_token_addresses.contains_key(&local_index) {
+            let zero = self.with_func(|func, current_block| {
+                let z = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::ConstInt { dest: z, value: 0 });
+                z
             })?;
+            self.store_object_owner_token(local_index, zero)?;
         }
+        Ok(())
+    }
+
+    /// Free a replaced scalar-element array local's old buffer (guarded by
+    /// `old_arr != new_val`).
+    fn emit_replaced_array_free(
+        &mut self,
+        local_index: usize,
+        ty: TypeId,
+        new_val: VReg,
+    ) -> MirLowerResult<()> {
+        let (old_val, free_block, done_block) = self.with_func(|func, current_block| {
+            let (addr, old_val, ne) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let free_block = func.new_block();
+            let done_block = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: old_val,
+                addr,
+                ty,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: ne,
+                op: BinOp::NotEq,
+                left: old_val,
+                right: new_val,
+            });
+            block.terminator = Terminator::Branch {
+                cond: ne,
+                then_block: free_block,
+                else_block: done_block,
+            };
+            (old_val, free_block, done_block)
+        })?;
+        self.set_current_block(free_block)?;
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_free"),
+                args: vec![old_val],
+            });
+        })?;
+        self.finalize_block_jump(done_block)?;
+        self.set_current_block(done_block)
+    }
+
+    /// Free a discarded scalar-element array local (`array_transfer_sources` or
+    /// `array_transfer_holder_final_drop`) and clear its owner token.
+    fn emit_array_transfer_free(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let (addr, value) = (func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load { dest: value, addr, ty });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_free"),
+                args: vec![value],
+            });
+        })?;
         if self.object_token_addresses.contains_key(&local_index) {
             let zero = self.with_func(|func, current_block| {
                 let z = func.new_vreg();
@@ -5716,6 +6011,11 @@ impl<'a> MirLowerer<'a> {
                     self.emit_if_object_unscoped(local_index, |this| {
                         this.emit_value_struct_and_fields_free(local_index, ty, &fields)
                     })?;
+                }
+            }
+            if let Some(arr_transfers) = self.array_move_sites.array_transfer_exit_locals.get(&key).cloned() {
+                for (local_index, ty) in arr_transfers {
+                    self.emit_if_object_unscoped(local_index, |this| this.emit_array_transfer_free(local_index, ty))?;
                 }
             }
         }
@@ -7054,8 +7354,34 @@ impl<'a> MirLowerer<'a> {
                     while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
                         end += 1;
                     }
+                    // `j = j + 1` between the write and the exit test: run the
+                    // steps, test, then go back and replay the window in order.
+                    let mut before: Vec<(usize, VReg, TypeId)> = Vec::new();
+                    for step in &body[i..i + exit_idx] {
+                        if let Some(j) = self.scalar_step_target(step, nx, &self.array_move_sites.captured_locals) {
+                            if !before.iter().any(|(seen, ..)| *seen == j) {
+                                let HirStmt::Assign { target, .. } = step else {
+                                    continue;
+                                };
+                                let old = self.lower_expr(target)?;
+                                before.push((j, old, target.ty));
+                            }
+                            self.lower_stmt(step, contract)?;
+                        }
+                    }
                     for exit_stmt in &body[i + exit_idx..i + end] {
                         self.lower_stmt(exit_stmt, contract)?;
+                    }
+                    for (local_index, value, ty) in before {
+                        self.with_func(|func, current_block| {
+                            let addr = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::LocalAddr {
+                                dest: addr,
+                                local_index,
+                            });
+                            block.instructions.push(MirInst::Store { addr, value, ty });
+                        })?;
                     }
                     for stmt in &body[i..i + exit_idx] {
                         self.lower_stmt(stmt, contract)?;
@@ -7089,6 +7415,7 @@ impl<'a> MirLowerer<'a> {
         if self.array_move_sites.block_release_locals.contains(&nx)
             || self.array_move_sites.captured_locals.contains(&nx)
             || self.array_move_sites.transfer_sources.contains_key(&nx)
+            || self.array_move_sites.array_transfer_sources.contains_key(&nx)
             || self.struct_return_releases.release_locals.contains(&nx)
             || !self.is_pure_no_trap_holder_init(init)
         {
@@ -7099,7 +7426,11 @@ impl<'a> MirLowerer<'a> {
             if self.is_hoistable_exit_stmt(&stmts[idx], nx) {
                 return (idx >= 2).then_some((nx, idx));
             }
-            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx) {
+            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx)
+                && self
+                    .scalar_step_target(&stmts[idx], nx, &self.array_move_sites.captured_locals)
+                    .is_none()
+            {
                 return None;
             }
             idx += 1;
@@ -7169,7 +7500,9 @@ impl<'a> MirLowerer<'a> {
                                     }
                                     break;
                                 }
-                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx) {
+                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx)
+                                    && this.scalar_step_target(&loop_body[i + idx], nx, captured).is_none()
+                                {
                                     break;
                                 }
                                 idx += 1;
@@ -7274,6 +7607,32 @@ impl<'a> MirLowerer<'a> {
             }
             _ => false,
         }
+    }
+
+    /// The local `j` of `j = <scalar expression>` when running the statement
+    /// twice, before and after the holder `nx` is made, gives the same word:
+    /// the value is pure, cannot trap and does not mention `nx`, and no closure
+    /// holds `j`.
+    fn scalar_step_target(
+        &self,
+        stmt: &HirStmt,
+        nx: usize,
+        captured: &std::collections::HashSet<usize>,
+    ) -> Option<usize> {
+        let HirStmt::Assign { target, value } = stmt else {
+            return None;
+        };
+        let HirExprKind::Local(j) = target.kind else {
+            return None;
+        };
+        (j != nx
+            && Self::is_pure_primitive_scalar(target.ty)
+            && value.ty == target.ty
+            && !captured.contains(&j)
+            && !Self::expr_mentions_local(value, nx)
+            && self.leaf_expr_ok(value, usize::MAX, None)
+            && Self::expr_has_no_trap(value))
+        .then_some(j)
     }
 
     fn is_hoistable_exit_stmt(&self, stmt: &HirStmt, nx: usize) -> bool {

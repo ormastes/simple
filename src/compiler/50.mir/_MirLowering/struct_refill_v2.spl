@@ -1,0 +1,946 @@
+# Step Two of struct-store refill and release (native_struct_store_leaks_old_block_2026-12-30):
+#
+# 1. Free the last block of a refill-owned local (and refill-owned holder field)
+#    at every function return (`Ret` blocks, including early returns) AND on
+#    overwrite by a non-refilled store (`forget_own_block_v2`) / loop re-entry,
+#    guarded by `own != 0`, `(keep & -8) != (ret & -8)` when the local/holder
+#    may be returned, and `scope == 1 or rt_object_release_ok(scope) == 1`.
+# 2. Adopt a provably-fresh initial block (`var f = S(..)` / `var f = copy` /
+#    `var h = H(s: S(..))`) into `own` right at `Let`, so even a function that
+#    does `f = e` once refills that initial block in place and frees it on exit.
+# 3. Support `#deep` refill for structs with nested value structs (scalar/text
+#    or recursively nested value structs) and (under AOT M6 value ownership)
+#    scalar/text list fields (`[i64]`, `[f64]`, `[bool]`, `[char]`, `[text]`),
+#    when every mention of nested struct fields is a deeper scalar/text chain
+#    and every mention of list fields is a safe in-place/read-only op.
+#    Pre-checks all nested/list pointers before entering `struct_deep_refill`
+#    (falling back to `copy_block` on null/nil/self) so `copy_block` stays the
+#    single Aggregate producer and value-copy isolation is preserved.
+# 4. Count and confirm bare source reads `f = e` / `h.s = e` for by-value struct
+#    parameters and non-dead-moved local struct literals so their entry copies /
+#    literal blocks are also freed on exit.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{LocalId, LocalKind, MirType, MirTypeKind, MirConstValue, MirSignature}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, mir_operand_copy}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+
+fn rsf_expr_kind_is_place_v2(k: HirExprKind) -> bool:
+    match k:
+        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _):
+            true
+        case _:
+            false
+
+fn rsf_type_is_scalar_char_or_str_v2(t: HirType) -> bool:
+    if rsf_type_is_primitive_scalar_v1(t):
+        return true
+    match t.kind:
+        case HirTypeKind.Char | HirTypeKind.Str: true
+        case _: false
+
+fn rsf_safe_list_method_v2(method: text) -> bool:
+    """Methods whose result is a number, a bool or one scalar/text element, never the list."""
+    method == "pop" or method == "len" or method == "is_empty" or method == "get" or method == "first" or method == "last" or method == "contains" or method == "index_of"
+
+fn rsf_list_method_returns_receiver_v2(method: text) -> bool:
+    """In-place methods whose lowering answers the receiver list itself: `val a = f.xs.reverse()` names `f.xs`."""
+    method == "push" or method == "clear" or method == "set" or method == "reverse" or method == "sort"
+
+fn rsf_ix_value_dropped_v2(ix: RsfBodyIndexV1, parents: [i64], node: i64) -> bool:
+    """True when no expression reads the value of `node`: it is a statement, or the last expression of a
+    loop body, also through `if` arms and blocks. Anything else, the function's own value included, is a use."""
+    var at = node
+    while at >= 0:
+        val p = parents[at]
+        if p < 0:
+            return false
+        match ix.nodes[p]:
+            case HirNode.Stmt(stmt):
+                return match stmt.kind:
+                    case HirStmtKind.Expr(_): true
+                    case _: false
+            case HirNode.Expr(outer):
+                match outer.kind:
+                    case HirExprKind.For(_, _, _, _) | HirExprKind.While(_, _, _):
+                        # The first child is the iterable or the condition.
+                        return at != p + 1
+                    case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_): ()
+                    case _: return false
+            case _: return false
+        at = p
+    false
+
+pub fn rsf_refill_entry_slot_v2(entry: text) -> text:
+    val colon = entry.find(":")
+    if colon < 0: "" else: entry.substring(0, colon)
+
+# reason: a yes/no tag check on one internal refill plan entry
+@allow(primitive_api)
+pub fn rsf_refill_entry_is_deep_v2(entry: text) -> bool:
+    entry.ends_with("#deep")
+
+pub fn rsf_refill_entry_layout_v2(entry: text) -> text:
+    val colon = entry.find(":")
+    var raw = if colon < 0: entry else: entry.substring(colon + 1)
+    if raw.ends_with("#deep"):
+        raw = raw.substring(0, raw.byte_len() - 5)
+    raw
+
+fn rsf_ix_parent_table_v2(ix: RsfBodyIndexV1) -> [i64]:
+    """Compute immediate parent index for every node in `ix` (-1 for roots)."""
+    val n = ix.kind.len()
+    var parents: [i64] = []
+    var i = 0
+    while i < n:
+        parents.push(-1)
+        i = i + 1
+    var stack: [i64] = []
+    i = 0
+    while i < n:
+        while stack.len() > 0:
+            val top = stack[stack.len() - 1]
+            if i < ix.end[top]:
+                break
+            stack = stack[0:stack.len() - 1]
+        if stack.len() > 0:
+            parents[i] = stack[stack.len() - 1]
+        stack.push(i)
+        i = i + 1
+    parents
+
+impl MirLowering:
+    me rsf_type_is_deep_list_field_v2(t: HirType) -> bool:
+        if not self.m6_value_ownership_enabled_v1():
+            return false
+        match t.kind:
+            case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t):
+                rsf_type_is_scalar_char_or_str_v2(elem_t)
+            case _: false
+
+    me rsf_struct_deep_refill_ok_v2(layout: text, depth: i64, visited: [text]) -> bool:
+        """True when `layout` is a non-generic value struct whose fields are scalars,
+        texts, recursively valid nested value structs (depth <= 4), or (under AOT M6
+        value ownership) scalar/text lists."""
+        if depth > 4:
+            return false
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or visited.contains(eff) or not self.struct_field_hir_type.has(eff):
+            return false
+        if self.class_type_names.contains(eff) or self.mir_layout_or_runtime_key_is_enum(eff) or self.rsf_layout_is_generic_v1(eff, ""):
+            return false
+        var next_vis: [text] = []
+        for v in visited:
+            next_vis.push(v)
+        next_vis.push(eff)
+        val types = self.struct_field_hir_type[eff]
+        var has_deep_field = false
+        var i = 0
+        while i < types.len():
+            val fty = self.rsf_rebound_field_type_v1(eff, i, types[i])
+            if rsf_type_is_scalar_char_or_str_v2(fty):
+                ()
+            elif self.rsf_type_is_deep_list_field_v2(fty):
+                has_deep_field = true
+            else:
+                val sub = self.rsf_value_struct_layout_key_v1(fty)
+                if sub == "" or self.class_type_names.contains(sub) or self.mir_layout_or_runtime_key_is_enum(sub) or next_vis.contains(sub):
+                    return false
+                if not self.rsf_struct_deep_refill_ok_v2(sub, depth + 1, next_vis):
+                    return false
+                has_deep_field = true
+            i = i + 1
+        depth > 0 or has_deep_field
+
+    me rsf_resolve_chain_type_v2(start_layout: text, names: [text]) -> HirType?:
+        """Resolve the final HirType of field chain `names` starting from `start_layout`."""
+        var cur_layout = self.rsf_effective_struct_layout_v1(start_layout)
+        if cur_layout == "" or names.len() == 0:
+            return None
+        var ni = 0
+        while ni < names.len():
+            if not self.struct_field_order.has(cur_layout) or not self.struct_field_hir_type.has(cur_layout):
+                return None
+            val fidx = rsf_name_index_v1(self.struct_field_order[cur_layout], names[ni])
+            val ftypes = self.struct_field_hir_type[cur_layout]
+            if fidx < 0 or fidx >= ftypes.len():
+                return None
+            val fty = self.rsf_rebound_field_type_v1(cur_layout, fidx, ftypes[fidx])
+            if ni == names.len() - 1:
+                return Some(fty)
+            val sub = self.rsf_value_struct_layout_key_v1(fty)
+            if sub == "":
+                return None
+            cur_layout = self.rsf_effective_struct_layout_v1(sub)
+            ni = ni + 1
+        None
+
+    me rsf_deep_refill_uses_safe_v2(ix: RsfBodyIndexV1, sid: i64, layout: text) -> bool:
+        """Prove no nested value-struct or list field of `sid` is ever replaced as a whole
+        or handed out/aliased: every outermost field chain on `sid` ends at a scalar/text
+        leaf, OR ends at a list field whose immediate parent is `Index(this, _)` or a
+        builtin array method call with `this` as receiver whose result is not the list,
+        or is the list and is dropped."""
+        val parents = rsf_ix_parent_table_v2(ix)
+        val n = ix.kind.len()
+        # Pass 1: reject any Assign targeting a non-scalar/text field chain of `sid`.
+        var i = 0
+        while i < n:
+            if ix.kind[i] == RSF_IX_ASSIGN_V1:
+                match ix.nodes[i]:
+                    case HirNode.Stmt(st):
+                        match st.kind:
+                            case HirStmtKind.Assign(target, _, _):
+                                if rsf_field_chain_root_v1(target) == sid:
+                                    val cnames = self.rsf_field_chain_names_v1(target)
+                                    if cnames.len() > 0:
+                                        val fty_opt = self.rsf_resolve_chain_type_v2(layout, cnames)
+                                        if fty_opt.is_none():
+                                            return false
+                                        if not rsf_type_is_scalar_char_or_str_v2(fty_opt.unwrap()):
+                                            return false
+                            case _: ()
+                    case _: ()
+            i = i + 1
+        # Pass 2: check every outermost Field chain rooted at `sid`.
+        i = 0
+        while i < n:
+            var next = i + 1
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(chain):
+                        val cnames = self.rsf_field_chain_names_v1(chain)
+                        val fty_opt = self.rsf_resolve_chain_type_v2(layout, cnames)
+                        if fty_opt.is_none():
+                            return false
+                        val fty = fty_opt.unwrap()
+                        if rsf_type_is_scalar_char_or_str_v2(fty):
+                            ()
+                        elif self.rsf_type_is_deep_list_field_v2(fty):
+                            val p = parents[i]
+                            if p < 0:
+                                return false
+                            var list_use_ok = false
+                            val first_expr = match ix.nodes[p + 1]:
+                                case HirNode.Type_(_): ix.end[p + 1]
+                                case _: p + 1
+                            match ix.nodes[p]:
+                                case HirNode.Expr(pexpr):
+                                    match pexpr.kind:
+                                        case HirExprKind.Index(ibase, _):
+                                            list_use_ok = rsf_same_place_v1(ibase, chain) and i == first_expr
+                                        case HirExprKind.MethodCall(irecv, imethod, _, _):
+                                            val method_ok = rsf_safe_list_method_v2(imethod) or (rsf_list_method_returns_receiver_v2(imethod) and rsf_ix_value_dropped_v2(ix, parents, p))
+                                            list_use_ok = method_ok and rsf_same_place_v1(irecv, chain) and i == first_expr
+                                        case _: ()
+                                case _: ()
+                            if not list_use_ok:
+                                return false
+                        else:
+                            return false
+                    case _: return false
+                next = ix.end[i]
+            i = next
+        true
+
+    me rsf_init_deep_fresh_v2(expr: HirExpr, layout: text, depth: i64) -> bool:
+        """True when `expr` is a direct struct constructor of `layout` whose every
+        nested value-struct field is recursively fresh and every list field is a
+        fresh ArrayLit/ArrayRepeat."""
+        if depth > 4:
+            return false
+        val ctor_key = self.rsf_fresh_ctor_layout_key_v1(expr)
+        if ctor_key == "":
+            return false
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        val ctor_eff = self.rsf_effective_struct_layout_v1(ctor_key)
+        if eff == "" or eff != ctor_eff or not self.struct_field_hir_type.has(eff):
+            return false
+        val slots_opt = self.rsf_ctor_field_slots_v1(expr, eff)
+        if slots_opt.is_none():
+            return false
+        val slots = slots_opt.unwrap()
+        val ftypes = self.struct_field_hir_type[eff]
+        if slots.len() != ftypes.len():
+            return false
+        for pair in slots:
+            val fidx = pair.0
+            val fexpr = pair.1
+            if fidx < 0 or fidx >= ftypes.len():
+                return false
+            val fty = self.rsf_rebound_field_type_v1(eff, fidx, ftypes[fidx])
+            if rsf_type_is_scalar_char_or_str_v2(fty):
+                ()
+            elif self.rsf_type_is_deep_list_field_v2(fty):
+                val arr_fresh = match fexpr.kind:
+                    case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
+                    case _: false
+                if not arr_fresh:
+                    return false
+            else:
+                val sub = self.rsf_value_struct_layout_key_v1(fty)
+                if sub == "" or not self.rsf_init_deep_fresh_v2(fexpr, sub, depth + 1):
+                    return false
+        true
+
+    me plan_struct_refill_v2(fn_: HirFunction, stmt: HirStmt, sid: i64, init: HirExpr, ix: RsfBodyIndexV1):
+        """Step Two refill planner: extends Step One to require at least one non-dead
+        place store (leaving pure `f = S(..)` / dead-moved `f = e` to M6 ownership),
+        admits `#deep` nested value structs and AOT scalar/text list structs, and
+        records return-escape metadata for exit-free."""
+        if not self.symbol_is_reassignable(sid) or self.global_symbol_ids.contains(sid):
+            return
+        if self.current_fn_is_no_alloc or self.nogc_strict or self.current_gpu_kernel_target != "" or self.m6_module_or_target_is_noalloc_v1():
+            return
+        var layout = self.rsf_fresh_ctor_layout_key_v1(init)
+        val made_here = layout != ""
+        if layout == "":
+            layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init)
+        if layout == "" or not self.struct_field_hir_type.contains(layout):
+            return
+        if rsf_let_type_present_v1(stmt.kind) and not self.rsf_let_type_matches_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), layout):
+            return
+        ix.ensure_v1(fn_.body)
+        var allowed = 0
+        var whole_stores = 0
+        var whole_place_stores = 0
+        var stored: Dict<text, i64> = {}
+        var stored_place: Dict<text, i64> = {}
+        var i = 0
+        while i < ix.kind.len():
+            match ix.nodes[i]:
+                case HirNode.Stmt(node):
+                    match node.kind:
+                        case HirStmtKind.Assign(target, op, rhs):
+                            if rsf_bare_symbol_v1(target) == sid:
+                                if op.?: return
+                                whole_stores = whole_stores + 1
+                                val dead_rhs = self.m6_is_dead_store_site_v1(rhs) or self.m6_is_dead_store_site_v1(HirExpr(kind: rhs.kind, span: node.span, type_: rhs.type_, has_type_: false))
+                                if rsf_expr_kind_is_place_v2(rhs.kind) and not dead_rhs:
+                                    whole_place_stores = whole_place_stores + 1
+                            elif not op.? and rsf_field_chain_root_v1(target) == sid:
+                                val names = self.rsf_field_chain_names_v1(target)
+                                if names.len() == 1:
+                                    stored[names[0]] = (stored.get(names[0]) ?? 0) + 1
+                                    val dead_frhs = self.m6_is_dead_store_site_v1(rhs) or self.m6_is_dead_store_site_v1(HirExpr(kind: rhs.kind, span: node.span, type_: rhs.type_, has_type_: false))
+                                    if rsf_expr_kind_is_place_v2(rhs.kind) and not dead_frhs:
+                                        stored_place[names[0]] = (stored_place.get(names[0]) ?? 0) + 1
+                        case _: ()
+                case HirNode.Expr(node):
+                    match node.kind:
+                        case HirExprKind.Return(value):
+                            if val returned = value:
+                                if rsf_bare_symbol_v1(returned) == sid: allowed = allowed + 1
+                        case _: ()
+                case _: ()
+            i = i + 1
+        if whole_stores == 0 and stored.len() == 0:
+            return
+        if fn_.body.has and rsf_bare_symbol_v1(fn_.body.value) == sid:
+            allowed = allowed + 1
+        if rsf_ix_escape_scan_v1(ix, sid, sid, false, true) != whole_stores + allowed:
+            return
+        var slots: [text] = []
+        if whole_place_stores > 0:
+            if self.rsf_elem_struct_only_scalar_or_text_v1(layout):
+                slots.push(":" + layout)
+            elif self.rsf_struct_deep_refill_ok_v2(layout, 0, []) and self.rsf_deep_refill_uses_safe_v2(ix, sid, layout):
+                slots.push(":" + layout + "#deep")
+        val field_stores = if made_here and whole_stores == 0: stored.keys() else: []
+        val names = self.struct_field_order[layout]
+        val types = self.struct_field_hir_type[layout]
+        for name in field_stores:
+            if (stored_place.get(name) ?? 0) == 0:
+                continue
+            val index = rsf_name_index_v1(names, name)
+            if index >= 0 and index < types.len():
+                val inner = self.rsf_value_struct_layout_key_v1(types[index])
+                if inner != "" and self.rsf_elem_struct_only_scalar_or_text_v1(inner) and self.whole_field_reads_v1(ix, sid, name) == stored[name]:
+                    slots.push(name + ":" + inner)
+        if slots.len() > 0:
+            self.struct_refill_plan[sid] = slots
+            self.struct_refill_own["{sid}#allowed"] = allowed
+            if allowed > 0:
+                val ret_layout = self.rsf_value_struct_layout_key_v1(fn_.return_type)
+                val exact_ret = ret_layout != "" and (ret_layout == layout or self.declared_struct_layout_key(ret_layout) == self.declared_struct_layout_key(layout))
+                if not exact_ret:
+                    self.struct_refill_own["{sid}#no_exit_free"] = 1
+
+    me rsf_refill_store_source_count_v2(fn_: HirFunction, ix_opt: RsfBodyIndexV1?, src_sid: i64, layout: text, check_dead_moves: bool) -> i64:
+        """Count plain `Assign(target, None, Var(src_sid))` statements whose target is a
+        planned struct-refill slot matching `layout` (and not a dead-move site when
+        `check_dead_moves` is true). Confirmed at lowering in `emit_store_into_own_block_v2`."""
+        if self.struct_refill_plan.len() == 0 or not self.copies_stored_structs_v1() or layout == "":
+            return 0
+        val bflags = self.rsf_cached_body_flags_v1(fn_)
+        if fn_.has_suspension or fn_.is_async or (bflags & (RSF_BODY_FLAG_TRANSIENT_SCOPE | RSF_BODY_FLAG_LAMBDA)) != 0:
+            return 0
+        val eff_layout = self.declared_struct_layout_key(layout)
+        var count: i64 = 0
+        var work: [HirNode] = if val ix = ix_opt: ix.nodes else: []
+        if work.len() == 0:
+            var bfs: [HirNode] = hir_children_of_block(fn_.body)
+            var bi = 0
+            while bi < bfs.len():
+                val cur = bfs[bi]
+                bi = bi + 1
+                work.push(cur)
+                for ch in hir_children_of(cur):
+                    bfs.push(ch)
+        for node in work:
+            match node:
+                case HirNode.Stmt(st):
+                    match st.kind:
+                        case HirStmtKind.Assign(target, op, rhs):
+                            if not op.? and rsf_bare_symbol_v1(rhs) == src_sid:
+                                val is_dead = check_dead_moves and (self.m6_is_dead_store_site_v1(rhs) or self.m6_is_dead_store_site_v1(HirExpr(kind: rhs.kind, span: st.span, type_: rhs.type_, has_type_: false)))
+                                if not is_dead:
+                                    val tsid = rsf_bare_symbol_v1(target)
+                                    var matched = false
+                                    if tsid >= 0 and self.struct_refill_plan.contains(tsid):
+                                        for entry in self.struct_refill_plan[tsid]:
+                                            if rsf_refill_entry_slot_v2(entry) == "":
+                                                val el = rsf_refill_entry_layout_v2(entry)
+                                                if el == layout or self.declared_struct_layout_key(el) == eff_layout:
+                                                    matched = true
+                                    elif rsf_field_chain_root_v1(target) >= 0:
+                                        val hsid = rsf_field_chain_root_v1(target)
+                                        if self.struct_refill_plan.contains(hsid):
+                                            val fnames = self.rsf_field_chain_names_v1(target)
+                                            if fnames.len() == 1:
+                                                for entry in self.struct_refill_plan[hsid]:
+                                                    if rsf_refill_entry_slot_v2(entry) == fnames[0]:
+                                                        val el = rsf_refill_entry_layout_v2(entry)
+                                                        if el == layout or self.declared_struct_layout_key(el) == eff_layout:
+                                                            matched = true
+                                    if matched:
+                                        count = count + 1
+                        case _: ()
+                case _: ()
+        count
+
+    me init_struct_refill_slots_v2():
+        """Allocate and zero-initialize every planned refill slot's `own` and `scope`
+        locals at function entry so every path (including early returns before `Let`)
+        sees a valid 0 when the slot has not yet acquired a block."""
+        if self.struct_refill_plan.len() == 0:
+            return
+        var b = self.builder
+        val zero = b.emit_const_int(0)
+        for sid in self.struct_refill_plan.keys():
+            self.struct_refill_own["{sid}#holder_local"] = -1
+            for planned in self.struct_refill_plan[sid]:
+                val slot = rsf_refill_entry_slot_v2(planned)
+                val key = "{sid}.{slot}"
+                val own = b.new_local(None, MirType.i64(), LocalKind.Var)
+                val scope = b.new_local(None, MirType.i64(), LocalKind.Var)
+                b.emit_copy(own, zero)
+                b.emit_copy(scope, zero)
+                self.struct_refill_own[key] = own.id
+                self.struct_refill_own[key + "#scope"] = scope.id
+        self.builder = b
+
+    me rsf_adopt_own_block_v2(own: LocalId, scope: LocalId, block_local: LocalId):
+        """Record `block_local` as the exclusively-owned block of `own` and capture its
+        transient-scope token into `scope`."""
+        var b = self.builder
+        val word = MirType.i64()
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        val made_word = b.emit_bitcast(mir_operand_copy(block_local), word)
+        b.emit_copy(own, made_word)
+        val tagged = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
+        b.emit_copy(scope, b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
+        self.builder = b
+
+    me start_struct_refill_v2(sid: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId, literal_dest: i64, let_copied: bool):
+        """At the `Let` of a planned local: free any previous loop iteration's own block,
+        record holder local for field slots, and adopt a provably-fresh initial block."""
+        if not self.struct_refill_plan.contains(sid):
+            return
+        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
+            return
+        self.struct_refill_own["{sid}#holder_local"] = bound_local.id
+        val in_loop = self.loop_stack.len() > 0
+        for planned in self.struct_refill_plan[sid]:
+            val slot = rsf_refill_entry_slot_v2(planned)
+            val layout = rsf_refill_entry_layout_v2(planned)
+            val is_deep = rsf_refill_entry_is_deep_v2(planned)
+            val key = "{sid}.{slot}"
+            if not self.struct_refill_own.contains(key):
+                var b_late = self.builder
+                val z = b_late.emit_const_int(0)
+                val own_l = b_late.new_local(None, MirType.i64(), LocalKind.Var)
+                val sc_l = b_late.new_local(None, MirType.i64(), LocalKind.Var)
+                b_late.emit_copy(own_l, z)
+                b_late.emit_copy(sc_l, z)
+                self.struct_refill_own[key] = own_l.id
+                self.struct_refill_own[key + "#scope"] = sc_l.id
+                self.builder = b_late
+            elif in_loop:
+                val keep = if bound_local.id >= 0: Some(bound_local) else: None
+                self.forget_own_block_v2(key, layout, is_deep, keep)
+            val own = LocalId(id: self.struct_refill_own[key])
+            val scope = LocalId(id: self.struct_refill_own[key + "#scope"])
+            if slot == "" and bound_local.id >= 0:
+                val direct_or_word = bound_local.id == init_local.id or self.rsf_binding_is_word_copy_v1(bound_local, init_local)
+                var adopt = false
+                if not is_deep:
+                    val fresh_lit = direct_or_word and literal_dest >= 0 and init_local.id == literal_dest and self.rsf_fresh_ctor_layout_key_v1(init_expr) == layout
+                    val fresh_call = direct_or_word and self.is_plain_fresh_struct_call_v1(init_expr, init_local)
+                    adopt = fresh_lit or fresh_call or let_copied
+                else:
+                    val fresh_deep_lit = direct_or_word and literal_dest >= 0 and init_local.id == literal_dest and self.rsf_init_deep_fresh_v2(init_expr, layout, 0)
+                    adopt = fresh_deep_lit or let_copied
+                if adopt:
+                    self.rsf_adopt_own_block_v2(own, scope, bound_local)
+            elif slot != "" and bound_local.id >= 0 and not is_deep:
+                # Field slot `h.s`: adopt initial `S(..)` literal inside `H(s: S(..), ...)`!
+                val h_layout = self.rsf_fresh_ctor_layout_key_v1(init_expr)
+                if h_layout != "" and literal_dest >= 0 and init_local.id == literal_dest and self.struct_field_order.has(h_layout):
+                    val fidx = rsf_name_index_v1(self.struct_field_order[h_layout], slot)
+                    if fidx >= 0:
+                        if val ctor_slots = self.rsf_ctor_field_slots_v1(init_expr, h_layout):
+                            for spair in ctor_slots:
+                                if spair.0 == fidx and self.rsf_fresh_ctor_layout_key_v1(spair.1) == layout:
+                                    var bf = self.builder
+                                    val init_field_w = bf.emit_get_field(mir_operand_copy(bound_local), fidx, MirType.i64())
+                                    self.builder = bf
+                                    self.rsf_adopt_own_block_v2(own, scope, init_field_w)
+                                    break
+
+    me emit_free_deep_struct_v2(struct_word: LocalId, layout: text, depth: i64):
+        """Guarded free of a `#deep` refill-owned struct: frees nested value-struct
+        blocks and scalar/text list fields first, then `rt_free` on the outer block."""
+        if depth > 4:
+            return
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val word = MirType.i64()
+        val w = b.emit_bitcast(mir_operand_copy(struct_word), word)
+        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(w), mir_operand_copy(b.emit_const_int(-8)), word)
+        val zero = b.emit_const_int(0)
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(untagged), mir_operand_copy(zero), MirType.bool())
+        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(w), mir_operand_copy(b.emit_const_int(6)), word)
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
+        val should_free = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val free_block = b.new_block(Some("struct_refill_deep_free"))
+        val join_block = b.new_block(Some("struct_refill_deep_free_done"))
+        b.terminate_if(mir_operand_copy(should_free), free_block, join_block)
+        b.switch_to_block(free_block)
+        self.builder = b
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff != "" and self.struct_field_hir_type.has(eff):
+            val ftypes = self.struct_field_hir_type[eff]
+            var fi = 0
+            while fi < ftypes.len():
+                val fty = self.rsf_rebound_field_type_v1(eff, fi, ftypes[fi])
+                if self.rsf_type_is_deep_list_field_v2(fty):
+                    var ba = self.builder
+                    val arr_w = ba.emit_get_field(mir_operand_copy(struct_word), fi, word)
+                    val arr_ptr = ba.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arr_w), mir_operand_copy(ba.emit_const_int(-8)), word)
+                    val arr_z = ba.emit_const_int(0)
+                    val arr_nn = ba.emit_binop(MirBinOp.Ne, mir_operand_copy(arr_ptr), mir_operand_copy(arr_z), MirType.bool())
+                    val arr_sb = ba.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arr_w), mir_operand_copy(ba.emit_const_int(6)), word)
+                    val arr_tok = ba.emit_binop(MirBinOp.Eq, mir_operand_copy(arr_sb), mir_operand_copy(arr_z), MirType.bool())
+                    val arr_ok = ba.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arr_nn), mir_operand_copy(arr_tok), MirType.bool())
+                    val af_blk = ba.new_block(Some("struct_refill_arr_free"))
+                    val af_done = ba.new_block(Some("struct_refill_arr_free_done"))
+                    ba.terminate_if(mir_operand_copy(arr_ok), af_blk, af_done)
+                    ba.switch_to_block(af_blk)
+                    _ = ba.emit_call(rsf_rt_operand_v1("rt_array_clear", [word], MirType(kind: MirTypeKind.I8)), [mir_operand_copy(arr_w)], MirType(kind: MirTypeKind.I8))
+                    _ = ba.emit_call(rsf_rt_operand_v1("rt_array_free", [word], MirType.unit()), [mir_operand_copy(arr_w)], MirType.unit())
+                    ba.terminate_goto(af_done)
+                    ba.switch_to_block(af_done)
+                    self.builder = ba
+                elif not rsf_type_is_scalar_char_or_str_v2(fty):
+                    val sub = self.rsf_value_struct_layout_key_v1(fty)
+                    if sub != "":
+                        var bs = self.builder
+                        val sub_w = bs.emit_get_field(mir_operand_copy(struct_word), fi, word)
+                        self.builder = bs
+                        self.emit_free_deep_struct_v2(sub_w, sub, depth + 1)
+                fi = fi + 1
+        var bf = self.builder
+        val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+        val untagged_pointer = bf.emit_cast(mir_operand_copy(untagged), free_pointer_type)
+        _ = bf.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
+        bf.terminate_goto(join_block)
+        bf.switch_to_block(join_block)
+        self.builder = bf
+
+    me emit_free_refill_own_v2(own: LocalId, scope: LocalId, layout: text, is_deep: bool, keep_word: LocalId?):
+        """Free `own` if `own != 0`, `(own & -8) != (keep_word & -8)`, and its scope is still live."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val word = MirType.i64()
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        val mask = b.emit_const_int(-8)
+        val own_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(own), mir_operand_copy(mask), word)
+        var should_check = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own_ptr), mir_operand_copy(zero), MirType.bool())
+        if val kw = keep_word:
+            val k_w = b.emit_bitcast(mir_operand_copy(kw), word)
+            val k_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(k_w), mir_operand_copy(mask), word)
+            val diff = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own_ptr), mir_operand_copy(k_ptr), MirType.bool())
+            should_check = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(should_check), mir_operand_copy(diff), MirType.bool())
+        val unscoped_blk = b.new_block(Some("struct_refill_free_unscoped"))
+        val scope_blk = b.new_block(Some("struct_refill_free_scope"))
+        val free_blk = b.new_block(Some("struct_refill_free_do"))
+        val done_blk = b.new_block(Some("struct_refill_free_done"))
+        b.terminate_if(mir_operand_copy(should_check), unscoped_blk, done_blk)
+        b.switch_to_block(unscoped_blk)
+        val is_unscoped = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_unscoped), free_blk, scope_blk)
+        b.switch_to_block(scope_blk)
+        val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+        val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(still_live), free_blk, done_blk)
+        b.switch_to_block(free_blk)
+        self.builder = b
+        if is_deep:
+            self.emit_free_deep_struct_v2(own, layout, 0)
+        else:
+            self.emit_guarded_struct_free_v1(own)
+        var bd = self.builder
+        bd.terminate_goto(done_blk)
+        bd.switch_to_block(done_blk)
+        self.builder = bd
+
+    me forget_own_block_v2(key: text, layout: text, is_deep: bool, keep_word: LocalId?):
+        """Free any live block owned by `key` (unless equal to `keep_word`) and reset `own = 0, scope = 0`."""
+        val own = LocalId(id: self.struct_refill_own[key])
+        val scope = LocalId(id: self.struct_refill_own[key + "#scope"])
+        self.emit_free_refill_own_v2(own, scope, layout, is_deep, keep_word)
+        var b = self.builder
+        val zero = b.emit_const_int(0)
+        b.emit_copy(own, zero)
+        b.emit_copy(scope, zero)
+        self.builder = b
+
+    me emit_deep_refill_probe_v2(dst: LocalId, src: LocalId, layout: text, tags_structs: bool, fail_block: BlockId, depth: i64):
+        """Verify every nested value-struct and list field in `dst` and `src` is a valid,
+        properly tagged, non-aliasing pointer; jump to `fail_block` (`copy_block`) if any
+        check fails so `struct_deep_refill` never needs to allocate."""
+        if depth > 4:
+            return
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or not self.struct_field_hir_type.has(eff):
+            return
+        val word = MirType.i64()
+        val ftypes = self.struct_field_hir_type[eff]
+        var fi = 0
+        while fi < ftypes.len():
+            val fty = self.rsf_rebound_field_type_v1(eff, fi, ftypes[fi])
+            if self.rsf_type_is_deep_list_field_v2(fty):
+                var b = self.builder
+                val d_arr = b.emit_get_field(mir_operand_copy(dst), fi, word)
+                val s_arr = b.emit_get_field(mir_operand_copy(src), fi, word)
+                val zero = b.emit_const_int(0)
+                val mask = b.emit_const_int(-8)
+                val smask = b.emit_const_int(6)
+                val dp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(d_arr), mir_operand_copy(mask), word)
+                val sp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(s_arr), mir_operand_copy(mask), word)
+                var ok = b.emit_binop(MirBinOp.Ne, mir_operand_copy(dp), mir_operand_copy(zero), MirType.bool())
+                val snn = b.emit_binop(MirBinOp.Ne, mir_operand_copy(sp), mir_operand_copy(zero), MirType.bool())
+                val dt = b.emit_binop(MirBinOp.Eq, mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(d_arr), mir_operand_copy(smask), word)), mir_operand_copy(zero), MirType.bool())
+                val st = b.emit_binop(MirBinOp.Eq, mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(s_arr), mir_operand_copy(smask), word)), mir_operand_copy(zero), MirType.bool())
+                val dist = b.emit_binop(MirBinOp.Ne, mir_operand_copy(dp), mir_operand_copy(sp), MirType.bool())
+                for c in [snn, dt, st, dist]:
+                    ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ok), mir_operand_copy(c), MirType.bool())
+                val next_blk = b.new_block(Some("struct_deep_probe_next"))
+                b.terminate_if(mir_operand_copy(ok), next_blk, fail_block)
+                b.switch_to_block(next_blk)
+                self.builder = b
+            elif not rsf_type_is_scalar_char_or_str_v2(fty):
+                val sub = self.rsf_value_struct_layout_key_v1(fty)
+                if sub != "":
+                    var b = self.builder
+                    val d_sub = b.emit_get_field(mir_operand_copy(dst), fi, word)
+                    val s_sub = b.emit_get_field(mir_operand_copy(src), fi, word)
+                    val zero = b.emit_const_int(0)
+                    val mask = b.emit_const_int(-8)
+                    val tmask = b.emit_const_int(7)
+                    val stag = if tags_structs: b.emit_const_int(1) else: zero
+                    val dp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(d_sub), mir_operand_copy(mask), word)
+                    val sp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(s_sub), mir_operand_copy(mask), word)
+                    var ok = b.emit_binop(MirBinOp.Ne, mir_operand_copy(dp), mir_operand_copy(zero), MirType.bool())
+                    val snn = b.emit_binop(MirBinOp.Ne, mir_operand_copy(sp), mir_operand_copy(zero), MirType.bool())
+                    val dt = b.emit_binop(MirBinOp.Eq, mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(d_sub), mir_operand_copy(tmask), word)), mir_operand_copy(stag), MirType.bool())
+                    val st = b.emit_binop(MirBinOp.Eq, mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(s_sub), mir_operand_copy(tmask), word)), mir_operand_copy(stag), MirType.bool())
+                    val dist = b.emit_binop(MirBinOp.Ne, mir_operand_copy(dp), mir_operand_copy(sp), MirType.bool())
+                    for c in [snn, dt, st, dist]:
+                        ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ok), mir_operand_copy(c), MirType.bool())
+                    val next_blk = b.new_block(Some("struct_deep_probe_next"))
+                    if tags_structs:
+                        val ep_blk = b.new_block(Some("struct_deep_probe_enum"))
+                        b.terminate_if(mir_operand_copy(ok), ep_blk, fail_block)
+                        b.switch_to_block(ep_blk)
+                        val eid = b.emit_call(rsf_rt_operand_v1("rt_enum_id", [word], word), [mir_operand_copy(s_sub)], word) ?? zero
+                        val not_enum = b.emit_binop(MirBinOp.Lt, mir_operand_copy(eid), mir_operand_copy(zero), MirType.bool())
+                        b.terminate_if(mir_operand_copy(not_enum), next_blk, fail_block)
+                    else:
+                        b.terminate_if(mir_operand_copy(ok), next_blk, fail_block)
+                    b.switch_to_block(next_blk)
+                    self.builder = b
+                    self.emit_deep_refill_probe_v2(d_sub, s_sub, sub, tags_structs, fail_block, depth + 1)
+            fi = fi + 1
+
+    me emit_deep_refill_fields_v2(dst: LocalId, src: LocalId, layout: text, depth: i64):
+        """In-place deep refill of `dst` from `src` after `emit_deep_refill_probe_v2`
+        has verified every nested struct and list pointer is valid and distinct."""
+        if depth > 4:
+            return
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or not self.struct_field_hir_type.has(eff):
+            return
+        val word = MirType.i64()
+        val ftypes = self.struct_field_hir_type[eff]
+        var fi = 0
+        while fi < ftypes.len():
+            val fty = self.rsf_rebound_field_type_v1(eff, fi, ftypes[fi])
+            if rsf_type_is_scalar_char_or_str_v2(fty):
+                var b = self.builder
+                val fv = b.emit_get_field(mir_operand_copy(src), fi, word)
+                b.emit_set_field(mir_operand_copy(dst), fi, mir_operand_copy(fv))
+                self.builder = b
+            elif self.rsf_type_is_deep_list_field_v2(fty):
+                var b = self.builder
+                val d_arr = b.emit_get_field(mir_operand_copy(dst), fi, word)
+                val s_arr = b.emit_get_field(mir_operand_copy(src), fi, word)
+                val flag = MirType(kind: MirTypeKind.I8)
+                val neg_one = b.emit_const_int(-1)
+                _ = b.emit_call(rsf_rt_operand_v1("rt_array_clear", [word], flag), [mir_operand_copy(d_arr)], flag)
+                _ = b.emit_call(rsf_rt_operand_v1("rt_array_extend_i64", [word, word, word], flag), [mir_operand_copy(d_arr), mir_operand_copy(s_arr), mir_operand_copy(neg_one)], flag)
+                self.builder = b
+            else:
+                val sub = self.rsf_value_struct_layout_key_v1(fty)
+                if sub != "":
+                    var b = self.builder
+                    val d_sub = b.emit_get_field(mir_operand_copy(dst), fi, word)
+                    val s_sub = b.emit_get_field(mir_operand_copy(src), fi, word)
+                    self.builder = b
+                    self.emit_deep_refill_fields_v2(d_sub, s_sub, sub, depth + 1)
+            fi = fi + 1
+
+    me rsf_refill_confirm_source_copy_v2(value_kind: HirExprKind):
+        """Confirm a planned param/literal source read (`f = e` / `h.s = e`) whose
+        lowering proved both paths copy or refill `e` without aliasing its block."""
+        val src_sid = match value_kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): sym.id
+            case _: -1
+        if src_sid >= 0 and self.param_copy_lend_planned.has(src_sid):
+            self.param_copy_lend_confirmed[src_sid] = (self.param_copy_lend_confirmed.get(src_sid) ?? 0) + 1
+
+    me emit_store_into_own_block_v2(own: LocalId, scope: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, layout: text, is_deep: bool):
+        """Emit Step One flat refill (`struct_refill_own`) or Step Two deep refill
+        (`struct_deep_refill`), freeing any previous live `own` in `copy_block`."""
+        val word = MirType.i64()
+        val record = self.struct_value_syms[value.id]
+        var b = self.builder
+        val held = if is_local: holder else: b.emit_get_field(mir_operand_copy(holder), field_index, self.local_mir_type_of(value) ?? word)
+        val held_word = b.emit_bitcast(mir_operand_copy(held), word)
+        val value_word = b.emit_bitcast(mir_operand_copy(value), word)
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        val mask = b.emit_const_int(-8)
+        val made = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own), mir_operand_copy(zero), MirType.bool())
+        val still = b.emit_binop(MirBinOp.Eq, mir_operand_copy(own), mir_operand_copy(held_word), MirType.bool())
+        val address = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(mask), word)
+        val held_addr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(held_word), mir_operand_copy(mask), word)
+        val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(held_addr), mir_operand_copy(address), MirType.bool())
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(7)), word)
+        val there = b.emit_binop(MirBinOp.Ne, mir_operand_copy(address), mir_operand_copy(zero), MirType.bool())
+        val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+        val struct_tag = if tags_structs: one else: zero
+        val untagged = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(struct_tag), MirType.bool())
+        var refill = made
+        for test in [still, there, untagged, distinct]:
+            refill = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(refill), mir_operand_copy(test), MirType.bool())
+        val refill_label = if is_deep: "struct_deep_refill" else: "struct_refill_own"
+        val refill_block = b.new_block(Some(refill_label))
+        val unscoped_block = b.new_block(Some("struct_refill_unscoped"))
+        val scope_block = b.new_block(Some("struct_refill_scope"))
+        val copy_block = b.new_block(Some("struct_refill_new"))
+        val done_block = b.new_block(Some("struct_refill_done"))
+        if tags_structs:
+            val probe_block = b.new_block(Some("struct_refill_probe"))
+            b.terminate_if(mir_operand_copy(refill), probe_block, copy_block)
+            b.switch_to_block(probe_block)
+            val enum_id = b.emit_call(rsf_rt_operand_v1("rt_enum_id", [word], word), [mir_operand_copy(value_word)], word) ?? zero
+            refill = b.emit_binop(MirBinOp.Lt, mir_operand_copy(enum_id), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(refill), unscoped_block, copy_block)
+        b.switch_to_block(unscoped_block)
+        val unowned = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+        if is_deep:
+            val deep_probe_blk = b.new_block(Some("struct_deep_probe"))
+            b.terminate_if(mir_operand_copy(unowned), deep_probe_blk, scope_block)
+            b.switch_to_block(scope_block)
+            val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+            val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+            b.terminate_if(mir_operand_copy(still_live), deep_probe_blk, copy_block)
+            b.switch_to_block(deep_probe_blk)
+            self.builder = b
+            self.emit_deep_refill_probe_v2(held, value, layout, tags_structs, copy_block, 0)
+            var bp = self.builder
+            bp.terminate_goto(refill_block)
+            bp.switch_to_block(refill_block)
+            self.builder = bp
+            self.emit_deep_refill_fields_v2(held, value, layout, 0)
+        else:
+            b.terminate_if(mir_operand_copy(unowned), refill_block, scope_block)
+            b.switch_to_block(scope_block)
+            val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+            val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+            b.terminate_if(mir_operand_copy(still_live), refill_block, copy_block)
+            b.switch_to_block(refill_block)
+            self.builder = b
+            self.refill_struct_v1(held, value, record, HirExprKind.NilLit)
+        var b_copy = self.builder
+        b_copy.terminate_goto(done_block)
+        b_copy.switch_to_block(copy_block)
+        self.builder = b_copy
+        val copied = self.maybe_copy_struct_value(value, Some(record), true, true) ?? value
+        self.last_struct_value_copy_local = -1
+        # Free any previous live `own` block before replacing `own` with `copied` (or 0).
+        self.emit_free_refill_own_v2(own, scope, layout, is_deep, Some(copied))
+        var b_done = self.builder
+        if is_local: b_done.emit_copy(holder, copied)
+        else: b_done.emit_set_field(mir_operand_copy(holder), field_index, mir_operand_copy(copied))
+        if copied.id == value.id:
+            b_done.emit_copy(own, zero)
+            b_done.emit_copy(scope, zero)
+        else:
+            val made_word = b_done.emit_bitcast(mir_operand_copy(copied), word)
+            b_done.emit_copy(own, made_word)
+            val tagged = b_done.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
+            b_done.emit_copy(scope, b_done.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+        if copied.id != value.id:
+            self.rsf_refill_confirm_source_copy_v2(value_kind)
+
+    me emit_struct_refill_exit_frees_v2():
+        """Free every refill-owned slot's last block at every `Ret` block of the
+        current function (including early returns), skipping any slot whose block
+        (or holder) is the value being returned on that edge, or whose transient
+        memory scope has already ended."""
+        var b = self.builder
+        if b.loop_view_capture_v1.? or self.struct_refill_plan.len() == 0:
+            return
+        # Collect exit-freeable slots first so functions with none add zero blocks.
+        var slot_owns: [LocalId] = []
+        var slot_scopes: [LocalId] = []
+        var slot_layouts: [text] = []
+        var slot_deeps: [bool] = []
+        var slot_keep_locals: [i64] = []   # >= 0 when allowed > 0: local id to compare against ret_word; -1 when never returned
+        for sid in self.struct_refill_plan.keys():
+            if self.struct_refill_own.contains("{sid}#no_exit_free"):
+                continue
+            val allowed = self.struct_refill_own.get("{sid}#allowed") ?? 0
+            val holder_lid = self.struct_refill_own.get("{sid}#holder_local") ?? -1
+            for planned in self.struct_refill_plan[sid]:
+                val slot = rsf_refill_entry_slot_v2(planned)
+                val key = "{sid}.{slot}"
+                if not self.struct_refill_own.contains(key) or not self.struct_refill_own.contains(key + "#scope"):
+                    continue
+                if allowed > 0 and slot != "" and holder_lid < 0:
+                    continue
+                val own_id = self.struct_refill_own[key]
+                slot_owns.push(LocalId(id: own_id))
+                slot_scopes.push(LocalId(id: self.struct_refill_own[key + "#scope"]))
+                slot_layouts.push(rsf_refill_entry_layout_v2(planned))
+                slot_deeps.push(rsf_refill_entry_is_deep_v2(planned))
+                if allowed > 0:
+                    slot_keep_locals.push(if slot == "": own_id else: holder_lid)
+                else:
+                    slot_keep_locals.push(-1)
+        if slot_owns.len() == 0:
+            return
+        var ret_ids: [i64] = []
+        for block in b.blocks:
+            match block.terminator:
+                case MirTerminator.Ret(_):
+                    ret_ids.push(block.id.id)
+                case _: ()
+        if ret_ids.len() == 0:
+            return
+        val word = MirType.i64()
+        for ret_id in ret_ids:
+            var ret_term = MirTerminator.Unreachable
+            for block in b.blocks:
+                if block.id.id == ret_id:
+                    ret_term = block.terminator
+            var ret_local_id: i64 = -1
+            match ret_term:
+                case MirTerminator.Ret(Some(rop)):
+                    match rop.kind:
+                        case MirOperandKind.Copy(rl) | MirOperandKind.Move(rl):
+                            ret_local_id = rl.id
+                        case _: ()
+                case _: ()
+            var tail_id = ret_id
+            var si = 0
+            while si < slot_owns.len():
+                val own = slot_owns[si]
+                val scope = slot_scopes[si]
+                val layout = slot_layouts[si]
+                val is_deep = slot_deeps[si]
+                val keep_lid = slot_keep_locals[si]
+                val check_blk = b.new_block(Some("struct_refill_exit_check"))
+                val unscoped_blk = b.new_block(Some("struct_refill_exit_unscoped"))
+                val scope_blk = b.new_block(Some("struct_refill_exit_scope"))
+                val free_blk = b.new_block(Some("struct_refill_exit_free"))
+                val done_blk = b.new_block(Some("struct_refill_exit_done"))
+                b.set_block_terminator_v1(tail_id, MirTerminator.Goto(check_blk))
+                b.switch_to_block(check_blk)
+                val zero = b.emit_const_int(0)
+                val one = b.emit_const_int(1)
+                val mask = b.emit_const_int(-8)
+                val own_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(own), mir_operand_copy(mask), word)
+                val non_zero = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own_ptr), mir_operand_copy(zero), MirType.bool())
+                if keep_lid >= 0 and ret_local_id >= 0:
+                    val ret_chk_blk = b.new_block(Some("struct_refill_exit_retchk"))
+                    b.terminate_if(mir_operand_copy(non_zero), ret_chk_blk, done_blk)
+                    b.switch_to_block(ret_chk_blk)
+                    val ret_w = b.emit_bitcast(mir_operand_copy(LocalId(id: ret_local_id)), word)
+                    val ret_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ret_w), mir_operand_copy(mask), word)
+                    val keep_w = b.emit_bitcast(mir_operand_copy(LocalId(id: keep_lid)), word)
+                    val keep_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(keep_w), mir_operand_copy(mask), word)
+                    val not_returned = b.emit_binop(MirBinOp.Ne, mir_operand_copy(keep_ptr), mir_operand_copy(ret_ptr), MirType.bool())
+                    b.terminate_if(mir_operand_copy(not_returned), unscoped_blk, done_blk)
+                else:
+                    b.terminate_if(mir_operand_copy(non_zero), unscoped_blk, done_blk)
+                b.switch_to_block(unscoped_blk)
+                val is_unscoped = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+                b.terminate_if(mir_operand_copy(is_unscoped), free_blk, scope_blk)
+                b.switch_to_block(scope_blk)
+                val ok_val = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+                val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(ok_val), mir_operand_copy(one), MirType.bool())
+                b.terminate_if(mir_operand_copy(still_live), free_blk, done_blk)
+                b.switch_to_block(free_blk)
+                self.builder = b
+                if is_deep:
+                    self.emit_free_deep_struct_v2(own, layout, 0)
+                else:
+                    self.emit_guarded_struct_free_v1(own)
+                b = self.builder
+                b.terminate_goto(done_blk)
+                tail_id = done_blk.id
+                si = si + 1
+            b.set_block_terminator_v1(tail_id, ret_term)
+        self.builder = b

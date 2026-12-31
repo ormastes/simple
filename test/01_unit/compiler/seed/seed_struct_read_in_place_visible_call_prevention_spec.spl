@@ -1,0 +1,559 @@
+# Prevention spec for seed_struct_read_in_place_across_visible_call_2026-12-31
+#
+# Guards sibling shapes beyond the 3 repros:
+# - transitive local alias `val l = h.l; val l2 = l`
+# - closure-holding class `W.run()` across `if val m = h.o` and `for m in h.l`
+# - typed `callit_typed(f: fn(i64) -> i64)`
+# - plain class method taking closure or holder argument (`r.invoke_fn(f)`, `r.invoke_h(h)`)
+# - `val l = h.l; val m = l[0]` across call and direct field write
+# - parameter list `fn rd(h: H, l: [S])` and reassigned/call-origin locals
+# - local alias with hidden call `[1].map(f)`
+# - read-only and fresh-literal guardrails
+
+use std.spec.{describe, it, expect}
+
+struct PrevVisS:
+    n: i64
+
+struct PrevVisOuterS:
+    sub: PrevVisS
+
+class PrevVisOuterH:
+    l: [PrevVisOuterS]
+
+struct PrevVisBag:
+    l: [PrevVisS]
+
+class PrevVisBagH:
+    bags: [PrevVisBag]
+
+class PrevVisH:
+    s: PrevVisS
+    o: PrevVisS?
+    l: [PrevVisS]
+
+struct PrevVisWrap:
+    h: PrevVisH
+
+struct PrevVisWrapArr:
+    hs: [PrevVisH]
+
+struct PrevVisWrapL:
+    l: [PrevVisS]
+
+class PrevVisOtherH:
+    l: [PrevVisS]
+
+class PrevVisFireRunner:
+    tag: i64
+
+    fn fire() -> i64:
+        prev_vis_poke_global_h()
+        0
+
+var prev_vis_g_bag_h: PrevVisBagH = PrevVisBagH(bags: [PrevVisBag(l: [PrevVisS(n: 3)])])
+var prev_vis_g_eq_h: PrevVisH = PrevVisH(s: PrevVisS(n: 3), o: Some(PrevVisS(n: 3)), l: [PrevVisS(n: 3)])
+
+fn prev_vis_poke_global_bag():
+    prev_vis_g_bag_h.bags[0].l[0].n = 9
+
+fn prev_vis_poke_global_h():
+    prev_vis_g_eq_h.s.n = 9
+    prev_vis_g_eq_h.l[0].n = 9
+
+struct PrevVisEqK:
+    k: i64
+
+impl PrevVisEqK:
+    fn __eq__(o: PrevVisEqK) -> bool:
+        prev_vis_g_eq_h.l[0].n = 9
+        true
+
+fn prev_vis_wr_outer(h: PrevVisOuterH) -> i64:
+    h.l[0].sub.n = 9
+    0
+
+class PrevVisW:
+    f: fn(i64) -> i64
+
+    fn run() -> i64:
+        val g = self.f
+        g(1)
+
+class PrevVisInvoker:
+    tag: i64
+
+    fn invoke_fn(f: fn(i64) -> i64) -> i64:
+        f(1)
+
+    fn invoke_h(h: PrevVisH) -> i64:
+        prev_vis_wr(h)
+
+fn prev_vis_wr(h: PrevVisH) -> i64:
+    h.s.n = 9
+    if h.o != None:
+        h.o!.n = 9
+    h.l[0].n = 9
+    0
+
+fn prev_vis_callit_typed(f: fn(i64) -> i64) -> i64:
+    f(1)
+
+fn prev_vis_get_l(h: PrevVisH) -> [PrevVisS]:
+    h.l
+
+fn prev_vis_writer(m: PrevVisS) -> i64:
+    m.n = 9
+    m.n
+
+fn prev_vis_mk_h() -> PrevVisH:
+    PrevVisH(s: PrevVisS(n: 3), o: Some(PrevVisS(n: 3)), l: [PrevVisS(n: 3)])
+
+fn prev_vis_transitive_alias(h: PrevVisH) -> i64:
+    val l = h.l
+    val l2 = l
+    var t = 0
+    for m in l2:
+        prev_vis_wr(h)
+        t = t + m.n
+    t
+
+fn prev_vis_w_if_val(h: PrevVisH, w: PrevVisW) -> i64:
+    var t = 0
+    if val m = h.o:
+        w.run()
+        t = m.n
+    t
+
+fn prev_vis_w_for(h: PrevVisH, w: PrevVisW) -> i64:
+    var t = 0
+    for m in h.l:
+        w.run()
+        t = t + m.n
+    t
+
+fn prev_vis_typed_callit_for(h: PrevVisH, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    for m in h.l:
+        prev_vis_callit_typed(f)
+        t = t + m.n
+    t
+
+fn prev_vis_method_arg_fn_let(h: PrevVisH, r: PrevVisInvoker, f: fn(i64) -> i64) -> i64:
+    val m = h.s
+    r.invoke_fn(f)
+    m.n
+
+fn prev_vis_method_arg_fn_for(h: PrevVisH, r: PrevVisInvoker, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    for m in h.l:
+        r.invoke_fn(f)
+        t = t + m.n
+    t
+
+fn prev_vis_method_arg_h_let(h: PrevVisH, other: PrevVisH, r: PrevVisInvoker) -> i64:
+    val m = h.s
+    r.invoke_h(other)
+    m.n
+
+fn prev_vis_method_arg_h_for(h: PrevVisH, other: PrevVisH, r: PrevVisInvoker) -> i64:
+    var t = 0
+    for m in h.l:
+        r.invoke_h(other)
+        t = t + m.n
+    t
+
+fn prev_vis_alias_index_call(h: PrevVisH) -> i64:
+    val l = h.l
+    val m = l[0]
+    prev_vis_wr(h)
+    m.n
+
+fn prev_vis_alias_index_write(h: PrevVisH) -> i64:
+    val l = h.l
+    val m = l[0]
+    h.l[0].n = 9
+    m.n
+
+fn prev_vis_param_list_for(h: PrevVisH, l: [PrevVisS]) -> i64:
+    var t = 0
+    for m in l:
+        prev_vis_wr(h)
+        t = t + m.n
+    t
+
+fn prev_vis_param_list_index(l: [PrevVisS], w: PrevVisW) -> i64:
+    val m = l[0]
+    w.run()
+    m.n
+
+fn prev_vis_alias_map_for(h: PrevVisH, f: fn(i64) -> i64) -> i64:
+    val l = h.l
+    var t = 0
+    for m in l:
+        val ys = [1].map(f)
+        t = t + m.n + ys.len() * 0
+    t
+
+fn prev_vis_reassigned_local_for(h: PrevVisH, flag: bool) -> i64:
+    var l = h.l
+    if flag:
+        l = h.l
+    var t = 0
+    for m in l:
+        prev_vis_wr(h)
+        t = t + m.n
+    t
+
+fn prev_vis_call_origin_for(h: PrevVisH) -> i64:
+    val l = prev_vis_get_l(h)
+    var t = 0
+    for m in l:
+        prev_vis_wr(h)
+        t = t + m.n
+    t
+
+fn prev_vis_param_index_field_w(l: [PrevVisOuterS], w: PrevVisW) -> i64:
+    val m = l[0].sub
+    w.run()
+    m.n
+
+fn prev_vis_param_index_field_direct(h: PrevVisOuterH, l: [PrevVisOuterS]) -> i64:
+    val m = l[0].sub
+    h.l[0].sub.n = 9
+    m.n
+
+fn prev_vis_var_arr_alias_for() -> i64:
+    var arr = [PrevVisS(n: 3)]
+    val alias = arr
+    var t = 0
+    for m in arr:
+        alias[0].n = 9
+        t = t + m.n
+    t
+
+fn prev_vis_two_params_for(l1: [PrevVisS], l2: [PrevVisS]) -> i64:
+    var t = 0
+    for m in l1:
+        l2[0].n = 9
+        t = t + m.n
+    t
+
+fn prev_vis_two_params_let(l1: [PrevVisS], l2: [PrevVisS]) -> i64:
+    val m = l1[0]
+    l2[0].n = 9
+    m.n
+
+fn prev_vis_indexed_bag_global(h: PrevVisBagH) -> i64:
+    var t = 0
+    for m in h.bags[0].l:
+        prev_vis_poke_global_bag()
+        t = t + m.n
+    t
+
+fn prev_vis_param_hidden_eq(l: [PrevVisS], k1: PrevVisEqK, k2: PrevVisEqK) -> i64:
+    var t = 0
+    for m in l:
+        val eq = k1 == k2
+        t = t + m.n + (if eq: 0 else: 100)
+    t
+
+fn prev_vis_lambda_hidden_eq(h: PrevVisH, k1: PrevVisEqK, k2: PrevVisEqK) -> i64:
+    val f: fn(i64) -> i64 = \x:
+        val l = h.l
+        var t = 0
+        for m in l:
+            val eq = k1 == k2
+            t = t + m.n + (if eq: 0 else: 100)
+        t + x * 0
+    f(1)
+
+fn prev_vis_push_index_then_wr(h: PrevVisH) -> i64:
+    var out: [PrevVisS] = []
+    out.push(h.l[0])
+    prev_vis_wr(h)
+    out[0].n
+
+fn prev_vis_push_field_then_wr(h: PrevVisH) -> i64:
+    var out: [PrevVisS] = []
+    out.push(h.s)
+    prev_vis_wr(h)
+    out[0].n
+
+fn prev_vis_local_arr_direct_write() -> i64:
+    var arr = [PrevVisS(n: 3), PrevVisS(n: 4)]
+    var t = 0
+    for m in arr:
+        arr[0].n = 9
+        arr[1].n = 9
+        t = t + m.n
+    t
+
+fn prev_vis_mut_param_arr_direct_write(mut arr: [PrevVisS]) -> i64:
+    var t = 0
+    for m in arr:
+        arr[0].n = 9
+        arr[1].n = 9
+        t = t + m.n
+    t
+
+fn prev_vis_wrap_let_closure(wrap: PrevVisWrap, w: PrevVisW) -> i64:
+    val m = wrap.h.s
+    w.run()
+    m.n
+
+fn prev_vis_wrap_let_other(wrap: PrevVisWrap, other: PrevVisH) -> i64:
+    val m = wrap.h.s
+    other.s.n = 9
+    m.n
+
+fn prev_vis_wrap_let_global(wrap: PrevVisWrap) -> i64:
+    val m = wrap.h.s
+    prev_vis_poke_global_h()
+    m.n
+
+fn prev_vis_wrap_for_closure(wrap: PrevVisWrap, w: PrevVisW) -> i64:
+    var t = 0
+    for m in wrap.h.l:
+        w.run()
+        t = t + m.n
+    t
+
+fn prev_vis_wrap_for_global(wrap: PrevVisWrap) -> i64:
+    var t = 0
+    for m in wrap.h.l:
+        prev_vis_poke_global_h()
+        t = t + m.n
+    t
+
+fn prev_vis_wrap_arr_let_global(wa: PrevVisWrapArr) -> i64:
+    val hs = wa.hs
+    val m = hs[0].s
+    prev_vis_poke_global_h()
+    m.n
+
+fn prev_vis_wrap_l_for_global(ws: PrevVisWrapL) -> i64:
+    var t = 0
+    for m in ws.l:
+        prev_vis_poke_global_h()
+        t = t + m.n
+    t
+
+fn prev_vis_wrap_l_for_method(ws: PrevVisWrapL, r: PrevVisFireRunner) -> i64:
+    var t = 0
+    for m in ws.l:
+        r.fire()
+        t = t + m.n
+    t
+
+fn prev_vis_wrap_l_alias_let_global(ws: PrevVisWrapL) -> i64:
+    val l = ws.l
+    val m = l[0]
+    prev_vis_poke_global_h()
+    m.n
+
+fn prev_vis_other_class_for_global(h1: PrevVisOtherH) -> i64:
+    var t = 0
+    for m in h1.l:
+        prev_vis_poke_global_h()
+        t = t + m.n
+    t
+
+fn prev_vis_other_class_alias_let_global(h1: PrevVisOtherH) -> i64:
+    val l = h1.l
+    val m = l[0]
+    prev_vis_poke_global_h()
+    m.n
+
+describe "Seed struct read in place across visible call prevention":
+    it "protects transitive local aliases, index reads, and local-alias map calls":
+        val h1 = prev_vis_mk_h()
+        expect(prev_vis_transitive_alias(h1)).to_equal(3)
+        expect(h1.l[0].n).to_equal(9)
+
+        val h2 = prev_vis_mk_h()
+        expect(prev_vis_alias_index_call(h2)).to_equal(3)
+        expect(h2.l[0].n).to_equal(9)
+
+        val h3 = prev_vis_mk_h()
+        expect(prev_vis_alias_index_write(h3)).to_equal(3)
+        expect(h3.l[0].n).to_equal(9)
+
+        val h4 = prev_vis_mk_h()
+        val f4 = \x: prev_vis_wr(h4)
+        expect(prev_vis_alias_map_for(h4, f4)).to_equal(3)
+        expect(h4.l[0].n).to_equal(9)
+
+    it "protects closure-holding class methods, typed closure helpers, and method arguments":
+        val r = PrevVisInvoker(tag: 1)
+
+        val h1 = prev_vis_mk_h()
+        val w1 = PrevVisW(f: \x: prev_vis_wr(h1))
+        expect(prev_vis_w_if_val(h1, w1)).to_equal(3)
+        expect(h1.o!.n).to_equal(9)
+
+        val h2 = prev_vis_mk_h()
+        val w2 = PrevVisW(f: \x: prev_vis_wr(h2))
+        expect(prev_vis_w_for(h2, w2)).to_equal(3)
+        expect(h2.l[0].n).to_equal(9)
+
+        val h3 = prev_vis_mk_h()
+        val f3 = \x: prev_vis_wr(h3)
+        expect(prev_vis_typed_callit_for(h3, f3)).to_equal(3)
+        expect(h3.l[0].n).to_equal(9)
+
+        val h4 = prev_vis_mk_h()
+        val f4 = \x: prev_vis_wr(h4)
+        expect(prev_vis_method_arg_fn_let(h4, r, f4)).to_equal(3)
+        expect(h4.s.n).to_equal(9)
+
+        val h5 = prev_vis_mk_h()
+        val f5 = \x: prev_vis_wr(h5)
+        expect(prev_vis_method_arg_fn_for(h5, r, f5)).to_equal(3)
+        expect(h5.l[0].n).to_equal(9)
+
+        val h6 = prev_vis_mk_h()
+        expect(prev_vis_method_arg_h_let(h6, h6, r)).to_equal(3)
+        expect(h6.s.n).to_equal(9)
+
+        val h7 = prev_vis_mk_h()
+        expect(prev_vis_method_arg_h_for(h7, h7, r)).to_equal(3)
+        expect(h7.l[0].n).to_equal(9)
+
+    it "protects parameter lists, reassigned locals, call-origin locals, and read-only guardrails":
+        val h1 = prev_vis_mk_h()
+        val l1 = h1.l
+        expect(prev_vis_param_list_for(h1, l1)).to_equal(3)
+        expect(h1.l[0].n).to_equal(9)
+
+        val h1b = prev_vis_mk_h()
+        expect(prev_vis_param_list_for(h1b, h1b.l)).to_equal(3)
+
+        val h2 = prev_vis_mk_h()
+        val l2 = h2.l
+        val w2 = PrevVisW(f: \x: prev_vis_wr(h2))
+        expect(prev_vis_param_list_index(l2, w2)).to_equal(3)
+        expect(h2.l[0].n).to_equal(9)
+
+        val h3 = prev_vis_mk_h()
+        expect(prev_vis_reassigned_local_for(h3, true)).to_equal(3)
+        expect(h3.l[0].n).to_equal(9)
+
+        val h4 = prev_vis_mk_h()
+        expect(prev_vis_call_origin_for(h4)).to_equal(3)
+        expect(h4.l[0].n).to_equal(9)
+
+        # Guardrails: read-only loops, field reads, and fresh literals still produce exact values
+        val h5 = prev_vis_mk_h()
+        var ro_sum = 0
+        for m in h5.l:
+            ro_sum = ro_sum + m.n
+        expect(ro_sum).to_equal(3)
+        val fm = h5.s
+        expect(fm.n).to_equal(3)
+        var fresh_sum = 0
+        for m in [PrevVisS(n: 3)]:
+            fresh_sum = fresh_sum + prev_vis_writer(m)
+        expect(fresh_sum).to_equal(9)
+
+    it "protects nested index-field reads, aliased array writes, indexed bag globals, hidden eq, and push copies":
+        val oh1 = PrevVisOuterH(l: [PrevVisOuterS(sub: PrevVisS(n: 3))])
+        val ol1 = oh1.l
+        val ow1 = PrevVisW(f: \x: prev_vis_wr_outer(oh1))
+        expect(prev_vis_param_index_field_w(ol1, ow1)).to_equal(3)
+        expect(oh1.l[0].sub.n).to_equal(9)
+
+        val oh2 = PrevVisOuterH(l: [PrevVisOuterS(sub: PrevVisS(n: 3))])
+        val ol2 = oh2.l
+        expect(prev_vis_param_index_field_direct(oh2, ol2)).to_equal(3)
+        expect(oh2.l[0].sub.n).to_equal(9)
+
+        expect(prev_vis_var_arr_alias_for()).to_equal(3)
+
+        val h1 = prev_vis_mk_h()
+        val la1 = h1.l
+        val lb1 = h1.l
+        expect(prev_vis_two_params_for(la1, lb1)).to_equal(3)
+
+        val h2 = prev_vis_mk_h()
+        val la2 = h2.l
+        val lb2 = h2.l
+        expect(prev_vis_two_params_let(la2, lb2)).to_equal(3)
+
+        prev_vis_g_bag_h = PrevVisBagH(bags: [PrevVisBag(l: [PrevVisS(n: 3)])])
+        expect(prev_vis_indexed_bag_global(prev_vis_g_bag_h)).to_equal(3)
+        expect(prev_vis_g_bag_h.bags[0].l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        val leq = prev_vis_g_eq_h.l
+        expect(prev_vis_param_hidden_eq(leq, PrevVisEqK(k: 1), PrevVisEqK(k: 1))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_lambda_hidden_eq(prev_vis_g_eq_h, PrevVisEqK(k: 1), PrevVisEqK(k: 1))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        val h3 = prev_vis_mk_h()
+        expect(prev_vis_push_index_then_wr(h3)).to_equal(3)
+        expect(h3.l[0].n).to_equal(9)
+
+        val h4 = prev_vis_mk_h()
+        expect(prev_vis_push_field_then_wr(h4)).to_equal(3)
+        expect(h4.s.n).to_equal(9)
+
+    it "protects direct indexed array writes and value-struct wrappers holding class references":
+        expect(prev_vis_local_arr_direct_write()).to_equal(7)
+
+        var arr = [PrevVisS(n: 3), PrevVisS(n: 4)]
+        expect(prev_vis_mut_param_arr_direct_write(arr)).to_equal(7)
+        expect(arr[0].n).to_equal(9)
+        expect(arr[1].n).to_equal(9)
+
+        val hw1 = prev_vis_mk_h()
+        val ww1 = PrevVisW(f: \x: prev_vis_wr(hw1))
+        expect(prev_vis_wrap_let_closure(PrevVisWrap(h: hw1), ww1)).to_equal(3)
+        expect(hw1.s.n).to_equal(9)
+
+        val hw2 = prev_vis_mk_h()
+        expect(prev_vis_wrap_let_other(PrevVisWrap(h: hw2), hw2)).to_equal(3)
+        expect(hw2.s.n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_let_global(PrevVisWrap(h: prev_vis_g_eq_h))).to_equal(3)
+        expect(prev_vis_g_eq_h.s.n).to_equal(9)
+
+        val hw3 = prev_vis_mk_h()
+        val ww3 = PrevVisW(f: \x: prev_vis_wr(hw3))
+        expect(prev_vis_wrap_for_closure(PrevVisWrap(h: hw3), ww3)).to_equal(3)
+        expect(hw3.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_for_global(PrevVisWrap(h: prev_vis_g_eq_h))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+    it "protects field-wrapped and cross-class global writes across for-loops, methods, and alias lets":
+        val runner = PrevVisFireRunner(tag: 1)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_arr_let_global(PrevVisWrapArr(hs: [prev_vis_g_eq_h]))).to_equal(3)
+        expect(prev_vis_g_eq_h.s.n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_l_for_global(PrevVisWrapL(l: prev_vis_g_eq_h.l))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_l_for_method(PrevVisWrapL(l: prev_vis_g_eq_h.l), runner)).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_wrap_l_alias_let_global(PrevVisWrapL(l: prev_vis_g_eq_h.l))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_other_class_for_global(PrevVisOtherH(l: prev_vis_g_eq_h.l))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)
+
+        prev_vis_g_eq_h = prev_vis_mk_h()
+        expect(prev_vis_other_class_alias_let_global(PrevVisOtherH(l: prev_vis_g_eq_h.l))).to_equal(3)
+        expect(prev_vis_g_eq_h.l[0].n).to_equal(9)

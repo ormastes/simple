@@ -3,8 +3,9 @@
 - Status: open. Severity: P1. Date: 2026-12-31.
 - Tested: linux x86_64, LLVM, core C runtime. Compilers: rc.89, rc.87 and `e44cbc7d45a`, which is
   not on release/1.0.0: it is `work/r5-any-tuple-20261231` (#22541), release `f06bdf33068` plus three
-  commits that had not landed, one of them a MIR fix (7919a818129). Plain release was not measured; only the
-  LLVM text below comes from a release commit (`59d13baf795`).
+  commits that had not landed, one of them a MIR fix (7919a818129). Release `3bc027ac5fe` was measured
+  afterwards: rows 1 to 6 differ from e44cbc7d45a by at most 0.25 MiB, and the value test prints the same.
+  Rows 7 to 9 were not repeated. The LLVM text below is from release `59d13baf795`.
 
 `val u = f(..)`, `u = f(..)` and `d = f(d, x)` keep every dictionary that `f` returned until the
 program ends. A helper that takes a table and gives it back costs one whole table per call, so a loop

@@ -29,6 +29,34 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_function_name}
 use std.common.crypto.sha256.{sha256_text}
 
+fn gss_type_depth_v1(ty: HirType, limit: i64) -> i64:
+    if limit <= 0:
+        return 1
+    match ty.kind:
+        case HirTypeKind.Named(_, targs):
+            var max_sub = 0
+            for ta in targs:
+                val d = gss_type_depth_v1(ta, limit - 1)
+                if d > max_sub: max_sub = d
+            if targs.len() > 0: 1 + max_sub else: 0
+        case HirTypeKind.Array(e, _) | HirTypeKind.Slice(e) | HirTypeKind.Optional(e):
+            1 + gss_type_depth_v1(e, limit - 1)
+        case HirTypeKind.Tuple(es):
+            var max_sub = 0
+            for e in es:
+                val d = gss_type_depth_v1(e, limit - 1)
+                if d > max_sub: max_sub = d
+            1 + max_sub
+        case HirTypeKind.Dict(k, v):
+            val dk = gss_type_depth_v1(k, limit - 1)
+            val dv = gss_type_depth_v1(v, limit - 1)
+            1 + (if dk > dv: dk else: dv)
+        case HirTypeKind.Result(o, e):
+            val do_ = gss_type_depth_v1(o, limit - 1)
+            val de = gss_type_depth_v1(e, limit - 1)
+            1 + (if do_ > de: do_ else: de)
+        case _: 0
+
 fn gss_same_struct(t: HirType, st: HirType) -> bool:
     match t.kind:
         case HirTypeKind.Named(a, _):
@@ -430,6 +458,11 @@ fn gss_expr(e: HirExpr, ids: [i64], tp_names: [text], sts: [HirType], id_types: 
             gss_rekinded(e, HirExprKind.Unwrap(gss_expr(base, ids, tp_names, sts, id_types)))
         case HirExprKind.TupleLit(elements):
             gss_rekinded(e, HirExprKind.TupleLit(gss_exprs(elements, ids, tp_names, sts, id_types)))
+        case HirExprKind.Range(start, end, inclusive, step):
+            val ns = if val se = start: Some(gss_expr(se, ids, tp_names, sts, id_types)) else: None
+            val ne = if val ee = end: Some(gss_expr(ee, ids, tp_names, sts, id_types)) else: None
+            val nst = if val ste = step: Some(gss_expr(ste, ids, tp_names, sts, id_types)) else: None
+            gss_rekinded(e, HirExprKind.Range(ns, ne, inclusive, nst))
         case HirExprKind.DictLit(entries, kt, vt):
             var next_entries: [(HirExpr, HirExpr)] = []
             for entry in entries:
@@ -528,9 +561,50 @@ impl MirLowering:
         match arg_value.kind:
             case HirExprKind.Var(sym): symbol_id = sym.id
             case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
-            case HirExprKind.StructLit(lit_type, _):
+            case HirExprKind.StructLit(lit_type, lit_fields):
                 if self.rsf_value_struct_layout_key_v1(lit_type) != "":
                     return Some(lit_type)
+                match lit_type.kind:
+                    case HirTypeKind.Named(lit_sym, lit_targs):
+                        if lit_targs.len() > 0 and not self.hir_type_mentions_type_param(lit_type, self.symbols):
+                            return Some(lit_type)
+                        if val linfo = self.symbols.get_symbol_raw(lit_sym.id):
+                            if linfo.kind == SymbolKind.Struct:
+                                val qual_name = self.struct_value_layout_key(linfo)
+                                val sname = if qual_name != "" and self.struct_type_param_names.has(qual_name): qual_name else: linfo.name
+                                if sname != "" and self.struct_type_param_names.has(sname) and self.struct_field_order.has(sname) and self.struct_field_hir_type.has(sname):
+                                    val tp_names = self.struct_type_param_names[sname]
+                                    if tp_names.len() > 0:
+                                        val field_names = self.struct_field_order[sname]
+                                        val field_types = self.struct_field_hir_type[sname]
+                                        var bindings: Dict<text, HirType> = {}
+                                        var ei = 0
+                                        while ei < tp_names.len() and ei < lit_targs.len():
+                                            if not self.hir_type_mentions_type_param(lit_targs[ei], self.symbols):
+                                                bindings[tp_names[ei]] = lit_targs[ei]
+                                            ei = ei + 1
+                                        var named_map: Dict<text, HirExpr> = {}
+                                        for lf in lit_fields:
+                                            named_map[lf.0] = lf.1
+                                        var fi = 0
+                                        while fi < field_names.len() and fi < field_types.len():
+                                            val fname = field_names[fi]
+                                            if named_map.has(fname):
+                                                if val at = self.generic_spec_static_type_v1(named_map[fname]):
+                                                    bindings = self.bind_struct_type_params(field_types[fi], at, tp_names, bindings)
+                                            fi = fi + 1
+                                        var resolved_args: [HirType] = []
+                                        var complete = true
+                                        var ti = 0
+                                        while ti < tp_names.len():
+                                            if bindings.has(tp_names[ti]):
+                                                resolved_args.push(bindings[tp_names[ti]])
+                                            else:
+                                                complete = false
+                                            ti = ti + 1
+                                        if complete and resolved_args.len() == tp_names.len():
+                                            return Some(HirType(kind: HirTypeKind.Named(lit_sym, resolved_args), span: arg_value.span))
+                    case _: ()
             case _: ()
         if symbol_id >= 0:
             val local = self.find_local(symbol_id)
@@ -580,9 +654,50 @@ impl MirLowering:
                     if val known = self.generic_spec_static_type_v1(member): types.push(known)
                     else: return None
                 return Some(HirType(kind: HirTypeKind.Tuple(types), span: value.span))
-            case HirExprKind.StructLit(lit_type, _):
+            case HirExprKind.StructLit(lit_type, lit_fields):
                 if self.rsf_value_struct_layout_key_v1(lit_type) != "":
                     return Some(lit_type)
+                match lit_type.kind:
+                    case HirTypeKind.Named(lit_sym, lit_targs):
+                        if lit_targs.len() > 0 and not self.hir_type_mentions_type_param(lit_type, self.symbols):
+                            return Some(lit_type)
+                        if val linfo = self.symbols.get_symbol_raw(lit_sym.id):
+                            if linfo.kind == SymbolKind.Struct:
+                                val qual_name = self.struct_value_layout_key(linfo)
+                                val sname = if qual_name != "" and self.struct_type_param_names.has(qual_name): qual_name else: linfo.name
+                                if sname != "" and self.struct_type_param_names.has(sname) and self.struct_field_order.has(sname) and self.struct_field_hir_type.has(sname):
+                                    val tp_names = self.struct_type_param_names[sname]
+                                    if tp_names.len() > 0:
+                                        val field_names = self.struct_field_order[sname]
+                                        val field_types = self.struct_field_hir_type[sname]
+                                        var bindings: Dict<text, HirType> = {}
+                                        var ei = 0
+                                        while ei < tp_names.len() and ei < lit_targs.len():
+                                            if not self.hir_type_mentions_type_param(lit_targs[ei], self.symbols):
+                                                bindings[tp_names[ei]] = lit_targs[ei]
+                                            ei = ei + 1
+                                        var named_map: Dict<text, HirExpr> = {}
+                                        for lf in lit_fields:
+                                            named_map[lf.0] = lf.1
+                                        var fi = 0
+                                        while fi < field_names.len() and fi < field_types.len():
+                                            val fname = field_names[fi]
+                                            if named_map.has(fname):
+                                                if val at = self.generic_spec_static_type_v1(named_map[fname]):
+                                                    bindings = self.bind_struct_type_params(field_types[fi], at, tp_names, bindings)
+                                            fi = fi + 1
+                                        var resolved_args: [HirType] = []
+                                        var complete = true
+                                        var ti = 0
+                                        while ti < tp_names.len():
+                                            if bindings.has(tp_names[ti]):
+                                                resolved_args.push(bindings[tp_names[ti]])
+                                            else:
+                                                complete = false
+                                            ti = ti + 1
+                                        if complete and resolved_args.len() == tp_names.len():
+                                            return Some(HirType(kind: HirTypeKind.Named(lit_sym, resolved_args), span: value.span))
+                    case _: ()
             case HirExprKind.DictLit(entries, _, _):
                 if entries.len() == 0: return None
                 val first_k = self.generic_spec_static_type_v1(entries[0].0)
@@ -665,12 +780,72 @@ impl MirLowering:
                         case HirTypeKind.Array(elem_st, _) | HirTypeKind.Slice(elem_st):
                             return Some(elem_st)
                         case _: ()
-            case HirExprKind.Call(_, _, _):
+            case HirExprKind.Call(callee, call_args, explicit_targs):
                 if val payload = self.native_trait_some_argument(value):
                     if val inner = self.generic_spec_static_type_v1(payload):
                         return Some(HirType(kind: HirTypeKind.Optional(inner), span: value.span))
                     return None
                 if self.rsf_fresh_ctor_layout_key_v1(value) != "": return self.generic_spec_compared_type_v1(value)
+                var ctor_sym = SymbolId(id: -1)
+                match callee.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): ctor_sym = sym
+                    case _: ()
+                if ctor_sym.is_valid():
+                    if val sym_info = self.symbols.get_symbol_raw(ctor_sym.id):
+                        if sym_info.kind == SymbolKind.Struct:
+                            val qual_name = self.struct_value_layout_key(sym_info)
+                            val sname = if qual_name != "" and self.struct_type_param_names.has(qual_name): qual_name else: sym_info.name
+                            if sname != "" and self.struct_type_param_names.has(sname) and self.struct_field_order.has(sname) and self.struct_field_hir_type.has(sname):
+                                val tp_names = self.struct_type_param_names[sname]
+                                if tp_names.len() > 0:
+                                    val field_names = self.struct_field_order[sname]
+                                    val field_types = self.struct_field_hir_type[sname]
+                                    var bindings: Dict<text, HirType> = {}
+                                    var ei = 0
+                                    while ei < tp_names.len() and ei < explicit_targs.len():
+                                        if not self.hir_type_mentions_type_param(explicit_targs[ei], self.symbols):
+                                            bindings[tp_names[ei]] = explicit_targs[ei]
+                                        ei = ei + 1
+                                    var spread_targs: [HirType] = []
+                                    var named_map: Dict<text, HirExpr> = {}
+                                    var pos_list: [HirExpr] = []
+                                    for a in call_args:
+                                        if a.has_name:
+                                            named_map[a.name] = a.value
+                                        else:
+                                            match a.value.kind:
+                                                case HirExprKind.Range(None, Some(sp_base), false, None):
+                                                    if val sp_t = self.generic_spec_static_type_v1(sp_base):
+                                                        match sp_t.kind:
+                                                            case HirTypeKind.Named(_, sp_args): spread_targs = sp_args
+                                                            case _: ()
+                                                case _:
+                                                    pos_list.push(a.value)
+                                    var fi = 0
+                                    var pi = 0
+                                    while fi < field_names.len() and fi < field_types.len():
+                                        val fname = field_names[fi]
+                                        if named_map.has(fname):
+                                            if val at = self.generic_spec_static_type_v1(named_map[fname]):
+                                                bindings = self.bind_struct_type_params(field_types[fi], at, tp_names, bindings)
+                                        elif pi < pos_list.len():
+                                            if val at = self.generic_spec_static_type_v1(pos_list[pi]):
+                                                bindings = self.bind_struct_type_params(field_types[fi], at, tp_names, bindings)
+                                            pi = pi + 1
+                                        fi = fi + 1
+                                    var resolved_args: [HirType] = []
+                                    var complete = true
+                                    var ti = 0
+                                    while ti < tp_names.len():
+                                        if bindings.has(tp_names[ti]):
+                                            resolved_args.push(bindings[tp_names[ti]])
+                                        elif ti < spread_targs.len():
+                                            resolved_args.push(spread_targs[ti])
+                                        else:
+                                            complete = false
+                                        ti = ti + 1
+                                    if complete and resolved_args.len() == tp_names.len():
+                                        return Some(HirType(kind: HirTypeKind.Named(ctor_sym, resolved_args), span: value.span))
             case _: ()
         self.enum_match_expr_type(value)
 
@@ -1488,88 +1663,102 @@ impl MirLowering:
                 param_types_here = param_types_here.push(rp.type_)
 
         if not may_compare:
-            # Exact single value-struct specialization for non-comparing free functions.
-            var arg_has: [bool] = []
-            var arg_types: [HirType] = []
-            for arg in args:
-                if val known_type = self.generic_spec_arg_type_v1(arg.value):
-                    arg_has = arg_has.push(true)
-                    arg_types = arg_types.push(known_type)
-                else:
-                    arg_has = arg_has.push(false)
-                    arg_types = arg_types.push(return_type_here)
-            var tp_name = ""
-            var st: HirType = return_type_here
-            var found = false
-            var idx = 0
-            while idx < param_types_here.len():
-                val ptype = param_types_here[idx]
+            if not self.copies_stored_structs_v1() or raw_fn.func_attr.is_no_alloc:
+                return ("", no_skip)
+            # If any parameter mentions a type parameter in a compound position
+            # (e.g., Two<A, B>, [B], B?, (A, B)), fall through to the multi-param
+            # bound_map specialization path below so value-struct type arguments
+            # specialize cleanly while scalars/classes stay erased.
+            var has_compound_tp_param = false
+            for ptype in param_types_here:
                 match ptype.kind:
-                    case HirTypeKind.TypeParam(bare_name, pbounds):
-                        if pbounds.len() > 0:
-                            return ("", no_skip)
-                        if arg_has[idx]:
-                            if not found:
-                                tp_name = bare_name
-                                st = arg_types[idx]
-                                found = true
-                            elif bare_name != tp_name or not gss_same_struct(arg_types[idx], st):
+                    case HirTypeKind.TypeParam(_, _): ()
+                    case _:
+                        if gss_any_mentions_list(ptype, tp_names):
+                            has_compound_tp_param = true
+            if not has_compound_tp_param:
+                # Exact single value-struct specialization for non-comparing free functions.
+                var arg_has: [bool] = []
+                var arg_types: [HirType] = []
+                for arg in args:
+                    if val known_type = self.generic_spec_arg_type_v1(arg.value):
+                        arg_has = arg_has.push(true)
+                        arg_types = arg_types.push(known_type)
+                    else:
+                        arg_has = arg_has.push(false)
+                        arg_types = arg_types.push(return_type_here)
+                var tp_name = ""
+                var st: HirType = return_type_here
+                var found = false
+                var idx = 0
+                while idx < param_types_here.len():
+                    val ptype = param_types_here[idx]
+                    match ptype.kind:
+                        case HirTypeKind.TypeParam(bare_name, pbounds):
+                            if pbounds.len() > 0:
                                 return ("", no_skip)
-                    case _: ()
-                idx = idx + 1
-            if not found:
-                return ("", no_skip)
-            for tp in raw_fn.type_params:
-                if tp.name == tp_name and tp.bounds.len() > 0:
+                            if arg_has[idx]:
+                                if not found:
+                                    tp_name = bare_name
+                                    st = arg_types[idx]
+                                    found = true
+                                elif bare_name != tp_name or not gss_same_struct(arg_types[idx], st):
+                                    return ("", no_skip)
+                        case _: ()
+                    idx = idx + 1
+                if not found:
                     return ("", no_skip)
-            var indices: [i64] = []
-            idx = 0
-            while idx < param_types_here.len():
-                val ptype = param_types_here[idx]
-                var is_exact = false
-                match ptype.kind:
-                    case HirTypeKind.TypeParam(pname, _):
-                        if pname == tp_name:
-                            is_exact = true
-                    case _: ()
-                if is_exact:
-                    if not (arg_has[idx] and gss_same_struct(arg_types[idx], st)):
+                for tp in raw_fn.type_params:
+                    if tp.name == tp_name and tp.bounds.len() > 0:
                         return ("", no_skip)
-                    indices = indices.push(idx)
-                elif gss_mentions(ptype, tp_name):
+                var indices: [i64] = []
+                idx = 0
+                while idx < param_types_here.len():
+                    val ptype = param_types_here[idx]
+                    var is_exact = false
+                    match ptype.kind:
+                        case HirTypeKind.TypeParam(pname, _):
+                            if pname == tp_name:
+                                is_exact = true
+                        case _: ()
+                    if is_exact:
+                        if not (arg_has[idx] and gss_same_struct(arg_types[idx], st)):
+                            return ("", no_skip)
+                        indices = indices.push(idx)
+                    elif gss_mentions(ptype, tp_name):
+                        return ("", no_skip)
+                    idx = idx + 1
+                if not gss_type_substitutable(return_type_here, tp_name):
                     return ("", no_skip)
-                idx = idx + 1
-            if not gss_type_substitutable(return_type_here, tp_name):
-                return ("", no_skip)
-            val layout_key = self.rsf_value_struct_layout_key_v1(st)
-            if layout_key == "":
-                return ("", no_skip)
-            val key = "{raw_fn.symbol.id}|{layout_key}"
-            if self.generic_spec_keys.has(key):
-                val known = self.generic_spec_keys[key]
-                if known < 0:
+                val layout_key = self.rsf_value_struct_layout_key_v1(st)
+                if layout_key == "":
                     return ("", no_skip)
-                return ("{call_name}$__spec_{known}", if self.generic_spec_keys.has("{key}|copy"): no_skip else: indices)
-            val spec_number = self.generic_spec_fns.len()
-            val spec_name = "{raw_fn.name}$__spec_{spec_number}"
-            val spec_symbol = self.symbols.define(spec_name, SymbolKind.Function, None, Span.empty(), Visibility.Private, false, None)
-            val clone = gss_clone_function(raw_fn, spec_symbol, spec_name, tp_name, st, indices)
-            var keeps_copies = true
-            for param_index in indices:
-                if not self.rsf_param_keeps_entry_copy_v1(clone, param_index, layout_key):
-                    keeps_copies = false
-            var admitted = self.generic_spec_keys
-            if not keeps_copies:
-                admitted[key] = -1
+                val key = "{raw_fn.symbol.id}|{layout_key}"
+                if self.generic_spec_keys.has(key):
+                    val known = self.generic_spec_keys[key]
+                    if known < 0:
+                        return ("", no_skip)
+                    return ("{call_name}$__spec_{known}", if self.generic_spec_keys.has("{key}|copy"): no_skip else: indices)
+                val spec_number = self.generic_spec_fns.len()
+                val spec_name = "{raw_fn.name}$__spec_{spec_number}"
+                val spec_symbol = self.symbols.define(spec_name, SymbolKind.Function, None, Span.empty(), Visibility.Private, false, None)
+                val clone = gss_clone_function(raw_fn, spec_symbol, spec_name, tp_name, st, indices)
+                var keeps_copies = true
+                for param_index in indices:
+                    if not self.rsf_param_keeps_entry_copy_v1(clone, param_index, layout_key):
+                        keeps_copies = false
+                var admitted = self.generic_spec_keys
+                if not keeps_copies:
+                    admitted[key] = -1
+                    self.generic_spec_keys = admitted
+                    return ("", no_skip)
+                admitted[key] = spec_number
                 self.generic_spec_keys = admitted
-                return ("", no_skip)
-            admitted[key] = spec_number
-            self.generic_spec_keys = admitted
-            self.generic_spec_fns = self.generic_spec_fns.push(clone)
-            val spec_link = "{call_name}$__spec_{spec_number}"
-            self.generic_spec_call_names = self.generic_spec_call_names.push(spec_link)
-            self.generic_spec_note_fresh_v1(clone, spec_link)
-            return (spec_link, indices)
+                self.generic_spec_fns = self.generic_spec_fns.push(clone)
+                val spec_link = "{call_name}$__spec_{spec_number}"
+                self.generic_spec_call_names = self.generic_spec_call_names.push(spec_link)
+                self.generic_spec_note_fresh_v1(clone, spec_link)
+                return (spec_link, indices)
 
         # Comparing generic function (1 or more compared type parameters, same-module or cross-module).
         var tp_in_tuple_param: Dict<text, bool> = {}
@@ -1633,11 +1822,27 @@ impl MirLowering:
             if tp.bounds.len() > 0:
                 return ("", no_skip)
             val cand_st: HirType = bound_map[tp.name]
+            if gss_type_depth_v1(cand_st, 12) > 8:
+                return ("", no_skip)
             val rec_key = self.rsf_value_struct_layout_key_v1(cand_st)
+            var is_generic_val_struct = false
+            if rec_key == "":
+                match cand_st.kind:
+                    case HirTypeKind.Named(csym, ctargs):
+                        if ctargs.len() > 0:
+                            if val cinfo = self.symbols.get_symbol_raw(csym.id):
+                                if cinfo.kind == SymbolKind.Struct:
+                                    val clayout = self.struct_value_layout_key(cinfo)
+                                    if clayout != "" and not self.class_type_names.contains(clayout) and not self.class_type_names.contains(cinfo.name) and not self.mir_layout_or_runtime_key_is_enum(clayout) and not self.layout_is_unit_v1(clayout) and self.struct_field_order.contains(clayout):
+                                        is_generic_val_struct = true
+                    case _: ()
             val sig_key = if rec_key != "": rec_key else: self.native_trait_signature_type_key(cand_st)
             if sig_key == "":
                 continue
-            val needs_spec = rec_key != "" or self.generic_spec_container_v1(cand_st) or tp_in_tuple_param.has(tp.name)
+            val needs_spec = if may_compare:
+                rec_key != "" or is_generic_val_struct or self.generic_spec_container_v1(cand_st) or tp_in_tuple_param.has(tp.name)
+            else:
+                rec_key != "" or is_generic_val_struct
             if not needs_spec:
                 continue
             sel_names = sel_names.push(tp.name)
@@ -1650,6 +1855,7 @@ impl MirLowering:
         # Verify every parameter mentioning any selected type param is substitutable and matches its argument.
         var bare_struct_indices: [i64] = []
         var bare_struct_keys: [text] = []
+        var compound_struct_skip: [i64] = []
         idx = 0
         while idx < param_types_here.len():
             val ptype = param_types_here[idx]
@@ -1685,6 +1891,11 @@ impl MirLowering:
                             comp_ok = check_u.1
                         if not comp_ok:
                             return ("", no_skip)
+                    match ptype.kind:
+                        case HirTypeKind.Named(_, ptargs):
+                            if ptargs.len() > 0:
+                                compound_struct_skip = compound_struct_skip.push(idx)
+                        case _: ()
             idx = idx + 1
 
         if not gss_type_substitutable_many(return_type_here, sel_names):
@@ -1701,11 +1912,16 @@ impl MirLowering:
         val key_prefix = if provider_index >= 0: "prov:{provider_index}:{raw_fn.symbol.id}" else: "{raw_fn.symbol.id}"
         val key = "{key_prefix}|{binding_parts.join(\";\")}"
         val link_tag = if provider_index >= 0: sha256_text(self.current_module_id).substring(0, 10) + "_" else: ""
+        var all_skip: [i64] = []
+        for s_idx in bare_struct_indices:
+            all_skip = all_skip.push(s_idx)
+        for c_idx in compound_struct_skip:
+            all_skip = all_skip.push(c_idx)
         if self.generic_spec_keys.has(key):
             val known = self.generic_spec_keys[key]
             if known < 0:
                 return ("", no_skip)
-            return ("{call_name}$__spec_{link_tag}{known}", if self.generic_spec_keys.has("{key}|copy"): no_skip else: bare_struct_indices)
+            return ("{call_name}$__spec_{link_tag}{known}", if self.generic_spec_keys.has("{key}|copy"): compound_struct_skip else: all_skip)
 
         var base_fn = raw_fn
         if provider_index >= 0:
@@ -1736,7 +1952,7 @@ impl MirLowering:
         val spec_link = "{call_name}$__spec_{link_tag}{spec_number}"
         self.generic_spec_call_names = self.generic_spec_call_names.push(spec_link)
         self.generic_spec_note_fresh_v1(clone, spec_link)
-        (spec_link, if keeps_copies: bare_struct_indices else: no_skip)
+        (spec_link, if keeps_copies: all_skip else: compound_struct_skip)
 
     me generic_spec_note_fresh_v1(clone: HirFunction, link: text):
         """Summarize a clone as it is created: its body is concrete, so a clone returning a fresh struct (an

@@ -1167,18 +1167,14 @@ impl MirToLlvm:
                 val args_str = arg_vals.join(", ")
                 # Decay-safe dest check (seed match Some/nil on LocalId?
                 # exhausts with a bound payload).
-                if dest.is_some():
-                    val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
-                    val dest_name = self.get_local(dest_id)
-                    val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
-                    if name == "bounds_check":
-                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
-                    self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
-                elif name == "index_check":
+                if name == "index_check":
+                    if arg_vals.len() < 2:
+                        self.codegen_error("MIR intrinsic 'index_check' requires 2 arguments, got {arg_vals.len()}")
+                        return
                     # The hosted runtimes read element len + i for a negative
                     # index. A freestanding one may not, so it keeps the stop.
                     val hosted = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
-                    if not self.debug_info and not self.xray_module_on:
+                    if not dest.is_some() and not self.debug_info and not self.xray_module_on:
                         if hosted:
                             self.defined_func_names["__need_guard:index"] = true
                         else:
@@ -1186,8 +1182,10 @@ impl MirToLlvm:
                         self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
                         self.builder.emit("  call void @simple.{if hosted: "index" else: "bounds"}.guard({args_str})")
                     else:
-                        # Without the helper: check 0 in place of an index that
-                        # names an element from the end.
+                        # Without the helper (debug/XRay or result-producing):
+                        # check 0 in place of an index that names an element
+                        # from the end, and call __simple_intrinsic_bounds_check
+                        # (no __simple_intrinsic_index_check runtime symbol exists).
                         var checked = arg_vals[0]
                         if hosted:
                             val sum = self.builder.fresh_local()
@@ -1202,7 +1200,20 @@ impl MirToLlvm:
                             self.builder.emit("  {picked} = select i1 {named}, i64 0, {arg_vals[0]}")
                             checked = "i64 " + picked
                         self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
-                        self.builder.emit("  call void @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                        if dest.is_some():
+                            val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
+                            val dest_name = self.get_local(dest_id)
+                            val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
+                            self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                        else:
+                            self.builder.emit("  call void @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                elif dest.is_some():
+                    val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
+                    val dest_name = self.get_local(dest_id)
+                    val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
+                    if name == "bounds_check":
+                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
+                    self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
                 elif name == "bounds_check" and args.len() == 2 and not self.debug_info and not self.xray_module_on:
                     # Bare-metal and hosted providers have different return
                     # values. Only a guard with no destination can use this path.

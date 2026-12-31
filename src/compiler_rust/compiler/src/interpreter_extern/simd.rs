@@ -2925,6 +2925,17 @@ pub fn rt_riscv_has_v_ext(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Bool(host_probe::rt_riscv_has_v_ext()))
 }
 
+/// `rt_riscv_hwprobe(key: i64) -> i64` — 0 without the Linux RISC-V syscall.
+pub fn rt_riscv_hwprobe(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 1 {
+        return Err(CompileError::semantic(format!(
+            "rt_riscv_hwprobe expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    Ok(Value::Int(host_probe::rt_riscv_hwprobe(args[0].as_int()?)))
+}
+
 /// `rt_cuda_sm_version(device: i32) -> i32` — 0 (no CUDA probe), matching
 /// both runtime owners.
 pub fn rt_cuda_sm_version(args: &[Value]) -> Result<Value, CompileError> {
@@ -2969,6 +2980,7 @@ mod host_probe_tests {
         let vlenb = rt_riscv_read_vlenb(&[]).unwrap();
         assert!(matches!(vlenb, Value::Int(n) if n >= 0));
         assert!(matches!(rt_riscv_has_v_ext(&[]).unwrap(), Value::Bool(_)));
+        assert!(matches!(rt_riscv_hwprobe(&[Value::Int(-2)]).unwrap(), Value::Int(0)));
         assert!(rt_is_darwin_arm64(&[Value::Int(1)]).is_err());
     }
 }

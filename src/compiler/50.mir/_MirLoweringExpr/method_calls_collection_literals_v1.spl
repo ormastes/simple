@@ -670,8 +670,13 @@ impl MirLowering:
         if val expected_ctx = packed_hint:
             val ctx_mir = self.lower_type(expected_ctx)
             match ctx_mir.kind:
+                case MirTypeKind.F64:
+                    val arr_hir = HirType(kind: HirTypeKind.Array(expected_ctx, None), span: expected_ctx.span)
+                    val lit_hir = HirExpr(kind: HirExprKind.ArrayLit(elements, Some(expected_ctx)), has_type_: false, type_: arr_hir, span: expected_ctx.span)
+                    if val packed_f64 = self.lower_packed_f64_array_lit_v1(lit_hir, arr_hir):
+                        return packed_f64
                 case MirTypeKind.U8:
-                    if element_context.?:
+                    if element_context.? or elements.len() == 0:
                         val arr_hir = HirType(kind: HirTypeKind.Array(expected_ctx, None), span: expected_ctx.span)
                         val lit_hir = HirExpr(kind: HirExprKind.ArrayLit(elements, Some(expected_ctx)), has_type_: false, type_: arr_hir, span: expected_ctx.span)
                         if val packed_u8 = self.lower_packed_u8_array_lit_v1(lit_hir, arr_hir):
@@ -779,7 +784,18 @@ impl MirLowering:
                             val slot_elem_is_result = match slot_elem_check.kind:
                                 case HirTypeKind.Result(_, _): true
                                 case _: false
-                            local = if slot_elem_is_result: self.lower_expr_for_slot(elem, slot_elem_check) else: self.lower_expr(elem)
+                            val slot_elem_is_fn = match slot_elem_check.kind:
+                                case HirTypeKind.Function(_, _, _): true
+                                case _: false
+                            var adapted_elem_fn: LocalId? = None
+                            if slot_elem_is_fn:
+                                adapted_elem_fn = self.adapt_erased_typeparam_callable_local_v1(elem, slot_elem_check)
+                            local = if adapted_elem_fn.?:
+                                adapted_elem_fn ?? LocalId(id: 0)
+                            elif slot_elem_is_result:
+                                self.lower_expr_for_slot(elem, slot_elem_check)
+                            else:
+                                self.lower_expr(elem)
                             if slot_elem_is_result:
                                 self.check_result_slot_payload_records(local, slot_elem_check, "Result array element", elem.span)
                             val before_slot = local

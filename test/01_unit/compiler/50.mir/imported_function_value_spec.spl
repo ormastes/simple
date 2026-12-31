@@ -1,0 +1,59 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl 1%
+#
+# native_imported_function_value_then_call_reads_f64_as_int_2026-12-31: naming an imported
+# function as a value declared it with an i64 result, and a later direct call used that.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OWN = r"""
+pub fn k(n: f64) -> f64:
+    n
+
+pub fn narrow(n: f32) -> f32:
+    n
+
+pub fn word(n: text) -> text:
+    n
+
+pub fn count(n: i64) -> i64:
+    n
+"""
+
+fn printed(name: text, body: text) -> text:
+    # A module name of its own per program: the compiler keeps some facts per process.
+    val own = "fn_value_own_" + name
+    native_modules_output([own, "fn_value_app_" + name], [OWN, "use " + own + ".{k, narrow, word, count}\n" + body], "imported_function_value_" + name)
+
+describe "an imported function that is also named as a value":
+    it "gives its f64 and f32 to a direct call after the value":
+        expect(printed("first", r"""
+fn main():
+    val f = k
+    val g = narrow
+    print("{k(1.5)} {f(3.5)} {narrow(2.5f32)} {g(4.5f32)}")
+""")).to_equal("1.5 3.5 2.5 4.5\n")
+
+    it "gives its f64 to a direct call after the value was passed and stored":
+        expect(printed("passed", r"""
+struct Op:
+    f: fn(f64) -> f64
+
+fn apply(f: fn(f64) -> f64, n: f64) -> f64:
+    f(n)
+
+fn main():
+    val a = apply(k, 3.5)
+    val o = Op(f: k)
+    print("{a} {(o.f)(4.5)} {k(1.5)}")
+""")).to_equal("3.5 4.5 1.5\n")
+
+    it "keeps the order with the direct call first, and text and i64 results, right":
+        expect(printed("last", r"""
+fn main():
+    val a = k(1.5)
+    val f = k
+    val w = word
+    val c = count
+    print("{a} {f(3.5)} {word("a")} {w("b")} {count(1)} {c(2)}")
+""")).to_equal("1.5 3.5 a b 1 2\n")

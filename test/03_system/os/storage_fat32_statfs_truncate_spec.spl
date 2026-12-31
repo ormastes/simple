@@ -11,6 +11,7 @@ use std.spec.step
 
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
 
 val FAT32_FREE: u32 = 0x00000000
 val FAT32_EOC: u32 = 0x0FFFFFF8
@@ -95,10 +96,14 @@ describe "FAT32 statfs and truncate primitives":
         # @req REQ-SSPEC-SYSTEM
         step("ftruncate updates in-memory file size via handle")
         """Handle-based truncate shrinks and correctly updates in-memory size."""
-        var driver = statfs_driver()
-        # Manually set up an open file on cluster 2 (which has EOC)
-        use std.fs_driver.types.{FileHandle}
-        val fh = driver.alloc_file_handle(2, 512, false)
+        # A handle without a directory entry is refused: its new size could not be saved.
+        var refusing = statfs_driver()
+        val nameless = refusing.alloc_file_handle(5, 512, false).unwrap()
+        expect(refusing.truncate(nameless, 0).unwrap_err()).to_equal("the file has lost its directory entry")
+        var driver = FsFat32Driver.new_ram_backed_with_file("A.TXT", "hello").inner
+        expect(driver.mount().is_ok()).to_equal(true)
+        val fh = driver.open("/A.TXT").unwrap()
+        expect(driver.get_open_file(fh).unwrap().size).to_equal(5i64)
         val trunc_rc = driver.truncate(fh, 0)
         expect(trunc_rc.is_ok()).to_equal(true)
         val of = driver.get_open_file(fh)
