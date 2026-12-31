@@ -1,0 +1,56 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+"""
+Reproducer spec for `native_struct_update_shares_nested_struct_2026-12-31`:
+a struct update `Pl(..n, a: 8)` or generic `Two(..n, a: 8)` (with and without
+a declared type) must copy nested value structs inherited from its base so a
+write through the updated copy never mutates the base.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val STRUCT_UPDATE_REPRO_PROG = r"""
+struct S:
+    q: f64
+
+struct Pl:
+    a: i64
+    b: S
+
+struct Two<A, B>:
+    a: A
+    b: B
+
+fn update_declared(n: Two<i64, S>) -> Two<i64, S>:
+    Two(..n, a: 8)
+
+fn main() -> i64:
+    # 1. Plain struct update
+    val n1 = Pl(a: 7, b: S(q: 1.5))
+    var m1 = Pl(..n1, a: 8)
+    m1.b.q = 9.5
+
+    # 2. Generic struct update without declared type
+    val n2 = Two(a: 7, b: S(q: 1.5))
+    var m2 = Two(..n2, a: 8)
+    m2.b.q = 9.5
+
+    # 3. Generic struct update with declared type
+    val n3: Two<i64, S> = Two(a: 7, b: S(q: 1.5))
+    var m3: Two<i64, S> = update_declared(n3)
+    m3.b.q = 9.5
+
+    # 4. Baseline copy and explicit ctor
+    var m4 = n1
+    m4.b.q = 6.5
+    var m5 = Two(a: 8, b: n2.b)
+    m5.b.q = 5.5
+
+    print "plain={n1.b.q}:{m1.b.q} gen_infer={n2.b.q}:{m2.b.q} gen_decl={n3.b.q}:{m3.b.q} copy={n1.b.q}:{m4.b.q} ctor={n2.b.q}:{m5.b.q}"
+    0
+"""
+
+describe "native struct update copies nested value structs":
+    it "keeps base nested structs unchanged across plain and generic update forms":
+        val out = native_program_output(STRUCT_UPDATE_REPRO_PROG, "native_struct_update_nested_repro")
+        expect(out.trim()).to_equal("plain=1.5:9.5 gen_infer=1.5:9.5 gen_decl=1.5:9.5 copy=1.5:6.5 ctor=1.5:5.5")
