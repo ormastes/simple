@@ -1,0 +1,101 @@
+"""
+# http_client.send_request_with_timeout Specification
+
+**Requirements:** REPORT-04 (the GitHub exchange must not follow a redirect with its credential)
+
+A loopback listener answers one request per case. No external host is contacted.
+"""
+
+# @feature http_client
+# tag: unit
+# @cover src/lib/nogc_sync_mut/http_client/transport.spl 60%
+
+use std.spec.*
+use std.common.string_core.{bytes_to_text}
+use std.common.types.{Millis}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args}
+use std.nogc_sync_mut.http_client.{
+    create_request, request_add_header, request_set_body, response_get_header, send_request_with_timeout
+}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+# Answers one connection and returns the request it got.
+fn _serve_once(listen_fd: i64, reply: [u8]) -> text:
+    val fd = TcpListener(fd: listen_fd, open: true).accept_fd_timeout(10000)
+    if fd < 0:
+        return "no connection"
+    var stream = TcpStream.from_accepted_fd(fd)
+    var seen = ""
+    while not seen.contains("END"):
+        val chunk = stream.read(4096).unwrap_or([])
+        if chunk.len() == 0:
+            break
+        seen = seen + bytes_to_text(chunk)
+    stream.write_all(reply).unwrap()
+    stream.close()
+    seen
+
+fn _request(method: text, address: text) -> (text, text, list, text):
+    val request = request_add_header(create_request(method, "http://{address}/start"), "Authorization", "Bearer fake-token")
+    request_set_body(request, "body END")
+
+describe "http_client.send_request_with_timeout":
+    it "returns a redirect as it is and sends nothing to its target":
+        # @req REPORT-04
+        for method in ["POST", "PATCH", "GET"]:
+            for status in [301, 302, 303, 307, 308]:
+                val target = TcpListener.bind("127.0.0.1:0").unwrap()
+                val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+                val location = "http://{target.local_addr().unwrap()}/moved"
+                val reply = "HTTP/1.1 {status} Moved\r\nLocation: {location}\r\nRetry-After: 42\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved"
+                var server = thread_spawn_with_args(listener.fd, reply.bytes(), \fd, data: _serve_once(fd, data))
+                val response = send_request_with_timeout(_request(method, listener.local_addr().unwrap()), Millis(value: 10000))
+                server.join()
+                expect(response.0).to_equal(status)
+                expect(response.3).to_equal("moved")
+                expect(response_get_header(response, "location") ?? "").to_equal(location)
+                expect(response_get_header(response, "retry-after") ?? "").to_equal("42")
+                expect(target.accept_fd_timeout(50) < 0).to_equal(true)
+                expect(listener.accept_fd_timeout(50) < 0).to_equal(true)
+                target.close()
+                listener.close()
+
+    it "sends the method, path, header and body it was given":
+        # @req REPORT-04
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var server = thread_spawn_with_args(listener.fd, "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n\{\}".bytes(), \fd, data: _serve_once(fd, data))
+        val response = send_request_with_timeout(_request("PATCH", listener.local_addr().unwrap()), Millis(value: 10000))
+        val seen: text = server.join() ?? ""
+        expect(response.0).to_equal(201)
+        expect(response.3).to_equal("\{\}")
+        expect(seen).to_contain("PATCH /start HTTP/1.1\r\n")
+        expect(seen.split("Authorization: Bearer fake-token\r\n").len()).to_equal(2)
+        expect(seen).to_end_with("\r\n\r\nbody END")
+        listener.close()
+
+    it "gives up at the deadline and refuses a missing deadline or a split header":
+        # @req REPORT-04
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = listener.local_addr().unwrap()
+        val started = time_now_monotonic_ms()
+        val late = send_request_with_timeout(_request("GET", address), Millis(value: 300))
+        val waited = time_now_monotonic_ms() - started
+        expect(late.0).to_equal(-1)
+        expect(late.3).to_equal("")
+        expect(waited >= 250 and waited < 5000).to_equal(true)
+        expect(send_request_with_timeout(_request("GET", address), Millis(value: 0)).1).to_equal("timeout must be positive")
+        val split = request_add_header(_request("GET", address), "X-A", "1\r\nX-B: 2")
+        expect(send_request_with_timeout(split, Millis(value: 300)).1).to_equal("invalid header")
+        listener.close()
+
+    it "keeps the status when the body is not UTF-8":
+        # @req REPORT-04
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val reply = "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\n".bytes() + [0xFFu8]
+        var server = thread_spawn_with_args(listener.fd, reply, \fd, data: _serve_once(fd, data))
+        val response = send_request_with_timeout(_request("POST", listener.local_addr().unwrap()), Millis(value: 10000))
+        server.join()
+        expect(response.0).to_equal(201)
+        expect(response.3).to_equal("")
+        listener.close()
