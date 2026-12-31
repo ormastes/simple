@@ -1,0 +1,316 @@
+"""
+# Read-only struct parameter elides entry container clones when storing copied struct entries
+
+Regression spec for `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`:
+When a callee takes a by-value struct parameter (`names: Names`) containing
+containers (`at: Dict<text, i64>`, `values: [Item]`) and stores an extracted
+value-struct entry into another container (`stack.push(names.values[names.at[key]])`),
+M6 store-site materialization (`m6_materialize_stored_record_v1`) deep-copies
+that one stored `Item` (including nested container fields such as `RichItem.xs`),
+so entry lowering does not need to clone `names.at` or every element of
+`names.values` on every call.
+
+Every mutation, non-copying escape, spoofed user sink, uncloned nested wrapper,
+deeply nested container beyond M6 copy depth, and `mut` parameter assignment
+must fail closed and keep entry container cloning.
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule, HirParam}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_param_is_container_read_only_v1}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val ENTRY_STORE_PROGRAM = """
+struct Item:
+    num: i64
+    den: i64
+
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+
+struct RichItem:
+    xs: [i64]
+
+struct RichNames:
+    at: Dict<text, i64>
+    values: [RichItem]
+
+struct DeepItem:
+    cube: [[[i64]]]
+
+struct DeepNames:
+    values: [DeepItem]
+
+struct OptArrItem:
+    opt_xs: [i64]?
+
+struct OptArrNames:
+    values: [OptArrItem]
+
+class UserSink:
+    total: i64
+
+impl UserSink:
+    me push(mut x: Item):
+        x.num = 99
+        self.total = self.total + x.num
+
+fn unknown_helper(x: Item) -> i64:
+    x.num
+
+fn unknown_list_helper(xs: [Item]) -> i64:
+    xs.len()
+
+fn plain(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].num
+
+fn push_then_mutate_copy(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].num = 99
+    stack[0].num
+
+fn push_via_val_alias(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val entry = names.values[names.at[key]]
+    stack.push(entry)
+    stack[0].num
+
+fn push_in_branch_and_match(names: Names, key: text, op: i64) -> i64:
+    var stack: [Item] = []
+    if op == 1:
+        stack.push(names.values[names.at[key]])
+    match op:
+        case 2:
+            stack.push(names.values[names.at[key]])
+        case _:
+            ()
+    stack.len()
+
+fn assign_into_array_and_dict(names: Names, key: text) -> i64:
+    var stack: [Item] = [Item(num: 0, den: 1)]
+    var out: Dict<text, Item> = {}
+    stack[0] = names.values[names.at[key]]
+    out[key] = names.values[names.at[key]]
+    stack[0].num + out[key].num
+
+fn rich_push_and_mutate(names: RichNames, key: text) -> i64:
+    var stack: [RichItem] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].xs.push(1)
+    stack[0].xs.len()
+
+fn mut_elem_field(names: Names, i: i64) -> i64:
+    names.values[i].num = 99
+    names.values[i].num
+
+fn mut_values_push(names: Names) -> i64:
+    names.values.push(Item(num: 1, den: 1))
+    names.values.len()
+
+fn mut_dict_entry(names: Names, k: text) -> i64:
+    names.at[k] = 1
+    names.at[k]
+
+fn mut_val_alias_field(names: Names, i: i64) -> i64:
+    val entry = names.values[i]
+    entry.num = 99
+    entry.num
+
+fn pass_elem_to_unknown(names: Names, i: i64) -> i64:
+    unknown_helper(names.values[i])
+
+fn pass_list_to_unknown(names: Names) -> i64:
+    unknown_list_helper(names.values)
+
+fn return_elem(names: Names, i: i64) -> Item:
+    names.values[i]
+
+fn push_values_container(names: Names) -> i64:
+    var stacks: [[Item]] = []
+    stacks.push(names.values)
+    stacks.len()
+
+fn push_dict_container(names: Names) -> i64:
+    var dicts: [Dict<text, i64>] = []
+    dicts.push(names.at)
+    dicts.len()
+
+fn push_to_user_sink(names: Names, key: text, sink: UserSink) -> i64:
+    sink.push(names.values[names.at[key]])
+    sink.total
+
+fn push_deep_item(names: DeepNames) -> i64:
+    var stack: [DeepItem] = []
+    stack.push(names.values[0])
+    stack.len()
+
+fn push_opt_arr_item(names: OptArrNames) -> i64:
+    var stack: [OptArrItem] = []
+    stack.push(names.values[0])
+    stack.len()
+
+fn assign_mut_param(names: Names, mut out: Item) -> i64:
+    out = names.values[0]
+    out.num
+"""
+
+struct LoweredFixture:
+    hir: HirModule
+    mir: MirModule
+    field_order: Dict<text, [text]>
+    field_hir_type: Dict<text, [HirType]>
+
+var _FIXTURE: LoweredFixture? = None
+
+fn fixture() -> LoweredFixture:
+    if val cached = _FIXTURE:
+        return cached
+    val ast = parse_full_frontend(ENTRY_STORE_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ENTRY_STORE_PROGRAM, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = lowering.lower_module(hir)
+    val built = LoweredFixture(
+        hir: hir,
+        mir: mir,
+        field_order: lowering.struct_field_order,
+        field_hir_type: lowering.struct_field_hir_type
+    )
+    _FIXTURE = Some(built)
+    built
+
+fn ro_verdict(fn_name: text, param_layout: text) -> i64:
+    """1 = container read-only (entry container clone elided), 0 = entry clone kept, -1 = missing."""
+    val fx = fixture()
+    for f in fx.hir.functions.values():
+        if f.name == fn_name:
+            val first: HirParam = f.params[0]
+            val ok = rsf_param_is_container_read_only_v1(
+                f.body, first.symbol.id, fx.hir.symbols, param_layout,
+                fx.field_order, fx.field_hir_type
+            )
+            return if ok: 1 else: 0
+    -1
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+    count
+
+describe "struct param read-only elision for copied value-struct entry stores":
+    it "elides entry deep-clone of names.at and names.values in plain while copying the pushed Item":
+        step("Verify read-only verdict and MIR call/block counts for plain")
+        val fx = fixture()
+        expect(ro_verdict("plain", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "plain", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_calls(fx.mir, "plain", "rt_dict_new")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "plain", "m6_dictfield_clone")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "plain", "m6_arrfield_clone")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "plain", "arrcopy_body")).to_equal(0)
+        # 1 outer O(1) Names entry copy + 1 O(1) Item value copy at stack.push(...)
+        expect(count_mir_block_prefix(fx.mir, "plain", "structcopy_present")).to_equal(2)
+
+    it "elides entry container clones and still emits Item copy when pushed copy is mutated":
+        val fx = fixture()
+        expect(ro_verdict("push_then_mutate_copy", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "push_then_mutate_copy", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_calls(fx.mir, "push_then_mutate_copy", "rt_dict_new")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "push_then_mutate_copy", "m6_arrfield_clone")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "push_then_mutate_copy", "structcopy_present")).to_equal(2)
+
+    it "elides entry container clones for val alias, branch/match push, and index/dict stores":
+        val fx = fixture()
+        expect(ro_verdict("push_via_val_alias", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "push_via_val_alias", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "push_via_val_alias", "m6_arrfield_clone")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "push_via_val_alias", "structcopy_present")).to_equal(2)
+
+        expect(ro_verdict("push_in_branch_and_match", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "push_in_branch_and_match", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "push_in_branch_and_match", "m6_arrfield_clone")).to_equal(0)
+
+        expect(ro_verdict("assign_into_array_and_dict", "app.main::Names")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "assign_into_array_and_dict", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "assign_into_array_and_dict", "m6_arrfield_clone")).to_equal(0)
+        # 1 outer Names copy + 2 copied Item stores (stack[0] = ... and out[key] = ...)
+        expect(count_mir_block_prefix(fx.mir, "assign_into_array_and_dict", "structcopy_present")).to_equal(3)
+
+    it "deep-clones RichItem.xs at push sink without entry-cloning RichNames.at or all of RichNames.values":
+        val fx = fixture()
+        expect(ro_verdict("rich_push_and_mutate", "app.main::RichNames")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "rich_push_and_mutate", "rt_dict_keys")).to_equal(0)
+        expect(count_mir_calls(fx.mir, "rich_push_and_mutate", "rt_dict_new")).to_equal(0)
+        expect(count_mir_block_prefix(fx.mir, "rich_push_and_mutate", "arrcopy_body")).to_equal(0)
+        # Only the single pushed RichItem's xs:[i64] field is deep-cloned via rt_array_copy
+        expect(count_mir_block_prefix(fx.mir, "rich_push_and_mutate", "m6_arrfield_clone")).to_equal(1)
+        expect(count_mir_calls(fx.mir, "rich_push_and_mutate", "rt_array_copy")).to_equal(1)
+        expect(count_mir_block_prefix(fx.mir, "rich_push_and_mutate", "structcopy_present")).to_equal(2)
+
+    it "fails closed on every mutation, escape, spoofed sink, uncloned wrapper, and mut-param assign":
+        val fx = fixture()
+        expect(ro_verdict("mut_elem_field", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("mut_values_push", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("mut_dict_entry", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("mut_val_alias_field", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("pass_elem_to_unknown", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("pass_list_to_unknown", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("return_elem", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_values_container", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_dict_container", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_to_user_sink", "app.main::Names")).to_equal(0)
+        expect(ro_verdict("push_deep_item", "app.main::DeepNames")).to_equal(0)
+        expect(ro_verdict("push_opt_arr_item", "app.main::OptArrNames")).to_equal(0)
+        expect(ro_verdict("assign_mut_param", "app.main::Names")).to_equal(0)
+        # Confirm MIR still emits entry container clones on mutating/escaping functions
+        expect(count_mir_calls(fx.mir, "mut_elem_field", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "pass_elem_to_unknown", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_calls(fx.mir, "push_to_user_sink", "rt_dict_keys") > 0).to_equal(true)
+        expect(count_mir_block_prefix(fx.mir, "push_deep_item", "m6_arrfield_clone") > 0).to_equal(true)
+        expect(count_mir_block_prefix(fx.mir, "push_opt_arr_item", "m6_arrfield_clone") > 0).to_equal(true)

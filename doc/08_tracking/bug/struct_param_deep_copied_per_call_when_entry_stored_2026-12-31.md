@@ -2,7 +2,7 @@
 
 - **Id:** struct_param_deep_copied_per_call_when_entry_stored_2026-12-31
 - **Severity:** P1: programs get slower with the size of their data; `ormastes/simple-engineering` runs about 6 times slower
-- **Status:** open
+- **Status:** verification_pending
 
 A function takes a struct by value, reads one entry of its list and pushes that entry on a list of its own. rc.91 clones
 every container of the struct at each call. rc.89 does not.
@@ -69,3 +69,28 @@ fn main():
         for i in 0..1000: total = total + plain(names, "v5")
         print "{n}: {(rt_time_now_unix_micros() - start) / 1000} ms, {total}"
 ```
+
+## Fix and Verification (Wave 5F-55b, 2026-12-31, linux-x86_64)
+
+- Updated `rsf_param_is_container_read_only_v1` and private helpers in
+  `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl` to:
+  1. Resolve `Index`, `Unwrap`, `NullCoalesce`, qualified struct layouts, and
+     single-assignment local types (`inferred_sym_types`).
+  2. Recognize M6 value-struct copying sinks (builtin `Array`/`Slice` `push` /
+     `insert` on non-trait slots, plain non-`mut`-param `Assign` to
+     struct/array/dict/field slots, `DictLit` value, `TupleLit`) when storing a
+     direct place read (`Var`/`Field`/`Index`, never bare `target_id`) of a
+     concrete non-generic value `struct` whose fields are recursively
+     M6-deep-copyable (`copy_struct_value_recursive(..., clone_containers = true)`
+     within `m6_array_copy_depth < 2`, excluding uncloned `Optional`/`Result`/`Enum`/`Any`/`Trait` fields).
+  3. Preserve strict fail-closed rejection on every mutation, non-copying
+     return/call escape, container-handle store, spoofed user-class `.push`,
+     uncloned wrapper field, deep container beyond depth 2, and `mut` parameter
+     assignment.
+- Added MIR lowering unit spec
+  `test/01_unit/compiler/50.mir/struct_param_entry_store_clone_elision_spec.spl`
+  proving `plain` emits 0 `rt_dict_keys` / `rt_dict_new` / `m6_arrfield_clone` /
+  `arrcopy_body` while still emitting the `Item` value copy at `stack.push(...)`,
+  and proving `RichItem(xs: [i64])` deep-clones only the pushed `RichItem.xs`.
+- Status stays `verification_pending` until a rebuilt Stage-2 (`S2_V4`) compiler
+  measures the live native 4000-entry `plain` reproducer timing.
