@@ -20,7 +20,8 @@ use super::heap::{
     HeapHeader, HeapInt, HeapObjectType, HeapUInt, HeapUnit,
 };
 use super::objects::{
-    enum_new_with_flags, rt_object_field_set, rt_object_new, RuntimeEnum, RuntimeObject, RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    enum_new_with_flags, enum_payload_is_raw_f64, rt_object_field_set, rt_object_new, RuntimeEnum, RuntimeObject,
+    RT_ENUM_FLAG_RAW_F64_PAYLOAD,
 };
 use super::transfer::{RuntimeEncodedCopy, RuntimeTransferEnvelopeV1, RuntimeTransferPacket, TransferDomain};
 use super::value_struct_layout::{
@@ -125,7 +126,36 @@ enum ChannelGraphNode {
         raw_bytes: Vec<u8>,
         tagged_fields: Vec<(u32, ChannelGraphNode)>,
     },
-    ChannelHandle(u64),
+    ChannelHandle {
+        raw: u64,
+        channel_id: u64,
+    },
+}
+
+struct MaterializedRollback {
+    heap_values: Vec<RuntimeValue>,
+    struct_ptrs: Vec<*mut u8>,
+}
+
+impl MaterializedRollback {
+    fn new() -> Self {
+        Self {
+            heap_values: Vec::new(),
+            struct_ptrs: Vec::new(),
+        }
+    }
+
+    fn rollback(self) {
+        // Free parent containers before children so container slot releases run
+        // while child headers are still registered, and release any materialized
+        // Cranelift value-struct blocks via `rt_free`.
+        for rv in self.heap_values {
+            free_transient_heap(rv);
+        }
+        for ptr in self.struct_ptrs {
+            super::sffi::memory::rt_free(ptr);
+        }
+    }
 }
 
 struct RuntimeChannelGraph {
@@ -153,15 +183,11 @@ impl RuntimeChannelGraph {
         if self.envelope.target_domain() != target {
             return None;
         }
-        let mut created = Vec::new();
-        match materialize_graph_node(&self.root, &mut created) {
+        let mut rollback = MaterializedRollback::new();
+        match materialize_graph_node(&self.root, &mut rollback) {
             Some(value) => Some(value),
             None => {
-                // Free parents before children so container slot releases run
-                // while child headers are still registered.
-                for rv in created {
-                    free_transient_heap(rv);
-                }
+                rollback.rollback();
                 None
             }
         }
@@ -207,8 +233,11 @@ fn encode_graph_node(
             Some(ChannelGraphNode::String(bytes))
         }
         HeapObjectType::Channel => {
-            channel_state(value)?;
-            Some(ChannelGraphNode::ChannelHandle(value.to_raw()))
+            let (_, channel_id) = channel_state(value)?;
+            Some(ChannelGraphNode::ChannelHandle {
+                raw: value.to_raw(),
+                channel_id,
+            })
         }
         HeapObjectType::Unit => {
             let addr = value.as_heap_ptr() as usize;
@@ -379,11 +408,12 @@ fn encode_graph_node(
                     with_typed_ptr::<RuntimeEnum, _>(value, HeapObjectType::Enum, |ptr| unsafe {
                         ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
                     })?;
-                let encoded_payload = if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
-                    EncodedEnumPayload::RawF64(payload.to_raw())
-                } else {
-                    EncodedEnumPayload::Value(Box::new(encode_graph_node(payload, depth + 1, visiting, budget)?))
-                };
+                let encoded_payload =
+                    if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 || enum_payload_is_raw_f64(enum_id, discriminant) {
+                        EncodedEnumPayload::RawF64(payload.to_raw())
+                    } else {
+                        EncodedEnumPayload::Value(Box::new(encode_graph_node(payload, depth + 1, visiting, budget)?))
+                    };
                 Some(ChannelGraphNode::Enum {
                     enum_id,
                     discriminant,
@@ -442,7 +472,7 @@ fn encode_value_struct_node(
                     ValueStructFieldKind::Char => {
                         let raw_word = unsafe { read_struct_u64(base, field.byte_offset) };
                         let rv = RuntimeValue::from_raw(raw_word);
-                        if rv.heap_type() == Some(HeapObjectType::String) {
+                        if registered_heap_type(rv) == Some(HeapObjectType::String) {
                             let encoded = encode_graph_node(rv, depth + 1, visiting, budget)?;
                             tagged_fields.push((field.byte_offset, encoded));
                         }
@@ -498,7 +528,8 @@ fn encode_value_struct_node(
                     if rv.tag() == super::tags::TAG_HEAP
                         && (registered_heap_type(rv).is_some()
                             || lookup_value_struct(rv).is_some()
-                            || lookup_raw_value_struct_info(rv).is_some())
+                            || lookup_raw_value_struct_info(rv).is_some()
+                            || rt_struct_type_id_of(rv) != 0)
                     {
                         let encoded = encode_graph_node(rv, depth + 1, visiting, budget)?;
                         tagged_fields.push((off, encoded));
@@ -517,7 +548,7 @@ fn encode_value_struct_node(
     result
 }
 
-fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValue>) -> Option<RuntimeValue> {
+fn materialize_graph_node(node: &ChannelGraphNode, rollback: &mut MaterializedRollback) -> Option<RuntimeValue> {
     match node {
         ChannelGraphNode::Inline(bits) => {
             let rv = RuntimeValue::from_raw(*bits);
@@ -526,7 +557,7 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
         ChannelGraphNode::Float(bits) => {
             let rv = RuntimeValue::from_float(f64::from_bits(*bits));
             if rv.is_heap() {
-                created.push(rv);
+                rollback.heap_values.push(rv);
             }
             Some(rv)
         }
@@ -535,13 +566,13 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !rv.is_heap() {
                 return None;
             }
-            created.push(rv);
+            rollback.heap_values.push(rv);
             Some(rv)
         }
         ChannelGraphNode::Int(v) => {
             let rv = RuntimeValue::from_int(*v);
             if rv.is_heap() {
-                created.push(rv);
+                rollback.heap_values.push(rv);
             }
             Some(rv)
         }
@@ -550,16 +581,16 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !rv.is_heap() {
                 return None;
             }
-            created.push(rv);
+            rollback.heap_values.push(rv);
             Some(rv)
         }
         ChannelGraphNode::Unit { type_id, inner } => {
-            let inner_val = materialize_graph_node(inner, created)?;
+            let inner_val = materialize_graph_node(inner, rollback)?;
             let rv = RuntimeValue::from_unit(*type_id, inner_val);
             if !rv.is_heap() {
                 return None;
             }
-            created.push(rv);
+            rollback.heap_values.push(rv);
             Some(rv)
         }
         ChannelGraphNode::ByteArray(bytes) => {
@@ -567,7 +598,7 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !rv.is_heap() {
                 return None;
             }
-            created.push(rv);
+            rollback.heap_values.push(rv);
             Some(rv)
         }
         ChannelGraphNode::WordArray { words, flags } => {
@@ -575,7 +606,7 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !rv.is_heap() {
                 return None;
             }
-            created.push(rv);
+            rollback.heap_values.push(rv);
             Some(rv)
         }
         ChannelGraphNode::Array(elems) => {
@@ -583,9 +614,9 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !arr.is_heap() {
                 return None;
             }
-            created.push(arr);
+            rollback.heap_values.push(arr);
             for elem_node in elems {
-                let elem = materialize_graph_node(elem_node, created)?;
+                let elem = materialize_graph_node(elem_node, rollback)?;
                 if !rt_array_push(arr, elem) {
                     return None;
                 }
@@ -600,9 +631,9 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !tup.is_heap() {
                 return None;
             }
-            created.push(tup);
+            rollback.heap_values.push(tup);
             for (idx, elem_node) in elems.iter().enumerate() {
-                let elem = materialize_graph_node(elem_node, created)?;
+                let elem = materialize_graph_node(elem_node, rollback)?;
                 if !rt_tuple_set(tup, idx as u64, elem) {
                     return None;
                 }
@@ -614,10 +645,10 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !dict.is_heap() {
                 return None;
             }
-            created.push(dict);
+            rollback.heap_values.push(dict);
             for (k_node, v_node) in entries {
-                let k = materialize_graph_node(k_node, created)?;
-                let v = materialize_graph_node(v_node, created)?;
+                let k = materialize_graph_node(k_node, rollback)?;
+                let v = materialize_graph_node(v_node, rollback)?;
                 if !rt_dict_set(dict, k, v) {
                     return None;
                 }
@@ -629,9 +660,9 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             if !obj.is_heap() {
                 return None;
             }
-            created.push(obj);
+            rollback.heap_values.push(obj);
             for (idx, f_node) in fields.iter().enumerate() {
-                let f = materialize_graph_node(f_node, created)?;
+                let f = materialize_graph_node(f_node, rollback)?;
                 if !rt_object_field_set(obj, idx as u32, f) {
                     return None;
                 }
@@ -646,13 +677,13 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
         } => {
             let materialized_payload = match payload {
                 EncodedEnumPayload::RawF64(bits) => RuntimeValue::from_raw(*bits),
-                EncodedEnumPayload::Value(inner) => materialize_graph_node(inner, created)?,
+                EncodedEnumPayload::Value(inner) => materialize_graph_node(inner, rollback)?,
             };
             let e = enum_new_with_flags(*enum_id, *discriminant, materialized_payload, *flags);
             if !e.is_heap() {
                 return None;
             }
-            created.push(e);
+            rollback.heap_values.push(e);
             Some(e)
         }
         ChannelGraphNode::ValueStruct {
@@ -662,16 +693,18 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             tagged_fields,
         } => {
             // Materialize every child field before allocating the struct block
-            // so a partial failure never leaks an unfreed struct allocation.
+            // and track the allocated raw block in rollback so any failure in a
+            // sibling/enclosing node releases it cleanly without leaking.
             let mut materialized_fields = Vec::with_capacity(tagged_fields.len());
             for (offset, field_node) in tagged_fields {
-                let fv = materialize_graph_node(field_node, created)?;
+                let fv = materialize_graph_node(field_node, rollback)?;
                 materialized_fields.push((*offset, fv));
             }
             let ptr = unsafe { alloc_value_struct_raw(raw_bytes.len(), *layout_desc, *nominal_type_id) };
             if ptr.is_null() {
                 return None;
             }
+            rollback.struct_ptrs.push(ptr);
             unsafe {
                 if !raw_bytes.is_empty() {
                     std::ptr::copy_nonoverlapping(raw_bytes.as_ptr(), ptr, raw_bytes.len());
@@ -683,10 +716,10 @@ fn materialize_graph_node(node: &ChannelGraphNode, created: &mut Vec<RuntimeValu
             }
             Some(RuntimeValue::from_raw((ptr as u64) | super::tags::TAG_HEAP))
         }
-        ChannelGraphNode::ChannelHandle(raw) => {
+        ChannelGraphNode::ChannelHandle { raw, channel_id } => {
             let rv = RuntimeValue::from_raw(*raw);
-            channel_state(rv)?;
-            Some(rv)
+            let (_, actual_id) = channel_state(rv)?;
+            (actual_id == *channel_id).then_some(rv)
         }
     }
 }
@@ -831,14 +864,20 @@ pub extern "C" fn rt_channel_send_checked(channel: RuntimeValue, value: RuntimeV
     };
 
     let result = match state.sender.lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(sender) => match sender.try_send(packet) {
-                Ok(()) => CHANNEL_SEND_ACCEPTED,
-                Err(TrySendError::Full(_)) => CHANNEL_SEND_FULL,
-                Err(TrySendError::Disconnected(_)) => CHANNEL_SEND_CLOSED,
-            },
-            None => CHANNEL_SEND_CLOSED,
-        },
+        Ok(guard) => {
+            if state.closed.load(Ordering::Acquire) {
+                CHANNEL_SEND_CLOSED
+            } else {
+                match guard.as_ref() {
+                    Some(sender) => match sender.try_send(packet) {
+                        Ok(()) => CHANNEL_SEND_ACCEPTED,
+                        Err(TrySendError::Full(_)) => CHANNEL_SEND_FULL,
+                        Err(TrySendError::Disconnected(_)) => CHANNEL_SEND_CLOSED,
+                    },
+                    None => CHANNEL_SEND_CLOSED,
+                }
+            }
+        }
         Err(_) => CHANNEL_SEND_CLOSED,
     };
     result
@@ -869,20 +908,25 @@ fn channel_pop_checked(channel: RuntimeValue, out: *mut i64, blocking: bool) -> 
 
     // Always try nonblocking dequeue first so buffered messages still drain in
     // FIFO order after `rt_channel_close` while leaving `*out` untouched on
-    // non-present statuses.
+    // non-present statuses. When `closed` becomes visible after an initial
+    // `Empty`, re-check `try_recv()` once because `rt_channel_close` drops
+    // `sender` BEFORE setting `closed` with Release semantics.
     let packet = match guard.try_recv() {
         Ok(packet) => Some(packet),
         Err(TryRecvError::Disconnected) => return CHANNEL_RECV_CLOSED,
         Err(TryRecvError::Empty) => {
             if state.closed.load(Ordering::Acquire) {
-                return CHANNEL_RECV_CLOSED;
-            }
-            if !blocking {
+                match guard.try_recv() {
+                    Ok(packet) => Some(packet),
+                    Err(_) => return CHANNEL_RECV_CLOSED,
+                }
+            } else if !blocking {
                 return CHANNEL_RECV_EMPTY;
-            }
-            match guard.recv_timeout(Duration::from_secs(30)) {
-                Ok(packet) => Some(packet),
-                Err(_) => return CHANNEL_RECV_CLOSED,
+            } else {
+                match guard.recv_timeout(Duration::from_secs(30)) {
+                    Ok(packet) => Some(packet),
+                    Err(_) => return CHANNEL_RECV_CLOSED,
+                }
             }
         }
     };
@@ -935,7 +979,7 @@ pub extern "C" fn rt_channel_recv(channel: RuntimeValue) -> RuntimeValue {
         Err(TryRecvError::Disconnected) => None,
         Err(TryRecvError::Empty) => {
             if state.closed.load(Ordering::Acquire) {
-                None
+                guard.try_recv().ok()
             } else {
                 guard.recv_timeout(Duration::from_secs(30)).ok()
             }
@@ -989,7 +1033,7 @@ pub extern "C" fn rt_channel_recv_timeout(channel: RuntimeValue, timeout_ms: i64
         Err(TryRecvError::Disconnected) => None,
         Err(TryRecvError::Empty) => {
             if state.closed.load(Ordering::Acquire) {
-                None
+                guard.try_recv().ok()
             } else {
                 guard.recv_timeout(timeout).ok()
             }
@@ -1006,9 +1050,15 @@ pub extern "C" fn rt_channel_close(channel: RuntimeValue) {
     let Some((state, _)) = channel_state(channel) else {
         return;
     };
-    state.closed.store(true, Ordering::Release);
+    // Drop `sender` BEFORE publishing `closed = true` under the sender lock so
+    // every admitted send happens-before `closed.store(true, Release)` and
+    // concurrent receivers can never observe `closed == true` ahead of an
+    // admitted message.
     if let Ok(mut sender) = state.sender.lock() {
         sender.take();
+        state.closed.store(true, Ordering::Release);
+    } else {
+        state.closed.store(true, Ordering::Release);
     };
 }
 
@@ -1897,5 +1947,187 @@ mod tests {
         assert_eq!(rt_array_free_deep(recv_items), 1);
         rt_channel_free(ch);
         unregister_value_struct_layout(TEST_TYPE_ID);
+    }
+
+    #[test]
+    fn test_channel_concurrent_send_close_recv_zero_lost_messages() {
+        use crate::value::collections::{rt_array_free_deep, rt_array_get, rt_array_len};
+        use std::sync::atomic::AtomicUsize;
+
+        for round in 0..200usize {
+            let ch = rt_channel_new();
+            let raw = ch.to_raw();
+            let admitted = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(3));
+
+            let send_admitted = Arc::clone(&admitted);
+            let send_barrier = Arc::clone(&barrier);
+            let sender = thread::spawn(move || {
+                let channel = RuntimeValue::from_raw(raw);
+                send_barrier.wait();
+                for k in 0..16i64 {
+                    let xs = rt_array_new(2);
+                    assert!(rt_array_push(xs, RuntimeValue::from_int(round as i64)));
+                    assert!(rt_array_push(xs, RuntimeValue::from_int(k)));
+                    let ok = rt_channel_send(channel, xs);
+                    rt_array_free(xs);
+                    if ok == 1 {
+                        send_admitted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            });
+
+            let close_barrier = Arc::clone(&barrier);
+            let closer = thread::spawn(move || {
+                let channel = RuntimeValue::from_raw(raw);
+                close_barrier.wait();
+                if round % 3 == 0 {
+                    thread::yield_now();
+                }
+                rt_channel_close(channel);
+            });
+
+            barrier.wait();
+            let mut received = 0usize;
+            loop {
+                let got = match round % 3 {
+                    0 => rt_channel_recv(ch),
+                    1 => rt_channel_recv_timeout(ch, 5_000),
+                    _ => {
+                        let mut out: i64 = 0;
+                        if rt_channel_recv_checked(ch, &mut out) == CHANNEL_RECV_PRESENT {
+                            RuntimeValue::from_raw(out as u64)
+                        } else {
+                            RuntimeValue::NIL
+                        }
+                    }
+                };
+                if got.is_nil() {
+                    break;
+                }
+                assert_eq!(rt_array_len(got), 2);
+                assert_eq!(rt_array_get(got, 0).as_int(), round as i64);
+                assert_eq!(rt_array_free_deep(got), 1);
+                received += 1;
+            }
+
+            sender.join().unwrap();
+            closer.join().unwrap();
+            assert_eq!(
+                received,
+                admitted.load(Ordering::Acquire),
+                "round {round}: lost admitted message during concurrent send/close/recv"
+            );
+            rt_channel_free(ch);
+        }
+    }
+
+    #[test]
+    fn test_channel_rejects_class_pointer_inside_auto_value_struct() {
+        use crate::value::value_struct_layout::alloc_typed_struct_raw;
+
+        const CLASS_TYPE_ID: i64 = 0x0043_4C53_0001;
+        let ch = rt_channel_new();
+
+        // Allocate a registered class block (`RT_BASIC_CLASS_HEADER`, not a value struct).
+        let class_ptr = unsafe { alloc_typed_struct_raw(16, CLASS_TYPE_ID) };
+        assert!(!class_ptr.is_null());
+        let class_val = RuntimeValue::from_raw((class_ptr as u64) | super::super::tags::TAG_HEAP);
+        assert_eq!(rt_struct_type_id_of(class_val), CLASS_TYPE_ID);
+        assert!(lookup_value_struct(class_val).is_none());
+        assert!(lookup_raw_value_struct_info(class_val).is_none());
+
+        // Unnamed ValueStruct (`nominal_type_id == 0`, `layout_desc == 0` -> `RT_SFIELD_AUTO`)
+        // holding the mutable class pointer must fail closed with UnsupportedTransfer (3).
+        let struct_ptr = unsafe { alloc_value_struct_raw(16, 0, 0) };
+        assert!(!struct_ptr.is_null());
+        unsafe {
+            write_struct_u64(struct_ptr as usize, 0, class_val.to_raw());
+            write_struct_u64(struct_ptr as usize, 8, 42);
+        }
+        let struct_val = RuntimeValue::from_raw((struct_ptr as u64) | super::super::tags::TAG_HEAP);
+        assert_eq!(rt_channel_send_checked(ch, struct_val), CHANNEL_SEND_UNSUPPORTED_TRANSFER);
+        assert_eq!(rt_channel_send(ch, struct_val), 0);
+
+        // Replacing the class pointer with a valid string in the same RT_SFIELD_AUTO slot succeeds.
+        let s = rt_string_new(b"auto-struct-ok".as_ptr(), 14);
+        unsafe {
+            write_struct_u64(struct_ptr as usize, 0, s.to_raw());
+        }
+        assert_eq!(rt_channel_send_checked(ch, struct_val), CHANNEL_SEND_ACCEPTED);
+        let received = rt_channel_try_recv(ch);
+        assert!(received.is_heap());
+        let recv_base = (received.to_raw() as usize) & !7usize;
+        let recv_s = RuntimeValue::from_raw(unsafe { read_struct_u64(recv_base, 0) });
+        let bytes = with_typed_ptr::<RuntimeString, _>(recv_s, HeapObjectType::String, |p| unsafe {
+            (*p).as_bytes().to_vec()
+        })
+        .expect("received string field");
+        assert_eq!(bytes, b"auto-struct-ok");
+
+        free_transient_heap(s);
+        free_transient_heap(recv_s);
+        super::super::sffi::memory::rt_free(struct_ptr);
+        super::super::sffi::memory::rt_free(recv_base as *mut u8);
+        super::super::sffi::memory::rt_free(class_ptr);
+        rt_channel_free(ch);
+    }
+
+    #[test]
+    fn test_channel_handle_aba_enum_registered_raw_f64_and_struct_rollback() {
+        use crate::value::objects::{rt_enum_new, rt_enum_payload, rt_enum_register_raw_f64_payload};
+
+        // P2-1: ChannelHandle verifies channel_id to prevent ABA reuse.
+        let ch_outer = rt_channel_new();
+        let ch_inner = rt_channel_new();
+        let inner_id = rt_channel_id(ch_inner) as u64;
+        let inner_raw = ch_inner.to_raw();
+
+        assert_eq!(rt_channel_send_checked(ch_outer, ch_inner), CHANNEL_SEND_ACCEPTED);
+        assert_eq!(rt_channel_try_recv(ch_outer).to_raw(), inner_raw);
+
+        // Simulate ABA: construct a graph targeting `ch_inner`'s raw address with a stale channel_id.
+        let stale_graph = RuntimeChannelGraph {
+            envelope: RuntimeTransferEnvelopeV1::encoded_copy(TransferDomain::Parent, TransferDomain::Thread).unwrap(),
+            root: ChannelGraphNode::ChannelHandle {
+                raw: inner_raw,
+                channel_id: inner_id + 999_999,
+            },
+        };
+        assert!(stale_graph.materialize_for_target(TransferDomain::Thread).is_none());
+
+        // P2-2: Registered raw-f64 enum without header flag preserves raw bits even when low bits == TAG_HEAP (0b001).
+        const RAW_F64_ENUM_ID: u32 = 910_594;
+        const RAW_F64_DISC: u32 = 7;
+        rt_enum_register_raw_f64_payload(RAW_F64_ENUM_ID, RAW_F64_DISC);
+        let raw_f64_bits: u64 = 0x3ff4_0000_0000_0001; // low 3 bits == 0b001 (TAG_HEAP)
+        let e = rt_enum_new(RAW_F64_ENUM_ID, RAW_F64_DISC, RuntimeValue::from_raw(raw_f64_bits));
+        assert_eq!(rt_channel_send_checked(ch_outer, e), CHANNEL_SEND_ACCEPTED);
+        free_transient_heap(e);
+        let got_e = rt_channel_try_recv(ch_outer);
+        assert_eq!(rt_enum_payload(got_e).to_raw(), raw_f64_bits);
+        free_transient_heap(got_e);
+
+        // P2-3: Partial materialization failure rolls back previously allocated ValueStruct blocks.
+        const ROLLBACK_TYPE_ID: i64 = 0x0052_4F4C_4C42;
+        let failing_graph = RuntimeChannelGraph {
+            envelope: RuntimeTransferEnvelopeV1::encoded_copy(TransferDomain::Parent, TransferDomain::Thread).unwrap(),
+            root: ChannelGraphNode::Array(vec![
+                ChannelGraphNode::ValueStruct {
+                    nominal_type_id: ROLLBACK_TYPE_ID,
+                    layout_desc: 0,
+                    raw_bytes: vec![0u8; 16],
+                    tagged_fields: vec![],
+                },
+                ChannelGraphNode::ChannelHandle {
+                    raw: inner_raw,
+                    channel_id: inner_id + 1,
+                },
+            ]),
+        };
+        assert!(failing_graph.materialize_for_target(TransferDomain::Thread).is_none());
+
+        rt_channel_free(ch_inner);
+        rt_channel_free(ch_outer);
     }
 }
