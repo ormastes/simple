@@ -2,6 +2,7 @@
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/checked_optional_sites_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
 # @tag: unit, compiler, mir, llvm
@@ -24,6 +25,9 @@ Verifies:
 3. Negative cases (`nums[0].char_code_at(0)`, `nums[0].ord()`, `nums[0].byte_at(0)`,
    `nums[0].byte_len()`, `nums[0].char_count()`, and `n.char_code_at(0)` on `i64`)
    are STILL rejected with the exact fatal MIR lowering error.
+4. A `char?` that was compared with None before the call is read as its `char`;
+   without a check that covers the call it stays rejected.
+5. `fn is_empty(c: char)`, `len` and `length` of the program win over the builtin.
 """
 
 use std.spec.{describe, context, it, expect}
@@ -85,6 +89,53 @@ fn lower_text_index_probe(src: text, switch_val: text, emit_llvm: bool) -> TextI
         first_mir_error: first_mir,
         llvm_ir: ir
     )
+
+fn native_output(src: text) -> text:
+    """What the compiled program prints and its exit code, or why there is none."""
+    val rep = lower_text_index_probe(src, "", true)
+    if rep.hir_error_count != 0 or rep.mir_error_count != 0:
+        return "refused: hir={rep.first_hir_error} mir={rep.first_mir_error}"
+    val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+    val rt_objs = compile_runtime_objects(false, 2, false, clang_bin).unwrap()
+    val work_dir = "build/test/text_index_cca_{getpid()}_{time_now_unix_micros()}"
+    val _dir = dir_create_all(work_dir)
+    val _probe = file_write(work_dir + "/probe.ll", rep.llvm_ir)
+    val _entry = file_write(work_dir + "/entry.ll", generate_entry_point_ir("text_index_cca"))
+    var link_args: [text] = ["-O1", "-Wno-override-module", work_dir + "/probe.ll", work_dir + "/entry.ll"]
+    for obj in rt_objs: link_args.push(obj)
+    for flag in ["-Wl,--allow-multiple-definition", "-lm", "-lpthread", "-ldl", "-o", work_dir + "/probe"]: link_args.push(flag)
+    val (_cout, cerr, ccode) = process_run_timeout(clang_bin, link_args, 120000)
+    if ccode != 0:
+        return "clang: {cerr}"
+    val (nout, nerr, ncode) = process_run_timeout("./" + work_dir + "/probe", [], 30000)
+    "{nout}{nerr}exit={ncode}"
+
+fn checked_methods_src(method: text, args: text) -> text:
+    """`method` on a `char?` after each kind of check; a missing char gives -1."""
+    """
+fn inside(o: char?) -> i64:
+    if o != None:
+        return o.METHOD
+    -1
+
+fn early(o: char?) -> i64:
+    if o == None:
+        return -1
+    o.METHOD
+
+fn from_get(cs: [char], i: i64) -> i64:
+    val o = cs.get(i)
+    if o != None:
+        return o.METHOD
+    -1
+
+fn main() -> i64:
+    val s = "é7"
+    val cs: [char] = [s[0], s[1]]
+    val o: char? = s[0]
+    print "{inside(o)} {inside(None)} {early(o)} {early(None)} {from_get(cs, 1)} {from_get(cs, 9)}"
+    0
+""".replace("METHOD", "{method}({args})")
 
 describe "indexed text and char receivers for char_code_at/ord/byte_at/byte_len/char_count":
     context "positive cases under default-ON SIMPLE_TEXT_INDEX_CHAR":
@@ -446,3 +497,186 @@ fn main() -> i64:
 """
             val rep_opt_emp = lower_text_index_probe(src_opt_emp, "", false)
             expect(rep_opt_emp.mir_error_count > 0).to_equal(true)
+
+    context "a char? that was checked against None":
+        it "reads the char for every char method and never for an absent one":
+            expect(native_output(checked_methods_src("ord", ""))).to_equal("233 -1 233 -1 55 -1\nexit=0")
+            expect(native_output(checked_methods_src("char_code_at", "0"))).to_equal("233 -1 233 -1 55 -1\nexit=0")
+            expect(native_output(checked_methods_src("byte_at", "0"))).to_equal("195 -1 195 -1 55 -1\nexit=0")
+            expect(native_output(checked_methods_src("byte_len", ""))).to_equal("2 -1 2 -1 1 -1\nexit=0")
+            expect(native_output(checked_methods_src("char_count", ""))).to_equal("1 -1 1 -1 1 -1\nexit=0")
+            expect(native_output(checked_methods_src("len", ""))).to_equal("1 -1 1 -1 1 -1\nexit=0")
+            expect(native_output(checked_methods_src("length", ""))).to_equal("1 -1 1 -1 1 -1\nexit=0")
+            val answers = checked_methods_src("is_empty", "").replace("-> i64:\n    if", "-> bool:\n    if").replace("i: i64) -> i64", "i: i64) -> bool").replace("-1", "true")
+            expect(native_output(answers)).to_equal("false true false true false true\nexit=0")
+            val digits = checked_methods_src("to_digit", "").replace("to_digit()", "to_digit() ?? 99")
+            expect(native_output(digits)).to_equal("99 -1 99 -1 7 -1\nexit=0")
+
+        it "follows and, or, not, elif, match, loops, fields and elements":
+            val src = """
+struct Scan:
+    c: char?
+
+fn a_and(o: char?, p: char?) -> i64:
+    if o != None and p != None:
+        return o.ord() * 1000 + p.ord()
+    -1
+
+fn a_or(o: char?, p: char?) -> i64:
+    if o == None or p == None:
+        return -1
+    o.ord() * 1000 + p.ord()
+
+fn a_is(o: char?) -> i64:
+    if o.is_some() and o.ord() > 64:
+        return o.byte_len()
+    if not o.is_none():
+        return o.char_code_at(0)
+    -1
+
+fn a_chain(o: char?, n: i64) -> i64:
+    if n == 0:
+        return 0
+    elif o == None:
+        return -1
+    elif n == 1:
+        return o.ord()
+    else:
+        return o.ord() + 1
+
+fn a_match(o: char?) -> i64:
+    match o:
+        case None: return -1
+        case _: return o.ord()
+
+fn a_field(s: Scan) -> i64:
+    if s.c != None:
+        return s.c.ord()
+    -1
+
+fn a_index(os: [char?], i: i64) -> i64:
+    if os[i] != None:
+        return os[i].ord()
+    -1
+
+fn a_loop(cs: [char]) -> i64:
+    var sum = 0
+    var i = 0
+    while true:
+        val o = cs.get(i)
+        if o == None:
+            break
+        sum = sum + o.ord()
+        i = i + 1
+    sum
+
+fn a_cont(os: [char?]) -> i64:
+    var sum = 0
+    for o in os:
+        if o == None:
+            continue
+        sum = sum + o.ord()
+    sum
+
+fn a_panic(o: char?) -> i64:
+    if o == None:
+        panic("no char")
+    o.ord()
+
+fn a_lambda(o: char?) -> i64:
+    if o != None:
+        val f: fn(i64) -> i64 = \n: o.ord() + n
+        return f(1)
+    -1
+
+fn a_reassign(cs: [char]) -> i64:
+    var o = cs.get(0)
+    if o == None:
+        return -1
+    o = cs.get(1)
+    if o != None:
+        return o.ord()
+    -2
+
+fn main() -> i64:
+    val s = "Az"
+    val o: char? = s[0]
+    val p: char? = s[1]
+    val n: char? = None
+    val cs: [char] = [s[0], s[1]]
+    val os: [char?] = [o, n, p]
+    print "and={a_and(o, p)} {a_and(o, n)} or={a_or(o, p)} {a_or(n, p)}"
+    print "is={a_is(o)} {a_is(n)} chain={a_chain(o, 1)} {a_chain(o, 2)} {a_chain(n, 1)} match={a_match(o)} {a_match(n)}"
+    print "field={a_field(Scan(c: o))} {a_field(Scan(c: n))} index={a_index(os, 0)} {a_index(os, 1)} {a_index(os, 2)}"
+    print "loop={a_loop(cs)} cont={a_cont(os)} panic={a_panic(o)} lambda={a_lambda(o)} {a_lambda(n)} re={a_reassign(cs)} {a_reassign([s[0]])}"
+    0
+"""
+            expect(native_output(src)).to_equal("and=65122 -1 or=65122 -1\nis=1 -1 chain=65 66 -1 match=65 -1\nfield=65 -1 index=65 -1 122\nloop=187 cont=187 panic=65 lambda=66 -1 re=122 -2\nexit=0")
+
+        it "refuses a call that the check does not cover":
+            val bodies: [text] = [
+                "    if o != None:\n        return 1\n    o.ord()",
+                "    val r = o.ord()\n    if o == None:\n        return 0\n    r",
+                "    if p != None:\n        return o.ord()\n    0",
+                "    if o != None or p != None:\n        return o.ord()\n    0",
+                "    var q = o\n    if q == None:\n        return 0\n    q = p\n    q.ord()",
+                "    var q = o\n    var n = 0\n    if q != None:\n        for i in 0..2:\n            n = n + q.ord()\n            q = p\n    n"
+            ]
+            for body in bodies:
+                val rep = lower_text_index_probe("fn bad(o: char?, p: char?) -> i64:\n" + body + "\n\nfn main() -> i64:\n    bad(None, None)\n", "", false)
+                expect(rep.first_mir_error).to_contain("ord receiver is not text")
+
+    context "a function of the program with the name of a char method":
+        it "calls is_empty, len and length with a char parameter":
+            val src = """
+fn is_empty(c: char) -> bool:
+    c == 'A'
+
+fn len(c: char) -> i64:
+    700 + c.ord()
+
+fn length(c: char) -> i64:
+    800 + c.ord()
+
+fn checked(o: char?) -> i64:
+    if o != None:
+        return o.len()
+    -1
+
+fn main() -> i64:
+    val s = "Az"
+    val c: char = s[0]
+    print "{s[0].is_empty()} {s[1].is_empty()} {c.is_empty()} {s[0].len()} {c.len()} {s[1].length()} {c.length()} {checked(s[1])}"
+    0
+"""
+            expect(native_output(src)).to_equal("true false true 765 765 922 865 822\nexit=0")
+
+        it "calls is_empty and len of an `impl char`":
+            val src = """
+impl char:
+    fn is_empty() -> bool:
+        true
+
+    fn len() -> i64:
+        777
+
+fn main() -> i64:
+    val s = "Az"
+    val c: char = s[0]
+    print "{s[0].is_empty()} {c.is_empty()} {s[0].len()} {c.len()}"
+    0
+"""
+            expect(native_output(src)).to_equal("true true 777 777\nexit=0")
+
+        it "keeps the builtin when the function takes a text":
+            val src = """
+fn is_empty(s: text) -> bool:
+    true
+
+fn main() -> i64:
+    val s = "Az"
+    val c: char = s[0]
+    print "{s[0].is_empty()} {c.is_empty()}"
+    0
+"""
+            expect(native_output(src)).to_equal("false false\nexit=0")
