@@ -62,6 +62,64 @@ describe "Seed u64 index unsigned bounds prevention":
         reals[1u64] = 9.5
         expect(reals[-1]).to_equal(9.5)
 
+    it "boxes high u64 values >= 2^60 on unpacked arrays without sign-flipping across interpreter, JIT, and native":
+        val n: i64 = 4
+        var rep: [u64] = [0u64; n]
+        val v60: u64 = 1152921504606846976u64
+        val v63: u64 = 9223372036854775808u64
+        val vf0: u64 = 17293822569102704640u64
+        val umax: u64 = 18446744073709551615u64
+        rep[0u64] = umax
+        rep[1u64] = vf0
+        rep[2u64] = v63
+        rep[3u64] = v60
+        expect("{rep}").to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+        val as_any: [any] = rep
+        expect(as_any[0] == umax).to_equal(true)
+        expect(as_any[0] != -1).to_equal(true)
+
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val high_src = r"""fn check_any(a: [any], expected: u64) -> i64:
+    if a[0] != expected: return 1
+    if a[0] == -1: return 2
+    0
+
+fn main() -> i64:
+    val n: i64 = 4
+    var rep: [u64] = [0u64; n]
+    val v60: u64 = 1152921504606846976u64
+    val v63: u64 = 9223372036854775808u64
+    val vf0: u64 = 17293822569102704640u64
+    val umax: u64 = 18446744073709551615u64
+    rep[0u64] = umax
+    rep[1u64] = vf0
+    rep[2u64] = v63
+    rep[3u64] = v60
+    if check_any(rep, umax) != 0: return 1
+    print "{rep}"
+    0
+"""
+            val (rc_nat, out_nat, _err_nat) = compile_and_run(seed_bin, "unpacked_u64_high", high_src)
+            expect(rc_nat).to_equal(0)
+            expect(out_nat.trim()).to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+
+            val work_dir = "build/_wave5f87_u64_prev"
+            dir_create_all(work_dir)
+            val jit_path = work_dir + "/unpacked_u64_high_jit.spl"
+            file_write(jit_path, high_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            val (out_jit, _err_jit, rc_jit) = process_run_bounded(seed_bin, ["run", jit_path], 60000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+            file_delete(jit_path)
+            expect(rc_jit).to_equal(0)
+            expect(out_jit.trim()).to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+
     it "traps u64 indices >= 2^60 out of bounds in native binaries without wrapping negative":
         val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
         if seed_bin != "":

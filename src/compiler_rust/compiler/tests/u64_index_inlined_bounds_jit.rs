@@ -146,6 +146,45 @@ fn main() -> i64:
 }
 
 #[test]
+fn unpacked_u64_stores_preserve_high_unsigned_bits_without_sign_flip() {
+    let rc = execute_jit(
+        r#"
+fn check_any(a: [any], expected: u64) -> i64:
+    if a[0] != expected: return 1
+    if a[0] == -1: return 2
+    0
+
+fn main() -> i64:
+    val n: i64 = 4
+    var rep: [u64] = [0u64; n]
+    val v60: u64 = 1152921504606846976u64
+    val v63: u64 = 9223372036854775808u64
+    val vf0: u64 = 17293822569102704640u64
+    val umax: u64 = 18446744073709551615u64
+    rep[0u64] = umax
+    rep[1u64] = vf0
+    rep[2u64] = v63
+    rep[3u64] = v60
+    if rep[0u64] != umax: return 1
+    if rep[1u64] != vf0: return 2
+    if rep[2u64] != v63: return 3
+    if rep[3u64] != v60: return 4
+    val rendered = "{rep}"
+    val expected = "[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]"
+    if rendered != expected: return 5
+    if check_any(rep, umax) != 0: return 6
+    # Also test push onto an unpacked `[u64]` array (exercises maybe_packed_u64_store_word)
+    var pushed: [u64] = [0u64; 1]
+    pushed.push(umax)
+    pushed.push(vf0)
+    if "{pushed}" != "[0, 18446744073709551615, 17293822569102704640]": return 7
+    0
+"#,
+    );
+    assert_eq!(rc, 0);
+}
+
+#[test]
 fn u64_large_indices_trap_oob_and_never_wrap_negative() {
     const CASE_ENV: &str = "SIMPLE_U64_OOB_CASE";
     let cases: &[(&str, &str)] = &[

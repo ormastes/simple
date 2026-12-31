@@ -3423,10 +3423,11 @@ fn maybe_packed_u64_store_word<M: Module>(
     if ctx.fam_arrays {
         return fast_val;
     }
-    // Unpacked arrays store RuntimeValues: inline 61-bit signed ints when round-trip exact,
-    // or a boxed `HeapUInt` via `rt_value_u64` so bits 60..63 are never dropped or sign-flipped.
-    let roundtrip = builder.ins().sshr_imm(tagged, 3);
-    let fits_inline = builder.ins().icmp(IntCC::Equal, roundtrip, word);
+    // Unpacked arrays store RuntimeValues: inline non-negative 60-bit ints (`value < 2^60`,
+    // matching `encode_unpacked_u64_slot` / `rt_core_value_u64_compact`), or a boxed `HeapUInt`
+    // via `rt_value_u64` so values in `[2^60, u64::MAX]` are never dropped or sign-flipped.
+    let high_bits = builder.ins().ushr_imm(word, 60);
+    let fits_inline = builder.ins().icmp_imm(IntCC::Equal, high_bits, 0);
     let fast_ok = builder.ins().bor(is_packed, fits_inline);
     fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_u64", word)
 }
@@ -3692,12 +3693,16 @@ fn compile_inline_typed_words_set<M: Module>(
         builder.ins().ishl_imm(masked, 3)
     } else if let Some(header64) = header64 {
         // Reuse the already-loaded header word (bit 12 == gc_flags bit 0x10 == U64_PACKED).
+        // Unpacked slots take TAG_INT only for unsigned `value < 2^60` (matching
+        // `encode_unpacked_u64_slot` / `rt_core_value_u64_compact`); values `>= 2^60`
+        // (including `0xF000_0000_0000_0000..=u64::MAX`) box via `rt_value_u64` so they
+        // never sign-flip to negative inline ints.
         let packed_bit = builder.ins().band_imm(header64, 0x1000);
         let is_packed = builder.ins().icmp_imm(IntCC::NotEqual, packed_bit, 0);
         let tagged = builder.ins().ishl_imm(value, 3);
         let fast_val = builder.ins().select(is_packed, value, tagged);
-        let roundtrip = builder.ins().sshr_imm(tagged, 3);
-        let fits_inline = builder.ins().icmp(IntCC::Equal, roundtrip, value);
+        let high_bits = builder.ins().ushr_imm(value, 60);
+        let fits_inline = builder.ins().icmp_imm(IntCC::Equal, high_bits, 0);
         let fast_ok = builder.ins().bor(is_packed, fits_inline);
         fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_u64", value)
     } else {
