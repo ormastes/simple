@@ -12,14 +12,14 @@ Bug: `text_index_receiver_refused_by_char_code_at_2026-12-31` (rc.91 regression 
 `SIMPLE_TEXT_INDEX_CHAR` default-ON switched `s[i]` on `text` to unboxed `char`).
 
 Verifies:
-1. Positive cases under default-ON `SIMPLE_TEXT_INDEX_CHAR` lower with 0 HIR/MIR
+1. Positive cases under `SIMPLE_TEXT_INDEX_CHAR=1` lower with 0 HIR/MIR
    errors and execute natively via `MirToLlvm` + `clang` + C runtime:
    - `s[0].char_code_at(0)`, `s[i].char_code_at(0)`, out-of-bounds `char_code_at(1)` / `-1`
    - `s[0].ord()`, `s[0..1].char_code_at(0)`, `s[0:1].char_code_at(0)`
    - `arr[0][0].char_code_at(0)` and `arr[0].char_code_at(0)` for `arr: [text]`
    - `s[i].byte_at(k)`, `s[i].byte_len()`, `s[i].char_count()` across 1/2/3/4-byte UTF-8
    - `s[0].char_code_at(0).to_i64()`
-2. Explicit rollback `SIMPLE_TEXT_INDEX_CHAR=0` continues to lower all indexed-text
+2. The default (switch off since rc.92) continues to lower all indexed-text
    cases cleanly with 0 HIR/MIR errors.
 3. Negative cases (`nums[0].char_code_at(0)`, `nums[0].ord()`, `nums[0].byte_at(0)`,
    `nums[0].byte_len()`, `nums[0].char_count()`, and `n.char_code_at(0)` on `i64`)
@@ -91,7 +91,7 @@ fn lower_text_index_probe(src: text, switch_val: text, emit_llvm: bool) -> TextI
 
 fn native_output(src: text) -> text:
     """What the compiled program prints and its exit code, or why there is none."""
-    val rep = lower_text_index_probe(src, "", true)
+    val rep = lower_text_index_probe(src, "1", true)
     if rep.hir_error_count != 0 or rep.mir_error_count != 0:
         return "refused: hir={rep.first_hir_error} mir={rep.first_mir_error}"
     val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
@@ -164,7 +164,7 @@ fn stops_after(out: text, first: text) -> bool:
     out.starts_with(first + "\nPANIC: unwrap called on None") and out.contains("exit=1") and not out.contains("value=")
 
 describe "indexed text and char receivers for char_code_at/ord/byte_at/byte_len/char_count":
-    context "positive cases under default-ON SIMPLE_TEXT_INDEX_CHAR":
+    context "positive cases under SIMPLE_TEXT_INDEX_CHAR=1":
         it "lowers and executes natively for s[0], s[i], slices, [text] indexing, and 1..4-byte UTF-8":
             val positive_src = """
 fn first_code(s: text) -> i64:
@@ -279,7 +279,7 @@ fn main() -> i64:
     print "status={st}"
     st
 """
-            val rep = lower_text_index_probe(positive_src, "", true)
+            val rep = lower_text_index_probe(positive_src, "1", true)
             if rep.hir_error_count != 0 or rep.mir_error_count != 0:
                 print "errors: hir={rep.first_hir_error} mir={rep.first_mir_error}"
             expect(rep.hir_error_count).to_equal(0)
@@ -317,7 +317,7 @@ fn main() -> i64:
             expect(ncode).to_equal(0)
             expect(nout).to_contain("status=0")
 
-    context "rollback mode SIMPLE_TEXT_INDEX_CHAR=0":
+    context "default mode, SIMPLE_TEXT_INDEX_CHAR unset":
         it "continues to lower indexed text receivers with 0 HIR/MIR errors":
             val rollback_src = """
 fn f(s: text, i: i64, arr: [text]) -> i64:
@@ -334,7 +334,7 @@ fn f(s: text, i: i64, arr: [text]) -> i64:
 fn main() -> i64:
     f("A", 0, ["B"])
 """
-            val rep = lower_text_index_probe(rollback_src, "0", false)
+            val rep = lower_text_index_probe(rollback_src, "", false)
             if rep.hir_error_count != 0 or rep.mir_error_count != 0:
                 print "rollback errors: hir={rep.first_hir_error} mir={rep.first_mir_error}"
             expect(rep.hir_error_count).to_equal(0)
@@ -349,7 +349,7 @@ fn bad(nums: [i64]) -> i64:
 fn main() -> i64:
     bad([65])
 """
-            val rep = lower_text_index_probe(src, "", false)
+            val rep = lower_text_index_probe(src, "1", false)
             expect(rep.mir_error_count > 0).to_equal(true)
             expect(rep.first_mir_error).to_contain("char_code_at receiver is not text")
 
@@ -361,7 +361,7 @@ fn bad(nums: [i64]) -> i64:
 fn main() -> i64:
     bad([65])
 """
-            val rep = lower_text_index_probe(src, "", false)
+            val rep = lower_text_index_probe(src, "1", false)
             expect(rep.mir_error_count > 0).to_equal(true)
             expect(rep.first_mir_error).to_contain("ord receiver is not text")
 
@@ -373,7 +373,7 @@ fn bad(nums: [i64]) -> i64:
 fn main() -> i64:
     bad([65])
 """
-            val rep = lower_text_index_probe(src, "", false)
+            val rep = lower_text_index_probe(src, "1", false)
             expect(rep.mir_error_count > 0).to_equal(true)
             expect(rep.first_mir_error).to_contain("byte_at receiver is not text")
 
@@ -385,7 +385,7 @@ fn bad(nums: [i64]) -> i64:
 fn main() -> i64:
     bad([65])
 """
-            val rep_bl = lower_text_index_probe(src_bl, "", false)
+            val rep_bl = lower_text_index_probe(src_bl, "1", false)
             expect(rep_bl.mir_error_count > 0).to_equal(true)
             expect(rep_bl.first_mir_error).to_contain("byte_len receiver is not text")
 
@@ -396,7 +396,7 @@ fn bad(nums: [i64]) -> i64:
 fn main() -> i64:
     bad([65])
 """
-            val rep_cc = lower_text_index_probe(src_cc, "", false)
+            val rep_cc = lower_text_index_probe(src_cc, "1", false)
             expect(rep_cc.mir_error_count > 0).to_equal(true)
             expect(rep_cc.first_mir_error).to_contain("char_count receiver is not text")
 
@@ -408,7 +408,7 @@ fn bad(n: i64) -> i64:
 fn main() -> i64:
     bad(65)
 """
-            val rep = lower_text_index_probe(src, "", false)
+            val rep = lower_text_index_probe(src, "1", false)
             expect(rep.mir_error_count > 0).to_equal(true)
             expect(rep.first_mir_error).to_contain("char_code_at receiver is not text")
 
