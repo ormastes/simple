@@ -61,7 +61,6 @@ Still open: an `any?` passed to an `any` parameter arrives as the Option object.
 runs seven programs: every join, every `any` place, and a tuple beside a text,
 an int, a float, a nil and a tuple in each container.
 
-
 `any_tuple_read_spec.spl` and `any_tuple_store_spec.spl` in
 `test/01_unit/compiler/50.mir/` compile and run four
 programs, each with `SIMPLE_BOOTSTRAP` unset and `=1`.
@@ -81,21 +80,29 @@ never freed. Three changes keep the cost down:
   members, so its native block is not read.
 
 Release is a compiler built from 1c3b393158c. "This change" is a compiler built
-from 59f854e162e plus this change and the refcount change of
+from 6b787912de0 plus this change and the refcount change of
 `boxed_number_refcount_pass_counts_non_numbers_2026-12-30.md`, so it also holds
 the release commits between the two. User + system seconds and peak MB, median of
-3 or 4 alternated runs, `native-build --release`, default mode (one worker
-process per file). The rc.87 column is from an earlier series on a busier host.
+3 or more alternated runs on a busy shared host, `native-build --release`,
+default mode (one worker process per file).
 
 | Program | Release | This change | rc.87 |
 | --- | --- | --- | --- |
-| typed tuples only, 10 M | 8.27 / 1149 | 3.40 / 577 | 4.6 / 1154 |
-| `any` words, no tuple, 2 M | 3.98 / 320 | 4.01 / 320 | 3.5 / 320 |
-| `value.1`, 10 M | wrong result, 4.06 / 1070 | 0.84 / 1.6 | 0.07 / 1.6 |
-| typed pair, 10 M | wrong result, 4.21 / 1070 | 0.50 / 1.6 | 0.08 / 1.6 |
-| new tuple boxed per call, 10 M | crash | 5.13 / 1070 | 2.2 / 577 |
-| JSON objects, 20,000 rounds | 1.87 / 229 | 2.17 / 260 | 1.36 / 226 |
-| JSON document | 2.81 / 333 | 2.87 / 358 | 1.98 / 332 |
+| typed tuples only, 10 M | 13.2 / 1149 | 5.5 / 577 | 7.7 / 1154 |
+| `any` words, no tuple, 2 M | 4.7 / 320 | 4.3 / 320 | 4.0 / 320 |
+| `value.1`, 10 M | wrong result, 4.7 / 1069 | 0.79 / 1.6 | 0.07 / 1.6 |
+| typed pair, 10 M | wrong result, 4.3 / 1070 | 0.49 / 1.6 | 0.09 / 1.6 |
+| new tuple boxed per call, 10 M | crash | 5.9 / 1070 | 2.8 / 577 |
+| JSON objects, 20,000 rounds (30 runs) | 2.08 / 229 | 2.48 / 260 | 1.40 / 226 |
+| JSON document | 4.0 / 333 | 4.0 / 358 | 2.2 / 333 |
+| `Dict<text, any>`, int, 5 M | 0.51 / 1.6 | 0.51 / 1.6 | 1.22 / 1.6 |
+| `Dict<text, any>`, float, 5 M (25 runs) | 1.30 / 1.6 | 1.45 / 1.6 | 1.53 / 80 |
+| `Dict<text, any>`, text, 5 M (6 runs) | 2.53 / 223 | 2.32 / 223 | 3.76 / 223 |
+
+The JSON object loop is the row closest to the 1.2x limit: 1.09x on the fastest
+runs (1.71 and 1.87 s), 1.20x on the medians, and 1.13x the memory. A float read
+from a dict with `any` values now looks at the word instead of trusting the kind
+of the last store: 1.17x on the fastest runs, 1.12x on the medians.
 
 ## The transient scope gate
 

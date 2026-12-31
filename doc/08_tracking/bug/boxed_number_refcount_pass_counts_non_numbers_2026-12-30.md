@@ -30,7 +30,9 @@ only at the machine type of a local (one word), not at its declared type.
 
 ## Measured
 
-Default build mode (one worker process per file), `--release`, shared host.
+Default build mode (one worker process per file), `--release`, shared host. Measured
+with an earlier build of this change; the final numbers are in
+`any_tuple_readers_use_native_layout_2026-12-30.md`.
 
 | Program | Before | After |
 | --- | --- | --- |
