@@ -8,7 +8,6 @@
 use nogc_sync_mut.db.dbfs_driver.dbfs_driver.{
     DbFsDriver, DbFsInode, DbFsFd, DbFsKind,
     _dbfs_inodes, _dbfs_fds,
-    _dbfs_close_dir_fd_locked,
     _dbfs_remove_fd_locked,
     _dbfs_push_fd_locked,
     _dbfs_remove_inode_locked,
@@ -122,6 +121,12 @@ impl DbFsDriver:
 
     # --- open ---
 
+    fn _check_change() -> Result<(), FsError>:
+        """Asked by every call that changes this volume, NVFS on top of it included."""
+        if self.read_only:
+            return Err(FsError.Permission)
+        Ok(())
+
     fn _open_path_bounded_v1_locked(
         path: Path, flags: OpenFlags,
         max_visible_files: i64, max_live_file_handles: i64
@@ -156,6 +161,8 @@ impl DbFsDriver:
 
     fn _open_path_locked(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
         """Open a file by path, creating it only when O_CREAT is present."""
+        if (flags.bits & (3u32 | 64u32 | 512u32 | 1024u32)) != 0u32:
+            self._check_change()?
         val raw = path.raw
         if (flags.bits & 512u32) != 0u32 and not flags.is_writable():
             return Err(FsError.InvalidArg)
@@ -371,6 +378,7 @@ impl DbFsDriver:
 
     fn _write_handle_locked(handle: FileHandle, content: text) -> Result<(), FsError>:
         """Write content to open handle."""
+        self._check_change()?
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0:
             return Err(FsError.NotFound)
@@ -405,6 +413,7 @@ impl DbFsDriver:
 
     fn _write_bytes_handle_locked(handle: FileHandle, content: [u8]) -> Result<(), FsError>:
         """Write bytes to open handle without lossy text conversion on readback."""
+        self._check_change()?
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0:
             return Err(FsError.NotFound)
@@ -455,6 +464,7 @@ impl DbFsDriver:
 
     fn _pwrite_handle_locked(handle: FileHandle, patch: text, offset: i64) -> Result<(), FsError>:
         """Write patch starting at offset (COW semantics)."""
+        self._check_change()?
         val patch_len = patch.byte_len()
         if offset < 0 or offset > 0x7FFFFFFFFFFFFFFF - patch_len:
             return Err(FsError.InvalidArg)
@@ -532,6 +542,7 @@ impl DbFsDriver:
         method and the write-side counterpart of `_pread_bytes_handle_locked`.
         Returns the number of bytes written.
         """
+        self._check_change()?
         val length = patch.len() as i64
         if offset < 0 or length < 0 or offset > 0x7FFFFFFFFFFFFFFF - length:
             return Err(FsError.InvalidArg)
@@ -692,13 +703,14 @@ impl DbFsDriver:
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0 or not _dbfs_fds[fd_idx].is_dir or _dbfs_fds[fd_idx].closed:
             return Err(FsError.StaleHandle)
-        _dbfs_close_dir_fd_locked(fd_idx)
+        _dbfs_remove_fd_locked(fd_idx)
         Ok(())
 
     # --- unlink ---
 
     fn _unlink_path_locked(path: text) -> Result<(), FsError>:
         """Mark inode unlinked. Open handles still readable until closed."""
+        self._check_change()?
         val idx = _find_inode_idx_locked(self.inst_id, path)
         if idx < 0:
             return Err(FsError.NotFound)
@@ -729,6 +741,7 @@ impl DbFsDriver:
 
     fn _rename_path_locked(old_path: text, new_path: text) -> Result<(), FsError>:
         """Rename: atomically replace new_path with old_path's inode."""
+        self._check_change()?
         if old_path == new_path:
             return Ok(())
         val original_src_idx = _find_inode_idx_locked(self.inst_id, old_path)
@@ -790,6 +803,7 @@ impl DbFsDriver:
 
     fn _ftruncate_handle_locked(handle: FileHandle, new_size: i64) -> Result<(), FsError>:
         """Truncate or extend file to new_size."""
+        self._check_change()?
         if new_size < 0:
             return Err(FsError.InvalidArg)
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
@@ -846,6 +860,7 @@ impl DbFsDriver:
 
     fn _mkdir_path_locked(path: text, mode: u32) -> Result<(), FsError>:
         """Create a directory at path."""
+        self._check_change()?
         if _find_inode_idx_locked(self.inst_id, path) >= 0:
             return Err(FsError.AlreadyExists)
         val iid = _alloc_inode_id_locked(self.inst_id)
