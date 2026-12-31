@@ -1,0 +1,179 @@
+# Purpose and audience: executable specification for closing and removing directories through the mount table.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/mount_table.spl 20%
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_format.{Fat32FormatAuthorization, fat32_format_plan, fat32_format}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.nvfs_driver.{NvfsDriver}
+use std.fs_driver.nvfs_posix_driver.{NvfsPosixDriver}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{DirHandle, MountOptions, OpenFlags, Path}
+
+fn _fat32() -> DriverInstance:
+    val disk = MemBlockDevice.new(70000u64, 512u32)
+    val plan = fat32_format_plan(512u32, 70000u64, 1u32).unwrap()
+    val allowed = Fat32FormatAuthorization(approved: true, identity_hash: "sha256:device", challenge: "exact-device-challenge")
+    fat32_format(disk, plan, allowed, 1u32, "SIMPLEOS").unwrap()
+    DriverInstance.Fat32(driver: FsFat32Driver.new("fat32", disk))
+
+fn _ramfs() -> DriverInstance:
+    DriverInstance.RamFs(driver: RamFsDriver.new())
+
+# These drivers open any name as a directory. nvfs-posix does not open its root
+# through the mount table, which asks for it with an empty path.
+fn _dbfs_and_nvfs() -> [DriverInstance]:
+    [DriverInstance.DbFs(driver: DbFsDriver.new_hosted()),
+        DriverInstance.Nvfs(driver: NvfsDriver.new("nvfs")),
+        DriverInstance.NvfsPosix(driver: NvfsPosixDriver.new("nvfs-posix"))]
+
+fn _table(driver: DriverInstance) -> MountTable:
+    var table = MountTable.new()
+    table.mount("/", driver, MountOptions.default()).unwrap()
+    table
+
+fn _create(table: MountTable, path: text) -> MountTable:
+    var t = table
+    val file = t.open(path, OpenFlags.read_write().with_create()).unwrap()
+    t.close(file).unwrap()
+    t
+
+describe "MountTable.closedir":
+    it "opens and closes more directories than the table can hold, with every driver":
+        for driver in [_fat32(), _ramfs()] + _dbfs_and_nvfs():
+            step(driver.driver_name())
+            var table = _table(driver)
+            table.dir_capacity_limit = 2
+            val path = if driver.driver_name() == "nvfs-posix": "/folder" else: "/"
+            var round = 0
+            while round < 5:
+                val opened = table.opendir(path).unwrap()
+                expect(table.readdir(opened).is_ok()).to_equal(true)
+                expect(table.closedir(opened).is_ok()).to_equal(true)
+                round = round + 1
+            expect(table.open_dirs.len()).to_equal(1)
+            expect(table.has_live_handles()).to_equal(false)
+
+    it "leaves no entry in the driver":
+        step("FAT32 uses one entry again and again")
+        var fat = _table(_fat32())
+        for round in [1, 2, 3]:
+            fat.closedir(fat.opendir("/").unwrap()).unwrap()
+        match fat.mounts[0].driver:
+            case DriverInstance.Fat32(d):
+                expect(d.inner.open_files.len()).to_equal(1)
+                expect(d.inner.open_files[0].is_open).to_equal(false)
+            case _: fail("not FAT32")
+        step("DBFS and both NVFS drivers count their entries upwards; a freed one gives its number back")
+        for driver in _dbfs_and_nvfs():
+            var table = _table(driver)
+            val first = table.opendir("/folder").unwrap()
+            val number = table.open_dirs[0].inner_handle.id
+            table.closedir(first).unwrap()
+            table.opendir("/folder").unwrap()
+            expect(table.open_dirs[0].inner_handle.id).to_equal(number)
+
+    it "does not close a RamFS file that has the number of the directory":
+        var table = _create(_table(_ramfs()), "/file")
+        match table.mounts[0].driver:
+            case DriverInstance.RamFs(d):
+                var fresh = d
+                fresh.next_fd = 1u64
+                table.mounts[0].driver = DriverInstance.RamFs(driver: fresh)
+            case _: fail("not RamFS")
+        val file = table.open("/file", OpenFlags.read_only()).unwrap()
+        table.closedir(table.opendir("/").unwrap()).unwrap()
+        expect(table.close(file).is_ok()).to_equal(true)
+
+    it "answers an old handle like an unknown one, also when its slot is used again":
+        var table = _table(_fat32())
+        expect(table.closedir(DirHandle(id: 77u64)).unwrap_err()).to_equal(FsError.StaleHandle)
+        val old = table.opendir("/").unwrap()
+        table.closedir(old).unwrap()
+        expect(table.closedir(old).unwrap_err()).to_equal(FsError.StaleHandle)
+        step("the same slot has a new directory")
+        val next = table.opendir("/").unwrap()
+        expect(table.open_dirs.len()).to_equal(1)
+        expect(table.closedir(old).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(table.readdir(old).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(table.readdir(next).is_ok()).to_equal(true)
+
+    it "frees the slot when the driver refuses":
+        var table = _table(_fat32())
+        val opened = table.opendir("/").unwrap()
+        step("the driver loses its entry")
+        match table.mounts[0].driver:
+            case DriverInstance.Fat32(d):
+                var driver = d
+                driver.closedir(table.open_dirs[0].inner_handle).unwrap()
+                table.mounts[0].driver = DriverInstance.Fat32(driver: driver)
+            case _: fail("not FAT32")
+        expect(table.closedir(opened).unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(table.has_live_handles()).to_equal(false)
+        expect(table.closedir(opened).unwrap_err()).to_equal(FsError.StaleHandle)
+
+    it "lets the file system go after the last close":
+        var table = _table(_fat32())
+        val opened = table.opendir("/").unwrap()
+        expect(table.unmount("/").unwrap_err()).to_equal(FsError.Busy)
+        table.closedir(opened).unwrap()
+        expect(table.unmount("/").is_ok()).to_equal(true)
+
+describe "MountTable.rmdir":
+    it "removes an empty directory and nothing else":
+        # The mount table does not make directories in RamFS: its mkdir_path is empty.
+        var ram = RamFsDriver.new()
+        for path in ["/empty", "/full"]:
+            ram.mkdir(Path(raw: path), 0o755u32).unwrap()
+        var fat = _table(_fat32())
+        for path in ["/empty", "/full"]:
+            fat.mkdir(path, 0o755u32).unwrap()
+        for start in [fat, _table(DriverInstance.RamFs(driver: ram))]:
+            var table = _create(start, "/full/file")
+            val before = table.mounts[0].namespace_generation
+            expect(table.rmdir("/empty").is_ok()).to_equal(true)
+            expect(table.mounts[0].namespace_generation).to_equal(before + 1u64)
+            expect(table.rmdir("/empty").unwrap_err()).to_equal(FsError.NotFound)
+            step("not empty, and a file")
+            expect(table.rmdir("/full").unwrap_err()).to_equal(FsError.Busy)
+            expect(table.rmdir("/full/file").unwrap_err()).to_equal(FsError.InvalidArg)
+            expect(table.open("/full/file", OpenFlags.read_only()).is_ok()).to_equal(true)
+        expect(fat.opendir("/empty").unwrap_err()).to_equal(FsError.NotFound)
+
+    it "removes a directory that is open, and closes it afterwards":
+        var table = _table(_fat32())
+        table.mkdir("/open", 0o755u32).unwrap()
+        val opened = table.opendir("/open").unwrap()
+        expect(table.rmdir("/open").is_ok()).to_equal(true)
+        expect(table.readdir(opened).unwrap().len()).to_equal(0)
+        expect(table.closedir(opened).is_ok()).to_equal(true)
+        expect(table.opendir("/open").unwrap_err()).to_equal(FsError.NotFound)
+
+    it "refuses on a read-only mount":
+        var table = _table(_fat32())
+        table.mkdir("/kept", 0o755u32).unwrap()
+        table.mounts[0].opts = MountOptions.read_only()
+        expect(table.rmdir("/kept").unwrap_err()).to_equal(FsError.Permission)
+        expect(table.opendir("/kept").is_ok()).to_equal(true)
+
+    it "refuses a mount point and a directory above one":
+        var table = _table(_fat32())
+        table.mkdir("/a", 0o755u32).unwrap()
+        table.mkdir("/a/b", 0o755u32).unwrap()
+        table.mkdir("/ab", 0o755u32).unwrap()
+        table.mount("/a/b/c", _ramfs(), MountOptions.default()).unwrap()
+        for path in ["/", "/a/b/c", "/a/b", "/a"]:
+            expect(table.rmdir(path).unwrap_err()).to_equal(FsError.Busy)
+        expect(table.rmdir("/ab").is_ok()).to_equal(true)
+        step("after the unmount the directory can go")
+        table.unmount("/a/b/c").unwrap()
+        expect(table.rmdir("/a/b").is_ok()).to_equal(true)
+
+    it "is not supported by DBFS":
+        var table = _table(DriverInstance.DbFs(driver: DbFsDriver.new_hosted()))
+        expect(table.rmdir("/d").unwrap_err()).to_equal(FsError.Unsupported)
