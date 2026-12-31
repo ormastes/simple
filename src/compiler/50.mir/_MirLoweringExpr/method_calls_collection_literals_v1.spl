@@ -1016,7 +1016,7 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif self.slot_holds_trait_array_v1(slot):
+            elif self.slot_holds_trait_array_v1(slot) or self.tuple_needs_slot_types_v1(slot):
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
@@ -1294,16 +1294,24 @@ impl MirLowering:
                     val slot_is_float = match slot.kind:
                         case HirTypeKind.Float(_): true
                         case _: false
-                    if self.native_trait_value_type(slot) or slot_is_float:
-                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
+                    if self.native_trait_value_type(slot) or slot_is_float or hir_type_is_plain_scalar(slot) or slot.kind == HirTypeKind.Str:
+                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot, slot_is_float)
                         if slot_is_float:
                             value_local = self.f32_slot_local_v1(value_local, slot)
+                val dict_val_for_hir = value_local
+                if not value_context.?:
+                    var flatten_dict_opt = slot_value.is_none()
+                    if val slot_opt_chk = slot_value:
+                        if slot_opt_chk.kind == HirTypeKind.Any or self.is_scalar_optional_type(slot_opt_chk) or self.is_text_optional_type_v1(slot_opt_chk):
+                            flatten_dict_opt = true
+                    if flatten_dict_opt:
+                        value_local = self.scalar_option_word_v1(value_local, false)
                 if first_entry:
                     if not value_context.?:
                         value_type = self.local_mir_type_of(value_local) ?? value_type
                     first_entry = false
                 if not value_context.?:
-                    var current_val_hir = self.aggregate_literal_source_type(value_expr, value_local)
+                    var current_val_hir = self.aggregate_literal_source_type(value_expr, dict_val_for_hir)
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             if self.local_is_str(value_local):
@@ -1733,7 +1741,8 @@ impl MirLowering:
             elif self.is_scalar_optional_type(slot):
                 value_local = self.scalar_option_slot_word_v1(value_local, slot)
                 elem_type = MirType.i64()
-        val count_local = self.lower_expr(count)
+        val count_local = self.option_payload_for_int_sink(
+            self.lower_expr(count), HirType(kind: HirTypeKind.Int(64, true), span: count.span))
         var cb = self.builder
         val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())
         self.builder = cb
@@ -2066,8 +2075,13 @@ impl MirLowering:
                         case HirTypeKind.Float(_): true
                         case _: false
                     if tuple_slot_is_opt:
-                        val before_opt_elem = self.lower_expr_for_slot(elem, slot_type)
+                        var before_opt_elem = self.lower_expr_for_slot(elem, slot_type)
                         val opt_src_hir = self.find_local_hir_type(before_opt_elem.id)
+                        if self.copies_stored_structs_v1():
+                            if self.local_is_runtime_array(before_opt_elem):
+                                before_opt_elem = self.m6_materialize_stored_array_v1(elem, before_opt_elem, None)
+                            else:
+                                before_opt_elem = self.m6_materialize_stored_record_v1(elem, before_opt_elem)
                         val opt_elem = self.ensure_option_handle(before_opt_elem, slot_type)
                         self.coerce_int_option_to_float_option_v1(before_opt_elem, opt_elem, slot_type, opt_src_hir)
                     elif tuple_slot_is_float:

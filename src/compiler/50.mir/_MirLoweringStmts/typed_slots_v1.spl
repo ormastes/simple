@@ -81,14 +81,15 @@ fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
                         return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
         case HirTypeKind.Dict(_, val_slot):
-            match val_slot.kind:
-                case HirTypeKind.Result(_, _):
-                    match value.kind:
-                        case HirExprKind.DictLit(entries, existing_key, existing_val):
-                            if entries.len() > 0 and existing_val.is_none():
-                                return HirExpr(kind: HirExprKind.DictLit(entries, existing_key, Some(val_slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                        case _: ()
-                case _: ()
+            val forward_dict_val_slot = match val_slot.kind:
+                case HirTypeKind.Result(_, _) | HirTypeKind.Str: true
+                case _: hir_type_is_plain_scalar(val_slot)
+            if forward_dict_val_slot:
+                match value.kind:
+                    case HirExprKind.DictLit(entries, existing_key, existing_val):
+                        if entries.len() > 0 and existing_val.is_none():
+                            return HirExpr(kind: HirExprKind.DictLit(entries, existing_key, Some(val_slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case _: ()
         case _: ()
     value
 
@@ -374,7 +375,7 @@ impl MirLowering:
                         val dict_value_is_float = match dict_value.kind:
                             case HirTypeKind.Float(_): true
                             case _: false
-                        return HirExpr(kind: HirExprKind.DictLit(wrapped, next_key_type, if dict_value.kind == HirTypeKind.Any or hir_type_is_tuple_v1(dict_value) or self.native_trait_value_type(dict_value) or self.is_scalar_optional_type(dict_value) or dict_value_is_float or self.slot_holds_function_v1(dict_value): Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.DictLit(wrapped, next_key_type, if dict_value.kind == HirTypeKind.Any or hir_type_is_tuple_v1(dict_value) or self.native_trait_value_type(dict_value) or self.is_scalar_optional_type(dict_value) or dict_value_is_float or hir_type_is_plain_scalar(dict_value) or dict_value.kind == HirTypeKind.Str or self.slot_holds_function_v1(dict_value): Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case _: ()
             case HirTypeKind.Float(bits):
                 if bits == 32:
@@ -1959,8 +1960,110 @@ impl MirLowering:
         if expected_enum_slot:
             val prev_expected_enum = self.expected_enum_construct_hir_type
             self.expected_enum_construct_hir_type = Some(declared)
-            val slot_lowered = self.lower_expr(value)
+            var slot_lowered = self.lower_expr(value)
             self.expected_enum_construct_hir_type = prev_expected_enum
+            match declared.kind:
+                case HirTypeKind.Optional(opt_tup_inner):
+                    match opt_tup_inner.kind:
+                        case HirTypeKind.Tuple(opt_dst_elems):
+                            if self.tuple_needs_slot_types_v1(opt_tup_inner):
+                                if val src_hir = self.find_local_hir_type(slot_lowered.id):
+                                    match src_hir.kind:
+                                        case HirTypeKind.Tuple(src_elems):
+                                            if src_elems.len() == opt_dst_elems.len():
+                                                var needs_opt_promote = false
+                                                for pi in 0..opt_dst_elems.len():
+                                                    match (opt_dst_elems[pi].kind, src_elems[pi].kind):
+                                                        case (HirTypeKind.Optional(_), HirTypeKind.Optional(_)): ()
+                                                        case (HirTypeKind.Optional(_), _): needs_opt_promote = true
+                                                        case _: ()
+                                                if needs_opt_promote:
+                                                    if val src_mir = self.local_mir_type_of(slot_lowered):
+                                                        match src_mir.kind:
+                                                            case MirTypeKind.Tuple(src_mir_elems):
+                                                                if src_mir_elems.len() == opt_dst_elems.len():
+                                                                    var reb_ops: [MirOperand] = []
+                                                                    var reb_tys: [MirType] = []
+                                                                    for ri in 0..opt_dst_elems.len():
+                                                                        var elem_l = self.builder.emit_get_field(mir_operand_copy(slot_lowered), ri, src_mir_elems[ri])
+                                                                        self.mark_native_tuple_projection(elem_l, src_mir_elems[ri])
+                                                                        self.remember_native_tuple_member_hir_type(slot_lowered, ri, elem_l)
+                                                                        if self.find_local_hir_type(elem_l.id).is_none():
+                                                                            self.remember_local_hir_type(elem_l.id, src_elems[ri], 0, 0)
+                                                                        val dst_is_opt = match opt_dst_elems[ri].kind:
+                                                                            case HirTypeKind.Optional(_): true
+                                                                            case _: false
+                                                                        val src_is_opt = match src_elems[ri].kind:
+                                                                            case HirTypeKind.Optional(_): true
+                                                                            case _: false
+                                                                        if dst_is_opt and not src_is_opt:
+                                                                            if self.copies_stored_structs_v1():
+                                                                                if self.local_is_runtime_array(elem_l):
+                                                                                    elem_l = self.m6_materialize_stored_array_v1(value, elem_l, None)
+                                                                                else:
+                                                                                    elem_l = self.m6_materialize_stored_record_v1(value, elem_l)
+                                                                            val opt_src_h = self.find_local_hir_type(elem_l.id)
+                                                                            val opt_p = self.ensure_option_handle(elem_l, opt_dst_elems[ri])
+                                                                            elem_l = self.coerce_int_option_to_float_option_v1(elem_l, opt_p, opt_dst_elems[ri], opt_src_h)
+                                                                        reb_ops = reb_ops.push(mir_operand_copy(elem_l))
+                                                                        reb_tys = reb_tys.push(self.local_mir_type_of(elem_l) ?? src_mir_elems[ri])
+                                                                    slot_lowered = self.builder.emit_aggregate(AggregateKind.Tuple, reb_ops, MirType(kind: MirTypeKind.Tuple(reb_tys)))
+                                                                    self.remember_local_hir_type(slot_lowered.id, opt_tup_inner, 0, 0)
+                                                            case _: ()
+                                        case _: ()
+                        case _: ()
+                case _: ()
             return self.coerce_int_option_to_float_option_v1(slot_lowered, slot_lowered, declared)
-        self.lower_expr(value)
+        val lowered_slot = self.lower_expr(value)
+        if value != None and declared != None:
+            match declared.kind:
+                case HirTypeKind.Tuple(dst_elems):
+                    if self.tuple_needs_slot_types_v1(declared):
+                        if val src_hir = self.find_local_hir_type(lowered_slot.id):
+                            match src_hir.kind:
+                                case HirTypeKind.Tuple(src_elems):
+                                    if src_elems.len() == dst_elems.len():
+                                        var needs_promote = false
+                                        for pi in 0..dst_elems.len():
+                                            match (dst_elems[pi].kind, src_elems[pi].kind):
+                                                case (HirTypeKind.Optional(_), HirTypeKind.Optional(_)): ()
+                                                case (HirTypeKind.Optional(_), _): needs_promote = true
+                                                case _: ()
+                                        if needs_promote:
+                                            if val src_mir = self.local_mir_type_of(lowered_slot):
+                                                match src_mir.kind:
+                                                    case MirTypeKind.Tuple(src_mir_elems):
+                                                        if src_mir_elems.len() == dst_elems.len():
+                                                            var reb_ops: [MirOperand] = []
+                                                            var reb_tys: [MirType] = []
+                                                            for ri in 0..dst_elems.len():
+                                                                var elem_l = self.builder.emit_get_field(mir_operand_copy(lowered_slot), ri, src_mir_elems[ri])
+                                                                self.mark_native_tuple_projection(elem_l, src_mir_elems[ri])
+                                                                self.remember_native_tuple_member_hir_type(lowered_slot, ri, elem_l)
+                                                                if self.find_local_hir_type(elem_l.id).is_none():
+                                                                    self.remember_local_hir_type(elem_l.id, src_elems[ri], 0, 0)
+                                                                val dst_is_opt = match dst_elems[ri].kind:
+                                                                    case HirTypeKind.Optional(_): true
+                                                                    case _: false
+                                                                val src_is_opt = match src_elems[ri].kind:
+                                                                    case HirTypeKind.Optional(_): true
+                                                                    case _: false
+                                                                if dst_is_opt and not src_is_opt:
+                                                                    if self.copies_stored_structs_v1():
+                                                                        if self.local_is_runtime_array(elem_l):
+                                                                            elem_l = self.m6_materialize_stored_array_v1(value, elem_l, None)
+                                                                        else:
+                                                                            elem_l = self.m6_materialize_stored_record_v1(value, elem_l)
+                                                                    val opt_src_h = self.find_local_hir_type(elem_l.id)
+                                                                    val opt_p = self.ensure_option_handle(elem_l, dst_elems[ri])
+                                                                    elem_l = self.coerce_int_option_to_float_option_v1(elem_l, opt_p, dst_elems[ri], opt_src_h)
+                                                                reb_ops = reb_ops.push(mir_operand_copy(elem_l))
+                                                                reb_tys = reb_tys.push(self.local_mir_type_of(elem_l) ?? src_mir_elems[ri])
+                                                            val rebuilt = self.builder.emit_aggregate(AggregateKind.Tuple, reb_ops, MirType(kind: MirTypeKind.Tuple(reb_tys)))
+                                                            self.remember_local_hir_type(rebuilt.id, declared, 0, 0)
+                                                            return rebuilt
+                                                    case _: ()
+                                case _: ()
+                case _: ()
+        lowered_slot
 

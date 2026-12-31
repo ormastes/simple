@@ -187,14 +187,22 @@ impl MirLowering:
                     val is_tagged = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(tagged_word), MirType.bool())
                     cmp_local = bt.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_raw), mir_operand_copy(is_tagged), MirType.bool())
             case CharLit(ch_want):
-                var ck = LocalId(id: -1)
+                val code_pt = ch_want as i64
                 if val actual_type = typed_value:
-                    ck = bt.new_temp(actual_type)
-                    bt.emit_const(ck, MirConstValue.Int(ch_want as i64), actual_type)
-                else:
+                    val ck = bt.new_temp(actual_type)
+                    bt.emit_const(ck, MirConstValue.Int(code_pt), actual_type)
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ck), MirType.bool())
+                elif tagged_payload:
                     # ADR-005: untyped/tagged payload holds RT_CHAR(cp).
-                    ck = bt.emit_const_int((((ch_want as i64) & 2097151) | 1099511627776) * 8 + 3)
-                cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ck), MirType.bool())
+                    val ck = bt.emit_const_int(((code_pt & 2097151) | 1099511627776) * 8 + 3)
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ck), MirType.bool())
+                else:
+                    # Option<char> payload from rt_unwrap_or_self may be raw code point or RT_CHAR.
+                    val raw_ck = bt.emit_const_int(code_pt)
+                    val tag_ck = bt.emit_const_int(((code_pt & 2097151) | 1099511627776) * 8 + 3)
+                    val is_raw_ck = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(raw_ck), MirType.bool())
+                    val is_tag_ck = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(tag_ck), MirType.bool())
+                    cmp_local = bt.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_raw_ck), mir_operand_copy(is_tag_ck), MirType.bool())
             case FloatLit(float_want, _):
                 if val actual_type = typed_value:
                     val fk = bt.new_temp(actual_type)
@@ -277,7 +285,35 @@ impl MirLowering:
                     value_local
                 self.bind_local(bind_sym.id, bound_value)
             case Literal(lit_expr):
-                self.emit_deep_literal_test(value_local, lit_expr, next_block, pat.span, typed_value, nil_optional_slot, tagged_payload)
+                var char_lit_handled = false
+                if val slot_h = slot_hir_type:
+                    if slot_h.kind == HirTypeKind.Char:
+                        match lit_expr.kind:
+                            case StringLit(s_want, None):
+                                if val cp_want = mir_single_scalar_code_point(s_want):
+                                    var bt_ch = self.builder
+                                    var cmp_ch = LocalId(id: 0)
+                                    if val actual_type = typed_value:
+                                        val ck = bt_ch.new_temp(actual_type)
+                                        bt_ch.emit_const(ck, MirConstValue.Int(cp_want), actual_type)
+                                        cmp_ch = bt_ch.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ck), MirType.bool())
+                                    elif tagged_payload:
+                                        val ck = bt_ch.emit_const_int(((cp_want & 2097151) | 1099511627776) * 8 + 3)
+                                        cmp_ch = bt_ch.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ck), MirType.bool())
+                                    else:
+                                        val raw_ck = bt_ch.emit_const_int(cp_want)
+                                        val tag_ck = bt_ch.emit_const_int(((cp_want & 2097151) | 1099511627776) * 8 + 3)
+                                        val is_raw_ck = bt_ch.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(raw_ck), MirType.bool())
+                                        val is_tag_ck = bt_ch.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(tag_ck), MirType.bool())
+                                        cmp_ch = bt_ch.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_raw_ck), mir_operand_copy(is_tag_ck), MirType.bool())
+                                    val lit_ok_ch = bt_ch.new_block(Some("ematch_deep_ok"))
+                                    bt_ch.terminate_if(mir_operand_copy(cmp_ch), lit_ok_ch, next_block)
+                                    bt_ch.switch_to_block(lit_ok_ch)
+                                    self.builder = bt_ch
+                                    char_lit_handled = true
+                            case _: ()
+                if not char_lit_handled:
+                    self.emit_deep_literal_test(value_local, lit_expr, next_block, pat.span, typed_value, nil_optional_slot, tagged_payload)
             case Enum(nested_etype, nested_variant, nested_payload):
                 val nested_ename = self.resolve_enum_pattern_owner(nested_etype, nested_variant, pat.span, owner_hint)
                 if nested_ename == "":
