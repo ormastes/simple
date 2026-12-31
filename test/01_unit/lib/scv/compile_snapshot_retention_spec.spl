@@ -5,7 +5,7 @@ use std.common.text_bytes.{text_to_utf8_bytes}
 use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_provenance_v1,
     scv_compile_snapshot_receipt_v1, scv_compile_snapshot_retain_newest_v1,
     scv_compile_snapshot_lease_acquire_v1, scv_compile_snapshot_lease_release_v1,
-    scv_compile_snapshot_acquire_v2, scv_compile_snapshot_reuse_select_v1}
+    scv_compile_snapshot_acquire_v2, scv_compile_snapshot_recover_v1, scv_compile_snapshot_reuse_select_v1}
 use compiler.driver.scv.compile_source_inventory.{
     compile_source_inventory_filesystem_event_v1,
     compile_source_inventory_apply_and_publish_v1}
@@ -13,6 +13,7 @@ use app.io.mod.{dir_create}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.nogc_sync_mut.io_runtime.{file_write, dir_exists, dir_remove, file_exists}
+use std.io_runtime.{host_os, process_run}
 
 extern fn rt_getpid() -> i64
 
@@ -36,6 +37,44 @@ describe "SCV compile snapshot retention":
         expect(dir_exists(cache + "/snapshots/scv-revision-v1-000000000000000000000000000000000000000000000000000000000000000b")).to_equal(false)
         expect(dir_exists(cache + "/snapshots/scv-revision-v1-000000000000000000000000000000000000000000000000000000000000000c")).to_equal(false)
         expect(dir_exists(cache + "/snapshots/scv-revision-v1-000000000000000000000000000000000000000000000000000000000000000d")).to_equal(true)
+
+    if host_os() == "windows":
+        skip("evicts nothing through a linked store or snapshots folder", "makes links with /bin/sh and ln")
+    else:
+        it "evicts nothing through a linked store or snapshots folder":
+            val names = ["a", "b", "c"].map(\c: "scv-revision-v1-" + "0".repeat(63) + c)
+            for level in ["", "/snapshots"]:
+                val cache = retention_fixture("link", names)
+                val away = cache + "-elsewhere"
+                dir_remove(away, true)
+                val (_, _, code) = process_run("/bin/sh", ["-c", "mv '{cache}{level}' '{away}' && ln -s '{away}' '{cache}{level}'"])
+                expect(code).to_equal(0)
+                expect(scv_compile_snapshot_retain_newest_v1(cache, names[2], 1, 0)).to_equal(0)
+                for name in names:
+                    expect(file_exists(cache + "/snapshots/" + name + "/SCV_COMPILE_SNAPSHOT")).to_equal(true)
+                val (_, _, back) = process_run("/bin/sh", ["-c", "rm '{cache}{level}' && mv '{away}' '{cache}{level}'"])
+                expect(back).to_equal(0)
+                expect(scv_compile_snapshot_retain_newest_v1(cache, names[2], 1, 0)).to_equal(2)
+                dir_remove(cache, true)
+
+    if host_os() == "windows":
+        skip("reaps no staging folder through a linked store, snapshots or staging folder", "makes links with /bin/sh and ln")
+    else:
+        it "reaps no staging folder through a linked store, snapshots or staging folder":
+            for level in ["", "/snapshots", "/snapshots/.tmp.2147483000.stale"]:
+                val cache = retention_fixture("recover-link", [])
+                val away = cache + "-elsewhere"
+                dir_remove(away, true)
+                expect(dir_create(cache + "/snapshots/.tmp.2147483000.stale", true)).to_equal(true)
+                file_write(cache + "/snapshots/.tmp.2147483000.stale/partial", "x")
+                val (_, _, code) = process_run("/bin/sh", ["-c", "mv '{cache}{level}' '{away}' && ln -s '{away}' '{cache}{level}'"])
+                expect(code).to_equal(0)
+                expect(scv_compile_snapshot_recover_v1(cache)).to_equal(0)
+                expect(file_exists(cache + "/snapshots/.tmp.2147483000.stale/partial")).to_equal(true)
+                val (_, _, back) = process_run("/bin/sh", ["-c", "rm '{cache}{level}' && mv '{away}' '{cache}{level}'"])
+                expect(back).to_equal(0)
+                expect(scv_compile_snapshot_recover_v1(cache)).to_equal(1)
+                dir_remove(cache, true)
 
     it "removes nothing at or under the cap":
         val cache = retention_fixture("under", ["scv-revision-v1-000000000000000000000000000000000000000000000000000000000000000a", "scv-revision-v1-000000000000000000000000000000000000000000000000000000000000000b"])
