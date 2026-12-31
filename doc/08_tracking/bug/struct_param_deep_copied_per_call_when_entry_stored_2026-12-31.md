@@ -31,7 +31,7 @@ On the small program the callee itself calls `rt_dict_keys` and `rt_dict_new` on
 ## Cause, read in the source and not tried
 
 The entry copy of a by-value struct parameter clones its containers unless `rsf_param_is_container_read_only_v1`
-(`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`) proves that they are only read. An entry that is a struct
+(`src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl`) proves that they are only read. An entry that is a struct
 counts as a mutable alias of the parameter, so storing it elsewhere is an escape. A function that only reads a field of
 the entry keeps the fast path: 20000 such calls took 0 ms with rc.91 (run 52849791224). The entry is a value too, so
 copying that one entry where it is stored would do.
