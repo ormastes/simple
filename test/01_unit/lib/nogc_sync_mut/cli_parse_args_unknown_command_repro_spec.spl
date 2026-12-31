@@ -1,0 +1,51 @@
+# Repro spec for cli_parse_args_get_command_nil_as_plain_tuple_2026-12-31:
+# parse_args(parser, args) in the self-hosted HIR interpreter previously stopped
+# with "unwrap called on None" when args[0] was not a known command because
+# get_command returned nil through plain return type `tuple`.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_sync_mut/cli/flags.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val REPRO_MAIN = """
+
+fn substring(s: text, from: i64, to: i64) -> text:
+    s[from:to]
+
+fn main() -> text:
+    val flags = [("verbose", "v", "verbose", "say more", false)]
+    val options = [("out", "o", "out", "output file", "FILE", "", false)]
+    val positionals = [("target", "target file", "", false)]
+    val parser = ("tool", "a tool", flags, options, positionals, [("run", "run it")])
+    val result = parse_args(parser, [ARGS])
+    val cmd = get_command_name(result)
+    val v = get_flag(result, "verbose")
+    val out = get_option(result, "out")
+    val target = get_positional(result, "target")
+    "cmd={cmd} verbose={v} out={out} target={target} errors={len(result[5])}"
+"""
+
+fn run_flags_hir(args: text) -> text:
+    val source = file_read("src/lib/nogc_sync_mut/cli/flags.spl") + REPRO_MAIN.replace("ARGS", args)
+    val module = parse_full_frontend(source, "cli_flags_repro.spl", "cli_flags_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("cli_flags_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "parse_args with unknown first word (HIR interpreter repro)":
+    it "handles a leading flag without crashing in the HIR interpreter":
+        expect(run_flags_hir("\"--verbose\", \"--out=a.txt\"")).to_equal("cmd= verbose=true out=a.txt target= errors=0")
+
+    it "handles a leading positional word that is not a known command":
+        expect(run_flags_hir("\"input.spl\", \"-v\"")).to_equal("cmd= verbose=true out= target=input.spl errors=0")

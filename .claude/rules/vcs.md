@@ -377,6 +377,10 @@ parent only (an empty diff). Both are fixed:
   visible common ancestor with the base is an `ERROR` (the cut may hide the
   ancestry), never "no base-side parent".
 
+A commit that removes recently landed work on purpose says so in its message:
+`This reverts commit <sha>` for a full revert, else `Rewind-Allowed: <n> <reason>`
+with the exact number of files the gate names.
+
 ## Release base moved during the required job (2026-12-23)
 
 The last step of the required job, `Refuse a stale release PR merge candidate`,
