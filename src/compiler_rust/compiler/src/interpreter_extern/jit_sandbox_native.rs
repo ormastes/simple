@@ -2262,6 +2262,7 @@ fn banned_instruction(inst: &MirInst) -> Option<&'static str> {
         | MirInst::ActorRecv { .. }
         | MirInst::ActorJoin { .. }
         | MirInst::ActorReply { .. } => "actor operation",
+        MirInst::Call { target, .. } if target.name() == "rt_actor_spawn" => "actor operation",
         MirInst::FutureCreate { .. } | MirInst::Await { .. } | MirInst::Wait { .. } => "async operation",
         MirInst::GeneratorCreate { .. } | MirInst::Yield { .. } | MirInst::GeneratorNext { .. } => "generator",
         MirInst::ParMap { .. } | MirInst::ParReduce { .. } | MirInst::ParFilter { .. } | MirInst::ParForEach { .. } => {
