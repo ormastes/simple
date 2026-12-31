@@ -15,10 +15,12 @@ fi
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
 TMPDIR="$scratch"
 export TMPDIR
-trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+# On an early exit the lanes still write into $scratch: let them end first.
+trap 'wait; rm -rf -- "$scratch"' EXIT HUP INT TERM
 
 checks=0
 failures=0
+lane=main
 
 ok() {
   checks=$((checks + 1))
@@ -27,7 +29,7 @@ ok() {
 fail() {
   checks=$((checks + 1))
   failures=$((failures + 1))
-  printf 'FAIL [%s]: %s\n' "$checks" "$1" >&2
+  printf 'FAIL [%s %s]: %s\n' "$lane" "$checks" "$1" >&2
 }
 
 assert_eq() {
@@ -45,6 +47,68 @@ assert_contains() {
     fail "$3 (missing '$2')"
   fi
 }
+
+# ---------------------------------------------------------------------------
+# Lanes: the sections below read the tree and write only their own files under
+# $scratch, so they overlap. A lane counts its own checks; collect_lanes adds
+# them up and is red for a lane that failed a check, stopped early (set -e),
+# or left no count.
+# ---------------------------------------------------------------------------
+lanes=""
+start_lane() { # <name> <function>...
+  lane=$1
+  shift
+  (
+    set -e
+    checks=0
+    failures=0
+    for section in "$@"; do "$section"; done
+    printf '%s %s\n' "$checks" "$failures" >"$scratch/lane.$lane"
+  ) &
+  lanes="$lanes $lane:$!"
+  lane=main
+}
+
+collect_lanes() {
+  for entry in $lanes; do
+    name=${entry%%:*}
+    lane_rc=0
+    wait "${entry##*:}" || lane_rc=$?
+    lane_checks=0
+    lane_failures=0
+    [ ! -f "$scratch/lane.$name" ] || read -r lane_checks lane_failures <"$scratch/lane.$name"
+    checks=$((checks + lane_checks))
+    failures=$((failures + lane_failures))
+    if [ "$lane_rc" -ne 0 ] || [ "$lane_checks" -eq 0 ]; then
+      fail "lane $name did not finish (exit $lane_rc, $lane_checks check(s) counted)"
+    fi
+  done
+  lanes=""
+}
+
+# The lanes themselves: they overlap, and a bad one cannot pass.
+meet_a() { : >"$scratch/meet.a"; meet_wait "$scratch/meet.b"; }
+meet_b() { : >"$scratch/meet.b"; meet_wait "$scratch/meet.a"; }
+meet_wait() {
+  tries=0
+  while [ ! -e "$1" ] && [ "$tries" -lt 60 ]; do sleep 1; tries=$((tries + 1)); done
+  if [ -e "$1" ]; then ok; else fail "the other lane did not run at the same time"; fi
+}
+stops_early() { ok; false; ok; }
+fails_check() { ok; fail "expected"; }
+counts_nothing() { :; }
+start_lane meet-a meet_a
+start_lane meet-b meet_b
+collect_lanes
+for bad in stops_early fails_check counts_nothing; do
+  bad_failures=$(
+    failures=0
+    start_lane "$bad" "$bad"
+    collect_lanes
+    printf '%s\n' "$failures"
+  ) 2>/dev/null
+  assert_eq "$bad_failures" "1" "a lane that does $bad is red"
+done
 
 # ---------------------------------------------------------------------------
 # 1. Protected Header Banner checks + Windows/cmd preservation
@@ -83,6 +147,7 @@ assert_eq "$curr_or_true" "$head_or_true" "bootstrap-from-scratch.sh || true cou
 # ---------------------------------------------------------------------------
 # 2. bootstrap-from-scratch.sh --path-check (skip-p1-p2 vs cold-seed, multi-OS)
 # ---------------------------------------------------------------------------
+hosts_section() {
 no_create="$scratch/must-not-exist"
 for host_spec in \
   darwin:aarch64:macos-aarch64:aarch64-apple-darwin:n/a \
@@ -113,7 +178,9 @@ if [ ! -e "$no_create" ]; then
 else
   fail "--path-check must not create --output directory"
 fi
+}
 
+cold_section() {
 # Windows MSVC + space-form --compile-mode file --win-config msvc
 pc_win_msvc=$(SIMPLE_PATH_CHECK_HAS_PHASE3=1 sh "$root/scripts/bootstrap/bootstrap-from-scratch.sh" \
   --path-check --simulate-host windows-x86_64 --compile-mode file --win-config msvc)
@@ -145,10 +212,12 @@ conflict_rc=$?
 set -e
 assert_eq "$skip_rc" "2" "--skip-seed without Phase 3 compiler exits 2"
 assert_eq "$conflict_rc" "2" "--skip-seed + --from-seed conflict exits 2"
+}
 
 # ---------------------------------------------------------------------------
 # 3. bootstrap-windows.sh --path-check & simpleos-native-build.shs --path-check
 # ---------------------------------------------------------------------------
+entry_section() {
 if command -v bash >/dev/null 2>&1; then
   win_def_out=$(bash "$root/scripts/bootstrap/bootstrap-windows.sh" --path-check)
   assert_contains "$win_def_out" "PATH_ACTION|script=bootstrap-windows.sh|platform=windows|" "bootstrap-windows.sh action"
@@ -181,6 +250,7 @@ sh "$root/scripts/os/simpleos-native-build.shs" --path-check --target=x86_64-unk
 sos_bad_rc=$?
 set -e
 assert_eq "$sos_bad_rc" "2" "simpleos-native-build.shs rejects non-SimpleOS target in --path-check"
+}
 
 # ---------------------------------------------------------------------------
 # 4. Candidate filter unit checks + live end-to-end default-skip-P1-P2 dispatch
@@ -235,6 +305,7 @@ exit 0
 EOF
 chmod +x "$scratch/valid_p3/simple"
 
+candidate_section() {
 for rejected_bin in \
   "$scratch/compiler_rust_dir/simple" \
   "$scratch/seed_banner_dir/simple" \
@@ -261,12 +332,12 @@ acc_out=$(SIMPLE_PHASE3_COMPILER="$scratch/valid_p3/simple" SIMPLE_DEFAULT_RELEA
   sh "$root/scripts/bootstrap/bootstrap-from-scratch.sh" \
   --path-check --output="$scratch/empty_out")
 assert_contains "$acc_out" "mode=skip-p1-p2|" "valid Phase3 candidate selects skip-p1-p2"
+}
 
 # Live native Linux/macOS non---path-check / --deploy integration checks (on Windows, non---path-check
 # bootstrap-from-scratch.sh runs materialize-symlinks-windows.shs, and --deploy sets full_cli=1
 # which requires native Linux or macOS; other hosts verify entrypoints via --path-check / cmd.exe).
-case "$(uname -s 2>/dev/null)" in
-  Linux|Darwin)
+live_section() {
 # Synthesize a canonical 29-field planner-admission-v2 receipt bound under scratch.
 # Always initialize SIMPLE_BOOTSTRAP_PROCESS_OBSERVER on Darwin (even when /bin/ps
 # works, e.g. macos-latest CI), because bootstrap-from-scratch.sh sets
@@ -522,8 +593,15 @@ if [ ! -e "$noop_deploy_dest/simple" ]; then
 else
   fail "negative --deploy must not populate deploy destination when p4-from-p3b/bin/simple is missing"
 fi
-    ;;
+}
+
+case "$(uname -s 2>/dev/null)" in
+  Linux|Darwin) start_lane live live_section ;;
 esac
+start_lane hosts hosts_section
+start_lane cold cold_section entry_section
+start_lane candidates candidate_section
+collect_lanes
 
 if [ "$failures" -ne 0 ]; then
   printf 'FAIL — %s failure(s) across %s check(s)\n' "$failures" "$checks" >&2

@@ -982,6 +982,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7531,6 +7532,7 @@ int main(void) { app_call(); return 0; }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7656,6 +7658,7 @@ void __module_init_security_registry(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7973,6 +7976,7 @@ int main(int argc, char** argv) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8121,6 +8125,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8204,6 +8209,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8281,6 +8287,7 @@ int main(void) { return (int)run_check(); }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -9132,6 +9139,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -10064,6 +10072,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         enum_runtime_names: std::collections::HashMap::new(),
         enum_runtime_collision: None,
         data_exports: std::collections::HashSet::new(),
+        global_data_symbols: std::collections::HashSet::new(),
         data_literals: std::collections::HashMap::new(),
         free_fn_symbols: std::collections::HashSet::new(),
         public_fn_symbols: std::collections::HashSet::new(),
@@ -10338,6 +10347,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -10433,6 +10443,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -12304,6 +12315,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
         duplicate_enum_names: std::sync::Arc::new(imports.duplicate_enum_names.clone()),
         enum_runtime_names: std::sync::Arc::new(imports.enum_runtime_names.clone()),
         data_exports: std::sync::Arc::new(imports.data_exports.clone()),
+        global_data_symbols: std::sync::Arc::new(imports.global_data_symbols.clone()),
         free_fn_symbols: std::sync::Arc::new(imports.free_fn_symbols.clone()),
         public_fn_symbols: std::sync::Arc::new(imports.public_fn_symbols.clone()),
         fn_arities: std::sync::Arc::new(imports.fn_arities.clone()),
@@ -12378,6 +12390,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
@@ -12399,6 +12412,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
@@ -12420,9 +12434,124 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
         compile_case(&format!("pub_wins_{idx}.spl"), body).expect("pub fn must beat non-pub fn");
     }
+}
+
+#[test]
+fn private_glob_import_single_provider_data_binds_use_map_without_functions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let src_root = root.join("project/src");
+    let app_root = src_root.join("app");
+    std::fs::create_dir_all(&app_root).unwrap();
+
+    let owner_path = app_root.join("owner.spl");
+    let unrelated_path = app_root.join("unrelated.spl");
+    let facade_path = app_root.join("facade.spl");
+    let filler_path = app_root.join("filler.spl");
+    let facade_filler_path = app_root.join("facade_filler.spl");
+    let ambig_path = app_root.join("ambig.spl");
+
+    std::fs::write(
+        &owner_path,
+        "var _tab: Dict<text, i64> = {}\nstruct _Hidden:\n    x: i64\nfn _secret() -> i64:\n    1\npub fn owner_ok() -> i64:\n    _tab.len()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &unrelated_path,
+        "var _tab: Dict<text, i64> = {}\npub fn other_ok() -> i64:\n    _tab.len()\n",
+    )
+    .unwrap();
+    std::fs::write(&facade_path, "export use app.owner.*\n").unwrap();
+    std::fs::write(
+        &filler_path,
+        "use app.owner.*\npub fn fill():\n    _tab = {}\n    _tab[\"a\"] = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &facade_filler_path,
+        "use app.facade.*\npub fn fill():\n    _tab = {}\n    _tab[\"a\"] = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ambig_path,
+        "use app.owner.*\nuse app.unrelated.*\npub fn both() -> i64:\n    owner_ok() + other_ok()\n",
+    )
+    .unwrap();
+
+    let file_sources = [
+        &owner_path,
+        &unrelated_path,
+        &facade_path,
+        &filler_path,
+        &facade_filler_path,
+        &ambig_path,
+    ]
+    .into_iter()
+    .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+    .collect::<Vec<_>>();
+    let result = super::imports::build_import_map(&file_sources, std::slice::from_ref(&src_root), &src_root);
+
+    // `_tab` is globally ambiguous because both `owner` and `unrelated` define it.
+    assert!(result.ambiguous.contains("_tab"));
+    assert!(!result.map.contains_key("_tab"));
+
+    let expected_owner_tab = format!("{}___tab", module_prefix_from_path(&owner_path, &src_root));
+    let hidden_type_sym = format!("{}___Hidden", module_prefix_from_path(&owner_path, &src_root));
+    assert!(result.global_data_symbols.contains(&expected_owner_tab));
+    assert!(
+        !result.global_data_symbols.contains(&hidden_type_sym),
+        "private struct type metadata must never enter global_data_symbols"
+    );
+
+    // Single-provider glob import binds `_tab` data export but never `_secret` fn or `_Hidden` struct.
+    let filler_ast = simple_parser::Parser::new(&std::fs::read_to_string(&filler_path).unwrap())
+        .parse()
+        .unwrap();
+    let (filler_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &filler_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert_eq!(filler_use.get("_tab"), Some(&expected_owner_tab));
+    assert!(!filler_use.contains_key("_secret"));
+    assert!(!filler_use.contains_key("_Hidden"));
+
+    // 1-hop `export use` facade forwards single-provider `_tab` data export too, never `_Hidden`.
+    let facade_ast = simple_parser::Parser::new(&std::fs::read_to_string(&facade_filler_path).unwrap())
+        .parse()
+        .unwrap();
+    let (facade_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &facade_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert_eq!(facade_use.get("_tab"), Some(&expected_owner_tab));
+    assert!(!facade_use.contains_key("_secret"));
+    assert!(!facade_use.contains_key("_Hidden"));
+
+    // Multi-provider glob import leaves `_tab` out of `use_map` (fail-closed).
+    let ambig_ast = simple_parser::Parser::new(&std::fs::read_to_string(&ambig_path).unwrap())
+        .parse()
+        .unwrap();
+    let (ambig_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &ambig_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert!(!ambig_use.contains_key("_tab"));
 }
