@@ -223,3 +223,25 @@ fn if_val_on_option_enum_i32_field_unboxes_payload() {
     let mir = compile_to_mir(source).expect("lower");
     assert!(unwrap_or_self_result_is_unboxed(function(&mir, "probe")));
 }
+
+/// Only the statement whose value the function returns is converted to `bool`.
+/// Bug: doc/08_tracking/bug/db/seed_statement_call_result_decoded_as_function_return_2026-12-30.sdn
+#[test]
+fn a_statement_that_is_not_the_result_is_not_decoded_to_bool() {
+    let source = "fn note(v: any) -> any:\n    v\n\nfn probe(p: i64) -> bool:\n    note(p)\n    if p > 5:\n        note(p)\n        return true\n    p > 1\n\nfn tail(v: any) -> bool:\n    note(v)\n    note(v)\n";
+    let mir = compile_to_mir(source).expect("lower");
+    let decoders = |name: &str| {
+        function(&mir, name)
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &crate::mir::CallTarget::from_name("rt_value_truthy")))
+            .count()
+    };
+    assert_eq!(
+        decoders("probe"),
+        0,
+        "no statement of `probe` before the last one is its result"
+    );
+    assert_eq!(decoders("tail"), 1, "the last statement of `tail` is its result");
+}

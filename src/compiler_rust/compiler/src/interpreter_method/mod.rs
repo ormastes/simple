@@ -1584,11 +1584,17 @@ fn evaluate_method_call_inner(
                 }
             }
         }
+        // A module is no dictionary: its functions and constructors were called
+        // above, so only a global holding another callable value is left.
+        Value::Dict(map) if crate::interpreter::is_module_namespace_dict(map) => {
+            if let Some(member) = crate::interpreter::module_dict_get(map, method) {
+                if let Some(result) = call_callable_field(&member, args, env, functions, classes, enums, impl_methods)? {
+                    return Ok(result);
+                }
+            }
+            return Err(crate::interpreter::interpreter_call::missing_module_function(Some(receiver_base), map, method));
+        }
         Value::Dict(map) => {
-            // A collection method on a layered module dict sees the flat
-            // surface the module used to carry (see `ModuleTable`).
-            let flat = crate::interpreter::module_dict_flat(map);
-            let map = flat.as_ref().unwrap_or(map);
             if let Some(result) =
                 collections::handle_dict_methods(map, method, args, env, functions, classes, enums, impl_methods)?
             {

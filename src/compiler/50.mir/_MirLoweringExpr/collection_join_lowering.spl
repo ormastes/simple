@@ -131,21 +131,6 @@ fn _join_expr_has_call_effect(expr: HirExpr) -> bool:
         case _:
             false
 
-fn _join_is_readonly_method_name(mname: text) -> bool:
-    """Explicit allow-list of pure read-only observation methods returning non-aliasing scalars."""
-    mname == "len" or mname == "is_empty" or mname == "contains" or
-        mname == "contains_key" or mname == "is_some" or mname == "is_none" or
-        mname == "to_text" or mname == "to_int"
-
-fn _join_expr_is_direct_var_sym(expr: HirExpr, sym_id: i64) -> bool:
-    match expr.kind:
-        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
-            s.id == sym_id
-        case HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _):
-            _join_expr_is_direct_var_sym(inner, sym_id)
-        case _:
-            false
-
 fn _join_hir_type_is_primitive_scalar(ty: HirType) -> bool:
     """Fail-closed (`case _: false`) check that `ty` is a non-aliasing primitive value scalar."""
     match ty.kind:
@@ -155,55 +140,18 @@ fn _join_hir_type_is_primitive_scalar(ty: HirType) -> bool:
         case _:
             false
 
-fn _join_hir_let_type_allows_scalar_from_sym(ty: HirType) -> bool:
-    """Fail-closed (`case _: false`) check on `Let` binding type when init references `sym_id`."""
-    if _join_hir_type_is_primitive_scalar(ty):
-        return true
-    match ty.kind:
-        case HirTypeKind.Infer(_, _) | HirTypeKind.Any:
-            true
-        case _:
-            false
-
-fn _join_side_scalar_field_names(lowering: MirLowering, side: JoinSideInfoV1) -> [text]:
-    """Return field names on `side` proven from struct/class HIR metadata to hold primitive scalars."""
-    if side.elem_struct_name == "" or side.elem_struct_name == "__runtime_array__":
-        return []
-    var key = side.elem_struct_name
-    if not lowering.struct_field_order.contains_key(key):
-        val parts = key.split("::")
-        if parts.len() > 1:
-            val bare = parts[parts.len() - 1]
-            if lowering.struct_field_order.contains_key(bare):
-                key = bare
-    if not lowering.struct_field_order.contains_key(key):
-        return []
-    val order = lowering.struct_field_order[key]
-    val htypes = lowering.struct_field_hir_type.get(key) ?? []
-    var out: [text] = []
-    var idx = 0
-    while idx < order.len() and idx < htypes.len():
-        if _join_hir_type_is_primitive_scalar(htypes[idx]):
-            out.push(order[idx])
-        idx = idx + 1
-    out
-
 fn _join_unary_op_is_pure_scalar(op: HirUnaryOp) -> bool:
-    """Fail-closed (`case _: false`) allow-list of pure scalar unary ops.
-    Refuses Ref (`&`), RefMut (`&mut`), Deref (`*`), Transpose (`'`), and any unknown op."""
+    """Fail-closed (`case _: false`) allow-list of pure scalar unary ops."""
     match op:
         case HirUnaryOp.Neg | HirUnaryOp.Not | HirUnaryOp.BitNot:
             true
         case _:
             false
 
-fn _join_bin_op_is_pure_non_add_scalar(op: HirBinOp) -> bool:
-    """Fail-closed (`case _: false`) allow-list of pure scalar/comparison/logical/bitwise
-    binary ops (excluding `Add`, checked separately for array concat, and refusing
-    `PipeForward`, `Compose`, `ComposeBack`, `Parallel`, `LayerConnect`, `MatMul`,
-    `Broadcast*`, `Concat`, `In`, `NotIn`, `Is`, `IsNot`, and any unknown op)."""
+fn _join_bin_op_is_pure_scalar(op: HirBinOp) -> bool:
+    """Fail-closed (`case _: false`) allow-list of binary ops that are pure on scalar operands."""
     match op:
-        case HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow |
+        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow |
              HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq |
              HirBinOp.And | HirBinOp.Or |
              HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr:
@@ -211,632 +159,8 @@ fn _join_bin_op_is_pure_non_add_scalar(op: HirBinOp) -> bool:
         case _:
             false
 
-fn _join_expr_is_proven_scalar_rvalue(expr: HirExpr) -> bool:
-    """Fail-closed (`case _: false`) check that `expr` evaluates to a fresh scalar value."""
-    match expr.kind:
-        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
-             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit |
-             HirExprKind.StringLit(_, _):
-            true
-        case HirExprKind.Unary(op, inner):
-            _join_unary_op_is_pure_scalar(op) and _join_expr_is_proven_scalar_rvalue(inner)
-        case HirExprKind.Binary(op, lhs, rhs):
-            (op == HirBinOp.Add or _join_bin_op_is_pure_non_add_scalar(op)) and
-                _join_expr_is_proven_scalar_rvalue(lhs) and _join_expr_is_proven_scalar_rvalue(rhs)
-        case _:
-            false
-
-fn _join_expr_may_produce_alias_of_sym(expr: HirExpr, sym_id: i64, scalar_fields: [text]) -> bool:
-    """Fail-closed (`case _: true`) check whether evaluating `expr` could produce a reference or
-    handle aliasing `sym_id` or any mutable element/sub-object reachable from `sym_id`."""
-    if not _join_expr_may_reference_sym(expr, sym_id):
-        return false
-    match expr.kind:
-        case HirExprKind.ExistsCheck(_) | HirExprKind.TypeTest(_, _) | HirExprKind.ConvertCall(_, _):
-            false
-        case HirExprKind.Field(base, fname, _):
-            if _join_expr_is_direct_var_sym(base, sym_id) and scalar_fields.contains(fname):
-                return false
-            true
-        case HirExprKind.Unary(op, _):
-            not _join_unary_op_is_pure_scalar(op)
-        case HirExprKind.Binary(op, lhs, rhs):
-            if op == HirBinOp.Add:
-                return _join_expr_may_produce_alias_of_sym(lhs, sym_id, scalar_fields) or
-                    _join_expr_may_produce_alias_of_sym(rhs, sym_id, scalar_fields)
-            not _join_bin_op_is_pure_non_add_scalar(op)
-        case HirExprKind.NullCoalesce(lhs, rhs):
-            if _join_expr_may_reference_sym(rhs, sym_id) or not _join_expr_is_proven_scalar_rvalue(rhs):
-                return true
-            match lhs.kind:
-                case HirExprKind.Field(base, _, _):
-                    not _join_expr_is_direct_var_sym(base, sym_id)
-                case _:
-                    true
-        case HirExprKind.MethodCall(_, mname, _, _):
-            not _join_is_readonly_method_name(mname)
-        case _:
-            true
-
-fn _join_pattern_binds_any_symbol(pat: HirPattern) -> bool:
-    """Fail-closed (`case _: true`) check whether `pat` introduces any variable binding."""
-    match pat.kind:
-        case HirPatternKind.Wildcard | HirPatternKind.Literal(_) | HirPatternKind.Range(_, _, _):
-            false
-        case HirPatternKind.Tuple(items) | HirPatternKind.Or(items):
-            for p in items:
-                if _join_pattern_binds_any_symbol(p):
-                    return true
-            false
-        case HirPatternKind.Array(items, rest_opt):
-            if rest_opt.?:
-                return true
-            for p in items:
-                if _join_pattern_binds_any_symbol(p):
-                    return true
-            false
-        case HirPatternKind.Struct(_, fields):
-            for f in fields:
-                if _join_pattern_binds_any_symbol(f.1):
-                    return true
-            false
-        case HirPatternKind.Enum(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirPatternPayload.Tuple(ps):
-                        for p in ps:
-                            if _join_pattern_binds_any_symbol(p):
-                                return true
-                        return false
-                    case HirPatternPayload.Struct(fs):
-                        for f in fs:
-                            if _join_pattern_binds_any_symbol(f.1):
-                                return true
-                        return false
-            false
-        case _:
-            true
-
-fn _join_block_may_reference_sym(block: HirBlock, sym_id: i64) -> bool:
-    for st in block.stmts:
-        match st.kind:
-            case HirStmtKind.Let(_, _, init):
-                if _join_expr_may_reference_sym(init, sym_id):
-                    return true
-            case HirStmtKind.Assign(t, _, v):
-                if _join_expr_may_reference_sym(t, sym_id) or _join_expr_may_reference_sym(v, sym_id):
-                    return true
-            case HirStmtKind.Expr(e):
-                if _join_expr_may_reference_sym(e, sym_id):
-                    return true
-            case HirStmtKind.Block(b):
-                if _join_block_may_reference_sym(b, sym_id):
-                    return true
-            case _:
-                return true
-    if block.has:
-        if _join_expr_may_reference_sym(block.value, sym_id):
-            return true
-    false
-
-fn _join_pattern_may_reference_or_unknown(pat: HirPattern, sym_id: i64) -> bool:
-    match pat.kind:
-        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
-            false
-        case HirPatternKind.Literal(lit):
-            _join_expr_may_reference_sym(lit, sym_id)
-        case HirPatternKind.Range(s, e, _):
-            _join_expr_may_reference_sym(s, sym_id) or _join_expr_may_reference_sym(e, sym_id)
-        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
-            for p in items:
-                if _join_pattern_may_reference_or_unknown(p, sym_id):
-                    return true
-            false
-        case HirPatternKind.Struct(_, fields):
-            for f in fields:
-                if _join_pattern_may_reference_or_unknown(f.1, sym_id):
-                    return true
-            false
-        case HirPatternKind.Enum(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirPatternPayload.Tuple(ps):
-                        for p in ps:
-                            if _join_pattern_may_reference_or_unknown(p, sym_id):
-                                return true
-                        return false
-                    case HirPatternPayload.Struct(fs):
-                        for f in fs:
-                            if _join_pattern_may_reference_or_unknown(f.1, sym_id):
-                                return true
-                        return false
-            false
-        case _:
-            true
-
-fn _join_expr_may_reference_sym(expr: HirExpr, sym_id: i64) -> bool:
-    """Fail-closed (`case _: true`) symbol reference / escape detector."""
-    match expr.kind:
-        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
-             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit:
-            false
-        case HirExprKind.StringLit(_, interps_opt):
-            if val interps = interps_opt:
-                for it in interps:
-                    if _join_expr_may_reference_sym(it.expr, sym_id):
-                        return true
-            false
-        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
-            s.id == sym_id
-        case HirExprKind.Field(base, _, _) | HirExprKind.TupleIndex(base, _) |
-             HirExprKind.OptionalChain(base, _) | HirExprKind.ExistsCheck(base) |
-             HirExprKind.Unwrap(base) | HirExprKind.Unary(_, base) |
-             HirExprKind.Cast(base, _) | HirExprKind.As(base, _) |
-             HirExprKind.ConvertCall(base, _) | HirExprKind.TypeTest(base, _):
-            _join_expr_may_reference_sym(base, sym_id)
-        case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b) |
-             HirExprKind.ArrayRepeat(a, b, _):
-            _join_expr_may_reference_sym(a, sym_id) or _join_expr_may_reference_sym(b, sym_id)
-        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
-            for el in elems:
-                if _join_expr_may_reference_sym(el, sym_id):
-                    return true
-            false
-        case HirExprKind.DictLit(entries, _, _):
-            for ent in entries:
-                if _join_expr_may_reference_sym(ent.0, sym_id) or _join_expr_may_reference_sym(ent.1, sym_id):
-                    return true
-            false
-        case HirExprKind.StructLit(_, fields):
-            for f in fields:
-                if _join_expr_may_reference_sym(f.1, sym_id):
-                    return true
-            false
-        case HirExprKind.EnumLit(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirEnumPayload.Tuple(vals):
-                        for v in vals:
-                            if _join_expr_may_reference_sym(v, sym_id):
-                                return true
-                        return false
-                    case HirEnumPayload.Struct(fs):
-                        for f in fs:
-                            if _join_expr_may_reference_sym(f.1, sym_id):
-                                return true
-                        return false
-            false
-        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
-            if val s = s_opt:
-                if _join_expr_may_reference_sym(s, sym_id):
-                    return true
-            if val e = e_opt:
-                if _join_expr_may_reference_sym(e, sym_id):
-                    return true
-            if val st = step_opt:
-                if _join_expr_may_reference_sym(st, sym_id):
-                    return true
-            false
-        case HirExprKind.Call(callee, args, _) | HirExprKind.MethodCall(callee, _, args, _):
-            if _join_expr_may_reference_sym(callee, sym_id):
-                return true
-            for a in args:
-                if _join_expr_may_reference_sym(a.value, sym_id):
-                    return true
-            false
-        case HirExprKind.StaticCall(_, _, args, _):
-            for a in args:
-                if _join_expr_may_reference_sym(a.value, sym_id):
-                    return true
-            false
-        case HirExprKind.Block(b):
-            _join_block_may_reference_sym(b, sym_id)
-        case HirExprKind.If(c, t, e_opt):
-            if _join_expr_may_reference_sym(c, sym_id) or _join_block_may_reference_sym(t, sym_id):
-                return true
-            if val eb = e_opt:
-                return _join_block_may_reference_sym(eb, sym_id)
-            false
-        case HirExprKind.IfChain(arms, e_opt):
-            for arm in arms:
-                if _join_expr_may_reference_sym(arm.cond, sym_id) or _join_block_may_reference_sym(arm.then_, sym_id):
-                    return true
-            if val eb = e_opt:
-                return _join_block_may_reference_sym(eb, sym_id)
-            false
-        case HirExprKind.MatchCase(scrut, arms):
-            if _join_expr_may_reference_sym(scrut, sym_id):
-                return true
-            for arm in arms:
-                if _join_pattern_may_reference_or_unknown(arm.pattern, sym_id):
-                    return true
-                if arm.has_guard and _join_expr_may_reference_sym(arm.guard, sym_id):
-                    return true
-                if _join_block_may_reference_sym(arm.body, sym_id):
-                    return true
-            false
-        case _:
-            true
-
-fn _join_pattern_has_nonlocal_exit(pat: HirPattern) -> bool:
-    match pat.kind:
-        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
-            false
-        case HirPatternKind.Literal(lit):
-            _join_expr_has_nonlocal_exit(lit)
-        case HirPatternKind.Range(s, e, _):
-            _join_expr_has_nonlocal_exit(s) or _join_expr_has_nonlocal_exit(e)
-        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
-            for p in items:
-                if _join_pattern_has_nonlocal_exit(p):
-                    return true
-            false
-        case HirPatternKind.Struct(_, fields):
-            for f in fields:
-                if _join_pattern_has_nonlocal_exit(f.1):
-                    return true
-            false
-        case HirPatternKind.Enum(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirPatternPayload.Tuple(ps):
-                        for p in ps:
-                            if _join_pattern_has_nonlocal_exit(p):
-                                return true
-                        return false
-                    case HirPatternPayload.Struct(fs):
-                        for f in fs:
-                            if _join_pattern_has_nonlocal_exit(f.1):
-                                return true
-                        return false
-            false
-        case _:
-            true
-
-fn _join_block_has_nonlocal_exit(block: HirBlock) -> bool:
-    for st in block.stmts:
-        if _join_stmt_has_nonlocal_exit(st):
-            return true
-    if block.has:
-        if _join_expr_has_nonlocal_exit(block.value):
-            return true
-    false
-
-fn _join_stmt_has_nonlocal_exit(stmt: HirStmt) -> bool:
-    """Fail-closed (`case _: true`) statement control-flow check."""
-    match stmt.kind:
-        case HirStmtKind.Let(_, _, init):
-            _join_expr_has_nonlocal_exit(init)
-        case HirStmtKind.Assign(t, _, v):
-            _join_expr_has_nonlocal_exit(t) or _join_expr_has_nonlocal_exit(v)
-        case HirStmtKind.Expr(e):
-            _join_expr_has_nonlocal_exit(e)
-        case HirStmtKind.Block(b):
-            _join_block_has_nonlocal_exit(b)
-        case _:
-            true
-
-fn _join_expr_has_nonlocal_exit(expr: HirExpr) -> bool:
-    """Fail-closed (`case _: true`) expression control-flow check with explicit harmless allow-list."""
-    match expr.kind:
-        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
-             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit |
-             HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
-            false
-        case HirExprKind.StringLit(_, interps_opt):
-            if val interps = interps_opt:
-                for it in interps:
-                    if _join_expr_has_nonlocal_exit(it.expr):
-                        return true
-            false
-        case HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) |
-             HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) |
-             HirExprKind.Unwrap(inner) | HirExprKind.Unary(_, inner) |
-             HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) |
-             HirExprKind.ConvertCall(inner, _) | HirExprKind.TypeTest(inner, _):
-            _join_expr_has_nonlocal_exit(inner)
-        case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b) |
-             HirExprKind.ArrayRepeat(a, b, _):
-            _join_expr_has_nonlocal_exit(a) or _join_expr_has_nonlocal_exit(b)
-        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
-            for el in elems:
-                if _join_expr_has_nonlocal_exit(el):
-                    return true
-            false
-        case HirExprKind.DictLit(entries, _, _):
-            for ent in entries:
-                if _join_expr_has_nonlocal_exit(ent.0) or _join_expr_has_nonlocal_exit(ent.1):
-                    return true
-            false
-        case HirExprKind.StructLit(_, fields):
-            for f in fields:
-                if _join_expr_has_nonlocal_exit(f.1):
-                    return true
-            false
-        case HirExprKind.EnumLit(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirEnumPayload.Tuple(vals):
-                        for v in vals:
-                            if _join_expr_has_nonlocal_exit(v):
-                                return true
-                        return false
-                    case HirEnumPayload.Struct(fs):
-                        for f in fs:
-                            if _join_expr_has_nonlocal_exit(f.1):
-                                return true
-                        return false
-            false
-        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
-            if val s = s_opt:
-                if _join_expr_has_nonlocal_exit(s):
-                    return true
-            if val e = e_opt:
-                if _join_expr_has_nonlocal_exit(e):
-                    return true
-            if val st = step_opt:
-                if _join_expr_has_nonlocal_exit(st):
-                    return true
-            false
-        case HirExprKind.Call(callee, args, _):
-            if _join_expr_has_nonlocal_exit(callee):
-                return true
-            for a in args:
-                if _join_expr_has_nonlocal_exit(a.value):
-                    return true
-            false
-        case HirExprKind.MethodCall(recv, _, args, _):
-            if _join_expr_has_nonlocal_exit(recv):
-                return true
-            for a in args:
-                if _join_expr_has_nonlocal_exit(a.value):
-                    return true
-            false
-        case HirExprKind.StaticCall(_, _, args, _):
-            for a in args:
-                if _join_expr_has_nonlocal_exit(a.value):
-                    return true
-            false
-        case HirExprKind.Block(b):
-            _join_block_has_nonlocal_exit(b)
-        case HirExprKind.If(c, t, e_opt):
-            if _join_expr_has_nonlocal_exit(c) or _join_block_has_nonlocal_exit(t):
-                return true
-            if val eb = e_opt:
-                return _join_block_has_nonlocal_exit(eb)
-            false
-        case HirExprKind.IfChain(arms, e_opt):
-            for arm in arms:
-                if _join_expr_has_nonlocal_exit(arm.cond) or _join_block_has_nonlocal_exit(arm.then_):
-                    return true
-            if val eb = e_opt:
-                return _join_block_has_nonlocal_exit(eb)
-            false
-        case HirExprKind.MatchCase(scrut, arms):
-            if _join_expr_has_nonlocal_exit(scrut):
-                return true
-            for arm in arms:
-                if _join_pattern_has_nonlocal_exit(arm.pattern):
-                    return true
-                if arm.has_guard and _join_expr_has_nonlocal_exit(arm.guard):
-                    return true
-                if _join_block_has_nonlocal_exit(arm.body):
-                    return true
-            false
-        case _:
-            true
-
-fn _join_pattern_mutates_sym(pat: HirPattern, sym_id: i64, forbid_alias: bool, scalar_fields: [text]) -> bool:
-    match pat.kind:
-        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
-            false
-        case HirPatternKind.Literal(lit):
-            _join_expr_mutates_sym(lit, sym_id, forbid_alias, scalar_fields)
-        case HirPatternKind.Range(s, e, _):
-            _join_expr_mutates_sym(s, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(e, sym_id, forbid_alias, scalar_fields)
-        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
-            for p in items:
-                if _join_pattern_mutates_sym(p, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirPatternKind.Struct(_, fields):
-            for f in fields:
-                if _join_pattern_mutates_sym(f.1, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirPatternKind.Enum(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirPatternPayload.Tuple(ps):
-                        for p in ps:
-                            if _join_pattern_mutates_sym(p, sym_id, forbid_alias, scalar_fields):
-                                return true
-                        return false
-                    case HirPatternPayload.Struct(fs):
-                        for f in fs:
-                            if _join_pattern_mutates_sym(f.1, sym_id, forbid_alias, scalar_fields):
-                                return true
-                        return false
-            false
-        case _:
-            true
-
-fn _join_block_mutates_sym(block: HirBlock, sym_id: i64, forbid_alias: bool, scalar_fields: [text]) -> bool:
-    for st in block.stmts:
-        if _join_stmt_mutates_sym(st, sym_id, forbid_alias, scalar_fields):
-            return true
-    if block.has:
-        if _join_expr_mutates_sym(block.value, sym_id, forbid_alias, scalar_fields):
-            return true
-    false
-
-fn _join_stmt_mutates_sym(stmt: HirStmt, sym_id: i64, forbid_alias: bool, scalar_fields: [text]) -> bool:
-    """Fail-closed (`case _: true`) statement mutation / alias-escape check."""
-    match stmt.kind:
-        case HirStmtKind.Assign(target, _, rhs):
-            if _join_expr_may_reference_sym(target, sym_id):
-                return true
-            if forbid_alias and _join_expr_may_produce_alias_of_sym(rhs, sym_id, scalar_fields):
-                return true
-            _join_expr_mutates_sym(target, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(rhs, sym_id, forbid_alias, scalar_fields)
-        case HirStmtKind.Let(_, declared_ty, init):
-            if forbid_alias:
-                if _join_expr_may_produce_alias_of_sym(init, sym_id, scalar_fields):
-                    return true
-                if _join_expr_may_reference_sym(init, sym_id) and not _join_hir_let_type_allows_scalar_from_sym(declared_ty):
-                    return true
-            _join_expr_mutates_sym(init, sym_id, forbid_alias, scalar_fields)
-        case HirStmtKind.Expr(e):
-            _join_expr_mutates_sym(e, sym_id, forbid_alias, scalar_fields)
-        case HirStmtKind.Block(b):
-            _join_block_mutates_sym(b, sym_id, forbid_alias, scalar_fields)
-        case _:
-            true
-
-fn _join_expr_mutates_sym(expr: HirExpr, sym_id: i64, forbid_alias: bool, scalar_fields: [text]) -> bool:
-    """Fail-closed (`case _: true`) expression mutation / argument-escape check."""
-    match expr.kind:
-        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
-             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit |
-             HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
-            false
-        case HirExprKind.StringLit(_, interps_opt):
-            if val interps = interps_opt:
-                for it in interps:
-                    if _join_expr_mutates_sym(it.expr, sym_id, forbid_alias, scalar_fields):
-                        return true
-            false
-        case HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) |
-             HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) |
-             HirExprKind.Unwrap(inner) |
-             HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) |
-             HirExprKind.ConvertCall(inner, _) | HirExprKind.TypeTest(inner, _):
-            _join_expr_mutates_sym(inner, sym_id, forbid_alias, scalar_fields)
-        case HirExprKind.Unary(op, inner):
-            if not _join_unary_op_is_pure_scalar(op) and _join_expr_may_reference_sym(inner, sym_id):
-                return true
-            _join_expr_mutates_sym(inner, sym_id, forbid_alias, scalar_fields)
-        case HirExprKind.Index(a, b) | HirExprKind.NullCoalesce(a, b):
-            _join_expr_mutates_sym(a, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(b, sym_id, forbid_alias, scalar_fields)
-        case HirExprKind.Binary(op, a, b):
-            if op != HirBinOp.Add and not _join_bin_op_is_pure_non_add_scalar(op):
-                if _join_expr_may_reference_sym(a, sym_id) or _join_expr_may_reference_sym(b, sym_id):
-                    return true
-            _join_expr_mutates_sym(a, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(b, sym_id, forbid_alias, scalar_fields)
-        case HirExprKind.ArrayRepeat(v, cnt, _):
-            if forbid_alias and _join_expr_may_produce_alias_of_sym(v, sym_id, scalar_fields):
-                return true
-            _join_expr_mutates_sym(v, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(cnt, sym_id, forbid_alias, scalar_fields)
-        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
-            for el in elems:
-                if forbid_alias and _join_expr_may_produce_alias_of_sym(el, sym_id, scalar_fields):
-                    return true
-                if _join_expr_mutates_sym(el, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.DictLit(entries, _, _):
-            for ent in entries:
-                if forbid_alias and (_join_expr_may_produce_alias_of_sym(ent.0, sym_id, scalar_fields) or _join_expr_may_produce_alias_of_sym(ent.1, sym_id, scalar_fields)):
-                    return true
-                if _join_expr_mutates_sym(ent.0, sym_id, forbid_alias, scalar_fields) or _join_expr_mutates_sym(ent.1, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.StructLit(_, fields):
-            for f in fields:
-                if forbid_alias and _join_expr_may_produce_alias_of_sym(f.1, sym_id, scalar_fields):
-                    return true
-                if _join_expr_mutates_sym(f.1, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.EnumLit(_, _, pay_opt):
-            if val pay = pay_opt:
-                match pay:
-                    case HirEnumPayload.Tuple(vals):
-                        for v in vals:
-                            if forbid_alias and _join_expr_may_produce_alias_of_sym(v, sym_id, scalar_fields):
-                                return true
-                            if _join_expr_mutates_sym(v, sym_id, forbid_alias, scalar_fields):
-                                return true
-                        return false
-                    case HirEnumPayload.Struct(fs):
-                        for f in fs:
-                            if forbid_alias and _join_expr_may_produce_alias_of_sym(f.1, sym_id, scalar_fields):
-                                return true
-                            if _join_expr_mutates_sym(f.1, sym_id, forbid_alias, scalar_fields):
-                                return true
-                        return false
-            false
-        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
-            if val s = s_opt:
-                if _join_expr_mutates_sym(s, sym_id, forbid_alias, scalar_fields):
-                    return true
-            if val e = e_opt:
-                if _join_expr_mutates_sym(e, sym_id, forbid_alias, scalar_fields):
-                    return true
-            if val st = step_opt:
-                if _join_expr_mutates_sym(st, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.MethodCall(recv, mname, args, _):
-            if expr.arrow_update and _join_expr_may_reference_sym(recv, sym_id):
-                return true
-            if _join_expr_may_reference_sym(recv, sym_id) and not _join_is_readonly_method_name(mname):
-                return true
-            if _join_expr_mutates_sym(recv, sym_id, forbid_alias, scalar_fields):
-                return true
-            for a in args:
-                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.Call(callee, args, _):
-            if _join_expr_may_reference_sym(callee, sym_id) or _join_expr_mutates_sym(callee, sym_id, forbid_alias, scalar_fields):
-                return true
-            for a in args:
-                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.StaticCall(_, _, args, _):
-            for a in args:
-                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.If(c, t, e_opt):
-            if _join_expr_mutates_sym(c, sym_id, forbid_alias, scalar_fields) or _join_block_mutates_sym(t, sym_id, forbid_alias, scalar_fields):
-                return true
-            if val eb = e_opt:
-                return _join_block_mutates_sym(eb, sym_id, forbid_alias, scalar_fields)
-            false
-        case HirExprKind.IfChain(arms, e_opt):
-            for arm in arms:
-                if _join_expr_mutates_sym(arm.cond, sym_id, forbid_alias, scalar_fields) or _join_block_mutates_sym(arm.then_, sym_id, forbid_alias, scalar_fields):
-                    return true
-            if val eb = e_opt:
-                return _join_block_mutates_sym(eb, sym_id, forbid_alias, scalar_fields)
-            false
-        case HirExprKind.MatchCase(scrut, arms):
-            if _join_expr_mutates_sym(scrut, sym_id, forbid_alias, scalar_fields):
-                return true
-            val scrut_may_alias = forbid_alias and _join_expr_may_produce_alias_of_sym(scrut, sym_id, scalar_fields)
-            for arm in arms:
-                if scrut_may_alias and _join_pattern_binds_any_symbol(arm.pattern):
-                    return true
-                if _join_pattern_mutates_sym(arm.pattern, sym_id, forbid_alias, scalar_fields):
-                    return true
-                if arm.has_guard and _join_expr_mutates_sym(arm.guard, sym_id, forbid_alias, scalar_fields):
-                    return true
-                if _join_block_mutates_sym(arm.body, sym_id, forbid_alias, scalar_fields):
-                    return true
-            false
-        case HirExprKind.Return(v_opt) | HirExprKind.Break(_, v_opt):
-            if val v = v_opt:
-                return _join_expr_mutates_sym(v, sym_id, forbid_alias, scalar_fields)
-            false
-        case HirExprKind.Continue(_):
-            false
-        case HirExprKind.Block(b):
-            _join_block_mutates_sym(b, sym_id, forbid_alias, scalar_fields)
-        case _:
-            true
+val _JOIN_BODY_EFFECT: text = "mutation-during-traversal"
+val _JOIN_BODY_EXIT: text = "control-flow-exit-in-join-body"
 
 fn _join_rt_fn(name: text, params: [MirType], ret: MirType) -> MirOperand:
     MirOperand(
@@ -975,6 +299,204 @@ fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases:
             true
 
 impl MirLowering:
+    # The join reads every key before the body runs, so the body must not be able
+    # to change a key. A list of forbidden mutations cannot show that: a row is
+    # reachable through any name bound before the loop. The body is admitted only
+    # when each part of it reads scalars and writes scalar locals; every other
+    # form refuses. Each function returns the refusal reason, "" when proven.
+    # `scope` holds the symbols the body itself has bound to proven scalars.
+
+    fn _join_symbol_is_scalar_local(sym_id: i64, scope: [i64]) -> bool:
+        if scope.contains(sym_id):
+            return true
+        if self.global_symbol_ids.contains(sym_id):
+            return false
+        val local = self.find_local(sym_id)
+        if local.id < 0 or (self.struct_value_syms.get(local.id) ?? "") != "":
+            return false
+        if val declared = self.find_local_hir_type(local.id):
+            if _join_hir_type_is_primitive_scalar(declared):
+                return true
+            match declared.kind:
+                case HirTypeKind.Infer(_, _): ()
+                case _: return false
+        if val stored = self.local_mir_type_of(local):
+            match stored.kind:
+                case MirTypeKind.I64 | MirTypeKind.F64 | MirTypeKind.Bool: return true
+                case _: return self.mir_type_is_str(stored)
+        false
+
+    fn _join_row_part_type(expr: HirExpr, left: JoinSideInfoV1, right: JoinSideInfoV1) -> HirType?:
+        """Declared type of `l.field` / `r.field` / `l[0]`; None for every other expression."""
+        var base = expr
+        var field_name = ""
+        var slot: i64 = -1
+        match expr.kind:
+            case HirExprKind.Field(inner, name, _):
+                base = inner
+                field_name = name
+            case HirExprKind.TupleIndex(inner, idx):
+                base = inner
+                slot = idx
+            case HirExprKind.Index(inner, idx_expr):
+                base = inner
+                match idx_expr.kind:
+                    case HirExprKind.IntLit(idx, _): slot = idx
+                    case _: return None
+            case _: return None
+        val sym_id = match base.kind:
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _): s.id
+            case _: return None
+        if sym_id != left.loop_var_sym.id and sym_id != right.loop_var_sym.id:
+            return None
+        val side = if sym_id == left.loop_var_sym.id: left else: right
+        if field_name != "":
+            return self._join_lookup_struct_field(side.elem_struct_name, field_name).1
+        if val elem = side.elem_hir:
+            match elem.kind:
+                case HirTypeKind.Tuple(items):
+                    if slot >= 0 and slot < items.len():
+                        return Some(items[slot])
+                case _: ()
+        None
+
+    fn _join_body_block_refusal(block: HirBlock, outer: [i64], left: JoinSideInfoV1, right: JoinSideInfoV1) -> text:
+        var scope: [i64] = []
+        for known in outer:
+            scope.push(known)
+        for st in block.stmts:
+            var refusal = _JOIN_BODY_EFFECT
+            match st.kind:
+                case HirStmtKind.Let(sym, declared, init):
+                    refusal = self._join_body_expr_refusal(init, scope, left, right)
+                    match declared.kind:
+                        case HirTypeKind.Infer(_, _): ()
+                        case _:
+                            if not _join_hir_type_is_primitive_scalar(declared):
+                                return _JOIN_BODY_EFFECT
+                    scope.push(sym.id)
+                case HirStmtKind.Assign(target, _, value):
+                    match target.kind:
+                        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                            if s.id != left.loop_var_sym.id and s.id != right.loop_var_sym.id and
+                                    self._join_symbol_is_scalar_local(s.id, scope):
+                                refusal = self._join_body_expr_refusal(value, scope, left, right)
+                        case _: ()
+                case HirStmtKind.Expr(e):
+                    refusal = self._join_body_expr_refusal(e, scope, left, right)
+                case HirStmtKind.Block(inner):
+                    refusal = self._join_body_block_refusal(inner, scope, left, right)
+                case _: ()
+            if refusal != "":
+                return refusal
+        if block.has:
+            return self._join_body_expr_refusal(block.value, scope, left, right)
+        ""
+
+    fn _join_body_exprs_refusal(exprs: [HirExpr], scope: [i64], left: JoinSideInfoV1, right: JoinSideInfoV1) -> text:
+        for e in exprs:
+            val refusal = self._join_body_expr_refusal(e, scope, left, right)
+            if refusal != "":
+                return refusal
+        ""
+
+    fn _join_body_expr_refusal(expr: HirExpr, scope: [i64], left: JoinSideInfoV1, right: JoinSideInfoV1) -> text:
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+                 HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit:
+                ""
+            case HirExprKind.StringLit(_, interps_opt):
+                if val interps = interps_opt:
+                    for it in interps:
+                        val refusal = self._join_body_expr_refusal(it.expr, scope, left, right)
+                        if refusal != "":
+                            return refusal
+                ""
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                var scalar = false
+                if s.id == left.loop_var_sym.id or s.id == right.loop_var_sym.id:
+                    val side = if s.id == left.loop_var_sym.id: left else: right
+                    if val elem = side.elem_hir:
+                        scalar = _join_hir_type_is_primitive_scalar(elem)
+                else:
+                    scalar = self._join_symbol_is_scalar_local(s.id, scope)
+                if scalar: "" else: _JOIN_BODY_EFFECT
+            case HirExprKind.Field(_, _, _) | HirExprKind.TupleIndex(_, _) | HirExprKind.Index(_, _):
+                if val part = self._join_row_part_type(expr, left, right):
+                    if _join_hir_type_is_primitive_scalar(part):
+                        return ""
+                _JOIN_BODY_EFFECT
+            case HirExprKind.NullCoalesce(value, fallback):
+                if val part = self._join_row_part_type(value, left, right):
+                    match part.kind:
+                        case HirTypeKind.Optional(inner):
+                            if _join_hir_type_is_primitive_scalar(inner):
+                                return self._join_body_expr_refusal(fallback, scope, left, right)
+                        case _: ()
+                _JOIN_BODY_EFFECT
+            case HirExprKind.Unary(op, inner):
+                if not _join_unary_op_is_pure_scalar(op):
+                    return _JOIN_BODY_EFFECT
+                self._join_body_expr_refusal(inner, scope, left, right)
+            case HirExprKind.Binary(op, lhs, rhs):
+                if not _join_bin_op_is_pure_scalar(op):
+                    return _JOIN_BODY_EFFECT
+                self._join_body_exprs_refusal([lhs, rhs], scope, left, right)
+            case HirExprKind.Cast(inner, target):
+                if not _join_hir_type_is_primitive_scalar(target):
+                    return _JOIN_BODY_EFFECT
+                self._join_body_expr_refusal(inner, scope, left, right)
+            case HirExprKind.Block(inner):
+                self._join_body_block_refusal(inner, scope, left, right)
+            case HirExprKind.If(cond, then_block, else_opt):
+                var refusal = self._join_body_expr_refusal(cond, scope, left, right)
+                if refusal == "":
+                    refusal = self._join_body_block_refusal(then_block, scope, left, right)
+                if refusal == "":
+                    if val else_block = else_opt:
+                        refusal = self._join_body_block_refusal(else_block, scope, left, right)
+                refusal
+            case HirExprKind.IfChain(arms, else_opt):
+                for arm in arms:
+                    var refusal = self._join_body_expr_refusal(arm.cond, scope, left, right)
+                    if refusal == "":
+                        refusal = self._join_body_block_refusal(arm.then_, scope, left, right)
+                    if refusal != "":
+                        return refusal
+                if val else_block = else_opt:
+                    return self._join_body_block_refusal(else_block, scope, left, right)
+                ""
+            case HirExprKind.MatchCase(scrutinee, arms):
+                val scrutinee_refusal = self._join_body_expr_refusal(scrutinee, scope, left, right)
+                if scrutinee_refusal != "":
+                    return scrutinee_refusal
+                for arm in arms:
+                    var arm_scope: [i64] = []
+                    for known in scope:
+                        arm_scope.push(known)
+                    match arm.pattern.kind:
+                        case HirPatternKind.Wildcard: ()
+                        case HirPatternKind.Binding(s, _): arm_scope.push(s.id)
+                        case HirPatternKind.Literal(value):
+                            if self._join_body_expr_refusal(value, scope, left, right) != "":
+                                return _JOIN_BODY_EFFECT
+                        case HirPatternKind.Range(low, high, _):
+                            if self._join_body_exprs_refusal([low, high], scope, left, right) != "":
+                                return _JOIN_BODY_EFFECT
+                        case _: return _JOIN_BODY_EFFECT
+                    if arm.has_guard:
+                        val guard_refusal = self._join_body_expr_refusal(arm.guard, arm_scope, left, right)
+                        if guard_refusal != "":
+                            return guard_refusal
+                    val body_refusal = self._join_body_block_refusal(arm.body, arm_scope, left, right)
+                    if body_refusal != "":
+                        return body_refusal
+                ""
+            case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Try(_):
+                _JOIN_BODY_EXIT
+            case _:
+                _JOIN_BODY_EFFECT
+
     fn _join_trace_static_array_len(local: LocalId) -> i64:
         """Recover proven immutable array literal length for `val rows = [...]`.
         Scans all emitted blocks and current instructions without early return,
@@ -1079,7 +601,8 @@ impl MirLowering:
                 return None
         val sym = coll_sym.unwrap()
         val coll_local = self.find_local(sym.id)
-        if coll_local.id < 0 or not self.local_is_runtime_array(coll_local):
+        if coll_local.id < 0 or not self.local_is_runtime_array(coll_local) or
+                self.array_elem_is_erased_v1(coll_local):
             return None
         var elem_hir: HirType? = None
         var elem_mir = MirType.i64()
@@ -1106,7 +629,11 @@ impl MirLowering:
                     case MirTypeKind.Array(emt, _) | MirTypeKind.Slice(emt):
                         elem_mir = emt
                     case _: ()
-        val slen = self._join_trace_static_array_len(coll_local)
+        # A `var` list can grow later in an enclosing loop, in code not lowered yet.
+        var slen: i64 = -1
+        if val coll_def = self.symbols.get_symbol_raw(sym.id):
+            if not coll_def.is_mutable:
+                slen = self._join_trace_static_array_len(coll_local)
         Some(JoinSideInfoV1(
             collection_sym_id: sym.id,
             collection_name: coll_name,
@@ -1192,10 +719,8 @@ impl MirLowering:
                     if r == "":
                         return (-2, "", "")
                     return (-1, r, "")
-                match side.elem_mir.kind:
-                    case MirTypeKind.I64: return (-2, "", "")
-                    case MirTypeKind.F64 | MirTypeKind.F32: return (-1, "float-equality-not-canonical", "")
-                    case _: return (-1, "key-type-unsupported", "")
+                # A bare i64 word without a declared type can be a text or object handle.
+                return (-1, "key-type-unsupported", "")
             case HirExprKind.Field(base, fname, _):
                 match base.kind:
                     case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
@@ -1204,7 +729,13 @@ impl MirLowering:
                         val info = self._join_lookup_struct_field(side.elem_struct_name, fname)
                         if info.0 < 0:
                             return (-1, "unknown-key-field", "")
-                        if info.2 != "":
+                        # For `[K]` and `K?` fields the recorded name is that of K.
+                        var is_nominal = false
+                        if val declared = info.1:
+                            match declared.kind:
+                                case HirTypeKind.Named(_, _): is_nominal = true
+                                case _: ()
+                        if is_nominal and info.2 != "":
                             val nom = self._join_nominal_two_i64_struct_key(info.2)
                             if nom.0 != "":
                                 return (-100 - info.0, "", nom.0)
@@ -1239,15 +770,6 @@ impl MirLowering:
                                         return (slot_idx, "", "")
                                     return (-1, r, "")
                                 case _: ()
-                        match side.elem_mir.kind:
-                            case MirTypeKind.Tuple(mitems):
-                                if slot_idx >= mitems.len():
-                                    return (-1, "tuple-key-slot-out-of-bounds", "")
-                                match mitems[slot_idx].kind:
-                                    case MirTypeKind.I64: return (slot_idx, "", "")
-                                    case MirTypeKind.F64 | MirTypeKind.F32: return (-1, "float-equality-not-canonical", "")
-                                    case _: return (-1, "key-type-unsupported", "")
-                            case _: ()
                         return (-1, "key-type-unsupported", "")
                     case _:
                         return (-1, "non-join-key-expression", "")
@@ -1406,21 +928,12 @@ impl MirLowering:
                     refusal = "key-type-unsupported"
                     eq_pure = false
 
-        val left_var_aliasable = key_tag != "scalar-i64" or left_side.elem_struct_name != ""
-        val right_var_aliasable = key_tag != "scalar-i64" or right_side.elem_struct_name != ""
-        val left_scalar_fields = _join_side_scalar_field_names(self, left_side)
-        val right_scalar_fields = _join_side_scalar_field_names(self, right_side)
-        val no_scalar_fields: [text] = []
-        val mutates_inputs =
-            _join_block_mutates_sym(match_body, left_side.collection_sym_id, true, no_scalar_fields) or
-            _join_block_mutates_sym(match_body, right_side.collection_sym_id, true, no_scalar_fields) or
-            _join_block_mutates_sym(match_body, left_side.loop_var_sym.id, left_var_aliasable, left_scalar_fields) or
-            _join_block_mutates_sym(match_body, right_side.loop_var_sym.id, right_var_aliasable, right_scalar_fields)
-        val cf_safe = not _join_block_has_nonlocal_exit(match_body)
-        if refusal == "" and mutates_inputs:
-            refusal = "mutation-during-traversal"
-        elif refusal == "" and not cf_safe:
-            refusal = "control-flow-exit-in-join-body"
+        val body_scope: [i64] = []
+        val body_refusal = self._join_body_block_refusal(match_body, body_scope, left_side, right_side)
+        val mutates_inputs = body_refusal == _JOIN_BODY_EFFECT
+        val cf_safe = body_refusal != _JOIN_BODY_EXIT
+        if refusal == "":
+            refusal = body_refusal
 
         Some(JoinCandidateMatchV1(
             left: left_side,
@@ -2191,7 +1704,8 @@ impl MirLowering:
         source_span: Span
     ) -> LocalId?:
         val target = self.target_context
-        if target.collection_memory_budget_bytes < 0 and target.collection_opt_level <= 0:
+        # Without a memory budget the plan is always Original: do no work then.
+        if target.collection_memory_budget_bytes < 0:
             return None
         val cand_opt = self._join_match_candidate(var_, iter, body)
         if not cand_opt.?:

@@ -807,6 +807,39 @@ pub fn shard_tree_declared_budget_kib_for_v1(declared_kb: i64, rss_cap_kb: i64, 
 pub fn shard_worker_subtree_peak_kib_v1(root_peak_kib: i64, subtree_rss_kib: i64) -> i64:
     if subtree_rss_kib > root_peak_kib: subtree_rss_kib else: root_peak_kib
 
+# Two-sample held live subtree RSS (KiB) for one worker slot, optionally
+# clamped by the enclosing cgroup's non-reclaimable memory (`cgroup_used_kib`).
+# A single non-atomic `/proc` walk during `fork() -> execve()` can count COW
+# pages twice (once in the worker, once in the pre-exec child) and latch a 2-3x
+# transient spike into `pid_peak_kib`. Requiring two consecutive samples to
+# hold the height (`min(prev, cur)` when both > 0, else 0) filters single-sample
+# fork races, matching `shard_tree_held_peak_kib_v1`. When `cgroup_used_kib > 0`,
+# clamps `held` to `cgroup_used_kib` because one worker's subtree cannot exceed
+# the entire enclosing cgroup's non-reclaimable memory.
+# reason: pure KiB 2-sample hold and cgroup upper-bound clamp for worker subtree RSS
+@allow(primitive_api)
+pub fn shard_worker_held_subtree_kib_v1(prev_subtree_kib: i64, cur_subtree_kib: i64, cgroup_used_kib: i64) -> i64:
+    if prev_subtree_kib <= 0 or cur_subtree_kib <= 0:
+        return 0
+    val held = if cur_subtree_kib < prev_subtree_kib: cur_subtree_kib else: prev_subtree_kib
+    if cgroup_used_kib > 0 and held > cgroup_used_kib: cgroup_used_kib else: held
+
+# Compact per-slot previous subtree RSS samples in lockstep with reap
+# (`ready_flags[i] == true` drops slot `i`, keeping live slots' prior samples
+# aligned with `kept_pids` so a reaped worker's sample cannot leak into a new
+# worker spawned later).
+# reason: pure KiB slot-array compaction helper for run_ledger_shards reap
+@allow(primitive_api)
+pub fn shard_worker_slots_compact_kib_v1(slot_samples_kib: [i64], ready_flags: [bool]) -> [i64]:
+    var kept: [i64] = []
+    var i: i64 = 0
+    while i < ready_flags.len():
+        if not ready_flags[i]:
+            val sample = if i < slot_samples_kib.len(): slot_samples_kib[i] else: 0
+            kept = kept.push(sample)
+        i = i + 1
+    kept
+
 # Per-child retention cap exported at spawn (SIMPLE_GLOBAL_DATASET_MAX_BYTES,
 # the HIR profile's dataset bytes), from the admission price. The price is
 # clamped to the tree worker budget, which a default budget makes small beside

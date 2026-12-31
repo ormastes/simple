@@ -1,0 +1,94 @@
+# Regression: doc/08_tracking/bug/hir_guarded_tuple_or_pattern_bindings_unbound_2026-12-31.md
+# Verifies that guarded or-patterns of tuples carrying bindings lower through
+# HIR and MIR with zero undefined-variable errors, for both disjoint and
+# overlapping tuple alternatives, and that the exact unify2 reproducer
+# evaluates ut=true, tu=true, ub=false cleanly.
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.Logger
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn lower_hir_and_mir(source: text, mod_name: text) -> (MirModule, [text]):
+    val file = "{mod_name}.spl"
+    val parsed = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = mir_target_context_from(
+        "x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val mir = mir_lowering.lower_module(hir)
+    var messages: [text] = []
+    for e in hir_lowering.errors:
+        messages = messages.push(e.message)
+    for e in mir_lowering.errors:
+        messages = messages.push(e.message)
+    (mir, messages)
+
+fn join_messages(messages: [text]) -> text:
+    var out = ""
+    for m in messages:
+        out = out + m + "\n"
+    out
+
+fn has_function(mir: MirModule, name: text) -> bool:
+    for f in mir.functions.values():
+        if f.name == name or f.name.ends_with("." + name):
+            return true
+    false
+
+struct LocalHirType:
+    kind: LocalHirTypeKind
+
+enum LocalHirTypeKind:
+    Unit
+    Bool
+    Tuple(elements: [LocalHirType])
+
+fn unify2_repro(t1: LocalHirType, t2: LocalHirType) -> Result<(), text>:
+    match (t1.kind, t2.kind):
+        case (LocalHirTypeKind.Unit, LocalHirTypeKind.Tuple(elements)) | (LocalHirTypeKind.Tuple(elements), LocalHirTypeKind.Unit) if elements.len() == 0:
+            Ok(())
+        case _:
+            Err("mismatch")
+
+describe "Guarded tuple or-pattern bindings":
+    it "lowers the exact unify2 reproducer through HIR and MIR with zero errors":
+        step("Lower unify2 guarded tuple or-pattern binding elements through HIR and MIR")
+        val src = "struct HirType:\n    kind: HirTypeKind\nenum HirTypeKind:\n    Unit\n    Bool\n    Tuple(elements: [HirType])\nfn unify2(t1: HirType, t2: HirType) -> Result<(), text>:\n    match (t1.kind, t2.kind):\n        case (HirTypeKind.Unit, HirTypeKind.Tuple(elements)) | (HirTypeKind.Tuple(elements), HirTypeKind.Unit) if elements.len() == 0:\n            Ok(())\n        case _:\n            Err(\"mismatch\")\nfn main() -> i64:\n    val e: [HirType] = []\n    val u = HirType(kind: HirTypeKind.Unit)\n    val t = HirType(kind: HirTypeKind.Tuple(e))\n    val ut = unify2(u, t).is_ok()\n    val tu = unify2(t, u).is_ok()\n    val ub = unify2(u, HirType(kind: HirTypeKind.Bool)).is_ok()\n    if ut and tu and not ub:\n        0\n    else:\n        1\n"
+        val (mir, messages) = lower_hir_and_mir(src, "guarded_tuple_or_unify2")
+        val combined = join_messages(messages)
+        expect(combined).to_equal("")
+        expect(has_function(mir, "unify2")).to_equal(true)
+        expect(has_function(mir, "main")).to_equal(true)
+
+    it "evaluates the unify2 reproducer as ut=true tu=true ub=false":
+        step("Execute unify2_repro directly and verify ut=true, tu=true, ub=false, non-empty=false")
+        val empty: [LocalHirType] = []
+        val u = LocalHirType(kind: LocalHirTypeKind.Unit)
+        val t_empty = LocalHirType(kind: LocalHirTypeKind.Tuple(empty))
+        val t_nonempty = LocalHirType(kind: LocalHirTypeKind.Tuple([u]))
+        val b = LocalHirType(kind: LocalHirTypeKind.Bool)
+        expect(unify2_repro(u, t_empty).is_ok()).to_equal(true)
+        expect(unify2_repro(t_empty, u).is_ok()).to_equal(true)
+        expect(unify2_repro(u, b).is_ok()).to_equal(false)
+        expect(unify2_repro(u, t_nonempty).is_ok()).to_equal(false)
+
+    it "lowers multi-binding disjoint guarded tuple or-patterns through HIR and MIR":
+        step("Lower guarded tuple or-pattern binding two names at swapped positions")
+        val src = "enum Tag:\n    A(x: i64)\n    B(y: i64)\n    NoneTag\nfn combine(lhs: Tag, rhs: Tag) -> i64:\n    match (lhs, rhs):\n        case (Tag.A(a), Tag.B(b)) | (Tag.B(b), Tag.A(a)) if a + b > 10:\n            a * 100 + b\n        case _:\n            0\n"
+        val (mir, messages) = lower_hir_and_mir(src, "guarded_tuple_or_multi")
+        val combined = join_messages(messages)
+        expect(combined).to_equal("")
+        expect(has_function(mir, "combine")).to_equal(true)
+
+    it "lowers overlapping guarded tuple or-patterns without undefined variable errors":
+        step("Lower overlapping guarded tuple or-pattern (1, x) | (x, 1) if x > 5 through HIR and MIR")
+        val src = "fn pick_big(a: i64, b: i64) -> i64:\n    match (a, b):\n        case (1, x) | (x, 1) if x > 5:\n            x\n        case _:\n            0\n"
+        val (mir, messages) = lower_hir_and_mir(src, "guarded_tuple_or_overlap")
+        val combined = join_messages(messages)
+        expect(combined).to_equal("")
+        expect(has_function(mir, "pick_big")).to_equal(true)

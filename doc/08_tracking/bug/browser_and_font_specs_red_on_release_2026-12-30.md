@@ -53,4 +53,6 @@
 
 ## Next step
 
+**2026-12-31:** `css_interaction_host_style_spec` (4 of 4) and `browser_session_host_style_spec` (14 of 14) pass on plain release `ac03038f3b` with the seed `fb5428f32c64`. A run of the other "not found" files with a seed that has #22499 is due.
+
 Take the "variable not found" group first (`css_interaction_host_style`, `security_boundary`, probably `host_style`): one cause may explain several files. Close this record when each file is green or has its own record.

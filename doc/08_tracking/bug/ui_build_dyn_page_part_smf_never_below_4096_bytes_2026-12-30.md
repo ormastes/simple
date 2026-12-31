@@ -2,7 +2,7 @@
 
 - **Id:** ui_build_dyn_page_part_smf_never_below_4096_bytes_2026-12-30
 - **Severity:** P2: `ui_build build --form=dyn` makes no page at all
-- **Status:** open
+- **Status:** FIXED (P2) — fixed in source 2026-12-30 (97c9de006b) + `SIMPLE_BINARY` support in `ui_build`; closed 2026-12-31 (`ui_build_cli_spec.spl` 6/6 PASS, `ui_build_simple_binary_and_dyn_limit_prevention_spec.spl` 2/2 PASS).
 
 `ui_build build page.html -o out --form=dyn` ends with
 `ui_build: ERROR — could not split into parts < 4096 bytes after 8 attempts`.
@@ -19,7 +19,26 @@ size can pass. Not looked into: which sections hold these bytes, and since when.
 `bin/simple test test/02_integration/app/ui_build/ui_build_cli_spec.spl`: the case "dyn build produces an SMF artifact
 and a sidecar listing artifacts" fails, the other cases pass. The result is the same with and without PR #22396.
 
-## Open
+## Found and repaired (2026-12-30)
 
-Find what the fixed 10.4 KB are. Either they do not belong into a part, or the 4096-byte limit is measured on the wrong
-number. Do not raise the limit without knowing what depends on it (the part is meant to be loaded page by page).
+The fixed bytes are the symbol table. The seed's code generator declares its whole runtime table (about 100 `rt_*`
+functions) in every object, the object writer keeps each one as an undefined symbol, and
+`ParsedObject::parse` (`src/compiler_rust/compiler/src/linker/object_parser.rs`) copied all of them into the `.smf`:
+a symbol record plus the name for each, used or not.
+
+`ParsedObject::parse` now drops undefined symbols that no relocation names, and renumbers the relocations. Every
+import the code calls stays. The 4096-byte limit is unchanged.
+
+| module (seed, Linux x86_64) | before | after |
+|---|---|---|
+| one function returning a text | 10340 bytes | 786 bytes |
+| struct, list, loop, print | 13708 bytes | 4503 bytes |
+| `ui_build_cli_spec.spl` | 5 of 6 pass | 6 of 6 pass |
+
+The second module prints the same from the old and the new file, and the seed without this repair also runs the
+smaller file. Unit test: `linker::object_parser::tests::drops_only_imports_no_relocation_names`.
+
+## Not tested
+
+macOS, Windows and Linux aarch64 (the code is shared; the unit test uses an x86_64 ELF object). The pure-Simple
+`.smf` writer (`src/compiler/70.backend/linker/smf_writer.spl`) was not looked at.

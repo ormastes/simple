@@ -49,7 +49,7 @@ on:
         description: "Tools built per job (a tool takes 60-155 min on hosted runners; a job is capped at 340 min)"
         type: choice
         options: ['1', '2', '3', '4']
-        default: '2'
+        default: '1'
       producer_fallback:
         description: "Let a lane whose compiler is missing from simple_rc_tag build with an OLDER RC compiler (false = skip that lane)"
         type: boolean
@@ -122,12 +122,12 @@ jobs:
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
-          INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '2' }}
+          INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '1' }}
           INPUT_PRODUCER_FALLBACK: ${{ inputs.producer_fallback != false }}
         run: |
           set -euo pipefail
-          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-            --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,name \
+            --jq '.[]|select((.name // "")|contains("WITHDRAWN")|not)|.tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
             | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
@@ -468,13 +468,21 @@ jobs:
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      # Shard numbers move with tools_per_job and with a tools subset, so the
+      # cache is named after its tools. Cache keys must not contain commas.
+      - name: Name the tools cache
+        id: cache_name
+        shell: bash
+        env:
+          SHARD_TOOLS: ${{ matrix.shard.tools }}
+        run: echo "tools=${SHARD_TOOLS//,/+}" >> "$GITHUB_OUTPUT"
       - name: Restore tools incremental cache
         uses: actions/cache/restore@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
-            platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-
+            platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-
             platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
       - name: Prune stale worker peak records from restored cache
         run: |
@@ -503,6 +511,11 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          # A worker unit reloads the whole source set, so its cost is mostly
+          # fixed: 4 modules took ~2.2 min and 16 took ~3.2 min (runs
+          # 52434007107 and 51746282896). 16 is the compiler's own limit here;
+          # the build script would halve it to 8.
+          SIMPLE_FILE_WORKER_BATCH: "16"
           SIMPLE_RELEASE_LINK_JOBS: "1"
           SIMPLE_RELEASE_LINK_THREADS: "1"
           SIMPLE_LINK_THREADS: "2"
@@ -535,6 +548,13 @@ jobs:
             windows-*) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
             freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
           esac
+          # A runner lost to memory pressure runs no later step, so the memory
+          # state also goes to the live log.
+          ( while sleep 120 >/dev/null 2>&1; do
+              free -m | awk '/^Mem:/ {m=$3"/"$2} /^Swap:/ {s=$3"/"$2} END {print "[shard-memory] used_mb=" m " swap_mb=" s}'
+            done ) &
+          memory_log=$!
+          trap 'kill "$memory_log" 2>/dev/null || :' EXIT
           # Finish 20 minutes before the step deadline so a timed-out build is
           # fully reaped before the always-run cache checkpoint steps begin.
           # The retry script restarts the build only on the known MIR ledger
@@ -545,6 +565,19 @@ jobs:
               --cache-dir "build/platform-tools/cache-$PLATFORM" \
               --log "$RUNNER_TEMP/tools-build-ledger-retry.log" -- \
               sh scripts/release/cross-compile-platform-tools.shs "$@"
+      - name: Report peak memory of this shard
+        if: always()
+        env:
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
+          SHARD_TOOLS: ${{ matrix.shard.tools }}
+        run: |
+          if [ -f "$BUILD_RECEIPT" ]; then
+            echo "tools: $SHARD_TOOLS"
+            grep -E '^(status|exit_status|elapsed_[a-z_]+|peak_[a-z_]+)=' "$BUILD_RECEIPT" || echo "::warning::the process-tree receipt has no peak values"
+          else
+            echo "::warning::no process-tree receipt: peak memory of $SHARD_TOOLS is unknown"
+          fi
+          free -m
       - name: Prepare tools incremental cache for save
         id: tools_cache_prep
         if: always()
@@ -571,7 +604,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload platform tools artifact
         if: always()
         uses: actions/upload-artifact@v6
@@ -648,13 +681,21 @@ jobs:
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      # Shard numbers move with tools_per_job and with a tools subset, so the
+      # cache is named after its tools. Cache keys must not contain commas.
+      - name: Name the tools cache
+        id: cache_name
+        shell: bash
+        env:
+          SHARD_TOOLS: ${{ matrix.shard.tools }}
+        run: echo "tools=${SHARD_TOOLS//,/+}" >> "$GITHUB_OUTPUT"
       - name: Restore tools incremental cache
         uses: actions/cache/restore@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
-            platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-
+            platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-
             platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
       - name: Prune stale worker peak records from restored cache
         run: |
@@ -735,7 +776,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload macOS tools artifact
         if: always()
         uses: actions/upload-artifact@v6
@@ -846,13 +887,21 @@ jobs:
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      # Shard numbers move with tools_per_job and with a tools subset, so the
+      # cache is named after its tools. Cache keys must not contain commas.
+      - name: Name the tools cache
+        id: cache_name
+        shell: bash
+        env:
+          SHARD_TOOLS: ${{ matrix.shard.tools }}
+        run: echo "tools=${SHARD_TOOLS//,/+}" >> "$GITHUB_OUTPUT"
       - name: Restore tools incremental cache
         uses: actions/cache/restore@v4
         with:
           path: build/platform-tools/cache-windows-x86_64-msvc
-          key: platform-tools-v1-windows-x86_64-msvc-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          key: platform-tools-v1-windows-x86_64-msvc-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
-            platform-tools-v1-windows-x86_64-msvc-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-
+            platform-tools-v1-windows-x86_64-msvc-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-
             platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-
       - name: Prune stale worker peak records from restored cache
         run: |
@@ -912,7 +961,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/platform-tools/cache-windows-x86_64-msvc
-          key: platform-tools-v1-windows-x86_64-msvc-s${{ matrix.shard.id }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platform-tools-v1-windows-x86_64-msvc-${{ steps.cache_name.outputs.tools }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload Windows MSVC tools artifact
         if: always()
         uses: actions/upload-artifact@v6
@@ -953,11 +1002,19 @@ jobs:
           sparse-checkout: scripts/release/platform-tool-shards.shs
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      # Not actions/download-artifact: it puts a single matching artifact straight
+      # into `path`, so a run with one shard had no folder for it and every tool
+      # counted as missing. Same reason as in phase-ladder.yml.
       - name: Download platform tools artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: platform-tools-*
-          path: build/platform-tools/shards
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/platform-tools/shards
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name')
+          if printf '%s\n' "$names" | grep '^platform-tools-' > /dev/null; then
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'platform-tools-*' -D build/platform-tools/shards
+          fi
       # Rebuild the one-receipt-per-platform layout the packaging step and
       # platform-wide-tools-manifest.shs read. Totals come from the PLANNED
       # shards, so a shard that was killed before writing its receipt counts as
@@ -1202,12 +1259,26 @@ jobs:
           for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
+          manifest=build/platform-tools/platform-wide-tools-rc-manifest.sdn
+          release_status=$(sed -n 's/^release_status: //p' "$manifest")
+          title_status=""
+          missing_note="Every selected platform has every planned tool."
+          if [ "$release_status" != ready ]; then
+            title_status="PARTIAL: "
+            missing_note=$(awk '
+              $1 == "-" && $2 == "platform:" { p = $3 }
+              $1 == "missing_tools:" && $2 != "none" && $2 != "not_selected" { print "- `" p "`: " $2 }' "$manifest")
+            echo "::warning::$TAG is partial; missing tools: $(printf '%s\n' "$missing_note" | sed 's/^- //; s/`//g' | paste -s -d ';' - | sed 's/;/; /g')"
+          fi
           cat > build/platform-tools/release-notes.md <<EOF
           # $TAG (Platform-Wide Tools & MCP RC from $SIMPLE_RC_TAG)
 
           Variant: \`$VARIANT\` | Commit: \`$TARGET_COMMIT\`
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           Tier policy: \`config/ci_platform_tiers.sdn\`
+
+          ## Missing tools (release status: $release_status)
+          $missing_note
 
           ## Stable Platforms (Tier 1, CI-blocking)
           - \`linux-x86_64\`, \`linux-aarch64\`
@@ -1225,7 +1296,7 @@ jobs:
           # shellcheck disable=SC2086
           create_rc_release() {
             gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
-              --title "$TAG (platform-wide tools & MCP RC from $SIMPLE_RC_TAG)" \
+              --title "$TAG (${title_status}platform-wide tools & MCP RC from $SIMPLE_RC_TAG)" \
               --notes-file build/platform-tools/release-notes.md \
               $assets
           }

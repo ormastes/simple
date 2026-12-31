@@ -18,6 +18,7 @@ Maintain feature-specific process knowledge for MCP and LSP. Use this skill when
 - [MCP package](../../../tools/mcp-registry/)
 - [Tooling source](../../../src/tooling/)
 - [MCP notes](../../04_architecture/kairos_like_simple_mcp_llm_dashboard.md)
+- `scripts/check/check-lsp-native-smoke.shs <server>`: talks to a built language server and requires a definition at the right line; works on Windows. `check-mcp-native-smoke.shs` covers only the MCP servers
 - [MDSOC+ session view](../../05_design/app/source_view/public_view_by_feature_layer.md) — `simple_set_visibility`, auto-revert after 3 requests
 
 - A tree handler collects with a loop over `tree_node_ids` (`src/app/lsp/nogc_sync_mut/handlers/tree_walk.spl`), never with a nested `fn` that pushes into an enclosing array: a closure captures by value and the list stays empty. Nothing in `src` calls these handlers yet: `lsp_tree_handlers_unreached_undeclared_types_2026-12-23`.

@@ -1,0 +1,476 @@
+"""
+# boxed_number_rc_v1 compound-return shared epilogue and MIR checkpoint budget
+
+Regression coverage for Wave 5F-45:
+  1. `bnr_types_compat_for_epilogue` supports compound MIR return types
+     (Result, Tuple, Array, Slice, Dict, Ptr, Ref, FuncPtr, Union, Nil) so
+     multi-return functions emit O(K) releases via `bnr_epilogue_ret` instead
+     of O(R * K) inline releases.
+  2. Mismatched compound return types fail closed cleanly without emitting
+     invalid MIR.
+  3. Owned boxed-number return transfers zero the returned local before
+     branching to `bnr_epilogue_ret`, and compound aggregates holding boxed
+     numbers retain their payloads without UAF.
+  4. `lower_module_emit_checkpointed_v1` triggers early transient-arena
+     checkpointing when chunk block or instruction budgets are exceeded even
+     when function count is below `cp_interval`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir._MirLowering.module_lowering.{
+    mir_fn_scope_checkpoint_count_reset_v1,
+    mir_fn_scope_checkpoint_count_v1
+}
+use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirBlock, MirFunction}
+use compiler.mir.mir_lowering.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, MirSignature}
+
+fn count_bnr_calls(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(v, _):
+                            match v:
+                                case Str(name):
+                                    if name == target:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+                case _: ()
+    n
+
+fn count_total_insts(f: MirFunction) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        n = n + b.instructions.len()
+    n
+
+fn has_block_label(f: MirFunction, want: text) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == want:
+                return true
+    false
+
+fn has_local_prefix(f: MirFunction, prefix: text) -> bool:
+    for l in f.locals:
+        if val name = l.name:
+            if name.starts_with(prefix):
+                return true
+    false
+
+fn ret_block_has_zero(f: MirFunction, label: text, local_id: i64) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case Const(dest, v, _):
+                            if dest.id == local_id:
+                                match v:
+                                    case Zero: return true
+                                    case _: ()
+                        case _: ()
+    false
+
+fn build_compound_multi_ret_fn(
+    name: text,
+    sig_ret_ty: MirType,
+    arm_ret_ty: MirType,
+    alt_last_ret_ty: MirType?,
+    n_arms: i64
+) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val bool_ty = MirType.bool()
+    val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+        params: [i64_ty], return_type: i64_ty, is_variadic: false
+    )))
+    val rt_f = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_value_float"), fn_sig_1
+    ), call_origin: MirCallOrigin.Runtime)
+    var locals: [MirLocal] = [
+        MirLocal(id: LocalId(id: 0), name: Some("sel"), type_: i64_ty, kind: LocalKind.Arg(0), is_ghost: false),
+        MirLocal(id: LocalId(id: 1), name: Some("cond"), type_: bool_ty, kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: LocalId(id: 2), name: Some("ret_a"), type_: arm_ret_ty, kind: LocalKind.Arg(1), is_ghost: false)
+    ]
+    var last_ret_local: i64 = 2
+    if val alt_ty = alt_last_ret_ty:
+        last_ret_local = 3
+        locals.push(MirLocal(id: LocalId(id: 3), name: Some("ret_b"), type_: alt_ty, kind: LocalKind.Arg(2), is_ghost: false))
+    val base_box_id: i64 = last_ret_local + 1
+    var i: i64 = 0
+    while i < n_arms:
+        locals.push(MirLocal(id: LocalId(id: base_box_id + i), name: Some("bx_{i}"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false))
+        i = i + 1
+    var blocks: [MirBlock] = []
+    i = 0
+    while i < n_arms:
+        val check_bid = i
+        val ret_bid = n_arms + i
+        val next_bid = if i + 1 < n_arms: i + 1 else: ret_bid
+        blocks.push(MirBlock(
+            id: BlockId(id: check_bid),
+            label: Some("check_{i}"),
+            instructions: [
+                MirInst(kind: MirInstKind.BinOp(
+                    LocalId(id: 1), MirBinOp.Eq,
+                    mir_operand_copy(LocalId(id: 0)),
+                    mir_operand_const_int(i)
+                ), span: None)
+            ],
+            terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 1)), BlockId(id: ret_bid), BlockId(id: next_bid))
+        ))
+        val ret_id = if i == n_arms - 1: last_ret_local else: 2
+        blocks.push(MirBlock(
+            id: BlockId(id: ret_bid),
+            label: Some("ret_{i}"),
+            instructions: [
+                MirInst(kind: MirInstKind.Call(
+                    Some(LocalId(id: base_box_id + i)),
+                    rt_f,
+                    [mir_operand_const_float(1.25)]
+                ), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: ret_id))))
+        ))
+        i = i + 1
+    var sig_params: [MirType] = [i64_ty, arm_ret_ty]
+    if val alt_ty = alt_last_ret_ty:
+        sig_params.push(alt_ty)
+    MirFunction(
+        symbol: SymbolId(id: 980),
+        name: name,
+        signature: MirSignature(params: sig_params, return_type: sig_ret_ty, is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+
+fn lower_source_checkpointed(src: text) -> (Result<MirModule, text>, i64):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/budget.spl", "app.budget", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.budget"] = ast
+    val sources = [SourceFile(path: "app/budget.spl", content: src, module_name: "app.budget")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.budget", surfaces)
+    val hir_mod = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir_mod.symbols)
+    val res = mir_lowering.lower_module_transient_scoped(hir_mod, [hir_mod], true)
+    (res, mir_lowering.errors.len())
+
+fn build_giant_branch_source(branch_count: i64) -> text:
+    var out = "pub fn giant_dispatch(x: i64) -> i64:\n    var acc: i64 = 0\n"
+    var i: i64 = 0
+    while i < branch_count:
+        out = out + "    if x == {i}:\n        acc = acc + {i + 1}\n"
+        i = i + 1
+    out = out + "    acc\n\npub fn tail_helper(y: i64) -> i64:\n    y + 1\n"
+    out
+
+fn build_incremental_branch_source(branch_count: i64) -> text:
+    var out = ""
+    var fi: i64 = 0
+    while fi < 2:
+        out = out + "pub fn mid_dispatch_{fi}(x: i64) -> i64:\n    var acc: i64 = 0\n"
+        var i: i64 = 0
+        while i < branch_count:
+            out = out + "    if x == {i}:\n        acc = acc + {i + 1}\n"
+            i = i + 1
+        out = out + "    acc\n\n"
+        fi = fi + 1
+    out = out + "pub fn tail_helper_inc(y: i64) -> i64:\n    y + 1\n"
+    out
+
+describe "boxed_number_rc_v1 compound-return shared epilogue":
+    it "emits O(K) releases on multi-return Result<Struct, text> functions":
+        val text_ty = MirType(kind: MirTypeKind.Tuple([
+            MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false)),
+            MirType(kind: MirTypeKind.U64)
+        ]))
+        val res_ty = MirType.result(MirType(kind: MirTypeKind.Struct(SymbolId(id: 42))), text_ty)
+        val raw = build_compound_multi_ret_fn("ret_result_20", res_ty, res_ty, None, 20)
+        val out = boxed_number_rc_v1(raw)
+        expect(has_block_label(out, "bnr_epilogue_ret")).to_equal(true)
+        expect(has_local_prefix(out, "bnr_ret_val_")).to_equal(true)
+        # 20 owned locals released once in shared epilogue (NOT 20 * 20 = 400)
+        expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(20)
+        expect(count_total_insts(out)).to_be_less_than(160)
+
+    it "emits O(K) releases on multi-return Tuple, Array, Slice, Dict, Ptr, Ref, FuncPtr, Union, Nil":
+        val text_tuple_ty = MirType(kind: MirTypeKind.Tuple([
+            MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false)),
+            MirType(kind: MirTypeKind.U64)
+        ]))
+        val arr_ty = MirType(kind: MirTypeKind.Array(MirType.i64(), 4))
+        val slice_ty = MirType(kind: MirTypeKind.Slice(MirType.i64()))
+        val dict_ty = MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.f64()))
+        val ptr_ty = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+        val ref_ty = MirType(kind: MirTypeKind.Ref(MirType.i64(), true))
+        val fptr_ty = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+        )))
+        val union_ty = MirType(kind: MirTypeKind.Union([MirType.i64(), MirType.f64()]))
+        val nil_ty = MirType(kind: MirTypeKind.Nil)
+        val cases: [MirType] = [
+            text_tuple_ty, arr_ty, slice_ty, dict_ty, ptr_ty, ref_ty, fptr_ty, union_ty, nil_ty
+        ]
+        var idx: i64 = 0
+        while idx < cases.len():
+            val ty = cases[idx]
+            val raw = build_compound_multi_ret_fn("ret_compound_{idx}", ty, ty, None, 16)
+            val out = boxed_number_rc_v1(raw)
+            expect(has_block_label(out, "bnr_epilogue_ret")).to_equal(true)
+            # 16 owned locals released once (NOT 16 * 16 = 256)
+            expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(16)
+            idx = idx + 1
+
+    it "fails closed cleanly on mismatched compound return types":
+        val res_ok_bool = MirType.result(MirType.i64(), MirType.bool())
+        val res_ok_i64 = MirType.result(MirType.i64(), MirType.i64())
+        val raw_res = build_compound_multi_ret_fn("bad_res", res_ok_bool, res_ok_bool, Some(res_ok_i64), 4)
+        val out_res = boxed_number_rc_v1(raw_res)
+        expect(has_block_label(out_res, "bnr_epilogue_ret")).to_equal(false)
+        expect(count_bnr_calls(out_res, "rt_num_box_rc_release")).to_equal(16)
+
+        val tup_a = MirType(kind: MirTypeKind.Tuple([MirType.i64(), MirType.bool()]))
+        val tup_b = MirType(kind: MirTypeKind.Tuple([MirType.i64(), MirType.i64()]))
+        val raw_tup = build_compound_multi_ret_fn("bad_tup", tup_a, tup_a, Some(tup_b), 4)
+        val out_tup = boxed_number_rc_v1(raw_tup)
+        expect(has_block_label(out_tup, "bnr_epilogue_ret")).to_equal(false)
+
+        val ptr_imm = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+        val ptr_mut = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), true))
+        val raw_ptr = build_compound_multi_ret_fn("bad_ptr", ptr_imm, ptr_imm, Some(ptr_mut), 4)
+        val out_ptr = boxed_number_rc_v1(raw_ptr)
+        expect(has_block_label(out_ptr, "bnr_epilogue_ret")).to_equal(false)
+
+        val arr_4 = MirType(kind: MirTypeKind.Array(MirType.i64(), 4))
+        val arr_8 = MirType(kind: MirTypeKind.Array(MirType.i64(), 8))
+        val raw_arr = build_compound_multi_ret_fn("bad_arr", arr_4, arr_4, Some(arr_8), 4)
+        val out_arr = boxed_number_rc_v1(raw_arr)
+        expect(has_block_label(out_arr, "bnr_epilogue_ret")).to_equal(false)
+
+    it "zeros returned owned boxed-number local and preserves aggregate payload retains":
+        val i64_ty = MirType.i64()
+        val bool_ty = MirType.bool()
+        val tup_ty = MirType(kind: MirTypeKind.Tuple([i64_ty, i64_ty]))
+        val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [i64_ty], return_type: i64_ty, is_variadic: false
+        )))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_float"), fn_sig_1
+        ), call_origin: MirCallOrigin.Runtime)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("c"), type_: bool_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("b1"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: Some("b2"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 3), name: Some("t1"), type_: tup_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 4), name: Some("t2"), type_: tup_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val blocks = [
+            MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [],
+                terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 0)), BlockId(id: 1), BlockId(id: 2))
+            ),
+            MirBlock(
+                id: BlockId(id: 1),
+                label: Some("ret_a"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), rt_f, [mir_operand_const_float(1.0)]), span: None),
+                    MirInst(kind: MirInstKind.Aggregate(LocalId(id: 3), AggregateKind.Tuple, [mir_operand_copy(LocalId(id: 1)), mir_operand_const_int(7)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 3))))
+            ),
+            MirBlock(
+                id: BlockId(id: 2),
+                label: Some("ret_b"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_f, [mir_operand_const_float(2.0)]), span: None),
+                    MirInst(kind: MirInstKind.Aggregate(LocalId(id: 4), AggregateKind.Tuple, [mir_operand_copy(LocalId(id: 2)), mir_operand_const_int(9)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 4))))
+            )
+        ]
+        val raw = MirFunction(
+            symbol: SymbolId(id: 981),
+            name: "ret_tuple_holding_box",
+            signature: MirSignature(params: [bool_ty], return_type: tup_ty, is_variadic: false),
+            locals: locals,
+            blocks: blocks,
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val out = boxed_number_rc_v1(raw)
+        expect(has_block_label(out, "bnr_epilogue_ret")).to_equal(true)
+        # Both tuple payloads retained on Aggregate (+1 for tuple), and both
+        # owned locals released once in the shared epilogue (zero UAF).
+        expect(count_bnr_calls(out, "rt_num_box_rc_retain")).to_equal(2)
+        expect(count_bnr_calls(out, "rt_num_box_rc_release")).to_equal(2)
+        expect(ret_block_has_zero(out, "ret_a", 3)).to_equal(false)
+        expect(ret_block_has_zero(out, "ret_b", 4)).to_equal(false)
+
+        # Direct return of an owned boxed-number local MUST zero it before
+        # branching to bnr_epilogue_ret so the epilogue release is a no-op.
+        val scalar_locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("c"), type_: bool_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("b1"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: Some("b2"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val scalar_blocks = [
+            MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [],
+                terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 0)), BlockId(id: 1), BlockId(id: 2))
+            ),
+            MirBlock(
+                id: BlockId(id: 1),
+                label: Some("ret_s1"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), rt_f, [mir_operand_const_float(1.0)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 1))))
+            ),
+            MirBlock(
+                id: BlockId(id: 2),
+                label: Some("ret_s2"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_f, [mir_operand_const_float(2.0)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 2))))
+            )
+        ]
+        val raw_scalar = MirFunction(
+            symbol: SymbolId(id: 982),
+            name: "ret_owned_box_scalar",
+            signature: MirSignature(params: [bool_ty], return_type: i64_ty, is_variadic: false),
+            locals: scalar_locals,
+            blocks: scalar_blocks,
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val out_scalar = boxed_number_rc_v1(raw_scalar)
+        expect(has_block_label(out_scalar, "bnr_epilogue_ret")).to_equal(true)
+        expect(count_bnr_calls(out_scalar, "rt_num_box_rc_release")).to_equal(2)
+        expect(ret_block_has_zero(out_scalar, "ret_s1", 1)).to_equal(true)
+        expect(ret_block_has_zero(out_scalar, "ret_s2", 2)).to_equal(true)
+
+describe "MIR checkpoint block and instruction budget":
+    it "checkpoints early after a giant function even below cp_interval":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "16")
+
+        # 260 sequential if-statements generate >512 MIR blocks in one function.
+        val giant_src = build_giant_branch_source(260)
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_giant, errs_giant) = lower_source_checkpointed(giant_src)
+        val giant_cp = mir_fn_scope_checkpoint_count_v1()
+
+        # Small 2-function module stays well below block/inst budgets: 0 checkpoints.
+        val small_src = "pub fn f0(x: i64) -> i64:\n    x + 1\n\npub fn f1(y: i64) -> i64:\n    y + 2\n"
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_small, errs_small) = lower_source_checkpointed(small_src)
+        val small_cp = mir_fn_scope_checkpoint_count_v1()
+
+        # Explicit interval=0 disables checkpointing even for giant functions.
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "0")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_off, errs_off) = lower_source_checkpointed(giant_src)
+        val off_cp = mir_fn_scope_checkpoint_count_v1()
+
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+
+        expect(res_giant.is_ok()).to_equal(true)
+        expect(errs_giant).to_equal(0)
+        expect(res_giant.unwrap().functions.len()).to_equal(2)
+        expect(giant_cp).to_be_greater_than(0)
+
+        expect(res_small.is_ok()).to_equal(true)
+        expect(errs_small).to_equal(0)
+        expect(res_small.unwrap().functions.len()).to_equal(2)
+        expect(small_cp).to_equal(0)
+
+        expect(res_off.is_ok()).to_equal(true)
+        expect(errs_off).to_equal(0)
+        expect(res_off.unwrap().functions.len()).to_equal(2)
+        expect(off_cp).to_equal(0)
+
+    it "accumulates chunk budgets incrementally across functions and enforces 16384-inst guard without cloning blocks":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "16")
+
+        # Two functions of 140 branches each: each is <512 blocks individually,
+        # but together they exceed 512 blocks before fn 2 (tail_helper_inc).
+        val inc_src = build_incremental_branch_source(140)
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_inc, errs_inc) = lower_source_checkpointed(inc_src)
+        val inc_cp = mir_fn_scope_checkpoint_count_v1()
+
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+
+        expect(res_inc.is_ok()).to_equal(true)
+        expect(errs_inc).to_equal(0)
+        val mod_inc = res_inc.unwrap()
+        expect(mod_inc.functions.len()).to_equal(3)
+        var max_single_fn_blocks: i64 = 0
+        var total_blocks: i64 = 0
+        for mf in mod_inc.functions.values():
+            val bcnt = mf.blocks.len()
+            if bcnt > max_single_fn_blocks:
+                max_single_fn_blocks = bcnt
+            total_blocks = total_blocks + bcnt
+        expect(max_single_fn_blocks).to_be_less_than(512)
+        expect(total_blocks).to_be_greater_than(511)
+        expect(inc_cp).to_be_greater_than(0)
+
+        # Verify instruction budget guard, O(1) incremental symbol tracking, and
+        # direct cf.blocks indexing (no local MirBlock array/struct clone).
+        val ml_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        val cp_body = ml_src.split("me lower_module_emit_checkpointed_v1(")[1].split("me lower_module_emit_all_v1(")[0]
+        expect(cp_body.contains("val cp_max_insts: i64 = 16384")).to_equal(true)
+        expect(cp_body.contains("val cp_max_blocks: i64 = 512")).to_equal(true)
+        expect(cp_body.contains("chunk_insts >= cp_max_insts")).to_equal(true)
+        expect(cp_body.contains("counted_fn_syms")).to_equal(true)
+        expect(cp_body.contains("cf.blocks[bi].instructions.len()")).to_equal(true)
+        expect(cp_body.contains("val cf_blocks = cf.blocks")).to_equal(false)
+        expect(cp_body.contains("val blk = cf_blocks[bi]")).to_equal(false)

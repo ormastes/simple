@@ -1,6 +1,6 @@
 # JIT interpreter keys compiled code by a function's bare name
 
-**Status:** OPEN (P3)
+**Status:** verification_pending (P3)
 **Date:** 2026-12-22
 
 `_jit_dispatch_step` and `try_jit_compile` in `src/compiler/70.backend/backend/jit_interpreter.spl` use `fn_.name` for the call counter, `jit_compiled`, `jit_failed`, `jit_ret_kinds` and the call into compiled code. A method has the same bare name as a free function (`get` for both `P.get` and `get`). Once the free `get` is compiled, a call to the method `get` can run the free function's code.

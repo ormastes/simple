@@ -364,38 +364,151 @@ hosted_win32"
     fi
     if [ -n "$CORE_CACHE_ENTRY" ] && [ -f "$CORE_CACHE_ENTRY/.complete" ]; then
         _core_restore_ok=1
+        _core_have_nm=1
         for name in $SOURCES; do
             _flat_obj="$(printf '%s' "$name" | tr '/' '_').o"
             if [ ! -s "$CORE_CACHE_ENTRY/$_flat_obj" ] || ! cp "$CORE_CACHE_ENTRY/$_flat_obj" "$WORK_DIR/obj/$_flat_obj" 2>/dev/null; then
                 _core_restore_ok=0
                 break
             fi
+            if [ -f "$CORE_CACHE_ENTRY/$_flat_obj.def" ]; then
+                cp "$CORE_CACHE_ENTRY/$_flat_obj.def" "$WORK_DIR/obj/$_flat_obj.def" 2>/dev/null || _core_have_nm=0
+                if [ "$HOST_OS" = linux ]; then
+                    if [ -f "$CORE_CACHE_ENTRY/$_flat_obj.undef" ]; then
+                        cp "$CORE_CACHE_ENTRY/$_flat_obj.undef" "$WORK_DIR/obj/$_flat_obj.undef" 2>/dev/null || _core_have_nm=0
+                    else
+                        _core_have_nm=0
+                    fi
+                fi
+            else
+                _core_have_nm=0
+            fi
         done
         if [ "$_core_restore_ok" -eq 1 ]; then
             CORE_CACHE_HIT=1
-            printf 'runtime-link-completeness: core-C object cache hit (%s)\n' "$CORE_CACHE_KEY" >&2
+            CORE_CACHE_HAVE_NM=$_core_have_nm
+            printf 'runtime-link-completeness: core-C object cache hit (%s, nm_cached=%s)\n' "$CORE_CACHE_KEY" "$_core_have_nm" >&2
         else
-            rm -f "$WORK_DIR"/obj/*.o
+            rm -f "$WORK_DIR"/obj/*.o "$WORK_DIR"/obj/*.def "$WORK_DIR"/obj/*.undef
         fi
     fi
     : >"$WORK_DIR/compile.failed"
-    _pids=""
-    for name in $SOURCES; do
-        src="src/runtime/$name.c"
-        [ -f "$src" ] || die "listed runtime source missing: $src"
-        obj="$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o"
-        _rlc_throttle
-        (
-            if [ "$CORE_CACHE_HIT" -eq 1 ]; then
-                _rlc_inspect_core_obj "$obj"
-            elif "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                _rlc_inspect_core_obj "$obj"
-            else
-                printf '%s\n' "$name" >>"$WORK_DIR/compile.failed"
+    # Pre-resolve rust-lane sources & cache so core-C and rust-lane C share ONE
+    # parallel worker pool (removes the hard barrier wait between the 2 phases).
+    RL_BUILD_RS=src/compiler_rust/runtime/build.rs
+    RL_SOURCES=""
+    RL_CACHE_KEY=""
+    RL_CACHE_ENTRY=""
+    RL_CACHE_HIT=0
+    RL_CACHE_HAVE_NM=0
+    if [ "$CLOSURE_STRICT" = 1 ]; then
+        for need in "$RL_BUILD_RS" src/compiler_rust/runtime/src src/compiler_rust/native_all/src; do
+            [ -e "$need" ] || die "closure-strict needs $need (sparse checkout? add it, or pass --no-closure-strict)"
+        done
+        mkdir -p "$WORK_DIR/rlobj"
+        RL_SOURCES=$(sed -n '/^fn compile_c_runtime_sources/,/^}/p' "$RL_BUILD_RS" | grep -oE '"[A-Za-z0-9_/]+\.c"' | tr -d '"' | LC_ALL=C sort -u)
+        if [ -n "$OBJ_CACHE_DIR" ] && [ -n "$_rlc_script_hash" ] && [ -s "$_rlc_runtime_tree_hashes" ]; then
+            _rl_build_rs_hash=$(host_sha256_file "$RL_BUILD_RS" 2>/dev/null || printf '')
+            if [ -n "$_rl_build_rs_hash" ]; then
+                {
+                    printf 'rl-obj-cache-v1\n'
+                    printf 'script=%s\n' "$_rlc_script_hash"
+                    printf 'build_rs=%s\n' "$_rl_build_rs_hash"
+                    printf 'cc_ver=%s\n' "$_rlc_cc_ver"
+                    printf 'cc_target=%s\n' "$_rlc_cc_target"
+                    printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
+                    printf 'flags=%s\n' "$FLAGS"
+                    printf 'rl_sources:\n'
+                    printf '%s\n' "$RL_SOURCES"
+                    printf 'runtime_files:\n'
+                    cat "$_rlc_runtime_tree_hashes"
+                } >"$WORK_DIR/rl_cache_key.in"
+                RL_CACHE_KEY=$(host_sha256_file "$WORK_DIR/rl_cache_key.in" 2>/dev/null || printf '')
+                if [ -n "$RL_CACHE_KEY" ]; then
+                    RL_CACHE_ENTRY="$OBJ_CACHE_DIR/rl-$RL_CACHE_KEY"
+                fi
             fi
-        ) &
-        _pids="$_pids $!"
-    done
+        fi
+        if [ -n "$RL_CACHE_ENTRY" ] && [ -f "$RL_CACHE_ENTRY/.complete" ] && [ -f "$RL_CACHE_ENTRY/built.txt" ]; then
+            _rl_restore_ok=1
+            _rl_have_nm=1
+            while IFS= read -r _flat_obj; do
+                [ -n "$_flat_obj" ] || continue
+                if [ ! -s "$RL_CACHE_ENTRY/$_flat_obj" ] || ! cp "$RL_CACHE_ENTRY/$_flat_obj" "$WORK_DIR/rlobj/$_flat_obj" 2>/dev/null; then
+                    _rl_restore_ok=0
+                    break
+                fi
+                if [ -f "$RL_CACHE_ENTRY/$_flat_obj.def" ]; then
+                    cp "$RL_CACHE_ENTRY/$_flat_obj.def" "$WORK_DIR/rlobj/$_flat_obj.def" 2>/dev/null || _rl_have_nm=0
+                else
+                    _rl_have_nm=0
+                fi
+            done <"$RL_CACHE_ENTRY/built.txt"
+            if [ "$_rl_restore_ok" -eq 1 ]; then
+                RL_CACHE_HIT=1
+                RL_CACHE_HAVE_NM=$_rl_have_nm
+                printf 'runtime-link-completeness: rust-lane object cache hit (%s, nm_cached=%s)\n' "$RL_CACHE_KEY" "$_rl_have_nm" >&2
+            else
+                rm -f "$WORK_DIR"/rlobj/*.o "$WORK_DIR"/rlobj/*.def
+            fi
+        fi
+    fi
+    _pids=""
+    if [ "$CORE_CACHE_HIT" -eq 1 ] && [ "${CORE_CACHE_HAVE_NM:-0}" -eq 1 ]; then
+        for name in $SOURCES; do
+            src="src/runtime/$name.c"
+            [ -f "$src" ] || die "listed runtime source missing: $src"
+        done
+    else
+        for name in $SOURCES; do
+            src="src/runtime/$name.c"
+            [ -f "$src" ] || die "listed runtime source missing: $src"
+            obj="$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o"
+            _rlc_throttle
+            (
+                if [ "$CORE_CACHE_HIT" -eq 1 ]; then
+                    _rlc_inspect_core_obj "$obj"
+                elif "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                    _rlc_inspect_core_obj "$obj"
+                else
+                    printf '%s\n' "$name" >>"$WORK_DIR/compile.failed"
+                fi
+            ) &
+            _pids="$_pids $!"
+        done
+    fi
+    # Queue rust-lane C compiles/inspections into the same worker pool (no barrier wait).
+    if [ "$CLOSURE_STRICT" = 1 ]; then
+        if [ "$RL_CACHE_HIT" -eq 1 ] && [ "$RL_CACHE_HAVE_NM" -eq 1 ]; then
+            :
+        elif [ "$RL_CACHE_HIT" -eq 1 ]; then
+            while IFS= read -r _flat_obj; do
+                [ -n "$_flat_obj" ] || continue
+                obj="$WORK_DIR/rlobj/$_flat_obj"
+                _rlc_throttle
+                (
+                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                ) &
+                _pids="$_pids $!"
+            done <"$RL_CACHE_ENTRY/built.txt"
+        else
+            for name in $RL_SOURCES; do
+                src="src/runtime/$name"
+                [ -f "$src" ] || continue
+                obj="$WORK_DIR/rlobj/$(printf '%s' "$name" | tr '/' '_').o"
+                _rlc_throttle
+                # shellcheck disable=SC2086
+                (
+                    if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                        inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                    else
+                        printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
+                    fi
+                ) &
+                _pids="$_pids $!"
+            done
+        fi
+    fi
     wait
     [ ! -s "$WORK_DIR/inspect.failed" ] || die "object inspection failed"
     if [ -s "$WORK_DIR/compile.failed" ]; then
@@ -417,11 +530,38 @@ hosted_win32"
                         _cache_ok=0
                         break
                     fi
+                    [ ! -f "$WORK_DIR/obj/$_flat_obj.def" ] || cp "$WORK_DIR/obj/$_flat_obj.def" "$_tmp_cache/$_flat_obj.def" 2>/dev/null || true
+                    [ ! -f "$WORK_DIR/obj/$_flat_obj.undef" ] || cp "$WORK_DIR/obj/$_flat_obj.undef" "$_tmp_cache/$_flat_obj.undef" 2>/dev/null || true
                 done
                 if [ "$_cache_ok" -eq 1 ] && : >"$_tmp_cache/.complete" 2>/dev/null; then
                     _rlc_publish_cache_dir "$_tmp_cache" "$CORE_CACHE_ENTRY"
                 else
                     rm -rf "$_tmp_cache"
+                fi
+            fi
+        fi
+    fi
+    if [ "$CLOSURE_STRICT" = 1 ] && [ "$RL_CACHE_HIT" -eq 0 ] && [ -n "$RL_CACHE_ENTRY" ]; then
+        if mkdir -p "$OBJ_CACHE_DIR" 2>/dev/null; then
+            _tmp_rl_cache="$RL_CACHE_ENTRY.tmp.$$"
+            rm -rf "$_tmp_rl_cache" 2>/dev/null || true
+            if mkdir -p "$_tmp_rl_cache" 2>/dev/null; then
+                _rl_cache_ok=1
+                : >"$_tmp_rl_cache/built.txt"
+                for _rl_obj in "$WORK_DIR"/rlobj/*.o; do
+                    [ -f "$_rl_obj" ] || continue
+                    _flat_obj=$(basename "$_rl_obj")
+                    if cp "$_rl_obj" "$_tmp_rl_cache/$_flat_obj" 2>/dev/null && printf '%s\n' "$_flat_obj" >>"$_tmp_rl_cache/built.txt"; then
+                        [ ! -f "$_rl_obj.def" ] || cp "$_rl_obj.def" "$_tmp_rl_cache/$_flat_obj.def" 2>/dev/null || true
+                    else
+                        _rl_cache_ok=0
+                        break
+                    fi
+                done
+                if [ "$_rl_cache_ok" -eq 1 ] && : >"$_tmp_rl_cache/.complete" 2>/dev/null; then
+                    _rlc_publish_cache_dir "$_tmp_rl_cache" "$RL_CACHE_ENTRY"
+                else
+                    rm -rf "$_tmp_rl_cache"
                 fi
             fi
         fi
@@ -532,141 +672,34 @@ if [ "$CLOSURE_STRICT" = 1 ]; then
             esac
             cat "$obj.def"
         done | sed -E 's/^_//' >"$WORK_DIR/defined_native.txt"
-        # C sources the Rust runtime lane (src/compiler_rust/runtime/build.rs)
-        # compiles into libsimple_native_all; each is platform-guarded inside
-        # (#if __linux__ ...), so compiling it natively yields exactly this
-        # host's exports. One that does not compile here defines nothing here.
-        BUILD_RS=src/compiler_rust/runtime/build.rs
-        # Fail closed on a sparse checkout: an absent Rust tree would read as
-        # "defines nothing" and flag every Rust-backed extern.
-        for need in "$BUILD_RS" src/compiler_rust/runtime/src src/compiler_rust/native_all/src; do
-            [ -e "$need" ] || die "closure-strict needs $need (sparse checkout? add it, or pass --no-closure-strict)"
-        done
-        mkdir -p "$WORK_DIR/rlobj"
-        RL_SOURCES=$(sed -n '/^fn compile_c_runtime_sources/,/^}/p' "$BUILD_RS" | grep -oE '"[A-Za-z0-9_/]+\.c"' | tr -d '"' | LC_ALL=C sort -u)
-        RL_CACHE_KEY=""
-        RL_CACHE_ENTRY=""
-        RL_CACHE_HIT=0
-        if [ -n "$OBJ_CACHE_DIR" ] && [ -n "$_rlc_script_hash" ] && [ -s "$_rlc_runtime_tree_hashes" ]; then
-            _rl_build_rs_hash=$(host_sha256_file "$BUILD_RS" 2>/dev/null || printf '')
-            if [ -n "$_rl_build_rs_hash" ]; then
-                {
-                    printf 'rl-obj-cache-v1\n'
-                    printf 'script=%s\n' "$_rlc_script_hash"
-                    printf 'build_rs=%s\n' "$_rl_build_rs_hash"
-                    printf 'cc_ver=%s\n' "$_rlc_cc_ver"
-                    printf 'cc_target=%s\n' "$_rlc_cc_target"
-                    printf 'os=%s fam=%s win=%s\n' "$HOST_OS" "$HOST_FAM" "$IS_WINDOWS"
-                    printf 'flags=%s\n' "$FLAGS"
-                    printf 'rl_sources:\n'
-                    printf '%s\n' "$RL_SOURCES"
-                    printf 'runtime_files:\n'
-                    cat "$_rlc_runtime_tree_hashes"
-                } >"$WORK_DIR/rl_cache_key.in"
-                RL_CACHE_KEY=$(host_sha256_file "$WORK_DIR/rl_cache_key.in" 2>/dev/null || printf '')
-                if [ -n "$RL_CACHE_KEY" ]; then
-                    RL_CACHE_ENTRY="$OBJ_CACHE_DIR/rl-$RL_CACHE_KEY"
-                fi
-            fi
-        fi
-        if [ -n "$RL_CACHE_ENTRY" ] && [ -f "$RL_CACHE_ENTRY/.complete" ] && [ -f "$RL_CACHE_ENTRY/built.txt" ]; then
-            _rl_restore_ok=1
-            while IFS= read -r _flat_obj; do
-                [ -n "$_flat_obj" ] || continue
-                if [ ! -s "$RL_CACHE_ENTRY/$_flat_obj" ] || ! cp "$RL_CACHE_ENTRY/$_flat_obj" "$WORK_DIR/rlobj/$_flat_obj" 2>/dev/null; then
-                    _rl_restore_ok=0
-                    break
-                fi
-            done <"$RL_CACHE_ENTRY/built.txt"
-            if [ "$_rl_restore_ok" -eq 1 ]; then
-                RL_CACHE_HIT=1
-                printf 'runtime-link-completeness: rust-lane object cache hit (%s)\n' "$RL_CACHE_KEY" >&2
-            else
-                rm -f "$WORK_DIR"/rlobj/*.o
-            fi
-        fi
-        _pids=""
-        if [ "$RL_CACHE_HIT" -eq 1 ]; then
-            while IFS= read -r _flat_obj; do
-                [ -n "$_flat_obj" ] || continue
-                obj="$WORK_DIR/rlobj/$_flat_obj"
-                _rlc_throttle
-                (
-                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
-                ) &
-                _pids="$_pids $!"
-            done <"$RL_CACHE_ENTRY/built.txt"
-            wait
-        else
-            for name in $RL_SOURCES; do
-                src="src/runtime/$name"
-                [ -f "$src" ] || continue
-                obj="$WORK_DIR/rlobj/$(printf '%s' "$name" | tr '/' '_').o"
-                _rlc_throttle
-                # shellcheck disable=SC2086
-                (
-                    if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                        inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
-                    else
-                        printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
-                    fi
-                ) &
-                _pids="$_pids $!"
-            done
-            wait
-        fi
-        [ ! -s "$WORK_DIR/inspect.failed" ] || die "Rust lane object inspection failed"
-        if [ "$RL_CACHE_HIT" -eq 0 ] && [ -n "$RL_CACHE_ENTRY" ]; then
-            if mkdir -p "$OBJ_CACHE_DIR" 2>/dev/null; then
-                _tmp_rl_cache="$RL_CACHE_ENTRY.tmp.$$"
-                rm -rf "$_tmp_rl_cache" 2>/dev/null || true
-                if mkdir -p "$_tmp_rl_cache" 2>/dev/null; then
-                    _rl_cache_ok=1
-                    : >"$_tmp_rl_cache/built.txt"
-                    for _rl_obj in "$WORK_DIR"/rlobj/*.o; do
-                        [ -f "$_rl_obj" ] || continue
-                        _flat_obj=$(basename "$_rl_obj")
-                        if cp "$_rl_obj" "$_tmp_rl_cache/$_flat_obj" 2>/dev/null && printf '%s\n' "$_flat_obj" >>"$_tmp_rl_cache/built.txt"; then
-                            :
-                        else
-                            _rl_cache_ok=0
-                            break
-                        fi
-                    done
-                    if [ "$_rl_cache_ok" -eq 1 ] && : >"$_tmp_rl_cache/.complete" 2>/dev/null; then
-                        _rlc_publish_cache_dir "$_tmp_rl_cache" "$RL_CACHE_ENTRY"
-                    else
-                        rm -rf "$_tmp_rl_cache"
-                    fi
-                fi
-            fi
-        fi
+        # Rust-lane C objects were already compiled and inspected in the shared
+        # worker pool above alongside core-C objects.
         cat "$WORK_DIR"/rlobj/*.o.def 2>/dev/null | sed -E 's/^_//' >>"$WORK_DIR/defined_native.txt"
         # Rust exports, honouring the nearest preceding #[cfg(...)] platform
         # attribute: windows/unix families, target_os = "...", and not(...).
         find src/compiler_rust/runtime/src src/compiler_rust/native_all/src -name '*.rs' -print >"$WORK_DIR/rust-files" ||
             die "cannot enumerate Rust exports"
         [ -s "$WORK_DIR/rust-files" ] || die "nothing was checked: no Rust export sources"
-        while IFS= read -r rs; do
-                awk -v os="$HOST_OS" -v fam="$HOST_FAM" '
-                    function admits(c,   inner, neg, hit) {
-                        if (c == "") return 1
-                        neg = (c ~ /not\(/)
-                        hit = 0
-                        if (c ~ /[(,[:space:]]windows[),[:space:]]/ && fam == "windows") hit = 1
-                        if (c ~ /[(,[:space:]]unix[),[:space:]]/ && fam == "unix") hit = 1
-                        if (c ~ ("target_os = \"" os "\"")) hit = 1
-                        if (c !~ /[(,[:space:]](windows|unix)[),[:space:]]|target_os/) return 1
-                        return neg ? !hit : hit
-                    }
-                    /^[[:space:]]*#\[cfg\(/ { cfg = $0; next }
-                    /^[[:space:]]*#\[/ { next }
-                    /pub( unsafe)? extern "C" fn (rt|spl)_[A-Za-z0-9_]+/ {
-                        if (admits(cfg)) { n = $0; sub(/.*fn /, "", n); sub(/[^A-Za-z0-9_].*/, "", n); print n }
-                        cfg = ""; next
-                    }
-                    { cfg = "" }' "$rs"
-        done <"$WORK_DIR/rust-files" >>"$WORK_DIR/defined_native.txt"
+        xargs awk -v os="$HOST_OS" -v fam="$HOST_FAM" '
+            function admits(c,   neg, hit) {
+                if (c == "") return 1
+                neg = (c ~ /not\(/)
+                hit = 0
+                if (c ~ /[(,[:space:]]windows[),[:space:]]/ && fam == "windows") hit = 1
+                if (c ~ /[(,[:space:]]unix[),[:space:]]/ && fam == "unix") hit = 1
+                if (c ~ ("target_os = \"" os "\"")) hit = 1
+                if (c !~ /[(,[:space:]](windows|unix)[),[:space:]]|target_os/) return 1
+                return neg ? !hit : hit
+            }
+            FNR == 1 { cfg = "" }
+            /^[[:space:]]*#\[cfg\(/ { cfg = $0; next }
+            /^[[:space:]]*#\[/ { next }
+            /pub( unsafe)? extern "C" fn (rt|spl)_[A-Za-z0-9_]+/ {
+                if (admits(cfg)) { n = $0; sub(/.*fn /, "", n); sub(/[^A-Za-z0-9_].*/, "", n); print n }
+                cfg = ""; next
+            }
+            { cfg = "" }' <"$WORK_DIR/rust-files" >>"$WORK_DIR/defined_native.txt" ||
+            die "cannot scan Rust exports"
     fi
     LC_ALL=C sort -u "$WORK_DIR/defined_native.txt" -o "$WORK_DIR/defined_native.txt"
     LC_ALL=C comm -23 "$WORK_DIR/closure_required.txt" "$WORK_DIR/defined_native.txt" >"$WORK_DIR/missing_closure.txt"

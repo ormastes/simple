@@ -1,0 +1,206 @@
+#!/bin/sh
+# A module variable that holds a list, dict, text or object must survive the end
+# of a transient memory scope.
+#
+# Lowering a module runs in such a scope. When it ends, everything allocated in
+# it is freed. A module variable that got a new value inside the scope then
+# points to freed memory, unless the value was promoted. On 2026-12-30 two lists
+# were shortened with a slice (`x = x[0:n]`): the compiler crashed or searched a
+# list of a billion entries (stage2_mir_lowering_minutes_without_object).
+#
+# The check reads src/compiler layers 20 to 70. Every such variable that is
+# assigned or filled after its declaration must be one of:
+#   1. named in a function that promotes it (transient_promote and its siblings),
+#   2. listed in module_var_scope_lifetime_reviewed.txt with a reason,
+#   3. declared under a comment line `# scope-safe: <reason>`.
+# A reason that begins with "in place" holds only while no line gives the variable a
+# new value; `x = x.push(..)` on itself is the one exception. Without that, the slice
+# of 2026-12-30 could come back under the old reason.
+# New variables use 1 or 3: the required job reads scripts/check from the base of
+# a PR, so a line added to the list does not count before it has landed.
+# It is a presence check: it does not prove that a reason is right, and it does
+# not see an assignment from another file. Nor does it see state in fields of
+# MirLowering: transient_owner_promotes_every_field_spec.spl guards those.
+#
+# Usage: sh check-module-var-scope-lifetime.shs [--root DIR] [--reviewed FILE] [--list] | --selftest
+# Verdict (last line of stdout): PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+# The selftest runs before every scan and is fatal.
+set -u
+export LC_ALL=C
+
+here=$(cd "$(dirname "$0")" && pwd) || exit 2
+root=$(cd "$here/../.." && pwd) || exit 2
+reviewed=$here/module_var_scope_lifetime_reviewed.txt
+mode=scan
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--root needs a value)"; exit 2; }; root=$2; shift 2 ;;
+        --reviewed) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--reviewed needs a value)"; exit 2; }; reviewed=$2; shift 2 ;;
+        --list) mode=list; shift ;;
+        --selftest) mode=selftest; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+# scan ROOT REVIEWED SHOW -> verdict line, returns 0/1/2
+scan() {
+    [ -r "$2" ] || { echo "ERROR — nothing was checked (no reviewed list: $2)"; return 2; }
+    (cd "$1" 2>/dev/null && find src/compiler/[2-6]* src/compiler/70.* -name '*.spl' -type f 2>/dev/null | sort) |
+    awk -v root="$1" -v list="$2" -v show="$3" '
+    function word(line, name,   at, rest, before, after, gone) {
+        rest = line; gone = 0
+        while ((at = index(rest, name)) > 0) {
+            before = at > 1 ? substr(rest, at - 1, 1) : " "
+            after = substr(rest, at + length(name), 1)
+            if (before !~ /[A-Za-z0-9_]/ && after !~ /[A-Za-z0-9_]/) return gone + at
+            gone += at + length(name) - 1; rest = substr(rest, at + length(name))
+        }
+        return 0
+    }
+    # assigns(line, name): 1 = filled in place, 2 = the whole variable gets a new value
+    function assigns(line, name,   at, rest, off, before, worst, k, depth, c) {
+        rest = line; worst = 0; before = " "
+        while ((at = word(rest, name)) > 0) {
+            if (at > 1) before = substr(rest, at - 1, 1)
+            rest = substr(rest, at + length(name))
+            if (before == ".") { before = " "; continue }
+            before = " "
+            if (rest ~ /^\[.*\][ ]*[-+*\/]?=[^=]/ || rest ~ /^\.[a-z_0-9.]*(push|insert|set|append|extend|add)\(/) { if (!worst) worst = 1 }
+            else if (rest ~ /^[ ]*[-+*\/]?=[^=]/) {
+                off = rest; sub(/^[ ]*[-+*\/]?=[ ]*/, "", off)
+                if (index(off, name ".push(") != 1) return 2
+                depth = 0
+                for (k = length(name) + 6; k <= length(off); k++) {
+                    c = substr(off, k, 1)
+                    if (c == "(") depth++
+                    else if (c == ")" && --depth == 0) break
+                }
+                if (substr(off, k + 1) !~ /^[ ]*(#.*)?$/) return 2
+                worst = 1
+            }
+        }
+        return worst
+    }
+    function close_fn(   v) {
+        if (promotes) for (v in named) kept[v] = 1
+        promotes = 0; split("", named)
+    }
+    BEGIN {
+        while ((getline line < list) > 0) {
+            if (line ~ /^[ \t]*(#|$)/) continue
+            n = split(line, part, /[ \t]*\|[ \t]*/)
+            if (n != 3 || part[1] == "" || part[2] == "" || part[3] == "") { print "ERROR — nothing was checked (bad line in the reviewed list: " line ")"; bad = 1; exit }
+            entry[part[1] SUBSEP part[2]] = part[3]
+        }
+        close(list)
+    }
+    {
+        path = $0; file = root "/" path; files++
+        split("", vars); split("", kept); split("", touched); split("", marked); split("", where); split("", text); split("", renewed)
+        count = 0; nr = 0; mark = ""
+        while ((getline line < file) > 0) {
+            text[++nr] = line
+            if (line ~ /^# scope-safe: *[^ ]/) { mark = line; sub(/^# scope-safe: */, "", mark); continue }
+            if (line ~ /^#/) continue
+            if (line ~ /^(pub )?var [A-Za-z_]/ &&
+                line !~ /:[ ]*(i64|i32|i16|i8|u64|u32|u16|u8|bool|f64|f32|usize)[ ]*=/ &&
+                line !~ /=[ ]*(-?[0-9][0-9_.]*|true|false)[ ]*(#.*)?$/) {
+                name = line; sub(/^(pub )?var /, "", name); sub(/[^A-Za-z0-9_].*/, "", name)
+                vars[name] = 1; where[name] = nr; count++
+                if (mark != "") marked[name] = mark
+            }
+            mark = ""
+        }
+        close(file)
+        if (!count) next
+        promotes = 0; split("", named)
+        for (i = 1; i <= nr; i++) {
+            line = text[i]
+            if (line ~ /^[^ \t]/ || line ~ /^    (pub )?(static )?(me|fn) /) close_fn()
+            if (line ~ /^[^ \t]/ || line ~ /^[ \t]*#/) continue
+            if (line ~ /(^|[^A-Za-z0-9_])(rt_)?(transient_(heap_)?promote|promote_and_release_transient|hir_phase_memo_promote_roots|_promote_bootstrap_registry|_promote_and_release_journal)[a-z_0-9]*[(<]/) promotes = 1
+            for (name in vars) if (word(line, name)) {
+                named[name] = 1
+                how = assigns(line, name)
+                if (how) touched[name] = 1
+                if (how == 2 && !(name in renewed)) renewed[name] = i
+            }
+        }
+        close_fn()
+        for (name in touched) {
+            total++
+            why = (name in marked) ? marked[name] : ((path SUBSEP name) in entry) ? entry[path SUBSEP name] : ((path SUBSEP "*") in entry) ? entry[path SUBSEP "*"] : ""
+            if ((path SUBSEP name) in entry) used[path SUBSEP name] = 1
+            else if ((path SUBSEP "*") in entry) used[path SUBSEP "*"] = 1
+            if (name in kept) { promoted++; how = "promoted" }
+            else if (why ~ /^in place/ && (name in renewed)) { open++; how = "OPEN"; names = names " " path ":" renewed[name] "(" name ", \"in place\" but gets a new value here)" }
+            else if (name in marked) { comment++; how = "scope-safe comment" }
+            else if (why != "") { listed++; how = "reviewed" }
+            else { open++; how = "OPEN"; names = names " " path ":" where[name] "(" name ")" }
+            if (show) print how "\t" path ":" where[name] "\t" name
+        }
+    }
+    END {
+        if (bad) exit 2
+        if (!files || !total) { print "ERROR — nothing was checked (" files + 0 " file(s), " total + 0 " variable(s) under src/compiler)"; exit 2 }
+        for (key in entry) if (!(key in used)) { stale++; split(key, part, SUBSEP); print "NOTE — reviewed line without a variable, remove it: " part[1] " | " part[2] }
+        if (open) {
+            print "FAIL — " total " module variable(s) checked in " files " file(s), " open " can point to freed memory after a scope:" names ". Promote the value at the end of the scope, change it in place, or state the reason in a comment line \"# scope-safe: <reason>\" above it"
+            exit 1
+        }
+        print "PASS — " total " module variable(s) checked in " files " file(s), 0 open (" promoted + 0 " promoted, " comment + 0 " with a comment, " listed + 0 " reviewed, " stale + 0 " stale line(s))"
+    }'
+}
+
+selftest() {
+    t=$(mktemp -d) || return 1
+    ok=1; cases=0
+    d=$t/src/compiler/50.mir; mkdir -p "$d"; : > "$t/none"
+    want() { # WHAT RC REVIEWED TEXT
+        out=$(scan "$t" "$3" ""); rc=$?; cases=$((cases + 1))
+        [ "$rc" -eq "$2" ] && case "$out" in *"$4"*) true ;; *) false ;; esac || { echo "selftest: $1: rc $rc, $out"; ok=0; }
+    }
+    want "no file is an error" 2 "$t/none" "nothing was checked"
+    printf 'var _keys: [text] = []\nfn done(n: i64):\n    _keys = _keys[0:n]\n' > "$d/a.spl"
+    want "the slice of 2026-12-30" 1 "$t/none" "a.spl:1(_keys)"
+    printf 'src/compiler/50.mir/a.spl | _keys | reset at each start\n' > "$t/one"
+    want "a reviewed variable" 0 "$t/one" "1 reviewed"
+    printf 'src/compiler/50.mir/a.spl | _keys |\n' > "$t/bad"
+    want "a reviewed line without a reason" 2 "$t/bad" "bad line"
+    printf 'src/compiler/50.mir/a.spl | _other | gone\n' > "$t/other"
+    want "a line for another variable" 1 "$t/other" "a.spl:1(_keys)"
+    printf 'src/compiler/50.mir/a.spl | * | runs outside a scope\n' > "$t/all"
+    want "a reviewed file" 0 "$t/all" "1 reviewed"
+    printf '# scope-safe: shortened in place\nvar _keys: [text] = []\nfn done():\n    _keys.push("a")\n' > "$d/a.spl"
+    want "a comment with a reason" 0 "$t/none" "1 with a comment"
+    printf '# scope-safe:\nvar _keys: [text] = []\nfn done():\n    _keys.push("a")\n' > "$d/a.spl"
+    want "a comment without a reason" 1 "$t/none" "(_keys)"
+    printf 'var _seen: Dict<text, bool> = {}\nfn note(k: text):\n    _seen[k] = true\n' > "$d/a.spl"
+    want "a filled dict" 1 "$t/none" "(_seen)"
+    printf 'var _seen: Dict<text, bool> = {}\nfn note(k: text):\n    _seen[k] = true\nfn keep() -> bool:\n    transient_promote(_seen)\n' > "$d/a.spl"
+    want "a promoted dict" 0 "$t/none" "1 promoted"
+    printf 'var _seen: Dict<text, bool> = {}\nfn note(k: text):\n    _seen[k] = true\nfn keep(x: text) -> bool:\n    transient_promote(x)\n' > "$d/a.spl"
+    want "a promotion of something else" 1 "$t/none" "(_seen)"
+    printf 'src/compiler/50.mir/a.spl | _keys | in place: a small stack\n' > "$t/place"
+    printf 'var _keys: [text] = []\nfn done(n: i64):\n    _keys = _keys.push("a(")  # one more\n    _keys.pop()\n' > "$d/a.spl"
+    want "in place: pushed on itself" 0 "$t/place" "1 reviewed"
+    printf 'var _keys: [text] = []\nfn done(n: i64):\n    _keys = _keys.push("a")\n    _keys = _keys[0:n]\n' > "$d/a.spl"
+    want "in place: the slice of 2026-12-30" 1 "$t/place" 'a.spl:4(_keys, "in place"'
+    printf 'var _keys: [text] = []\nfn done(n: i64):\n    if _keys.len() > n: _keys = _keys[0:n]\n' > "$d/a.spl"
+    want "in place: the slice after a condition" 1 "$t/place" "a.spl:3(_keys"
+    printf 'var _keys: [text] = []\nfn done(n: i64):\n    _keys = _keys.push("a")[0:n]\n' > "$d/a.spl"
+    want "in place: a slice of the push" 1 "$t/place" "a.spl:3(_keys"
+    printf '# scope-safe: in place\nvar _keys: [text] = []\nfn done(n: i64):\n    _keys = _keys[0:n]\n' > "$d/a.spl"
+    want "in place in a comment: the slice" 1 "$t/none" "a.spl:4(_keys"
+    printf '# scope-safe: in place\nvar _keys: [text] = []\nfn done(old_keys: i64, my_keys: i64):\n    val a_keys = my_keys\n    _keys.push("a")\n' > "$d/a.spl"
+    want "in place: another name with the same end" 0 "$t/none" "1 with a comment"
+    printf 'var _n: i64 = 0\nvar _on = false\nvar _names: [text] = []\nfn up():\n    _n = _n + 1\n    _on = _names.len() == 0\n' > "$d/a.spl"
+    want "numbers and an unchanged list are not counted" 2 "$t/none" "0 variable(s)"
+    rm -rf "$t"
+    [ "$ok" -eq 1 ]
+}
+
+selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+[ "$mode" != selftest ] || { echo "PASS — $cases selftest case(s) checked"; exit 0; }
+[ "$mode" = list ] && show=1 || show=""
+scan "$root" "$reviewed" "$show"

@@ -696,7 +696,7 @@ pub(package) fn process_observation_owner_start_pinned_v1(
     _process_observation_finish_start_v1(
         provider, request, raw, ObservationPinMode.Pinned, digest_result.unwrap())
 
-fn _process_observation_append_v1(target: [u8], chunk: [u8]):
+fn _process_observation_append_v1(mut target: [u8], chunk: [u8]):
     var i = 0
     while i < chunk.len():
         target.push(chunk[i])
@@ -2432,15 +2432,42 @@ fn _windows_resolve_cmd(cmd: text) -> text:
 
 
 pub fn _resolve_process_cmd(cmd: text) -> text:
-    var resolved_cmd = cmd
+    # On POSIX, _process_run_raw / _process_run_bounded_raw already resolve
+    # bare commands via libc execvp/posix_spawnp (PATH + X_OK) without
+    # spawning an extra `/usr/bin/which` subprocess on every process_run call.
     if _is_windows_platform():
-        resolved_cmd = _windows_resolve_cmd(cmd)
+        return _windows_resolve_cmd(cmd)
+    cmd
+
+fn _posix_path_has_file_v1(cmd: text) -> bool:
+    if cmd == "" or cmd.contains("\u{0}"):
+        return false
+    val path_raw = env_get_nullable("PATH") ?? ""
+    if path_raw == "":
+        return false
+    val dirs = path_raw.split(":")
+    for raw_dir in dirs:
+        val dir = if raw_dir == "": "." else: raw_dir
+        val cand = if dir.ends_with("/"): dir + cmd else: dir + "/" + cmd
+        if _win_is_file(cand):
+            return true
+    false
+
+fn _normalize_posix_missing_cmd_v1(orig_cmd: text, resolved_cmd: text, res: (text, text, i64)) -> (text, text, i64):
+    if res.2 == 0 or _is_windows_platform():
+        return res
+    val is_raw_exec_fail = res.2 == 127 and res.1.trim() == "process spawn failed"
+    val is_bounded_enoent = res.2 == -1 and res.1.starts_with("rt_process_run_timeout execvp: No such file or directory")
+    val is_empty_spawn_fail = res.2 == -1 and res.0 == "" and res.1 == ""
+    if not is_raw_exec_fail and not is_bounded_enoent and not is_empty_spawn_fail:
+        return res
+    val missing = if resolved_cmd.contains("/"):
+        not file_exists(resolved_cmd)
     else:
-        if not cmd.contains("/"):
-            val check = _process_run_raw("which", [cmd])
-            if check.2 == 0 and check.0.trim() != "":
-                resolved_cmd = check.0.trim()
-    resolved_cmd
+        not _posix_path_has_file_v1(resolved_cmd)
+    if missing:
+        return ("", "command not found: " + orig_cmd, -1)
+    res
 
 pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
     val pre: (text, [text]) = _resolve_posix_tool(cmd, args)
@@ -2450,7 +2477,7 @@ pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
     proc_slot_acquire()
     val result = _process_run_raw(resolved_cmd, pre.1)
     proc_slot_release()
-    result
+    _normalize_posix_missing_cmd_v1(cmd, resolved_cmd, result)
 
 pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64):
     val started = time_now_micros()
@@ -2473,7 +2500,7 @@ pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_
         proc_slot_acquire()
     val raw_res = _process_run_bounded_raw(resolved_cmd, pre.1, remaining_ms, max_output_bytes)
     proc_slot_release()
-    (raw_res.0, raw_res.1, raw_res.2)
+    _normalize_posix_missing_cmd_v1(cmd, resolved_cmd, (raw_res.0, raw_res.1, raw_res.2))
 
 pub fn process_environment_key_valid_v1(key: text) -> bool:
     if key.byte_len() <= 0 or key.contains("\u{0}"): return false

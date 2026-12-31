@@ -415,6 +415,14 @@ fn enum_unit_singleton_locked(enum_id: i32, discriminant: i32, payload: i64) -> 
 pub fn rt_enum_new_none(enum_id: i32, discriminant: i32, payload: i64) -> i64:
     return rt_enum_new(enum_id, discriminant, payload)
 
+# Twin of rt_enum_new_raw_f64 in runtime_native.c and the Rust runtime.
+# Allocates a fresh box stamped with ENUM_FLAG_RAW_F64 so a raw 0.0 bit
+# pattern never aliases a unit singleton.
+# reason: SFFI twin of the C/Rust rt_enum_new_raw_f64 ABI (raw words)
+@allow(primitive_api)
+pub fn rt_enum_new_raw_f64(enum_id: i32, discriminant: i32, payload: i64) -> i64:
+    return enum_alloc_and_register(enum_id, discriminant, payload, ENUM_FLAG_RAW_F64)
+
 fn enum_alloc_and_register(enum_id: i32, discriminant: i32, payload: i64, flags: i64) -> i64:
     val value = _sffi_core_enum_calloc(1, 32)
     if value < 1:
@@ -787,6 +795,19 @@ pub fn rt_enum_payload(value: i64) -> i64:
     val result = if ptr < 1: 3 else: _sffi_core_enum_load_i64(ptr, 16)
     enum_registry_unlock()
     result
+
+pub fn rt_enum_payload_tagged(value: i64) -> i64:
+    enum_registry_lock()
+    val ptr = enum_ptr_locked(value)
+    if ptr < 1:
+        enum_registry_unlock()
+        return 3
+    val payload = _sffi_core_enum_load_i64(ptr, 16)
+    val is_raw_f64 = (_sffi_core_enum_load_u8(ptr, ENUM_FLAGS_BYTE) & ENUM_FLAG_RAW_F64) != 0
+    enum_registry_unlock()
+    if is_raw_f64:
+        return _sffi_core_enum_box_f64_bits(payload)
+    payload
 
 # Formation probe for heap-typed enum/Option payloads at fail-closed
 # handoffs. Mirrors runtime_native.c's rt_heap_ref_wellformed: 1 for either a
