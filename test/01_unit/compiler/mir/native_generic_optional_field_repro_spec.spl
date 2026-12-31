@@ -1,0 +1,75 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+Reproducer spec for `native_generic_optional_field_from_param_word_2026-12-31`:
+verifies `Some(v)` of a `T` value stored into a `T?` field of a generic class
+or struct, `T?` after a generic struct update printed via `??` and string
+interpolation, and `T = f64?` / `i64?` stored in a bare `T` field (`W<f64?>`).
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_PROG = r"""
+class St<T>:
+    items: [T]
+    top: T?
+    me push(v: T):
+        self.items.push(v)
+        self.top = Some(v)
+
+class SoloSt<T>:
+    top: T?
+    me push(v: T):
+        self.top = Some(v)
+
+struct W<T>:
+    v: T
+
+struct BoxOpt<T>:
+    a: i64
+    top: T?
+
+fn mk<T>(a: T) -> W<T>:
+    W(v: a)
+
+fn upd_opt<T>(b: BoxOpt<T>, v: T) -> BoxOpt<T>:
+    BoxOpt(..b, top: Some(v))
+
+fn main() -> i64:
+    var sf: St<f64> = St(items: [], top: nil)
+    sf.push(9.5)
+    var si: St<i64> = St(items: [], top: nil)
+    si.push(9)
+    var sbig: St<i64> = St(items: [], top: nil)
+    sbig.push(1000000000000)
+    var st: St<text> = St(items: [], top: nil)
+    st.push("hi")
+
+    var solof: SoloSt<f64> = SoloSt(top: nil)
+    solof.push(9.5)
+    var soloi: SoloSt<i64> = SoloSt(top: nil)
+    soloi.push(9)
+
+    val bf: f64? = Some(3.25)
+    val wf = mk(bf)
+    val bn: f64? = nil
+    val wn = mk(bn)
+    val bi: i64? = Some(17)
+    val wi = mk(bi)
+
+    val bo: BoxOpt<i64> = upd_opt(BoxOpt(a: 1, top: nil), 42)
+    val bo_u = upd_opt(BoxOpt(a: 1, top: nil), 55)
+    val bof: BoxOpt<f64> = upd_opt(BoxOpt(a: 1, top: nil), 2.5)
+    val bot: BoxOpt<text> = upd_opt(BoxOpt(a: 1, top: nil), "ok")
+
+    print "sf={sf.top ?? 0.0} si={si.top ?? 0} sbig={sbig.top ?? 0} st={st.top ?? \"\"} solof={solof.top ?? 0.0} soloi={soloi.top ?? 0} wf={wf.v ?? 0.0} wn={wn.v ?? -1.0} wi={wi.v ?? 0} bo={bo.top ?? 0} bof={bof.top ?? 0.0} bot={bot.top ?? \"\"} interp={bo.top} unann={bo_u.top}"
+    0
+"""
+
+describe "native generic optional field and optional type-arg fields":
+    it "reads back exact f64, i64, large i64, text, and nested optional values":
+        val out = native_program_output(REPRO_PROG, "native_generic_opt_field_repro")
+        expect(out.trim()).to_equal("sf=9.5 si=9 sbig=1000000000000 st=hi solof=9.5 soloi=9 wf=3.25 wn=-1.0 wi=17 bo=42 bof=2.5 bot=ok interp=42 unann=55")

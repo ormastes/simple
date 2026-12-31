@@ -7,15 +7,17 @@
 #      `whole_program`, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM`)
 #   2. Both workflows expose `library_units` (default `0`)
 #   3. platform-wide-rc.yml forwards `build_threads` and `library_units` to tools workflow
-#   4. Runs `--selftest` on release/manifest scripts when `--root` is the repo
-#   5. Validates YAML syntax of both workflow files when PyYAML is available
+#   4. A push or scheduled run of platform-wide-rc.yml or phase-ladder.yml publishes
+#      only with the repository variable SCHEDULED_RC_PUBLISH
+#   5. Runs `--selftest` on release/manifest scripts when `--root` is the repo
+#   6. Validates YAML syntax of both workflow files when PyYAML is available
 #
 # Usage:
 #   sh scripts/check/check-platform-wide-rc-contracts.shs [--root <dir>]
 #   sh scripts/check/check-platform-wide-rc-contracts.shs --selftest
 #   sh scripts/check/check-platform-wide-rc-contracts.shs --contracts
 #     (required PR check: own self-test plus the checks of the repository files,
-#      without the self-tests of the release scripts of item 4)
+#      without the self-tests of the release scripts of item 5)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -27,15 +29,17 @@ check_repo_contracts() {
   _cr_root=$1
   _rc_yml="$_cr_root/.github/workflows/platform-wide-rc.yml"
   _tools_yml="$_cr_root/.github/workflows/platform-wide-tools-rc.yml"
+  _ladder_yml="$_cr_root/.github/workflows/phase-ladder.yml"
 
   [ -f "$_rc_yml" ] || { echo "FAIL — missing $_rc_yml" >&2; return 1; }
   [ -f "$_tools_yml" ] || { echo "FAIL — missing $_tools_yml" >&2; return 1; }
+  [ -f "$_ladder_yml" ] || { echo "FAIL — missing $_ladder_yml" >&2; return 1; }
 
   # actions/download-artifact without a name puts a single match straight into
   # `path`, so a run with one artifact loses its folder. A step that uses it must
   # hold the plain line `name: <artifact>` directly under a plain `with:` line;
   # every other spelling is refused. The full sets come through `gh run download -p`.
-  for _set in "$_rc_yml platform-rc" "$_tools_yml platform-tools" "$_cr_root/.github/workflows/phase-ladder.yml ladder"; do
+  for _set in "$_rc_yml platform-rc-" "$_tools_yml platform-tools-" "$_ladder_yml ladder-" "$_ladder_yml ladder-linux-x86_64-r"; do
     awk '
       function flush() { if (uses && !named) { print FILENAME ":" uses > "/dev/stderr"; bad = 1 } uses = 0; named = 0; w = -1 }
       /^ *(#|$)/ { next }
@@ -49,8 +53,8 @@ check_repo_contracts() {
       echo "FAIL — the lines above use actions/download-artifact without a plain artifact name: a run with one artifact would count as missing" >&2
       return 1
     }
-    grep -Eq "^ *gh run download .* -p '${_set##* }-\*' -D " "${_set% *}" || {
-      echo "FAIL — ${_set% *} does not fetch '${_set##* }-*' with gh run download -p" >&2
+    grep -Eq "^ *gh run download .* -p '${_set##* }\*' -D " "${_set% *}" || {
+      echo "FAIL — ${_set% *} does not fetch '${_set##* }*' with gh run download -p" >&2
       return 1
     }
   done
@@ -86,8 +90,13 @@ check_repo_contracts() {
     echo "FAIL — $_rc_yml missing schedule boolean guard for build_host_from_commit" >&2
     return 1
   }
-  grep -Fq "github.event_name == 'schedule' || inputs.publish != false" "$_rc_yml" || {
-    echo "FAIL — $_rc_yml missing schedule boolean guard for publish" >&2
+  # inputs are empty on a schedule, so the publish job must name both cases.
+  grep -Fq "(github.event_name == 'schedule' || inputs.publish != false) && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')" "$_rc_yml" || {
+    echo "FAIL — $_rc_yml: a scheduled run must publish only with vars.SCHEDULED_RC_PUBLISH" >&2
+    return 1
+  }
+  grep -Fq "(github.event_name != 'workflow_dispatch' && vars.SCHEDULED_RC_PUBLISH == 'true' || inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run)" "$_ladder_yml" || {
+    echo "FAIL — $_ladder_yml: a push or scheduled run must publish only with vars.SCHEDULED_RC_PUBLISH" >&2
     return 1
   }
 
@@ -196,7 +205,7 @@ on:
         default: '0'
 jobs:
   build:
-    if: always() && (github.event_name == 'schedule' || inputs.publish != false)
+    if: always() && (github.event_name == 'schedule' || inputs.publish != false) && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')
     steps:
       - if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         run: |
@@ -265,12 +274,28 @@ EOF
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3host/.github/workflows/platform-wide-tools-rc.yml"
   sed 's#host/host-compiler#host/simple#' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3host/.github/workflows/platform-wide-rc.yml"
 
-  printf '%s\n' 'jobs:' "          gh run download x -p 'ladder-*' -D in" > "$_st_tmp/good/.github/workflows/phase-ladder.yml"
+  printf '%s\n' "    if: always() && (github.event_name != 'workflow_dispatch' && vars.SCHEDULED_RC_PUBLISH == 'true' || inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run)" \
+    "          gh run download x -p 'ladder-*' -D in" "          gh run download x -p 'ladder-linux-x86_64-r*' -D in" > "$_st_tmp/good/.github/workflows/phase-ladder.yml"
   for _sd in bad badflag badcdev badcdev_shs badp3backfill badp3host; do
     cp "$_st_tmp/good/.github/workflows/phase-ladder.yml" "$_st_tmp/$_sd/.github/workflows/phase-ladder.yml"
   done
+  # A schedule that publishes without the variable, once per workflow.
+  for _sf in platform-wide-rc phase-ladder; do
+    cp -R "$_st_tmp/good" "$_st_tmp/sched-$_sf"
+    sed -e "s/ && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')//" -e "s/ && vars.SCHEDULED_RC_PUBLISH == 'true'//" "$_st_tmp/good/.github/workflows/$_sf.yml" > "$_st_tmp/sched-$_sf/.github/workflows/$_sf.yml"
+  done
 
   RUN_SELFTESTS=0
+  cp -R "$_st_tmp/good" "$_st_tmp/nohandoff"; sed '/ladder-linux/d' "$_st_tmp/good/.github/workflows/phase-ladder.yml" > "$_st_tmp/nohandoff/.github/workflows/phase-ladder.yml"
+  cp -R "$_st_tmp/good" "$_st_tmp/noladder"; rm "$_st_tmp/noladder/.github/workflows/phase-ladder.yml"
+  for _sf in "nohandoff does not fetch 'ladder-linux-x86_64-r" "noladder FAIL — missing"; do
+    _msg=$(check_repo_contracts "$_st_tmp/${_sf%% *}" 2>&1) && { echo "SELFTEST FAIL: ${_sf%% *} passed" >&2; exit 1; }
+    case "$_msg" in *"${_sf#* }"*) ;; *) echo "SELFTEST FAIL: ${_sf%% *} refused for another reason: $_msg" >&2; exit 1 ;; esac
+  done
+  for _sf in platform-wide-rc phase-ladder; do
+    _msg=$(check_repo_contracts "$_st_tmp/sched-$_sf" 2>&1) && { echo "SELFTEST FAIL: $_sf.yml may publish on a schedule" >&2; exit 1; }
+    case "$_msg" in *"only with vars.SCHEDULED_RC_PUBLISH"*) ;; *) echo "SELFTEST FAIL: $_sf.yml refused for another reason: $_msg" >&2; exit 1 ;; esac
+  done
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
   if check_repo_contracts "$_st_tmp/bad" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: bad fixture with hardcoded --file-workers 0 passed unexpectedly" >&2
@@ -329,7 +354,7 @@ EOF
     echo "SELFTEST FAIL: badp3host fixture testing host/simple passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (20 fixtures)"
+  echo "PASS — check-platform-wide-rc-contracts selftest (24 fixtures)"
 }
 
 case "${1:-}" in
