@@ -54,10 +54,9 @@ pub fn compile_actor_join<M: Module>(
     actor: VReg,
 ) -> InstrResult<()> {
     let actor_val = ctx.get_vreg(&actor)?;
+    // `join(..)` has the static type i64: the raw 1 or 0, as in the interpreter.
     let raw_result = call_runtime_1(ctx, builder, "rt_actor_join", actor_val);
-    // Convert i64 to RuntimeValue by tagging (shift left 3 bits)
-    let tagged_result = builder.ins().ishl_imm(raw_result, 3);
-    ctx.vreg_values.insert(dest, tagged_result);
+    ctx.vreg_values.insert(dest, raw_result);
     Ok(())
 }
 
