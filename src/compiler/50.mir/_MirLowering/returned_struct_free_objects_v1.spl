@@ -959,24 +959,55 @@ impl MirLowering:
         self.builder = b
         token
 
-    fn rsf_ix_scope_quiet_v1(ix: RsfBodyIndexV1, list_sid: i64) -> bool:
-        """True when nothing in this body can begin or end a memory scope: its only calls are constructors,
-        functions of `scope_quiet_links`, and `push` / `len` of the list `list_sid`."""
-        var i = 0
-        while i < ix.kind.len():
-            val k = ix.kind[i]
-            if k == RSF_IX_HAZARD_V1 or k == RSF_IX_SCOPED_V1 or k == RSF_IX_LAMBDA_V1:
+    fn rsf_scope_quiet_v1(fn_: HirFunction, ix: RsfBodyIndexV1, list_sid: i64) -> bool:
+        """True when nothing in this body can begin or end a memory scope. Code of the user also runs without a
+        visible call (an operator, "{x}", `[]`, an iterator, a default value), so only the forms named here count:
+        numbers and their operators, plain control flow, constructors with every field given, functions of
+        `scope_quiet_links`, and `push` / `len` / `[]` of the list `list_sid`."""
+        for p in fn_.params:
+            if p.has_default:
                 return false
-            if k == RSF_IX_MCALL_V1 and (list_sid < 0 or ix.sym[i] != list_sid or (ix.aux[i] != RSF_IX_M_PUSH_V1 and ix.aux[i] != RSF_IX_M_LEN_V1)):
-                return false
-            if k == RSF_IX_CALL_V1:
-                match ix.nodes[i]:
-                    case HirNode.Expr(call):
-                        if self.rsf_fresh_ctor_layout_key_v1(call) == "" and not self.scope_quiet_links.has(self.rsf_expr_fresh_call_link_v1(call)):
-                            return false
-                    case _: return false
-            i = i + 1
+        val numbers = self.rsf_collect_unboxed_scalar_syms_v1(fn_)
+        for node in ix.nodes:
+            match node:
+                case HirNode.Expr(expr):
+                    if not self.rsf_expr_scope_quiet_v1(expr, list_sid, numbers):
+                        return false
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Expr(_) | HirStmtKind.Let(_, _, _) | HirStmtKind.Block(_): ()
+                        case HirStmtKind.Assign(_, op, _):
+                            if op.?:
+                                return false
+                        case _: return false
+                case HirNode.Type_(_): ()
+                case _: return false
         true
+
+    fn rsf_expr_scope_quiet_v1(expr: HirExpr, list_sid: i64, numbers: Dict<i64, bool>) -> bool:
+        """`rsf_scope_quiet_v1` of one node; its children are nodes of their own."""
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit: true
+            case HirExprKind.StringLit(_, parts): not parts.?
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _): true
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.TupleLit(_) | HirExprKind.Range(_, _, _, _): true
+            case HirExprKind.Block(_) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _): true
+            case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_): true
+            case HirExprKind.For(_, iter, _, _): rsf_is_range_expr_v1(iter)
+            case HirExprKind.Index(base, _): list_sid >= 0 and rsf_bare_symbol_v1(base) == list_sid
+            case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _) | HirExprKind.Cast(_, _): self.rsf_expr_is_unboxed_scalar_v1(expr, numbers, 0)
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                list_sid >= 0 and rsf_bare_symbol_v1(receiver) == list_sid and (method == "push" or method == "len")
+            case HirExprKind.StructLit(_, fields): self.rsf_ctor_gives_all_fields_v1(expr, fields.len())
+            case HirExprKind.Call(_, args, _):
+                self.rsf_ctor_gives_all_fields_v1(expr, args.len()) or self.scope_quiet_links.has(self.rsf_expr_fresh_call_link_v1(expr))
+            case _: false
+
+    fn rsf_ctor_gives_all_fields_v1(expr: HirExpr, given: i64) -> bool:
+        val layout = self.rsf_fresh_ctor_layout_key_v1(expr)
+        if layout == "" or not self.struct_field_order.has(layout):
+            return false
+        self.struct_field_order[layout].len() == given
 
     me rsf_start_parts_of_owner_v1(sym_id: i64):
         """The word of `rsf_parts_key_v1`: 1 while every part stored so far has the owner token of the local itself."""

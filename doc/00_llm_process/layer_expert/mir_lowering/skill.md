@@ -2119,8 +2119,8 @@ static only, with no refcount and no struct header:
 - **List release asks for the owner token (`returned_struct_free_objects_v1.spl`, `returned_struct_free_arrays_v1.spl`):** the release of a local list, also of a list in a `Result` and of the old list on `xs = <new list>`, goes through `emit_object_release_for_sym_v1` and frees only when `rt_object_release_ok` accepts the token taken at the store. Row: `native_list_release_owner_token_spec.spl`. Checked memory (`SIMPLE_MEM_HARDEN=1`) is not given to a new owner, so run such programs without it as well.
 - The parts an owner frees with itself (pushed structs of a `var xs: [S] = []`, the struct in an `Ok`) can have another
   owner token than the owner: `rsf_note_part_of_owner_v1` compares the tokens when a part is stored, and a list with a
-  foreign part frees only its buffer, a result nothing. Functions that call only constructors skip the question
-  (`rsf_ix_scope_quiet_v1`); asked at each push it cost 25 % of a loop that only pushes.
+  foreign part frees only its buffer, a result nothing. Functions that run only constructors and number
+  operators skip the question (`rsf_scope_quiet_v1`; an operator or "{x}" of a user type is a call too); asked at each push it cost 25 % of a loop that only pushes.
 - Not asked: the free of a discarded call result, and the overwrite registration of `SIMPLE_NATIVE_TEXT_RC=3`.
 
 ## Narrow integer results (2026-12-22)
