@@ -1,0 +1,62 @@
+# Prints the answers of a QUIC server to a ClientHello that comes in pieces.
+# Run by quic_connection_frames_spec.spl as compiled code: the interpreter needs
+# minutes for the cipher.
+
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets}
+use std.io.quic.quic_frames.{quic_wire_frame}
+use std.io.quic.quic_packet.{
+    QuicPacketType, QuicUnprotectResult,
+    protect_quic_long_packet, quic_varint_encode, unprotect_quic_packet
+}
+use nogc_async_mut.quic.quic_connection.{
+    quic_accept, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes
+}
+
+val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+
+fn filled(value: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32: out.push(value as u8)
+    out
+
+fn main():
+    val now = QuicUnixTime(seconds: 1735689600)
+    val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    val server = quic_accept("0102030405060708", quic_config_server_tls("h3", [chain[0]], filled(34), now))
+    val client = quic_connect("localhost", "0102030405060708", quic_config_client_tls("localhost", "h3", [chain[1]], now))
+    val hello = quic_get_outgoing_bytes(client).packets[0]
+    val keys = derive_initial_secrets(CID)
+    var data: [u8] = []
+    match unprotect_quic_packet(hello, 0, 8, keys.0, -1):
+        case Ok(opened): data = quic_wire_frame(opened.payload, 0).data
+        case Err(why): print why
+    var number: i64 = 5
+    for one in [(100, data.len(), 1200), (0, 150, 1199), (0, 150, 1200), (0, data.len(), 1200)]:
+        val piece = data.slice(one.0, one.1)
+        var frame: [u8] = [6u8]
+        for b in quic_varint_encode(one.0): frame.push(b)
+        for b in quic_varint_encode(piece.len()): frame.push(b)
+        for b in piece: frame.push(b)
+        val packet = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], number, frame, keys.0, one.2)
+        var answers: [text] = []
+        for answer in quic_get_outgoing_bytes(quic_feed_udp_bytes(server, packet)).packets:
+            if ((answer[0].to_i64() >> 4) & 3) == 2:
+                answers.push("handshake packet")
+                continue
+            match unprotect_quic_packet(answer, 0, 8, keys.1, -1):
+                case Err(why): answers.push(why)
+                case Ok(opened):
+                    var frames: [text] = []
+                    var pos: i64 = 0
+                    while pos >= 0 and pos < opened.payload.len():
+                        val part = quic_wire_frame(opened.payload, pos)
+                        frames.push(if part.kind == 2: "ack " + part.acked.map(\r: "{r.0}-{r.1}").join(",") else: "{part.kind}")
+                        pos = part.next
+                    answers.push("{answer.len()} bytes: " + frames.join(" "))
+        print "{number}: " + answers.join(" + ")
+        number = number + 1
+
+main()

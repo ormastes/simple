@@ -1282,27 +1282,45 @@ impl MirLowering:
         true
 
     me lower_unknown_index_get_v1(base_local: LocalId, index_local: LocalId) -> LocalId:
-        """`base[index]` on a word of unknown type. `rt_index_get` finds out
-        whether it is a list, a text or a dict before it follows the handle. It
-        answers nil past the end of a list, so a list gets the length check of
-        every other index first; a dict index is a key."""
+        """`base[index]` on a word of unknown type. Unwraps an Option handle
+        first (e.g. `l[1][0]` when `T = [i64]?` holds `Some([4])`), stops on
+        non-indexable scalars or nil (number, float, bool, nil/None), runs the
+        length check when it is a list, and reads through `rt_index_get`."""
+        val target_local = self.option_payload_or_self(base_local)
+        val is_nil = self.emit_rt_value_tag_pred_cond("rt_value_is_nil", target_local)
+        val is_int = self.emit_rt_value_tag_pred_cond("rt_value_is_int", target_local)
+        val is_flt = self.emit_rt_value_tag_pred_cond("rt_value_is_float", target_local)
+        val is_bool = self.emit_rt_value_tag_pred_cond("rt_value_is_bool", target_local)
+        var b_chk = self.builder
+        val bad1 = b_chk.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_nil), mir_operand_copy(is_int), MirType.bool())
+        val bad2 = b_chk.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_flt), mir_operand_copy(is_bool), MirType.bool())
+        val is_non_indexable = b_chk.emit_binop(MirBinOp.BitOr, mir_operand_copy(bad1), mir_operand_copy(bad2), MirType.bool())
+        val bad_block = b_chk.new_block(Some("unknown_index_non_coll"))
+        val ok_block = b_chk.new_block(Some("unknown_index_ok"))
+        b_chk.terminate_if(mir_operand_copy(is_non_indexable), bad_block, ok_block)
+        b_chk.switch_to_block(bad_block)
+        self.builder = b_chk
+        self.emit_runtime_panic_unreachable("cannot index non-collection value")
+        var b_ok = self.builder
+        b_ok.switch_to_block(ok_block)
+        self.builder = b_ok
         var index_is_int = false
         if val index_type = self.local_mir_type_of(index_local):
             index_is_int = self.mir_type_is_integer(index_type)
         if index_is_int:
-            val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", base_local)
+            val is_list = self.emit_rt_value_tag_pred_cond("rt_value_is_array", target_local)
             var b = self.builder
             val check_block = b.new_block(Some("unknown_index_list"))
             val read_block = b.new_block(Some("unknown_index_read"))
             b.terminate_if(mir_operand_copy(is_list), check_block, read_block)
             b.switch_to_block(check_block)
             self.builder = b
-            self.emit_bounds_check_for_index(None, base_local, index_local, true, "rt_array_len")
+            self.emit_bounds_check_for_index(None, target_local, index_local, true, "rt_array_len")
             var b_read = self.builder
             b_read.terminate_goto(read_block)
             b_read.switch_to_block(read_block)
             self.builder = b_read
-        self.lower_any_runtime_index_get(base_local, index_local)
+        self.lower_any_runtime_index_get(target_local, index_local)
     me lower_any_runtime_index_get(base_local: LocalId, index_local: LocalId) -> LocalId:
         val tagged_index = self.box_runtime_value(index_local)
         val getter = MirOperand(kind: MirOperandKind.Const(

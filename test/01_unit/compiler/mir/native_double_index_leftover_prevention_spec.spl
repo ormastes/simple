@@ -1,0 +1,93 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl 2%
+# @cover src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl 1%
+#
+# Prevention for native_double_index_leftover_values_2026-12-31:
+# Verify bounds checking on unwrapped [i64]?, optional text/dict, bool non-indexable trap,
+# UTF-8 character iteration on erased text, and erased list iteration parity.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val TURN_PREV_HEADER = r"""
+fn turn<T>(xs: [T], k: i64) -> [T]:
+    var out: [T] = []
+    for i in 0..k:
+        out.push(xs[i % xs.len()])
+    out
+
+fn main() -> i64:
+"""
+
+fn run_turn_prev(name: text, body: text) -> text:
+    native_program_output(TURN_PREV_HEADER + body + "\n    0\n", name)
+
+describe "native double index leftover values prevention":
+    it "reads optional list, optional text, and optional dict elements and bounds-checks optional list":
+        val ok_body = r"""
+    val x: [i64]? = nil
+    val y: [i64]? = [4, 9]
+    val l = turn([x, y], 2)
+    print "{l[1][0]} {l[1][-1]}"
+    val t0: text? = nil
+    val t1: text? = "xy"
+    val lt = turn([t0, t1], 2)
+    print "{lt[1][1]}"
+    var d: Dict<text, i64> = {}
+    d["k"] = 12
+    val d0: Dict<text, i64>? = nil
+    val d1: Dict<text, i64>? = d
+    val ld = turn([d0, d1], 2)
+    print "{ld[1]["k"]}"
+"""
+        expect(run_turn_prev("dbl_idx_prev_opt_colls", ok_body)).to_equal("4 9\ny\n12\n")
+
+        val oob_body = r"""
+    val x: [i64]? = nil
+    val y: [i64]? = [4]
+    val l = turn([x, y], 2)
+    val i = 5
+    print "{l[1][i]}"
+    print "after"
+"""
+        val oob_out = run_turn_prev("dbl_idx_prev_opt_oob", oob_body)
+        expect(oob_out.contains("exit 97")).to_equal(true)
+        expect(oob_out.contains("after\n")).to_equal(false)
+
+    it "stops on bool inner value and absent optional list element":
+        val bool_body = r"""
+    val l = turn([true, false], 2)
+    print "{l[1][0]}"
+    print "after"
+"""
+        expect(run_turn_prev("dbl_idx_prev_bool", bool_body).contains("after\n")).to_equal(false)
+
+        val none_body = r"""
+    val x: [i64]? = nil
+    val y: [i64]? = [4]
+    val l = turn([x, y], 2)
+    print "{l[0][0]}"
+    print "after"
+"""
+        expect(run_turn_prev("dbl_idx_prev_none_elem", none_body).contains("after\n")).to_equal(false)
+
+    it "iterates erased text, optional text, and optional list elements in for loops":
+        val body = r"""
+    val l = turn(["ab", "cd"], 2)
+    var chars = ""
+    for c in l[1]:
+        chars = chars + "{c}"
+    val t0: text? = nil
+    val t1: text? = "hi"
+    val lt = turn([t0, t1], 2)
+    var opt_chars = ""
+    for c in lt[1]:
+        opt_chars = opt_chars + "{c}"
+    val a0: [i64]? = nil
+    val a1: [i64]? = [3, 5]
+    val la = turn([a0, a1], 2)
+    var sum = 0
+    for n in la[1]:
+        sum = sum + n
+    print "{chars} {opt_chars} {sum}"
+"""
+        expect(run_turn_prev("dbl_idx_prev_for_erased", body)).to_equal("cd hi 8\n")
