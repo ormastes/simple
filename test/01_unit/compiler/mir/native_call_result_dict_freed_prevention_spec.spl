@@ -1,0 +1,204 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+"""
+Prevention spec for `native_call_result_dict_never_freed_2026-12-31`.
+
+Verifies safety and absence of use-after-free / double-free / premature drops:
+1. Aliasing (`var b = a; a = step(a, 1)` and `val b = a; a = step(a, 1)`) keeps `b` intact.
+2. Returning a call-result dict (`fn pass_through(n) -> Dict<i64, i64>: val d = make(n); d`)
+   does NOT drop `d` before returning it, while callers still drop the returned dict.
+3. Conditional branch `if cond: return {} else: return d` handles both arms safely.
+4. Loop-local `val u = step(t, i)` leaves `t` unmutated and intact after the loop.
+5. Escaping call-result dicts stored into a struct field or array survive intact
+   with zero premature drops emitted in MIR.
+6. Nested dicts and `Dict<text, text>` / `Dict<text, [i64]>` with shared outer
+   strings/arrays survive overwrite & exit frees without UAF (under M_PERTURB=165).
+7. Baremetal (`os == "none"`) omits all dict drops.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text, baremetal: bool) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = if baremetal:
+        mir_target_context_from("x86_64-unknown-none", "x86_64", "none", "llvm", 18)
+    else:
+        mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val PREVENTION_SRC = """
+struct DictBox:
+    tag: i64
+    tbl: Dict<i64, i64>
+
+fn make(n: i64) -> Dict<i64, i64>:
+    var out: Dict<i64, i64> = {}
+    for i in 0..n:
+        out[i] = i * 10
+    out
+
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k * 10
+    out
+
+fn pass_through(n: i64) -> Dict<i64, i64>:
+    val d = make(n)
+    d
+
+fn cond_same(flag: bool, d: Dict<i64, i64>) -> Dict<i64, i64>:
+    if flag:
+        return {}
+    return d
+
+fn escape_into_struct(n: i64) -> DictBox:
+    val d = make(n)
+    DictBox(tag: n, tbl: d)
+
+fn escape_into_array(n: i64) -> [Dict<i64, i64>]:
+    val d = make(n)
+    [d]
+
+fn test_aliasing() -> text:
+    var a = make(3)
+    var b = a
+    val c = a
+    a = step(a, 99)
+    b[88] = 880
+    "{a.len()}:{b.len()}:{c.len()}:{a[99]}:{b[88]}"
+
+fn test_pass_through_caller() -> i64:
+    var d = pass_through(4)
+    for i in 0..5:
+        d = pass_through(4 + i)
+    d.len()
+
+fn test_cond_branch() -> text:
+    var d = make(3)
+    val e = cond_same(true, d)
+    var kept = cond_same(false, d)
+    kept[77] = 770
+    for i in 0..4:
+        d = cond_same(i == 2, d)
+        d = step(d, 10 + i)
+    "{e.len()}:{kept.len()}:{d.len()}"
+
+fn test_loop_local_preserves_t() -> text:
+    val t = make(4)
+    var acc = 0
+    for i in 0..6:
+        val u = step(t, 100 + i)
+        acc = acc + u.len() + u[100 + i]
+    "{t.len()}:{acc}"
+
+fn step_text(d: Dict<text, text>, k: text, v: text) -> Dict<text, text>:
+    var out = d
+    out[k] = v
+    out
+
+fn step_nested(d: Dict<text, [i64]>, k: text, v: [i64]) -> Dict<text, [i64]>:
+    var out = d
+    out[k] = v
+    out
+
+fn test_text_and_nested() -> text:
+    val shared_val = "shared_" + (42).to_text()
+    var td: Dict<text, text> = {"k0": shared_val}
+    for i in 1..6:
+        td = step_text(td, "k" + i.to_text(), shared_val)
+    val shared_arr: [i64] = [7, 8, 9]
+    var nd: Dict<text, [i64]> = {"a0": shared_arr}
+    for i in 1..5:
+        nd = step_nested(nd, "a" + i.to_text(), shared_arr)
+    "{td.len()}:{shared_val}:{td["k5"]}:{nd.len()}:{shared_arr[0] + shared_arr[2]}"
+
+fn same_arr_or_empty(a: [i64], flag: bool) -> [i64]:
+    if flag:
+        return []
+    a
+
+fn test_empty_arr_branch() -> text:
+    var a: [i64] = [10, 20, 30]
+    val e = same_arr_or_empty(a, true)
+    for i in 0..5:
+        a = same_arr_or_empty(a, false)
+    "{e.len()}:{a.len()}:{a[2]}"
+
+fn main() -> i64:
+    val alias_r = test_aliasing()
+    val pt_r = test_pass_through_caller()
+    val cond_r = test_cond_branch()
+    val loop_r = test_loop_local_preserves_t()
+    val box_r = escape_into_struct(5)
+    val arr_r = escape_into_array(3)
+    val txt_r = test_text_and_nested()
+    val earr_r = test_empty_arr_branch()
+    print "{alias_r} | {pt_r} | {cond_r} | {loop_r} | {box_r.tbl.len()}:{box_r.tbl[4]} | {arr_r[0].len()}:{arr_r[0][2]} | {txt_r} | {earr_r}"
+    0
+"""
+
+describe "native call-result dict freed (prevention)":
+    it "omits drops on returned/escaped call-result dicts and baremetal, while dropping in pass_through caller":
+        val mir = lower_mir(PREVENTION_SRC, false)
+        expect(count_calls(mir, "pass_through", "rt_dict_free_deep")).to_equal(0)
+        expect(count_calls(mir, "escape_into_struct", "rt_dict_free_deep")).to_equal(0)
+        expect(count_calls(mir, "escape_into_array", "rt_dict_free_deep")).to_equal(0)
+        expect(count_calls(mir, "test_pass_through_caller", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "test_aliasing", "rt_dict_free_deep")).to_be_greater_than(1)
+        expect(count_calls(mir, "test_loop_local_preserves_t", "rt_dict_free_deep")).to_be_greater_than(1)
+
+        val bm = lower_mir(PREVENTION_SRC, true)
+        expect(count_calls(bm, "test_pass_through_caller", "rt_dict_free_deep")).to_equal(0)
+        expect(count_calls(bm, "test_loop_local_preserves_t", "rt_dict_free_deep")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves aliasing, pass-through returns, conditional branches, struct/array escapes, and shared text/nested values natively":
+            val out = native_program_output(PREVENTION_SRC, "wA_dict_prev_all")
+            expect(out).to_equal("4:4:3:990:880 | 8 | 0:4:2 | 4:6180 | 5:40 | 3:20 | 6:shared_42:shared_42:5:16 | 0:3:30\n")
+    else:
+        it "skips Linux native execution on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)
