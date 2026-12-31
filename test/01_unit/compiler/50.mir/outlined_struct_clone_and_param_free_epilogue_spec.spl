@@ -1,5 +1,5 @@
 """
-# Outlined value-struct deep-clone helpers and shared param-copy exit epilogue
+# Outlined value-struct deep-clone helpers
 
 Verifies Wave 5F-46:
 1. Non-trivial non-generic value-struct deep copies outline to a single
@@ -9,13 +9,11 @@ Verifies Wave 5F-46:
 2. `compute_struct_copied_inner_tree_v1` matches the inline recursive path
    word-for-word so Site-J exit frees still release every deep-copied inner
    struct block.
-3. `emit_param_copy_frees_v1` routes multi-return functions (`ret_ids.len() >= 2`)
-   through one shared cleanup epilogue per return shape (void and value),
-   keeping block and `rt_free` counts O(F) instead of O(R * F).
+
+The shared exit epilogue is in `param_copy_free_shared_epilogue_spec.spl`.
 """
 
 use std.spec.*
-use std.env.variables.{env_has, env_get, env_set, env_unset}
 use compiler.common.config.{Logger}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.driver_core_types.{SourceFile}
@@ -29,157 +27,7 @@ use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
-use compiler.backend.mir_to_llvm.{MirToLlvm}
-use compiler.backend.backend.backend_types.{CodegenTarget}
-
-val OUTLINE_SOURCE = """
-struct LeafRec:
-    v: i64
-
-struct MidRec:
-    leaf: LeafRec
-    flag: i64
-
-struct BigRec:
-    a: i64
-    b: i64
-    mid: MidRec
-    leaf2: LeafRec
-    tag: text
-
-struct TinyPt:
-    x: i64
-    y: i64
-
-struct BagRec:
-    items: [i64]
-    count: i64
-
-struct GenBig<T>:
-    first: T
-    a: i64
-    b: i64
-    c: i64
-
-fn sink(x: i64) -> i64:
-    x + 1
-
-fn multi_copy_big(r: BigRec) -> i64:
-    val c1 = r
-    val c2 = r
-    val c3 = r
-    val c4 = r
-    val c5 = r
-    sink(c1.a + c2.b + c3.mid.flag + c4.mid.leaf.v + c5.leaf2.v)
-
-fn other_copy_big(r: BigRec) -> BigRec:
-    val d1 = r
-    val d2 = r
-    if d1.a > 0:
-        return d1
-    d2
-
-fn copy_tiny(p: TinyPt) -> TinyPt:
-    val q = p
-    q
-
-fn copy_bag_a(b: BagRec) -> BagRec:
-    val c1 = b
-    val c2 = b
-    if c1.count > 0:
-        return c1
-    c2
-
-fn copy_bag_b(b: BagRec) -> BagRec:
-    val d = b
-    d
-
-fn copy_gen(g: GenBig<i64>) -> GenBig<i64>:
-    val h = g
-    h
-
-fn multi_ret_val(r: BigRec, k: i64) -> i64:
-    if k == 0:
-        return sink(r.a)
-    if k == 1:
-        return sink(r.b)
-    if k == 2:
-        return sink(r.mid.flag)
-    if k == 3:
-        return sink(r.mid.leaf.v)
-    if k == 4:
-        return sink(r.leaf2.v)
-    if k == 5:
-        return sink(r.a + r.b)
-    if k == 6:
-        return sink(r.a + 10)
-    sink(r.b + 20)
-
-fn multi_ret_void(r: BigRec, k: i64):
-    if k == 0:
-        sink(r.a)
-        return
-    if k == 1:
-        sink(r.b)
-        return
-    if k == 2:
-        sink(r.mid.flag)
-        return
-    if k == 3:
-        sink(r.mid.leaf.v)
-        return
-    if k == 4:
-        sink(r.leaf2.v)
-        return
-    sink(r.a + r.b)
-
-fn multi_ret_text(r: BigRec, k: i64) -> text:
-    if k == 0:
-        val s0 = "a" + "b"
-        sink(r.a)
-        return s0
-    if k == 1:
-        val s1 = "c" + "d"
-        sink(r.b)
-        return s1
-    val s2 = "e" + "f"
-    sink(r.mid.flag)
-    s2
-
-fn multi_ret_arr(r: BigRec, k: i64) -> [i64]:
-    if k == 0:
-        val a0 = [r.a, r.b]
-        sink(r.a)
-        return a0
-    if k == 1:
-        val a1 = [r.mid.flag, r.leaf2.v]
-        sink(r.b)
-        return a1
-    val a2 = [r.a + 1, r.b + 2]
-    sink(r.mid.leaf.v)
-    a2
-
-enum SmallTag:
-    Alpha
-    Beta
-
-fn multi_ret_enum(r: BigRec, k: i64) -> SmallTag:
-    if k == 0:
-        sink(r.a)
-        return SmallTag.Alpha
-    sink(r.b)
-    SmallTag.Beta
-
-fn loop_overwrite_big(n: i64) -> i64:
-    var acc = BigRec(a: 1, b: 2, mid: MidRec(leaf: LeafRec(v: 3), flag: 4), leaf2: LeafRec(v: 5), tag: "ok")
-    var i = 0
-    while i < n:
-        var nx = acc
-        nx.a = nx.a + 1
-        acc = nx
-        i = i + 1
-    acc.a
-"""
+use test.helpers.outlined_struct_clone_fixture.{OUTLINE_SOURCE, lower_outline_fixture, find_fn, count_blocks_with_label, count_calls_with_prefix}
 
 val NESTED_SOURCE = """
 struct InstRec:
@@ -378,44 +226,6 @@ fn clone_helper_chain(mir: MirModule, name: text, seen: i64) -> i64:
                     case _: ()
     longest
 
-fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_returned: bool, free_boxed: bool, rc_level: text) -> (MirModule, text):
-    val had_rc = env_has("SIMPLE_NATIVE_TEXT_RC")
-    val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
-    if rc_level != "":
-        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
-    else:
-        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
-    val ast = parse_full_frontend(OUTLINE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
-    var modules: Dict<text, ParserModule> = {}
-    modules["app.main"] = ast
-    val sources = [SourceFile(path: "app/main.spl", content: OUTLINE_SOURCE, module_name: "app.main")]
-    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
-    var hl = hirlowering_for_module("app.main", surfaces)
-    val hir = hl.lower_module(ast)
-    var providers: Dict<text, HirModule> = {}
-    providers["app.main"] = hir
-    var ml = MirLowering.new(hir.symbols)
-    # A build whose struct aggregates are heap blocks: only there may a copy be outlined.
-    ml.heap_struct_aggregates = true
-    ml.m6_release_drops_enabled = m6_enabled
-    ml.free_param_struct_copies = free_param_copies
-    ml.free_returned_structs = free_returned
-    ml.free_boxed_numbers = free_boxed
-    ml.prescan_module_struct_names(providers, "app.main")
-    val mir = ml.lower_module(hir)
-    if had_rc:
-        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev_rc)
-    else:
-        val _u2 = env_unset("SIMPLE_NATIVE_TEXT_RC")
-    var errs = ""
-    for e in ml.errors:
-        if e.fatal:
-            errs = errs + e.message + "\n"
-    (mir, errs)
-
-fn lower_outline_fixture(m6_enabled: bool, free_param_copies: bool) -> (MirModule, text):
-    lower_outline_fixture_full(m6_enabled, free_param_copies, false, false, "")
-
 fn lower_lane_source(source: text, heap: bool, module_id: text) -> (MirLowering, MirModule):
     """The program in one build lane. `heap`: a struct aggregate is a heap block, not a stack slot."""
     val ast = parse_full_frontend(source, "app/main.spl", module_id, Logger(level: 0))
@@ -458,12 +268,6 @@ fn copy_big_in(ml: MirLowering) -> (i64, i64):
     val probe = done.end_function()
     (count_calls_with_prefix(probe, "__simple_m6_clone_"), count_blocks_with_label(probe, "structcopy_present"))
 
-fn find_fn(mir: MirModule, suffix: text) -> MirFunction?:
-    for f in mir.functions.values():
-        if f.name == suffix or f.name.ends_with(".{suffix}") or f.name.ends_with("__{suffix}"):
-            return Some(f)
-    None
-
 fn count_helpers_with_prefix(mir: MirModule, prefix: text) -> i64:
     var n: i64 = 0
     for f in mir.functions.values():
@@ -471,54 +275,10 @@ fn count_helpers_with_prefix(mir: MirModule, prefix: text) -> i64:
             n = n + 1
     n
 
-fn count_blocks_with_label(f: MirFunction, label_want: text) -> i64:
-    var n: i64 = 0
-    for b in f.blocks:
-        if val lbl = b.label:
-            if lbl == label_want:
-                n = n + 1
-    n
-
-fn count_calls_with_prefix(f: MirFunction, prefix: text) -> i64:
-    var n: i64 = 0
-    for b in f.blocks:
-        for inst in b.instructions:
-            match inst.kind:
-                case MirInstKind.Call(_, callee, _):
-                    match callee.kind:
-                        case MirOperandKind.Const(MirConstValue.Str(name), _):
-                            if name.starts_with(prefix):
-                                n = n + 1
-                        case _: ()
-                case _: ()
-    n
-
-fn count_calls_exact(f: MirFunction, target: text) -> i64:
-    var n: i64 = 0
-    for b in f.blocks:
-        for inst in b.instructions:
-            match inst.kind:
-                case MirInstKind.Call(_, callee, _):
-                    match callee.kind:
-                        case MirOperandKind.Const(MirConstValue.Str(name), _):
-                            if name == target:
-                                n = n + 1
-                        case _: ()
-                case _: ()
-    n
-
 fn is_struct_type(t: MirType) -> bool:
     match t.kind:
         case MirTypeKind.Struct(_): true
         case _: false
-
-fn count_ret_blocks(f: MirFunction) -> i64:
-    var n: i64 = 0
-    for b in f.blocks:
-        match b.terminator:
-            case MirTerminator.Ret(_): n = n + 1
-            case _: ()
-    n
 
 describe "outlined value-struct deep-clone helpers":
     it "synthesizes one shared helper that takes and returns the record and deduplicates across copy sites":
@@ -660,117 +420,3 @@ describe "outlined value-struct deep-clone helpers":
             ml.tuple_slot_copy_elided = elided
             expect(copy_big_in(ml).0).to_equal(1)
             expect(ml.tuple_slot_copy_elided).to_equal(elided)
-
-describe "shared cleanup epilogue in emit_param_copy_frees_v1":
-    it "routes multi-return value functions through one shared epilogue with O(F) frees":
-        val res = lower_outline_fixture(false, true)
-        expect(res.1).to_equal("")
-        val mir = res.0
-        val fn_val = find_fn(mir, "multi_ret_val").unwrap()
-        # 8 return branches share ONE cleanup chain (1 param_copy_free_check, 1 Ret block).
-        expect(count_blocks_with_label(fn_val, "param_copy_free_check")).to_equal(1)
-        expect(count_ret_blocks(fn_val)).to_equal(1)
-        # BigRec frees outer + mid + mid.leaf + leaf2 = 4 rt_free calls total (NOT 8 * 4 = 32!).
-        expect(count_calls_exact(fn_val, "rt_free")).to_equal(4)
-
-    it "routes multi-return void functions through one shared epilogue with O(F) frees":
-        val res = lower_outline_fixture(false, true)
-        expect(res.1).to_equal("")
-        val mir = res.0
-        val fn_void = find_fn(mir, "multi_ret_void").unwrap()
-        # 6 void return branches share ONE cleanup chain (1 param_copy_free_check, 1 Ret block).
-        expect(count_blocks_with_label(fn_void, "param_copy_free_check")).to_equal(1)
-        expect(count_ret_blocks(fn_void)).to_equal(1)
-        # BigRec frees outer + mid + mid.leaf + leaf2 = 4 rt_free calls total (NOT 6 * 4 = 24!).
-        expect(count_calls_exact(fn_void, "rt_free")).to_equal(4)
-
-    it "translates outlined clone helpers and shared param-free epilogues cleanly to LLVM IR":
-        val res = lower_outline_fixture(true, true)
-        expect(res.1).to_equal("")
-        val ir = MirToLlvm.create("wave5f46_probe", CodegenTarget.X86_64, None).translate_module(res.0)
-        expect(ir.len()).to_be_greater_than(0)
-        expect(ir).to_contain("define ")
-        expect(ir).to_contain("__simple_m6_clone_")
-        expect(ir).to_contain("call i64 ")
-        expect(ir).to_contain("rt_free")
-
-    it "instruments synthesized __simple_m6_clone helpers with native_text_rc_v1 and boxed_number_rc_v1":
-        val res = lower_outline_fixture_full(true, true, true, true, "3")
-        expect(res.1).to_equal("")
-        val mir = res.0
-        var checked_helpers = 0
-        var saw_text_rc_retain = false
-        var saw_bnr_retain = false
-        for f in mir.functions.values():
-            if f.name.starts_with("__simple_m6_clone_"):
-                checked_helpers = checked_helpers + 1
-                if count_calls_exact(f, "rt_rc_retain_value") > 0:
-                    saw_text_rc_retain = true
-                if count_calls_exact(f, "rt_num_box_rc_retain") > 0:
-                    saw_bnr_retain = true
-        expect(checked_helpers).to_be_greater_than(0)
-        expect(saw_text_rc_retain).to_equal(true)
-        expect(saw_bnr_retain).to_equal(true)
-
-    it "uses a plain MirLocal (no Alloc/Store) in shared epilogue for text and array returns under RC=3":
-        val res = lower_outline_fixture_full(false, true, true, true, "3")
-        expect(res.1).to_equal("")
-        val mir = res.0
-        for fname in ["multi_ret_text", "multi_ret_arr"]:
-            val fn_val = find_fn(mir, fname).unwrap()
-            expect(count_blocks_with_label(fn_val, "param_copy_free_check")).to_equal(1)
-            expect(count_ret_blocks(fn_val)).to_equal(1)
-            # Zero Alloc/Store instructions introduced by the shared epilogue.
-            var alloc_count = 0
-            var store_count = 0
-            for b in fn_val.blocks:
-                for inst in b.instructions:
-                    match inst.kind:
-                        case MirInstKind.Alloc(_, _): alloc_count = alloc_count + 1
-                        case MirInstKind.Store(_, _): store_count = store_count + 1
-                        case _: ()
-            expect(alloc_count).to_equal(0)
-            expect(store_count).to_equal(0)
-        # Verify LLVM IR translates multi-def plain MirLocal cleanly via ssa_alloca_transform_blocks.
-        val ir = MirToLlvm.create("wave5f46_rc3_probe", CodegenTarget.X86_64, None).translate_module(mir)
-        expect(ir).to_contain("rt_rc_retain_value")
-        expect(ir).to_contain("rt_num_box_rc_retain")
-        # Direct MirTypeKind.Enum(_) return keeps per-Ret fallback (never merged into shared MirLocal for Cranelift safety).
-        var enum_ml = MirLowering.new(SymbolTable.new())
-        val enum_ty = MirType(kind: MirTypeKind.Enum(SymbolId(id: 777)))
-        var eb = enum_ml.builder
-        eb.begin_function(SymbolId(id: 99002), "enum_fallback_probe", MirSignature(params: [MirType.i64(), MirType.i64(), enum_ty, enum_ty], return_type: enum_ty, is_variadic: false, params_known: true), Span.empty())
-        var p0 = LocalId(id: -1)
-        var p1 = LocalId(id: -1)
-        var p2 = LocalId(id: -1)
-        var p3 = LocalId(id: -1)
-        for loc in eb.locals:
-            match loc.kind:
-                case LocalKind.Arg(0): p0 = loc.id
-                case LocalKind.Arg(1): p1 = loc.id
-                case LocalKind.Arg(2): p2 = loc.id
-                case LocalKind.Arg(3): p3 = loc.id
-                case _: ()
-        val cond = eb.emit_binop(MirBinOp.Ne, mir_operand_copy(p0), mir_operand_copy(p1), MirType.bool())
-        val b_then = eb.new_block(Some("enum_then"))
-        val b_else = eb.new_block(Some("enum_else"))
-        eb.terminate_if(mir_operand_copy(cond), b_then, b_else)
-        eb.switch_to_block(b_then)
-        eb.terminate_return(Some(mir_operand_copy(p2)))
-        eb.switch_to_block(b_else)
-        eb.terminate_return(Some(mir_operand_copy(p3)))
-        enum_ml.builder = eb
-        enum_ml.emit_param_copy_frees_v1([p0], [p1], [[]])
-        val enum_fn = enum_ml.builder.end_function()
-        expect(count_ret_blocks(enum_fn)).to_equal(2)
-        expect(count_blocks_with_label(enum_fn, "param_copy_free_check")).to_equal(2)
-
-    it "recognizes __simple_m6_clone_ in mir_m6_ownership_v1 for loop-overwrite drops":
-        val res = lower_outline_fixture_full(true, true, false, false, "")
-        expect(res.1).to_equal("")
-        val mir = res.0
-        val loop_fn = find_fn(mir, "loop_overwrite_big").unwrap()
-        # The copy inside the while loop calls the outlined clone helper.
-        expect(count_calls_with_prefix(loop_fn, "__simple_m6_clone_")).to_be_greater_than(0)
-        # M6 loop-overwrite drop recognizes the outlined clone and frees overwritten iterations.
-        expect(count_calls_exact(loop_fn, "rt_free")).to_be_greater_than(0)
