@@ -7054,8 +7054,34 @@ impl<'a> MirLowerer<'a> {
                     while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
                         end += 1;
                     }
+                    // `j = j + 1` between the write and the exit test: run the
+                    // steps, test, then go back and replay the window in order.
+                    let mut before: Vec<(usize, VReg, TypeId)> = Vec::new();
+                    for step in &body[i..i + exit_idx] {
+                        if let Some(j) = self.scalar_step_target(step, nx, &self.array_move_sites.captured_locals) {
+                            if !before.iter().any(|(seen, ..)| *seen == j) {
+                                let HirStmt::Assign { target, .. } = step else {
+                                    continue;
+                                };
+                                let old = self.lower_expr(target)?;
+                                before.push((j, old, target.ty));
+                            }
+                            self.lower_stmt(step, contract)?;
+                        }
+                    }
                     for exit_stmt in &body[i + exit_idx..i + end] {
                         self.lower_stmt(exit_stmt, contract)?;
+                    }
+                    for (local_index, value, ty) in before {
+                        self.with_func(|func, current_block| {
+                            let addr = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::LocalAddr {
+                                dest: addr,
+                                local_index,
+                            });
+                            block.instructions.push(MirInst::Store { addr, value, ty });
+                        })?;
                     }
                     for stmt in &body[i..i + exit_idx] {
                         self.lower_stmt(stmt, contract)?;
@@ -7099,7 +7125,11 @@ impl<'a> MirLowerer<'a> {
             if self.is_hoistable_exit_stmt(&stmts[idx], nx) {
                 return (idx >= 2).then_some((nx, idx));
             }
-            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx) {
+            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx)
+                && self
+                    .scalar_step_target(&stmts[idx], nx, &self.array_move_sites.captured_locals)
+                    .is_none()
+            {
                 return None;
             }
             idx += 1;
@@ -7169,7 +7199,9 @@ impl<'a> MirLowerer<'a> {
                                     }
                                     break;
                                 }
-                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx) {
+                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx)
+                                    && this.scalar_step_target(&loop_body[i + idx], nx, captured).is_none()
+                                {
                                     break;
                                 }
                                 idx += 1;
@@ -7274,6 +7306,32 @@ impl<'a> MirLowerer<'a> {
             }
             _ => false,
         }
+    }
+
+    /// The local `j` of `j = <scalar expression>` when running the statement
+    /// twice, before and after the holder `nx` is made, gives the same word:
+    /// the value is pure, cannot trap and does not mention `nx`, and no closure
+    /// holds `j`.
+    fn scalar_step_target(
+        &self,
+        stmt: &HirStmt,
+        nx: usize,
+        captured: &std::collections::HashSet<usize>,
+    ) -> Option<usize> {
+        let HirStmt::Assign { target, value } = stmt else {
+            return None;
+        };
+        let HirExprKind::Local(j) = target.kind else {
+            return None;
+        };
+        (j != nx
+            && Self::is_pure_primitive_scalar(target.ty)
+            && value.ty == target.ty
+            && !captured.contains(&j)
+            && !Self::expr_mentions_local(value, nx)
+            && self.leaf_expr_ok(value, usize::MAX, None)
+            && Self::expr_has_no_trap(value))
+        .then_some(j)
     }
 
     fn is_hoistable_exit_stmt(&self, stmt: &HirStmt, nx: usize) -> bool {
