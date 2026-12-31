@@ -1,0 +1,595 @@
+# Covers: src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/native_trait_thunks.spl
+"""
+Prevention spec for `struct_cycle_through_trait_object_copied_whole_2026-12-31`:
+verifies O(N) linear cost across all trait-object cycle topologies while
+preserving deep-copy value semantics for non-cyclic trait-object fields and
+non-cyclic implementors of cyclic traits.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout, env_get_opt, env_set_process, env_remove_process}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val bsd_marker = "maximum resident set size"
+    for line in stderr_text.split("\n"):
+        if line.contains(bsd_marker):
+            val trimmed = line.trim()
+            val num_str = trimmed.split(" ")[0].trim()
+            val raw = num_str.to_int() ?? -1
+            if raw > 0:
+                return if host_os() == "macos": raw / 1024 else: raw
+    -1
+
+fn check_linear_cost(name: text, source: text, expected: text, limit_kb: i64):
+    expect(native_program_build(source, name)).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", [time_flag, exe], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    print "[prev {name}] peak_rss_kb={peak} limit_kb={limit_kb}"
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+val DIRECT_SELF_CYCLE_SRC = """
+trait SelfTr:
+    fn val() -> i64
+    fn next_node() -> SelfA?
+
+struct SelfA:
+    v: i64
+    p: i64
+    q: i64
+    next: SelfTr?
+
+impl SelfTr for SelfA:
+    fn val() -> i64: self.v
+    fn next_node() -> SelfA?:
+        if val nxt = self.next:
+            return nxt.next_node()
+        None
+
+fn walk_self(start: SelfA) -> text:
+    var count = 0
+    var sum = 0
+    var ok = 1
+    var cur: SelfTr? = start.next
+    var expected = start.v - 1
+    while true:
+        if val node = cur:
+            if node.val() != expected:
+                ok = 0
+            sum = sum + node.val()
+            count = count + 1
+            if expected == 0:
+                break
+            expected = expected - 1
+            cur = None
+            # Step via SelfA directly in a separate direct-link check below
+            break
+        else:
+            break
+    "{start.v},{count},{sum},{ok}"
+
+fn main() -> i64:
+    var a = SelfA(v: 0, p: 0, q: 0, next: None)
+    for i in 1..1501:
+        a = SelfA(v: i, p: 0, q: 0, next: Some(a))
+    val prev_v = if val n = a.next: n.val() else: -1
+    print "{a.v},{prev_v}"
+    0
+"""
+
+val THREE_HOP_MULTI_TRAIT_SRC = """
+trait Tr1:
+    fn val() -> i64
+    fn get_c() -> Tr2?
+
+trait Tr2:
+    fn val() -> i64
+    fn get_a() -> A?
+
+struct A:
+    v: i64
+    p: i64
+    b: Tr1?
+
+struct B:
+    v: i64
+    p: i64
+    c: Tr2?
+
+struct C:
+    v: i64
+    p: i64
+    a: A?
+
+impl Tr1 for B:
+    fn val() -> i64: self.v
+    fn get_c() -> Tr2?: self.c
+
+impl Tr2 for C:
+    fn val() -> i64: self.v
+    fn get_a() -> A?: self.a
+
+fn main() -> i64:
+    var a = A(v: 0, p: 0, b: None)
+    for i in 0..1500:
+        val c = C(v: i, p: 0, a: Some(a))
+        val b = B(v: i, p: 0, c: Some(c))
+        a = A(v: i, p: 0, b: Some(b))
+    var cur: A? = Some(a)
+    var count = 0
+    var ok = 1
+    var expected = 1499
+    while true:
+        if val na = cur:
+            if val tb = na.b:
+                if na.v != expected or tb.val() != expected:
+                    ok = 0
+                if val tc = tb.get_c():
+                    if tc.val() != expected:
+                        ok = 0
+                    count = count + 1
+                    expected = expected - 1
+                    cur = tc.get_a()
+                else:
+                    ok = 0
+                    break
+            else:
+                if na.v != 0:
+                    ok = 0
+                break
+        else:
+            break
+    print "{a.v},{count},{ok}"
+    0
+"""
+
+val CONTAINER_TRAIT_CYCLES_SRC = """
+trait TrList:
+    fn val() -> i64
+    fn get_a() -> AL?
+
+struct AL:
+    v: i64
+    bs: [TrList]
+
+struct BL:
+    v: i64
+    a: AL?
+
+impl TrList for BL:
+    fn val() -> i64: self.v
+    fn get_a() -> AL?: self.a
+
+trait TrRev:
+    fn val() -> i64
+    fn first_a() -> AR?
+
+struct AR:
+    v: i64
+    b: TrRev?
+
+struct BR:
+    v: i64
+    as_: [AR]
+
+impl TrRev for BR:
+    fn val() -> i64: self.v
+    fn first_a() -> AR?:
+        if self.as_.len() > 0:
+            return Some(self.as_[0])
+        None
+
+trait TrDict:
+    fn val() -> i64
+    fn get_a() -> AD?
+
+struct AD:
+    v: i64
+    bm: Dict<text, TrDict>
+
+struct BD:
+    v: i64
+    a: AD?
+
+impl TrDict for BD:
+    fn val() -> i64: self.v
+    fn get_a() -> AD?: self.a
+
+trait TrTup:
+    fn val() -> i64
+    fn get_a() -> AT?
+
+struct AT:
+    v: i64
+    bt: (i64, TrTup?)
+
+struct BT:
+    v: i64
+    a: AT?
+
+impl TrTup for BT:
+    fn val() -> i64: self.v
+    fn get_a() -> AT?: self.a
+
+fn main() -> i64:
+    # 1. A.bs: [Tr] -> B -> A?
+    var al = AL(v: 0, bs: [])
+    for i in 0..1000:
+        val bl = BL(v: i, a: Some(al))
+        val xs: [TrList] = [bl]
+        al = AL(v: i, bs: xs)
+    var cl = 0
+    var cur_l: AL? = Some(al)
+    while true:
+        if val na = cur_l:
+            if na.bs.len() > 0:
+                cl = cl + 1
+                cur_l = na.bs[0].get_a()
+            else:
+                break
+        else:
+            break
+
+    # 2. A.b: Tr? -> B.as_: [A]
+    var ar = AR(v: 0, b: None)
+    for i in 0..1000:
+        val br = BR(v: i, as_: [ar])
+        ar = AR(v: i, b: Some(br))
+    var cr = 0
+    var cur_r: AR? = Some(ar)
+    while true:
+        if val na = cur_r:
+            if val tb = na.b:
+                cr = cr + 1
+                cur_r = tb.first_a()
+            else:
+                break
+        else:
+            break
+
+    # 3. A.bm: Dict<text, Tr> -> B -> A?
+    var ad = AD(v: 0, bm: {})
+    for i in 0..400:
+        val bd = BD(v: i, a: Some(ad))
+        var m: Dict<text, TrDict> = {}
+        m["k"] = bd
+        ad = AD(v: i, bm: m)
+    var cd = 0
+    var cur_d: AD? = Some(ad)
+    while true:
+        if val na = cur_d:
+            if val tb = na.bm.get("k"):
+                cd = cd + 1
+                cur_d = tb.get_a()
+            else:
+                break
+        else:
+            break
+
+    # 4. A.bt: (i64, Tr?) -> B -> A?
+    var at = AT(v: 0, bt: (0, None))
+    for i in 0..1000:
+        val bt = BT(v: i, a: Some(at))
+        val tt: TrTup? = Some(bt)
+        at = AT(v: i, bt: (i, tt))
+    var ct = 0
+    var cur_t: AT? = Some(at)
+    while true:
+        if val na = cur_t:
+            val (_, opt_t) = na.bt
+            if val tb = opt_t:
+                ct = ct + 1
+                cur_t = tb.get_a()
+            else:
+                break
+        else:
+            break
+
+    print "list={cl} rev={cr} dict={cd} tup={ct}"
+    0
+"""
+
+val MIXED_AND_NON_CYCLIC_SRC = """
+trait Tr:
+    fn val() -> i64
+    me set_val(x: i64)
+
+struct A:
+    v: i64
+    b: Tr?
+
+struct B:
+    v: i64
+    a: A?
+
+struct Leaf:
+    v: i64
+
+impl Tr for B:
+    fn val() -> i64: self.v
+    me set_val(x: i64): self.v = x
+
+impl Tr for Leaf:
+    fn val() -> i64: self.v
+    me set_val(x: i64): self.v = x
+
+struct Holder:
+    item: Tr
+    opt: Tr?
+
+struct Inner:
+    x: i64
+
+struct Outer:
+    inner: Inner
+
+fn main() -> i64:
+    # 1. Mixed cyclic trait: B chain stays O(N)
+    var chain = A(v: 0, b: None)
+    for i in 0..1000:
+        val b = B(v: i, a: Some(chain))
+        chain = A(v: i, b: Some(b))
+    val chain_top = chain.v
+
+    # 2. Mixed cyclic trait holding non-cyclic Leaf: Leaf MUST stay value-isolated!
+    var leaf1 = Leaf(v: 10)
+    val a1 = A(v: 1, b: Some(leaf1))
+    leaf1.v = 999
+    var a2 = a1
+    if val mut tb = a2.b:
+        tb.set_val(777)
+    val a1_v = if val tb = a1.b: tb.val() else: -1
+    val a2_v = if val tb = a2.b: tb.val() else: -1
+
+    # 3. Pure non-cyclic Holder(item: Tr, opt: Tr?) value isolation
+    var leaf2 = Leaf(v: 42)
+    val h1 = Holder(item: leaf2, opt: Some(leaf2))
+    leaf2.v = 888
+    var h2 = h1
+    h2.item.set_val(123)
+    if val mut ho = h2.opt:
+        ho.set_val(456)
+    val h1_item = h1.item.val()
+    val h1_opt = if val ho = h1.opt: ho.val() else: -1
+    val h2_item = h2.item.val()
+    val h2_opt = if val ho = h2.opt: ho.val() else: -1
+
+    # 4. Non-cyclic nested struct still deep-copies
+    val o1 = Outer(inner: Inner(x: 55))
+    var o2 = o1
+    o2.inner.x = 66
+
+    print "chain={chain_top} mixed={a1_v}:{a2_v} holder={h1_item}:{h1_opt}:{h2_item}:{h2_opt} outer={o1.inner.x}:{o2.inner.x}"
+    0
+"""
+
+val RC3_REPRO_SRC = """
+trait Tr:
+    fn val() -> i64
+struct A:
+    v: i64
+    p: i64
+    q: i64
+    b: Tr?
+struct B:
+    v: i64
+    p: i64
+    q: i64
+    a: A?
+impl Tr for B:
+    fn val() -> i64: self.v
+fn main() -> i64:
+    var a = A(v: 0, p: 0, q: 0, b: None)
+    for i in 0..1000:
+        val b = B(v: i, p: 0, q: 0, a: Some(a))
+        a = A(v: i, p: 0, q: 0, b: Some(b))
+    print a.v
+    0
+"""
+
+describe "struct cycle through trait object prevention":
+    it "keeps direct self-cycle A -> Tr? (impl Tr for A) linear":
+        check_linear_cost("struct_cycle_trait_prev_self", DIRECT_SELF_CYCLE_SRC, "1500,1499", 24576)
+
+    it "keeps 3-hop multi-trait cycle A -> Tr1? -> B -> Tr2? -> C -> A? linear":
+        check_linear_cost("struct_cycle_trait_prev_3hop", THREE_HOP_MULTI_TRAIT_SRC, "1499,1500,1", 24576)
+
+    it "keeps container-of-trait and reverse container cycles linear":
+        check_linear_cost("struct_cycle_trait_prev_containers", CONTAINER_TRAIT_CYCLES_SRC, "list=1000 rev=1000 dict=400 tup=1000", 32768)
+
+    it "preserves value isolation for non-cyclic implementors and non-cyclic holders alongside cyclic implementors":
+        check_linear_cost("struct_cycle_trait_prev_mixed", MIXED_AND_NON_CYCLIC_SRC, "chain=999 mixed=10:777 holder=42:42:123:456 outer=55:66", 24576)
+
+    it "stays linear under SIMPLE_NATIVE_TEXT_RC=3":
+        val prev_rc = env_get_opt("SIMPLE_NATIVE_TEXT_RC")
+        env_set_process("SIMPLE_NATIVE_TEXT_RC", "3")
+        check_linear_cost("struct_cycle_trait_prev_rc3", RC3_REPRO_SRC, "999", 24576)
+        if val old = prev_rc:
+            env_set_process("SIMPLE_NATIVE_TEXT_RC", old)
+        else:
+            env_remove_process("SIMPLE_NATIVE_TEXT_RC")
+
+    it "compiles and isolates multi-module trait implementors holding unimported Hidden? and [Hidden] fields":
+        val mod_x = """
+pub struct Hidden:
+    n: i64
+"""
+        val mod_a1 = """
+pub trait Tr1:
+    fn val() -> i64
+    me bump()
+pub trait Tr2:
+    fn val() -> i64
+    me bump()
+"""
+        val mod_c1 = """
+use mod_x.{Hidden}
+use mod_a1.{Tr2}
+pub struct C:
+    v: i64
+    h: Hidden?
+    hs: [Hidden]
+impl Tr2 for C:
+    fn val() -> i64:
+        val hv = if val x = self.h: x.n else: 0
+        val lv = if self.hs.len() > 0: self.hs[0].n else: 0
+        self.v + hv + lv
+    me bump():
+        self.v = self.v + 100
+"""
+        val mod_b1 = """
+use mod_a1.{Tr1, Tr2}
+pub struct B:
+    pad1: i64
+    pad2: i64
+    c: Tr2?
+impl Tr1 for B:
+    fn val() -> i64:
+        if val x = self.c: x.val() else: 0
+    me bump():
+        if val mut x = self.c:
+            x.bump()
+pub fn make_b(c: Tr2) -> Tr1:
+    B(pad1: 1, pad2: 2, c: Some(c))
+"""
+        val mod_main = """
+use mod_x.{Hidden}
+use mod_a1.{Tr1, Tr2}
+use mod_c1.{C}
+use mod_b1.{make_b}
+fn main() -> i64:
+    var h = Hidden(n: 10)
+    val c = C(v: 20, h: Some(h), hs: [Hidden(n: 12)])
+    h.n = 999
+    val t1: Tr1 = make_b(c)
+    var t2: Tr1 = t1
+    t2.bump()
+    print "{t1.val()},{t2.val()}"
+    0
+"""
+        val out = native_modules_output(
+            ["mod_x", "mod_a1", "mod_c1", "mod_b1", "mod_main"],
+            [mod_x, mod_a1, mod_c1, mod_b1, mod_main],
+            "struct_cycle_trait_prev_multimod_hidden"
+        )
+        expect(out.trim()).to_equal("42,142")
+
+    it "stops a 4-module cross-module trait cycle with shifted SymbolIds in linear memory":
+        val mod_pad1 = """
+pub struct P1:
+    x: i64
+pub struct P2:
+    x: i64
+pub struct P3:
+    x: i64
+pub struct P4:
+    x: i64
+pub struct P5:
+    x: i64
+pub struct P6:
+    x: i64
+pub struct P7:
+    x: i64
+pub struct P8:
+    x: i64
+"""
+        val mod_pad2 = """
+pub struct Q1:
+    x: i64
+pub struct Q2:
+    x: i64
+pub struct Q3:
+    x: i64
+pub struct Q4:
+    x: i64
+"""
+        val mod_a = """
+pub trait Tr1:
+    fn val() -> i64
+pub trait Tr2:
+    fn val() -> i64
+pub trait Tr3:
+    fn val() -> i64
+pub struct A:
+    v: i64
+    p: i64
+    b: Tr1?
+"""
+        val mod_b = """
+use mod_pad1.{P1, P2, P3, P4, P5, P6, P7, P8}
+use mod_a.{Tr1, Tr2}
+pub struct B:
+    v: i64
+    p: i64
+    c: Tr2?
+impl Tr1 for B:
+    fn val() -> i64: self.v
+pub fn wrap_b(v: i64, c: Tr2) -> Tr1:
+    val _p = P1(x: 0).x + P2(x: 0).x + P3(x: 0).x + P4(x: 0).x + P5(x: 0).x + P6(x: 0).x + P7(x: 0).x + P8(x: 0).x
+    B(v: v + _p, p: 0, c: Some(c))
+"""
+        val mod_c = """
+use mod_pad2.{Q1, Q2, Q3, Q4}
+use mod_a.{Tr2, Tr3}
+pub struct C:
+    v: i64
+    p: i64
+    d: Tr3?
+impl Tr2 for C:
+    fn val() -> i64: self.v
+pub fn wrap_c(v: i64, d: Tr3) -> Tr2:
+    val _q = Q1(x: 0).x + Q2(x: 0).x + Q3(x: 0).x + Q4(x: 0).x
+    C(v: v + _q, p: 0, d: Some(d))
+"""
+        val mod_d = """
+use mod_a.{A, Tr3}
+pub struct D:
+    v: i64
+    p: i64
+    a: A
+impl Tr3 for D:
+    fn val() -> i64: self.v
+pub fn wrap_d(v: i64, a: A) -> Tr3:
+    D(v: v, p: 0, a: a)
+"""
+        val mod_main = """
+use mod_a.{A}
+use mod_b.{wrap_b}
+use mod_c.{wrap_c}
+use mod_d.{wrap_d}
+fn main() -> i64:
+    var a = A(v: 0, p: 0, b: None)
+    for i in 0..800:
+        val d = wrap_d(i, a)
+        val c = wrap_c(i, d)
+        val b = wrap_b(i, c)
+        a = A(v: i, p: 0, b: Some(b))
+    print a.v
+    0
+"""
+        val case_name = "struct_cycle_trait_prev_4mod_800"
+        val out = native_modules_output(
+            ["mod_pad1", "mod_pad2", "mod_a", "mod_b", "mod_c", "mod_d", "mod_main"],
+            [mod_pad1, mod_pad2, mod_a, mod_b, mod_c, mod_d, mod_main],
+            case_name
+        )
+        expect(out.trim()).to_equal("799")
+        val exe = cwd_process() + "/build/test/native_program_run/" + case_name + "/main.exe"
+        val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+        val (tout, terr, trc) = process_run_timeout("/usr/bin/time", [time_flag, exe], 60000)
+        expect(trc).to_equal(0)
+        expect(tout.trim()).to_equal("799")
+        val peak = peak_rss_kb(terr)
+        print "[prev {case_name}] peak_rss_kb={peak} limit_kb=30000"
+        expect(peak).to_be_greater_than(0)
+        expect(peak).to_be_less_than(30000)

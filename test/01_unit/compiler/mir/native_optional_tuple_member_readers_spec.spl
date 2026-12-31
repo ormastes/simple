@@ -1,0 +1,274 @@
+"""
+Regression tests for optional-member tuple readers and lowering after PR 22822:
+- P0-A: storing optional tuple member t.0 (3, 5, 0, nil) into Dict<text, i64>,
+        Dict<text, i64?>, untyped dict literal, or d["a"] = t.0
+- P0-B: array repeat [7; t.0] (with 5 and 3)
+- P0-C: value-struct isolation in Optional(Struct) tuple member (Pt?, Pt),
+        (Some(p), p), and nested struct fields
+- P1-1: f64?, i64?, bool?, char?, text? tuple members assigned to any
+- P1-2: i64? tuple member (5 and 3) in substring, slice 0..t.0, contains,
+        index_of, get, str
+- P1-3: char? tuple member (present 'z' and nil) in ==, contains, and match
+- P1-4: 9.min(t.0), 9.0.min(t.3), and t.0.to_text() / nil to_text()
+- P1-5: unannotated tuple variable passed to (i64?, text) parameter (3, 0, 5)
+- P1-6: nested optional tuple (i64?, text)? slot inside outer tuple literal
+- P1-7: array equality on [(i64?, text)] (both directions and inequality)
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "native optional tuple member readers":
+    it "P0-A: stores optional tuple member in Dict<text, i64>, Dict<text, i64?>, untyped dict, and indexed dict":
+        val src = r"""
+fn si(v: i64?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn main() -> i64:
+    val t: (i64?, text) = (3, "m")
+    val d1: Dict<text, i64> = {"a": t.0, "b": 1}
+    val d2 = {"a": t.0, "b": 1}
+    var d3 = {}
+    d3["a"] = t.0
+    d3["b"] = 1
+    val d4 = {"a": t.0, "b": [1, 2]}
+
+    val t5: (i64?, text) = (5, "m")
+    val tn: (i64?, text) = (nil, "m")
+    val t0: (i64?, text) = (0, "m")
+    val d5: Dict<text, i64> = {"a": t5.0, "b": t0.0}
+    val dopt: Dict<text, i64?> = {"three": t.0, "five": t5.0, "none": tn.0, "zero": t0.0}
+    var dopt2: Dict<text, i64?> = {}
+    dopt2["three"] = t.0
+    dopt2["none"] = tn.0
+
+    print "{d1["a"]},{d1["b"]}|{d2["a"]},{d2["b"]}|{d3["a"]}|{d4["a"]}|{d5["a"]},{d5["b"]}|{si(dopt["three"])},{si(dopt["five"])},{si(dopt["none"])},{si(dopt["zero"])}|{si(dopt2["three"])},{si(dopt2["none"])}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p0_a").trim()).to_equal("3,1|3,1|3|3|5,0|3,5,nil,0|3,nil")
+
+    it "P0-B: uses optional tuple member as array repeat count":
+        val src = r"""
+fn main() -> i64:
+    val t5: (i64?, text, char?, f64?) = (5, "m", 'z', 2.5)
+    val t3: (i64?, text) = (3, "m")
+    val r5 = [7; t5.0]
+    val r3 = [9; t3.0]
+    print "{r5}|{r3}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p0_b").trim()).to_equal("[7, 7, 7, 7, 7]|[9, 9, 9]")
+
+    it "P0-C: preserves value-struct isolation in Optional(Struct) tuple members and nested structs":
+        val src = r"""
+struct Inner:
+    v: i64
+struct Pt:
+    x: i64
+    y: i64
+    inner: Inner
+fn main() -> i64:
+    var p = Pt(x: 10, y: 20, inner: Inner(v: 42))
+    val ts: (Pt?, Pt) = (p, p)
+    val ts_some: (Pt?, Pt) = (Some(p), p)
+    p.x = 999
+    p.inner.v = 888
+    val sx = if val q = ts.0: q.x else: -1
+    val sv = if val q = ts.0: q.inner.v else: -1
+    val sx2 = if val q = ts_some.0: q.x else: -1
+    val sv2 = if val q = ts_some.0: q.inner.v else: -1
+    print "struct_copy={sx},{sv}|{ts.1.x},{ts.1.inner.v}|{sx2},{sv2}|{p.x},{p.inner.v}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p0_c").trim()).to_equal("struct_copy=10,42|10,42|10,42|999,888")
+
+    it "P1-1: assigns f64?, i64?, bool?, char?, and text? tuple members to any cleanly":
+        val src = r"""
+fn main() -> i64:
+    val t: (f64?, i64?, bool?, char?, text?) = (1.5, 4, false, 'z', "hi")
+    val a: any = t.0
+    val b: any = t.1
+    val c: any = t.2
+    val ch: any = t.3
+    val d: any = t.4
+    val tn: (f64?, i64?, bool?, char?, text?) = (nil, 3, nil, nil, nil)
+    val an: any = tn.0
+    val bn: any = tn.1
+    val cn: any = tn.2
+    val chn: any = tn.3
+    val dn: any = tn.4
+    val t0: (f64?, i64?) = (0.0, 0)
+    val a0: any = t0.0
+    val b0: any = t0.1
+    print "{a}|{b}|{c}|{ch}|{d}|{an}|{bn}|{cn}|{chn}|{dn}|{a0}|{b0}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_1").trim()).to_equal("1.5|4|false|z|hi|nil|3|nil|nil|nil|0.0|0")
+
+    it "P1-2: uses i64? tuple member (5 and 3) in substring, slice, contains, index_of, get, str":
+        val src = r"""
+fn main() -> i64:
+    val t: (i64?, text, char?, f64?) = (5, "m", 'z', 2.5)
+    val t3: (i64?, text) = (3, "m")
+    val tn: (i64?, text) = (nil, "m")
+    val s = "abcdefgh"
+    val xs = [0, 1, 2, 3, 4, 5, 6]
+    print "{s.substring(t.0)}|{s[0..t.0]}|{xs.contains(t.0)}|{xs.index_of(t.0)}|{xs.get(t.0) ?? -1}|{str(t.0)}"
+    print "{s.substring(t3.0)}|{s[0..t3.0]}|{xs.contains(t3.0)}|{xs.index_of(t3.0)}|{xs.get(t3.0) ?? -1}|{str(t3.0)}"
+    print "{xs.contains(tn.0)}|{xs.index_of(tn.0)}|{str(tn.0)}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_2").trim()).to_equal("fgh|abcde|true|5|5|5\ndefgh|abc|true|3|3|3\nfalse|-1|nil")
+
+    it "P1-3: uses char? tuple member (present and nil) in equality, contains, and match":
+        val src = r"""
+fn main() -> i64:
+    val t: (i64?, text, char?, f64?) = (5, "m", 'z', 2.5)
+    val m = match t.2:
+        case 'z': "zed"
+        case _: "other"
+    val tn: (i64?, text, char?, f64?) = (5, "m", nil, 2.5)
+    val mn = match tn.2:
+        case 'z': "zed"
+        case _: "other"
+    print "{t.2 == 'z'}|{['a', 'z'].contains(t.2)}|{m}"
+    print "{tn.2 == 'z'}|{['a', 'z'].contains(tn.2)}|{mn}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_3").trim()).to_equal("true|true|zed\nfalse|false|other")
+
+    it "P1-4: compiles and evaluates 9.min(t.0), 9.0.min(t.3), and t.0.to_text()":
+        val src = r"""
+fn main() -> i64:
+    val t: (i64?, text, char?, f64?) = (5, "m", 'z', 2.5)
+    val t3: (i64?, text) = (3, "m")
+    val tn: (i64?, text) = (nil, "m")
+    print "{9.min(t.0)}|{9.min(t3.0)}|{9.0.min(t.3)}|{t.0.to_text()}|{t3.0.to_text()}|{tn.0.to_text()}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_4").trim()).to_equal("5|3|2.5|5|3|nil")
+
+    it "P1-5: passes unannotated tuple variable to (i64?, text) parameter":
+        val src = r"""
+fn take_opt_tup(x: (i64?, text)) -> i64:
+    x.0 ?? -1
+fn main() -> i64:
+    val p3 = (3, "a")
+    val p0 = (0, "b")
+    val p5 = (5, "c")
+    print "{take_opt_tup(p3)}|{take_opt_tup(p0)}|{take_opt_tup(p5)}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_5").trim()).to_equal("3|0|5")
+
+    it "P1-6: preserves nested optional tuple (i64?, text)? slot inside outer tuple literal":
+        val src = r"""
+fn main() -> i64:
+    val tc: (i64, (i64?, text)?) = (1, (3, "z"))
+    val nv = if val nt = tc.1: (nt.0 ?? -2) else: -1
+    val tc_nil: (i64, (i64?, text)?) = (1, (nil, "z"))
+    val nv_nil = if val nt = tc_nil.1: (nt.0 ?? -2) else: -1
+    val tc_none: (i64, (i64?, text)?) = (1, nil)
+    val nv_none = if val nt = tc_none.1: (nt.0 ?? -2) else: -1
+    val p = (3, "z")
+    val tc_var: (i64, (i64?, text)?) = (1, p)
+    val nv_var = if val nt = tc_var.1: (nt.0 ?? -2) else: -1
+    print "{nv}|{nv_nil}|{nv_none}|{nv_var}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_6").trim()).to_equal("3|-2|-1|3")
+
+    it "P1-7: compares [(i64?, text)] with array literal in both directions":
+        val src = r"""
+fn main() -> i64:
+    val xs: [(i64?, text)] = [(3, "three"), (None, "none"), (0, "zero")]
+    val eq_lr = xs == [(3, "three"), (None, "none"), (0, "zero")]
+    val eq_rl = [(3, "three"), (None, "none"), (0, "zero")] == xs
+    val neq = xs == [(4, "three"), (None, "none"), (0, "zero")]
+    val neq_nil = xs == [(None, "three"), (None, "none"), (0, "zero")]
+    print "{eq_lr}|{eq_rl}|{neq}|{neq_nil}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p1_7").trim()).to_equal("true|true|false|false")
+
+    it "PR 22822 parity: preserves optional tuple dict keys, list queries, [any] print, and ordering refusal":
+        val src = r"""
+fn main() -> i64:
+    var d: Dict<(i64?, text), i64> = {}
+    d[(3, "a")] = 1
+    val n = 2
+    val c1 = d.contains_key((n + 1, "a"))
+    val v1 = d[(n + 1, "a")]
+    d[(n + 1, "a")] = 5
+    var ys: [(i64?, text)] = []
+    ys.push((4, "p"))
+    val k: (i64?, text) = (4, "p")
+    var d2: Dict<(i64?, text), i64> = {}
+    d2[ys[0]] = 7
+    val t: (i64?, text) = (3, "a")
+    val xs: [any] = [t, 5]
+    print "{c1},{v1},{d.len()},{d[(3, "a")]}|{d2[ys[0]]},{d2[k]},{d2.len()}|{xs}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_22822_parity").trim()).to_equal("true,1,1,5|7,7,1|[(3, a), 5]")
+        val ord_src = r"""
+fn main() -> i64:
+    val a: (i64?, text) = (3, "a")
+    val b: (i64?, text) = (4, "a")
+    print "{a < b}"
+    0
+"""
+        val ord_out = native_program_output(ord_src, "opt_tup_22822_order").trim()
+        expect(ord_out).to_contain("E-MIR-TUPLE-ORDER")
+
+    it "Pass 2 P0-2: preserves erased flat optional tuple slots across generic mk_pair<A, B>":
+        val src = r"""
+fn mk_pair<A, B>(a: A, b: B) -> (A, B):
+    (a, b)
+fn main() -> i64:
+    val t3: (i64?, f64?) = (3, 0.0)
+    val t0: (i64?, f64?) = (0, 1.5)
+    val tn: (i64?, f64?) = (None, None)
+    val gp = mk_pair(t3.0, tn.0)
+    val gp2 = mk_pair(t0.0, t3.1)
+    val b0: bool = gp.0.?
+    val b1: bool = gp.1.?
+    print "{gp.0 ?? -9},{gp.1 ?? -9},{gp2.0 ?? -9},{gp2.1 ?? -9.0}|{b0},{b1}|{gp.0.?},{gp.1.?},{gp2.1.?}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p2_mk_pair").trim()).to_equal("3,-9,0,0.0|true,false|3,nil,0.0")
+
+    it "Pass 2 P1-3: preserves payload 3 in explicit Some((3, z)) and Some(p3z) inside nested optional tuple":
+        val src = r"""
+fn main() -> i64:
+    val tc_some_lit: (i64, (i64?, text)?) = (1, Some((3, "z")))
+    val nv_some_lit = if val nt = tc_some_lit.1: (nt.0 ?? -2) else: -1
+    val p3z = (3, "z")
+    val tc_some_var: (i64, (i64?, text)?) = (1, Some(p3z))
+    val nv_some_var = if val nt = tc_some_var.1: (nt.0 ?? -2) else: -1
+    print "{nv_some_lit},{nv_some_var}"
+    0
+"""
+        expect(native_program_output(src, "opt_tup_p2_some_nested").trim()).to_equal("3,3")
+
+    it "Pass 2 P1-4: Dict<text, text> traps on None text? tuple member and accepts present text?":
+        val ok_src = r"""
+fn main() -> i64:
+    val ts: (text?, i64) = ("hi", 1)
+    val te: (text?, i64) = ("", 2)
+    val ds: Dict<text, text> = {"a": ts.0, "b": te.0}
+    print "ds=[{ds["a"]}|{ds["b"]}]"
+    0
+"""
+        expect(native_program_output(ok_src, "opt_tup_p2_dict_text_ok").trim()).to_equal("ds=[hi|]")
+        val trap_src = r"""
+fn main() -> i64:
+    val tn: (text?, i64) = (None, 1)
+    val ds: Dict<text, text> = {"a": tn.0}
+    val v: text = ds["a"]
+    print "ds=[{v}]"
+    0
+"""
+        val trap_out = native_program_output(trap_src, "opt_tup_p2_dict_text_trap").trim()
+        expect(trap_out).to_start_with("exit ")
+        expect(trap_out).to_contain(".unwrap() called on None")

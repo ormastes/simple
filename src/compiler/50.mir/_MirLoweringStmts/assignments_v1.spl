@@ -662,9 +662,11 @@ impl MirLowering:
                 # inferred as one from its literal, was decoded with the full
                 # check above. What gets here has only a carrier type, and an
                 # i64 carrier may hold a handle.
-                if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
+                if assign_keep_declared_any == None and not local_was_runtime_value:
                     if val scalar_slot_type = self.local_mir_type_of(local):
-                        if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type):
+                        if self.local_is_unbound_type_param_word(assigned_value) and (self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type)):
+                            assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
+                        elif scalar_slot_type.kind == MirTypeKind.F64 or scalar_slot_type.kind == MirTypeKind.F32:
                             assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
@@ -1175,8 +1177,6 @@ impl MirLowering:
                 # never itself a place-read transfer of `a`.
                 if not op.? and self.store_struct_into_own_block_v1(self.assigned_symbol_v1(base), field, receiver, field_index, assigned_field_value, value_kind, target.span):
                     return
-                if not op.? and self.try_emit_field_inplace_refill_v3(base, receiver, field_index, assigned_field_value, value_kind, target.span):
-                    return
                 var store_value = assigned_field_value
                 if not op.? and mir_expr_kind_is_place(value_kind) and self.local_hir_type_isolation_state(assigned_field_value.id) == 1:
                     var b_fmove = self.builder
@@ -1232,9 +1232,11 @@ impl MirLowering:
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
                     if not op.?:
+                        var dict_slot_handled = false
                         if val dict_type = self.receiver_declared_or_result_type(base, receiver):
                             match dict_type.kind:
                                 case HirTypeKind.Dict(_, slot):
+                                    dict_slot_handled = true
                                     self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
                                     if slot.kind == HirTypeKind.Char:
                                         dict_value = self.coerce_local_to_char_v1(dict_value, target.span)
@@ -1242,8 +1244,12 @@ impl MirLowering:
                                         dict_value = self.box_value_for_any_v1(dict_value, assigned_expression_v1(value_kind, target.span))
                                     elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
                                         dict_value = self.box_unit_for_any_v1(dict_value)
+                                    elif self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot):
+                                        dict_value = self.scalar_option_word_v1(dict_value, false)
                                     dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), dict_value, slot)
                                 case _: ()
+                        if not dict_slot_handled:
+                            dict_value = self.scalar_option_word_v1(dict_value, false)
                     if op.?:
                         # Bug jit_struct_field_compound_assign_loads_zero: the
                         # read side was missing here too, so `d[k] += v` stored
@@ -1282,8 +1288,6 @@ impl MirLowering:
                         b_dmove.emit_move(dmove_local, dict_value)
                         self.builder = b_dmove
                         dict_value = dmove_local
-                    elif not op.? and self.try_emit_dict_index_struct_refill_v3(base, receiver, dict_key, made_key, dict_value, value_kind, target.span):
-                        return
                     elif not op.? and self.copies_stored_structs_v1():
                         val dict_rhs_expr = assigned_expression_v1(value_kind, target.span)
                         if self.local_is_runtime_array(dict_value):
@@ -1400,8 +1404,6 @@ impl MirLowering:
                     b_amove.emit_move(amove_local, elem_value)
                     self.builder = b_amove
                     elem_value = amove_local
-                elif not op.? and self.try_emit_array_index_struct_refill_v3(base, receiver, index_local, elem_value, value_kind, target.span):
-                    return
                 elif not op.? and self.copies_stored_structs_v1():
                     val arr_rhs_expr = assigned_expression_v1(value_kind, target.span)
                     if self.local_is_runtime_array(elem_value):

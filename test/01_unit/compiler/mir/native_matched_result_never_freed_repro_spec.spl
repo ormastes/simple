@@ -1,0 +1,173 @@
+# Covers: src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# Covers: src/compiler/50.mir/_MirLoweringExpr/calls_erased_payload_v1.spl
+# Covers: src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+"""
+Reproducer spec for `native_matched_result_never_freed_2026-12-31`:
+verifies O(1) flat peak RSS and exact results across 300,000 and 600,000 rounds
+for native LLVM loops matching Results returned by calls:
+  - plain Result<f64, i64> (direct and tuple-extracted)
+  - optional-wrapped (Some(mk(i)), 1).0
+  - Result<text, text> (plain, tuple-extracted, and optional-wrapped)
+  - Result<BoxVal, [i64]> and Result<Holder, [i64]> (structs and lists, plain and optional-wrapped)
+  - generic helpers unwrap_or_zero<T>(mk(i)) and match_generic<T>(mk(i))
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val bsd_marker = "maximum resident set size"
+    for line in stderr_text.split("\n"):
+        if line.contains(bsd_marker):
+            val trimmed = line.trim()
+            val num_str = trimmed.split(" ")[0].trim()
+            val raw = num_str.to_int() ?? -1
+            if raw > 0:
+                return if host_os() == "macos": raw / 1024 else: raw
+    -1
+
+val REPRO_SRC = """
+struct BoxVal:
+    a: i64
+    b: i64
+
+struct Holder:
+    xs: [i64]
+    label: text
+
+fn mk_num(n: i64) -> Result<f64, i64>:
+    if n % 2 == 1:
+        return Ok(2.5)
+    Err(n)
+
+fn mk_text(n: i64) -> Result<text, text>:
+    if n % 2 == 1:
+        return Ok("ok_" + n.to_text())
+    Err("err_" + n.to_text())
+
+fn mk_struct_list(n: i64) -> Result<BoxVal, [i64]>:
+    if n % 2 == 1:
+        return Ok(BoxVal(a: n, b: n + 1))
+    Err([n, n + 1, n + 2])
+
+fn mk_holder_list(n: i64) -> Result<Holder, [i64]>:
+    if n % 2 == 1:
+        return Ok(Holder(xs: [n, n + 1], label: "h_" + n.to_text()))
+    Err([n, n + 2, n + 4])
+
+fn unwrap_or_zero<T>(r: Result<T, i64>) -> i64:
+    match r:
+        case Ok(_): 1
+        case Err(e): e
+
+fn match_generic<T>(x: T) -> i64:
+    match x:
+        case Ok(_): 1
+        case Err(e): 2
+        case _: 3
+
+extern fn native_program_case() -> i64
+
+fn run_rounds(mode: i64, rounds: i64) -> i64:
+    var acc: i64 = 0
+    if mode == 0:
+        for i in 0..rounds:
+            match mk_num(i):
+                case Ok(_): acc = acc + 1
+                case Err(e): acc = acc + (e % 3)
+    elif mode == 1:
+        for i in 0..rounds:
+            match (mk_num(i), 1).0:
+                case Ok(_): acc = acc + 1
+                case Err(e): acc = acc + (e % 3)
+    elif mode == 2:
+        for i in 0..rounds:
+            match (Some(mk_num(i)), 1).0:
+                case Ok(_): acc = acc + 1
+                case Err(e): acc = acc + (e % 3)
+                case _: acc = acc + 7
+    elif mode == 3:
+        for i in 0..rounds:
+            match (mk_text(i), 1).0:
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + e.len()
+    elif mode == 4:
+        for i in 0..rounds:
+            match (Some(mk_text(i)), 1).0:
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + e.len()
+                case _: acc = acc + 7
+    elif mode == 5:
+        for i in 0..rounds:
+            match (mk_struct_list(i), 1).0:
+                case Ok(b): acc = acc + b.a
+                case Err(xs): acc = acc + xs.len()
+    elif mode == 6:
+        for i in 0..rounds:
+            match (Some(mk_struct_list(i)), 1).0:
+                case Ok(b): acc = acc + b.a
+                case Err(xs): acc = acc + xs.len()
+                case _: acc = acc + 7
+    elif mode == 7:
+        for i in 0..rounds:
+            match (Some(mk_holder_list(i)), 1).0:
+                case Ok(h): acc = acc + h.xs.len() + h.label.len()
+                case Err(xs): acc = acc + xs.len()
+                case _: acc = acc + 7
+    elif mode == 8:
+        for i in 0..rounds:
+            acc = acc + (unwrap_or_zero(mk_num(i)) % 3)
+    elif mode == 9:
+        for i in 0..rounds:
+            acc = acc + match_generic(mk_num(i))
+    elif mode == 10:
+        for i in 0..rounds:
+            acc = acc + match_generic(mk_text(i))
+    acc
+
+fn main() -> i64:
+    val c = native_program_case()
+    val rounds: i64 = if c >= 100: 600000 else: 300000
+    val mode = if c >= 100: c - 100 else: c
+    val ans = run_rounds(mode, rounds)
+    print "{c}:{ans}"
+    0
+"""
+
+fn run_timed_case(exe: text, case_id: i64, label: text, expected: text, limit_kb: i64):
+    val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", [time_flag, exe, case_id.to_text()], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    print "[repro {label}] peak_rss_kb={peak} limit_kb={limit_kb}"
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+describe "native matched Result from call stays O(1) memory (repro)":
+    it "keeps peak RSS flat across 300k and 600k rounds for plain, optional, text, struct/list, and generic matches":
+        val prog_name = "native_matched_result_repro_v1"
+        expect(native_program_build(REPRO_SRC, prog_name)).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+        # 300,000 rounds (baseline leaked 34-89+ MB; fixed stays ~2.5-3.5 MB)
+        run_timed_case(exe, 0, "direct_num_300k", "0:300000", 12288)
+        run_timed_case(exe, 1, "tuple_num_300k", "1:300000", 12288)
+        run_timed_case(exe, 2, "opt_tuple_num_300k", "2:300000", 12288)
+        run_timed_case(exe, 3, "tuple_text_300k", "3:2738890", 12288)
+        run_timed_case(exe, 4, "opt_tuple_text_300k", "4:2738890", 12288)
+        run_timed_case(exe, 5, "tuple_struct_list_300k", "5:22500450000", 12288)
+        run_timed_case(exe, 6, "opt_tuple_struct_list_300k", "6:22500450000", 12288)
+        run_timed_case(exe, 7, "opt_tuple_holder_list_300k", "7:1894445", 12288)
+        run_timed_case(exe, 8, "generic_unwrap_or_zero_300k", "8:300000", 12288)
+        run_timed_case(exe, 9, "generic_param_num_300k", "9:450000", 12288)
+        run_timed_case(exe, 10, "generic_param_text_300k", "10:450000", 12288)
+        # 600,000 rounds: doubling iteration count must stay flat (O(1) RSS)
+        run_timed_case(exe, 102, "opt_tuple_num_600k", "102:600000", 12288)
+        run_timed_case(exe, 104, "opt_tuple_text_600k", "104:5588890", 12288)
+        run_timed_case(exe, 106, "opt_tuple_struct_list_600k", "106:90000900000", 12288)
+        run_timed_case(exe, 108, "generic_unwrap_or_zero_600k", "108:600000", 12288)
