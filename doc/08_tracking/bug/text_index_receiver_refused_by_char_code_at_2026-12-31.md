@@ -2,7 +2,7 @@
 
 - **Id:** text_index_receiver_refused_by_char_code_at_2026-12-31
 - **Severity:** P2: correct programs that rc.86, rc.87 and rc.89 build are refused
-- **Status:** closed (fixed 2026-12-31, commit `de26d44bde2c`; lowered `char_code_at`, `byte_len`, `char_count` on `Char` receivers via `local_is_char_v1` in `method_calls_resolution_v1.spl`, verified natively via `text_index_char_code_at_repro_spec.spl` 2/2 and `text_index_char_code_at_prevention_spec.spl` 2/2)
+- **Status:** verification_pending (reopened 2026-12-31; repaired in the compiler source, not yet run with a rebuilt self-hosted compiler)
 
 ```simple
 fn first_code(s: text) -> i64: s[0].char_code_at(0)
@@ -26,3 +26,32 @@ The message is from `src/compiler/50.mir/_MirLoweringExpr/method_calls_resolutio
 `ord` of the same branch, and line 1518, may refuse the same way; they were not tried.
 
 Until then: `s.char_code_at(i)`.
+
+## Reopened (2026-12-31)
+
+`s[i]` is a `char` (ADR-005). #22619 and #22617 lowered the methods that are computed from a char (`char_code_at`,
+`byte_at`, `byte_len`, `char_count`, `ord`, `len`, `is_empty`) and the check of a `char?`. The other methods of `text`
+and the places that expect a `text` were still to do.
+
+## Repair
+
+An indexed character passed where a `text` is expected is converted, as `c.to_text()` does it: an argument, a result, a
+field, an element, a key, a branch beside a text, the receiver of a method of `text`. Each place gives the warning
+`W-CHAR-TO-TEXT` (`doc/07_guide/compiler/robustness/mir_verify.md`), stage 1 of ADR-005 point 3; it becomes an error
+after phase 3. `s[i] == "7"`, `"a" + s[i]` and a char beside a literal such as `'z'` stay accepted without a warning.
+
+- The program's own function, `impl char` method or trait method for a char comes before the method of `text`.
+- A `char?` has these methods and `to_digit()` after a check against None; without one it is refused.
+- A char in a place for a number is refused (`E-CHAR-INT-CONTEXT`); write `.ord()`, `as i64` or `.to_digit()`.
+- `o ?? "none"` for a variable or field `o: char?` is a text.
+
+## Still open
+
+- `t.byte_len()`, `t.len()` and `t.trim()` on an unchecked `t: text?` are accepted and stop when `t` is absent;
+  `char_count`, `ord` and `char_code_at` refuse the same receiver when compiling. One rule for all of them is to do.
+- A conversion takes about 8 bytes that a hot loop does not give back, as an explicit `.to_text()` does.
+- `"z"` and `'z'` are the same literal until the lexer has char literals (`SIMPLE_CHAR_LITERAL_LEXER`), so a char beside a
+  one-character `"z"` gets no warning either.
+
+Spec: `test/01_unit/compiler/50.mir/char_in_text_place_spec.spl`, native against the C runtime. Programs were compared
+with the interpreter. A rebuilt self-hosted compiler has not run them yet.

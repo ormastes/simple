@@ -685,6 +685,22 @@ impl MirLowering:
         read_local
 
 
+    me char_or_text_default_v1(left: HirExpr, right: HirExpr) -> HirExpr?:
+        """`o ?? "none"` for a variable or field `o: char?` is a text: a char
+        cannot hold the default."""
+        match left.kind:
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _): ()
+            case _: return None
+        val opened = self.opened_number_v1(left)
+        if opened.is_none(): return None
+        val held: HirExpr = opened.unwrap()
+        if held.type_.kind != HirTypeKind.Char or not self.expr_is_text_value_v1(right) or self.is_char_literal_text_v1(right): return None
+        val as_text = HirType(kind: HirTypeKind.Str, span: left.span)
+        val present = HirExpr(kind: HirExprKind.MethodCall(left, "is_some", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: left.span), span: left.span)
+        val then_ = HirBlock(stmts: [], has: true, value: self.char_expr_to_text_v1(held, "`c.to_text()`"), span: left.span)
+        val else_ = HirBlock(stmts: [], has: true, value: right, span: right.span)
+        Some(HirExpr(kind: HirExprKind.If(present, then_, Some(else_)), has_type_: true, type_: as_text, span: left.span))
+
     me lower_null_coalesce_expr_v1(expr_value: HirExpr, coalesce_operand: HirExpr, right: HirExpr) -> LocalId:
         # `x ?? default` -- Some(v) yields v, nil yields default.
         # Must branch on rt_is_some(x), NOT on truthiness of the
@@ -700,6 +716,8 @@ impl MirLowering:
         # ("PHI nodes not grouped at top of basic block!"). Mirror the
         # ExistsCheck (`.?`) fix just below, which sidesteps this the
         # same way `lower_if` (mir_lowering_stmts.spl) does.
+        if val as_text = self.char_or_text_default_v1(coalesce_operand, right):
+            return self.lower_expr(as_text)
         var left = coalesce_operand
         var left_local = self.lower_optional_probe_operand(left)
         if val result_ok = self.result_coalesce_ok_type_v1(coalesce_operand, left_local, right):
@@ -1171,6 +1189,8 @@ impl MirLowering:
         else:
             self.lower_expr(right)
         var right_value = right_local
+        if self.mir_type_is_str(result_type) and not coalesce_keep_optional_handle and not self.builder.current_block_has_explicit_terminator():
+            right_value = self.char_as_text_local_v1(right_local, HirType(kind: HirTypeKind.Str, span: right.span), right.span)
         if not self.builder.current_block_has_explicit_terminator() and self.builder.current_block_is_dead():
             var b_dead_nc = self.builder
             b_dead_nc.terminate_abort("unreachable after diverging coalesce default")

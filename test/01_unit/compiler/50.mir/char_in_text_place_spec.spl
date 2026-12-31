@@ -1,0 +1,263 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_verify_levels.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An indexed character where a text is expected is converted
+
+`s[i]` is a `char` (ADR-005). Until a char in a text place becomes an error
+(after phase 3), the compiler converts it as `c.to_text()` does and gives the
+staged warning W-CHAR-TO-TEXT, once per place. The same holds for the methods
+of `text` that a char does not have, unless the program has its own for a char.
+A char in a place for a number is refused (E-CHAR-INT-CONTEXT). The expected values are those of the HIR
+interpreter for the same program; offsets in a text are bytes.
+
+Bug: text_index_receiver_refused_by_char_code_at_2026-12-31
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, host_arch}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+struct Lowered:
+    warnings: [text]
+    fatal: [text]
+
+fn lowered(source: text) -> Lowered:
+    val ast = parse_full_frontend(source, "place.spl", "place", Logger(level: 0))
+    var hl = HirLowering.with_filename("place.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    ml.prescan_module_struct_names({"place": hir}, "place")
+    val _ = ml.lower_module(hir)
+    var warnings: [text] = []
+    for found in ml.mir_advisories:
+        if found.message.starts_with("W-CHAR-TO-TEXT:"):
+            val line = if val at = found.span: at.line else: 0
+            warnings.push("{line}: {found.message}")
+    var fatal: [text] = []
+    for error in ml.errors:
+        if mir_error_is_fatal(error): fatal.push(error.message)
+    Lowered(warnings: warnings, fatal: fatal)
+
+# `probe` runs with an ASCII character, a two-byte and a three-byte one, and from the end.
+fn on_each(declarations: text, body: text) -> text:
+    val indented = body.split("\n").join("\n    ")
+    aa_run(declarations + "\nfn show(t: text):\n    print \"«t»:«t.byte_len()»:«t.char_code_at(0)»\"\n".replace("«", "\{").replace("»", "\}") +
+        "\nfn probe(s: text, i: i64):\n    " + indented + "\n\nfn main():\n    val s = \"A7é한\"\n    probe(s, 1)\n    probe(s, 2)\n    probe(s, 3)\n    probe(s, -1)\n").trim()
+
+val EACH = "7:1:55\né:2:233\n한:3:54620\n한:3:54620"
+
+fn check(places: [(text, text, text)], wanted: text) -> text:
+    var failures: [text] = []
+    for place in places:
+        val (name, declarations, body) = place
+        val got = on_each(declarations, body)
+        if got != wanted: failures.push("{name} -> {got}")
+    failures.join("; ")
+
+describe "a char in a text place":
+    it "builds the C runtime":
+        expect(aa_build_runtime("char_in_text_place")).to_equal("")
+
+    it "has the methods of a text, by bytes":
+        val got = on_each("fn code(s: text, i: i64) -> i64: s[i].char_code_at(0)", """
+val c = s[i]
+print "«code(s, i)» «c.char_code_at(0)» «s[i].char_code_at(1)» «s[i].byte_at(0)» «s[i].len() == s[i].to_text().len()» «s[i].byte_len()» «s[i].char_count()»"
+print "«s[i].contains("7")» «s[i].starts_with("7")» «s[i].ends_with("7")» «s[i].is_empty()» «s[i].trim()» «s[i].replace("7", "b")» «s[i].index_of("7") ?? -1» «s[i:].char_code_at(0)»"
+""".trim().replace("«", "\{").replace("»", "\}"))
+        expect(got).to_equal("""
+55 55 0 55 true 1 1
+true true true false 7 b 0 55
+233 233 0 195 true 2 1
+false false false false é é -1 233
+54620 54620 0 237 true 3 1
+false false false false 한 한 -1 54620
+54620 54620 0 237 true 3 1
+false false false false 한 한 -1 54620
+""".trim())
+
+    it "is converted as an argument and as a result":
+        expect(check([
+            ("argument", "", "show(s[i])"),
+            ("bound", "", "val c = s[i]\nshow(c)"),
+            ("named", "", "show(t: s[i])"),
+            ("method argument", "class K:\n    n: i64\nimpl K:\n    fn take(t: text):\n        show(t)", "K(n: 1).take(s[i])"),
+            ("trait argument", "trait Tk:\n    fn take(t: text)\nclass K:\n    n: i64\nimpl Tk for K:\n    fn take(t: text):\n        show(t)\nfn go(k: Tk, c: char):\n    k.take(c)", "go(K(n: 1), s[i])"),
+            ("tail", "fn f(s: text, i: i64) -> text:\n    s[i]", "show(f(s, i))"),
+            ("return", "fn f(s: text, i: i64) -> text:\n    return s[i]", "show(f(s, i))"),
+            ("text?", "fn f(s: text, i: i64) -> text?:\n    s[i]", "show(f(s, i) ?? \"none\")"),
+            ("Ok", "fn f(s: text, i: i64) -> Result<text, i64>:\n    Ok(s[i])", "show(f(s, i) ?? \"none\")"),
+            ("lambda", "", "val f: fn(text) -> text = \\t: t + \"\"\nshow(f(s[i]))"),
+            ("capture", "", "val c = s[i]\nval f = \\n: show(c)\nf(1)"),
+            ("joined text", "", "val j = \"\" + s\nshow(j[i])"),
+            ("method result", "", "show(s.trim()[i])"),
+            ("slice", "", "show(s[0:][i])"),
+            ("piece", "", "show(s.split(\",\")[0][i])")
+        ], EACH)).to_equal("")
+
+    it "is converted where it is stored":
+        expect(check([
+            ("let", "", "val t: text = s[i]\nshow(t)"),
+            ("assign", "", "var t = \"x\"\nt = s[i]\nshow(t)"),
+            ("struct field", "struct B:\n    t: text", "show(B(t: s[i]).t)"),
+            ("class field", "class B:\n    t: text", "val b = B(t: \"x\")\nb.t = s[i]\nshow(b.t)"),
+            ("text? field", "struct B:\n    t: text?", "show(B(t: s[i]).t ?? \"none\")"),
+            ("enum payload", "enum E:\n    A(text)\n    N", "match E.A(s[i]):\n    case E.A(x): show(x)\n    case E.N: print \"n\""),
+            ("list", "", "val xs: [text] = [s[i]]\nshow(xs[0])"),
+            ("list beside text", "", "val xs = [\"q\", s[i]]\nshow(xs[1])"),
+            ("push", "", "var xs: [text] = []\nxs.push(s[i])\nshow(xs[0])"),
+            ("list join", "", "val xs: [text] = [\"q\"]\nval ys = xs + [s[i]]\nshow(ys[1])"),
+            ("element", "", "var xs: [text] = [\"q\"]\nxs[0] = s[i]\nshow(xs[0])"),
+            ("dict value", "", "val d: Dict<text, text> = \{\"k\": s[i]\}\nshow(d[\"k\"])"),
+            ("dict key", "", "var d: Dict<text, text> = \{\}\nd[s[i]] = \"\" + s[i]\nshow(if d.has(s[i]): d[s[i]] else: \"none\")"),
+            ("T is text", "struct Bx<T>:\n    v: T", "val b = Bx<text>(v: s[i])\nshow(b.v)"),
+            ("T is char", "fn id<T>(x: T) -> T:\n    x", "show(id(s[i]))")
+        ], EACH)).to_equal("")
+
+    it "is converted where branches meet a text":
+        val wanted = "7:1:55\nzz:2:122\nzz:2:122\nzz:2:122"
+        expect(check([
+            ("if", "", "val t = if i == 1: s[i] else: \"zz\"\nshow(t)"),
+            ("declared if", "", "val t: text = if i == 1: s[i] else: \"zz\"\nshow(t)"),
+            ("elif", "", "val t = if i == 0: \"a\" elif i == 1: s[i] else: \"zz\"\nshow(t)"),
+            ("match", "", "val t = match i:\n    case 1: s[i]\n    case _: \"zz\"\nshow(t)"),
+            ("tail if", "fn f(s: text, i: i64) -> text:\n    if i == 1: s[i] else: \"zz\"", "show(f(s, i))")
+        ], wanted)).to_equal("")
+        expect(check([("coalesce", "", "val o: text? = None\nshow(o ?? s[i])")], EACH)).to_equal("")
+
+    it "joins two chars as texts":
+        expect(on_each("", "show(s[0] + s[i])")).to_equal("A7:2:65\nAé:3:65\nA한:4:65\nA한:4:65")
+
+    it "stops for an empty text and past the end":
+        val stop = "fn code(s: text, i: i64) -> i64: s[i].char_code_at(0)\nfn main(): print \"\{code(«)}\"\n"
+        expect(aa_run(stop.replace("«", "\"\", 0"))).to_start_with("exit 97 after:")
+        expect(aa_run(stop.replace("«", "\"é\", 1"))).to_start_with("exit 97 after:")
+
+    it "warns once per place and names the explicit form":
+        expect(mir_lowering_advisory_ids().contains("W-CHAR-TO-TEXT")).to_equal(true)
+        val found = lowered("""
+fn id<T>(x: T) -> T:
+    x
+fn show(t: text):
+    print t
+fn use_all(s: text, i: i64):
+    show(s[i])
+    print s[i].char_code_at(0)
+    print s[i].len()
+    print s[i].trim()
+    print id("k").contains(s[i])
+    show(id("a") + id("b"))
+""".trim())
+        expect(found.fatal).to_equal([])
+        expect(found.warnings.len()).to_equal(3)
+        expect(found.warnings[0]).to_start_with("6: W-CHAR-TO-TEXT: ")
+        expect(found.warnings[0]).to_contain("becomes an error after phase 3 (ADR-005); write `c.to_text()`")
+        expect(found.warnings[1]).to_start_with("9: ")
+        expect(found.warnings[1]).to_contain("write `c.to_text().trim(..)`")
+        expect(found.warnings[2]).to_start_with("10: ")
+
+    it "does not warn for the explicit forms, for == and for a text + char":
+        val found = lowered("""
+fn show(t: text):
+    print t
+fn use_all(s: text, i: i64):
+    show(s[i].to_text())
+    show(s[i:])
+    print s[i].ord()
+    print s[i] == "7"
+    show("a" + s[i])
+    var t = "x"
+    t += s[i]
+    show(t)
+""".trim())
+        expect(found.fatal).to_equal([])
+        expect(found.warnings).to_equal([])
+
+    it "reads a text? that was checked against None":
+        val src = "fn n7(d: Dict<text, text>) -> i64:\n    val x = d.get(\"k\")\n    if x != None:\n        return x.char_count()\n    0\nfn main(): print n7(\{\"k\": \"abc\"\})\n"
+        expect(aa_run(src).trim()).to_equal("3")
+
+    it "keeps the number of a char a number":
+        expect(on_each("", "print s[i].char_code_at(0).to_i64() + s[i].byte_at(0).to_i64() + s[i].byte_len().to_i64()")).to_equal("111\n430\n54860\n54860")
+
+    it "still refuses a receiver that is no text":
+        val refused = "char_code_at receiver is not text"
+        expect(lowered("fn f(n: i64) -> i64: n.char_code_at(0)").fatal.join("; ")).to_contain(refused)
+        expect(lowered("fn f(t: text?) -> i64: t.char_code_at(0)").fatal.join("; ")).to_contain(refused)
+        expect(lowered("fn f(c: char?) -> i64: c.char_code_at(0)").fatal.join("; ")).to_contain(refused)
+
+    it "takes the program's own function or method first":
+        val body = "val c = s[i]\nprint s[i].«m» + c.«m»"
+        for m in ["trim()", "contains(\"a\")", "at(0)", "is_empty()", "ord()", "char_code_at(0)"]:
+            val name = m.split("(")[0]
+            val given = if m.contains("\""): "t: text" elif m.contains("0"): "n: i64" else: ""
+            val after = if given == "": "" else: ", " + given
+            val wanted = "ownown\nownown\nownown\nownown"
+            expect("{m} " + on_each("fn {name}(c: char{after}) -> text:\n    \"own\"", body.replace("«m»", m))).to_equal("{m} " + wanted)
+            expect("{m} " + on_each("impl char:\n    fn {name}({given}) -> text:\n        \"own\"", body.replace("«m»", m))).to_equal("{m} " + wanted)
+
+    it "finds the program's own function of a text":
+        expect(on_each("fn wide(t: text) -> text:\n    t + t", "print s[i].wide()")).to_equal("77\néé\n한한\n한한")
+
+    it "reads a char? only after a check against None":
+        for m in ["trim()", "upper()", "contains(\"a\")", "split(\",\")[0]", "replace(\"a\", \"b\")", "count(\"a\")", "char_at(0)", "repeat(2)", "to_digit()"]:
+            val name = m.split("(")[0]
+            expect(lowered("fn f(o: char?):\n    val t = o.{m}\n").fatal.join("; ")).to_contain("{name} receiver is a char?; check it against None first")
+            expect(lowered("fn f(o: char?):\n    if o == None: return\n    val t = o.{m}\n").fatal).to_equal([])
+        val checked = "fn f(o: char?) -> text:\n    if o != None and not o.contains(\"z\"): return o.upper() + o.replace(\"a\", \"b\") + o.to_text()\n    \"none\"\nfn main():\n    print f(\"a\"[0])\n    print f(None)\n"
+        expect(aa_run(checked).trim()).to_equal("Aba\nnone")
+
+    it "reads a character of a default and of a joined text":
+        val source = "fn f(o: text?, i: i64):\n    print (o ?? \"q\")[i].len()\n    print (o ?? \"q\")[i].to_text() + (if i == 0: \"é\" else: \"zz\")[0].to_text()\nfn main():\n    f(\"aé\", 1)\n    f(None, 0)\n"
+        expect(aa_run(source).trim()).to_equal("1\néz\n1\nqé")
+
+    it "gives a char? with a text default as a text":
+        expect(aa_run("fn f(o: char?) -> text:\n    o ?? \"none\"\nfn main():\n    val s = \"a7\"\n    print f(s[1])\n    print f(None)\n").trim()).to_equal("7\nnone")
+
+    it "converts through nested branches and generic calls":
+        val calls = "fn wrap<T>(x: T) -> [T]:\n    [x]\nfn id<T>(x: T) -> T:\n    x"
+        expect(check([
+            ("nested if", "fn f(s: text, i: i64) -> text:\n    if i == 0: s[0] else: if i < 9: s[i] else: \"none\"", "show(f(s, i))"),
+            ("nested val", "", "val t = if i == 0: \"none\" else: if i < 9: s[i] else: s[0]\nshow(t)"),
+            ("nested match", "", "val t = match i:\n    case 9: \"none\"\n    case _: if i < 9: s[i] else: \"zz\"\nshow(t)"),
+            ("generic list", calls, "val ws: [text] = wrap(s[i])\nshow(ws[0])"),
+            ("named argument", calls, "val t: text = id(x: s[i])\nshow(t)")
+        ], EACH)).to_equal("")
+
+    it "prints a char that a call or a field gives":
+        expect(on_each("struct P:\n    c: char\nfn f(c: char) -> char:\n    c", "print f(s[i])\nprint P(c: s[i]).c")).to_equal("7\n7\né\né\n한\n한\n한\n한")
+
+    it "does not warn beside a char literal":
+        val found = lowered("""
+fn use_all(s: text, i: i64):
+    val a = if i == 1: s[i] else: 'z'
+    val b = ['q', s[i]]
+    var c = 'z'
+    c = s[i]
+    val d = match i:
+        case 1: s[i]
+        case _: 'z'
+    print "«a»«b[1]»«c»«d»"
+""".trim().replace("«", "\{").replace("»", "\}"))
+        expect(found.fatal).to_equal([])
+        expect(found.warnings).to_equal([])
+
+    it "refuses a char in a place for a number":
+        val refused = "E-CHAR-INT-CONTEXT: a char has no integer value"
+        for place in ["val n: i64 = s[i]", "val n: f64 = s[i]", "var n: i64 = 1\n    n = s[i]", "g(s[i])", "val n: [i64] = [s[i]]", "var n: [i64] = []\n    n.push(s[i])", "val n: i64? = s[i]", "val n = P(n: s[i])"]:
+            expect(lowered("struct P:\n    n: i64\nfn g(n: i64):\n    print n\nfn f(s: text, i: i64):\n    {place}\n").fatal.join("; ")).to_contain(refused)
+        expect(lowered("fn f(s: text, i: i64) -> i64:\n    s[i]\n").fatal.join("; ")).to_contain(refused)
+        expect(lowered("fn f(s: text, i: i64) -> i64:\n    val n: i64 = s[i] as i64\n    n + s[i].ord()\n").fatal).to_equal([])

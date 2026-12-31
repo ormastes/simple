@@ -103,6 +103,22 @@ val v = if c: xs.map(\x: x + 1)[0] else: 0.5         # warning
 val v: f64 = if c: xs.map(\x: x + 1)[0] else: 0.5    # fine
 ```
 
+`W-CHAR-TO-TEXT` names a `char` (`s[i]`) where a `text` is expected: an argument,
+a result, a field, an element, a branch beside a text, or the receiver of a method
+of `text`. It is converted as `c.to_text()` does it, for now; after phase 3 it is an
+error (ADR-005, point 3). A char beside a literal of one character
+(`if c: s[i] else: 'z'`) gets no warning. One warning per place, with the same cap and level switch:
+`SIMPLE_MIR_VERIFY_LEVELS="W-CHAR-TO-TEXT=error"` refuses it today.
+
+```simple
+show(s[i])                  # warning
+show(s[i].to_text())        # fine
+s[i].trim()                 # warning
+s[i].ord()                  # fine; also s.char_code_at(i), where i counts bytes
+```
+
+A `char?` is not converted. `s[i] == "7"` and `"a" + s[i]` do not warn yet.
+
 `W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
 elements are of different kinds. A later release refuses them (decision 37):
 

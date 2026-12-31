@@ -2,6 +2,7 @@
 # Split from expr_dispatch.spl to keep Stage-2 per-module RSS bounded.
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.exhaustiveness.char_int_context.{ci_env_name, ci_message, ci_mode_resolve}
 use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1, custom_primitive_bound_or_key_v1}
@@ -2460,6 +2461,473 @@ impl MirLowering:
                         case _: ()
             case _: ()
         false
+
+    # A char where a `text` is expected: stage 1 of ADR-005 point 3; becomes an
+    # error after phase 3. Until then the char is converted, as `c.to_text()`
+    # does it, and the place gets the staged warning W-CHAR-TO-TEXT. The number
+    # of a char must never be used as a text.
+
+    me warn_char_to_text_v1(form: text, span: Span):
+        """W-CHAR-TO-TEXT, once per place: a generic body or a branch that is
+        lowered twice does not repeat it."""
+        if self.char_beside_literal: return
+        val message = "W-CHAR-TO-TEXT: a `char` is used where a `text` is expected; it is converted for now and becomes an error after phase 3 (ADR-005); write {form} (module {self.current_module_id})"
+        for found in self.mir_advisories:
+            if val at = found.span:
+                if at.line == span.line and at.col == span.col and found.message == message:
+                    return
+        self.advisory("W-CHAR-TO-TEXT", message.substring("W-CHAR-TO-TEXT: ".byte_len()), Some(span))
+
+    fn is_text_place_v1(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Str: true
+            case HirTypeKind.Optional(payload): payload.kind == HirTypeKind.Str
+            case _: false
+
+    me expr_is_char_value_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.StringLit(_, _) | HirExprKind.IntLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.NilLit | HirExprKind.Binary(_, _, _) | HirExprKind.ArrayLit(_, _) | HirExprKind.DictLit(_, _, _):
+                return false
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                # The expression type of `o: char?` names the payload.
+                val held = self.find_local(symbol.id)
+                if held.id >= 0:
+                    if self.option_value_locals.contains(held.id): return false
+                    if val declared = self.find_local_hir_type(held.id):
+                        match declared.kind:
+                            case HirTypeKind.Optional(_): return false
+                            case _: ()
+            case HirExprKind.Index(_, position):
+                # `s[a..b]` is a text.
+                match position.kind:
+                    case HirExprKind.Range(_, _, _, _): return false
+                    case _: ()
+            case _: ()
+        if self.expr_is_char_typed_v1(expr):
+            return true
+        if val found = self.enum_match_expr_type(expr):
+            if not self.hir_type_is_bare_type_param(found):
+                return found.kind == HirTypeKind.Char
+        match expr.kind:
+            case HirExprKind.Index(base, _):
+                # `texts[0][i]`
+                if mir_text_index_char_enabled():
+                    if val base_type = self.enum_match_expr_type(base):
+                        return base_type.kind == HirTypeKind.Str and not self.expr_is_text_value_v1(expr)
+                    # `val s = "A" + x`: only the lowered local is known as text.
+                    match base.kind:
+                        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                            val text_local = self.find_local(symbol.id)
+                            if text_local.id >= 0 and not self.option_value_locals.contains(text_local.id):
+                                return self.local_is_str(text_local) or self.local_hir_type_is_str(text_local)
+                        case HirExprKind.MethodCall(owner, method, args, _):
+                            # `line.trim()[0]`, `s[a:b][0]`: a text again.
+                            if (args.len() == 0 and ["trim", "trim_start", "trim_end", "upper", "lower", "to_upper", "to_lower", "to_text", "to_string"].contains(method)) or
+                                    (args.len() == 2 and ["slice", "substring", "replace"].contains(method)):
+                                return self.expr_is_text_value_v1(owner) or method == "to_text" or method == "to_string"
+                            if val chain = self.method_call_receiver_declared_type_v1(base):
+                                return chain.kind == HirTypeKind.Str
+                        case HirExprKind.Index(owner, _):
+                            # `line.split(",")[0][0]`
+                            match owner.kind:
+                                case HirExprKind.MethodCall(source, method, _, _):
+                                    if method == "split" or method == "lines":
+                                        return self.expr_is_text_value_v1(source)
+                                case _: ()
+                            if val chain = self.method_call_receiver_declared_type_v1(base):
+                                return chain.kind == HirTypeKind.Str
+                        case HirExprKind.NullCoalesce(_, _): return self.expr_is_text_value_v1(base)
+                        case _: ()
+            case HirExprKind.Call(_, args, type_args):
+                # `id(s[i])` of `fn id<T>(x: T) -> T` is a char.
+                if type_args.len() == 0:
+                    for arg in args:
+                        if self.expr_is_char_typed_v1(arg.value):
+                            if val found = self.rti_generic_receiver_type_v1(expr):
+                                return found.kind == HirTypeKind.Char
+                            return false
+            case _: ()
+        false
+
+    me char_expr_to_text_v1(value: HirExpr, form: text) -> HirExpr:
+        self.warn_char_to_text_v1(form, value.span)
+        HirExpr(kind: HirExprKind.MethodCall(value, "to_text", [], MethodResolution.Unresolved), has_type_: true, type_: HirType(kind: HirTypeKind.Str, span: value.span), span: value.span)
+
+    me char_as_text_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`value` for a place of type `declared`: a char that enters a `text`
+        or a `text?`, or the payload of `Some(c)`, `Ok(c)`, `Err(c)`."""
+        val wraps = match declared.kind:
+            case HirTypeKind.Optional(payload): payload.kind == HirTypeKind.Str
+            case HirTypeKind.Result(ok, err): ok.kind == HirTypeKind.Str or err.kind == HirTypeKind.Str
+            case HirTypeKind.Named(_, type_args):
+                # `val b: Box<text> = Box(v: s[i])`
+                return self.generic_construct_of_text_v1(value, type_args)
+            case _: false
+        if wraps:
+            match value.kind:
+                case HirExprKind.Call(_, args, _):
+                    if args.len() == 1 and self.expr_is_char_value_v1(args[0].value):
+                        return self.function_wrapper_value_v1(value, declared)
+                case _: ()
+        if self.is_text_place_v1(declared) and self.expr_is_char_value_v1(value):
+            return self.char_expr_to_text_v1(value, "`c.to_text()`")
+        value
+
+    me refuse_char_as_number_v1(value: HirExpr, declared: HirType):
+        """`p.n = s[i]`, `numbers.push(s[i])`: the same before the lowering."""
+        val slot = match declared.kind:
+            case HirTypeKind.Optional(payload): payload
+            case _: declared
+        match slot.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_):
+                if self.expr_is_char_value_v1(value): self.report_char_as_number_v1(value.span)
+            case _: ()
+
+    me report_char_as_number_v1(span: Span):
+        val mode = ci_mode_resolve(env_get_nullable(ci_env_name()) ?? "", env_get_nullable("SIMPLE_SAFETY_PROFILE") ?? "")
+        val message = ci_message(mode, span.line, span.col, "a place for a number")
+        for seen in self.errors:
+            if seen.message == message: return
+        if mode == "error": self.error_fatal(message, Some(span))
+        else: self.advisory("W-CHAR-INT-CONTEXT", message, Some(span))
+
+    me char_as_text_local_v1(local: LocalId, declared: HirType, span: Span) -> LocalId:
+        """The same for a value that is lowered already. A char in a place for a
+        number is refused: it has no number without `.ord()` or `.to_digit()`."""
+        match declared.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_):
+                if self.local_is_char_v1(local): self.report_char_as_number_v1(span)
+                return local
+            case _: ()
+        if not self.is_text_place_v1(declared) or self.option_value_locals.contains(local.id):
+            return local
+        if val found = self.local_mir_type_of(local):
+            if found.kind == MirTypeKind.Char:
+                self.warn_char_to_text_v1("`c.to_text()`", span)
+                return self.char_local_to_text_v1(local)
+        local
+
+    me expr_is_text_value_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.StringLit(_, _): return true
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val held = self.find_local(symbol.id)
+                if held.id >= 0 and (self.local_is_str(held) or self.local_hir_type_is_str(held)): return true
+            case HirExprKind.NullCoalesce(_, default_): return self.expr_is_text_value_v1(default_)
+            case _: ()
+        if expr.has_type_ and expr.type_.kind == HirTypeKind.Str:
+            return true
+        if val found = self.enum_match_expr_type(expr):
+            return found.kind == HirTypeKind.Str
+        false
+
+    fn is_char_literal_text_v1(value: HirExpr) -> bool:
+        """`'z'`, which has no type of its own yet. `"z"` looks the same here."""
+        match value.kind:
+            case HirExprKind.StringLit(literal, parts): parts.is_none() and mir_single_scalar_code_point(literal).is_some()
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.char_literal_vars.contains(symbol.id)
+            case _: false
+
+    me text_beside_char_v1(values: [HirExpr]) -> text:
+        """Whether a text stands beside a char: "text", "literal" when every
+        text is a `'z'`, or ""."""
+        var has_char = false
+        for value in values:
+            if not has_char and self.expr_is_char_value_v1(value): has_char = true
+        if not has_char: return ""
+        var beside = ""
+        for value in values:
+            if beside != "text" and self.expr_is_text_value_v1(value):
+                beside = if self.is_char_literal_text_v1(value): "literal" else: "text"
+        beside
+
+    me chars_beside_text_v1(items: [HirExpr]) -> [HirExpr]:
+        """`["q", s[i]]` without a declared type is a list of texts."""
+        val beside = self.text_beside_char_v1(items)
+        if beside == "": return items
+        val as_text = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        var out: [HirExpr] = []
+        self.char_beside_literal = beside == "literal"
+        for item in items:
+            out.push(self.char_as_text_value_v1(item, as_text))
+        self.char_beside_literal = false
+        out
+
+    me entry_chars_beside_text_v1(entries: [(HirExpr, HirExpr)]) -> [(HirExpr, HirExpr)]:
+        var has_char = false
+        for entry in entries:
+            if not has_char and (self.expr_is_char_value_v1(entry.0) or self.expr_is_char_value_v1(entry.1)): has_char = true
+        if not has_char: return entries
+        var keys: [HirExpr] = []
+        var values: [HirExpr] = []
+        for entry in entries:
+            keys.push(entry.0)
+            values.push(entry.1)
+        keys = self.chars_beside_text_v1(keys)
+        values = self.chars_beside_text_v1(values)
+        var out: [(HirExpr, HirExpr)] = []
+        for i in 0..keys.len():
+            out.push((keys[i], values[i]))
+        out
+
+    fn joined_values_v1(block: HirBlock) -> [HirExpr]:
+        """What `block` can give, through each nested `if` and `match`."""
+        if not block.has: return []
+        var out: [HirExpr] = []
+        match block.value.kind:
+            case HirExprKind.If(_, then_, else_):
+                out = self.joined_values_v1(then_)
+                if val other = else_: out = out + self.joined_values_v1(other)
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms: out = out + self.joined_values_v1(arm.then_)
+                if val other = else_: out = out + self.joined_values_v1(other)
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms: out = out + self.joined_values_v1(arm.body)
+            case HirExprKind.Block(inner): out = self.joined_values_v1(inner)
+            case _: out = [block.value]
+        out
+
+    me join_as_text_v1(expected: HirType?, blocks: [HirBlock]) -> [HirBlock]:
+        """`val t = if c: s[i] else: ""` is a text: the blocks with their chars
+        converted, or [] when there is nothing to convert."""
+        if mir_expected_join_type_v1(expected).is_some(): return []
+        var values: [HirExpr] = []
+        for block in blocks:
+            values = values + self.joined_values_v1(block)
+        val beside = self.text_beside_char_v1(values)
+        if beside == "": return []
+        val as_text = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        var out: [HirBlock] = []
+        self.char_beside_literal = beside == "literal"
+        for block in blocks:
+            out.push(self.int_slot_block_v1(block, as_text))
+        self.char_beside_literal = false
+        out
+
+    fn type_param_of_v1(declared: HirType) -> text:
+        """The name of the `T` that `declared` is; "" for every other type."""
+        if not self.hir_type_is_bare_type_param(declared): return ""
+        val names = self.hir_type_param_names_into(declared, self.symbols, [])
+        if names.len() == 1: names[0] else: ""
+
+    me generic_construct_of_text_v1(value: HirExpr, declared_args: [HirType]) -> HirExpr:
+        var takes_text = false
+        for declared in declared_args:
+            if declared.kind == HirTypeKind.Str: takes_text = true
+        if not takes_text: return value
+        match value.kind:
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() > 0: return value
+                var is_record = false
+                match callee.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if val found = self.symbols.get_symbol_raw(symbol.id):
+                            is_record = found.kind == SymbolKind.Struct or found.kind == SymbolKind.Class
+                    case _: ()
+                if is_record:
+                    for arg in args:
+                        if self.expr_is_char_typed_v1(arg.value):
+                            return HirExpr(kind: HirExprKind.Call(callee, args, declared_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case _: ()
+        value
+
+    me generic_chars_as_text_v1(callee: SymbolId, args: [HirCallArg], type_args: [HirType]) -> [HirCallArg]:
+        """A char argument for a `T` that is `text`: `id<text>(s[i])`, or
+        `pick("q", s[i])` where another argument makes `T` a text."""
+        var has_char = false
+        for arg in args:
+            if not has_char and self.expr_is_char_value_v1(arg.value): has_char = true
+        if not has_char: return args
+        val params = self.generic_call_declared_params_v1(callee)
+        if params.len() < args.len(): return args
+        var text_params: [text] = []
+        var beside_literal = type_args.len() == 0
+        for i in 0..args.len():
+            val name = self.type_param_of_v1(params[i])
+            if name != "" and not text_params.contains(name):
+                if type_args.len() > 0:
+                    if val bound = self.resolve_callee_type_param_binding_v1(callee, name, type_args):
+                        if bound.kind == HirTypeKind.Str: text_params.push(name)
+                elif self.expr_is_text_value_v1(args[i].value):
+                    text_params.push(name)
+                    if not self.is_char_literal_text_v1(args[i].value): beside_literal = false
+        if text_params.len() == 0: return args
+        val as_text = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        var out: [HirCallArg] = []
+        self.char_beside_literal = beside_literal
+        for i in 0..args.len():
+            val given: HirCallArg = args[i]
+            if text_params.contains(self.type_param_of_v1(params[i])):
+                out.push(HirCallArg(has_name: given.has_name, name: given.name, value: self.char_as_text_value_v1(given.value, as_text), span: given.span))
+            else:
+                out.push(given)
+        self.char_beside_literal = false
+        out
+
+    me generic_result_chars_as_text_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`val ws: [text] = wrap(s[i])` for `fn wrap<T>(x: T) -> [T]`: the
+        place makes `T` a text."""
+        match value.kind:
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() > 0: return value
+                var has_char = false
+                for arg in args:
+                    if not has_char and self.expr_is_char_value_v1(arg.value): has_char = true
+                if not has_char: return value
+                val symbol = match callee.kind:
+                    case HirExprKind.Var(found) | HirExprKind.NamedVar(found, _): found
+                    case _: return value
+                val returned = self.resolved_call_hir_return_type(symbol)
+                if returned.is_none(): return value
+                val name = self.text_type_param_v1(returned.unwrap(), declared)
+                val params = self.generic_call_declared_params_v1(symbol)
+                if name == "" or params.len() < args.len(): return value
+                val as_text = HirType(kind: HirTypeKind.Str, span: value.span)
+                var out: [HirCallArg] = []
+                for i in 0..args.len():
+                    val given: HirCallArg = args[i]
+                    # A named argument belongs to a parameter that is not known here.
+                    if self.type_param_of_v1(params[i]) == name and (not given.has_name or args.len() == 1):
+                        out.push(HirCallArg(has_name: given.has_name, name: given.name, value: self.char_as_text_value_v1(given.value, as_text), span: given.span))
+                    else:
+                        out.push(given)
+                HirExpr(kind: HirExprKind.Call(callee, out, type_args), has_type_: false, type_: value.type_, span: value.span)
+            case _: value
+
+    fn text_type_param_v1(returned: HirType, declared: HirType) -> text:
+        """The `T` of a returned `T`, `[T]` or `T?` whose place holds texts."""
+        match returned.kind:
+            case HirTypeKind.Array(given, _) | HirTypeKind.Slice(given):
+                match declared.kind:
+                    case HirTypeKind.Array(wanted, _) | HirTypeKind.Slice(wanted): return if wanted.kind == HirTypeKind.Str: self.type_param_of_v1(given) else: ""
+                    case _: ()
+            case HirTypeKind.Optional(given):
+                match declared.kind:
+                    case HirTypeKind.Optional(wanted): return if wanted.kind == HirTypeKind.Str: self.type_param_of_v1(given) else: ""
+                    case _: ()
+            case _: ()
+        if declared.kind == HirTypeKind.Str: self.type_param_of_v1(returned) else: ""
+
+    me list_chars_as_text_v1(peer: HirExpr, value: HirExpr) -> HirExpr:
+        """`texts + [s[i]]`"""
+        match value.kind:
+            case HirExprKind.ArrayLit(_, _):
+                var peer_type: HirType? = self.receiver_declared_type(peer)
+                if peer_type.is_none(): peer_type = self.enum_match_expr_type(peer)
+                if val found = peer_type:
+                    match found.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            if element.kind == HirTypeKind.Str: return self.int_slot_value_v1(value, found)
+                        case _: ()
+            case _: ()
+        value
+
+    me char_local_to_text_v1(local: LocalId) -> LocalId:
+        val text_type = MirType(kind: MirTypeKind.Opaque("str"))
+        val rendered = self.coerce_concat_operand(local)
+        val cstr_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_interp_cstr"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: text_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val converted = b.emit_call_value(cstr_op, [rendered], text_type)
+        self.builder = b
+        self.remember_local_hir_type(converted.id, HirType(kind: HirTypeKind.Str, span: Span.empty()), 0, 0)
+        converted
+
+    fn is_text_read_method_v1(method: text, count: i64) -> bool:
+        """Methods that read a text and that a char does not have itself. `ord`,
+        `to_digit`, `to_text`, `len`, `is_empty`, `char_code_at`, `byte_at`,
+        `byte_len` and `char_count` are computed from the char."""
+        val none = ["trim", "trim_start", "trim_end", "upper", "lower", "to_upper", "to_lower", "chars", "bytes", "lines", "split_lines"]
+        val one = ["char_at", "at", "contains", "starts_with", "ends_with", "index_of", "find", "rfind", "last_index_of", "count", "split", "repeat", "substring", "slice"]
+        if count == 0: none.contains(method)
+        elif count == 1: one.contains(method)
+        else: count == 2 and ["replace", "substring", "slice"].contains(method)
+
+    me has_own_scalar_method_v1(type_: HirType, method: text, count: i64) -> bool:
+        """The program's own `impl char: trim`, trait method or `fn trim(c: char)`
+        comes before a builtin method of `text`."""
+        val owner = mir_scalar_trait_owner_key_v1(type_.kind)
+        for key in ["scalar:inherent::{owner}::{method}", "scalar:generic::{method}", "{owner}::{method}"]:
+            if self.trait_impl_methods.has(key): return true
+        # A builtin method of a text comes before a function of that name.
+        if type_.kind == HirTypeKind.Str: return false
+        val func_id = self.symbols.lookup_function(method) ?? SymbolId(id: -1)
+        if func_id.id < 0: return false
+        val param_types = self.resolved_call_hir_param_types(func_id)
+        param_types.len() > count and self.ufcs_scalar_or_option_param_matches_v1(type_, param_types[0])
+
+    me is_own_text_method_v1(method: text, count: i64) -> bool:
+        """`s[i].wide()` for the program's own `fn wide(t: text)` or `impl text: wide`."""
+        if ["ord", "to_digit", "to_text", "to_string", "char_code_at", "byte_at", "byte_len", "char_count", "len", "length", "is_empty", "hash"].contains(method): return false
+        val as_text = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        if self.has_own_scalar_method_v1(as_text, method, count): return true
+        val func_id = self.symbols.lookup_function(method) ?? SymbolId(id: -1)
+        if func_id.id < 0: return false
+        val param_types = self.resolved_call_hir_param_types(func_id)
+        param_types.len() > count and param_types[0].kind == HirTypeKind.Str
+
+    me lower_own_char_method_v1(receiver: HirExpr, method: text, args: [HirCallArg]) -> LocalId?:
+        """`c.ord()`, `c.byte_len()` .. when the program has its own: a method
+        that is otherwise computed from the char."""
+        if not ["ord", "to_digit", "char_code_at", "byte_at", "byte_len", "char_count"].contains(method) or not self.expr_is_char_value_v1(receiver):
+            return None
+        val char_type = HirType(kind: HirTypeKind.Char, span: receiver.span)
+        if not self.has_own_scalar_method_v1(char_type, method, args.len()): return None
+        val no_place = LocalId(id: -1)
+        val held = self.lower_expr(receiver)
+        val own = self.try_lower_scalar_trait_method_v1(receiver, method, args, Some(char_type), "", true, held, 0, no_place, no_place, -1, held)
+        if own.is_some(): return own
+        self.try_lower_unresolved_scalar_or_option_ufcs_v1(receiver, held, method, args, Some(char_type), 0, no_place, no_place, -1)
+
+    me char_receiver_as_text_v1(receiver: HirExpr, method: text, count: i64) -> HirExpr?:
+        """`s[i].trim()`: a method of `text` called on a char."""
+        if not self.is_text_read_method_v1(method, count) and not self.is_own_text_method_v1(method, count): return None
+        if not self.expr_is_char_value_v1(receiver): return None
+        if self.has_own_scalar_method_v1(HirType(kind: HirTypeKind.Char, span: receiver.span), method, count):
+            return None
+        Some(self.char_expr_to_text_v1(receiver, "`c.to_text().{method}(..)`"))
+
+    me char_args_as_text_v1(receiver: HirExpr, method: text, args: [HirCallArg]) -> [HirCallArg]:
+        """`k.contains(s[i])`, `texts.contains(s[i])`, `by_name.get(s[i])`: a
+        char given to a builtin method that compares it with a text."""
+        if args.len() == 0 or args.len() > 2:
+            return args
+        val known = ["contains", "starts_with", "ends_with", "index_of", "find", "rfind", "last_index_of", "count", "split", "replace", "join", "has", "has_key", "contains_key", "get", "set", "insert", "remove", "add"]
+        if not known.contains(method):
+            return args
+        val first = self.expr_is_char_value_v1(args[0].value)
+        val second = args.len() == 2 and method == "replace" and self.expr_is_char_value_v1(args[1].value)
+        if not first and not second:
+            return args
+        var owner: HirType? = self.receiver_declared_type(receiver)
+        if owner.is_none():
+            owner = self.enum_match_expr_type(receiver)
+        var takes_text = false
+        if val found = owner:
+            var base: HirType = found
+            match base.kind:
+                case HirTypeKind.Ref(inner, _): base = inner
+                case _: ()
+            match base.kind:
+                case HirTypeKind.Str:
+                    takes_text = method != "get" and method != "set" and method != "insert" and method != "remove" and
+                        not self.has_own_scalar_method_v1(base, method, args.len())
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    takes_text = method == "join" or (element.kind == HirTypeKind.Str and args.len() == 1 and method != "get" and method != "remove")
+                case HirTypeKind.Dict(key, _): takes_text = key.kind == HirTypeKind.Str
+                case _: ()
+        if not takes_text:
+            return args
+        var out: [HirCallArg] = []
+        for i in 0..args.len():
+            val given: HirCallArg = args[i]
+            if (i == 0 and first) or (i == 1 and second):
+                out.push(HirCallArg(has_name: given.has_name, name: given.name, value: self.char_expr_to_text_v1(given.value, "`c.to_text()`"), span: given.span))
+            else:
+                out.push(given)
+        out
 
     me box_decoded_text_option_v1(local: LocalId) -> LocalId:
         """Box a decoded text option (`d.get(k)` of `Dict<K, text>`, `s.?`) into

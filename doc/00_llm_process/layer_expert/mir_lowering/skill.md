@@ -2406,3 +2406,20 @@ generic call with one of each (a wrong f64) and refused `push` on a copy. It can
 `returned_struct_free_v1.spl`) decides whether the entry copy of its lists and dictionaries is made. Pushed call results,
 recursion and method calls still copy: `struct_param_still_copied_in_common_readers_2026-12-31`. A program with advice
 always copies (`advice_follows`), because advice is woven in after lowering.
+
+## A `char` in a `text` place is converted, with a warning (2026-12-31)
+
+`s[i]` is a `char` (ADR-005), so its type is right and the place converts: stage 1 of point 3, an error after phase 3.
+One set of helpers in `expr_equality_and_boxing_v1.spl`: `char_as_text_value_v1` (before lowering, reached through
+`int_slot_value_v1` for every declared slot), `char_as_text_local_v1` (after lowering), `char_receiver_as_text_v1` (methods
+of `text`). A new place that takes a `text` calls one of them; a place without a declared type decides by its neighbours
+(`chars_beside_text_v1`, `join_as_text_v1`). A `T` keeps the char unless it is bound to `text`.
+- `char_receiver_as_text_v1` runs before the ordinary dispatch, so it asks `has_own_scalar_method_v1` first: the
+  program's own `fn trim(c: char)` or `impl char: trim` wins over the method of `text`.
+- A char in a slot for a number is refused in the same helpers (`report_char_as_number_v1`).
+- `'z'` is a one-character `StringLit` here: `is_char_literal_text_v1` keeps the warning away from it.
+- The refusals "receiver is not text" stay: an integer, a `text?` and a `char?` are no text. The expression type of
+  `o: char?` names the payload `char`; ask the local.
+- Before adding a place, compare with the same program written with `.to_text()`, not only with the interpreter.
+- Spec: `test/01_unit/compiler/50.mir/char_in_text_place_spec.spl`.
+  Row: `text_index_receiver_refused_by_char_code_at_2026-12-31`.

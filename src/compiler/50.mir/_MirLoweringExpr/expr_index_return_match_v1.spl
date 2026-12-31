@@ -666,7 +666,11 @@ impl MirLowering:
         # Text values are tagged runtime handles, not raw element
         # pointers. Normalize literals and runtime-produced text to
         # the same representation before bounds checking and lookup.
-        if self.local_is_str(base_local) or self.local_hir_type_is_str(base_local):
+        val base_is_text_default = match base.kind:
+            # `(o ?? "q")[i]` for `o: text?`: the joined local has no text type.
+            case HirExprKind.NullCoalesce(_, _): self.expr_is_text_value_v1(base)
+            case _: false
+        if self.local_is_str(base_local) or self.local_hir_type_is_str(base_local) or base_is_text_default:
             val tagged_base = self.ensure_tagged_str(base_local)
             # The bound is in CODE POINTS (ADR-005 item 5), the unit
             # rt_string_char_at indexes by; rt_string_len is bytes.
@@ -1339,6 +1343,16 @@ impl MirLowering:
         `off` skips the counting, not just the report)."""
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
+        if mir_expected_join_type_v1(expected_type).is_none():
+            var bodies: [HirBlock] = []
+            for arm in arms:
+                bodies.push(arm.body)
+            val as_texts = self.join_as_text_v1(expected_type, bodies)
+            if as_texts.len() > 0:
+                var text_arms: [HirMatchArm] = []
+                for arm in arms:
+                    text_arms.push(HirMatchArm(pattern: arm.pattern, has_guard: arm.has_guard, guard: arm.guard, body: as_texts[text_arms.len()], span: arm.span))
+                return self.lower_match_case(scrutinee, text_arms, Some(HirType(kind: HirTypeKind.Str, span: scrutinee.span)))
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
             return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
         var guarded_arms = 0
