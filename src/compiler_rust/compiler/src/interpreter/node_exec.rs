@@ -2583,6 +2583,9 @@ fn forward_field_setter(
 fn write_rebound_place(
     target: &Expr,
     value: Value,
+    value_expr: Option<&Expr>,
+    err_msg: &str,
+    err_help: &str,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
@@ -2591,15 +2594,22 @@ fn write_rebound_place(
 ) -> Result<Control, CompileError> {
     if let Some(place) = super::place::resolve_place(target, env, functions, classes, enums, impl_methods)? {
         super::place::refuse_shared_call_root(env, &place)?;
-        let value = coerce_store_at_place_init(env, &place, value, classes, None);
+        if let Expr::FieldAccess { receiver, field } = target {
+            if let Expr::Identifier(obj_name) = receiver.as_ref() {
+                if forward_field_setter(obj_name, field, &value, env, functions, classes, enums, impl_methods)? {
+                    return Ok(Control::Next);
+                }
+            }
+        }
+        let value = coerce_store_at_place_init(env, &place, value, classes, value_expr);
         if checked_write_place(env, &place, value)? {
             return Ok(Control::Next);
         }
     }
     let ctx = ErrorContext::new()
         .with_code(codes::INVALID_ASSIGNMENT)
-        .with_help("the indexed place does not exist or cannot be written");
-    Err(CompileError::semantic_with_context("invalid assignment: invalid index assignment", ctx))
+        .with_help(err_help);
+    Err(CompileError::semantic_with_context(err_msg, ctx))
 }
 
 /// A target rooted at a name of a pending `use lazy` of this module
@@ -2990,6 +3000,26 @@ pub(crate) fn exec_assignment(
         // this store replaces, so it does not reach the caller (no-op unless
         // the target is a `self.f...` chain inside such a method frame).
         crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
+        // A call-result root (`box().n = v`, `outer().row.n = v`, `boxes()[0].n = v`):
+        // evaluate the call once after the RHS, then any indices, and write through.
+        if let Some((target, binding)) =
+            super::place::bind_call_root(&assign.target, env, functions, classes, enums, impl_methods)?
+        {
+            let written = write_rebound_place(
+                &target,
+                value,
+                Some(&assign.value),
+                "invalid assignment: field assignment target is not a place",
+                "field assignment requires a place: a variable or call result followed by field/index projections",
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            );
+            super::place::unbind_call_root(env, binding);
+            return written;
+        }
         // Get the object name (must be an identifier for now)
         if let Expr::Identifier(obj_name) = receiver.as_ref() {
             if !env.is_local(obj_name) {
@@ -3508,7 +3538,18 @@ pub(crate) fn exec_assignment(
         if let Some((target, binding)) =
             super::place::bind_call_root(&assign.target, env, functions, classes, enums, impl_methods)?
         {
-            let written = write_rebound_place(&target, value, env, functions, classes, enums, impl_methods);
+            let written = write_rebound_place(
+                &target,
+                value,
+                Some(&assign.value),
+                "invalid assignment: invalid index assignment",
+                "the indexed place does not exist or cannot be written",
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            );
             super::place::unbind_call_root(env, binding);
             return written;
         }
@@ -4497,6 +4538,36 @@ fn augmented_through_place(
     };
     super::place::refuse_shared_call_root(env, &place)?;
     super::place::refresh_module_global_root(env, &place.root);
+    if let Expr::FieldAccess { receiver, field } = &assign.target {
+        if let Expr::Identifier(obj_name) = receiver.as_ref() {
+            if let Some(op) = bin_op {
+                if let Some(control) = augmented_through_setter(
+                    obj_name,
+                    field,
+                    op,
+                    rhs_value.clone(),
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok(Some(control));
+                }
+            } else if forward_field_setter(
+                obj_name,
+                field,
+                &rhs_value,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )? {
+                return Ok(Some(Control::Next));
+            }
+        }
+    }
     let new_value = match bin_op {
         Some(op) => {
             let Some(old_value) = super::place::place_read(env, &place) else {
@@ -4700,6 +4771,39 @@ pub(crate) fn exec_augmented_assignment(
     }
     // Handle field access targets: obj.field += 1
     else if let Expr::FieldAccess { receiver, field } = &assign.target {
+        // A call-result root (`box().n += v`, `outer().row.n += v`, `boxes()[0].n += v`):
+        // RHS first, then the root call once, then any indices, then read-modify-write.
+        if super::place::has_call_root(&assign.target) {
+            let mut rhs_value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+            if is_suspend {
+                rhs_value = await_value(rhs_value)?;
+            }
+            if let Some((target, binding)) =
+                super::place::bind_call_root(&assign.target, env, functions, classes, enums, impl_methods)?
+            {
+                let rebound = simple_parser::ast::AssignmentStmt {
+                    span: assign.span,
+                    target,
+                    op: assign.op,
+                    value: Expr::Nil,
+                };
+                let result =
+                    augmented_through_place(&rebound, bin_op, rhs_value, env, functions, classes, enums, impl_methods);
+                super::place::unbind_call_root(env, binding);
+                return match result? {
+                    Some(control) => Ok(control),
+                    None => {
+                        let ctx = ErrorContext::new().with_code(codes::INVALID_ASSIGNMENT).with_help(
+                            "augmented field assignment requires a place: a variable or call result followed by field/index projections",
+                        );
+                        Err(CompileError::semantic_with_context(
+                            "invalid assignment: augmented field assignment target is not a place",
+                            ctx,
+                        ))
+                    }
+                };
+            }
+        }
         if let Expr::Identifier(obj_name) = receiver.as_ref() {
             // Evaluate RHS while object is still in env (RHS may reference self.field)
             let mut rhs_value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
@@ -6548,5 +6652,204 @@ main = probe()
         assert_eq!(norm_opt.get_value(0), Some(Value::Int(7)));
         assert_eq!(norm_opt.get_value(1), Some(Value::Nil));
         assert!(norm_opt.is_coercion_clean(opt_i64_bit));
+    }
+}
+
+#[cfg(test)]
+mod call_root_field_assignment_tests {
+    use simple_parser::Parser;
+
+    use crate::interpreter::evaluate_module;
+
+    fn run_src(src: &str) -> i32 {
+        let module = Parser::new(src).parse().expect("parse");
+        evaluate_module(&module.items).expect("evaluate")
+    }
+
+    fn run_src_err(src: &str) -> String {
+        let module = Parser::new(src).parse().expect("parse");
+        evaluate_module(&module.items).expect_err("expected error").to_string()
+    }
+
+    #[test]
+    fn call_root_field_assign_and_compound_cover_class_nested_and_indexed_shapes() {
+        let src = r#"
+var G: i64 = 0
+class Box:
+    n: i64
+    u: u8
+    opt: i64?
+struct Row:
+    n: i64
+class Outer:
+    row: Row
+class Keeper:
+    b: Box
+    fn held() -> Box:
+        G = G + 1
+        self.b
+
+var GB = Box(n: 1, u: 0, opt: nil)
+var GO = Outer(row: Row(n: 1))
+var GS: [Box] = [Box(n: 1, u: 0, opt: nil)]
+
+fn box() -> Box:
+    G = G + 1
+    GB
+fn outer() -> Outer:
+    G = G + 1
+    GO
+fn boxes() -> [Box]:
+    G = G + 1
+    GS
+fn maybe() -> Box?:
+    G = G + 1
+    Some(GB)
+fn pair() -> (Box, i64):
+    G = G + 1
+    (GB, 9)
+
+fn main() -> i64:
+    val k = Keeper(b: GB)
+    box().n = 5
+    box().n += 2
+    outer().row.n = 10
+    outer().row.n += 3
+    boxes()[0].n = 20
+    boxes()[0].n += 4
+    k.held().n += 1
+    maybe()!.n += 10
+    pair().0.n += 100
+    var wide: i64 = 300
+    box().u = wide
+    box().opt = 7
+    val opt_val = GB.opt ?? -1
+    # GB.n = 5 + 2 + 1 + 10 + 100 = 118; GO.row.n = 13; GS[0].n = 24; GB.u = 44; opt_val = 7; G = 11
+    if GB.n != 118: return 1
+    if GO.row.n != 13: return 2
+    if GS[0].n != 24: return 3
+    if GB.u != 44: return 4
+    if opt_val != 7: return 5
+    if G != 11: return 6
+    0
+"#;
+        assert_eq!(run_src(src), 0);
+    }
+
+    #[test]
+    fn call_root_field_assign_evaluates_rhs_before_call_before_index_once() {
+        let src = r#"
+var LOG: text = ""
+class Box:
+    n: i64
+var GB = Box(n: 1)
+var GS: [Box] = [Box(n: 10)]
+
+fn rhs(v: i64) -> i64:
+    LOG = LOG + "rhs;"
+    v
+fn box() -> Box:
+    LOG = LOG + "call;"
+    GB
+fn boxes() -> [Box]:
+    LOG = LOG + "call;"
+    GS
+fn idx() -> i64:
+    LOG = LOG + "idx;"
+    0
+
+fn main() -> i64:
+    box().n = rhs(5)
+    if LOG != "rhs;call;": return 1
+    LOG = ""
+    box().n += rhs(2)
+    if LOG != "rhs;call;": return 2
+    LOG = ""
+    boxes()[idx()].n = rhs(9)
+    if LOG != "rhs;call;idx;": return 3
+    LOG = ""
+    boxes()[idx()].n += rhs(3)
+    if LOG != "rhs;call;idx;": return 4
+    if GB.n != 7 or GS[0].n != 12: return 5
+    0
+"#;
+        assert_eq!(run_src(src), 0);
+    }
+
+    #[test]
+    fn call_root_field_assign_allows_fresh_struct_and_refuses_shared_struct_loudly() {
+        let fresh = r#"
+var G: i64 = 0
+struct Row:
+    n: i64
+fn fresh_row() -> Row:
+    G = G + 1
+    Row(n: 1)
+fn main() -> i64:
+    fresh_row().n = 5
+    fresh_row().n += 1
+    G
+"#;
+        assert_eq!(run_src(fresh), 2);
+
+        let shared_plain = r#"
+struct Row:
+    n: i64
+var GR = Row(n: 1)
+fn shared_row() -> Row:
+    GR
+fn main() -> i64:
+    shared_row().n = 5
+    0
+"#;
+        assert!(run_src_err(shared_plain).contains("call-result place root reaches storage that is still shared"));
+
+        let shared_aug = r#"
+struct Row:
+    n: i64
+var GR = Row(n: 1)
+fn shared_row() -> Row:
+    GR
+fn main() -> i64:
+    shared_row().n += 1
+    0
+"#;
+        assert!(run_src_err(shared_aug).contains("call-result place root reaches storage that is still shared"));
+
+        let shared_arr_struct = r#"
+struct Row:
+    n: i64
+var GRS: [Row] = [Row(n: 1)]
+fn crates() -> [Row]:
+    GRS
+fn main() -> i64:
+    crates()[0].n = 5
+    0
+"#;
+        assert!(run_src_err(shared_arr_struct).contains("call-result place root reaches storage that is still shared"));
+    }
+
+    #[test]
+    fn call_root_field_assign_supports_property_setters() {
+        let src = r#"
+var G: i64 = 0
+class Meter:
+    _val: i64
+    fn get_level() -> i64:
+        self._val
+    me set_level(v: i64):
+        self._val = v
+var GM = Meter(_val: 2)
+fn meter() -> Meter:
+    G = G + 1
+    GM
+fn main() -> i64:
+    meter().level = 10
+    meter().level += 5
+    if GM._val != 15: return 1
+    if G != 2: return 2
+    0
+"#;
+        assert_eq!(run_src(src), 0);
     }
 }
