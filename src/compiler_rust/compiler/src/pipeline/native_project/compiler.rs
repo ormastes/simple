@@ -821,6 +821,7 @@ pub(crate) fn compile_file_to_object(
         &imports.re_exports,
         &imports.free_fn_symbols,
         &imports.public_fn_symbols,
+        &imports.global_data_symbols,
     );
 
     // HIR

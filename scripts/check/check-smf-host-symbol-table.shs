@@ -32,40 +32,24 @@ TABLE=src/runtime/runtime_alloc_observer.c
 BEGIN_MARK='/* BEGIN GENERATED host symbol table (check-smf-host-symbol-table.shs --generate) */'
 END_MARK='/* END GENERATED host symbol table */'
 # Names the hosted ELF runtime has no address for in a binary that holds the
-# loader: other platforms' functions, optional backends that are not built
-# in, and the functions of archive members that exist in some runtime
-# profiles only (PROFILE_ONLY). They get no row; a loaded program that calls
-# one stops with an error naming it. Rule: linked names only; the others
-# stop by name. The table lists exactly the names that have an address in a
-# runner built with the SDK's runtime bundle. It is not a sandbox, and it is
-# not everything a native program can link: 442 names in nine archive
-# members without a root are out (row
-# smf_host_table_unrooted_runtime_members_2026-12-24). --refresh-absent <libsimple_rt.a> rewrites the list (needs
-# llvm-nm or nm); check-smf-image-native.shs --check-table verifies on a
-# built runner that every listed name has an address.
+# loader: other platforms' functions and optional backends that are not built
+# into the hosted ELF runtime archive. They get no row; a loaded program that
+# calls one stops with an error naming it. Rule: linked names only; the others
+# stop by name. The table lists every candidate name defined by the SDK's
+# runtime bundle archive (core-c-bootstrap). Link-time retention of all
+# libsimple_rt.a members is handled selectively by native_linking.spl
+# (--whole-archive around libsimple_rt.a whenever an input object has an
+# undefined reference to spl_host_symbol_address_v1), with --gc-sections
+# dropping unreferenced runtime functions. --refresh-absent <libsimple_rt.a>
+# rewrites the absent list (needs llvm-nm or nm); check-smf-image-native.shs
+# --check-table verifies on a built runner that every listed name has an
+# address.
 #
 # The archive must be the one of the runtime bundle the SDK tools are built
 # with, core-c-bootstrap (scripts/bootstrap/build-phase3-phase4.shs); its
 # path is in the <output>.*.link-command.txt of such a build. The ordinary
-# bundle defines other names (runtime.c: rt_mkdir, rt_readdir, ...), so a
-# runner built with it fails --check-table.
-#
-# PROFILE_ONLY: the loader roots one function of every other member
-# (smf_mmap_native.spl). A root of these would fail the link of a loader
-# binary in a profile that does not build them (runtime_c_sources.sdn:
-# runtime_dynload only with include_dynload, it holds spl_dlopen and
-# rt_cuda_*; platform/async_driver not in core_c; counterpart_abi_runtime and
-# runtime_retained_private_credential_v1 not in native_cpp;
-# runtime_cranelift_bridge_stub, runtime_https_openssl_core and
-# runtime_core_exports only in core_c). Listing them needs a link-line change that knows the
-# profile (retained_symbols in archive_retention.spl). runtime_wire_hex
-# (rt_wire_to_hex, rt_hex_to_wire) and runtime_cache_host_authority_v1
-# (rt_cache_host_*, rt_cache_daemon_*) have no root either: the seed's
-# interpreter registers none of their functions, so a `simple run` program
-# cannot call them and a declaration in the loader would be an extern the
-# interpreted compiler cannot resolve
-# (check-interpreter-extern-registry-gap.shs).
-PROFILE_ONLY='runtime_dynload.o platform_async_driver.o counterpart_abi_runtime.o runtime_retained_private_credential_v1.o runtime_cranelift_bridge_stub.o runtime_https_openssl_core.o runtime_core_exports.o runtime_wire_hex.o runtime_cache_host_authority_v1.o'
+# bundle defines a slightly different symbol set, so --check-table is run
+# against the core-c-bootstrap runner.
 ABSENT=scripts/check/smf_host_symbol_absent_elf.txt
 # libc/libm names LLVM emits calls to, and runtime entry points the backend
 # calls that carry no rt_ prefix.
@@ -165,21 +149,20 @@ unreviewed() {
     return 0
 }
 
-# refresh_absent <root> <archive>: every candidate name that the archive's
-# members outside PROFILE_ONLY (and libc/libm, taken from EXTRAS) do not define.
+# refresh_absent <root> <archive>: every candidate name that the archive
+# (and libc/libm, taken from EXTRAS) does not define.
 refresh_absent() {
     NM=$(command -v llvm-nm || command -v nm) || { echo "ERROR — nothing was checked (no llvm-nm or nm)"; return 2; }
     [ -f "$2" ] || { echo "ERROR — nothing was checked ($2 is missing)"; return 2; }
     tmp=$(mktemp) || return 2
-    { "$NM" --defined-only "$2" 2>/dev/null | awk -v skip=" $PROFILE_ONLY " '
-          /:$/ { member = $0; sub(/:$/, "", member); next }
-          NF == 3 && $2 ~ /^[TDBRWV]$/ && index(skip, " " member " ") == 0 { print $3 }'
+    { "$NM" --defined-only "$2" 2>/dev/null | awk '
+          NF == 3 && $2 ~ /^[TDBRWV]$/ { print $3 }'
       for n in $EXTRAS; do echo "$n"; done; } | sort -u > "$tmp.defined"
     [ -s "$tmp.defined" ] || { rm -f "$tmp" "$tmp.defined"; echo "ERROR — nothing was checked (no symbols read from $2)"; return 2; }
     if [ -f "$1/$ABSENT" ]; then mv "$1/$ABSENT" "$tmp.old"; else : > "$tmp.old"; fi
     names "$1" > "$tmp.all"
-    { echo "# Names std or the backend can reference that the hosted ELF runtime does not define"
-      echo "# outside its profile-only members. Generated: check-smf-host-symbol-table.shs --refresh-absent <libsimple_rt.a>"
+    { echo "# Names std or the backend can reference that the hosted ELF runtime archive"
+      echo "# (core-c-bootstrap) does not define. Generated: check-smf-host-symbol-table.shs --refresh-absent <libsimple_rt.a>"
       comm -23 "$tmp.all" "$tmp.defined" | awk -v old="$tmp.old" '
           BEGIN { while ((getline line < old) > 0) if (line !~ /^#/) { split(line, w, " "); had[w[1]] = line } }
           { l[NR] = ($1 in had) ? had[$1] : $1 "  # NEW"; if (l[NR] !~ /#/) bare++ }

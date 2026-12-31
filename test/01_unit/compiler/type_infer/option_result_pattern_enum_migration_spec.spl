@@ -6,6 +6,11 @@
 use std.spec.*
 use std.spec.step
 use std.nogc_async_mut.io.env_ops.{env_get, env_set}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1, OptionShapeSeverityVerdictV1, option_shape_severity_verdict_v1}
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
 use compiler.types.type_infer.context.*
 use compiler.types.type_infer.inference_control.*
@@ -82,21 +87,41 @@ describe "Option & Result pattern enum/composite migration (#339)":
             case Err(e): expect(e.message()).to_contain("SPL-PAT-001")
             case Ok(_): expect("expected Or pattern with Some to fail on i64").to_equal("")
 
-    it "binds Ok/Err payloads on Result<T, E> and rejects non-Result scrutinees when strict":
-        step("verify Result<i64, text> binds Ok/Err and strict mode rejects i64 / i64?")
+    it "binds Ok/Err payloads on Result<T, E> and rejects non-Result scrutinees by default":
+        step("verify Result<i64, text> binds Ok/Err, default rejects non-Result scrutinees, and SIMPLE_DIAG_OPTION_PATTERN_SHAPE warn/off gates work")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
         val ok_src = "fn f(r: Result<i64, text>) -> i64:\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n"
         val ok_res = simple_semantic_check_source(ok_src, "res_ok.spl")
         expect(ok_res.diagnostics.len()).to_equal(0)
 
-        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
-        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "error")
         val bad_int_src = "fn f(n: i64) -> i64:\n    match n:\n        case Ok(_): 1\n        case _: 0\n"
         val bad_int_joined = simple_semantic_check_source(bad_int_src, "res_bad_int.spl").diagnostics.join("\n")
         val bad_opt_src = "fn f(o: i64?) -> i64:\n    match o:\n        case Err(_): 1\n        case _: 0\n"
         val bad_opt_joined = simple_semantic_check_source(bad_opt_src, "res_bad_opt.spl").diagnostics.join("\n")
-        val _s2 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+        val bad_enum_src = "enum Color:\n    Red\n    Green\n\nfn f(c: Color) -> i64:\n    match c:\n        case Ok(_): 1\n        case _: 0\n"
+        val bad_enum_joined = simple_semantic_check_source(bad_enum_src, "res_bad_enum.spl").diagnostics.join("\n")
+        val custom_res_src = "enum MyRes:\n    Ok(i64)\n    Retry\n\nfn f(r: MyRes) -> i64:\n    match r:\n        case Ok(v): v\n        case Retry: 0\n"
+        val custom_res = simple_semantic_check_source(custom_res_src, "res_custom_enum.spl")
+
         expect(bad_int_joined).to_contain("SPL-PAT-001")
         expect(bad_opt_joined).to_contain("SPL-PAT-001")
+        expect(bad_enum_joined).to_contain("SPL-PAT-001")
+        expect(bad_enum_joined).to_contain("Color")
+        expect(custom_res.diagnostics.len()).to_equal(0)
+
+        val _s_warn = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "1")
+        val warn_res = simple_semantic_check_source(bad_int_src, "res_warn_int.spl")
+        expect(warn_res.diagnostics.len()).to_equal(0)
+        expect(warn_res.warnings.join("\n")).to_contain("warning[SPL-PAT-001]")
+
+        val _s_off = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "0")
+        val off_res = simple_semantic_check_source(bad_int_src, "res_off_int.spl")
+        expect(off_res.diagnostics.len()).to_equal(0)
+        expect(off_res.warnings.join("\n").contains("SPL-PAT-001")).to_be(false)
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
 
     it "accepts valid Option<T> and T? match, if val, while val, and nested array/tuple patterns":
         step("verify genuine Option patterns produce zero diagnostics and bind inner payload types")
@@ -127,3 +152,230 @@ describe "Option & Result pattern enum/composite migration (#339)":
         val p_ty = ctx.lookup("911", sp)
         expect(p_ty.is_ok()).to_be(true)
         expect("{ctx.resolve(p_ty.unwrap()).kind}").to_contain("Int")
+
+    it "classifies warning[SPL-PAT-001] as a receipt warning under Deny, Warn, and Advisory in collect_module_typecheck_receipt_v1":
+        step("verify collect_module_typecheck_receipt_v1 routes warning[SPL-PAT-001] to warnings across all severities while keeping error[SPL-PAT-001] mandatory")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val bad_int_src = "fn f(n: i64) -> i64:\n    match n:\n        case Ok(_): 1\n        case _: 0\n"
+        val parsed = parse_and_build_module(bad_int_src, "receipt_pat001.spl")
+        var lowering = HirLowering.with_filename("receipt_pat001.spl")
+        val hir = lowering.lower_module(parsed)
+
+        val _s_warn = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "1")
+        val rec_deny = collect_module_typecheck_receipt_v1("receipt_pat001", hir, TypecheckPassSeverity.Deny)
+        val rec_warn = collect_module_typecheck_receipt_v1("receipt_pat001", hir, TypecheckPassSeverity.Warn)
+        val rec_adv = collect_module_typecheck_receipt_v1("receipt_pat001", hir, TypecheckPassSeverity.Advisory)
+        expect(rec_deny.errors.len()).to_equal(0)
+        expect(rec_deny.warnings.join("\n")).to_contain("warning[SPL-PAT-001]")
+        expect(rec_warn.errors.len()).to_equal(0)
+        expect(rec_warn.warnings.join("\n")).to_contain("warning[SPL-PAT-001]")
+        expect(rec_adv.errors.len()).to_equal(0)
+        expect(rec_adv.warnings.join("\n")).to_contain("warning[SPL-PAT-001]")
+
+        val _s_default = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+        val err_deny = collect_module_typecheck_receipt_v1("receipt_pat001", hir, TypecheckPassSeverity.Deny)
+        val err_adv = collect_module_typecheck_receipt_v1("receipt_pat001", hir, TypecheckPassSeverity.Advisory)
+        expect(err_deny.errors.join("\n")).to_contain("error[SPL-PAT-001]")
+        expect(err_adv.errors.join("\n")).to_contain("error[SPL-PAT-001]")
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+
+        match option_shape_severity_verdict_v1("[typecheck] m: warning[SPL-PAT-001]: pattern `Ok(_)` expects Result<T, E>, found 'i64'"):
+            case OptionShapeSeverityVerdictV1.StandardSeverity: expect(true).to_equal(true)
+            case _: expect("mandatory").to_equal("standard")
+        match option_shape_severity_verdict_v1("[typecheck] m: error[SPL-PAT-001]: pattern `Ok(_)` expects Result<T, E>, found 'i64'"):
+            case OptionShapeSeverityVerdictV1.MandatoryError: expect(true).to_equal(true)
+            case _: expect("standard").to_equal("mandatory")
+
+    it "accepts unmonomorphized TypeParam, Projection, Never, and Option/Result-bearing Union while rejecting concrete non-Option/non-Result unions":
+        step("verify generic/projection/bottom/eligible-union scrutinees pass for Some/None and Ok/Err while non-Option/non-Result concrete and union scrutinees are refused")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
+        val gen_opt_src = "fn inspect_opt<T>(x: T) -> i64:\n    match x:\n        case Some(_): 1\n        case None: 2\n        case _: 0\n"
+        expect(simple_semantic_check_source(gen_opt_src, "gen_opt.spl").diagnostics.len()).to_equal(0)
+        val bad_opt_src = "fn reject_opt(x: i64) -> i64:\n    match x:\n        case Some(_): 1\n        case _: 0\n"
+        expect(simple_semantic_check_source(bad_opt_src, "bad_opt.spl").diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+
+        val gen_res_src = "fn inspect_res<T>(x: T) -> i64:\n    match x:\n        case Ok(_): 1\n        case Err(_): 2\n        case _: 0\n"
+        expect(simple_semantic_check_source(gen_res_src, "gen_res.spl").diagnostics.len()).to_equal(0)
+
+        var ctx = HmInferContext.new()
+        val sp = _sp()
+        val i_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val s_ty = HirType(kind: HirTypeKind.Str, span: sp)
+        val opt_s_ty = HirType(kind: HirTypeKind.Optional(s_ty), span: sp)
+        val res_ty = HirType(kind: HirTypeKind.Result(s_ty, i_ty), span: sp)
+        val tp_ty = HirType(kind: HirTypeKind.TypeParam("T", []), span: sp)
+        val proj_ty = HirType(kind: HirTypeKind.Projection(tp_ty, "Item"), span: sp)
+        val never_ty = HirType(kind: HirTypeKind.Never, span: sp)
+        val union_with_opt = HirType(kind: HirTypeKind.Union([i_ty, opt_s_ty]), span: sp)
+        val union_with_res = HirType(kind: HirTypeKind.Union([i_ty, res_ty]), span: sp)
+        val union_plain = HirType(kind: HirTypeKind.Union([i_ty, s_ty]), span: sp)
+        val err_owner = HirType(kind: HirTypeKind.Error, span: sp)
+
+        val pat_some = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", Some(HirPatternPayload.Tuple([HirPattern(kind: HirPatternKind.Binding(SymbolId(id: 920), false), has_type_: false, type_: err_owner, span: sp)]))), has_type_: false, type_: err_owner, span: sp)
+        val pat_none = HirPattern(kind: HirPatternKind.Enum(err_owner, "None", None), has_type_: false, type_: err_owner, span: sp)
+        val pat_ok = HirPattern(kind: HirPatternKind.Enum(err_owner, "Ok", Some(HirPatternPayload.Tuple([HirPattern(kind: HirPatternKind.Binding(SymbolId(id: 921), false), has_type_: false, type_: err_owner, span: sp)]))), has_type_: false, type_: err_owner, span: sp)
+        val pat_err = HirPattern(kind: HirPatternKind.Enum(err_owner, "Err", Some(HirPatternPayload.Tuple([HirPattern(kind: HirPatternKind.Binding(SymbolId(id: 922), false), has_type_: false, type_: err_owner, span: sp)]))), has_type_: false, type_: err_owner, span: sp)
+
+        expect(ctx.infer_pattern(pat_some, tp_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_none, proj_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_some, never_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_some, union_with_opt).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_ok, tp_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_err, proj_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_ok, never_ty).is_ok()).to_be(true)
+        expect(ctx.infer_pattern(pat_ok, union_with_res).is_ok()).to_be(true)
+
+        match ctx.infer_pattern(pat_some, union_plain):
+            case Err(e):
+                expect(e.message()).to_contain("error[SPL-PAT-001]")
+                expect(e.message()).to_contain("i64 | text")
+            case Ok(_):
+                expect("expected Some(_) on i64 | text union to fail").to_equal("")
+
+        match ctx.infer_pattern(pat_ok, union_plain):
+            case Err(e):
+                expect(e.message()).to_contain("error[SPL-PAT-001]")
+                expect(e.message()).to_contain("i64 | text")
+            case Ok(_):
+                expect("expected Ok(_) on i64 | text union to fail").to_equal("")
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+
+    it "auto-dereferences Ref, Isolated, Unique, and Shared wrappers for Option/Result patterns while rejecting wrapped non-Option/non-Result inner types":
+        step("verify capability and reference wrappers unwrap inner Option/Result payloads and still reject wrapped non-Option/non-Result inner types")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
+        var ctx = HmInferContext.new()
+        val sp = _sp()
+        val i_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val s_ty = HirType(kind: HirTypeKind.Str, span: sp)
+        val opt_i_ty = HirType(kind: HirTypeKind.Optional(i_ty), span: sp)
+        val res_i_ty = HirType(kind: HirTypeKind.Result(i_ty, s_ty), span: sp)
+        val err_owner = HirType(kind: HirTypeKind.Error, span: sp)
+
+        val opt_wrappers = [
+            HirType(kind: HirTypeKind.Ref(opt_i_ty, false), span: sp),
+            HirType(kind: HirTypeKind.Isolated(opt_i_ty), span: sp),
+            HirType(kind: HirTypeKind.Unique(opt_i_ty), span: sp),
+            HirType(kind: HirTypeKind.Shared(opt_i_ty), span: sp)
+        ]
+        var idx = 0
+        while idx < opt_wrappers.len():
+            val sym_id = 930 + idx
+            val bind_v = HirPattern(kind: HirPatternKind.Binding(SymbolId(id: sym_id), false), has_type_: false, type_: err_owner, span: sp)
+            val pat_some_v = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", Some(HirPatternPayload.Tuple([bind_v]))), has_type_: false, type_: err_owner, span: sp)
+            expect(ctx.infer_pattern(pat_some_v, opt_wrappers[idx]).is_ok()).to_be(true)
+            expect("{ctx.resolve(ctx.lookup(sym_id.to_text(), sp).unwrap()).kind}").to_contain("Int")
+            idx = idx + 1
+
+        val res_wrappers = [
+            HirType(kind: HirTypeKind.Ref(res_i_ty, false), span: sp),
+            HirType(kind: HirTypeKind.Isolated(res_i_ty), span: sp),
+            HirType(kind: HirTypeKind.Unique(res_i_ty), span: sp),
+            HirType(kind: HirTypeKind.Shared(res_i_ty), span: sp)
+        ]
+        var r_idx = 0
+        while r_idx < res_wrappers.len():
+            val sym_id = 940 + r_idx
+            val bind_v = HirPattern(kind: HirPatternKind.Binding(SymbolId(id: sym_id), false), has_type_: false, type_: err_owner, span: sp)
+            val pat_ok_v = HirPattern(kind: HirPatternKind.Enum(err_owner, "Ok", Some(HirPatternPayload.Tuple([bind_v]))), has_type_: false, type_: err_owner, span: sp)
+            expect(ctx.infer_pattern(pat_ok_v, res_wrappers[r_idx]).is_ok()).to_be(true)
+            expect("{ctx.resolve(ctx.lookup(sym_id.to_text(), sp).unwrap()).kind}").to_contain("Int")
+            r_idx = r_idx + 1
+
+        val bad_opt_wrappers = [
+            HirType(kind: HirTypeKind.Isolated(i_ty), span: sp),
+            HirType(kind: HirTypeKind.Unique(i_ty), span: sp),
+            HirType(kind: HirTypeKind.Shared(res_i_ty), span: sp)
+        ]
+        val pat_none = HirPattern(kind: HirPatternKind.Enum(err_owner, "None", None), has_type_: false, type_: err_owner, span: sp)
+        for bad_w in bad_opt_wrappers:
+            match ctx.infer_pattern(pat_none, bad_w):
+                case Err(e): expect(e.message()).to_contain("error[SPL-PAT-001]")
+                case Ok(_): expect("expected wrapped non-Option scrutinee to fail").to_equal("")
+
+        val bad_res_wrappers = [
+            HirType(kind: HirTypeKind.Isolated(i_ty), span: sp),
+            HirType(kind: HirTypeKind.Unique(s_ty), span: sp),
+            HirType(kind: HirTypeKind.Shared(opt_i_ty), span: sp)
+        ]
+        val pat_ok_wc = HirPattern(kind: HirPatternKind.Enum(err_owner, "Ok", Some(HirPatternPayload.Tuple([HirPattern(kind: HirPatternKind.Wildcard, has_type_: false, type_: err_owner, span: sp)]))), has_type_: false, type_: err_owner, span: sp)
+        for bad_rw in bad_res_wrappers:
+            match ctx.infer_pattern(pat_ok_wc, bad_rw):
+                case Err(e): expect(e.message()).to_contain("error[SPL-PAT-001]")
+                case Ok(_): expect("expected wrapped non-Result scrutinee to fail").to_equal("")
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+
+    it "accepts generic static Result calls, Result?? coalesce, pointer Result/Option params, and fn-param shadowing without SPL-PAT-001 false positives":
+        step("verify all 4 #22433 false-positive shapes pass cleanly under default-on SPL-PAT-001 while *i64 still rejects")
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
+        # 1. Static call on a generic class/struct returning Result<Ring<A, B>, text>
+        val generic_static_src = "class Ring<A, B>:\n    cap: i64\n    static fn create(n: i64) -> Result<Ring<A, B>, text>:\n        if n <= 0:\n            return Err(\"bad\")\n        Ok(Ring<A, B>(cap: n))\n\nfn main() -> i64:\n    match Ring<i64, text>.create(4):\n        case Ok(x): x.cap\n        case Err(_): 0\n"
+        # The result of a static call has no known type here, so the pattern rule stays silent.
+        val r1 = simple_semantic_check_source(generic_static_src, "generic_static_result.spl")
+        expect(r1.diagnostics.join("\n").contains("SPL-PAT-001")).to_equal(false)
+
+        # 2. Coalesce `opt() ?? conv()` (Result<i64, text>? ?? Result<i64, text>) and `if val r = opt(): match r:`
+        val coalesce_src = "fn opt() -> Result<i64, text>?:\n    Some(Ok(7))\n\nfn conv() -> Result<i64, text>:\n    Ok(9)\n\nfn use_coalesce() -> i64:\n    match opt() ?? conv():\n        case Ok(v): v\n        case Err(_): 0\n\nfn use_if_val() -> i64:\n    if val r = opt():\n        match r:\n            case Ok(v): v\n            case Err(_): 0\n    else:\n        0\n"
+        val r2 = simple_semantic_check_source(coalesce_src, "coalesce_result.spl")
+        expect(r2.diagnostics.join("\n")).to_equal("")
+
+        # 3. Pointer parameter `r: *Result<i64, text>` and `o: *Option<i64>`, plus negative `*i64` control
+        val ptr_ok_src = "fn f(r: *Result<i64, text>, o: *Option<i64>) -> i64:\n    val a = match r:\n        case Ok(v): v\n        case Err(_): 0\n    val b = match o:\n        case Some(w): w\n        case None: 0\n    a + b\n"
+        val r3 = simple_semantic_check_source(ptr_ok_src, "ptr_result_option.spl")
+        expect(r3.diagnostics.join("\n")).to_equal("")
+
+        val ptr_bad_src = "fn bad(p: *i64) -> i64:\n    match p:\n        case Ok(_): 1\n        case _: 0\n"
+        val r3_bad = simple_semantic_check_source(ptr_bad_src, "ptr_bad_int.spl")
+        expect(r3_bad.diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+
+        # 4. Function-typed parameter shadowing a global function of the same name returning non-Result
+        val shadow_fn_src = "fn helper() -> i64:\n    0\n\nfn caller(helper: fn() -> Result<i64, text>) -> i64:\n    match helper():\n        case Ok(v): v\n        case Err(_): 0\n"
+        val r4 = simple_semantic_check_source(shadow_fn_src, "shadow_fn_param.spl")
+        expect(r4.diagnostics.join("\n")).to_equal("")
+
+        val _s_restore = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+    it "accepts a match on a Result whose optional a check has narrowed, and static calls of optional result":
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? ""
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+        val arms = "            case Ok(v): return v\n            case Err(_): return 0\n"
+        val guarded = "fn f(r: Result<i64, text>?) -> i64:\n    if r.?:\n        match r:\n" + arms + "    0\n"
+        val called = "fn f(r: Result<i64, text>?) -> i64:\n    if r.is_some():\n        match r:\n" + arms + "    0\n"
+        val looped = "fn f(rs: [Result<i64, text>?]) -> i64:\n    for r in rs:\n        if r.is_none(): continue\n        match r:\n" + arms + "    0\n"
+        val loaded = "class Lib:\n    h: i64\n    static fn load(p: text) -> Lib?:\n        if p == \"\": return None\n        Lib(h: 1)\n\nfn f() -> i64:\n    val a = Lib.load(\"y\")\n    if a == nil: return 0\n    var l: Lib = a\n    l.h\n"
+        for src in [guarded, called, looped]:
+            expect(simple_semantic_check_source(src, "narrowed.spl").diagnostics.join("\n")).to_equal("")
+        # The binding of a static call is not checked against its declared `Lib?`: a program like this runs.
+        expect(simple_semantic_check_source(loaded, "loaded.spl").diagnostics.join("\n").contains("E-OPTION-INTO-PLAIN")).to_equal(false)
+        expect(simple_semantic_check_source(loaded, "loaded.spl").diagnostics.join("\n").contains("expected Lib")).to_equal(false)
+        val wrong = "fn f(r: i64?) -> i64:\n    if r.?:\n        match r:\n" + arms + "    0\n"
+        expect(simple_semantic_check_source(wrong, "narrowed_int.spl").diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+
+    it "accepts Ok/Err on an optional whose present value is a Result or has no known type":
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? ""
+        val _s0 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+        val arms = ":\n        case Ok(_): 1\n        case _: 3\n"
+        val accepted = [
+            "fn f(d: Dict) -> i64:\n    match d.get(\"a\")" + arms,
+            "fn f(k: i64) -> i64:\n    var xs = []\n    xs.push(Ok(k))\n    match xs.last()" + arms,
+            "fn f(x: any?) -> i64:\n    match x" + arms,
+            "fn f<T>(x: T?) -> i64:\n    match x" + arms,
+            "fn f(xs: [Result<i64, text>?]) -> i64:\n    match xs:\n        case [Ok(v)]: v\n        case _: 3\n",
+            "fn f(r: Result<Result<i64, text>?, text>) -> i64:\n    match r:\n        case Ok(Ok(v)): v\n        case _: 3\n"
+        ]
+        for src in accepted:
+            expect(simple_semantic_check_source(src, "optional_unknown.spl").diagnostics.join("\n").contains("SPL-PAT-001")).to_equal(false)
+        val refused = [
+            "fn f(xs: [text?]) -> i64:\n    match xs:\n        case [Ok(_)]: 1\n        case _: 3\n",
+            "fn f(d: Dict<text, i64>) -> i64:\n    match d.get(\"a\")" + arms
+        ]
+        for src in refused:
+            expect(simple_semantic_check_source(src, "optional_known.spl").diagnostics.join("\n")).to_contain("error[SPL-PAT-001]")
+        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)

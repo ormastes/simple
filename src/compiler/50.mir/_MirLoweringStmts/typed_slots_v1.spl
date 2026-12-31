@@ -1069,7 +1069,17 @@ impl MirLowering:
         self.outside_function_body = true
         val typed: HirExpr = if self.slot_holds_function_v1(declared) or self.slot_holds_any_key_dict_v1(declared) or self.slot_holds_u64_array_v1(declared): self.int_slot_value_v1(value, declared) else: value
         # `val G = if c: K else: nil` is a `T?` whose arms make the option.
-        val plain = if hir_type_is_scalar_option_v1(declared): self.lower_expr_for_slot(typed, declared) else: self.lower_expr(typed)
+        var adapted_outside_fn: LocalId? = None
+        match declared.kind:
+            case HirTypeKind.Function(_, _, _):
+                adapted_outside_fn = self.adapt_erased_typeparam_callable_local_v1(typed, declared)
+            case _: ()
+        val plain = if adapted_outside_fn.?:
+            adapted_outside_fn ?? LocalId(id: 0)
+        elif hir_type_is_scalar_option_v1(declared):
+            self.lower_expr_for_slot(typed, declared)
+        else:
+            self.lower_expr(typed)
         val lowered = self.module_slot_value_v1(plain, declared)
         self.outside_function_body = caller
         lowered
@@ -1819,6 +1829,9 @@ impl MirLowering:
                         match value.kind:
                             case HirExprKind.Lambda(_, _, _): return self.lower_expr_for_slot(value, present)
                             case _:
+                                val adapted_opt_fn: LocalId? = self.adapt_erased_typeparam_callable_local_v1(value, present)
+                                if adapted_opt_fn.?:
+                                    return adapted_opt_fn ?? LocalId(id: 0)
                                 if self.bound_untyped_lambda_symbol_v1(value, present) >= 0:
                                     return self.lower_expr_for_slot(value, present)
                 case _: ()
@@ -1926,6 +1939,10 @@ impl MirLowering:
                     thread_match_slot = true
                 case HirTypeKind.Tuple(_):
                     if self.native_trait_tuple_has_slot(declared):
+                        thread_cond_slot = true
+                        thread_match_slot = true
+                case HirTypeKind.Function(_, _, _):
+                    if lambda_abi_type_resolved(declared):
                         thread_cond_slot = true
                         thread_match_slot = true
                 case _: ()
