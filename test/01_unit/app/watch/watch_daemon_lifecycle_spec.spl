@@ -11,12 +11,14 @@ must be under build/smf, the only place smf_cached_admit_path looks.
 
 use std.spec.*
 use std.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.daemon_sdk.protocol.{write_daemon_request}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete, file_exists}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
 use std.daemon_sdk.types.{daemon_request_new}
 use app.watch.watcher.{FileSnapshot, diff_snapshots}
-use app.watch.watcher_daemon.{watcher_daemon_start}
+use app.watch.watcher_daemon.{watcher_daemon_start, watcher_daemon_stop}
 use compiler.driver.cache.cache_validator.{source_to_cache_path}
 use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
 use compiler.driver.watcher.smf_manifest.{load_smf_manifest_default_checked, smf_manifest_remove, save_smf_manifest}
@@ -77,6 +79,26 @@ describe "watch daemon requests":
         file_delete(smf)
         if val Ok(manifest) = load_smf_manifest_default_checked():
             val _ = save_smf_manifest(smf_manifest_remove(manifest, source), "build/smf/manifest.sdn")
+        val _ = dir_remove_all(DIR)
+
+    it "withdraws an unanswered stop request, and ignores one older than the daemon":
+        dir_create_all(DIR)
+        val config = private_config()
+        # A live process that is no daemon holds the lock: this one.
+        file_atomic_write(config.lock_path, "{getpid()}\n1\nowned_generation_v1: gone")
+        expect(watcher_daemon_stop(config, 100)).to_equal(false)
+        expect(dir_list(config.request_dir)).to_equal([])
+
+        # One left behind by a client that was killed.
+        var old = daemon_request_new(-1)
+        old.timestamp = 1
+        expect(write_daemon_request(old, config.request_dir) != "").to_equal(true)
+        file_delete(config.lock_path)
+        var daemon = watcher_daemon_start(config)
+        daemon.run_poll_cycle()
+        expect(daemon.is_running()).to_equal(true)
+        expect(dir_list(config.request_dir)).to_equal([])
+        daemon.shutdown()
         val _ = dir_remove_all(DIR)
 
 describe "diff_snapshots":

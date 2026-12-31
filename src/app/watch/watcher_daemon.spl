@@ -31,7 +31,9 @@ struct FileChangeEvent:
     path: text
     event_type: text
 use std.daemon_sdk.daemon.{DaemonRunner, daemon_runner_start}
-use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_response_new}
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_request_new, daemon_response_new}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.daemon_sdk.protocol.{daemon_request_path_for}
 # NOTE: module scope, not function scope. A function-body-scoped
 # `use <path>.{name}` is a silent no-op for symbol resolution.
 # See doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
@@ -40,7 +42,7 @@ use compiler.driver.watcher.watcher_client.{smf_generate_and_record_v1}
 use compiler.driver.watcher.smf_manifest.{SmfManifestEntry}
 use compiler.driver.watcher.smf_manifest.{load_smf_manifest_default_checked, smf_manifest_find}
 
-use std.io_runtime.{mkdir_p, time_now_unix_micros}
+use std.io_runtime.{file_delete, mkdir_p, time_now_unix_micros}
 # ============================================================================
 # Watcher Daemon
 # ============================================================================
@@ -54,6 +56,7 @@ class WatcherDaemon:
     lock_pid: i64
     running: bool
     stop_requested: bool
+    started_at: i64
 
 impl WatcherDaemon:
     fn is_running() -> bool:
@@ -106,7 +109,9 @@ impl WatcherDaemon:
         # daemon_stop of the daemon SDK sends kind -1. The runner still has to
         # publish the answer, so the stop itself waits for the end of the cycle.
         if req.kind == -1:
-            self.stop_requested = true
+            # One sent before this daemon started was meant for another.
+            if req.timestamp >= self.started_at:
+                self.stop_requested = true
             return daemon_response_new(req.id, 0)
         val wr = daemon_request_to_watcher(req)
         match wr.kind:
@@ -202,6 +207,7 @@ fn watcher_daemon_start(config: WatcherConfig) -> WatcherDaemon:
     mkdir_p(config.request_dir)
 
     val daemon_config = watcher_config_to_daemon(config)
+    val started_at = time_now_unix_micros()
     val runner = daemon_runner_start(daemon_config)
 
     val shb_config = ShbCacheConfig(cache_dir: config.shb_dir, enabled: true)
@@ -217,8 +223,23 @@ fn watcher_daemon_start(config: WatcherConfig) -> WatcherDaemon:
         file_snapshot: snapshot,
         lock_pid: runner.lock_pid,
         running: runner.is_running(),
-        stop_requested: false
+        stop_requested: false,
+        started_at: started_at
     )
+
+# Asks the daemon that holds the lock to stop. False when it does not answer
+# in time: it is busy, or the lock names a process that is no daemon. The
+# request is then withdrawn, so that no later daemon finds it.
+fn watcher_daemon_stop(config: WatcherConfig, timeout_ms: i64) -> bool:
+    val client = watcher_config_to_daemon(config)
+    val request_id = daemon_submit(daemon_request_new(-1), client)
+    if request_id == "":
+        return false
+    if daemon_poll_result(request_id, client, timeout_ms).request_id != "":
+        return true
+    val _ = file_delete(daemon_request_path_for(request_id, client.request_dir))
+    # It may have answered just before that.
+    daemon_poll_result(request_id, client, 0).request_id != ""
 
 fn watcher_daemon_shutdown(daemon: WatcherDaemon):
     daemon.shutdown()
