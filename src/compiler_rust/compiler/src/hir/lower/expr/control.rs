@@ -1104,10 +1104,14 @@ impl Lowerer {
     ///
     /// Left as it is, so the caller refuses it (E1003): nil or nothing, a
     /// number for `bool`, an optional for a result that is not that optional.
+    /// Also another type argument (`Result<i64, text>` for `Result<text, text>`,
+    /// see `type_arguments_conflict`), and any other `Result` in an `early`
+    /// return: only a `?` is judged by its error type alone.
     pub(in crate::hir::lower) fn lambda_result_value(
         &mut self,
         expr: HirExpr,
         expected: TypeId,
+        early: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         let mut expr = self.narrowed_value_for_slot(expr, expected, ctx);
@@ -1125,6 +1129,8 @@ impl Lowerer {
         if matches!(found, TypeId::NIL | TypeId::VOID)
             || (slot == TypeId::BOOL && number(found))
             || self.is_option_type(found)
+            || self.type_arguments_conflict(slot, found, 0)
+            || (early && matches!(self.module.types.get(found), Some(HirType::Enum { name, .. }) if name == "Result"))
             || !(self.hir_types_compatible(slot, found) || self.is_single_char_literal_for_char(slot, &expr))
         {
             return Ok(expr);
@@ -1142,6 +1148,43 @@ impl Lowerer {
             kind: HirExprKind::Block(vec![HirStmt::Expr(expr)]),
             ty: expected,
         })
+    }
+
+    /// Whether two types of the same shape are known to hold different types:
+    /// `G<i64>` and `G<text>`, `Dict<text, i64>` and `Dict<text, f64>`. Nothing
+    /// converts the contents, so the slot would read them as the wrong type. An
+    /// open or erased argument (`any`) is no conflict.
+    fn type_arguments_conflict(&self, a: TypeId, b: TypeId, depth: usize) -> bool {
+        let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
+            return false;
+        };
+        if a == b || depth > 16 || matches!(ta, HirType::Any) || matches!(tb, HirType::Any) {
+            return false;
+        }
+        let differ = |x: &TypeId, y: &TypeId| self.type_arguments_conflict(*x, *y, depth + 1);
+        match (ta, tb) {
+            (HirType::Array { size: Some(0), .. }, _) | (_, HirType::Array { size: Some(0), .. }) => false,
+            (HirType::Array { element: x, .. }, HirType::Array { element: y, .. }) => differ(x, y),
+            (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
+                differ(ka, kb) || differ(va, vb)
+            }
+            (HirType::Tuple(xs), HirType::Tuple(ys)) => xs.iter().zip(ys).any(|(x, y)| differ(x, y)),
+            (HirType::Function { params: xs, ret: x }, HirType::Function { params: ys, ret: y }) => {
+                xs.iter().zip(ys).any(|(x, y)| differ(x, y)) || differ(x, y)
+            }
+            (HirType::Pointer { inner: x, .. }, HirType::Pointer { inner: y, .. }) => differ(x, y),
+            (HirType::Struct { type_bindings: xs, .. }, HirType::Struct { type_bindings: ys, .. })
+            | (HirType::Enum { type_bindings: xs, .. }, HirType::Enum { type_bindings: ys, .. }) => {
+                xs.iter().any(|(name, x)| ys.get(name).is_some_and(|y| differ(x, y)))
+            }
+            // A scalar in a container is not converted.
+            (HirType::Int { .. } | HirType::Float { .. } | HirType::Bool | HirType::Char | HirType::String, _)
+                if depth > 0 =>
+            {
+                !self.fn_positions_unify(a, b)
+            }
+            _ => false,
+        }
     }
 
     /// Whether an explicit early `return` of type `ret_ty` inside a lambda
@@ -2129,7 +2172,7 @@ impl Lowerer {
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
         let body_result = body_result.and_then(|expr| match lambda_body_expected {
-            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, ctx),
+            Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
             None => Ok(expr),
         });
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
@@ -5328,7 +5371,7 @@ impl Lowerer {
                     self.expected_target_type = prev_expected;
                     let lowered = res?;
                     let lowered = match lambda_expected {
-                        Some(expected_ret) => self.lambda_result_value(lowered, expected_ret, ctx)?,
+                        Some(expected_ret) => self.lambda_result_value(lowered, expected_ret, true, ctx)?,
                         None => lowered,
                     };
                     let ty = lowered.ty;
