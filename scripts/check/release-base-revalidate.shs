@@ -554,7 +554,11 @@ validate_round() {
     # from the candidate only after its permission check; that check is not
     # reproduced here, so a merge that changes it against the live tip is
     # refused rather than judged with the wrong manifest.
-    if awk '{ p = $0; sub(/^[^\t]*\t/, "", p); if (p ~ /^config\/check\/bootstrap_protected_scripts/) { hit = 1; exit 0 } } END { exit !hit }' "$WORK/diff.raw"; then
+    # git selects the paths, here and for the two lists below: --raw quotes an
+    # odd name, and an error of the filter must not read as "not changed".
+    git diff --raw --no-renames "$RV_LIVE" "$RV_MERGE" -- ':(top)config/check/bootstrap_protected_scripts*' > "$WORK/protected.raw" ||
+        refuse "could not tell whether the merge changes config/check/bootstrap_protected_scripts* against live base $RV_LIVE"
+    if [ -s "$WORK/protected.raw" ]; then
         refuse "the merge changes config/check/bootstrap_protected_scripts* against live base $RV_LIVE; its permission check is not re-run here"
     fi
     drop_worktree
@@ -583,10 +587,10 @@ validate_round() {
         refuse "cannot read doc/08_tracking/todo/todo_db.sdn of the merge with live base $RV_LIVE"
     # Same scope as the seal step: this gate answers "nothing was checked" for
     # a merge that modifies or deletes no bug record.
-    vr_bugs=$(awk '{ p = $0; sub(/^[^\t]*\t/, "", p); st = substr($5, 1, 1); if ((st == "M" || st == "D" || st == "T") && p ~ /^doc\/08_tracking\/bug\/.*\.md$/) print p }' "$WORK/diff.raw") ||
+    vr_bugs=$(git diff --name-only --no-renames --diff-filter=MDT "$RV_LIVE" "$RV_MERGE" -- ':(top)doc/08_tracking/bug/*.md') ||
         refuse "could not list the bug records the merge changes"
     # A second seal that is already on the live tip is not this PR's fault.
-    vr_todo=$(awk '{ p = $0; sub(/^[^\t]*\t/, "", p); if (p == "doc/08_tracking/todo/todo_db.sdn" || p ~ /^doc\/08_tracking\/todo\/.*\.csm$/) print p }' "$WORK/diff.raw") ||
+    vr_todo=$(git diff --name-only --no-renames "$RV_LIVE" "$RV_MERGE" -- ':(top)doc/08_tracking/todo/todo_db.sdn' ':(top)doc/08_tracking/todo/*.csm') ||
         refuse "could not list the todo seals the merge changes"
     say "  merge $RV_MERGE (tree $RV_TREE) built; elapsed:$vr_laps"
     vr_range="$RV_LIVE..$RV_MERGE"
@@ -1317,6 +1321,28 @@ selftest() {
         st_run "$d" "$d/work"; rc=$?
         st_expect "the PR changes protected bootstrap data" "$d" "$rc" 1 "changes config/check/bootstrap_protected_scripts* against live base"
     }
+    st_c16_proterr() {
+        st_fixture "$d" && st_pr_add "$d" 'echo x > config/check/bootstrap_protected_scripts.sdn' &&
+            st_move "$d" unrelated 'echo other > src/c.txt' && mkdir "$d/shim" || return 1
+        # The tool that looks for the protected paths fails: that is not "unchanged".
+        for st_t in awk git; do
+            printf '#!/bin/sh\ncase "$*" in *config*check*bootstrap_protected_scripts*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v "$st_t")" > "$d/shim/$st_t" &&
+                chmod +x "$d/shim/$st_t" || return 1
+        done
+        ( PATH="$d/shim:$PATH"; st_run "$d" "$d/work" ); rc=$?
+        st_expect "the protected bootstrap check itself fails" "$d" "$rc" 1 "FAIL — could not tell whether the merge changes config/check/bootstrap_protected_scripts*"
+    }
+    st_c16_bugq() {
+        st_fixture "$d" && st_move "$d" record 'printf "a\nb\n" > "doc/08_tracking/bug/a\"b.md"' || return 1
+        ( cd "$d/peer" && git checkout -q pr && st_git merge -q -m sync release/fixture &&
+            git checkout release/fixture -- doc/08_tracking/bug/rec.md && git rm -q 'doc/08_tracking/bug/a"b.md' &&
+            st_git commit -qm del && git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
+        rm -rf "$d/work"
+        st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
+        st_move "$d" trip 'mkdir -p trip && echo x > trip/check-bug-records-not-truncated.shs' || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "the PR deletes only a bug record with a quote in its name" "$d" "$rc" 1 "tripped" "gate bug-records(exit 1) failed on the merge with live base"
+    }
     st_c16_sparse() {
         st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         git -C "$d/work" sparse-checkout set --cone scripts config doc >/dev/null 2>&1 || return 1
@@ -1428,6 +1454,9 @@ selftest() {
     st_spawn 15_kind st_c15_kind
     # 16. protected bootstrap data; sparse clone.
     st_spawn 16_prot st_c16_prot
+    st_spawn 16_proterr st_c16_proterr
+    # Windows has no file name with a quote.
+    [ "${OS:-}" = Windows_NT ] || st_spawn 16_bugq st_c16_bugq
     st_spawn 16_sparse st_c16_sparse
     # 17. workflow step, when present beside this script.
     st_wf="$st_self_dir/../../.github/workflows/required-gates.yml"
@@ -1446,6 +1475,11 @@ selftest() {
     done
     ST_COUNT=0
     ST_FAIL=0
+    # Every check runs: a case that is not started, or stops early, is no pass.
+    # Change the number together with the cases.
+    ST_WANT=85
+    [ -f "$st_wf" ] || ST_WANT=$((ST_WANT - 3))
+    [ "${OS:-}" != Windows_NT ] || ST_WANT=$((ST_WANT - 1))
     for _sn in $ST_CASE_NAMES; do
         [ -f "$st_root/c_$_sn.log" ] && cat "$st_root/c_$_sn.log"
         if [ ! -f "$st_root/c_$_sn.stats" ]; then
@@ -1467,6 +1501,7 @@ selftest() {
         echo "FAIL — $ST_FAIL of $ST_COUNT selftest check(s) failed"
         return 1
     fi
+    [ "$ST_COUNT" -eq "$ST_WANT" ] || { echo "FAIL — $ST_COUNT selftest check(s) ran, wanted $ST_WANT"; return 1; }
     echo "PASS — $ST_COUNT selftest check(s) passed"
 }
 
