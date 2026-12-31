@@ -323,3 +323,46 @@ describe "github_adapter_v1 disabled-by-default curated publication":
                 expect(github_target_state_parse("verified_closed").unwrap() == GitHubTargetStateV1.VerifiedClosed).to_equal(true)
             case _:
                 expect("not_update").to_equal("UpdateTransition")
+
+describe "GitHub adapter secret masking around removed characters":
+    it "publishes no token split by a newline or hidden character in any one-line field":
+        # @req REPORT-04
+        val token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        val head = "ghp_abcdefghijklmnop"
+        val tail = "qrstuvwxyz0123456789"
+        val policy = GitHubPolicyV1(mode: GitHubPublishModeV1.DryRun, repo: GitHubRepoSlugV1(value: "org/simple"), label_prefix: "simple-incident")
+        # Split; glued to a word in front; both; first half long enough to be masked alone.
+        for bad in [head + "\n" + tail, head + "\u{2800}" + tail, head + "\u{1D173}" + tail, "word\n" + token,
+            "word\u{200B}" + token, "word\n" + head + "\r" + tail, token + "\n" + tail, "[REDACTED]\n" + tail]:
+            var input = _make_input(GitHubTargetStateV1.Open, bad)
+            input.title = bad
+            input.summary = "plain"
+            input.component = IncidentComponentV1(value: bad)
+            input.normalized_frames = [bad]
+            input.evidence_lines = ["Build: " + bad]
+            match github_plan_publication_v1(policy, input):
+                case GitHubReconcileActionV1.DryRunPreview(draft):
+                    expect(draft.title).to_equal("[REDACTED LINE]")
+                    expect(draft.body).to_contain("- Component: `[REDACTED LINE]`\n")
+                    expect(draft.body).to_contain("- Regression Test: `[REDACTED LINE]`\n")
+                    expect(draft.body).to_contain("### Normalized Frames\n- `[REDACTED LINE]`\n")
+                    expect(draft.body).to_contain("### Curated Evidence\n- [REDACTED LINE]\n")
+                    expect(draft.body.contains(head)).to_equal(false)
+                    expect(draft.body.contains(tail)).to_equal(false)
+                case _:
+                    expect("not_preview").to_equal("DryRunPreview")
+
+    it "withholds a summary whose hidden character touches a secret, and joins harmless text":
+        # @req REPORT-04
+        val policy = GitHubPolicyV1(mode: GitHubPublishModeV1.DryRun, repo: GitHubRepoSlugV1(value: "org/simple"), label_prefix: "simple-incident")
+        for pair in [("ok\nword\u{200B}ghp_abcdefghijklmnopqrstuvwxyz0123456789", "[REDACTED LINE]"),
+            ("two\u{2800} parts\nnext\r\nlast", "two parts\nnext\nlast")]:
+            var input = _make_input(GitHubTargetStateV1.Open, "")
+            input.summary = pair.0
+            input.component = IncidentComponentV1(value: "compiler\n.execir")
+            match github_plan_publication_v1(policy, input):
+                case GitHubReconcileActionV1.DryRunPreview(draft):
+                    expect(draft.body).to_contain("- Component: `compiler.execir`\n")
+                    expect(draft.body).to_contain("- State: `open`\n\n" + pair.1 + "\n\n### Normalized Frames\n")
+                case _:
+                    expect("not_preview").to_equal("DryRunPreview")
