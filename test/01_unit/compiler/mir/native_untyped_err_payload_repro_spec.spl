@@ -1,0 +1,58 @@
+# Reproducer spec for native_untyped_err_payload_takes_module_mark_2026-12-31.
+#
+# `val r = [mk(n)].first() ?? None` with `mk(n) -> Result<i64, text>?` in a
+# module that also builds a record `Err(P(...))`: before the fix, `r` carried
+# no type so `case Err(e):` read the module-wide `enum_payload_struct_names`
+# mark and printed `err <address>` instead of `err bad`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "untyped_err_repro.spl", "untyped_err_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("untyped_err_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "native_untyped_err_payload_takes_module_mark_2026-12-31 reproducer":
+    it "prints err bad instead of a pointer address natively when a module also has a record Err":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val src = file_read("test/fixtures/native/optional_enum_join/open_payload_mark.spl")
+        val out = native_program_output(src, "native_untyped_err_payload_repro")
+        expect(out).to_equal("method: ok 11 | err bad | none\ntrue\ny\n")
+
+    it "matches the same output in the self-hosted HIR interpreter":
+        val src = """
+struct P:
+    a: i64
+    t: text
+fn mk(n: i64) -> Result<i64, text>?:
+    if n == 1: return Some(Ok(11))
+    if n == 2: return Some(Err("bad"))
+    None
+fn rp(n: i64) -> Result<P, P>:
+    if n == 1: Ok(P(a: 7, t: "x")) else: Err(P(a: 8, t: "y"))
+fn third(n: i64) -> text:
+    match rp(n):
+        case Ok(p): "{p.a}"
+        case Err(q): "{q.t}"
+fn methodc(n: i64) -> text:
+    val r = [mk(n)].first() ?? None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case _: "none"
+fn main() -> text:
+    "method: {methodc(1)} | {methodc(2)} | {methodc(3)} | {third(2)}"
+"""
+        expect(run_interp_output(src)).to_equal("method: ok 11 | err bad | none | y")
