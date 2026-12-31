@@ -532,12 +532,11 @@ impl<'a> MirLowerer<'a> {
             index_ty = TypeId::I64;
         }
         let by_position = self.is_indexed_by_position(recovered_receiver_ty.unwrap_or(receiver_ty));
-        // A loop bound has already proved that the index is below the length, on
-        // Cranelift by an unsigned compare (`loop_len_bound_proof`;
-        // `codegen/instr/core.rs`). LLVM compares signed (own bug row).
-        if by_position && !has_loop_len_bound {
-            index_reg = self.position_of_index(index, index_ty, index_reg)?;
-        }
+        // Only out-of-line runtime calls that take a signed position need
+        // `position_of_index` (and even then only when a loop bound has not
+        // already proved `0 <= index < len`). Inlined array readers compare
+        // unsigned (`UnsignedLessThan`) directly when stamped `TypeId::U64`.
+        // Bug: seed_u64_index_costs_four_instructions_per_loop_turn_2026-12-24
         // Mirror `receiver_is_array` (and Dict #117): test the ANY-recovered
         // type, not the raw `receiver_ty`. When `[u8]`/`[u32]`/`[u64]` erases
         // to ANY across extern facades, the raw ty is ANY and these typed
@@ -604,6 +603,11 @@ impl<'a> MirLowerer<'a> {
             });
 
         let raw_result = if is_tuple {
+            let index_reg = if by_position && !has_loop_len_bound {
+                self.position_of_index(index, index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             // Use rt_tuple_get(tuple_rv, index_u64) for tuples
             let target = CallTarget::from_name("rt_tuple_get");
             self.with_func(|func, current_block| {
@@ -635,6 +639,11 @@ impl<'a> MirLowerer<'a> {
             // literal in a struct field) read as packed bytes returned slot-word
             // bytes. Bug: jit_hoisted_u8_data_ptr_ignores_slot_layout_2026-10-19.
             let u8_data_ptr = self.active_array_u8_data_ptr(receiver, index);
+            let index_reg = if u8_data_ptr.is_none() && !has_loop_len_bound {
+                self.stamp_unsigned_index(index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             return self.with_func(|func, current_block| {
                 let raw_byte = func.new_vreg();
                 let narrowed = func.new_vreg();
@@ -673,6 +682,11 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U64
             )
         {
+            let index_reg = if hoisted_data_ptr.is_none() && !has_loop_len_bound {
+                self.stamp_unsigned_index(index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             return self.with_func(|func, current_block| {
                 let raw_word = func.new_vreg();
                 let narrowed = func.new_vreg();
@@ -721,6 +735,7 @@ impl<'a> MirLowerer<'a> {
             } else {
                 receiver_reg
             };
+            let index_reg = self.stamp_unsigned_index(index_ty, index_reg)?;
             return self.with_func(|func, current_block| {
                 let raw_word = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -755,6 +770,11 @@ impl<'a> MirLowerer<'a> {
             } else {
                 receiver_reg
             };
+            let index_reg = if by_position && !has_loop_len_bound {
+                self.position_of_index(index, index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             return self.with_func(|func, current_block| {
                 let raw_f64 = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -778,6 +798,11 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U64
             )
         {
+            let index_reg = if hoisted_data_ptr.is_none() && !has_loop_len_bound {
+                self.stamp_unsigned_index(index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             return self.with_func(|func, current_block| {
                 let raw_word = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -816,6 +841,7 @@ impl<'a> MirLowerer<'a> {
             // HIR already proved this receiver is an array, so avoid the
             // generic collection dispatcher and boxed-index path.
             let receiver_reg = self.array_handle_for_generic_get(receiver, receiver_reg, hoisted_data_ptr)?;
+            let index_reg = self.stamp_unsigned_index(index_ty, index_reg)?;
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -831,6 +857,11 @@ impl<'a> MirLowerer<'a> {
                 dest
             })?
         } else {
+            let index_reg = if by_position && !has_loop_len_bound {
+                self.position_of_index(index, index_ty, index_reg)?
+            } else {
+                index_reg
+            };
             // Box the index as RuntimeValue if it's a native type
             let boxed_index = {
                 let needs_int_boxing = receiver_is_array

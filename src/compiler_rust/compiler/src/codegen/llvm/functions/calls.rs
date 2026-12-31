@@ -713,6 +713,7 @@ impl LlvmBackend {
         dest: Option<crate::mir::VReg>,
         args: &[crate::mir::VReg],
         vreg_map: &mut VRegMap,
+        vreg_types: &super::VRegTypes,
         builder: &Builder<'static>,
         trusted_array: bool,
     ) -> Result<bool, CompileError> {
@@ -799,25 +800,34 @@ impl LlvmBackend {
             .map_err(|e| crate::error::factory::llvm_build_failed("bytes len load", &e))?
             .into_int_value();
         let zero = i64_type.const_zero();
-        let index_is_negative = builder
-            .build_int_compare(IntPredicate::SLT, index, zero, "bytes_index_negative")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes index compare", &e))?;
-        let negative_index = builder
-            .build_int_add(len, index, "bytes_negative_index")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes negative index", &e))?;
-        let normalized_index = builder
-            .build_select(index_is_negative, negative_index, index, "bytes_index")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes index select", &e))?
-            .into_int_value();
-        let ge_zero = builder
-            .build_int_compare(IntPredicate::SGE, normalized_index, zero, "bytes_ge_zero")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes ge zero", &e))?;
-        let lt_len = builder
-            .build_int_compare(IntPredicate::SLT, normalized_index, len, "bytes_lt_len")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes lt len", &e))?;
-        let in_bounds = builder
-            .build_and(ge_zero, lt_len, "bytes_in_bounds")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes bounds and", &e))?;
+        let index_is_unsigned = super::vreg_is_signed(vreg_types, args[1]) == Some(false);
+        let (normalized_index, in_bounds) = if index_is_unsigned {
+            let lt_len = builder
+                .build_int_compare(IntPredicate::ULT, index, len, "bytes_ult_len")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes ult len", &e))?;
+            (index, lt_len)
+        } else {
+            let index_is_negative = builder
+                .build_int_compare(IntPredicate::SLT, index, zero, "bytes_index_negative")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes index compare", &e))?;
+            let negative_index = builder
+                .build_int_add(len, index, "bytes_negative_index")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes negative index", &e))?;
+            let normalized_index = builder
+                .build_select(index_is_negative, negative_index, index, "bytes_index")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes index select", &e))?
+                .into_int_value();
+            let ge_zero = builder
+                .build_int_compare(IntPredicate::SGE, normalized_index, zero, "bytes_ge_zero")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes ge zero", &e))?;
+            let lt_len = builder
+                .build_int_compare(IntPredicate::SLT, normalized_index, len, "bytes_lt_len")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes lt len", &e))?;
+            let in_bounds = builder
+                .build_and(ge_zero, lt_len, "bytes_in_bounds")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes bounds and", &e))?;
+            (normalized_index, in_bounds)
+        };
         builder
             .build_conditional_branch(in_bounds, load_block, done_block)
             .map_err(|e| crate::error::factory::llvm_build_failed("bytes bounds branch", &e))?;
@@ -1649,6 +1659,7 @@ impl LlvmBackend {
         dest: Option<crate::mir::VReg>,
         args: &[crate::mir::VReg],
         vreg_map: &mut VRegMap,
+        vreg_types: &super::VRegTypes,
         builder: &Builder<'static>,
         trusted_array: bool,
     ) -> Result<bool, CompileError> {
@@ -1735,25 +1746,34 @@ impl LlvmBackend {
             .map_err(|e| crate::error::factory::llvm_build_failed("bytes set len load", &e))?
             .into_int_value();
         let zero = i64_type.const_zero();
-        let index_is_negative = builder
-            .build_int_compare(IntPredicate::SLT, index, zero, "bytes_set_index_negative")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set index compare", &e))?;
-        let negative_index = builder
-            .build_int_add(len, index, "bytes_set_negative_index")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set negative index", &e))?;
-        let normalized_index = builder
-            .build_select(index_is_negative, negative_index, index, "bytes_set_index")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set index select", &e))?
-            .into_int_value();
-        let ge_zero = builder
-            .build_int_compare(IntPredicate::SGE, normalized_index, zero, "bytes_set_ge_zero")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set ge zero", &e))?;
-        let lt_len = builder
-            .build_int_compare(IntPredicate::SLT, normalized_index, len, "bytes_set_lt_len")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set lt len", &e))?;
-        let in_bounds = builder
-            .build_and(ge_zero, lt_len, "bytes_set_in_bounds")
-            .map_err(|e| crate::error::factory::llvm_build_failed("bytes set bounds and", &e))?;
+        let index_is_unsigned = super::vreg_is_signed(vreg_types, args[1]) == Some(false);
+        let (normalized_index, in_bounds) = if index_is_unsigned {
+            let lt_len = builder
+                .build_int_compare(IntPredicate::ULT, index, len, "bytes_set_ult_len")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set ult len", &e))?;
+            (index, lt_len)
+        } else {
+            let index_is_negative = builder
+                .build_int_compare(IntPredicate::SLT, index, zero, "bytes_set_index_negative")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set index compare", &e))?;
+            let negative_index = builder
+                .build_int_add(len, index, "bytes_set_negative_index")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set negative index", &e))?;
+            let normalized_index = builder
+                .build_select(index_is_negative, negative_index, index, "bytes_set_index")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set index select", &e))?
+                .into_int_value();
+            let ge_zero = builder
+                .build_int_compare(IntPredicate::SGE, normalized_index, zero, "bytes_set_ge_zero")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set ge zero", &e))?;
+            let lt_len = builder
+                .build_int_compare(IntPredicate::SLT, normalized_index, len, "bytes_set_lt_len")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set lt len", &e))?;
+            let in_bounds = builder
+                .build_and(ge_zero, lt_len, "bytes_set_in_bounds")
+                .map_err(|e| crate::error::factory::llvm_build_failed("bytes set bounds and", &e))?;
+            (normalized_index, in_bounds)
+        };
         builder
             .build_conditional_branch(in_bounds, store_block, done_block)
             .map_err(|e| crate::error::factory::llvm_build_failed("bytes set bounds branch", &e))?;
@@ -2044,11 +2064,13 @@ impl LlvmBackend {
         .then_some("rt_string_bytes");
 
         if sffi_name == "rt_typed_bytes_u8_at"
-            && self.compile_inline_bytes_u8_at(dest, args, vreg_map, builder, true)?
+            && self.compile_inline_bytes_u8_at(dest, args, vreg_map, vreg_types, builder, true)?
         {
             return Ok(());
         }
-        if sffi_name == "rt_bytes_u8_at" && self.compile_inline_bytes_u8_at(dest, args, vreg_map, builder, false)? {
+        if sffi_name == "rt_bytes_u8_at"
+            && self.compile_inline_bytes_u8_at(dest, args, vreg_map, vreg_types, builder, false)?
+        {
             return Ok(());
         }
         if sffi_name == "rt_typed_bytes_u32_le_at"
@@ -2099,11 +2121,13 @@ impl LlvmBackend {
             return Ok(());
         }
         if sffi_name == "rt_typed_bytes_u8_set"
-            && self.compile_inline_bytes_u8_set(dest, args, vreg_map, builder, true)?
+            && self.compile_inline_bytes_u8_set(dest, args, vreg_map, vreg_types, builder, true)?
         {
             return Ok(());
         }
-        if sffi_name == "rt_bytes_u8_set" && self.compile_inline_bytes_u8_set(dest, args, vreg_map, builder, false)? {
+        if sffi_name == "rt_bytes_u8_set"
+            && self.compile_inline_bytes_u8_set(dest, args, vreg_map, vreg_types, builder, false)?
+        {
             return Ok(());
         }
 
@@ -2946,6 +2970,43 @@ impl LlvmBackend {
             let val = self.get_vreg(arg, vreg_map)?;
             let casted = self.coerce_value_to_type(val, Some(i64_type.into()), builder)?;
             raw_arg_vals.push(casted.into_int_value());
+        }
+
+        // Non-inlined position-indexed array runtime calls take a signed `int64_t`
+        // index (where negative values count from the end). MIR skips
+        // `position_of_index` for calls that Cranelift inlines with an unsigned
+        // bounds check; when LLVM emits those as C runtime calls instead, clamp
+        // a u64 index >= 2^60 past the end here so it never wraps negative.
+        if matches!(
+            sffi_name,
+            "rt_typed_words_u32_at"
+                | "rt_typed_words_u64_at"
+                | "rt_typed_words_i64_at"
+                | "rt_array_get"
+                | "rt_array_get_text"
+                | "rt_typed_words_u32_set"
+                | "rt_typed_words_u64_set"
+                | "rt_array_set"
+                | "rt_array_set_text"
+        ) && args.len() >= 2
+            && vreg_types.get(&args[1]).copied() == Some(crate::hir::TypeId::U64)
+        {
+            if let Some(idx) = raw_arg_vals.get_mut(1) {
+                let below = i64_type.const_int((1u64 << 60) - 1, false);
+                let low = builder
+                    .build_and(*idx, below, "u64_pos_low")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("u64 pos low", &e))?;
+                let moved = builder
+                    .build_right_shift(*idx, i64_type.const_int(4, false), false, "u64_pos_shr")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("u64 pos shr", &e))?;
+                let high = i64_type.const_int(0xFu64 << 56, false);
+                let top = builder
+                    .build_and(moved, high, "u64_pos_top")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("u64 pos top", &e))?;
+                *idx = builder
+                    .build_or(low, top, "u64_pos")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("u64 pos or", &e))?;
+            }
         }
 
         // Native scalar booleans are raw 0/1, while values obtained from a

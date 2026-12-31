@@ -7552,6 +7552,32 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Stamp a `u64` index VReg with `TypeId::U64` via an identity `MirInst::Cast`
+    /// (zero machine instructions in Cranelift and LLVM).
+    ///
+    /// Inlined array readers and writers dispatch unsigned bounds checks on
+    /// `vreg_types[index]`, whereas `ConstInt` (e.g. `18446744073709551615u64`),
+    /// constant-folded `BinOp`s (`0u64 - 1u64`), and opaque call results do not
+    /// carry `TypeId::U64` in `build_vreg_types`. Stamping here guarantees the
+    /// backend uses `UnsignedLessThan` / `icmp ult` for every `u64` index without
+    /// emitting `position_of_index`'s 4-instruction bit-twiddle.
+    /// Bug: seed_u64_index_costs_four_instructions_per_loop_turn_2026-12-24
+    pub(super) fn stamp_unsigned_index(&mut self, ty: TypeId, reg: VReg) -> MirLowerResult<VReg> {
+        if ty != TypeId::U64 {
+            return Ok(reg);
+        }
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                dest,
+                source: reg,
+                from_ty: TypeId::U64,
+                to_ty: TypeId::U64,
+            });
+            dest
+        })
+    }
+
     /// Whether a value of `ty` can never be a position in an array. The
     /// runtime has no way to report such an index: it would store nothing.
     pub(super) fn cannot_be_position(&self, ty: TypeId) -> bool {
