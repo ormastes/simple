@@ -1032,8 +1032,9 @@ impl MirToLlvm:
         true
 
     me llvm_intrinsic_impl(dest: LocalId?, name: text, args: [MirOperand]):
-        # Dispatch cipher intrinsics to real LLVM x86 intrinsics.
-        # Falls back to __simple_intrinsic_<name> for unknown names.
+        # Dispatch cipher, bitmanip, advisory hint, and bounds-check intrinsics.
+        # Unknown intrinsic names fail closed with codegen_error instead of
+        # emitting calls to undeclared @__simple_intrinsic_<name> symbols.
         match name:
             case "__simple_ssa_phi":
                 if not self.emit_ssa_phi_intrinsic(dest, args):
@@ -1137,14 +1138,22 @@ impl MirToLlvm:
                         self.builder.emit("  {bm_dest_name} = add {bm_ret_ty} {bm_conv}, 0")
                 self.value_types[bm_dest_name] = bm_ret_ty
                 self.defined_locals[bm_dest_id] = true
+            case "bulk_copy_hint" | "bulk_fill_hint" | "bulk_cmp_hint" | "endian_load_hint" | "endian_store_hint":
+                # Advisory markers from OptimizationPasses/io_passes.spl that
+                # preserve all original GEP/Load/Store instructions; lower as a
+                # no-op comment instead of calling an undeclared runtime symbol.
+                self.builder.emit("  ; advisory intrinsic hint: {name}")
             case _:
-                # Generic fallback: forward to runtime stub. The stub is
-                # declared with i64 params, so COERCE each operand to i64
-                # (sext/zext/trunc) via value_as_type — hardcoding `"i64 " +
-                # value` emitted `i64 %lN` for an i32-typed operand (e.g. an
-                # `i32` loop counter used as a bounds_check index), which llc
-                # rejects ("defined with type 'i32' but expected 'i64'",
-                # native_i32_index_bounds_check 2026-07-23).
+                if name != "bounds_check" and name != "index_check":
+                    self.codegen_error("unknown MIR intrinsic '{name}' has no LLVM backend lowering")
+                    return
+                # Bounds/index check lowering: the runtime helper takes i64
+                # params, so COERCE each operand to i64 (sext/zext/trunc) via
+                # value_as_type — hardcoding `"i64 " + value` emitted `i64 %lN`
+                # for an i32-typed operand (e.g. an `i32` loop counter used as a
+                # bounds_check index), which llc rejects ("defined with type
+                # 'i32' but expected 'i64'", native_i32_index_bounds_check
+                # 2026-07-23).
                 var arg_vals: [text] = []
                 for arg in args:
                     val raw_arg = self.translate_operand(arg)
