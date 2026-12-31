@@ -78,9 +78,11 @@ Still open: an `any?` passed to an `any` parameter arrives as the Option object.
 ## Regression test
 
 `sh test/01_unit/compiler/50.mir/native/check_any_tuple.shs <simple>` builds and
-runs ten programs: every join, every `any` place, a tuple beside a text, an int,
-a float, a nil and a tuple in each container, callbacks, and generic functions.
-`any_tuple_callback_spec.spl` and `any_tuple_generic_spec.spl` run the last three through this tree's compiler.
+runs eleven programs: every join, every `any` place, a tuple beside a text, an int,
+a float, a nil and a tuple in each container, callbacks, generic functions, and places
+declared as a tuple. `any_tuple_callback_spec.spl`, `any_tuple_generic_spec.spl`
+and `any_tuple_typed_places_spec.spl` run the last four through this tree's
+compiler.
 
 `any_tuple_read_spec.spl` and `any_tuple_store_spec.spl` in
 `test/01_unit/compiler/50.mir/` compile and run four
@@ -125,6 +127,15 @@ runs (1.71 and 1.87 s), 1.20x on the medians, and 1.13x the memory. A float read
 from a dict with `any` values now looks at the word instead of trusting the kind
 of the last store: 1.17x on the fastest runs, 1.12x on the medians.
 
+### Places declared as a tuple
+
+A 448-cell matrix written by another session found two cells that rc.87 has right
+and that crashed here: `GT = v` for `var GT: (A, B)`, and `{"a": v}` for a
+`Dict<text, (A, B)>`. The word went into the place as the runtime tuple. Also
+wrong: `[v]` returned, assigned to a module variable or inside a dict literal, and
+`GO = v` for `var GO: (A, B)?`. The literal now gets the type of its place and
+`module_slot_value_v1` converts the word.
+
 ### Refcount calls on words that are no number
 
 An independent review measured a JSON object program with numbers at 1.38x to
@@ -157,6 +168,8 @@ the gate can block.
 
 ## Open
 
+- `val r = if c: [v] else: [("x", 1)]` with `v` an `any`: no declared type, so the
+  list holds both forms and a typed reader gets the first one wrong.
 - `SIMPLE_BOOTSTRAP=1`: a tuple in a `T` whose body hands it to an `any` reads as
   nil. That lane makes no clone of a generic function. The release has it too.
 - `var g: any = 0` in a module, then a tuple stored into `g`: wrong value or a
