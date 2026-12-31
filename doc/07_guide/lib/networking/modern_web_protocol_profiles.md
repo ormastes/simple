@@ -54,6 +54,7 @@ the ranges of the last 62 packet numbers.
 What an unknown sender can cause is bounded. A datagram below 1200 bytes, another
 version than 1 or a packet that fails authentication gets no answer and no state.
 A datagram above 1500 bytes is dropped, and the rest of one after three bad packets.
+`H3Server` tries at most 20 packets of strangers in a second.
 Before a Handshake packet arrives, the server sends at most three times the bytes
 it got. A connection keeps at most 16 KiB of ClientHello, 128 gaps for each
 stream, 64 KiB for each stream, 100 streams of each direction and 1 MiB in all;

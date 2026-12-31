@@ -2,6 +2,7 @@
 # h3_server_loopback_spec.spl as compiled code.
 
 use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{file_read}
 use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
@@ -29,6 +30,12 @@ fn state_of(server: H3Server) -> text:
         case Connected: "connected"
         case Draining: "draining"
         case Closed: "closed"
+
+# What this process holds, in KB; 0 where the system does not tell.
+fn memory() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"): return line.replace("VmRSS:", "").replace("kB", "").trim().to_i64()
+    0
 
 fn listed(events: [H3ServerEvent]) -> text:
     events.map(\event: match event:
@@ -181,6 +188,27 @@ fn main():
         own.send_to(finished, port)
         server = h3_server_process(server).0
         print "slow, {one.0}: {began}, {state_of(server)}"
+        h3_server_close(server)
+
+    # 20 packets of strangers are tried in a second; then a client has to come again.
+    val wrong = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [1u8], derive_initial_secrets(CID).1, 1200)
+    for count in [19, 20]:
+        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        val port = "127.0.0.1:{server.port}"
+        val before = memory()
+        for _ in 0..count:
+            stranger.send_to(wrong, port)
+            server = h3_server_process(server).0
+        val own = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+        client = quic_connect("localhost", "0a02030405060708", config)
+        val first = quic_get_outgoing_bytes(client).packets[0]
+        var states: [text] = []
+        for wait in [0, 1000]:
+            thread_sleep(wait)
+            own.send_to(first, port)
+            server = h3_server_process(server).0
+            states.push(state_of(server))
+        print "{count} strangers: {states.join(", ")}, little memory {memory() - before < 32768}"
         h3_server_close(server)
 
     # A silent client is left after the idle time, one that does not finish its

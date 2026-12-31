@@ -64,6 +64,9 @@ class _H3ServerLive:
     cid: [u8]
     peer_addr: text
     started_ms: i64
+    # Packets that tried to begin a connection, since when.
+    trials: i64
+    trials_since_ms: i64
     h3_streams: Dict<i64, H3Stream>
     # The type of each unidirectional stream of the client, and what the control
     # stream has brought until SETTINGS is complete.
@@ -79,6 +82,9 @@ val H3_MAX_STREAMS_PER_SERVER: i64 = 100
 val H3_HANDSHAKE_MS: i64 = 10000
 # A client that has not proven its address for so long gives way to a new one.
 val H3_UNPROVEN_MS: i64 = 1000
+# Opening the first packet of a stranger costs about 2 ms, whatever is in it. More
+# of them in a second are dropped; a client sends its packet again.
+val H3_MAX_TRIALS: i64 = 20
 val H3_MAX_SETTINGS_BYTES: i64 = 4096
 # RFC 9114 §8.1
 val H3_NO_ERROR: i64 = 0x0100
@@ -150,7 +156,7 @@ pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server
     if not sock.set_read_timeout(100):
         sock.close()
         return _h3_closed_server(bind_addr, port)
-    _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, handle: 0, cid: [], peer_addr: "", started_ms: 0,
+    _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, handle: 0, cid: [], peer_addr: "", started_ms: 0, trials: 0, trials_since_ms: 0,
         h3_streams: {}, uni_types: {}, uni_heads: {}, control: [], settings_validated: false)
     H3Server {
         quic: QuicConnection { handle: 0, is_server: true, established: false, closed: false },
@@ -182,6 +188,15 @@ fn _h3_first_cid(data: [u8]) -> [u8]:
     match parse_quic_header(data):
         case Err(_): []
         case Ok(header): if header.version == QUIC_VERSION_1: header.dest_conn_id else: []
+
+fn _h3_may_try(mut live: _H3ServerLive) -> bool:
+    """Count one more trial. False when this second has had enough."""
+    val now = time_now_monotonic_ms()
+    if now - live.trials_since_ms >= 1000:
+        live.trials = 0
+        live.trials_since_ms = now
+    live.trials = live.trials + 1
+    live.trials <= H3_MAX_TRIALS
 
 fn _h3_open(mut live: _H3ServerLive, cid: [u8], data: [u8], from_addr: text):
     """Begin a connection, if the datagram has a packet of a client. It takes the
@@ -229,7 +244,7 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
             val waited = time_now_monotonic_ms() - live.started_ms
             val is_other = cid.len() > 0 and cid != live.cid
             if is_other and (live.handle == 0 or (waited >= H3_UNPROVEN_MS and not quic_handle_is_validated(live.handle))):
-                _h3_open(live, cid, data, from_addr)
+                if _h3_may_try(live): _h3_open(live, cid, data, from_addr)
             elif live.handle > 0 and from_addr == live.peer_addr:
                 # A client that changes its address is not followed.
                 quic_handle_feed(live.handle, data)
