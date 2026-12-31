@@ -117,6 +117,12 @@ fn chain_temp_type_kind_v1(found: HirType?, symbols: SymbolTable) -> i64:
             case _: return CHAIN_TEMP_PLAIN
     CHAIN_TEMP_UNKNOWN
 
+fn spread_field_holds_record_v1(declared: [HirType], field: i64) -> bool:
+    if field >= declared.len(): return true
+    match declared[field].kind:
+        case HirTypeKind.Named(_, _) | HirTypeKind.Isolated(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+        case _: false
+
 impl MirLowering:
     me option_none_discriminant_v1() -> i64:
         var none_disc = 1
@@ -1171,6 +1177,8 @@ impl MirLowering:
                 elif self.enum_bare_of(enum_name) == "Result" and self.native_trait_owner_for_type(slot_type) != "":
                     val copy_place = not self.m6_value_ownership_enabled_v1() and mir_expr_kind_may_alias_place(arg0_value.kind)
                     payload_local = self.coerce_native_trait_object(payload_local, arg0_value, slot_type, copy_place)
+                elif self.enum_bare_of(enum_name) == "Result" and slot_type.kind == HirTypeKind.Any:
+                    payload_local = self.box_runtime_value(self.box_value_for_any_v1(payload_local, arg0_value))
             if self.enum_bare_of(enum_name) == "Option" and variant == "Some":
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, arg0_value)
                 if self.option_payload_is_any_v1(option_payload_type) and not self.local_is_list_element_word_v1(payload_local):
@@ -1666,44 +1674,167 @@ impl MirLowering:
             val has_named = named_args.has(want)
             if not has_named and pos_i >= positional_args.len():
                 if has_spread:
-                    # Fill this field from the spread base's own field
-                    # (mirrors copy_struct_value_recursive's field-type
-                    # lookup: default i64, refine to Struct(sym) only when a
-                    # prior construction already learned this field is a
-                    # nested value-struct).
+                    # Fill this field from the spread base's own field, mirroring
+                    # copy_struct_value_recursive_tracked_v1 so inherited value
+                    # structs (concrete and generic instances), trait values, and
+                    # M6-owned containers/options/tuples are copied rather than
+                    # shared with the spread base, while classes, primitives, and
+                    # no-alloc / baremetal / strict-nogc targets keep the word.
+                    var generic_owner_key = struct_name
+                    if not self.struct_field_type_param.has(generic_owner_key) and self.struct_field_type_param.has(fallback_struct_name):
+                        generic_owner_key = fallback_struct_name
+
                     var spread_field_type = MirType.i64()
-                    if self.struct_field_type_name.has(struct_name):
+                    var copy_trait = false
+                    var trait_field_hir: HirType? = None
+                    var copy_nested = false
+                    var nested_layout_key = ""
+                    var nested_struct_sym = SymbolId(id: -1)
+                    var nested_concrete_hir: HirType? = None
+                    var nested_is_generic_arg = false
+
+                    if fi < field_hir_types.len() and self.native_trait_value_type(field_hir_types[fi]):
+                        copy_trait = true
+                        trait_field_hir = Some(field_hir_types[fi])
+                        spread_field_type = self.lower_type(field_hir_types[fi])
+
+                    var cfi_declared_is_enum = false
+                    if fi < field_hir_types.len():
+                        val rebound_df = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
+                        match rebound_df.kind:
+                            case HirTypeKind.Named(df_sym, _):
+                                if val df_info = self.symbols.get_symbol_raw(df_sym.id):
+                                    if df_info.kind == SymbolKind.Enum:
+                                        cfi_declared_is_enum = true
+                            case _: ()
+
+                    if not copy_trait and self.struct_field_type_name.has(struct_name):
                         val known_names = self.struct_field_type_name[struct_name]
-                        # Same ownership rule as copy_struct_value_recursive:
-                        # the module-qualified key decides class-vs-struct,
-                        # the raw name stays the struct_field_order lookup.
                         val known_ownership_keys = self.struct_field_type_ownership_key.get(struct_name) ?? []
                         var known_ownership_key = ""
                         if fi < known_ownership_keys.len():
                             known_ownership_key = known_ownership_keys[fi]
+                        val known_name = if fi < known_names.len(): known_names[fi] else: ""
                         val known_is_class = (
                             if known_ownership_key != "":
-                                self.class_type_names.has(known_ownership_key)
+                                self.class_type_names.contains(known_ownership_key)
                             else:
-                                fi < known_names.len() and self.class_type_names.has(known_names[fi])
+                                known_name != "" and self.class_type_names.contains(known_name)
                         )
-                        if fi < known_names.len() and known_names[fi] != "" and not known_is_class and not self.mir_layout_or_runtime_key_is_enum(known_ownership_key) and self.struct_field_order.has(known_names[fi]):
-                            val nested_symbol = self.symbols.lookup_or_invalid(known_names[fi])
-                            if nested_symbol.is_valid():
-                                if val nested_info = self.symbols.get_symbol_raw(nested_symbol.id):
-                                    if nested_info.kind == SymbolKind.Struct:
-                                        spread_field_type = MirType(kind: MirTypeKind.Struct(
-                                            self.canonical_mir_type_symbol(nested_symbol)))
+                        var nested_layout = known_name
+                        if known_ownership_key != "" and not known_is_class:
+                            val qualified_nested = self.declared_struct_layout_key(known_ownership_key)
+                            if self.struct_field_order.contains(qualified_nested):
+                                nested_layout = qualified_nested
+                        if known_name != "" and spread_field_holds_record_v1(field_hir_types, fi) and not known_is_class and not cfi_declared_is_enum and not self.mir_layout_or_runtime_key_is_enum(known_ownership_key) and not self.mir_layout_or_runtime_key_is_enum(nested_layout) and not self.layout_is_unit_v1(nested_layout) and self.struct_field_order.contains(nested_layout):
+                            var resolved_nested_struct: SymbolId? = self.struct_symbol_for_layout_key(nested_layout)
+                            if resolved_nested_struct == None:
+                                val bare_nested = self.symbols.lookup_or_invalid(known_name)
+                                if bare_nested.is_valid():
+                                    if val nested_info = self.symbols.get_symbol_raw(bare_nested.id):
+                                        if nested_info.kind == SymbolKind.Struct:
+                                            resolved_nested_struct = Some(bare_nested)
+                            if val valid_nested_sym = resolved_nested_struct:
+                                if custom_primitive_tag_of_bound_symbol_v1(self.symbols, valid_nested_sym.id) < 0:
+                                    nested_layout_key = nested_layout
+                                    nested_struct_sym = valid_nested_sym
+                                    spread_field_type = MirType(kind: MirTypeKind.Struct(
+                                        self.canonical_mir_type_symbol(valid_nested_sym)))
+                                    copy_nested = true
+                                    if self.generic_field_is_over_param(generic_owner_key, fi):
+                                        nested_concrete_hir = self.generic_instance_field_substituted(generic_owner_key, spread_local, fi)
+                                        if val nch = nested_concrete_hir:
+                                            match nch.kind:
+                                                case HirTypeKind.Named(_, nch_args):
+                                                    nested_is_generic_arg = nch_args.len() > 0
+                                                case _: ()
+
+                    if not copy_trait and not copy_nested and fi < field_hir_types.len() and not self.hir_type_is_bare_type_param(field_hir_types[fi]):
+                        var cand_hir = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
+                        if self.generic_field_is_over_param(generic_owner_key, fi):
+                            if val sub_hir = self.generic_instance_field_substituted(generic_owner_key, spread_local, fi):
+                                cand_hir = sub_hir
+                        if spread_field_holds_record_v1([cand_hir], 0) and not self.hir_type_is_bare_type_param(cand_hir):
+                            match cand_hir.kind:
+                                case HirTypeKind.Named(arg_sym, arg_type_args):
+                                    if val arg_info = self.symbols.get_symbol_raw(arg_sym.id):
+                                        if arg_info.kind == SymbolKind.Struct:
+                                            val inst_layout = self.struct_value_layout_key(arg_info)
+                                            if inst_layout != "" and not self.class_type_names.contains(inst_layout) and not self.class_type_names.contains(arg_info.name) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, arg_sym.id) < 0 and not self.layout_is_unit_v1(inst_layout) and not self.mir_layout_or_runtime_key_is_enum(inst_layout) and self.struct_field_order.contains(inst_layout):
+                                                val resolved_sym = self.struct_symbol_for_layout_key(inst_layout) ?? arg_sym
+                                                nested_layout_key = inst_layout
+                                                nested_struct_sym = resolved_sym
+                                                spread_field_type = MirType(kind: MirTypeKind.Struct(
+                                                    self.canonical_mir_type_symbol(resolved_sym)))
+                                                copy_nested = true
+                                                nested_concrete_hir = Some(cand_hir)
+                                                nested_is_generic_arg = arg_type_args.len() > 0
+                                case _: ()
+                    elif not copy_trait and not copy_nested and fi < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[fi]):
+                        var generic_field_hir = self.generic_instance_field_hir_arg(generic_owner_key, spread_local, fi)
+                        if generic_field_hir == None:
+                            var sf_tp_name = ""
+                            match field_hir_types[fi].kind:
+                                case HirTypeKind.TypeParam(name, _):
+                                    sf_tp_name = name
+                                case HirTypeKind.Named(tp_sym, _):
+                                    if val tp_info = self.symbols.get_symbol_raw(tp_sym.id):
+                                        if tp_info.kind == SymbolKind.TypeParam:
+                                            sf_tp_name = tp_info.name
+                                case _: ()
+                            if sf_tp_name != "" and construct_bindings.has(sf_tp_name):
+                                generic_field_hir = Some(construct_bindings[sf_tp_name])
+                        if val concrete_hir = generic_field_hir:
+                            if self.native_trait_value_type(concrete_hir):
+                                copy_trait = true
+                                trait_field_hir = Some(concrete_hir)
+                                spread_field_type = self.lower_type(concrete_hir)
+                            elif spread_field_holds_record_v1([concrete_hir], 0) and not self.hir_type_is_bare_type_param(concrete_hir):
+                                val unwrapped_concrete = match concrete_hir.kind:
+                                    case HirTypeKind.Isolated(inner): inner
+                                    case _: concrete_hir
+                                match unwrapped_concrete.kind:
+                                    case HirTypeKind.Named(arg_sym, arg_type_args):
+                                        if val arg_info = self.symbols.get_symbol_raw(arg_sym.id):
+                                            if arg_info.kind == SymbolKind.Struct:
+                                                val inst_layout = self.struct_value_layout_key(arg_info)
+                                                if inst_layout != "" and not self.class_type_names.contains(inst_layout) and not self.class_type_names.contains(arg_info.name) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, arg_sym.id) < 0 and not self.layout_is_unit_v1(inst_layout) and not self.mir_layout_or_runtime_key_is_enum(inst_layout) and self.struct_field_order.contains(inst_layout):
+                                                    val resolved_sym = self.struct_symbol_for_layout_key(inst_layout) ?? arg_sym
+                                                    nested_layout_key = inst_layout
+                                                    nested_struct_sym = resolved_sym
+                                                    spread_field_type = MirType(kind: MirTypeKind.Struct(
+                                                        self.canonical_mir_type_symbol(resolved_sym)))
+                                                    copy_nested = true
+                                                    nested_concrete_hir = Some(unwrapped_concrete)
+                                                    nested_is_generic_arg = arg_type_args.len() > 0
+                                    case _: ()
+                        elif self.generic_instance_field_types.has(spread_local.id) and self.generic_instance_field_struct_names.has(spread_local.id):
+                            val inst_types = self.generic_instance_field_types[spread_local.id]
+                            val inst_names = self.generic_instance_field_struct_names[spread_local.id]
+                            if fi < inst_types.len() and fi < inst_names.len():
+                                match inst_types[fi].kind:
+                                    case MirTypeKind.Struct(_):
+                                        val inst_name: text = inst_names[fi]
+                                        if inst_name != "" and not self.class_type_names.contains(inst_name) and not self.mir_layout_or_runtime_key_is_enum(inst_name) and not self.layout_is_unit_v1(inst_name) and self.struct_field_order.contains(inst_name):
+                                            var resolved_inst_sym: SymbolId? = self.struct_symbol_for_layout_key(inst_name)
+                                            if resolved_inst_sym == None:
+                                                val bare_inst = self.symbols.lookup_or_invalid(inst_name)
+                                                if bare_inst.is_valid():
+                                                    if val inst_info = self.symbols.get_symbol_raw(bare_inst.id):
+                                                        if inst_info.kind == SymbolKind.Struct:
+                                                            resolved_inst_sym = Some(bare_inst)
+                                            if val valid_inst_sym = resolved_inst_sym:
+                                                if custom_primitive_tag_of_bound_symbol_v1(self.symbols, valid_inst_sym.id) < 0:
+                                                    nested_layout_key = inst_name
+                                                    nested_struct_sym = valid_inst_sym
+                                                    spread_field_type = MirType(kind: MirTypeKind.Struct(
+                                                        self.canonical_mir_type_symbol(valid_inst_sym)))
+                                                    copy_nested = true
+                                    case _: ()
+
                     self.mark_field_of_v1("read", struct_name, want, "the copied value of {struct_name}(..)")
-                    val (pre_spread_inst_type, pre_spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
-                        spread_field_type, "")
-                    if spread_field_type.kind == MirTypeKind.I64:
-                        match pre_spread_inst_type.kind:
-                            case MirTypeKind.Struct(_):
-                                spread_field_type = pre_spread_inst_type
-                            case _: ()
                     var spread_b = self.builder
-                    var spread_field_val = spread_b.emit_get_field(mir_operand_copy(spread_local), fi, spread_field_type)
+                    val spread_field_val = spread_b.emit_get_field(mir_operand_copy(spread_local), fi, spread_field_type)
                     self.builder = spread_b
                     var spread_field_moves = false
                     if fi < field_hir_types.len():
@@ -1712,65 +1843,106 @@ impl MirLowering:
                         spread_field_moves = hir_type_requires_move(field_hir_types[fi], self.nogc_strict)
                     elif self.nogc_strict:
                         self.error_fatal("missing declared ownership type at struct spread transfer", None)
-                    val (spread_inst_type, spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
-                        spread_field_type, self.struct_value_syms.get(spread_field_val.id) ?? pre_spread_inst_name)
-                    # Copy nested value structs (and optional value structs / containers)
-                    # inherited from the spread base so `var m = Pl(..n, a: 8); m.b.q = 9.5`
-                    # never mutates `n.b.q` (plain or generic `Two<A, B>`).
-                    # Bug: native_struct_update_shares_nested_struct_2026-12-31
-                    if not spread_field_moves and not self.m6_in_pointer_identity_context_v1():
-                        var spread_field_hir_opt: HirType? = None
-                        if fi < field_hir_types.len():
-                            var resolved_spread_hir = field_hir_types[fi]
-                            if self.hir_type_is_bare_type_param(resolved_spread_hir):
-                                if val inst_hir = self.generic_instance_field_hir_arg(struct_name, spread_local, fi):
-                                    resolved_spread_hir = inst_hir
-                                else:
-                                    var sp_tp_name = ""
-                                    match resolved_spread_hir.kind:
-                                        case HirTypeKind.TypeParam(name, _): sp_tp_name = name
+
+                    var copied_spread_val = spread_field_val
+                    if not spread_field_moves and self.copies_stored_structs_v1() and not self.m6_in_pointer_identity_context_v1():
+                        if copy_trait:
+                            copied_spread_val = self.copy_native_trait_value(spread_field_val, trait_field_hir ?? field_hir_types[fi])
+                        elif copy_nested and (nested_layout_key != struct_name or nested_is_generic_arg):
+                            if val n_hir = nested_concrete_hir:
+                                self.remember_local_hir_type(spread_field_val.id, n_hir, 2, 0)
+                            var nested_chain: [text] = [struct_name]
+                            nested_chain.push(nested_layout_key)
+                            val clone_containers = self.m6_value_ownership_enabled_v1()
+                            copied_spread_val = self.copy_struct_value_recursive(
+                                spread_field_val,
+                                nested_layout_key,
+                                nested_struct_sym,
+                                nested_chain,
+                                clone_containers
+                            )
+                        elif self.m6_value_ownership_enabled_v1() and fi < field_hir_types.len():
+                            var m6_field_hir: HirType? = None
+                            if self.hir_type_is_bare_type_param(field_hir_types[fi]):
+                                m6_field_hir = self.generic_instance_field_hir_arg(generic_owner_key, spread_local, fi)
+                                if m6_field_hir == None:
+                                    var sf_tp_name = ""
+                                    match field_hir_types[fi].kind:
+                                        case HirTypeKind.TypeParam(name, _):
+                                            sf_tp_name = name
                                         case HirTypeKind.Named(tp_sym, _):
                                             if val tp_info = self.symbols.get_symbol_raw(tp_sym.id):
                                                 if tp_info.kind == SymbolKind.TypeParam:
-                                                    sp_tp_name = tp_info.name
+                                                    sf_tp_name = tp_info.name
                                         case _: ()
-                                    if sp_tp_name != "" and construct_bindings.has(sp_tp_name):
-                                        resolved_spread_hir = construct_bindings[sp_tp_name]
-                            spread_field_hir_opt = Some(resolved_spread_hir)
-                        var spread_copy_layout = ""
-                        if val sf_hir = spread_field_hir_opt:
-                            spread_copy_layout = self.rsf_value_struct_layout_key_v1(sf_hir)
-                        if spread_copy_layout == "" and spread_inst_name != "":
-                            val inst_is_class = self.class_type_names.contains(spread_inst_name)
-                            if not inst_is_class and not self.mir_layout_or_runtime_key_is_enum(spread_inst_name) and self.struct_field_order.contains(spread_inst_name):
-                                spread_copy_layout = spread_inst_name
-                        if spread_copy_layout != "" and spread_copy_layout != struct_name:
-                            val spread_sym = self.symbols.lookup_or_invalid(spread_copy_layout)
-                            if spread_sym.is_valid():
-                                val want_struct_ty = MirType(kind: MirTypeKind.Struct(self.canonical_mir_type_symbol(spread_sym)))
-                                if val cur_ty = self.local_mir_type_of(spread_field_val):
-                                    match cur_ty.kind:
-                                        case MirTypeKind.Struct(_): ()
-                                        case _:
-                                            var cast_b = self.builder
-                                            spread_field_val = cast_b.emit_cast(mir_operand_copy(spread_field_val), want_struct_ty)
-                                            self.builder = cast_b
-                            if val spread_copied = self.maybe_copy_struct_value(spread_field_val, Some(spread_copy_layout), true, true, [struct_name]):
-                                spread_field_val = spread_copied
-                        elif self.m6_value_ownership_enabled_v1():
-                            if val sf_hir = spread_field_hir_opt:
-                                match sf_hir.kind:
-                                    case HirTypeKind.Optional(opt_inner):
-                                        val opt_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
-                                        if opt_layout != "" and opt_layout != struct_name:
-                                            spread_field_val = self.copy_optional_struct_handle_v1(spread_field_val, sf_hir, opt_layout, [struct_name])
-                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
-                                        spread_field_val = self.m6_deep_clone_struct_field_value_v1(spread_field_val, sf_hir, [struct_name])
-                                    case _:
-                                        if self.hir_is_untyped_list_v1(sf_hir):
-                                            spread_field_val = self.m6_deep_clone_struct_field_value_v1(spread_field_val, sf_hir, [struct_name])
-                    val spread_operand = if spread_field_moves: mir_operand_move(spread_field_val) else: mir_operand_copy(spread_field_val)
+                                    if sf_tp_name != "" and construct_bindings.has(sf_tp_name):
+                                        m6_field_hir = Some(construct_bindings[sf_tp_name])
+                            else:
+                                var reb_fh = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
+                                if self.generic_field_is_over_param(generic_owner_key, fi):
+                                    if val sub_fh = self.generic_instance_field_substituted(generic_owner_key, spread_local, fi):
+                                        reb_fh = sub_fh
+                                m6_field_hir = Some(reb_fh)
+                            if val concrete_fh = m6_field_hir:
+                                var handled_opt_generic_struct = false
+                                match concrete_fh.kind:
+                                    case HirTypeKind.Optional(opt_sp_inner):
+                                        if self.rsf_value_struct_layout_key_v1(opt_sp_inner) == "":
+                                            match opt_sp_inner.kind:
+                                                case HirTypeKind.Named(osp_sym, osp_targs):
+                                                    if osp_targs.len() > 0:
+                                                        if val osp_info = self.symbols.get_symbol_raw(osp_sym.id):
+                                                            if osp_info.kind == SymbolKind.Struct:
+                                                                val osp_layout = self.struct_value_layout_key(osp_info)
+                                                                if osp_layout != "" and not self.class_type_names.contains(osp_layout) and not self.class_type_names.contains(osp_info.name) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, osp_sym.id) < 0 and not self.layout_is_unit_v1(osp_layout) and not self.mir_layout_or_runtime_key_is_enum(osp_layout) and self.struct_field_order.contains(osp_layout):
+                                                                    val osp_resolved = self.struct_symbol_for_layout_key(osp_layout) ?? osp_sym
+                                                                    val osp_canon = self.canonical_mir_type_symbol(osp_resolved)
+                                                                    val osp_rec_ty = MirType(kind: MirTypeKind.Struct(osp_canon))
+                                                                    val osp_is_some_op = MirOperand(kind: MirOperandKind.Const(
+                                                                        MirConstValue.Str("rt_is_some"),
+                                                                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                                                                    ), call_origin: MirCallOrigin.Runtime)
+                                                                    val osp_unwrap_op = MirOperand(kind: MirOperandKind.Const(
+                                                                        MirConstValue.Str("rt_unwrap_or_self"),
+                                                                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                                                                    ), call_origin: MirCallOrigin.Runtime)
+                                                                    var b_osp = self.builder
+                                                                    val osp_slot = b_osp.emit_entry_alloc(MirType.i64())
+                                                                    b_osp.emit_store(mir_operand_copy(osp_slot), mir_operand_copy(spread_field_val))
+                                                                    val osp_is_some = b_osp.emit_call(osp_is_some_op, [mir_operand_copy(spread_field_val)], MirType.bool())
+                                                                    if val osp_flag = osp_is_some:
+                                                                        val osp_some_blk = b_osp.new_block(Some("opt_gen_struct_copy_some"))
+                                                                        val osp_done_blk = b_osp.new_block(Some("opt_gen_struct_copy_done"))
+                                                                        b_osp.terminate_if(mir_operand_copy(osp_flag), osp_some_blk, osp_done_blk)
+                                                                        b_osp.switch_to_block(osp_some_blk)
+                                                                        val osp_raw = b_osp.emit_call(osp_unwrap_op, [mir_operand_copy(spread_field_val)], MirType.i64()) ?? spread_field_val
+                                                                        val osp_payload = b_osp.emit_cast(mir_operand_copy(osp_raw), osp_rec_ty)
+                                                                        self.builder = b_osp
+                                                                        self.struct_value_syms[osp_payload.id] = osp_layout
+                                                                        self.remember_local_hir_type(osp_payload.id, opt_sp_inner, 2, 0)
+                                                                        val osp_copied = self.copy_struct_value_recursive(osp_payload, osp_layout, osp_resolved, [struct_name, osp_layout], true)
+                                                                        val osp_wrapped = self.emit_option_handle_with_disc(osp_copied, concrete_fh, 0)
+                                                                        var b_osp_end = self.builder
+                                                                        b_osp_end.emit_store(mir_operand_copy(osp_slot), mir_operand_copy(osp_wrapped))
+                                                                        b_osp_end.terminate_goto(osp_done_blk)
+                                                                        b_osp_end.switch_to_block(osp_done_blk)
+                                                                        copied_spread_val = b_osp_end.emit_load(mir_operand_copy(osp_slot), MirType.i64())
+                                                                        self.builder = b_osp_end
+                                                                        self.option_value_locals[copied_spread_val.id] = true
+                                                                        self.mark_runtime_value_local(copied_spread_val.id)
+                                                                        self.remember_local_hir_type(copied_spread_val.id, concrete_fh, 2, 0)
+                                                                        handled_opt_generic_struct = true
+                                                                    else:
+                                                                        self.builder = b_osp
+                                                case _: ()
+                                    case _: ()
+                                if not handled_opt_generic_struct:
+                                    copied_spread_val = self.m6_deep_clone_struct_field_value_v1(spread_field_val, concrete_fh, [struct_name])
+
+                    val spread_operand = if spread_field_moves: mir_operand_move(copied_spread_val) else: mir_operand_copy(copied_spread_val)
                     ops = ops.push(spread_operand)
+                    val (spread_inst_type, spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
+                        spread_field_type, self.struct_value_syms.get(copied_spread_val.id) ?? "")
                     field_type_names.push(spread_inst_name)
                     instance_field_types.push(spread_inst_type)
                     fi = fi + 1
@@ -1976,17 +2148,72 @@ impl MirLowering:
                                 if opt_tp_name != "" and construct_bindings.has(opt_tp_name):
                                     opt_inner_resolved = construct_bindings[opt_tp_name]
                             val opt_struct_layout = self.rsf_value_struct_layout_key_v1(opt_inner_resolved)
-                            if opt_struct_layout != "" and not chosen_moves and not self.nil_locals.contains(v.id) and not self.option_none_locals.contains(v.id):
+                            val opt_copy_allowed = not self.nogc_strict and not self.current_fn_is_no_alloc and self.current_gpu_kernel_target == "" and not self.m6_module_or_target_is_noalloc_v1() and not self.m6_in_pointer_identity_context_v1()
+                            if opt_copy_allowed and opt_struct_layout != "" and not chosen_moves and not self.nil_locals.contains(v.id) and not self.option_none_locals.contains(v.id):
                                 if not self.option_value_locals.contains(v.id) and not self.local_declared_hir_type_is_optional(v.id):
                                     if self.rsf_fresh_ctor_layout_key_v1(chosen) != opt_struct_layout:
                                         val opt_from_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
                                         if opt_from_place or not self.m6_value_ownership_enabled_v1():
                                             if val opt_struct_copy = self.maybe_copy_struct_value(v, Some(opt_struct_layout), true, true):
                                                 v = opt_struct_copy
-                                elif self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
+                                elif self.m6_value_ownership_enabled_v1():
                                     val opt_is_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
                                     if opt_is_place and not self.m6_store_source_is_dead_movable_v1(chosen):
                                         v = self.copy_optional_struct_handle_v1(v, field_hir_types[fi], opt_struct_layout)
+                            elif opt_copy_allowed and opt_struct_layout == "" and not chosen_moves and not self.nil_locals.contains(v.id) and not self.option_none_locals.contains(v.id):
+                                match opt_inner_resolved.kind:
+                                    case HirTypeKind.Named(og_sym, og_targs):
+                                        if og_targs.len() > 0:
+                                            if val og_info = self.symbols.get_symbol_raw(og_sym.id):
+                                                if og_info.kind == SymbolKind.Struct:
+                                                    val og_layout = self.struct_value_layout_key(og_info)
+                                                    if og_layout != "" and not self.class_type_names.contains(og_layout) and not self.class_type_names.contains(og_info.name) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, og_sym.id) < 0 and not self.layout_is_unit_v1(og_layout) and not self.mir_layout_or_runtime_key_is_enum(og_layout) and self.struct_field_order.contains(og_layout):
+                                                        val og_is_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
+                                                        if not self.option_value_locals.contains(v.id) and not self.local_declared_hir_type_is_optional(v.id):
+                                                            if og_is_place and self.copies_stored_structs_v1():
+                                                                self.remember_local_hir_type(v.id, opt_inner_resolved, 2, 0)
+                                                                if val og_copy = self.maybe_copy_struct_value(v, Some(og_layout), true, true):
+                                                                    v = og_copy
+                                                        elif self.m6_value_ownership_enabled_v1() and og_is_place and not self.m6_store_source_is_dead_movable_v1(chosen):
+                                                            val og_resolved = self.struct_symbol_for_layout_key(og_layout) ?? og_sym
+                                                            val og_canon = self.canonical_mir_type_symbol(og_resolved)
+                                                            val og_rec_ty = MirType(kind: MirTypeKind.Struct(og_canon))
+                                                            val og_is_some_op = MirOperand(kind: MirOperandKind.Const(
+                                                                MirConstValue.Str("rt_is_some"),
+                                                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                                                            ), call_origin: MirCallOrigin.Runtime)
+                                                            val og_unwrap_op = MirOperand(kind: MirOperandKind.Const(
+                                                                MirConstValue.Str("rt_unwrap_or_self"),
+                                                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                                                            ), call_origin: MirCallOrigin.Runtime)
+                                                            var b_og = self.builder
+                                                            val og_slot = b_og.emit_entry_alloc(MirType.i64())
+                                                            b_og.emit_store(mir_operand_copy(og_slot), mir_operand_copy(v))
+                                                            val og_is_some = b_og.emit_call(og_is_some_op, [mir_operand_copy(v)], MirType.bool())
+                                                            if val og_flag = og_is_some:
+                                                                val og_some_blk = b_og.new_block(Some("opt_gen_ctor_copy_some"))
+                                                                val og_done_blk = b_og.new_block(Some("opt_gen_ctor_copy_done"))
+                                                                b_og.terminate_if(mir_operand_copy(og_flag), og_some_blk, og_done_blk)
+                                                                b_og.switch_to_block(og_some_blk)
+                                                                val og_raw = b_og.emit_call(og_unwrap_op, [mir_operand_copy(v)], MirType.i64()) ?? v
+                                                                val og_payload = b_og.emit_cast(mir_operand_copy(og_raw), og_rec_ty)
+                                                                self.builder = b_og
+                                                                self.struct_value_syms[og_payload.id] = og_layout
+                                                                self.remember_local_hir_type(og_payload.id, opt_inner_resolved, 2, 0)
+                                                                val og_copied = self.copy_struct_value_recursive(og_payload, og_layout, og_resolved, [struct_name, og_layout], true)
+                                                                val og_wrapped = self.emit_option_handle_with_disc(og_copied, field_hir_types[fi], 0)
+                                                                var b_og_end = self.builder
+                                                                b_og_end.emit_store(mir_operand_copy(og_slot), mir_operand_copy(og_wrapped))
+                                                                b_og_end.terminate_goto(og_done_blk)
+                                                                b_og_end.switch_to_block(og_done_blk)
+                                                                v = b_og_end.emit_load(mir_operand_copy(og_slot), MirType.i64())
+                                                                self.builder = b_og_end
+                                                                self.option_value_locals[v.id] = true
+                                                                self.mark_runtime_value_local(v.id)
+                                                                self.remember_local_hir_type(v.id, field_hir_types[fi], 2, 0)
+                                                            else:
+                                                                self.builder = b_og
+                                    case _: ()
                             val opt_was_erased_tp = self.local_is_erased_type_param_option_v1(v)
                             val opt_src_before_ensure = self.find_local_hir_type(v.id)
                             v = self.ensure_option_handle(v, field_hir_types[fi])
@@ -2088,7 +2315,8 @@ impl MirLowering:
                 # built in place instead: its block is fresh and unreachable by any
                 # other name, so a copy would leak the source.
                 var site_f_copied = false
-                if fi < field_hir_types.len():
+                val site_f_allowed = not self.nogc_strict and not self.current_fn_is_no_alloc and self.current_gpu_kernel_target == "" and not self.m6_module_or_target_is_noalloc_v1() and not self.m6_in_pointer_identity_context_v1()
+                if site_f_allowed and fi < field_hir_types.len():
                     var site_f_hir = field_hir_types[fi]
                     if self.hir_type_is_bare_type_param(site_f_hir):
                         var sf_tp_name = ""
@@ -2107,6 +2335,20 @@ impl MirLowering:
                         if val site_f_copy = self.maybe_copy_struct_value(v, Some(site_f_layout), true, true):
                             v = site_f_copy
                             site_f_copied = true
+                    elif site_f_layout == "" and not chosen_moves and self.copies_stored_structs_v1() and (mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)):
+                        match site_f_hir.kind:
+                            case HirTypeKind.Named(sf_sym, sf_targs):
+                                if sf_targs.len() > 0:
+                                    if val sf_info = self.symbols.get_symbol_raw(sf_sym.id):
+                                        if sf_info.kind == SymbolKind.Struct:
+                                            val gen_layout = self.struct_value_layout_key(sf_info)
+                                            if gen_layout != "" and not self.class_type_names.contains(gen_layout) and not self.class_type_names.contains(sf_info.name) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, sf_sym.id) < 0 and not self.layout_is_unit_v1(gen_layout) and not self.mir_layout_or_runtime_key_is_enum(gen_layout) and self.struct_field_order.contains(gen_layout):
+                                                if self.find_local_hir_type(v.id) == None and not self.hir_type_mentions_type_param(site_f_hir, self.symbols):
+                                                    self.remember_local_hir_type(v.id, site_f_hir, 2, 0)
+                                                if val gen_copy = self.maybe_copy_struct_value(v, Some(gen_layout), true, true):
+                                                    v = gen_copy
+                                                    site_f_copied = true
+                            case _: ()
                 if not site_f_copied and not chosen_moves and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(v):
                     val maybe_copied_arr = self.m6_materialize_stored_array_v1(chosen, v, self.local_mir_type_of(v))
                     if maybe_copied_arr.id != v.id:

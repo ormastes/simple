@@ -1,0 +1,72 @@
+# What a QUIC server reads of the packets of a stranger. Run by
+# quic_connection_frames_spec.spl as compiled code.
+
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets, quic_aead_seal_bytes, quic_header_protect_mask}
+use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, unprotect_quic_packet}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{
+    _QSESS, quic_accept, quic_check_timeout, quic_check_timeout_at, quic_config_server_tls, quic_timeout_millis, quic_feed_udp_bytes, quic_get_outgoing_bytes
+}
+
+val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+val OTHER: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8]
+
+fn filled(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count: out.push(value as u8)
+    out
+
+# An Initial packet with a PING.
+fn ping(target: [u8], source: [u8], number: i64, size: i64) -> [u8]:
+    protect_quic_long_packet(QuicPacketType.Initial, target, source, [], number, [1u8], derive_initial_secrets(CID).0, size)
+
+# The same with number 9 and a reserved bit, which protect_quic_long_packet cannot set.
+fn reserved() -> [u8]:
+    val keys = derive_initial_secrets(CID).0
+    # Length 1174 of packet number, payload and tag.
+    var head: [u8] = [0xc8u8, 0u8, 0u8, 0u8, 1u8, 8u8] + CID + [8u8] + CID + [0u8, 0x44u8, 0x96u8, 9u8]
+    val sealed = quic_aead_seal_bytes(keys, 9, head, filled(1, 1157))
+    val mask = quic_header_protect_mask(keys.hp_key, sealed.slice(3, 19))
+    head[0] = (head[0].to_i64() ^ (mask[0].to_i64() & 15)) as u8
+    val last = head.len() - 1
+    head[last] = (head[last].to_i64() ^ mask[1].to_i64()) as u8
+    head + sealed
+
+fn main():
+    val now = QuicUnixTime(seconds: 1735689600)
+    val chain = quic_build_ed25519_cert_fixture(filled(17, 32), filled(34, 32), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    val server = quic_accept("0102030405060708", quic_config_server_tls("h3", [chain[0]], filled(34, 32), now))
+    # A packet of 38 bytes that fails authentication.
+    val bad = [192u8, 0u8, 0u8, 0u8, 1u8, 8u8] + CID + [0u8, 0u8, 21u8] + filled(0, 21)
+    for one in [
+        ("another connection id", ping(OTHER, CID, 0, 1200)),
+        ("1501 bytes", ping(CID, CID, 0, 1501)),
+        ("1500 bytes", ping(CID, CID, 0, 1500)),
+        ("behind 2 bad packets", bad + bad + ping(CID, CID, 1, 1124)),
+        ("behind 3 bad packets", bad + bad + bad + ping(CID, CID, 2, 1086)),
+        ("another source id", ping(CID, OTHER, 3, 1200)),
+        ("the first source id", ping(CID, CID, 4, 1200))
+    ]:
+        quic_feed_udp_bytes(server, one.1)
+        val s = _QSESS[server.handle]
+        val largest = s.crypto.initial_largest_pn
+        print "{one.0}: read {if largest < 0: "none" else: "{largest}"}, {s.bytes_received} bytes counted"
+    quic_get_outgoing_bytes(server)
+    val closed = quic_feed_udp_bytes(server, reserved()).closed
+    var answer = ""
+    for packet in quic_get_outgoing_bytes(server).packets:
+        match unprotect_quic_packet(packet, 0, 8, derive_initial_secrets(CID).1, -1):
+            case Ok(opened): answer = answer + opened.payload.slice(0, 4).map(\b: "{b.to_i64()}").join(" ")
+            case Err(why): answer = answer + why
+    print "reserved bits: closed {closed}, answer {answer}"
+
+    # The first packet starts the idle time of 30 seconds.
+    val silent = quic_accept("0102030405060708", quic_config_server_tls("h3", [chain[0]], filled(34, 32), now))
+    val before = quic_timeout_millis(silent)
+    quic_feed_udp_bytes(silent, ping(CID, CID, 0, 1200))
+    val left = quic_timeout_millis(silent)
+    print "idle time: {before}, then {left > 20000 and left <= 30000}, closed {quic_check_timeout(silent).closed}, later {quic_check_timeout_at(silent, time_now_monotonic_ms() + 30001).closed}"
+
+main()
