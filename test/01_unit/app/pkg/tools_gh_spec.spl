@@ -3,12 +3,15 @@ use app.cli.optional_tool_dispatch_v1.{
     optional_tool_managed_dir_v1,
     optional_tool_refusal_message_v1
 }
+use app.pkg.sdk_install.{_sdk_pick_release_tag_with_manifest}
 use app.pkg.tools_gh.{
     GithubToolsReleaseEntry,
+    SplitRepoReleasePickV1,
     TOOLS_INSTALL_RECEIPT_FILE,
     TOOLS_INSTALL_RECEIPT_SCHEMA,
     ToolsInstallRequest,
     ToolsInstallResult,
+    _parse_github_releases_json,
     compare_tools_tags,
     compute_file_sha256,
     default_libs_install_dir,
@@ -24,6 +27,7 @@ use app.pkg.tools_gh.{
     platform_from_host_triple,
     read_tools_install_receipt_text,
     resolve_windows_x86_64_platform,
+    select_split_repo_release_from_entries,
     select_tools_release_from_entries,
     tools_archive_name,
     tools_github_download_url,
@@ -725,3 +729,52 @@ describe "Windows ABI auto-detection (resolve_windows_x86_64_platform / detect_h
                 expect(_is_err(invalid_abi_res)).to_equal(true)
         else:
             expect(_is_ok(detect_host_tools_platform())).to_equal(true)
+
+fn _wd_release(version: text, title: text) -> text:
+    "\{\"tag_name\":\"tools-{version}\",\"name\":{title},\"draft\":false,\"prerelease\":true,\"published_at\":\"\",\"assets\":[" +
+        "\{\"name\":\"simple-tools-{version}-linux-x86_64.tar.gz\"\},\{\"name\":\"simple-downloads-v1.sdn\"\}]\}"
+
+fn _wd_entries(releases: [text]) -> [GithubToolsReleaseEntry]:
+    _unwrap_entries(_parse_github_releases_json("[" + releases.join(",") + "]", "tools", SpmPrereleaseModeV1.Allow, false))
+
+fn _wd_tools(entries: [GithubToolsReleaseEntry], tag: text, version: text) -> text:
+    match select_tools_release_from_entries(entries, tag, version, "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow):
+        case Ok(pick): pick.0
+        case Err(reason): "error: {reason}"
+
+fn _wd_split(entries: [GithubToolsReleaseEntry], tag: text, version: text) -> text:
+    match select_split_repo_release_from_entries(entries, "simple-tools", tag, version, "linux-x86_64", "release", false, SpmPrereleaseModeV1.Allow):
+        case Ok(SplitRepoReleasePickV1.Picked(picked, _, _)): picked
+        case Ok(SplitRepoReleasePickV1.NotPublished(reason)): "not published: {reason}"
+        case Err(reason): "error: {reason}"
+
+fn _wd_sdk(entries: [GithubToolsReleaseEntry], version: text) -> text:
+    match _sdk_pick_release_tag_with_manifest(entries, version, "rc", SpmPrereleaseModeV1.Allow):
+        case Ok(picked): picked
+        case Err(reason): "error: {reason}"
+
+describe "Withdrawn releases":
+    val withdrawn = _wd_release("1.0.0-rc.91", "\"tools-1.0.0-rc.91 (WITHDRAWN: slow programs)\"")
+    val good = _wd_release("1.0.0-rc.90", "null")
+
+    it "picks the newest release that is not withdrawn, also when its title is null":
+        val entries = _wd_entries([withdrawn, good])
+        expect(entries.len()).to_equal(2)
+        expect(_wd_tools(entries, "", "")).to_equal("tools-1.0.0-rc.90")
+        expect(_wd_split(entries, "", "")).to_equal("tools-1.0.0-rc.90")
+        expect(_wd_sdk(entries, "")).to_equal("tools-1.0.0-rc.90")
+        # A version that only starts the same does not name the withdrawn one.
+        expect(_wd_sdk(entries, "1.0.0-rc.9")).to_equal("tools-1.0.0-rc.90")
+
+    it "still picks a withdrawn release that is named by tag or version":
+        val entries = _wd_entries([withdrawn, good])
+        expect(_wd_tools(entries, "tools-1.0.0-rc.91", "")).to_equal("tools-1.0.0-rc.91")
+        expect(_wd_tools(entries, "", "1.0.0-rc.91")).to_equal("tools-1.0.0-rc.91")
+        expect(_wd_split(entries, "tools-1.0.0-rc.91", "")).to_equal("tools-1.0.0-rc.91")
+        expect(_wd_sdk(entries, "1.0.0-rc.91")).to_equal("tools-1.0.0-rc.91")
+
+    it "is an error when only withdrawn releases are left":
+        val entries = _wd_entries([withdrawn])
+        for outcome in [_wd_tools(entries, "", ""), _wd_split(entries, "", ""), _wd_sdk(entries, "")]:
+            expect(outcome).to_start_with("error: ")
+            expect(outcome).to_contain("WITHDRAWN")

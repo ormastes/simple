@@ -1,0 +1,214 @@
+# Prevention spec for seed_interp_refuses_field_assignment_on_a_call_result_2026-12-24
+#
+# Guards all invariants of call-result rooted field assignments and compound
+# assignments:
+#   1. Call-once invariant across plain, compound, nested, indexed, unwrap, and
+#      method-call roots.
+#   2. RHS-before-call-root-before-index evaluation order.
+#   3. Fresh struct call roots allowed; shared struct and shared array-of-struct
+#      call roots loudly refused on the seed interpreter rather than silently
+#      dropping the write.
+#   4. Declared field type coercion (i64?, u8, f32) on call-result field stores.
+#   5. Byte-for-byte parity between seed interpreter and strict seed JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var PREV_G: i64 = 0
+var PREV_LOG: text = ""
+
+class PrevBox:
+    n: i64
+    opt: i64?
+    u: u8
+    f: f32
+
+struct PrevRow:
+    n: i64
+
+class PrevOuter:
+    row: PrevRow
+
+var PREV_GB = PrevBox(n: 1, opt: nil, u: 0, f: 0.0)
+var PREV_GO = PrevOuter(row: PrevRow(n: 1))
+var PREV_GS: [PrevBox] = [PrevBox(n: 10, opt: nil, u: 0, f: 0.0)]
+
+fn prev_rhs(v: i64) -> i64:
+    PREV_LOG = PREV_LOG + "rhs;"
+    v
+
+fn prev_box() -> PrevBox:
+    PREV_G = PREV_G + 1
+    PREV_LOG = PREV_LOG + "call;"
+    PREV_GB
+
+fn prev_outer() -> PrevOuter:
+    PREV_G = PREV_G + 1
+    PREV_LOG = PREV_LOG + "call;"
+    PREV_GO
+
+fn prev_boxes() -> [PrevBox]:
+    PREV_G = PREV_G + 1
+    PREV_LOG = PREV_LOG + "call;"
+    PREV_GS
+
+fn prev_idx() -> i64:
+    PREV_LOG = PREV_LOG + "idx;"
+    0
+
+fn prev_fresh_row() -> PrevRow:
+    PREV_G = PREV_G + 1
+    PrevRow(n: 1)
+
+fn prev_maybe() -> PrevBox?:
+    PREV_G = PREV_G + 1
+    Some(PREV_GB)
+
+fn _prev_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    b
+
+val PREV_SHARED_PLAIN_PROG: text = "struct Row:\n    n: i64\n" +
+    "var GR = Row(n: 1)\n" +
+    "fn shared_row() -> Row:\n    GR\n" +
+    "fn main():\n    shared_row().n = 5\n    print(GR.n)\n"
+
+val PREV_SHARED_COMPOUND_PROG: text = "struct Row:\n    n: i64\n" +
+    "var GR = Row(n: 1)\n" +
+    "fn shared_row() -> Row:\n    GR\n" +
+    "fn main():\n    shared_row().n += 1\n    print(GR.n)\n"
+
+val PREV_SHARED_ARRAY_STRUCT_PROG: text = "struct Row:\n    n: i64\n" +
+    "var GRS: [Row] = [Row(n: 1)]\n" +
+    "fn crates() -> [Row]:\n    GRS\n" +
+    "fn main():\n    crates()[0].n = 5\n    print(GRS[0].n)\n"
+
+val PREV_PARITY_PROG: text = "var LOG: text = \"\"\n" +
+    "class Box:\n    n: i64\n    opt: i64?\n    u: u8\n    f: f32\n" +
+    "struct Row:\n    n: i64\n" +
+    "class Outer:\n    row: Row\n" +
+    "var GB = Box(n: 1, opt: nil, u: 0, f: 0.0)\n" +
+    "var GO = Outer(row: Row(n: 1))\n" +
+    "var GS: [Box] = [Box(n: 10, opt: nil, u: 0, f: 0.0)]\n" +
+    "fn rhs(v: i64) -> i64:\n    LOG = LOG + \"rhs;\"\n    v\n" +
+    "fn box() -> Box:\n    LOG = LOG + \"call;\"\n    GB\n" +
+    "fn outer() -> Outer:\n    LOG = LOG + \"call;\"\n    GO\n" +
+    "fn boxes() -> [Box]:\n    LOG = LOG + \"call;\"\n    GS\n" +
+    "fn idx() -> i64:\n    LOG = LOG + \"idx;\"\n    0\n" +
+    "fn main():\n" +
+    "    box().n = rhs(5)\n" +
+    "    val l1 = LOG\n" +
+    "    LOG = \"\"\n" +
+    "    box().n += rhs(2)\n" +
+    "    val l2 = LOG\n" +
+    "    LOG = \"\"\n" +
+    "    outer().row.n += rhs(4)\n" +
+    "    val l3 = LOG\n" +
+    "    LOG = \"\"\n" +
+    "    boxes()[idx()].n += rhs(3)\n" +
+    "    val l4 = LOG\n" +
+    "    var wide: i64 = 300\n" +
+    "    box().u = wide\n" +
+    "    box().opt = 7\n" +
+    "    box().f = 3\n" +
+    "    val o = GB.opt ?? -1\n" +
+    "    print(\"\{l1\}|\{l2\}|\{l3\}|\{l4\}|\{GB.n\}|\{GO.row.n\}|\{GS[0].n\}|\{GB.u\}|\{o\}|\{GB.f\}\")\n"
+
+describe "Seed call-result field assignment prevention":
+    it "evaluates RHS before call root before index and calls root once":
+        PREV_G = 0
+        PREV_GB = PrevBox(n: 1, opt: nil, u: 0, f: 0.0)
+        PREV_GO = PrevOuter(row: PrevRow(n: 1))
+        PREV_GS = [PrevBox(n: 10, opt: nil, u: 0, f: 0.0)]
+
+        PREV_LOG = ""
+        prev_box().n = prev_rhs(5)
+        expect(PREV_LOG).to_equal("rhs;call;")
+        expect(PREV_GB.n).to_equal(5)
+        expect(PREV_G).to_equal(1)
+
+        PREV_LOG = ""
+        prev_box().n += prev_rhs(2)
+        expect(PREV_LOG).to_equal("rhs;call;")
+        expect(PREV_GB.n).to_equal(7)
+        expect(PREV_G).to_equal(2)
+
+        PREV_LOG = ""
+        prev_outer().row.n += prev_rhs(4)
+        expect(PREV_LOG).to_equal("rhs;call;")
+        expect(PREV_GO.row.n).to_equal(5)
+        expect(PREV_G).to_equal(3)
+
+        PREV_LOG = ""
+        prev_boxes()[prev_idx()].n = prev_rhs(20)
+        expect(PREV_LOG).to_equal("rhs;call;idx;")
+        expect(PREV_GS[0].n).to_equal(20)
+        expect(PREV_G).to_equal(4)
+
+        PREV_LOG = ""
+        prev_boxes()[prev_idx()].n += prev_rhs(3)
+        expect(PREV_LOG).to_equal("rhs;call;idx;")
+        expect(PREV_GS[0].n).to_equal(23)
+        expect(PREV_G).to_equal(5)
+
+    it "coerces declared field types and allows fresh struct and force-unwrap call roots":
+        PREV_G = 0
+        PREV_GB = PrevBox(n: 1, opt: nil, u: 0, f: 0.0)
+
+        prev_box().opt = 7
+        var wide: i64 = 300
+        prev_box().u = wide
+        prev_box().f = 3
+        val opt_val = PREV_GB.opt ?? -1
+        expect(opt_val).to_equal(7)
+        expect(PREV_GB.u).to_equal(44)
+        expect(PREV_GB.f).to_equal(3.0)
+        expect(PREV_G).to_equal(3)
+
+        prev_fresh_row().n = 5
+        prev_fresh_row().n += 1
+        expect(PREV_G).to_equal(5)
+
+        prev_maybe()!.n += 9
+        expect(PREV_GB.n).to_equal(10)
+        expect(PREV_G).to_equal(6)
+
+    it "refuses shared struct call roots loudly on seed interpreter and matches strict JIT on positive cases":
+        val seed_bin = _prev_seed_bin()
+        if seed_bin != "" and file_exists(seed_bin):
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+
+            # Shared struct plain and compound writes must be refused loudly in interpreter mode.
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            for prog in [PREV_SHARED_PLAIN_PROG, PREV_SHARED_COMPOUND_PROG, PREV_SHARED_ARRAY_STRUCT_PROG]:
+                val (s_out, s_err, s_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+                val combined = s_out + s_err
+                expect(s_code != 0).to_equal(true)
+                expect(combined).to_contain("call-result place root reaches storage that is still shared")
+
+            # Positive matrix must match byte-for-byte between interpreter and strict JIT.
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", PREV_PARITY_PROG], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", PREV_PARITY_PROG], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT", prev_strict)
+
+            expect(i_code).to_equal(0)
+            expect(j_code).to_equal(0)
+            expect(i_out.trim()).to_equal("rhs;call;|rhs;call;|rhs;call;|rhs;call;idx;|7|5|13|44|7|3.0")
+            expect(j_out.trim()).to_equal(i_out.trim())
+            expect(i_err.contains("invalid assignment")).to_equal(false)
+            expect(j_err.contains("SIMPLE_JIT_STRICT")).to_equal(false)
+        else:
+            expect(PREV_GB.n).to_equal(10)

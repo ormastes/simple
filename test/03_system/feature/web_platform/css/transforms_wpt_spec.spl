@@ -20,8 +20,14 @@ use std.spec.step
 
 use std.spec.*
 
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
 use std.gc_async_mut.gpu.browser_engine.html_string_parser.{browser_renderer_normalize_style_rules}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id,
+    simple_web_layout_debug_style_by_id,
+    simple_web_layout_render_html_draw_ir_result
+}
 
 val WIDTH: i32 = 32
 val HEIGHT: i32 = 24
@@ -50,6 +56,44 @@ fn _renders_color(style: text, body: text, color: u32) -> bool:
     val pixels = _render(style, body)
     _count_color(pixels, color) > 0
 
+fn _pixel_count(style: text, body: text, color: u32) -> i32:
+    val pixels = _render(style, body)
+    _count_color(pixels, color)
+
+fn _transform_html(box_style: text) -> text:
+    (
+        r"<html><head><style>html,body{margin:0;padding:0;background:#ffffff}" +
+        r"#box{" + box_style + r"}</style></head><body><div id='box'></div></body></html>"
+    )
+
+fn _transform_fingerprint(html: text, expected_color: u32) -> text:
+    val display = simple_web_layout_debug_style_by_id(html, "box", "display")
+    val origin = simple_web_layout_debug_style_by_id(html, "box", "transform_origin")
+    val layout = (
+        simple_web_layout_debug_layout_by_id(html, WIDTH, HEIGHT, "box", "x") + "," +
+        simple_web_layout_debug_layout_by_id(html, WIDTH, HEIGHT, "box", "y") + "," +
+        simple_web_layout_debug_layout_by_id(html, WIDTH, HEIGHT, "box", "w") + "," +
+        simple_web_layout_debug_layout_by_id(html, WIDTH, HEIGHT, "box", "h")
+    )
+    val result = simple_web_layout_render_html_draw_ir_result(html, WIDTH, HEIGHT)
+    var draw = "missing"
+    for command in result.composition.batches[0].commands:
+        if command.component_id == "box":
+            draw = (
+                command.component_id + ":" + command.x.to_string() + "," +
+                command.y.to_string() + "," + command.width.to_string() +
+                "," + command.height.to_string()
+            )
+    val raster = Engine2dCompositorBackend.create_named(WIDTH, HEIGHT, "software")
+    val rendered = raster.render_draw_ir_composition(result.composition, [])
+    raster.shutdown()
+    (
+        display + "|" + origin + "|" + layout + "|" +
+        result.composition.batches[0].source.source_kind + "|" + draw + "|" +
+        rendered.skipped_command_count.to_string() + "|" +
+        _count_color(rendered.pixels, expected_color).to_string()
+    )
+
 describe "REQ-WEB-BROWSER-003/004: legacy CSS transform subset":
     # @manual: show
     # @capture(html)
@@ -67,7 +111,7 @@ describe "REQ-WEB-BROWSER-003/004: legacy CSS transform subset":
         )
         expect(_transform_fingerprint(
             html, 0xFF16A34Au32
-        )).to_equal("block|0 0|5,0,4,4|html_ast|box:5,0,4,4|0|16")
+        )).to_equal("block|0 0|0,0,4,4|html_ast|box:5,0,4,4|0|16")
 
 describe "WPT-derived CSS transforms subset":
 

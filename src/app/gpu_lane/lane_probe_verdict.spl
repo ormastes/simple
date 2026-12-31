@@ -45,15 +45,68 @@ fn gpu_lane_host_has_drm_render_node() -> bool:
     (file_exists("/dev/dri/renderD128") or file_exists("/dev/dri/renderD129")
         or file_exists("/dev/dri/card0") or file_exists("/dev/dri/card1"))
 
-# True when a vendor Vulkan ICD manifest is installed. Checked against the
-# concrete vendor manifests rather than a directory listing, so no extern that
-# returns text is involved.
+# Candidate hardware/virtual Vulkan ICD manifest paths checked strictly via
+# `file_exists` (no `extern fn -> text`). Deliberately excludes software-only
+# Lavapipe (`lvp_icd*.json`) so a software rasterizer never triggers a false
+# hardware-device failure when a GPU lane legitimately skips.
+fn gpu_lane_vulkan_icd_candidate_paths() -> [text]:
+    val dirs = [
+        "/etc/vulkan/icd.d",
+        "/usr/share/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d"
+    ]
+    val stems = [
+        "nvidia",
+        "radeon",
+        "intel",
+        "intel_hasvk",
+        "nouveau",
+        "asahi",
+        "freedreno",
+        "panfrost",
+        "broadcom",
+        "virtio",
+        "gfxstream_vk",
+        "powervr",
+        "dzn"
+    ]
+    val suffixes = [
+        "_icd.json",
+        "_icd.x86_64.json",
+        "_icd.aarch64.json",
+        "_icd.riscv64.json"
+    ]
+    var out: [text] = []
+    for d in dirs:
+        for s in stems:
+            for suf in suffixes:
+                out.push("{d}/{s}{suf}")
+        out.push("{d}/amd_icd64.json")
+        out.push("{d}/amd_icd32.json")
+    out
+
+# True when a Linux DRM render/card node has a bound kernel driver symlink
+# under sysfs. Uses `file_exists` on fixed paths only (out-of-band contract).
+fn gpu_lane_host_has_drm_render_driver_with(probe_exists: fn(text) -> bool) -> bool:
+    (probe_exists("/sys/class/drm/renderD128/device/driver")
+        or probe_exists("/sys/class/drm/renderD129/device/driver")
+        or probe_exists("/sys/class/drm/renderD130/device/driver")
+        or probe_exists("/sys/class/drm/card0/device/driver")
+        or probe_exists("/sys/class/drm/card1/device/driver"))
+
+# True when any hardware/virtual Vulkan ICD manifest is installed or a DRM
+# kernel driver is bound behind a render node (excludes software-only lvp).
+fn gpu_lane_host_has_vulkan_icd_with(probe_exists: fn(text) -> bool) -> bool:
+    for path in gpu_lane_vulkan_icd_candidate_paths():
+        if probe_exists(path):
+            return true
+    gpu_lane_host_has_drm_render_driver_with(probe_exists)
+
+# True when a vendor Vulkan ICD manifest is installed or a DRM kernel driver is
+# bound behind a render node. Checked strictly via `file_exists` on fixed paths
+# so no extern that returns text is involved.
 fn gpu_lane_host_has_vulkan_icd() -> bool:
-    (file_exists("/usr/share/vulkan/icd.d/nvidia_icd.json")
-        or file_exists("/usr/share/vulkan/icd.d/radeon_icd.json")
-        or file_exists("/usr/share/vulkan/icd.d/intel_icd.json")
-        or file_exists("/usr/share/vulkan/icd.d/nouveau_icd.json")
-        or file_exists("/usr/local/share/vulkan/icd.d/nvidia_icd.json"))
+    gpu_lane_host_has_vulkan_icd_with(file_exists)
 
 # True when Apple's Metal framework is present, i.e. a macOS host.
 fn gpu_lane_host_has_metal_framework() -> bool:
@@ -137,6 +190,8 @@ fn gpu_lane_probe_verdict_reason(lane: text, probe_result: text) -> text:
 
 export GPU_LANE_VERDICT_RUN, GPU_LANE_VERDICT_SKIP, GPU_LANE_VERDICT_FAIL
 export gpu_lane_host_has_nvidia_driver, gpu_lane_host_has_drm_render_node
+export gpu_lane_vulkan_icd_candidate_paths, gpu_lane_host_has_drm_render_driver_with
+export gpu_lane_host_has_vulkan_icd_with
 export gpu_lane_host_has_vulkan_icd, gpu_lane_host_has_metal_framework
 export gpu_lane_host_has_directx_runtime
 export gpu_lane_host_has_device, gpu_lane_host_evidence
