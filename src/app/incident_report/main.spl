@@ -1,6 +1,6 @@
 """Optional central incident reporting; everything is off unless started by hand.
 
-  serve  --spool DIR --port N
+  serve  --spool DIR --port N [--bind IPV4 [--plaintext-behind-tls-proxy]]
   queue  --spool DIR --outbox DIR --repo OWNER/NAME --occurrence ID --bug ID --state STATE [--regression-test ID]
   work   --outbox DIR --repo OWNER/NAME [--publish disabled|dry-run|private|human-approved]
          [--approve DIGEST[,DIGEST...]]
@@ -8,6 +8,10 @@
 `private` refuses any repository GitHub does not report as private.
 `human-approved` sends only the drafts whose digests, printed by `dry-run`, are
 given to --approve. Both print the entries that were given up (`exhausted`).
+
+`serve` speaks plain HTTP on 127.0.0.1. Any other address needs
+--plaintext-behind-tls-proxy: tokens and incident text are readable on the way
+unless a TLS proxy is in front.
 
 `serve` reads SIMPLE_INCIDENT_INGEST_TOKEN and refuses to start when a GitHub
 credential is in its environment. Only `work` in an authorized mode reads
@@ -19,7 +23,9 @@ use app.incident_report.github_worker.{
     GITHUB_WORKER_SETTLE_US, GitHubWorkerConfigV1, github_worker_pass_v1, github_worker_preview_v1
 }
 use app.incident_report.publication.{incident_queue_publication_v1}
-use app.incident_report.server.{incident_server_config_from_env_v1, incident_server_serve_v1}
+use app.incident_report.server.{
+    IncidentExposureV1, IncidentListenV1, incident_server_config_from_env_v1, incident_server_serve_v1
+}
 use std.cli.cli_util.{get_cli_args}
 use std.common.incident.github_adapter_v1.{
     GitHubPolicyV1, GitHubPublishModeV1, github_default_policy_v1, github_target_state_parse
@@ -48,9 +54,11 @@ pub fn incident_publish_mode_parse_v1(raw: text) -> GitHubPublishModeV1?:
 
 fn _serve(argv: [text]) -> Result<(), text>:
     val port = _flag(argv, "--port", "").parse_i64() ?? 0
-    val config = incident_server_config_from_env_v1(_flag(argv, "--spool", ""), PortNumber(value: port as i32))?
-    print "incident server: 127.0.0.1:{port}"
-    incident_server_serve_v1(config, "incident ingest on loopback behind a TLS proxy")
+    val exposure = if argv.contains("--plaintext-behind-tls-proxy"): IncidentExposureV1.PlaintextBehindTlsProxy else: IncidentExposureV1.LoopbackOnly
+    val listen = IncidentListenV1(host: _flag(argv, "--bind", "127.0.0.1"), port: PortNumber(value: port as i32), exposure: exposure)
+    val config = incident_server_config_from_env_v1(_flag(argv, "--spool", ""), listen)?
+    print "incident server: {listen.host}:{port}"
+    incident_server_serve_v1(config, "incident ingest behind a TLS proxy or on loopback", \: false)
 
 fn _queue(argv: [text]) -> Result<(), text>:
     val outbox_dir = _flag(argv, "--outbox", "")
