@@ -1165,13 +1165,21 @@ impl MirLowering:
             var options_as_words = false
             if not value_context.? and not slot_value.?:
                 if val payload = self.dict_option_payload_v1(entries):
-                    options_as_words = self.dict_values_differ_from_v1(entries, payload)
-                    if options_as_words:
-                        value_type = self.lower_type(payload)
-                        complete_value_hir = false
+                    if self.dict_values_join_option_v1(entries, payload):
+                        val opt_hir = HirType(kind: HirTypeKind.Optional(payload), span: payload.span)
+                        joined_option = Some(opt_hir)
+                        value_type = MirType.i64()
+                        inferred_value_hir = opt_hir
+                        observed_value_hir = true
+                        complete_value_hir = true
                         first_entry = false
-                    elif self.dict_values_join_option_v1(entries, payload):
-                        joined_option = Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
+                    else:
+                        options_as_words = true
+                        complete_value_hir = false
+            val effective_opt_slot: HirType? = if val sv_opt = slot_value:
+                if self.is_scalar_optional_type(sv_opt): Some(sv_opt) else: None
+            else:
+                joined_option
             for entry in entries:
                 val (key_expr, value_expr) = entry
                 # Bug (native_dict_keys_iter_index): capture the key's type
@@ -1262,68 +1270,108 @@ impl MirLowering:
                 if effective_any_key:
                     key_for_box = self.box_unit_for_any_v1(key_for_box)
                 val key_local = self.box_struct_or_runtime_value_key_v1(key_for_box, hir_expr_is_tuple_literal_v1(key_expr))
+                var entry_val_expr = value_expr
+                if val opt_slot = effective_opt_slot:
+                    match opt_slot.kind:
+                        case HirTypeKind.Optional(opt_payload):
+                            match opt_payload.kind:
+                                case HirTypeKind.Float(_):
+                                    if self.dict_value_option_payload_v1(entry_val_expr).is_none():
+                                        if val given_num = self.list_element_payload_v1(entry_val_expr):
+                                            match given_num.kind:
+                                                case HirTypeKind.Int(_, _):
+                                                    entry_val_expr = HirExpr(kind: HirExprKind.Cast(entry_val_expr, opt_payload), has_type_: true, type_: opt_payload, span: entry_val_expr.span)
+                                                case _: ()
+                                case _: ()
+                        case _: ()
                 var value_local: LocalId = LocalId(id: 0)
                 if val expected = value_context:
-                    value_local = self.lower_payload_element_v1(expected, value_expr, "enum payload dictionary value type mismatch")
+                    value_local = self.lower_payload_element_v1(expected, entry_val_expr, "enum payload dictionary value type mismatch")
                 elif slot_value.?:
                     val sv: HirType = slot_value.unwrap()
                     if sv.kind == HirTypeKind.Char:
-                        value_local = self.lower_expr_for_char_slot_v1(value_expr)
+                        value_local = self.lower_expr_for_char_slot_v1(entry_val_expr)
                     else:
                         val sv_is_result = match sv.kind:
                             case HirTypeKind.Result(_, _): true
                             case _: false
-                        value_local = if sv_is_result: self.lower_expr_for_slot(value_expr, sv) else: self.lower_expr(value_expr)
-                elif joined_option.?:
-                    value_local = self.ensure_option_handle(self.lower_expr(value_expr), joined_option.unwrap())
+                        value_local = if sv_is_result or self.tuple_has_scalar_optional_v1(sv): self.lower_expr_for_slot(entry_val_expr, sv) else: self.lower_expr(entry_val_expr)
                 else:
-                    value_local = self.lower_expr(value_expr)
+                    value_local = self.lower_expr(entry_val_expr)
                 if self.fatal_errors_since_v1(errors_before):
                     return self.builder.emit_const_int(0)
                 if val slot = slot_value:
-                    self.check_result_slot_payload_records(value_local, slot, "Result dict value", value_expr.span)
-                    val slot_is_float = match slot.kind:
-                        case HirTypeKind.Float(_): true
-                        case _: false
-                    if self.native_trait_value_type(slot) or slot_is_float:
-                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
+                    self.check_result_slot_payload_records(value_local, slot, "Result dict value", entry_val_expr.span)
+                    if slot.kind == HirTypeKind.Any:
+                        if self.scalar_option_handle_type_v1(value_local).is_some():
+                            value_local = self.scalar_option_word_v1(value_local, false)
+                    elif self.is_scalar_optional_type(slot):
+                        value_local = self.scalar_option_slot_word_v1(value_local, slot)
+                    else:
+                        val slot_is_float = match slot.kind:
+                            case HirTypeKind.Float(_): true
+                            case _: false
+                        value_local = self.option_payload_for_slot_v1(entry_val_expr, value_local, slot, slot_is_float)
                         if slot_is_float:
                             value_local = self.f32_slot_local_v1(value_local, slot)
+                elif val j_opt = joined_option:
+                    if self.option_none_locals.contains(value_local.id):
+                        var b_none_dict = self.builder
+                        val nil_word = b_none_dict.emit_const_int(3)
+                        self.builder = b_none_dict
+                        self.nil_locals[nil_word.id] = true
+                        self.mark_runtime_value_local(nil_word.id)
+                        value_local = nil_word
+                    else:
+                        value_local = self.scalar_option_slot_word_v1(value_local, j_opt)
+                elif options_as_words:
+                    if val opt_before = self.scalar_option_handle_type_v1(value_local):
+                        if first_entry and not value_context.?:
+                            match opt_before.kind:
+                                case HirTypeKind.Optional(opt_inner):
+                                    value_type = self.lower_type(opt_inner)
+                                case _: ()
+                            first_entry = false
+                        value_local = self.scalar_option_word_v1(value_local, false)
+                elif not value_context.?:
+                    if val inferred_opt_val = self.scalar_option_handle_type_v1(value_local):
+                        value_local = self.scalar_option_slot_word_v1(value_local, inferred_opt_val)
+                        self.remember_local_hir_type(value_local.id, inferred_opt_val, 0, 0)
                 if first_entry:
                     if not value_context.?:
                         value_type = self.local_mir_type_of(value_local) ?? value_type
                     first_entry = false
-                if not value_context.?:
-                    var current_val_hir = self.aggregate_literal_source_type(value_expr, value_local)
+                if not value_context.? and not joined_option.? and not options_as_words:
+                    var current_val_hir = self.aggregate_literal_source_type(entry_val_expr, value_local)
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             if self.local_is_str(value_local):
                                 current_val_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
-                            elif val enum_val_hir = self.enum_match_expr_type(value_expr):
+                            elif val enum_val_hir = self.enum_match_expr_type(entry_val_expr):
                                 current_val_hir = enum_val_hir
-                            elif val arr_val_hir = self.array_literal_type_v1(value_expr):
+                            elif val arr_val_hir = self.array_literal_type_v1(entry_val_expr):
                                 current_val_hir = arr_val_hir
                             else:
-                                match value_expr.kind:
+                                match entry_val_expr.kind:
                                     case HirExprKind.IntLit(_, suffix):
                                         if val suffix_name = suffix:
                                             if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
-                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                                current_val_hir = HirType(kind: suffix_kind, span: entry_val_expr.span)
                                         else:
-                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: entry_val_expr.span)
                                     case HirExprKind.FloatLit(_, suffix):
                                         if val suffix_name = suffix:
                                             if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
-                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                                current_val_hir = HirType(kind: suffix_kind, span: entry_val_expr.span)
                                         else:
-                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: entry_val_expr.span)
                                     case HirExprKind.BoolLit(_):
-                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: value_expr.span)
+                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: entry_val_expr.span)
                                     case _:
-                                        if self.builtin_numeric_expr_kind(value_expr) == 1:
-                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
-                                        elif self.builtin_numeric_expr_kind(value_expr) == 3:
-                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                        if self.builtin_numeric_expr_kind(entry_val_expr) == 1:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: entry_val_expr.span)
+                                        elif self.builtin_numeric_expr_kind(entry_val_expr) == 3:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: entry_val_expr.span)
                         case _: ()
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -1334,10 +1382,6 @@ impl MirLowering:
                                 observed_value_hir = true
                             elif not hir_types_equal(inferred_value_hir, current_val_hir):
                                 complete_value_hir = false
-                # The word of an option in a `Dict<text, any>`, or beside a value of another kind.
-                val fills_any = if val any_slot = slot_value: any_slot.kind == HirTypeKind.Any else: options_as_words
-                if fills_any and self.scalar_option_handle_type_v1(value_local).is_some():
-                    value_local = self.scalar_option_word_v1(value_local, false)
                 # Capture BEFORE box_runtime_value, mirroring how value_type is
                 # read off the raw local just above: struct construction
                 # registers struct_value_syms on the value local, and boxing
@@ -1373,6 +1417,14 @@ impl MirLowering:
             if not key_context.? and not complete_key_hir and first_word_struct_key != "":
                 self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{first_word_struct_key}' keys a dict literal with mixed (inferred 'any') key types; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(first_word_struct_span))
                 return self.builder.emit_const_int(0)
+            if not value_context.? and not slot_value.? and complete_value_hir and observed_value_hir:
+                if self.is_scalar_optional_type(inferred_value_hir):
+                    value_type = MirType.i64()
+            if val declared_value_pre = slot_value:
+                if self.is_scalar_optional_type(declared_value_pre) or declared_value_pre.kind == HirTypeKind.Any:
+                    value_type = MirType.i64()
+                elif hir_type_is_plain_scalar(declared_value_pre):
+                    value_type = self.lower_type(declared_value_pre)
             val dict_type = MirType(kind: MirTypeKind.Dict(key_type, value_type))
             var b_typed = self.builder
             val typed = b_typed.new_temp(dict_type)
@@ -1393,7 +1445,7 @@ impl MirLowering:
                 val slot_is_float_dict = match declared_value.kind:
                     case HirTypeKind.Float(_): true
                     case _: false
-                if self.is_scalar_optional_type(declared_value) or slot_is_float_dict:
+                if self.is_scalar_optional_type(declared_value) or hir_type_is_plain_scalar(declared_value) or declared_value.kind == HirTypeKind.Any:
                     resolved_val_hir = slot_value
                     if slot_is_float_dict:
                         self.runtime_elem_value_type[typed.id] = self.lower_type(declared_value)
@@ -1426,22 +1478,22 @@ impl MirLowering:
             if val payload = self.dict_value_option_payload_v1(entry.1): return Some(payload)
         None
 
-    me dict_values_differ_from_v1(entries: [(HirExpr, HirExpr)], payload: HirType) -> bool:
-        """`{"n": t.0, "s": "x"}`: a value is known to be neither a `T` nor a `T?`."""
-        for entry in entries:
-            if val given = self.dict_value_option_payload_v1(entry.1) ?? self.list_element_payload_v1(entry.1):
-                if not hir_types_equal(payload, given): return true
-        false
-
     me dict_values_join_option_v1(entries: [(HirExpr, HirExpr)], payload: HirType) -> bool:
-        """`{"a": t.0, "b": 1}` is a dictionary of `T?`, as `[t.0, 1]` is a list of them: every value
-        is a `T`, a `T?` or nil, and not all are `T?` already."""
-        var has_plain = false
+        """Every value is a `T`, a `T?` or nil (an integer fits an `f64?` or `f32?`, as in a list)."""
         for entry in entries:
-            if self.dict_value_option_payload_v1(entry.1).is_some(): continue
-            if not self.expr_is_nil_or_none_v1(entry.1) and self.list_element_payload_v1(entry.1).is_none(): return false
-            has_plain = true
-        has_plain
+            if val opt_p = self.dict_value_option_payload_v1(entry.1):
+                if not hir_types_equal(payload, opt_p): return false
+                continue
+            if self.expr_is_nil_or_none_v1(entry.1):
+                continue
+            if val given = self.list_element_payload_v1(entry.1):
+                val fits = match (payload.kind, given.kind):
+                    case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): true
+                    case _: hir_types_equal(payload, given)
+                if not fits: return false
+                continue
+            return false
+        true
 
     fn repeat_literal_is_plain_v1(value: HirExpr) -> bool:
         """Evaluating `value` again gives an equal new value and has no other effect."""
@@ -2080,7 +2132,7 @@ impl MirLowering:
                         self.f32_slot_local_v1(decoded_elem, slot_type)
                     elif hir_type_is_plain_scalar(slot_type):
                         val lowered_elem = self.presence_optional_value_handle(self.lower_expr(elem))
-                        self.decode_erased_word_v1(lowered_elem, self.lower_type(slot_type), true)
+                        self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
                     else:
                         self.presence_optional_value_handle(self.lower_expr(elem))
             else:
