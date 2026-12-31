@@ -1695,8 +1695,15 @@ impl MirLowering:
                                         spread_field_type = MirType(kind: MirTypeKind.Struct(
                                             self.canonical_mir_type_symbol(nested_symbol)))
                     self.mark_field_of_v1("read", struct_name, want, "the copied value of {struct_name}(..)")
+                    val (pre_spread_inst_type, pre_spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
+                        spread_field_type, "")
+                    if spread_field_type.kind == MirTypeKind.I64:
+                        match pre_spread_inst_type.kind:
+                            case MirTypeKind.Struct(_):
+                                spread_field_type = pre_spread_inst_type
+                            case _: ()
                     var spread_b = self.builder
-                    val spread_field_val = spread_b.emit_get_field(mir_operand_copy(spread_local), fi, spread_field_type)
+                    var spread_field_val = spread_b.emit_get_field(mir_operand_copy(spread_local), fi, spread_field_type)
                     self.builder = spread_b
                     var spread_field_moves = false
                     if fi < field_hir_types.len():
@@ -1705,10 +1712,65 @@ impl MirLowering:
                         spread_field_moves = hir_type_requires_move(field_hir_types[fi], self.nogc_strict)
                     elif self.nogc_strict:
                         self.error_fatal("missing declared ownership type at struct spread transfer", None)
+                    val (spread_inst_type, spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
+                        spread_field_type, self.struct_value_syms.get(spread_field_val.id) ?? pre_spread_inst_name)
+                    # Copy nested value structs (and optional value structs / containers)
+                    # inherited from the spread base so `var m = Pl(..n, a: 8); m.b.q = 9.5`
+                    # never mutates `n.b.q` (plain or generic `Two<A, B>`).
+                    # Bug: native_struct_update_shares_nested_struct_2026-12-31
+                    if not spread_field_moves and not self.m6_in_pointer_identity_context_v1():
+                        var spread_field_hir_opt: HirType? = None
+                        if fi < field_hir_types.len():
+                            var resolved_spread_hir = field_hir_types[fi]
+                            if self.hir_type_is_bare_type_param(resolved_spread_hir):
+                                if val inst_hir = self.generic_instance_field_hir_arg(struct_name, spread_local, fi):
+                                    resolved_spread_hir = inst_hir
+                                else:
+                                    var sp_tp_name = ""
+                                    match resolved_spread_hir.kind:
+                                        case HirTypeKind.TypeParam(name, _): sp_tp_name = name
+                                        case HirTypeKind.Named(tp_sym, _):
+                                            if val tp_info = self.symbols.get_symbol_raw(tp_sym.id):
+                                                if tp_info.kind == SymbolKind.TypeParam:
+                                                    sp_tp_name = tp_info.name
+                                        case _: ()
+                                    if sp_tp_name != "" and construct_bindings.has(sp_tp_name):
+                                        resolved_spread_hir = construct_bindings[sp_tp_name]
+                            spread_field_hir_opt = Some(resolved_spread_hir)
+                        var spread_copy_layout = ""
+                        if val sf_hir = spread_field_hir_opt:
+                            spread_copy_layout = self.rsf_value_struct_layout_key_v1(sf_hir)
+                        if spread_copy_layout == "" and spread_inst_name != "":
+                            val inst_is_class = self.class_type_names.contains(spread_inst_name)
+                            if not inst_is_class and not self.mir_layout_or_runtime_key_is_enum(spread_inst_name) and self.struct_field_order.contains(spread_inst_name):
+                                spread_copy_layout = spread_inst_name
+                        if spread_copy_layout != "" and spread_copy_layout != struct_name:
+                            val spread_sym = self.symbols.lookup_or_invalid(spread_copy_layout)
+                            if spread_sym.is_valid():
+                                val want_struct_ty = MirType(kind: MirTypeKind.Struct(self.canonical_mir_type_symbol(spread_sym)))
+                                if val cur_ty = self.local_mir_type_of(spread_field_val):
+                                    match cur_ty.kind:
+                                        case MirTypeKind.Struct(_): ()
+                                        case _:
+                                            var cast_b = self.builder
+                                            spread_field_val = cast_b.emit_cast(mir_operand_copy(spread_field_val), want_struct_ty)
+                                            self.builder = cast_b
+                            if val spread_copied = self.maybe_copy_struct_value(spread_field_val, Some(spread_copy_layout), true, true, [struct_name]):
+                                spread_field_val = spread_copied
+                        elif self.m6_value_ownership_enabled_v1():
+                            if val sf_hir = spread_field_hir_opt:
+                                match sf_hir.kind:
+                                    case HirTypeKind.Optional(opt_inner):
+                                        val opt_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
+                                        if opt_layout != "" and opt_layout != struct_name:
+                                            spread_field_val = self.copy_optional_struct_handle_v1(spread_field_val, sf_hir, opt_layout, [struct_name])
+                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                                        spread_field_val = self.m6_deep_clone_struct_field_value_v1(spread_field_val, sf_hir, [struct_name])
+                                    case _:
+                                        if self.hir_is_untyped_list_v1(sf_hir):
+                                            spread_field_val = self.m6_deep_clone_struct_field_value_v1(spread_field_val, sf_hir, [struct_name])
                     val spread_operand = if spread_field_moves: mir_operand_move(spread_field_val) else: mir_operand_copy(spread_field_val)
                     ops = ops.push(spread_operand)
-                    val (spread_inst_type, spread_inst_name) = self.spread_instance_field_type_v1(struct_name, spread_local, fi,
-                        spread_field_type, self.struct_value_syms.get(spread_field_val.id) ?? "")
                     field_type_names.push(spread_inst_name)
                     instance_field_types.push(spread_inst_type)
                     fi = fi + 1
@@ -1925,7 +1987,21 @@ impl MirLowering:
                                     val opt_is_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
                                     if opt_is_place and not self.m6_store_source_is_dead_movable_v1(chosen):
                                         v = self.copy_optional_struct_handle_v1(v, field_hir_types[fi], opt_struct_layout)
+                            val opt_was_erased_tp = self.local_is_erased_type_param_option_v1(v)
+                            val opt_src_before_ensure = self.find_local_hir_type(v.id)
                             v = self.ensure_option_handle(v, field_hir_types[fi])
+                            if erased_owner_state < 0:
+                                erased_owner_state = if self.is_class_erased_container_owner_v1(struct_name): 1 else: 0
+                            if erased_owner_state == 0 and self.hir_type_is_bare_type_param(opt_inner) and not opt_was_erased_tp:
+                                var enc_inner_opt: HirType? = None
+                                if not self.hir_type_is_bare_type_param(opt_inner_resolved):
+                                    enc_inner_opt = Some(opt_inner_resolved)
+                                elif val prev_src = opt_src_before_ensure:
+                                    match prev_src.kind:
+                                        case HirTypeKind.Optional(pi_inner): enc_inner_opt = Some(pi_inner)
+                                        case _: enc_inner_opt = Some(prev_src)
+                                if enc_inner_opt != None:
+                                    v = self.encode_option_handle_for_erased_param_field_v1(v, enc_inner_opt, field_hir_types[fi])
                         case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                             # Field slot is the one position with no other
                             # repair: the operand goes straight into

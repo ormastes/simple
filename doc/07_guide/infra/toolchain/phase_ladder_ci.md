@@ -5,7 +5,7 @@ Two workflows implement the first slice of
 
 | Workflow | What it does | Triggers |
 |---|---|---|
-| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung, then publishes what each lane reached as the next numbered RC | push to `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual |
+| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung, then publishes what each lane reached as the next numbered RC | push to `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual (only manual runs publish by default) |
 | `component-build.yml` | Builds only the kernels, plugins, providers and SIMD variants a change touches, using an already-proven compiler | push and PR on `main`, `release/**`, `release_phase3`; manual |
 
 ## Phase ladder
@@ -160,6 +160,12 @@ The `publish` job packages each lane's highest phase with
 `cross-arch-bootstrap.shs --compiler auto` then start from it. That is how
 "each RC moves the default compiler forward". Manual runs can opt out with
 `publish: false`.
+
+Runs that nobody started by hand (nightly, or a push to `release_phase3`) build
+but publish nothing, unless the repository variable `SCHEDULED_RC_PUBLISH` is
+`true`. The same holds for the nightly run of `platform-wide-rc.yml`, which
+would otherwise also start a publishing tools run. A nightly run uses the
+workflow file of `main`.
 
 ### Running it
 
