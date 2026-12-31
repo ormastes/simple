@@ -1,0 +1,217 @@
+# Prevention spec for seed_early_exit_array_copy_quadratic_never_freed_2026-12-30
+#
+# Guards sibling shapes and ownership/aliasing safety:
+# - store, division, and index steps between write and exit test
+# - for-range loops and repeated continue discarding temporary copies
+# - function parameter initialization (caller's buffer untouched)
+# - local snapshot alias (`val snap = buf` / `val snap = acc`)
+# - escaping push (`saved.push(buf)`)
+# - self-assignment (`buf = buf` / `acc = acc`)
+# - returning holder (`return buf` / `return acc`, both normal and early)
+# - closure capture (`val rd = \: buf.len()`)
+
+use std.spec.{describe, it, expect}
+
+struct PrevV:
+    data: [i64]
+    n: i64
+
+struct PrevAccV:
+    v: PrevV
+    n: i64
+
+fn prev_pack_v(v: PrevV, n: i64) -> PrevAccV:
+    PrevAccV(v: v, n: n)
+
+fn prev_next_j(j: i64) -> i64:
+    j + 1
+
+fn prev_struct_store_step(n: i64) -> i64:
+    var acc = PrevAccV(v: PrevV(data: [], n: 0), n: 0)
+    var log = [1, 1, 1, 1, 1, 1, 1, 1]
+    var j = 0
+    while j < n:
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = j + 1
+        log[j] = 7
+        if j == 2:
+            break
+        acc = nx
+    acc.v.data.len() * 10 + log[2]
+
+fn prev_struct_div_step(n: i64) -> i64:
+    var acc = PrevAccV(v: PrevV(data: [], n: 0), n: 0)
+    var d = 5
+    var j = 0
+    while j < n:
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = j + d / d
+        if j == 2:
+            continue
+        acc = nx
+    acc.v.data.len()
+
+fn prev_array_index_step(n: i64) -> i64:
+    var buf: [i64] = []
+    var log = [1, 1, 1, 1, 1, 1, 1, 1]
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = j + log[j]
+        if j == 2:
+            break
+        buf = a
+    buf.len()
+
+fn prev_for_range_continue(n: i64) -> i64:
+    var acc = PrevAccV(v: PrevV(data: [], n: 0), n: 0)
+    var buf: [i64] = []
+    for j in 0..n:
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        var a = buf
+        a.push(j)
+        val k = prev_next_j(j)
+        if k % 2 == 1:
+            continue
+        acc = nx
+        buf = a
+    acc.v.data.len() * 100 + buf.len()
+
+fn prev_param_array_init(init: [i64], n: i64) -> i64:
+    var buf = init
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j + 10)
+        j = prev_next_j(j)
+        if j == 3:
+            continue
+        buf = a
+    buf.len() * 100 + buf[0]
+
+fn prev_param_struct_init(init: PrevAccV, n: i64) -> i64:
+    var acc = init
+    var j = 0
+    while j < n:
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j + 20)
+        j = prev_next_j(j)
+        if j == 3:
+            continue
+        acc = nx
+    acc.v.data.len() * 100 + acc.v.data[0]
+
+fn prev_alias_and_self_assign(n: i64) -> i64:
+    var buf: [i64] = [7]
+    val snap = buf
+    var acc = PrevAccV(v: PrevV(data: [8], n: 0), n: 0)
+    val acc_snap = acc
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = prev_next_j(j)
+        if j == 2:
+            buf = buf
+            acc = acc
+            continue
+        buf = a
+        acc = nx
+    snap.len() * 10000 + snap[0] * 1000 + acc_snap.v.data[0] * 100 + buf.len() * 10 + acc.v.data.len()
+
+fn prev_escaping_push(n: i64) -> i64:
+    var buf: [i64] = [4]
+    var saved: [[i64]] = []
+    saved.push(buf)
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = prev_next_j(j)
+        if j == 3:
+            break
+        buf = a
+    saved[0].len() * 100 + saved[0][0] * 10 + buf.len()
+
+fn prev_returning_array(n: i64, early: bool) -> [i64]:
+    var buf: [i64] = [9]
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = prev_next_j(j)
+        if early and j == 2:
+            return buf
+        buf = a
+    buf
+
+fn prev_returning_struct(n: i64, early: bool) -> PrevAccV:
+    var acc = PrevAccV(v: PrevV(data: [5], n: 0), n: 0)
+    var j = 0
+    while j < n:
+        var nx = prev_pack_v(acc.v, j)
+        nx.v.data.push(j)
+        j = prev_next_j(j)
+        if early and j == 2:
+            return acc
+        acc = nx
+    acc
+
+fn prev_captured_array(n: i64) -> i64:
+    var buf: [i64] = [3]
+    val rd = \: buf.len()
+    var j = 0
+    while j < n:
+        var a = buf
+        a.push(j)
+        j = prev_next_j(j)
+        if j == 3:
+            return rd()
+        buf = a
+    rd()
+
+describe "Seed early-exit array copy free prevention":
+    it "handles store, division, index steps, and for-range repeated continue":
+        expect(prev_struct_store_step(5)).to_equal(17)
+        expect(prev_struct_div_step(5)).to_equal(4)
+        expect(prev_array_index_step(5)).to_equal(1)
+        expect(prev_for_range_continue(10)).to_equal(505)
+
+    it "never frees or corrupts caller parameters, snapshots, or escaping buffers":
+        val p_arr = [1, 2]
+        expect(prev_param_array_init(p_arr, 5)).to_equal(601)
+        expect(p_arr.len()).to_equal(2)
+        expect(p_arr[0]).to_equal(1)
+
+        val p_st = PrevAccV(v: PrevV(data: [6, 7], n: 0), n: 0)
+        expect(prev_param_struct_init(p_st, 5)).to_equal(606)
+        expect(p_st.v.data.len()).to_equal(2)
+        expect(p_st.v.data[0]).to_equal(6)
+
+        expect(prev_alias_and_self_assign(5)).to_equal(17855)
+        expect(prev_escaping_push(5)).to_equal(143)
+
+    it "keeps returned holders and closure-captured buffers alive":
+        val r_arr_full = prev_returning_array(5, false)
+        expect(r_arr_full.len()).to_equal(6)
+        expect(r_arr_full[0]).to_equal(9)
+
+        val r_arr_early = prev_returning_array(5, true)
+        expect(r_arr_early.len()).to_equal(2)
+        expect(r_arr_early[0]).to_equal(9)
+
+        val r_st_full = prev_returning_struct(5, false)
+        expect(r_st_full.v.data.len()).to_equal(6)
+        expect(r_st_full.v.data[0]).to_equal(5)
+
+        val r_st_early = prev_returning_struct(5, true)
+        expect(r_st_early.v.data.len()).to_equal(2)
+        expect(r_st_early.v.data[0]).to_equal(5)
+
+        expect(prev_captured_array(5)).to_equal(1)

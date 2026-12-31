@@ -710,6 +710,16 @@ impl HirLowering:
                             if hir_types_equal(present, sized_payload) and self.binding_optional_enum_v1(fallback_type):
                                 return fallback_type
                         case _: ()
+                    # `a ?? None` / `[mk(n)].first() ?? None` over an optional Result or enum
+                    # keeps its optional type so downstream match/unwrap knows the payload type
+                    # (native_untyped_err_payload_takes_module_mark_2026-12-31).
+                    if _hir_nil_literal_for_optional_join_v1(self.symbols, fallback):
+                        if self.binding_optional_enum_v1(sized_payload):
+                            return sized_payload
+                        if not binding_type_is_unknown(sized_payload):
+                            val opt_sized = HirType(kind: HirTypeKind.Optional(sized_payload), span: span)
+                            if self.binding_optional_enum_v1(opt_sized):
+                                return opt_sized
                     return unknown
                 val carrier: HirType = if left.has_type_ and hir_const_type_settled(left.type_):
                     left.type_
@@ -814,6 +824,9 @@ impl HirLowering:
             return instantiated_return
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
             return method_return
+        val optional_read_elem = self.binding_optional_read_element(source_kind, span)
+        if self.binding_optional_enum_v1(optional_read_elem):
+            return optional_read_elem
         self.builtin_call_int_type_v1(source_kind, span)
 
     # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
@@ -948,6 +961,13 @@ impl HirLowering:
                                 is_nominal = true
                             case _: ()
                     if not is_nominal:
+                        return unknown
+                    if binding_type_is_unknown(named_elem):
+                        named_elem = candidate
+                    elif not hir_types_equal(named_elem, candidate):
+                        return unknown
+                case HirTypeKind.Result(_, _):
+                    if not hir_const_type_settled(candidate):
                         return unknown
                     if binding_type_is_unknown(named_elem):
                         named_elem = candidate
