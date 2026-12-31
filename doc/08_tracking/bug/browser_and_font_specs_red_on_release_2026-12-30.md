@@ -96,11 +96,14 @@
 | `browser_session_fetch_wasm_chain_spec` | 240/250 | **250/250 PASS** | Prod fix: `bytecode_tier.spl:compile_call` preserves the AST receiver (`b < 0`) for `Uint8Array`/`DataView`/`ArrayBuffer` `.prototype.<method>.call(...)` and `.apply(...)` so `JS_BC_CALLM` dispatches through typed-array prototype handlers in `interpreter_eval.spl` |
 | `browser_wave5_naver_parity_spec` | 5/6 | **6/6 PASS** | Updated AC-4 third check for intentional removal of canned `_apply_google_search_control_polish` (commit `efedb4d2e0`) |
 
-### Remaining open (6 of 23 specs)
+**2026-12-31 (PR #22664 `goal-none-app-os` + Lane 19 Wave 3 audit @ `435ee0b3da`):**
 
-- 3 gitignored large-asset `NotoSerifSC[wght].ttf` font specs (`font_asset_manifest_spec`, `font_renderer_selected_registration_spec`, `font_cjk_fallback_spec`) — need `sh scripts/setup/fetch-large-assets.shs`
-- `font_renderer_spec` — both failing bundled-path assertions already fixed (35/35 prefix PASS; full 49-example run needs >900s on seed interpreter)
-- `browser_session_live_broker_spec` (1/2) — imports frozen `src/app/browser`
-- `browser_wave5_layout_cjk_inline_spec` (3/4) — >10m slow on seed interpreter
+- `browser_session_live_broker_spec` turned **2/2 PASS** in PR #22664 (`bf4a6ea820`: restored `<canvas>` role `"canvas"` in `browser_session_ui_access.spl` and updated the spec's `"textfield"` lookup to ARIA `"textbox"`), bringing total to **18 of 23 specs GREEN**.
 
-Close this record when the remaining 6 files are green or split into individual records.
+### Remaining open (5 of 23 specs)
+
+- 3 gitignored large-asset `NotoSerifSC[wght].ttf` font specs (`font_asset_manifest_spec`, `font_renderer_selected_registration_spec`, `font_cjk_fallback_spec`) — require `sh scripts/setup/fetch-large-assets.shs` (`assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf` is intentionally gitignored in `config/assets/large_assets.sdn`)
+- `font_renderer_spec` — both failing bundled-path assertions already fixed (35/35 prefix PASS; full 49-example run needs >900s on seed interpreter; Stage-2 `run` also reports 9 `font_provider` helpers imported via `font_renderer` instead of `font_provider`)
+- `browser_wave5_layout_cjk_inline_spec` (3/4) — root-caused AC-1 (`expected 0 to equal 72`): loading/hashing the 17 MB `NotoSansSC[wght].ttf` in the seed interpreter exceeds `WEB_RENDER_BUDGET_MS = 10000` inside `simple_web_layout_debug_layout_by_id` (which does not read `_web_render_budget_ms_env_override`), tripping `_web_budget_expired()` and aborting layout at `0`; full spec also exceeds 900s on seed interpreter and >30m to native-build the full `browser_engine` closure on Stage-2
+
+Close this record when the remaining 5 files are green or split into individual records.

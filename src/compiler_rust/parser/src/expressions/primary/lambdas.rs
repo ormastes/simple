@@ -46,7 +46,8 @@ impl<'a> Parser<'a> {
                         } else {
                             None
                         };
-                        params.push(crate::ast::LambdaParam { name, ty });
+                        let default = self.parse_lambda_param_default(false)?;
+                        params.push(crate::ast::LambdaParam { name, ty, default });
                         if !self.check(&TokenKind::Comma) {
                             break;
                         }
@@ -56,11 +57,13 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(&TokenKind::RParen)?;
                 self.skip_is_name |= params.iter().any(|p| p.name == "skip");
-                // Skip optional return type annotation: fn() -> Type: expr
-                if self.check(&TokenKind::Arrow) {
+                // Optional return type annotation: fn() -> Type: expr
+                let explicit_ret_ty = if self.check(&TokenKind::Arrow) {
                     self.advance();
-                    let _ = self.parse_type()?; // consume return type (ignored for lambdas)
-                }
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
                 // Enable forced indentation BEFORE consuming colon, so the newline after colon is preserved
                 // This handles lambda expressions inside function call arguments where newlines would be suppressed
                 self.lexer.enable_forced_indentation();
@@ -146,6 +149,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                     move_mode: MoveMode::Copy,
                     capture_all: false,
+                    return_type: explicit_ret_ty.map(Box::new),
                 })
             }
             TokenKind::Pipe => {
@@ -196,6 +200,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                     move_mode: MoveMode::Copy,
                     capture_all: false, // Pipe syntax doesn't support capture-all
+                    return_type: None,
                 })
             }
             TokenKind::Move => {

@@ -1,0 +1,175 @@
+# Regression & prevention spec for TODO #955 Wave 5:
+# 1. `src/compiler/90.tools/verify/verify_features.spl` types all 3 empty-array
+#    accumulators (`missing_fields`, `missing_sections`, `files`), eliminating
+#    its `W-HIR-INFER-003` and `W-HIR-INFER-002` warnings, and module-prefixes
+#    its 3 file-private helpers (`_vf_count_md_files`, `_vf_count_category_files`,
+#    `_vf_extract_basename`) so they do not collide with `compare_features.spl`
+#    or `linker_wrapper_lib_support.spl` inside `compiler_codegen`.
+# 2. `src/compiler/80.driver/driver_pipeline_lowering.spl` explicitly annotates
+#    all 3 `mir_lowering_for_target(...)` bindings (`bootstrap_lowering`,
+#    `direct_lowering`, `lowering`) as `: MirLowering`, eliminating all 9
+#    `W-HIR-INFER-003` and 3 `W-HIR-INFER-001` findings when imported module
+#    surfaces resolve `mir_lowering_for_target -> MirLowering`.
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.core.ast.{ast_reset}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurfaceBuilder, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_frontend_diagnostics}
+use compiler.tools.lint.any_rules.{any_rules_for_hir}
+
+fn _build_mir_lowering_provider_surfaces() -> ModuleSurfacesByName:
+    val types_path = "src/compiler/50.mir/mir_lowering_types.spl"
+    val types_mod = "compiler.mir.mir_lowering_types"
+    val types_src = "class MirLowering:\n    mark_field_access: bool\n"
+
+    val mod_path = "src/compiler/50.mir/_MirLowering/module_lowering.spl"
+    val mod_name = "compiler.mir._MirLowering.module_lowering"
+    val mod_src = (
+        r"use compiler.mir.mir_lowering_types.{MirLowering}" + "\n\n" +
+        "pub fn mir_layout_canonical_module_name(name: text) -> text:\n    name\n\n" +
+        "pub fn mir_lowering_for_target(symbols: i64, target: i64) -> MirLowering:\n" +
+        "    MirLowering(mark_field_access: false)\n"
+    )
+
+    var builder = ModuleSurfaceBuilder.new("")
+    ast_reset()
+    val types_parsed = parse_and_build_module(types_src, types_path)
+    val types_sf = SourceFile(path: types_path, content: types_src, module_name: types_mod)
+    val _r0 = builder.add_parsed_canonical(types_parsed, types_sf, 0, types_path)
+
+    ast_reset()
+    val mod_parsed = parse_and_build_module(mod_src, mod_path)
+    val mod_sf = SourceFile(path: mod_path, content: mod_src, module_name: mod_name)
+    val _r1 = builder.add_parsed_canonical(mod_parsed, mod_sf, 1, mod_path)
+    ast_reset()
+
+    var registry = ModuleSurfacesByName.empty()
+    val freeze_err = builder.finish_into(registry)
+    expect(freeze_err).to_equal("")
+    registry
+
+fn _lower_with_surfaces(path: text, src: text, surfaces: ModuleSurfacesByName) -> HirModule:
+    ast_reset()
+    val parsed = parse_and_build_module(src, path)
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = surfaces
+    val hir = lowering.lower_module(parsed)
+    ast_reset()
+    hir
+
+fn _extract_mir_lowering_lhs_decls(driver_src: text) -> [text]:
+    var lhs_list: [text] = []
+    val marker = "= mir_lowering_for_target("
+    for raw_line in driver_src.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed.starts_with("#") or not trimmed.contains(marker):
+            continue
+        val lhs = trimmed.split(marker)[0].trim()
+        if lhs != "":
+            lhs_list.push(lhs)
+    lhs_list
+
+fn _binding_name_from_lhs(lhs: text) -> text:
+    var rest = lhs
+    if rest.starts_with("var "):
+        rest = rest.substring(4, rest.byte_len()).trim()
+    elif rest.starts_with("val "):
+        rest = rest.substring(4, rest.byte_len()).trim()
+    if rest.contains(":"):
+        return rest.split(":")[0].trim()
+    rest
+
+describe "non-10.frontend Any-rule scope root causes (#955 Wave 5)":
+    it "keeps 90.tools/verify/verify_features.spl free of Any-rule and W-HIR-INFER-001/002 findings":
+        val path = "src/compiler/90.tools/verify/verify_features.spl"
+        val src = file_read(path)
+
+        ast_reset()
+        val parsed = parse_and_build_module(src, path)
+        var lowering = HirLowering.with_filename(path)
+        val hir = lowering.lower_module(parsed)
+        ast_reset()
+
+        val any_run = any_rules_for_hir(path, src, hir, "dfr")
+        expect(any_run.walked).to_be(true)
+        expect(any_run.findings.len()).to_equal(0)
+
+        var infer_warnings = 0
+        for finding in run_hir_frontend_diagnostics(hir):
+            if finding.code == "W-HIR-INFER-001" or finding.code == "W-HIR-INFER-002":
+                infer_warnings = infer_warnings + 1
+        expect(infer_warnings).to_equal(0)
+
+    it "keeps verify_features.spl private helpers module-prefixed against compiler_codegen collisions":
+        val vf = file_read("src/compiler/90.tools/verify/verify_features.spl")
+        expect(vf.contains("\nfn count_md_files(")).to_equal(false)
+        expect(vf.contains("\nfn count_category_files(")).to_equal(false)
+        expect(vf.contains("\nfn extract_basename(")).to_equal(false)
+        expect(vf).to_contain("fn _vf_count_md_files(")
+        expect(vf).to_contain("fn _vf_count_category_files(")
+        expect(vf).to_contain("fn _vf_extract_basename(")
+
+    it "reproduces W-HIR-INFER-003 when mir_lowering_for_target binding is unannotated (negative control)":
+        val surfaces = _build_mir_lowering_provider_surfaces()
+        val probe_path = "src/compiler/80.driver/unannotated_probe.spl"
+        val probe_src = (
+            r"use compiler.mir._MirLowering.module_lowering.{mir_lowering_for_target}" + "\n\n" +
+            "pub fn driver_mir_inventory_scope_end_v1(lowering: MirLowering) -> bool:\n    true\n\n" +
+            "pub fn run_probe() -> bool:\n" +
+            "    var unannotated_lowering = mir_lowering_for_target(0, 0)\n" +
+            "    unannotated_lowering.mark_field_access = true\n" +
+            "    driver_mir_inventory_scope_end_v1(unannotated_lowering)\n"
+        )
+        val hir = _lower_with_surfaces(probe_path, probe_src, surfaces)
+        val any_run = any_rules_for_hir(probe_path, probe_src, hir, "dfr")
+        expect(any_run.findings.len()).to_equal(1)
+        expect(any_run.findings[0].code).to_equal("W-HIR-INFER-003")
+        expect(any_run.findings[0].message).to_contain("`unannotated_lowering`")
+
+        var infer_001 = 0
+        for finding in run_hir_frontend_diagnostics(hir):
+            if finding.code == "W-HIR-INFER-001":
+                infer_001 = infer_001 + 1
+        expect(infer_001).to_equal(1)
+
+    it "keeps all live mir_lowering_for_target bindings in 80.driver/driver_pipeline_lowering.spl free of Any-rule and W-HIR-INFER-001 findings":
+        val driver_path = "src/compiler/80.driver/driver_pipeline_lowering.spl"
+        val driver_src = file_read(driver_path)
+        val lhs_decls = _extract_mir_lowering_lhs_decls(driver_src)
+        expect(lhs_decls.len()).to_equal(3)
+
+        var body_lines: [text] = []
+        for lhs in lhs_decls:
+            val binding_name = _binding_name_from_lhs(lhs)
+            body_lines.push("    {lhs} = mir_lowering_for_target(0, 0)")
+            body_lines.push("    {binding_name}.mark_field_access = true")
+            body_lines.push("    val _s1_{binding_name} = driver_mir_inventory_scope_end_v1({binding_name})")
+            body_lines.push("    val _s2_{binding_name} = driver_mir_inventory_scope_end_phase_v1({binding_name}, false)")
+        body_lines.push("    true")
+
+        val slice_src = (
+            r"use compiler.mir._MirLowering.module_lowering.{mir_lowering_for_target}" + "\n\n" +
+            "pub fn driver_mir_inventory_scope_end_phase_v1(lowering: MirLowering, promote_bootstrap_registries: bool) -> bool:\n    true\n\n" +
+            "pub fn driver_mir_inventory_scope_end_v1(lowering: MirLowering) -> bool:\n    driver_mir_inventory_scope_end_phase_v1(lowering, true)\n\n" +
+            "pub fn lower_to_mir_with_target_context() -> bool:\n" +
+            body_lines.join("\n") + "\n"
+        )
+        val surfaces = _build_mir_lowering_provider_surfaces()
+        val hir = _lower_with_surfaces(driver_path, slice_src, surfaces)
+
+        val any_run = any_rules_for_hir(driver_path, slice_src, hir, "dfr")
+        expect(any_run.walked).to_be(true)
+        expect(any_run.findings.len()).to_equal(0)
+
+        var infer_warnings = 0
+        for finding in run_hir_frontend_diagnostics(hir):
+            if finding.code == "W-HIR-INFER-001" or finding.code == "W-HIR-INFER-002":
+                infer_warnings = infer_warnings + 1
+        expect(infer_warnings).to_equal(0)

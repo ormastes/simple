@@ -3216,8 +3216,8 @@ impl<'a> MirLowerer<'a> {
                 pattern_local,
                 iterable,
                 body,
+                invariants,
                 simd_requested: _simd_requested,
-                ..
             } => {
                 // Check if this is a range-based for loop (0..n or 0..=n)
                 // Range iterables are represented as BuiltinCall("rt_range"/"rt_range_inclusive")
@@ -3468,10 +3468,25 @@ impl<'a> MirLowerer<'a> {
                 });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
-                    if snapshot_struct_elements {
-                        self.emit_snapshot_struct_elements(snapshot, element_ty)?;
-                    }
-                    self.for_entry_snapshots.push((snapshot, self.lambda_frames.len()));
+                    let struct_elements_free = if snapshot_struct_elements {
+                        let can_free_elems = self.struct_releases
+                            && pattern_local.is_some_and(|p| {
+                                super::returned_struct_free::for_body_keeps_snapshot_elements_local(
+                                    body,
+                                    invariants,
+                                    p,
+                                )
+                            });
+                        self.emit_snapshot_struct_elements(snapshot, element_ty, can_free_elems)?
+                            .map(|token_local| (element_ty, token_local))
+                    } else {
+                        None
+                    };
+                    self.for_entry_snapshots.push(super::lowering_core::ForEntrySnapshot {
+                        snapshot,
+                        lambda_depth: self.lambda_frames.len(),
+                        struct_elements_free,
+                    });
                 }
 
                 // Bind the loop variable. Prefer the exact local index that
@@ -3933,16 +3948,10 @@ impl<'a> MirLowerer<'a> {
 
                 self.pop_loop()?;
                 self.set_current_block(exit_id)?;
-                if let Some(snapshot) = entry_snapshot {
-                    self.for_entry_snapshots.pop();
-                    self.with_func(|func, current_block| {
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::Call {
-                            dest: None,
-                            target: CallTarget::from_name("rt_array_free"),
-                            args: vec![snapshot],
-                        });
-                    })?;
+                if entry_snapshot.is_some() {
+                    if let Some(entry) = self.for_entry_snapshots.pop() {
+                        self.emit_for_snapshot_release_one(entry)?;
+                    }
                 }
                 Ok(())
             }
@@ -5203,40 +5212,77 @@ impl<'a> MirLowerer<'a> {
     /// in place (`snapshot[j] = copy_if_value_type(snapshot[j], element_ty)`)
     /// so later in-place field mutations through `place` or a second holder of
     /// its container cannot alter either the current or a later turn's value.
-    fn emit_snapshot_struct_elements(&mut self, snapshot: VReg, element_ty: TypeId) -> MirLowerResult<()> {
-        let (len_reg, snap_idx_local, header_id, body_id, done_id) = self.with_func(|func, current_block| {
-            let len_reg = func.new_vreg();
-            let zero = func.new_vreg();
-            let snap_idx_local = func.params.len() + func.locals.len();
-            func.locals.push(crate::mir::function::MirLocal {
-                name: format!("__for_snap_idx_{snap_idx_local}"),
-                ty: TypeId::I64,
-                kind: crate::mir::effects::LocalKind::Local,
-                is_ghost: false,
-            });
-            let idx_addr = func.new_vreg();
-            let header_id = func.new_block();
-            let body_id = func.new_block();
-            let done_id = func.new_block();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::Call {
-                dest: Some(len_reg),
-                target: CallTarget::from_name("rt_array_len"),
-                args: vec![snapshot],
-            });
-            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
-            block.instructions.push(MirInst::LocalAddr {
-                dest: idx_addr,
-                local_index: snap_idx_local,
-            });
-            block.instructions.push(MirInst::Store {
-                addr: idx_addr,
-                value: zero,
-                ty: TypeId::I64,
-            });
-            block.terminator = Terminator::Jump(header_id);
-            (len_reg, snap_idx_local, header_id, body_id, done_id)
-        })?;
+    ///
+    /// When `track_free_token` is true and `copy_if_value_type` actually emits
+    /// a copy, records a single `rt_object_unscoped` creation token for the
+    /// copied elements in a synthetic `i64` local and returns that local index
+    /// so loop exit / `break` / `return` / example exit can free every copied
+    /// element cleanly once (and skip freeing if empty or already reclaimed by
+    /// a transient scope).
+    fn emit_snapshot_struct_elements(
+        &mut self,
+        snapshot: VReg,
+        element_ty: TypeId,
+        track_free_token: bool,
+    ) -> MirLowerResult<Option<usize>> {
+        let (len_reg, snap_idx_local, snap_token_local, header_id, body_id, done_id) =
+            self.with_func(|func, current_block| {
+                let len_reg = func.new_vreg();
+                let zero = func.new_vreg();
+                let snap_idx_local = func.params.len() + func.locals.len();
+                func.locals.push(crate::mir::function::MirLocal {
+                    name: format!("__for_snap_idx_{snap_idx_local}"),
+                    ty: TypeId::I64,
+                    kind: crate::mir::effects::LocalKind::Local,
+                    is_ghost: false,
+                });
+                let snap_token_local = if track_free_token {
+                    let tok_idx = func.params.len() + func.locals.len();
+                    func.locals.push(crate::mir::function::MirLocal {
+                        name: format!("__for_snap_tok_{tok_idx}"),
+                        ty: TypeId::I64,
+                        kind: crate::mir::effects::LocalKind::Local,
+                        is_ghost: false,
+                    });
+                    Some(tok_idx)
+                } else {
+                    None
+                };
+                let idx_addr = func.new_vreg();
+                let tok_addr = snap_token_local.map(|_| func.new_vreg());
+                let header_id = func.new_block();
+                let body_id = func.new_block();
+                let done_id = func.new_block();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(len_reg),
+                    target: CallTarget::from_name("rt_array_len"),
+                    args: vec![snapshot],
+                });
+                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: idx_addr,
+                    local_index: snap_idx_local,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr: idx_addr,
+                    value: zero,
+                    ty: TypeId::I64,
+                });
+                if let (Some(tok_idx), Some(tok_addr)) = (snap_token_local, tok_addr) {
+                    block.instructions.push(MirInst::LocalAddr {
+                        dest: tok_addr,
+                        local_index: tok_idx,
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: tok_addr,
+                        value: zero,
+                        ty: TypeId::I64,
+                    });
+                }
+                block.terminator = Terminator::Jump(header_id);
+                (len_reg, snap_idx_local, snap_token_local, header_id, body_id, done_id)
+            })?;
 
         self.set_current_block(header_id)?;
         self.with_func(|func, current_block| {
@@ -5289,6 +5335,64 @@ impl<'a> MirLowerer<'a> {
             (cur, raw)
         })?;
         let copied_elem = self.copy_if_value_type(raw_elem, element_ty)?;
+        let emitted_copy = copied_elem != raw_elem;
+        if emitted_copy {
+            if let Some(tok_idx) = snap_token_local {
+                let (record_id, after_tok_id) = self.with_func(|func, current_block| {
+                    let taddr = func.new_vreg();
+                    let cur_tok = func.new_vreg();
+                    let zero = func.new_vreg();
+                    let need_tok = func.new_vreg();
+                    let record_id = func.new_block();
+                    let after_tok_id = func.new_block();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::LocalAddr {
+                        dest: taddr,
+                        local_index: tok_idx,
+                    });
+                    block.instructions.push(MirInst::Load {
+                        dest: cur_tok,
+                        addr: taddr,
+                        ty: TypeId::I64,
+                    });
+                    block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: need_tok,
+                        op: BinOp::Eq,
+                        left: cur_tok,
+                        right: zero,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: need_tok,
+                        then_block: record_id,
+                        else_block: after_tok_id,
+                    };
+                    (record_id, after_tok_id)
+                })?;
+                self.set_current_block(record_id)?;
+                self.with_func(|func, current_block| {
+                    let tok = func.new_vreg();
+                    let taddr = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(tok),
+                        target: CallTarget::from_name("rt_object_unscoped"),
+                        args: vec![copied_elem],
+                    });
+                    block.instructions.push(MirInst::LocalAddr {
+                        dest: taddr,
+                        local_index: tok_idx,
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: taddr,
+                        value: tok,
+                        ty: TypeId::I64,
+                    });
+                    block.terminator = Terminator::Jump(after_tok_id);
+                })?;
+                self.set_current_block(after_tok_id)?;
+            }
+        }
         self.with_func(|func, current_block| {
             let one = func.new_vreg();
             let next = func.new_vreg();
@@ -5319,27 +5423,197 @@ impl<'a> MirLowerer<'a> {
         })?;
 
         self.set_current_block(done_id)?;
+        Ok(if emitted_copy { snap_token_local } else { None })
+    }
+
+    /// Free every value-struct copy previously allocated by
+    /// `emit_snapshot_struct_elements` (outer block + deep-copied nested value-
+    /// struct blocks, never shared text/array/class fields), guarded once by
+    /// `rt_object_release_ok(token_local)` so empty snapshots and transient-
+    /// scope-reclaimed snapshots skip the loop without double-freeing.
+    fn emit_free_snapshot_struct_elements(
+        &mut self,
+        snapshot: VReg,
+        element_ty: TypeId,
+        token_local: usize,
+    ) -> MirLowerResult<()> {
+        let (loop_entry_id, done_id) = self.with_func(|func, current_block| {
+            let taddr = func.new_vreg();
+            let tok = func.new_vreg();
+            let ok = func.new_vreg();
+            let one = func.new_vreg();
+            let can_release = func.new_vreg();
+            let loop_entry_id = func.new_block();
+            let done_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: taddr,
+                local_index: token_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: tok,
+                addr: taddr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(ok),
+                target: CallTarget::from_name("rt_object_release_ok"),
+                args: vec![tok],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: can_release,
+                op: BinOp::Eq,
+                left: ok,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: can_release,
+                then_block: loop_entry_id,
+                else_block: done_id,
+            };
+            (loop_entry_id, done_id)
+        })?;
+
+        self.set_current_block(loop_entry_id)?;
+        let (len_reg, free_idx_local, header_id, body_id) = self.with_func(|func, current_block| {
+            let len_reg = func.new_vreg();
+            let zero = func.new_vreg();
+            let free_idx_local = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: format!("__for_snap_free_idx_{free_idx_local}"),
+                ty: TypeId::I64,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let idx_addr = func.new_vreg();
+            let header_id = func.new_block();
+            let body_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(len_reg),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![snapshot],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: free_idx_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: zero,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(header_id);
+            (len_reg, free_idx_local, header_id, body_id)
+        })?;
+
+        self.set_current_block(header_id)?;
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let cur = func.new_vreg();
+            let cond = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: free_idx_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: cur,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: cond,
+                op: BinOp::Lt,
+                left: cur,
+                right: len_reg,
+            });
+            block.terminator = Terminator::Branch {
+                cond,
+                then_block: body_id,
+                else_block: done_id,
+            };
+        })?;
+
+        self.set_current_block(body_id)?;
+        let (cur_reg, elem_reg) = self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let cur = func.new_vreg();
+            let elem = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: free_idx_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: cur,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(elem),
+                target: CallTarget::from_name("rt_array_get"),
+                args: vec![snapshot, cur],
+            });
+            (cur, elem)
+        })?;
+        let inner = self.entry_copy_deep_value_fields(element_ty);
+        self.emit_guarded_struct_free_with_inner(elem_reg, element_ty, &inner)?;
+        self.with_func(|func, current_block| {
+            let one = func.new_vreg();
+            let next = func.new_vreg();
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: next,
+                op: BinOp::Add,
+                left: cur_reg,
+                right: one,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: free_idx_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: next,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(header_id);
+        })?;
+
+        self.set_current_block(done_id)?;
         Ok(())
+    }
+
+    fn emit_for_snapshot_release_one(&mut self, entry: super::lowering_core::ForEntrySnapshot) -> MirLowerResult<()> {
+        if let Some((element_ty, token_local)) = entry.struct_elements_free {
+            self.emit_free_snapshot_struct_elements(entry.snapshot, element_ty, token_local)?;
+        }
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_free"),
+                args: vec![entry.snapshot],
+            });
+        })
     }
 
     fn emit_for_snapshot_releases(&mut self, from: usize) -> MirLowerResult<()> {
         let depth = self.lambda_frames.len();
-        let snapshots: Vec<VReg> = self
+        let snapshots: Vec<super::lowering_core::ForEntrySnapshot> = self
             .for_entry_snapshots
             .iter()
             .skip(from)
-            .filter(|(_, d)| *d == depth)
-            .map(|(snapshot, _)| *snapshot)
+            .filter(|entry| entry.lambda_depth == depth)
+            .copied()
             .collect();
-        for snapshot in snapshots.into_iter().rev() {
-            self.with_func(|func, current_block| {
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_array_free"),
-                    args: vec![snapshot],
-                });
-            })?;
+        for entry in snapshots.into_iter().rev() {
+            self.emit_for_snapshot_release_one(entry)?;
         }
         Ok(())
     }
@@ -5694,7 +5968,7 @@ impl<'a> MirLowerer<'a> {
 
     /// Stage S5: free unbound inline struct temporaries created during the
     /// current statement (`stmt_temp_structs`), in LIFO order.
-    fn release_stmt_temp_structs_from(&mut self, base: usize) -> MirLowerResult<()> {
+    pub(super) fn release_stmt_temp_structs_from(&mut self, base: usize) -> MirLowerResult<()> {
         while self.stmt_temp_regs.len() > base {
             let (key, reg) = self.stmt_temp_regs.pop().unwrap();
             let Some((ty, arrs, inner)) = self.struct_return_releases.stmt_temp_structs.get(&key).cloned() else {

@@ -42,9 +42,26 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            params.push(LambdaParam { name, ty });
+            let default = self.parse_lambda_param_default(allow_types)?;
+            params.push(LambdaParam { name, ty, default });
         }
         Ok(())
+    }
+
+    /// Optional `= expr` after a lambda parameter. In the pipe form
+    /// (`|x = 1| x`) a top-level `|` closes the parameter list, so the default
+    /// stops below bitwise-or there; parenthesize one that needs it.
+    pub(super) fn parse_lambda_param_default(&mut self, in_pipes: bool) -> Result<Option<Expr>, ParseError> {
+        if !self.check(&TokenKind::Assign) {
+            return Ok(None);
+        }
+        self.advance();
+        let default = if in_pipes {
+            self.parse_bitwise_xor()?
+        } else {
+            self.parse_expression()?
+        };
+        Ok(Some(default))
     }
 
     /// Try to parse a colon-block as a trailing lambda.
@@ -86,6 +103,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(Expr::Tuple(vec![])),
                     move_mode: MoveMode::ColonBlock,
                     capture_all: false,
+                    return_type: None,
                 }));
             }
             // Not a colon-block, but we already consumed the colon
@@ -107,6 +125,7 @@ impl<'a> Parser<'a> {
                 body: Box::new(Expr::Tuple(vec![])),
                 move_mode: MoveMode::ColonBlock,
                 capture_all: false,
+                return_type: None,
             }));
         }
 
@@ -144,6 +163,7 @@ impl<'a> Parser<'a> {
             body: Box::new(block_expr),
             move_mode: MoveMode::ColonBlock,
             capture_all: false, // Do-block wrapping doesn't auto-capture
+            return_type: None,
         }))
     }
 
@@ -1076,6 +1096,7 @@ impl<'a> Parser<'a> {
             body: Box::new(body),
             move_mode,
             capture_all,
+            return_type: None,
         })
     }
 }

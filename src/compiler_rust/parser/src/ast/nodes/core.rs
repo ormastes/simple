@@ -649,6 +649,8 @@ pub enum Expr {
         move_mode: MoveMode,
         /// Capture all immutables (from \*: syntax)
         capture_all: bool,
+        /// Optional explicit return type annotation (`fn(...) -> RetType: ...`)
+        return_type: Option<Box<Type>>,
     },
     If {
         let_pattern: Option<Pattern>,
@@ -1006,6 +1008,8 @@ pub enum FStringPart {
 pub struct LambdaParam {
     pub name: String,
     pub ty: Option<Type>,
+    /// `\x = 10: ...` -- used when the call leaves this argument out.
+    pub default: Option<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -603,7 +603,15 @@ pub(super) fn eval_builtin(
             } = val
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut captured_clone = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                let mut captured_clone = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                    &captured,
+                    &params,
+                    &[],
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
                 GENERATOR_YIELDS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
                 let _ = crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,

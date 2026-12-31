@@ -1,0 +1,95 @@
+# Prevention spec for seed_for_loop_entry_snapshot_elements_never_freed_2026-12-31
+#
+# Prevents double-free and use-after-free regressions across early `break`,
+# early `return`, nested loops, BDD example early `return`, and escaping loop
+# variables / nested fields / closures.
+
+use std.spec.{describe, it, expect}
+
+struct PrevInner:
+    v: i64
+
+struct PrevItem:
+    x: i64
+    name: text
+    inner: PrevInner
+
+class PrevHolder:
+    items: [PrevItem]
+
+fn make_prev_holder() -> PrevHolder:
+    PrevHolder(items: [
+        PrevItem(x: 1, name: "aa", inner: PrevInner(v: 10)),
+        PrevItem(x: 2, name: "bbb", inner: PrevInner(v: 20)),
+        PrevItem(x: 3, name: "cccc", inner: PrevInner(v: 30)),
+    ])
+
+fn prev_break(h: PrevHolder, other: PrevHolder, stop_at: i64) -> i64:
+    var acc = 0
+    var seen = 0
+    for m in h.items:
+        other.items[0].x = 999
+        other.items[0].inner.v = 888
+        if seen == stop_at:
+            break
+        acc = acc + m.x + m.inner.v
+        seen = seen + 1
+    acc
+
+fn prev_return(h: PrevHolder, other: PrevHolder, target: i64) -> i64:
+    for m in h.items:
+        other.items[0].x = 777
+        if m.x == target:
+            return m.x + m.inner.v + m.name.len()
+    -1
+
+fn prev_escape_list(h: PrevHolder, other: PrevHolder) -> [PrevItem]:
+    var out: [PrevItem] = []
+    for m in h.items:
+        other.items[0].x = 444
+        out.push(m)
+    out
+
+fn prev_replace_inner(h: PrevHolder, other: PrevHolder, repl: PrevInner) -> i64:
+    var sum = 0
+    for m in h.items:
+        other.items[0].x = 111
+        m.inner = repl
+        sum = sum + m.inner.v
+    sum
+
+describe "Seed for-loop entry snapshot struct element free prevention":
+    it "frees cleanly once on early break (iter 0 and middle) and early return":
+        val h0 = make_prev_holder()
+        expect(prev_break(h0, h0, 0)).to_equal(0)
+        expect(h0.items[0].x).to_equal(999)
+
+        val h1 = make_prev_holder()
+        expect(prev_break(h1, h1, 1)).to_equal(11)
+
+        val h2 = make_prev_holder()
+        expect(prev_return(h2, h2, 2)).to_equal(25)
+        expect(h2.items[0].x).to_equal(777)
+
+    it "keeps escaping loop variables and replaced nested value structs alive without UAF":
+        val h3 = make_prev_holder()
+        val escaped = prev_escape_list(h3, h3)
+        expect(escaped.len()).to_equal(3)
+        expect(escaped[0].x).to_equal(1)
+        expect(escaped[0].inner.v).to_equal(10)
+        expect(escaped[2].name).to_equal("cccc")
+
+        val h4 = make_prev_holder()
+        val repl = PrevInner(v: 77)
+        expect(prev_replace_inner(h4, h4, repl)).to_equal(231)
+        expect(repl.v).to_equal(77)
+
+    it "releases snapshot elements on early return inside a BDD example":
+        val h5 = make_prev_holder()
+        val other = h5
+        for m in h5.items:
+            other.items[0].x = 321
+            if m.x == 2:
+                expect(m.inner.v).to_equal(20)
+                return
+        expect(false).to_equal(true)
