@@ -406,7 +406,8 @@ val oracle: OracleSpec = oracle_spec(
         check_exact("ml.model_hash", "5eb63bbbe01eeed093cb22bb8f5acdc3"),
         check_exact("ml.seed", "20260808-ml-1"),
         check_exact("ml.framework", "torch"),
-        check_numeric_tolerance("ml.metric.accuracy", "920", 10, "held-out test split, run-to-run noise margin")
+        check_numeric_tolerance("ml.metric.accuracy", "920", 10, "held-out test split, run-to-run noise margin"),
+        check_exact("ml.metric_scale.accuracy", "1000")
     ]
 )
 
