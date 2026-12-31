@@ -73,9 +73,9 @@ read, hash and last stat use one descriptor (`scv_blob_hold_v1` to
 `scv_blob_release_v1`). A later use reads no bytes: it answers from the copy
 decoded from the verified bytes.
 
-**`release/1.0.0` has this race since b0c85411cae** (PR #22599 was merged at
-61b0e8db, the version before this repair, 2026-12-31 01:00 UTC). A compiler built
-from there until the repair lands has it too. It needs another process that
+**`release/1.0.0` had this race from b0c85411cae to 9f9c352eeb8** (PR #22599 was merged at
+61b0e8db, the version before this repair, 2026-12-31 01:00 UTC). The repair is PR
+#22680. A compiler built between the two has the race. It needs another process that
 swaps a folder of the checkout during the read; no wrong program was shown. With
 the repair the same attack got 0 of 630 damaged files accepted for each of the
 three targets. `blob_witness_main.spl` makes the swap at a fixed point, without
