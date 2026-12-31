@@ -199,8 +199,8 @@ Kept open. The resolver itself was not changed. It now lives in
 - **`driver_entry_closure_actual_perf_spec.spl` did not measure the walk.** Its fixture
   was inside the checkout, so the walk first took a source inventory of 68,369 files, and
   the spec timed out before the first import. The fixture is outside the checkout now.
-  The spec passes 1/1 under `simple test`, but takes about 130 s in the seed interpreter:
-  give it `--timeout 850`. A run limited to 80 s was stopped.
+  The spec passes 1/1 under `simple test`, but takes about 130 s in the seed interpreter,
+  so do not set a shorter limit. A run limited to 80 s was stopped.
 - **Measurement** (seed interpreter, sha256 `680f5c658177...`, linux_x86_64, load about 17):
   1000 files in 120.5 s, 100 to 163 ms per file in each block of 100. The cost per file
   does not grow with the number of files. This describes the interpreted walk only and is
