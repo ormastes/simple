@@ -391,6 +391,7 @@ run_gh() {
   env -u GITHUB_TOKEN -u GH_TOKEN gh "$@"
 }
 
+# Releases whose title says WITHDRAWN are skipped; --compiler-tag/--tools-tag can still name one.
 list_all_release_tags() {
   if [ -n "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
     [ -d "$GH_RC_MOCK_RELEASES_DIR" ] || return 1
@@ -400,11 +401,15 @@ list_all_release_tags() {
     done
     return 0
   fi
-  if [ -n "${REPO:-}" ]; then
-    run_gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName'
-  else
-    run_gh release list --limit 100 --json tagName --jq '.[].tagName'
-  fi
+  run_gh release list ${REPO:+--repo "$REPO"} --limit 100 --json tagName,name \
+    --jq '.[]|select((.name // "")|contains("WITHDRAWN")|not)|.tagName'
+}
+
+warn_if_withdrawn() {
+  [ -n "$1" ] && [ -z "${GH_RC_MOCK_RELEASES_DIR:-}" ] || return 0
+  case "$(run_gh release view "$1" ${REPO:+--repo "$REPO"} --json name --jq .name 2>/dev/null || true)" in
+    *WITHDRAWN*) echo "deploy-gh-rc-local: warning: release $1 is WITHDRAWN; using it because it was named" >&2 ;;
+  esac
 }
 
 list_release_assets() {
@@ -847,9 +852,11 @@ deploy_live() {
 
   _dl_all_tags=$(list_all_release_tags)
   if [ -z "$COMPILER_TAG_EXPLICIT" ] && [ -z "$TOOLS_TAG_EXPLICIT" ] && [ -z "$_dl_all_tags" ]; then
-    echo "deploy-gh-rc-local: no published releases found${REPO:+ in $REPO}; run platform-wide-rc.yml (and platform-wide-tools-rc.yml) with publish=true first, or pass --compiler-tag / --tools-tag" >&2
+    echo "deploy-gh-rc-local: no published releases found${REPO:+ in $REPO} (WITHDRAWN ones are skipped); run platform-wide-rc.yml (and platform-wide-tools-rc.yml) with publish=true first, or pass --compiler-tag / --tools-tag" >&2
     return 1
   fi
+  warn_if_withdrawn "$COMPILER_TAG_EXPLICIT"
+  warn_if_withdrawn "$TOOLS_TAG_EXPLICIT"
   if [ -n "$COMPILER_TAG_EXPLICIT" ]; then
     _dl_comp_tags="$COMPILER_TAG_EXPLICIT"
   else
@@ -861,7 +868,7 @@ deploy_live() {
     _dl_tool_tags=$(rank_tools_tags "$_dl_all_tags")
   fi
   if [ -z "$_dl_comp_tags" ]; then
-    echo "deploy-gh-rc-local: no published rc-*/compiler-v* releases found${REPO:+ in $REPO}; run platform-wide-rc.yml with publish=true first (or pass --compiler-tag)" >&2
+    echo "deploy-gh-rc-local: no published rc-*/compiler-v* releases found${REPO:+ in $REPO} (WITHDRAWN ones are skipped); run platform-wide-rc.yml with publish=true first (or pass --compiler-tag)" >&2
   fi
 
   _dl_c=0
@@ -1269,6 +1276,54 @@ PYEOF
       *) echo "SELFTEST FAIL: unexpected chained symlink error: $_st_vts_err" >&2; exit 1 ;;
     esac
   fi
+
+  # 5. Withdrawn releases are never picked; a null title is fine; a named tag warns.
+  # A fake gh that applies the real --jq to a release list.
+  mkdir -p "$_st/fakebin"
+  cat > "$_st/fakebin/gh" <<'EOF'
+#!/bin/sh
+[ "$1" = release ] || exit 1
+_verb=$2; _tag=$3; _json=""; _jq=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --json) _json=$2; shift ;; --jq) _jq=$2; shift ;; esac
+  shift
+done
+case "$_verb:$_json" in
+  list:*) jq -r "$_jq" "$FAKE_RELEASES" ;;
+  view:name) jq -r --arg t "$_tag" '.[]|select(.tagName == $t)|.name' "$FAKE_RELEASES" ;;
+  view:assets) printf 'simple-tools-%s-linux-x86_64.tar.gz\n' "${_tag#tools-}" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$_st/fakebin/gh"
+  cat > "$_st/mixed.json" <<'EOF'
+[{"tagName":"rc-1.0.0-rc.91","name":"rc-1.0.0-rc.91 (WITHDRAWN: slow programs)"},
+ {"tagName":"rc-1.0.0-rc.90","name":null},
+ {"tagName":"tools-1.0.0-rc.91","name":"tools-1.0.0-rc.91 (WITHDRAWN: test)"},
+ {"tagName":"tools-1.0.0-rc.90","name":"tools-1.0.0-rc.90"}]
+EOF
+  jq '[.[] | select(.tagName | endswith(".91"))]' "$_st/mixed.json" > "$_st/withdrawn.json"
+  _st_out=$(PATH="$_st/fakebin:$PATH" FAKE_RELEASES="$_st/mixed.json" sh "$0" --platform "$_st_plat" --list)
+  case "$_st_out" in
+    *.91*) echo "SELFTEST FAIL: withdrawn release listed as a candidate" >&2; exit 1 ;;
+    *rc-1.0.0-rc.90*tools-1.0.0-rc.90*) ;;
+    *) echo "SELFTEST FAIL: releases that are not withdrawn were lost: $_st_out" >&2; exit 1 ;;
+  esac
+  if _st_out=$(PATH="$_st/fakebin:$PATH" FAKE_RELEASES="$_st/withdrawn.json" \
+    sh "$0" --platform "$_st_plat" --root "$_st/wd-root" 2>&1); then
+    echo "SELFTEST FAIL: deployed although every release is withdrawn" >&2
+    exit 1
+  fi
+  case "$_st_out" in
+    *"WITHDRAWN ones are skipped"*) ;;
+    *) echo "SELFTEST FAIL: no withdrawn error: $_st_out" >&2; exit 1 ;;
+  esac
+  _st_out=$(PATH="$_st/fakebin:$PATH" FAKE_RELEASES="$_st/mixed.json" \
+    sh "$0" --platform "$_st_plat" --root "$_st/wd-root" --compiler-tag rc-1.0.0-rc.91 --tools-tag tools-1.0.0-rc.90 2>&1 || true)
+  [ "$(printf '%s\n' "$_st_out" | grep -c 'warning: release .* is WITHDRAWN')" -eq 1 ] || {
+    echo "SELFTEST FAIL: expected one warning for the named withdrawn tag: $_st_out" >&2
+    exit 1
+  }
 
   echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed, tar symlink/hardlink checks)"
   exit 0

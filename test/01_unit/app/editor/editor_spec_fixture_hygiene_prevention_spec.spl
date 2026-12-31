@@ -1,0 +1,73 @@
+# Prevention spec for:
+# - editor_controller_spec_md_buffer_content_two_globs_2026-12-24
+# - editor_gui_spec_quick_switch_matches_test_directory_2026-12-24
+# - editor_gui_spec_reads_moved_definitions_in_old_files_2026-12-24
+#
+# Guards three fixture/contract invariants across the editor GUI & controller specs:
+# 1. `md_buffer_content` is explicitly imported from `app.editor.md_dispatch` when
+#    both `md_dispatch.*` and `md_commands.*` globs are present, and returns the
+#    joined buffer text unambiguously on a live TextBuffer.
+# 2. Quick-switch subsequence queries used in fixtures do not collide with parent
+#    temp-directory letters (`build/test/editor_gui/...alpha.md` contains b-e-t-a),
+#    and `switch_beta` isolates the beta note from the alpha note.
+# 3. `GuiShellState`, `GuiFrame`, and `html_gui_present` stay pinned to their
+#    canonical post-split owner modules rather than stale pre-split paths.
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read}
+use std.editor.common.types.{EditorBufferId}
+use std.editor.buffer.buffer.{EditorBuffer}
+use app.editor.md_dispatch.{md_buffer_content}
+
+fn subsequence_matches(haystack: text, needle: text) -> bool:
+    val h = haystack.lower()
+    val n = needle.lower()
+    var hi = 0
+    var ni = 0
+    while hi < h.len() and ni < n.len():
+        if h.substring(hi, hi + 1) == n.substring(ni, ni + 1):
+            ni = ni + 1
+        hi = hi + 1
+    ni == n.len()
+
+describe "editor spec fixture hygiene (prevention)":
+    it "disambiguates md_buffer_content explicitly and extracts live TextBuffer content":
+        val ctrl_spec = file_read("test/03_system/gui/editor_controller_spec.spl")
+        expect(ctrl_spec).to_contain(r"use app.editor.md_dispatch.{md_buffer_content}")
+        val buf = EditorBuffer.from_text(EditorBufferId(value: 1), "fn main():\n    val changed = true\n")
+        expect(md_buffer_content(buf)).to_contain("changed = true")
+
+    it "uses a quick-switch query that does not match build/test/editor_gui alpha path as a subsequence":
+        val alpha_path = "build/test/editor_gui/simple_gui_quick_switch_alpha.md"
+        val beta_path = "build/test/editor_gui/simple_gui_quick_switch_beta.md"
+        # Prove why bare "beta" was ambiguous on the full path (b-u-i-l-d / t-e-s-t / a-l-p-h-a):
+        expect(subsequence_matches(alpha_path, "beta")).to_equal(true)
+        expect(subsequence_matches(beta_path, "beta")).to_equal(true)
+        # Prove "switch_beta" isolates beta_path from alpha_path:
+        expect(subsequence_matches(alpha_path, "switch_beta")).to_equal(false)
+        expect(subsequence_matches(beta_path, "switch_beta")).to_equal(true)
+        val gui_spec = file_read("test/03_system/gui/editor_gui_spec.spl")
+        expect(gui_spec).to_contain('gui_shell_handle_event(state, "quick-switch-filter", "switch_beta")')
+
+    it "pins GuiShellState, GuiFrame, and html_gui_present to their canonical owner modules":
+        expect(file_exists("src/app/editor/gui_shell_types.spl")).to_equal(true)
+        expect(file_exists("src/lib/editor/00.common/gui_types.spl")).to_equal(true)
+        expect(file_exists("src/app/editor/gui_shell_render.spl")).to_equal(true)
+
+        val shell_types = file_read("src/app/editor/gui_shell_types.spl")
+        expect(shell_types).to_contain("struct GuiShellState:")
+        expect(shell_types).to_contain("ctrl: EditorController")
+
+        val gui_types = file_read("src/lib/editor/00.common/gui_types.spl")
+        expect(gui_types).to_contain("struct GuiFrame:")
+        expect(gui_types).to_contain("editor_html: text")
+
+        val shell_render = file_read("src/app/editor/gui_shell_render.spl")
+        expect(shell_render).to_contain("use std.nogc_sync_mut.ui.html_gui_sffi")
+        expect(shell_render).to_contain("html_gui_present(html)")
+
+        val gui_spec = file_read("test/03_system/gui/editor_gui_spec.spl")
+        expect(gui_spec).to_contain('read_text("src/app/editor/gui_shell_types.spl")')
+        expect(gui_spec).to_contain('read_text("src/lib/editor/00.common/gui_types.spl")')
+        expect(gui_spec).to_contain('html_gui_present(html)')
+        expect(gui_spec.contains('rt_gui_present_html')).to_equal(false)

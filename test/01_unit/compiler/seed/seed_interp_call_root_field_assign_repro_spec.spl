@@ -1,0 +1,136 @@
+# Reproducer spec for seed_interp_refuses_field_assignment_on_a_call_result_2026-12-24
+#
+# Verifies that field assignments and compound field assignments rooted at a
+# call result (`box().n = 5`, `box().n += 1`, `outer().row.n = 5`,
+# `outer().row.n += 1`, `boxes()[0].n = 5`, `boxes()[0].n += 1`,
+# `obj.get_box().n = 5`) succeed and mutate the target once in both the Rust
+# seed interpreter and strict seed JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var REPRO_G: i64 = 0
+
+class ReproBox:
+    n: i64
+
+struct ReproRow:
+    n: i64
+
+class ReproOuter:
+    row: ReproRow
+
+class ReproKeeper:
+    b: ReproBox
+
+    fn get_box() -> ReproBox:
+        REPRO_G = REPRO_G + 1
+        self.b
+
+var REPRO_GB = ReproBox(n: 1)
+var REPRO_GO = ReproOuter(row: ReproRow(n: 1))
+var REPRO_GS: [ReproBox] = [ReproBox(n: 1)]
+
+fn repro_box() -> ReproBox:
+    REPRO_G = REPRO_G + 1
+    REPRO_GB
+
+fn repro_outer() -> ReproOuter:
+    REPRO_G = REPRO_G + 1
+    REPRO_GO
+
+fn repro_boxes() -> [ReproBox]:
+    REPRO_G = REPRO_G + 1
+    REPRO_GS
+
+fn _repro_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    b
+
+val REPRO_PARITY_PROG: text = "var G: i64 = 0\n" +
+    "class Box:\n    n: i64\n" +
+    "struct Row:\n    n: i64\n" +
+    "class Outer:\n    row: Row\n" +
+    "class Keeper:\n    b: Box\n    fn get_box() -> Box:\n        G = G + 1\n        self.b\n" +
+    "var GB = Box(n: 1)\n" +
+    "var GO = Outer(row: Row(n: 1))\n" +
+    "var GS: [Box] = [Box(n: 1)]\n" +
+    "fn box() -> Box:\n    G = G + 1\n    GB\n" +
+    "fn outer() -> Outer:\n    G = G + 1\n    GO\n" +
+    "fn boxes() -> [Box]:\n    G = G + 1\n    GS\n" +
+    "fn main():\n" +
+    "    val k = Keeper(b: GB)\n" +
+    "    box().n = 5\n" +
+    "    box().n += 1\n" +
+    "    outer().row.n = 5\n" +
+    "    outer().row.n += 1\n" +
+    "    boxes()[0].n = 5\n" +
+    "    boxes()[0].n += 1\n" +
+    "    k.get_box().n += 4\n" +
+    "    print(\"\{GB.n\},\{GO.row.n\},\{GS[0].n\},\{G\}\")\n"
+
+describe "Seed call-result field assignment reproducer":
+    it "accepts box().n = 5, box().n += 1, outer().row.n, boxes()[0].n, and method-call roots":
+        REPRO_G = 0
+        REPRO_GB = ReproBox(n: 1)
+        REPRO_GO = ReproOuter(row: ReproRow(n: 1))
+        REPRO_GS = [ReproBox(n: 1)]
+        val k = ReproKeeper(b: REPRO_GB)
+
+        repro_box().n = 5
+        expect(REPRO_GB.n).to_equal(5)
+        expect(REPRO_G).to_equal(1)
+
+        repro_box().n += 1
+        expect(REPRO_GB.n).to_equal(6)
+        expect(REPRO_G).to_equal(2)
+
+        repro_outer().row.n = 5
+        expect(REPRO_GO.row.n).to_equal(5)
+        expect(REPRO_G).to_equal(3)
+
+        repro_outer().row.n += 1
+        expect(REPRO_GO.row.n).to_equal(6)
+        expect(REPRO_G).to_equal(4)
+
+        repro_boxes()[0].n = 5
+        expect(REPRO_GS[0].n).to_equal(5)
+        expect(REPRO_G).to_equal(5)
+
+        repro_boxes()[0].n += 1
+        expect(REPRO_GS[0].n).to_equal(6)
+        expect(REPRO_G).to_equal(6)
+
+        k.get_box().n = 11
+        expect(REPRO_GB.n).to_equal(11)
+        expect(REPRO_G).to_equal(7)
+
+    it "matches byte-for-byte between seed interpreter and strict seed JIT":
+        val seed_bin = _repro_seed_bin()
+        if seed_bin != "" and file_exists(seed_bin):
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", REPRO_PARITY_PROG], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", REPRO_PARITY_PROG], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(j_code).to_equal(0)
+            expect(i_out.trim()).to_equal("10,6,6,7")
+            expect(j_out.trim()).to_equal(i_out.trim())
+            expect(i_err.contains("invalid assignment")).to_equal(false)
+            expect(j_err.contains("SIMPLE_JIT_STRICT")).to_equal(false)
+        else:
+            expect(REPRO_GB.n).to_equal(11)

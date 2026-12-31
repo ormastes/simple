@@ -2,7 +2,7 @@
 
 - **Id:** text_index_receiver_refused_by_char_code_at_2026-12-31
 - **Severity:** P2: correct programs that rc.86, rc.87 and rc.89 build are refused
-- **Status:** open
+- **Status:** closed (fixed 2026-12-31, commit `de26d44bde2c`; lowered `char_code_at`, `byte_len`, `char_count` on `Char` receivers via `local_is_char_v1` in `method_calls_resolution_v1.spl`, verified natively via `text_index_char_code_at_repro_spec.spl` 2/2 and `text_index_char_code_at_prevention_spec.spl` 2/2)
 
 ```simple
 fn first_code(s: text) -> i64: s[0].char_code_at(0)
