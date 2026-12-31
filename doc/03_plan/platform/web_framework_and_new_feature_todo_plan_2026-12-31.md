@@ -28,17 +28,17 @@ Binding designs: `doc/05_design/ui/web/simple_web_shared_execution.md` (D01 to D
 | Alpine | 3.17.5 | - | load fails: `undefined is not a constructor`; needs `queueMicrotask` |
 | Chart.js | 4.6.2 | `Chart.register` | `new Chart(canvas)` |
 
-These rows come from TODO 709 and 710 and date from 2026-12-19 or earlier. DOM fixes landed after that (TODO 714, PR #18639), so F0 measures them again before any fix.
+These rows come from TODO 709 and 710 and date from 2026-12-19 or earlier. They may predate DOM fixes that landed up to that date (TODO 714, PR #18639), so F0 measures them again before any fix.
 
-Seen on 2026-12-31 (Rust seed of `be92862981`, sources of this base): a page script that evaluated `typeof document.createElementNS` stopped the whole process with `match expression exhausted` instead of returning a value. One run, cause not known; the engine was partly demoted to the seed interpreter. This is the first F0 item.
+Seen on 2026-12-31 (Rust seed of `be92862981`, sources of this base): the second BrowserSession that opens a page and runs a script in one process ends the process with `invalid pattern: match expression exhausted`. This happened in 7 of 7 runs, whichever API the script asked for. Cause not known: the engine was partly demoted to the seed interpreter, and the probe program itself has not been ruled out. This is the first F0 item.
 
 ## 3. Web track
 
 ### F0. Measure (first, blocks the rest)
 
+- Find the cause of the second-session panic above, in the engine or in the probe program, and fix it.
 - Run every `js/libs/*_in_development_spec.spl` and `web_platform/effects/gui_effects_in_development_spec.spl`; record result, time and memory.
 - Add a platform probe spec: one example per API in section 3.2, expected values from Chrome.
-- Find the cause of the panic above and fix it.
 - Make one library load cheap enough to iterate on. BrowserSession compiles 815 modules today (TODO 710 note).
 
 Exit: a table of pass, fail and crash for each API and library, committed with its seed and source commits.
@@ -87,18 +87,18 @@ After the groups pass, run the library's own upstream test suite where its licen
 
 | TODO | Feature | Lane | First deliverable | Depends on |
 |---|---|---|---|---|
-| 710 | Chart.js on canvas | F7, L6 | bar chart example matches Chrome | F0, F2 |
+| 710 | Chart.js on canvas | F7, L6 | bar chart example matches Chrome | F0, F2; 585 for the native run |
 | 323 | Chromium-style compositor | web | one consumer for the layer tree and tile manager | F5 |
 | 1422 | Theme catalog loading | UI | snapshot lookup and refusal of invalid packages | owner policy decision |
 | 48 | Lambda parameter defaults | compiler | parser and lowering in seed and pure Simple | - |
 | 1191 | `stream` slot in kernel launch | compiler | clear the Stage 2 HIR failure | rebuilt Stage 2 |
-| 171 | Environment variants in the frontend | compiler | result-returning parse API | - |
-| 1314 | Timed trash collection in the build cache | build | per-entry expiry with a 60-minute grace | - |
+| 171 | Environment variants in the frontend | compiler | result-returning parse API | 725 (admitted Stage 4 CLI) |
+| 1314 | Timed trash collection in the build cache | build | per-entry expiry with a 60-minute grace landed in PR #18768; next, the open CSG gaps that keep authoritative reader-pin deletion off | - |
 | 990 | Hot swap state migration | loader | ABI-change hook and a thread stress spec | - |
 | 1377 | QUIC and HTTP/3 | network | negotiated HTTP/3 exchange on one host | - |
 | 973 | Secure host identity | library | keyring stores for Windows and macOS | those hosts for proof |
-| 472 | Container backends | OS | Linux backend, then FreeBSD | 374 |
-| 188 | GPU proxy storage | GPU | storage slice on a real GPU | NVIDIA host |
+| 472 | Container backends | OS | Linux backend, then FreeBSD | 374; Linux Podman and FreeBSD bootstrap legs (former TODO 368, 319) |
+| 188 | GPU proxy storage | GPU | storage slice on a real GPU | NVIDIA host, deployed pure-Simple binary |
 | 335 | Live capture for domain evidence | testing | GUI capture adapter first | - |
 | 0 | RISC-V feature detection | runtime | `rt_riscv_hwprobe` and QEMU check | - |
 
@@ -107,9 +107,9 @@ After the groups pass, run the library's own upstream test suite where its licen
 | TODO | Feature | Lane | First deliverable | Depends on |
 |---|---|---|---|---|
 | **709** | **React, Preact, jQuery, Vue, Alpine** | **F1 to F6, L1 to L5** | **starts now, beside wave P3** | **F0** |
-| 713 | GUI effects to match Chrome | F5 | transitions and keyframes from script | 715 |
+| 713 | GUI effects to match Chrome | F5 | transitions and keyframes from script | 715; 585 for the native run |
 | 793 | Incident report server and GitHub worker | app | worker that drains `OutboxStoreV1` | - |
-| 1213 | Interpret-cache writer | loader | one shipped command writes an admitted row | - |
+| 1213 | Interpret-cache writer | loader | one shipped command writes an admitted row | an admitted SMF that executes on the deployed binary |
 | 1263 | Plugin host identity and rank | compiler | staging supplies identity; arena enforces the exit seal | - |
 | 804 | Pure-Simple linker in phase 7 | linker | relink compared with lld | Phase 4 binary |
 | 661 | Shared tiered JIT manager | JIT | `ProfileKey` counters | 583 |
