@@ -1,0 +1,203 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @req REQ-SSPEC-COMPILER
+#
+# Prevention spec for native_bounded_generic_function_value_crash_2026-12-31:
+# Covers multi-argument trait-bounded & trait-object callables, multiple
+# concrete struct/class implementations, default trait methods, trailing default
+# parameters, diverse return types (i64, f32, text, bool, trait object), and
+# function-value slots across call args, struct fields, reassignments, returns,
+# conditionals, optionals, arrays, and cross-module imports.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+describe "native bounded-generic and trait-object function value prevention":
+    it "adapts multi-argument bounded generics across distinct struct and class implementations and default methods":
+        val src = r"""
+trait Measurable:
+    fn measure() -> f64
+    fn doubled() -> f64:
+        self.measure() * 2.0
+
+trait Weight:
+    fn weight() -> i64
+
+struct Box2D:
+    w: f64
+    h: f64
+
+impl Measurable for Box2D:
+    fn measure() -> f64:
+        self.w * self.h
+
+class Disc:
+    r: f64
+
+impl Measurable for Disc:
+    fn measure() -> f64:
+        self.r * self.r * 3.0
+
+struct Load:
+    kg: i64
+
+impl Weight for Load:
+    fn weight() -> i64:
+        self.kg
+
+fn combine<M: Measurable, W: Weight>(m: M, offset: f64, w: W) -> f64:
+    m.doubled() + offset + (w.weight() as f64)
+
+fn main():
+    val f_box: fn(Box2D, f64, Load) -> f64 = combine
+    val f_disc: fn(Disc, f64, Load) -> f64 = combine
+    val r1 = f_box(Box2D(w: 2.5, h: 4.0), 0.5, Load(kg: 3))
+    val r2 = f_disc(Disc(r: 2.0), 1.25, Load(kg: 5))
+    print("{r1} {r2}")
+"""
+        expect(native_program_output(src, "bounded_fnval_prev_multi_arg")).to_equal("23.5 30.25\n")
+
+    it "adapts bounded and trait-param functions across call args, struct fields, var reassignment, returns, conditionals, and arrays":
+        val src = r"""
+trait Score:
+    fn score() -> i64
+
+struct Item:
+    n: i64
+
+impl Score for Item:
+    fn score() -> i64:
+        self.n * 10
+
+fn by_bound<T: Score>(x: T) -> i64:
+    x.score() + 1
+
+fn by_trait(x: Score) -> i64:
+    x.score() + 2
+
+struct Holder:
+    cb: fn(Item) -> i64
+
+fn apply_pos(f: fn(Item) -> i64, it: Item) -> i64:
+    f(it)
+
+fn apply_named(it: Item, f: fn(Item) -> i64) -> i64:
+    f(it)
+
+fn pick_return(first: bool) -> fn(Item) -> i64:
+    if first:
+        return by_bound
+    by_trait
+
+fn main():
+    val item = Item(n: 4)
+    val a = apply_pos(by_bound, item)
+    val b = apply_named(f: by_trait, it: item)
+    var h = Holder(cb: by_bound)
+    val c = (h.cb)(item)
+    h.cb = by_trait
+    val d = (h.cb)(item)
+    var local_fn: fn(Item) -> i64 = by_bound
+    val e = local_fn(item)
+    local_fn = by_trait
+    val g = local_fn(item)
+    val r1 = pick_return(true)(item)
+    val r2 = pick_return(false)(item)
+    val cond_fn: fn(Item) -> i64 = if item.n > 0: by_bound else: by_trait
+    val k = cond_fn(item)
+    val arr: [fn(Item) -> i64] = [by_bound, by_trait]
+    val m0 = arr[0](item)
+    val m1 = arr[1](item)
+    print("{a} {b} {c} {d} {e} {g} {r1} {r2} {k} {m0} {m1}")
+"""
+        expect(native_program_output(src, "bounded_fnval_prev_positions")).to_equal("41 42 41 42 41 42 41 42 41 41 42\n")
+
+    it "handles trailing defaults, text/bool/f32/trait return types, and already-trait fn(Trait) slots":
+        val src = r"""
+trait Labelled:
+    fn label() -> text
+    fn value_f32() -> f32
+
+struct Tag:
+    prefix: text
+    v: f32
+
+impl Labelled for Tag:
+    fn label() -> text:
+        self.prefix
+    fn value_f32() -> f32:
+        self.v
+
+fn format_tag<T: Labelled>(x: T, suffix: text = "!") -> text:
+    x.label() + suffix
+
+fn is_nonempty<T: Labelled>(x: T) -> bool:
+    x.label() != ""
+
+fn half_f32<T: Labelled>(x: T) -> f32:
+    x.value_f32() * 0.5f32
+
+fn make_tag(p: text) -> Tag:
+    Tag(prefix: p, v: 6.0f32)
+
+fn main():
+    val t = Tag(prefix: "ok", v: 7.0f32)
+    val fmt1: fn(Tag) -> text = format_tag
+    val fmt2: fn(Tag, text) -> text = format_tag
+    val chk: fn(Tag) -> bool = is_nonempty
+    val hf: fn(Tag) -> f32 = half_f32
+    val as_trait_slot: fn(Labelled) -> text = format_tag
+    val trait_val: Labelled = t
+    val mk_trait: fn(text) -> Labelled = make_tag
+    val built = mk_trait("built")
+    print("{fmt1(t)} {fmt2(t, "?")} {chk(t)} {hf(t)} {as_trait_slot(trait_val)} {built.label()}")
+"""
+        expect(native_program_output(src, "bounded_fnval_prev_returns_defaults")).to_equal("ok! ok? true 3.5 ok! built\n")
+
+    it "adapts imported optional-trait and trait-array parameter functions alongside multi-arg bounded generics":
+        val own_src = r"""
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn scaled_area<T: Area>(x: T, factor: f64 = 2.0) -> f64:
+    x.area() * factor
+
+pub fn opt_area(x: Area?) -> f64:
+    if val present = x:
+        return present.area()
+    -1.0
+
+pub fn sum_areas(xs: [Area]) -> f64:
+    var total = 0.0
+    for item in xs:
+        total = total + item.area()
+    total
+"""
+        val app_src = r"""
+use bounded_fnval_prev_own.{Sq, scaled_area, opt_area, sum_areas}
+
+fn main():
+    val f_def: fn(Sq) -> f64 = scaled_area
+    val f_two: fn(Sq, f64) -> f64 = scaled_area
+    val f_opt: fn(Sq?) -> f64 = opt_area
+    val f_arr: fn([Sq]) -> f64 = sum_areas
+    val a = f_def(Sq(w: 3.0))
+    val b = f_two(Sq(w: 3.0), 0.5)
+    val c = f_opt(Some(Sq(w: 2.5)))
+    val d = f_opt(None)
+    val e = f_arr([Sq(w: 2.0), Sq(w: 3.0)])
+    print("{a} {b} {c} {d} {e}")
+"""
+        expect(native_modules_output(
+            ["bounded_fnval_prev_own", "bounded_fnval_prev_app"],
+            [own_src, app_src],
+            "bounded_fnval_prev_imported_shapes"
+        )).to_equal("18.0 4.5 6.25 -1.0 13.0\n")

@@ -913,6 +913,26 @@ pub fn poll_active_deadline() {
     }
 }
 
+/// Charge one fuel tick to the running sandbox task, for a helper that compiled
+/// code calls instead of an inline instruction. A spent slice takes the same
+/// slow path as compiled code, so the step limit, the deadline and the memory
+/// limit are all read at least once per `FUEL_SLICE` ticks. The caller must hold
+/// no lock: this may leave the sandbox. Only for code that keeps its fuel in the
+/// cell, which `func_needs_stack_check` ensures for every function with a call.
+#[inline]
+pub fn tick_active_task() {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+        unsafe {
+            (*state).fuel -= 1;
+            if (*state).fuel < 0 {
+                sandbox_slow_path(state);
+            }
+        }
+    }
+}
+
 /// True when allocating `extra_bytes` more would exceed the active sandbox
 /// task's `memory_limit` on this thread (without raising yet, allowing callers
 /// to drop temporary Rust buffers before trapping).
