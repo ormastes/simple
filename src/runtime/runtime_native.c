@@ -3994,6 +3994,43 @@ int spl_object_entry_forget_v1(void* ptr, int moves) {
     return removed ? SPL_OBJECT_ENTRY_REMOVED : 0;
 }
 
+/* SIMPLE_MEM_HARDEN=1: the last lists that the end of a memory scope freed, so
+ * that a later use of one can name the cause. Addresses only. */
+#define CORE_SCOPE_FREED_LISTS 4096
+static uintptr_t core_scope_freed_lists[CORE_SCOPE_FREED_LISTS];
+static size_t core_scope_freed_lists_write = 0;
+
+static int core_mem_harden_enabled(void) {
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        enabled = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+
+/* Caller holds the heap lifecycle lock. */
+static void core_scope_freed_list_note(const void* list) {
+    if (!core_mem_harden_enabled()) return;
+    __atomic_store_n(&core_scope_freed_lists[core_scope_freed_lists_write++ % CORE_SCOPE_FREED_LISTS],
+                     (uintptr_t)list, __ATOMIC_RELAXED);
+}
+
+/* `value` names no registered list. Ends the program if a scope end freed it. */
+static void core_scope_freed_list_check(int64_t value) {
+    if (!core_mem_harden_enabled()) return;
+    const uintptr_t list = (uintptr_t)value & ~RT_VALUE_TAG_MASK;
+    if (list == 0) return;
+    for (size_t i = 0; i < CORE_SCOPE_FREED_LISTS; i++) {
+        if (__atomic_load_n(&core_scope_freed_lists[i], __ATOMIC_RELAXED) != list) continue;
+        fprintf(stderr, "SIMPLE_MEM_HARDEN: list %p was freed by the end of a memory scope; "
+                "promote it before the end\n", (void*)list);
+        fflush(stderr);
+        _Exit(86); /* RT_MEM_HARDEN_DOUBLE_FREE_EXIT */
+    }
+}
+
 /* Free one tracked object if it is still registered and still owned by
  * `scope_id` (strings: transient, unshared, and session-flagged exactly when
  * `session`). Caller holds the heap lifecycle lock. Shared by module-scope end
@@ -4049,6 +4086,7 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     switch (rt_core_registered_object_kind(ptr)) {
         case RT_VALUE_HEAP_ARRAY:
+            core_scope_freed_list_note(ptr);
             core_aux_array_data_free((RtCoreArray*)ptr);
             break;
         case RT_VALUE_HEAP_DICT:
@@ -4429,6 +4467,7 @@ void rt_gui_end_session(void) {
 SPL_BSS_SECTION("spl_core_heap") static atomic_bool rt_core_invalid_array_reported = ATOMIC_VAR_INIT(false);
 
 static void rt_core_report_invalid_array_once(int64_t value) {
+    core_scope_freed_list_check(value);
     if (atomic_exchange_explicit(
             &rt_core_invalid_array_reported, true, memory_order_relaxed)) {
         return;
@@ -13124,6 +13163,7 @@ static int core_rc_explicit_free_admits(void* ptr);
 
 void rt_array_free(SplArray* value) {
     RtCoreArray* array = rt_core_as_registered_array((int64_t)(uintptr_t)value);
+    if (!array) core_scope_freed_list_check((int64_t)(uintptr_t)value);
     if (!array || !core_rc_explicit_free_admits(array)) return;
     if (!rt_core_unregister_array(array)) return;
     core_aux_array_data_free(array);
