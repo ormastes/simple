@@ -1,0 +1,144 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_loop_copy_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The ownership pass sees that the copy of a `for` loop is held
+
+The loop frees its copy without a branch: it masks the word of the record and multiplies it by 0 or 1. The ownership
+pass takes a word that is only masked and multiplied for a mere test. For a variable that is written twice it then
+frees the record as well, and that is a double free. So the scope token must be asked for the word itself.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.mir.array_move.mir_m6_ownership_v1.{mir_m6_drop_insertion_v1}
+
+fn local(id: i64) -> MirOperand: MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+fn call(dest: i64, name: text, args: [MirOperand], origin: MirCallOrigin) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(
+        MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))), call_origin: origin)
+    MirInst(kind: MirInstKind.Call(if dest >= 0: Some(LocalId(id: dest)) else: None, callee, args), span: nil)
+fn op(dest: i64, kind: MirBinOp, a: i64, b: i64) -> MirInst:
+    MirInst(kind: MirInstKind.BinOp(LocalId(id: dest), kind, local(a), local(b)), span: nil)
+fn num(dest: i64, value: i64) -> MirInst:
+    MirInst(kind: MirInstKind.Const(LocalId(id: dest), MirConstValue.Int(value), MirType.i64()), span: nil)
+
+fn frees(token_of: i64) -> i64:
+    """rt_free calls after the pass, in a function that makes a record and frees it as a loop copy is freed."""
+    val pointer = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+    val insts = [
+        call(0, "make", [], MirCallOrigin.Source),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: 12), LocalId(id: 0)), span: nil),
+        MirInst(kind: MirInstKind.Bitcast(LocalId(id: 1), local(12), MirType.i64()), span: nil),
+        num(2, -8), num(4, 1),
+        op(3, MirBinOp.BitAnd, 1, 2),
+        op(5, MirBinOp.Mul, 3, 4),
+        op(6, MirBinOp.BitOr, token_of, 4),
+        call(7, "rt_object_unscoped", [local(6)], MirCallOrigin.Runtime),
+        MirInst(kind: MirInstKind.GetField(LocalId(id: 8), local(12), 0), span: nil),
+        call(9, "rt_object_release_ok", [local(7)], MirCallOrigin.Runtime),
+        op(10, MirBinOp.Mul, 5, 9),
+        MirInst(kind: MirInstKind.Cast(LocalId(id: 11), local(10), pointer), span: nil),
+        call(-1, "rt_free", [local(11)], MirCallOrigin.Runtime),
+        call(13, "make", [], MirCallOrigin.Source),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: 12), LocalId(id: 13)), span: nil),
+        MirInst(kind: MirInstKind.GetField(LocalId(id: 14), local(12), 0), span: nil)]
+    var locals: [MirLocal] = []
+    for i in 0..15: locals.push(MirLocal(id: LocalId(id: i), name: nil, type_: if i == 11: pointer else: MirType.i64(), kind: if i == 12: LocalKind.Var else: LocalKind.Temp, is_ghost: false))
+    val made = MirFunction(symbol: SymbolId(id: 1), name: "f",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), locals: locals,
+        blocks: [MirBlock(id: BlockId(id: 0), label: nil, instructions: insts, terminator: MirTerminator.Ret(Some(local(14))))],
+        entry_block: BlockId(id: 0), span: Span.default(), generic_params: [], is_generic_template: false,
+        specialization_of: nil, type_bindings: {}, layout_phase: nil, is_kernel: false, is_export_c: false,
+        export_name: "", has_fast_math: false)
+    val fresh: Dict<text, bool> = {"make": true}
+    val after = mir_m6_drop_insertion_v1(made, {}, {}, {}, fresh, {}, {}, {})
+    var n = 0
+    for block in after.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == "rt_free": n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+val LOOP = """struct Row:
+    id: i64
+    size: i64
+fn weigh(r: Row) -> i64:
+    var t = r
+    t.id = t.id + 1
+    t.id + t.size
+fn total(rows: [Row]) -> i64:
+    var n = 0
+    for r in rows: n = n + weigh(r)
+    n
+fn main() -> i64: total([Row(id: 1, size: 2)])
+"""
+
+fn lowered(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "held.spl", "held", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("held.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["held"] = hir
+    lowering.prescan_module_struct_names(closure, "held")
+    lowering.lower_module(hir)
+
+fn source_id(operand: MirOperand) -> i64:
+    match operand.kind:
+        case MirOperandKind.Copy(id): id.id
+        case MirOperandKind.Move(id): id.id
+        case _: -1
+
+fn token_words(module: MirModule, name: text) -> [text]:
+    """How the word of each `rt_object_unscoped(word | 1)` in function `name` is made."""
+    var found: [text] = []
+    for made in module.functions.values():
+        if not made.name.ends_with(name): continue
+        var how: Dict<i64, text> = {}
+        var tagged: Dict<i64, i64> = {}
+        for block in made.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Bitcast(dest, part, _): how[dest.id] = how.get(source_id(part)) ?? "the record's word"
+                    case MirInstKind.BinOp(dest, kind, left, _):
+                        how[dest.id] = "a computed word"
+                        tagged[dest.id] = source_id(left)
+                    case MirInstKind.Call(_, callee, args):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(called), _):
+                                if called == "rt_object_unscoped":
+                                    found.push(how.get(tagged.get(source_id(args[0])) ?? -1) ?? "another")
+                            case _: ()
+                    case _: ()
+    found
+
+describe "the ownership pass and the copy of a for loop":
+    it "leaves a record alone when its own word goes into the scope token":
+        expect(frees(1)).to_equal(1)
+
+    it "frees it a second time when only the computed word does":
+        expect(frees(5)).to_be_greater_than(1)
+
+    it "gets the record's own word from the loop":
+        expect(token_words(lowered(LOOP), "total")).to_equal(["the record's word"])
