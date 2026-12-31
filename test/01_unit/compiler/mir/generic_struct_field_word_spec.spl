@@ -31,6 +31,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.backend.llvm_capability.{find_clang_portable}
+use test.helpers.native_program_run.{native_program_output}
 
 fn gs_interpret(source: text) -> text:
     val ast = parse_full_frontend(source, "gs.spl", "gs", Logger(level: 0))
@@ -193,6 +194,24 @@ describe "a bare T field of a generic struct":
         val functions = GS_TYPES + "fn updated<T>(a: T) -> T:\n    val t = Pair(a: a, b: 1)\n    val u = Pair(..t, b: 2)\n    u.a\n\n" +
             "fn one(b: bool) -> i64:\n    if b: 1 else: 0\n\n"
         expect(gs_both("gs_update", functions, ["one(updated(true)) * 10 + one(updated(false))", "updated(5)"])).to_equal(gs_twice("10 5"))
+
+    it "knows the struct held by a field that a struct update copied":
+        # The copy kept the type of the field but not the name of its struct,
+        # so `m.b.a` gave the stored word (32 for 4) without an error.
+        val u = "    val t = Pair(a: true, b: 3)\n    val u = Pair(..t, b: a)\n    val n = Pair(a: 7, b: u)\n    val m = Pair(..n, a: 8)\n"
+        val functions = GS_TYPES + "struct Spot:\n    x: i64\n    y: i64\n\nfn one(b: bool) -> i64:\n    if b: 1 else: 0\n\n" +
+            "fn nested(a: i64) -> i64:\n" + u + "    m.b.b * 100 + one(m.b.a) * 10 + m.a\n\n" +
+            "fn deeper(a: i64) -> i64:\n" + u + "    val o = Pair(a: false, b: m)\n    val p = Pair(..o, a: 5)\n    p.b.b.b * 100 + one(p.b.b.a) * 10 + p.a\n\n" +
+            "fn plain(a: i64) -> i64:\n    val n = Pair(a: 7, b: Spot(x: a, y: 6))\n    val m = Pair(..n, a: 8)\n    m.b.x * 10 + m.b.y\n\n"
+        expect(gs_both("gs_copied", functions, ["nested(4)", "deeper(4)", "plain(4)"])).to_equal(gs_twice("418 415 46"))
+
+    it "reads f64 fields behind a copied struct, optional and list with the C runtime":
+        val source = GS_TYPES + "struct Spot:\n    q: f64\n\nfn main() -> i64:\n    val t = Pair(a: 1.5, b: 3)\n    val u = Pair(..t, b: 4)\n" +
+            "    val m = Pair(..Pair(a: 7, b: u), a: 8)\n    print \"\{m.b.a\} \{m.b.b\}\"\n" +
+            "    val s = Pair(..Pair(a: 7, b: Spot(q: 2.5)), a: 8)\n    print \"\{s.b.q\}\"\n" +
+            "    val w: Pair<f64, i64>? = Some(u)\n    val o = Pair(..Pair(a: 7, b: w), a: 8)\n    if val z = o.b: print \"\{z.a\} \{z.b\}\"\n" +
+            "    val l = Pair(..Pair(a: 7, b: [t, u]), a: 8)\n    val xs: [Pair<f64, i64>] = l.b\n    print \"\{xs[1].a\} \{xs[1].b\}\"\n    0\n"
+        expect(native_program_output(source, "gs_copied_f64")).to_equal("1.5 4\n2.5\n1.5 4\n1.5 4\n")
 
     it "does not read an element of a list field as an integer":
         # The type checker stamps `[i64]` on `m.xs`; `Many(xs: [])` names no
