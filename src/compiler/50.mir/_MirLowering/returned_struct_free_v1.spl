@@ -38,6 +38,7 @@ use compiler.common.value_access.{compiler_value_discriminant, compiler_value_pa
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 
 # `fresh_array_returns` / scan layout of an array of bool / integer / float: the buffer is released,
 # there is no element block (seed #14411).
@@ -299,10 +300,51 @@ fn rsf_hir_type_is_immutable_or_class_v1(ty: HirType, symbols: SymbolTable) -> b
     match ty.kind:
         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
             true
+        case HirTypeKind.Optional(inner):
+            rsf_hir_type_is_immutable_or_class_v1(inner, symbols)
         case HirTypeKind.Named(sym, _):
             if val info = symbols.get_symbol_raw(sym.id):
                 return info.kind == SymbolKind.Class
             false
+        case _:
+            false
+
+fn rsf_struct_layout_key_v1(
+    info: HirSymbol,
+    param_layout_key: text,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>
+) -> text:
+    if val dm = info.defining_module:
+        if dm != "":
+            val qual = "{dm}::{info.name}"
+            if struct_field_order.contains_key(qual) and struct_field_hir_type.contains_key(qual):
+                return qual
+    val sep = param_layout_key.rfind("::")
+    if sep > 0:
+        val mod_qual = "{param_layout_key.substring(0, sep)}::{info.name}"
+        if struct_field_order.contains_key(mod_qual) and struct_field_hir_type.contains_key(mod_qual):
+            return mod_qual
+    if struct_field_order.contains_key(info.name) and struct_field_hir_type.contains_key(info.name):
+        return info.name
+    ""
+
+fn rsf_expr_is_none_lit_v1(expr: HirExpr, symbols: SymbolTable) -> bool:
+    match expr.kind:
+        case HirExprKind.NilLit:
+            true
+        case HirExprKind.NamedVar(sym, name):
+            if name == "None":
+                return true
+            if val info = symbols.get_symbol_raw(sym.id):
+                return info.name == "None"
+            false
+        case HirExprKind.Var(sym):
+            if val info = symbols.get_symbol_raw(sym.id):
+                return info.name == "None"
+            false
+        case HirExprKind.EnumLit(_, variant, payload_opt):
+            not payload_opt.? and variant == "None"
         case _:
             false
 
@@ -330,10 +372,11 @@ fn rsf_resolve_expr_hir_type_v1(
     symbols: SymbolTable,
     struct_field_order: Dict<text, [text]>,
     struct_field_hir_type: Dict<text, [HirType]>,
-    depth: i64 = 0
+    depth: i64 = 0,
+    inferred_sym_types: Dict<i64, HirType> = {}
 ) -> HirType?:
     """Resolve `expr`'s declared HIR type even before full type-checking fills
-    in `HirExpr.type_` on `Field` / `MethodCall` / `Binary` nodes."""
+    in `HirExpr.type_` on `Field` / `Index` / `MethodCall` / `Binary` nodes."""
     if depth > 12:
         return None
     if expr.has_type_ and rsf_hir_type_is_resolved_v1(expr.type_):
@@ -341,9 +384,9 @@ fn rsf_resolve_expr_hir_type_v1(
     match expr.kind:
         case HirExprKind.IntLit(_, _):
             return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
-        case HirExprKind.FloatLit(_, _):
+        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _):
             return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
-        case HirExprKind.BoolLit(_):
+        case HirExprKind.BoolLit(_) | HirExprKind.ExistsCheck(_) | HirExprKind.TypeTest(_, _):
             return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
         case HirExprKind.CharLit(_):
             return Some(HirType(kind: HirTypeKind.Char, span: expr.span))
@@ -356,21 +399,121 @@ fn rsf_resolve_expr_hir_type_v1(
                 if val st = info.type_:
                     if rsf_hir_type_is_resolved_v1(st):
                         return Some(st)
+            if inferred_sym_types.contains_key(sym.id):
+                return Some(inferred_sym_types[sym.id])
             return None
+        case HirExprKind.StructLit(sty, _):
+            if rsf_hir_type_is_resolved_v1(sty):
+                return Some(sty)
+            return None
+        case HirExprKind.Call(callee, _, type_args):
+            if type_args.len() == 0:
+                val csym_id = rsf_bare_symbol_v1(callee)
+                if csym_id >= 0:
+                    val cinfo_opt = symbols.get_symbol_raw(csym_id)
+                    if cinfo_opt.?:
+                        val cinfo = cinfo_opt.unwrap()
+                        if cinfo.kind == SymbolKind.Struct and cinfo.generic_param_count == 0:
+                            return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: csym_id), []), span: expr.span))
+                    # Seeded by `rsf_param_is_container_read_only_v1` for its proven callees only.
+                    if inferred_sym_types.contains_key(csym_id):
+                        val callee_ty: HirType = inferred_sym_types[csym_id]
+                        match callee_ty.kind:
+                            case HirTypeKind.Function(_, ret, _):
+                                if rsf_hir_type_is_pure_immutable_v1(ret):
+                                    return Some(ret)
+                            case _: ()
+            return None
+        case HirExprKind.TupleIndex(base, idx):
+            if val base_ty = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                match base_ty.kind:
+                    case HirTypeKind.Tuple(elems):
+                        if idx >= 0 and idx < elems.len():
+                            return Some(elems[idx])
+                    case _: ()
+            return None
+        case HirExprKind.Unary(uop, operand):
+            val unary_op: HirUnaryOp = uop
+            match unary_op:
+                case HirUnaryOp.Not:
+                    return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+                case HirUnaryOp.Neg:
+                    if val oty = rsf_resolve_expr_hir_type_v1(operand, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                        match oty.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_):
+                                return Some(oty)
+                            case _: ()
+                    return None
+                case HirUnaryOp.BitNot:
+                    if val oty = rsf_resolve_expr_hir_type_v1(operand, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                        match oty.kind:
+                            case HirTypeKind.Int(_, _):
+                                return Some(oty)
+                            case _: ()
+                    return None
+                case _:
+                    return None
         case HirExprKind.Field(base, field_name, _):
             var owner_key = ""
             if rsf_bare_symbol_v1(base) == target_id and param_layout_key != "":
                 owner_key = param_layout_key
             else:
-                if val base_ty = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1):
+                if val base_ty = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
                     match base_ty.kind:
                         case HirTypeKind.Named(bsym, _):
                             if val binfo = symbols.get_symbol_raw(bsym.id):
-                                if struct_field_order.contains_key(binfo.name):
-                                    owner_key = binfo.name
+                                owner_key = rsf_struct_layout_key_v1(binfo, param_layout_key, struct_field_order, struct_field_hir_type)
                         case _: ()
             if owner_key != "":
                 return rsf_lookup_struct_field_hir_type_v1(owner_key, field_name, struct_field_order, struct_field_hir_type)
+            return None
+        case HirExprKind.Index(base, _):
+            if val base_ty = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                match base_ty.kind:
+                    case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                        return Some(elem_ty)
+                    case HirTypeKind.Dict(_, val_ty):
+                        return Some(val_ty)
+                    case _: ()
+            return None
+        case HirExprKind.Unwrap(inner):
+            if val inner_ty = rsf_resolve_expr_hir_type_v1(inner, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                match inner_ty.kind:
+                    case HirTypeKind.Optional(opt_inner):
+                        return Some(opt_inner)
+                    case _: ()
+            return None
+        case HirExprKind.NullCoalesce(left, right):
+            if val left_ty = rsf_resolve_expr_hir_type_v1(left, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                match left_ty.kind:
+                    case HirTypeKind.Optional(opt_inner):
+                        if rsf_expr_is_none_lit_v1(right, symbols):
+                            return Some(left_ty)
+                        val right_ty_opt = rsf_resolve_expr_hir_type_v1(right, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types)
+                        if not right_ty_opt.?:
+                            return Some(left_ty)
+                        val right_ty = right_ty_opt.unwrap()
+                        if not rsf_hir_type_is_resolved_v1(right_ty):
+                            return Some(left_ty)
+                        match right_ty.kind:
+                            case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                return Some(left_ty)
+                            case _:
+                                return Some(opt_inner)
+                    case _:
+                        if rsf_expr_is_none_lit_v1(right, symbols):
+                            return None
+                        val right_ty_opt = rsf_resolve_expr_hir_type_v1(right, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types)
+                        if not right_ty_opt.?:
+                            return None
+                        val right_ty = right_ty_opt.unwrap()
+                        if not rsf_hir_type_is_resolved_v1(right_ty):
+                            return None
+                        match right_ty.kind:
+                            case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                return None
+                            case _:
+                                return Some(left_ty)
             return None
         case HirExprKind.Binary(op, left, _):
             val bin_op: HirBinOp = op
@@ -380,7 +523,7 @@ fn rsf_resolve_expr_hir_type_v1(
                 case HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr:
                     return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
                 case HirBinOp.Add:
-                    if val lty = rsf_resolve_expr_hir_type_v1(left, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1):
+                    if val lty = rsf_resolve_expr_hir_type_v1(left, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
                         match lty.kind:
                             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Str:
                                 return Some(lty)
@@ -388,17 +531,65 @@ fn rsf_resolve_expr_hir_type_v1(
                     return None
                 case _:
                     return None
-        case HirExprKind.MethodCall(recv, method, _, _):
-            if rsf_ro_container_method_v1(recv, method, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1):
+        case HirExprKind.MethodCall(recv, method, mc_args, mc_res):
+            if method == "unwrap" and mc_args.len() == 0 and rsf_resolution_is_unresolved_v1(mc_res):
+                if val rty = rsf_resolve_expr_hir_type_v1(recv, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                    match rty.kind:
+                        case HirTypeKind.Optional(opt_inner):
+                            return Some(opt_inner)
+                        case _: ()
+            if rsf_ro_container_method_v1(recv, method, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types, mc_args.len(), rsf_resolution_is_unresolved_v1(mc_res)):
                 if method == "len":
                     return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
                 if method == "is_empty" or method == "has" or method == "contains" or method == "contains_key" or method == "starts_with" or method == "ends_with":
                     return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
                 if method == "trim":
                     return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+                if method == "get" or method == "first" or method == "last":
+                    if val rty = rsf_resolve_expr_hir_type_v1(recv, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth + 1, inferred_sym_types):
+                        match rty.kind:
+                            case HirTypeKind.Array(el_ty, _) | HirTypeKind.Slice(el_ty):
+                                return Some(HirType(kind: HirTypeKind.Optional(el_ty), span: expr.span))
+                            case HirTypeKind.Dict(_, val_ty):
+                                if method == "get":
+                                    return Some(HirType(kind: HirTypeKind.Optional(val_ty), span: expr.span))
+                            case _: ()
             return None
         case _:
             return None
+
+fn rsf_hir_type_is_pure_immutable_v1(ty: HirType) -> bool:
+    """True ONLY for immutable scalar/text/unit value types (and Optional thereof).
+    Unlike `rsf_hir_type_is_immutable_or_class_v1`, NEVER admits `Class` references."""
+    match ty.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
+            true
+        case HirTypeKind.Optional(inner):
+            rsf_hir_type_is_pure_immutable_v1(inner)
+        case _:
+            false
+
+fn rsf_expr_type_is_pure_immutable_v1(
+    expr: HirExpr,
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    depth: i64 = 0,
+    inferred_sym_types: Dict<i64, HirType> = {}
+) -> bool:
+    if rsf_expr_is_none_lit_v1(expr, symbols):
+        return true
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _) | HirExprKind.UnitLit | HirExprKind.NilLit:
+            return true
+        case _:
+            ()
+    val ty_opt = rsf_resolve_expr_hir_type_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth, inferred_sym_types)
+    if not ty_opt.?:
+        return false
+    rsf_hir_type_is_pure_immutable_v1(ty_opt.unwrap())
 
 fn rsf_expr_type_is_immutable_or_class_v1(
     expr: HirExpr,
@@ -407,12 +598,13 @@ fn rsf_expr_type_is_immutable_or_class_v1(
     symbols: SymbolTable,
     struct_field_order: Dict<text, [text]>,
     struct_field_hir_type: Dict<text, [HirType]>,
-    depth: i64 = 0
+    depth: i64 = 0,
+    inferred_sym_types: Dict<i64, HirType> = {}
 ) -> bool:
     """True when `expr` resolves to an immutable scalar/text/unit type or a
     `class` reference type (neither of which is deep-cloned as a value-struct
     container field by M6)."""
-    if val ty = rsf_resolve_expr_hir_type_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth):
+    if val ty = rsf_resolve_expr_hir_type_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth, inferred_sym_types):
         return rsf_hir_type_is_immutable_or_class_v1(ty, symbols)
     false
 
@@ -424,23 +616,42 @@ fn rsf_ro_container_method_v1(
     symbols: SymbolTable,
     struct_field_order: Dict<text, [text]>,
     struct_field_hir_type: Dict<text, [HirType]>,
-    depth: i64 = 0
+    depth: i64 = 0,
+    inferred_sym_types: Dict<i64, HirType> = {},
+    arity: i64 = -1,
+    resolution_unresolved: bool = true
 ) -> bool:
     """Strict read-only builtin container/text method whitelist for entry-parameter
-    container-clone elision. Requires a resolved builtin Array/Slice/Dict/Str
-    receiver type so a nested user struct's `me get()` cannot spoof it."""
-    val recv_ty_opt = rsf_resolve_expr_hir_type_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth)
+    container-clone elision. Requires an unresolved builtin MethodCall matching
+    the exact `(Array/Slice/Dict/Str, method, arity)` intercepted by MIR before
+    UFCS, so neither a user struct's `me get()` nor a UFCS free fn can spoof it."""
+    if not resolution_unresolved:
+        return false
+    val recv_ty_opt = rsf_resolve_expr_hir_type_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, depth, inferred_sym_types)
     if not recv_ty_opt.?:
         return false
     val recv_ty = recv_ty_opt.unwrap()
-    val is_builtin_container = match recv_ty.kind:
-        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str:
-            true
+    match recv_ty.kind:
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+            if method == "len" or method == "is_empty" or method == "first" or method == "last":
+                return arity < 0 or arity == 0
+            if method == "get" or method == "contains" or method == "has":
+                return arity < 0 or arity == 1
+            false
+        case HirTypeKind.Dict(_, _):
+            if method == "len" or method == "is_empty" or method == "keys" or method == "values":
+                return arity < 0 or arity == 0
+            if method == "get" or method == "contains_key" or method == "contains" or method == "has":
+                return arity < 0 or arity == 1
+            false
+        case HirTypeKind.Str:
+            if method == "len" or method == "is_empty" or method == "trim":
+                return arity < 0 or arity == 0
+            if method == "contains" or method == "starts_with" or method == "ends_with":
+                return arity < 0 or arity == 1
+            false
         case _:
             false
-    if not is_builtin_container:
-        return false
-    method == "len" or method == "is_empty" or method == "has" or method == "contains" or method == "contains_key" or method == "keys" or method == "values" or method == "get" or method == "first" or method == "last" or method == "starts_with" or method == "ends_with" or method == "trim"
 
 fn rsf_node_mentions_any_v1(node: HirNode, ids: [i64]) -> bool:
     for id in ids:
@@ -455,13 +666,14 @@ fn rsf_expr_mentions_mutable_alias_v1(
     param_layout_key: text,
     symbols: SymbolTable,
     struct_field_order: Dict<text, [text]>,
-    struct_field_hir_type: Dict<text, [HirType]>
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType> = {}
 ) -> bool:
     """True if `expr` mentions any tracked alias ID and its value type is not
     provably an immutable scalar/text/unit or class reference."""
     if not rsf_node_mentions_any_v1(HirNode.Expr(expr), alias_ids):
         return false
-    not rsf_expr_type_is_immutable_or_class_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type)
+    not rsf_expr_type_is_immutable_or_class_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
 
 fn rsf_ids_contains_v1(ids: [i64], target: i64) -> bool:
     for id in ids:
@@ -469,18 +681,751 @@ fn rsf_ids_contains_v1(ids: [i64], target: i64) -> bool:
             return true
     false
 
+fn rsf_is_complete_value_struct_type_v1(
+    ty: HirType,
+    provided_field_count: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>
+) -> bool:
+    """True when `ty` names a concrete non-generic value `Struct` (never `Class`)
+    whose declared layout has exactly `provided_field_count` fields (so no hidden
+    default-field initializer expression can run at construction)."""
+    match ty.kind:
+        case HirTypeKind.Named(sym, type_args):
+            if type_args.len() != 0:
+                return false
+            val info_opt = symbols.get_symbol_raw(sym.id)
+            if not info_opt.?:
+                return false
+            val info = info_opt.unwrap()
+            if info.kind != SymbolKind.Struct or info.generic_param_count != 0:
+                return false
+            val layout = rsf_struct_layout_key_v1(info, param_layout_key, struct_field_order, struct_field_hir_type)
+            if layout == "" or not struct_field_order.contains_key(layout):
+                return false
+            struct_field_order[layout].len() == provided_field_count
+        case _:
+            false
+
+fn rsf_is_complete_value_struct_ctor_call_v1(
+    callee: HirExpr,
+    args: [HirCallArg],
+    type_args: [HirType],
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>
+) -> bool:
+    if type_args.len() != 0:
+        return false
+    val csym_id = rsf_bare_symbol_v1(callee)
+    if csym_id < 0:
+        return false
+    val cty = HirType(kind: HirTypeKind.Named(SymbolId(id: csym_id), []), span: callee.span)
+    rsf_is_complete_value_struct_type_v1(cty, args.len(), param_layout_key, symbols, struct_field_order, struct_field_hir_type)
+
+fn rsf_hir_type_cannot_hold_class_or_dyn_v1(
+    ty: HirType,
+    symbols: SymbolTable,
+    param_layout_key: text,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    depth: i64,
+    seen_layouts: [text]
+) -> bool:
+    """True when `ty` transitively contains only immutable scalars/text/unit,
+    builtin containers/tuples/options thereof, and concrete non-generic value
+    `Struct`s — NEVER `Class`, `Trait`, `DynTrait`, `Any`, `Function`, `Ref`, or `Ptr`."""
+    if depth > 12:
+        return false
+    if rsf_hir_type_is_pure_immutable_v1(ty):
+        return true
+    match ty.kind:
+        case HirTypeKind.Infer(_, _):
+            depth > 0
+        case HirTypeKind.Optional(inner):
+            rsf_hir_type_cannot_hold_class_or_dyn_v1(inner, symbols, param_layout_key, struct_field_order, struct_field_hir_type, depth + 1, seen_layouts)
+        case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+            rsf_hir_type_cannot_hold_class_or_dyn_v1(elem_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, depth + 1, seen_layouts)
+        case HirTypeKind.Dict(key_ty, val_ty):
+            val key_ok = match key_ty.kind:
+                case HirTypeKind.Infer(_, _): true
+                case _: rsf_hir_type_is_pure_immutable_v1(key_ty)
+            if not key_ok:
+                return false
+            rsf_hir_type_cannot_hold_class_or_dyn_v1(val_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, depth + 1, seen_layouts)
+        case HirTypeKind.Tuple(elems):
+            for el in elems:
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(el, symbols, param_layout_key, struct_field_order, struct_field_hir_type, depth + 1, seen_layouts):
+                    return false
+            true
+        case HirTypeKind.Named(sym, type_args):
+            if type_args.len() != 0:
+                return false
+            val info_opt = symbols.get_symbol_raw(sym.id)
+            if not info_opt.?:
+                return false
+            val info = info_opt.unwrap()
+            if info.kind != SymbolKind.Struct or info.generic_param_count != 0:
+                return false
+            val layout = rsf_struct_layout_key_v1(info, param_layout_key, struct_field_order, struct_field_hir_type)
+            if layout == "" or seen_layouts.len() >= 8 or not struct_field_hir_type.contains_key(layout):
+                return false
+            for seen in seen_layouts:
+                if seen == layout:
+                    return false
+            val ftypes = struct_field_hir_type[layout]
+            var next_seen: [text] = []
+            for seen in seen_layouts:
+                next_seen.push(seen)
+            next_seen.push(layout)
+            for ft in ftypes:
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(ft, symbols, param_layout_key, struct_field_order, struct_field_hir_type, depth + 1, next_seen):
+                    return false
+            true
+        case _:
+            false
+
+fn rsf_is_isolated_local_write_place_v1(
+    place: HirExpr,
+    isolated_local_syms: Dict<i64, bool>,
+    alias_ids: [i64],
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>,
+    depth: i64 = 0
+) -> bool:
+    """True when `place` is rooted at a frame-fresh `SymbolKind.Variable` local in
+    `isolated_local_syms` and traverses only non-generic value `Struct` fields and
+    builtin `Array`/`Slice`/`Dict` indices (never a parameter, global, or `Class`)."""
+    if depth > 12:
+        return false
+    match place.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if rsf_ids_contains_v1(alias_ids, sym.id):
+                return false
+            if not isolated_local_syms.contains_key(sym.id):
+                return false
+            val info_opt = symbols.get_symbol_raw(sym.id)
+            if not info_opt.?:
+                return false
+            info_opt.unwrap().kind == SymbolKind.Variable
+        case HirExprKind.Field(base, _, _):
+            if not rsf_is_isolated_local_write_place_v1(base, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                return false
+            val base_ty_opt = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+            if not base_ty_opt.?:
+                return false
+            match base_ty_opt.unwrap().kind:
+                case HirTypeKind.Named(bsym, type_args):
+                    if type_args.len() != 0:
+                        return false
+                    val binfo_opt = symbols.get_symbol_raw(bsym.id)
+                    if not binfo_opt.?:
+                        return false
+                    val binfo = binfo_opt.unwrap()
+                    binfo.kind == SymbolKind.Struct and binfo.generic_param_count == 0
+                case _:
+                    false
+        case HirExprKind.Index(base, idx):
+            if not rsf_is_isolated_local_write_place_v1(base, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                return false
+            if not rsf_expr_type_is_pure_immutable_v1(idx, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                return false
+            val base_ty_opt = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+            if not base_ty_opt.?:
+                return false
+            match base_ty_opt.unwrap().kind:
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                    true
+                case _:
+                    false
+        case _:
+            false
+
+fn rsf_expr_produces_isolated_value_v1(
+    expr: HirExpr,
+    isolated_local_syms: Dict<i64, bool>,
+    alias_ids: [i64],
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>,
+    depth: i64 = 0
+) -> bool:
+    """True when evaluating `expr` produces either a pure immutable scalar/text/unit
+    value or a freshly-allocated container/tuple/value-struct whose entire reachable
+    mutable object graph belongs exclusively to this activation frame."""
+    if depth > 10:
+        return false
+    if rsf_node_mentions_any_v1(HirNode.Expr(expr), alias_ids):
+        return rsf_expr_type_is_pure_immutable_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+    if rsf_expr_type_is_pure_immutable_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+        return true
+    match expr.kind:
+        case HirExprKind.ArrayLit(elems, elem_opt):
+            if val explicit_el = elem_opt:
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(explicit_el, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, []):
+                    return false
+            for el in elems:
+                if not rsf_expr_produces_isolated_value_v1(el, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                    return false
+            true
+        case HirExprKind.ArrayRepeat(val_expr, count_expr, _):
+            rsf_expr_type_is_pure_immutable_v1(val_expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types) and rsf_expr_type_is_pure_immutable_v1(count_expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+        case HirExprKind.DictLit(entries, key_ty, val_ty_opt):
+            val key_ty_ok = match key_ty.kind:
+                case HirTypeKind.Infer(_, _): entries.len() == 0
+                case _: rsf_hir_type_is_pure_immutable_v1(key_ty)
+            if not key_ty_ok:
+                return false
+            if val explicit_vt = val_ty_opt:
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(explicit_vt, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, []):
+                    return false
+            for pair in entries:
+                if not rsf_expr_type_is_pure_immutable_v1(pair.0, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                    return false
+                if not rsf_expr_produces_isolated_value_v1(pair.1, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                    return false
+            true
+        case HirExprKind.TupleLit(elems):
+            for el in elems:
+                if not rsf_expr_produces_isolated_value_v1(el, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                    return false
+            true
+        case HirExprKind.StructLit(sty, fields):
+            if not rsf_is_complete_value_struct_type_v1(sty, fields.len(), param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                return false
+            if not rsf_hir_type_cannot_hold_class_or_dyn_v1(sty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, []):
+                return false
+            for pair in fields:
+                if not rsf_expr_produces_isolated_value_v1(pair.1, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                    return false
+            true
+        case HirExprKind.Call(callee, args, type_args):
+            if not rsf_is_complete_value_struct_ctor_call_v1(callee, args, type_args, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                return false
+            val csym_id = rsf_bare_symbol_v1(callee)
+            val cty = HirType(kind: HirTypeKind.Named(SymbolId(id: csym_id), []), span: expr.span)
+            if not rsf_hir_type_cannot_hold_class_or_dyn_v1(cty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, []):
+                return false
+            for arg in args:
+                if not rsf_expr_produces_isolated_value_v1(arg.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, depth + 1):
+                    return false
+            true
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            isolated_local_syms.contains_key(sym.id) and not rsf_ids_contains_v1(alias_ids, sym.id)
+        case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+            rsf_is_isolated_local_write_place_v1(expr, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0)
+        case _:
+            false
+
+fn rsf_hir_type_is_m6_deep_copyable_field_v1(
+    ty: HirType,
+    symbols: SymbolTable,
+    param_layout_key: text,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    container_depth: i64,
+    seen_layouts: [text]
+) -> bool:
+    """True when `copy_struct_value_recursive(..., clone_containers = true)`
+    completely isolates every mutable value reachable through a field of type
+    `ty` (no uncloned Optional/Result/Enum/Any/Trait/deep-container holes)."""
+    if rsf_hir_type_is_immutable_or_class_v1(ty, symbols):
+        return true
+    match ty.kind:
+        case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+            if container_depth >= 2:
+                return false
+            rsf_hir_type_is_m6_deep_copyable_field_v1(elem_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, container_depth + 1, seen_layouts)
+        case HirTypeKind.Dict(key_ty, val_ty):
+            if container_depth >= 2:
+                return false
+            if not rsf_hir_type_is_immutable_or_class_v1(key_ty, symbols):
+                return false
+            rsf_hir_type_is_m6_deep_copyable_field_v1(val_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, container_depth + 1, seen_layouts)
+        case HirTypeKind.Tuple(elems):
+            if elems.len() == 0:
+                return false
+            var all_imm = true
+            for el in elems:
+                if not rsf_hir_type_is_immutable_or_class_v1(el, symbols):
+                    all_imm = false
+            if all_imm:
+                return true
+            # `m6_deep_clone_struct_field_value_v1` clones direct tuple fields of a
+            # struct (`container_depth == 0`), while `m6_deep_clone_array_element_word_v1`
+            # does not clone tuple elements inside an array.
+            if container_depth > 0:
+                return false
+            for el in elems:
+                if not rsf_hir_type_is_m6_deep_copyable_field_v1(el, symbols, param_layout_key, struct_field_order, struct_field_hir_type, container_depth + 1, seen_layouts):
+                    return false
+            true
+        case HirTypeKind.Named(sym, type_args):
+            if type_args.len() != 0:
+                return false
+            if val info = symbols.get_symbol_raw(sym.id):
+                if info.kind == SymbolKind.Class:
+                    return true
+                if info.kind != SymbolKind.Struct or info.generic_param_count != 0:
+                    return false
+                val layout = rsf_struct_layout_key_v1(info, param_layout_key, struct_field_order, struct_field_hir_type)
+                if layout == "" or seen_layouts.len() >= 8:
+                    return false
+                for seen in seen_layouts:
+                    if seen == layout:
+                        return false
+                val fnames = struct_field_order[layout]
+                val ftypes = struct_field_hir_type[layout]
+                if fnames.len() != ftypes.len():
+                    return false
+                var next_seen: [text] = []
+                for seen in seen_layouts:
+                    next_seen.push(seen)
+                next_seen.push(layout)
+                for ft in ftypes:
+                    if not rsf_hir_type_is_m6_deep_copyable_field_v1(ft, symbols, param_layout_key, struct_field_order, struct_field_hir_type, container_depth, next_seen):
+                        return false
+                return true
+            false
+        case _:
+            false
+
+fn rsf_expr_is_m6_copyable_value_struct_place_v1(
+    expr: HirExpr,
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    """True when `expr` is a direct place read (`Var`/`Field`/`Index`, never bare
+    `target_id`) of a concrete non-generic value `struct` whose fields are all
+    recursively deep-copied by `m6_materialize_stored_record_v1`."""
+    match expr.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if sym.id == target_id:
+                return false
+        case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+            ()
+        case _:
+            return false
+    val ty_opt = rsf_resolve_expr_hir_type_v1(expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+    if not ty_opt.?:
+        return false
+    val ty = ty_opt.unwrap()
+    match ty.kind:
+        case HirTypeKind.Named(sym, type_args):
+            if type_args.len() != 0:
+                return false
+            if val info = symbols.get_symbol_raw(sym.id):
+                if info.kind != SymbolKind.Struct or info.generic_param_count != 0:
+                    return false
+                return rsf_hir_type_is_m6_deep_copyable_field_v1(ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, [])
+            false
+        case _:
+            false
+
+fn rsf_slot_accepts_m6_struct_copy_v1(slot_ty: HirType, symbols: SymbolTable, allow_infer: bool) -> bool:
+    match slot_ty.kind:
+        case HirTypeKind.Named(sym, _):
+            if val info = symbols.get_symbol_raw(sym.id):
+                return info.kind == SymbolKind.Struct
+            false
+        case HirTypeKind.Infer(_, _):
+            allow_infer
+        case _:
+            false
+
+fn rsf_is_safe_copying_array_store_call_v1(
+    receiver: HirExpr,
+    method: text,
+    args: [HirCallArg],
+    resolution: MethodResolution,
+    isolated_local_syms: Dict<i64, bool>,
+    alias_ids: [i64],
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    """True for `dst.push(val)` / `dst.insert(i, val)` where `dst` is a provably
+    frame-fresh local builtin array/slice (never a parameter, global, or class
+    field that could alias caller containers) and `val` is a copyable value-struct
+    place that `lower_unresolved_array_push` / `lower_unresolved_array_insert_v1`
+    deep-copies via `m6_materialize_stored_record_v1` before storing."""
+    if not rsf_resolution_is_unresolved_v1(resolution):
+        return false
+    if rsf_node_mentions_any_v1(HirNode.Expr(receiver), alias_ids):
+        return false
+    if not rsf_is_isolated_local_write_place_v1(receiver, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0):
+        return false
+    val is_push = method == "push" and args.len() == 1
+    val is_insert = method == "insert" and args.len() == 2
+    if not is_push and not is_insert:
+        return false
+    val recv_ty_opt = rsf_resolve_expr_hir_type_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+    if not recv_ty_opt.?:
+        return false
+    val recv_ty = recv_ty_opt.unwrap()
+    val recv_slot_ok = match recv_ty.kind:
+        case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+            rsf_slot_accepts_m6_struct_copy_v1(elem_ty, symbols, true)
+        case _:
+            false
+    if not recv_slot_ok:
+        return false
+    if is_insert:
+        if not rsf_expr_type_is_pure_immutable_v1(args[0].value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+            return false
+    val val_arg = if is_push: args[0].value else: args[1].value
+    rsf_expr_is_m6_copyable_value_struct_place_v1(val_arg, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+
+fn rsf_is_safe_isolated_container_mutator_call_v1(
+    receiver: HirExpr,
+    method: text,
+    args: [HirCallArg],
+    resolution: MethodResolution,
+    isolated_local_syms: Dict<i64, bool>,
+    alias_ids: [i64],
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    """True when an unresolved builtin container mutator operates strictly on a
+    frame-fresh local container (`isolated_local_syms`) and stores only isolated
+    or M6-deep-copied values — preserving zero mutation of caller memory."""
+    if not rsf_resolution_is_unresolved_v1(resolution):
+        return false
+    if rsf_is_safe_copying_array_store_call_v1(receiver, method, args, resolution, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+        return true
+    if not rsf_is_isolated_local_write_place_v1(receiver, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0):
+        return false
+    val recv_ty_opt = rsf_resolve_expr_hir_type_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+    if not recv_ty_opt.?:
+        return false
+    val recv_ty = recv_ty_opt.unwrap()
+    match recv_ty.kind:
+        case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+            if (method == "pop" or method == "clear" or method == "reverse") and args.len() == 0:
+                return true
+            if method == "remove" and args.len() == 1:
+                return rsf_expr_type_is_pure_immutable_v1(args[0].value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+            if method == "push" and args.len() == 1:
+                if rsf_expr_mentions_mutable_alias_v1(args[0].value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                    return false
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(elem_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 1, []):
+                    return false
+                return rsf_expr_produces_isolated_value_v1(args[0].value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0)
+            if method == "insert" and args.len() == 2:
+                if not rsf_expr_type_is_pure_immutable_v1(args[0].value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                    return false
+                if rsf_expr_mentions_mutable_alias_v1(args[1].value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                    return false
+                if not rsf_hir_type_cannot_hold_class_or_dyn_v1(elem_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 1, []):
+                    return false
+                return rsf_expr_produces_isolated_value_v1(args[1].value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0)
+            false
+        case HirTypeKind.Dict(_, _):
+            if method == "clear" and args.len() == 0:
+                return true
+            if (method == "remove" or method == "delete") and args.len() == 1:
+                return rsf_expr_type_is_pure_immutable_v1(args[0].value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+            false
+        case _:
+            false
+
+fn rsf_is_ro_builtin_method_call_v1(
+    receiver: HirExpr,
+    method: text,
+    args: [HirCallArg],
+    resolution: MethodResolution,
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    if not rsf_resolution_is_unresolved_v1(resolution):
+        return false
+    if method == "unwrap" and args.len() == 0:
+        val rty_opt = rsf_resolve_expr_hir_type_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+        if rty_opt.?:
+            match rty_opt.unwrap().kind:
+                case HirTypeKind.Optional(_):
+                    return true
+                case _: ()
+    if not rsf_ro_container_method_v1(receiver, method, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types, args.len(), true):
+        return false
+    for arg in args:
+        if not rsf_expr_type_is_pure_immutable_v1(arg.value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+            return false
+    true
+
+fn rsf_expr_is_safe_copying_store_method_expr_v1(
+    expr: HirExpr,
+    isolated_local_syms: Dict<i64, bool>,
+    alias_ids: [i64],
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, args, resolution):
+            rsf_is_safe_copying_array_store_call_v1(receiver, method, args, resolution, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+        case _:
+            false
+
+fn rsf_assign_target_copies_value_struct_v1(
+    target: HirExpr,
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    """True when plain assignment to `target` runs `m6_materialize_stored_record_v1`
+    on a non-trait value-struct RHS (excludes `mut` params whose refill path
+    does not pass `allow_container_record_copy = true`)."""
+    match target.kind:
+        case HirExprKind.Index(base, _):
+            if val base_ty = rsf_resolve_expr_hir_type_v1(base, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                match base_ty.kind:
+                    case HirTypeKind.Array(el_ty, _) | HirTypeKind.Slice(el_ty):
+                        return rsf_slot_accepts_m6_struct_copy_v1(el_ty, symbols, true)
+                    case HirTypeKind.Dict(_, val_ty):
+                        return rsf_slot_accepts_m6_struct_copy_v1(val_ty, symbols, true)
+                    case _: ()
+            false
+        case HirExprKind.Field(_, _, _):
+            if val target_ty = rsf_resolve_expr_hir_type_v1(target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                return rsf_slot_accepts_m6_struct_copy_v1(target_ty, symbols, false)
+            false
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            val info_opt = symbols.get_symbol_raw(sym.id)
+            if not info_opt.?:
+                return false
+            if info_opt.unwrap().kind == SymbolKind.Parameter:
+                return false
+            if val target_ty = rsf_resolve_expr_hir_type_v1(target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                return rsf_slot_accepts_m6_struct_copy_v1(target_ty, symbols, false)
+            false
+        case _:
+            false
+
+fn rsf_is_builtin_iterable_v1(
+    iterable: HirExpr,
+    target_id: i64,
+    param_layout_key: text,
+    symbols: SymbolTable,
+    struct_field_order: Dict<text, [text]>,
+    struct_field_hir_type: Dict<text, [HirType]>,
+    inferred_sym_types: Dict<i64, HirType>
+) -> bool:
+    match iterable.kind:
+        case HirExprKind.Range(_, _, _, _):
+            return true
+        case _: ()
+    if val iter_ty = rsf_resolve_expr_hir_type_v1(iterable, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+        return match iter_ty.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str: true
+            case _: false
+    false
+
+# `target_id` of an audit that follows no parameter. Not -1, which `rsf_bare_symbol_v1` and
+# `rsf_field_chain_root_v1` return for "no symbol".
+val RSF_NO_PARAM_V1: i64 = -7000001
+# A callee longer than this many HIR nodes, or a call chain deeper than this, is not followed.
+val RSF_HARMLESS_NODE_LIMIT_V1: i64 = 2000
+val RSF_HARMLESS_DEPTH_LIMIT_V1: i64 = 16
+
+struct RsfHarmlessCalleesV1:
+    """Callees of one body that write nothing their caller can reach.
+    `state`: 1 every callee is harmless or a constructor (left to the audit), 0 one is not, -1 the
+    depth limit was met. `types`: callee symbol -> its function type. `scalar_args`: builtins that
+    are harmless for scalar and text arguments only."""
+    state: i64
+    types: Dict<i64, HirType>
+    scalar_args: Dict<i64, bool>
+
+impl MirLowering:
+    me rsf_harmless_callees_v1(params: [HirParam], body: HirBlock, node_limit: i64, depth: i64) -> RsfHarmlessCalleesV1:
+        """Classify every direct callee in `body`; stops at the first that is not harmless."""
+        var types: Dict<i64, HirType> = {}
+        var scalar_args: Dict<i64, bool> = {}
+        val refused = RsfHarmlessCalleesV1(state: 0, types: {}, scalar_args: {})
+        var bound: Dict<i64, bool> = {}
+        for p in params:
+            bound[p.symbol.id] = true
+        var callees: [HirExpr] = []
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            if node_limit > 0 and index >= node_limit:
+                return refused
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(let_sym, _, _): bound[let_sym.id] = true
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.For(var_sym, _, _, _): bound[var_sym.id] = true
+                        case HirExprKind.Call(callee, _, _): callees.push(callee)
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work.push(child)
+        for callee in callees:
+            val sid = rsf_bare_symbol_v1(callee)
+            if sid < 0 or bound.contains_key(sid):
+                return refused
+            val present_info = self.symbols.get_symbol_raw(sid)
+            if not present_info.?:
+                return refused
+            val info: HirSymbol = present_info.unwrap()
+            # Lowering goes by the name a `NamedVar` carries.
+            match callee.kind:
+                case HirExprKind.NamedVar(_, written_name):
+                    if written_name != info.name:
+                        return refused
+                case _: ()
+            if info.kind == SymbolKind.Struct or types.contains_key(sid):
+                continue
+            if info.kind != SymbolKind.Function:
+                return refused
+            val builtin_ret = self.rsf_scalar_builtin_return_v1(SymbolId(id: sid), info.name, bound)
+            if builtin_ret.?:
+                types[sid] = HirType(kind: HirTypeKind.Function([], HirType(kind: builtin_ret.unwrap(), span: callee.span), []), span: callee.span)
+                scalar_args[sid] = true
+                continue
+            val state = self.rsf_callee_is_harmless_v1(sid, depth + 1)
+            if state != 1:
+                return RsfHarmlessCalleesV1(state: state, types: {}, scalar_args: {})
+            val present_fn: HirFunction? = self.rsf_module_function_v1(sid)
+            if val callee_fn = present_fn:
+                var param_types: [HirType] = []
+                for cp in callee_fn.params:
+                    param_types.push(cp.type_)
+                types[sid] = HirType(kind: HirTypeKind.Function(param_types, callee_fn.return_type, []), span: callee.span)
+            else:
+                return refused
+        RsfHarmlessCalleesV1(state: 1, types: types, scalar_args: scalar_args)
+
+    me rsf_scalar_builtin_return_v1(sym: SymbolId, name: text, bound: Dict<i64, bool>) -> HirTypeKind?:
+        """Result kind of a call that lowering turns into a builtin which, given scalars and text,
+        runs no user code and writes nothing; None for any other callee."""
+        if self.rsf_print_callee_is_builtin_v1(sym, name, bound) or name == "panic":
+            return Some(HirTypeKind.Unit)
+        if name == "str" or name == "text" or name == "int":
+            if not self.is_known_top_level_function(name, sym):
+                return Some(if name == "int": HirTypeKind.Int(64, true) else: HirTypeKind.Str)
+        None
+
+    me rsf_module_function_v1(sid: i64) -> HirFunction?:
+        """The function of the module being lowered with symbol `sid`; None when it is not of this
+        module (its body may change without this module being compiled again) or shares its name."""
+        if self.rsf_module_fn_index.len() == 0:
+            var by_name: Dict<text, i64> = {}
+            var i = 0
+            while i < self.lower_emit_fn_values.len():
+                val draw: HirFunction? = self.lower_emit_fn_values[i]
+                if val fn_def = draw:
+                    if by_name.contains_key(fn_def.name):
+                        self.rsf_module_fn_index[by_name[fn_def.name]] = -1
+                        self.rsf_module_fn_index[fn_def.symbol.id] = -1
+                    else:
+                        by_name[fn_def.name] = fn_def.symbol.id
+                        self.rsf_module_fn_index[fn_def.symbol.id] = i
+                i = i + 1
+        if not self.rsf_module_fn_index.contains_key(sid):
+            return None
+        val at: i64 = self.rsf_module_fn_index[sid]
+        if at < 0 or at >= self.lower_emit_fn_values.len():
+            return None
+        val found: HirFunction? = self.lower_emit_fn_values[at]
+        if val fn_def = found:
+            if fn_def.symbol.id == sid:
+                return Some(fn_def)
+        None
+
+    me rsf_callee_is_harmless_v1(sid: i64, depth: i64) -> i64:
+        """1: the plain function `sid` of this module writes nothing its caller can reach, in its body
+        or in anything it calls. 0: not proven. -1: depth limit met, so the answer is not kept.
+        One audit per function and module; a function met again while it is audited is refused."""
+        if self.rsf_harmless_fns.contains_key(sid):
+            return self.rsf_harmless_fns[sid]
+        if depth > RSF_HARMLESS_DEPTH_LIMIT_V1:
+            return -1
+        self.rsf_harmless_fns[sid] = 0
+        # Mocks replace a callee.
+        if self.literal_object_release_blocked or self.global_symbol_ids.contains(sid):
+            return 0
+        val present_fn: HirFunction? = self.rsf_module_function_v1(sid)
+        if not present_fn.?:
+            return 0
+        val fn_def: HirFunction = present_fn.unwrap()
+        if fn_def.is_extern or fn_def.extern_link_name != "" or fn_def.is_method or fn_def.is_mutable or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
+            return 0
+        if fn_def.type_params.len() != 0 or fn_def.cfg.len() != 0 or fn_def.cold.? or not rsf_name_eligible_v1(fn_def.name):
+            return 0
+        for p in fn_def.params:
+            if p.is_mutable:
+                return 0
+        val callees = self.rsf_harmless_callees_v1(fn_def.params, fn_def.body, RSF_HARMLESS_NODE_LIMIT_V1, depth)
+        if callees.state < 0:
+            self.rsf_harmless_fns.remove(sid)
+            return -1
+        if not rsf_param_is_container_read_only_v1(fn_def.body, RSF_NO_PARAM_V1, self.symbols, "", self.struct_field_order, self.struct_field_hir_type, callees):
+            return 0
+        self.rsf_harmless_fns[sid] = 1
+        1
+
 fn rsf_param_is_container_read_only_v1(
     body: HirBlock,
     target_id: i64,
     symbols: SymbolTable,
     param_layout_key: text = "",
     struct_field_order: Dict<text, [text]> = {},
-    struct_field_hir_type: Dict<text, [HirType]> = {}
+    struct_field_hir_type: Dict<text, [HirType]> = {},
+    harmless: RsfHarmlessCalleesV1 = RsfHarmlessCalleesV1(state: 1, types: {}, scalar_args: {})
 ) -> bool:
-    """True when by-value struct param `target_id` (and any non-immutable `Let`
-    or `For` alias derived from it) only appears in strictly read-only,
-    non-escaping accesses — so its site-J entry copy does not need to inline M6
-    deep-clone loops for every Dict/Array/Tuple field."""
+    """True when:
+    1. By-value struct param `target_id` (and any non-immutable `Let`/`For`
+       alias derived from it) only appears in strictly read-only, non-escaping
+       accesses or at M6 value-struct copying sinks onto frame-fresh locals; AND
+    2. Neither `body` nor anything `body` calls can write to caller-reachable
+       memory (parameters, class instances, module globals, or external
+       containers) — every mutation in `body` targets a provably freshly-allocated
+       local whose reachable mutable graph is disjoint from caller state.
+
+    A call other than a value-struct constructor is refused unless `harmless`
+    names its callee (`rsf_harmless_callees_v1`). With `RSF_NO_PARAM_V1` as
+    `target_id` only condition 2 is asked: the audit of such a callee."""
+    if harmless.state != 1:
+        return false
     if rsf_escape_scan_ex_v1(body, target_id, -1, false, false) != 0:
         return false
     # Flatten every HirNode in `body` once.
@@ -491,6 +1436,122 @@ fn rsf_param_is_container_read_only_v1(
         flat_i = flat_i + 1
         for child in hir_children_of(cur):
             all_nodes.push(child)
+    # Collect single-Let local types (including pure-immutable reassigned loop
+    # accumulators like `var total = 0; total = total + ...`) without relaxing
+    # fail-closed safety on container/optional reassignments.
+    var reassigned_syms: Dict<i64, bool> = {}
+    var let_counts: Dict<i64, i64> = {}
+    var scan_i = 0
+    while scan_i < all_nodes.len():
+        val snode = all_nodes[scan_i]
+        scan_i = scan_i + 1
+        match snode:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(let_sym, _, _):
+                        let_counts[let_sym.id] = (let_counts.get(let_sym.id) ?? 0) + 1
+                    case HirStmtKind.Assign(target, _, _):
+                        val lhs_sym = rsf_bare_symbol_v1(target)
+                        if lhs_sym >= 0:
+                            reassigned_syms[lhs_sym] = true
+                    case _: ()
+            case _: ()
+    var inferred_sym_types: Dict<i64, HirType> = {}
+    for callee_id in harmless.types.keys():
+        inferred_sym_types[callee_id] = harmless.types[callee_id]
+    var inf_pass = 0
+    var inf_changed = true
+    while inf_changed and inf_pass < 4:
+        inf_changed = false
+        inf_pass = inf_pass + 1
+        var ii = 0
+        while ii < all_nodes.len():
+            val inode = all_nodes[ii]
+            ii = ii + 1
+            match inode:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(let_sym, ty_opt, init):
+                            if not inferred_sym_types.contains_key(let_sym.id) and (let_counts.get(let_sym.id) ?? 0) == 1:
+                                val is_reassigned = reassigned_syms.contains_key(let_sym.id)
+                                var resolved_let_ty: HirType? = None
+                                if val dt = ty_opt:
+                                    if rsf_hir_type_is_resolved_v1(dt):
+                                        resolved_let_ty = Some(dt)
+                                if not resolved_let_ty.?:
+                                    val init_ty_opt = rsf_resolve_expr_hir_type_v1(init, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+                                    if init_ty_opt.?:
+                                        val init_ty = init_ty_opt.unwrap()
+                                        if not is_reassigned:
+                                            resolved_let_ty = Some(init_ty)
+                                        else:
+                                            match init_ty.kind:
+                                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                                                    resolved_let_ty = Some(init_ty)
+                                                case _: ()
+                                if not resolved_let_ty.? and not is_reassigned:
+                                    match init.kind:
+                                        case HirExprKind.ArrayLit(elems, elem_opt):
+                                            var has_resolved_elem = false
+                                            if val explicit_el = elem_opt:
+                                                if rsf_hir_type_is_resolved_v1(explicit_el):
+                                                    resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(explicit_el, None), span: init.span))
+                                                    has_resolved_elem = true
+                                            if not has_resolved_elem:
+                                                if elems.len() == 0:
+                                                    resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Infer(0, 0), span: init.span), None), span: init.span))
+                                                else:
+                                                    if val first_el_ty = rsf_resolve_expr_hir_type_v1(elems[0], target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                                        var all_elems_ok = rsf_hir_type_is_resolved_v1(first_el_ty)
+                                                        var ei = 1
+                                                        while all_elems_ok and ei < elems.len():
+                                                            val next_ty_opt = rsf_resolve_expr_hir_type_v1(elems[ei], target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types)
+                                                            if not next_ty_opt.?:
+                                                                all_elems_ok = false
+                                                            else:
+                                                                val next_ty = next_ty_opt.unwrap()
+                                                                if not rsf_hir_type_is_resolved_v1(next_ty):
+                                                                    all_elems_ok = false
+                                                                else:
+                                                                    match next_ty.kind:
+                                                                        case HirTypeKind.Optional(_) | HirTypeKind.Error:
+                                                                            all_elems_ok = false
+                                                                        case HirTypeKind.Named(nsym, _):
+                                                                            if val ninfo = symbols.get_symbol_raw(nsym.id):
+                                                                                if ninfo.kind == SymbolKind.Trait:
+                                                                                    all_elems_ok = false
+                                                                            else:
+                                                                                all_elems_ok = false
+                                                                        case _: ()
+                                                            ei = ei + 1
+                                                        if all_elems_ok:
+                                                            resolved_let_ty = Some(HirType(kind: HirTypeKind.Array(first_el_ty, None), span: init.span))
+                                        case HirExprKind.DictLit(entries, key_ty, val_ty_opt):
+                                            if entries.len() == 0:
+                                                val eff_val_ty = val_ty_opt ?? HirType(kind: HirTypeKind.Infer(0, 0), span: init.span)
+                                                resolved_let_ty = Some(HirType(kind: HirTypeKind.Dict(key_ty, eff_val_ty), span: init.span))
+                                        case _: ()
+                                if val rlt = resolved_let_ty:
+                                    inferred_sym_types[let_sym.id] = rlt
+                                    inf_changed = true
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.For(var_sym, iterable, _, _):
+                            if not inferred_sym_types.contains_key(var_sym.id) and not reassigned_syms.contains_key(var_sym.id):
+                                match iterable.kind:
+                                    case HirExprKind.Range(_, _, _, _):
+                                        inferred_sym_types[var_sym.id] = HirType(kind: HirTypeKind.Int(64, true), span: expr.span)
+                                        inf_changed = true
+                                    case _:
+                                        if val iter_ty = rsf_resolve_expr_hir_type_v1(iterable, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                            match iter_ty.kind:
+                                                case HirTypeKind.Array(el_ty, _) | HirTypeKind.Slice(el_ty):
+                                                    inferred_sym_types[var_sym.id] = el_ty
+                                                    inf_changed = true
+                                                case _: ()
+                        case _: ()
+                case _: ()
     # Fixed-point alias closure over `Let` bindings and `For` loop variables
     # derived from `target_id` (or another tracked alias).
     var alias_ids: [i64] = [target_id]
@@ -506,7 +1567,7 @@ fn rsf_param_is_container_read_only_v1(
                     match stmt.kind:
                         case HirStmtKind.Let(let_sym, _, init):
                             if not rsf_ids_contains_v1(alias_ids, let_sym.id):
-                                if rsf_expr_mentions_mutable_alias_v1(init, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                                if rsf_expr_mentions_mutable_alias_v1(init, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                     alias_ids.push(let_sym.id)
                                     changed = true
                         case _: ()
@@ -519,9 +1580,72 @@ fn rsf_param_is_container_read_only_v1(
                                     changed = true
                         case _: ()
                 case _: ()
-    # Uniform read-only and non-escape audit across all tracked alias IDs.
-    if body.has and rsf_expr_mentions_mutable_alias_v1(body.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-        return false
+    # Least fixed-point set of frame-fresh local `SymbolKind.Variable` bindings
+    # whose values and transitive mutable interiors cannot alias caller memory.
+    var isolated_local_syms: Dict<i64, bool> = {}
+    var iso_pass = 0
+    var iso_changed = true
+    while iso_changed and iso_pass < 4:
+        iso_changed = false
+        iso_pass = iso_pass + 1
+        var li = 0
+        while li < all_nodes.len():
+            val lnode = all_nodes[li]
+            li = li + 1
+            match lnode:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(let_sym, ty_opt, init):
+                            if not isolated_local_syms.contains_key(let_sym.id) and (let_counts.get(let_sym.id) ?? 0) == 1 and not rsf_ids_contains_v1(alias_ids, let_sym.id):
+                                val info_opt = symbols.get_symbol_raw(let_sym.id)
+                                if info_opt.?:
+                                    val info = info_opt.unwrap()
+                                    if info.kind == SymbolKind.Variable:
+                                        var sym_ty_opt: HirType? = None
+                                        if val st = info.type_:
+                                            if rsf_hir_type_is_resolved_v1(st):
+                                                sym_ty_opt = Some(st)
+                                        if not sym_ty_opt.?:
+                                            if val dt = ty_opt:
+                                                if rsf_hir_type_is_resolved_v1(dt):
+                                                    sym_ty_opt = Some(dt)
+                                        if not sym_ty_opt.? and inferred_sym_types.contains_key(let_sym.id):
+                                            sym_ty_opt = Some(inferred_sym_types[let_sym.id])
+                                        if sym_ty_opt.?:
+                                            val sym_ty = sym_ty_opt.unwrap()
+                                            if rsf_hir_type_cannot_hold_class_or_dyn_v1(sym_ty, symbols, param_layout_key, struct_field_order, struct_field_hir_type, 0, []):
+                                                if rsf_expr_produces_isolated_value_v1(init, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0):
+                                                    var assigns_preserve_iso = true
+                                                    if reassigned_syms.contains_key(let_sym.id):
+                                                        var ri = 0
+                                                        while assigns_preserve_iso and ri < all_nodes.len():
+                                                            val rnode = all_nodes[ri]
+                                                            ri = ri + 1
+                                                            match rnode:
+                                                                case HirNode.Stmt(rstmt):
+                                                                    match rstmt.kind:
+                                                                        case HirStmtKind.Assign(a_target, a_op, a_val):
+                                                                            if rsf_bare_symbol_v1(a_target) == let_sym.id:
+                                                                                if a_op.?:
+                                                                                    if not rsf_hir_type_is_pure_immutable_v1(sym_ty) or not rsf_expr_type_is_pure_immutable_v1(a_val, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                                                                        assigns_preserve_iso = false
+                                                                                else:
+                                                                                    val iso_rhs = rsf_expr_produces_isolated_value_v1(a_val, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0)
+                                                                                    val m6_rhs = rsf_assign_target_copies_value_struct_v1(a_target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types) and rsf_expr_is_m6_copyable_value_struct_place_v1(a_val, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+                                                                                    if not iso_rhs and not m6_rhs:
+                                                                                        assigns_preserve_iso = false
+                                                                        case _: ()
+                                                                case _: ()
+                                                    if assigns_preserve_iso:
+                                                        isolated_local_syms[let_sym.id] = true
+                                                        iso_changed = true
+                        case _: ()
+                case _: ()
+    # Uniform read-only, non-escape, and disjoint-frame-mutation audit across
+    # every statement and expression in `body`.
+    if body.has and rsf_expr_mentions_mutable_alias_v1(body.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+        if not rsf_expr_is_safe_copying_store_method_expr_v1(body.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+            return false
     var index = 0
     while index < all_nodes.len():
         val node: HirNode = all_nodes[index]
@@ -529,104 +1653,175 @@ fn rsf_param_is_container_read_only_v1(
         match node:
             case HirNode.Stmt(stmt):
                 match stmt.kind:
-                    case HirStmtKind.Assign(target, _, value):
+                    case HirStmtKind.Assign(target, op, value):
                         if rsf_node_mentions_any_v1(HirNode.Expr(target), alias_ids):
                             return false
-                        if rsf_expr_mentions_mutable_alias_v1(value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                        if not rsf_is_isolated_local_write_place_v1(target, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0):
                             return false
+                        if op.?:
+                            if not rsf_expr_type_is_pure_immutable_v1(target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types) or not rsf_expr_type_is_pure_immutable_v1(value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                return false
+                        else:
+                            val rhs_is_isolated = not rsf_expr_mentions_mutable_alias_v1(value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types) and rsf_expr_produces_isolated_value_v1(value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types, 0)
+                            val rhs_is_m6_struct_copy = rsf_assign_target_copies_value_struct_v1(target, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types) and rsf_expr_is_m6_copyable_value_struct_place_v1(value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+                            if not rhs_is_isolated and not rhs_is_m6_struct_copy:
+                                return false
                     case _: ()
             case HirNode.Expr(expr):
                 if rsf_is_if_expr_v1(expr.kind):
                     if val if_then_blk = rsf_decode_if_then_v1(expr.kind):
-                        if if_then_blk.has and rsf_expr_mentions_mutable_alias_v1(if_then_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                            return false
+                        if if_then_blk.has and rsf_expr_mentions_mutable_alias_v1(if_then_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            if not rsf_expr_is_safe_copying_store_method_expr_v1(if_then_blk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                return false
                     if val if_else_blk = rsf_decode_if_else_v1(expr.kind):
-                        if if_else_blk.has and rsf_expr_mentions_mutable_alias_v1(if_else_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                            return false
+                        if if_else_blk.has and rsf_expr_mentions_mutable_alias_v1(if_else_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            if not rsf_expr_is_safe_copying_store_method_expr_v1(if_else_blk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                return false
                 if rsf_is_if_chain_expr_v1(expr.kind):
                     for arm in rsf_decode_if_chain_arms_v1(expr.kind):
-                        if arm.then_.has and rsf_expr_mentions_mutable_alias_v1(arm.then_.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                            return false
+                        if arm.then_.has and rsf_expr_mentions_mutable_alias_v1(arm.then_.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            if not rsf_expr_is_safe_copying_store_method_expr_v1(arm.then_.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                return false
                     val ic_else_opt = rsf_decode_if_chain_else_v1(expr.kind)
                     if val ic_else_blk = ic_else_opt:
-                        if ic_else_blk.has and rsf_expr_mentions_mutable_alias_v1(ic_else_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                            return false
+                        if ic_else_blk.has and rsf_expr_mentions_mutable_alias_v1(ic_else_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            if not rsf_expr_is_safe_copying_store_method_expr_v1(ic_else_blk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                return false
                 match expr.kind:
-                    case HirExprKind.MethodCall(receiver, method, args, _):
-                        if rsf_node_mentions_any_v1(HirNode.Expr(receiver), alias_ids):
-                            if not rsf_expr_type_is_immutable_or_class_v1(receiver, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type) and not rsf_ro_container_method_v1(receiver, method, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                                return false
-                        for arg in args:
-                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                                return false
-                    case HirExprKind.Call(callee, args, _):
+                    case HirExprKind.MethodCall(receiver, method, args, resolution):
+                        val ro_mc = rsf_is_ro_builtin_method_call_v1(receiver, method, args, resolution, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+                        val iso_mut_mc = rsf_is_safe_isolated_container_mutator_call_v1(receiver, method, args, resolution, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types)
+                        if not ro_mc and not iso_mut_mc:
+                            return false
+                    case HirExprKind.Call(callee, args, type_args):
                         if rsf_node_mentions_any_v1(HirNode.Expr(callee), alias_ids):
                             return false
+                        val callee_sym = rsf_bare_symbol_v1(callee)
+                        if type_args.len() == 0 and callee_sym >= 0 and harmless.types.contains_key(callee_sym):
+                            if harmless.scalar_args.contains_key(callee_sym):
+                                for arg in args:
+                                    if not rsf_expr_type_is_pure_immutable_v1(arg.value, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                        return false
+                            else:
+                                # A defaulted argument would run its default expression here.
+                                val callee_ty: HirType = harmless.types[callee_sym]
+                                match callee_ty.kind:
+                                    case HirTypeKind.Function(callee_params, _, _):
+                                        if callee_params.len() != args.len():
+                                            return false
+                                    case _:
+                                        return false
+                        elif not rsf_is_complete_value_struct_ctor_call_v1(callee, args, type_args, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            return false
                         for arg in args:
-                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
-                    case HirExprKind.StaticCall(_, _, args, _):
-                        for arg in args:
-                            if rsf_expr_mentions_mutable_alias_v1(arg.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                    case HirExprKind.StaticCall(_, _, _, _):
+                        return false
+                    case HirExprKind.StringLit(_, interpolations):
+                        # A callee renders scalars and text only: no user code runs in it.
+                        if target_id == RSF_NO_PARAM_V1:
+                            if val parts = interpolations:
+                                for part in parts:
+                                    if not rsf_expr_type_is_pure_immutable_v1(part.expr, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
+                                        return false
+                    case HirExprKind.For(_, iterable, _, _):
+                        # ... and iterates builtin containers only.
+                        if target_id == RSF_NO_PARAM_V1 and not rsf_is_builtin_iterable_v1(iterable, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            return false
+                    case HirExprKind.Binary(bop, left, right):
+                        val bin_op: HirBinOp = bop
+                        val op_is_scalar = match bin_op:
+                            case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr | HirBinOp.Is | HirBinOp.IsNot:
+                                true
+                            case _:
+                                false
+                        if not op_is_scalar:
+                            return false
+                        val eq_with_none = (bin_op == HirBinOp.Eq or bin_op == HirBinOp.NotEq) and (rsf_expr_is_none_lit_v1(left, symbols) or rsf_expr_is_none_lit_v1(right, symbols))
+                        if not eq_with_none:
+                            if not rsf_expr_type_is_pure_immutable_v1(left, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types) or not rsf_expr_type_is_pure_immutable_v1(right, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
                                 return false
                     case HirExprKind.MatchCase(scrutinee, arms):
-                        if rsf_expr_mentions_mutable_alias_v1(scrutinee, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                        if rsf_expr_mentions_mutable_alias_v1(scrutinee, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                             return false
                         for arm in arms:
-                            if arm.body.has and rsf_expr_mentions_mutable_alias_v1(arm.body.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                                return false
+                            if arm.body.has and rsf_expr_mentions_mutable_alias_v1(arm.body.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                if not rsf_expr_is_safe_copying_store_method_expr_v1(arm.body.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                    return false
+                    case HirExprKind.CfgSelect(_, cfg_arms, cfg_else_opt):
+                        for cblk in cfg_arms:
+                            if cblk.has and rsf_expr_mentions_mutable_alias_v1(cblk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                if not rsf_expr_is_safe_copying_store_method_expr_v1(cblk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                    return false
+                        if val cfg_else_blk = cfg_else_opt:
+                            if cfg_else_blk.has and rsf_expr_mentions_mutable_alias_v1(cfg_else_blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                if not rsf_expr_is_safe_copying_store_method_expr_v1(cfg_else_blk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                    return false
                     case HirExprKind.If(_, _, _):
                         ()
                     case HirExprKind.Return(ret_opt):
                         if val ret_expr = ret_opt:
-                            if rsf_expr_mentions_mutable_alias_v1(ret_expr, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(ret_expr, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
                     case HirExprKind.Break(_, val_opt):
                         if val break_expr = val_opt:
-                            if rsf_expr_mentions_mutable_alias_v1(break_expr, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(break_expr, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
                     case HirExprKind.Try(inner):
-                        if rsf_expr_mentions_mutable_alias_v1(inner, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                        if rsf_expr_mentions_mutable_alias_v1(inner, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                             return false
                     case HirExprKind.ArrayLit(elems, _):
                         for elem in elems:
-                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
                     case HirExprKind.ArrayRepeat(elem, _, _):
-                        if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                        if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                             return false
                     case HirExprKind.TupleLit(elems):
                         for elem in elems:
-                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                                return false
+                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                if not rsf_expr_is_m6_copyable_value_struct_place_v1(elem, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                    return false
                     case HirExprKind.SetLit(elems, _):
                         for elem in elems:
-                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(elem, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
                     case HirExprKind.DictLit(entries, _, _):
                         for pair in entries:
-                            if rsf_expr_mentions_mutable_alias_v1(pair.0, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type) or rsf_expr_mentions_mutable_alias_v1(pair.1, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(pair.0, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
-                    case HirExprKind.StructLit(_, fields):
+                            if rsf_expr_mentions_mutable_alias_v1(pair.1, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                if not rsf_expr_is_m6_copyable_value_struct_place_v1(pair.1, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                    return false
+                    case HirExprKind.StructLit(sty, fields):
+                        if not rsf_is_complete_value_struct_type_v1(sty, fields.len(), param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            return false
                         for pair in fields:
-                            if rsf_expr_mentions_mutable_alias_v1(pair.1, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
+                            if rsf_expr_mentions_mutable_alias_v1(pair.1, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
                                 return false
                     case HirExprKind.EnumLit(_, _, payload_opt):
                         if payload_opt.? and rsf_node_mentions_any_v1(node, alias_ids):
                             return false
                     case HirExprKind.Block(blk):
-                        if blk.has and rsf_expr_mentions_mutable_alias_v1(blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type):
-                            return false
-                    case HirExprKind.Unary(uop, _):
+                        if blk.has and rsf_expr_mentions_mutable_alias_v1(blk.value, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                            if not rsf_expr_is_safe_copying_store_method_expr_v1(blk.value, isolated_local_syms, alias_ids, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, inferred_sym_types):
+                                return false
+                    case HirExprKind.Unary(uop, inner):
                         val unary_op: HirUnaryOp = uop
                         match unary_op:
-                            case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref:
-                                if rsf_node_mentions_any_v1(node, alias_ids):
+                            case HirUnaryOp.Neg | HirUnaryOp.Not | HirUnaryOp.BitNot:
+                                if not rsf_expr_type_is_pure_immutable_v1(inner, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types):
                                     return false
-                            case _: ()
-                    case HirExprKind.Lambda(_, _, _) | HirExprKind.Cast(_, _) | HirExprKind.As(_, _) | HirExprKind.ConvertCall(_, _) | HirExprKind.With(_, _) | HirExprKind.UnsafeBlock(_) | HirExprKind.Comprehension(_, _, _) | HirExprKind.HostGpuLane(_, _, _, _) | HirExprKind.Await(_) | HirExprKind.Yield(_) | HirExprKind.CustomBlock(_, _) | HirExprKind.InlineAsm(_) | HirExprKind.InlineAsmMatch(_) | HirExprKind.LossBlock(_) | HirExprKind.NogradBlock(_):
+                            case _:
+                                return false
+                    case HirExprKind.Cast(cast_inner, cast_target) | HirExprKind.As(cast_inner, cast_target) | HirExprKind.ConvertCall(cast_inner, cast_target):
                         if rsf_node_mentions_any_v1(node, alias_ids):
                             return false
+                        if not rsf_expr_type_is_pure_immutable_v1(cast_inner, target_id, param_layout_key, symbols, struct_field_order, struct_field_hir_type, 0, inferred_sym_types) or not rsf_hir_type_is_pure_immutable_v1(cast_target):
+                            return false
+                    case HirExprKind.Lambda(_, _, _) | HirExprKind.With(_, _) | HirExprKind.UnsafeBlock(_) | HirExprKind.Comprehension(_, _, _) | HirExprKind.HostGpuLane(_, _, _, _) | HirExprKind.Await(_) | HirExprKind.Yield(_) | HirExprKind.CustomBlock(_, _) | HirExprKind.InlineAsm(_) | HirExprKind.InlineAsmMatch(_) | HirExprKind.LossBlock(_) | HirExprKind.NogradBlock(_) | HirExprKind.Error:
+                        return false
                     case _: ()
             case _: ()
     true
@@ -2690,6 +3885,8 @@ impl MirLowering:
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
         self.rsf_record_object_unscoped_v1(sym_id, bound_local)
+        if self.returned_struct_wrapped_syms.has(sym_id):
+            self.rsf_note_payload_of_owner_v1(sym_id, bound_local, self.returned_struct_wrapped_syms[sym_id])
 
     me emit_pending_struct_releases_for_return_v1():
         for copied_list in self.loop_list_copies:

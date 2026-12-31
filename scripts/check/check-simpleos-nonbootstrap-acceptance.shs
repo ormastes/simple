@@ -334,6 +334,7 @@ import os
 import sys
 
 manifest_path, reg_path, run_id = sys.argv[1], sys.argv[2], sys.argv[3]
+# newline="\n" below: a carriage return stays part of the line, as in the shell lane.
 digest_cache = {}
 
 def sha256_file(p):
@@ -355,13 +356,15 @@ def die(msg):
     sys.exit(1)
 
 reg = {}
-with open(reg_path, "r", encoding="utf-8", errors="surrogateescape") as f:
+with open(reg_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
     for raw in f:
         cols = raw.rstrip("\n").split("|")
-        if len(cols) >= 10:
+        if len(cols) >= 2:
+            if (cols[0], cols[1]) in reg:
+                die(f"case-registry-key-duplicate:{cols[0]}:{cols[1]}")
             reg[(cols[0], cols[1])] = cols
 
-with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as f:
+with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
     for raw in f:
         cols = raw.rstrip("\n").split("|")
         if len(cols) != 20:
@@ -374,7 +377,7 @@ with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as f:
             die(f"capture-ledger-input:{req}:{evidence_case}")
         fields = {}
         try:
-            with open(descriptor, "r", encoding="utf-8", errors="surrogateescape") as df:
+            with open(descriptor, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as df:
                 for line in df:
                     line = line.rstrip("\n")
                     eq = line.find("=")
@@ -410,7 +413,7 @@ with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as f:
         if not ok:
             die(f"runner-capture-binding-mismatch:{req}:{evidence_case}")
         row = reg.get((req, evidence_case))
-        if not row:
+        if not row or len(row) < 10:
             die(f"case-registry-row-absent:{req}:{evidence_case}")
         if row[2] != scenario_owner:
             die(f"case-owner-registry-mismatch:{req}:{evidence_case}")
@@ -483,7 +486,7 @@ def die(msg):
     sys.stderr.write(f"FAIL: {msg}\n")
     sys.exit(1)
 
-with open(manifest, "r", encoding="utf-8", errors="surrogateescape") as f:
+with open(manifest, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
     rows = [line.rstrip("\n").split("|") for line in f]
 
 for field in (8, 9, 10, 11, 7):
@@ -720,7 +723,7 @@ tmp, reg_path, bind_path = sys.argv[1], sys.argv[2], sys.argv[3]
 now_us = f"{int(time.time())}000000"
 
 reg = {}
-with open(reg_path, "r", encoding="utf-8", errors="surrogateescape") as f:
+with open(reg_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
     for raw in f:
         cols = raw.rstrip("\n").split("|")
         if len(cols) >= 10:
@@ -840,6 +843,23 @@ PY
     if (validate_case_manifest "$tmp/reused.manifest" selftest) >/dev/null 2>&1; then fail "selftest-reused-case-artifact-accepted"; fi
     awk -F '|' -v OFS='|' 'NR == 3 {$4 = "accepted"} {print}' "$tmp/bad.manifest" >"$tmp/relabeled.manifest"
     if (validate_case_manifest "$tmp/relabeled.manifest" selftest) >/dev/null 2>&1; then fail "selftest-relabeled-rejection-accepted"; fi
+    # A carriage return is content, not a line end, and a registry key names one row.
+    awk 'NR == 3 {$0 = $0 "\r"} {print}' "$tmp/bad.manifest" >"$tmp/cr.manifest"
+    if (validate_case_manifest "$tmp/cr.manifest" selftest) >/dev/null 2>&1; then fail "selftest-manifest-carriage-return-accepted"; fi
+    first_descriptor="$(cut -d '|' -f6 "$tmp/bad.manifest" | sed -n '1p')"
+    cp "$first_descriptor" "$tmp/descriptor.good"
+    awk '{print $0 "\r"}' "$tmp/descriptor.good" >"$first_descriptor"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-crlf-descriptor-accepted"; fi
+    tr '\n' '\r' <"$tmp/descriptor.good" >"$first_descriptor"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-carriage-return-descriptor-accepted"; fi
+    cp "$tmp/descriptor.good" "$first_descriptor"
+    cp "$REGISTRY_CACHE" "$tmp/registry.good"
+    { awk -F '|' -v OFS='|' 'NR == 1 {$5 = "other"; print}' "$tmp/registry.good"; cat "$tmp/registry.good"; } >"$REGISTRY_CACHE"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-duplicate-registry-key-accepted"; fi
+    { awk -F '|' -v OFS='|' 'NR == 1 {print $1, $2, "short"}' "$tmp/registry.good"; cat "$tmp/registry.good"; } >"$REGISTRY_CACHE"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-short-duplicate-registry-key-accepted"; fi
+    cp "$tmp/registry.good" "$REGISTRY_CACHE"
+    validate_case_manifest "$tmp/bad.manifest" selftest
     tamper_artifact="$(cut -d '|' -f7 "$tmp/bad.manifest" | sed -n '1p')"
     printf 'tampered\n' >>"$tamper_artifact"
     if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-tampered-capture-accepted"; fi

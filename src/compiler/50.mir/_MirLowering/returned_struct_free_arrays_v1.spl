@@ -16,6 +16,7 @@ use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 
 fn rsf_fresh_fold_body_ok_v1(body: HirExpr, acc_sym: i64, depth: i64) -> bool:
     """True when a 2-param `fold` lambda body has no statements/early exits and
@@ -332,6 +333,18 @@ impl MirLowering:
             case HirTypeKind.Array(element, _):
                 self.rsf_value_struct_layout_key_v1(element)
             case _: ""
+
+    fn rsf_let_type_holds_list_v1(t: HirType, layout: text) -> bool:
+        """The declared type of a local is left out, or is a list with elements of `layout` ("" = settled at
+        lowering). `[S]?` and `any` hold another word than the list; `[Shape]` holds trait objects."""
+        match t.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+            case HirTypeKind.Array(_, _):
+                val declared = self.rsf_array_value_elem_layout_v1(t)
+                if self.rsf_array_elem_trait_v1(t): layout == RSF_TRAIT_LAYOUT_V1
+                elif declared != "": layout == "" or layout == declared
+                else: layout == "" or rsf_buffer_only_layout_v1(layout)
+            case _: false
 
     fn rsf_array_elem_trait_v1(t: HirType) -> bool:
         """The array's element type is a native trait object (not Optional)."""
@@ -1190,6 +1203,8 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        # Box and list are made together: a payload of these functions is a literal.
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me maybe_free_discarded_wrapped_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
         """A discarded call statement / loop-body value of a fresh wrapped-array function. True when released."""
@@ -1951,6 +1966,8 @@ impl MirLowering:
                 mode = 6
             case _:
                 return
+        if rsf_let_type_present_v1(stmt.kind) and not self.rsf_let_type_holds_list_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), elem_layout):
+            return
         if self.array_move_let_symbols.contains(sid):
             return
         var typed_prim = false
@@ -1988,6 +2005,8 @@ impl MirLowering:
         if overwrites > 0:
             self.array_overwrite_syms[sid] = true
         self.array_release_syms[sid] = mode
+        if mode == 5 and self.rsf_scope_quiet_v1(fn_, ix, sid):
+            self.scope_quiet_links["#{sid}"] = true
         if elem_layout != "" and not rsf_buffer_only_layout_v1(elem_layout) and elem_layout != RSF_TRAIT_LAYOUT_V1:
             _rsf_array_release_elem_layout_v1[sid] = elem_layout
         if is_push_copy_candidate:
@@ -2066,6 +2085,10 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
+        # The other element-owning lists are made together with their elements.
+        if mode == 5 and not self.scope_quiet_links.has("#{sym_id}"):
+            self.rsf_start_parts_of_owner_v1(sym_id)
 
     me emit_fresh_array_release_v1(array: LocalId, elements: bool, inner: [i64] = [], elem_layout: text = ""):
         """Free the fresh array held in `array` when it dies: with `elements`, first each element's outer block
@@ -2273,7 +2296,8 @@ impl MirLowering:
             return
         self.object_release_emitted_syms[symbol_id] = true
         if local.id != value_local.id:
-            self.emit_fresh_array_release_v1(local, false)
+            self.emit_object_release_for_sym_v1(symbol_id)
+            self.rsf_record_object_unscoped_v1(symbol_id, value_local)
 
     fn rsf_array_field_buffer_only_type_v1(ty: HirType) -> bool:
         """True when a struct/class field holds a buffer-only array (`[i64]`,

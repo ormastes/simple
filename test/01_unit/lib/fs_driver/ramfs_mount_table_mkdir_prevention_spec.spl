@@ -1,0 +1,76 @@
+# Prevention spec for ramfs_mkdir_through_mount_table_creates_nothing_2026-12-31:
+# Verifies RamFS by-path operations through MountTable (nested mkdir, duplicate
+# and missing-parent errors, read-only refusal, stat on files vs dirs, opendir
+# and readdir on nested dirs, read_handle on files, and clean unmount after closedir).
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/fs_driver/ramfs.spl
+
+use std.spec.{describe, it, expect, step}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.types.{MountOptions, OpenFlags}
+
+fn _mounted_ramfs_table(opts: MountOptions) -> MountTable:
+    var table = MountTable.new()
+    table.mount("/", DriverInstance.RamFs(driver: RamFsDriver.new()), opts).unwrap()
+    table
+
+describe "RamFS MountTable by-path operations prevention":
+    it "supports nested mkdir, file creation inside it, stat, readdir, and read":
+        step("Create /a and /a/b via MountTable")
+        var table = _mounted_ramfs_table(MountOptions.default())
+        expect(table.mkdir("/a", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/a/b", 0o755u32).is_ok()).to_equal(true)
+
+        step("Create and write /a/b/hello.txt")
+        val fh = table.open("/a/b/hello.txt", OpenFlags.read_write().with_create()).unwrap()
+        expect(table.write(fh, "hello").is_ok()).to_equal(true)
+        val content = table.read(fh, 16).unwrap()
+        expect(content).to_equal("hello")
+        expect(table.close(fh).is_ok()).to_equal(true)
+
+        step("Verify stat distinguishes file and directory")
+        val dir_st = table.stat("/a/b").unwrap()
+        expect(dir_st.is_dir).to_equal(true)
+        expect(dir_st.is_file).to_equal(false)
+        val file_st = table.stat("/a/b/hello.txt").unwrap()
+        expect(file_st.is_dir).to_equal(false)
+        expect(file_st.is_file).to_equal(true)
+        expect(file_st.size).to_equal(5u64)
+
+        step("Verify opendir/readdir on /a/b lists hello.txt")
+        val dh = table.opendir("/a/b").unwrap()
+        val entries = table.readdir(dh).unwrap()
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].name).to_equal("hello.txt")
+        expect(entries[0].is_dir).to_equal(false)
+        expect(table.closedir(dh).is_ok()).to_equal(true)
+
+    it "rejects duplicate mkdir, missing parent, and opendir on missing or file paths":
+        step("Reject duplicate mkdir and missing parent")
+        var table = _mounted_ramfs_table(MountOptions.default())
+        expect(table.mkdir("/dup", 0o755u32).is_ok()).to_equal(true)
+        expect(table.mkdir("/dup", 0o755u32).unwrap_err()).to_equal(FsError.AlreadyExists)
+        expect(table.mkdir("/missing/child", 0o755u32).unwrap_err()).to_equal(FsError.NotFound)
+
+        step("Reject opendir on nonexistent path and on a regular file")
+        expect(table.opendir("/missing").unwrap_err()).to_equal(FsError.NotFound)
+        val fh = table.open("/dup/f", OpenFlags.read_write().with_create()).unwrap()
+        expect(table.close(fh).is_ok()).to_equal(true)
+        expect(table.opendir("/dup/f").unwrap_err()).to_equal(FsError.InvalidArg)
+
+    it "refuses mkdir on read-only RamFS mount and allows unmount after closedir":
+        step("Read-only mount refuses mkdir and leaves directory absent")
+        var ro_table = _mounted_ramfs_table(MountOptions.read_only())
+        expect(ro_table.mkdir("/blocked", 0o755u32).unwrap_err()).to_equal(FsError.Permission)
+        expect(ro_table.stat("/blocked").unwrap_err()).to_equal(FsError.NotFound)
+
+        step("Opening and closing a directory leaves no leaked fd blocking unmount")
+        var rw_table = _mounted_ramfs_table(MountOptions.default())
+        expect(rw_table.mkdir("/d", 0o755u32).is_ok()).to_equal(true)
+        val dh = rw_table.opendir("/d").unwrap()
+        expect(rw_table.unmount("/").unwrap_err()).to_equal(FsError.Busy)
+        expect(rw_table.closedir(dh).is_ok()).to_equal(true)
+        expect(rw_table.unmount("/").is_ok()).to_equal(true)

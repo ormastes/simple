@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native list of trait objects from a call — reproducer
+
+Reproducer for `native_list_of_trait_objects_from_call_not_converted_2026-12-31`:
+`val shapes: [Shape] = made(5)` where `made` returns `[A]` and `A` implements
+`Shape` previously left bare struct pointers in the list and ended in SIGSEGV
+on `shapes[0].area()`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val REPRO_SOURCE = r"""trait Shape:
+    fn area() -> i64
+
+struct A:
+    x: i64
+
+impl Shape for A:
+    fn area() -> i64: self.x
+
+fn made(n: i64) -> [A]: [A(x: n)]
+
+fn main() -> i64:
+    val shapes: [Shape] = made(5)
+    print "{shapes[0].area()}"
+    0
+"""
+
+fn lower_to_llvm_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    val options = native_program_options()
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    ml.use_release_passes(driver_mir_release_passes(options))
+    val mir = ml.lower_module(hir)
+    for err in ml.errors:
+        if not err.message.contains("(warning under profile"):
+            return "mir: " + err.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    llvm.translate_module(mir)
+
+describe "Native list of trait objects from a call (reproducer)":
+    it "emits element-wise trait-object conversion loop in LLVM IR":
+        step("Lower val shapes: [Shape] = made(5) to LLVM IR and check conversion loop calls")
+        val ir = lower_to_llvm_ir(REPRO_SOURCE, "native_list_trait_call_ir")
+        expect(ir.starts_with("mir:")).to_equal(false)
+        expect(ir).to_contain("call i64 @rt_array_len(")
+        expect(ir).to_contain("call ptr @rt_array_new(")
+        expect(ir).to_contain("call i64 @rt_array_get(")
+        expect(ir).to_contain("call i8 @rt_array_push(")
+
+    if host_os() != "linux":
+        skip("executes shapes[0].area() natively without SIGSEGV", "the link line uses Linux linker flags")
+    else:
+        it "executes shapes[0].area() natively without SIGSEGV":
+            step("Compile and run exact reproducer natively via LLVM")
+            expect(native_program_output(REPRO_SOURCE, "native_list_trait_call_repro")).to_equal("5\n")

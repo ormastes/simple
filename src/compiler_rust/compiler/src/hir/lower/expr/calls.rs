@@ -1359,6 +1359,33 @@ impl Lowerer {
         if args.iter().any(|a| matches!(a.value, Expr::StructSpread(_))) {
             return self.lower_ctor_with_spread(callee, args, ctx);
         }
+        // A direct call of a local closure that leaves out defaulted arguments.
+        if let Expr::Identifier(name) = callee {
+            let defaults = ctx.lookup(name).and_then(|slot| ctx.closure_param_defaults.get(&slot));
+            if let Some(omitted) = defaults.and_then(|d| d.get(args.len()..)).filter(|d| !d.is_empty()) {
+                let positional = args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)));
+                let filled: Option<Vec<ast::Argument>> = omitted
+                    .iter()
+                    .map(|d| d.clone().filter(Self::is_constant_default).map(|d| ast::Argument::new(None, d)))
+                    .collect();
+                if !positional {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to closure `{name}` leaves out a defaulted argument beside a named or spread one; \
+                         pass every argument by position"
+                    )));
+                }
+                let Some(filled) = filled else {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to closure `{name}` omits an argument whose default is not a call-site constant; \
+                         pass the argument explicitly"
+                    )));
+                };
+                let mut full_args = args.to_vec();
+                full_args.extend(filled);
+                self.expected_target_type = call_expected_target;
+                return self.lower_call(orig_callee, &full_args, ctx);
+            }
+        }
         // Check for special builtins: generator, future, spawn, await, print, etc.
         if let Expr::Identifier(name) = callee {
             if let Some(erased) = self.lower_record_unit_ctor(name, args, ctx)? {
@@ -1645,7 +1672,10 @@ impl Lowerer {
         };
         let mut func_hir = Box::new(match call_site_pick {
             Some(picked) => picked,
-            None => self.lower_expr(callee, ctx)?,
+            None => {
+                ctx.lowering_direct_callee = matches!(callee, Expr::Identifier(_));
+                self.lower_expr(callee, ctx)?
+            }
         });
         // Direct call through a bound closure local (`val e = \x: x; api(e); e(2.5)`):
         // judge arguments and return type against the canonical bound signature.

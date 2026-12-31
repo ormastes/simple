@@ -10,7 +10,7 @@
 # compile-time evaluation with no side effects.
 
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, HirModule}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirConst, HirStaticAssert, HirStmt, HirStmtKind, HirBlock, HirFunction, HirCallArg, HirBinOp, HirUnaryOp, HirIfArm, HirMatchArm, HirImpl, HirStruct, HirClass, HirField}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirConst, HirStaticAssert, HirStmt, HirStmtKind, HirBlock, HirFunction, HirCallArg, HirBinOp, HirUnaryOp, HirIfArm, HirMatchArm}
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of_expr, hir_children_of_with_item}
 use compiler.common.diagnostics.span.{Span}
 use std.common.string_core.{str_to_lower}
@@ -671,296 +671,1038 @@ fn eval_static_assert(module: HirModule, assert_: HirStaticAssert) -> Result<(),
             Err(ConstEvalError.TypeError("bool", result_text, assert_.span))
 
 # ============================================================================
-# Compile-Time Constant Integer Division/Modulo by Zero Check
+# Compile-Time Constant Integer Division/Modulo by Zero Check (Reachability + Typed Folding)
 # ============================================================================
+
+val _CDZ_FLOW_NORMAL: i64 = 0
+val _CDZ_FLOW_MAY_EXIT: i64 = 1
+val _CDZ_FLOW_TERMINATED: i64 = 2
+
+struct _ConstIntValV1:
+    bits: i64
+    signed: bool
+    raw: i64
 
 struct _ConstIntUndoV1:
     sym_id: i64
     had_prev: bool
-    prev_val: i64
+    prev_bits: i64
+    prev_signed: bool
+    prev_raw: i64
 
-fn _const_div_type_is_float(t: HirType) -> bool:
+struct _ConstBoolUndoV1:
+    sym_id: i64
+    had_prev: bool
+    prev_val: bool
+
+fn _cdz_type_is_float(t: HirType) -> bool:
     if not t.?:
         return false
     match t.kind:
         case HirTypeKind.Float(_): true
         case _: false
 
-fn _const_div_expr_is_float(expr: HirExpr) -> bool:
+fn _cdz_expr_is_float(expr: HirExpr) -> bool:
     if not expr.?:
         return false
-    if expr.has_type_ and _const_div_type_is_float(expr.type_):
+    if expr.has_type_ and _cdz_type_is_float(expr.type_):
         return true
     match expr.kind:
         case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): true
-        case HirExprKind.Unary(_, inner): _const_div_expr_is_float(inner)
+        case HirExprKind.Unary(_, inner): _cdz_expr_is_float(inner)
+        case HirExprKind.Cast(_, target) | HirExprKind.ConvertCall(_, target):
+            _cdz_type_is_float(target)
         case HirExprKind.Binary(_, left, right):
-            _const_div_expr_is_float(left) or _const_div_expr_is_float(right)
+            _cdz_expr_is_float(left) or _cdz_expr_is_float(right)
         case _: false
 
-fn _const_div_eval_int(expr: HirExpr, env_valid: Dict<i64, bool>, env_vals: Dict<i64, i64>) -> i64?:
+fn _cdz_type_int_info(t: HirType) -> (bool, i64, bool):
+    if not t.?:
+        return (false, 64, true)
+    match t.kind:
+        case HirTypeKind.Int(bits, signed):
+            val width = if bits == 8 or bits == 16 or bits == 32 or bits == 64: bits else: 64
+            (true, width, signed)
+        case _:
+            (false, 64, true)
+
+fn _cdz_suffix_int_info(suffix: text?) -> (bool, i64, bool):
+    if val s = suffix:
+        match s:
+            case "i8": (true, 8, true)
+            case "u8": (true, 8, false)
+            case "i16": (true, 16, true)
+            case "u16": (true, 16, false)
+            case "i32": (true, 32, true)
+            case "u32": (true, 32, false)
+            case "i64": (true, 64, true)
+            case "u64": (true, 64, false)
+            case _: (false, 64, true)
+    else:
+        (false, 64, true)
+
+fn _cdz_mask_int(raw: i64, bits: i64, signed: bool) -> i64:
+    if bits == 64:
+        return raw
+    if bits == 32:
+        val m = raw & 4294967295
+        if signed and m >= 2147483648: return m - 4294967296
+        return m
+    if bits == 16:
+        val m = raw & 65535
+        if signed and m >= 32768: return m - 65536
+        return m
+    if bits == 8:
+        val m = raw & 255
+        if signed and m >= 128: return m - 256
+        return m
+    raw
+
+fn _cdz_u64_lt(a_bits: i64, b_bits: i64) -> bool:
+    if (a_bits < 0) != (b_bits < 0):
+        return b_bits < 0
+    a_bits < b_bits
+
+fn _cdz_u64_div_mod(a_bits: i64, b_bits: i64) -> (i64, i64):
+    # Exact unsigned 64-bit division/remainder using signed i64 operations.
+    # Caller guarantees b_bits != 0.
+    if b_bits < 0:
+        if a_bits < 0 and a_bits >= b_bits:
+            return (1, a_bits - b_bits)
+        return (0, a_bits)
+    if a_bits >= 0:
+        return (a_bits / b_bits, a_bits % b_bits)
+    val half_a = (a_bits >> 1) & 9223372036854775807
+    val q_approx = (half_a / b_bits) * 2
+    val r = a_bits - q_approx * b_bits
+    if r < 0 or r >= b_bits:
+        return (q_approx + 1, r - b_bits)
+    (q_approx, r)
+
+fn _cdz_u64_shr(a_bits: i64, shift: i64) -> i64:
+    if shift <= 0:
+        return a_bits
+    if shift >= 64:
+        return 0
+    val once = (a_bits >> 1) & 9223372036854775807
+    if shift == 1:
+        return once
+    once >> (shift - 1)
+
+fn _cdz_lookup_imported(module: HirModule, sym: SymbolId, imported: Dict<text, _ConstIntValV1>) -> _ConstIntValV1?:
+    if imported.keys().len() == 0:
+        return None
+    if val s = module.symbols.get_symbol(sym):
+        if val dm = s.defining_module:
+            if dm != "":
+                val key = "{dm}::{s.name}"
+                if imported.contains_key(key):
+                    return Some(imported[key])
+    None
+
+fn _cdz_eval_int(
+    module: HirModule,
+    expr: HirExpr,
+    env_valid: Dict<i64, bool>,
+    env_bits: Dict<i64, i64>,
+    env_signed: Dict<i64, bool>,
+    env_raw: Dict<i64, i64>,
+    imported: Dict<text, _ConstIntValV1>
+) -> _ConstIntValV1?:
     if not expr.?:
         return None
-    if _const_div_expr_is_float(expr):
+    if _cdz_expr_is_float(expr):
         return None
     match expr.kind:
-        case HirExprKind.IntLit(v, _):
-            Some(v)
-        case HirExprKind.Var(sym):
+        case HirExprKind.IntLit(v, suffix):
+            val sinfo = _cdz_suffix_int_info(suffix)
+            if sinfo.0:
+                return Some(_ConstIntValV1(bits: sinfo.1, signed: sinfo.2, raw: _cdz_mask_int(v, sinfo.1, sinfo.2)))
+            if expr.has_type_:
+                val tinfo = _cdz_type_int_info(expr.type_)
+                if tinfo.0:
+                    return Some(_ConstIntValV1(bits: tinfo.1, signed: tinfo.2, raw: _cdz_mask_int(v, tinfo.1, tinfo.2)))
+            Some(_ConstIntValV1(bits: 64, signed: true, raw: v))
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
             if env_valid.contains_key(sym.id) and env_valid[sym.id]:
-                Some(env_vals[sym.id])
-            else:
-                None
-        case HirExprKind.NamedVar(sym, _):
-            if env_valid.contains_key(sym.id) and env_valid[sym.id]:
-                Some(env_vals[sym.id])
-            else:
-                None
+                return Some(_ConstIntValV1(
+                    bits: env_bits[sym.id],
+                    signed: env_signed[sym.id],
+                    raw: env_raw[sym.id]
+                ))
+            _cdz_lookup_imported(module, sym, imported)
+        case HirExprKind.Cast(inner, target) | HirExprKind.ConvertCall(inner, target):
+            val tinfo = _cdz_type_int_info(target)
+            if not tinfo.0:
+                return None
+            val iv_opt = _cdz_eval_int(module, inner, env_valid, env_bits, env_signed, env_raw, imported)
+            if val iv = iv_opt:
+                return Some(_ConstIntValV1(
+                    bits: tinfo.1,
+                    signed: tinfo.2,
+                    raw: _cdz_mask_int(iv.raw, tinfo.1, tinfo.2)
+                ))
+            None
         case HirExprKind.Unary(op, inner):
-            val inner_v = _const_div_eval_int(inner, env_valid, env_vals)
-            if val iv = inner_v:
+            val iv_opt = _cdz_eval_int(module, inner, env_valid, env_bits, env_signed, env_raw, imported)
+            if val iv = iv_opt:
                 match op:
-                    case HirUnaryOp.Neg: Some(0 - iv)
-                    case HirUnaryOp.BitNot: Some(~iv)
+                    case HirUnaryOp.Neg:
+                        return Some(_ConstIntValV1(
+                            bits: iv.bits,
+                            signed: iv.signed,
+                            raw: _cdz_mask_int(0 - iv.raw, iv.bits, iv.signed)
+                        ))
+                    case HirUnaryOp.BitNot:
+                        return Some(_ConstIntValV1(
+                            bits: iv.bits,
+                            signed: iv.signed,
+                            raw: _cdz_mask_int(~iv.raw, iv.bits, iv.signed)
+                        ))
                     case _: None
             else:
                 None
         case HirExprKind.Binary(op, left, right):
-            if _const_div_expr_is_float(left) or _const_div_expr_is_float(right):
+            if _cdz_expr_is_float(left) or _cdz_expr_is_float(right):
                 return None
-            val lv_opt = _const_div_eval_int(left, env_valid, env_vals)
-            val rv_opt = _const_div_eval_int(right, env_valid, env_vals)
+            val lv_opt = _cdz_eval_int(module, left, env_valid, env_bits, env_signed, env_raw, imported)
+            val rv_opt = _cdz_eval_int(module, right, env_valid, env_bits, env_signed, env_raw, imported)
             if lv_opt.is_none() or rv_opt.is_none():
                 return None
             val lv = lv_opt.unwrap()
             val rv = rv_opt.unwrap()
+            var bits = if lv.bits >= rv.bits: lv.bits else: rv.bits
+            var signed = lv.signed and rv.signed
+            if expr.has_type_:
+                val tinfo = _cdz_type_int_info(expr.type_)
+                if tinfo.0:
+                    bits = tinfo.1
+                    signed = tinfo.2
+            val lraw = _cdz_mask_int(lv.raw, bits, signed)
+            val rraw = _cdz_mask_int(rv.raw, bits, signed)
+            val i64_min: i64 = -9223372036854775807 - 1
             match op:
-                case HirBinOp.Add: Some(lv + rv)
-                case HirBinOp.Sub: Some(lv - rv)
-                case HirBinOp.Mul: Some(lv * rv)
+                case HirBinOp.Add:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw + rraw, bits, signed)))
+                case HirBinOp.Sub:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw - rraw, bits, signed)))
+                case HirBinOp.Mul:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw * rraw, bits, signed)))
                 case HirBinOp.Div:
-                    if rv == 0: return None
-                    if lv == -9223372036854775808 and rv == -1: return None
-                    Some(lv / rv)
+                    if rraw == 0:
+                        return None
+                    if not signed and bits == 64:
+                        val dm = _cdz_u64_div_mod(lraw, rraw)
+                        return Some(_ConstIntValV1(bits: 64, signed: false, raw: dm.0))
+                    if signed and bits == 64 and lraw == i64_min and rraw == -1:
+                        return None
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw / rraw, bits, signed)))
                 case HirBinOp.Mod:
-                    if rv == 0: return None
-                    if lv == -9223372036854775808 and rv == -1: return None
-                    Some(lv % rv)
-                case HirBinOp.BitAnd: Some(lv & rv)
-                case HirBinOp.BitOr: Some(lv | rv)
-                case HirBinOp.BitXor: Some(lv ^ rv)
+                    if rraw == 0:
+                        return None
+                    if not signed and bits == 64:
+                        val dm = _cdz_u64_div_mod(lraw, rraw)
+                        return Some(_ConstIntValV1(bits: 64, signed: false, raw: dm.1))
+                    if signed and bits == 64 and lraw == i64_min and rraw == -1:
+                        return None
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw % rraw, bits, signed)))
+                case HirBinOp.BitAnd:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw & rraw, bits, signed)))
+                case HirBinOp.BitOr:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw | rraw, bits, signed)))
+                case HirBinOp.BitXor:
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw xor rraw, bits, signed)))
                 case HirBinOp.Shl:
-                    if rv < 0 or rv >= 64: return None
-                    Some(lv << rv)
+                    if rraw < 0 or rraw >= bits:
+                        return None
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw << rraw, bits, signed)))
                 case HirBinOp.Shr:
-                    if rv < 0 or rv >= 64: return None
-                    Some(lv >> rv)
+                    if rraw < 0 or rraw >= bits:
+                        return None
+                    if not signed and bits == 64:
+                        return Some(_ConstIntValV1(bits: 64, signed: false, raw: _cdz_u64_shr(lraw, rraw)))
+                    Some(_ConstIntValV1(bits: bits, signed: signed, raw: _cdz_mask_int(lraw >> rraw, bits, signed)))
                 case _: None
         case _:
             None
 
+fn _cdz_eval_bool(
+    module: HirModule,
+    expr: HirExpr,
+    env_valid: Dict<i64, bool>,
+    env_bits: Dict<i64, i64>,
+    env_signed: Dict<i64, bool>,
+    env_raw: Dict<i64, i64>,
+    bool_valid: Dict<i64, bool>,
+    bool_vals: Dict<i64, bool>,
+    imported: Dict<text, _ConstIntValV1>
+) -> bool?:
+    if not expr.?:
+        return None
+    match expr.kind:
+        case HirExprKind.BoolLit(b): Some(b)
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if bool_valid.contains_key(sym.id) and bool_valid[sym.id]:
+                Some(bool_vals[sym.id])
+            else:
+                None
+        case HirExprKind.Unary(HirUnaryOp.Not, inner):
+            if val b = _cdz_eval_bool(module, inner, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported):
+                Some(not b)
+            else:
+                None
+        case HirExprKind.Binary(op, left, right):
+            match op:
+                case HirBinOp.And:
+                    if val lb = _cdz_eval_bool(module, left, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported):
+                        if not lb: return Some(false)
+                        return _cdz_eval_bool(module, right, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported)
+                    None
+                case HirBinOp.Or:
+                    if val lb = _cdz_eval_bool(module, left, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported):
+                        if lb: return Some(true)
+                        return _cdz_eval_bool(module, right, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported)
+                    None
+                case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq:
+                    val lv_opt = _cdz_eval_int(module, left, env_valid, env_bits, env_signed, env_raw, imported)
+                    val rv_opt = _cdz_eval_int(module, right, env_valid, env_bits, env_signed, env_raw, imported)
+                    if lv_opt.is_some() and rv_opt.is_some():
+                        val lv = lv_opt.unwrap()
+                        val rv = rv_opt.unwrap()
+                        val use_u64 = (not lv.signed or not rv.signed) and (lv.bits == 64 or rv.bits == 64)
+                        match op:
+                            case HirBinOp.Eq: return Some(lv.raw == rv.raw)
+                            case HirBinOp.NotEq: return Some(lv.raw != rv.raw)
+                            case HirBinOp.Lt:
+                                return Some(if use_u64: _cdz_u64_lt(lv.raw, rv.raw) else: lv.raw < rv.raw)
+                            case HirBinOp.LtEq:
+                                return Some(if use_u64: lv.raw == rv.raw or _cdz_u64_lt(lv.raw, rv.raw) else: lv.raw <= rv.raw)
+                            case HirBinOp.Gt:
+                                return Some(if use_u64: _cdz_u64_lt(rv.raw, lv.raw) else: lv.raw > rv.raw)
+                            case HirBinOp.GtEq:
+                                return Some(if use_u64: lv.raw == rv.raw or _cdz_u64_lt(rv.raw, lv.raw) else: lv.raw >= rv.raw)
+                            case _: return None
+                    if op == HirBinOp.Eq or op == HirBinOp.NotEq:
+                        val lb_opt = _cdz_eval_bool(module, left, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported)
+                        val rb_opt = _cdz_eval_bool(module, right, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported)
+                        if lb_opt.is_some() and rb_opt.is_some():
+                            val same = lb_opt.unwrap() == rb_opt.unwrap()
+                            return Some(if op == HirBinOp.Eq: same else: not same)
+                    None
+                case _: None
+        case _: None
+
+fn _cdz_block_may_exit(block: HirBlock) -> bool:
+    if not block.?:
+        return false
+    for stmt in block.stmts:
+        match stmt.kind:
+            case HirStmtKind.Expr(e):
+                if _cdz_expr_may_exit(e): return true
+            case HirStmtKind.Let(_, _, init):
+                if _cdz_expr_may_exit(init): return true
+            case HirStmtKind.Assign(t, _, v):
+                if _cdz_expr_may_exit(t) or _cdz_expr_may_exit(v): return true
+            case HirStmtKind.Block(inner):
+                if _cdz_block_may_exit(inner): return true
+            case _: ()
+    if block.has and _cdz_expr_may_exit(block.value):
+        return true
+    false
+
+fn _cdz_expr_may_exit(expr: HirExpr) -> bool:
+    if not expr.?:
+        return false
+    match expr.kind:
+        case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Try(_):
+            true
+        case HirExprKind.Lambda(_, _, _):
+            false
+        case HirExprKind.If(cond, then_b, else_b):
+            if _cdz_expr_may_exit(cond) or _cdz_block_may_exit(then_b): return true
+            if val eb = else_b:
+                if _cdz_block_may_exit(eb): return true
+            false
+        case HirExprKind.IfChain(arms, else_b):
+            for arm in arms:
+                if _cdz_expr_may_exit(arm.cond) or _cdz_block_may_exit(arm.then_): return true
+            if val eb = else_b:
+                if _cdz_block_may_exit(eb): return true
+            false
+        case HirExprKind.MatchCase(scrutinee, arms):
+            if _cdz_expr_may_exit(scrutinee): return true
+            for arm in arms:
+                if arm.has_guard and _cdz_expr_may_exit(arm.guard): return true
+                if _cdz_block_may_exit(arm.body): return true
+            false
+        case HirExprKind.Block(b) | HirExprKind.LossBlock(b) | HirExprKind.NogradBlock(b) | HirExprKind.UnsafeBlock(b) | HirExprKind.Loop(b, _):
+            _cdz_block_may_exit(b)
+        case HirExprKind.While(c, b, _):
+            _cdz_expr_may_exit(c) or _cdz_block_may_exit(b)
+        case HirExprKind.For(_, it, b, _):
+            _cdz_expr_may_exit(it) or _cdz_block_may_exit(b)
+        case _:
+            for child in hir_children_of_expr(expr):
+                match child:
+                    case HirNode.Expr(ce):
+                        if _cdz_expr_may_exit(ce): return true
+                    case HirNode.Stmt(cs):
+                        match cs.kind:
+                            case HirStmtKind.Expr(se):
+                                if _cdz_expr_may_exit(se): return true
+                            case HirStmtKind.Let(_, _, si):
+                                if _cdz_expr_may_exit(si): return true
+                            case HirStmtKind.Assign(st, _, sv):
+                                if _cdz_expr_may_exit(st) or _cdz_expr_may_exit(sv): return true
+                            case HirStmtKind.Block(sb):
+                                if _cdz_block_may_exit(sb): return true
+                            case _: ()
+                    case _: ()
+            false
+
 class _ConstDivZeroCheckerV1:
     module: HirModule
     file_label: text
+    mod_env_valid: Dict<i64, bool>
+    mod_env_bits: Dict<i64, i64>
+    mod_env_signed: Dict<i64, bool>
+    mod_env_raw: Dict<i64, i64>
+    mod_bool_valid: Dict<i64, bool>
+    mod_bool_vals: Dict<i64, bool>
     env_valid: Dict<i64, bool>
-    env_vals: Dict<i64, i64>
+    env_bits: Dict<i64, i64>
+    env_signed: Dict<i64, bool>
+    env_raw: Dict<i64, i64>
+    bool_valid: Dict<i64, bool>
+    bool_vals: Dict<i64, bool>
+    imported: Dict<text, _ConstIntValV1>
+    active_fn_ids: Dict<i64, bool>
+    reported_keys: Dict<text, bool>
+    call_depth: i64
     errors: [text]
 
     me report_div_zero(is_modulo: bool, span: Span):
         val op_name = if is_modulo: "modulo" else: "division"
+        val dedup_key = "{span.line}:{span.col}:{op_name}"
+        if self.reported_keys.contains_key(dedup_key):
+            return
+        self.reported_keys[dedup_key] = true
         val loc = if span.line > 0:
             if self.file_label != "": " at {self.file_label} line {span.line}, col {span.col}"
             else: " at line {span.line}, col {span.col}"
         else: ""
         self.errors.push("error[E2001]: {op_name} by zero in constant expression{loc}\n  help: divisor must be non-zero")
 
-    me check_block(block: HirBlock):
+    me invalidate_sym(sym_id: i64):
+        if self.env_valid.contains_key(sym_id) and self.env_valid[sym_id]:
+            self.env_valid[sym_id] = false
+        if self.bool_valid.contains_key(sym_id) and self.bool_valid[sym_id]:
+            self.bool_valid[sym_id] = false
+
+    me invalidate_mutated_in_block(block: HirBlock):
         if not block.?:
             return
-        var undos: [_ConstIntUndoV1] = []
         for stmt in block.stmts:
             match stmt.kind:
                 case HirStmtKind.Expr(e):
-                    self.check_expr(e)
-                case HirStmtKind.Let(symbol, type_, init):
-                    self.check_expr(init)
-                    var is_mut = false
-                    if val sym = self.module.symbols.get_symbol(symbol):
-                        is_mut = sym.is_mutable
-                    if not is_mut and not _const_div_type_is_float(type_):
-                        if val folded = _const_div_eval_int(init, self.env_valid, self.env_vals):
-                            val had_prev = self.env_valid.contains_key(symbol.id) and self.env_valid[symbol.id]
-                            val prev_val = if had_prev: self.env_vals[symbol.id] else: 0
-                            undos.push(_ConstIntUndoV1(sym_id: symbol.id, had_prev: had_prev, prev_val: prev_val))
-                            self.env_valid[symbol.id] = true
-                            self.env_vals[symbol.id] = folded
+                    self.invalidate_mutated_in_expr(e)
+                case HirStmtKind.Let(_, _, init):
+                    self.invalidate_mutated_in_expr(init)
                 case HirStmtKind.Assign(target, _, value):
-                    self.check_expr(target)
-                    self.check_expr(value)
                     match target.kind:
                         case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
-                            if self.env_valid.contains_key(sym.id) and self.env_valid[sym.id]:
-                                undos.push(_ConstIntUndoV1(sym_id: sym.id, had_prev: true, prev_val: self.env_vals[sym.id]))
-                                self.env_valid[sym.id] = false
+                            self.invalidate_sym(sym.id)
                         case _: ()
+                    self.invalidate_mutated_in_expr(target)
+                    self.invalidate_mutated_in_expr(value)
                 case HirStmtKind.Block(inner):
-                    self.check_block(inner)
+                    self.invalidate_mutated_in_block(inner)
                 case _: ()
         if block.has:
-            self.check_expr(block.value)
-        var ui = undos.len() - 1
-        while ui >= 0:
-            val u = undos[ui]
-            if u.had_prev:
-                self.env_valid[u.sym_id] = true
-                self.env_vals[u.sym_id] = u.prev_val
-            else:
-                self.env_valid[u.sym_id] = false
-            ui = ui - 1
+            self.invalidate_mutated_in_expr(block.value)
 
-    me check_expr(expr: HirExpr):
+    me invalidate_mutated_in_expr(expr: HirExpr):
         if not expr.?:
             return
         match expr.kind:
-            case HirExprKind.Binary(op, left, right):
-                self.check_expr(left)
-                self.check_expr(right)
-                val is_div_or_mod = op == HirBinOp.Div or op == HirBinOp.Mod
-                if is_div_or_mod and not _const_div_expr_is_float(expr) and not _const_div_expr_is_float(left) and not _const_div_expr_is_float(right):
-                    val lv_opt = _const_div_eval_int(left, self.env_valid, self.env_vals)
-                    val rv_opt = _const_div_eval_int(right, self.env_valid, self.env_vals)
-                    if lv_opt.is_some() and rv_opt.is_some():
-                        if rv_opt.unwrap() == 0:
-                            self.report_div_zero(op == HirBinOp.Mod, expr.span)
+            case HirExprKind.Lambda(_, _, _): ()
             case HirExprKind.If(cond, then_b, else_b):
-                self.check_expr(cond)
-                self.check_block(then_b)
+                self.invalidate_mutated_in_expr(cond)
+                self.invalidate_mutated_in_block(then_b)
                 if val eb = else_b:
-                    self.check_block(eb)
+                    self.invalidate_mutated_in_block(eb)
             case HirExprKind.IfChain(arms, else_b):
                 for arm in arms:
-                    self.check_expr(arm.cond)
-                    self.check_block(arm.then_)
+                    self.invalidate_mutated_in_expr(arm.cond)
+                    self.invalidate_mutated_in_block(arm.then_)
                 if val eb = else_b:
-                    self.check_block(eb)
+                    self.invalidate_mutated_in_block(eb)
             case HirExprKind.MatchCase(scrutinee, arms):
-                self.check_expr(scrutinee)
+                self.invalidate_mutated_in_expr(scrutinee)
                 for arm in arms:
                     if arm.has_guard:
-                        self.check_expr(arm.guard)
-                    self.check_block(arm.body)
-            case HirExprKind.Loop(body, _):
-                self.check_block(body)
+                        self.invalidate_mutated_in_expr(arm.guard)
+                    self.invalidate_mutated_in_block(arm.body)
+            case HirExprKind.Block(b) | HirExprKind.LossBlock(b) | HirExprKind.NogradBlock(b) | HirExprKind.UnsafeBlock(b) | HirExprKind.Loop(b, _):
+                self.invalidate_mutated_in_block(b)
+            case HirExprKind.While(c, b, _):
+                self.invalidate_mutated_in_expr(c)
+                self.invalidate_mutated_in_block(b)
+            case HirExprKind.For(_, it, b, _):
+                self.invalidate_mutated_in_expr(it)
+                self.invalidate_mutated_in_block(b)
+            case _:
+                for child in hir_children_of_expr(expr):
+                    match child:
+                        case HirNode.Expr(ce): self.invalidate_mutated_in_expr(ce)
+                        case HirNode.Stmt(cs):
+                            match cs.kind:
+                                case HirStmtKind.Expr(se): self.invalidate_mutated_in_expr(se)
+                                case HirStmtKind.Let(_, _, si): self.invalidate_mutated_in_expr(si)
+                                case HirStmtKind.Assign(st, _, sv):
+                                    match st.kind:
+                                        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                                            self.invalidate_sym(sym.id)
+                                        case _: ()
+                                    self.invalidate_mutated_in_expr(st)
+                                    self.invalidate_mutated_in_expr(sv)
+                                case HirStmtKind.Block(sb): self.invalidate_mutated_in_block(sb)
+                                case _: ()
+                        case _: ()
+
+    me callee_name(callee: HirExpr) -> text:
+        match callee.kind:
+            case HirExprKind.Var(sym):
+                if val s = self.module.symbols.get_symbol(sym):
+                    return s.name
+            case HirExprKind.NamedVar(_, name):
+                return name
+            case _: ()
+        ""
+
+    me resolve_local_fn(callee: HirExpr) -> HirFunction?:
+        match callee.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if self.module.functions.contains_key(sym):
+                    return Some(self.module.functions[sym])
+                for fid in self.module.functions.keys():
+                    val f: HirFunction = self.module.functions[fid]
+                    if f.symbol.id == sym.id:
+                        return Some(f)
+            case _: ()
+        None
+
+    me check_called_fn(target_fn: HirFunction, args: [HirCallArg]):
+        # Evaluate call-site arguments in caller environment first.
+        var arg_int_ok: [bool] = []
+        var arg_int_bits: [i64] = []
+        var arg_int_signed: [bool] = []
+        var arg_int_raw: [i64] = []
+        var arg_bool_ok: [bool] = []
+        var arg_bool_val: [bool] = []
+        for arg in args:
+            val iv = _cdz_eval_int(self.module, arg.value, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.imported)
+            if val v = iv:
+                arg_int_ok.push(true)
+                arg_int_bits.push(v.bits)
+                arg_int_signed.push(v.signed)
+                arg_int_raw.push(v.raw)
+            else:
+                arg_int_ok.push(false)
+                arg_int_bits.push(64)
+                arg_int_signed.push(true)
+                arg_int_raw.push(0)
+            val bv = _cdz_eval_bool(self.module, arg.value, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported)
+            if val b = bv:
+                arg_bool_ok.push(true)
+                arg_bool_val.push(b)
+            else:
+                arg_bool_ok.push(false)
+                arg_bool_val.push(false)
+
+        # Save caller local bindings and switch to fresh module-constant environment.
+        val saved_ev = self.env_valid
+        val saved_eb = self.env_bits
+        val saved_es = self.env_signed
+        val saved_er = self.env_raw
+        val saved_bv = self.bool_valid
+        val saved_bl = self.bool_vals
+
+        var next_ev: Dict<i64, bool> = {}
+        var next_eb: Dict<i64, i64> = {}
+        var next_es: Dict<i64, bool> = {}
+        var next_er: Dict<i64, i64> = {}
+        for k in self.mod_env_valid.keys():
+            next_ev[k] = self.mod_env_valid[k]
+            next_eb[k] = self.mod_env_bits[k]
+            next_es[k] = self.mod_env_signed[k]
+            next_er[k] = self.mod_env_raw[k]
+        var next_bv: Dict<i64, bool> = {}
+        var next_bl: Dict<i64, bool> = {}
+        for k in self.mod_bool_valid.keys():
+            next_bv[k] = self.mod_bool_valid[k]
+            next_bl[k] = self.mod_bool_vals[k]
+
+        var pi = 0
+        while pi < target_fn.params.len() and pi < arg_int_ok.len():
+            val p = target_fn.params[pi]
+            if arg_int_ok[pi] and not _cdz_type_is_float(p.type_):
+                val pinfo = _cdz_type_int_info(p.type_)
+                val bits = if pinfo.0: pinfo.1 else: arg_int_bits[pi]
+                val signed = if pinfo.0: pinfo.2 else: arg_int_signed[pi]
+                next_ev[p.symbol.id] = true
+                next_eb[p.symbol.id] = bits
+                next_es[p.symbol.id] = signed
+                next_er[p.symbol.id] = _cdz_mask_int(arg_int_raw[pi], bits, signed)
+            if arg_bool_ok[pi]:
+                next_bv[p.symbol.id] = true
+                next_bl[p.symbol.id] = arg_bool_val[pi]
+            pi = pi + 1
+
+        self.env_valid = next_ev
+        self.env_bits = next_eb
+        self.env_signed = next_es
+        self.env_raw = next_er
+        self.bool_valid = next_bv
+        self.bool_vals = next_bl
+        self.active_fn_ids[target_fn.symbol.id] = true
+        self.call_depth = self.call_depth + 1
+        val _ = self.check_block(target_fn.body)
+        self.call_depth = self.call_depth - 1
+        self.active_fn_ids[target_fn.symbol.id] = false
+
+        self.env_valid = saved_ev
+        self.env_bits = saved_eb
+        self.env_signed = saved_es
+        self.env_raw = saved_er
+        self.bool_valid = saved_bv
+        self.bool_vals = saved_bl
+
+    me check_block(block: HirBlock) -> i64:
+        if not block.?:
+            return _CDZ_FLOW_NORMAL
+        var int_undos: [_ConstIntUndoV1] = []
+        var bool_undos: [_ConstBoolUndoV1] = []
+        var flow = _CDZ_FLOW_NORMAL
+        for stmt in block.stmts:
+            if flow != _CDZ_FLOW_NORMAL:
+                break
+            match stmt.kind:
+                case HirStmtKind.Expr(e):
+                    flow = self.check_expr(e)
+                case HirStmtKind.Let(symbol, type_, init):
+                    flow = self.check_expr(init)
+                    if flow == _CDZ_FLOW_NORMAL:
+                        if not _cdz_type_is_float(type_):
+                            if val folded = _cdz_eval_int(self.module, init, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.imported):
+                                val tinfo = _cdz_type_int_info(type_)
+                                val bits = if tinfo.0: tinfo.1 else: folded.bits
+                                val signed = if tinfo.0: tinfo.2 else: folded.signed
+                                val masked = _cdz_mask_int(folded.raw, bits, signed)
+                                val had_prev = self.env_valid.contains_key(symbol.id) and self.env_valid[symbol.id]
+                                int_undos.push(_ConstIntUndoV1(
+                                    sym_id: symbol.id,
+                                    had_prev: had_prev,
+                                    prev_bits: if had_prev: self.env_bits[symbol.id] else: 64,
+                                    prev_signed: if had_prev: self.env_signed[symbol.id] else: true,
+                                    prev_raw: if had_prev: self.env_raw[symbol.id] else: 0
+                                ))
+                                self.env_valid[symbol.id] = true
+                                self.env_bits[symbol.id] = bits
+                                self.env_signed[symbol.id] = signed
+                                self.env_raw[symbol.id] = masked
+                        if val bfolded = _cdz_eval_bool(self.module, init, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                            val had_bprev = self.bool_valid.contains_key(symbol.id) and self.bool_valid[symbol.id]
+                            bool_undos.push(_ConstBoolUndoV1(
+                                sym_id: symbol.id,
+                                had_prev: had_bprev,
+                                prev_val: if had_bprev: self.bool_vals[symbol.id] else: false
+                            ))
+                            self.bool_valid[symbol.id] = true
+                            self.bool_vals[symbol.id] = bfolded
+                case HirStmtKind.Assign(target, op, value):
+                    flow = self.check_expr(target)
+                    if flow == _CDZ_FLOW_NORMAL:
+                        flow = self.check_expr(value)
+                    match target.kind:
+                        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                            val had_prev = self.env_valid.contains_key(sym.id) and self.env_valid[sym.id]
+                            val prev_bits = if had_prev: self.env_bits[sym.id] else: 64
+                            val prev_signed = if had_prev: self.env_signed[sym.id] else: true
+                            if op.is_none() and flow == _CDZ_FLOW_NORMAL:
+                                if val folded = _cdz_eval_int(self.module, value, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.imported):
+                                    val bits = if had_prev: prev_bits else: folded.bits
+                                    val signed = if had_prev: prev_signed else: folded.signed
+                                    self.env_valid[sym.id] = true
+                                    self.env_bits[sym.id] = bits
+                                    self.env_signed[sym.id] = signed
+                                    self.env_raw[sym.id] = _cdz_mask_int(folded.raw, bits, signed)
+                                else:
+                                    self.env_valid[sym.id] = false
+                            else:
+                                self.env_valid[sym.id] = false
+                            if op.is_none() and flow == _CDZ_FLOW_NORMAL:
+                                if val bfolded = _cdz_eval_bool(self.module, value, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                                    self.bool_valid[sym.id] = true
+                                    self.bool_vals[sym.id] = bfolded
+                                else:
+                                    self.bool_valid[sym.id] = false
+                            else:
+                                self.bool_valid[sym.id] = false
+                        case _: ()
+                case HirStmtKind.Block(inner):
+                    flow = self.check_block(inner)
+                case _: ()
+        if flow == _CDZ_FLOW_NORMAL and block.has:
+            flow = self.check_expr(block.value)
+        var ui = int_undos.len() - 1
+        while ui >= 0:
+            val u = int_undos[ui]
+            if u.had_prev:
+                self.env_valid[u.sym_id] = true
+                self.env_bits[u.sym_id] = u.prev_bits
+                self.env_signed[u.sym_id] = u.prev_signed
+                self.env_raw[u.sym_id] = u.prev_raw
+            else:
+                self.env_valid[u.sym_id] = false
+            ui = ui - 1
+        var bui = bool_undos.len() - 1
+        while bui >= 0:
+            val bu = bool_undos[bui]
+            if bu.had_prev:
+                self.bool_valid[bu.sym_id] = true
+                self.bool_vals[bu.sym_id] = bu.prev_val
+            else:
+                self.bool_valid[bu.sym_id] = false
+            bui = bui - 1
+        flow
+
+    me check_expr(expr: HirExpr) -> i64:
+        if not expr.?:
+            return _CDZ_FLOW_NORMAL
+        match expr.kind:
+            case HirExprKind.Return(val_opt):
+                if val rv = val_opt:
+                    val _ = self.check_expr(rv)
+                return _CDZ_FLOW_TERMINATED
+            case HirExprKind.Break(_, val_opt):
+                if val bv = val_opt:
+                    val _ = self.check_expr(bv)
+                return _CDZ_FLOW_TERMINATED
+            case HirExprKind.Continue(_):
+                return _CDZ_FLOW_TERMINATED
+            case HirExprKind.Try(inner):
+                val f = self.check_expr(inner)
+                if f != _CDZ_FLOW_NORMAL: return f
+                return _CDZ_FLOW_MAY_EXIT
+            case HirExprKind.Lambda(_, _, _):
+                return _CDZ_FLOW_NORMAL
+            case HirExprKind.Binary(op, left, right):
+                if op == HirBinOp.And:
+                    val lf = self.check_expr(left)
+                    if lf != _CDZ_FLOW_NORMAL: return lf
+                    if val lb = _cdz_eval_bool(self.module, left, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                        if lb: return self.check_expr(right)
+                        return _CDZ_FLOW_NORMAL
+                    self.invalidate_mutated_in_expr(right)
+                    return if _cdz_expr_may_exit(right): _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+                if op == HirBinOp.Or:
+                    val lf = self.check_expr(left)
+                    if lf != _CDZ_FLOW_NORMAL: return lf
+                    if val lb = _cdz_eval_bool(self.module, left, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                        if not lb: return self.check_expr(right)
+                        return _CDZ_FLOW_NORMAL
+                    self.invalidate_mutated_in_expr(right)
+                    return if _cdz_expr_may_exit(right): _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+                val lf = self.check_expr(left)
+                if lf != _CDZ_FLOW_NORMAL: return lf
+                val rf = self.check_expr(right)
+                if rf != _CDZ_FLOW_NORMAL: return rf
+                val is_div_or_mod = op == HirBinOp.Div or op == HirBinOp.Mod
+                if is_div_or_mod and not _cdz_expr_is_float(expr) and not _cdz_expr_is_float(left) and not _cdz_expr_is_float(right):
+                    val lv_opt = _cdz_eval_int(self.module, left, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.imported)
+                    val rv_opt = _cdz_eval_int(self.module, right, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.imported)
+                    if lv_opt.is_some() and rv_opt.is_some():
+                        val lv = lv_opt.unwrap()
+                        val rv = rv_opt.unwrap()
+                        var bits = if lv.bits >= rv.bits: lv.bits else: rv.bits
+                        var signed = lv.signed and rv.signed
+                        if expr.has_type_:
+                            val tinfo = _cdz_type_int_info(expr.type_)
+                            if tinfo.0:
+                                bits = tinfo.1
+                                signed = tinfo.2
+                        if _cdz_mask_int(rv.raw, bits, signed) == 0:
+                            self.report_div_zero(op == HirBinOp.Mod, expr.span)
+                            return _CDZ_FLOW_TERMINATED
+                return _CDZ_FLOW_NORMAL
+            case HirExprKind.NullCoalesce(left, right):
+                val lf = self.check_expr(left)
+                if lf != _CDZ_FLOW_NORMAL: return lf
+                self.invalidate_mutated_in_expr(right)
+                return if _cdz_expr_may_exit(right): _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+            case HirExprKind.If(cond, then_b, else_b):
+                val cf = self.check_expr(cond)
+                if cf != _CDZ_FLOW_NORMAL: return cf
+                if val cb = _cdz_eval_bool(self.module, cond, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                    if cb: return self.check_block(then_b)
+                    if val eb = else_b: return self.check_block(eb)
+                    return _CDZ_FLOW_NORMAL
+                self.invalidate_mutated_in_block(then_b)
+                var may_exit = _cdz_block_may_exit(then_b)
+                if val eb = else_b:
+                    self.invalidate_mutated_in_block(eb)
+                    if _cdz_block_may_exit(eb): may_exit = true
+                return if may_exit: _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+            case HirExprKind.IfChain(arms, else_b):
+                var any_non_const = false
+                var may_exit = false
+                for arm in arms:
+                    if any_non_const:
+                        self.invalidate_mutated_in_expr(arm.cond)
+                        self.invalidate_mutated_in_block(arm.then_)
+                        if _cdz_expr_may_exit(arm.cond) or _cdz_block_may_exit(arm.then_):
+                            may_exit = true
+                        continue
+                    val cf = self.check_expr(arm.cond)
+                    if cf != _CDZ_FLOW_NORMAL: return cf
+                    if val cb = _cdz_eval_bool(self.module, arm.cond, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                        if cb: return self.check_block(arm.then_)
+                    else:
+                        any_non_const = true
+                        self.invalidate_mutated_in_block(arm.then_)
+                        if _cdz_block_may_exit(arm.then_): may_exit = true
+                if any_non_const:
+                    if val eb = else_b:
+                        self.invalidate_mutated_in_block(eb)
+                        if _cdz_block_may_exit(eb): may_exit = true
+                    return if may_exit: _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+                if val eb = else_b:
+                    return self.check_block(eb)
+                return _CDZ_FLOW_NORMAL
+            case HirExprKind.MatchCase(scrutinee, arms):
+                val sf = self.check_expr(scrutinee)
+                if sf != _CDZ_FLOW_NORMAL: return sf
+                var may_exit = false
+                for arm in arms:
+                    if arm.has_guard:
+                        self.invalidate_mutated_in_expr(arm.guard)
+                        if _cdz_expr_may_exit(arm.guard): may_exit = true
+                    self.invalidate_mutated_in_block(arm.body)
+                    if _cdz_block_may_exit(arm.body): may_exit = true
+                return if may_exit: _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
             case HirExprKind.While(cond, body, _):
-                self.check_expr(cond)
-                self.check_block(body)
+                val cf = self.check_expr(cond)
+                if cf != _CDZ_FLOW_NORMAL: return cf
+                self.invalidate_mutated_in_block(body)
+                if val cb = _cdz_eval_bool(self.module, cond, self.env_valid, self.env_bits, self.env_signed, self.env_raw, self.bool_valid, self.bool_vals, self.imported):
+                    if cb:
+                        val bf = self.check_block(body)
+                        return if bf != _CDZ_FLOW_NORMAL: _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+                    return _CDZ_FLOW_NORMAL
+                return if _cdz_block_may_exit(body): _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
             case HirExprKind.For(_, iter, body, _):
-                self.check_expr(iter)
-                self.check_block(body)
+                val itf = self.check_expr(iter)
+                if itf != _CDZ_FLOW_NORMAL: return itf
+                self.invalidate_mutated_in_block(body)
+                return if _cdz_block_may_exit(body): _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+            case HirExprKind.Loop(body, _):
+                self.invalidate_mutated_in_block(body)
+                val bf = self.check_block(body)
+                return if bf != _CDZ_FLOW_NORMAL: _CDZ_FLOW_MAY_EXIT else: _CDZ_FLOW_NORMAL
+            case HirExprKind.Call(callee, args, _):
+                val cf = self.check_expr(callee)
+                if cf != _CDZ_FLOW_NORMAL: return cf
+                for arg in args:
+                    val af = self.check_expr(arg.value)
+                    if af != _CDZ_FLOW_NORMAL: return af
+                val cname = self.callee_name(callee)
+                if cname == "panic" or cname == "abort" or cname == "exit" or cname == "rt_exit" or cname == "rt_cli_exit":
+                    return _CDZ_FLOW_TERMINATED
+                if self.call_depth < 8:
+                    if val target_fn = self.resolve_local_fn(callee):
+                        val already_active = self.active_fn_ids.contains_key(target_fn.symbol.id) and self.active_fn_ids[target_fn.symbol.id]
+                        if not target_fn.is_extern and not already_active:
+                            self.check_called_fn(target_fn, args)
+                return _CDZ_FLOW_NORMAL
             case HirExprKind.With(items, body):
                 for item in items:
                     for child in hir_children_of_with_item(item):
                         match child:
-                            case HirNode.Expr(ce): self.check_expr(ce)
+                            case HirNode.Expr(ce):
+                                val f = self.check_expr(ce)
+                                if f != _CDZ_FLOW_NORMAL: return f
                             case _: ()
-                self.check_block(body)
-            case HirExprKind.Block(block):
-                self.check_block(block)
+                return self.check_block(body)
+            case HirExprKind.Block(block) | HirExprKind.LossBlock(block) | HirExprKind.NogradBlock(block) | HirExprKind.UnsafeBlock(block):
+                return self.check_block(block)
             case HirExprKind.HostGpuLane(_, _, marker, body):
-                self.check_expr(marker)
-                self.check_block(body)
-            case HirExprKind.LossBlock(body):
-                self.check_block(body)
-            case HirExprKind.NogradBlock(body):
-                self.check_block(body)
-            case HirExprKind.UnsafeBlock(body):
-                self.check_block(body)
-            case HirExprKind.CfgSelect(_, arms, else_b):
-                for arm in arms:
-                    self.check_block(arm)
-                if val eb = else_b:
-                    self.check_block(eb)
+                val mf = self.check_expr(marker)
+                if mf != _CDZ_FLOW_NORMAL: return mf
+                return self.check_block(body)
+            case HirExprKind.CfgSelect(_, _, _):
+                return _CDZ_FLOW_NORMAL
             case _:
                 for child in hir_children_of_expr(expr):
                     match child:
-                        case HirNode.Expr(ce): self.check_expr(ce)
+                        case HirNode.Expr(ce):
+                            val f = self.check_expr(ce)
+                            if f != _CDZ_FLOW_NORMAL: return f
                         case HirNode.Stmt(cs):
                             match cs.kind:
-                                case HirStmtKind.Expr(se): self.check_expr(se)
-                                case HirStmtKind.Let(_, _, si): self.check_expr(si)
+                                case HirStmtKind.Expr(se):
+                                    val f = self.check_expr(se)
+                                    if f != _CDZ_FLOW_NORMAL: return f
+                                case HirStmtKind.Let(_, _, si):
+                                    val f = self.check_expr(si)
+                                    if f != _CDZ_FLOW_NORMAL: return f
                                 case HirStmtKind.Assign(st, _, sv):
-                                    self.check_expr(st)
-                                    self.check_expr(sv)
-                                case HirStmtKind.Block(sb): self.check_block(sb)
+                                    val f1 = self.check_expr(st)
+                                    if f1 != _CDZ_FLOW_NORMAL: return f1
+                                    val f2 = self.check_expr(sv)
+                                    if f2 != _CDZ_FLOW_NORMAL: return f2
+                                case HirStmtKind.Block(sb):
+                                    val f = self.check_block(sb)
+                                    if f != _CDZ_FLOW_NORMAL: return f
                                 case _: ()
                         case _: ()
+                return _CDZ_FLOW_NORMAL
 
-pub fn check_constant_div_zero_module_v1(module: HirModule) -> [text]:
-    """Report compile-time integer division or modulo by zero when both operands are constants."""
+fn _cdz_collect_module_consts(
+    module: HirModule,
+    imported: Dict<text, _ConstIntValV1>
+) -> (Dict<i64, bool>, Dict<i64, i64>, Dict<i64, bool>, Dict<i64, i64>, Dict<i64, bool>, Dict<i64, bool>):
     var env_valid: Dict<i64, bool> = {}
-    var env_vals: Dict<i64, i64> = {}
-    # Bounded fixed-point pass over module-level immutable `val` integer constants.
+    var env_bits: Dict<i64, i64> = {}
+    var env_signed: Dict<i64, bool> = {}
+    var env_raw: Dict<i64, i64> = {}
+    var bool_valid: Dict<i64, bool> = {}
+    var bool_vals: Dict<i64, bool> = {}
     var pass_idx = 0
     while pass_idx < 4:
         var progressed = false
         for cid in module.constants.keys():
             val c: HirConst = module.constants[cid]
-            if c.is_mutable or c.name.starts_with("_expr_") or _const_div_type_is_float(c.type_):
+            if c.is_mutable or c.name.starts_with("_expr_"):
                 continue
-            if env_valid.contains_key(c.symbol.id) and env_valid[c.symbol.id]:
-                continue
-            if val folded = _const_div_eval_int(c.value, env_valid, env_vals):
-                env_valid[c.symbol.id] = true
-                env_vals[c.symbol.id] = folded
-                progressed = true
+            if not _cdz_type_is_float(c.type_):
+                if not (env_valid.contains_key(c.symbol.id) and env_valid[c.symbol.id]):
+                    if val folded = _cdz_eval_int(module, c.value, env_valid, env_bits, env_signed, env_raw, imported):
+                        val tinfo = _cdz_type_int_info(c.type_)
+                        val bits = if tinfo.0: tinfo.1 else: folded.bits
+                        val signed = if tinfo.0: tinfo.2 else: folded.signed
+                        env_valid[c.symbol.id] = true
+                        env_bits[c.symbol.id] = bits
+                        env_signed[c.symbol.id] = signed
+                        env_raw[c.symbol.id] = _cdz_mask_int(folded.raw, bits, signed)
+                        progressed = true
+            if not (bool_valid.contains_key(c.symbol.id) and bool_valid[c.symbol.id]):
+                if val bfolded = _cdz_eval_bool(module, c.value, env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals, imported):
+                    bool_valid[c.symbol.id] = true
+                    bool_vals[c.symbol.id] = bfolded
+                    progressed = true
         if not progressed:
             break
         pass_idx = pass_idx + 1
+    (env_valid, env_bits, env_signed, env_raw, bool_valid, bool_vals)
+
+pub fn check_constant_div_zero_module_with_imports_v1(
+    module: HirModule,
+    imported: Dict<text, _ConstIntValV1>
+) -> [text]:
+    """Report compile-time integer division/modulo by zero only along
+    unconditionally executed module initializers and entry paths from `main`."""
+    val consts = _cdz_collect_module_consts(module, imported)
+    val mod_ev = consts.0
+    val mod_eb = consts.1
+    val mod_es = consts.2
+    val mod_er = consts.3
+    val mod_bv = consts.4
+    val mod_bl = consts.5
+
+    var work_ev: Dict<i64, bool> = {}
+    var work_eb: Dict<i64, i64> = {}
+    var work_es: Dict<i64, bool> = {}
+    var work_er: Dict<i64, i64> = {}
+    for k in mod_ev.keys():
+        work_ev[k] = mod_ev[k]
+        work_eb[k] = mod_eb[k]
+        work_es[k] = mod_es[k]
+        work_er[k] = mod_er[k]
+    var work_bv: Dict<i64, bool> = {}
+    var work_bl: Dict<i64, bool> = {}
+    for k in mod_bv.keys():
+        work_bv[k] = mod_bv[k]
+        work_bl[k] = mod_bl[k]
 
     val label = if module.path != "": module.path else: module.name
     var checker = _ConstDivZeroCheckerV1(
         module: module,
         file_label: label,
-        env_valid: env_valid,
-        env_vals: env_vals,
+        mod_env_valid: mod_ev,
+        mod_env_bits: mod_eb,
+        mod_env_signed: mod_es,
+        mod_env_raw: mod_er,
+        mod_bool_valid: mod_bv,
+        mod_bool_vals: mod_bl,
+        env_valid: work_ev,
+        env_bits: work_eb,
+        env_signed: work_es,
+        env_raw: work_er,
+        bool_valid: work_bv,
+        bool_vals: work_bl,
+        imported: imported,
+        active_fn_ids: {},
+        reported_keys: {},
+        call_depth: 0,
         errors: []
     )
 
     for cid in module.constants.keys():
         val c: HirConst = module.constants[cid]
-        checker.check_expr(c.value)
+        val _ = checker.check_expr(c.value)
 
-    var visited_fns: Dict<i64, bool> = {}
     for fid in module.functions.keys():
         val func: HirFunction = module.functions[fid]
-        visited_fns[func.symbol.id] = true
-        if not func.is_extern:
-            for p in func.params:
-                if p.has_default:
-                    checker.check_expr(p.default)
-            checker.check_block(func.body)
-
-    for imp in module.impls:
-        for mid in imp.methods.keys():
-            val method_sym = imp.methods[mid]
-            if visited_fns.contains_key(method_sym.id):
-                continue
-            if module.functions.contains_key(method_sym):
-                val mfn: HirFunction = module.functions[method_sym]
-                visited_fns[mfn.symbol.id] = true
-                if not mfn.is_extern:
-                    checker.check_block(mfn.body)
-
-    for sid in module.structs.keys():
-        val st: HirStruct = module.structs[sid]
-        for f in st.fields:
-            if f.has_default:
-                checker.check_expr(f.default)
-
-    for clid in module.classes.keys():
-        val cl: HirClass = module.classes[clid]
-        for f in cl.fields:
-            if f.has_default:
-                checker.check_expr(f.default)
+        if func.name == "main" and not func.is_extern:
+            checker.active_fn_ids[func.symbol.id] = true
+            val _ = checker.check_block(func.body)
+            checker.active_fn_ids[func.symbol.id] = false
 
     checker.errors
+
+pub fn check_constant_div_zero_module_v1(module: HirModule) -> [text]:
+    """Single-module entry point for unconditionally executed constant integer
+    division/modulo by zero checking."""
+    check_constant_div_zero_module_with_imports_v1(module, {})
+
+pub fn check_constant_div_zero_modules_v1(hir_modules: Dict<text, HirModule>) -> [text]:
+    """Cross-module entry point that shares folded immutable integer constants
+    across imported modules and reports each unconditional constant division/
+    modulo by zero at most once."""
+    var imported: Dict<text, _ConstIntValV1> = {}
+    var pass_idx = 0
+    while pass_idx < 2:
+        for mname in hir_modules.keys():
+            val m: HirModule = hir_modules[mname]
+            val cmaps = _cdz_collect_module_consts(m, imported)
+            val ev = cmaps.0
+            val eb = cmaps.1
+            val es = cmaps.2
+            val er = cmaps.3
+            for cid in m.constants.keys():
+                val c: HirConst = m.constants[cid]
+                if ev.contains_key(c.symbol.id) and ev[c.symbol.id]:
+                    val cv = _ConstIntValV1(bits: eb[c.symbol.id], signed: es[c.symbol.id], raw: er[c.symbol.id])
+                    if m.name != "":
+                        imported["{m.name}::{c.name}"] = cv
+                    if mname != "" and mname != m.name:
+                        imported["{mname}::{c.name}"] = cv
+        pass_idx = pass_idx + 1
+
+    var all_errors: [text] = []
+    for mname in hir_modules.keys():
+        val diags = check_constant_div_zero_module_with_imports_v1(hir_modules[mname], imported)
+        for d in diags:
+            all_errors.push(d)
+    all_errors

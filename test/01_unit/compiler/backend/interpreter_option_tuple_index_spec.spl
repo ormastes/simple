@@ -1,8 +1,7 @@
 # @cover src/compiler/70.backend/backend/interpreter_places.spl
 # Regression spec for selfhosted_nested_fn_self_call_unresolved_2026-12-22 residual
-# (persistent_sorted_map_spec.spl:240): indexing a tuple/array returned from a
-# `-> T?` function (wrapped in Value.Option(Some(...)) by the self-hosted HIR
-# interpreter) must open the present Option before indexing, while None still fails.
+# (persistent_sorted_map_spec.spl:240): a `T?` is opened (`if val`, `unwrap`)
+# before it is indexed; the interpreter does not open it on its own.
 use std.spec.{describe, it, expect}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -22,30 +21,44 @@ fn run_interp(src: text) -> text:
         case Ok(_): "other"
         case Err(e): "err:" + e.message
 
-describe "self-hosted interpreter: indexing a present optional tuple or array":
-    it "indexes a present (i64, text)? tuple returned from a function (min_entry shape)":
+describe "self-hosted interpreter: indexing an optional tuple or array":
+    it "refuses an index on an optional nobody opened":
+        for body in ["entry()[0]", "val e = entry()\n    e[0]", "xs()[1]"]:
+            val src = """
+fn entry() -> (i64, text)?:
+    (1, "one")
+
+fn xs() -> [i64]?:
+    [10, 20, 30]
+
+fn main() -> i64:
+    """ + body + "\n"
+            expect(run_interp(src)).to_contain("err:indexing requires an array")
+
+    it "indexes a tuple opened with if val":
         val src = """
 fn min_entry() -> (i64, text)?:
     (1, "one")
 
 fn main() -> text:
-    val entry = min_entry()
-    "{entry[0]}:{entry[1]}"
+    if val entry = min_entry():
+        return "{entry[0]}:{entry[1]}"
+    "none"
 """
         expect(run_interp(src)).to_equal("1:one")
 
-    it "indexes a present [i64]? array returned from a function":
+    it "indexes an array opened with unwrap":
         val src = """
 fn maybe_list() -> [i64]?:
     [10, 20, 30]
 
 fn main() -> i64:
     val xs = maybe_list()
-    xs[1]
+    xs.unwrap()[1]
 """
         expect(run_interp(src)).to_equal("20")
 
-    it "still fails when indexing None":
+    it "fails when indexing None":
         val src = """
 fn empty_entry() -> (i64, text)?:
     None
