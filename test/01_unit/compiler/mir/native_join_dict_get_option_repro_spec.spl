@@ -1,0 +1,48 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer: Native join rejects `d.get(k)` optional element
+
+Reproducer for `native_join_accepts_dict_get_option_2026-12-24`:
+`[d.get("k"), "e"].join(",")` and `val w = d.get("k"); [w, "e"].join(",")`
+previously bypassed `join_literal_element_non_text_kind_v1` and
+`emit_join_operand_check_v1` because decoded text optionals returned early
+via `local_is_str` / `is_tagged_text_local`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val COMPILE_STOP = "mir: E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements"
+
+describe "native join rejects Dict.get(k) optional elements (reproducer)":
+    if host_os() == "linux":
+        it "refuses direct [d.get(k), text].join at compile time":
+            val src = "fn main() -> i64:\n" +
+                "    var d: Dict<text, text> = {}\n" +
+                "    d[\"k\"] = \"v\"\n" +
+                "    print [d.get(\"k\"), \"e\"].join(\",\")\n" +
+                "    0\n"
+            val err = native_program_build(src, "join_dict_get_direct_repro")
+            expect(err).to_contain(COMPILE_STOP)
+
+        it "refuses bound val w = d.get(k) in [w, text].join at compile time":
+            val src = "fn main() -> i64:\n" +
+                "    var d: Dict<text, text> = {}\n" +
+                "    d[\"k\"] = \"v\"\n" +
+                "    val w = d.get(\"k\")\n" +
+                "    print [w, \"e\"].join(\",\")\n" +
+                "    0\n"
+            val err = native_program_build(src, "join_dict_get_bound_repro")
+            expect(err).to_contain(COMPILE_STOP)
+
+        it "still accepts indexed d[k] and coalesced d.get(k) ?? fallback natively":
+            val src = "fn main() -> i64:\n" +
+                "    var d: Dict<text, text> = {}\n" +
+                "    d[\"k\"] = \"v\"\n" +
+                "    print [d[\"k\"], \"e\"].join(\",\")\n" +
+                "    print [d.get(\"k\") ?? \"none\", \"e\"].join(\",\")\n" +
+                "    0\n"
+            expect(native_program_output(src, "join_dict_get_valid_repro")).to_equal("v,e\nv,e\n")
