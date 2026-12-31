@@ -5,10 +5,9 @@
 # (`std.nogc_sync_mut.http.h3`) reads what this one writes.
 
 use std.spec.{describe, it, expect}
-use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec, H3Stream, H3_FRAME_HEADERS, h3_encode_frame}
+use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec, H3Stream, H3Response, H3_FRAME_DATA, H3_FRAME_HEADERS, h3_decode_frame, h3_encode_frame}
 use std.nogc_sync_mut.http.h3.qpack_encoder.{QpackHeader, qpack_encode_header_block}
 use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackDecodeBlockResult, qpack_decode_header_block}
-use std.nogc_sync_mut.http.h3.qpack_static.{qpack_static_table}
 
 fn wire(values: [i64]) -> [u8]:
     var out: [u8] = []
@@ -33,6 +32,56 @@ fn decoded(values: [i64]) -> text:
                 parts.push("{header.0}={header.1}")
             parts.join("|")
         case Err(_): "refused"
+
+# RFC 9204 Appendix A, typed by hand as name=value: index 0 comes first.
+val STATIC_TABLE = [
+    ":authority=", ":path=/", "age=0", "content-disposition=", "content-length=0",
+    "cookie=", "date=", "etag=", "if-modified-since=", "if-none-match=",
+    "last-modified=", "link=", "location=", "referer=", "set-cookie=",
+    ":method=CONNECT", ":method=DELETE", ":method=GET", ":method=HEAD", ":method=OPTIONS",
+    ":method=POST", ":method=PUT", ":scheme=http", ":scheme=https", ":status=103",
+    ":status=200", ":status=304", ":status=404", ":status=503", "accept=*/*",
+    "accept=application/dns-message", "accept-encoding=gzip, deflate, br", "accept-ranges=bytes",
+    "access-control-allow-headers=cache-control", "access-control-allow-headers=content-type",
+    "access-control-allow-origin=*", "cache-control=max-age=0", "cache-control=max-age=2592000",
+    "cache-control=max-age=604800", "cache-control=no-cache", "cache-control=no-store",
+    "cache-control=public, max-age=31536000", "content-encoding=br", "content-encoding=gzip",
+    "content-type=application/dns-message", "content-type=application/javascript", "content-type=application/json",
+    "content-type=application/x-www-form-urlencoded", "content-type=image/gif", "content-type=image/jpeg",
+    "content-type=image/png", "content-type=text/css", "content-type=text/html; charset=utf-8",
+    "content-type=text/plain", "content-type=text/plain;charset=utf-8", "range=bytes=0-",
+    "strict-transport-security=max-age=31536000", "strict-transport-security=max-age=31536000; includesubdomains",
+    "strict-transport-security=max-age=31536000; includesubdomains; preload", "vary=accept-encoding", "vary=origin",
+    "x-content-type-options=nosniff", "x-xss-protection=1; mode=block", ":status=100", ":status=204",
+    ":status=206", ":status=302", ":status=400", ":status=403", ":status=421", ":status=425", ":status=500",
+    "accept-language=", "access-control-allow-credentials=FALSE", "access-control-allow-credentials=TRUE",
+    "access-control-allow-headers=*", "access-control-allow-methods=get",
+    "access-control-allow-methods=get, post, options", "access-control-allow-methods=options",
+    "access-control-expose-headers=content-length", "access-control-request-headers=content-type",
+    "access-control-request-method=get", "access-control-request-method=post", "alt-svc=clear", "authorization=",
+    "content-security-policy=script-src 'none'; object-src 'none'; base-uri 'none'", "early-data=1", "expect-ct=",
+    "forwarded=", "if-range=", "origin=", "purpose=prefetch", "server=", "timing-allow-origin=*",
+    "upgrade-insecure-requests=1", "user-agent=", "x-forwarded-for=", "x-frame-options=deny", "x-frame-options=sameorigin"
+]
+
+# What the server makes of a request stream with these frames of (type, bytes).
+fn requested(frames: [(i64, [i64])]) -> text:
+    var stream = H3Stream.create(0, "h3")
+    for frame in frames:
+        stream.on_data(h3_encode_frame(frame.0, wire(frame.1)))
+    val request = stream.try_decode_request()
+    if request.is_none():
+        return if stream.rejected: "rejected" else: "none"
+    val r = request.unwrap()
+    "{r.method} {r.scheme} {r.authority} {r.path} {r.headers.len()} {numbers(r.body)}"
+
+fn responded(headers: [(text, text)]) -> text:
+    var stream = H3Stream.create(0, "h3")
+    val data = stream.encode_response(H3Response(status: 200, headers: headers, body: []))
+    if data.len() == 0:
+        return "refused, sent={stream.response_sent}"
+    val frame = h3_decode_frame(data, 0)
+    numbers(frame.0.payload)
 
 fn sibling_decoded(data: [u8]) -> text:
     match qpack_decode_header_block(data):
@@ -64,16 +113,15 @@ describe "QPACK wire format of the HTTP/3 stream codec":
 
     it "reads the example of RFC 9204 Appendix B.1 and all 99 static entries":
         expect(decoded([0, 0, 81, 11, 47, 105, 110, 100, 101, 120, 46, 104, 116, 109, 108])).to_equal(":path=/index.html")
-        val table = qpack_static_table()
-        expect(table.len()).to_equal(99)
-        var wrong: [i64] = []
+        expect(STATIC_TABLE.len()).to_equal(99)
+        var wrong: [text] = []
         var i = 0
         while i < 99:
             val line = if i < 63: [0, 0, 192 + i] else: [0, 0, 255, i - 63]
-            if decoded(line) != "{table[i].name}={table[i].value}":
-                wrong.push(i)
+            if decoded(line) != STATIC_TABLE[i]:
+                wrong.push("{i} {decoded(line)}")
             i = i + 1
-        expect(wrong.len()).to_equal(0)
+        expect(wrong.join("|")).to_equal("")
 
     it "reads Huffman strings":
         # RFC 7541 C.4.1 and C.4.3.
@@ -82,10 +130,52 @@ describe "QPACK wire format of the HTTP/3 stream codec":
 
     it "refuses what it cannot resolve instead of dropping it":
         # Dynamic index, dynamic name, post-base index, post-base name, index 99,
-        # required insert count 1, delta base 1, no prefix, bad Huffman padding, empty name.
+        # required insert count 1, negative base, base cut off, no prefix, bad Huffman padding, empty name.
         for block in [[0, 0, 128], [0, 0, 64, 1, 97], [0, 0, 16], [0, 0, 0, 1, 97], [0, 0, 255, 36],
-            [1, 0, 209], [0, 1, 209], [], [0], [0, 0, 80, 129, 0], [0, 0, 32, 1, 97]]:
+            [1, 0, 209], [0, 128, 209], [0, 129, 209], [0, 127], [], [0], [0, 0, 80, 129, 0], [0, 0, 32, 1, 97]]:
             expect("{block}: {decoded(block)}").to_equal("{block}: refused")
+
+    it "takes any base when nothing refers to the dynamic table":
+        # RFC 9204 4.5.1.2. The second base is 127 + 3 in two bytes.
+        expect(decoded([0, 1, 209])).to_equal(":method=GET")
+        expect(decoded([0, 127, 3, 209])).to_equal(":method=GET")
+
+    it "refuses names and values that would change the message":
+        # a: x with one byte replaced: CR, LF, NUL and DEL in the value.
+        expect(decoded([0, 0, 33, 97, 1, 120])).to_equal("a=x")
+        expect(decoded([0, 0, 33, 97, 1, 9])).to_equal("a=\t")
+        for byte in [13, 10, 0, 127]:
+            expect("value {byte}: {decoded([0, 0, 33, 97, 1, byte])}").to_equal("value {byte}: refused")
+            # The value of a name reference, and the name itself.
+            expect("path {byte}: {decoded([0, 0, 81, 1, byte])}").to_equal("path {byte}: refused")
+            expect("name {byte}: {decoded([0, 0, 33, byte, 1, 120])}").to_equal("name {byte}: refused")
+        # Names "A", " ", ":" and "a:".
+        for name in [[33, 65], [33, 32], [33, 58], [34, 97, 58]]:
+            expect("{name}: {decoded([0, 0] + name + [1, 120])}").to_equal("{name}: refused")
+
+    it "does not send a response header that is not a valid field":
+        expect(responded([("a", "x")])).to_equal("0 0 217 33 97 1 120")
+        for header in [("a", "x\r\nb: c"), ("a", "x\ny"), ("a", "x\u{0}"), ("a\r", "x"), ("A", "x"), ("", "x"), (":status", "404")]:
+            expect(responded([header])).to_equal("refused, sent=false")
+
+    it "refuses a request with missing, repeated or misplaced pseudo-headers":
+        # 209 :method GET, 212 :method POST, 215 :scheme https, 193 :path /, 217 :status 200, 221 accept */*.
+        expect(requested([(H3_FRAME_HEADERS, [0, 0, 209, 215, 193, 221])])).to_equal("GET https  / 1 ")
+        for block in [[0, 0], [0, 0, 221], [0, 0, 215, 193], [0, 0, 209, 193], [0, 0, 209, 215],
+            [0, 0, 209, 212, 215, 193], [0, 0, 209, 215, 215, 193], [0, 0, 209, 215, 193, 193],
+            [0, 0, 209, 215, 221, 193], [0, 0, 209, 215, 193, 217], [0, 0, 217, 209, 215, 193]]:
+            expect("{block}: {requested([(H3_FRAME_HEADERS, block)])}").to_equal("{block}: rejected")
+
+    it "takes HEADERS, DATA and trailers in this order only":
+        val head = (H3_FRAME_HEADERS, [0, 0, 212, 215, 193])
+        val data = (H3_FRAME_DATA, [104, 105])
+        val trailer = (H3_FRAME_HEADERS, [0, 0, 33, 97, 1, 120])
+        expect(requested([head, data, data, trailer])).to_equal("POST https  / 0 104 105 104 105")
+        expect(requested([data, head])).to_equal("rejected")
+        expect(requested([data])).to_equal("rejected")
+        expect(requested([head, trailer, data])).to_equal("rejected")
+        expect(requested([head, trailer, trailer])).to_equal("rejected")
+        expect(requested([head, data, head])).to_equal("rejected")
 
     it "agrees with the other codec of the repository in both directions":
         val pairs = [(":method", "PATCH"), (":scheme", "https"), (":path", "/a?b=c"), (":authority", "localhost:8443"),

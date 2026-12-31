@@ -18,6 +18,9 @@ use std.common.hpack.huffman_h2.{hpack_huffman_decode}
 use std.nogc_sync_mut.http.h3.qpack_static.{QpackStaticEntry, qpack_static_table}
 use std.nogc_sync_mut.http.h3.qpack_encoder.{qpack_encode_prefixed_int}
 use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackIntResult, qpack_decode_prefixed_int}
+use std.nogc_async_mut.http_server.h2_request_headers.{h2_validate_request_headers}
+use std.common.hpack.encoder.{HpackHeader}
+use std.common.net.http_core.{header_field_injects}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # ============================================================================
@@ -61,8 +64,9 @@ class QpackCodec:
     """QPACK codec using the static table only (no dynamic table).
 
     Reads raw and Huffman strings, writes raw strings. A block that refers to
-    the dynamic table or to an unknown static index is an error: a field that
-    is left out would change the request.
+    the dynamic table or to an unknown static index, or a field that HTTP/3
+    does not permit, is an error: a field that is left out would change the
+    request.
     """
     static_table: [QpackStaticEntry]
 
@@ -92,9 +96,14 @@ class QpackCodec:
     fn decode_headers(data: [u8]) -> Result<[(text, text)], text>:
         """Decode a QPACK header block into (name, value) pairs."""
         var headers: [(text, text)] = []
-        if data.len() < 2 or data[0] != 0 or data[1] != 0:
+        if data.len() < 2 or data[0] != 0:
             return Err("qpack prefix is cut off or needs a dynamic table")
-        var pos = 2
+        # Without dynamic references any Base will do, but it is not negative
+        # (RFC 9204 §4.5.1.2): the sign bit is refused.
+        val (delta_base, first_line) = self._decode_int(data, 1, 7)
+        if delta_base < 0 or (data[1] & 0x80) != 0:
+            return Err("qpack base is cut off or negative")
+        var pos = first_line
         var section_bytes = 0
         while pos < data.len():
             val byte0 = data[pos]
@@ -123,8 +132,6 @@ class QpackCodec:
                             name = r.0
                             pos = r.1
                         case Err(e): return Err(e)
-                    if name == "":
-                        return Err("qpack field name is empty")
                 match self._decode_string(data, pos, 7):
                     case Ok(r):
                         value = r.0
@@ -132,6 +139,8 @@ class QpackCodec:
                     case Err(e): return Err(e)
             else:
                 return Err("qpack dynamic table reference is not supported")
+            if not _h3_field_is_valid(name, value):
+                return Err("field name or value is not valid in HTTP/3")
             section_bytes = section_bytes + name.byte_len() + value.byte_len() + 32
             if section_bytes > H3_MAX_FIELD_SECTION_BYTES:
                 return Err("qpack header block is too large")
@@ -368,11 +377,18 @@ class H3Stream:
             i = i + 1
         return true
 
+    me _reject() -> H3Request?:
+        """End a malformed request (RFC 9114 §4.1.2)."""
+        self.rejected = true
+        self.recv_buf = []
+        None
+
     me try_decode_request() -> H3Request?:
         """Decode the HTTP/3 request of a stream that has ended.
 
-        Parses HEADERS frame, decodes via QPACK, then collects DATA frames.
-        Returns None, and rejects the stream, when it is no whole request.
+        Reads HEADERS, then DATA frames, then trailers, which are checked and
+        dropped. Returns None, and rejects the stream, when it is no whole
+        request or when a field is not permitted.
         """
         if self.request.is_some():
             return self.request
@@ -381,12 +397,13 @@ class H3Stream:
 
         var pos = 0
         var method = ""
-        var path = "/"
-        var scheme = "https"
+        var path = ""
+        var scheme = ""
         var authority = ""
         var req_headers: [(text, text)] = []
         var body: [u8] = []
         var got_headers = false
+        var got_trailers = false
 
         # Parse H3 frames from recv buffer
         loop:
@@ -396,18 +413,23 @@ class H3Stream:
             val frame = fr.0
             pos = fr.1
 
-            if frame.frame_type == H3_FRAME_HEADERS and not got_headers:
-                # Decode QPACK headers
+            if frame.frame_type == H3_FRAME_HEADERS:
+                if got_trailers:
+                    return self._reject()
                 val decoded: [(text, text)] = match self.codec.decode_headers(frame.payload):
                     case Ok(h): h
-                    case Err(_):
-                        self.rejected = true
-                        return None
-                var k = 0
-                loop:
-                    if k >= decoded.len():
-                        break
-                    val hdr = decoded[k]
+                    case Err(_): return self._reject()
+                if got_headers:
+                    for hdr in decoded:
+                        if hdr.0.starts_with(":"):
+                            return self._reject()
+                    got_trailers = true
+                    continue
+                # HTTP/2 and HTTP/3 have the same rules for the request fields
+                # (RFC 9113 §8.3.1, RFC 9114 §4.3.1).
+                if not h2_validate_request_headers(decoded.map(\h: HpackHeader(name: h.0, value: h.1))).valid:
+                    return self._reject()
+                for hdr in decoded:
                     if hdr.0 == ":method":
                         method = hdr.1
                     elif hdr.0 == ":path":
@@ -418,17 +440,16 @@ class H3Stream:
                         authority = hdr.1
                     else:
                         req_headers.push(hdr)
-                    k = k + 1
                 got_headers = true
 
             elif frame.frame_type == H3_FRAME_DATA:
+                if not got_headers or got_trailers:
+                    return self._reject()
                 _h3_append(body, frame.payload)
 
         # The stream must end with a frame, not inside one.
         if not got_headers or pos != self.recv_buf.len():
-            self.rejected = true
-            self.recv_buf = []
-            return None
+            return self._reject()
         self.recv_buf = []
 
         val req = H3Request(
@@ -445,7 +466,8 @@ class H3Stream:
     me encode_response(resp: H3Response) -> [u8]:
         """Encode an H3Response into HEADERS + DATA frames for transmission.
 
-        Returns the concatenated frame bytes to send on the QUIC stream.
+        Returns the concatenated frame bytes to send on the QUIC stream, or no
+        bytes when a header is not a valid field or is a pseudo-header.
         """
         var result: [u8] = []
 
@@ -456,7 +478,10 @@ class H3Stream:
         loop:
             if i >= resp.headers.len():
                 break
-            resp_headers.push(resp.headers[i])
+            val header = resp.headers[i]
+            if header.0.starts_with(":") or not _h3_field_is_valid(header.0, header.1):
+                return []
+            resp_headers.push(header)
             i = i + 1
 
         # Encode HEADERS frame
@@ -475,6 +500,12 @@ class H3Stream:
 # ============================================================================
 # Internal helpers
 # ============================================================================
+
+fn _h3_field_is_valid(name: text, value: text) -> bool:
+    """A lowercase token, with ":" before it for a pseudo-header, and a value
+    without control characters (RFC 9114 §4.2 and §10.3)."""
+    val token = if name.starts_with(":"): name.slice(1, name.len()) else: name
+    token == token.lower() and not header_field_injects(token, value)
 
 fn _h3_append(mut dest: [u8], src: [u8]):
     """Append src bytes to dest."""
