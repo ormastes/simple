@@ -111,13 +111,15 @@ fn interp_absent(v: Value) -> bool:
 fn interp_exists_absent(v: Value) -> bool:
     """True when `.?` treats `v` as absent: nil, None, Err, or an empty
     Array/Dict/bare String (matching the seed interpreter & rt_is_present).
-    An explicit `Some(\"\")` stays present per exists_check_some_empty_text_spec."""
+    An explicit `Some(\"\")` or `Some(Result)` (including `Some(Err(..))`) stays
+    present per exists_check_some_empty_text_spec and
+    interp_presence_of_optional_err_reads_absent_2026-12-31."""
     match v:
         case Value.Nil: true
         case Value.Option(inner):
             if val x = inner:
                 match x:
-                    case Value.String(_): return false
+                    case Value.String(_) | Value.Result(_, _): return false
                     case _: return interp_exists_absent(x)
             true
         case Value.Result(ok, _err):
@@ -709,6 +711,8 @@ impl InterpreterBackendImpl:
         match left.kind:
             case HirExprKind.ExistsCheck(base):
                 val value = self.eval_expr(base, ctx)?
+                if self.interp_exists_present_optional_result_v1(base, value, ctx):
+                    return Ok(interp_present_inner(value))
                 if interp_exists_absent(value):
                     return self.eval_expr(right, ctx)
                 match value:
@@ -750,7 +754,9 @@ impl InterpreterBackendImpl:
                         ctx.env.take_array_accessor()
                     # A bare optional binding checks the tag. Only a written
                     # .? filters a present payload by its collection contents.
-                    val absent = if init.implicit_option_binding: interp_absent(bv) else: interp_exists_absent(bv)
+                    var absent = if init.implicit_option_binding: interp_absent(bv) else: interp_exists_absent(bv)
+                    if absent and self.interp_exists_present_optional_result_v1(base, bv, ctx):
+                        absent = false
                     if absent:
                         return Ok(Value.Nil)
                     return Ok(interp_present_inner(bv))
@@ -766,10 +772,36 @@ impl InterpreterBackendImpl:
             case _: ()
         self.eval_expr(init, ctx)
 
+    fn interp_hir_type_is_optional_v1(ty: HirType, ctx: EvalContext) -> bool:
+        match ty.kind:
+            case HirTypeKind.Optional(_): true
+            case HirTypeKind.Named(sym, args):
+                args.len() == 1 and resolve_sym_name(sym, ctx) == "Option"
+            case _: false
+
+    fn interp_exists_present_optional_result_v1(base: HirExpr, v: Value, ctx: EvalContext) -> bool:
+        """True when `v` is an unboxed `Value.Result` held in a statically
+        `Optional` place (e.g. `r: Result<i64, text>?` holding `Err(...)`
+        without a `Value.Option` wrapper): `.?` tests the optional's presence,
+        so a present `Err` is present
+        (interp_presence_of_optional_err_reads_absent_2026-12-31)."""
+        match v:
+            case Value.Result(_, _): ()
+            case _: return false
+        if val ty = self.resolve_expr_hir_type(base, ctx):
+            if self.interp_hir_type_is_optional_v1(ty, ctx):
+                return true
+        if base.has_type_ and rt_heap_ref_wellformed(base.type_):
+            if self.interp_hir_type_is_optional_v1(base.type_, ctx):
+                return true
+        false
+
     fn eval_exists(base: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         val v = self.eval_expr(base, ctx)?
         if ctx.env.array_accessor != "":
             ctx.env.take_array_accessor()
+        if self.interp_exists_present_optional_result_v1(base, v, ctx):
+            return Ok(backend_value_bool_v1(true))
         Ok(backend_value_bool_v1(not interp_exists_absent(v)))
 
     fn eval_exists_for_interp(base: HirExpr, debug: bool, ctx: EvalContext) -> Result<Value, BackendError>:
@@ -778,15 +810,19 @@ impl InterpreterBackendImpl:
         `eval_null_coalesce`), matching native fix `ecd299cff3f`. Debug form
         wraps the result in `Value.Option`."""
         val v = self.eval_expr(base, ctx)?
-        if interp_exists_absent(v):
+        val present_opt_res = self.interp_exists_present_optional_result_v1(base, v, ctx)
+        if not present_opt_res and interp_exists_absent(v):
             if debug:
                 val none_v: Value? = None
                 return Ok(backend_value_option_v1(none_v))
             return Ok(Value.Nil)
-        val payload = match v:
-            case Value.Result(ok, _):
-                if val ok_val = ok: ok_val else: interp_present_inner(v)
-            case _: interp_present_inner(v)
+        val payload = if present_opt_res:
+            interp_present_inner(v)
+        else:
+            match v:
+                case Value.Result(ok, _):
+                    if val ok_val = ok: ok_val else: interp_present_inner(v)
+                case _: interp_present_inner(v)
         if debug:
             val some_v: Value? = Some(payload)
             return Ok(backend_value_option_v1(some_v))
@@ -1564,13 +1600,45 @@ impl InterpreterBackendImpl:
             i = i + 1
         Ok(true)
 
+    fn enum_pattern_head_matches_typed(pat_type: HirType, variant: text, value: Value, ctx: EvalContext) -> bool:
+        """Match enum pattern head while respecting qualified user enum names
+        (e.g. `Pick.Some` / `Pick.None` open an outer `Value.Option` and never
+        match `Value.Nil` or `Option::None`;
+        own_some_none_enum_in_optional_of_unknown_type_2026-12-31)."""
+        val pat_name = interp_hir_type_name(pat_type, ctx)
+        val is_option_pat = pat_name == "" or pat_name == "Option"
+        val is_result_pat = pat_name == "" or pat_name == "Result"
+        match value:
+            case Value.Enum(val_type_identity, vname, _):
+                if vname != variant:
+                    return false
+                if pat_name != "" and val_type_identity != "":
+                    val val_bare = val_type_identity.split("\u001f")[0]
+                    if val_bare != "" and val_bare != pat_name:
+                        return false
+                true
+            case Value.Option(inner):
+                if is_option_pat and variant == "None": return inner.is_none()
+                if is_option_pat and variant == "Some": return inner.is_some()
+                # `Ok(..)`, a user variant, or a qualified user `Enum.Some` /
+                # `Enum.None` tests the value inside the optional.
+                if val present = inner: self.enum_pattern_head_matches_typed(pat_type, variant, present, ctx) else: false
+            case Value.Result(ok, err):
+                if not is_result_pat: return false
+                if variant == "Ok": return ok.is_some()
+                if variant == "Err": return err.is_some()
+                false
+            case Value.Nil: is_option_pat and variant == "None"
+            case _: false
+
     fn enum_pattern_head_matches(variant: text, value: Value) -> bool:
         match value:
             case Value.Enum(_t, vname, _): vname == variant
             case Value.Option(inner):
                 if variant == "None": return inner.is_none()
                 if variant == "Some": return inner.is_some()
-                false
+                # `Ok(..)` or a user variant tests the value in the optional.
+                if val present = inner: self.enum_pattern_head_matches(variant, present) else: false
             case Value.Result(ok, err):
                 if variant == "Ok": return ok.is_some()
                 if variant == "Err": return err.is_some()
@@ -1580,19 +1648,25 @@ impl InterpreterBackendImpl:
 
     fn enum_pattern_binds(pat_type: HirType, variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
         val present_pattern = enum_pattern_takes_present_v1(pat_type, variant)
-        val pat_name = if variant == "Some": interp_hir_type_name(pat_type, ctx) else: ""
-        val bare_some = variant == "Some" and (pat_name == "" or pat_name == "Option") and match value:
+        val pat_name = interp_hir_type_name(pat_type, ctx)
+        val is_option_pat = pat_name == "" or pat_name == "Option"
+        val is_result_pat = pat_name == "" or pat_name == "Result"
+        val bare_some = variant == "Some" and is_option_pat and match value:
             case Value.Nil | Value.Option(_) | Value.Result(_, _): false
             case Value.Enum(_t, vn, _): vn != "Some" and vn != "None"
             case _: true
-        if not present_pattern and not self.enum_pattern_head_matches(variant, value) and not bare_some:
+        if not present_pattern and not self.enum_pattern_head_matches_typed(pat_type, variant, value, ctx) and not bare_some:
             return Ok(false)
         if not payload.?:
             match value:
                 case Value.Option(inner):
-                    if variant == "None": return Ok(inner.is_none())
+                    if is_option_pat and variant == "None": return Ok(inner.is_none())
+                    if val x = inner:
+                        if is_option_pat and variant == "Some": return Ok(true)
+                        return self.enum_pattern_binds(pat_type, variant, payload, x, ctx, span)
+                    return Ok(false)
                 case Value.Nil:
-                    return Ok(variant == "None")
+                    return Ok(is_option_pat and variant == "None")
                 case Value.Enum(_t, _vname, _vp):
                     return Ok(true)
                 case _:
@@ -1614,13 +1688,16 @@ impl InterpreterBackendImpl:
             return self.payload_binds(sub, [interp_present_inner(value)], ctx, span)
         match value:
             case Value.Option(inner):
-                if variant == "None":
+                if is_option_pat and variant == "None":
                     return Ok(inner.is_none())
-                if variant == "Some":
-                    if val x = inner:
+                if val x = inner:
+                    if is_option_pat and variant == "Some":
                         return self.payload_binds(sub, [x], ctx, span)
+                    return self.enum_pattern_binds(pat_type, variant, payload, x, ctx, span)
                 return Ok(false)
             case Value.Result(ok, err):
+                if not is_result_pat:
+                    return Ok(false)
                 if variant == "Ok":
                     if val o = ok:
                         return self.payload_binds(sub, [o], ctx, span)
@@ -1629,7 +1706,7 @@ impl InterpreterBackendImpl:
                         return self.payload_binds(sub, [e], ctx, span)
                 return Ok(false)
             case Value.Nil:
-                Ok(variant == "None")
+                Ok(is_option_pat and variant == "None")
             case Value.Enum(val_type_identity, vname, vpayload):
                 if vname != variant:
                     if bare_some:

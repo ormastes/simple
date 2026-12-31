@@ -1,0 +1,86 @@
+# GPU forward renderer benchmark, 1920 x 1080
+#
+# The scenes match bench_forward_reference_3d.spl. Compile it: an interpreted
+# run says nothing about a program.
+#   bin/simple compile test/05_perf/graphics_3d/bench_gpu_forward_3d.spl --format=native --release -o build/bench_gpu3d
+#   ./build/bench_gpu3d
+# Per scene: the first frame, which sends the meshes, then the median and best
+# of 20 frames while the camera moves, the same with `fixed_meshes`, and the time
+# to copy the image out.
+
+use std.common.engine.color.{EngineColor}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.units.{Angle}
+use std.nogc_sync_mut.io_runtime.{rt_time_now_unix_micros}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{create_cube, create_sphere, directional_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{phong_material}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D}
+use std.gc_async_mut.engine.render.gpu_forward_renderer3d.{GpuForwardRenderer3D}
+
+val FRAMES = 20
+
+fn bench(renderer: GpuForwardRenderer3D, name: text, columns: i64, rows: i64, segments: i64, radius: f64, layers: i64) -> Result<text, text>:
+    var nodes = NodeStore3D.create()
+    var parts = ComponentRegistry3D.create()
+    val camera = nodes.create_node("camera")
+    parts.attach(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 1.0), 16.0 / 9.0, 0.1, 100.0)))
+    val sun = nodes.create_node("sun")
+    parts.attach(sun, Component3D.Light(data: directional_light(Vec3(x: 0.3, y: -0.5, z: 1.0), EngineColor.white(), 0.9)))
+    val ball = create_sphere(radius, segments, segments)
+    for i in 0..(columns * rows):
+        val node = nodes.create_node("ball")
+        val x = (i % columns).to_f64() - (columns - 1).to_f64() * 0.5
+        val y = (i / columns).to_f64() - (rows - 1).to_f64() * 0.5
+        nodes.set_position(node, Vec3(x: x * radius * 2.1, y: y * radius * 2.1, z: 10.0))
+        parts.attach(node, Component3D.Mesh(mesh: ball, material: phong_material(EngineColor(r: 0.8, g: 0.4, b: 0.2, a: 1.0), 32.0)))
+    for i in 0..layers:
+        val node = nodes.create_node("layer")
+        nodes.set_position(node, Vec3(x: 0.0, y: 0.0, z: 30.0 - i.to_f64()))
+        parts.attach(node, Component3D.Mesh(mesh: create_cube(20.0), material: phong_material(EngineColor(r: 0.2, g: 0.5, b: 0.9, a: 1.0), 32.0)))
+
+    val t0 = rt_time_now_unix_micros()
+    val stats = renderer.render_scene(nodes, parts, camera)?
+    val first = rt_time_now_unix_micros() - t0
+    var times: [i64] = []
+    for f in 0..FRAMES:
+        nodes.set_position(camera, Vec3(x: 0.01 * f.to_f64(), y: 0.0, z: 0.0))
+        val t = rt_time_now_unix_micros()
+        renderer.render_scene(nodes, parts, camera)?
+        times.push(rt_time_now_unix_micros() - t)
+    renderer.fixed_meshes = true
+    var fixed_times: [i64] = []
+    for f in 0..FRAMES:
+        nodes.set_position(camera, Vec3(x: 0.01 * f.to_f64(), y: 0.0, z: 0.0))
+        val t = rt_time_now_unix_micros()
+        renderer.render_scene(nodes, parts, camera)?
+        fixed_times.push(rt_time_now_unix_micros() - t)
+    renderer.fixed_meshes = false
+    times.sort()
+    fixed_times.sort()
+    val r0 = rt_time_now_unix_micros()
+    val rgba = renderer.get_rgba()?
+    val copied = rt_time_now_unix_micros() - r0
+    var sum = 0
+    var at = 0
+    while at < rgba.len():
+        sum = (sum * 31 + (rgba[at] as i64)) % 1000000007
+        at = at + 1
+    Ok("{name}: triangles={stats.triangles} draws={stats.draw_calls} first_us={first} median_us={times[FRAMES / 2]} best_us={times[0]} fixed_median_us={fixed_times[FRAMES / 2]} fixed_best_us={fixed_times[0]} read_us={copied} hash={sum}")
+
+fn all_scenes() -> Result<text, text>:
+    val renderer = GpuForwardRenderer3D.create(1920, 1080)?
+    print "device={renderer.device_name()}"
+    print bench(renderer, "clear", 0, 0, 4, 1.0, 0)?
+    print bench(renderer, "balls_small_tris", 20, 12, 16, 0.28, 0)?
+    print bench(renderer, "balls_large", 4, 2, 16, 1.4, 0)?
+    print bench(renderer, "one_dense_ball", 1, 1, 512, 3.0, 0)?
+    print bench(renderer, "overdraw8", 0, 0, 4, 1.0, 8)?
+    renderer.destroy()
+    Ok("done")
+
+fn main():
+    match all_scenes():
+        Ok(_): print "done"
+        Err(e): print "failed: {e}"

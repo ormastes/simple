@@ -663,6 +663,9 @@ int32_t rt_transient_raw_scope_end(void) {
 #define RT_MEM_HARDEN_DOUBLE_FREE_EXIT 86
 
 #define RT_MEM_HARDEN_FREED_BIT (~(SIZE_MAX >> 1))
+/* Beside it when the end of a memory scope freed the block. */
+#define RT_MEM_HARDEN_SCOPE_BIT (RT_MEM_HARDEN_FREED_BIT >> 1)
+#define RT_MEM_HARDEN_SIZE_MASK (RT_MEM_HARDEN_SCOPE_BIT - 1)
 /* Low bit of a ring slot: rt_mem_harden_check_native reads the block, and
  * releases it if a newer free takes the slot meanwhile. */
 #define RT_MEM_QUARANTINE_CHECKED ((uintptr_t)1)
@@ -677,7 +680,7 @@ static size_t rt_mem_quarantine_write = 0;
 #define RT_MEM_FREED_HISTORY_SLOTS 4096
 typedef struct RtMemFreedHistory {
     uintptr_t user_ptr;
-    size_t size;
+    size_t size;        /* with RT_MEM_HARDEN_SCOPE_BIT */
     size_t seq;         /* rt_mem_quarantine_write value when it was quarantined */
 } RtMemFreedHistory;
 static RtMemFreedHistory rt_mem_freed_history[RT_MEM_FREED_HISTORY_SLOTS];
@@ -703,15 +706,21 @@ static size_t rt_mem_quarantine_seq(size_t index, size_t write) {
     return write - 1 - (write - 1 - index) % RT_MEM_QUARANTINE_SLOTS;
 }
 
+/* What a report adds for a block with this header word. */
+static const char* rt_mem_harden_freed_by(size_t header) {
+    return header & RT_MEM_HARDEN_SCOPE_BIT
+        ? "; it was freed by the end of a memory scope; promote it before the end" : "";
+}
+
 /* A second free of a block still in the quarantine ring. Fail loudly: the
  * allocation and first-free sites are not tracked, so the address, size and
  * free distance are what the diagnostic can name. */
-static void rt_mem_harden_double_free(uintptr_t user_ptr, size_t size, size_t distance) {
+static void rt_mem_harden_double_free(uintptr_t user_ptr, size_t header, size_t distance) {
     fprintf(stderr,
             "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes); "
             "first freed %zu free(s) ago and still quarantined "
-            "(alloc/free sites not tracked)\n",
-            (void*)user_ptr, size, distance);
+            "(alloc/free sites not tracked)%s\n",
+            (void*)user_ptr, header & RT_MEM_HARDEN_SIZE_MASK, distance, rt_mem_harden_freed_by(header));
     fflush(stderr);
     _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
@@ -742,7 +751,7 @@ static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 size_t write = __atomic_load_n(&rt_mem_quarantine_write, __ATOMIC_RELAXED);
                 rt_mem_harden_double_free(
-                    (uintptr_t)ptr, *rt_mem_harden_header((uintptr_t)ptr) & ~RT_MEM_HARDEN_FREED_BIT,
+                    (uintptr_t)ptr, *rt_mem_harden_header((uintptr_t)ptr),
                     write - rt_mem_quarantine_seq(i, write));
             }
             held = mine; /* being checked: wait for the end of it */
@@ -756,13 +765,15 @@ static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
         const RtMemFreedHistory* h = &rt_mem_freed_history[
             (evictions - 1 - n) % RT_MEM_FREED_HISTORY_SLOTS];
         if (__atomic_load_n(&h->user_ptr, __ATOMIC_ACQUIRE) != (uintptr_t)ptr) continue;
+        const size_t header = __atomic_load_n(&h->size, __ATOMIC_RELAXED);
         fprintf(stderr,
                 "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes) in %s; "
                 "first freed %zu free(s) ago and already left the quarantine ring "
-                "(alloc/free sites not tracked)\n",
-                (void*)ptr, __atomic_load_n(&h->size, __ATOMIC_RELAXED), op,
+                "(alloc/free sites not tracked)%s\n",
+                (void*)ptr, header & RT_MEM_HARDEN_SIZE_MASK, op,
                 __atomic_load_n(&rt_mem_quarantine_write, __ATOMIC_RELAXED) -
-                    __atomic_load_n(&h->seq, __ATOMIC_RELAXED));
+                    __atomic_load_n(&h->seq, __ATOMIC_RELAXED),
+                rt_mem_harden_freed_by(header));
         fflush(stderr);
         _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
     }
@@ -779,7 +790,7 @@ static void rt_mem_quarantine_evict(uintptr_t user_ptr, size_t seq) {
     size_t* header = rt_mem_harden_header(user_ptr);
     RtMemFreedHistory* h = &rt_mem_freed_history[
         __atomic_fetch_add(&rt_mem_freed_history_write, 1, __ATOMIC_ACQ_REL) % RT_MEM_FREED_HISTORY_SLOTS];
-    __atomic_store_n(&h->size, *header & ~RT_MEM_HARDEN_FREED_BIT, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->size, *header, __ATOMIC_RELAXED);
     __atomic_store_n(&h->seq, seq, __ATOMIC_RELAXED);
     __atomic_store_n(&h->user_ptr, user_ptr, __ATOMIC_RELEASE);
     free(header);
@@ -815,7 +826,7 @@ int64_t rt_mem_harden_check_native(void) {
         if (!__atomic_compare_exchange_n(&rt_mem_quarantine[i], &held, checked, 0,
                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
         const uint8_t* bytes = (const uint8_t*)held;
-        const size_t size = *rt_mem_harden_header(held) & ~RT_MEM_HARDEN_FREED_BIT;
+        const size_t size = *rt_mem_harden_header(held) & RT_MEM_HARDEN_SIZE_MASK;
         for (size_t j = 0; j < size; j++) {
             if (bytes[j] != (uint8_t)RT_MEM_HARDEN_POISON_BYTE) {
                 tampered++;
@@ -1180,7 +1191,7 @@ void* rt_realloc(void* ptr, int64_t size) {
 /* What the caller of rt_free_struct_unregistered already knows. */
 typedef enum {
     RT_FREE_ANY,        /* nothing */
-    RT_FREE_BATCH,      /* the blocks are its own to free */
+    RT_FREE_BATCH,      /* the end of a scope (or of a JIT sandbox run): the blocks are its own to free */
     RT_FREE_CLAIMED     /* it took the raw-registry entry: a raw block */
 } RtFreeOrigin;
 
@@ -1197,9 +1208,10 @@ static void rt_free_struct_unregistered(uint8_t* ptr, RtFreeOrigin origin) {
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         size_t size = __atomic_fetch_or(
-            rt_mem_harden_header((uintptr_t)ptr), RT_MEM_HARDEN_FREED_BIT, __ATOMIC_ACQ_REL);
+            rt_mem_harden_header((uintptr_t)ptr),
+            RT_MEM_HARDEN_FREED_BIT | (origin == RT_FREE_BATCH ? RT_MEM_HARDEN_SCOPE_BIT : 0), __ATOMIC_ACQ_REL);
         if (size & RT_MEM_HARDEN_FREED_BIT) {
-            rt_mem_harden_double_free((uintptr_t)ptr, size & ~RT_MEM_HARDEN_FREED_BIT, 0);
+            rt_mem_harden_double_free((uintptr_t)ptr, size, 0);
         }
         memset(ptr, RT_MEM_HARDEN_POISON_BYTE, size);
         rt_mem_quarantine_push(ptr);

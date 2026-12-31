@@ -144,6 +144,8 @@
 #    size-blind; it is VOLUME-weighted, and a small critical block inside a
 #    large otherwise-preserved file is below the noise floor. This is the
 #    honest boundary of the signal, not a bug to tune away.
+#  * A BINARY_RE file that holds a NUL has no added lines to count, and a
+#    picture is not judged.
 #  * Renames are followed via `git diff -M` for the parent..commit edge only.
 #  * Below --threshold, only concentrated loss from the direct parent is caught:
 #    at least two files each lose at least half of that parent's live additions.
@@ -162,6 +164,7 @@
 set -u
 
 SELF=$(basename "$0")
+SELF_PATH=$(cd "$(dirname "$0")" && pwd)/$SELF
 EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 
 # ---------------------------------------------------------------------------
@@ -186,6 +189,12 @@ MAX_FLAGGED=400      # per-commit early stop. When it is hit the per-commit line
                      # says "(early stop)" and the count is a LOWER BOUND.
 SCOPE_RE='^(src|scripts|config|test|\.github|\.spipe)/'
 EXCLUDE_RE='(^|/)vendor/|^src/runtime/(miniaudio|stb_image|stb_truetype)\.h$'
+# Types that hold bytes: git decides by content. Every other name is read as text,
+# NUL byte or not, so a new ending is judged from its first day. Compared without
+# case; a name git had to quote ends in a quote.
+BINARY_RE='\.(o|obj|object|a|lib|so(\.[0-9]+)*|dylib|dll|exe|elf|bin|dat|wasm|smf|olean|spv|metallib|dtb|rdc|pdb|ico|icns|rgba|yuv|raw|frame|mov|mp4|m4s|webm|mp3|wav|ogg|gz|xz|zst|bz2|zip|tar|spk|compressed|lzma2|sqlite|sqlite-wal|sqlcipher4|vc3|db|ttf|otf|woff2?|pdf)"?$'
+# Never judged by lines: a replaced reference picture is no rewind.
+IMAGE_RE='\.(png|jpe?g|webp|gif|bmp|ppm)"?$'
 
 RANGE=
 EXPECT=
@@ -226,7 +235,14 @@ while [ $# -gt 0 ]; do
 done
 
 LC_ALL=C
-export LC_ALL
+# Judge the recorded objects, not a local `git replace`.
+GIT_NO_REPLACE_OBJECTS=1
+# Attributes of the candidate are not read (needs git 2.41, checked below).
+GIT_ATTR_SOURCE=$EMPTY_TREE
+export LC_ALL GIT_NO_REPLACE_OBJECTS GIT_ATTR_SOURCE
+# Git prints a name with special bytes as "src/\303\251.spl". That form is one
+# line without a raw tab and unique, so it is the key everywhere here.
+case $SCOPE_RE in ^*) SCOPE_RE='^"?('"${SCOPE_RE#^}"')' ;; esac
 
 TMPROOT=
 cleanup() { [ -n "$TMPROOT" ] && [ -d "$TMPROOT" ] && rm -rf "$TMPROOT"; }
@@ -236,6 +252,14 @@ die_error() {
     printf 'ERROR — nothing was checked (%s)\n' "$1"
     exit 2
 }
+
+command -v git >/dev/null 2>&1 || die_error "git is not on PATH"
+# An older git ignores GIT_ATTR_SOURCE without a word. The required job has a
+# new one; a push from an older host is scanned with what its git can do.
+if ! git --attr-source="$EMPTY_TREE" version >/dev/null 2>&1; then
+    [ "${GITHUB_ACTIONS:-}" != true ] || die_error "git 2.41 or newer is needed, this is $(git --version 2>/dev/null)"
+    echo "NOTE — $(git --version 2>/dev/null) is older than 2.41: for files of the binary types this scan follows the .gitattributes of the checkout; the required job scans again without them"
+fi
 
 # Count lines in a file, 0 when it does not exist.
 # NOT `grep -c . f || echo 0`: `grep -c` PRINTS 0 and EXITS 1 on no match, so
@@ -348,6 +372,20 @@ prefetch_blobs() {
     return 0
 }
 
+# recorded_parents <repo> <work> < commits: `commit parent...` as the commit
+# objects record them. A shallow boundary or a graft hides parents from git;
+# such a commit would read as a root commit with nothing to lose, or end the
+# window early. It is named in $2/cut and the scan is an ERROR.
+recorded_parents() {
+    git -C "$1" rev-list --no-walk=unsorted --parents --pretty=raw --stdin > "$2/raw-commits" 2>/dev/null || return 1
+    # Message lines are indented, so only the object header matches.
+    awk -v cut="$2/cut" '
+        function flush() { if (id != "") { print id recorded; if (recorded != shown) print id > cut } }
+        /^commit / { flush(); id = $2; recorded = shown = ""; for (i = 3; i <= NF; i++) shown = shown " " $i; next }
+        /^parent / { recorded = recorded " " $2 }
+        END { flush() }' "$2/raw-commits" && [ ! -e "$2/cut" ]
+}
+
 # list_contributors <repo> <work>: from $2/commits and $2/extra write
 #   short                `commit abbreviation` for the messages
 #   pairs                `commit parent` for every edge the scan judges
@@ -360,7 +398,7 @@ prefetch_blobs() {
 # returns 1 and the scan is an ERROR.
 list_contributors() {
     _lc_repo=$1; _lc=$2/contributor
-    git -C "$_lc_repo" rev-list --no-walk=unsorted --parents --stdin < "$2/commits" > "$_lc/commits" 2>/dev/null &&
+    recorded_parents "$_lc_repo" "$2" < "$2/commits" > "$_lc/commits" &&
         { awk 'NF > 1 { print $1 " " $2 }' "$_lc/commits" && tr '\t' ' ' < "$2/extra"; } > "$2/pairs" || return 1
     while read -r _ _lc_p; do
         [ ! -f "$2/window/$_lc_p" ] || continue
@@ -373,7 +411,7 @@ list_contributors() {
     [ -s "$_lc/all" ] || { prefetch_blobs "$_lc_repo" "$2"; : > "$_lc/parents"; : > "$_lc/files"; return 0; }
     # The first parent only, given on stdin: a merge is one ordinary diff.
     sort -u "$_lc/all" > "$_lc/ids" &&
-        git -C "$_lc_repo" rev-list --no-walk=unsorted --parents --stdin < "$_lc/ids" > "$_lc/edges" 2>/dev/null &&
+        recorded_parents "$_lc_repo" "$2" < "$_lc/ids" > "$_lc/edges" &&
         awk '{ print (NF > 1) ? $1 " " $2 : $1 }' "$_lc/edges" > "$_lc/stdin" || return 1
     # Before the first command that reads blobs, which is the next one.
     prefetch_blobs "$_lc_repo" "$2"
@@ -438,7 +476,11 @@ scan() {
     _ncommits=0
     _nrewinds=0
     if ! list_contributors "$_repo" "$_work"; then
-        echo "SCANERROR" > "$TMPROOT/result"
+        if [ -s "$_work/cut" ]; then
+            echo "HISTORYCUT $(head -n 1 "$_work/cut")" > "$TMPROOT/result"
+        else
+            echo "SCANERROR" > "$TMPROOT/result"
+        fi
         return 0
     fi
     : > "$_work/findings"
@@ -503,7 +545,7 @@ blob_lines() {
             : > "$BLOB_LINES"
             return 0
         fi
-        sed 's/[ 	]*$//' "$_work/blob/$_sha.raw" | grep -v '^$' | sort -u > "$_work/blob/$_sha" 2>/dev/null
+        sed 's/[ 	]*$//; /^$/d' "$_work/blob/$_sha.raw" | sort -u > "$_work/blob/$_sha" 2>/dev/null
         rm -f "$_work/blob/$_sha.raw"
     fi
     BLOB_LINES=$_work/blob/$_sha
@@ -578,16 +620,37 @@ load_blobs() {
     done < "$_lb.ok"
 }
 
-# added_lines REPO LIST OUT [-M] < NUL-separated paths: append to OUT the
-# zero-context diffs of the `ancestor parent` rows in LIST, for those paths
-# only: an ancestor that also churns thousands of out-of-scope files can never
-# produce a giant diff here. (xargs, because diff-tree has no
-# --pathspec-from-file; it may split the paths over several runs.)
+# nul_names FILE OUT: the names git printed, one per line, as NUL-separated
+# real names. A quoted name is a printf format once % and \" are rewritten.
+nul_names() {
+    {
+        grep -v '^"' "$1" | tr '\n' '\0'
+        grep '^"' "$1" | sed 's/^"//; s/"$//; s/%/%%/g; s/\\"/\\042/g' |
+            while IFS= read -r _nn; do printf "$_nn\0"; done
+    } > "$2"
+    [ -s "$1" ] && [ "$(tr -dc '\0' < "$2" | wc -c)" -eq "$(nlines "$1")" ]
+}
+
+# added_lines REPO LIST NAMES OUT [-M]: append to OUT the zero-context diffs of
+# the `ancestor parent` rows in LIST, for the paths in NAMES only: an ancestor
+# that also churns thousands of out-of-scope files can never produce a giant
+# diff here. (xargs, because diff-tree has no --pathspec-from-file; it may
+# split the paths over several runs.) Pictures are not diffed, git decides
+# by content for BINARY_RE files, and the rest is diffed as text whatever it holds.
 added_lines() {
-    ( cd "$1" && GIT_LITERAL_PATHSPECS=1 xargs -0 sh -c '
-        list=$0; ren=$1; shift
-        git diff-tree --stdin --root -r -p -U0 --no-color "$ren" --format=//%H -- "$@" < "$list"' \
-        "$2" "${4:---no-renames}" 2>/dev/null ) >> "$3"
+    for _al_as in --text --no-ext-diff; do
+        if [ "$_al_as" = --text ]; then
+            grep -ivE "$BINARY_RE" "$3" | grep -ivE "$IMAGE_RE"
+        else
+            grep -iE "$BINARY_RE" "$3"
+        fi > "$3.part"
+        [ -s "$3.part" ] || continue
+        nul_names "$3.part" "$3.part0" || return 1
+        ( cd "$1" && GIT_LITERAL_PATHSPECS=1 xargs -0 sh -c '
+            list=$0; ren=$1; as=$2; shift 2
+            git diff-tree --stdin --root -r -p -U0 --no-color "$as" "$ren" --format=//%H -- "$@" < "$list"' \
+            "$2" "${5:---no-renames}" "$_al_as" < "$3.part0" 2>/dev/null ) >> "$4" || return 1
+    done
 }
 
 # scan_commit REPO C WORK PARENT [TREE]: judge C against PARENT, C's first
@@ -624,8 +687,6 @@ scan_commit() {
                 (new_mode == "160000" || new_mode == "000000")) next
             src = $2
             dst = ($3 != "") ? $3 : $2
-            # A name git quotes is not looked up: such a target counts as absent.
-            if (dst ~ /^"/) gsub(/./, "0", a[4])
             print src "\t" dst "\t" old_mode "\t" new_mode "\t" a[3] "\t" a[4]
         }' "$_c/raw" 2>/dev/null > "$_c/pairs"
     grep -E "$SCOPE_RE" "$_c/pairs" 2>/dev/null | grep -Ev "$EXCLUDE_RE" > "$_c/scoped" || true
@@ -693,25 +754,29 @@ scan_commit() {
     : > "$_c/detail"
     : > "$_c/xdiff"
     if [ -f "$_c/batch" ]; then
-        sort -u "$_c/paths" | tr '\n' '\0' > "$_c/paths0" && [ -s "$_c/paths0" ] || return 1
-        added_lines "$_repo" "$_c/batch" "$_c/xdiff" < "$_c/paths0" || : > "$_work/readfail"
+        sort -u "$_c/paths" > "$_c/names" || return 1
+        added_lines "$_repo" "$_c/batch" "$_c/names" "$_c/xdiff" || : > "$_work/readfail"
     fi
     for _own in "$_c"/own.*; do
         [ -f "$_own" ] || continue
-        tr '\n' '\0' < "$_c/ownpaths.${_own##*.}" > "$_c/paths0" && [ -s "$_c/paths0" ] || return 1
-        added_lines "$_repo" "$_own" "$_c/xdiff" -M < "$_c/paths0" || : > "$_work/readfail"
+        added_lines "$_repo" "$_own" "$_c/ownpaths.${_own##*.}" "$_c/xdiff" -M || : > "$_work/readfail"
     done
     # Lines each ancestor added, per candidate file: `n<TAB>path<TAB>line`,
-    # the line cut at its first tab.
+    # the line cut at its first tab. A `+++` line is a file header only before
+    # the first hunk; git ends it in a tab when the name holds a space.
     awk '
         FILENAME == ARGV[1] { split($0, a, "\t"); no[a[2] "\t" a[3]] = a[1]; next }
         FILENAME == ARGV[2] { excused[$0] = 1; next }
         /^\/\// { x = substr($0, 3); f = ""; next }
-        /^diff --git / { f = ""; gitlink = 0; next }
+        /^diff --git / { f = ""; gitlink = 0; header = 1; next }
+        /^@@ / { header = 0; next }
         /^new file mode 160000$/ || /^index .* 160000$/ { gitlink = 1; next }
-        /^\+\+\+ b\// { f = substr($0, 7); if (!((x "\t" f) in no) || (f in excused)) f = ""; next }
-        /^\+\+\+ / { f = ""; next }
-        /^--- / { next }
+        header && /^\+\+\+ "?b\// {
+            f = substr($0, 5); sub(/\t$/, "", f); sub(/b\//, "", f)
+            if (!((x "\t" f) in no) || (f in excused)) f = ""
+            next
+        }
+        header { next }
         /^\+/ && f != "" && !gitlink {
             line = substr($0, 2); sub(/[ \t]*$/, "", line)
             if (line != "") { sub(/\t.*/, "", line); print no[x "\t" f] "\t" f "\t" line }
@@ -1433,6 +1498,9 @@ This reverts commit $_parent_sha."
         fi
     fi
 
+    run_history_cut_selftest
+    run_path_name_selftest
+    run_content_kind_selftest
     run_merge_ancestry_selftest || return 1
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
@@ -1441,6 +1509,126 @@ This reverts commit $_parent_sha."
     run_line_ending_selftest || return 1
     printf '  selftest: %s fixture(s) run, %s failure(s)\n' "$_ran" "$_fail"
     [ "$_fail" -eq 0 ]
+}
+
+# A commit whose recorded parents this clone does not show is no root commit.
+# The same six-file rewind, seen through clones cut at different places.
+run_history_cut_selftest() {
+    _hc=$_st/history-cut; mkfixture "$_hc"; mkdir -p "$_hc/src"
+    _hc_write() { for n in 1 2 3 4 5 6; do { gen_lines 50 base; [ -z "$1" ] || gen_lines 40 "$1"; } > "$_hc/src/f$n.spl"; done; }
+    _hc_write ""; fx_commit "$_hc" base
+    _hc_write feature; fx_commit "$_hc" "land a feature"
+    git -C "$_hc" tag landed
+    _hc_write ""; fx_commit "$_hc" "stale snapshot"
+    echo z > "$_hc/src/z.spl"; fx_commit "$_hc" "later commit"
+    git -C "$_hc" config uploadpack.allowFilter true
+    git -C "$_hc" config uploadpack.allowAnySHA1InWant true
+    _hc_tip=$(git -C "$_hc" rev-parse HEAD); _hc_base=$(git -C "$_hc" rev-parse landed)
+    _hc_case() { # <label> <repo> <expected result line>
+        scan "$2" "$_hc_base..$_hc_tip" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -q "$3" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] $1: wanted $3 ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _hc_case "whole history" "$_hc" '^EV_REWINDS=6$'
+    # Depth 1 and 2 cut inside the range, 3 at the end of the window.
+    for _hc_d in 1 2 3; do
+        git clone -q --no-checkout --filter=blob:none --depth="$_hc_d" "file://$_hc" "$_st/cut$_hc_d" >/dev/null 2>&1
+        _hc_case "clone of depth $_hc_d" "$_st/cut$_hc_d" '^HISTORYCUT '
+    done
+    # The same cut made by hand in a full clone: a graft, a replaced commit.
+    git clone -q --no-checkout "file://$_hc" "$_st/graft" >/dev/null 2>&1
+    mkdir -p "$_st/graft/.git/info" && git -C "$_st/graft" rev-parse "$_hc_tip~1" > "$_st/graft/.git/info/grafts"
+    _hc_case "grafted commit" "$_st/graft" '^HISTORYCUT '
+    git clone -q --no-checkout "file://$_hc" "$_st/replace" >/dev/null 2>&1
+    git -C "$_st/replace" replace --graft "$_hc_tip~1" >/dev/null 2>&1
+    _hc_case "replaced commit" "$_st/replace" '^EV_REWINDS=6$'
+    # A commit object without a parent line is a root, in the range too.
+    _hc_root=$(git -C "$_hc" commit-tree "$_hc_base^{tree}" -m root)
+    _hc_base=$_hc_tip; _hc_tip=$_hc_root
+    _hc_case "real root commit" "$_hc" '^EV_REWINDS=0$'
+}
+
+# Every file name is judged: git prints some of them quoted, and ends the
+# `+++` line of a name with a space in a tab.
+run_path_name_selftest() {
+    _pn_tab=$(printf '\t'); _pn_nl='
+'
+    _pn_case() { # <label> <prefix of the six names> <change> <expected rewinds>
+        _pn=$_st/name-$1; mkfixture "$_pn"; mkdir -p "$_pn/src"
+        _pn_write() { for n in 1 2 3 4 5 6; do { gen_lines 50 base; [ -z "$1" ] || { printf '++ b/src/other\n'; gen_lines 40 "$1"; }; } > "$_pn/$_pn_p$n.spl"; done; }
+        _pn_p=$2; mkdir -p "$(dirname "$_pn/${2}1")"
+        _pn_write ""; fx_commit "$_pn" base
+        _pn_write feature; fx_commit "$_pn" "land a feature"
+        case $3 in
+            rewind) _pn_write "" ;;
+            move) for n in 1 2 3 4 5 6; do mv "$_pn/$2$n.spl" "$_pn/$5$n.spl"; done ;;
+            remove) for n in 1 2 3 4 5 6; do rm "$_pn/$2$n.spl"; done ;;
+        esac
+        fx_commit "$_pn" "$3"
+        scan "$_pn" "HEAD~1..HEAD" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -qx "EV_REWINDS=$4" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] file names ($1): wanted $4 rewinds ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _pn_u=$(printf 'src/\303\251')
+    _pn_case plain src/a rewind 6
+    _pn_case space 'src/a b' rewind 6
+    _pn_case space-dir 'src/a dir/b' remove 6
+    _pn_case non-ascii "$_pn_u" rewind 6
+    _pn_case non-ascii-space "$_pn_u " remove 6
+    _pn_case glob 'src/[a]*?' rewind 6
+    if [ "${OS:-}" != Windows_NT ]; then # these names cannot exist there
+        _pn_case quote 'src/q"%s\101' rewind 6
+        _pn_case newline "src/n${_pn_nl}l" rewind 6
+        _pn_case tab "src/t${_pn_tab}b" remove 6
+    fi
+    _pn_case move-to-non-ascii src/a move 0 "$_pn_u"
+    _pn_case move-from-space 'src/a b' move 0 src/c
+}
+
+# Every file but the known binary types is judged, whatever it holds, and
+# attributes of the candidate are not read. Pictures and other binary files may be replaced.
+run_content_kind_selftest() {
+    _ck_case() { # <label> <ending> <head: text|nul> <attributes of the last commit> <NUL in the last commit> <expected rewinds>
+        _ck=$_st/kind-$1; mkfixture "$_ck"; mkdir -p "$_ck/src"
+        _ck_write() { for n in 1 2 3 4 5 6; do case $_ck_end in /*) mkdir -p "$_ck/src/f$n" ;; esac; { [ "$2" != nul ] || printf 'x\000y\n'; gen_lines 50 base; [ -z "$1" ] || gen_lines 40 "$1"; } > "$_ck/src/f$n$_ck_end"; done; }
+        _ck_end=$2
+        _ck_write "" "$3"; fx_commit "$_ck" base
+        _ck_write feature "$3"; fx_commit "$_ck" "land a feature"
+        [ -z "$4" ] || printf '%s\n' "$4" > "$_ck/.gitattributes"
+        _ck_write "" "$5"; fx_commit "$_ck" "replace"
+        scan "$_ck" "HEAD~1..HEAD" > /dev/null 2>&1; _ran=$((_ran + 1))
+        grep -qx "EV_REWINDS=$6" "$TMPROOT/result" 2>/dev/null ||
+            { echo "  [selftest FAIL] file kind ($1): wanted $6 rewinds ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1)); }
+    }
+    _ck_case attr-no-diff .spl text '* -diff' text 6
+    _ck_case attr-binary .spl text '*.spl binary' text 6
+    _ck_case nul-before .spl nul '' nul 6
+    _ck_case nul-before-and-attr .RS nul '* -diff' text 6
+    _ck_case nul-added .shs text '' nul 6
+    _ck_case nul-no-ending /CODEOWNERS nul '' nul 6
+    _ck_case nul-unlisted-ending .newtype nul '' nul 6
+    _ck_case nul-hook-name /pre-push nul '* -diff' nul 6
+    _ck_case png .png nul '' nul 0
+    _ck_case png-attr .png nul '*.png diff' nul 0
+    _ck_case ppm-without-nul .ppm text '' text 0
+    _ck_case other-binary .bin nul '' nul 0
+    if git --attr-source="$EMPTY_TREE" version > /dev/null 2>&1; then
+        _ck_case other-attr-no-diff .dat text '* -diff' text 6
+        _ck_case other-binary-attr .bin nul '*.bin diff' nul 0
+    fi
+    # A git without --attr-source: an error in the required job, else a note.
+    mkdir -p "$_st/old-git"
+    printf '#!/bin/sh\ncase "$1" in --attr-source*) exit 129 ;; esac\nexec "%s" "$@"\n' "$(command -v git)" > "$_st/old-git/git"
+    chmod +x "$_st/old-git/git"
+    for _ck_job in true ''; do
+        _ck_says=$(cd "$_ck" && PATH="$_st/old-git:$PATH" GITHUB_ACTIONS=$_ck_job sh "$SELF_PATH" --range HEAD~1..HEAD 2>&1); _ck_rc=$?
+        _ran=$((_ran + 1))
+        case "$_ck_job $_ck_rc $_ck_says" in
+            "true 2 ERROR — nothing was checked (git 2.41 or newer is needed"*) ;;
+            " 0 NOTE — "*"is older than 2.41"*"PASS — 1 commit(s) checked, 0 rewind(s)") ;;
+            *) echo "  [selftest FAIL] an old git, GITHUB_ACTIONS=$_ck_job: exit $_ck_rc: $_ck_says"; _fail=$((_fail + 1)) ;;
+        esac
+    done
 }
 
 run_merge_ancestry_selftest() {
@@ -1563,14 +1751,17 @@ fi
 
 if [ "$SELFTEST" -eq 1 ]; then
     echo "--- selftest ---"
+    # The fixtures fetch their own blobs, whatever the caller exports.
+    selftest_lazy=${GIT_NO_LAZY_FETCH-}
+    unset GIT_NO_LAZY_FETCH
     if ! run_selftest; then
         printf 'ERROR — nothing was checked (selftest failed; the guard is not trustworthy)\n'
         exit 2
     fi
+    [ -z "$selftest_lazy" ] || export GIT_NO_LAZY_FETCH="$selftest_lazy"
     echo "--- selftest passed ---"
 fi
 
-command -v git >/dev/null 2>&1 || die_error "git is not on PATH"
 REPO=$(git rev-parse --show-toplevel 2>/dev/null) \
     || die_error "not inside a git repository (cwd=$(pwd)); run this from a real clone"
 [ -n "$REPO" ] || die_error "not inside a git repository (cwd=$(pwd))"
@@ -1622,6 +1813,9 @@ if grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
     die_error "contributor cache I/O failed; the range scan is incomplete"
 fi
 
+_cut=$(sed -n 's/^HISTORYCUT //p' "$TMPROOT/result" 2>/dev/null)
+[ -z "$_cut" ] ||
+    die_error "the history of '$RANGE' is cut in this clone: commit $_cut records a parent that git does not show here (shallow clone or graft); fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
 if grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "this shallow clone cannot show whether a merge parent in '$RANGE' carries history of the range base; fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
 fi

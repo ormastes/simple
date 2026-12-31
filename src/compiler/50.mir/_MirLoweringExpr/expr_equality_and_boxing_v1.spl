@@ -970,6 +970,69 @@ impl MirLowering:
         if val any_hir_type = self.find_local_hir_type(local.id):
             match any_hir_type.kind:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    if not debug:
+                        # Bare `{x}` on an Any / generic T value: unwrap any
+                        # Option enum handle (enum_id == 1, e.g. `text?`, `[T]?`,
+                        # `Dict?` passed to bare `T`) to its bare payload or
+                        # `nil` (owner decision 2026-12-05), matching flattened
+                        # `i64?` and non-generic `{x}`. Debug `{x:?}` keeps
+                        # `rt_value_to_string` -> `Option::Some(..)` / `Option::None`.
+                        # Bug: native_generic_interpolation_shows_text_optional_box_2026-12-31
+                        val enum_id_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_enum_id"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val is_none_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_is_none"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_unwrap_or_self"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val render_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_value_to_string"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        var b_bare = self.builder
+                        val cur_word = b_bare.new_temp(MirType.i64())
+                        b_bare.emit_copy(cur_word, local)
+                        val bare_out = b_bare.new_temp(MirType.i64())
+                        val check_blk = b_bare.new_block(Some("interp_any_opt_check"))
+                        val opt_blk = b_bare.new_block(Some("interp_any_opt_is"))
+                        val unwrap_blk = b_bare.new_block(Some("interp_any_opt_unwrap"))
+                        val nil_blk = b_bare.new_block(Some("interp_any_opt_nil"))
+                        val render_blk = b_bare.new_block(Some("interp_any_opt_render"))
+                        val merge_blk = b_bare.new_block(Some("interp_any_opt_merge"))
+                        b_bare.terminate_goto(check_blk)
+                        b_bare.switch_to_block(check_blk)
+                        val eid_val = b_bare.emit_call(enum_id_op, [mir_operand_copy(cur_word)], MirType.i64()) ?? cur_word
+                        val opt_eid = b_bare.emit_const_int(1)
+                        val is_opt_handle = b_bare.emit_binop(MirBinOp.Eq, mir_operand_copy(eid_val), mir_operand_copy(opt_eid), MirType.bool())
+                        b_bare.terminate_if(mir_operand_copy(is_opt_handle), opt_blk, render_blk)
+                        b_bare.switch_to_block(opt_blk)
+                        val is_none_val = b_bare.emit_call(is_none_op, [mir_operand_copy(cur_word)], MirType.bool()) ?? is_opt_handle
+                        b_bare.terminate_if(mir_operand_copy(is_none_val), nil_blk, unwrap_blk)
+                        b_bare.switch_to_block(unwrap_blk)
+                        val next_word = b_bare.emit_call(unwrap_op, [mir_operand_copy(cur_word)], MirType.i64()) ?? cur_word
+                        val changed = b_bare.emit_binop(MirBinOp.Ne, mir_operand_copy(next_word), mir_operand_copy(cur_word), MirType.bool())
+                        b_bare.emit_copy(cur_word, next_word)
+                        b_bare.terminate_if(mir_operand_copy(changed), check_blk, render_blk)
+                        b_bare.switch_to_block(nil_blk)
+                        self.builder = b_bare
+                        val nil_seg = self.emit_interpolation_segment("nil")
+                        self.fresh_text_temps[nil_seg.id] = false
+                        var b_nil = self.builder
+                        b_nil.emit_copy(bare_out, nil_seg)
+                        b_nil.terminate_goto(merge_blk)
+                        b_nil.switch_to_block(render_blk)
+                        val plain_res = b_nil.emit_call(render_op, [mir_operand_copy(cur_word)], MirType.i64()) ?? cur_word
+                        b_nil.emit_copy(bare_out, plain_res)
+                        b_nil.terminate_goto(merge_blk)
+                        b_nil.switch_to_block(merge_blk)
+                        self.builder = b_nil
+                        self.mark_tagged_text_local(bare_out.id)
+                        return mir_operand_copy(bare_out)
                     val any_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_value_to_string"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -1221,19 +1284,7 @@ impl MirLowering:
                     self.error_fatal("cannot format value of non-text type `{bad_label}` as text", None)
                     return mir_operand_copy(self.emit_interpolation_segment("<{bad_label}>"))
         if is_char:
-            var b_char = self.builder
-            val wide_cp = b_char.emit_cast(mir_operand_copy(local), MirType.i64())
-            val char_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_char_from_code"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val char_res = b_char.emit_call(char_op, [mir_operand_copy(wide_cp)], MirType.i64())
-            self.builder = b_char
-            if val char_local = char_res:
-                self.mark_tagged_text_local(char_local.id)
-                self.fresh_text_temps[char_local.id] = true
-                return mir_operand_copy(char_local)
-            return mir_operand_copy(local)
+            return mir_operand_copy(self.char_as_text_v1(local))
         if not (is_bool or is_float or is_u64 or is_numeric):
             return mir_operand_copy(local)
         val render_fn = if is_bool: "rt_raw_bool_to_string" elif is_f32: "rt_raw_f32_to_string" elif is_float: "rt_raw_f64_to_string" elif is_u64: "rt_raw_u64_to_string" else: "rt_raw_i64_to_string"
@@ -2348,6 +2399,33 @@ impl MirLowering:
                 return handle
         self.box_runtime_value(value)
 
+    me char_as_text_v1(local: LocalId) -> LocalId:
+        """The one-letter text of an unboxed `char`, as a tagged fresh handle."""
+        var b = self.builder
+        val wide = b.emit_cast(mir_operand_copy(local), MirType.i64())
+        val from_code = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_char_from_code"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val made = b.emit_call(from_code, [mir_operand_copy(wide)], MirType.i64())
+        self.builder = b
+        if val text_local = made:
+            self.mark_tagged_text_local(text_local.id)
+            self.fresh_text_temps[text_local.id] = true
+            return text_local
+        local
+
+    me char_in_text_slot_v1(local: LocalId, declared: HirType) -> LocalId:
+        """A `char` (`s[i]`) on its way into a slot declared as `text` or `text?`: its text.
+        The slot took the code point for a text handle, so `==` and the order
+        operators on it were silently wrong.
+        Bug: native_char_in_text_slot_wrong_value_2026-12-31"""
+        val wants_text = match declared.kind:
+            case HirTypeKind.Str: true
+            case HirTypeKind.Optional(present): present.kind == HirTypeKind.Str
+            case _: false
+        if wants_text and self.local_is_char_v1(local): self.char_as_text_v1(local) else: local
+
     me local_is_char_v1(local: LocalId) -> bool:
         if self.option_value_locals.contains(local.id) or self.local_declared_hir_type_is_optional(local.id):
             return false
@@ -2442,9 +2520,14 @@ impl MirLowering:
                 if target != None and target.kind == HirTypeKind.Char:
                     return true
             case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
-                val local = self.find_local(mir_expr_symbol_id_value(sym))
+                val sym_id = mir_expr_symbol_id_value(sym)
+                val local = self.find_local(sym_id)
                 if local.id >= 0:
                     return self.local_is_char_v1(local)
+                if self.global_symbol_ids.contains(sym_id):
+                    if val glob_sym = self.symbols.get_symbol_raw(sym_id):
+                        if val glob_ty = glob_sym.type_:
+                            return glob_ty.kind == HirTypeKind.Char
             case HirExprKind.Index(base, _):
                 if mir_text_index_char_enabled():
                     match base.kind:

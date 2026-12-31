@@ -1,0 +1,62 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Interpreter JIT Refusal Specification
+
+A pure-Simple binary links no JIT provider. Its interpreter still binds every
+`rt_jit_*` extern, with the refusal its C stub answers
+(`src/runtime/runtime_native.c`), so std.jit.sandboxed_jit reports a refused
+module and the caller stays in the interpreter tier. An unbound extern stopped
+the program instead.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+val UNAVAILABLE = "sandbox: no JIT provider in this runtime"
+
+fn call(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    interpreter_run_abi(name, "std.jit.sandboxed_jit", true, args, [])
+
+fn ints(count: i64) -> [Value]:
+    var args: [Value] = []
+    for index in 0..count:
+        args.push(Value.Int(1))
+    args
+
+describe "Interpreter JIT externs without a provider":
+    it "answers every entry with the refusal of its C stub":
+        # @req REQ-SSPEC-COMPILER
+        step("handles, statuses and counts")
+        expect(call("rt_jit_create", [])).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_create_for_target", [Value.String("x86_64")])).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_create", [Value.String("")])).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_set_budget", ints(4))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_arg_i64", ints(2))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_invoke", ints(2))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_cleanup", ints(1))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_cleanup", ints(1))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_call_i64", ints(3))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_call_void", ints(2))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_ir_function_count", ints(2))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_entry_count", ints(3))).to_equal(Some(Ok(Value.Int(-1))))
+        expect(call("rt_jit_sandbox_result_i64", ints(1))).to_equal(Some(Ok(Value.Int(0))))
+        expect(call("rt_jit_sandbox_steps_used", ints(1))).to_equal(Some(Ok(Value.Int(0))))
+        step("no function exists")
+        expect(call("rt_jit_has_function", ints(2))).to_equal(Some(Ok(Value.Bool(false))))
+        expect(call("rt_jit_sandbox_has_function", ints(2))).to_equal(Some(Ok(Value.Bool(false))))
+        step("compilation answers a reason, never the empty success text")
+        expect(call("rt_jit_compile_source", ints(2))).to_equal(Some(Ok(Value.String(UNAVAILABLE))))
+        expect(call("rt_jit_sandbox_compile", ints(3))).to_equal(Some(Ok(Value.String(UNAVAILABLE))))
+        expect(call("rt_jit_compile_ir", ints(4))).to_equal(Some(Ok(Value.String(UNAVAILABLE))))
+        expect(call("rt_jit_sandbox_error", ints(1))).to_equal(Some(Ok(Value.String(UNAVAILABLE))))
+        expect(call("rt_jit_backend_name", ints(1))).to_equal(Some(Ok(Value.String(UNAVAILABLE))))
+        expect(call("rt_jit_call_desc", ints(5))).to_equal(Some(Ok(Value.Array([]))))
+
+    it "rejects a wrong argument count and leaves an unknown entry unbound":
+        # @req REQ-SSPEC-COMPILER
+        match call("rt_jit_sandbox_create", []):
+            case Some(Err(error)): expect(error.message).to_equal("rt_jit_sandbox_create takes 1 argument(s)")
+            case _: expect("no error").to_equal("an arity error")
+        expect(call("rt_jit_not_an_entry", [])).to_equal(None)

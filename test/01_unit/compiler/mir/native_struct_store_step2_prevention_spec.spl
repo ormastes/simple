@@ -1,0 +1,315 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+# Step Two struct-store refill and release prevention spec
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Guards every soundness boundary of Step Two (zero UAF, zero double-free, zero
+false aliasing) under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+- early returns before `Let` and after `f = e`
+- returning the refill-owned local `f` itself (or holder `h`) does NOT free the returned block
+- returning `f` through a boxed `S?` or `any` stands down from exit-free
+- returning `#deep` nested struct and struct-with-list keeps inner struct / list live
+- aliased, captured, and passed-to-callee locals stand down from refill
+- `#deep` structs whose nested struct or list is replaced or read as a whole stand down
+- class fields stay reference-shared
+- transient memory scopes with `#deep` structs never double-free
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SL:
+    xs: [i64]
+    n: i64
+
+class Keep:
+    var s: S
+
+fn look(x: S) -> i64: x.a
+fn look_list(xs: [i64]) -> i64: xs.len()
+
+fn aliased_local(e: S) -> i64:
+    var f = S(a: 0, b: 0)
+    f = e
+    val g = f
+    f = S(a: 9, b: 9)
+    g.a + f.a
+
+fn passed_local(e: S) -> i64:
+    var f = S(a: 0, b: 0)
+    f = e
+    look(f)
+
+fn captured_local(e: S) -> i64:
+    var f = S(a: 0, b: 0)
+    val c = \: f.a
+    f = e
+    c() + f.b
+
+fn deep_inner_replaced(p: H, other: S) -> i64:
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    q = p
+    q.s = other
+    q.s.a
+
+fn deep_inner_read_whole(p: H) -> i64:
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    q = p
+    val snap = q.s
+    q = p
+    snap.a + q.s.b
+
+fn deep_list_passed(p: SL) -> i64:
+    var q = SL(xs: [0], n: 0)
+    q = p
+    look_list(q.xs)
+
+fn deep_list_replaced(p: SL, alt: [i64]) -> i64:
+    var q = SL(xs: [0], n: 0)
+    q = p
+    q.xs = alt
+    q.xs.len()
+
+fn return_optional(e: S, flag: bool) -> S?:
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = 7
+    if flag:
+        return None
+    f
+
+fn class_field_shared(e: S) -> i64:
+    var k = Keep(s: S(a: 0, b: 0))
+    var alias = k
+    k.s = e
+    k.s.a = 9
+    alias.s.a
+
+fn main() -> i64: 0
+"""
+
+fn lower_prevention_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "prev2.spl", "prev2", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("prev2.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["prev2"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "prev2")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn prev_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "prev2." + fn_name:
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+val PREV_MIR = lower_prevention_aot(PREVENTION_MIR_SOURCE)
+
+val PREVENTION_NATIVE_PROGRAM = r"""extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SL:
+    xs: [i64]
+    n: i64
+
+class Keep:
+    var s: S
+
+fn opened() -> bool: rt_transient_array_scope_begin()
+fn closed() -> bool: rt_transient_array_scope_end()
+
+fn early_return_before_and_after(mode: i64, e: S) -> i64:
+    if mode < 0:
+        return -1
+    var f = S(a: 0, b: 0)
+    if mode == 0:
+        return f.a + 10
+    f = e
+    f.a = 42
+    if mode == 1:
+        return f.a + f.b
+    f = S(a: 7, b: 8)
+    f.a + f.b
+
+fn pick_return_self_or_other(give_f: bool, e: S) -> S:
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = 55
+    if not give_f:
+        return S(a: 99, b: 88)
+    f
+
+fn make_holder_or_other(give_h: bool, e: S) -> H:
+    var h = H(s: S(a: 0, b: 0), n: 1)
+    h.s = e
+    h.s.a = 33
+    if not give_h:
+        return H(s: S(a: 77, b: 66), n: 2)
+    h
+
+fn return_optional(e: S, flag: bool) -> S?:
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = 71
+    if flag:
+        return None
+    f
+
+fn pick_deep_nested(give_q: bool, p: H) -> H:
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    q = p
+    q.s.a = 44
+    if not give_q:
+        return H(s: S(a: 11, b: 22), n: 3)
+    q
+
+fn pick_deep_list(give_q: bool, p: SL) -> SL:
+    var q = SL(xs: [0], n: 0)
+    q = p
+    q.xs.push(88)
+    q.xs[0] = 77
+    if not give_q:
+        return SL(xs: [5, 6], n: 9)
+    q
+
+fn loop_local_let(e: S) -> i64:
+    var t = 0
+    var i = 0
+    while i < 200:
+        var f = S(a: 0, b: 0)
+        f = e
+        f.a = i
+        t = t + f.a + f.b
+        i = i + 1
+    t
+
+fn class_shared_check() -> i64:
+    var e = S(a: 1, b: 2)
+    var k = Keep(s: S(a: 0, b: 0))
+    var alias = k
+    k.s = e
+    k.s.a = 9
+    alias.s.a * 100 + alias.s.b * 10 + e.a
+
+fn deep_scope_left_behind() -> i64:
+    val b = opened()
+    var p = H(s: S(a: 3, b: 4), n: 5)
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    q = p
+    q.s.a = 9
+    val pl = SL(xs: [1, 2], n: 7)
+    var ql = SL(xs: [0], n: 0)
+    ql = pl
+    ql.xs.push(6)
+    val sum = p.s.a + q.s.a + q.s.b + q.n + pl.xs.len() + ql.xs.len() + ql.xs[2]
+    val e = closed()
+    val after = H(s: S(a: 10, b: 20), n: 30)
+    if b and e: sum + after.s.a else: -1
+
+fn main() -> i64:
+    val e = S(a: 1, b: 2)
+    print "early: {early_return_before_and_after(-1, e)} {early_return_before_and_after(0, e)} {early_return_before_and_after(1, e)} {early_return_before_and_after(2, e)}"
+    val r1 = pick_return_self_or_other(true, e)
+    val r2 = pick_return_self_or_other(false, e)
+    print "pick_s: {r1.a} {r1.b} {r2.a} {r2.b} {e.a}"
+    val h1 = make_holder_or_other(true, e)
+    val h2 = make_holder_or_other(false, e)
+    print "pick_h: {h1.s.a} {h1.s.b} {h2.s.a} {h2.s.b} {e.a}"
+    val o1 = return_optional(e, false)
+    val o2 = return_optional(e, true)
+    val o1_a = if val s = o1: s.a else: -1
+    val o2_a = if val s = o2: s.a else: -1
+    print "opt: {o1_a} {o2_a} {e.a}"
+    val ph = H(s: S(a: 5, b: 6), n: 7)
+    val d1 = pick_deep_nested(true, ph)
+    val d2 = pick_deep_nested(false, ph)
+    print "deep_h: {d1.s.a} {d1.s.b} {d2.s.a} {d2.s.b} {ph.s.a}"
+    val psl = SL(xs: [10, 20], n: 4)
+    val l1 = pick_deep_list(true, psl)
+    val l2 = pick_deep_list(false, psl)
+    print "deep_sl: {l1.xs[0]} {l1.xs[2]} {l1.xs.len()} {l2.xs[0]} {l2.xs.len()} {psl.xs[0]} {psl.xs.len()}"
+    print "loop_local: {loop_local_let(e)}"
+    print "class_shared: {class_shared_check()}"
+    print "deep_scope: {deep_scope_left_behind()} {deep_scope_left_behind()}"
+    0
+"""
+
+val PREVENTION_NATIVE_EXPECTED = """early: -1 10 44 15
+pick_s: 55 2 99 88 1
+pick_h: 33 2 77 66 1
+opt: 71 -1 1
+deep_h: 44 6 11 22 5
+deep_sl: 77 88 3 5 2 10 2
+loop_local: 20300
+class_shared: 921
+deep_scope: 42 42
+"""
+
+describe "Step Two struct-store safety stand-downs (MIR)":
+    it "refuses aliased, passed-to-callee, and captured locals":
+        for name in ["aliased_local", "passed_local", "captured_local"]:
+            expect(prev_has_label(PREV_MIR, name, "struct_refill_own")).to_equal(false)
+            expect(prev_has_label(PREV_MIR, name, "struct_deep_refill")).to_equal(false)
+            expect(prev_has_label(PREV_MIR, name, "struct_refill_exit_free")).to_equal(false)
+
+    it "refuses deep refill when inner struct or list field is replaced, read whole, or passed to a call":
+        for name in ["deep_inner_replaced", "deep_inner_read_whole", "deep_list_passed", "deep_list_replaced"]:
+            expect(prev_has_label(PREV_MIR, name, "struct_deep_refill")).to_equal(false)
+            expect(prev_has_label(PREV_MIR, name, "struct_refill_exit_free")).to_equal(false)
+
+    it "stands down from exit-free when returning through an Optional wrapper":
+        expect(prev_has_label(PREV_MIR, "return_optional", "struct_refill_own")).to_equal(true)
+        expect(prev_has_label(PREV_MIR, "return_optional", "struct_refill_exit_free")).to_equal(false)
+
+    it "never refills a class field":
+        expect(prev_has_label(PREV_MIR, "class_field_shared", "struct_refill_own")).to_equal(false)
+        expect(prev_has_label(PREV_MIR, "class_field_shared", "struct_refill_exit_free")).to_equal(false)
+
+describe "Step Two struct-store soundness under SIMPLE_MEM_HARDEN=1":
+    it "survives early returns, returned locals/holders/optionals/deep structs, loop-local lets, class sharing, and transient scopes":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        expect(native_program_output(PREVENTION_NATIVE_PROGRAM, "struct_store_step2_prevention")).to_equal(PREVENTION_NATIVE_EXPECTED)

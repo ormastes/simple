@@ -374,6 +374,38 @@ impl MirLowering:
             case _: ()
         value
 
+    fn local_has_explicit_annotation_v1(symbol_id: i64, is_unannotated_hir_type: bool) -> bool:
+        """True when a Let binding had a written `: T` annotation rather than an
+        HIR-inferred or synthesized fallback type."""
+        if is_unannotated_hir_type:
+            return false
+        if self.local_annotation_provenance.contains_key(symbol_id):
+            return self.local_annotation_provenance[symbol_id]
+        true
+
+    me float_to_int_slot_local_v1(value: LocalId, declared: HirType) -> LocalId:
+        """Convert a float value (`f32`/`f64`) entering a declared integer slot
+        (`i8`..`i64`, `u8`..`u64`) via MIR `Cast` (`fptosi`/`fptoui`, truncating
+        toward zero) instead of keeping float bits or bitcasting them into an
+        integer field word. A one-letter text (`t[i]`) entering a declared `char`
+        becomes its code point.
+        Bug: native_float_into_declared_integer_keeps_fraction_2026_12_31"""
+        if declared.kind == HirTypeKind.Char and self.local_is_str(value):
+            return self.coerce_local_to_char_v1(value, declared.span)
+        if not self.local_is_float(value):
+            return value
+        if self.exists_scalar_word_locals.contains(value.id):
+            return value
+        match declared.kind:
+            case HirTypeKind.Int(_, _):
+                val target_mir = self.lower_type(declared)
+                var cast_builder = self.builder
+                val converted = cast_builder.emit_cast(mir_operand_copy(value), target_mir)
+                self.builder = cast_builder
+                return converted
+            case _: ()
+        value
+
     me f32_slot_local_v1(value: LocalId, declared: HirType) -> LocalId:
         """An f64 value on its way into an f32 field is rounded to f32, as
         every other f32 store does. The field keeps float bits in its word:
@@ -668,7 +700,10 @@ impl MirLowering:
         self.int_like_value_v1(target, value)
 
     me lower_assigned_u64_array_lit_v1(target: HirExpr, value: HirExpr) -> LocalId?:
-        """`acc = []` or `h.words = [1u64]` for a target declared `[u64]`."""
+        """`acc = []`, `self.m = []`, or `h.words = [1u64]` for a target declared
+        `[f64]`, `[u8]`, or `[u64]` builds packed element storage matching a
+        typed local declaration.
+        Bug: native_float_array_literal_in_constructor_is_boxed_2026_12_31"""
         match value.kind:
             case HirExprKind.ArrayLit(_, _): ()
             case _: return None
@@ -678,6 +713,11 @@ impl MirLowering:
             case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): declared = self.receiver_declared_type(target)
             case _: ()
         if val slot_type = declared:
+            val float_value = hir_float_collection_literal(value, slot_type)
+            if val packed_f64 = self.lower_packed_f64_array_lit_v1(float_value, slot_type):
+                return Some(packed_f64)
+            if val packed_u8 = self.lower_packed_u8_array_lit_v1(value, slot_type):
+                return Some(packed_u8)
             return self.lower_packed_u64_array_lit_v1(value, slot_type)
         None
 
@@ -1020,7 +1060,19 @@ impl MirLowering:
         self.outside_function_body = true
         val typed: HirExpr = if self.slot_holds_function_v1(declared) or self.slot_holds_any_key_dict_v1(declared) or self.slot_holds_u64_array_v1(declared): self.int_slot_value_v1(value, declared) else: value
         # `val G = if c: K else: nil` is a `T?` whose arms make the option.
-        val plain = if hir_type_is_scalar_option_v1(declared): self.lower_expr_for_slot(typed, declared) else: self.lower_expr(typed)
+        var adapted_outside_fn: LocalId? = None
+        match declared.kind:
+            case HirTypeKind.Function(_, _, _):
+                adapted_outside_fn = self.adapt_erased_typeparam_callable_local_v1(typed, declared)
+            case _: ()
+        val plain = if adapted_outside_fn.?:
+            adapted_outside_fn ?? LocalId(id: 0)
+        elif hir_type_is_scalar_option_v1(declared):
+            self.lower_expr_for_slot(typed, declared)
+        elif declared.kind == HirTypeKind.Char:
+            self.lower_expr_for_char_slot_v1(typed)
+        else:
+            self.lower_expr(typed)
         val lowered = self.module_slot_value_v1(plain, declared)
         self.outside_function_body = caller
         lowered
@@ -1034,7 +1086,12 @@ impl MirLowering:
         if hir_type_is_plain_scalar(declared):
             if val known = self.find_local_hir_type(value.id):
                 if self.local_needs_erased_decode(value.id, known): return self.decode_erased_word_v1(value, self.lower_type(declared), true)
+            val scalar_converted = self.float_to_int_slot_local_v1(value, declared)
+            if scalar_converted.id != value.id:
+                return scalar_converted
         match declared.kind:
+            case HirTypeKind.Char:
+                return self.coerce_local_to_char_v1(value, declared.span)
             case HirTypeKind.Str:
                 # The word of a generic result is the text handle; only its type
                 # is missing, and the module slot is typed after it.
@@ -1720,6 +1777,9 @@ impl MirLowering:
                         match value.kind:
                             case HirExprKind.Lambda(_, _, _): return self.lower_expr_for_slot(value, present)
                             case _:
+                                val adapted_opt_fn: LocalId? = self.adapt_erased_typeparam_callable_local_v1(value, present)
+                                if adapted_opt_fn.?:
+                                    return adapted_opt_fn ?? LocalId(id: 0)
                                 if self.bound_untyped_lambda_symbol_v1(value, present) >= 0:
                                     return self.lower_expr_for_slot(value, present)
                 case _: ()
@@ -1827,6 +1887,10 @@ impl MirLowering:
                     thread_match_slot = true
                 case HirTypeKind.Tuple(_):
                     if self.native_trait_tuple_has_slot(declared):
+                        thread_cond_slot = true
+                        thread_match_slot = true
+                case HirTypeKind.Function(_, _, _):
+                    if lambda_abi_type_resolved(declared):
                         thread_cond_slot = true
                         thread_match_slot = true
                 case _: ()

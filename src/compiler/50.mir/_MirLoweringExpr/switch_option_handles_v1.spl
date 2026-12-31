@@ -614,6 +614,7 @@ impl MirLowering:
         var is_scalar = false
         var is_float = false
         var is_bool = false
+        var is_str = false
         match dst_inner.kind:
             case HirTypeKind.Int(_, _):
                 decode_type = self.lower_type(dst_inner)
@@ -628,6 +629,10 @@ impl MirLowering:
                 is_scalar = true
             case HirTypeKind.Char:
                 decode_type = MirType(kind: MirTypeKind.Char)
+                is_scalar = true
+            case HirTypeKind.Str:
+                decode_type = self.bootstrap_text_type()
+                is_str = true
                 is_scalar = true
             case _: ()
         if not is_scalar:
@@ -675,6 +680,8 @@ impl MirLowering:
         var d = self.builder
         if is_float:
             decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
+        elif is_str:
+            decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
         elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
             decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
         val enum_id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
@@ -682,15 +689,140 @@ impl MirLowering:
         val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
         d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
         val rebuilt = d.emit_call(ctor_op, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded)], MirType.i64())
-        if val rebuilt_local = rebuilt:
-            d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_local))
-        d.terminate_goto(merge_block)
-        d.switch_to_block(merge_block)
-        val merged = d.emit_load(mir_operand_copy(slot), MirType.i64())
         self.builder = d
+        if val rebuilt_local = rebuilt:
+            val tagged_rebuilt = self.tag_enum_construct_result(rebuilt_local)
+            var d_store = self.builder
+            d_store.emit_store(mir_operand_copy(slot), mir_operand_copy(tagged_rebuilt))
+            self.builder = d_store
+        var d_end = self.builder
+        d_end.terminate_goto(merge_block)
+        d_end.switch_to_block(merge_block)
+        val merged = d_end.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = d_end
         self.option_value_locals[merged.id] = true
         self.mark_runtime_value_local(merged.id)
         self.remember_local_hir_type(merged.id, option_type, 2, 0)
+        merged
+
+    me encode_option_handle_for_erased_param_field_v1(local: LocalId, source_inner_opt: HirType?, field_option_type: HirType) -> LocalId:
+        """Encode a concrete `Optional(S)` handle into an erased `Optional(T)`
+        handle whose `Some` payload is a tagged RuntimeValue word, matching
+        `Some(v)` inside generic code so `top: T?` fields on non-class-erased
+        generic types always hold a uniform representation.
+        Bug: native_generic_optional_field_from_param_word_2026-12-31"""
+        if self.nil_locals.contains(local.id) or self.option_none_locals.contains(local.id):
+            return local
+        var concrete_inner_opt: HirType? = source_inner_opt
+        if concrete_inner_opt == None:
+            if val local_hir = self.find_local_hir_type(local.id):
+                match local_hir.kind:
+                    case HirTypeKind.Optional(inner): concrete_inner_opt = Some(inner)
+                    case _: ()
+        if concrete_inner_opt == None:
+            return local
+        val concrete_inner: HirType = concrete_inner_opt.unwrap()
+        if self.hir_type_is_bare_type_param(concrete_inner) or self.hir_type_mentions_type_param(concrete_inner, self.symbols):
+            return local
+        var payload_mir = MirType.i64()
+        var needs_encode = false
+        var is_float = false
+        var is_u64 = false
+        var is_str = false
+        match concrete_inner.kind:
+            case HirTypeKind.Int(bits, signed):
+                payload_mir = self.lower_type(concrete_inner)
+                is_u64 = bits == 64 and not signed
+                needs_encode = true
+            case HirTypeKind.Float(_):
+                payload_mir = MirType.f64()
+                is_float = true
+                needs_encode = true
+            case HirTypeKind.Bool:
+                payload_mir = MirType.bool()
+                needs_encode = true
+            case HirTypeKind.Char:
+                payload_mir = MirType(kind: MirTypeKind.Char)
+                needs_encode = true
+            case HirTypeKind.Str:
+                payload_mir = self.bootstrap_text_type()
+                is_str = true
+                needs_encode = true
+            case _: ()
+        if not needs_encode:
+            return local
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val ctor_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_entry_alloc(MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(local))
+        val is_some_res = b.emit_call(is_some_op, [mir_operand_copy(local)], MirType.bool())
+        if is_some_res == None:
+            self.builder = b
+            return local
+        val some_block = b.new_block(Some("erased_opt_encode_some"))
+        val merge_block = b.new_block(Some("erased_opt_encode_merge"))
+        b.terminate_if(mir_operand_copy(is_some_res.unwrap()), some_block, merge_block)
+        b.switch_to_block(some_block)
+        val raw_res = b.emit_call(unwrap_op, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        if raw_res == None:
+            var b_abort = self.builder
+            b_abort.terminate_goto(merge_block)
+            b_abort.switch_to_block(merge_block)
+            self.builder = b_abort
+            return local
+        var raw_val = raw_res.unwrap()
+        var tagged_val = raw_val
+        if is_u64:
+            # emit_option_handle_with_disc already boxed u64 payloads as runtime values.
+            tagged_val = raw_val
+        elif is_float:
+            var bf = self.builder
+            val fval = bf.emit_bitcast(mir_operand_copy(raw_val), MirType.f64())
+            self.builder = bf
+            tagged_val = self.box_runtime_value(fval)
+        elif is_str:
+            var bs = self.builder
+            val sval = bs.emit_bitcast(mir_operand_copy(raw_val), payload_mir)
+            self.builder = bs
+            tagged_val = self.box_runtime_value(sval)
+        else:
+            if payload_mir.kind != MirTypeKind.I64:
+                var bi = self.builder
+                raw_val = bi.emit_cast(mir_operand_copy(raw_val), payload_mir)
+                self.builder = bi
+            tagged_val = self.box_runtime_value(raw_val)
+        var d = self.builder
+        val enum_id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(enum_id_i32, MirConstValue.Int(1), MirType(kind: MirTypeKind.I32))
+        val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+        val rebuilt = d.emit_call(ctor_op, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(tagged_val)], MirType.i64())
+        self.builder = d
+        if val rebuilt_local = rebuilt:
+            val tagged_rebuilt = self.tag_enum_construct_result(rebuilt_local)
+            var d_store = self.builder
+            d_store.emit_store(mir_operand_copy(slot), mir_operand_copy(tagged_rebuilt))
+            self.builder = d_store
+        var d_end = self.builder
+        d_end.terminate_goto(merge_block)
+        d_end.switch_to_block(merge_block)
+        val merged = d_end.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = d_end
+        self.option_value_locals[merged.id] = true
+        self.mark_runtime_value_local(merged.id)
+        self.remember_local_hir_type(merged.id, field_option_type, 2, 0)
         merged
 
     me emit_option_handle_with_disc(local: LocalId, option_type: HirType, disc: i64) -> LocalId:
@@ -1209,7 +1341,7 @@ impl MirLowering:
                 Some(self.decode_declared_enum_payload_slot(word, inner))
             case _: None
 
-    me option_non_scalar_payload_argument_v1(arg: HirExpr, local: LocalId, declared: HirType) -> LocalId:
+    me option_non_scalar_payload_argument_v1(arg: HirExpr, local: LocalId, declared: HirType, place_declared: bool = true) -> LocalId:
         """Call argument or typed binding of `T?` (text, array, slice, dict,
         or tuple) into a declared plain `T`: unwrap the Option box with
         rt_unwrap_or_self and decode the payload representation.
@@ -1221,7 +1353,10 @@ impl MirLowering:
         canonical Option box, so `sosix_env_set(..., previous)` or `take(arr)`
         passed the Option handle itself instead of the payload. A parameter
         declared `T?`, `Any`, `TypeParam`, or mismatching inner type keeps
-        `local` unchanged."""
+        `local` unchanged.
+        `place_declared` is false when `declared` is only the kind that was recorded
+        for a local: a `list` that starts as `[1, 2]` may take texts later."""
+        if place_declared: self.check_list_at_integer_list_v1(local, declared)
         val target_matches = match declared.kind:
             case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_): true
             case _: false

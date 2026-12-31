@@ -1,0 +1,123 @@
+# Prevention spec for seed_native_private_wildcard_global_write_is_local_2026-12-31
+#
+# Verifies that wildcard private global promotion keeps unreferenced private
+# globals out of HirModule::globals, fails closed on ambiguous two-glob imports,
+# rejects writes to immutable private `val`, ignores unrelated unimported
+# collisions, and preserves local/same-module shadowing and `export use` facades.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed native wildcard private global write prevention":
+    it "pins fail-closed ambiguity, immutability, facade, and shadowing regressions in Rust tests":
+        val loader_rs = file_read("src/compiler_rust/compiler/src/hir/lower/import_loader.rs")
+        val tests_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tests.rs")
+        val integ_rs = file_read("src/compiler_rust/compiler/tests/seed_native_private_wildcard_global_write.rs")
+        expect(loader_rs).to_contain("fn private_glob_import_keeps_public_symbols_only()")
+        expect(loader_rs).to_contain("fn private_glob_import_ambiguous_glob_fails_closed()")
+        expect(loader_rs).to_contain("fn private_glob_import_respects_shadowing_immutability_and_export_use()")
+        expect(loader_rs).to_contain("fn private_glob_import_selective_facade_does_not_leak_private_globals()")
+        expect(loader_rs).to_contain("fn private_glob_import_local_var_shadows_imported_val_and_freestanding_init_allowed()")
+        expect(tests_rs).to_contain("fn private_glob_import_does_not_acquire_native_ownership()")
+        expect(tests_rs).to_contain("fn private_glob_import_single_provider_data_binds_use_map_without_functions()")
+        expect(integ_rs).to_contain("fn wildcard_imported_private_global_ignores_unrelated_unimported_collision()")
+        expect(integ_rs).to_contain("fn ambiguous_wildcard_private_globals_fail_closed()")
+        expect(integ_rs).to_contain("fn immutable_wildcard_private_val_rejects_write()")
+        expect(integ_rs).to_contain("fn freestanding_runtime_initialized_val_global_builds_cleanly()")
+        expect(integ_rs).to_contain("fn selective_import_through_export_use_star_does_not_leak_private_globals()")
+        expect(integ_rs).to_contain("fn local_var_global_shadowing_imported_val_succeeds_in_native_and_jit()")
+        expect(integ_rs).to_contain("fn private_struct_in_wildcard_import_does_not_hijack_public_method_dispatch()")
+
+    it "runs native-build with unrelated collision, export use facade, and index-only write when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build/_lanez1_wildcard_priv_prev")
+            val owner_path = "build/_lanez1_wildcard_priv_prev/owner.spl"
+            val other_path = "build/_lanez1_wildcard_priv_prev/unrelated.spl"
+            val facade_path = "build/_lanez1_wildcard_priv_prev/facade.spl"
+            val filler_path = "build/_lanez1_wildcard_priv_prev/filler.spl"
+            val entry_path = "build/_lanez1_wildcard_priv_prev/main.spl"
+            val out_bin = "build/_lanez1_wildcard_priv_prev/prog"
+            val owner_src = "pub var _tab: Dict<text, i64> = " + "{}\npub fn owner_len() -> i64:\n    _tab.len()\n"
+            val other_src = "var _tab: Dict<text, i64> = " + "{}\npub fn other_len() -> i64:\n    _tab.len()\n"
+            val facade_src = "export use owner.*\n"
+            val filler_src = "use facade.*\npub fn put_entry():\n    _tab[\"k\"] = 7\n"
+            val entry_src = "use filler." + "{" + "put_entry" + "}\nuse owner." + "{" + "owner_len" + "}\nuse unrelated." + "{" + "other_len" + "}\nfn main():\n    put_entry()\n    print(owner_len().to_string() + \",\" + other_len().to_string())\n"
+            file_write(owner_path, owner_src)
+            file_write(other_path, other_src)
+            file_write(facade_path, facade_src)
+            file_write(filler_path, filler_src)
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_native = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+            val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+            env_set("SIMPLE_BOOTSTRAP", "1")
+            val (b_out, b_err, b_code) = process_run_bounded(seed_bin, [
+                "native-build", "--source", "build/_lanez1_wildcard_priv_prev",
+                "--entry-closure", "--entry", entry_path, "--output", out_bin
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev_native)
+            env_set("SIMPLE_BOOTSTRAP", prev_boot)
+            if b_code != 0:
+                print b_out
+                print b_err
+            expect(b_code).to_equal(0)
+            val (r_out, r_err, r_code) = process_run_bounded(out_bin, [], 30000, 65536)
+            file_delete(out_bin)
+            file_delete(entry_path)
+            file_delete(filler_path)
+            file_delete(facade_path)
+            file_delete(other_path)
+            file_delete(owner_path)
+            if r_code != 0:
+                print r_err
+            expect(r_code).to_equal(0)
+            expect(r_out.trim()).to_equal("1,0")
+
+            # Also verify selective import through `export use inner.*` does not leak `_tab`,
+            # local `var` global shadowing imported `val` is writable, and private `struct _Hidden`
+            # does not hijack `RealBox.tag()`.
+            dir_create_all("build/_lanez1_wildcard_priv_edge")
+            val e_inner = "build/_lanez1_wildcard_priv_edge/inner.spl"
+            val e_facade = "build/_lanez1_wildcard_priv_edge/facade.spl"
+            val e_types = "build/_lanez1_wildcard_priv_edge/mod_types.spl"
+            val e_main = "build/_lanez1_wildcard_priv_edge/main.spl"
+            val e_bin = "build/_lanez1_wildcard_priv_edge/prog"
+            file_write(e_inner, "var _tab: i64 = 100\nval SHARED_X: i64 = 1\npub fn some_public_fn() -> i64:\n    _tab\npub fn inner_shared() -> i64:\n    SHARED_X\n")
+            file_write(e_facade, "export use inner.*\n")
+            file_write(e_types, "struct _Hidden:\n    x: i64\nimpl _Hidden:\n    fn tag() -> i64:\n        999\npub struct RealBox:\n    x: i64\nimpl RealBox:\n    fn tag() -> i64:\n        42\npub fn make_box() -> RealBox:\n    RealBox(x: 1)\n")
+            val e_main_src = "use facade." + "{" + "some_public_fn, inner_shared" + "}\nuse mod_types.*\nvar SHARED_X: i64 = 2\nfn call_tag(obj) -> i64:\n    obj.tag()\nfn main():\n    _tab = 7\n    SHARED_X = 3\n    val b = make_box()\n    print(_tab.to_string() + \",\" + some_public_fn().to_string() + \",\" + SHARED_X.to_string() + \",\" + inner_shared().to_string() + \",\" + call_tag(b).to_string())\n"
+            file_write(e_main, e_main_src)
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+            env_set("SIMPLE_BOOTSTRAP", "1")
+            val (eb_out, eb_err, eb_code) = process_run_bounded(seed_bin, [
+                "native-build", "--source", "build/_lanez1_wildcard_priv_edge",
+                "--entry-closure", "--entry", e_main, "--output", e_bin
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev_native)
+            env_set("SIMPLE_BOOTSTRAP", prev_boot)
+            if eb_code != 0:
+                print eb_out
+                print eb_err
+            expect(eb_code).to_equal(0)
+            val (er_out, er_err, er_code) = process_run_bounded(e_bin, [], 30000, 65536)
+            file_delete(e_bin)
+            file_delete(e_main)
+            file_delete(e_types)
+            file_delete(e_facade)
+            file_delete(e_inner)
+            if er_code != 0:
+                print er_err
+            expect(er_code).to_equal(0)
+            expect(er_out.trim()).to_equal("7,100,3,1,42")
+        else:
+            val backend_rs = file_read("src/compiler_rust/compiler/src/codegen/common_backend.rs")
+            expect(backend_rs).to_contain("fn private_glob_import_cannot_fabricate_consumer_owner()")

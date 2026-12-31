@@ -1,0 +1,295 @@
+# @cover src/lib/nogc_async_mut/engine/render/renderer3d.spl 60%
+"""
+# Drawing 3D scenes and reading their cost
+
+## Purpose and audience
+Build a 3D scene, draw it and read the figures that tell where the time goes.
+This manual is for people who draw 3D scenes with the engine and want them fast.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/ui/graphics/engine/game_engine_2d3d_unification_plan_2026-06-12.md
+**Design:** doc/05_design/simple_3d_graph_ir.md
+**Research:** doc/01_research/ui/graphics/3d/game_engine_3d_integration.md
+
+## Operator workflow
+1. Put a camera, a light and meshes into a node store and a component registry.
+2. Draw with ForwardRenderer3D for Phong and unlit materials, or with
+   ReferenceRenderer3D for physically based ones.
+3. Read `vertices_shaded` and `pixels_tested`, or `pixels_shaded`, after a frame.
+4. Time a native build with test/05_perf/graphics_3d/bench_forward_reference_3d.spl.
+
+## Compatibility and limitations
+Both renderers run on the CPU, on one thread. So does the engine's Vulkan 3D
+backend, despite its name. To draw on the GPU use GpuForwardRenderer3D, see
+render_3d_gpu_spec.
+
+The figures count work. They are the same on every machine, so they show whether
+a change makes a scene cheaper, but not how many milliseconds a frame takes.
+Timings from an interpreted run say nothing about a compiled program.
+
+## Verification guidance and troubleshooting
+| You see | Reason | What to do |
+|---|---|---|
+| `vertices_shaded` near three times the triangle count | Triangles do not share vertices | Index the mesh so that neighbours use the same vertex |
+| `pixels_tested` far above the size of the image | Forward meshes cover each other | Use ReferenceRenderer3D, which shades only what is visible, or leave hidden meshes out |
+| `pixels_shaded` is 0 | Nothing is in front of the camera | The camera looks along +Z; check positions and the near plane |
+| An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
+"""
+# Lifecycle: doc/01_research/ui/graphics/3d/game_engine_3d_integration.md ;
+# doc/03_plan/ui/graphics/engine/game_engine_2d3d_unification_plan_2026-06-12.md ;
+# doc/04_architecture/ui/graphics/simple_3d_graph_ir.md ;
+# doc/05_design/simple_3d_graph_ir.md
+# @manual_section: Drawing and measuring
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Transform3D, Vec3}
+use std.common.engine.units.{Angle}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D, compute_aabb, create_cube, create_sphere, directional_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.nogc_async_mut.engine.render.post_process.{resolve_to_display}
+use std.nogc_async_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
+use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D}
+
+val SIZE: i64 = 48
+# A cleared pixel: black and opaque, packed as red, green, blue, alpha
+val EMPTY: i64 = 255
+val NO_PIXELS: i64 = 0
+val ONE_MESH: i64 = 1
+# Figures that the steps below quote
+val BALL_VERTICES: i64 = 325
+val THIN_TRIANGLE_PIXELS: i64 = 45
+
+class Scene:
+    nodes: NodeStore3D
+    components: ComponentRegistry3D
+    camera: NodeId
+
+fn camera_data() -> Camera3DData:
+    Camera3DData.perspective(Angle(radians: 1.0), 1.0, 0.1, 100.0)
+
+fn scene_with_camera_and_sun() -> Scene:
+    var nodes = NodeStore3D.create()
+    var components = ComponentRegistry3D.create()
+    val camera = nodes.create_node("camera")
+    components.attach(camera, Component3D.Camera(data: camera_data()))
+    val sun = nodes.create_node("sun")
+    components.attach(sun, Component3D.Light(data: directional_light(Vec3(x: 0.0, y: 0.0, z: 1.0), EngineColor.white(), 0.8)))
+    Scene(nodes: nodes, components: components, camera: camera)
+
+fn put_mesh(scene: Scene, mesh: MeshData, material: Material3D, at: Vec3):
+    val node = scene.nodes.create_node("mesh")
+    scene.nodes.set_position(node, at)
+    scene.components.attach(node, Component3D.Mesh(mesh: mesh, material: material))
+
+fn draw_forward(scene: Scene) -> ForwardRenderer3D:
+    var renderer = ForwardRenderer3D.create(SIZE, SIZE)
+    renderer.clear()
+    renderer.render_scene(scene.nodes, scene.components, scene.camera)
+    renderer
+
+fn draw_reference(scene: Scene) -> ReferenceRenderer3D:
+    var renderer = ReferenceRenderer3D.create(SIZE, SIZE)
+    renderer.render_scene(scene.nodes, scene.components, scene.camera)
+    renderer
+
+fn image_of(renderer: ReferenceRenderer3D) -> [i64]:
+    """The displayable image of the linear colours the renderer keeps."""
+    resolve_to_display(renderer.color, 1.0, None)
+
+fn drawn_pixels(pixels: [i64]) -> i64:
+    var n = 0
+    for p in pixels:
+        if p != EMPTY: n = n + 1
+    n
+
+fn count_differences(a: [i64], b: [i64]) -> i64:
+    var n = if a.len() == b.len(): 0 else: 1
+    var i = 0
+    while i < a.len() and i < b.len():
+        if a[i] != b[i]: n = n + 1
+        i = i + 1
+    n
+
+fn flat_triangle(a: Vec3, b: Vec3, c: Vec3) -> MeshData:
+    val normal = Vec3(x: 0.0, y: 0.0, z: -1.0)
+    var vertices: [Vertex3D] = []
+    for p in [a, b, c]:
+        vertices.push(Vertex3D.create(p, normal, 0.0, 0.0))
+    compute_aabb(MeshData(vertices: vertices, indices: [0, 1, 2], aabb_min: Vec3.zero(), aabb_max: Vec3.zero()))
+
+# A second, deliberately simple rasterizer: every pixel of the image against
+# every triangle. It shares no code with the renderers.
+class PlainRaster:
+    pixels: [i64]
+    depth: [f64]
+
+fn edge(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64:
+    (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+
+fn plain_draw(raster: PlainRaster, tri: [Vec3], packed: i64):
+    val camera = camera_data()
+    val projection = camera.projection_matrix().mul(camera.view_matrix(Transform3D.identity()))
+    var s: [Vec3] = []
+    for p in tri:
+        val ndc = projection.transform_point(p)
+        s.push(Vec3(x: (ndc.x * 0.5 + 0.5) * SIZE.to_f64(), y: (1.0 - (ndc.y * 0.5 + 0.5)) * SIZE.to_f64(), z: ndc.z * 0.5 + 0.5))
+    val area = edge(s[0].x, s[0].y, s[1].x, s[1].y, s[2].x, s[2].y)
+    var at = 0
+    while at < SIZE * SIZE:
+        val x = (at % SIZE).to_f64() + 0.5
+        val y = (at / SIZE).to_f64() + 0.5
+        val e0 = edge(s[1].x, s[1].y, s[2].x, s[2].y, x, y)
+        val e1 = edge(s[2].x, s[2].y, s[0].x, s[0].y, x, y)
+        val e2 = edge(s[0].x, s[0].y, s[1].x, s[1].y, x, y)
+        if (e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0) or (e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0):
+            val z = s[0].z * (e0 / area) + s[1].z * (e1 / area) + s[2].z * (1.0 - e0 / area - e1 / area)
+            if z < raster.depth[at]:
+                raster.depth[at] = z
+                raster.pixels[at] = packed
+        at = at + 1
+
+var _seed: i64 = 20261231
+
+fn next_between(low: f64, high: f64) -> f64:
+    _seed = (_seed * 48271) % 2147483647
+    low + (high - low) * (_seed.to_f64() / 2147483647.0)
+
+fn random_corner(z: f64) -> Vec3:
+    Vec3(x: next_between(-4.0, 4.0), y: next_between(-4.0, 4.0), z: z)
+
+describe "3D rendering performance":
+    it "draws a lit ball in the middle of the image":
+        # @req REQ-RENDER3D-PERF-001
+        step("Create a node store for positions and a registry for what the nodes are")
+        var nodes = NodeStore3D.create()
+        var components = ComponentRegistry3D.create()
+        step("Add a camera. At the origin it looks along +Z")
+        val camera = nodes.create_node("camera")
+        components.attach(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 1.0), 1.0, 0.1, 100.0)))
+        step("Add a sun that shines along +Z")
+        val sun = nodes.create_node("sun")
+        components.attach(sun, Component3D.Light(data: directional_light(Vec3(x: 0.0, y: 0.0, z: 1.0), EngineColor.white(), 0.8)))
+        step("Add a red ball five units in front of the camera")
+        val ball = nodes.create_node("ball")
+        nodes.set_position(ball, Vec3(x: 0.0, y: 0.0, z: 5.0))
+        components.attach(ball, Component3D.Mesh(mesh: create_sphere(1.0, 16, 8), material: phong_material(EngineColor.red(), 32.0)))
+        step("Create a renderer of 48 by 48 pixels, clear it and draw")
+        var renderer = ForwardRenderer3D.create(SIZE, SIZE)
+        renderer.clear()
+        renderer.render_scene(nodes, components, camera)
+        # @capture(exec)
+        step("Read the image: the ball is red in the middle and the corner stays empty")
+        val middle = renderer.pixels[SIZE / 2 * SIZE + SIZE / 2]
+        val red = middle / 16777216
+        val green = middle / 65536 % 256
+        print "draw_calls={renderer.stats.draw_calls} triangles={renderer.stats.triangles} vertices_shaded={renderer.vertices_shaded} pixels_tested={renderer.pixels_tested}"
+        expect(red).to_be_greater_than(100)
+        expect(red).to_be_greater_than(green)
+        expect(renderer.pixels[0]).to_equal(EMPTY)
+        expect(renderer.stats.draw_calls).to_equal(ONE_MESH)
+
+    it "lights a shared vertex once however many triangles use it":
+        # @req REQ-RENDER3D-PERF-002
+        step("Attach one ball, whose neighbouring triangles share their vertices")
+        val ball = create_sphere(1.0, 24, 12)
+        var scene = scene_with_camera_and_sun()
+        put_mesh(scene, ball, phong_material(EngineColor.red(), 32.0), Vec3(x: 0.0, y: 0.0, z: 5.0))
+        val renderer = draw_forward(scene)
+        # @capture(exec)
+        step("Compare vertices_shaded with the mesh: both are 325")
+        print "vertices={ball.vertices.len()} corners={ball.indices.len()} vertices_shaded={renderer.vertices_shaded}"
+        expect(renderer.vertices_shaded).to_equal(ball.vertices.len())
+        expect(ball.vertices.len()).to_equal(BALL_VERTICES)
+        step("Lighting all 1,728 triangle corners would cost over four times as much")
+        expect(ball.indices.len()).to_be_greater_than(renderer.vertices_shaded * 4)
+
+    it "tests only the pixels a triangle covers, not its bounding box":
+        # @req REQ-RENDER3D-PERF-003
+        step("Draw a thin triangle from one corner of the image to the other")
+        var scene = scene_with_camera_and_sun()
+        val thin = flat_triangle(Vec3(x: -2.6, y: -2.6, z: 5.0), Vec3(x: 2.6, y: 2.5, z: 5.0), Vec3(x: 2.5, y: 2.6, z: 5.0))
+        put_mesh(scene, thin, unlit_material(EngineColor.white()), Vec3.zero())
+        val renderer = draw_forward(scene)
+        # @capture(exec)
+        step("Compare pixels_tested with the pixels that were drawn: both are 45")
+        val covered = drawn_pixels(renderer.pixels)
+        print "bounding_box={SIZE * SIZE} pixels_tested={renderer.pixels_tested} covered={covered}"
+        expect(covered).to_be_greater_than(20)
+        expect(renderer.pixels_tested).to_equal(covered)
+        expect(covered).to_equal(THIN_TRIANGLE_PIXELS)
+        step("The bounding box is almost the whole image of 2,304 pixels")
+        expect(SIZE * SIZE).to_be_greater_than(renderer.pixels_tested * 10)
+
+    it "draws exactly the pixels that a test of every pixel finds":
+        # @req REQ-RENDER3D-PERF-004
+        step("Scatter 8 flat triangles, some of them partly outside the image")
+        var scene = scene_with_camera_and_sun()
+        var plain = PlainRaster(pixels: [EMPTY; SIZE * SIZE], depth: [1.0; SIZE * SIZE])
+        for i in 0..8:
+            val z = 3.0 + i.to_f64() * 0.1
+            val corners = [random_corner(z), random_corner(z), random_corner(z)]
+            val shade = (i + 1).to_f64() / 64.0
+            put_mesh(scene, flat_triangle(corners[0], corners[1], corners[2]), unlit_material(EngineColor(r: shade, g: 0.5, b: 0.25, a: 1.0)), Vec3.zero())
+            plain_draw(plain, corners, i + 1)
+        step("Draw them with the renderer and with a plain test of every pixel")
+        val renderer = draw_forward(scene)
+        # @capture(exec)
+        step("Compare which triangle every pixel shows")
+        var wrong = 0
+        var at = 0
+        while at < SIZE * SIZE:
+            val owner = plain.pixels[at]
+            # Triangle n has red n / 64: about four steps of 255 between two of
+            # them, so one step lost in rounding cannot hide a wrong triangle.
+            val red = renderer.pixels[at] / 16777216
+            val expected = owner * 255 / 64
+            if owner == EMPTY:
+                if renderer.pixels[at] != EMPTY: wrong = wrong + 1
+            elif red != expected and red != expected - 1:
+                wrong = wrong + 1
+            at = at + 1
+        print "pixels={SIZE * SIZE} drawn={drawn_pixels(renderer.pixels)} wrong={wrong}"
+        expect(drawn_pixels(renderer.pixels)).to_be_greater_than(SIZE * SIZE / 2)
+        expect(drawn_pixels(renderer.pixels)).to_be_less_than(SIZE * SIZE)
+        expect(wrong).to_equal(NO_PIXELS)
+
+    it "shades each visible pixel once however many surfaces hide behind it":
+        # @req REQ-RENDER3D-PERF-005
+        step("Draw one physically based cube that fills the image")
+        var single = scene_with_camera_and_sun()
+        put_mesh(single, create_cube(9.0), pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 8.0))
+        val one = draw_reference(single)
+        step("Draw it again with six more cubes behind it, the farthest first")
+        var layered = scene_with_camera_and_sun()
+        for i in 0..6:
+            put_mesh(layered, create_cube(9.0), pbr_material(EngineColor.blue(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 14.0 - i.to_f64()))
+        put_mesh(layered, create_cube(9.0), pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 8.0))
+        val seven = draw_reference(layered)
+        # @capture(exec)
+        step("Compare pixels_shaded, 2,304 both times, and the two images")
+        print "layers=1 pixels_shaded={one.pixels_shaded} layers=7 pixels_shaded={seven.pixels_shaded}"
+        expect(one.pixels_shaded).to_equal(SIZE * SIZE)
+        expect(seven.pixels_shaded).to_equal(one.pixels_shaded)
+        expect(count_differences(image_of(one), image_of(seven))).to_equal(NO_PIXELS)
+
+    it "ignores invalid and invisible triangles without spending pixels":
+        # @req REQ-RENDER3D-PERF-006
+        step("Attach a triangle without area, one outside the image and one with a missing vertex")
+        var scene = scene_with_camera_and_sun()
+        val white = unlit_material(EngineColor.white())
+        val point = Vec3(x: 0.0, y: 0.0, z: 5.0)
+        put_mesh(scene, flat_triangle(point, point, point), white, Vec3.zero())
+        put_mesh(scene, flat_triangle(Vec3(x: 50.0, y: 0.0, z: 5.0), Vec3(x: 51.0, y: 0.0, z: 5.0), Vec3(x: 50.0, y: 1.0, z: 5.0)), white, Vec3.zero())
+        val whole = flat_triangle(Vec3(x: -1.0, y: -1.0, z: 5.0), Vec3(x: 1.0, y: -1.0, z: 5.0), Vec3(x: 0.0, y: 1.0, z: 5.0))
+        put_mesh(scene, compute_aabb(MeshData(vertices: whole.vertices, indices: [0, 1, 7], aabb_min: Vec3.zero(), aabb_max: Vec3.zero())), white, Vec3.zero())
+        val renderer = draw_forward(scene)
+        # @capture(exec)
+        step("Read the figures: nothing was tested and nothing was drawn")
+        print "pixels_tested={renderer.pixels_tested} drawn={drawn_pixels(renderer.pixels)}"
+        expect(renderer.pixels_tested).to_equal(NO_PIXELS)
+        expect(drawn_pixels(renderer.pixels)).to_equal(NO_PIXELS)

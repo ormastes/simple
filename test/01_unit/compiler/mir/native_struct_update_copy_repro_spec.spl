@@ -1,0 +1,249 @@
+"""
+Repro spec for native_struct_update_shares_nested_struct_2026-12-31.
+
+Verifies that a struct spread update (`Pl(..n, a: 8)`, `Two(..n, a: 8)` with
+and without a declared type, nested 2-level `Outer(..o, x: 2)`, chained
+updates, and inherited container/optional value fields) copies inherited value
+structs and owned containers so writing through the updated struct never
+mutates the base struct.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_MIR_SOURCE = r"""struct S:
+    q: f64
+struct Mid:
+    tag: i64
+    inner: S
+struct Outer:
+    x: i64
+    mid: Mid
+struct Pl:
+    a: i64
+    b: S
+struct Two<A, B>:
+    a: A
+    b: B
+
+fn make_pl() -> Pl: Pl(a: 7, b: S(q: 1.5))
+fn make_two() -> Two<i64, S>: Two(a: 7, b: S(q: 1.5))
+fn make_outer() -> Outer: Outer(x: 1, mid: Mid(tag: 10, inner: S(q: 1.5)))
+
+fn update_concrete() -> Pl:
+    val n = make_pl()
+    Pl(..n, a: 8)
+
+fn update_generic_typed() -> f64:
+    val n = make_two()
+    val m: Two<i64, S> = Two(..n, a: 8)
+    m.b.q
+
+fn update_generic_untyped() -> f64:
+    val n = Two(a: 7, b: S(q: 1.5))
+    var m = Two(..n, a: 8)
+    m.b.q = 9.5
+    n.b.q
+
+fn update_nested_two_level() -> Outer:
+    val o = make_outer()
+    Outer(..o, x: 2)
+
+fn main() -> i64:
+    0
+"""
+
+val REPRO_NATIVE_SOURCE = r"""struct S:
+    q: f64
+struct Mid:
+    tag: i64
+    inner: S
+struct Outer:
+    x: i64
+    mid: Mid
+struct Pl:
+    a: i64
+    b: S
+struct Two<A, B>:
+    a: A
+    b: B
+struct Bag:
+    a: i64
+    xs: [i64]
+    d: Dict<text, i64>
+    opt: S?
+struct BagGen:
+    a: i64
+    opt: Two<i64, S>?
+
+fn main() -> i64:
+    # Form 1: concrete struct update
+    val n1 = Pl(a: 7, b: S(q: 1.5))
+    var m1 = Pl(..n1, a: 8)
+    m1.b.q = 9.5
+    print "concrete {n1.b.q} {m1.b.q}"
+
+    # Form 2: generic struct update with declared type
+    val n2 = Two(a: 7, b: S(q: 1.5))
+    var m2: Two<i64, S> = Two(..n2, a: 8)
+    m2.b.q = 9.5
+    print "generic_typed {n2.b.q} {m2.b.q}"
+
+    # Form 3: generic struct update without declared type
+    val n3 = Two(a: 7, b: S(q: 1.5))
+    var m3 = Two(..n3, a: 8)
+    m3.b.q = 9.5
+    print "generic_untyped {n3.b.q} {m3.b.q}"
+
+    # Form 4: chained generic struct updates
+    val n4 = Two(a: 7, b: S(q: 1.5))
+    val n4b = Two(..n4, a: 8)
+    var m4 = Two(..n4b, a: 9)
+    m4.b.q = 9.5
+    print "chained {n4.b.q} {n4b.b.q} {m4.b.q}"
+
+    # Form 5: 2-level nested value struct update
+    val o = Outer(x: 1, mid: Mid(tag: 10, inner: S(q: 1.5)))
+    var o2 = Outer(..o, x: 2)
+    o2.mid.inner.q = 9.5
+    print "nested2 {o.mid.inner.q} {o2.mid.inner.q}"
+
+    # Form 6: generic struct containing generic struct containing concrete struct
+    val inner_two = Two(a: 1.5, b: S(q: 2.5))
+    val outer_two = Two(a: 7, b: inner_two)
+    var outer_two2 = Two(..outer_two, a: 8)
+    outer_two2.b.b.q = 9.5
+    print "nested_generic {outer_two.b.b.q} {outer_two2.b.b.q}"
+
+    # Form 7: inherited array, dict, and optional value struct
+    var d0: Dict<text, i64> = {}
+    d0["k"] = 10
+    val b0 = Bag(a: 1, xs: [10, 20], d: d0, opt: Some(S(q: 1.5)))
+    var b1 = Bag(..b0, a: 2)
+    b1.xs[0] = 99
+    b1.d["k"] = 99
+    if val s1 = b1.opt:
+        var s1m = s1
+        s1m.q = 9.5
+        b1.opt = Some(s1m)
+    var b0_opt_q = 0.0
+    if val s0 = b0.opt:
+        b0_opt_q = s0.q
+    var b1_opt_q = 0.0
+    if val s1r = b1.opt:
+        b1_opt_q = s1r.q
+    print "bag {b0.xs[0]} {b1.xs[0]} {b0.d[\"k\"]} {b1.d[\"k\"]} {b0_opt_q} {b1_opt_q}"
+
+    # Form 8: inherited optional generic value struct in struct update (`opt: Two<i64, S>?`)
+    val bg0 = BagGen(a: 1, opt: Some(Two(a: 7, b: S(q: 1.5))))
+    var bg1 = BagGen(..bg0, a: 2)
+    if val g1 = bg1.opt:
+        var g1m = g1
+        g1m.b.q = 9.5
+        bg1.opt = Some(g1m)
+    var bg0_q = 0.0
+    if val g0 = bg0.opt:
+        bg0_q = g0.b.q
+    var bg1_q = 0.0
+    if val g1r = bg1.opt:
+        bg1_q = g1r.b.q
+    print "bag_gen_update {bg0_q} {bg1_q}"
+
+    # Form 9: constructor with non-optional generic value-struct place into optional field (`BagGen(a: 1, opt: t)`)
+    var t_place = Two(a: 7, b: S(q: 1.5))
+    val bg_ctor = BagGen(a: 1, opt: t_place)
+    t_place.b.q = 9.5
+    var bg_ctor_q = 0.0
+    if val gc = bg_ctor.opt:
+        bg_ctor_q = gc.b.q
+    print "bag_gen_ctor_place {bg_ctor_q} {t_place.b.q}"
+
+    # Form 10: constructor with optional generic value-struct place (`BagGen(a: 1, opt: opt_t)`)
+    val opt_t: Two<i64, S>? = Some(Two(a: 7, b: S(q: 1.5)))
+    var bg_opt = BagGen(a: 1, opt: opt_t)
+    if val go1 = bg_opt.opt:
+        var go1m = go1
+        go1m.b.q = 9.5
+        bg_opt.opt = Some(go1m)
+    var opt_t_q = 0.0
+    if val go0 = opt_t:
+        opt_t_q = go0.b.q
+    var bg_opt_q = 0.0
+    if val go1r = bg_opt.opt:
+        bg_opt_q = go1r.b.q
+    print "bag_gen_ctor_opt {opt_t_q} {bg_opt_q}"
+    0
+"""
+
+fn lower_repro_mir() -> MirModule:
+    val ast = parse_full_frontend(REPRO_MIR_SOURCE, "update_repro.spl", "update_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("update_repro.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    options.native_target = "x86_64-unknown-linux-gnu"
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, ctx)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["update_repro"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "update_repro")
+    mir_lowering.lower_module(hir)
+
+fn struct_aggregates_in(module: MirModule, name: text) -> i64:
+    for function in module.functions.values():
+        if function.name == "update_repro." + name:
+            var count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                            count = count + 1
+                        case _: ()
+            return count
+    -1
+
+val REPRO_MIR = lower_repro_mir()
+
+describe "struct update copies inherited nested value structs (repro)":
+    it "emits a nested struct copy in MIR for concrete Pl(..n, a: 8)":
+        # Exact count: 1 outer Pl aggregate + 1 copied S aggregate = 2.
+        expect(struct_aggregates_in(REPRO_MIR, "update_concrete")).to_equal(2)
+
+    it "emits a nested struct copy in MIR for generic Two(..n, a: 8) with declared type":
+        # Exact count: 1 outer Two aggregate + 1 copied S aggregate = 2.
+        expect(struct_aggregates_in(REPRO_MIR, "update_generic_typed")).to_equal(2)
+
+    it "emits a nested struct copy in MIR for generic Two(..n, a: 8) without declared type":
+        # S(q: 1.5), Two(a: 7, b: ...), copied S in Two(..n, a: 8), and outer Two(..n, a: 8) -> 4 aggregates.
+        expect(struct_aggregates_in(REPRO_MIR, "update_generic_untyped")).to_equal(4)
+
+    it "emits recursive copies in MIR for 2-level nested Outer(..o, x: 2)":
+        # Exact count: 1 outer Outer + 1 copied Mid + 1 copied S = 3.
+        expect(struct_aggregates_in(REPRO_MIR, "update_nested_two_level")).to_equal(3)
+
+    it "keeps base nested structs unchanged in native LLVM execution across all update forms":
+        val expected = "concrete 1.5 9.5\n" +
+            "generic_typed 1.5 9.5\n" +
+            "generic_untyped 1.5 9.5\n" +
+            "chained 1.5 1.5 9.5\n" +
+            "nested2 1.5 9.5\n" +
+            "nested_generic 2.5 9.5\n" +
+            "bag 10 99 10 99 1.5 9.5\n" +
+            "bag_gen_update 1.5 9.5\n" +
+            "bag_gen_ctor_place 1.5 9.5\n" +
+            "bag_gen_ctor_opt 1.5 9.5\n"
+        expect(native_program_output(REPRO_NATIVE_SOURCE, "native_struct_update_copy_repro")).to_equal(expected)
