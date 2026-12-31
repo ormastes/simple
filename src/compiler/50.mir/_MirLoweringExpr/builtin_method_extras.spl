@@ -594,7 +594,7 @@ impl MirLowering:
                     key_mir = self.builtin_dict_entry_field_type(Some(k), key_mir)
                     if val struct_key_mir = self.word_struct_key_mir_type_v1(k):
                         key_mir = struct_key_mir
-                    value_mir = self.builtin_dict_entry_field_type(Some(v), value_mir)
+                    value_mir = if v.kind == HirTypeKind.Any: MirType.i64() else: self.builtin_dict_entry_field_type(Some(v), value_mir)
                 case _: ()
         match key_mir.kind:
             case MirTypeKind.Never:
@@ -3069,7 +3069,7 @@ impl MirLowering:
                     if val declared_entry_key = dict_key_hir:
                         if val struct_entry_key = self.word_struct_key_mir_type_v1(declared_entry_key):
                             entry_key_field = struct_entry_key
-                    val entry_value_field = self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
+                    val entry_value_field = if dict_any_pair_type_v1(dict_key_hir, dict_value_hir).is_some(): MirType.i64() else: self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
                     val entry_fields: [MirType] = [entry_key_field, entry_value_field]
                     dict_entry_mir = Some(MirType(kind: MirTypeKind.Tuple(entry_fields)))
                     if val dk_h = dict_key_hir:
@@ -3183,13 +3183,16 @@ impl MirLowering:
                 val decode_type = if has_struct_name: MirType(kind: MirTypeKind.Opaque(elem_struct_name)) else: effective_elem_type
                 if has_struct_name or iter_elem_is_optional:
                     self.mark_runtime_value_local(elem_tagged.id)
-                val decoded = if val element = optional_element: self.optional_slot_value_v1(elem_tagged, element) else: self.decode_runtime_value(elem_tagged, if self.mir_type_is_str(decode_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: decode_type)
+                val holds_any = self.local_list_holds_any_v1(collection_local)
+                val decoded = if holds_any: elem_tagged elif val element = optional_element: self.optional_slot_value_v1(elem_tagged, element) else: self.decode_runtime_value(elem_tagged, if self.mir_type_is_str(decode_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: decode_type)
                 var b_var = self.builder
                 val elem_var = b_var.new_local(None, effective_elem_type, LocalKind.Var)
                 b_var.emit_copy(elem_var, decoded)
                 self.builder = b_var
                 self.bind_local(loop_symbol, elem_var)
-                if val element = optional_element:
+                if holds_any:
+                    self.mark_any_word_v1(elem_var)
+                elif val element = optional_element:
                     self.option_value_locals[elem_var.id] = true
                     self.mark_runtime_value_local(elem_var.id)
                     self.remember_local_hir_type(elem_var.id, element, 2, 0)
@@ -3772,7 +3775,7 @@ impl MirLowering:
         b.emit_call(s_op, [mir_operand_copy(buf), mir_operand_copy(idx), mir_operand_copy(slot_val)], MirType(kind: MirTypeKind.I8))
         self.builder = b
 
-    me sort_decode_slot_v1(arr_meta: LocalId, slot_val: LocalId, elem_mir: MirType?, elem_hir: HirType?, elem_owner: text, is_f64: bool, is_u64: bool, is_u8: bool) -> LocalId:
+    me sort_decode_slot_v1(arr_meta: LocalId, slot_val: LocalId, elem_mir: MirType?, elem_hir: HirType?, elem_owner: text, is_f64: bool, is_u64: bool, is_u8: bool, any_words: bool = false) -> LocalId:
         if is_f64:
             if elem_owner != "":
                 self.struct_value_syms[slot_val.id] = elem_owner
@@ -3797,6 +3800,9 @@ impl MirLowering:
             if val eh = elem_hir:
                 self.remember_local_hir_type(b_val.id, eh, 0, 0)
             return b_val
+        if any_words:
+            self.mark_any_word_v1(slot_val)
+            return slot_val
         if elem_owner != "" and not self.layout_is_unit_v1(elem_owner):
             self.struct_value_syms[slot_val.id] = elem_owner
             if val eh = elem_hir:
@@ -4042,6 +4048,11 @@ impl MirLowering:
                 case Some(em): em.kind == MirTypeKind.U8
                 case None: false) or
             self.array_slot_getter_v1(arr_meta, elem_hir) == "rt_bytes_u8_at")
+        # A comparator over an `[any]` reads the tagged word directly.
+        val any_words = if val cmp_e = cmp_arg:
+            self.local_list_holds_any_v1(arr_meta) and (self.hof_callback_in_place_v1(cmp_e, 2) or (cmp_direct_sym.id >= 0 and self.resolved_call_hir_param_types(cmp_direct_sym).len() == 2 and self.resolved_call_hir_param_types(cmp_direct_sym)[0].kind == HirTypeKind.Any))
+        else:
+            false
         val arr_ty = self.local_mir_type_of(target_arr) ?? MirType.i64()
 
         var b = self.builder
@@ -4144,8 +4155,8 @@ impl MirLowering:
         self.builder = b
         val slot_i = self.sort_read_slot_v1(src, idx_i, is_f64, is_u64, is_u8)
         val slot_j = self.sort_read_slot_v1(src, idx_j, is_f64, is_u64, is_u8)
-        val li_val = self.sort_decode_slot_v1(arr_meta, slot_i, elem_mir, elem_hir, elem_owner, is_f64, is_u64, is_u8)
-        val rj_val = self.sort_decode_slot_v1(arr_meta, slot_j, elem_mir, elem_hir, elem_owner, is_f64, is_u64, is_u8)
+        val li_val = self.sort_decode_slot_v1(arr_meta, slot_i, elem_mir, elem_hir, elem_owner, is_f64, is_u64, is_u8, any_words)
+        val rj_val = self.sort_decode_slot_v1(arr_meta, slot_j, elem_mir, elem_hir, elem_owner, is_f64, is_u64, is_u8, any_words)
         val take_right = if val cmp_e = cmp_arg:
             self.emit_sort_by_lt_v1(rj_val, li_val, cmp_e, cmp_direct_sym, cmp_lifted, cmp_target, cmp_returns_bool)
         else:

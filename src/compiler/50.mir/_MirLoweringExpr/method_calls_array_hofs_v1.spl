@@ -498,6 +498,15 @@ impl MirLowering:
                 case _: ()
         None
 
+    me hof_value_gives_bool_v1(callback: HirExpr, value: LocalId) -> bool:
+        """The one-parameter function value returns `bool`, whose word has no defined upper bits."""
+        if val signature = self.resolve_callable_arg_actual_hir_type_v1(callback) ?? self.hof_value_type_v1(callback, value):
+            match signature.kind:
+                case HirTypeKind.Function(params, result, _):
+                    return params.len() == 1 and result.kind == HirTypeKind.Bool
+                case _: ()
+        false
+
     me hof_value_takes_f32_v1(callback: HirExpr, value: LocalId) -> bool:
         """The function value is declared fn(f32) -> bool."""
         if val signature = self.hof_value_type_v1(callback, value):
@@ -816,8 +825,13 @@ impl MirLowering:
         # A declared fn(f32) -> bool takes the float itself; the caller checked it.
         val typed_f32 = has_pred_value and elem_type.kind == MirTypeKind.F32
         val typed_pred = typed_f64 or typed_f32
+        val value_gives_bool = if has_pred_value:
+            if val callable = pred_expr: self.hof_value_gives_bool_v1(callable, pred_value) else: false
+        else:
+            false
+        val bool_pred = typed_pred or value_gives_bool
         val predicate_input = if typed_f64: MirType.f64() elif typed_f32: elem_type else: MirType.i64()
-        val predicate_output = if typed_pred: MirType.bool() else: MirType.i64()
+        val predicate_output = if bool_pred: MirType.bool() else: MirType.i64()
 
         # lower_lambda_value has already constructed the capture environment at
         # the original callback-evaluation point. Never inline that environment
@@ -920,7 +934,7 @@ impl MirLowering:
             self.builder = b_lam_call
         var b_call = self.builder
         var keep = pred_raw
-        if not typed_pred:
+        if not bool_pred:
             val zero_pred = b_call.emit_const_int(0)
             keep = b_call.emit_binop(MirBinOp.Ne, mir_operand_copy(pred_raw), mir_operand_copy(zero_pred), MirType.bool())
         b_call.terminate_if(mir_operand_copy(keep), push_block, inc_block)
@@ -1133,8 +1147,14 @@ impl MirLowering:
             else:
                 val elem_word = self.emit_array_slot_word_v1(arr, counter, None)
                 self.hof_value_element_v1(arr, elem_word, predicate, pred_value) ?? self.hof_element_value_v1(arr, elem_word, MirType.i64(), elem_type, false)
+            val gives_bool = self.hof_value_gives_bool_v1(predicate, pred_value)
+            val pred_out = if gives_bool: MirType.bool() else: MirType.i64()
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
-                MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: false), MirType.i64())
+                MirSignature(params: [MirType.i64()], return_type: pred_out, is_variadic: false, params_known: false), pred_out)
+            if gives_bool:
+                var b_word = self.builder
+                pred_raw = b_word.emit_cast(mir_operand_copy(pred_raw), MirType.i64())
+                self.builder = b_word
         elif val target = pred_target:
             val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
             pred_raw = self.hof_callback_call_v1(lifted.unwrap(), target, [mir_operand_copy(elem_raw)])
@@ -1364,6 +1384,9 @@ impl MirLowering:
                 var next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
                 val acc_type = self.local_mir_type_of(acc) ?? MirType.i64()
                 if self.local_is_str(acc):
+                    if not self.local_is_str(next_acc) and self.is_runtime_value_local(next_acc.id):
+                        # `q.1` over `[any]`: the member is a tagged word.
+                        next_acc = self.decode_runtime_value(next_acc, self.bootstrap_text_type())
                     if not self.local_is_str(next_acc):
                         self.builtin_extra_fail_closed("array.fold(): the callback gives another type than the start value; start with a text or write the loop", Some(callback.span))
                         return
