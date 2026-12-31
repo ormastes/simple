@@ -1,0 +1,40 @@
+# @cover src/compiler/80.driver/driver_hir_cache.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# @cover src/compiler/80.driver/driver_pipeline_lowering.spl
+# Regression & prevention spec for native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23
+# MIR-shard body reload residual: when a concurrent cache sweep removes an HIR
+# entry before MIR reloads the module body, hir_cache_reload_body_vanished_v1()
+# distinguishes absence from invalid/corrupt entries and driver_pipeline_lowering
+# re-lowers from source after checking the surface fingerprint.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_get, env_set}
+use compiler.driver.driver_hir_cache.{hir_cache_reload_body_v1, hir_cache_reload_body_vanished_v1}
+
+describe "MIR shard vanished HIR body reload recovery":
+    it "reports vanished=false for malformed parser_binding and vanished=true for absent valid cache key":
+        val prev_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val prev_hir = env_get("SIMPLE_HIR_CACHE") ?? ""
+        val _ = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit_mir_shard_vanished_test")
+        val _ = env_set("SIMPLE_HIR_CACHE", "1")
+        val bad = hir_cache_reload_body_v1("0000000000000000000000000000000000000000000000000000000000000000", "short", "nonexistent_mod.spl", "")
+        expect(bad.is_none()).to_equal(true)
+        expect(hir_cache_reload_body_vanished_v1()).to_equal(false)
+
+        val valid_key = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        val valid_binding = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        val absent = hir_cache_reload_body_v1(valid_key, valid_binding, "nonexistent_mod.spl", "")
+        val vanished = hir_cache_reload_body_vanished_v1()
+        val _ = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", prev_scope)
+        val _ = env_set("SIMPLE_HIR_CACHE", prev_hir)
+        expect(absent.is_none()).to_equal(true)
+        expect(vanished).to_equal(true)
+
+    it "wires vanished body recovery into driver_pipeline_lowering while preserving fail-closed refusal":
+        val pl = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl")
+        expect(pl).to_contain("hir_cache_reload_body_vanished_v1()")
+        expect(pl).to_contain("driver_reload_vanished_mir_shard_hir_body_v1(")
+        expect(pl).to_contain("hir-residency body reload refused")
+
+        val hpl = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(hpl).to_contain("pub fn driver_reload_vanished_mir_shard_hir_body_v1(")
+        expect(hpl).to_contain("driver_stage3_surface_content_matches(")

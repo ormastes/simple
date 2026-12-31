@@ -1,0 +1,92 @@
+# A file is verified once in this process, changed by one byte with the same
+# size and a restored mtime, and used again: the second use must refuse it.
+# Compiled only (see admission_once.shs). Prints one line per item.
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory.*
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_open_v1,
+    scv_compile_snapshot_revision_id_v1, scv_compile_snapshot_provenance_v1, scv_compile_snapshot_receipt_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1}
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_authenticated_rows_v1}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u8, volatile_read_u8}
+use std.nogc_sync_mut.sffi.memory_map_host.{sosix_memory_map}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.io_runtime.{cwd, dir_create_all, dir_remove, file_write_exact, thread_sleep, getpid}
+
+# One byte, same size, mtime put back.
+fn tamper(path: text, offset: i64) -> bool:
+    val script = "touch -r \"$1\" \"$1.stamp\" && printf Z | dd of=\"$1\" bs=1 seek=$2 conv=notrunc 2>/dev/null && touch -r \"$1.stamp\" \"$1\" && rm \"$1.stamp\""
+    val ran = process_run("sh", ["-c", script, "sh", path, offset.to_text()])
+    ran.2 == 0
+
+# A shared writable mapping (PROT_READ|PROT_WRITE, MAP_SHARED) with a dirty
+# page: a later write through it changes the bytes but not the ctime.
+fn map_writable(path: text, offset: i64) -> i64:
+    val fd = file_open(path, 1)
+    val address = sosix_memory_map(0, 4096, 3, 1, fd as i64, 0)
+    file_close(fd)
+    if address > 0: volatile_write_u8(address + offset, volatile_read_u8(address + offset))
+    address
+
+fn publish(root: text, source: text) -> ScvCompileSnapshotV1:
+    val manifest = "src/main.spl|sha256_{sha256_text(source)}|{source.len()}"
+    val digest = sha256_text(manifest)
+    val tree = "scv-tree-v1-" + digest
+    val revision = scv_compile_snapshot_revision_id_v1(tree, digest)
+    val commit = "scv-compile-v1-" + sha256_text("simple/scv-compile-commit/v1|{tree}|1")
+    val folder = root + "/build/scv/snapshots/" + revision
+    val receipt = root + "/build/scv/receipts/" + revision + ".receipt"
+    val provenance = scv_compile_snapshot_provenance_v1(revision, commit, tree, digest, 1)
+    val _made = dir_create_all(folder) and dir_create_all(root + "/build/scv/receipts") and
+        file_write_exact(folder + "/SCV_COMPILE_INVENTORY", manifest) and
+        file_write_exact(folder + "/SCV_COMPILE_SNAPSHOT", provenance) and
+        file_write_exact(receipt, scv_compile_snapshot_receipt_v1(provenance, revision))
+    ScvCompileSnapshotV1(valid: true, reason: "ok", revision_id: revision, commit_id: commit, tree_id: tree,
+        inventory_digest: digest, inventory_count: 1, snapshot_root: folder,
+        provenance_path: folder + "/SCV_COMPILE_SNAPSHOT", receipt_path: receipt, source_drifted: false)
+
+fn open_again(root: text, s: ScvCompileSnapshotV1) -> text:
+    scv_compile_snapshot_open_v1(root, s.snapshot_root, s.revision_id, s.commit_id, s.tree_id, s.inventory_digest).reason
+
+fn rows_again(root: text, s: ScvCompileSnapshotV1, digest: text) -> text:
+    val binding = NativeEntryClosureBindingV1(revision: s.revision_id, commit: s.commit_id, tree: s.tree_id,
+        inventory_digest: s.inventory_digest, entry: "src/main.spl", source_roots: ["src"],
+        policy_digest: "", producer_digest: "")
+    match native_entry_closure_authenticated_rows_v1(root, s, digest, 3, binding):
+        case Ok(rows): "ok rows={rows.rows.len()}"
+        case Err(reason): reason
+
+fn main() -> i64:
+    val base = cwd() + "/build/test-artifacts/scv-tamper-{getpid()}"
+    val opened = publish(base + "/open", "fn main() -> i64: 42\n")
+    val listed = publish(base + "/rows", "fn main() -> i64: 43\n")
+    val cache = base + "/rows/build/scv"
+    val entry = CompileSourceInventoryEntryV1("src/main.spl", sha256_text("fn main() -> i64: 43\n"),
+        sha256_text("s"), sha256_text("e"), sha256_text("i"), sha256_text("p"), 21)
+    val digest = compile_source_inventory_publish_v1(cache, CompileSourceInventoryV1(1, 3, [entry]))
+    val mapped = publish(base + "/mapped", "fn main() -> i64: 44\n")
+    val mapped_cache = base + "/mapped/build/scv"
+    val mapped_digest = compile_source_inventory_publish_v1(mapped_cache, CompileSourceInventoryV1(1, 3, [entry]))
+    val mapped_blob = "{mapped_cache}/source-inventory/generations/{mapped_digest}.inventory"
+    val manifest_page = map_writable(mapped.snapshot_root + "/SCV_COMPILE_INVENTORY", 30)
+    val blob_page = map_writable(mapped_blob, 40)
+    # A file is trusted by identity only two seconds after its last change.
+    thread_sleep(2200)
+    val open_first = open_again(base + "/open", opened) + "," + open_again(base + "/open", opened)
+    val open_changed = tamper(opened.snapshot_root + "/SCV_COMPILE_INVENTORY", 30)
+    print "manifest opened={open_first} changed={open_changed} then={open_again(base + "/open", opened)}"
+    val rows_first = rows_again(base + "/rows", listed, digest) + "," + rows_again(base + "/rows", listed, digest)
+    val rows_changed = tamper(listed.snapshot_root + "/SCV_COMPILE_INVENTORY", 30)
+    print "manifest rows={rows_first} changed={rows_changed} then={rows_again(base + "/rows", listed, digest)}"
+    val blob = "{cache}/source-inventory/generations/{digest}.inventory"
+    val blob_changed = tamper(blob, 40)
+    val refused = compile_source_inventory_read_admitted_digest_v1(cache, digest, true)
+    print "inventory changed={blob_changed} then={refused.valid} {refused.reason}"
+    val mapped_first = open_again(base + "/mapped", mapped) + "," + rows_again(base + "/mapped", mapped, mapped_digest)
+    volatile_write_u8(manifest_page + 30, 90)
+    print "mapped manifest first={mapped_first} then={open_again(base + "/mapped", mapped)},{rows_again(base + "/mapped", mapped, mapped_digest)}"
+    volatile_write_u8(blob_page + 40, 90)
+    val mapped_refused = compile_source_inventory_read_admitted_digest_v1(mapped_cache, mapped_digest, true)
+    print "mapped inventory then={mapped_refused.valid} {mapped_refused.reason}"
+    val _removed = dir_remove(base, true)
+    0
