@@ -4440,6 +4440,73 @@ pub(super) fn mentions_are_scalar_or_text_field_reads(body: &[HirStmt], l: usize
     mentions_scalar_except_with(body, l, &HashSet::new(), true)
 }
 
+/// True when `for`-loop entry-snapshot struct elements bound to `l` cannot
+/// escape `body` (or `invariants`), so freeing each copied outer block and its
+/// deep-copied nested value-struct blocks at loop exit / `break` / `return` /
+/// example exit is memory-safe:
+/// 1. Every direct mention in `body` (and `invariants`) is a scalar or `text`
+///    field chain rooted at `l` (`mentions_are_scalar_or_text_field_reads`).
+/// 2. No `&` reference expression takes the address of `l` or any of its fields.
+/// 3. No outlined body (`Lambda`, `GeneratorCreate`, `FutureCreate`,
+///    `ActorSpawn`) mentions `l` anywhere (including inside nested blocks),
+///    preventing a closure/actor/future from outliving the loop and UAF-ing `l`.
+pub(super) fn for_body_keeps_snapshot_elements_local(
+    body: &[HirStmt],
+    invariants: &[crate::hir::HirContractClause],
+    l: usize,
+) -> bool {
+    if !mentions_are_scalar_or_text_field_reads(body, l) {
+        return false;
+    }
+    let empty_exempt = HashSet::new();
+    for inv in invariants {
+        if !expr_mentions_scalar_except_with(&inv.condition, l, &empty_exempt, true, true) {
+            return false;
+        }
+        if expr_has_ref_or_outlined_mention(&inv.condition, l, false) {
+            return false;
+        }
+    }
+    !stmts_have_ref_or_outlined_mention(body, l, false)
+}
+
+fn stmts_have_ref_or_outlined_mention(stmts: &[HirStmt], l: usize, in_outlined: bool) -> bool {
+    for stmt in stmts {
+        for e in stmt_direct_exprs(stmt) {
+            if expr_has_ref_or_outlined_mention(e, l, in_outlined) {
+                return true;
+            }
+        }
+        for list in super::array_move::child_stmt_lists(stmt) {
+            if stmts_have_ref_or_outlined_mention(list, l, in_outlined) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expr_has_ref_or_outlined_mention(e: &HirExpr, l: usize, in_outlined: bool) -> bool {
+    match &e.kind {
+        HirExprKind::Local(i) if *i == l => in_outlined,
+        HirExprKind::Ref(inner) => expr_has_ref_or_outlined_mention(inner, l, true),
+        HirExprKind::Lambda { body, .. }
+        | HirExprKind::GeneratorCreate { body }
+        | HirExprKind::FutureCreate { body }
+        | HirExprKind::ActorSpawn { body } => expr_has_ref_or_outlined_mention(body, l, true),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_have_ref_or_outlined_mention(stmts, l, in_outlined)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_has_ref_or_outlined_mention(c, l, in_outlined))
+        }
+    }
+}
+
 fn expr_mentions_scalar_except(
     e: &HirExpr,
     l: usize,

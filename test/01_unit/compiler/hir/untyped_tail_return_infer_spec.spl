@@ -160,6 +160,28 @@ describe "untyped tail branch joining a known payload with nil":
         val disagree = "fn mix(l: [i64], i: i64):\n    if i < 0:\n        nil\n    elif i == 0:\n        0.5\n    else:\n        l[i]\n"
         expect(ret_kind_name(disagree, "opt_neg_disagree", "mix")).to_equal("unit")
 
+    it "infers text for if/else tail mixing a declared call and a text literal (2026-12-26 repro)":
+        val src = "fn take() -> text:\n    \"x\"\n\nfn same(c: bool):\n    if c:\n        take()\n    else:\n        \"y\"\n\nfn same_rev(c: bool):\n    if c:\n        \"y\"\n    else:\n        take()\n\nfn same_elif(c: bool, d: bool):\n    if c:\n        take()\n    elif d:\n        \"y\"\n    else:\n        \"z\"\n"
+        expect(ret_kind_name(src, "if_call_lit_same", "same")).to_equal("text")
+        expect(ret_kind_name(src, "if_call_lit_rev", "same_rev")).to_equal("text")
+        expect(ret_kind_name(src, "if_call_lit_elif", "same_elif")).to_equal("text")
+        expect(diag_count(lower_src(src, "if_call_lit_diag", false), "RET-")).to_equal(0)
+
+    it "gives the if/else call-and-literal tail a non-Unit MIR signature":
+        val src = "fn take() -> text:\n    \"x\"\n\nfn same(c: bool):\n    if c:\n        take()\n    else:\n        \"y\"\n"
+        val parsed = parse_full_frontend(src, "testdata/if_call_lit_mir.spl", "if_call_lit_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/if_call_lit_mir.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        var lowering = MirLowering.new(hir.symbols)
+        val mir = lowering.lower_module(hir)
+        expect(lowering.errors.len()).to_equal(0)
+        var signature = "missing"
+        for function in mir.functions.values():
+            if function.name == "same" or function.name.ends_with(".same"):
+                val serialized = serialize_mir_function(function)
+                signature = if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
+        expect(signature).to_equal("non-unit")
+
 describe "robust mode: missing return type on a value-returning function is an error":
     it "rejects an untyped tail-value function":
         val lowering = lower_src("fn t():\n    5\n", "robust_tail", true)
@@ -184,8 +206,8 @@ fn count_of(hay: text, needle: text) -> i64:
 describe "robust return policy is passed per invocation, never a shared default":
     it "every driver HIR lowering site sets the flag from the assurance policy":
         val src = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_lowering.spl") ?? ""
-        expect(count_of(src, "forbid_written_any = driver_hir_forbids_written_any(")).to_equal(5)
-        expect(count_of(src, "require_declared_return_type = driver_hir_requires_declared_return_type(")).to_equal(5)
+        expect(count_of(src, "forbid_written_any = driver_hir_forbids_written_any(")).to_equal(6)
+        expect(count_of(src, "require_declared_return_type = driver_hir_requires_declared_return_type(")).to_equal(6)
 
     it "the lowering default stays off":
         expect(HirLowering.with_filename("default.spl").require_declared_return_type).to_equal(false)

@@ -328,12 +328,13 @@ pub struct Lowerer {
     /// Captured from the AST during module lowering so omitted trailing
     /// arguments can be filled at call sites (`lower_call`).
     pub(super) fn_param_defaults: HashMap<String, Vec<Option<Expr>>>,
-    /// `Owner.method` -> per user parameter, the declared parameter types of
-    /// a `fn(...)`-typed parameter (`None` for any other parameter). An inner
+    /// `Owner.method` -> per user parameter, the declared `(param_types, ret_type)`
+    /// of a `fn(...)`-typed parameter (`None` for any other parameter). An inner
     /// `None` is an erased generic parameter (`T` -> `ANY`). Lets a lambda
-    /// passed to a method take its declared callback parameter types, as a
-    /// lambda passed to a free function already does (`expr/calls.rs`).
-    pub(super) method_callback_param_types: HashMap<String, Vec<Option<Vec<Option<simple_parser::ast::Type>>>>>,
+    /// passed to a method take its declared callback parameter and return types,
+    /// as a lambda passed to a free function already does (`expr/calls.rs`).
+    pub(super) method_callback_param_types:
+        HashMap<String, Vec<Option<(Vec<Option<simple_parser::ast::Type>>, Option<simple_parser::ast::Type>)>>>,
     /// Importing module identity -> visible name -> parameter defaults.
     /// Separate from local declarations so cached facades and aliases retain
     /// the selected import's contract without a process-wide bare-name lookup.
@@ -407,6 +408,10 @@ pub struct Lowerer {
     /// known only by its AST spelling.
     pub(super) fn_param_array_elems: HashMap<String, Vec<Option<WordArraySlot>>>,
     pub(super) method_param_array_elems: HashMap<String, Vec<Option<WordArraySlot>>>,
+    /// `Owner.method` -> per user parameter, declared optional-element array AST
+    /// type (`[T?]` / `[Option<T>]`), so method call arguments like
+    /// `obj.consume(rows.map(\r: r.first()))` inherit `[T?]` target typing.
+    pub(super) method_param_optional_array_types: HashMap<String, Vec<Option<simple_parser::ast::Type>>>,
     /// `Owner.method` keys of `method_param_type_names` declared `static`:
     /// only these rows are checked at a `Type.method(args)` call, so an
     /// instance method called with an explicit receiver never shifts slots.
@@ -868,6 +873,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
@@ -1040,6 +1046,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
@@ -1235,6 +1242,7 @@ impl Lowerer {
             initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
+            method_param_optional_array_types: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,

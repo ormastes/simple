@@ -1129,7 +1129,7 @@ impl MirLowering:
             if val contextual_inner = expected_option_inner:
                 val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, arg0_value)
                 payload_local = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
-                if self.m6_value_ownership_enabled_v1():
+                if self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(payload_local):
                         payload_local = self.m6_materialize_stored_array_v1(arg0_value, payload_local, None)
                     else:
@@ -1893,7 +1893,34 @@ impl MirLowering:
                     if val ctor_optional_refusal = self.ctor_arg_optional_into_non_optional_message(struct_name, want, fi, field_hir_types[fi], chosen, v):
                         self.error_fatal(ctor_optional_refusal, Some(chosen.span))
                     match field_hir_types[fi].kind:
-                        case HirTypeKind.Optional(_):
+                        case HirTypeKind.Optional(opt_inner):
+                            # Open 3 (native_struct_assignment_shares_value_2026-12-30): snapshot
+                            # value-struct initializers (and Option<Struct> places) BEFORE
+                            # ensure_option_handle wraps the handle.
+                            var opt_inner_resolved = opt_inner
+                            if self.hir_type_is_bare_type_param(opt_inner_resolved):
+                                var opt_tp_name = ""
+                                match opt_inner_resolved.kind:
+                                    case HirTypeKind.TypeParam(name, _): opt_tp_name = name
+                                    case HirTypeKind.Named(tp_sym, _):
+                                        if val tp_info = self.symbols.get_symbol_raw(tp_sym.id):
+                                            if tp_info.kind == SymbolKind.TypeParam:
+                                                opt_tp_name = tp_info.name
+                                    case _: ()
+                                if opt_tp_name != "" and construct_bindings.has(opt_tp_name):
+                                    opt_inner_resolved = construct_bindings[opt_tp_name]
+                            val opt_struct_layout = self.rsf_value_struct_layout_key_v1(opt_inner_resolved)
+                            if opt_struct_layout != "" and not chosen_moves and not self.nil_locals.contains(v.id) and not self.option_none_locals.contains(v.id):
+                                if not self.option_value_locals.contains(v.id) and not self.local_declared_hir_type_is_optional(v.id):
+                                    if self.rsf_fresh_ctor_layout_key_v1(chosen) != opt_struct_layout:
+                                        val opt_from_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
+                                        if opt_from_place or not self.m6_value_ownership_enabled_v1():
+                                            if val opt_struct_copy = self.maybe_copy_struct_value(v, Some(opt_struct_layout), true):
+                                                v = opt_struct_copy
+                                elif self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
+                                    val opt_is_place = mir_expr_kind_may_alias_place(chosen.kind) or self.local_is_symbol_bound(v)
+                                    if opt_is_place and not self.m6_store_source_is_dead_movable_v1(chosen):
+                                        v = self.copy_optional_struct_handle_v1(v, field_hir_types[fi], opt_struct_layout)
                             v = self.ensure_option_handle(v, field_hir_types[fi])
                         case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                             # Field slot is the one position with no other

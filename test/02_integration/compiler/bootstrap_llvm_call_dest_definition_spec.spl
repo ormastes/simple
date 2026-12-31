@@ -30,6 +30,7 @@ use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.common.diagnostics.span.{Span}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{BlockId}
+use compiler.hir.hir_types.{SymbolId}
 
 fn make_call_destination_function(indirect: bool) -> MirBody:
     val return_type = MirType.i64()
@@ -100,6 +101,38 @@ fn make_call_destination_function(indirect: bool) -> MirBody:
         return_ty: return_type
     )
 
+# Entry: values and a store that are no calls, a call without a result, then one with a result (local 0).
+# Then an empty block, a return, a block that stops the program and one that is never reached.
+fn make_every_place_body(with_calls: bool) -> MirBody:
+    val signature = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+    val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("req_bsllvm_only_declared"), MirType(kind: MirTypeKind.FuncPtr(signature))))
+    var locals: [MirLocal] = []
+    for i in 0..3:
+        locals = locals.push(MirLocal(id: LocalId(id: i), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    var kinds = [
+        MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(5), MirType.i64()),
+        MirInstKind.Copy(LocalId(id: 2), LocalId(id: 1)),
+        MirInstKind.StoreGlobal(SymbolId(id: 3), mir_operand_copy(LocalId(id: 2)))
+    ]
+    if with_calls:
+        kinds = kinds.push(MirInstKind.Call(nil, callee, []))
+        kinds = kinds.push(MirInstKind.Call(Some(LocalId(id: 0)), callee, []))
+    var entry: [MirInst] = []
+    for kind in kinds: entry = entry.push(MirInst(kind: kind, span: nil))
+    MirBody(
+        name: "req_bsllvm_every_place",
+        blocks: [
+            MirBlock(id: BlockId.entry(), label: nil, instructions: entry, terminator: MirTerminator.Goto(BlockId(id: 1))),
+            MirBlock(id: BlockId(id: 1), label: nil, instructions: [], terminator: MirTerminator.Goto(BlockId(id: 2))),
+            MirBlock(id: BlockId(id: 2), label: nil, instructions: [], terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: if with_calls: 0 else: 2))))),
+            MirBlock(id: BlockId(id: 3), label: nil, instructions: [], terminator: MirTerminator.Abort("stop")),
+            MirBlock(id: BlockId(id: 4), label: nil, instructions: [], terminator: MirTerminator.Unreachable)
+        ],
+        locals: locals,
+        arg_count: 0,
+        return_ty: MirType.i64()
+    )
+
 fn emit_llvm_for_call_destination(body: MirBody) -> text:
     val translator = MirToLlvm.create(
         "req_bsllvm.call_destination",
@@ -168,3 +201,15 @@ describe "REQ-BSLLVM-001: Bootstrap LLVM call destinations":
 
         step("Verify missing destinations fail before LLVM assembly")
         expect(rejected).to_be(true)
+
+    it "should ask only call instructions for a missing destination":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Check bodies of which nothing was emitted")
+        expect(MirToLlvm.create("req_bsllvm.no_call", CodegenTarget.X86_64, nil).first_unemitted_call_destination(make_every_place_body(false))).to_equal(-1)
+        expect(MirToLlvm.create("req_bsllvm.with_call", CodegenTarget.X86_64, nil).first_unemitted_call_destination(make_every_place_body(true))).to_equal(0)
+
+        step("Translate the same bodies: every place is emitted once")
+        val ir = emit_llvm_for_call_destination(make_every_place_body(true))
+        expect(count_local_definitions(ir, "%l0")).to_equal(1)
+        expect(ir.split("bb1:").len()).to_equal(2)
+        expect(ir).to_contain("unreachable")

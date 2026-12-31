@@ -406,7 +406,7 @@ impl Lowerer {
                 ty: slot,
             };
         }
-        self.retype_accessor_values(&mut expr, slot, payload);
+        self.retype_accessor_values(&mut expr, slot, payload, ctx);
         expr
     }
 
@@ -430,12 +430,20 @@ impl Lowerer {
                 }
             }
             let slot = self.module.types.register_optional(if erased { TypeId::ANY } else { payload });
-            self.retype_accessor_values(&mut expr, slot, payload);
+            self.retype_accessor_values(&mut expr, slot, payload, ctx);
         }
         expr
     }
 
-    /// `expr` is a direct scalar accessor or has one as the value of an arm.
+    fn accessor_element_matches_payload(&self, elem: TypeId, payload: TypeId) -> bool {
+        if elem == payload || self.module.types.same_declared_type(elem, payload) || self.array_types_agree(elem, payload) {
+            return true;
+        }
+        let mut visited = std::collections::HashSet::new();
+        self.hir_types_structurally_equal(elem, payload, &mut visited, 0)
+    }
+
+    /// `expr` is a direct array accessor or has one as the value of an arm.
     pub(super) fn yields_array_accessor(&self, expr: &HirExpr) -> bool {
         match &expr.kind {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.tail_yields_array_accessor(stmts),
@@ -445,7 +453,7 @@ impl Lowerer {
                 else_branch: Some(else_branch),
                 ..
             } => self.yields_array_accessor(then_branch) || self.yields_array_accessor(else_branch),
-            _ => self.is_scalar_array_accessor(expr),
+            _ => self.is_optional_typed_array_accessor(expr) && !self.is_optional_source_type(expr.ty),
         }
     }
 
@@ -465,21 +473,49 @@ impl Lowerer {
     /// arms of an `if` or `match` and the end of a block, the optional type
     /// `slot`: `val i: i64? = if c: a.last() else: 1`. The join then takes that
     /// type and MIR boxes its plain arms. True when an accessor was found.
-    fn retype_accessor_values(&self, expr: &mut HirExpr, slot: TypeId, payload: TypeId) -> bool {
+    fn retype_accessor_values(
+        &mut self,
+        expr: &mut HirExpr,
+        slot: TypeId,
+        payload: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> bool {
         let found = match &mut expr.kind {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                self.retype_accessor_tail(stmts, slot, payload)
+                self.retype_accessor_tail(stmts, slot, payload, ctx)
             }
-            HirExprKind::LetIn { body, .. } => self.retype_accessor_values(body, slot, payload),
+            HirExprKind::LetIn { body, .. } => self.retype_accessor_values(body, slot, payload, ctx),
             HirExprKind::If {
                 then_branch,
                 else_branch: Some(else_branch),
                 ..
             } => {
-                let found = self.retype_accessor_values(then_branch, slot, payload);
-                self.retype_accessor_values(else_branch, slot, payload) || found
+                let found = self.retype_accessor_values(then_branch, slot, payload, ctx);
+                self.retype_accessor_values(else_branch, slot, payload, ctx) || found
             }
-            _ => expr.ty == payload && self.is_scalar_array_accessor(expr),
+            _ => {
+                if !self.is_optional_source_type(expr.ty)
+                    && self.is_optional_typed_array_accessor(expr)
+                    && self.accessor_element_matches_payload(expr.ty, payload)
+                {
+                    let is_nullary_slot_accessor = matches!(
+                        &expr.kind,
+                        HirExprKind::MethodCall { method, args, .. }
+                            if args.is_empty() && matches!(method.as_str(), "first" | "last" | "pop")
+                    );
+                    if !is_nullary_slot_accessor {
+                        let lowered = self.optionalize_array_accessor(expr.clone(), ctx);
+                        if self.is_optional_source_type(lowered.ty) {
+                            *expr = lowered;
+                        } else {
+                            return false;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         };
         if found {
             expr.ty = slot;
@@ -487,16 +523,22 @@ impl Lowerer {
         found
     }
 
-    fn retype_accessor_tail(&self, stmts: &mut [HirStmt], slot: TypeId, payload: TypeId) -> bool {
+    fn retype_accessor_tail(
+        &mut self,
+        stmts: &mut [HirStmt],
+        slot: TypeId,
+        payload: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> bool {
         match stmts.last_mut() {
-            Some(HirStmt::Expr(tail)) => self.retype_accessor_values(tail, slot, payload),
+            Some(HirStmt::Expr(tail)) => self.retype_accessor_values(tail, slot, payload, ctx),
             Some(HirStmt::If {
                 then_block,
                 else_block: Some(else_block),
                 ..
             }) => {
-                let found = self.retype_accessor_tail(then_block, slot, payload);
-                self.retype_accessor_tail(else_block, slot, payload) || found
+                let found = self.retype_accessor_tail(then_block, slot, payload, ctx);
+                self.retype_accessor_tail(else_block, slot, payload, ctx) || found
             }
             _ => false,
         }
@@ -1011,6 +1053,12 @@ impl Lowerer {
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
             Expr::Identifier(name) => {
+                if !std::mem::take(&mut ctx.lowering_direct_callee)
+                    && !ctx.default_lambda_slots.is_empty()
+                    && ctx.lookup(name).is_some_and(|slot| ctx.default_lambda_slots.contains(&slot))
+                {
+                    return Err(LowerError::Unsupported(control::DEFAULT_LAMBDA_AS_VALUE.to_string()));
+                }
                 let lowered = self.lower_identifier(name, ctx)?;
                 let lowered = Self::narrowed_value_use(lowered, ctx);
                 if ctx.tested_accessor_locals.is_empty()
@@ -1082,8 +1130,9 @@ impl Lowerer {
                 params,
                 body,
                 capture_all,
+                return_type,
                 ..
-            } => self.lower_lambda(params, body, *capture_all, ctx),
+            } => self.lower_lambda(params, body, *capture_all, return_type.as_deref(), ctx),
             Expr::Yield(value) => self.lower_yield(value.as_deref(), ctx),
             Expr::ContractResult => self.lower_contract_result(ctx),
             Expr::ContractOld(inner) => self.lower_contract_old(inner, ctx),
@@ -1384,6 +1433,7 @@ impl Lowerer {
             match self
                 .option_payload(slot)
                 .or_else(|| self.optional_enum_payload_inner(slot))
+                .or_else(|| self.option_enum_payload(slot))
             {
                 Some(TypeId::ANY) => self.optional_slot_value(expr, None, ctx),
                 Some(payload) => self.lift_scalar_accessor_to_optional_slot(expr, slot, payload, ctx),
@@ -2338,22 +2388,34 @@ impl Lowerer {
     /// positional call to a user method, or `None` to lower the arguments the
     /// ordinary way (no lambda argument, named arguments, unknown receiver
     /// type or method, or a declared type that does not resolve here).
-    fn method_callback_types_for_call(
+    pub(super) fn method_callback_types_for_owner_key(
         &mut self,
-        receiver: &HirExpr,
+        owner: &str,
         method: &str,
         args: &[ast::Argument],
-    ) -> Option<Vec<Option<Vec<TypeId>>>> {
-        if !args.iter().any(|a| matches!(a.value, Expr::Lambda { .. })) || args.iter().any(|a| a.name.is_some()) {
+    ) -> Option<Vec<Option<(TypeId, Vec<TypeId>)>>> {
+        if !args.iter().any(|a| matches!(a.value, Expr::Lambda { .. }))
+            || args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+        {
             return None;
         }
-        let owner = self.module.types.get_type_name(receiver.ty)?;
-        let declared = self.method_callback_param_types.get(&format!("{}.{}", owner, method))?.clone();
-        let mut resolved = Vec::with_capacity(declared.len());
+        let key = format!("{owner}.{method}");
+        let bare_owner = owner.split('<').next().unwrap_or(owner);
+        let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+        let bare_key = format!("{bare_owner}.{method}");
+        let matched_key = if self.method_callback_param_types.contains_key(&key) {
+            key
+        } else if self.method_callback_param_types.contains_key(&bare_key) {
+            bare_key
+        } else {
+            return None;
+        };
+        let declared = self.method_callback_param_types.get(&matched_key)?.clone();
+        let mut resolved_slots = Vec::with_capacity(declared.len());
         for callback in declared {
-            resolved.push(match callback {
+            resolved_slots.push(match callback {
                 None => None,
-                Some(param_types) => {
+                Some((param_types, ret_type)) => {
                     let mut out = Vec::with_capacity(param_types.len());
                     for ty in param_types {
                         out.push(match ty {
@@ -2362,11 +2424,46 @@ impl Lowerer {
                             Some(ty) => self.resolve_type(&ty).ok()?,
                         });
                     }
-                    Some(out)
+                    let ret_ty = match ret_type {
+                        None => TypeId::ANY,
+                        Some(ty) => self.resolve_type(&ty).unwrap_or(TypeId::ANY),
+                    };
+                    let fn_ty = self.module.types.register(HirType::Function {
+                        params: out.clone(),
+                        ret: ret_ty,
+                    });
+                    Some((fn_ty, out))
                 }
             });
         }
-        Some(resolved)
+        if args.iter().all(|a| a.name.is_none()) {
+            return Some(resolved_slots);
+        }
+        let param_names = self.method_param_names.get(&matched_key)?.clone();
+        let Ok(slots) = Self::named_call_slots(&matched_key, &param_names, args, std::iter::repeat(())) else {
+            return None;
+        };
+        let mut by_source = vec![None; args.len()];
+        let mut any = false;
+        for (slot_idx, slot) in slots.into_iter().enumerate() {
+            if let Some((source, ())) = slot {
+                if let Some(Some(cb)) = resolved_slots.get(slot_idx) {
+                    by_source[source] = Some(cb.clone());
+                    any = true;
+                }
+            }
+        }
+        any.then_some(by_source)
+    }
+
+    fn method_callback_types_for_call(
+        &mut self,
+        receiver: &HirExpr,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> Option<Vec<Option<(TypeId, Vec<TypeId>)>>> {
+        let owner = self.module.types.get_type_name(receiver.ty)?.to_string();
+        self.method_callback_types_for_owner_key(&owner, method, args)
     }
 
     pub(super) fn primitive_default_hir_expr(type_name: &str) -> Option<HirExpr> {
@@ -3037,7 +3134,16 @@ impl Lowerer {
         }
 
         // Check for builtin collection/string methods
-        if let Some(result) = self.lower_builtin_method_call(&receiver_hir, method, args, ctx)? {
+        let saved_builtin_target = if method == "map" {
+            inherited_target_type.map(|t| std::mem::replace(&mut self.expected_target_type, Some(t)))
+        } else {
+            None
+        };
+        let builtin_res = self.lower_builtin_method_call(&receiver_hir, method, args, ctx);
+        if let Some(prev) = saved_builtin_target {
+            self.expected_target_type = prev;
+        }
+        if let Some(result) = builtin_res? {
             return Ok(result);
         }
 
@@ -3094,40 +3200,55 @@ impl Lowerer {
         // decoded a boxed float as an integer.
         let callback_param_types = self.method_callback_types_for_call(&receiver_hir, method, args);
         let method_bool_targets = self.method_bool_targets_for_call(&receiver_hir, method, args, ctx);
-        let mut hir_args = match (callback_param_types, method_bool_targets) {
-            (Some(callbacks), bool_targets) => {
-                let mut out = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    match (&arg.value, callbacks.get(i)) {
-                        (Expr::Lambda { params, body, capture_all, .. }, Some(Some(param_tys))) => {
-                            out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, param_tys)?);
-                        }
-                        _ if bool_targets.as_ref().and_then(|t| t.get(i)).copied().unwrap_or(false) => {
-                            let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
-                            let res = self.lower_expr(&arg.value, ctx);
-                            self.expected_target_type = saved;
-                            out.push(res?);
-                        }
-                        _ => out.push(self.lower_expr(&arg.value, ctx)?),
+        let method_opt_array_targets = self.method_optional_array_targets_for_call(&receiver_hir, method, args);
+        let mut hir_args = if callback_param_types.is_some()
+            || method_bool_targets.is_some()
+            || method_opt_array_targets.is_some()
+        {
+            let mut out = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                match (&arg.value, callback_param_types.as_ref().and_then(|c| c.get(i))) {
+                    (
+                        Expr::Lambda {
+                            params,
+                            body,
+                            capture_all,
+                            return_type,
+                            ..
+                        },
+                        Some(Some((fn_ty, param_tys))),
+                    ) => {
+                        let saved = std::mem::replace(&mut self.expected_target_type, Some(*fn_ty));
+                        let res = self.lower_lambda_with_param_types(
+                            params,
+                            body,
+                            *capture_all,
+                            return_type.as_deref(),
+                            ctx,
+                            param_tys,
+                        );
+                        self.expected_target_type = saved;
+                        out.push(res?);
                     }
-                }
-                out
-            }
-            (None, Some(bool_targets)) => {
-                let mut out = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    if bool_targets[i] {
+                    _ if method_bool_targets.as_ref().and_then(|t| t.get(i)).copied().unwrap_or(false) => {
                         let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
                         let res = self.lower_expr(&arg.value, ctx);
                         self.expected_target_type = saved;
                         out.push(res?);
-                    } else {
-                        out.push(self.lower_expr(&arg.value, ctx)?);
                     }
+                    _ if method_opt_array_targets.as_ref().and_then(|t| t.get(i).copied().flatten()).is_some() => {
+                        let target_ty = method_opt_array_targets.as_ref().and_then(|t| t.get(i).copied().flatten());
+                        let saved = std::mem::replace(&mut self.expected_target_type, target_ty);
+                        let res = self.lower_expr(&arg.value, ctx);
+                        self.expected_target_type = saved;
+                        out.push(res?);
+                    }
+                    _ => out.push(self.lower_expr(&arg.value, ctx)?),
                 }
-                out
             }
-            (None, None) => self.lower_call_args(args, ctx)?,
+            out
+        } else {
+            self.lower_call_args(args, ctx)?
         };
         // Source arguments for the name-keyed per-slot checks; `None` once
         // named arguments have been bound into declared slot order.
@@ -4687,6 +4808,73 @@ impl Lowerer {
     /// receivers consult only the receiver's exact declaring trait (via
     /// `trait_dispatch_owner` / `type_name_hint` / struct field declared type),
     /// leaving plain `any` receivers untouched.
+    pub(super) fn method_optional_array_targets_for_owner_key(
+        &mut self,
+        owner: &str,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> Option<Vec<Option<TypeId>>> {
+        if args.is_empty() || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+            return None;
+        }
+        let key = format!("{owner}.{method}");
+        let bare_owner = owner.split('<').next().unwrap_or(owner);
+        let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+        let bare_key = format!("{bare_owner}.{method}");
+        let matched_key = if self.method_param_optional_array_types.contains_key(&key) {
+            key
+        } else if self.method_param_optional_array_types.contains_key(&bare_key) {
+            bare_key
+        } else {
+            return None;
+        };
+        let declared = self.method_param_optional_array_types.get(&matched_key)?.clone();
+        if declared.is_empty() {
+            return None;
+        }
+        let mut out = vec![None; args.len()];
+        let mut any = false;
+        if args.iter().all(|a| a.name.is_none()) {
+            for (i, ast_ty) in declared.iter().enumerate().take(args.len()) {
+                if let Some(ast_ty) = ast_ty {
+                    if let Ok(ty) = self.resolve_type(ast_ty) {
+                        out[i] = Some(ty);
+                        any = true;
+                    }
+                }
+            }
+            return any.then_some(out);
+        }
+        let param_names = self.method_param_names.get(&matched_key)?.clone();
+        let Ok(slots) = Self::named_call_slots(&matched_key, &param_names, args, std::iter::repeat(())) else {
+            return None;
+        };
+        for (slot_idx, slot) in slots.into_iter().enumerate() {
+            if let Some((source, ())) = slot {
+                if let Some(ast_ty) = declared.get(slot_idx).and_then(|opt| opt.as_ref()) {
+                    if let Ok(ty) = self.resolve_type(ast_ty) {
+                        out[source] = Some(ty);
+                        any = true;
+                    }
+                }
+            }
+        }
+        any.then_some(out)
+    }
+
+    fn method_optional_array_targets_for_call(
+        &mut self,
+        receiver_hir: &HirExpr,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> Option<Vec<Option<TypeId>>> {
+        if receiver_hir.ty == TypeId::ANY {
+            return None;
+        }
+        let owner = self.module.types.get_type_name(receiver_hir.ty)?.to_string();
+        self.method_optional_array_targets_for_owner_key(&owner, method, args)
+    }
+
     fn method_bool_targets_for_call(
         &self,
         receiver_hir: &HirExpr,
@@ -4891,27 +5079,80 @@ impl Lowerer {
         });
         let mut hir_args = match (method, element_ty.or(callback_param_ty), args) {
             ("map" | "filter" | "any" | "all", Some(element_ty), [arg]) => {
-                if let Expr::Lambda {
+                let map_out_elem = if method == "map"
+                    && matches!(self.module.types.get(receiver.ty), Some(HirType::Array { .. }))
+                {
+                    self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
+                        Some(HirType::Array { element: out_elem, .. })
+                            if *out_elem != TypeId::ANY && *out_elem != TypeId::VOID =>
+                        {
+                            Some(*out_elem)
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let lowered = if let Expr::Lambda {
                     params,
                     body,
                     capture_all,
+                    return_type,
                     ..
                 } = &arg.value
                 {
-                    if params.len() == 1 && params[0].ty.is_none() && element_ty != TypeId::ANY {
-                        vec![self.lower_lambda_with_param_types(
-                            params,
-                            body,
-                            *capture_all,
-                            ctx,
-                            &[element_ty],
-                        )?]
+                    if params.len() == 1 && element_ty != TypeId::ANY {
+                        let map_fn_target = map_out_elem.map(|out_elem| {
+                            self.module.types.register(HirType::Function {
+                                params: vec![element_ty],
+                                ret: out_elem,
+                            })
+                        });
+                        if params[0].ty.is_none() || map_fn_target.is_some() {
+                            let saved = map_fn_target.map(|t| std::mem::replace(&mut self.expected_target_type, Some(t)));
+                            let res = self.lower_lambda_with_param_types(
+                                params,
+                                body,
+                                *capture_all,
+                                return_type.as_deref(),
+                                ctx,
+                                &[element_ty],
+                            );
+                            if let Some(prev) = saved {
+                                self.expected_target_type = prev;
+                            }
+                            vec![res?]
+                        } else {
+                            self.lower_call_args(args, ctx)?
+                        }
                     } else {
                         self.lower_call_args(args, ctx)?
                     }
                 } else {
                     self.lower_call_args(args, ctx)?
+                };
+                if let (Some(out_elem), Some(cb)) = (map_out_elem, lowered.first()) {
+                    if self.is_optional_source_type(out_elem) {
+                        let cb_fn_ty = self.global_fn_value_type(cb).unwrap_or(cb.ty);
+                        if let Some(HirType::Function { ret: cb_ret, .. }) = self.module.types.get(cb_fn_ty) {
+                            let cb_ret = *cb_ret;
+                            if cb_ret != TypeId::NIL
+                                && !self.fn_position_is_open(cb_ret)
+                                && !self.fn_positions_unify(out_elem, cb_ret)
+                            {
+                                return Err(LowerError::Unsupported(format!(
+                                    "{} type mismatch: `map` into `[{}]` expects a callback returning `{}` but callback returns `{}` (result differs); \
+                                     a function value keeps one signature",
+                                    crate::hir::LOWERING_TYPE_ERROR_TAG,
+                                    self.signature_type_name(out_elem),
+                                    self.signature_type_name(out_elem),
+                                    self.signature_type_name(cb_ret),
+                                )));
+                            }
+                        }
+                    }
                 }
+                lowered
             }
             ("unwrap_or_else", _, [arg]) => {
                 let err_ty = match self.module.types.get(receiver.ty) {
@@ -4926,12 +5167,20 @@ impl Lowerer {
                         params,
                         body,
                         capture_all,
+                        return_type,
                         ..
                     },
                 ) = (err_ty.filter(|t| *t != TypeId::ANY), &arg.value)
                 {
                     if params.len() == 1 && params[0].ty.is_none() {
-                        vec![self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &[err_ty])?]
+                        vec![self.lower_lambda_with_param_types(
+                            params,
+                            body,
+                            *capture_all,
+                            return_type.as_deref(),
+                            ctx,
+                            &[err_ty],
+                        )?]
                     } else {
                         self.lower_call_args(args, ctx)?
                     }

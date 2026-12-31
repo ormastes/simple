@@ -349,29 +349,39 @@ fn _inc_inspect_output_dir_v1(o_dir: text) -> (bool, i64):
 # Puts a renamed folder back. A build that was using it may have made `o_dir`
 # anew: then every file that is missing there goes back, the claims first. A
 # file that is there stays: objects are named by content, and a record is
-# checked against the objects by its reader. True when nothing was left behind.
+# checked against the objects by its reader; an older record that goes back can
+# only cost a cache miss. True when nothing was left behind.
 fn _inc_give_back_v1(moved: text, o_dir: text) -> bool:
+    # Another sweep may have removed the empty producer folder.
+    val parts = o_dir.split("/")
+    val _parent = dir_create_all(parts[0:parts.len() - 1].join("/"))
     if file_rename(moved, o_dir):
         return true
+    var all_back = true
     for folder in ["", "/obj", "/aop_matches"]:
         # The subfolder went back as a whole, is not there, or is a link.
         if not dir_is_real_no_follow(moved + folder):
             continue
         val names = dir_list_optional(moved + folder)
         if names.is_none():
-            return false
+            all_back = false
+            continue
         for name in names.unwrap():
             val target = "{o_dir}{folder}/{name}"
             if not file_exists(target) and not dir_exists(target) and
                     not file_rename("{moved}{folder}/{name}", target):
-                return false
-    true
+                all_back = false
+    all_back
 
 # Renames the folder before deleting it, so that a build finds all of it or
 # nothing, and reads the claims again after that. What cannot go back to a
 # claimed folder stays under `moved` until this process has ended.
 fn _inc_remove_output_dir_v1(o_dir: text, moved: text) -> bool:
     if not file_rename(o_dir, moved):
+        return false
+    # A link put there since the last check: only the link was renamed.
+    if not dir_is_real_no_follow(moved):
+        val _back = file_rename(moved, o_dir)
         return false
     if _inc_inspect_output_dir_v1(moved).0:
         if _inc_give_back_v1(moved, o_dir):

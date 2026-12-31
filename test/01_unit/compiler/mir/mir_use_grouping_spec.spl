@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/array_move/text_array_elem_release_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+# Uses and definitions of MIR locals are grouped once per function
+
+## Purpose and audience
+For maintainers of the native release passes. Both passes scan every operand of
+a function. They used to pass a Dict through a recording helper for each one,
+and `var out = uses` copies a Dict, so one function of 3000 statements took
+42 GB to compile. They now append to a flat list and group it once.
+This spec pins the grouping: scan order inside a local, first-seen order of the
+locals, and no entry for an operand that is not a local (id -1).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.mir.array_move.text_array_elem_release_v1.{TaerUse, taer_group_uses_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{M6MirDef, M6MirUse, m6_group_defs_v1, m6_group_uses_v1}
+
+fn text_use(index: i64) -> TaerUse:
+    TaerUse(block_id: 0, index: index, def_id: -1, callee: "", is_runtime: false, is_copy: false,
+        is_cast: false, is_bounds_check: false, arg_pos: 0, arg_count: 1, arg_repeated: false, is_term: false)
+
+fn m6_use(index: i64) -> M6MirUse:
+    M6MirUse(block_id: 0, index: index, def_id: -1, callee: "", is_runtime: false, is_copy: false,
+        is_cast: false, is_get_field: false, is_set_field_base: false, is_call_indirect_callee: false,
+        is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1, agg_dest: -1, is_term: false)
+
+fn m6_def(index: i64) -> M6MirDef:
+    M6MirDef(block_id: 0, index: index, kind: 0, src_id: -1, const_val: 0, callee: "", is_rt: false,
+        arg0: -1, arg2: -1, agg_sym: -1)
+
+# @manual_section: grouping
+describe "Grouping of MIR uses and definitions":
+    it "keeps the scan order of the uses of each text list local":
+        # @req REQ-MIR-USE-GROUPING-001
+        step("Record locals 7, 3, 7, 3, 7 at instructions 0 to 4")
+        val uses = taer_group_uses_v1([7, 3, 7, 3, 7], [text_use(0), text_use(1), text_use(2), text_use(3), text_use(4)])
+        expect(uses.keys()).to_equal([7, 3])
+        expect((uses.get(7) ?? []).map(\u: u.index)).to_equal([0, 2, 4])
+        expect((uses.get(3) ?? []).map(\u: u.index)).to_equal([1, 3])
+
+    it "keeps the scan order of the uses and definitions of the ownership pass":
+        # @req REQ-MIR-USE-GROUPING-001
+        step("Record locals 5, 9, 5 at instructions 0 to 2")
+        val uses = m6_group_uses_v1([5, 9, 5], [m6_use(0), m6_use(1), m6_use(2)])
+        val defs = m6_group_defs_v1([5, 9, 5], [m6_def(0), m6_def(1), m6_def(2)])
+        expect(uses.keys()).to_equal([5, 9])
+        expect(defs.keys()).to_equal([5, 9])
+        expect((uses.get(5) ?? []).map(\u: u.index)).to_equal([0, 2])
+        expect((defs.get(5) ?? []).map(\d: d.index)).to_equal([0, 2])
+
+    it "rejects an operand that is not a local":
+        # @req REQ-MIR-USE-GROUPING-002
+        step("Record a constant operand (id -1) between two uses of local 4")
+        val uses = m6_group_uses_v1([4, -1, 4], [m6_use(0), m6_use(1), m6_use(2)])
+        expect(uses.keys()).to_equal([4])
+        expect((uses.get(4) ?? []).map(\u: u.index)).to_equal([0, 2])
+        expect(taer_group_uses_v1([-1], [text_use(0)]).keys().len()).to_equal(0)  # oracle: a constant has no local

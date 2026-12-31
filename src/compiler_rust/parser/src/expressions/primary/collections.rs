@@ -38,6 +38,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                     move_mode: MoveMode::Copy,
                     capture_all: false, // Fat arrow syntax doesn't auto-capture
+                    return_type: None,
                 });
             }
             return Ok(Expr::Tuple(vec![]));
@@ -201,6 +202,7 @@ impl<'a> Parser<'a> {
                 Expr::Identifier(name) => params.push(LambdaParam {
                     name: name.clone(),
                     ty: None,
+                    default: None,
                 }),
                 _ => return Ok(None),
             }
@@ -212,6 +214,7 @@ impl<'a> Parser<'a> {
             body: Box::new(body),
             move_mode: MoveMode::Copy,
             capture_all: false, // Fat arrow syntax doesn't auto-capture
+            return_type: None,
         }))
     }
 

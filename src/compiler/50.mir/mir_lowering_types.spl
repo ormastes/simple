@@ -854,6 +854,11 @@ class MirLowering:
     free_boxed_numbers: bool = false
     native_bnr_lifts: bool = false
     fresh_struct_returns: Dict<text, text> = {}
+    # Its members that call nothing but constructors and each other, so no memory scope begins or ends in them;
+    # per function also "#<symbol>" of a push-built list whose function calls nothing else.
+    scope_quiet_links: Dict<text, bool> = {}
+    # The program has advice: weaving adds calls after lowering, so no function is quiet. Set by the driver, not reset per module.
+    advice_follows: bool = false
     fresh_scalar_tuple_returns: Dict<text, i64> = {}
     # SIMPLE_NATIVE_TEXT_RC=3 only: link name -> arity of a function whose every
     # result is a tuple literal (any element types). Its block is fresh and
@@ -954,6 +959,10 @@ class MirLowering:
     accessor_tests_result: HirType = HirType(kind: HirTypeKind.Infer(0, 0), span: Span.empty())
     accessor_tests_known: bool = false
     accessor_tested_syms: Dict<i64, bool> = {}
+    # Receivers checked against None in the function being lowered, computed at the
+    # first `o.ord()` on a `char?` (_MirLoweringExpr/checked_optional_sites_v1.spl).
+    checked_sites_body: HirBlock? = None
+    checked_sites: Dict<text, bool> = {}
     # Accessor calls whose place needs the plain element (array_accessor_plain_v1.spl).
     accessor_plain_sites: Dict<text, bool> = {}
     push_chain_copy_depth: i64 = 0
@@ -979,6 +988,9 @@ class MirLowering:
     # (cranelift_codegen_adapter builds a struct Aggregate with rt_alloc).
     # doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md
     free_literal_object_locals: bool = false
+    # A struct Aggregate is an rt_alloc block in this build (JIT mode with the Cranelift lane), so the copy of
+    # a stored struct may outlive the function (`copies_stored_structs_v1`). A lambda lift inherits it.
+    heap_struct_aggregates: bool = false
     # set per module by compute_fresh_struct_returns_v1 (verification capture,
     # AOP advice or mocks present): no literal-object release in that module.
     literal_object_release_blocked: bool = false
@@ -1290,6 +1302,9 @@ class MirLowering:
     # Destructured for-in bindings (`for (i, p) in ps.enumerate()` / `for (k, v) in d`)
     # whose per-iteration struct copy is elided safely for the enclosing loop body.
     for_destructure_elided_syms: Dict<i64, bool> = {}
+    # Set while a `for (a, b) in ...` source is lowered whose loop cannot see a shared
+    # struct in the tuple: its slots then need no copy (`tuple_slot_struct_copy_v1`).
+    tuple_slot_copy_elided: bool = false
     # Read-only FPT2 interface-HIR query port injected by driver when SIMPLE_IR_SHM=1.
     frozen_provider_port: MirFrozenProviderPortV1? = None
     # Active HIR function and its entry-copied by-value struct parameters,
@@ -1317,6 +1332,10 @@ class MirLowering:
     m6_trait_cast_dests: Dict<i64, bool> = {}
     noalloc_callee_names: Dict<text, bool> = {}
     rsf_body_flags_cache: Dict<i64, i64> = {}
+    # rsf_callee_is_harmless_v1: function symbol -> 1 proven, 0 refused; and symbol -> its place in
+    # lower_emit_fn_values (-1: name used twice). Both per module.
+    rsf_harmless_fns: Dict<i64, i64> = {}
+    rsf_module_fn_index: Dict<i64, i64> = {}
 
 impl MirLowering:
     me install_frozen_provider_port_v1(port: MirFrozenProviderPortV1):
