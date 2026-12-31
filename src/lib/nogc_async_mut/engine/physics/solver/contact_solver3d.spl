@@ -1,0 +1,312 @@
+# Contact velocity solver of PhysicsWorld3D (sequential impulses).
+#
+# Bodies do not move while velocities are solved, so levers, effective masses and the
+# turn that an impulse gives each body are worked out once per substep (`prepare`) and
+# only read by the iterations. All of it lives in objects that are kept from substep to
+# substep: in a native build a small array or tuple costs a few hundred nanoseconds
+# and is not given back, a field access takes about one.
+
+use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
+use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
+
+# Speed below which a contact does not bounce, in m/s.
+val BOUNCE_SPEED: f64 = 1.0
+
+# Velocity of a body with its inverse mass and world-space inverse inertia.
+class BodyMotion3D:
+    vx: f64
+    vy: f64
+    vz: f64
+    wx: f64
+    wy: f64
+    wz: f64
+    inv_mass: f64
+    ixx: f64
+    iyy: f64
+    izz: f64
+    ixy: f64
+    ixz: f64
+    iyz: f64
+
+    static fn create() -> BodyMotion3D:
+        BodyMotion3D(
+            vx: 0.0, vy: 0.0, vz: 0.0, wx: 0.0, wy: 0.0, wz: 0.0, inv_mass: 0.0,
+            ixx: 0.0, iyy: 0.0, izz: 0.0, ixy: 0.0, ixz: 0.0, iyz: 0.0
+        )
+
+    me read_velocity(bodies: SolverBodyStore3D, i: i64):
+        self.vx = bodies.vel_x[i]
+        self.vy = bodies.vel_y[i]
+        self.vz = bodies.vel_z[i]
+        self.wx = bodies.ang_vel_x[i]
+        self.wy = bodies.ang_vel_y[i]
+        self.wz = bodies.ang_vel_z[i]
+
+    # R * D * transpose(R) as a symmetric matrix. A sphere-like or unrotated body skips
+    # the rotation, as SolverBodyStore3D.world_inv_inertia_mul does.
+    me read_mass(bodies: SolverBodyStore3D, i: i64):
+        self.inv_mass = bodies.inv_mass[i]
+        val dx = bodies.inv_inertia_x[i]
+        val dy = bodies.inv_inertia_y[i]
+        val dz = bodies.inv_inertia_z[i]
+        val dxy = bodies.inv_inertia_xy[i]
+        val dxz = bodies.inv_inertia_xz[i]
+        val dyz = bodies.inv_inertia_yz[i]
+        val w = bodies.rot_w[i]
+        val x = bodies.rot_x[i]
+        val y = bodies.rot_y[i]
+        val z = bodies.rot_z[i]
+        val coupled = dxy != 0.0 or dxz != 0.0 or dyz != 0.0
+        if (x == 0.0 and y == 0.0 and z == 0.0) or (not coupled and dx == dy and dy == dz):
+            self.ixx = dx
+            self.iyy = dy
+            self.izz = dz
+            self.ixy = dxy
+            self.ixz = dxz
+            self.iyz = dyz
+            return
+        val len_sq = w * w + x * x + y * y + z * z
+        val s = 2.0 / len_sq
+        val r0 = 1.0 - s * (y * y + z * z)
+        val r1 = s * (x * y - w * z)
+        val r2 = s * (x * z + w * y)
+        val r3 = s * (x * y + w * z)
+        val r4 = 1.0 - s * (x * x + z * z)
+        val r5 = s * (y * z - w * x)
+        val r6 = s * (x * z - w * y)
+        val r7 = s * (y * z + w * x)
+        val r8 = 1.0 - s * (x * x + y * y)
+        # Rows of R * D
+        val ax = r0 * dx + r1 * dxy + r2 * dxz
+        val ay = r0 * dxy + r1 * dy + r2 * dyz
+        val az = r0 * dxz + r1 * dyz + r2 * dz
+        val bx = r3 * dx + r4 * dxy + r5 * dxz
+        val by = r3 * dxy + r4 * dy + r5 * dyz
+        val bz = r3 * dxz + r4 * dyz + r5 * dz
+        val cx = r6 * dx + r7 * dxy + r8 * dxz
+        val cy = r6 * dxy + r7 * dy + r8 * dyz
+        val cz = r6 * dxz + r7 * dyz + r8 * dz
+        self.ixx = ax * r0 + ay * r1 + az * r2
+        self.iyy = bx * r3 + by * r4 + bz * r5
+        self.izz = cx * r6 + cy * r7 + cz * r8
+        self.ixy = ax * r3 + ay * r4 + az * r5
+        self.ixz = ax * r6 + ay * r7 + az * r8
+        self.iyz = bx * r6 + by * r7 + bz * r8
+
+# One direction in which a contact pushes: the unit vector d, its moments r x d about
+# both bodies and the turn that a unit impulse gives each of them.
+class ContactAxis3D:
+    dx: f64
+    dy: f64
+    dz: f64
+    ax: f64
+    ay: f64
+    az: f64
+    bx: f64
+    by: f64
+    bz: f64
+    turn_ax: f64
+    turn_ay: f64
+    turn_az: f64
+    turn_bx: f64
+    turn_by: f64
+    turn_bz: f64
+    # Change of `speed` for a unit impulse
+    response: f64
+    impulse: f64
+
+    static fn create() -> ContactAxis3D:
+        ContactAxis3D(
+            dx: 0.0, dy: 0.0, dz: 0.0, ax: 0.0, ay: 0.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0,
+            turn_ax: 0.0, turn_ay: 0.0, turn_az: 0.0, turn_bx: 0.0, turn_by: 0.0, turn_bz: 0.0,
+            response: 0.0, impulse: 0.0
+        )
+
+    # Aims at (x, y, z). The levers run from the body centres to the contact point.
+    me aim(a: BodyMotion3D, b: BodyMotion3D, ra_x: f64, ra_y: f64, ra_z: f64, rb_x: f64, rb_y: f64, rb_z: f64, x: f64, y: f64, z: f64):
+        self.dx = x
+        self.dy = y
+        self.dz = z
+        val ax = ra_y * z - ra_z * y
+        val ay = ra_z * x - ra_x * z
+        val az = ra_x * y - ra_y * x
+        val bx = rb_y * z - rb_z * y
+        val by = rb_z * x - rb_x * z
+        val bz = rb_x * y - rb_y * x
+        val tax = a.ixx * ax + a.ixy * ay + a.ixz * az
+        val tay = a.ixy * ax + a.iyy * ay + a.iyz * az
+        val taz = a.ixz * ax + a.iyz * ay + a.izz * az
+        val tbx = b.ixx * bx + b.ixy * by + b.ixz * bz
+        val tby = b.ixy * bx + b.iyy * by + b.iyz * bz
+        val tbz = b.ixz * bx + b.iyz * by + b.izz * bz
+        self.ax = ax
+        self.ay = ay
+        self.az = az
+        self.bx = bx
+        self.by = by
+        self.bz = bz
+        self.turn_ax = tax
+        self.turn_ay = tay
+        self.turn_az = taz
+        self.turn_bx = tbx
+        self.turn_by = tby
+        self.turn_bz = tbz
+        self.response = a.inv_mass + b.inv_mass + (ax * tax + ay * tay + az * taz) + (bx * tbx + by * tby + bz * tbz)
+
+    # Speed of the contact point on b against the one on a.
+    fn speed(a: BodyMotion3D, b: BodyMotion3D) -> f64:
+        (b.vx - a.vx) * self.dx + (b.vy - a.vy) * self.dy + (b.vz - a.vz) * self.dz +
+            (b.wx * self.bx + b.wy * self.by + b.wz * self.bz) -
+            (a.wx * self.ax + a.wy * self.ay + a.wz * self.az)
+
+    # Impulse j on b and -j on a.
+    fn push(mut a: BodyMotion3D, mut b: BodyMotion3D, j: f64):
+        val ja = j * a.inv_mass
+        val jb = j * b.inv_mass
+        a.vx = a.vx - self.dx * ja
+        a.vy = a.vy - self.dy * ja
+        a.vz = a.vz - self.dz * ja
+        a.wx = a.wx - self.turn_ax * j
+        a.wy = a.wy - self.turn_ay * j
+        a.wz = a.wz - self.turn_az * j
+        b.vx = b.vx + self.dx * jb
+        b.vy = b.vy + self.dy * jb
+        b.vz = b.vz + self.dz * jb
+        b.wx = b.wx + self.turn_bx * j
+        b.wy = b.wy + self.turn_by * j
+        b.wz = b.wz + self.turn_bz * j
+
+    # Friction: stops the slide with a total impulse of at most `most` either way.
+    me hold(mut a: BodyMotion3D, mut b: BodyMotion3D, most: f64):
+        if self.response <= 0.0: return
+        val old = self.impulse
+        var next = old - self.speed(a, b) / self.response
+        if next > most: next = most
+        if next < 0.0 - most: next = 0.0 - most
+        self.impulse = next
+        self.push(a, b, next - old)
+
+class ContactRow3D:
+    a: BodyMotion3D
+    b: BodyMotion3D
+    normal: ContactAxis3D
+    tangent1: ContactAxis3D
+    tangent2: ContactAxis3D
+    friction: f64
+    # Closing speed at impact times restitution, zero or negative.
+    bounce: f64
+
+class ContactSolver3D:
+    motions: [BodyMotion3D]
+    rows: [ContactRow3D]
+
+    static fn create() -> ContactSolver3D:
+        ContactSolver3D(motions: [], rows: [])
+
+    # Reads masses, velocities, contacts and the impulses they start from. Call it when
+    # the contacts are complete and no impulse was applied yet: the bounce depends on the
+    # speed at impact.
+    me prepare(bodies: SolverBodyStore3D, mut contacts: ContactConstraint3DSoA):
+        while self.motions.len() < bodies.body_count:
+            self.motions.push(BodyMotion3D.create())
+        var i = 0
+        while i < bodies.body_count:
+            val motion = self.motions[i]
+            motion.read_velocity(bodies, i)
+            motion.read_mass(bodies, i)
+            i = i + 1
+        while self.rows.len() < contacts.count:
+            self.rows.push(ContactRow3D(
+                a: self.motions[0], b: self.motions[0],
+                normal: ContactAxis3D.create(), tangent1: ContactAxis3D.create(), tangent2: ContactAxis3D.create(),
+                friction: 0.0, bounce: 0.0
+            ))
+        i = 0
+        while i < contacts.count:
+            self.prepare_row(self.rows[i], bodies, contacts, i)
+            i = i + 1
+        contacts.prepared = true
+
+    me prepare_row(mut row: ContactRow3D, bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA, i: i64):
+        val ia = contacts.body_a[i]
+        val ib = contacts.body_b[i]
+        val a = self.motions[ia]
+        val b = self.motions[ib]
+        row.a = a
+        row.b = b
+        val x = contacts.point_x[i]
+        val y = contacts.point_y[i]
+        val z = contacts.point_z[i]
+        val ra_x = x - bodies.pos_x[ia]
+        val ra_y = y - bodies.pos_y[ia]
+        val ra_z = z - bodies.pos_z[ia]
+        val rb_x = x - bodies.pos_x[ib]
+        val rb_y = y - bodies.pos_y[ib]
+        val rb_z = z - bodies.pos_z[ib]
+        row.normal.aim(a, b, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, contacts.normal_x[i], contacts.normal_y[i], contacts.normal_z[i])
+        row.tangent1.aim(a, b, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, contacts.tangent1_x[i], contacts.tangent1_y[i], contacts.tangent1_z[i])
+        row.tangent2.aim(a, b, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, contacts.tangent2_x[i], contacts.tangent2_y[i], contacts.tangent2_z[i])
+        row.normal.impulse = contacts.lambda_normal[i]
+        row.tangent1.impulse = contacts.lambda_tangent1[i]
+        row.tangent2.impulse = contacts.lambda_tangent2[i]
+        row.friction = contacts.friction[i]
+        val closing = row.normal.speed(a, b)
+        row.bounce = if closing < 0.0 - BOUNCE_SPEED: contacts.restitution[i] * closing else: 0.0
+
+    # Applies the impulses that contacts kept from the previous substep. The solver then
+    # only has to correct them.
+    me warm_start(mut bodies: SolverBodyStore3D, count: i64):
+        var i = 0
+        while i < count:
+            val row = self.rows[i]
+            if row.normal.impulse != 0.0: row.normal.push(row.a, row.b, row.normal.impulse)
+            if row.tangent1.impulse != 0.0: row.tangent1.push(row.a, row.b, row.tangent1.impulse)
+            if row.tangent2.impulse != 0.0: row.tangent2.push(row.a, row.b, row.tangent2.impulse)
+            i = i + 1
+        self.write_velocities(bodies)
+
+    # Iterates over the contacts in order, each with the normal first, and hands
+    # velocities and impulses back. Joints may change velocities between two calls.
+    me solve(mut bodies: SolverBodyStore3D, mut contacts: ContactConstraint3DSoA, iterations: i64):
+        var i = 0
+        while i < bodies.body_count:
+            self.motions[i].read_velocity(bodies, i)
+            i = i + 1
+        var round = 0
+        while round < iterations:
+            i = 0
+            while i < contacts.count:
+                val row = self.rows[i]
+                val normal = row.normal
+                if normal.response > 0.0:
+                    val old = normal.impulse
+                    var next = old - (normal.speed(row.a, row.b) + row.bounce) / normal.response
+                    if next < 0.0: next = 0.0
+                    normal.impulse = next
+                    normal.push(row.a, row.b, next - old)
+                    row.tangent1.hold(row.a, row.b, next * row.friction)
+                    row.tangent2.hold(row.a, row.b, next * row.friction)
+                i = i + 1
+            round = round + 1
+        i = 0
+        while i < contacts.count:
+            val row = self.rows[i]
+            contacts.lambda_normal[i] = row.normal.impulse
+            contacts.lambda_tangent1[i] = row.tangent1.impulse
+            contacts.lambda_tangent2[i] = row.tangent2.impulse
+            i = i + 1
+        self.write_velocities(bodies)
+
+    me write_velocities(mut bodies: SolverBodyStore3D):
+        var i = 0
+        while i < bodies.body_count:
+            val motion = self.motions[i]
+            bodies.vel_x[i] = motion.vx
+            bodies.vel_y[i] = motion.vy
+            bodies.vel_z[i] = motion.vz
+            bodies.ang_vel_x[i] = motion.wx
+            bodies.ang_vel_y[i] = motion.wy
+            bodies.ang_vel_z[i] = motion.wz
+            i = i + 1
+
+export ContactSolver3D

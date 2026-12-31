@@ -12,7 +12,7 @@ use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_cre
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
 use compiler.driver.scv.compile_blob_witness_v1.{scv_blob_witness_current_v1,
-    scv_blob_stat_before_read_v1, scv_blob_witness_remember_v1}
+    scv_blob_hold_v1, scv_blob_held_text_v1, scv_blob_release_v1}
 
 fn _native_entry_closure_selection_in_map_v1(rows: {text: bool},
         selection: NativeEntryClosureSelectionV1) -> bool:
@@ -237,17 +237,27 @@ fn native_entry_closure_authenticated_rows_v1(root: text, snapshot: ScvCompileSn
             snapshot.inventory_count > 0 and
             scv_blob_witness_current_v1(manifest_path, snapshot.inventory_digest):
         return Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, _g_authenticated_manifest_rows_v1))
-    val before = scv_blob_stat_before_read_v1(manifest_path)
-    val manifest = file_read_regular_no_follow_bounded(manifest_path, 256 * 1024 * 1024)
-    if manifest.is_err(): return Err("entry-closure-inventory-unreadable")
-    val content = manifest.unwrap()
-    if sha256_text(content) != snapshot.inventory_digest:
+    val held = scv_blob_hold_v1(manifest_path)
+    var content = ""
+    var readable = false
+    if val file = held:
+        if val bytes = scv_blob_held_text_v1(file, 256 * 1024 * 1024):
+            content = bytes
+            readable = true
+    else:
+        val manifest = file_read_regular_no_follow_bounded(manifest_path, 256 * 1024 * 1024)
+        if manifest.is_ok():
+            content = manifest.unwrap()
+            readable = true
+    val matches = readable and sha256_text(content) == snapshot.inventory_digest
+    scv_blob_release_v1(held, snapshot.inventory_digest, matches)
+    if not readable: return Err("entry-closure-inventory-unreadable")
+    if not matches:
         return Err("entry-closure-snapshot-inventory-changed")
     val rows = if content == "": [] else: content.split("\n")
     if rows.len() != snapshot.inventory_count:
         return Err("entry-closure-snapshot-count-invalid")
     if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
-        scv_blob_witness_remember_v1(manifest_path, snapshot.inventory_digest, before)
         _g_authenticated_manifest_digest_v1 = snapshot.inventory_digest
         _g_authenticated_manifest_rows_v1 = rows
     Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, rows))

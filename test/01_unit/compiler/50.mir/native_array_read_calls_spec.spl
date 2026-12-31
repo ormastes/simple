@@ -1,0 +1,35 @@
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl 5%
+"""
+# A local list that a runtime call only reads is freed
+
+`bytes -> text`, `contains`, `index_of` and `join` read a list and keep nothing
+of it, but native code did not free a local list after them. The cs dashboard
+builds a list per character and grew by 15 MB a minute while idle
+(`caret_cs_jit_lane_never_frees_rss_growth_2026-11-14`). Freed memory is
+overwritten here, so a list freed too early gives a wrong count.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+fn number_after(out: text, word: text) -> i64:
+    """The whole number after `word`; -1 if there is none."""
+    val parts = out.split(word)
+    if parts.len() != 2: -1 else: parts[1].split(" ")[0].to_i64() ?? -1
+
+describe "native memory of lists that are only read":
+    it "frees them and leaves returned lists, elements and texts alone":
+        val out = native_program_output(file_read("test/fixtures/native_array_read_calls/main.spl"), "array_read_calls")
+        expect(out).to_start_with("wrong=0 held=20 grew ")
+        # 300032 KiB before the lists were freed, 56376 after.
+        val grew = number_after(out, " grew ")
+        expect(grew >= 0 and grew < 120000).to_equal(true)
+
+    it "keeps less than the limit per frame of the cs dashboard":
+        val out = native_program_output(file_read("test/fixtures/native_cs_frame_memory/main.spl"), "cs_frame_memory")
+        expect(out).to_start_with("sum=432215 kept ")
+        val kept = number_after(out, " kept ")
+        # At 280x69: 184 KiB before these lists were freed, 147 after.
+        # Lower the limit with each further fix.
+        expect(kept >= 0 and kept < 165).to_equal(true)

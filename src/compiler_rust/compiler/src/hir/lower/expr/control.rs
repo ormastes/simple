@@ -7602,8 +7602,8 @@ impl Lowerer {
 /// Over-capturing is harmless (the filter is only an optimisation);
 /// under-capturing is a correctness bug. Shadowing is honoured *sequentially*,
 /// so `val x = x` still counts the outer `x` as used by its own initializer.
-pub(super) const DEFAULT_LAMBDA_AS_VALUE: &str = "a lambda with a parameter default is used as a value; \
-     native code fills the default only in a direct call of the `val` that holds it";
+pub(super) const DEFAULT_LAMBDA_AS_VALUE: &str = "a lambda or nested `fn` with a parameter default is used as a value; \
+     native code fills the default only in a direct call of its name";
 
 fn collect_used_identifiers(expr: &Expr) -> HashSet<String> {
     let mut identifiers = HashSet::new();
