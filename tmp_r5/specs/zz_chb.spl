@@ -1,0 +1,321 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_modules}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+fn modules_output(names: [text], sources: [text], entry: i64, cl: bool, name: text) -> text:
+    """What the program prints, or the first error with the step that gave it.
+    A module comes after the modules it imports; the last one has `main`."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        # As the driver does: only the program itself has a `main` to run.
+        modules[names[index]] = if index != entry: imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    var mirs: [MirModule] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        # As the driver does: once over the whole closure, after the struct names.
+        lowering.prescan_literal_lend_closure_v1(prescan)
+        val mir = lowering.lower_module(hirs[index], hirs, index == entry)
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        if cl:
+            mirs.push(mir)
+            continue
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    if cl:
+        return match cranelift_jit_run_modules(mirs):
+            case Ok(n): "{n}"
+            case Err(e): "cranelift: " + e
+    native_ir_output(irs, name)
+
+val P1 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    if ch == "5": print("yes") else: print("no")
+"""
+
+val P2 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    if "5" == ch: print("yes") else: print("no")
+"""
+
+val P3 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    if ch != "5": print("yes") else: print("no")
+"""
+
+val P4 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val a = if ch < "6": "yes" else: "no"
+    val b = if ch > "9": "yes" else: "no"
+    print(a + " " + b)
+"""
+
+val P5 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print("a" + ch)
+"""
+
+val P6 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print(ch + "a")
+"""
+
+val P7 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    var r = "a"
+    r = r + ch
+    r += ""
+    print(r)
+"""
+
+val P8 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    var r = "a"
+    r += ch
+    print(r)
+"""
+
+val P9 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print("<{ch}>")
+"""
+
+val P10 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val xs = ["4", "5"]
+    val ys = ["4"]
+    print("{xs.contains(ch)} {ys.contains(ch)}")
+"""
+
+val P11 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val xs = ["4", "5"]
+    print("{xs.index_of(ch)}")
+"""
+
+val P12 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print(["a", "b"].join(ch))
+"""
+
+val P13 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    var xs = ["4"]
+    xs.push(ch)
+    print("{xs[1] == "5"} {xs}")
+"""
+
+val P14 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val d: Dict<text, i64> = {"5": 7}
+    print("{d[ch]}")
+"""
+
+val P15 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val d: Dict<text, i64> = {"5": 7}
+    print("{d.contains_key(ch)}")
+"""
+
+val P16 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    var d: Dict<text, i64> = {}
+    d[ch] = 7
+    print("{d["5"]}")
+"""
+
+val P17 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val d: Dict<text, i64> = {"5": 7}
+    print("{d.get(ch) ?? -1}")
+"""
+
+val P18 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val u: text = ch
+    print("{u == "5"} {u}")
+"""
+
+val P19 = r"""== app
+fn g(u: text) -> text:
+    "{u == "5"} {u}"
+
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print(g(ch))
+"""
+
+val P20 = r"""== app
+fn g(t: text) -> text:
+    t[1]
+
+fn main():
+    val u = g("x5y")
+    print("{u == "5"} {u}")
+"""
+
+val P21 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    val r = match ch:
+        case "5": "five"
+        case _: "other"
+    print(r)
+"""
+
+val P22 = r"""== app
+struct R:
+    u: text
+
+fn main():
+    val t = "x5y"
+    val r = R(u: t[1])
+    print("{r.u == "5"} {r.u}")
+"""
+
+val P23 = r"""== app
+fn main():
+    val t = "x5y"
+    val ch = t[1]
+    print("{ch in ["4", "5"]}")
+"""
+
+val ROWS = [
+    ("eq text right", P1, "yes"),
+    ("eq text left", P2, "yes"),
+    ("not eq", P3, "no"),
+    ("less", P4, "yes no"),
+    ("plus right", P5, "a5"),
+    ("plus left", P6, "5a"),
+    ("plus assign", P7, "a5"),
+    ("plus assign char", P8, "a5"),
+    ("interpolated", P9, "<5>"),
+    ("list contains", P10, "true false"),
+    ("list index_of", P11, "1"),
+    ("list join", P12, "a5b"),
+    ("list push", P13, "true [4, 5]"),
+    ("dict read", P14, "7"),
+    ("dict contains_key", P15, "true"),
+    ("dict write", P16, "7"),
+    ("dict get", P17, "7"),
+    ("typed variable", P18, "true 5"),
+    ("text parameter", P19, "true 5"),
+    ("text result", P20, "true 5"),
+    ("match", P21, "five"),
+    ("text field", P22, "true 5"),
+    ("in list", P23, "true")]
+
+fn interpreted(dir: text, stems: [text], parts: [text]) -> text:
+    if not dir_create_all(dir): return "no dir"
+    for j in 0..parts.len(): file_write(dir + "/" + stems[j] + ".spl", parts[j])
+    val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY"), ["run", "--mode=interpreter", dir + "/app.spl"], 100000)
+    if code == 0: out.trim() else: "exit {code} " + out.trim() + " " + err.trim()
+
+describe "cells":
+    it "all":
+        var out = ""
+        var i = 0
+        for (name, src, want) in ROWS:
+            i = i + 1
+            val cl = name.starts_with("cranelift")
+            var stems: [text] = []
+            var parts: [text] = []
+            var names: [text] = []
+            var sources: [text] = []
+            var entry = 0
+            for piece in ("\n" + src).split("\n== "):
+                if piece.trim() == "": continue
+                val cut = piece.index_of("\n") ?? 0
+                val stem = piece.substring(0, cut)
+                if stem == "app": entry = stems.len()
+                stems.push(stem)
+                parts.push(piece.substring(cut + 1, piece.len()))
+                names.push(stem + "x{i}")
+                sources.push(parts[parts.len() - 1].replace("use own.", "use ownx{i}.").replace("use own2.", "use own2x{i}.").replace("use mid.", "use midx{i}.") + "\n")
+            val got = modules_output(names, sources, entry, cl, "zz_chb_{i}").trim().replace("\n", " ")
+            val interp = if cl: "-" else: interpreted("build/zz_chb/m{i}", stems, parts).replace("\n", " ")
+            out = out + (if got == want: "ok    " else: "WRONG ") + name + " | want " + want + " | " + got.substring(0, 200) + " | interp " + interp.substring(0, 160) + "\n"
+            file_write("build/zz_chb.txt", out)
+        expect(out.contains("want")).to_equal(true)
