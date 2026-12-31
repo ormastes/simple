@@ -59,6 +59,12 @@ it got. A connection keeps at most 16 KiB of ClientHello, 128 gaps for each
 stream, 64 KiB for each stream, 100 streams of each direction and 1 MiB in all;
 these limits are the announced ones, and more ends the connection.
 
+Loss recovery follows RFC 9002: a packet is lost when one sent three later has an
+ACK, or 9/8 of a round trip after it was sent, and its frames go into a new packet.
+Without news the oldest two are repeated, each time after twice the wait. A NewReno
+window limits what is sent. Call `quic_check_timeout` after `quic_timeout_millis`,
+then send what `quic_get_outgoing_bytes` returns.
+
 The interpreter needs seconds for the cipher of a packet. Specs of whole exchanges
 run a program of `test/fixtures/http3` as compiled code.
 
@@ -69,7 +75,7 @@ one second to a new client whose ClientHello is accepted. `h3_server_respond` re
 no answer, for example for more than 65536 bytes.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise
-H3. Missing are repeated packets, more than 100 streams on a connection
+H3. Missing are more than 100 streams on a connection
 or 64 KiB on a stream, more than one connection for a server,
 request bodies that are not UTF-8, and answers to refused requests. The list is
 kept in the tracking row `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1
