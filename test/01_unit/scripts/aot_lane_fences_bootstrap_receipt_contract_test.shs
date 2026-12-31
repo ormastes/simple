@@ -31,25 +31,42 @@ fi
 
 echo "PASS: AOT bootstrap obtains and consumes a canonical hash-bound typed-reason receipt"
 
-# Exercise the paths printed by a failed compiler-test matrix in a pinned tree.
+# The fences run on Stage 2 before the compiler-test matrix, which does not fit
+# the runner (aot_lane_fences_nightly_never_reaches_the_fences_2026-12-26), and
+# a red fence on Stage 2 hides neither Stage 3 nor the checks that follow it.
+awk '
+    /--defer-stage2-compiler-tests/ { deferred = NR }
+    /name: Run AOT-lane fence aggregator on Stage 2/ { fences = NR }
+    /produce-bootstrap-planner-admission-v2.shs/ && !stage3 { stage3 = NR }
+    /^      - / {
+        if (fences && NR > fences + 1 && !guarded && step != "") { print step; bad = 1 }
+        step = $0; guarded = 0
+    }
+    /^        if: / { guarded = 1 }
+    END { if (bad || !deferred || deferred > fences || fences > stage3) exit 1 }
+' "$workflow" || fail "a fence run on Stage 2 must come before the matrix, and every later step needs its own condition"
+echo "PASS: the fences run on Stage 2 before the compiler-test matrix"
+
+# Exercise the paths printed by a failed compiler-test matrix. The job sets
+# SIMPLE_BOOTSTRAP_LIVE_TREE=1, so they are below --output, not in a pinned tree.
 upload=$(sed -n '/- name: Upload bootstrap failure logs/,/retention-days:/p' "$workflow")
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 cd "$fixture"
-out=build/bootstrap/pinned-src/pinned-12f26f7bae56/.simple/storage/build/bootstrap
+out=build/bootstrap
 target=x86_64-unknown-linux-gnu
 matrix=$out/stage2-compiler-tests/$target
 mkdir -p "$out/logs/$target" "$matrix/verification" build/bootstrap/logs
 touch "$out/logs/$target/stage2-compiler-tests.log" "$matrix/verification/summary.env" \
     "$matrix/rejection.env" build/bootstrap/logs/legacy.log "$matrix/unrelated.env"
-printf '%s\n' "$upload" | grep -q 'include-hidden-files: true' ||
-    fail "upload excludes pinned .simple storage"
+[ "$(grep -c 'SIMPLE_BOOTSTRAP_LIVE_TREE: "1"' "$workflow")" -eq 2 ] ||
+    fail "a bootstrap step builds in a pinned tree, which the upload does not cover"
 patterns=$(printf '%s\n' "$upload" | sed -n 's/^ *\(build\/bootstrap\/.*\)$/\1/p')
 # Expand the workflow's path list against the fixture.
 # shellcheck disable=SC2086
 set -- $patterns
-printf '%s\n' "$@" | sort >actual
+find "$@" -type f | sort -u >actual
 printf '%s\n' "$out/logs/$target/stage2-compiler-tests.log" "$matrix/verification/summary.env" \
     "$matrix/rejection.env" build/bootstrap/logs/legacy.log | sort >expected
 diff -u expected actual || fail "unexpected bootstrap upload selection"
-echo "PASS: bootstrap upload includes pinned compiler-test diagnostics and legacy logs"
+echo "PASS: bootstrap upload includes the compiler-test diagnostics and the logs"

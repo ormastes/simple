@@ -1,0 +1,34 @@
+"""Reproducer: `not b.last()` answers the opposite of `if b.last()`.
+
+Bug not_of_untested_bool_accessor_differs_per_lane_2026-12-24. The interpreter
+of the self-hosted compiler read the element for `not` and asked for presence
+for `if`, so both `if b.last():` and `if not b.last():` were taken for a last
+element that is false. Native code asks for presence in both.
+
+@cover src/compiler/70.backend/backend/interpreter_expr.spl
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn nc_run(body: text) -> text:
+    val src = "fn main() -> text:\n    " + body.replace("|", "\n    ") + "\n"
+    val module = parse_full_frontend(src, "nc_main.spl", "nc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "not of an untested bool accessor in the interpreter":
+    it "takes exactly one of the branches of if c and if not c":
+        val bools = "val b: [bool] = [true, false]|"
+        expect(nc_run(bools + "if b.last(): \"present\" else: \"absent\"")).to_equal("present")
+        expect(nc_run(bools + "if not b.last(): \"absent\" else: \"present\"")).to_equal("present")
+        expect(nc_run(bools + "val n = not b.last()|n.to_text()")).to_equal("false")
