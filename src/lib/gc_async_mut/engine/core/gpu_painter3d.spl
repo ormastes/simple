@@ -1,0 +1,61 @@
+# GPU painter — draws an Engine3D's frames on the graphics card
+#
+# Use it in place of engine.render_scene. The frame ends up in engine.renderer,
+# so GameLoop3D shows it in the window like any other, and PBR meshes look the
+# same. Without a usable GPU it draws on the CPU, and `problem` tells why.
+# Phong and Unlit meshes differ from the CPU as gpu_forward_renderer3d says.
+#
+# After a GPU frame engine.renderer.depth still belongs to an older CPU frame.
+#
+# Usage:
+#   val painter = GpuPainter3D.create(engine)
+#   ... on_render: \e, t: painter.render_scene(e, camera)
+#   painter.destroy()
+
+use std.common.engine.ids.{NodeId}
+use std.nogc_async_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_async_mut.engine.render.types.{DrawStats}
+use std.gc_async_mut.engine.render.gpu_forward_renderer3d.{GpuForwardRenderer3D}
+
+class GpuPainter3D:
+    # None if the GPU could not be opened, and after destroy
+    gpu: GpuForwardRenderer3D?
+    # Why the last frame was drawn on the CPU, "" if it was not
+    problem: text
+
+impl GpuPainter3D:
+    static fn create(engine: Engine3D) -> GpuPainter3D:
+        """Open the GPU for frames of the engine's size."""
+        match GpuForwardRenderer3D.create(engine.renderer.width, engine.renderer.height):
+            case Ok(gpu): GpuPainter3D(gpu: Some(gpu), problem: "")
+            case Err(reason): GpuPainter3D(gpu: None, problem: reason)
+
+    me render_scene(mut engine: Engine3D, camera_node_id: NodeId) -> DrawStats:
+        """Draw one frame into engine.renderer, like engine.render_scene."""
+        if val Some(gpu) = self.gpu:
+            match _paint(gpu, engine, camera_node_id):
+                case Ok(_):
+                    self.problem = ""
+                    engine.add_pbr_meshes(camera_node_id)
+                    return engine.renderer.get_stats()
+                case Err(reason):
+                    self.problem = reason
+        engine.render_scene(camera_node_id)
+
+    me destroy():
+        """Release the GPU. Later frames are drawn on the CPU."""
+        if val Some(gpu) = self.gpu:
+            gpu.destroy()
+            self.gpu = None
+            self.problem = "GPU painter was destroyed"
+
+fn _paint(mut gpu: GpuForwardRenderer3D, mut engine: Engine3D, camera_node_id: NodeId) -> Result<i64, text>:
+    if gpu.width != engine.renderer.width or gpu.height != engine.renderer.height:
+        gpu.resize(engine.renderer.width, engine.renderer.height)?
+    gpu.clear_color = engine.renderer.clear_color
+    val stats = gpu.render_scene(engine.nodes, engine.components_without_pbr(), camera_node_id)?
+    engine.renderer.pixels = gpu.get_pixels()?
+    engine.renderer.stats = stats
+    Ok(0)
+
+export GpuPainter3D

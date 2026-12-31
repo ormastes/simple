@@ -1,0 +1,211 @@
+# @cover src/lib/gc_async_mut/engine/core/gpu_painter3d.spl 80%
+"""
+# Drawing a game's frames on the graphics card
+
+## Purpose and audience
+Let an Engine3D program draw its frames with the GPU instead of the CPU.
+This manual is for people who write 3D programs with Engine3D and GameLoop3D.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/ui/graphics/engine/game_engine_2d3d_unification_plan_2026-06-12.md
+**Design:** doc/05_design/simple_3d_graph_ir.md
+**Research:** doc/01_research/ui/graphics/3d/game_engine_3d_integration.md
+
+## Operator workflow
+1. Create the engine, then `GpuPainter3D.create(engine)`.
+2. Where the program calls `engine.render_scene(camera)`, call
+   `painter.render_scene(engine, camera)`. The rest of the program stays as it is.
+3. Read `painter.problem`. It is empty if the last frame came from the GPU.
+4. Call `painter.destroy()` before `engine.destroy()`.
+
+The example examples/11_advanced/game3d/slider_arm/main.spl does this.
+
+## Compatibility and limitations
+Without a usable GPU, or when it cannot draw a frame, the painter draws on the CPU.
+Unlit and Phong meshes come from the GPU and may differ slightly from the CPU's
+picture, see render_3d_gpu_spec. PBR meshes are still drawn on the CPU.
+`engine.renderer.depth` is not updated by a GPU frame.
+
+These scenarios use an engine without a window. They do not show that a window
+displays the picture. Scenarios that need a GPU print `not run:` and the reason
+where there is none, and prove nothing there.
+
+## Verification guidance and troubleshooting
+| You see | Reason | What to do |
+|---|---|---|
+| `problem` is not empty | The frame was drawn on the CPU for this reason | Install a Vulkan driver, or keep the size within 8192 |
+| Frames with many triangles are slow | Every frame checks all vertices for changes | Set `fixed_meshes` of the painter's `gpu` if no mesh changes in place |
+"""
+# Lifecycle: doc/01_research/ui/graphics/3d/game_engine_3d_integration.md ;
+# doc/03_plan/ui/graphics/engine/game_engine_2d3d_unification_plan_2026-06-12.md ;
+# doc/04_architecture/ui/graphics/simple_3d_graph_ir.md ;
+# doc/05_design/simple_3d_graph_ir.md
+# @manual_section: Drawing a game on the GPU
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.units.{Angle, Seconds}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{create_cube, create_sphere, directional_light}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D}
+use std.nogc_async_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_async_mut.engine.core.game_loop3d.{GameCallbacks3D, GameLoop3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.gc_async_mut.engine.core.gpu_painter3d.{GpuPainter3D}
+
+val WIDTH: i64 = 96
+val HEIGHT: i64 = 64
+# Of 6144 pixels, how many may lie on an edge and go to the other side
+val EDGE_PIXELS_ALLOWED: i64 = 12
+# Wider than any image the GPU renderer accepts
+val TOO_WIDE: i64 = 9000
+
+class Game:
+    engine: Engine3D
+    camera: NodeId
+    # Frames the loop scenario has drawn
+    frames: i64 = 0
+
+fn new_game() -> Game:
+    """A window-free engine with a camera, a sun and a blue background."""
+    var engine = Engine3D.create_headless(WIDTH, HEIGHT)
+    engine.renderer.clear_color = EngineColor(r: 0.1, g: 0.2, b: 0.4, a: 1.0)
+    val camera = engine.create_node("camera")
+    engine.attach_component(camera, Component3D.Camera(data: Camera3DData.perspective(Angle(radians: 1.0), 1.5, 0.1, 100.0)))
+    val sun = engine.create_node("sun")
+    engine.attach_component(sun, Component3D.Light(data: directional_light(Vec3(x: 0.3, y: -0.4, z: 1.0), EngineColor.white(), 0.8)))
+    Game(engine: engine, camera: camera)
+
+fn add_ball(game: Game, material: Material3D, x: f64, z: f64):
+    val node = game.engine.create_mesh_node("ball", create_sphere(1.0, 24, 16), material)
+    game.engine.nodes.set_position(node, Vec3(x: x, y: 0.0, z: z))
+
+fn orange() -> EngineColor:
+    EngineColor(r: 0.9, g: 0.4, b: 0.2, a: 1.0)
+
+fn game_with_ball() -> Game:
+    val game = new_game()
+    add_ball(game, phong_material(orange(), 32.0), 0.0, 5.0)
+    game
+
+fn frame_by_cpu(game: Game) -> [i64]:
+    game.engine.render_scene(game.camera)
+    game.engine.renderer.get_pixels()
+
+fn is_near(a: i64, b: i64) -> bool:
+    for shift in [0, 8, 16, 24]:
+        val difference = ((a >> shift) & 255) - ((b >> shift) & 255)
+        if difference > 1 or difference < -1:
+            return false
+    true
+
+fn count_differing(a: [i64], b: [i64]) -> i64:
+    if a.len() != b.len():
+        return a.len() + b.len()
+    var count = 0
+    for i in 0..a.len():
+        if not is_near(a[i], b[i]):
+            count = count + 1
+    count
+
+fn expect_cpu_picture(name: text, game: Game, painter: GpuPainter3D):
+    """Draw with the painter, then with the engine alone, and compare."""
+    val stats = painter.render_scene(game.engine, game.camera)
+    val got = game.engine.renderer.get_pixels()
+    expect(painter.problem).to_equal("")
+    val want = frame_by_cpu(game)
+    val differing = count_differing(got, want)
+    print "{name}: differing={differing}"
+    expect(differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+    expect(stats.draw_calls).to_equal(game.engine.renderer.get_stats().draw_calls)
+    expect(stats.triangles).to_equal(game.engine.renderer.get_stats().triangles)
+    # The picture is not empty
+    expect(count_differing(got, [got[0]; got.len()])).to_be_greater_than(100)
+
+# @req: REQ-ENGINE-Engine3d-002
+describe "Drawing a game's frames on the graphics card":
+    it "puts the engine's picture into the engine's renderer":
+        step("Create a game with a lit ball in front of a blue background")
+        val game = game_with_ball()
+        val painter = GpuPainter3D.create(game.engine)
+        if painter.problem != "":
+            print "not run: {painter.problem}"
+        else:
+            step("Draw a frame with the painter and compare it with the engine's own")
+            expect_cpu_picture("ball", game, painter)
+            step("Make the picture smaller and draw again")
+            game.engine.renderer.resize(48, 32)
+            painter.render_scene(game.engine, game.camera)
+            expect(painter.problem).to_equal("")
+            expect(game.engine.renderer.get_pixels().len()).to_equal(48 * 32)
+        painter.destroy()
+        game.engine.destroy()
+
+    it "draws PBR meshes together with the others":
+        step("Put a PBR ball behind an unlit ball, and another PBR ball in front of a Phong ball")
+        val game = new_game()
+        add_ball(game, pbr_material(orange(), 0.0, 0.6), -1.0, 6.0)
+        add_ball(game, unlit_material(EngineColor.green()), -1.6, 4.5)
+        add_ball(game, phong_material(orange(), 32.0), 1.6, 6.0)
+        add_ball(game, pbr_material(EngineColor.white(), 0.0, 0.9), 1.0, 4.5)
+        val painter = GpuPainter3D.create(game.engine)
+        if painter.problem != "":
+            print "not run: {painter.problem}"
+        else:
+            step("The picture and the counts are the engine's own")
+            expect_cpu_picture("mixed", game, painter)
+        painter.destroy()
+        game.engine.destroy()
+
+    it "draws on the CPU and gives the reason when the GPU cannot":
+        step("Make the picture wider than the GPU renderer accepts")
+        val game = game_with_ball()
+        val painter = GpuPainter3D.create(game.engine)
+        val has_gpu = painter.problem == ""
+        game.engine.renderer.resize(TOO_WIDE, 2)
+        painter.render_scene(game.engine, game.camera)
+        step("The frame is exactly the CPU's, and the reason is kept")
+        val got = game.engine.renderer.get_pixels()
+        expect(painter.problem.len()).to_be_greater_than(0)
+        expect(got == frame_by_cpu(game)).to_equal(true)
+        step("With a normal size the GPU is used again")
+        game.engine.renderer.resize(WIDTH, HEIGHT)
+        painter.render_scene(game.engine, game.camera)
+        expect(painter.problem == "").to_equal(has_gpu)
+        step("After destroy, frames still appear")
+        painter.destroy()
+        painter.destroy()
+        painter.render_scene(game.engine, game.camera)
+        val after = game.engine.renderer.get_pixels()
+        expect(painter.problem.len()).to_be_greater_than(0)
+        expect(after == frame_by_cpu(game)).to_equal(true)
+        game.engine.destroy()
+
+    it "draws the frames of a game loop":
+        step("Run a loop that draws with the painter and stops after three frames")
+        val game = game_with_ball()
+        val painter = GpuPainter3D.create(game.engine)
+        var game_loop = GameLoop3D.create(Seconds(value: 0.016))
+        val drawn = game_loop.run(game.engine, GameCallbacks3D(
+            on_init: \e: pass_dn,
+            on_update: \e, t: pass_dn,
+            on_physics_update: \e, t: pass_dn,
+            on_late_update: \e, t: pass_dn,
+            on_render: \e, t: draw_and_count(painter, e, game, game_loop),
+            on_destroy: \e: pass_dn
+        ))
+        expect(drawn).to_equal(true)
+        expect(game.frames).to_equal(3)
+        expect(game.engine.renderer.get_stats().draw_calls).to_equal(1)
+        val got = game.engine.renderer.get_pixels()
+        expect(count_differing(got, frame_by_cpu(game))).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+        painter.destroy()
+        game.engine.destroy()
+
+fn draw_and_count(painter: GpuPainter3D, mut engine: Engine3D, mut game: Game, mut game_loop: GameLoop3D):
+    painter.render_scene(engine, game.camera)
+    game.frames = game.frames + 1
+    if game.frames == 3:
+        game_loop.stop()
