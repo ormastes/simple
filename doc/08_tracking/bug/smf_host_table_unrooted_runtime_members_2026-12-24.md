@@ -1,9 +1,10 @@
 # SMF loader name table leaves out 442 names of nine runtime archive members
 
-**Status:** OPEN (P2)
+**Status:** CLOSED (P2)
 
-- Severity: P2, open (2026-12-24)
+- Severity: P2, closed (2026-12-31)
 - File: `src/compiler/99.loader/smf_mmap_native.spl:310`
+- Resolution: PR 1 added selective `--whole-archive` around `libsimple_rt.a` in `src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl` when any non-archive ELF input object has an undefined reference to `spl_host_symbol_address_v1`. PR 2 removed `native_host_runtime_member_roots` from `src/compiler/99.loader/smf_mmap_native.spl`, removed `PROFILE_ONLY` from `scripts/check/check-smf-host-symbol-table.shs`, refreshed `scripts/check/smf_host_symbol_absent_elf.txt` against the Stage-2 `core-c-bootstrap` archive, and regenerated `src/runtime/runtime_alloc_observer.c` (2,074 offered names, 2,074/2,074 verified on Stage-2-linked `simple_smf_run`, 22/22 `check-smf-image-native.shs` checks PASS). Evidence: `doc/08_tracking/evidence/wC_lane1_smf_host_table_pr2_2026-12-31.md`.
 
 The name table that loaded SMF code links against (src/runtime/runtime_alloc_observer.c) holds weak references, and a weak reference does not take a member out of libsimple_rt.a. The loader roots one function of each member it does not use itself, but a root is a strong reference in compiler source: it is possible only for a member that every runtime profile builds and whose function the seed interpreter registers. Nine members have no root; their 442 names are not listed although a native program can link them. A loaded program that calls one stops with: error: runtime symbol <name> is not offered to loaded code, exit 1. Accepted for the first landing (owner decision 2026-12-24): nothing becomes silently wrong.
 
