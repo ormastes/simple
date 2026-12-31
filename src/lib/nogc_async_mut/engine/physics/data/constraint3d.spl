@@ -7,8 +7,15 @@
 # Contacts are rebuilt every substep by PhysicsWorld3D.detect_contacts(). The
 # world tags each one with the two colliders it came from; -1 means unknown. A
 # contact that was there before starts from its previous impulses (warm start).
+#
+# The arrays only grow: `count` tells how many of their entries are contacts, so that
+# rebuilding them takes no new memory once a scene has settled.
 
 use std.common.math.{math_sqrt, math_abs}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+# Two ids below 2^29 as one number in the order (a, b); -1 for both unknown stays below 0.
+fn _join(a: i64, b: i64) -> i64: a * 1073741824 + b
 
 class ContactConstraint3DSoA:
     body_a: [i64]
@@ -27,8 +34,6 @@ class ContactConstraint3DSoA:
     tangent2_z: [f64]
     penetration: [f64]
     restitution: [f64]
-    # Closing speed at impact times restitution; 0 for a slow contact. Negative.
-    bounce: [f64]
     friction: [f64]
     lambda_normal: [f64]
     lambda_tangent1: [f64]
@@ -37,49 +42,79 @@ class ContactConstraint3DSoA:
     feature_id_b: [i64]
     collider_a: [i64]
     collider_b: [i64]
-    # The contacts before the last start_update, in the same order.
-    old_collider_a: [i64]
-    old_collider_b: [i64]
-    old_feature_a: [i64]
-    old_feature_b: [i64]
+    # The first old_count entries are the contacts before the last start_update, in the
+    # same order.
+    old_colliders: [i64]
+    old_features: [i64]
     old_normal: [f64]
     old_tangent1: [f64]
     old_tangent2: [f64]
+    old_count: i64
     old_cursor: i64
+    # Whether the contact solver has read the present contacts
+    prepared: bool
     count: i64
 
 impl ContactConstraint3DSoA:
     static fn create() -> ContactConstraint3DSoA:
         ContactConstraint3DSoA(
             body_a: [], body_b: [],
-            normal_x: [], normal_y: [], normal_z: [],
-            point_x: [], point_y: [], point_z: [],
-            tangent1_x: [], tangent1_y: [], tangent1_z: [],
-            tangent2_x: [], tangent2_y: [], tangent2_z: [],
-            penetration: [],
-            restitution: [], bounce: [], friction: [],
-            lambda_normal: [], lambda_tangent1: [], lambda_tangent2: [],
+            normal_x: float_array(), normal_y: float_array(), normal_z: float_array(),
+            point_x: float_array(), point_y: float_array(), point_z: float_array(),
+            tangent1_x: float_array(), tangent1_y: float_array(), tangent1_z: float_array(),
+            tangent2_x: float_array(), tangent2_y: float_array(), tangent2_z: float_array(),
+            penetration: float_array(), restitution: float_array(), friction: float_array(),
+            lambda_normal: float_array(), lambda_tangent1: float_array(), lambda_tangent2: float_array(),
             feature_id_a: [], feature_id_b: [],
             collider_a: [], collider_b: [],
-            old_collider_a: [], old_collider_b: [],
-            old_feature_a: [], old_feature_b: [],
-            old_normal: [], old_tangent1: [], old_tangent2: [],
-            old_cursor: 0,
+            old_colliders: [], old_features: [],
+            old_normal: float_array(), old_tangent1: float_array(), old_tangent2: float_array(),
+            old_count: 0, old_cursor: 0, prepared: false,
             count: 0
         )
+
+    # Makes room for one more contact.
+    me grow():
+        self.body_a.push(0)
+        self.body_b.push(0)
+        self.normal_x.push(0.0)
+        self.normal_y.push(0.0)
+        self.normal_z.push(0.0)
+        self.point_x.push(0.0)
+        self.point_y.push(0.0)
+        self.point_z.push(0.0)
+        self.tangent1_x.push(0.0)
+        self.tangent1_y.push(0.0)
+        self.tangent1_z.push(0.0)
+        self.tangent2_x.push(0.0)
+        self.tangent2_y.push(0.0)
+        self.tangent2_z.push(0.0)
+        self.penetration.push(0.0)
+        self.restitution.push(0.0)
+        self.friction.push(0.0)
+        self.lambda_normal.push(0.0)
+        self.lambda_tangent1.push(0.0)
+        self.lambda_tangent2.push(0.0)
+        self.feature_id_a.push(0)
+        self.feature_id_b.push(0)
+        self.collider_a.push(0)
+        self.collider_b.push(0)
 
     # Adds a contact. Builds an orthonormal tangent basis from the normal
     # via standard basis-pick (avoid the axis nearest-parallel to n) plus
     # two cross products, so callers only ever supply the normal.
     me add(a: i64, b: i64, nx: f64, ny: f64, nz: f64, px: f64, py: f64, pz: f64, pen: f64, rest: f64, fric: f64, feat_a: i64, feat_b: i64):
-        self.body_a.push(a)
-        self.body_b.push(b)
-        self.normal_x.push(nx)
-        self.normal_y.push(ny)
-        self.normal_z.push(nz)
-        self.point_x.push(px)
-        self.point_y.push(py)
-        self.point_z.push(pz)
+        val i = self.count
+        if i >= self.body_a.len(): self.grow()
+        self.prepared = false
+        self.body_a[i] = a
+        self.body_b[i] = b
+        self.normal_x[i] = nx
+        self.normal_y[i] = ny
+        self.normal_z[i] = nz
+        self.point_x[i] = px
+        self.point_y[i] = py
+        self.point_z[i] = pz
 
         var ax = 1.0
         var ay = 0.0
@@ -106,35 +141,42 @@ impl ContactConstraint3DSoA:
         val t2y = nz * t1x - nx * t1z
         val t2z = nx * t1y - ny * t1x
 
-        self.tangent1_x.push(t1x)
-        self.tangent1_y.push(t1y)
-        self.tangent1_z.push(t1z)
-        self.tangent2_x.push(t2x)
-        self.tangent2_y.push(t2y)
-        self.tangent2_z.push(t2z)
+        self.tangent1_x[i] = t1x
+        self.tangent1_y[i] = t1y
+        self.tangent1_z[i] = t1z
+        self.tangent2_x[i] = t2x
+        self.tangent2_y[i] = t2y
+        self.tangent2_z[i] = t2z
 
-        self.penetration.push(pen)
-        self.restitution.push(rest)
-        self.bounce.push(0.0)
-        self.friction.push(fric)
-        self.lambda_normal.push(0.0)
-        self.lambda_tangent1.push(0.0)
-        self.lambda_tangent2.push(0.0)
-        self.feature_id_a.push(feat_a)
-        self.feature_id_b.push(feat_b)
-        self.collider_a.push(-1)
-        self.collider_b.push(-1)
+        self.penetration[i] = pen
+        self.restitution[i] = rest
+        self.friction[i] = fric
+        self.lambda_normal[i] = 0.0
+        self.lambda_tangent1[i] = 0.0
+        self.lambda_tangent2[i] = 0.0
+        self.feature_id_a[i] = feat_a
+        self.feature_id_b[i] = feat_b
+        self.collider_a[i] = -1
+        self.collider_b[i] = -1
         self.count = self.count + 1
 
     # Remembers the impulses of the current contacts and clears them.
     me start_update():
-        self.old_collider_a = self.collider_a
-        self.old_collider_b = self.collider_b
-        self.old_feature_a = self.feature_id_a
-        self.old_feature_b = self.feature_id_b
-        self.old_normal = self.lambda_normal
-        self.old_tangent1 = self.lambda_tangent1
-        self.old_tangent2 = self.lambda_tangent2
+        while self.old_normal.len() < self.count:
+            self.old_colliders.push(0)
+            self.old_features.push(0)
+            self.old_normal.push(0.0)
+            self.old_tangent1.push(0.0)
+            self.old_tangent2.push(0.0)
+        var i = 0
+        while i < self.count:
+            self.old_colliders[i] = _join(self.collider_a[i], self.collider_b[i])
+            self.old_features[i] = _join(self.feature_id_a[i], self.feature_id_b[i])
+            self.old_normal[i] = self.lambda_normal[i]
+            self.old_tangent1[i] = self.lambda_tangent1[i]
+            self.old_tangent2[i] = self.lambda_tangent2[i]
+            i = i + 1
+        self.old_count = self.count
         self.old_cursor = 0
         self.clear()
 
@@ -144,16 +186,18 @@ impl ContactConstraint3DSoA:
     me tag_last(collider_a: i64, collider_b: i64):
         if self.count <= 0:
             return
-        self.collider_a[self.count - 1] = collider_a
-        self.collider_b[self.count - 1] = collider_b
-        val n = self.old_collider_a.len()
+        val last = self.count - 1
+        self.collider_a[last] = collider_a
+        self.collider_b[last] = collider_b
+        val pair = _join(collider_a, collider_b)
+        val n = self.old_count
         var i = self.old_cursor
-        while i < n and (self.old_collider_a[i] < collider_a or (self.old_collider_a[i] == collider_a and self.old_collider_b[i] < collider_b)):
+        while i < n and self.old_colliders[i] < pair:
             i = i + 1
         self.old_cursor = i
-        val last = self.count - 1
-        while i < n and self.old_collider_a[i] == collider_a and self.old_collider_b[i] == collider_b:
-            if self.old_feature_a[i] == self.feature_id_a[last] and self.old_feature_b[i] == self.feature_id_b[last]:
+        val feature = _join(self.feature_id_a[last], self.feature_id_b[last])
+        while i < n and self.old_colliders[i] == pair:
+            if self.old_features[i] == feature:
                 self.lambda_normal[last] = self.old_normal[i]
                 self.lambda_tangent1[last] = self.old_tangent1[i]
                 self.lambda_tangent2[last] = self.old_tangent2[i]
@@ -171,29 +215,5 @@ impl ContactConstraint3DSoA:
             i = i + 1
 
     me clear():
-        self.body_a = []
-        self.body_b = []
-        self.normal_x = []
-        self.normal_y = []
-        self.normal_z = []
-        self.point_x = []
-        self.point_y = []
-        self.point_z = []
-        self.tangent1_x = []
-        self.tangent1_y = []
-        self.tangent1_z = []
-        self.tangent2_x = []
-        self.tangent2_y = []
-        self.tangent2_z = []
-        self.penetration = []
-        self.restitution = []
-        self.bounce = []
-        self.friction = []
-        self.lambda_normal = []
-        self.lambda_tangent1 = []
-        self.lambda_tangent2 = []
-        self.feature_id_a = []
-        self.feature_id_b = []
-        self.collider_a = []
-        self.collider_b = []
         self.count = 0
+        self.prepared = false
