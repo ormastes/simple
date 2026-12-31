@@ -40,7 +40,9 @@ a specific symbol class.
 # doc/05_design/lib/networking/net_packet_io_boundary.md
 
 use std.spipe.*
-use std.common.hpack.huffman_h2.{hpack_huffman_encode, hpack_huffman_decode}
+use std.common.hpack.huffman_h2.{hpack_huffman_encode, hpack_huffman_decode, huffman_table}
+use std.nogc_async_mut.http.h2.hpack_huffman_code_table.{hpack_huffman_table_codes}
+use std.nogc_async_mut.http.h2.hpack_huffman_length_table.{hpack_huffman_table_lengths}
 
 # ---------------------------------------------------------------------------
 # Module-scope helpers for building test payloads.
@@ -181,6 +183,39 @@ describe "HPACK Huffman encoder — RFC 7541 §C.4 reference vectors":
         val expected = _custom_value_encoded()
         expect(encoded.len()).to_equal(9)  # oracle: the C.4.3 custom-value vector is 67 code bits, which pad to exactly 9 octets under the EOS rule
         expect(_bytes_eq(encoded, expected)).to_equal(true)  # oracle: the C.4.3 custom-value bytes are byte-frozen from the RFC, so any divergence is a table or padding bug
+
+# @manual_section: hpack-huffman-code-table
+describe "HPACK Huffman code table — RFC 7541 Appendix B":
+
+    it "has the codes of the RFC for 0xf9 to 0xff":
+        # @req REQ-HPACK-HUFF-C4
+        # @capture(protocol_binary): padded encoding of each of the last symbols
+        step("Encode each symbol alone; the unused low bits are ones")
+        # The codes are ffffffe (28 bits), 7ffffec to 7fffff0 (27 bits) and 3ffffee (26 bits).
+        for line in [(0xf9, [255, 255, 255, 239]), (0xfa, [255, 255, 253, 159]), (0xfb, [255, 255, 253, 191]),
+            (0xfc, [255, 255, 253, 223]), (0xfd, [255, 255, 253, 255]), (0xfe, [255, 255, 254, 31]), (0xff, [255, 255, 251, 191])]:
+            val symbol = line.0.to_u8()
+            var encoded: [i64] = []
+            for b in hpack_huffman_encode([symbol]):
+                encoded.push(b.to_i64())
+            expect("{line.0}: {encoded}").to_equal("{line.0}: {line.1}")
+
+    it "is a complete code and equals the other table of the repository":
+        # @req REQ-HPACK-HUFF-C4
+        # @capture(statistics): Kraft sum with EOS, and the symbols that differ
+        step("Add 2^(30 - length) of all 257 symbols and compare each code")
+        val table = huffman_table()
+        val codes = hpack_huffman_table_codes()
+        val lengths = hpack_huffman_table_lengths()
+        expect(table.len()).to_equal(257)
+        var sum = 0
+        var different: [i64] = []
+        for i in 0..257:
+            sum = sum + (1 << (30 - table[i].bits))
+            if i < 256 and (table[i].code != codes[i] or table[i].bits != lengths[i]):
+                different.push(i)
+        expect(sum).to_equal(1073741824)  # oracle: a complete prefix code has the Kraft sum 1, here 2^30 / 2^30
+        expect("{different}").to_equal("[]")
 
 # @manual_section: hpack-huffman-encoder-basics
 describe "HPACK Huffman encoder — basic cases":
