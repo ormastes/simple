@@ -13,6 +13,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/bin"
 echo 'llvm bottle' >"$tmp/llvm.tar.gz"
 echo 'lld bottle' >"$tmp/lld.tar.gz"
+echo 'z3 bottle' >"$tmp/z3.tar.gz"
 unset SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE
 export PROVISION_TEST_ROOT=$tmp
 cat >"$tmp/bin/uname" <<'SH'
@@ -81,19 +82,31 @@ case "$*" in
     echo info >>"$PROVISION_TEST_ROOT/calls"
     cat "$PROVISION_TEST_ROOT/metadata.json"
     ;;
-  'fetch --bottle-tag=arm64_sequoia llvm lld')
+  'deps --union llvm lld') echo z3 ;;
+  'fetch --bottle-tag=arm64_sequoia llvm lld z3')
     echo fetch >>"$PROVISION_TEST_ROOT/calls"
     ;;
   '--cache --bottle-tag=arm64_sequoia llvm') echo "$PROVISION_TEST_ROOT/llvm.tar.gz" ;;
   '--cache --bottle-tag=arm64_sequoia lld') echo "$PROVISION_TEST_ROOT/lld.tar.gz" ;;
+  '--cache --bottle-tag=arm64_sequoia z3') echo "$PROVISION_TEST_ROOT/z3.tar.gz" ;;
   'reinstall --force-bottle llvm lld')
     [ "${HOMEBREW_NO_AUTO_UPDATE:-}" = 1 ]
     [ -z "${HOMEBREW_NO_INSTALL_UPGRADE:-}" ]
     [ -z "${HOMEBREW_FORCE_API_AUTO_UPDATE:-}" ]
+    # Homebrew's lookup is off only after every bottle was verified.
+    [ "${HOMEBREW_NO_VERIFY_ATTESTATIONS:-}" = 1 ]
+    [ "$(cat "$PROVISION_TEST_ROOT/verified")" = 'llvm lld z3 ' ]
     echo reinstall >>"$PROVISION_TEST_ROOT/calls"
     ;;
   *) exit 70 ;;
 esac
+SH
+cat >"$tmp/bin/gh" <<'SH'
+#!/bin/sh
+[ "$1 $2 $4 $5" = 'attestation verify --repo Homebrew/homebrew-core' ] && [ -f "$3" ] || exit 74
+name=${3##*/}; name=${name%.tar.gz}
+[ "${TEST_UNSIGNED:-}" != "$name" ] || exit 1
+printf '%s ' "$name" >>"$PROVISION_TEST_ROOT/verified"
 SH
 chmod +x "$tmp/bin/"*
 fixture() {
@@ -124,6 +137,7 @@ PATH="$tmp/bin:$PATH" HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_FORCE_API_AUTO_UPDA
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update init-core remote-core fetch-core checkout-core info fetch reinstall ' ]
 # With a homebrew/core checkout in place, only the reviewed commit is fetched.
 : >"$tmp/calls"
+: >"$tmp/verified"
 PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out"
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch reinstall ' ]
 grep -F 'admitted_bottle=llvm version=23.1.1 revision=1 sha256=4ca75cd' "$tmp/out" >/dev/null
@@ -142,6 +156,15 @@ if TEST_DOWNLOAD_HASH=corrupt PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 
 fi
 grep -Fqx 'LLVM provisioning: downloaded llvm bottle hash differs from admission' "$tmp/out"
 [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch ' ]
+for unsigned in llvm lld z3; do
+  : >"$tmp/calls"
+  : >"$tmp/verified"
+  if TEST_UNSIGNED=$unsigned PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 2>&1; then
+    echo "FAIL: installed $unsigned without provenance" >&2; exit 1
+  fi
+  grep -Fqx "LLVM provisioning: $unsigned bottle has no valid homebrew-core provenance" "$tmp/out"
+  [ "$(tr '\n' ' ' <"$tmp/calls")" = 'update fetch-core checkout-core info fetch ' ]
+done
 for assignment in TEST_ARCH=x86_64 TEST_OS_VERSION=26.0 TEST_FREE_KIB=1024 TEST_UPDATE_FAIL=1; do
   : >"$tmp/calls"
   if env "$assignment" PATH="$tmp/bin:$PATH" sh "$installer" >"$tmp/out" 2>&1; then
@@ -149,4 +172,4 @@ for assignment in TEST_ARCH=x86_64 TEST_OS_VERSION=26.0 TEST_FREE_KIB=1024 TEST_
   fi
   [ ! -s "$tmp/calls" ]
 done
-echo 'PASS: reviewed bottles installed after refresh; stale, changed, absent, wrong-host and low-disk inputs rejected'
+echo 'PASS: reviewed bottles installed after refresh; stale, changed, absent, unsigned, wrong-host and low-disk inputs rejected'
