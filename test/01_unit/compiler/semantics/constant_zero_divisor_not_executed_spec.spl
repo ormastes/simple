@@ -7,11 +7,16 @@ run reaches, among them the abort in `game2d/render/canvas.spl`, and it folded
 u64 values as signed numbers, so a divisor of 2^64-1 / 3 counted as zero. A new
 version of the check has to pass this spec.
 
+The check of PR #22699 ran in the driver, where a MIR lowering test does not see
+it, and refused five more kinds of valid program. The last group therefore calls
+the driver's own check command.
+
 @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+@cover src/compiler/80.driver/driver_api_compile_single.spl
 @req: REQ-COMPILER-MIR-004
 """
 use std.spec.*
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, file_write, dir_create_all}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -21,6 +26,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_mir_release_passes}
+use compiler.driver.driver_api_compile_single.{check_file}
 use test.helpers.native_program_run.{native_program_options, native_ir_output}
 
 struct Lowered:
@@ -46,6 +52,14 @@ fn lower(source: text, name: text) -> Lowered:
 fn run(source: text, name: text) -> text:
     val lowered = lower(source, name)
     if lowered.errors != "": "mir: " + lowered.errors else: native_ir_output([lowered.ir], name)
+
+fn driver_check(source: text, name: text) -> text:
+    """What `simple check` finds in the program: "" or its errors."""
+    expect(dir_create_all("build/test/const_zero_divisor")).to_equal(true)
+    val path = "build/test/const_zero_divisor/" + name + ".spl"
+    expect(file_write(path, source)).to_equal(true)
+    val result = check_file(path)
+    if result.is_success(): "" else: result.get_errors().join("; ")
 
 describe "a constant zero divisor that no run reaches":
     it "is accepted behind a short-circuit and, or":
@@ -76,3 +90,19 @@ describe "a constant zero divisor that a run reaches":
         val out = run("fn main() -> i64:\n    print(\"before\")\n    val zero = 0\n    print(\"\{10 / zero\}\")\n    0\n", "czd_real")
         expect(out).to_start_with("exit 1 after: before")
         expect(out).to_contain("division by zero")
+
+describe "the driver's check of a program that never divides by zero":
+    it "accepts named arguments in another order":
+        expect(driver_check("fn ratio(a: i64, b: i64) -> i64: a / b\nfn main() -> i64:\n    print(\"\{ratio(b: 5, a: 0)\}\")\n    0\n", "named_args")).to_equal("")
+
+    it "accepts a guard whose helper ends the process":
+        expect(driver_check("extern fn rt_exit(code: i64)\nval WORKERS = 0\nfn die(why: text):\n    print(why)\n    rt_exit(0)\nfn main() -> i64:\n    if WORKERS == 0: die(\"set WORKERS\")\n    100 / WORKERS\n", "exit_helper")).to_equal("")
+
+    it "accepts a divisor written through &mut":
+        expect(driver_check("fn set(x: &mut i64):\n    x = 4\nfn main() -> i64:\n    var n = 0\n    set(&mut n)\n    print(\"\{10 / n\}\")\n    0\n", "mut_ref")).to_equal("")
+
+    it "accepts a divisor written by the called function":
+        expect(driver_check("var N = 0\nfn bump():\n    N = 5\nfn main() -> i64:\n    N = 0\n    bump()\n    print(\"\{10 / N\}\")\n    0\n", "callee_write")).to_equal("")
+
+    it "accepts code after a loop that never ends":
+        expect(driver_check("extern fn rt_exit(code: i64)\nfn step(i: i64):\n    if i > 2: rt_exit(0)\nfn main() -> i64:\n    var i = 0\n    while true:\n        i = i + 1\n        step(i)\n    1 / 0\n", "endless_loop")).to_equal("")
