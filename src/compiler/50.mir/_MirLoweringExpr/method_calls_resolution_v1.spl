@@ -696,6 +696,7 @@ impl MirLowering:
                     # reads an undefined local (use-before-def -> llvm-lib NULL)
                     b2.emit_const(temp, MirConstValue.Int(0), MirType.i64())
                     self.builder = b2
+                    self.remember_local_hir_type(temp.id, HirType(kind: HirTypeKind.Unit, span: receiver.span), 0, 0)
                     temp
 
             case TraitMethod(trait_id, method_id):
@@ -898,6 +899,7 @@ impl MirLowering:
                     # reads an undefined local (use-before-def -> llvm-lib NULL)
                     b2.emit_const(temp, MirConstValue.Int(0), MirType.i64())
                     self.builder = b2
+                    self.remember_local_hir_type(temp.id, HirType(kind: HirTypeKind.Unit, span: receiver.span), 0, 0)
                     temp
 
             case StaticMethod(type_id, method_id):
@@ -2888,6 +2890,39 @@ impl MirLowering:
             for abi_param in abi_params:
                 declared = declared.push(self.lower_type(abi_param))
         declared
+
+    me function_value_hir_type_v1(symbol: SymbolId, span: Span) -> HirType?:
+        """Proven concrete HIR function signature for a top-level function or
+        static method used as a first-class value, recovering from provider
+        parameter/return metadata when an imported untyped-return symbol has no
+        `type_` on the importer surface."""
+        if not symbol.is_valid():
+            return None
+        if val sym = self.symbols.get_symbol_raw(symbol.id):
+            if sym.generic_param_count > 0:
+                return None
+            if val sym_type = sym.type_:
+                match sym_type.kind:
+                    case HirTypeKind.Function(_, _, _):
+                        if lambda_abi_type_resolved(sym_type) and not hir_type_has_unresolved_type_param(sym_type):
+                            return Some(sym_type)
+                    case _: ()
+            if val ret_ty = self.resolved_call_hir_return_type(symbol):
+                var has_params = false
+                var param_tys: [HirType] = []
+                if val dp = sym.declared_param_types_v1:
+                    param_tys = dp
+                    has_params = true
+                else:
+                    val resolved_params = self.resolved_call_hir_param_types(symbol)
+                    if resolved_params.len() > 0:
+                        param_tys = resolved_params
+                        has_params = true
+                if has_params:
+                    val cand = HirType(kind: HirTypeKind.Function(param_tys, ret_ty, []), span: span)
+                    if lambda_abi_type_resolved(cand) and not hir_type_has_unresolved_type_param(cand):
+                        return Some(cand)
+        None
 
     me function_value_type_v1(symbol: SymbolId, link_name: text) -> MirType:
         """The type of a function named as a value: what a direct call declares.
