@@ -26,11 +26,13 @@ Repair: `own_list_behind_any_v1` asks at run time (`rt_value_is_array`) and copi
 | --- | --- | --- |
 | `["hi"]` | 187651088243457 | stops: "list element is not an integer" |
 | `[1.5]` | 281473781334081 | stops, same message |
-| a `[u8]` `[1, 2]` through a `list`, summed | 1 | stops: "a list with the storage of another number type" |
+| `[1, 2]`, then `["hi"]` in one branch or a later round of a loop | an address | stops, "list element is not an integer" |
+| a `[u8]` or `[u64]` `[1, 2]` through a `list`, summed | 1 | stops: "a list with the storage of another number type" |
 
 Cause: only the read of one element of a `list` was checked. Behind an `[i64]` place every word is taken as an integer.
 Repair: `check_list_at_integer_list_v1` at arguments, results, bindings, assignments, fields and trait arguments.
 It runs only where `[i64]` was declared. A `list` that starts as `[1, 2]` is recorded as `[i64]` inside the compiler and may take texts later.
+For the same reason a variable that was declared `list` counts by its declaration, not by the kind recorded last.
 
 ## Cost
 
@@ -43,7 +45,8 @@ Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
 
 - A dict out of a `list` is not copied (read in the source, not run).
 - An element store is not checked: `rows.push(v)` or `rows[0] = v` with `rows: [[i64]]` and a `list` of texts.
-- A `[u64]` that went through a local `list` into an `[i64]` place is not seen by the check. Places of other types, such as `[text]` and `[f64]`, are not checked.
+- Places of other types, such as `[text]` and `[f64]`, are not checked.
+- The copies are never freed, as for the typed form (see Cost).
 - `var r = v.get(0) ?? []` shares the list with a typed `v: [[i64]]` too (50 on release). Not a fault of `list`.
 - Freestanding targets keep the old behaviour: their runtime has no `rt_value_is_array`.
 - Not run: a Stage 2 build with the repaired compiler, riscv64, Cranelift.
