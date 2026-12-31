@@ -3392,19 +3392,29 @@ impl<'a> MirLowerer<'a> {
                 };
                 let can_snapshot_for_array =
                     (self.block_array_release || self.snapshot_captured_arrays) && self.struct_releases;
+                let iterable_origin = if self.lambda_frames.is_empty() {
+                    match &iterable.kind {
+                        HirExprKind::Local(l) => self.local_place_origins.get(l),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let effective_iterable = iterable_origin.unwrap_or(iterable);
+                let iterable_is_fresh_unshared = iterable_origin.is_none()
+                    && (super::lowering_core::MirLowerer::is_fresh_struct_array_literal(iterable)
+                        || (self.lambda_frames.is_empty()
+                            && matches!(iterable.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l))));
                 // Code that runs without a call in the text writes what it
-                // likes, but not a list that only a local of this function names.
-                let body_runs_hidden_code = matches!(
-                    iterable.kind,
-                    HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
-                ) && self.stmts_run_hidden_code(body);
+                // likes, except into a proven-fresh non-escaping local literal.
+                let body_runs_hidden_code = !iterable_is_fresh_unshared && self.stmts_run_hidden_code(body);
                 let struct_alias_write = self.copies_as_value_struct(element_ty) && {
                     let summary = &self.borrow_summary;
                     let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                     let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
                     super::array_move::stmts_may_write_struct_via_alias(
                         body,
-                        iterable,
+                        effective_iterable,
                         element_ty,
                         *pattern_local,
                         &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
@@ -3412,30 +3422,47 @@ impl<'a> MirLowerer<'a> {
                         &|ty| self.is_builtin_container(ty),
                         Some(&global_reaches),
                         Some(&is_shareable),
+                        iterable_is_fresh_unshared,
                     ) || body_runs_hidden_code
                 };
-                let body_may_change_iterable = can_snapshot_for_array && iterable_is_array_place && {
+                let body_may_change_iterable =
+                    can_snapshot_for_array && iterable_is_array_place && !iterable_is_fresh_unshared && {
                     struct_alias_write || body_runs_hidden_code || {
                         let summary = &self.borrow_summary;
-                        let root_captured = super::array_move::place_root_local_pub(iterable)
-                            .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
                         let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
                         let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
                         let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                         let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
-                        super::array_move::stmts_may_change_place_with_reaches(
-                            body,
-                            iterable,
-                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
-                            root_captured,
-                            Some(&reaches),
-                            Some(&is_builtin_container),
-                            Some(&global_reaches),
-                            Some(&is_shareable),
-                        )
+                        let check_place = |place: &HirExpr| {
+                            let root_captured = super::array_move::place_root_local_pub(place)
+                                .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                            super::array_move::stmts_may_change_place_with_reaches(
+                                body,
+                                place,
+                                &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                                root_captured,
+                                Some(&reaches),
+                                Some(&is_builtin_container),
+                                Some(&global_reaches),
+                                Some(&is_shareable),
+                            )
+                        };
+                        check_place(iterable) || iterable_origin.is_some_and(check_place)
                     }
                 };
-                let snapshot_struct_elements = body_may_change_iterable && struct_alias_write;
+                let self_iterable_elem_field_write = can_snapshot_for_array
+                    && iterable_is_array_place
+                    && !iterable_is_fresh_unshared
+                    && self.copies_as_value_struct(element_ty)
+                    && super::array_move::stmts_write_elem_of_place_index(
+                        body,
+                        iterable,
+                        element_ty,
+                        *pattern_local,
+                        &|ty, target| self.type_reaches(ty, target),
+                    );
+                let snapshot_struct_elements =
+                    body_may_change_iterable && (struct_alias_write || self_iterable_elem_field_write);
                 let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
