@@ -7,7 +7,7 @@ use crate::concurrent_providers::ConcurrentBackend;
 use crate::concurrent_providers::registry::ConcurrentProviderRegistry;
 use crate::error::CompileError;
 use crate::interpreter::interpreter_state::{get_concurrent_registry, set_concurrent_registry, InterpreterThreadState};
-use crate::value::{Env, Value};
+use crate::value::{Env, LambdaParams, Value};
 use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -418,15 +418,7 @@ pub fn rt_thread_spawn_isolated_with_context(
     // Execute the closure with bound parameters
     let mut local_env = captured_env.clone();
 
-    // Bind any additional args to params
-    for param in &params {
-        local_env.mark_local(param.clone());
-    }
-    for (i, param) in params.iter().enumerate() {
-        if let Some(arg) = args.get(i + 1) {
-            local_env.insert(param.clone(), arg.clone());
-        }
-    }
+    bind_isolated_params(&mut local_env, &params, &args[1..], functions, classes, enums, impl_methods)?;
 
     // Run on a real OS thread so a closure that rendezvous with its spawner
     // (Barrier.wait(), channel recv) cannot deadlock it; see the args variant.
@@ -446,9 +438,9 @@ pub fn rt_thread_spawn_isolated_with_context(
 /// A thread entry is a closure or a named function value. A named function is
 /// run as the equivalent call `name(p0, p1, ...)` over its captured environment,
 /// so `spawn(worker_fn, a, b)` behaves like `spawn(, b: worker_fn(a, b), a, b)`.
-fn isolated_entry_as_lambda(entry: &Value) -> Option<(Vec<String>, Box<Expr>, Env)> {
+fn isolated_entry_as_lambda(entry: &Value) -> Option<(LambdaParams, Box<Expr>, Env)> {
     match entry {
-        Value::Lambda { params, body, env } => Some((params.to_vec(), body.clone(), Env::clone(env))),
+        Value::Lambda { params, body, env } => Some((LambdaParams::clone(params), body.clone(), Env::clone(env))),
         Value::Function { name, def, captured_env } => {
             let params: Vec<String> = def.params.iter().map(|p| p.name.clone()).collect();
             let call_args = params
@@ -459,10 +451,36 @@ fn isolated_entry_as_lambda(entry: &Value) -> Option<(Vec<String>, Box<Expr>, En
                 callee: Box::new(Expr::Identifier(name.clone())),
                 args: call_args,
             });
-            Some((params, body, Env::clone(captured_env)))
+            let defaults = def.params.iter().map(|p| p.default.clone()).collect();
+            Some((LambdaParams::new(params, defaults), body, Env::clone(captured_env)))
         }
         _ => None,
     }
+}
+
+/// Bind a thread entry's parameters. An omitted one takes its default; without
+/// a default it stays unbound, so reading it in the worker is an error.
+fn bind_isolated_params(
+    local_env: &mut Env,
+    params: &LambdaParams,
+    args: &[Value],
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(), CompileError> {
+    for param in params.iter() {
+        local_env.mark_local(param.clone());
+    }
+    for (i, param) in params.iter().enumerate() {
+        let value = match (args.get(i), params.default_of(i)) {
+            (Some(arg), _) => arg.clone(),
+            (None, Some(default)) => evaluate_expr(default, local_env, functions, classes, enums, impl_methods)?,
+            (None, None) => continue,
+        };
+        local_env.insert(param.clone(), value);
+    }
+    Ok(())
 }
 
 /// Spawn isolated thread with explicit arguments and interpreter context
@@ -493,10 +511,6 @@ pub fn rt_thread_spawn_isolated_with_args_context(
         }
     };
 
-    // Clone data for thread isolation
-    let data1 = args[1].clone();
-    let data2 = args[2].clone();
-
     // Generate handle ID from whichever registry `rt_thread_join` will read.
     // Done on the spawner: the concurrent registry is thread-local.
     let handle_id = alloc_thread_handle_id();
@@ -504,16 +518,7 @@ pub fn rt_thread_spawn_isolated_with_args_context(
     // Execute the closure with bound parameters
     let mut local_env = captured_env.clone();
 
-    // Bind parameters to data arguments
-    for param in &params {
-        local_env.mark_local(param.clone());
-    }
-    if !params.is_empty() {
-        local_env.insert(params[0].clone(), data1);
-    }
-    if params.len() >= 2 {
-        local_env.insert(params[1].clone(), data2);
-    }
+    bind_isolated_params(&mut local_env, &params, &args[1..], functions, classes, enums, impl_methods)?;
 
     spawn_isolated_worker(
         handle_id,

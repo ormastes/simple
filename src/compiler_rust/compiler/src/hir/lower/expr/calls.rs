@@ -1672,7 +1672,10 @@ impl Lowerer {
         };
         let mut func_hir = Box::new(match call_site_pick {
             Some(picked) => picked,
-            None => self.lower_expr(callee, ctx)?,
+            None => {
+                ctx.lowering_direct_callee = matches!(callee, Expr::Identifier(_));
+                self.lower_expr(callee, ctx)?
+            }
         });
         // Direct call through a bound closure local (`val e = \x: x; api(e); e(2.5)`):
         // judge arguments and return type against the canonical bound signature.

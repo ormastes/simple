@@ -3150,19 +3150,24 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        let defaults: Option<(&String, Vec<Option<Expr>>)> = match node {
+            Node::Let(ast::LetStmt {
+                pattern: Pattern::Identifier(name),
+                value: Some(Expr::Lambda { params, .. }),
+                mutability: Mutability::Immutable,
+                ..
+            }) if params.iter().any(|p| p.default.is_some()) => {
+                Some((name, params.iter().map(|p| p.default.clone()).collect()))
+            }
+            _ => None,
+        };
+        ctx.lowering_val_lambda = defaults.is_some();
         let statements = self.lower_node_inner(node, ctx)?;
-        if let Node::Let(ast::LetStmt {
-            pattern: Pattern::Identifier(name),
-            value: Some(Expr::Lambda { params, .. }),
-            mutability: Mutability::Immutable,
-            ..
-        }) = node
-        {
-            if params.iter().any(|p| p.default.is_some()) {
-                if let Some(slot) = ctx.lookup(name) {
-                    let defaults = params.iter().map(|p| p.default.clone()).collect();
-                    ctx.closure_param_defaults.insert(slot, defaults);
-                }
+        ctx.lowering_val_lambda = false;
+        if let Some((name, defaults)) = defaults {
+            if let Some(slot) = ctx.lookup(name) {
+                ctx.closure_param_defaults.insert(slot, defaults);
+                ctx.default_lambda_slots.insert(slot);
             }
         }
         Ok(statements)
@@ -4986,6 +4991,9 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
+                if let Some(slot) = ctx.lookup(&f.name) {
+                    ctx.default_lambda_slots.remove(&slot);
+                }
                 if !f.generic_params.is_empty() {
                     if let Some(slot) = ctx.lookup(&f.name) {
                         ctx.generic_function_slots.insert(slot);

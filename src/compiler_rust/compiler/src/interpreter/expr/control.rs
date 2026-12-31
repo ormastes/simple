@@ -466,7 +466,7 @@ pub(super) fn eval_control_expr(
 /// honoured so an inner binder never drags the wrong outer value into the env --
 /// and it is honoured *sequentially*, so `val x = x` still captures the outer
 /// `x` for its own initializer.
-fn collect_free_vars(expr: &Expr) -> HashSet<String> {
+pub(super) fn collect_free_vars(expr: &Expr) -> HashSet<String> {
     let mut vars = HashSet::new();
     let mut bound: Vec<String> = Vec::new();
     collect_free_vars_recursive(expr, &mut bound, &mut vars);
@@ -500,9 +500,16 @@ fn macro_free_variables_exclude_quoted_and_ignored_arguments() {
 /// The lambda's own parameters are lexical bindings, not free reads.  Seeding
 /// them here is important when an imported module has the same bare name: the
 /// module binding must not be copied into the closure under a parameter name.
+/// A default reads the parameters before it; any other name it uses is free.
 fn collect_lambda_free_vars(expr: &Expr, params: &[LambdaParam]) -> HashSet<String> {
     let mut vars = HashSet::new();
-    let mut bound: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
+    let mut bound: Vec<String> = Vec::with_capacity(params.len());
+    for param in params {
+        if let Some(default) = &param.default {
+            collect_free_vars_recursive(default, &mut bound, &mut vars);
+        }
+        bound.push(param.name.clone());
+    }
     collect_free_vars_recursive(expr, &mut bound, &mut vars);
     vars
 }

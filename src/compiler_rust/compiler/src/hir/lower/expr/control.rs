@@ -1915,6 +1915,9 @@ impl Lowerer {
         ctx: &mut FunctionContext,
         inferred_param_types: &[TypeId],
     ) -> LowerResult<HirExpr> {
+        if !std::mem::take(&mut ctx.lowering_val_lambda) && params.iter().any(|p| p.default.is_some()) {
+            return Err(LowerError::Unsupported(DEFAULT_LAMBDA_AS_VALUE.to_string()));
+        }
         // Track captured variables from outer scope
         let captures: Vec<usize> = if capture_all {
             // Capture all immutable variables from outer scope
@@ -7496,6 +7499,9 @@ impl Lowerer {
 /// Over-capturing is harmless (the filter is only an optimisation);
 /// under-capturing is a correctness bug. Shadowing is honoured *sequentially*,
 /// so `val x = x` still counts the outer `x` as used by its own initializer.
+pub(super) const DEFAULT_LAMBDA_AS_VALUE: &str = "a lambda with a parameter default is used as a value; \
+     native code fills the default only in a direct call of the `val` that holds it";
+
 fn collect_used_identifiers(expr: &Expr) -> HashSet<String> {
     let mut identifiers = HashSet::new();
     let mut bound: Vec<String> = Vec::new();
