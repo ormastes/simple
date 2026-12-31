@@ -29,6 +29,10 @@
 - **Stage-2 Closure Gate:** Rebuilt Stage-2 binary with `simple native-build --backend llvm` compiling and running `val shapes: [Shape] = made(5); print "{shapes[0].area()}"` -> `5` (rc=0).
 
 ### 2. `constant_division_by_zero_not_a_compile_error_2026-12-23` (`open -> verification_pending`)
+
+> **Taken back 2026-12-31:** the check refused valid programs. It and its two
+> specs are removed and the bug is open again; its record says why.
+
 - **Code Changes:**
   - `src/compiler/35.semantics/const_eval.spl` & `src/compiler/35.semantics/__init__.spl`: Added `check_constant_div_zero_module_v1`, `check_constant_div_zero_module_with_imports_v1`, and `check_constant_div_zero_modules_v1`. Checks ONLY provably unconditionally executed constant integer `/` and `%` reachable from module initializers and `fn main()` (with bounded direct local helper call propagation), handling short-circuit `and`/`or`/`??`, constant-folded `if`/`if-chain`, `return`/`break`/`continue`/`try` termination, exact unsigned 64-bit (`u64`) arithmetic and narrow integer (`i8`/`u8`/`i16`/`u16`/`i32`/`u32`) wrapping, casts, unchanged `var` (with invalidation on conditional mutation), imported constants, and span deduplication.
   - `src/compiler/80.driver/driver_hir_pipeline_passes.spl` & `src/compiler/80.driver/driver_hir_pipeline_lowering.spl`: Wired `run_const_div_zero_pass` / `check_constant_div_zero_module_v1` in `CompilerDriver` HIR passes ONLY (never duplicated in `MirLowering`), guaranteeing one report per division and preserving the MIR runtime trap.

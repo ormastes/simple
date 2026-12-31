@@ -70,6 +70,7 @@ pub fn force_transform_placeholder_lambda(expr: Expr) -> Expr {
             body: Box::new(transformed_body),
             move_mode: MoveMode::Copy,
             capture_all: false,
+            return_type: None,
         };
     }
 
@@ -98,6 +99,7 @@ pub fn force_transform_placeholder_lambda(expr: Expr) -> Expr {
         body: Box::new(transformed_body),
         move_mode: MoveMode::Copy,
         capture_all: false,
+        return_type: None,
     }
 }
 

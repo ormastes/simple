@@ -1,7 +1,10 @@
 # Native: a dictionary returned by a call is never freed
 
 - Status: open. Severity: P1. Date: 2026-12-31.
-- Tested: linux x86_64, LLVM, core C runtime. Compilers: release/1.0.0 `e44cbc7d45a`, rc.89, rc.87.
+- Tested: linux x86_64, LLVM, core C runtime. Compilers: rc.89, rc.87 and `e44cbc7d45a`, which is
+  not on release/1.0.0: it is `work/r5-any-tuple-20261231` (#22541), release `f06bdf33068` plus three
+  commits that had not landed, one of them a MIR fix (7919a818129). Plain release was not measured; only the
+  LLVM text below comes from a release commit (`59d13baf795`).
 
 `val u = f(..)`, `u = f(..)` and `d = f(d, x)` keep every dictionary that `f` returned until the
 program ends. A helper that takes a table and gives it back costs one whole table per call, so a loop
@@ -13,7 +16,7 @@ took 9 GB for `lib.common.crypto.sha512`; df505748410 repaired those two. Relate
 
 Peak resident MiB of a program at 1000 / 2000 / 4000 rounds; an empty program has 11.
 
-| program | e44cbc7d45a | rc.89 | rc.87 |
+| program | e44cbc7d45a (#22541, not release) | rc.89 | rc.87 |
 |---|---|---|---|
 | `d = step(d, i)`, one entry more per round | 42 / 165 / 654 | not run | 11 |
 | `d = same(d)`, table as long as the loop | 80 / 314 / 1252 | not run | 11 |
@@ -25,8 +28,25 @@ Peak resident MiB of a program at 1000 / 2000 / 4000 rounds; an empty program ha
 | `var u = t` in a loop | 11 | 11 | 11 |
 | the same change through `mut d` or a `me` method | 11 | not run | 11 |
 
+The program of the first row, for 1000 rounds:
+
+```simple
+fn step(d: Dict<i64, i64>, k: i64) -> Dict<i64, i64>:
+    var out = d
+    out[k] = k
+    out
+
+fn main():
+    var t: Dict<i64, i64> = {}
+    for i in 0..1000: t = step(t, i)
+    print("{t.len()}")
+```
+
+Built with `simple compile <file> --format=native` and `SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap`; the
+peak is the largest resident set of the finished program (`getrusage`). `same` returns `d` unchanged.
+
 rc.87 and rc.89 are flat in rows 1 to 5 because they did not copy: a dictionary that was returned or
-bound to a second name was the same dictionary. The value test prints `1 2 2` with e44cbc7d45a and a wrong
+bound to a second name was the same dictionary. The value test prints `1 2 2` with e44cbc7d45a (#22541) and a wrong
 `3 3 3` with both release candidates. The copies came with a881deea658 (29 December) and 8ae9b8bb23e
 (30 December) and are right. What is missing is the owner of the result, and row 6 shows
 that it was missing before them.

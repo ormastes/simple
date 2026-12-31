@@ -433,6 +433,7 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
             body: Box::new(simple_parser::ast::Expr::Nil),
             move_mode: simple_parser::ast::MoveMode::Copy,
             capture_all: false,
+            return_type: None,
         }),
     };
     let mut local_bindings = Vec::new();

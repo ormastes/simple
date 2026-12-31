@@ -2,7 +2,7 @@
 
 - **Id:** native_struct_assignment_shares_value_2026-12-30
 - **Severity:** P1: a wrong value without any message
-- **Status:** open (Open 1 fixed in source, native `[q]` proof & full bootstrap pending rebuild from this tip; Open 2 JIT/baremetal open; Open 3 option field, hosted LLVM, open)
+- **Status:** open (Open 1 fixed and Stage-2 verified; Open 3 fixed in source and verified via `native_program_output`, Stage-2 rebuild proof pending; Open 2 JIT/baremetal/wasm open)
 
 rc.89 (Linux, `compile --format=native`) shared the struct in every form below: a later change through one name showed in the
 other. ADR-009 and `doc/07_guide/quick_reference/syntax_quick_reference.md` say that a struct is copied on bind, store and
@@ -16,7 +16,7 @@ read-back.
 | fresh value (`f = make()`, `push(make())`, `[make()]`), class (`s = r`, `[r]`) | no copy, as intended (`lit_class=two` natively verified) |
 | pointer-identity carrier (`promote_and_release_transient_owner_roots([q])`) | no copy, as intended (MIR lowering spec) |
 | array literal `[q]`, `q` named once in it | **fixed in source (Open 1)**; pre-fix Stage-2 LLVM (`6092edd06d1c694e8d178b9288e4bdf03f578e97`) printed `lit_local=two:z` (shared); native proof pending rebuild from this tip |
-| option field: `h.s = e` and `Opt(s: e)` with `s: B?` | **shared (Open 3)**; natively run on `a1158db1d9c` |
+| option field: `h.s = e` and `Opt(s: e)` with `s: B?` | **fixed in source (Open 3)**; verified via `native_program_output` on Linux x86_64 LLVM (`field 4 option field 4 option local 4`, `option field in a literal 4`); Stage-2 rebuild proof pending |
 
 The earlier copies came with f31da591256 (2026-12-27), which rc.89 does not contain.
 Stage-2 LLVM native probe (pre-edit binary `sha256: d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81`,
@@ -116,3 +116,9 @@ Run 2026-12-31 on release/1.0.0 at `a1158db1d9c835a62ec9990fdd0bb8b9e5e404b6`, a
 interpreted by the seed, lowered the program to LLVM IR with the ahead-of-time passes (`test/helpers/native_program_run.spl`), and the
 linked program ran. The store form gives the same wrong value on `10cb221380e`, before PR #22589. Not run: a self-hosted binary,
 Cranelift, x86_64. No cause is established and nothing is repaired yet.
+
+### 2026-12-31 Open 3 fix (hosted LLVM)
+
+- **Root cause:** `ensure_option_handle` ran before value-struct copy materialization in both `lower_assign_with_fixed_place_v1` (`assignments_v1.spl`, field store) and `lower_struct_construct` (`switch_try_construct_v1.spl`, struct literal), wrapping the source struct pointer in an Option handle and marking it in `option_value_locals`, which caused `m6_materialize_stored_record_v1` / Site F to skip copying.
+- **Fix:** Materialize value-struct (and `Option<Struct>` place) copies BEFORE `ensure_option_handle` in `assignments_v1.spl` and `switch_try_construct_v1.spl`, and add `copy_optional_struct_handle_v1` + an `Optional` arm in `m6_deep_clone_struct_field_value_v1` (`value_copy_resources_v1.spl`). Classes stay shared by reference, `None`/`nil` stay absent, and recursive `Option<Self>` structs stop on `copy_chain`.
+- **Verification:** `test/01_unit/compiler/mir/native_struct_option_field_copy_repro_spec.spl` (2/2 PASS), `test/01_unit/compiler/mir/native_struct_option_field_copy_prevention_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl` (7/7 PASS). Stage-2 rebuild proof pending; Open 2 (JIT/baremetal/wasm) remains open.

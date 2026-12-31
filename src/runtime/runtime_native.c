@@ -18203,6 +18203,9 @@ static inline int rt_core_value_truthy(int64_t value) {
     case RT_VALUE_TAG_SPECIAL:
         return rt_core_special_payload(value) == RT_VALUE_SPECIAL_TRUE;
     case RT_VALUE_TAG_HEAP:
+        /* Absent Option.None boxed into `any` is always false
+         * (truth_of_empty_and_absent_values_differs_per_lane_2026-12-31). */
+        if (rt_is_none(value)) return 0;
         return (((uint64_t)value) & ~RT_VALUE_TAG_MASK) != 0;
     default:
         return 0;
