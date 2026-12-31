@@ -41,6 +41,7 @@ The image is close to the CPU's, not identical:
 | `Vulkan: cannot load ...` | No Vulkan loader is installed | Install the driver of the graphics card |
 | `... has no graphics support` | The first device can only compute | Select another device with SIMPLE_VK_DEVICE |
 | `uploads` grows every frame | A mesh changes every frame, so all are sent again | Move the node instead of the vertices |
+| Frames cost more than the GPU's time | Every frame checks all vertices for changes on the CPU | Set `fixed_meshes` if no mesh changes in place |
 | An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
 """
 # Lifecycle: doc/01_research/ui/graphics/3d/game_engine_3d_integration.md ;
@@ -52,10 +53,10 @@ The image is close to the CPU's, not identical:
 use std.spec.{describe, it, expect, step}
 use std.common.engine.color.{EngineColor}
 use std.common.engine.ids.{NodeId}
-use std.common.engine.math3d.{Vec3}
+use std.common.engine.math3d.{Quaternion, Vec3}
 use std.common.engine.units.{Angle}
 use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
-use std.nogc_async_mut.engine.component.mesh.{LightData, MeshData, create_cube, create_sphere, directional_light, point_light, spot_light}
+use std.nogc_async_mut.engine.component.mesh.{LightData, MeshData, create_cube, create_plane, create_sphere, directional_light, point_light, spot_light}
 use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
 use std.nogc_async_mut.engine.render.material3d.{Material3D, phong_material, unlit_material}
 use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D}
@@ -218,6 +219,30 @@ describe "3D rendering on the GPU":
             put_mesh(box, create_cube(1.5), unlit_material(EngineColor(r: 0.2, g: 0.6, b: 0.8, a: 1.0)), Vec3(x: 0.4, y: -0.3, z: 5.0))
             expect_same_picture("unlit", box)
 
+    it "gives the CPU renderer's picture for turned, stretched and shiny meshes":
+        val missing = reason_without_gpu()
+        if missing != "":
+            print "not run: {missing}"
+        else:
+            step("Move the camera and light a wide highlight with three lights")
+            var scene = scene_with_camera()
+            scene.nodes.set_position(scene.camera, Vec3(x: 0.8, y: 0.5, z: -0.5))
+            put_light(scene, directional_light(Vec3(x: 0.1, y: -0.1, z: 1.0), EngineColor.white(), 0.5), Vec3.zero())
+            put_light(scene, point_light(EngineColor(r: 1.0, g: 0.2, b: 0.2, a: 1.0), 1.0, 5.0), Vec3(x: 2.0, y: 0.0, z: 1.0))
+            put_light(scene, point_light(EngineColor(r: 0.2, g: 0.2, b: 1.0, a: 1.0), 1.0, 5.0), Vec3(x: -2.0, y: 1.0, z: 1.0))
+            val ball = put_mesh(scene, create_sphere(1.2, 24, 16), phong_material(EngineColor(r: 0.4, g: 0.4, b: 0.3, a: 0.5), 0.0), Vec3(x: 0.6, y: 0.2, z: 5.0))
+            step("Turn the ball and stretch it along one axis")
+            scene.nodes.set_rotation(ball, Quaternion.from_axis_angle(Vec3(x: 0.3, y: 0.5, z: 1.0).normalized(), Angle(radians: 0.9)))
+            scene.nodes.set_scale(ball, Vec3(x: 1.5, y: 0.7, z: 1.0))
+            expect_same_picture("turned", scene)
+            step("Look at a plane from above, then from below")
+            for angle in [-1.2, 1.2]:
+                var flat = scene_with_camera()
+                put_light(flat, sun(), Vec3.zero())
+                val plane = put_mesh(flat, create_plane(3.0, 3.0), phong_material(EngineColor(r: 0.4, g: 0.7, b: 0.3, a: 1.0), 4.0), Vec3(x: 0.1, y: 0.1, z: 5.0))
+                flat.nodes.set_rotation(plane, Quaternion.from_axis_angle(Vec3(x: 1.0, y: 0.0, z: 0.0), Angle(radians: angle)))
+                expect_same_picture("plane", flat)
+
     it "shows the nearest mesh whichever is drawn first":
         val missing = reason_without_gpu()
         if missing != "":
@@ -238,6 +263,11 @@ describe "3D rendering on the GPU":
             put_mesh(green_first, create_cube(1.0), red, near)
             val result = compare(draw_on_gpu(red_first), draw_on_gpu(green_first))
             expect(result.differing).to_equal(NONE)
+            step("Put two boxes in the same place: the one attached first stays")
+            var same_place = scene_with_camera()
+            put_mesh(same_place, create_cube(1.5), red, near)
+            put_mesh(same_place, create_cube(1.5), green, near)
+            expect_same_picture("same place", same_place)
 
     it "sends meshes again only when they change":
         val missing = reason_without_gpu()
@@ -261,6 +291,45 @@ describe "3D rendering on the GPU":
                     expect(renderer.uploads).to_equal(TWICE)
                     expect(renderer.stats.draw_calls).to_equal(TWICE)
                     expect(compare(both, draw_on_cpu(scene)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+                    renderer.destroy()
+
+    it "notices edited meshes unless they are declared fixed":
+        val missing = reason_without_gpu()
+        if missing != "":
+            print "not run: {missing}"
+        else:
+            match GpuForwardRenderer3D.create(WIDTH, HEIGHT):
+                Err(reason): expect(reason).to_equal("")
+                Ok(renderer):
+                    val material = unlit_material(EngineColor.red())
+                    val place = Vec3(x: 0.3, y: 0.2, z: 5.0)
+                    step("Draw a box, then a wider one with as many vertices")
+                    var small = scene_with_camera()
+                    put_mesh(small, create_cube(1.0), material, place)
+                    val before = image_from(renderer, small)
+                    var wide = scene_with_camera()
+                    put_mesh(wide, create_cube(1.8), material, place)
+                    val wider = image_from(renderer, wide)
+                    expect(compare(wider, draw_on_cpu(wide)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+                    expect(compare(wider, before).differing).to_be_greater_than(EDGE_PIXELS_ALLOWED)
+                    step("Draw it with other indices, so that some sides are missing")
+                    val box = create_cube(1.8)
+                    var indices = box.indices
+                    for i in 0..indices.len():
+                        if i >= 6: indices[i] = indices[0]
+                    var open_box = scene_with_camera()
+                    put_mesh(open_box, MeshData(vertices: box.vertices, indices: indices, aabb_min: box.aabb_min, aabb_max: box.aabb_max), material, place)
+                    expect(compare(image_from(renderer, open_box), draw_on_cpu(open_box)).differing).to_be_less_than(EDGE_PIXELS_ALLOWED + 1)
+                    val sent = renderer.uploads
+                    step("Set fixed_meshes to save the check: an edit is then not noticed")
+                    renderer.fixed_meshes = true
+                    image_from(renderer, small)
+                    expect(renderer.uploads).to_equal(sent)
+                    step("Call forget_meshes after the edit to send the meshes again")
+                    renderer.forget_meshes()
+                    val fresh = image_from(renderer, small)
+                    expect(renderer.uploads).to_equal(sent + 1)
+                    expect(compare(fresh, before).differing).to_equal(NONE)
                     renderer.destroy()
 
     it "leaves out triangles that name missing vertices":

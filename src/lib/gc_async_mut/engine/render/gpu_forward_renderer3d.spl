@@ -13,6 +13,8 @@
 #
 # Meshes stay on the GPU between frames. They are sent again only when a mesh
 # was added, removed or changed. Moving nodes, lights or the camera is cheap.
+# To notice changes, every frame reads all vertices and indices on the CPU, which
+# takes longer than drawing them. Set `fixed_meshes` to skip that.
 #
 # Usage:
 #   val renderer = GpuForwardRenderer3D.create(640, 480)?
@@ -61,6 +63,9 @@ class GpuForwardRenderer3D:
     height: i64
     clear_color: EngineColor
     stats: DrawStats
+    # Set it if no mesh changes in place. Then only a new number of meshes,
+    # vertices or indices is noticed; call forget_meshes after other changes.
+    fixed_meshes: bool
     # How often meshes were sent to the GPU
     uploads: i64
     dev: VkDevice
@@ -121,6 +126,11 @@ impl GpuForwardRenderer3D:
         vk_draw(self.dev, self.target, self.pipeline, [self.geometry.vertices, self.frame], self.geometry.indices, draws, clear)?
         Ok(self.stats)
 
+    me forget_meshes():
+        """Send all meshes to the GPU again with the next frame."""
+        self.geometry.ranges = []
+        self.geometry.sources = []
+
     fn get_rgba() -> Result<[u8], text>:
         """The last image: red, green, blue, alpha bytes, top row first."""
         vk_target_read(self.dev, self.target)
@@ -165,7 +175,7 @@ impl GpuForwardRenderer3D:
         """Send all meshes to the GPU unless it already has exactly these."""
         # ponytail: one changed mesh sends all of them again. Give each mesh its
         # own range when scenes deform meshes every frame.
-        if _is_same_geometry(self.geometry, meshes):
+        if _is_same_geometry(self.geometry, meshes, self.fixed_meshes):
             return Ok(0)
         var values: [f64] = []
         var sources: [i64] = []
@@ -225,7 +235,7 @@ fn _create_on(dev: VkDevice, width: i64, height: i64) -> Result<GpuForwardRender
     Ok(GpuForwardRenderer3D(
         width: width, height: height,
         clear_color: EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0),
-        stats: DrawStats.zero(), uploads: 0, dev: dev, target: target, pipeline: pipeline,
+        stats: DrawStats.zero(), fixed_meshes: false, uploads: 0, dev: dev, target: target, pipeline: pipeline,
         geometry: _GpuGeometry(values: [], sources: [], ranges: [], vertices: vertices, indices: indices),
         frame: frame
     ))
@@ -244,28 +254,35 @@ fn _index_buffer(dev: VkDevice, indices: [i64]) -> Result<VkBuffer, text>:
 fn _is_index(i: i64, count: i64) -> bool:
     i >= 0 and i < count
 
-fn _is_same_geometry(have: _GpuGeometry, meshes: [_SceneMesh]) -> bool:
+fn _is_same_geometry(have: _GpuGeometry, meshes: [_SceneMesh], counts_only: bool) -> bool:
     if have.ranges.len() != meshes.len() * 3:
         return false
+    val sources = have.sources
+    val values = have.values
     var at = 0
     var from = 0
     for item in meshes:
         val verts = item.mesh.vertices
         val ix = item.mesh.indices
-        if from + 2 > have.sources.len() or have.sources[from] != verts.len() or have.sources[from + 1] != ix.len():
+        if from + 2 > sources.len() or sources[from] != verts.len() or sources[from + 1] != ix.len():
             return false
         from = from + 2
-        for i in ix:
-            if have.sources[from] != i:
-                return false
-            from = from + 1
-        for v in verts:
-            val p = v.position
-            val n = v.normal
-            if have.values[at] != p.x or have.values[at + 1] != p.y or have.values[at + 2] != p.z
-                or have.values[at + 3] != n.x or have.values[at + 4] != n.y or have.values[at + 5] != n.z:
-                return false
-            at = at + FORWARD_VERTEX_FLOATS
+        if not counts_only:
+            var i = 0
+            while i < ix.len():
+                if sources[from + i] != ix[i]:
+                    return false
+                i = i + 1
+            i = 0
+            while i < verts.len():
+                # Fields one by one: `val p = verts[i].position` copies in native code
+                if values[at] != verts[i].position.x or values[at + 1] != verts[i].position.y or values[at + 2] != verts[i].position.z:
+                    return false
+                if values[at + 3] != verts[i].normal.x or values[at + 4] != verts[i].normal.y or values[at + 5] != verts[i].normal.z:
+                    return false
+                at = at + FORWARD_VERTEX_FLOATS
+                i = i + 1
+        from = from + ix.len()
     true
 
 fn _collect_meshes(nodes: NodeStore3D, components: ComponentRegistry3D) -> [_SceneMesh]:
