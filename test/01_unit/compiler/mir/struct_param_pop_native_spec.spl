@@ -1,0 +1,71 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A function that pops its own list does not copy its struct parameter
+
+The entries that a function pushes into its own list are copies. Popping one
+and reading it writes nothing the caller can reach, so the lists of a by-value
+struct parameter need no copy. A pop from the parameter itself, a module
+variable or an object is a write and keeps the copy; so does a write to a
+popped entry.
+Row: `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAMS = "test/01_unit/compiler/mir/struct_param_programs/"
+val FROM_LISTS = [
+    "two 12",
+    "changed 198 1",
+    "empty 111",
+    "rich 193 1 2",
+    "rich_twice 191 1",
+    "local_field 190 1",
+    "param_field 21 2",
+    "param_alias 22 2",
+    "param_alias_changed 29 2",
+    "global 222 2",
+    "global_struct 222 1",
+    "class 222 2",
+    "class_changed 2",
+    "literal 29 2",
+    "loop 621 2",
+    "if_val 19 1",
+    "text n1! n1", ""]
+val IN_HELPERS = [
+    "global 721 1",
+    "own 721",
+    "writes 922 0",
+    "inner_list 23 2",
+    "inner_entry 39 3",
+    "class_inside 948 4",
+    "maybe 59",
+    "returned 9 1",
+    "texts n2 n2 n2", ""]
+
+fn copies_parameter(program: text, function: text) -> bool:
+    """Whether the built function makes a dictionary: it has none of its own, so it copies the parameter's."""
+    var inside = false
+    var found = false
+    for line in file_read("build/test/native_program_run/" + program + "/main0.ll").split("\n"):
+        if line.starts_with("define "):
+            inside = line.contains("." + function + "(")
+            if inside: found = true
+        elif inside and line.contains("@rt_dict_new("): return true
+    expect(found).to_equal(true)
+    false
+
+describe "a function that pops from a list and has a struct parameter":
+    it "gives the right values and copies the parameter only where something is written":
+        step("Pop from a list of the function, of a local struct, of the parameter, of a module variable and of an object")
+        expect(native_program_output(file_read(PROGRAMS + "pop_from_lists.spl"), "param_pop_lists")).to_equal(FROM_LISTS.join("\n"))
+        step("Look for the copy in the built functions")
+        for reader in ["pop_two", "pop_text"]:
+            expect("{reader} {copies_parameter("param_pop_lists", reader)}").to_equal("{reader} false")
+        for writer in ["pop_param_field", "pop_param_alias_changed", "pop_global", "pop_global_struct", "pop_class", "pop_class_changed"]:
+            expect("{writer} {copies_parameter("param_pop_lists", writer)}").to_equal("{writer} true")
+
+    it "gives the right values when a helper pops and when entries hold lists, objects or options":
+        step("Build and run")
+        expect(native_program_output(file_read(PROGRAMS + "pop_in_helpers_and_nested.spl"), "param_pop_nested")).to_equal(IN_HELPERS.join("\n"))

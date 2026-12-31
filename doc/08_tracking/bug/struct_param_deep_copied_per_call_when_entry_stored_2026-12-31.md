@@ -107,3 +107,12 @@ fn main():
   and proving `RichItem(xs: [i64])` deep-clones only the pushed `RichItem.xs`.
 - Status stays `verification_pending` until a rebuilt Stage-2 (`S2_V4`) compiler
   measures the live native 4000-entry `plain` reproducer timing.
+- **Advice, 2026-12-31:** advice is woven in after this decision, so a program with advice keeps the copy
+  (`advice_follows`, `function_lowering.spl`). Before that, advice on a harmless helper or on a field read
+  that changed the caller's variable showed through the parameter: 106 instead of 6, and 105 instead of 5.
+  Test: `test/01_unit/compiler/mir/struct_param_advice_copy_native_spec.spl`.
+- **`pop`, 2026-12-31:** the type of `stack.pop()` was not known to the proof, so `.unwrap()` on it was refused. It is
+  now resolved like `first` and `last`. 3000 entries, 40 calls of a reader that pushes two entries and pops both: 49 ms
+  before, 0.07 to 0.12 ms with it. A pop from the parameter, a module variable or an
+  object stays a write. Test: `test/01_unit/compiler/mir/struct_param_pop_native_spec.spl`.
+- What is still copied, with times: `struct_param_still_copied_in_common_readers_2026-12-31`.
