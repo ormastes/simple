@@ -1366,6 +1366,9 @@ fn optional_place_uses(
                 }
                 Expr::DoBlock(nodes) => self.visit_scoped_nodes(nodes, false),
                 Expr::Lambda { params, body, .. } => {
+                    for default in params.iter().filter_map(|p| p.default.as_ref()) {
+                        self.visit_expr(default);
+                    }
                     if !params.iter().any(|p| p.name == self.name) {
                         let prev_in_lambda = self.in_lambda;
                         let saved_locals = self.local_types.clone();

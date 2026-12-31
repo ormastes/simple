@@ -1368,7 +1368,13 @@ impl Lowerer {
                     .iter()
                     .map(|d| d.clone().filter(Self::is_constant_default).map(|d| ast::Argument::new(None, d)))
                     .collect();
-                let Some(filled) = filled.filter(|_| positional) else {
+                if !positional {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to closure `{name}` leaves out a defaulted argument beside a named or spread one; \
+                         pass every argument by position"
+                    )));
+                }
+                let Some(filled) = filled else {
                     return Err(LowerError::Unsupported(format!(
                         "call to closure `{name}` omits an argument whose default is not a call-site constant; \
                          pass the argument explicitly"

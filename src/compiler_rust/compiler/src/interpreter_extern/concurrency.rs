@@ -448,7 +448,7 @@ pub fn rt_thread_spawn_isolated_with_context(
 /// so `spawn(worker_fn, a, b)` behaves like `spawn(, b: worker_fn(a, b), a, b)`.
 fn isolated_entry_as_lambda(entry: &Value) -> Option<(Vec<String>, Box<Expr>, Env)> {
     match entry {
-        Value::Lambda { params, body, env } => Some((params.clone(), body.clone(), Env::clone(env))),
+        Value::Lambda { params, body, env } => Some((params.to_vec(), body.clone(), Env::clone(env))),
         Value::Function { name, def, captured_env } => {
             let params: Vec<String> = def.params.iter().map(|p| p.name.clone()).collect();
             let call_args = params

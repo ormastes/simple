@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
 
-use simple_parser::ast::{Block, DeferBody, Expr, LambdaParam, Mutability, Node, Parameter, Pattern, Visibility};
-use simple_parser::{FStringPart, Span};
+use simple_parser::ast::{DeferBody, Expr, LambdaParam, Node, Pattern};
+use simple_parser::FStringPart;
 
 use super::evaluate_expr;
 use crate::error::{codes, CompileError, ErrorContext};
@@ -26,58 +26,6 @@ fn arm_value(flow: Control, value: Option<Value>) -> Result<Value, CompileError>
     }
 }
 
-/// A lambda with a defaulted parameter is the same value as a nested `fn` with
-/// that signature, so the function call path fills the arguments a call omits.
-fn lambda_with_defaults(params: &[LambdaParam], body: &Expr, env: &Env) -> Value {
-    let span = Span::new(0, 0, 0, 0);
-    let statements = match body {
-        Expr::DoBlock(nodes) => nodes.clone(),
-        single => vec![Node::Expression(single.clone())],
-    };
-    let def = FunctionDef {
-        span,
-        name: "<lambda>".to_string(),
-        generic_params: vec![],
-        params: params
-            .iter()
-            .map(|p| Parameter {
-                span,
-                name: p.name.clone(),
-                ty: p.ty.clone(),
-                default: p.default.clone(),
-                mutability: Mutability::Immutable,
-                inject: false,
-                variadic: false,
-                call_site_label: None,
-            })
-            .collect(),
-        return_type: None,
-        where_clause: vec![],
-        body: Block { span, statements },
-        visibility: Visibility::Private,
-        effects: vec![],
-        decorators: vec![],
-        attributes: vec![],
-        doc_comment: None,
-        contract: None,
-        is_abstract: false,
-        is_sync: false,
-        bounds_block: None,
-        is_static: false,
-        is_me_method: false,
-        is_generator: false,
-        return_constraint: None,
-        is_generic_template: false,
-        specialization_of: None,
-        type_bindings: HashMap::new(),
-    };
-    Value::Function {
-        name: def.name.clone(),
-        def: Arc::new(def),
-        captured_env: Arc::new(crate::interpreter::interpreter_module::capture_env_with_origin(env)),
-    }
-}
-
 pub(super) fn eval_control_expr(
     expr: &Expr,
     env: &mut Env,
@@ -93,10 +41,6 @@ pub(super) fn eval_control_expr(
             body,
             move_mode,
         } => {
-            if params.iter().any(|p| p.default.is_some()) {
-                crate::interpreter::interpreter_call::publish_before_block_clone(env);
-                return Ok(Some(lambda_with_defaults(params, body, env)));
-            }
             let names: Vec<String> = params.iter().map(|LambdaParam { name, .. }| name.clone()).collect();
             if std::env::var("SIMPLE_DEBUG_LAMBDA_SYNC").is_ok() {
                 eprintln!(
@@ -150,8 +94,13 @@ pub(super) fn eval_control_expr(
             };
             crate::interpreter::interpreter_module::stamp_closure_origin(&mut captured);
             let captured_env = Arc::new(captured);
+            let defaults = if params.iter().any(|p| p.default.is_some()) {
+                params.iter().map(|p| p.default.clone()).collect()
+            } else {
+                Vec::new()
+            };
             Ok(Some(Value::Lambda {
-                params: names,
+                params: Arc::new(crate::value::LambdaParams::new(names, defaults)),
                 body: body.clone(),
                 env: captured_env,
             }))

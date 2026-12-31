@@ -841,7 +841,7 @@ pub(super) fn eval_op_expr(
                         captured_env.insert("__compose_f".to_string(), left_val);
                         captured_env.insert("__compose_g".to_string(), right_val);
                         return Ok(Some(Value::Lambda {
-                            params,
+                            params: Arc::new(params.into()),
                             body: Box::new(outer_call),
                             env: Arc::new(captured_env),
                         }));
@@ -886,7 +886,11 @@ pub(super) fn eval_op_expr(
                                         &lambda_env,
                                         &params,
                                         &all_args,
-                                    );
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
                                         &mut local_env,
@@ -950,7 +954,11 @@ pub(super) fn eval_op_expr(
                                         &lambda_env,
                                         &params,
                                         &[left_val],
-                                    );
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
                                         &mut local_env,
