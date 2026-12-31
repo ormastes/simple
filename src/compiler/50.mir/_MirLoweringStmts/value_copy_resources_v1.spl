@@ -103,6 +103,14 @@ fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
         for child in hir_children_of(node): open.push(child)
     Some(assigned.filter(\id: not numbers.contains(id)))
 
+fn place_root_symbol_v1(place: HirExpr) -> i64:
+    """The variable whose elements `xs[0]`, `xs.get(0)` and chains of them read; -1 if unknown, or
+    through a field: a class can change its fields while the variable stays the same."""
+    match place.kind:
+        case HirExprKind.Index(base, _) | HirExprKind.Unwrap(base) | HirExprKind.MethodCall(base, _, _, _):
+            place_root_symbol_v1(base)
+        case _: am_var_symbol(place)
+
 struct ListWalkV1:
     """An open loop over a list: the index, the stored word, and the blocks to close it."""
     counter: LocalId
@@ -1512,6 +1520,14 @@ impl MirLowering:
         else:
             self.mark_any_word_v1(out)
         out
+
+    me list_read_needs_own_v1(symbol_id: i64, init: HirExpr) -> bool:
+        """`var w = xs[0]` always, `val w = xs[0]` when the place can change later."""
+        if self.any_word_is_fresh_v1(init.kind) or self.function_only_reads_lists_v1(): return false
+        if self.symbol_is_reassignable(symbol_id): return true
+        val source = place_root_symbol_v1(init)
+        if source >= 0 and not self.symbol_is_reassignable(source) and not self.mut_param_syms.contains(source): return false
+        not self.array_move_let_skips_copy(symbol_id, init)
 
     fn any_word_is_fresh_v1(value: HirExprKind) -> bool:
         """No other place holds the list that `value` gives. Every other form counts

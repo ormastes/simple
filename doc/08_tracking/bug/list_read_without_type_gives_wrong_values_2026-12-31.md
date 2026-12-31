@@ -27,6 +27,11 @@ anywhere in the body: `var r = v[0]`, then `r = t.get(0) ?? []`, then `r` gave t
 A function that returns a number, assigns only numbers and does nothing but read (`len`, an index, arithmetic, loops,
 conditions) makes no copy. Any call, literal of a list, or store in the function brings the copy back.
 
+A `val` is copied too when its place can change later: after `val v = self.rows[0]` or `val v = ys[0]` with `var ys`,
+a store `self.rows[0][0] = 50` changed `v` (50 instead of 3). It still shares the list when nothing changes it:
+1,000,000 reads in a loop take 151 MB and 0.47 s, as before.
+Spec: `test/01_unit/compiler/mir/list_read_into_val_native_spec.spl`.
+
 ## 2. A `list` in an `[i64]` place is not checked (repaired)
 
 | Elements | release | repaired |

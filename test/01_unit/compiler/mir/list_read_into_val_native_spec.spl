@@ -1,0 +1,99 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `val` read from a `list` keeps its value
+
+`val v = self.rows[0]` with a field `rows: list` shared the inner list: a later
+`self.rows[0][0] = 50` changed `v` as well. A `val` gets a copy now when the place
+it reads can change afterwards, as `val v` from a `[[i64]]` does. It still shares
+the list when nothing can change the place.
+
+Bug: list_read_without_type_gives_wrong_values_2026-12-31
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""class H:
+    rows: list
+impl H:
+    me set(n: i64):
+        self.rows[0][0] = n
+    me change():
+        val v = self.rows[0]
+        self.rows[0][0] = 50
+        print "field {v[0]} {self.rows[0][0]}"
+    me through_helper():
+        val v = self.rows[0]
+        self.set(60)
+        print "helper {v[0]} {self.rows[0][0]}"
+fn parameter(xs: list):
+    var ys = xs
+    val v = ys[0]
+    ys[0][0] = 50
+    print "variable {v[0]} {ys[0][0]}"
+fn option(xs: list):
+    var ys = xs
+    val v = ys.get(0).unwrap()
+    ys[0][0] = 50
+    print "get {v[0]} {ys[0][0]}"
+fn sum(xs: list) -> i64:
+    var t = 0
+    for i in 0..xs.len():
+        val row = xs[i]
+        t = t + row[0] + row.len()
+    t
+fn scalars(xs: list):
+    var ys = xs
+    val a = ys[0]
+    val b = ys[1]
+    ys[0] = 9
+    print "scalars {a} {b} {ys[0]}"
+fn main() -> i64:
+    var h = H(rows: [[3, 4], [5, 6]])
+    h.change()
+    h.through_helper()
+    val xs: list = [[3, 4], [5, 6]]
+    parameter(xs)
+    option(xs)
+    print "caller {xs[0][0]} {xs[1][0]} sum {sum(xs)}"
+    scalars([1, "two"])
+    0
+"""
+
+# 200000 reads of a list of 64 numbers: a copy each time takes more than 100 MB.
+val SHARED = r"""extern fn rt_process_hwm_kib() -> i64
+class H:
+    rows: list
+impl H:
+    fn sum(n: i64) -> i64:
+        var t = 0
+        for i in 0..n:
+            val row = self.rows[i % 2]
+            t = t + row[0]
+        # A call: a function that only reads makes no copy anyway.
+        print "read"
+        t
+fn main() -> i64:
+    var numbers: [i64] = []
+    for i in 0..64: numbers.push(i + 1)
+    val h = H(rows: [numbers, numbers])
+    val total = h.sum(200000)
+    print "total {total} no copy {rt_process_hwm_kib() < 65536}"
+    0
+"""
+
+describe "A `val` read from a `list`":
+    if host_os() != "linux":
+        skip("keeps its value when the list changes", "the link line uses Linux linker flags")
+    else:
+        it "keeps its value when the list changes":
+            step("Read into a val, change the place, print both")
+            expect(native_program_output(PROGRAM, "list_read_into_val")).to_equal("field 3 50\nhelper 50 60\nvariable 3 50\nget 3 50\ncaller 3 5 sum 12\nscalars 1 two 9\n")
+
+        it "shares the list when nothing changes it":
+            step("Read into a val in a loop, then compare the peak memory")
+            expect(native_program_output(SHARED, "list_read_shared")).to_equal("read\ntotal 200000 no copy true\n")
