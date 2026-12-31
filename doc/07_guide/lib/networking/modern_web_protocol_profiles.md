@@ -64,8 +64,8 @@ run a program of `test/fixtures/http3` as compiled code.
 
 `H3Server` listens again when its connection ends, for whatever reason: call
 `h3_server_process` until you close the server. A client that has not finished its
-handshake is left after 10 seconds, and gives way to a new one after one second if
-its address is not proven. `h3_server_respond` returns an error when the client gets
+handshake is left after 10 seconds. If its address is not proven it gives way after
+one second to a new client whose ClientHello is accepted. `h3_server_respond` returns an error when the client gets
 no answer, for example for more than 65536 bytes.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise

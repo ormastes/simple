@@ -139,7 +139,8 @@ fn main():
 
     # What ends a connection with an error of HTTP/3, and leaves the server.
     for one in [("bad SETTINGS", 2, [0u8, 4u8, 1u8, 0xffu8], false), ("no SETTINGS", 2, [0u8, 7u8, 1u8, 0u8], false),
-        ("control stream ends", 2, [0u8, 4u8, 0u8], true), ("push stream", 2, [1u8], false), ("server closes", 2, [], false)]:
+        ("control stream ends", 2, [0u8, 4u8, 0u8], true), ("push stream", 2, [1u8], false),
+        ("type in two bytes", 2, [0x40u8, 0u8, 4u8, 1u8, 0xffu8], false), ("server closes", 2, [], false)]:
         client = connected(server, socket, config)
         if one.2.len() == 0:
             server = h3_server_close(server)
@@ -148,6 +149,36 @@ fn main():
             send(socket, client, address)
             server = h3_server_process(server).0
         print "{one.0}: {receive(socket, client)}, {state_of(server)}"
+
+    # A client that is slow with its last Handshake packet is waited for, whatever
+    # strangers send meanwhile: a PING, CONNECTION_CLOSE, a broken ClientHello.
+    val broken = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [6u8, 0u8, 5u8, 1u8, 0u8, 0u8, 1u8, 0u8], keys, 1200)
+    val leaving = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [0x1cu8, 0u8, 0u8, 0u8], keys, 1200)
+    val nothing: [u8] = []
+    for one in [("1100 ms", 1100, nothing), ("3000 ms", 3000, nothing), ("lost once", 1100, nothing),
+        ("PING", 1100, ping), ("close", 1100, leaving), ("broken", 1100, broken)]:
+        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        val port = "127.0.0.1:{server.port}"
+        client = quic_connect("localhost", "0a02030405060708", config)
+        send(socket, client, port)
+        server = h3_server_process(server).0
+        receive(socket, client)
+        val finished = quic_get_outgoing_bytes(client).packets[0]
+        if one.0 == "lost once":
+            # Damaged on its way: the server cannot read it.
+            var damaged = finished.slice(0, finished.len())
+            damaged[damaged.len() - 1] = (damaged[damaged.len() - 1].to_i64() ^ 1) as u8
+            socket.send_to(damaged, port)
+            server = h3_server_process(server).0
+        thread_sleep(one.1)
+        if one.2.len() > 0:
+            stranger.send_to(one.2, port)
+            server = h3_server_process(server).0
+        val began = state_of(server)
+        socket.send_to(finished, port)
+        server = h3_server_process(server).0
+        print "slow, {one.0}: {began}, {state_of(server)}"
+        h3_server_close(server)
 
     # A silent client is left after the idle time, one that does not finish its
     # handshake after 10 seconds, whatever the idle time is.

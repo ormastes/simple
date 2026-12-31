@@ -12,13 +12,13 @@ use nogc_async_mut.quic.quic_connection.{
     quic_accept,
     QUIC_MAX_STREAM_FRAME_BYTES, quic_handle_feed, quic_handle_take_outgoing,
     quic_handle_take_events, quic_handle_send_bytes, quic_handle_close, quic_handle_drop,
-    quic_handle_is_established, quic_handle_is_validated, quic_handle_expire
+    quic_handle_is_established, quic_handle_is_validated, quic_handle_has_hello, quic_handle_expire
 }
 use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
 use std.io.quic.quic_tls13.{QUIC_MAX_DATAGRAM, QuicTls13Config, quic_tls13_server_new}
-use std.io.quic.quic_packet.{parse_quic_header, QUIC_LH_TYPE_INITIAL, QUIC_LONG_HEADER_BIT, QUIC_VERSION_1}
+use std.io.quic.quic_packet.{parse_quic_header, quic_varint_decode, QUIC_LH_TYPE_INITIAL, QUIC_LONG_HEADER_BIT, QUIC_VERSION_1}
 use std.io.quic.h3_stream.{H3Stream, H3Response, H3_FRAME_SETTINGS, h3_decode_frame}
 use nogc_async_mut.http.h3.h3_frame.{h3_settings_decode_strict}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
@@ -68,6 +68,8 @@ class _H3ServerLive:
     # The type of each unidirectional stream of the client, and what the control
     # stream has brought until SETTINGS is complete.
     uni_types: Dict<i64, i64>
+    # The first bytes of such a stream while its type is not complete.
+    uni_heads: Dict<i64, [u8]>
     control: [u8]
     settings_validated: bool
 
@@ -149,7 +151,7 @@ pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server
         sock.close()
         return _h3_closed_server(bind_addr, port)
     _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, handle: 0, cid: [], peer_addr: "", started_ms: 0,
-        h3_streams: {}, uni_types: {}, control: [], settings_validated: false)
+        h3_streams: {}, uni_types: {}, uni_heads: {}, control: [], settings_validated: false)
     H3Server {
         quic: QuicConnection { handle: 0, is_server: true, established: false, closed: false },
         udp_fd: sock.fd,
@@ -167,6 +169,7 @@ fn _h3_listen(mut live: _H3ServerLive):
     live.peer_addr = ""
     live.h3_streams = {}
     live.uni_types = {}
+    live.uni_heads = {}
     live.control = []
     live.settings_validated = false
 
@@ -181,9 +184,16 @@ fn _h3_first_cid(data: [u8]) -> [u8]:
         case Ok(header): if header.version == QUIC_VERSION_1: header.dest_conn_id else: []
 
 fn _h3_open(mut live: _H3ServerLive, cid: [u8], data: [u8], from_addr: text):
-    """Begin a connection, if the datagram has a packet of a client."""
+    """Begin a connection, if the datagram has a packet of a client. It takes the
+    place of another one only with a whole ClientHello that is accepted."""
     val handle = quic_accept(bytes_to_hex(cid), live.cfg).handle
     if handle <= 0 or not quic_handle_feed(handle, data):
+        return
+    if quic_handle_expire(handle) or (live.handle > 0 and not quic_handle_has_hello(handle)):
+        # Only a connection that has ended has something to say here.
+        if quic_handle_expire(handle):
+            for packet in quic_handle_take_outgoing(handle): live.socket.send_to(packet, from_addr)
+        quic_handle_drop(handle)
         return
     _h3_listen(live)
     live.handle = handle
@@ -217,10 +227,10 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
         case Received(data, from_addr):
             val cid = _h3_first_cid(data)
             val waited = time_now_monotonic_ms() - live.started_ms
-            if live.handle == 0 or (cid != live.cid and waited >= H3_UNPROVEN_MS and not quic_handle_is_validated(live.handle)):
-                if cid.len() > 0:
-                    _h3_open(live, cid, data, from_addr)
-            elif from_addr == live.peer_addr:
+            val is_other = cid.len() > 0 and cid != live.cid
+            if is_other and (live.handle == 0 or (waited >= H3_UNPROVEN_MS and not quic_handle_is_validated(live.handle))):
+                _h3_open(live, cid, data, from_addr)
+            elif live.handle > 0 and from_addr == live.peer_addr:
                 # A client that changes its address is not followed.
                 quic_handle_feed(live.handle, data)
         case _: pass
@@ -240,15 +250,23 @@ fn _h3_control(mut live: _H3ServerLive, item: QuicStreamEventItem) -> i64:
     ends the connection (RFC 9114 §6.2)."""
     var data = item.data
     if not live.uni_types.contains(item.stream_id):
-        if data.len() == 0:
+        if live.uni_heads.contains(item.stream_id):
+            data = live.uni_heads[item.stream_id] + data
+        var kind: i64 = -1
+        var length: i64 = 0
+        match quic_varint_decode(data, 0):
+            case Ok(number):
+                kind = number.value
+                length = number.consumed
+            case Err(_): pass
+        if kind < 0:
+            # At most 7 bytes: a type has 8.
+            live.uni_heads[item.stream_id] = data
             return 0
-        # ponytail: only the first byte is looked at, which is all of a type below 64;
-        # the others are extensions, whose data is dropped.
-        val kind = data[0].to_i64()
         if kind == 0x01 or (kind == 0x00 and live.uni_types.values().contains(0)):
             return H3_STREAM_CREATION_ERROR
         live.uni_types[item.stream_id] = kind
-        data = data.slice(1, data.len())
+        data = data.slice(length, data.len())
     if live.uni_types[item.stream_id] != 0x00:
         return 0
     if item.fin or item.closed:
