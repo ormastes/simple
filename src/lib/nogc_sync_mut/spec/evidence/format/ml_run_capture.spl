@@ -1,0 +1,99 @@
+# Live ML run capture: host-I/O adapter for `format/ml_profile`.
+#
+# Starts a real training or evaluation program and builds the ML evidence from
+# what that run did. The caller supplies no value of the evidence: the program
+# reports identity and metrics on stdout, and the hashes are those of the data
+# set and model files on disk. The program may use any framework.
+#
+# The program prints one line per item; other lines are ignored:
+#
+#   ml.model_id <text>          ml.model_version <text>
+#   ml.seed <text>              ml.framework <text>
+#   ml.metric.<name> <integer> <scale>
+#
+# When a source is missing, the result is `Unavailable(reason)`. Its evidence
+# does not parse, so no oracle can pass on it.
+#
+# Limit: this proves that the program ran and wrote the model file in this run.
+# It does not prove that the program computed its metrics honestly.
+
+use std.common.spec.evidence.model.{CanonicalEvidence, canonical_evidence_parse_error}
+use std.common.spec.evidence.format.ml_profile.{MlRun, MlMetric, ml_run_is_valid, ml_run_to_evidence}
+use std.common.types.{DurationMs}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_hash_sha256_or_empty}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val ML_CAPTURE_MAX_OUTPUT_BYTES: i64 = 1048576
+
+pub struct MlRunRequest:
+    command: text
+    args: [text]
+    # Must exist before the run and keep its content.
+    dataset_path: text
+    # Must not exist before the run; the program writes it.
+    model_path: text
+    timeout: DurationMs
+
+pub struct MlRunCapture:
+    run: MlRun
+    metrics: [MlMetric]
+
+pub enum MlRunCaptureResult:
+    Captured(MlRunCapture)
+    Unavailable(text)
+
+fn exact_integer(word: text) -> i64?:
+    val number = word.to_i64()
+    if "{number}" == word:
+        return Some(number)
+    None
+
+pub fn capture_ml_run(request: MlRunRequest) -> MlRunCaptureResult:
+    val dataset_hash = file_hash_sha256_or_empty(request.dataset_path)
+    if dataset_hash == "":
+        return MlRunCaptureResult.Unavailable("data set cannot be read: {request.dataset_path}")
+    if file_exists(request.model_path):
+        return MlRunCaptureResult.Unavailable("model file is older than the run: {request.model_path}")
+
+    val (stdout, stderr, code) = process_run_bounded(request.command, request.args, request.timeout.value.to_i64(), ML_CAPTURE_MAX_OUTPUT_BYTES)
+    if code != 0:
+        return MlRunCaptureResult.Unavailable("{request.command} ended with {code}: {stderr.trim()}")
+    if file_hash_sha256_or_empty(request.dataset_path) != dataset_hash:
+        return MlRunCaptureResult.Unavailable("data set changed during the run: {request.dataset_path}")
+    val model_hash = file_hash_sha256_or_empty(request.model_path)
+    if model_hash == "":
+        return MlRunCaptureResult.Unavailable("the run wrote no model file: {request.model_path}")
+
+    var run = MlRun(model_id: "", model_version: "", dataset_hash: dataset_hash, model_hash: model_hash, seed: "", framework: "")
+    var metrics: [MlMetric] = []
+    for raw_line in stdout.split("\n"):
+        val line = raw_line.trim()
+        if not line.starts_with("ml."):
+            continue
+        val words = line.split(" ")
+        val key = words[0]
+        if key.starts_with("ml.metric."):
+            val value = if words.len() == 3: exact_integer(words[1]) else: None
+            val scale = if words.len() == 3: exact_integer(words[2]) else: None
+            if value.is_none() or scale.is_none() or scale.unwrap() <= 0:
+                return MlRunCaptureResult.Unavailable("metric line is not valid: {line}")
+            metrics.push(MlMetric(
+                name: key.replace("ml.metric.", ""), value_scaled: value.unwrap(), scale: scale.unwrap(),
+                tolerance_scaled: 0, reason: "value reported by the run"
+            ))
+        elif words.len() >= 2:
+            val value = words.slice(1, words.len()).join(" ")
+            if key == "ml.model_id": run.model_id = value
+            elif key == "ml.model_version": run.model_version = value
+            elif key == "ml.seed": run.seed = value
+            elif key == "ml.framework": run.framework = value
+    if not ml_run_is_valid(run) or run.model_id == "" or run.model_version == "" or run.framework == "":
+        return MlRunCaptureResult.Unavailable("the run did not report model_id, model_version, seed and framework")
+    if metrics.len() == 0:
+        return MlRunCaptureResult.Unavailable("the run reported no metric")
+    MlRunCaptureResult.Captured(MlRunCapture(run: run, metrics: metrics))
+
+pub fn ml_run_capture_to_evidence(result: MlRunCaptureResult, profile_id: text) -> CanonicalEvidence:
+    match result:
+        case MlRunCaptureResult.Captured(capture): ml_run_to_evidence(capture.run, capture.metrics, profile_id)
+        case MlRunCaptureResult.Unavailable(reason): canonical_evidence_parse_error("ml_run", profile_id, "unavailable: {reason}")
