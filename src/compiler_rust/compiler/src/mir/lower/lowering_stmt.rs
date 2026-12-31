@@ -3392,19 +3392,29 @@ impl<'a> MirLowerer<'a> {
                 };
                 let can_snapshot_for_array =
                     (self.block_array_release || self.snapshot_captured_arrays) && self.struct_releases;
+                let iterable_origin = if self.lambda_frames.is_empty() {
+                    match &iterable.kind {
+                        HirExprKind::Local(l) => self.local_place_origins.get(l),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let effective_iterable = iterable_origin.unwrap_or(iterable);
+                let iterable_is_fresh_unshared = iterable_origin.is_none()
+                    && (super::lowering_core::MirLowerer::is_fresh_struct_array_literal(iterable)
+                        || (self.lambda_frames.is_empty()
+                            && matches!(iterable.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l))));
                 // Code that runs without a call in the text writes what it
-                // likes, but not a list that only a local of this function names.
-                let body_runs_hidden_code = matches!(
-                    iterable.kind,
-                    HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
-                ) && self.stmts_run_hidden_code(body);
+                // likes, except into a proven-fresh non-escaping local literal.
+                let body_runs_hidden_code = !iterable_is_fresh_unshared && self.stmts_run_hidden_code(body);
                 let struct_alias_write = self.copies_as_value_struct(element_ty) && {
                     let summary = &self.borrow_summary;
                     let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                     let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
                     super::array_move::stmts_may_write_struct_via_alias(
                         body,
-                        iterable,
+                        effective_iterable,
                         element_ty,
                         *pattern_local,
                         &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
@@ -3412,30 +3422,47 @@ impl<'a> MirLowerer<'a> {
                         &|ty| self.is_builtin_container(ty),
                         Some(&global_reaches),
                         Some(&is_shareable),
+                        iterable_is_fresh_unshared,
                     ) || body_runs_hidden_code
                 };
-                let body_may_change_iterable = can_snapshot_for_array && iterable_is_array_place && {
+                let body_may_change_iterable =
+                    can_snapshot_for_array && iterable_is_array_place && !iterable_is_fresh_unshared && {
                     struct_alias_write || body_runs_hidden_code || {
                         let summary = &self.borrow_summary;
-                        let root_captured = super::array_move::place_root_local_pub(iterable)
-                            .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
                         let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
                         let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
                         let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
                         let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
-                        super::array_move::stmts_may_change_place_with_reaches(
-                            body,
-                            iterable,
-                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
-                            root_captured,
-                            Some(&reaches),
-                            Some(&is_builtin_container),
-                            Some(&global_reaches),
-                            Some(&is_shareable),
-                        )
+                        let check_place = |place: &HirExpr| {
+                            let root_captured = super::array_move::place_root_local_pub(place)
+                                .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                            super::array_move::stmts_may_change_place_with_reaches(
+                                body,
+                                place,
+                                &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                                root_captured,
+                                Some(&reaches),
+                                Some(&is_builtin_container),
+                                Some(&global_reaches),
+                                Some(&is_shareable),
+                            )
+                        };
+                        check_place(iterable) || iterable_origin.is_some_and(check_place)
                     }
                 };
-                let snapshot_struct_elements = body_may_change_iterable && struct_alias_write;
+                let self_iterable_elem_field_write = can_snapshot_for_array
+                    && iterable_is_array_place
+                    && !iterable_is_fresh_unshared
+                    && self.copies_as_value_struct(element_ty)
+                    && super::array_move::stmts_write_elem_of_place_index(
+                        body,
+                        iterable,
+                        element_ty,
+                        *pattern_local,
+                        &|ty, target| self.type_reaches(ty, target),
+                    );
+                let snapshot_struct_elements =
+                    body_may_change_iterable && (struct_alias_write || self_iterable_elem_field_write);
                 let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -7054,8 +7081,34 @@ impl<'a> MirLowerer<'a> {
                     while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
                         end += 1;
                     }
+                    // `j = j + 1` between the write and the exit test: run the
+                    // steps, test, then go back and replay the window in order.
+                    let mut before: Vec<(usize, VReg, TypeId)> = Vec::new();
+                    for step in &body[i..i + exit_idx] {
+                        if let Some(j) = self.scalar_step_target(step, nx, &self.array_move_sites.captured_locals) {
+                            if !before.iter().any(|(seen, ..)| *seen == j) {
+                                let HirStmt::Assign { target, .. } = step else {
+                                    continue;
+                                };
+                                let old = self.lower_expr(target)?;
+                                before.push((j, old, target.ty));
+                            }
+                            self.lower_stmt(step, contract)?;
+                        }
+                    }
                     for exit_stmt in &body[i + exit_idx..i + end] {
                         self.lower_stmt(exit_stmt, contract)?;
+                    }
+                    for (local_index, value, ty) in before {
+                        self.with_func(|func, current_block| {
+                            let addr = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::LocalAddr {
+                                dest: addr,
+                                local_index,
+                            });
+                            block.instructions.push(MirInst::Store { addr, value, ty });
+                        })?;
                     }
                     for stmt in &body[i..i + exit_idx] {
                         self.lower_stmt(stmt, contract)?;
@@ -7099,7 +7152,11 @@ impl<'a> MirLowerer<'a> {
             if self.is_hoistable_exit_stmt(&stmts[idx], nx) {
                 return (idx >= 2).then_some((nx, idx));
             }
-            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx) {
+            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx)
+                && self
+                    .scalar_step_target(&stmts[idx], nx, &self.array_move_sites.captured_locals)
+                    .is_none()
+            {
                 return None;
             }
             idx += 1;
@@ -7169,7 +7226,9 @@ impl<'a> MirLowerer<'a> {
                                     }
                                     break;
                                 }
-                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx) {
+                                if !this.is_nx_only_no_trap_mutation(&loop_body[i + idx], nx)
+                                    && this.scalar_step_target(&loop_body[i + idx], nx, captured).is_none()
+                                {
                                     break;
                                 }
                                 idx += 1;
@@ -7274,6 +7333,32 @@ impl<'a> MirLowerer<'a> {
             }
             _ => false,
         }
+    }
+
+    /// The local `j` of `j = <scalar expression>` when running the statement
+    /// twice, before and after the holder `nx` is made, gives the same word:
+    /// the value is pure, cannot trap and does not mention `nx`, and no closure
+    /// holds `j`.
+    fn scalar_step_target(
+        &self,
+        stmt: &HirStmt,
+        nx: usize,
+        captured: &std::collections::HashSet<usize>,
+    ) -> Option<usize> {
+        let HirStmt::Assign { target, value } = stmt else {
+            return None;
+        };
+        let HirExprKind::Local(j) = target.kind else {
+            return None;
+        };
+        (j != nx
+            && Self::is_pure_primitive_scalar(target.ty)
+            && value.ty == target.ty
+            && !captured.contains(&j)
+            && !Self::expr_mentions_local(value, nx)
+            && self.leaf_expr_ok(value, usize::MAX, None)
+            && Self::expr_has_no_trap(value))
+        .then_some(j)
     }
 
     fn is_hoistable_exit_stmt(&self, stmt: &HirStmt, nx: usize) -> bool {

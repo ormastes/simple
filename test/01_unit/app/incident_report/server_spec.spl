@@ -1,0 +1,112 @@
+"""
+# Incident Ingest Server Specification
+
+**Requirements:** REPORT-03 (authenticated, bounded, idempotent ingest that never holds, echoes or stores a credential)
+"""
+
+# @feature incident_ingest_server
+# tag: unit
+# @cover src/app/incident_report/server.spl 80%
+
+use std.spec.*
+use std.common.incident.model_v1.*
+use std.common.incident.sdn_codec_v1.{incident_encode_sdn_v1}
+use std.common.types.{PortNumber}
+use std.io_runtime.{dir_remove_all, env_set, file_read, is_dir, time_now_unix_micros}
+use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse, HttpStatus}
+use app.incident_report.server.*
+
+val TOKEN: text = "ingest-abcdefghijklmnopqrstuvwxyz"
+
+fn _config(tag: text) -> IncidentServerConfigV1:
+    IncidentServerConfigV1(spool_dir: "build/tmp_incident_server_{tag}_{time_now_unix_micros()}",
+        ingest_token: TOKEN, listen_port: PortNumber(value: 9971))
+
+fn _record(occ: text, provider: text, summary: text) -> text:
+    incident_encode_sdn_v1(IncidentRecordV1(
+        schema_version: INCIDENT_SCHEMA_VERSION_V1,
+        incident_id: IncidentIdV1(value: "inc_1"), occurrence_id: OccurrenceIdV1(value: occ),
+        fingerprint: FingerprintV1(value: "fp-v1:01"), fingerprint_version: "v1",
+        build_id: "b1", source_revision: "abc", target_triple: "x86_64-linux", runtime_family: "native",
+        requested_engine: "llvm", actual_engine: "llvm", provider: provider,
+        component: IncidentComponentV1(value: "compiler"), rule: IncidentRuleV1(value: "r1"),
+        category: IncidentCategory.Crash, severity: IncidentSeverity.High, status: IncidentStatus.Observed,
+        evidence_quality: IncidentEvidenceQuality.Partial, observed_at: "",
+        monotonic_elapsed_us: IncidentMicrosV1(value: 1), exit_reason: "", last_stage: "",
+        summary: summary, normalized_frames: [], event_tail: [], bug_id: "")).unwrap()
+
+fn _post(config: IncidentServerConfigV1, bearer: text, body: text) -> HttpResponse:
+    var http = HttpRequest.new(HttpMethod.Post, "/incident/v1/occurrence")
+    http.headers = [("Content-Type", "application/sdn"), ("Authorization", "Bearer " + bearer)]
+    http.body = body
+    incident_server_handle_v1(config, http)
+
+describe "incident ingest server":
+    it "records an occurrence, acknowledges a repeat and refuses a conflicting one":
+        # @req REPORT-03
+        val config = _config("ingest")
+        val body = _record("occ_1", "local", "stall password=hunter2")
+        val first = _post(config, TOKEN, body)
+        expect(first.status).to_equal(HttpStatus.Created)
+        expect(first.body).to_equal("recorded\n")
+        expect(_post(config, TOKEN, body).body).to_equal("already_recorded\n")
+        expect(_post(config, TOKEN, _record("occ_1", "local", "different")).status).to_equal(HttpStatus.Conflict)
+        val moved = _post(config, TOKEN, body.replace("\"compiler\"", "\"linker\""))
+        expect(moved.status).to_equal(HttpStatus.Conflict)
+        expect(moved.body).to_equal("occurrence_conflict\n")
+        val stored = file_read(config.spool_dir + "/occ_1.sdn")
+        expect(stored).to_contain("password=[REDACTED]")
+        expect(stored.contains("hunter2")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "refuses malformed input with a fixed code and stores nothing":
+        # @req REPORT-03
+        val config = _config("malformed")
+        val good = _record("occ_1", "local", "x")
+        for body in ["", "not sdn", good.substring(0, good.byte_len() / 2), good.replace("\"crash\"", "\"zzcat\""), good + good]:
+            val reply = _post(config, TOKEN, body)
+            expect(reply.status).to_equal(HttpStatus.BadRequest)
+            expect(reply.body).to_equal("record_malformed\n")
+        expect(_post(config, TOKEN, "x".repeat(16385)).status).to_equal(HttpStatus.PayloadTooLarge)
+        val escape = _post(config, TOKEN, _record("../escape", "local", "x"))
+        expect(escape.body).to_equal("occurrence_id_invalid\n")
+        var untyped = HttpRequest.new(HttpMethod.Post, "/incident/v1/occurrence")
+        untyped.headers = [("Authorization", "Bearer " + TOKEN)]
+        untyped.body = good
+        expect(incident_server_handle_v1(config, untyped).body).to_equal("content_type_rejected\n")
+        untyped.path = "/other"
+        expect(incident_server_handle_v1(config, untyped).status).to_equal(HttpStatus.NotFound)
+        expect(is_dir(config.spool_dir + "/quarantine")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "refuses a credential as bearer or in a field the store does not mask":
+        # @req REPORT-03
+        val config = _config("credential")
+        val pat = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        val denied = _post(config, pat, _record("occ_1", "local", "x"))
+        expect(denied.status).to_equal(HttpStatus.Unauthorized)
+        expect(denied.body).to_equal("authentication_required\n")
+        var twice = HttpRequest.new(HttpMethod.Get, "/incident/v1/health")
+        twice.headers = [("Authorization", "Bearer " + TOKEN), ("authorization", "Bearer " + TOKEN)]
+        expect(incident_server_handle_v1(config, twice).status).to_equal(HttpStatus.Unauthorized)
+        val leaky = _post(config, TOKEN, _record("occ_1", pat, "x"))
+        expect(leaky.body).to_equal("record_contains_secret\n")
+        expect(is_dir(config.spool_dir)).to_equal(false)
+
+    it "refuses to start beside a GitHub credential or with a weak ingest token":
+        # @req REPORT-03
+        expect(INCIDENT_GITHUB_CREDENTIAL_ENVS).to_equal(["SIMPLE_INCIDENT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+            "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", TOKEN)
+        for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
+            env_set(name, "")
+        expect(incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).is_ok()).to_equal(true)
+        for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
+            env_set(name, "zqx-sentinel")
+            val refused = incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).unwrap_err()
+            expect(refused).to_contain(name)
+            expect(refused.contains("zqx-sentinel")).to_equal(false)
+            env_set(name, "")
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "short")
+        expect(incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).is_err()).to_equal(true)
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "")

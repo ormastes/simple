@@ -85,6 +85,22 @@ impl MirLowering:
                 if child == "": "" else: "reference:{mutable}[" + child + "]"
             case _: ""
 
+    fn native_trait_slot_type_key_v1(type_: HirType) -> text:
+        """The key of a parameter or a result of a trait method. A bare `list` has
+        one here, alone or as the value of a `Result`: it is one word of the same
+        layout on both sides. `Any` alone stays without a key: a list that goes
+        through it is not copied when it is changed."""
+        match type_.kind:
+            case HirTypeKind.Array(inner, size):
+                if size.is_none() and inner.kind == HirTypeKind.Any: return "array[?][any]"
+            case HirTypeKind.Result(ok, err):
+                val left = self.native_trait_slot_type_key_v1(ok)
+                val right = self.native_trait_signature_type_key(err)
+                if left == "" or right == "": return ""
+                return "result[" + left + "][" + right + "]"
+            case _: ()
+        self.native_trait_signature_type_key(type_)
+
     fn native_trait_implementation_admitted(layout: NativeTraitLayout,
             implementation: NativeTraitImplementation) -> bool:
         self.native_trait_implementation_rejection(layout, implementation) == ""
@@ -121,7 +137,7 @@ impl MirLowering:
             val concrete_receiver = self.native_trait_signature_type_key(concrete.params[0])
             val expected_receiver = self.native_trait_signature_type_key(implementation.concrete_type)
             if concrete_receiver != expected_receiver: return "method {method}: concrete receiver expected={expected_receiver} actual={concrete_receiver}"
-            val concrete_result = self.native_trait_signature_type_key(concrete.result)
+            val concrete_result = self.native_trait_slot_type_key_v1(concrete.result)
             # Bind from the DECLARED results: bootstrap HIR erases `-> X?` to
             # i64 on both sides, which would admit any T unchecked. An
             # implementation result that cannot be recovered fails closed.
@@ -132,7 +148,7 @@ impl MirLowering:
                 bound_names.push(result_param)
                 bound_keys.push(self.native_trait_signature_type_key(concrete.declared_result))
             else:
-                val result_key = self.native_trait_signature_type_key(slot.result)
+                val result_key = self.native_trait_slot_type_key_v1(slot.result)
                 if result_key == "": return "method {method}: unsupported declaration return type"
                 if result_key != concrete_result: return "method {method}: return type expected={result_key} actual={concrete_result}"
             var argument = 1
@@ -140,7 +156,7 @@ impl MirLowering:
                 if self.mir_hir_type_is_resource_direct(slot.params[argument]): return "method {method} parameter {argument}: declaration resource requires a drop slot"
                 if self.mir_hir_type_is_resource_direct(concrete.params[argument]): return "method {method} parameter {argument}: implementation resource requires a drop slot"
                 if slot.parameter_mutability[argument] != concrete.parameter_mutability[argument]: return "method {method} parameter {argument}: mutability mismatch"
-                val concrete_key = self.native_trait_signature_type_key(concrete.params[argument])
+                val concrete_key = self.native_trait_slot_type_key_v1(concrete.params[argument])
                 val argument_param = self.native_trait_optional_param_payload(slot.params[argument])
                 if argument_param != "":
                     val bound_argument = self.native_trait_bind_optional_param(argument_param, concrete.params[argument], bound_names, bound_keys)
@@ -149,7 +165,7 @@ impl MirLowering:
                     bound_keys.push(concrete_key)
                     argument = argument + 1
                     continue
-                val key = self.native_trait_signature_type_key(slot.params[argument])
+                val key = self.native_trait_slot_type_key_v1(slot.params[argument])
                 if key == "": return "method {method} parameter {argument}: unsupported declaration type"
                 if key != concrete_key: return "method {method} parameter {argument}: type expected={key} actual={concrete_key}"
                 argument = argument + 1
@@ -193,12 +209,12 @@ impl MirLowering:
             val a = left.methods[index]
             val b = right.methods[index]
             if a.name != b.name or a.mutable_receiver != b.mutable_receiver or a.params.len() != b.params.len(): return false
-            if self.native_trait_signature_type_key(a.result) != self.native_trait_signature_type_key(b.result): return false
+            if self.native_trait_slot_type_key_v1(a.result) != self.native_trait_slot_type_key_v1(b.result): return false
             var param = 0
             while param < a.params.len():
                 if a.parameter_names[param] != b.parameter_names[param]: return false
                 if a.parameter_mutability[param] != b.parameter_mutability[param]: return false
-                if self.native_trait_signature_type_key(a.params[param]) != self.native_trait_signature_type_key(b.params[param]): return false
+                if self.native_trait_slot_type_key_v1(a.params[param]) != self.native_trait_slot_type_key_v1(b.params[param]): return false
                 param = param + 1
             index = index + 1
         true
