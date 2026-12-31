@@ -28,6 +28,9 @@ struct DsDisk:
 var _ds_disks: [DsDisk] = []
 # The FAT as it was at the last flush, of any disk.
 var _ds_flushed_fat: [u8] = []
+# All sectors at the last flush, and how many flushes work until one fails (-1: all).
+var _ds_flushed: [[u8]] = []
+var _ds_flushes_left: i64 = -1
 var _ds_reads: i64 = 0
 
 fn _ds_put_u32(data: [u8], off: i64, value: i64) -> [u8]:
@@ -95,7 +98,12 @@ impl BlockDevice for DsDevice:
         512u32
 
     me fn flush() -> Result<bool, text>:
+        if _ds_flushes_left == 0:
+            return Err("flush failed")
+        if _ds_flushes_left > 0:
+            _ds_flushes_left = _ds_flushes_left - 1
         _ds_flushed_fat = _ds_disks[self.disk].sectors[DS_FAT]
+        _ds_flushed = _ds_disks[self.disk].sectors
         Ok(true)
 
 fn _ds_limit(disk: i64, writes: i64):
@@ -911,3 +919,201 @@ describe "FAT32 short names of another system":
         _ds_write(after, "/B.TXT", [66u8])
         expect(_ds_entry_byte(device.disk, 0x42u8, 26) != data).to_equal(true)
         expect(_ds_entry_byte(device.disk, 0x41u8, 26)).to_equal(data)
+
+fn _ds_fat_value(disk: i64, cluster: i64) -> i64:
+    val fat = _ds_disks[disk].sectors[DS_FAT + cluster / 128]
+    val at = (cluster % 128) * 4
+    fat[at].to_i64() | (fat[at + 1].to_i64() << 8) | (fat[at + 2].to_i64() << 16) | (fat[at + 3].to_i64() << 24)
+
+fn _ds_clean(disk: i64) -> bool:
+    (_ds_fat_value(disk, 1) & 0x08000000) != 0
+
+fn _ds_lost(disk: i64) -> i64:
+    # Clusters in use that belong neither to the root directory nor to a file in it.
+    var in_use = 0
+    for cluster in 2..222:
+        if _ds_fat_value(disk, cluster) != 0:
+            in_use = in_use + 1
+    val root = _ds_disks[disk].sectors[DS_DATA]
+    var starts: [i64] = [2]
+    for slot in 0..16:
+        val at = slot * 32
+        if root[at] != 0u8 and root[at] != 0xE5u8 and root[at + 11] != 0x0Fu8:
+            starts.push(root[at + 26].to_i64() | (root[at + 27].to_i64() << 8))
+    for start in starts:
+        var cluster = start
+        while cluster >= 2 and cluster < 0x0FFFFFF8:
+            in_use = in_use - 1
+            cluster = _ds_fat_value(disk, cluster)
+    in_use
+
+fn _ds_power_cut(disk: i64, lost: i64):
+    # What was written after the last flush: 0 all of it is on the disk,
+    # 1 not the FAT, 2 only the FAT, 3 nothing.
+    var state = _ds_disks[disk]
+    for sector in 0..DS_SECTORS:
+        val is_fat = sector >= DS_FAT and sector < DS_DATA
+        if lost == 3 or (lost == 1 and is_fat) or (lost == 2 and not is_fat):
+            state.sectors[sector] = _ds_flushed[sector]
+    _ds_disks[disk] = state
+
+fn _ds_change(core: Fat32Core, kind: text) -> bool:
+    # True when the change and the sync after it have worked.
+    var mutable_core = core
+    var data: [u8] = []
+    for _i in 0..1100:
+        data.push(67u8)
+    if kind == "delete":
+        if mutable_core.unlink("/A.TXT").is_err(): return false
+    elif kind == "replace":
+        if mutable_core.replace("/B.TXT", "/A.TXT").is_err(): return false
+    else:
+        val made = mutable_core.create_file("/C.TXT")
+        if made.is_err(): return false
+        if mutable_core.write(made.unwrap(), data, data.len()).is_err(): return false
+        if mutable_core.close(made.unwrap()).is_err(): return false
+    mutable_core.sync().is_ok()
+
+fn _ds_two_files() -> DsDevice:
+    val device = _ds_info_device()
+    var core = _ds_core(device)
+    var data: [u8] = []
+    for _i in 0..1100:
+        data.push(65u8)
+    _ds_write(core, "/A.TXT", data)
+    _ds_write(core, "/B.TXT", [66u8])
+    expect(core.unmount().is_ok()).to_equal(true)
+    device
+
+describe "FAT32 clusters without a file":
+    for kind in ["write", "delete", "replace"]:
+        it "are free again after a power cut in a {kind}":
+            for lost in 0..4:
+                var writes = 0
+                var done = false
+                while not done and writes < 40:
+                    val device = _ds_two_files()
+                    expect(_ds_clean(device.disk)).to_equal(true)
+                    var core = _ds_core(device)
+                    _ds_limit(device.disk, writes)
+                    done = _ds_change(core, kind)
+                    _ds_limit(device.disk, -1)
+                    if not done:
+                        _ds_power_cut(device.disk, lost)
+                    # A disk that says clean is not searched, so nothing may be lost there.
+                    if _ds_clean(device.disk):
+                        expect(_ds_lost(device.disk)).to_equal(0)
+                    val _next = _ds_core(device)
+                    expect(_ds_lost(device.disk)).to_equal(0)
+                    writes = writes + 1
+                expect(done).to_equal(true)
+
+    it "are looked for after a flush that failed, although a later one worked":
+        for flushes in 0..3:
+            val device = _ds_two_files()
+            var core = _ds_core(device)
+            _ds_flushes_left = flushes
+            val done = _ds_change(core, "write")
+            _ds_flushes_left = -1
+            expect(done).to_equal(false)
+            val synced = core.sync()
+            expect(synced.is_ok()).to_equal(true)
+            expect(_ds_clean(device.disk)).to_equal(false)
+            val _next = _ds_core(device)
+            expect(_ds_lost(device.disk)).to_equal(0)
+
+    it "are free after the next mount when the freeing itself is cut":
+        var writes = 0
+        var left = 1
+        while left > 0 and writes < 20:
+            val device = _ds_two_files()
+            for cluster in 50..54:
+                _ds_set_fat(device.disk, cluster, cluster + 1)
+            _ds_set_fat(device.disk, 54, DS_EOC)
+            _ds_set_fat(device.disk, 60, DS_EOC)
+            _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+            expect(_ds_lost(device.disk)).to_equal(6)
+            _ds_limit(device.disk, writes)
+            var cut = Fat32Core.new(device)
+            val _cut = cut.mount()
+            _ds_limit(device.disk, -1)
+            left = _ds_lost(device.disk)
+            val again = _ds_core(device)
+            expect(_ds_lost(device.disk)).to_equal(0)
+            expect(_ds_first_byte(again, "/A.TXT")).to_equal(65)
+            writes = writes + 1
+        expect(left).to_equal(0)
+
+    it "stay when the table is wrong":
+        val shared = [[50, 51], [51, DS_EOC], [52, 51]]
+        val into_free = [[50, 51], [51, 90]]
+        val outside = [[50, 51], [51, 5000]]
+        val into_file = [[50, 3]]
+        for wrong in [shared, into_free, outside, into_file]:
+            val device = _ds_two_files()
+            _ds_set_fat(device.disk, 70, DS_EOC)
+            for pair in wrong:
+                _ds_set_fat(device.disk, pair[0], pair[1])
+            _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+            val before = _ds_disks[device.disk].sectors[DS_FAT]
+            val after = _ds_core(device)
+            expect(_ds_disks[device.disk].sectors[DS_FAT] == before).to_equal(true)
+            expect(_ds_first_byte(after, "/A.TXT")).to_equal(65)
+
+    it "stay when two files begin with the same cluster":
+        val device = _ds_two_files()
+        _ds_edit_entry(device.disk, 0x42u8, 26, _ds_entry_byte(device.disk, 0x41u8, 26))
+        _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+        val before = _ds_disks[device.disk].sectors[DS_FAT]
+        val _after = _ds_core(device)
+        expect(_ds_disks[device.disk].sectors[DS_FAT] == before).to_equal(true)
+
+    it "stay in a loop, and end no other work":
+        val device = _ds_two_files()
+        _ds_set_fat(device.disk, 50, 51)
+        _ds_set_fat(device.disk, 51, 50)
+        _ds_set_fat(device.disk, 60, DS_EOC)
+        _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+        val _after = _ds_core(device)
+        expect(_ds_fat_value(device.disk, 50)).to_equal(51)
+        expect(_ds_fat_value(device.disk, 60)).to_equal(0)
+
+    it "are looked for when the volume had a note although it was clean":
+        val device = _ds_two_files()
+        var state = _ds_disks[device.disk]
+        state.sectors[1] = _ds_put_u32(state.sectors[1], 496, 0x4B4D4F4E)
+        _ds_disks[device.disk] = state
+        var core = _ds_core(device)
+        val made = core.create_file("/C.TXT").unwrap()
+        expect(core.write(made, [67u8], 1).is_ok()).to_equal(true)
+        _ds_edit_entry(device.disk, 0x43u8, 0, 0xE5)
+        expect(_ds_lost(device.disk)).to_equal(1)
+        val _next = _ds_core(device)
+        expect(_ds_lost(device.disk)).to_equal(0)
+
+    it "cost a flush only for the first changes of a mount":
+        val device = _ds_two_files()
+        var core = _ds_core(device)
+        for i in 0..40:
+            val file = core.open("/B.TXT").unwrap()
+            expect(core.unlink("/B.TXT").is_ok()).to_equal(true)
+            expect(core.close(file).is_ok()).to_equal(true)
+            _ds_write(core, "/B.TXT", [66u8])
+            expect(core.sync().is_ok()).to_equal(true)
+            expect(_ds_clean(device.disk)).to_equal(i < 32)
+        expect(core.unmount().is_ok()).to_equal(true)
+        expect(_ds_clean(device.disk)).to_equal(true)
+        # Not only in the write cache of the disk: the power may go now.
+        expect((_ds_flushed_fat[7] & 8u8) != 0u8).to_equal(true)
+
+    it "keep the mark while a deleted file is open":
+        val device = _ds_two_files()
+        var core = _ds_core(device)
+        val handle = core.open("/A.TXT").unwrap()
+        expect(core.unlink("/A.TXT").is_ok()).to_equal(true)
+        expect(core.sync().is_ok()).to_equal(true)
+        expect(_ds_clean(device.disk)).to_equal(false)
+        expect(core.close(handle).is_ok()).to_equal(true)
+        expect(core.sync().is_ok()).to_equal(true)
+        expect(_ds_clean(device.disk)).to_equal(true)
+        expect(_ds_lost(device.disk)).to_equal(0)
