@@ -54,6 +54,10 @@ Three groups of programs, release against the branch:
 | 18, what to write instead | 0379dabfb85, 0c83b72f63b | 4 | 5 | 9 | 0 |
 | 17 of the review | d427919f4a5, 01613b83544 | 8 | 5 | 4 | 0 |
 
+The artifacts of run 52939694917 (the 101 programs) mark 63 as repaired and 5 as wrong on both.
+The fifth, "mixed numbers", counts as repaired here: the branch prints `[1.0, 2.5]` like the
+interpreter, and the expected value in the program was the faulty one.
+
 Of the last 4, two are the imported constants above. The other two pass `[1.5]` to
 `b = [1, 2]`: the owner's module refuses that on both sides (E1003). An importer printed a
 number for it on release and gets the same E1003 with the branch.
