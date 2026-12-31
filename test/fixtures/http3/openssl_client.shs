@@ -1,0 +1,28 @@
+#!/bin/sh
+# usage: openssl_client.shs <simple>
+# OpenSSL's QUIC client sends the bytes of one HTTP/3 request (GET /, authority
+# "localhost") to serve.spl. Prints what the server saw and the bytes that came back.
+set -u
+dir=$(mktemp -d) || exit 2
+trap 'kill "$server" 2>/dev/null; rm -rf "$dir"' EXIT
+SIMPLE_EXECUTION_MODE=jit "$1" run test/fixtures/http3/serve.spl >"$dir/out" 2>"$dir/err" &
+server=$!
+tries=0
+until port=$(sed -n 's/^port //p' "$dir/err") && [ -n "$port" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 600 ] && kill -0 "$server" 2>/dev/null || { echo "no server"; cat "$dir/err"; exit 1; }
+    sleep 0.1
+done
+# With -adv the text {fin} alone ends the stream, end of input ends the connection.
+{
+    until grep -q "Early Data" "$dir/client" 2>/dev/null || [ "$tries" -gt 700 ]; do tries=$((tries + 1)); sleep 0.1; done
+    printf '\001\020\000\000\321\327\301\120\011localhost'
+    sleep 0.5
+    printf '{fin}'
+    sleep 2
+} | timeout 30 openssl s_client -quic -alpn h3 -adv -connect "127.0.0.1:$port" -servername localhost >"$dir/client" 2>"$dir/log"
+wait "$server"
+cat "$dir/out"
+grep -a "ALPN" "$dir/client"
+# The answer follows the last line that s_client writes about the connection.
+echo "answer$(sed '1,/Early Data/d' "$dir/client" | tail -n +2 | od -An -v -tu1 | tr -s ' \n' ' ')"
