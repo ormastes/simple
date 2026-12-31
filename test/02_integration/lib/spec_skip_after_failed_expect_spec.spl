@@ -3,14 +3,22 @@
 Reproducer for spec_skip_hides_earlier_failed_expect_2026-12-23 on the
 self-hosted interpreter, which runs std.spec from the source tree. The Rust seed
 has its own copy of the rule and is still wrong, so the seed is not used here.
-Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler; without it the cases are skipped.
+The compiler is SIMPLE_NATIVE_COMPILER, else SIMPLE_TEST_BINARY, else the binary that runs the spec.
+The Rust bootstrap seed is not a native builder: with it the case fails and says so.
 """
-use std.spec.{describe, it, expect}
-use std.nogc_sync_mut.spec.{skip}
-use std.io_runtime.{env_get, process_run_timeout}
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.io_runtime.{env_get_or, process_run_timeout}
 
 val FIXTURES: text = "test/fixtures/lib/spec_skip_after_failure/"
-val NO_COMPILER: text = "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset"
+
+fn resolve_self_hosted_compiler() -> text:
+    val compiler = env_get_or("SIMPLE_NATIVE_COMPILER", env_get_or("SIMPLE_TEST_BINARY", self_exe_path() ?? ""))
+    val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+    if version_code != 0 or version_err.contains("bootstrap seed"):
+        fail("no self-hosted compiler: '{compiler}' is the bootstrap seed or does not start; name one in SIMPLE_NATIVE_COMPILER")
+        return ""
+    compiler
 
 fn run_self_hosted(compiler: text, name: text) -> (text, i64):
     # The test runner exports itself as SIMPLE_BINARY; the child must be its own.
@@ -20,27 +28,24 @@ fn run_self_hosted(compiler: text, name: text) -> (text, i64):
 
 describe "skip() and a failed expect in one example":
     it "is a failure when the expect failed first":
-        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        val compiler = resolve_self_hosted_compiler()
         if compiler == "":
-            skip("is a failure when the expect failed first", NO_COMPILER)
             return
         val (out, code) = run_self_hosted(compiler, "failed_then_skipped_spec.spl")
         expect(out).to_contain("it fails before the skip ... FAILED")
         expect(code).to_equal(1)
 
     it "is skipped when the skip came first":
-        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        val compiler = resolve_self_hosted_compiler()
         if compiler == "":
-            skip("is skipped when the skip came first", NO_COMPILER)
             return
         val (out, code) = run_self_hosted(compiler, "skipped_then_failed_spec.spl")
         expect(out).to_contain("it is skipped first ... skipped")
         expect(code).to_equal(0)
 
     it "is a failure when after_each fails after skip":
-        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        val compiler = resolve_self_hosted_compiler()
         if compiler == "":
-            skip("is a failure when after_each fails after skip", NO_COMPILER)
             return
         val (out, code) = run_self_hosted(compiler, "skipped_then_after_hook_failed_spec.spl")
         expect(out).to_contain("it is reported after a skipped body ... FAILED")
