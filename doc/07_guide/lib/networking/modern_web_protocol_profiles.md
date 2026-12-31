@@ -6,7 +6,7 @@ This guide separates codec/profile support from live transport readiness.
 |---|---|---|
 | HTTP/2 | Typed bounded frame parsing, strict SETTINGS/WINDOW_UPDATE values, bounded increasing client-stream registry, overflow rejection, cancellation | Profile available; a live TLS/ALPN server requires its own evidence |
 | HTTP/3 | Bounded frame parsing and atomic SETTINGS admission | Codec/profile only |
-| QUIC | Bounded long-header admission, Version Negotiation emission, TLS 1.3 handshake, protected application data, bounded contiguous CRYPTO storage | Not ready for use, only specs start it |
+| QUIC | Bounded long-header admission, Version Negotiation emission, TLS 1.3 handshake, protected application data, ACK frames, bounded reassembly of CRYPTO and STREAM data | Not ready for use, only specs start it |
 | H3 server | `H3Server` answers one connection over UDP | Not ready for use, only specs start it |
 
 ## HTTP/2 parser contract
@@ -45,16 +45,25 @@ body when a response header is not a valid field.
 
 ## QUIC authority boundary
 
-Public header parsing is structural only. Short headers are rejected without a
-connection-bound DCID and header-protection owner. Protected packet emission,
-Handshake/0-RTT/1-RTT payload interpretation, plaintext application emission,
-and Finished-shaped state transitions are disabled. CRYPTO accumulation is
-contiguous-only and capped at one MiB; cancellation is terminal and releases
-stream and reassembly ownership.
+Public header parsing is structural only. `quic/quic_connection.spl` owns a
+connection: it opens, reads and makes protected packets. All frames of RFC 9000
+are parsed; a malformed or forbidden one, and an ACK for a packet that was not
+sent, end the connection. A packet that asks for it is acknowledged at once, with
+the ranges of the last 62 packet numbers.
+
+What an unknown sender can cause is bounded. A datagram below 1200 bytes, another
+version than 1 or a packet that fails authentication gets no answer and no state.
+Before a Handshake packet arrives, the server sends at most three times the bytes
+it got. A connection keeps at most 16 KiB of ClientHello, 128 gaps for each
+stream, 64 KiB for each stream, 100 streams of each direction and 1 MiB in all;
+these limits are the announced ones, and more ends the connection.
+
+The interpreter needs seconds for the cipher of a packet. Specs of whole exchanges
+run a program of `test/fixtures/http3` as compiled code.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise
-H3. Missing are ACK frames and repeated packets, more than 100 streams on a
-connection or 64 KiB on a stream, more than one connection for a server,
+H3. Missing are repeated packets, more than 100 streams on a connection
+or 64 KiB on a stream, more than one connection for a server,
 request bodies that are not UTF-8, and answers to refused requests. The list is
 kept in the tracking row `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1
 and HTTP/2 servers.

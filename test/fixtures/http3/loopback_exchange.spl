@@ -1,0 +1,121 @@
+# A client and an HTTP/3 server over UDP on the loopback interface. Prints what
+# each side sees. Run by h3_server_loopback_spec.spl as compiled code: the
+# interpreter needs minutes for the cipher.
+
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_udp_transport.{QuicUdpTransport}
+use std.io.quic.quic_transport.{TransportEvent}
+use std.io.quic.h3_stream.{H3_FRAME_HEADERS, H3_FRAME_DATA, h3_encode_frame, h3_decode_frame, QpackCodec}
+use std.common.string_core.{text_to_bytes}
+use nogc_async_mut.quic.quic_connection.{quic_config_server_tls}
+use nogc_async_mut.quic.h3_server.{
+    H3Server, H3ServerState, H3ServerEvent,
+    h3_server_new, h3_server_process, h3_server_respond, h3_server_close
+}
+
+fn filled(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count: out.push(value as u8)
+    out
+
+fn listed(data: [u8]) -> text:
+    data.map(\b: "{b.to_i64()}").join(" ")
+
+fn state_of(server: H3Server) -> text:
+    match server.state:
+        case Listening: "listening"
+        case Connected: "connected"
+        case Draining: "draining"
+        case Closed: "closed"
+
+# The stream data that the client gets next, or none within two seconds.
+fn answer(client: QuicUdpTransport) -> [u8]:
+    for _ in 0..10:
+        for event in client.poll_once():
+            match event:
+                case StreamData(_, _, data): return data
+                case _: pass
+    []
+
+fn headers(method: text, path: text) -> [u8]:
+    h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", method), (":path", path), (":scheme", "https"), (":authority", "localhost")]))
+
+fn main():
+    val now = QuicUnixTime(seconds: 1735689600)
+    val chain = quic_build_ed25519_cert_fixture(filled(17, 32), filled(34, 32), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34, 32), now))
+    val address = "127.0.0.1:{server.port}"
+    var client = QuicUdpTransport.bind_client("127.0.0.1:0").unwrap()
+    client.set_recv_timeout(200)
+
+    # Datagrams of no client: an Initial header without connection id, a full one
+    # of version 2, one of version 1 with a wrong cipher text, a short one.
+    var other = filled(0, 1200)
+    val head = [192u8, 0u8, 0u8, 0u8, 2u8, 8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 0u8, 68u8, 158u8]
+    for i in 0..head.len(): other[i] = head[i]
+    var wrong = other.slice(0, 1200)
+    wrong[4] = 1u8
+    for datagram in [[192u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8], other, wrong, wrong.slice(0, 1199), [64u8, 1u8]]:
+        client.send_raw(datagram, address)
+        server = h3_server_process(server).0
+        print "{datagram.len()} bytes: {state_of(server)}, {client.poll_once().len()} events"
+
+    val key = client.open_connection(address)
+    print "tls {client.configure_client_tls(key, "localhost", "h3", [chain[1]], now)}"
+    print "initial {client.send_initial_packet(key, address)}"
+    var turns: i64 = 0
+    while state_of(server) == "listening" and turns < 10:
+        server = h3_server_process(server).0
+        client.poll_once()
+        client.poll_once()
+        turns = turns + 1
+    print state_of(server)
+
+    client.send_stream_bytes(key, 0, headers("GET", "/hello"), true)
+    for event in h3_server_process(server).1:
+        match event:
+            case Request(request): print "request " + request.headers.map(\h: h.0 + "=" + h.1).join(" ")
+            case Data(data): print "data {data.data}"
+            case Finished(_): print "finished"
+    server = h3_server_respond(server, 0, 200, [("content-type", "text/plain")], "hello-h3")
+    val reply = answer(client)
+    var pos: i64 = 0
+    while pos < reply.len():
+        val (frame, next) = h3_decode_frame(reply, pos).unwrap()
+        pos = next
+        if frame.frame_type == H3_FRAME_HEADERS:
+            print "answer " + QpackCodec.create().decode_headers(frame.payload).unwrap().map(\h: h.0 + "=" + h.1).join(" ")
+        else:
+            print "body {listed(frame.payload)}"
+
+    # Every piece is sent again, as a client does that sees no answer; the end comes alone.
+    val first = headers("POST", "/pay")
+    val one = h3_encode_frame(H3_FRAME_DATA, text_to_bytes("one"))
+    val two = h3_encode_frame(H3_FRAME_DATA, text_to_bytes("two"))
+    val pieces = [("head", first, 0, false), ("one", one, first.len(), false), ("one again", one, first.len(), false),
+        ("two too early", two.slice(2, 5), first.len() + one.len() + 2, false), ("two", two, first.len() + one.len(), false),
+        ("head again", first, 0, false), ("end", [], first.len() + one.len() + two.len(), true), ("end again", two, first.len() + one.len(), true)]
+    client.send_stream_bytes(key, 4, [], false)
+    h3_server_process(server)
+    for piece in pieces:
+        client.transport.connections[key].streams[4].send_offset = piece.2
+        client.send_stream_bytes(key, 4, piece.1, piece.3)
+        for event in h3_server_process(server).1:
+            match event:
+                case Request(_): print "{piece.0}: request"
+                case Data(data): print "{piece.0}: {data.data}"
+                case Finished(_): print "{piece.0}: finished"
+
+    # A header that would add a line is not sent: the peer gets the bytes of ":status 500".
+    server = h3_server_respond(server, 4, 200, [("a", "x\r\nb: c")], "no")
+    print "refused header: {listed(answer(client))}"
+
+    # A request that ends inside a frame is none.
+    client.send_stream_bytes(key, 8, first + one.slice(0, 3), true)
+    print "cut request: {h3_server_process(server).1.len()} events"
+    client.close()
+    print state_of(h3_server_close(server))
+
+main()

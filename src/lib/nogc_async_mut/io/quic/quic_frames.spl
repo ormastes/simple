@@ -1,0 +1,186 @@
+# QUIC frames — RFC 9000 §19
+#
+# Reads every frame of QUIC version 1, and writes ACK frames. Pure functions
+# without connection state, for both ends of a connection.
+
+use std.io.quic.quic_packet.{quic_varint_decode, quic_varint_encode}
+
+val QUIC_VARINT_MAX: i64 = 4611686018427387903
+# Older ranges of a longer ACK frame are not looked at; what they name counts as
+# not acknowledged yet, which only costs a repeat.
+val QUIC_MAX_ACK_RANGES: i64 = 64
+
+class QuicWireFrame:
+    """One frame. Fields that its kind does not have are 0 or empty."""
+    # The frame type; STREAM is 0x08 to 0x0f.
+    kind: i64
+    # The stream, sequence number or, in CONNECTION_CLOSE, the error code.
+    id: i64
+    # The offset of the data, the limit that a MAX_ or _BLOCKED frame states, the
+    # final size of RESET_STREAM, or retire_prior_to of NEW_CONNECTION_ID.
+    offset: i64
+    data: [u8]
+    fin: bool
+    # Acknowledged packet numbers as (first, last), the newest range first.
+    acked: [(i64, i64)]
+    # Where the next frame starts, or -1 when this one is malformed.
+    next: i64
+
+fn _varint(data: [u8], pos: i64) -> (i64, i64):
+    """The number at pos and the position after it; -1 when there is none."""
+    if pos < 0 or pos >= data.len():
+        return (0, -1)
+    match quic_varint_decode(data, pos):
+        case Ok(r): (r.value, pos + r.consumed)
+        case Err(_): (0, -1)
+
+# reason: a frame starts at a byte position of its packet
+@allow(primitive_api)
+pub fn quic_wire_frame(data: [u8], start: i64) -> QuicWireFrame:
+    """The frame that starts at this position of a packet payload."""
+    val (kind, body) = _varint(data, start)
+    var frame = QuicWireFrame(kind: kind, id: 0, offset: 0, data: [], fin: false, acked: [], next: body)
+    if body < 0 or kind == 0x01 or kind == 0x1e:
+        return frame
+    if kind == 0x00:
+        # A run of padding is one frame here.
+        while frame.next < data.len() and data[frame.next] == 0:
+            frame.next = frame.next + 1
+        return frame
+    if kind == 0x02 or kind == 0x03:
+        return _ack(data, frame)
+
+    var pos = body
+    var id: i64 = 0
+    var offset: i64 = 0
+    var length: i64 = 0
+    if kind == 0x04:
+        (id, pos) = _varint(data, pos)
+        pos = _varint(data, pos).1
+        (offset, pos) = _varint(data, pos)
+    elif kind == 0x05:
+        (id, pos) = _varint(data, pos)
+        pos = _varint(data, pos).1
+    elif kind == 0x06:
+        (offset, pos) = _varint(data, pos)
+        (length, pos) = _varint(data, pos)
+    elif kind == 0x07:
+        (length, pos) = _varint(data, pos)
+        if length == 0:
+            pos = -1
+    elif kind >= 0x08 and kind <= 0x0f:
+        frame.fin = (kind & 0x01) != 0
+        (id, pos) = _varint(data, pos)
+        if (kind & 0x04) != 0:
+            (offset, pos) = _varint(data, pos)
+        if (kind & 0x02) != 0:
+            (length, pos) = _varint(data, pos)
+        elif pos >= 0:
+            length = data.len() - pos
+    elif kind == 0x10 or kind == 0x12 or kind == 0x13 or kind == 0x14 or kind == 0x16 or kind == 0x17:
+        (offset, pos) = _varint(data, pos)
+    elif kind == 0x11 or kind == 0x15:
+        (id, pos) = _varint(data, pos)
+        (offset, pos) = _varint(data, pos)
+    elif kind == 0x18:
+        (id, pos) = _varint(data, pos)
+        (offset, pos) = _varint(data, pos)
+        if pos < 0 or pos >= data.len() or offset > id:
+            pos = -1
+        else:
+            # The connection id and its reset token of 16 bytes.
+            val id_length = data[pos].to_i64()
+            pos = if id_length < 1 or id_length > 20: -1 else: pos + 1
+            length = id_length + 16
+    elif kind == 0x19:
+        (id, pos) = _varint(data, pos)
+    elif kind == 0x1a or kind == 0x1b:
+        length = 8
+    elif kind == 0x1c or kind == 0x1d:
+        (id, pos) = _varint(data, pos)
+        if kind == 0x1c:
+            pos = _varint(data, pos).1
+        (length, pos) = _varint(data, pos)
+    else:
+        pos = -1
+
+    if pos < 0 or length > data.len() - pos or offset > QUIC_VARINT_MAX - length:
+        frame.next = -1
+        return frame
+    frame.id = id
+    frame.offset = offset
+    if length > 0:
+        frame.data = data.slice(pos, pos + length)
+    frame.next = pos + length
+    frame
+
+fn _ack(data: [u8], head: QuicWireFrame) -> QuicWireFrame:
+    var frame = head
+    var last: i64 = 0
+    var count: i64 = 0
+    var length: i64 = 0
+    var pos = frame.next
+    (last, pos) = _varint(data, pos)
+    pos = _varint(data, pos).1
+    (count, pos) = _varint(data, pos)
+    (length, pos) = _varint(data, pos)
+    frame.next = -1
+    # A further range takes at least two bytes.
+    if pos < 0 or length > last or count > (data.len() - pos) / 2:
+        return frame
+    frame.acked.push((last - length, last))
+    var i: i64 = 0
+    while i < count:
+        val first = last - length
+        var gap: i64 = 0
+        (gap, pos) = _varint(data, pos)
+        (length, pos) = _varint(data, pos)
+        last = first - gap - 2
+        if pos < 0 or length > last:
+            return frame
+        if frame.acked.len() < QUIC_MAX_ACK_RANGES:
+            frame.acked.push((last - length, last))
+        i = i + 1
+    if frame.kind == 0x03:
+        for _ in 0..3:
+            pos = _varint(data, pos).1
+    frame.next = pos
+    frame
+
+# reason: packet numbers and the bitmap of quic_pn_replay_check
+@allow(primitive_api)
+pub fn quic_ack_frame(largest: i64, seen_mask: i64) -> [u8]:
+    """An ACK of the received packets that quic_pn_replay_check remembers: the
+    largest is bit 0, the one before it bit 1. At most 31 ranges."""
+    var lengths: [i64] = []
+    var bit: i64 = 0
+    # Runs of received and missing packets take turns, received ones first.
+    while bit < 62 and (seen_mask >> bit) != 0:
+        val received = (seen_mask >> bit) & 1
+        var run: i64 = 0
+        while bit < 62 and ((seen_mask >> bit) & 1) == received and (seen_mask >> bit) != 0:
+            run = run + 1
+            bit = bit + 1
+        lengths.push(run - 1)
+    if lengths.len() == 0:
+        return []
+    var out: [u8] = [0x02u8]
+    for number in [largest, 0, (lengths.len() - 1) / 2] + lengths:
+        for b in quic_varint_encode(number):
+            out.push(b)
+    out
+
+# reason: a frame type and a yes or no
+@allow(primitive_api)
+pub fn quic_frame_asks_for_ack(kind: i64) -> bool:
+    """All but PADDING, ACK and CONNECTION_CLOSE (RFC 9002 §2)."""
+    kind != 0x00 and kind != 0x02 and kind != 0x03 and kind != 0x1c and kind != 0x1d
+
+# reason: a frame type and a yes or no
+@allow(primitive_api)
+pub fn quic_frame_is_for_handshake(kind: i64) -> bool:
+    """Whether Initial and Handshake packets may carry it (RFC 9000 §12.4)."""
+    kind <= 0x03 or kind == 0x06 or kind == 0x1c
+
+export QuicWireFrame, quic_wire_frame, quic_ack_frame, quic_frame_asks_for_ack, quic_frame_is_for_handshake
+export QUIC_MAX_ACK_RANGES

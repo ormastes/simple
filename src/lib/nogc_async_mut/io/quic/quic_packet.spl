@@ -368,6 +368,32 @@ pub fn parse_quic_header(data: [u8]) -> QuicHeaderResult:
 
     return QuicHeaderResult.Err("unreachable")
 
+# reason: a packet starts at a byte position of its datagram
+@allow(primitive_api)
+pub fn quic_long_packet_len(data: [u8], offset: i64) -> i64:
+    """Length of the version 1 Initial, 0-RTT or Handshake packet at offset, or -1.
+    The next packet of the datagram follows it, whether this one can be read or not."""
+    if offset < 0 or data.len() - offset < 7 or data.slice(offset + 1, offset + 5) != [0u8, 0u8, 0u8, 1u8]:
+        return -1
+    val lh_type = (data[offset].to_i64() >> 4) & 0x03
+    if lh_type == QUIC_LH_TYPE_RETRY:
+        return -1
+    var pos = offset + 5
+    for _ in 0..2:
+        match _read_conn_id(data, pos):
+            case Ok(id): pos = id.new_offset
+            case Err(_): return -1
+    # The token of an Initial packet, then the rest of the packet.
+    for _ in 0..(if lh_type == QUIC_LH_TYPE_INITIAL: 2 else: 1):
+        match quic_varint_decode(data, pos):
+            case Ok(length):
+                pos = pos + length.consumed
+                if length.value > data.len() - pos:
+                    return -1
+                pos = pos + length.value
+            case Err(_): return -1
+    pos - offset
+
 # ============================================================================
 # Packet header encoding — RFC 9000 §17
 # ============================================================================
