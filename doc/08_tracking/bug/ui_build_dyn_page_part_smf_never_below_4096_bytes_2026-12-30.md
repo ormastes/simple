@@ -2,7 +2,7 @@
 
 - **Id:** ui_build_dyn_page_part_smf_never_below_4096_bytes_2026-12-30
 - **Severity:** P2: `ui_build build --form=dyn` makes no page at all
-- **Status:** fixed in source 2026-12-30, open until a second platform confirms it
+- **Status:** FIXED (P2) — fixed in source 2026-12-30 (97c9de006b) + `SIMPLE_BINARY` support in `ui_build`; closed 2026-12-31 (`ui_build_cli_spec.spl` 6/6 PASS, `ui_build_simple_binary_and_dyn_limit_prevention_spec.spl` 2/2 PASS).
 
 `ui_build build page.html -o out --form=dyn` ends with
 `ui_build: ERROR — could not split into parts < 4096 bytes after 8 attempts`.

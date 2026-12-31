@@ -1,6 +1,6 @@
 # The GPU lane verdict knows only four Vulkan drivers by file name
 
-**Status:** OPEN (P3). Found in review69 (F3), 2026-12-23.
+**Status:** CLOSED (FIXED, P3, 2026-12-31). Found in review69 (F3), 2026-12-23. Fixed in `src/app/gpu_lane/lane_probe_verdict.spl` (commit `78b0e08c83`).
 
 `gpu_lane_host_has_vulkan_icd` in `src/app/gpu_lane/lane_probe_verdict.spl` looks for `nvidia_icd.json`, `radeon_icd.json`,
 `intel_icd.json` and `nouveau_icd.json` in `/usr/share/vulkan/icd.d`, and for `nvidia_icd.json` in `/usr/local/share/vulkan/icd.d`.

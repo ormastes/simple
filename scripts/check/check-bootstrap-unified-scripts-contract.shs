@@ -178,6 +178,25 @@ check_not_contains() {
   return 0
 }
 
+# The Debian shell. A script with that name is something else: with bin/ of this
+# repository on PATH, `dash` is the LLM dashboard, and `dash -n FILE` never ends.
+find_dash_shell() (
+  IFS=:
+  set -f
+  for _dir in $PATH; do
+    [ -f "$_dir/dash" ] && [ -x "$_dir/dash" ] || continue
+    _first=
+    { IFS= read -r _first <"$_dir/dash" || :; } 2>/dev/null
+    case $_first in
+      '#!'*) continue ;;
+    esac
+    printf '%s\n' "$_dir/dash"
+    return 0
+  done
+  return 1
+)
+DASH_SHELL=$(find_dash_shell) || DASH_SHELL=""
+
 # Check POSIX sh -n (+ dash -n and bash -n when present) + static POSIX bashism guard.
 check_posix_and_bash_syntax() {
   _file=$1
@@ -193,8 +212,8 @@ check_posix_and_bash_syntax() {
     fail_check "syntax:sh:$_rel" "sh -n failed: $_err_out"
     return 0
   fi
-  if command -v dash >/dev/null 2>&1; then
-    _err_out=$(dash -n "$_file" 2>&1)
+  if [ -n "$DASH_SHELL" ]; then
+    _err_out=$("$DASH_SHELL" -n "$_file" 2>&1)
     _rc=$?
     if [ "$_rc" -ne 0 ]; then
       fail_check "syntax:dash:$_rel" "dash -n failed: $_err_out"
@@ -786,7 +805,7 @@ EOF_POISON_CMD
   done
 
   if [ "${OS:-}" != "Windows_NT" ] && command -v python3 >/dev/null 2>&1; then
-    if python3 -c 'import pty' >/dev/null 2>&1; then
+    if python3 -I -c 'import pty' >/dev/null 2>&1; then
       for _pty_pair in \
         "sh:scripts/bootstrap/run-provisional-phase3-phase4.shs" \
         "sh:scripts/bootstrap/build-phase4-direct-product.shs" \
@@ -797,7 +816,7 @@ EOF_POISON_CMD
         _p_file="$_vroot/$_p_rel"
         [ -f "$_p_file" ] || continue
         command -v "$_p_interp" >/dev/null 2>&1 || continue
-        _pty_out=$(PATH="$_poison:$PATH" python3 -c '
+        _pty_out=$(PATH="$_poison:$PATH" python3 -I -c '
 import os, pty, select, subprocess, sys
 interp, scr = sys.argv[1], sys.argv[2]
 m, s = pty.openpty()
@@ -1171,15 +1190,28 @@ EOF_POL
   fi
   mv "$_st/permission.bak" "$_st/scripts/check/check-protected-bootstrap-user-permission.shs"
 
+  # (g) A script named dash that comes first on PATH is not taken for the shell,
+  # and the shell behind it is still found.
+  mkdir -p "$_st/script-dash" "$_st/real-dash"
+  printf '#!/bin/sh\nexit 0\n' >"$_st/script-dash/dash"
+  printf 'not a script\n' >"$_st/real-dash/dash"
+  chmod 755 "$_st/script-dash/dash" "$_st/real-dash/dash"
+  _st_only=$(PATH="$_st/script-dash:$_st/none"; find_dash_shell)
+  _st_both=$(PATH="$_st/script-dash:$_st/real-dash:$PATH"; find_dash_shell)
+  if [ -n "$_st_only" ] || [ "$_st_both" != "$_st/real-dash/dash" ]; then
+    echo "selftest FAIL (g-script-named-dash): got '$_st_only' and '$_st_both'"
+    _st_fails=$((_st_fails + 1))
+  fi
+
   rm -rf "$_st"
   ACTIVE_TMP_ST=""
 
   if [ "$_st_fails" -gt 0 ]; then
-    echo "FAIL — check-bootstrap-unified-scripts-contract selftest failed ($_st_fails/10 fixtures failed)"
+    echo "FAIL — check-bootstrap-unified-scripts-contract selftest failed ($_st_fails/11 fixtures failed)"
     return 1
   fi
 
-  echo "PASS — check-bootstrap-unified-scripts-contract selftest verified (10/10 fixtures)"
+  echo "PASS — check-bootstrap-unified-scripts-contract selftest verified (11/11 fixtures)"
   return 0
 }
 

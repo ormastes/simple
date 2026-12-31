@@ -29,6 +29,7 @@ use app.pkg.tools_gh.{
     download_github_sdk_release_asset,
     list_github_sdk_releases_raw,
     platform_fallback_candidates,
+    release_is_withdrawn,
     supported_tools_platforms,
     tools_host_data_dir,
     tools_tar_command,
@@ -37,7 +38,9 @@ use app.pkg.tools_gh.{
     validate_tar_listing,
     validate_tool_binary_name,
     validate_tools_platform,
-    validate_tools_variant
+    validate_tools_variant,
+    warn_if_tag_withdrawn,
+    warn_if_withdrawn
 }
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1, SpmReleaseChannelKindV1, classify_version_channel_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
@@ -290,7 +293,9 @@ fn _sdk_pick_release_tag_with_manifest(
 ) -> Result<text, text>:
     val ch_req = str_to_lower(channel.trim())
     val allow_pre = channel_mode == SpmPrereleaseModeV1.Allow
+    val version = requested_version.trim()
     var skipped_pre = false
+    var skipped_withdrawn = false
     for entry in entries:
         if not entry.assets.contains(DOWNLOADS_MANIFEST_ASSET_V1):
             continue
@@ -302,11 +307,17 @@ fn _sdk_pick_release_tag_with_manifest(
         if not allow_pre and is_pre:
             skipped_pre = true
             continue
-        if requested_version.trim() != "" and not entry.tag.contains(requested_version.trim()):
+        if version != "" and not entry.tag.contains(version):
             continue
+        if release_is_withdrawn(entry) and (version == "" or not entry.tag.ends_with(version)):
+            skipped_withdrawn = true
+            continue
+        warn_if_withdrawn(entry)
         return Ok(entry.tag)
     if skipped_pre:
         return Err("No stable SDK release with '{DOWNLOADS_MANIFEST_ASSET_V1}' found (pass --channel=rc or --rc to allow RC releases)")
+    if skipped_withdrawn:
+        return Err("Every SDK release matching the requested channel/version is WITHDRAWN; pass --tag to use one anyway")
     Err("No published GitHub release contains '{DOWNLOADS_MANIFEST_ASSET_V1}' matching the requested channel/version")
 
 pub fn load_sdk_manifest_for_request_v1(
@@ -358,6 +369,8 @@ pub fn load_sdk_manifest_for_request_v1(
         target_tag = validate_gh_tools_tag(target_tag)?
         if not allow_pre and classify_version_channel_v1(target_tag) == SpmReleaseChannelKindV1.BetaRc:
             return Err("Beta/RC prerelease '{target_tag}' download is disabled by default; pass --channel=rc or --rc to allow")
+        if req.tag.trim() != "":
+            warn_if_tag_withdrawn(repo, target_tag, req.github_cli)
         val cache_root = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
         if not dir_is_real_no_follow(cache_root):
             if not dir_create_all(cache_root):

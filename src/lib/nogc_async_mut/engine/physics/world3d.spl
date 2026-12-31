@@ -24,6 +24,7 @@ use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D, Vec3}
 use std.nogc_async_mut.engine.physics.backend.{PhysicsBackend, select_backend}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
+use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D, JOINT_BALL, JOINT_HINGE, JOINT_WELD}
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
 use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_manifold_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
 use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
@@ -87,6 +88,7 @@ class PhysicsWorld3D:
     used_piece_nodes: i64
     max_new_bodies: i64
     last_breaks: [ClusterBreak3D]
+    joints: JointSet3D
 
 impl PhysicsWorld3D:
     static fn create(config: PhysicsConfig3D) -> PhysicsWorld3D:
@@ -109,7 +111,8 @@ impl PhysicsWorld3D:
             piece_nodes: [],
             used_piece_nodes: 0,
             max_new_bodies: 0,
-            last_breaks: []
+            last_breaks: [],
+            joints: JointSet3D.create()
         )
 
     me add_dynamic_body(node_id: NodeId, x: f64, y: f64, z: f64, mass: f64) -> i64:
@@ -242,9 +245,14 @@ impl PhysicsWorld3D:
             c = c + 1
         var sub = 0
         while sub < self.config.sub_steps:
+            val jointed = self.joints.active_count > 0
+            if jointed: self.joints.begin_move(self.bodies, sub_dt)
             self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
+            if jointed:
+                for _i in 0..self.config.velocity_iterations: self.joints.solve_motion(self.bodies, sub_dt)
             self.detect_contacts()
-            self.solve_contacts()
+            if jointed: self.solve_with_joints(sub_dt)
+            else: self.solve_contacts()
             self.collect_impulses()
             sub = sub + 1
         # Contact events are frame-level (once per fixed step), not
@@ -468,7 +476,7 @@ impl PhysicsWorld3D:
     me add_contact(i: i64, j: i64):
         val ca = self.colliders[i]
         val cb = self.colliders[j]
-        if ca.body_index == cb.body_index:
+        if ca.body_index == cb.body_index or self.joints.joins(ca.body_index, cb.body_index):
             return
         for contact in self.collide_3d(ca, cb):
             self.constraints.add(
@@ -570,6 +578,90 @@ impl PhysicsWorld3D:
         self.apply_warm_start()
         self.solve_velocity_inline_3d(self.config.velocity_iterations)
         self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
+
+    # Joints and contacts take turns, so that each sees what the other changed.
+    me solve_with_joints(dt: f64):
+        self.record_bounce()
+        self.apply_warm_start()
+        self.joints.begin_velocity(self.bodies, dt)
+        for _i in 0..self.config.velocity_iterations:
+            # Contacts last, so that they win against a motor.
+            self.joints.solve_velocity(self.bodies, dt)
+            self.solve_velocity_inline_3d(1)
+        self.joints.end_velocity(self.bodies)
+        self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
+        for _i in 0..self.config.position_iterations: self.joints.solve_position(self.bodies)
+
+    # Joints hold two bodies together from where they are now. Jointed bodies do not
+    # collide with each other. Each method returns a handle, or -1 when both nodes are
+    # the same body, neither is dynamic, one is a cluster body, a number is not finite
+    # or the axis has no length. For a joint to the world use a static body without
+    # colliders: the jointed body would pass through them.
+
+    # Both bodies keep the world point (x, y, z) in common and turn freely about it.
+    me add_ball_joint(node_a: NodeId, node_b: NodeId, x: f64, y: f64, z: f64) -> i64:
+        self.add_joint(JOINT_BALL, node_a, node_b, [x, y, z], [0.0, 0.0, 1.0])
+
+    # As a ball joint, but the bodies only turn about the axis (ax, ay, az) against
+    # each other.
+    me add_hinge_joint(node_a: NodeId, node_b: NodeId, x: f64, y: f64, z: f64, ax: f64, ay: f64, az: f64) -> i64:
+        self.add_joint(JOINT_HINGE, node_a, node_b, [x, y, z], [ax, ay, az])
+
+    # The bodies keep their position and rotation against each other.
+    me add_weld_joint(node_a: NodeId, node_b: NodeId) -> i64:
+        val a = self.get_position(node_a)
+        val b = self.get_position(node_b)
+        self.add_joint(JOINT_WELD, node_a, node_b, [(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0], [0.0, 0.0, 1.0])
+
+    me add_joint(kind: i64, node_a: NodeId, node_b: NodeId, anchor: [f64], axis: [f64]) -> i64:
+        val a = self.body_of(node_a)
+        val b = self.body_of(node_b)
+        if a == b or not (self.bodies.is_dynamic(a) or self.bodies.is_dynamic(b)) or self.is_cluster(a) or self.is_cluster(b): return -1
+        val length: f64 = math_sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+        val reach = anchor[0] + anchor[1] + anchor[2]
+        if not _is_finite_positive(length) or reach - reach != 0.0: return -1
+        self.joints.add(self.bodies, kind, a, b, anchor, [axis[0] / length, axis[1] / length, axis[2] / length])
+
+    # Gives a hinge the torque -stiffness * (angle - rest_angle) - damping * rate, in
+    # N m/rad and N m s/rad. False when it is no hinge or a value is negative or not
+    # finite. A substep longer than about 1 / sqrt(stiffness / inertia) softens it.
+    # Very stiff dampers on hinges in a chain act too weakly.
+    me set_hinge_spring(joint: i64, stiffness: f64, damping: f64, rest_angle: f64) -> bool:
+        val sum = stiffness + damping + rest_angle
+        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE or sum - sum != 0.0 or stiffness < 0.0 or damping < 0.0: return false
+        self.joints.joints[joint].stiffness = stiffness
+        self.joints.joints[joint].damping = damping
+        self.joints.joints[joint].rest = rest_angle
+        true
+
+    # Keeps hinge_angle between two stops, which may lie more than a turn apart. An
+    # infinite value means no stop on that side. A hinge outside its stops is turned back
+    # at once, through whatever is in the way. False when it is no hinge, no angle lies
+    # between the stops or a value is not a number.
+    me set_hinge_limits(joint: i64, low: f64, high: f64) -> bool:
+        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE: return false
+        self.joints.set_stops(joint, low, high)
+
+    # Drives hinge_angle at `speed` rad/s with a torque of at most `max_torque` N m; a
+    # speed of zero holds the angle, a torque of zero switches the motor off. False when
+    # it is no hinge, the torque is negative or a value is not finite.
+    me set_hinge_motor(joint: i64, speed: f64, max_torque: f64) -> bool:
+        val sum = speed + max_torque
+        if not self.joints.is_active(joint) or self.joints.joints[joint].kind != JOINT_HINGE or sum - sum != 0.0 or max_torque < 0.0: return false
+        self.joints.joints[joint].speed = speed
+        self.joints.joints[joint].max_torque = max_torque
+        true
+
+    # Torque the motor gave in the last substep, in N m.
+    fn hinge_motor_torque(joint: i64) -> f64:
+        if self.joints.is_active(joint) and self.joints.last_dt > 0.0: self.joints.joints[joint].drive / self.joints.last_dt else: 0.0
+
+    # Turn of node_b against node_a in radians since the hinge was made, as of the last
+    # substep. It counts whole turns. Zero for other joints.
+    fn hinge_angle(joint: i64) -> f64:
+        if self.joints.is_active(joint): self.joints.joints[joint].angle else: 0.0
+
+    me remove_joint(joint: i64) -> bool: self.joints.remove(joint)
 
     # The bounce depends on the speed at impact, so it is taken once, before any impulse.
     me record_bounce():
@@ -871,4 +963,3 @@ impl PhysicsWorld3D:
             self.max_node_index = idx + 1
 
 export PhysicsWorld3D, ShapeType3D, Collider3D, Transform3D
-export use std.nogc_async_mut.engine.physics.simple.joints3d_data.{Joint3D, JointStorage3D}
