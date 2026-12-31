@@ -1,0 +1,109 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# zip, enumerate and items put a struct copy into the tuple
+
+Bug `native_zip_enumerate_struct_shared_2026-12-31`: native code stored the element pointer of the
+source list, so a later write through the source showed in the tuple. Covers both sides of `zip`,
+structs that hold a list or a struct, and classes (shared), f64, u8 and text (unchanged).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_eval_text(src: text, mod_name: text) -> text:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = parse_full_frontend(src, vpath, mod_name, log)
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(vpath, surfaces)
+    val hir = lowering.lower_parser_module_unstub(modules[mod_name], true)
+    for err in lowering.errors:
+        match err.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir:" + err.message
+    val none: Dict<text, HirModule> = {}
+    var lowered: Dict<text, HirModule> = {}
+    lowered[mod_name] = hir
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): v
+        case Ok(BackendResult.Value(v)): v.to_text()
+        case Ok(_): "unit"
+        case Err(e): "err:" + e.message
+
+val BODY = r"""
+struct Rec:
+    n: i64
+struct Bag:
+    xs: [i64]
+    inner: Rec
+class Cell:
+    n: i64
+fn heap(i: i64) -> text: "heap-text-{i}"
+fn run_all() -> text:
+    var a = [Rec(n: 1), Rec(n: 2)]
+    var b = [Rec(n: 3), Rec(n: 4)]
+    val ps = a.zip(b)
+    val es = a.enumerate()
+    a[0].n = 50
+    b[1].n = 60
+    val p = ps[0].0
+    val q = ps[1].1
+    val e = es[0].1
+    var out = "{p.n} {q.n} {e.n} {a[0].n} {b[1].n}|"
+    var gs = [Bag(xs: [1, 2], inner: Rec(n: 7))]
+    val gz = gs.zip([1])
+    val ge = gs.enumerate()
+    gs[0].xs.push(3)
+    gs[0].inner.n = 70
+    val g1 = gz[0].0
+    val g2 = ge[0].1
+    out = out + "{g1.xs.len()} {g1.inner.n} {g2.xs.len()} {g2.inner.n} {gs[0].xs.len()} {gs[0].inner.n}|"
+    var cs = [Cell(n: 1)]
+    val cz = cs.zip(cs)
+    val ce = cs.enumerate()
+    cs[0].n = 9
+    val c1 = cz[0].0
+    val c2 = ce[0].1
+    out = out + "{c1.n} {c2.n}|"
+    var fresh = 0
+    for (i, r) in a.enumerate(): fresh = fresh + i + r.n
+    for (r, s) in a.zip(b): fresh = fresh + r.n * s.n
+    out = out + "{fresh}|"
+    val f: [f64] = [1.5, 2.5]
+    val u: [u8] = [200u8, 7u8]
+    var d: Dict<text, Rec> = {}
+    d["a"] = Rec(n: 1)
+    val it = d.items()
+    d["a"].n = 50
+    val x = it[0].1
+    out = out + "{x.n}|"
+    for (x, y) in f.zip(u): out = out + "{x}/{y} "
+    for (t, r) in [heap(1), heap(2)].zip(a): out = out + "{t}/{r.n} "
+    out.trim()
+"""
+
+val EXPECTED = "1 4 1 50 60|2 7 2 7 3 70|9 9|323|1|1.5/200 2.5/7 heap-text-1/50 heap-text-2/2"
+
+describe "zip, enumerate and items put a struct copy into the tuple":
+    it "interpreter: the tuple keeps the value it was made with":
+        expect(interp_eval_text(BODY + "\nfn main() -> text:\n    run_all()\n", "tuple_slot_copy_repro_i")).to_equal(EXPECTED)
+
+    if host_os() == "linux":
+        it "native: the same text":
+            expect(native_program_output(BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n", "tuple_slot_copy_repro").trim()).to_equal(EXPECTED)

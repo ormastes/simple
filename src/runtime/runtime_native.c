@@ -3971,7 +3971,8 @@ static int rt_core_unregister_unpinned_closure_ptr(void* ptr) {
 /* rt_free and rt_realloc (`moves`) on the header of a registered object: its
  * registry entry and count row go with it. Else the scope end would free the
  * object a second time, and what gets the address next would inherit both.
- * Returns 1 when the caller may free or move `ptr`. Returns 0, and `ptr` must
+ * Returns 1 (`ptr` has no entry) or SPL_OBJECT_ENTRY_REMOVED when the caller
+ * may free or move `ptr`. Returns 0, and `ptr` must
  * stay allocated (a leak, never a double free), for a process-wide cached
  * text, a unit-singleton or interned enum, a pinned closure, an object with
  * other counts (a free drops one, a move needs it uncounted), and when the
@@ -3988,8 +3989,9 @@ int spl_object_entry_forget_v1(void* ptr, int moves) {
     if (kind == RT_VALUE_HEAP_CLOSURE && spl_closure_has_pin_holder(ptr)) return 0;
     if (core_num_rc_is_rooted(ptr)) return 0;
     if (moves ? core_rc_is_rooted(ptr) : !core_rc_explicit_free_admits(ptr)) return 0;
-    if (kind == RT_VALUE_HEAP_CLOSURE) return rt_core_unregister_unpinned_closure_ptr(ptr);
-    return rt_core_unregister_immortal_ptr(ptr);
+    const int removed = kind == RT_VALUE_HEAP_CLOSURE ?
+        rt_core_unregister_unpinned_closure_ptr(ptr) : rt_core_unregister_immortal_ptr(ptr);
+    return removed ? SPL_OBJECT_ENTRY_REMOVED : 0;
 }
 
 /* Free one tracked object if it is still registered and still owned by
@@ -14416,7 +14418,13 @@ int8_t rt_rc_release(int64_t value) {
     }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
-    for (size_t i = 0; i < raw_dead; i++) rt_free(dead_items[i].ptr);
+    for (size_t i = 0; i < raw_dead; i++) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+        spl_free_claimed_raw_v1(dead_items[i].ptr);
+#else
+        rt_free(dead_items[i].ptr);
+#endif
+    }
 #if defined(__GLIBC__)
     size_t freed_nodes = dead.len;
 #endif
@@ -18195,6 +18203,9 @@ static inline int rt_core_value_truthy(int64_t value) {
     case RT_VALUE_TAG_SPECIAL:
         return rt_core_special_payload(value) == RT_VALUE_SPECIAL_TRUE;
     case RT_VALUE_TAG_HEAP:
+        /* Absent Option.None boxed into `any` is always false
+         * (truth_of_empty_and_absent_values_differs_per_lane_2026-12-31). */
+        if (rt_is_none(value)) return 0;
         return (((uint64_t)value) & ~RT_VALUE_TAG_MASK) != 0;
     default:
         return 0;

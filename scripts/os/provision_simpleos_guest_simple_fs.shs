@@ -17,8 +17,22 @@ sha256_file() { host_sha256_file "$1" || :; }
 field_once() {
     awk -F= -v key="$1" '$1 == key { n++; v=substr($0,length(key)+2) } END { if (n == 1) print v; else exit 1 }' "$2"
 }
+# The admission verifier refuses unless the ambient ABI policy equals the one in
+# the receipt. Select the canonical policy here, and refuse a caller that set a
+# different one, as run-managed-from-admitted.shs does.
+select_canonical_abi_policy() {
+    canonical_abi=$(awk '$1 == "simple_abi_policy:" { count++; value=$2 }
+        END { if (count != 1 || value == "") exit 1; print value }' \
+        "$ROOT_DIR/doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn") ||
+        fail "canonical ABI policy unavailable"
+    [ -z "${SIMPLE_ABI_POLICY:-}" ] || [ "$SIMPLE_ABI_POLICY" = "$canonical_abi" ] ||
+        fail "SIMPLE_ABI_POLICY differs from canonical $canonical_abi"
+    SIMPLE_ABI_POLICY=$canonical_abi
+    export SIMPLE_ABI_POLICY
+}
 verify_builder_authority() {
     builder=$1 admission=$2
+    select_canonical_abi_policy
     builder=$(bootstrap_stage3_canonical_file "$builder") || fail "builder is not canonical"
     admission=$(bootstrap_stage3_canonical_file "$admission") || fail "builder admission receipt is not canonical"
     [ "$admission" = "$(dirname -- "$builder")/admission.env" ] || fail "builder admission receipt is not adjacent to admitted builder"

@@ -14,7 +14,7 @@ type ImplMethods = HashMap<String, Vec<Arc<FunctionDef>>>;
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn exec_lambda(
-    params: &[String],
+    params: &crate::value::LambdaParams,
     body: &simple_parser::ast::Expr,
     args: &[Argument],
     call_env: &mut Env,
@@ -33,7 +33,7 @@ pub(crate) fn exec_lambda(
 /// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
 #[allow(clippy::too_many_arguments)] // reason: mirrors exec_lambda with pre-evaluated values
 pub(crate) fn exec_lambda_with_values(
-    params: &[String],
+    params: &crate::value::LambdaParams,
     body: &simple_parser::ast::Expr,
     args: &[Argument],
     values: &[Value],
@@ -49,7 +49,7 @@ pub(crate) fn exec_lambda_with_values(
 
 #[allow(clippy::too_many_arguments)] // reason: shared core of exec_lambda and exec_lambda_with_values
 fn exec_lambda_impl(
-    params: &[String],
+    params: &crate::value::LambdaParams,
     body: &simple_parser::ast::Expr,
     args: &[Argument],
     values: Option<&[Value]>,
@@ -75,7 +75,7 @@ fn exec_lambda_impl(
     refresh_live_bound_globals(&mut local_env);
     let mut positional_idx = 0usize;
 
-    for param in params {
+    for param in params.iter() {
         local_env.mark_local(param.clone());
     }
 
@@ -111,16 +111,27 @@ fn exec_lambda_impl(
         }
     }
 
-    for param in params {
+    call_env.release_scope();
+    // The body and the parameter defaults run as the module that wrote them,
+    // not as the frame invoking them. The arguments above and the write-back
+    // below are the invoker's code.
+    let closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured_env);
+    for (i, param) in params.iter().enumerate() {
         if !bound_params.iter().any(|b| b == param) {
-            local_env.insert(param.clone(), Value::Nil);
+            let val = match params.default_of(i) {
+                Some(default) => crate::interpreter::interpreter_helpers::eval_lambda_body(
+                    default,
+                    &mut local_env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+                None => Value::Nil,
+            };
+            local_env.insert(param.clone(), val);
         }
     }
-
-    call_env.release_scope();
-    // The body runs as the module that wrote it, not as the frame invoking
-    // it. The arguments above and the write-back below are the invoker's code.
-    let closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured_env);
     let _lambda_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _lambda_expected_guard = crate::interpreter::push_expected_target_type(None);
     let result = if let Expr::DoBlock(nodes) = body {

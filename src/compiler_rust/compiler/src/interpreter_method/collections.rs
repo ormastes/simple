@@ -1053,7 +1053,11 @@ pub fn handle_array_methods(
                         &captured,
                         &params,
                         std::slice::from_ref(item),
-                    );
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
                         &mut local_env,
@@ -1087,7 +1091,11 @@ pub fn handle_array_methods(
                             &captured,
                             &params,
                             std::slice::from_ref(item),
-                        );
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
                             &mut local_env,
@@ -1171,7 +1179,11 @@ pub fn handle_array_methods(
                             &captured,
                             &params,
                             std::slice::from_ref(item),
-                        );
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
                             &mut local_env,
@@ -1236,7 +1248,11 @@ pub fn handle_array_methods(
                         &captured,
                         &params,
                         std::slice::from_ref(item),
-                    );
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
                         &mut local_env,
@@ -1269,7 +1285,11 @@ pub fn handle_array_methods(
                         &captured,
                         &params,
                         std::slice::from_ref(item),
-                    );
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     let key = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
                         &mut local_env,
@@ -1532,7 +1552,11 @@ pub fn handle_tuple_methods(
                         &captured,
                         &params,
                         std::slice::from_ref(item),
-                    );
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     let mapped = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
                         &mut local_env,

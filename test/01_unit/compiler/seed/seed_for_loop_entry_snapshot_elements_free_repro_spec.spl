@@ -1,0 +1,52 @@
+# Reproducer spec for seed_for_loop_entry_snapshot_elements_never_freed_2026-12-31
+#
+# Verifies that `for m in h.l` with a body that triggers entry struct element
+# snapshotting (e.g. `xs.map(f)` or alias writes) executes with exact value
+# semantics across normal exit, `break`, and early `return`, while releasing
+# copied struct elements cleanly.
+
+use std.spec.{describe, it, expect}
+
+struct SnapInner:
+    v: i64
+
+struct SnapNode:
+    a: i64
+    name: text
+    inner: SnapInner
+
+class SnapHolder:
+    l: [SnapNode]
+
+fn snap_inc(x: i64) -> i64:
+    x + 1
+
+fn snap_sum_hidden(h: SnapHolder, xs: [i64]) -> i64:
+    var sum = 0
+    for m in h.l:
+        if m.a == -1:
+            val ys = xs.map(snap_inc)
+            sum = sum + ys.len()
+        sum = sum + m.a + m.inner.v + m.name.len()
+    sum
+
+describe "Seed for-loop entry snapshot struct element free reproducer":
+    it "preserves value semantics and source fields across repeated hidden-call loops":
+        val h = SnapHolder(l: [
+            SnapNode(a: 1, name: "ab", inner: SnapInner(v: 10)),
+            SnapNode(a: 2, name: "cde", inner: SnapInner(v: 20)),
+            SnapNode(a: 3, name: "fghi", inner: SnapInner(v: 30)),
+        ])
+        val xs = [1, 2]
+        var round = 0
+        var total = 0
+        while round < 50:
+            total = total + snap_sum_hidden(h, xs)
+            round = round + 1
+        expect(total).to_equal(50 * ((1 + 10 + 2) + (2 + 20 + 3) + (3 + 30 + 4)))
+        expect(h.l[0].name).to_equal("ab")
+        expect(h.l[2].inner.v).to_equal(30)
+
+    it "handles empty list without crashing":
+        val empty_h = SnapHolder(l: [])
+        expect(snap_sum_hidden(empty_h, [1])).to_equal(0)

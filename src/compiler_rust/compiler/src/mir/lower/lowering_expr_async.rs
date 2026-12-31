@@ -651,12 +651,41 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_actor_spawn_expr(&mut self, body: &HirExpr) -> MirLowerResult<VReg> {
-        // Lower the body expression first
-        let _body_reg = self.lower_expr(body)?;
+        // Save current block so the spawned expression is lowered into the
+        // outlined actor body block rather than synchronously in the caller.
+        // Leaving `body_block` empty left `Terminator::Unreachable`, which
+        // Cranelift compiled to a trap (`ud2` / `udf` -> SIGILL / rc 132)
+        // when the spawned actor thread ran.
+        let original_block = self.with_func(|_, current_block| current_block)?;
 
-        // Create a new block for the actor body
+        // Create body block and switch to it
         let body_block = self.with_func(|func, _| func.new_block())?;
+        self.set_current_block(body_block)?;
 
+        // Lower body expression INTO `body_block` with enclosing return/loop
+        // scopes and statement-temp tracking hidden so a `return` or temp
+        // release inside the actor body never leaks across the outline boundary.
+        let saved_stmt_temps = std::mem::take(&mut self.stmt_temp_regs);
+        let lowered = self.lower_outlined_body_expr(body);
+        if lowered.is_ok() {
+            let _ = self.release_stmt_temp_structs_from(0);
+        }
+        self.stmt_temp_regs = saved_stmt_temps;
+        let _body_reg = lowered?;
+
+        // Terminate the actor body with a void return (unless the body already
+        // ended with an explicit terminator).
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            if matches!(block.terminator, crate::mir::Terminator::Unreachable) {
+                block.terminator = crate::mir::Terminator::Return(None);
+            }
+        })?;
+
+        // Switch back to original block
+        self.set_current_block(original_block)?;
+
+        // Emit ActorSpawn in original block
         self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();

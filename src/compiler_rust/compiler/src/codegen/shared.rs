@@ -799,7 +799,7 @@ fn create_outlined_function(
             &func.name,
         );
     } else {
-        if kind == BodyKind::Future {
+        if matches!(kind, BodyKind::Future | BodyKind::Actor) {
             outlined.params.clear();
         }
         outlined.params.push(MirLocal {
@@ -808,6 +808,20 @@ fn create_outlined_function(
             kind: LocalKind::Parameter,
             is_ghost: false,
         });
+        if kind == BodyKind::Actor && original_param_count != 1 {
+            // Actor entry takes a single `ctx` parameter (`extern "C" fn(*const u8)`).
+            // Shift local slots (`>= original_param_count`) so LocalAddr matches
+            // `outlined.params.len() == 1`.
+            for block in &mut outlined.blocks {
+                for inst in &mut block.instructions {
+                    if let MirInst::LocalAddr { local_index, .. } = inst {
+                        if *local_index >= original_param_count {
+                            *local_index = 1 + (*local_index - original_param_count);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Compute and record live-ins

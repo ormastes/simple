@@ -55,3 +55,53 @@ CC="$tmp/bad-cc" sh scripts/check/check-runtime-link-completeness.shs --keep "$t
     tail -4 "$tmp/log"; exit 1
 }
 echo "PASS: rejected unreadable compiled objects"
+
+# The object cache: no saved symbol list may hide a missing symbol. The fixture compiler gives
+# every runtime source the same object, which needs a symbol that nothing defines.
+printf 'extern void rt_absent_fixture(void); void rt_fixture(void) { rt_absent_fixture(); }\n' |
+    "${CC:-cc}" -x c -c -o "$tmp/absent.o" -
+real_nm=$(sh scripts/check/check-runtime-link-completeness.shs --resolve-only | sed -n 's/^llvm-nm: //p')
+mkdir "$tmp/shim"
+cat >"$tmp/obj-cc" <<OBJCC
+#!/bin/sh
+case "\$1" in --version) echo "clang version fixture"; exit 0 ;; -dumpmachine) echo fixture; exit 0 ;; esac
+while [ "\$#" -gt 1 ]; do
+    if [ "\$1" = -o ]; then exec /bin/cp "$tmp/absent.o" "\$2"; fi
+    shift
+done
+exit 1
+OBJCC
+cat >"$tmp/nm" <<NM
+#!/bin/sh
+if [ "\$1" = --version ]; then echo "\${FIXTURE_NM_VERSION:-nm one}"; exit 0; fi
+exec "$real_nm" "\$@"
+NM
+# A copy into a cache entry under construction that stops half way.
+cat >"$tmp/shim/cp" <<'CP'
+#!/bin/sh
+case "$2" in */core-*.tmp.*.undef) : >"$2"; exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$tmp/obj-cc" "$tmp/nm" "$tmp/shim/cp"
+cached() { # <label> <core cache hit: yes|no> <cache dir>
+    status=0
+    CC="$tmp/obj-cc" NM="$tmp/nm" RUNTIME_LINK_OBJ_CACHE_DIR="$3" \
+        sh scripts/check/check-runtime-link-completeness.shs --keep "$tmp/cached" \
+        --no-closure-strict --decl-root "$tmp/decl.spl" --no-allow >"$tmp/log" 2>&1 || status=$?
+    hit=no; ! grep -q 'core-C object cache hit' "$tmp/log" || hit=yes
+    [ "$status" = 1 ] && [ "$hit" = "$2" ] && grep -q 'rt_absent_fixture' "$tmp/log" || {
+        echo "FAIL cache case '$1': exit $status (wanted 1), hit $hit (wanted $2)"; tail -3 "$tmp/log"; failed=1; }
+    rm -rf "$tmp/cached"
+}
+if [ "$(uname -s)" = Linux ]; then
+    cached "cold" no "$tmp/cache"
+    cached "warm" yes "$tmp/cache"
+    FIXTURE_NM_VERSION="nm two" cached "another nm version" no "$tmp/cache"
+    for list in "$tmp"/cache/core-*/*.undef; do : >"$list"; done
+    cached "emptied symbol lists" no "$tmp/cache"
+    cached "rebuilt after the damage" yes "$tmp/cache"
+    (PATH="$tmp/shim:$PATH"; failed=0; cached "copy into the cache fails" no "$tmp/cache2"; exit "$failed") || failed=1
+    cached "nothing was published by the failed copy" no "$tmp/cache2"
+    [ "$failed" = 0 ] || exit 1
+    echo "PASS: 7 object cache cases"
+fi

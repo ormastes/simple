@@ -778,22 +778,52 @@ fn m6_compute_dominators(entry_id: i64, block_ids: [i64], succ_of: Dict<i64, [i6
                 changed = true
     (reachable, dom)
 
-fn m6_record_use(uses: Dict<i64, [M6MirUse]>, lid: i64, u: M6MirUse) -> Dict<i64, [M6MirUse]>:
-    if lid < 0:
-        return uses
-    var out = uses
-    var list = out.get(lid) ?? []
-    list.push(u)
-    out[lid] = list
+pub fn m6_group_uses_v1(ids: [i64], items: [M6MirUse]) -> Dict<i64, [M6MirUse]>:
+    """Group `items` by the local in `ids`, in scan order; negative ids are no local.
+    Built once per function: a Dict passed through a recording helper is copied on every call."""
+    var bucket_of: Dict<i64, i64> = {}
+    var keys: [i64] = []
+    var buckets: [[M6MirUse]] = []
+    var i = 0
+    while i < ids.len():
+        val lid = ids[i]
+        if lid >= 0:
+            if not bucket_of.contains(lid):
+                bucket_of[lid] = buckets.len()
+                keys.push(lid)
+                buckets.push([])
+            val bucket = bucket_of[lid]
+            buckets[bucket].push(items[i])
+        i = i + 1
+    var out: Dict<i64, [M6MirUse]> = {}
+    var k = 0
+    while k < keys.len():
+        out[keys[k]] = buckets[k]
+        k = k + 1
     out
 
-fn m6_record_def(defs: Dict<i64, [M6MirDef]>, lid: i64, d: M6MirDef) -> Dict<i64, [M6MirDef]>:
-    if lid < 0:
-        return defs
-    var out = defs
-    var list = out.get(lid) ?? []
-    list.push(d)
-    out[lid] = list
+pub fn m6_group_defs_v1(ids: [i64], items: [M6MirDef]) -> Dict<i64, [M6MirDef]>:
+    """Group `items` by the local in `ids`, in scan order; negative ids are no local.
+    Built once per function: a Dict passed through a recording helper is copied on every call."""
+    var bucket_of: Dict<i64, i64> = {}
+    var keys: [i64] = []
+    var buckets: [[M6MirDef]] = []
+    var i = 0
+    while i < ids.len():
+        val lid = ids[i]
+        if lid >= 0:
+            if not bucket_of.contains(lid):
+                bucket_of[lid] = buckets.len()
+                keys.push(lid)
+                buckets.push([])
+            val bucket = bucket_of[lid]
+            buckets[bucket].push(items[i])
+        i = i + 1
+    var out: Dict<i64, [M6MirDef]> = {}
+    var k = 0
+    while k < keys.len():
+        out[keys[k]] = buckets[k]
+        k = k + 1
     out
 
 fn m6_is_borrowing_arg(borrowing_params: Dict<text, [bool]>, callee: text, arg_pos: i64) -> bool:
@@ -1282,8 +1312,10 @@ fn mir_m6_drop_insertion_v1(
     var def_count: Dict<i64, i64> = {}
     var def_block: Dict<i64, i64> = {}
     var def_index: Dict<i64, i64> = {}
-    var def_sites_of: Dict<i64, [M6MirDef]> = {}
-    var uses: Dict<i64, [M6MirUse]> = {}
+    var def_ids: [i64] = []
+    var def_log: [M6MirDef] = []
+    var use_ids: [i64] = []
+    var use_log: [M6MirUse] = []
     var copy_edges: [(i64, i64)] = []
     var alias_edges: [(i64, i64)] = []
     var freed_seeds: [i64] = []
@@ -1346,19 +1378,22 @@ fn mir_m6_drop_insertion_v1(
                         case MirConstValue.Str(_):
                             const_str_locals[dest.id] = true
                         case _: ()
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: dkind, src_id: -1, const_val: cval,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case Copy(dest, src):
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 2, src_id: src.id, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     copy_edges.push((dest.id, src.id))
                     alias_edges.push((dest.id, src.id))
-                    uses = m6_record_use(uses, src.id, M6MirUse(
+                    use_ids.push(src.id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: true, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1367,12 +1402,14 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 2, src_id: src.id, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     copy_edges.push((dest.id, src.id))
                     alias_edges.push((dest.id, src.id))
-                    uses = m6_record_use(uses, src.id, M6MirUse(
+                    use_ids.push(src.id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: true, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1389,13 +1426,15 @@ fn mir_m6_drop_insertion_v1(
                         if civ == 0 or civ == 3:
                             dkind = 1
                             cval = civ
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: dkind, src_id: sid, const_val: cval,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     if sid >= 0:
                         copy_edges.push((dest.id, sid))
                         alias_edges.push((dest.id, sid))
-                        uses = m6_record_use(uses, sid, M6MirUse(
+                        use_ids.push(sid)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                             is_copy: false, is_cast: true, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1404,7 +1443,8 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     val lid = m6_op_local(l)
@@ -1421,12 +1461,14 @@ fn mir_m6_drop_insertion_v1(
                         case _: ()
                     if bop_pure_scalar:
                         prim_scalar_locals[dest.id] = true
-                    uses = m6_record_use(uses, lid, M6MirUse(
+                    use_ids.push(lid)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: bop_tag, is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: bop_pure_scalar, arg_pos: 0, arg_count: 2,
                         agg_dest: -1, is_term: false))
-                    uses = m6_record_use(uses, rid, M6MirUse(
+                    use_ids.push(rid)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: bop_tag, is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: bop_pure_scalar, arg_pos: 1, arg_count: 2,
@@ -1436,11 +1478,13 @@ fn mir_m6_drop_insertion_v1(
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
                     prim_scalar_locals[dest.id] = true
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     for xid in [m6_op_local(l), m6_op_local(r)]:
-                        uses = m6_record_use(uses, xid, M6MirUse(
+                        use_ids.push(xid)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: true, arg_pos: 0, arg_count: 2,
@@ -1450,10 +1494,12 @@ fn mir_m6_drop_insertion_v1(
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
                     prim_scalar_locals[dest.id] = true
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
-                    uses = m6_record_use(uses, m6_op_local(o), M6MirUse(
+                    use_ids.push(m6_op_local(o))
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: true, arg_pos: 0, arg_count: 1,
@@ -1463,14 +1509,16 @@ fn mir_m6_drop_insertion_v1(
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
                     alloc_slots[dest.id] = true
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case LoadGlobal(dest, _):
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case GlobalAddr(dest, gsym, _):
@@ -1479,7 +1527,8 @@ fn mir_m6_drop_insertion_v1(
                     def_index[dest.id] = idx
                     if trait_vtable_syms.contains(gsym.id):
                         trait_vtable_locals[dest.id] = true
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case Load(dest, ptr):
@@ -1492,10 +1541,12 @@ fn mir_m6_drop_insertion_v1(
                         var slds = slot_load_dests.get(lptr_id) ?? []
                         slds.push(dest.id)
                         slot_load_dests[lptr_id] = slds
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
-                    uses = m6_record_use(uses, lptr_id, M6MirUse(
+                    use_ids.push(lptr_id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1507,18 +1558,21 @@ fn mir_m6_drop_insertion_v1(
                         var svals = slot_store_vals.get(sptr_id) ?? []
                         svals.push(sval_id)
                         slot_store_vals[sptr_id] = svals
-                    uses = m6_record_use(uses, sptr_id, M6MirUse(
+                    use_ids.push(sptr_id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: -1, callee: "__slot_store_ptr", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 2,
                         agg_dest: -1, is_term: false))
-                    uses = m6_record_use(uses, sval_id, M6MirUse(
+                    use_ids.push(sval_id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: sptr_id, callee: "__slot_store_val", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 1, arg_count: 2,
                         agg_dest: -1, is_term: false))
                 case StoreGlobal(_, v):
-                    uses = m6_record_use(uses, m6_op_local(v), M6MirUse(
+                    use_ids.push(m6_op_local(v))
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: -1, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1530,10 +1584,12 @@ fn mir_m6_drop_insertion_v1(
                     val gf_base = m6_op_local(base)
                     get_field_src[dest.id] = gf_base
                     get_field_idx[dest.id] = fidx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
-                    uses = m6_record_use(uses, gf_base, M6MirUse(
+                    use_ids.push(gf_base)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: true, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1543,18 +1599,21 @@ fn mir_m6_drop_insertion_v1(
                     val vid_loc = m6_op_local(v)
                     val is_self_gf_wb = bid_loc >= 0 and vid_loc >= 0 and (get_field_src.get(vid_loc) ?? -1) == bid_loc and (get_field_idx.get(vid_loc) ?? -1) == sf_idx
                     if bid_loc >= 0 and bid_loc != vid_loc:
-                        uses = m6_record_use(uses, bid_loc, M6MirUse(
+                        use_ids.push(bid_loc)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: if is_self_gf_wb: vid_loc else: -1, callee: if is_self_gf_wb: "__set_field_wb" else: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: true,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 2,
                             agg_dest: -1, is_term: false))
                     else:
-                        uses = m6_record_use(uses, bid_loc, M6MirUse(
+                        use_ids.push(bid_loc)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: -1, callee: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 2,
                             agg_dest: -1, is_term: false))
-                    uses = m6_record_use(uses, vid_loc, M6MirUse(
+                    use_ids.push(vid_loc)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: if is_self_gf_wb: bid_loc else: -1, callee: if is_self_gf_wb: "__set_field_wb" else: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 1, arg_count: 2,
@@ -1563,16 +1622,19 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
-                    uses = m6_record_use(uses, m6_op_local(base), M6MirUse(
+                    use_ids.push(m6_op_local(base))
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
                         agg_dest: -1, is_term: false))
                     for ix_op in indices:
-                        uses = m6_record_use(uses, m6_op_local(ix_op), M6MirUse(
+                        use_ids.push(m6_op_local(ix_op))
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 1, arg_count: 2,
@@ -1607,7 +1669,8 @@ fn mir_m6_drop_insertion_v1(
                             if ops.len() == 2 and not non_var_locals.contains(dest.id):
                                 trait_tuple_ops[dest.id] = (m6_op_local(ops[0]), m6_op_local(ops[1]))
                         case _: ()
-                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                    def_ids.push(dest.id)
+                    def_log.push(M6MirDef(
                         block_id: bid, index: idx, kind: agg_dkind, src_id: -1, const_val: -1,
                         callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: agg_sym_id))
                     var op_ids: [i64] = []
@@ -1615,7 +1678,8 @@ fn mir_m6_drop_insertion_v1(
                     while oi < ops.len():
                         val oid = m6_op_local(ops[oi])
                         op_ids.push(oid)
-                        uses = m6_record_use(uses, oid, M6MirUse(
+                        use_ids.push(oid)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: oi, arg_count: ops.len(),
@@ -1633,13 +1697,15 @@ fn mir_m6_drop_insertion_v1(
                         def_count[did] = (def_count.get(did) ?? 0) + 1
                         def_block[did] = bid
                         def_index[did] = idx
-                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                        def_ids.push(did)
+                        def_log.push(M6MirDef(
                             block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                             callee: intr_name, is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     val is_bc = intr_name == "bounds_check"
                     var ai = 0
                     while ai < args.len():
-                        uses = m6_record_use(uses, m6_op_local(args[ai]), M6MirUse(
+                        use_ids.push(m6_op_local(args[ai]))
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: did, callee: intr_name, is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: is_bc, is_pure_scalar_op: false, arg_pos: ai, arg_count: args.len(),
@@ -1666,14 +1732,16 @@ fn mir_m6_drop_insertion_v1(
                         def_block[did] = bid
                         def_index[did] = idx
                         call_indirect_callee_of[did] = pid
-                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                        def_ids.push(did)
+                        def_log.push(M6MirDef(
                             block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
                             callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     var ptr_in_args = false
                     for a in args:
                         if m6_op_local(a) == pid:
                             ptr_in_args = true
-                    uses = m6_record_use(uses, pid, M6MirUse(
+                    use_ids.push(pid)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: did, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: not ptr_in_args, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: -1, arg_count: args.len(),
@@ -1689,7 +1757,8 @@ fn mir_m6_drop_insertion_v1(
                                 if m6_op_local(args[aj]) == aid:
                                     env_repeated = true
                                 aj = aj + 1
-                        uses = m6_record_use(uses, aid, M6MirUse(
+                        use_ids.push(aid)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: did, callee: "", is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: is_env_arg0 and not env_repeated, is_bounds_check: false, is_pure_scalar_op: false,
@@ -1713,7 +1782,8 @@ fn mir_m6_drop_insertion_v1(
                         def_count[did] = (def_count.get(did) ?? 0) + 1
                         def_block[did] = bid
                         def_index[did] = idx
-                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                        def_ids.push(did)
+                        def_log.push(M6MirDef(
                             block_id: bid, index: idx, kind: 5, src_id: -1, const_val: -1,
                             callee: cname, is_rt: is_rt, arg0: call_arg0, arg2: call_arg2, agg_sym: -1))
                     val bare_leaf = m6_bare_callee_leaf_v1(cname)
@@ -1790,14 +1860,16 @@ fn mir_m6_drop_insertion_v1(
                             option_variant_of[did] = var_val
                     val cid_loc = m6_op_local(callee_op)
                     if cid_loc >= 0:
-                        uses = m6_record_use(uses, cid_loc, M6MirUse(
+                        use_ids.push(cid_loc)
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: did, callee: cname, is_runtime: false,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: -1, arg_count: args.len(),
                             agg_dest: -1, is_term: false))
                     var ai = 0
                     while ai < args.len():
-                        uses = m6_record_use(uses, m6_op_local(args[ai]), M6MirUse(
+                        use_ids.push(m6_op_local(args[ai]))
+                        use_log.push(M6MirUse(
                             block_id: bid, index: idx, def_id: did, callee: cname, is_runtime: is_rt,
                             is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: ai, arg_count: args.len(),
@@ -1807,7 +1879,8 @@ fn mir_m6_drop_insertion_v1(
                     ()
                 case Drop(l):
                     freed_seeds.push(l.id)
-                    uses = m6_record_use(uses, l.id, M6MirUse(
+                    use_ids.push(l.id)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: -1, callee: "drop", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1823,7 +1896,8 @@ fn mir_m6_drop_insertion_v1(
         match m6_term_reads(block.terminator):
             case Some(treads):
                 for tr in treads:
-                    uses = m6_record_use(uses, tr, M6MirUse(
+                    use_ids.push(tr)
+                    use_log.push(M6MirUse(
                         block_id: bid, index: idx, def_id: -1, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
@@ -1831,6 +1905,9 @@ fn mir_m6_drop_insertion_v1(
             case None:
                 return func
         succ_of[bid] = m6_term_succs(block.terminator)
+
+    val uses = m6_group_uses_v1(use_ids, use_log)
+    var def_sites_of = m6_group_defs_v1(def_ids, def_log)
 
     # Post-scan normalization: only upgrade Copy(dest, src) (`kind == 2`) to
     # const_null_or_nil (`kind == 1`) once `def_count` is complete across ALL blocks
