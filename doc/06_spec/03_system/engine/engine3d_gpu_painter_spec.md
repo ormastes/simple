@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -49,7 +49,9 @@ The example examples/11_advanced/game3d/slider_arm/main.spl does this.
 Without a usable GPU, or when it cannot draw a frame, the painter draws on the CPU.
 Unlit and Phong meshes come from the GPU and may differ slightly from the CPU's
 picture, see render_3d_gpu_spec. PBR meshes are still drawn on the CPU.
-`engine.renderer.depth` is not updated by a GPU frame.
+Where a Phong or Unlit mesh covers a PBR mesh, single pixels on its edge can show
+the background. A GPU frame updates `engine.renderer.depth` only where a PBR mesh
+shows.
 
 Use the painter for scenes with many triangles. Every GPU frame is copied back,
 which costs about 4 ms at 640 x 480 and 25 ms at 1920 x 1080. A few boxes are drawn
@@ -70,7 +72,7 @@ where there is none, and prove nothing there.
 ## Verification guidance and troubleshooting
 | You see | Reason | What to do |
 |---|---|---|
-| `problem` is not empty | The frame was drawn on the CPU for this reason | Install a Vulkan driver, or keep the size within 8192 |
+| `problem` is not empty | The frame was drawn on the CPU for this reason | Install a Vulkan driver, or choose a size from 1 to 8192 |
 | Frames with many triangles are slow | Every frame checks all vertices for changes | Set `fixed_meshes` of the painter's `gpu` if no mesh changes in place |
 
 ## Scenarios
@@ -81,15 +83,13 @@ where there is none, and prove nothing there.
 
 - Create a game with a lit ball in front of a blue background
 - Draw a frame with the painter and compare it with the engine's own
-- Make the picture smaller and draw again
-   - Expected: painter.problem equals ``
-   - Expected: game.engine.renderer.get_pixels().len() equals `48 * 32`
+- Change the picture's shape and compare again
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 15 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -101,11 +101,9 @@ if painter.problem != "":
 else:
     step("Draw a frame with the painter and compare it with the engine's own")
     expect_cpu_picture("ball", game, painter)
-    step("Make the picture smaller and draw again")
-    game.engine.renderer.resize(48, 32)
-    painter.render_scene(game.engine, game.camera)
-    expect(painter.problem).to_equal("")
-    expect(game.engine.renderer.get_pixels().len()).to_equal(48 * 32)
+    step("Change the picture's shape and compare again")
+    game.engine.renderer.resize(72, 80)
+    expect_cpu_picture("other shape", game, painter)
 painter.destroy()
 game.engine.destroy()
 ```
@@ -145,43 +143,65 @@ game.engine.destroy()
 
 #### draws on the CPU and gives the reason when the GPU cannot
 
-- Make the picture wider than the GPU renderer accepts
-- The frame is exactly the CPU's, and the reason is kept
-   - Expected: got == frame_by_cpu(game) is true
-- With a normal size the GPU is used again
-   - Expected: painter.problem == "" equals `has_gpu`
+- Close the GPU behind the painter's back and move the ball
+- The new frame is exactly the CPU's, and the reason is kept
 - After destroy, frames still appear
-   - Expected: after == frame_by_cpu(game) is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 22 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("Make the picture wider than the GPU renderer accepts")
+step("Close the GPU behind the painter's back and move the ball")
 val game = game_with_ball()
 val painter = GpuPainter3D.create(game.engine)
-val has_gpu = painter.problem == ""
-game.engine.renderer.resize(TOO_WIDE, 2)
 painter.render_scene(game.engine, game.camera)
-step("The frame is exactly the CPU's, and the reason is kept")
-val got = game.engine.renderer.get_pixels()
-expect(painter.problem.len()).to_be_greater_than(0)
-expect(got == frame_by_cpu(game)).to_equal(true)
-step("With a normal size the GPU is used again")
-game.engine.renderer.resize(WIDTH, HEIGHT)
-painter.render_scene(game.engine, game.camera)
-expect(painter.problem == "").to_equal(has_gpu)
+if val Some(gpu) = painter.gpu:
+    gpu.destroy()
+game.engine.nodes.set_position(game.camera, Vec3(x: 0.5, y: 0.0, z: 0.0))
+step("The new frame is exactly the CPU's, and the reason is kept")
+expect_exact_cpu_picture(game, painter)
 step("After destroy, frames still appear")
 painter.destroy()
 painter.destroy()
-painter.render_scene(game.engine, game.camera)
-val after = game.engine.renderer.get_pixels()
+expect_exact_cpu_picture(game, painter)
+expect(painter.problem).to_contain("destroyed")
+game.engine.destroy()
+```
+
+</details>
+
+#### starts to use the GPU when an empty picture gets a size
+
+- Create the painter while the engine has no picture
+- Give the engine a size and draw
+   - Expected: painter.problem equals `works.problem`
+   - Expected: is_mostly_drawn(copy_of(game.engine.renderer.get_pixels())) is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create the painter while the engine has no picture")
+val game = game_with_ball()
+game.engine.renderer.resize(0, 0)
+val painter = GpuPainter3D.create(game.engine)
 expect(painter.problem.len()).to_be_greater_than(0)
-expect(after == frame_by_cpu(game)).to_equal(true)
+step("Give the engine a size and draw")
+game.engine.renderer.resize(WIDTH, HEIGHT)
+val works = GpuPainter3D.create(game.engine)
+painter.render_scene(game.engine, game.camera)
+expect(painter.problem).to_equal(works.problem)
+expect(is_mostly_drawn(copy_of(game.engine.renderer.get_pixels()))).to_equal(true)
+works.destroy()
+painter.destroy()
 game.engine.destroy()
 ```
 
@@ -191,8 +211,8 @@ game.engine.destroy()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

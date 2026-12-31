@@ -8,7 +8,7 @@
 # Every frame is copied back from the GPU, so this pays off with many triangles
 # and not with a few boxes; engine3d_gpu_painter_spec has the times.
 #
-# After a GPU frame engine.renderer.depth still belongs to an older CPU frame.
+# A GPU frame leaves engine.renderer.depth as it was, except where a PBR mesh shows.
 #
 # Usage:
 #   val painter = GpuPainter3D.create(engine)
@@ -21,22 +21,28 @@ use std.nogc_async_mut.engine.render.types.{DrawStats}
 use std.gc_async_mut.engine.render.gpu_forward_renderer3d.{GpuForwardRenderer3D}
 
 class GpuPainter3D:
-    # None if the GPU could not be opened, and after destroy
+    # None while there is no usable GPU
     gpu: GpuForwardRenderer3D?
     # Why the last frame was drawn on the CPU, "" if it was not
     problem: text
+    # The size `gpu` was last opened for. Another size is worth another try.
+    tried_width: i64
+    tried_height: i64
+    destroyed: bool
 
 impl GpuPainter3D:
     static fn create(engine: Engine3D) -> GpuPainter3D:
         """Open the GPU for frames of the engine's size."""
-        match GpuForwardRenderer3D.create(engine.renderer.width, engine.renderer.height):
-            case Ok(gpu): GpuPainter3D(gpu: Some(gpu), problem: "")
-            case Err(reason): GpuPainter3D(gpu: None, problem: reason)
+        val painter = GpuPainter3D(gpu: None, problem: "", tried_width: -1, tried_height: -1, destroyed: false)
+        painter._open_gpu_for(engine.renderer.width, engine.renderer.height)
+        painter
 
     me render_scene(mut engine: Engine3D, camera_node_id: NodeId) -> DrawStats:
         """Draw one frame into engine.renderer, like engine.render_scene."""
+        if self.gpu.is_none():
+            self._open_gpu_for(engine.renderer.width, engine.renderer.height)
         if val Some(gpu) = self.gpu:
-            match _paint(gpu, engine, camera_node_id):
+            match _paint_engine_frame(gpu, engine, camera_node_id):
                 case Ok(_):
                     self.problem = ""
                     engine.add_pbr_meshes(camera_node_id)
@@ -49,10 +55,20 @@ impl GpuPainter3D:
         """Release the GPU. Later frames are drawn on the CPU."""
         if val Some(gpu) = self.gpu:
             gpu.destroy()
-            self.gpu = None
-            self.problem = "GPU painter was destroyed"
+        self.gpu = None
+        self.destroyed = true
+        self.problem = "GPU painter was destroyed"
 
-fn _paint(mut gpu: GpuForwardRenderer3D, mut engine: Engine3D, camera_node_id: NodeId) -> Result<i64, text>:
+    me _open_gpu_for(width: i64, height: i64):
+        if self.destroyed or (width == self.tried_width and height == self.tried_height):
+            return
+        self.tried_width = width
+        self.tried_height = height
+        match GpuForwardRenderer3D.create(width, height):
+            case Ok(gpu): self.gpu = Some(gpu)
+            case Err(reason): self.problem = reason
+
+fn _paint_engine_frame(mut gpu: GpuForwardRenderer3D, mut engine: Engine3D, camera_node_id: NodeId) -> Result<i64, text>:
     if gpu.width != engine.renderer.width or gpu.height != engine.renderer.height:
         gpu.resize(engine.renderer.width, engine.renderer.height)?
     gpu.clear_color = engine.renderer.clear_color
